@@ -30,9 +30,11 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.context_parallel.chunkwise import PackedSequenceCPMetadata
 from megatron.core.transformer.enums import CudaGraphModule, InferenceCudaGraphScope
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs, LayerOutput
 from megatron.core.transformer.module import (
     GraphableMegatronModule,
     TwoStageAttentionLayer,
+    call_layer_for_bda,
     estimate_layer_flops,
 )
 from megatron.core.transformer.residual_connection import ResidualBranchInput
@@ -244,6 +246,16 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
 
         return ssm_output, state
 
+    def _call_with_aux_inputs(self, forward, hidden_states: Tensor, aux_inputs: AuxInputs):
+        """Select the Mamba layer inputs shared by full and split execution."""
+        return forward(
+            hidden_states,
+            inference_context=aux_inputs.inference_context,
+            packed_seq_params=aux_inputs.packed_seq_params,
+            packed_sequence_cp_metadata=aux_inputs.packed_sequence_cp_metadata,
+            residual_stream_recompute_context=aux_inputs.recompute.residual_stream_context,
+        )
+
     def forward_pre_attn_and_core_attn(
         self,
         hidden_states: Tensor,
@@ -283,10 +295,12 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
         branch_input, packed_seq_params, cp_reverse = prepare_module_cp_input(
             self, prepared.branch_input, packed_seq_params, target_layout=self.cp_input_layout
         )
-        ssm_output = self.mixer.forward_pre_attn_and_core_attn(
+        ssm_output = self.mixer.core_interface(
             branch_input,
-            packed_seq_params=packed_seq_params,
-            packed_sequence_cp_metadata=packed_sequence_cp_metadata,
+            AuxInputs(
+                packed_seq_params=packed_seq_params,
+                packed_sequence_cp_metadata=packed_sequence_cp_metadata,
+            ),
         )
         if cp_reverse is not None:
             ssm_output = CPLayoutIntermediate(ssm_output, cp_reverse)
@@ -319,6 +333,11 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
         """Return an optional architecture-owned connection around the Mamba mixer."""
 
         return None
+
+    def forward_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Run the complete residual layer through its native entry point."""
+        output = self._call_with_aux_inputs(self, hidden_states, aux_inputs)
+        return (output[0] if isinstance(output, tuple) else output), LayerAuxOutputs()
 
     def forward(
         self,
@@ -381,19 +400,15 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
                     target_layout=self.cp_input_layout,
                     inference_context=inference_context,
                 )
-                if packed_sequence_cp_metadata is None:
-                    mixer_out_with_bias = self.mixer(
-                        branch_input,
-                        inference_context=inference_context,
-                        packed_seq_params=packed_seq_params,
-                    )
-                else:
-                    mixer_out_with_bias = self.mixer(
-                        branch_input,
+                mixer_out_with_bias = call_layer_for_bda(
+                    self.mixer,
+                    branch_input,
+                    AuxInputs(
                         inference_context=inference_context,
                         packed_seq_params=packed_seq_params,
                         packed_sequence_cp_metadata=packed_sequence_cp_metadata,
-                    )
+                    ),
+                )
 
             if cp_reverse is not None:
                 mixer_out_with_bias = cp_reverse.restore_output(mixer_out_with_bias)

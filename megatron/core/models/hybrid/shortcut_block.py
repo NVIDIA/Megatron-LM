@@ -17,6 +17,9 @@ device-memory pressure from enabling Shortcut-MoE.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from dataclasses import replace
 from typing import Sequence
 
 import torch
@@ -30,6 +33,12 @@ from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.ssm.mamba_layer_config import MambaLayerConfig
 from megatron.core.tensor_parallel.random import CheckpointWithoutOutput
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    LayerOutput,
+)
 from megatron.core.transformer.module import MegatronModule, TwoStageAttentionLayer
 from megatron.core.transformer.moe.experts import InferenceGroupedMLP
 from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
@@ -137,7 +146,7 @@ def group_layers_into_shortcut_blocks(
     return grouped_layers
 
 
-class ShortcutMoEBlock(MegatronModule):
+class ShortcutMoEBlock(MegatronModule, LayerInterface):
     """Own and execute one attention-layer/shortcut-MoE pair."""
 
     _parallel_stream: torch.cuda.Stream | None = None
@@ -297,12 +306,11 @@ class ShortcutMoEBlock(MegatronModule):
 
     def _moe_router_preprocess(
         self,
-        shortcut_hidden,
-        padding_mask=None,
-        packed_seq_params=None,
-        recompute_context: ResidualStreamRecomputeContext | None = None,
+        shortcut_hidden: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        aux_inputs: AuxInputs,
     ):
         """Run shortcut normalization, routing, and dispatch preprocessing."""
+        recompute_context = aux_inputs.recompute.residual_stream_context
         preprocess_input = None
         if self.fused_shortcut_read:
             shortcut_input, preprocess_input = shortcut_hidden
@@ -320,6 +328,8 @@ class ShortcutMoEBlock(MegatronModule):
         if recompute_context is not None and self.config.fine_grained_activation_offloading:
             # Replay reconstructs this norm output; exclude it from saved-tensor offloading.
             self.off_interface.mark_not_offload(shortcut_input)
+        packed_seq_params = aux_inputs.packed_seq_params
+        padding_mask = aux_inputs.padding_mask
         router_input, router_mask, _, mbs = self.moe_layer._maybe_unflatten_for_moe(
             shortcut_input, padding_mask, input_ids=None, packed_seq_params=packed_seq_params
         )
@@ -345,18 +355,13 @@ class ShortcutMoEBlock(MegatronModule):
             shortcut_input, probs, routing_map, padding_mask, packed_seq_params=packed_seq_params
         )
 
-    def _moe_shared_experts(
-        self,
-        hidden_states,
-        padding_mask=None,
-        packed_seq_params=None,
-        recompute_context: ResidualStreamRecomputeContext | None = None,
-    ):
+    def _moe_shared_experts(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs):
         """Run the paired MoE layer's pre-MLP norm and shared experts.
 
         Returns:
             `(shared_expert_output, moe_unflatten_mbs, residual, mlp_state)`.
         """
+        recompute_context = aux_inputs.recompute.residual_stream_context
         if recompute_context is None:
             pre_mlp_output, residual, mlp_state = self.moe_layer._pre_mlp_layernorm_and_residual(
                 hidden_states
@@ -370,7 +375,10 @@ class ShortcutMoEBlock(MegatronModule):
             # The shared expert preserves token order in either layout. Use the routed branch's
             # [seq, batch] order here so mlp.postprocess adds outputs for the same token.
             pre_mlp_output, _, _, moe_unflatten_mbs = self.moe_layer._maybe_unflatten_for_moe(
-                pre_mlp_output, padding_mask, input_ids=None, packed_seq_params=packed_seq_params
+                pre_mlp_output,
+                aux_inputs.padding_mask,
+                input_ids=None,
+                packed_seq_params=aux_inputs.packed_seq_params,
             )
         shared_expert_output = self.moe_layer.mlp.shared_experts_compute(pre_mlp_output)
         return shared_expert_output, moe_unflatten_mbs, residual, mlp_state
@@ -380,10 +388,9 @@ class ShortcutMoEBlock(MegatronModule):
         residual,
         combined_output,
         shared_expert_output,
-        packed_seq_params=None,
+        aux_inputs: AuxInputs,
         moe_unflatten_mbs=None,
         mlp_state=(),
-        recompute_context: ResidualStreamRecomputeContext | None = None,
     ):
         """Join routed/shared output, apply shortcut post-norm, and finish residual/BDA."""
         if self.fuses_residual_seams and isinstance(
@@ -397,6 +404,7 @@ class ShortcutMoEBlock(MegatronModule):
                 dropout_probability=0.0,
                 training=self.training,
             )
+        recompute_context = aux_inputs.recompute.residual_stream_context
         output = self.moe_layer.mlp.postprocess(combined_output, shared_expert_output)
         post_norm_input = output
         post_norm_manager = self.off_interface(
@@ -420,7 +428,7 @@ class ShortcutMoEBlock(MegatronModule):
             # Residual replay manages this write input; exclude it from saved-tensor offloading.
             self.off_interface.mark_not_offload(output)
         output = self.moe_layer._maybe_reflatten_from_moe(
-            output, packed_seq_params, moe_unflatten_mbs
+            output, aux_inputs.packed_seq_params, moe_unflatten_mbs
         )
         if recompute_context is None:
             output = self.moe_layer._apply_mlp_bda_step((output, None), residual, mlp_state)
@@ -491,53 +499,13 @@ class ShortcutMoEBlock(MegatronModule):
         combined_output.record_stream(torch.cuda.current_stream())
         return combined_output
 
-    def _forward_compute_atomic(
-        self,
-        hidden_states,
-        *,
-        attention_mask,
-        inference_context,
-        rotary_pos_emb,
-        sequence_len_offset,
-        packed_seq_params,
-        padding_mask,
-    ):
-        """Run the paired layer's ordinary forward, which updates its KV cache or recurrent state.
-
-        Uses the same per-layer arguments as HybridStack.forward passes to unpaired layers.
-        """
-        if isinstance(self.compute_layer, MambaLayer):
-            return self.compute_layer(
-                hidden_states,
-                attention_mask=attention_mask,
-                inference_context=inference_context,
-                packed_seq_params=packed_seq_params,
-            )
-        hidden_states, _ = self.compute_layer(
-            hidden_states,
-            attention_mask=attention_mask,
-            inference_context=inference_context,
-            rotary_pos_emb=rotary_pos_emb,
-            sequence_len_offset=sequence_len_offset,
-            packed_seq_params=packed_seq_params,
-            padding_mask=padding_mask,
-        )
-        return hidden_states
-
     def _forward_inference_overlap(
         self,
-        hidden_states,
+        hidden_states: torch.Tensor,
+        aux_inputs: AuxInputs,
         *,
-        attention_mask,
-        inference_context,
-        rotary_pos_emb,
-        sequence_len_offset,
-        packed_seq_params,
-        padding_mask,
-        quant_context_factory,
-        attn_recompute_context,
-        moe_recompute_context,
-    ):
+        quant_context_factory: Callable[[TransformerConfig, int], AbstractContextManager],
+    ) -> torch.Tensor:
         """Run the routed experts on a side stream while the mixer runs on the main stream.
 
         Every collective stays on the main stream, in the same program order on every rank:
@@ -553,15 +521,13 @@ class ShortcutMoEBlock(MegatronModule):
         main-stream work between fork and join touches either, and the next dispatch or
         combine on them runs after the join.
         """
-        if attn_recompute_context is not None or moe_recompute_context is not None:
-            raise RuntimeError("Shortcut MoE inference cannot use residual-stream recomputation")
+        inference_context = aux_inputs.inference_context
         if inference_context is None or not inference_context.is_dynamic_batching():
             raise RuntimeError("Shortcut MoE inference overlap requires dynamic batching")
         if inference_context.num_speculative_tokens:
             raise RuntimeError(
                 "Shortcut MoE overlap with speculative decoding requires further testing"
             )
-        shortcut_hidden = hidden_states
         if not isinstance(self.compute_layer, (MambaLayer, TransformerLayer)):
             raise RuntimeError(
                 "Shortcut MoE inference overlap requires a Mamba or Transformer layer"
@@ -572,13 +538,8 @@ class ShortcutMoEBlock(MegatronModule):
         main_stream = torch.cuda.current_stream()
         shortcut_stream = self._get_moe_overlap_stream()
         with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
-            shortcut_hidden = self._read_shortcut_hidden(shortcut_hidden, recompute_context=None)
-            route_input, route_probs = self._moe_router_preprocess(
-                shortcut_hidden=shortcut_hidden,
-                padding_mask=padding_mask,
-                packed_seq_params=packed_seq_params,
-                recompute_context=None,
-            )
+            shortcut_hidden = self._read_shortcut_hidden(hidden_states, recompute_context=None)
+            route_input, route_probs = self._moe_router_preprocess(shortcut_hidden, aux_inputs)
             # Dispatch runs on the calling (main) stream, like every other collective.
             dispatched_input, dispatched_probs = self.moe_layer.mlp.dispatch(
                 route_input, route_probs
@@ -596,22 +557,14 @@ class ShortcutMoEBlock(MegatronModule):
                 )
 
         with quant_context_factory(self.compute_layer.config, self.attn_layer_idx):
-            compute_output = self._forward_compute_atomic(
-                hidden_states,
-                attention_mask=attention_mask,
-                inference_context=inference_context,
-                rotary_pos_emb=rotary_pos_emb,
-                sequence_len_offset=sequence_len_offset,
-                packed_seq_params=packed_seq_params,
-                padding_mask=padding_mask,
+            compute_output, aux_outputs = self.compute_layer.forward_interface(
+                hidden_states, aux_inputs
             )
+            assert aux_outputs.bias is None, "ShortcutMoE requires a complete residual layer"
 
         with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
             shared_expert_output, moe_unflatten_mbs, residual, mlp_state = self._moe_shared_experts(
-                hidden_states=compute_output,
-                padding_mask=padding_mask,
-                packed_seq_params=packed_seq_params,
-                recompute_context=None,
+                compute_output, aux_inputs
             )
             # Join the routed experts' compute back onto the main stream, then combine there.
             main_stream.wait_stream(shortcut_stream)
@@ -622,57 +575,59 @@ class ShortcutMoEBlock(MegatronModule):
                 combined_output=combined_output,
                 shared_expert_output=shared_expert_output,
                 mlp_state=mlp_state,
-                packed_seq_params=packed_seq_params,
+                aux_inputs=aux_inputs,
                 moe_unflatten_mbs=moe_unflatten_mbs,
-                recompute_context=None,
             )
+
+    def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Resolve the pair's schedule and pass only per-layer inputs to its children."""
+        quant_context_factory = aux_inputs.quant_context_factory
+        if quant_context_factory is None:
+            raise ValueError("ShortcutMoEBlock requires a quantization context factory")
+        plan = aux_inputs.recompute.residual_stream_plan
+        if plan:
+            if self.attn_local_idx is None or self.moe_local_idx is None:
+                raise ValueError("Shortcut replay requires both physical layer indices.")
+            attn_recompute_context = plan[self.attn_local_idx]
+            moe_recompute_context = plan[self.moe_local_idx]
+        else:
+            attn_recompute_context = moe_recompute_context = None
+
+        child_layer_inputs = replace(
+            aux_inputs,
+            recompute=replace(
+                aux_inputs.recompute,
+                residual_stream_context=attn_recompute_context,
+                residual_stream_plan=(),
+            ),
+            quant_context_factory=None,
+        )
+        return self(
+            hidden_states,
+            child_layer_inputs,
+            attn_recompute_context=attn_recompute_context,
+            moe_recompute_context=moe_recompute_context,
+            quant_context_factory=quant_context_factory,
+        )
 
     def forward(
         self,
-        hidden_states,
-        attention_mask,
-        inference_context,
-        rotary_pos_emb,
-        sequence_len_offset,
-        packed_seq_params,
-        padding_mask,
-        quant_context_factory,
-        packed_sequence_cp_metadata=None,
-        attn_recompute_context: ResidualStreamRecomputeContext | None = None,
-        moe_recompute_context: ResidualStreamRecomputeContext | None = None,
-    ):
-        """Run the eager schedule with each physical layer's quantization context.
-
-        In inference the paired layer runs its ordinary forward instead of the two-stage split,
-        which never updates KV-cache or recurrent state, and communication stays on the current
-        stream.
-        """
-
+        hidden_states: torch.Tensor,
+        aux_inputs: AuxInputs,
+        *,
+        attn_recompute_context: ResidualStreamRecomputeContext | None,
+        moe_recompute_context: ResidualStreamRecomputeContext | None,
+        quant_context_factory: Callable[[TransformerConfig, int], AbstractContextManager],
+    ) -> LayerOutput:
+        """Schedule the paired layers, forwarding their shared inputs through each stage."""
         select_token_dispatcher = getattr(self.moe_layer.mlp, "select_token_dispatcher", None)
         if select_token_dispatcher is not None:
             select_token_dispatcher()
         inference = InferenceMode.is_active()
         if not inference:
-            assert inference_context is None, (
+            assert aux_inputs.inference_context is None, (
                 "Shortcut-MoE received an inference context outside inference mode; the two-stage "
                 "schedule does not update KV-cache or recurrent inference state."
-            )
-        if (
-            inference
-            and inference_context is not None
-            and inference_context.config.inference_shortcut_moe_overlap
-        ):
-            return self._forward_inference_overlap(
-                hidden_states,
-                attention_mask=attention_mask,
-                inference_context=inference_context,
-                rotary_pos_emb=rotary_pos_emb,
-                sequence_len_offset=sequence_len_offset,
-                packed_seq_params=packed_seq_params,
-                padding_mask=padding_mask,
-                quant_context_factory=quant_context_factory,
-                attn_recompute_context=attn_recompute_context,
-                moe_recompute_context=moe_recompute_context,
             )
         overlap = self.overlap_mode and not inference
 
@@ -685,23 +640,29 @@ class ShortcutMoEBlock(MegatronModule):
             if attn_recompute_context.is_block_end:
                 raise ValueError("A residual replay block cannot end inside a ShortcutMoE pair.")
 
+        if (
+            inference
+            and aux_inputs.inference_context is not None
+            and aux_inputs.inference_context.config.inference_shortcut_moe_overlap
+        ):
+            if attn_recompute_context is not None:
+                raise RuntimeError(
+                    "Shortcut MoE inference cannot use residual-stream recomputation"
+                )
+            output = self._forward_inference_overlap(
+                hidden_states, aux_inputs, quant_context_factory=quant_context_factory
+            )
+            return output, LayerAuxOutputs()
+
         attn_config = self.compute_layer.config
         moe_config = self.moe_layer.config
-        moe_hidden_states = hidden_states
-        moe_packed_seq_params = packed_seq_params
-        moe_padding_mask = padding_mask
 
         # Launch the moe_router
         with quant_context_factory(moe_config, self.moe_layer_idx):
             moe_hidden_states = self._read_shortcut_hidden(
-                moe_hidden_states, recompute_context=attn_recompute_context
+                hidden_states, recompute_context=attn_recompute_context
             )
-            route_input, route_probs = self._moe_router_preprocess(
-                shortcut_hidden=moe_hidden_states,
-                padding_mask=moe_padding_mask,
-                packed_seq_params=moe_packed_seq_params,
-                recompute_context=attn_recompute_context,
-            )
+            route_input, route_probs = self._moe_router_preprocess(moe_hidden_states, aux_inputs)
             if overlap:
                 self.route_ready_event.record(torch.cuda.current_stream())
 
@@ -709,32 +670,12 @@ class ShortcutMoEBlock(MegatronModule):
         paired_state = None  # initialize variable early to make pylint happy
         with quant_context_factory(attn_config, self.attn_layer_idx):
             if inference:
-                attn_layer_output = self._forward_compute_atomic(
-                    hidden_states,
-                    attention_mask=attention_mask,
-                    inference_context=inference_context,
-                    rotary_pos_emb=rotary_pos_emb,
-                    sequence_len_offset=sequence_len_offset,
-                    packed_seq_params=packed_seq_params,
-                    padding_mask=padding_mask,
+                attn_layer_output, aux_outputs = self.compute_layer.forward_interface(
+                    hidden_states, aux_inputs
                 )
-            elif attn_recompute_context is None:
-                paired_state = self.compute_layer.forward_pre_attn_and_core_attn(
-                    hidden_states=hidden_states,
-                    attention_mask=attention_mask,
-                    rotary_pos_emb=rotary_pos_emb,
-                    packed_seq_params=packed_seq_params,
-                    packed_sequence_cp_metadata=packed_sequence_cp_metadata,
-                )
+                assert aux_outputs.bias is None, "ShortcutMoE requires a complete residual layer"
             else:
-                paired_state = self.compute_layer.forward_pre_attn_and_core_attn(
-                    hidden_states=hidden_states,
-                    attention_mask=attention_mask,
-                    rotary_pos_emb=rotary_pos_emb,
-                    packed_seq_params=packed_seq_params,
-                    packed_sequence_cp_metadata=packed_sequence_cp_metadata,
-                    residual_stream_recompute_context=attn_recompute_context,
-                )
+                paired_state = self.compute_layer.core_interface(hidden_states, aux_inputs)
 
         # Launch the dispatch, experts, and combine
         with quant_context_factory(moe_config, self.moe_layer_idx):
@@ -759,15 +700,19 @@ class ShortcutMoEBlock(MegatronModule):
                 if isinstance(attn_layer_output, tuple):
                     attn_layer_output = attn_layer_output[0]
 
+        moe_inputs = aux_inputs
+        if moe_recompute_context is not None:
+            moe_inputs = replace(
+                aux_inputs,
+                recompute=replace(
+                    aux_inputs.recompute, residual_stream_context=moe_recompute_context
+                ),
+            )
+
         # launch the moe shared experts and combine attn and moe layer outputs
         with quant_context_factory(moe_config, self.moe_layer_idx):
             shared_expert_output, moe_unflatten_mbs, mlp_residual, mlp_state = (
-                self._moe_shared_experts(
-                    hidden_states=attn_layer_output,
-                    padding_mask=moe_padding_mask,
-                    packed_seq_params=moe_packed_seq_params,
-                    recompute_context=moe_recompute_context,
-                )
+                self._moe_shared_experts(attn_layer_output, moe_inputs)
             )
             if overlap:
                 combined_output = self._wait_combine(combined_output)
@@ -778,10 +723,9 @@ class ShortcutMoEBlock(MegatronModule):
                 residual=mlp_residual,
                 combined_output=combined_output,
                 shared_expert_output=shared_expert_output,
-                packed_seq_params=moe_packed_seq_params,
+                aux_inputs=moe_inputs,
                 moe_unflatten_mbs=moe_unflatten_mbs,
                 mlp_state=mlp_state,
-                recompute_context=moe_recompute_context,
             )
         if (
             moe_recompute_context is not None
@@ -789,4 +733,4 @@ class ShortcutMoEBlock(MegatronModule):
         ):
             # Finalize both halves inside the block's FSDP backward boundary.
             moe_recompute_context.finalize(output)
-        return output
+        return output, LayerAuxOutputs()

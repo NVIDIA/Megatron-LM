@@ -37,6 +37,7 @@ from megatron.core.pipeline_parallel.utils import (
     get_comm_stream,
 )
 from megatron.core.ssm.mamba_mixer import MambaMixer
+from megatron.core.transformer.layer_interface import AuxInputs, RotaryInputs
 from megatron.core.transformer.module import float16_to_fp32
 from megatron.core.transformer.transformer_layer import make_viewless_tensor
 
@@ -213,23 +214,21 @@ def _run_moe_preprocess(layer, node: ScheduleNode, hidden_states: Tensor):
     # flattened to [mbs*s, 1, h] is restored to [s, mbs, h] so the router computes its
     # per-sample aux loss, and route and preprocess take the batch-first padding mask
     # (dropless HybridEP excludes padded tokens). Combine flattens the output back.
+    inputs = node.chunk_state.aux_inputs
     pre_mlp_layernorm_output, padding_mask, _, moe_unflatten_mbs = layer._maybe_unflatten_for_moe(
-        pre_mlp_layernorm_output,
-        node.chunk_state.padding_mask,
-        None,
-        node.chunk_state.packed_seq_params,
+        pre_mlp_layernorm_output, inputs.padding_mask, None, inputs.packed_seq_params
     )
     node.layer_state.moe_unflatten_mbs = moe_unflatten_mbs
     shared_expert_output = layer.mlp.shared_experts_compute(pre_mlp_layernorm_output)
     probs, routing_map = layer.mlp.route(
-        pre_mlp_layernorm_output, padding_mask, packed_seq_params=node.chunk_state.packed_seq_params
+        pre_mlp_layernorm_output, padding_mask, packed_seq_params=inputs.packed_seq_params
     )
     local_tokens, probs = layer.mlp.preprocess(
         pre_mlp_layernorm_output,
         probs,
         routing_map,
         padding_mask,
-        packed_seq_params=node.chunk_state.packed_seq_params,
+        packed_seq_params=inputs.packed_seq_params,
     )
 
     node.layer_state.residual = node.detach(residual)
@@ -276,7 +275,7 @@ def _run_moe_combine(layer, node: ScheduleNode, output: Tensor):
     output = layer.mlp.combine(output)
     output = layer.mlp.postprocess(output, shared_expert_output)
     output = layer._maybe_reflatten_from_moe(
-        output, node.chunk_state.packed_seq_params, node.layer_state.moe_unflatten_mbs
+        output, node.chunk_state.aux_inputs.packed_seq_params, node.layer_state.moe_unflatten_mbs
     )
     node.layer_state.moe_unflatten_mbs = None
     # Inline BDA instead of calling ``layer._apply_mlp_bda_step``, which would register
@@ -313,6 +312,7 @@ def build_hybrid_stack_callables(layers, configs):
     )
 
     def pre_dispatch_computation(node: ScheduleNode, hidden_states: Tensor):
+        inputs = node.chunk_state.aux_inputs
         for item_type, item_layer in pre_layers:
             with _get_inner_quant_context(item_layer):
                 if item_type is layer_utils.MambaLayerConfig:
@@ -320,8 +320,8 @@ def build_hybrid_stack_callables(layers, configs):
                     # forward directly leaves the unit hooks to the schedule, as for attention.
                     hidden_states = item_layer.forward(
                         hidden_states,
-                        attention_mask=node.chunk_state.attention_mask,
-                        packed_seq_params=node.chunk_state.packed_seq_params,
+                        attention_mask=inputs.attention_mask,
+                        packed_seq_params=inputs.packed_seq_params,
                     )
                 elif item_type in _ATTENTION_CONFIG_TYPES:
                     # Use _forward_attention rather than __call__: an attention half-layer has
@@ -330,9 +330,9 @@ def build_hybrid_stack_callables(layers, configs):
                     # post-attention residual.
                     hidden_states, _ = item_layer._forward_attention(
                         hidden_states,
-                        attention_mask=node.chunk_state.attention_mask,
-                        rotary_pos_emb=node.chunk_state.rotary_pos_emb,
-                        packed_seq_params=node.chunk_state.packed_seq_params,
+                        attention_mask=inputs.attention_mask,
+                        rotary_pos_emb=inputs.rotary.pos_emb,
+                        packed_seq_params=inputs.packed_seq_params,
                     )
                     # _forward_attention returns the bias_dropout_add output which can be a
                     # view tensor (the mlp_bda's add into the post-attention residual produces
@@ -390,7 +390,7 @@ def build_hybrid_stack_callables(layers, configs):
         if terminal_type is layer_utils.MLPLayerConfig:
             with _get_inner_quant_context(terminal_layer):
                 return terminal_layer._forward_mlp(
-                    hidden_states, padding_mask=node.chunk_state.padding_mask
+                    hidden_states, padding_mask=node.chunk_state.aux_inputs.padding_mask
                 )
         if terminal_type is layer_utils.MoELayerConfig:
             with _get_inner_quant_context(terminal_layer):
@@ -462,11 +462,16 @@ class HybridEmbeddingNode(PreProcessNode):
             state.decoder_input = model.decoder.input_tensor
         elif state.decoder_input is None:
             state.decoder_input = _embed_tokens(model, state.input_ids, state.position_ids)
-        state.padding_mask = _align_padding_mask(model, state.decoder_input, state.padding_mask)
-        state.rotary_pos_emb = (
+        rotary_pos_emb = (
             None
             if model.hybrid_layer_config_list is not None and model._decoder_uses_mla
             else _rotary_embedding(model, state.decoder_input, state.packed_seq_params)
+        )
+        state.aux_inputs = AuxInputs(
+            attention_mask=state.attention_mask,
+            rotary=RotaryInputs(pos_emb=rotary_pos_emb),
+            packed_seq_params=state.packed_seq_params,
+            padding_mask=_align_padding_mask(model, state.decoder_input, state.padding_mask),
         )
         if not model.pre_process and not model.post_process and len(model.decoder.layers) == 0:
             # The pipeline can deallocate the sent output while backward still needs the input.
