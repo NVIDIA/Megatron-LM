@@ -17,13 +17,17 @@ from transformer_engine.pytorch.fp8 import check_fp8_support
 
 from megatron.core.enums import ModelType
 from megatron.core.fp8_utils import is_float8tensor
+from megatron.core.full_cuda_graph import get_shared_capture_stream
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.num_microbatches_calculator import destroy_num_microbatches_calculator
 from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.tensor_parallel.random import (
+    model_parallel_cuda_manual_seed,
+    prime_cuda_rng_states_for_graph_capture,
+)
 from megatron.core.utils import is_te_min_version
 from megatron.training.argument_utils import pretrain_cfg_container_from_args
 from megatron.training.arguments import core_transformer_config_from_args, parse_args, validate_args
@@ -551,3 +555,77 @@ class TestMuonFP8ParamGather:
             assert (
                 torch.count_nonzero(gg) == 0
             ), f"grad_data bucket {i} still holds the gather payload after force_sync"
+
+
+# ---- Whole training steps, eager or replayed from one CUDA graph -------------------------------
+
+_TRAJECTORY_STEPS = 4
+_TRAJECTORY_CAPTURE_STEP = 2
+
+
+def _trajectory_forward_backward(model, batch):
+    ids, labels, pos, mask, loss_mask = batch
+    model[0].set_is_first_microbatch()
+    out = model[0].forward(
+        input_ids=ids, position_ids=pos, attention_mask=mask, labels=labels, loss_mask=loss_mask
+    )
+    loss = out.mean()
+    loss.backward()
+    model[0].finish_grad_sync()
+    return loss
+
+
+def _trajectory_run(harness, model, optimizer, graphed):
+    """Deterministic steps. With ``graphed``, forward + backward + grad sync from step
+    _TRAJECTORY_CAPTURE_STEP on are captured once, after eager steps, and replayed, with the
+    optimizer step eager in between (the structure of --cuda-graph-impl full_iteration)."""
+    groups = list(model[0].all_bucket_groups)
+    batch = harness._batch()
+    losses, grads, masters, params = [], [], [], []
+    graph, static_loss = None, None
+    for step in range(_TRAJECTORY_STEPS):
+        model[0].zero_grad_buffer()
+        optimizer.zero_grad()
+        optimizer.prepare_model_params_for_param_sync()
+        assert all(not g.param_gather_dispatched for g in groups)
+        if graphed and step >= _TRAJECTORY_CAPTURE_STEP:
+            if graph is None:
+                if hasattr(torch.autograd.graph, "set_override_stale_capture_stream"):
+                    torch.autograd.graph.set_override_stale_capture_stream(True)
+                torch.distributed.barrier()
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(
+                    graph, stream=get_shared_capture_stream(), capture_error_mode="thread_local"
+                ):
+                    prime_cuda_rng_states_for_graph_capture()
+                    static_loss = _trajectory_forward_backward(model, batch)
+                torch.cuda.synchronize()
+                torch.distributed.barrier()
+            graph.replay()
+            loss = static_loss
+        else:
+            loss = _trajectory_forward_backward(model, batch)
+        # Parameters published by this step's forward (replayed for graphed steps).
+        params.append(_snapshot_params(model[0]))
+        grads.append(_snapshot_grads(model[0]))
+        ok, _, _ = optimizer.step()
+        assert ok
+        masters.append(_snapshot_masters(model[0], optimizer))
+        losses.append(loss.detach().clone())
+    if graph is not None:
+        del graph
+        torch.cuda.synchronize()
+    return losses, grads, masters, params
+
+
+def _assert_same_trajectory(got, expected, label):
+    for name, a, b in zip(("loss", "grads", "masters", "params"), got, expected):
+        assert len(a) == len(b) == _TRAJECTORY_STEPS
+        for step, (x, y) in enumerate(zip(a, b)):
+            if isinstance(x, dict):
+                assert x.keys() == y.keys() and x, f"{label}: {name} keys step {step}"
+                for key in x:
+                    _assert_equal(x[key], y[key], f"{label}: {name} step {step} {key}")
+            else:
+                _assert_equal(x, y, f"{label}: {name} step {step}")

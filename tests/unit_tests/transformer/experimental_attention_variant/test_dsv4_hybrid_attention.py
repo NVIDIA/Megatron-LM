@@ -1314,3 +1314,126 @@ def test_output_rope_o_inplace_fallback_is_logged_once_per_reason():
     assert len(messages) == 2
     assert all("MCORE_OUTPUT_ROPE_O_INPLACE has no effect" in message for message in messages)
     assert "first reason" in messages[0] and "second reason" in messages[1]
+
+
+# ===========================================================================
+# MCORE_DSV4_WQB_WGRAD_OVERLAP
+# ===========================================================================
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.skipif(not HAVE_TE, reason="transformer_engine not available")
+class TestDSv4WqbWgradOverlap:
+    """With MCORE_DSV4_WQB_WGRAD_OVERLAP a built attention module opts in its query up-projection
+    (wq_b) and nothing else: in its backward exactly one GEMM, wq_b's wgrad into its FP32
+    main_grad, runs on te_wgrad_overlap's side stream, and its result is bit-identical to TE's
+    GEMM on the same inputs on the backward stream. The module's backward is not deterministic
+    run to run (its native attention core), so the module is not compared with the switch off as
+    a whole; tests/unit_tests/extension/test_te_wgrad_overlap.py does that for TE layers."""
+
+    @pytest.fixture(autouse=True)
+    def setup_method(self, monkeypatch):
+        import importlib
+
+        from megatron.core.extensions import te_wgrad_overlap
+
+        monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "0")
+        linear_module = importlib.import_module(te_wgrad_overlap._TE_LINEAR_MODULE)
+        # Records the current function, so that teardown removes the wrappers installed here.
+        monkeypatch.setattr(linear_module, "general_gemm", linear_module.general_gemm)
+        self.general_gemm = linear_module.general_gemm
+        Utils.initialize_model_parallel(
+            tensor_model_parallel_size=1, pipeline_model_parallel_size=1
+        )
+        yield
+        Utils.destroy_model_parallel()
+
+    def _run(self, monkeypatch, overlap):
+        """Forward and backward of one attention layer. Returns the opted-in modules, the GEMM
+        calls (layout, output buffer pointer, stream), copies of the operands and arguments of
+        the side-stream GEMMs, and the module."""
+        import importlib
+
+        from megatron.core.extensions import te_wgrad_overlap
+        from megatron.core.transformer.experimental_attention_variant import (
+            deepseek_v4_hybrid_attention as dsv4_attention,
+        )
+
+        calls, side_operands = [], []
+        linear_module = importlib.import_module(te_wgrad_overlap._TE_LINEAR_MODULE)
+        # Each run spies on TE's own function (an earlier run's spy, or the wrapper enable()
+        # installed around it, would record into that run's lists too).
+        general_gemm = self.general_gemm
+
+        def spy(A, B, *args, **kwargs):
+            out = kwargs.get("out")
+            stream = torch.cuda.current_stream()
+            calls.append(
+                (
+                    kwargs.get("layout", "TN"),
+                    out.data_ptr() if isinstance(out, torch.Tensor) else None,
+                    stream,
+                )
+            )
+            side = te_wgrad_overlap._SIDE_STREAMS.get(torch.cuda.current_device())
+            if stream == side:
+                side_operands.append((A.detach().clone(), B.detach().clone(), dict(kwargs)))
+            return general_gemm(A, B, *args, **kwargs)
+
+        monkeypatch.setattr(linear_module, "general_gemm", spy)
+        monkeypatch.setattr(dsv4_attention, "_WQB_WGRAD_OVERLAP", overlap)
+        torch.manual_seed(_SEED)
+        model_parallel_cuda_manual_seed(_SEED)
+        config = _make_config(gradient_accumulation_fusion=True)
+        attn = _build_attention(
+            config, layer_number=1, pg_collection=ProcessGroupCollection.use_mpu_process_groups()
+        ).cuda()
+        attn.train()
+        enabled = [
+            name
+            for name, module in attn.named_modules()
+            if getattr(module, te_wgrad_overlap.ENABLED_ATTR, None) is not None
+        ]
+        for param in attn.parameters():
+            param.main_grad = torch.zeros(param.shape, dtype=torch.float32, device="cuda")
+            param.grad_added_to_main_grad = False
+        generator = torch.Generator(device="cuda").manual_seed(_SEED)
+        hidden = (
+            torch.randn(256, 2, config.hidden_size, device="cuda", generator=generator)
+            .to(torch.bfloat16)
+            .requires_grad_(True)
+        )
+        calls.clear()
+        output, _ = attn(hidden_states=hidden, attention_mask=None)
+        grad_output = torch.randn(output.shape, device="cuda", generator=generator)
+        output.backward(grad_output.to(output.dtype))
+        torch.cuda.synchronize()
+        assert te_wgrad_overlap._current_scope() is None
+        assert hidden.grad is not None and torch.isfinite(hidden.grad).all()
+        return enabled, calls, side_operands, attn
+
+    def test_off_leaves_every_gemm_on_the_backward_stream(self, monkeypatch):
+        enabled, calls, side_operands, _ = self._run(monkeypatch, overlap=False)
+        assert enabled == [] and side_operands == []
+        main = torch.cuda.current_stream()
+        assert calls and all(stream == main for _, _, stream in calls)
+
+    def test_on_moves_only_the_wq_b_wgrad(self, monkeypatch):
+        from megatron.core.extensions import te_wgrad_overlap
+
+        enabled, calls, side_operands, attn = self._run(monkeypatch, overlap=True)
+        assert enabled == ["linear_q_up_proj"]
+        main = torch.cuda.current_stream()
+        side = te_wgrad_overlap._SIDE_STREAMS[torch.cuda.current_device()]
+        main_grad = attn.linear_q_up_proj.weight.main_grad
+        moved = [(layout, out) for layout, out, stream in calls if stream == side]
+        assert moved == [("NT", main_grad.data_ptr())]
+        assert all(stream in (main, side) for _, _, stream in calls)
+        # The side-stream wgrad accumulated into a zeroed main_grad; TE's GEMM on the same
+        # operands on the backward stream gives the same bits.
+        ((A, B, kwargs),) = side_operands
+        reference = torch.zeros_like(main_grad)
+        self.general_gemm(A, B, **{**kwargs, "out": reference})
+        torch.cuda.synchronize()
+        assert torch.count_nonzero(main_grad) > 0
+        assert torch.equal(reference, main_grad)

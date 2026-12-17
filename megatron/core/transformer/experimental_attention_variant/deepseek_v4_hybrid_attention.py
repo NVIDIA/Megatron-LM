@@ -13,6 +13,7 @@ from megatron.core import tensor_parallel
 from megatron.core.component_nvtx import component, layer_scope
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict, ShardedTensor
 from megatron.core.env_flags import env_flag
+from megatron.core.extensions import te_wgrad_overlap
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.models.common.embeddings import (
     RotaryEmbedding,
@@ -85,6 +86,13 @@ def _initialize_grouped_output_projection(
 # testing, but cuBLAS may select another algorithm for the strided operands on other GPUs or
 # library versions. MCORE_DSV4_GROUP_PROJ_BMM=0 restores einsum.
 _GROUP_PROJ_BMM = env_flag("MCORE_DSV4_GROUP_PROJ_BMM", True)
+
+# MCORE_DSV4_WQB_WGRAD_OVERLAP (read once at import; off by default) runs the wgrad GEMM of the
+# TE query up-projection (wq_b) on a side stream next to its dgrad GEMM (te_wgrad_overlap). At
+# 4096 tokens per rank the dgrad (M=4096, N=1280, K=32768) is 320 output tiles, 2.1 waves on a
+# GB300's 152 SMs; the wgrad's tiles fill the SMs its last wave leaves idle. Same kernels on the
+# same inputs: outputs and gradients are bit-identical.
+_WQB_WGRAD_OVERLAP = env_flag("MCORE_DSV4_WQB_WGRAD_OVERLAP", False)
 
 
 class _GroupedProjectionBMM(torch.autograd.Function):
@@ -1065,6 +1073,8 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             pg_collection=self.pg_collection,
             name=(name + ".linear_q_up_proj") if name is not None else None,
         )
+        if _WQB_WGRAD_OVERLAP:
+            te_wgrad_overlap.enable(self.linear_q_up_proj)
 
         self.linear_kv_proj = build_module(
             submodules.linear_kv_proj,

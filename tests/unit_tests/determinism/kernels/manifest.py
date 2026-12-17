@@ -433,6 +433,33 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "TELayerNormColumnParallelLinear, eagerly and in one CUDA graph over all microbatches.",
     ),
     KernelEntry(
+        name="te_wgrad_overlap",
+        sources=(
+            "megatron/core/extensions/te_wgrad_overlap.py",
+            "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
+        ),
+        tests=(
+            K + "test_te_wgrad_overlap.py",
+            "tests/unit_tests/extension/test_te_wgrad_overlap.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_hybrid_attention.py",
+            "tests/unit_tests/test_te_wgrad_overlap_ddp.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_qkv_glue.py",
+        ),
+        kind="dispatch",
+        notes="Opt-in per layer (MCORE_DSV4_WQB_WGRAD_OVERLAP=1 opts in DSv4's wq_b): inside an "
+        "opted-in TE Linear's backward (scoped by pre/post hooks on its autograd node), a wrapper "
+        "of TE's general_gemm runs the wgrad GEMM (cuBLASLt, fused FP32 main_grad accumulation) "
+        "on a side stream forked before the dgrad GEMM and joined right after, with its own "
+        "cuBLAS workspace; the GEMMs themselves are TE's. Replayed bit-exactly under contention "
+        "(BF16 and MXFP8) in test_te_wgrad_overlap.py; the extension test compares outputs, input "
+        "gradients and main_grad before and after enable() (column and row wrappers, with and "
+        "without the MXFP8 swizzle cache, unfused wgrads, two stacked layers), eagerly and in one "
+        "CUDA graph over all microbatches, and checks which GEMMs ran on which stream; the DSv4 "
+        "module test does the same through a built attention layer, and the DDP test compares "
+        "Muon/MXFP8 trajectories (parameter gather through the gradient buffer, overlapped "
+        "gradient reduce), eagerly and graphed.",
+    ),
+    KernelEntry(
         name="dsv4_rmsnorm_into_halo_buffer",
         sources=(
             "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
