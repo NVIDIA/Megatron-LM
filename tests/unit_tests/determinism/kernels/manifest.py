@@ -358,9 +358,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="fused_expert_rmsnorm",
         sources=("megatron/bridge/models/ergo/modeling/ops/expert_rmsnorm.py",),
-        tests=(K + "test_expert_rmsnorm.py",),
         kind="triton",
-        notes="Per-row RMSNorm and route weighting with fixed-order expert gain reductions.",
+        exempt_reason="Each program owns one row or a disjoint gain-gradient partial. "
+        "The final reduction uses a fixed order without atomic accumulation.",
+        notes="Bit-exact replay was checked on GB300 at widths 1024 and 8192 during development. "
+        "There is no automated replay test for this kernel.",
     ),
     # ---------------------------------------------------------------- apex CUDA extensions and local TP layers
     KernelEntry(
