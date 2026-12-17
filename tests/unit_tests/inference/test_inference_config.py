@@ -355,6 +355,7 @@ class TestInferenceConfig:
             inference_shards=shards,
             disagg_kv_transport_backend="nccl",
             disagg_kv_transfer_fabric_memory=False,
+            disagg_kv_reshard_staging_bytes=1 << 20,
         )
 
         inference_config = setup_config.to_inference_config(model=model, verbose=False)
@@ -363,6 +364,7 @@ class TestInferenceConfig:
         assert inference_config.disaggregation_shards == shards
         assert inference_config.kv_transport_backend == "nccl"
         assert inference_config.kv_transfer_fabric_memory is False
+        assert inference_config.kv_reshard_staging_bytes == 1 << 20
 
     def test_inference_setup_config_maps_hybrid_layer_types(self):
         """A hybrid model without recurrent layers still passes its layer types to the context."""
