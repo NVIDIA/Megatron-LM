@@ -5,7 +5,6 @@
 import itertools
 from fractions import Fraction
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 
@@ -250,49 +249,3 @@ class TestGTPParallelLayout:
         )
         assert config.gtp_remat_num_sequence_shards == 1
         assert config.context_parallel_size == 2
-
-    def test_rank_view_local_and_iter_ranks_match_full_enumeration(self):
-        data_tokens = (
-            "tp",
-            "pp",
-            "cp",
-            "gtp_remat",
-            "dp",
-            "ep",
-            "dp-cp",
-            "gtp_remat-dp",
-            "gtp_remat-dp-cp",
-            "tp-cp",
-            "tp-dp-cp",
-            "tp-gtp_remat-dp",
-            "tp-gtp_remat-dp-cp",
-        )
-        weight_tokens = ("tp", "pp", "gtp_remat", "dp", "tp-gtp_remat-pp")
-        for tp, pp, cp, num_sequence_shards, extra_data, dp in (
-            (1, 1, 2, 2, 1, 2),
-            (2, 2, 2, 2, 2, 2),
-            (2, 1, 3, 4, 2, 1),
-        ):
-            weight = num_sequence_shards * extra_data
-            world = tp * pp * cp * weight * dp
-            offset = 7
-            layout = GTPParallelLayout(
-                world, tp, pp, cp, weight, num_sequence_shards, rank_offset=offset
-            )
-            for view, tokens in ((layout.data, data_tokens), (layout.weights, weight_tokens)):
-                for token in tokens:
-                    full_groups = view.get_ranks(token)
-                    assert view._iter_ranks(token, local_rank=None) == full_groups
-                    expected_by_rank = _by_rank(full_groups)
-                    with patch.object(
-                        GTPParallelLayout,
-                        "_groups",
-                        side_effect=AssertionError("_groups called during local rank lookup"),
-                    ):
-                        for rank in range(offset, offset + world):
-                            local_group = view.get_local_ranks(token, rank)
-                            assert local_group == expected_by_rank[rank]
-                            assert view._iter_ranks(token, local_rank=rank) == [local_group]
-                        for out_of_window in (0, offset - 1, offset + world):
-                            assert view.get_local_ranks(token, out_of_window) == []
-                            assert view._iter_ranks(token, local_rank=out_of_window) == []

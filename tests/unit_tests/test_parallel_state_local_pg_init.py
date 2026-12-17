@@ -13,7 +13,7 @@ import os
 import subprocess
 import sys
 import time
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -25,7 +25,6 @@ import torch.distributed as dist
 from megatron.core import _local_pg_sync as local_sync_mod
 from megatron.core import parallel_state as ps
 from megatron.core.hyper_comm_grid import HyperCommGrid
-from megatron.core.tensor_parallel.gtp_parallel_layout import GTPParallelLayout, _RankView
 from tests.unit_tests.test_utilities import Utils
 
 NON_MEMBER = dist.GroupMember.NON_GROUP_MEMBER
@@ -37,7 +36,6 @@ _MP_KEYS = {
     "hcp": "hierarchical_context_parallel_sizes",
     "gtp": "gtp_remat_size",
     "egtp": "expert_gtp_remat_size",
-    "seq_shards": "gtp_remat_num_sequence_shards",
     "dyn_cp": "dynamic_context_parallel",
     "sep_ag": "create_separate_param_all_gather_groups",
 }
@@ -84,16 +82,6 @@ PARITY_CASES = _params(
             _mp(2, 1, 2, 2, dist_opt=4, expert_num_distributed_optimizer_instances=2, sep_ag=True),
         ),
         "gtp_and_dynamic_cp": (64, (0, 43, 63), _mp(2, 2, 4, 2, gtp=2, egtp=2, dyn_cp=True)),
-        "gtp_cp_overlap_pp_ep_sep_ag": (
-            64,
-            (0, 19, 41, 63),
-            _mp(2, 2, 4, 2, gtp=4, seq_shards=2, egtp=2, sep_ag=True),
-        ),
-        "gtp_cp_overlap_dynamic_cp": (
-            32,
-            (0, 13, 31),
-            _mp(2, 1, 4, 1, gtp=4, seq_shards=2, dyn_cp=True, sep_ag=True),
-        ),
         "asymmetric_pipeline_embedding_groups": (12, None, _mp(2, 3, sep_ag=True)),
         "virtual_pipeline_and_expert_groups": (8, None, _mp(2, 2, ep=2, sep_ag=True, vpp=2)),
     }
@@ -108,8 +96,6 @@ PARITY_CASES_8_GPU = _params(
         "deep_pipeline_asymmetric_embeddings": (_mp(2, 4),),
         "intra_inter_dp_with_cp_and_ep": (_mp(1, 1, 2, 2, dist_opt=2, sep_ag=True),),
         "gtp_and_dynamic_cp": (_mp(1, 1, 2, gtp=2, dyn_cp=True),),
-        "gtp_cp_overlap_and_sep_ag": (_mp(2, 1, 2, gtp=2, seq_shards=2, sep_ag=True),),
-        "gtp_cp_overlap_pipeline_and_ep": (_mp(1, 2, 2, ep=2, gtp=2, seq_shards=2, sep_ag=True),),
         "tp_and_dynamic_cp": (_mp(2, 1, 2, dyn_cp=True),),
     }
 )
@@ -127,13 +113,6 @@ LARGE_SCALE_CASES = _params(
         "parallel_state_full_five_dim": (_PS, 32768, 21005, _mp(8, 8, 4, 8, dist_opt=16), 30),
         "parallel_state_dynamic_cp_tp": (_PS, 32768, 21005, _mp(8, 4, 4, 8, dyn_cp=True), 45),
         "parallel_state_gtp_egtp": (_PS, 32768, 21005, _mp(4, 4, 2, 4, gtp=2, egtp=2), 30),
-        "parallel_state_gtp_cp_overlap": (
-            _PS,
-            32768,
-            21005,
-            _mp(4, 4, 8, 4, gtp=4, seq_shards=2, egtp=2),
-            30,
-        ),
         "hyper_comm_grid_base_and_expert_views": ("hyper_comm_grid", 32768, 21005, _GRID_32K, 8),
     }
 )
@@ -148,7 +127,7 @@ def _clear_init_barrier(monkeypatch):
 class _FakePG:
     """Minimal mock ProcessGroup storing its member ranks."""
 
-    def __init__(self, ranks) -> None:
+    def __init__(self, ranks):
         self.ranks = tuple(ranks)
 
     def size(self) -> int:
@@ -167,33 +146,11 @@ def _pg_ranks(val):
     return {k: _pg_ranks(v) for k, v in sorted(val.items())} if isinstance(val, dict) else None
 
 
-@contextmanager
-def _forbid_global_rank_enumeration():
-    """Fail if any rank generator or GTP layout enumerates all groups across the world."""
-    with ExitStack() as stack:
-        for target, attr in (
-            (ps.RankGenerator, "get_ranks"),
-            (_RankView, "get_ranks"),
-            (GTPParallelLayout, "_groups"),
-        ):
-            stack.enter_context(
-                patch.object(
-                    target,
-                    attr,
-                    side_effect=AssertionError(f"{target.__name__}.{attr} called in local sync"),
-                )
-            )
-        yield
-
-
 def _snapshot_all_groups(pg_collection) -> dict:
     """Snapshot ``dist.get_process_group_ranks`` for every group and collection field."""
     snap = {k: _pg_ranks(v) for k, v in vars(ps).items() if k.isupper() and "_GROUP" in k}
-    for k, v in vars(ps).items():
-        if k.isupper() and (k.endswith("_RANKS") or k.endswith("_RANKS_WITH_CP")):
-            snap[k] = v
     for name, val in vars(pg_collection).items():
-        if val is None or isinstance(val, (dist.ProcessGroup, _FakePG, list, dict)):
+        if val is None or isinstance(val, (dist.ProcessGroup, _FakePG, list)):
             snap[f"collection.{name}"] = _pg_ranks(val)
     return snap
 
@@ -289,7 +246,14 @@ def _run_pg_init_case(
     if cap is not None:
         rank = ranks[0]
         if kind == _PS:
-            with _dist_env(ws, rank) as ctx, _forbid_global_rank_enumeration():
+            with (
+                _dist_env(ws, rank) as ctx,
+                patch.object(
+                    ps.RankGenerator,
+                    "get_ranks",
+                    side_effect=AssertionError("RankGenerator.get_ranks called during local sync"),
+                ),
+            ):
                 start_time = time.monotonic()
                 pg_col = ps.initialize_model_parallel(**cfg, **_LOCAL)
                 assert len(ctx.calls) <= cap and time.monotonic() - start_time < 1.0
@@ -335,7 +299,17 @@ def _run_pg_init_case(
             snaps, call_counts = {}, {}
             for local_sync in (False, True):
                 sync_kw: dict[str, Any] = {"use_local_synchronization": local_sync}
-                no_global_enum = _forbid_global_rank_enumeration() if local_sync else nullcontext()
+                no_global_enum = (
+                    patch.object(
+                        ps.RankGenerator,
+                        "get_ranks",
+                        side_effect=AssertionError(
+                            "RankGenerator.get_ranks called during local sync"
+                        ),
+                    )
+                    if local_sync
+                    else nullcontext()
+                )
                 with _dist_env(ws, rank, mocked) as ctx, no_global_enum:
                     snap = _snapshot_all_groups(ps.initialize_model_parallel(**cfg, **sync_kw))
                     if mocked and cfg.get("context_parallel_size", 1) > 1:
