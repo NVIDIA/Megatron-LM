@@ -104,6 +104,19 @@ C = "tests/unit_tests/determinism/correctness/"
 
 KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
+        name="csa_output_rope_reconstruction",
+        sources=("megatron/core/ops/attention/csa/output_rope.py",),
+        tests=(K + "test_csa_output_rope.py",),
+        kind="triton",
+        notes="Alias-safe output/gradient reconstruction, SBHD B>1 and THD/CP positions. The "
+        "opt-in in-place un-rotation (MCORE_OUTPUT_ROPE_DO_INPLACE for the output gradient, "
+        "MCORE_OUTPUT_ROPE_O_INPLACE for the saved output) runs the same kernel without its NoPE "
+        "copy; the test checks that it hands the backward the same bits and leaves dq, dkv, "
+        "d_sink and the parameter gradients bit-identical through the packed, joint and SBHD "
+        "Functions and wo_a, with stand-in kernels and, on SM10x, with FlashMLA and cuDNN's "
+        "deterministic backward.",
+    ),
+    KernelEntry(
         name="cross_layer_tensor_state",
         sources=(
             "megatron/core/transformer/state_boundary.py",
@@ -162,12 +175,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="attention_kernels_and_dispatch",
         sources=("megatron/core/transformer/attention.py",),
-        tests=(K + "test_fused_activations.py", K + "test_runtime_cp_attention.py"),
+        tests=(
+            K + "test_fused_activations.py",
+            K + "test_runtime_cp_attention.py",
+            "tests/unit_tests/test_emerging_optimizers.py",
+        ),
         kind="dispatch",
         notes="Attention._apply_output_gate is replayed in test_fused_activations.py. "
         "Packed SelfAttention dispatch through RoPE and TE attention is replayed with runtime "
         "CP1/CP2/CP4, including input/parameter gradients and CP-state restoration, in "
-        "test_runtime_cp_attention.py.",
+        "test_runtime_cp_attention.py. QKV layout-driven optimizer dispatch is covered in "
+        "test_emerging_optimizers.py.",
     ),
     KernelEntry(
         name="fused_vocab_parallel_cross_entropy",
@@ -195,14 +213,64 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
         ),
         tests=(
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_early_compressor.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_shared_input_quant.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa2.py",
             K + "test_fused_activations.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_hybrid_attention.py",
+            K + "test_component_nvtx.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_cp_halo_async.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_qkv_glue.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_wqa_dgrad_accumulate.py",
         ),
         kind="torch.compile",
         notes="Weightless query RMS norm compiled with torch.compile (row reduction over head_dim); "
         "standalone replay is in test_fused_activations. The DSv4 module tests cover static-spec "
-        "construction and optional latent norms around the registered TE / RoPE / CSA kernels.",
+        "construction and optional latent norms around the registered TE / RoPE / CSA kernels. "
+        "test_component_nvtx checks that the opt-in component NVTX ranges leave the module code "
+        "untouched when off and its numerics bit-identical when on. test_dsv4_cp_halo_async "
+        "checks that the asynchronous CP halo exchange (MCORE_DSV4_CP_HALO_ASYNC) keeps V4.1 "
+        "attention stacks' outputs and gradients bit-identical, eagerly and in a CUDA graph. "
+        "test_dsv4_qkv_glue checks the same for the shared CP RoPE positions "
+        "(MCORE_DSV4_CP_SHARED_ROPE_POSITIONS) and the in-place halo KV-projection buffer "
+        "(MCORE_DSV4_CP_HALO_KV_BUFFER) through V4.1 layer stacks, main_grad included.",
+    ),
+    KernelEntry(
+        name="dsv4_batched_output_projection",
+        sources=(
+            "megatron/core/transformer/experimental_attention_variant/dsv4_batched_linear.py",
+        ),
+        tests=(
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_hybrid_attention.py",
+        ),
+        kind="dispatch",
+        notes="TE BF16/MXFP8 strided batched GEMM with flat optimizer-visible weights. "
+        "The projection parity test checks repeated main-grad accumulation and three "
+        "bit-exact forward/backward replays under contention when TE provides BatchedLinear.",
+    ),
+    KernelEntry(
+        name="dsv4_grouped_projection_bmm",
+        sources=(
+            "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
+        ),
+        tests=(
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_early_compressor.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_shared_input_quant.py",
+            K + "test_dsv4_grouped_projection.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_hybrid_attention.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_cp_halo_async.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_qkv_glue.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_wqa_dgrad_accumulate.py",
+        ),
+        kind="torch-op",
+        notes="Legacy (non-TE) grouped output projection as cuBLAS strided-batched GEMMs on the "
+        "token-major tensors (MCORE_DSV4_GROUP_PROJ_BMM, on by default). The kernel test compares "
+        "the output and the input and weight gradients with the torch.einsum path bit for bit "
+        "(64K CP16 proxy and odd shapes), checks the dispatch conditions, and replays forward "
+        "and backward bit-exactly under contention and in a CUDA graph; the module test repeats "
+        "the comparison through a built attention module's native projection. The module's "
+        "asynchronous CP halo exchange (MCORE_DSV4_CP_HALO_ASYNC) moves no projection; "
+        "test_dsv4_cp_halo_async checks its outputs and gradients bit for bit.",
     ),
     # ---------------------------------------------------------------- Megatron Triton fusions
     KernelEntry(
@@ -256,9 +324,18 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_fused_triton_kernels.py",
             "tests/unit_tests/transformer/test_single_pass_mhc.py",
             "tests/unit_tests/models/test_v41_state_integration.py",
+            K + "test_component_nvtx.py",
         ),
         kind="triton",
-        notes="Sinkhorn / h_aggregate / h_post_bda / proj_rms_compute_h on the triton, native (torch.compile) and cuTile backends.",
+        notes="Sinkhorn / h_aggregate / h_post_bda / proj_rms_compute_h on the triton, native (torch.compile) and cuTile backends."
+        " test_component_nvtx covers the opt-in component NVTX ranges on the mHC entry points."
+        " fused_add_3_sequential (MCORE_MHC_SP_FUSED_GRAD_ADD, default exact) rounds after each "
+        "add like the two ordered eager adds it replaces and matches them bit for bit; "
+        "test_fused_triton_kernels compares and replays it, test_single_pass_mhc checks the "
+        "gradients of a sublayer chain with the switch off and on."
+        " The opt-in single-pass cuTile projection + RMS (MCORE_MHC_SP_CUTILE_PROJ_RMS, "
+        "eps_inside_sqrt) replays bit-exactly in test_fused_triton_kernels; it is not bit-identical "
+        "to the default Inductor single-pass mapping.",
     ),
     KernelEntry(
         name="streamwise_residual_ops",
@@ -292,11 +369,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             K + "test_tensor_parallel_kernels.py",
             "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
+            "tests/unit_tests/tensor_parallel/test_tp_attrs_without_init.py",
         ),
         kind="torch-op",
         notes="VocabParallelEmbedding (weight[idx] deterministic branch vs F.embedding, and the main_grad "
         "accumulation of gradient_accumulation_fusion) and local Column/RowParallelLinear "
-        "incl. apex fused_weight_gradient_mlp_cuda gradient-accumulation fusion.",
+        "incl. apex fused_weight_gradient_mlp_cuda gradient-accumulation fusion. Optimizer "
+        "layout metadata propagation is covered in test_tp_attrs_without_init.py.",
     ),
     KernelEntry(
         name="vocab_parallel_cross_entropy",
@@ -329,11 +408,140 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_te_wrappers.py",
             C + "test_fp8_determinism.py",
             K + "test_runtime_cp_attention.py",
+            K + "test_mxfp8_weight_swizzle_cache.py",
         ),
         kind="te-wrapper",
         notes="TE Linear / LayerNormLinear / Norm / GroupedLinear / DotProductAttention / fused RoPE replayed standalone; "
         "FP8/FP4 recipes in the model-level suite. Runtime CP binding and restoration are "
-        "replayed through packed SelfAttention in test_runtime_cp_attention.py.",
+        "replayed through packed SelfAttention in test_runtime_cp_attention.py. The Linear and "
+        "LayerNormLinear forwards' MCORE_MXFP8_WEIGHT_SWIZZLE_CACHE hook "
+        "(mxfp8_weight_swizzle_cache) is replayed in test_mxfp8_weight_swizzle_cache.py and "
+        "test_te_wrappers.py.",
+    ),
+    KernelEntry(
+        name="mxfp8_weight_swizzle_cache",
+        sources=("megatron/core/extensions/mxfp8_weight_swizzle_cache.py",),
+        tests=(
+            K + "test_mxfp8_weight_swizzle_cache.py",
+            K + "test_te_wrappers.py",
+            "tests/unit_tests/extension/test_mxfp8_weight_swizzle_cache.py",
+        ),
+        kind="dispatch",
+        notes="Opt-in (MCORE_MXFP8_WEIGHT_SWIZZLE_CACHE=1): on the first microbatch of a step, "
+        "TE's swizzle_scales_for_gemm_ (the scale swizzle TE's GEMM runs) writes the scales of "
+        "an MXFP8 primary weight into a staging buffer, which a device copy moves into "
+        "persistent buffers; TE Linear/LayerNormLinear forward and dgrad GEMMs then read them "
+        "instead of swizzling per GEMM. Replayed bit-exactly under contention through "
+        "TEColumnParallelLinear (test_mxfp8_weight_swizzle_cache.py) and "
+        "TELayerNormColumnParallelLinear (test_te_wrappers.py); the extension test compares "
+        "outputs, input gradients and main_grad with the switch off and on across in-place "
+        "weight updates, for TELinear, the column/row-parallel wrappers and "
+        "TELayerNormColumnParallelLinear, eagerly and in one CUDA graph over all microbatches.",
+    ),
+    KernelEntry(
+        name="te_shared_input_quantization",
+        sources=(
+            "megatron/core/extensions/te_shared_input_quantization.py",
+            "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
+        ),
+        tests=(
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_early_compressor.py",
+            K + "test_te_shared_input_quantization.py",
+            "tests/unit_tests/extension/test_te_shared_input_quantization.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_shared_input_quant.py",
+        ),
+        kind="dispatch",
+        notes="Opt-in (MCORE_DSV4_SHARED_INPUT_QUANT=1): DSv4 attention's wq_a quantizes its input "
+        "h with TE's MXFP8 quantize (tex.quantize, the layer's own quantizer and usages) into rows "
+        "D_window.. of buffers sized for [halo; h], and wkv, whose input is the halo rows in front "
+        "of h's memory (MCORE_DSV4_CP_HALO_KV_BUFFER; h itself without CP), quantizes only the halo "
+        "rows (the same TE kernel) and interleaves the two blocks' column-wise scale tiles "
+        "(torch.cat); a wrapper of TE's _linear_forward_impl hands each armed layer that "
+        "quantization through a stand-in input quantizer. Replayed bit-exactly under contention "
+        "(two MXFP8 linears, MXFP8 primary weights, fused FP32 main_grad) in "
+        "test_te_shared_input_quantization.py; the extension test compares every quantized byte "
+        "with TE's own quantization of each input and the layers' outputs, input gradients and "
+        "main_grads with separate quantizations, eagerly and in one CUDA graph; the DSv4 test "
+        "does the same for V4.1 attention stacks (CP 1, 2 and 4, the halo switches off and on).",
+    ),
+    KernelEntry(
+        name="te_wgrad_overlap",
+        sources=(
+            "megatron/core/extensions/te_wgrad_overlap.py",
+            "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
+        ),
+        tests=(
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_early_compressor.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_shared_input_quant.py",
+            K + "test_te_wgrad_overlap.py",
+            "tests/unit_tests/extension/test_te_wgrad_overlap.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_hybrid_attention.py",
+            "tests/unit_tests/test_te_wgrad_overlap_ddp.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_qkv_glue.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_wqa_dgrad_accumulate.py",
+        ),
+        kind="dispatch",
+        notes="Opt-in per layer (MCORE_DSV4_WQB_WGRAD_OVERLAP=1 opts in DSv4's wq_b): inside an "
+        "opted-in TE Linear's backward (scoped by pre/post hooks on its autograd node), a wrapper "
+        "of TE's general_gemm runs the wgrad GEMM (cuBLASLt, fused FP32 main_grad accumulation) "
+        "on a side stream forked before the dgrad GEMM and joined right after, with its own "
+        "cuBLAS workspace; the GEMMs themselves are TE's. Replayed bit-exactly under contention "
+        "(BF16 and MXFP8) in test_te_wgrad_overlap.py; the extension test compares outputs, input "
+        "gradients and main_grad before and after enable() (column and row wrappers, with and "
+        "without the MXFP8 swizzle cache, unfused wgrads, two stacked layers), eagerly and in one "
+        "CUDA graph over all microbatches, and checks which GEMMs ran on which stream; the DSv4 "
+        "module test does the same through a built attention layer, and the DDP test compares "
+        "Muon/MXFP8 trajectories (parameter gather through the gradient buffer, overlapped "
+        "gradient reduce), eagerly and graphed.",
+    ),
+    KernelEntry(
+        name="te_dgrad_accumulate",
+        sources=(
+            "megatron/core/extensions/te_dgrad_accumulate.py",
+            "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
+        ),
+        tests=(
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_early_compressor.py",
+            K + "test_te_dgrad_accumulate.py",
+            "tests/unit_tests/extension/test_te_dgrad_accumulate.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_wqa_dgrad_accumulate.py",
+        ),
+        kind="dispatch",
+        notes="Opt-in per layer (MCORE_DSV4_WQA_DGRAD_ACCUMULATE=1 opts in DSv4's Q "
+        "down-projection wq_a): an autograd node between a TE Linear's input and its other "
+        "readers hands their gradient sum, summed by autograd as before, to the Linear's backward, "
+        "and inside it (scoped by pre/post hooks on its autograd node) a wrapper of TE's "
+        "general_gemm passes that sum to the dgrad GEMM as its output with accumulate=True "
+        "(cuBLASLt beta = 1, which rounds the FP32 product to BF16 before adding, as the "
+        "separate BF16 add did); the GEMMs themselves are TE's. Replayed bit-exactly under "
+        "contention (BF16 and MXFP8 primary weights, DSv4.1's wq_a/wkv shapes) in "
+        "test_te_dgrad_accumulate.py; the extension test compares the input, halo and weight "
+        "gradients and main_grad with autograd's add (BF16, MXFP8 and MXFP8 primary weights, the "
+        "proxy shape, -0.0 in the summed gradient, the fallbacks, stacked with te_wgrad_overlap), "
+        "eagerly and in one CUDA graph; test_dsv4_wqa_dgrad_accumulate does the same through "
+        "chained V4.1 attention layers (CP 1, 2 and 4, the halo and wq_b overlap switches "
+        "off and on, mla_up_proj recompute), eagerly and in one CUDA graph.",
+    ),
+    KernelEntry(
+        name="dsv4_rmsnorm_into_halo_buffer",
+        sources=(
+            "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
+        ),
+        tests=(
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_early_compressor.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_shared_input_quant.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_qkv_glue.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_wqa_dgrad_accumulate.py",
+        ),
+        kind="dispatch",
+        notes="Opt-in (MCORE_DSV4_CP_HALO_KV_BUFFER): under context parallelism the layer's input "
+        "RMSNorm runs as TE's rmsnorm_fwd / rmsnorm_bwd with transformer_engine.pytorch.RMSNorm's "
+        "arguments, writing into rows D_window.. of the KV projection's input buffer, which the "
+        "projection then reads in place instead of a torch.cat. test_dsv4_qkv_glue compares the "
+        "output and the input and weight gradients with te.RMSNorm bit for bit, and V4.1 layer "
+        "stacks (CP 1, 2 and 4, MXFP8 and BF16, mla_up_proj recompute, the halo switches off and "
+        "on) with the switch off, eagerly and in one CUDA graph, main_grad included, and under "
+        "DDP with the distributed optimizer and an overlapped parameter all-gather.",
     ),
     KernelEntry(
         name="kitchen_extension",
@@ -362,7 +570,39 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(K + "test_moe_kernels.py",),
         kind="torch-op",
         notes="permute/unpermute (index_add_ vs scatter_add_), routing (index_put_ vs scatter), sort_chunks, aux loss, "
-        "router gating GEMM, TE fused permutation/router kernels.",
+        "router gating GEMM, TE fused permutation/router kernels. The moe_env_flags trims (router operand "
+        "fast cast, saved FP32 router input, 0-dim aux-loss gradient, RandomSTE empty_like) are compared "
+        "bit for bit against their original paths.",
+    ),
+    KernelEntry(
+        name="moe_router_fast_cast",
+        sources=("megatron/core/transformer/moe/router_fast_cast.py",),
+        tests=(K + "test_router_fast_cast.py",),
+        kind="triton",
+        notes="Elementwise BF16/FP16 -> FP32 widening of the router GEMM operands. Every 16-bit "
+        "pattern, ragged tails, replay under contention, ineligible inputs and the cold-capture "
+        "Tensor.to fallback match Tensor.to bit for bit; router gating parity is in test_moe_kernels.",
+    ),
+    KernelEntry(
+        name="mok_route_adapter",
+        sources=("megatron/core/transformer/moe/megakernel/mok/route_adapter.py",),
+        tests=(K + "test_mok_kernels.py",),
+        kind="triton",
+        notes="Dense routing-map compaction and router-gradient scatter use one CTA per token "
+        "and unique expert indices; replayed with missing routes and side-stream contention, and "
+        "with the index gradient left unmaterialized (bit-identical to the materialized path).",
+    ),
+    KernelEntry(
+        name="mok_runtime",
+        sources=(
+            "megatron/core/transformer/moe/megakernel/mok/backend.py",
+            "megatron/core/transformer/moe/megakernel/mok/runtime.py",
+            "megatron/core/transformer/moe/megakernel/mok/weights.py",
+        ),
+        kind="dispatch",
+        exempt_reason="MOK forward/backward, schedule, and weight-descriptor kernels require "
+        "Blackwell GPUs and the optional qizhang/mcore-integration MOK build, which are not "
+        "available in the H100 determinism bucket. Routing conversion is replayed separately.",
     ),
     KernelEntry(
         name="moe_router",
@@ -372,7 +612,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/transformer/moe/test_virtual_experts.py",
         ),
         kind="torch.compile",
-        notes="MoonEP compact IDs, scores and gradients replay for fused, unfused, hash and QB routing.",
+        notes="MoonEP compact IDs, scores and gradients replay for fused, unfused, hash and QB routing. "
+        "The static per-token aux-loss token count is bit-identical to the all-reduced one.",
     ),
     KernelEntry(
         name="moe_token_dispatchers",
@@ -380,10 +621,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/moe/token_dispatcher.py",
             "megatron/core/transformer/moe/moe_layer.py",
         ),
-        tests=(K + "test_moe_kernels.py",),
+        tests=(K + "test_moe_kernels.py", K + "test_component_nvtx.py"),
         kind="torch-op",
         notes="MoELayer replay through the allgather / alltoall dispatchers (EP=1, EP=2) and flex+DeepEP when available; "
-        "virtual-expert routing metadata and probability gradients replay under stream contention.",
+        "virtual-expert routing metadata and probability gradients replay under stream contention. "
+        "test_component_nvtx covers the opt-in component NVTX range on MoELayer.forward.",
     ),
     KernelEntry(
         name="moe_experts",
@@ -556,12 +798,19 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         tests=(
             K + "test_optimizer_kernels.py",
+            K + "test_te_wrappers.py",
             "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
+            "tests/unit_tests/test_muon_fp8_param_gather.py",
+            "tests/unit_tests/test_fp8_param.py",
+            "tests/unit_tests/optimizer/test_muon_step_order_clip_fold.py",
         ),
         kind="external-lib",
         notes="multi_tensor l2norm / scale (TE, apex or local fallback) and fused Adam; "
         "optimizer.py (gradient unscaling) and training/utils/common_utils.py (param / grad norm "
-        "logging) launch the same multi_tensor kernels through multi_tensor_applier.",
+        "logging) launch the same multi_tensor kernels through multi_tensor_applier. The clip "
+        "computes its coefficient inline; clip_grads.clip_coefficient repeats those operations "
+        "for MCORE_MUON_CLIP_FOLD (muon_clip_fold_and_step_order), which ChainedOptimizer.step "
+        "and MegatronOptimizer.clip_grad_norm call for the main gradients.",
     ),
     KernelEntry(
         name="tensor_metric_l2",
@@ -579,11 +828,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
             C + "test_gpt_model.py",
             "tests/unit_tests/distributed/test_param_storage_copyback.py",
             "tests/unit_tests/rl/test_rl_utils.py",
+            "tests/unit_tests/test_muon_fp8_param_gather.py",
         ),
         kind="external-lib",
         notes="NCCL reduce-scatter / all-gather; covered by the FSDP/DP cells of the model-level suite. "
         "Relocated parameter storage is checked exactly after all-gather and CUDA graph replay; "
-        "the RL test checks exact classic-DDP reduce-scatter after gradient-buffer restoration.",
+        "the RL test checks exact classic-DDP reduce-scatter after gradient-buffer restoration. "
+        "Muon tests compare FP8 gather transport bitwise across layout and overlap modes.",
     ),
     KernelEntry(
         name="nccl_allocator",
@@ -706,7 +957,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="ssm_gated_delta_product",
         sources=("megatron/core/ssm/gated_delta_product.py",),
-        tests=(K + "test_ssm_kernels.py",),
+        tests=(
+            K + "test_ssm_kernels.py",
+            "tests/unit_tests/test_muon_mxfp8_param_gather.py",
+            "tests/unit_tests/test_muon_blockwise_fp8_param_gather.py",
+        ),
         kind="dispatch",
         notes="Dispatches FLA chunk_gated_delta_product / l2_norm, the CuTeDSL gdp_attn kernel "
         "(gdp_cutedsl_kernel; not in the CI container, uncovered), causal_conv1d and the Megatron "
@@ -714,7 +969,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "replayed in test_ssm_kernels.py. ssm_decode also drives the speculative-decoding path, "
         "where causal_conv1d_update and the fused recurrence take several draft tokens per step and "
         "fill the conv / SSM rollback snapshot buffers; both are replayed there with the snapshots "
-        "as outputs. No module-level replay yet (HYBRID_CONFIGS has no GDP cell).",
+        "as outputs. GDP/MoE gather parity tests also exercise publication of directly read "
+        "convolution weights. No module-level replay yet (HYBRID_CONFIGS has no GDP cell).",
     ),
     KernelEntry(
         name="rope_dispatch",
@@ -730,13 +986,18 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/multi_latent_attention.py",
             "megatron/core/transformer/experimental_attention_variant/absorbed_mla.py",
         ),
-        tests=(K + "test_fused_triton_kernels.py", K + "test_te_wrappers.py"),
+        tests=(
+            K + "test_fused_triton_kernels.py",
+            K + "test_te_wrappers.py",
+            "tests/unit_tests/transformer/test_multi_latent_attention.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_absorbed_mla.py",
+        ),
         kind="dispatch",
         notes="Calls the Triton MLA YaRN RoPE kernels (fused_apply_mla_rope_for_q / _kv, replayed in "
         "test_fused_triton_kernels.py), TE fused RoPE and TE's fused MLA key/value RoPE + MXFP8 "
         "quantization (fused_mla_kv_rope_mxfp8, use_fused_mla_kv_rope_quant), both replayed in "
         "test_te_wrappers.py. The TE FusedMLAQUpProj GEMM path and mxfp8_quantize_only are not "
-        "replayed.",
+        "replayed. Owning-layer QKV layout metadata is covered in the MLA module tests.",
     ),
     KernelEntry(
         name="dsa_indexer_weights_projection",
@@ -752,14 +1013,26 @@ KERNELS: Tuple[KernelEntry, ...] = (
         sources=(
             "megatron/core/fp8_utils.py",
             "megatron/core/fp4_utils.py",
+            "megatron/core/optimizer/optimizer.py",
             "megatron/core/distributed/fsdp/src/megatron_fsdp/mixed_precision.py",
         ),
-        tests=(C + "test_fp8_determinism.py", K + "test_optimizer_kernels.py"),
+        tests=(
+            C + "test_fp8_determinism.py",
+            K + "test_optimizer_kernels.py",
+            K + "test_te_wrappers.py",
+            "tests/unit_tests/test_fp8_param.py",
+            "tests/unit_tests/test_muon_fp8_param_gather.py",
+            "tests/unit_tests/models/test_v41_engram.py",
+            "tests/unit_tests/test_muon_step_order_clip_fold_e2e.py",
+        ),
         kind="dispatch",
         notes="TE cast_master_weights_to_fp8 / cast_to_fp8 (covered at model level by "
         "test_fp8_determinism.py), NVFP4 quantize_master_weights (needs TE>=2.7 + Blackwell, "
         "uncovered) and the apex multi_tensor_scale used by Megatron-FSDP mixed precision "
-        "(kernel replayed in test_optimizer_kernels.py).",
+        "(kernel replayed in test_optimizer_kernels.py). Native FP8 gather and checkpoint tests "
+        "check exact quantized storage, optimizer state and resumed training trajectories. "
+        "Rowwise MXFP8 chunking is compared byte-for-byte with TE and replayed for FP32 "
+        "master and gathered-BF16 copy-back; a full Engram shard covers initialization and load.",
     ),
     KernelEntry(
         name="inference_mxfp8_quantization",
@@ -840,6 +1113,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             "tests/unit_tests/optimizer/test_layer_sharded_muon.py",
             "tests/unit_tests/optimizer/test_layer_sharded_e2e_parity.py",
+            "tests/unit_tests/test_emerging_optimizers.py",
         ),
         kind="dispatch",
         notes="LayerShardedMuon._run_ns calls emerging-optimizers newton_schulz on the assembled "
@@ -852,7 +1126,172 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "TensorParallelMuon duplicated mode. The CI container's emerging-optimizers runs the "
         "GEMM path; the SYRK paths are exercised only where the stack supports them.",
     ),
+    KernelEntry(
+        name="emerging_optimizer_update_dispatch",
+        sources=("megatron/core/optimizer/emerging_optimizers.py",),
+        tests=(
+            K + "test_optimizer_kernels.py",
+            K + "test_sinkhorn_fused.py",
+            "tests/unit_tests/optimizer/test_sinkhorn_fused.py",
+            K + "test_muon_fused_elementwise.py",
+            "tests/unit_tests/optimizer/test_muon_fused_elementwise.py",
+            K + "test_muon_syrk_configs.py",
+            "tests/unit_tests/optimizer/test_muon_syrk_configs.py",
+            "tests/unit_tests/optimizer/test_muon_step_order_clip_fold.py",
+            "tests/unit_tests/test_muon_step_order_clip_fold_e2e.py",
+        ),
+        kind="dispatch",
+        notes="With MCORE_MUON_STEP_REORDER, TensorParallelMuon's fused step updates the matrices "
+        "in another order, GPU-heavy and host-heavy ones interleaved by estimated GPU time "
+        "(muon_step_order); with MCORE_MUON_CLIP_FOLD it takes the "
+        "clip coefficient per matrix into the momentum pass, or applies TE's clip multiply right "
+        "before EO's step (muon_clip_fold); optimizer/test_muon_step_order_clip_fold.py and "
+        "test_muon_step_order_clip_fold_e2e.py check both bit for bit against today's step. "
+        "With use_syrk and MCORE_MUON_SYRK_FIXED_CONFIGS, TensorParallelMuon.__init__ "
+        "installs the fixed SYRK launch configurations (muon_syrk_fixed_configs). "
+        "TensorParallelMuon dispatches batched Newton-Schulz for complete query heads "
+        "and single shared key heads. Replays cover FP32 and BF16 NS with spectral and "
+        "actual per-head RMS scaling, including zero updates, under GEMM contention; "
+        "V4.1 layout construction and update/resume parity are covered in test_csa2.py. "
+        "Sinkhorn EMA/Nesterov and row/column L2 reductions replay embedding-shaped updates "
+        "with zero and near-zero rows under contention, through EO's step and, with "
+        "MCORE_SINKHORN_FUSED, through Sinkhorn.step's dispatch to the fused kernels "
+        "(sinkhorn_fused); optimizer/test_sinkhorn_fused.py checks which parameters dispatch "
+        "and that the others run EO's step in their original order. With "
+        "MCORE_MUON_FUSED_ELEMENTWISE, TensorParallelMuon.step dispatches RMS-scaled unsharded "
+        "matrices (and uniform per-head QKV splits) to muon_fused around the same EO "
+        "Newton-Schulz steps; optimizer/test_muon_fused_elementwise.py checks bit-identity "
+        "with EO's step, the dispatch and the order of the others.",
+    ),
+    KernelEntry(
+        name="muon_syrk_fixed_configs",
+        sources=("megatron/core/optimizer/muon_syrk_configs.py",),
+        tests=(
+            K + "test_muon_syrk_configs.py",
+            "tests/unit_tests/optimizer/test_muon_syrk_configs.py",
+        ),
+        kind="dispatch",
+        notes="Opt-in (MCORE_MUON_SYRK_FIXED_CONFIGS=1) launch configuration of Emerging-"
+        "Optimizers' Triton SYRK kernels (syrk_kernel_bf16, batched_syrk_kernel_bf16; the "
+        "kernels live outside this repository) per tuning key from a per-architecture table "
+        "instead of the per-shape autotune: the autotuner holds a one-entry candidate list for "
+        "the call. The kernels compute each output element once in a fixed K order (no atomics, "
+        "no split-K), so a fixed configuration replays bit for bit: "
+        "determinism/kernels/test_muon_syrk_configs.py replays the proxy's heaviest keys (2-D "
+        "and batched, X X^T and A A^T, transposed input, N >= 5000 tiles) and two Muon steps "
+        "under contention; optimizer/test_muon_syrk_configs.py checks bit-identity with the "
+        "autotuned kernel that picked the same configuration, the same bits from other pruned "
+        "candidates of proxy keys (so the switch matches an autotune that picks another one), "
+        "the fallback to the autotune, the table's entries against the kernels' pruned "
+        "candidates, and whole TensorParallelMuon steps with the fused elementwise path on and "
+        "off. MCORE_MUON_SYRK_BY_SHAPE (use_syrk_for) only chooses between those SYRK steps "
+        "and the cuBLAS steps per Newton-Schulz input shape, and keeps SYRK for the listed "
+        "inputs whose cuBLAS steps round differently (KEEP_SYRK_SHAPES); the test checks each "
+        "choice bit for bit against use_syrk off and on.",
+    ),
+    KernelEntry(
+        name="muon_fused_elementwise",
+        sources=("megatron/core/optimizer/muon_fused.py",),
+        tests=(
+            K + "test_muon_fused_elementwise.py",
+            "tests/unit_tests/optimizer/test_muon_fused_elementwise.py",
+            "tests/unit_tests/test_muon_fused_elementwise_e2e.py",
+            "tests/unit_tests/optimizer/test_muon_syrk_configs.py",
+            "tests/unit_tests/optimizer/test_muon_step_order_clip_fold.py",
+            "tests/unit_tests/test_muon_step_order_clip_fold_e2e.py",
+        ),
+        kind="triton",
+        notes="With a clip coefficient (MCORE_MUON_CLIP_FOLD) the momentum pass multiplies the "
+        "gradient by it in registers with inline PTX mul.rn.ftz.f32 (TE's fast-math FMUL.FTZ) "
+        "before both lerps: determinism/kernels/test_muon_fused_elementwise.py replays it under "
+        "contention, optimizer/test_muon_step_order_clip_fold.py checks it bit for bit against TE's "
+        "clip kernel over every FP32 pattern around the subnormal boundary. "
+        "Its Newton-Schulz plan keeps the inputs that MCORE_MUON_SYRK_BY_SHAPE routes on "
+        "the cuBLAS steps (optimizer/test_muon_syrk_configs.py: bit-identical to use_syrk off for "
+        "those, to SYRK for the others). "
+        "Opt-in (MCORE_MUON_FUSED_ELEMENTWISE=1) elementwise passes of the Muon step with "
+        "RMS scaling: momentum/Nesterov, prenormalization with the BF16 cast, absmax, squares and "
+        "the (transposing) update with weight decay, flat or register-tiled, one program per "
+        "block, no reductions except the absmax's per-program maxima combined by integer atomic "
+        "max of non-negative FP32 bit patterns (exact in any order); the norm and mean "
+        "reductions and the Newton-Schulz GEMMs stay the reference's PyTorch / EO calls. "
+        "Replayed bit-exactly under contention for the proxy's expert fc1 and transposed fc2 "
+        "shapes and a 64-head batch, and the absmax with ties and NaN; "
+        "optimizer/test_muon_fused_elementwise.py checks every pass against the PyTorch ops it "
+        "replaces and whole steps bit-identical to EO's, and test_muon_fused_elementwise_e2e.py "
+        "whole model trajectories (Muon + Adam, LayerWise, MXFP8 primary weights) on and off.",
+    ),
+    KernelEntry(
+        name="muon_clip_fold_and_step_order",
+        sources=(
+            "megatron/core/optimizer/muon_clip_fold.py",
+            "megatron/core/optimizer/muon_step_order.py",
+        ),
+        tests=(
+            K + "test_muon_fused_elementwise.py",
+            "tests/unit_tests/optimizer/test_muon_step_order_clip_fold.py",
+            "tests/unit_tests/test_muon_step_order_clip_fold_e2e.py",
+        ),
+        kind="dispatch",
+        notes="Opt-in MCORE_MUON_CLIP_FOLD: the gradient clip hands its device coefficient to "
+        "TensorParallelMuon's fused step instead of TE's multi_tensor_scale_tensor pass over the "
+        "Muon gradients (the momentum kernel multiplies with FMUL.FTZ; matrices on EO's step get "
+        "TE's kernel on their gradient right before it; all other gradients keep TE's multiply in "
+        "the clip). Opt-in MCORE_MUON_STEP_REORDER: the fused step's update order (GPU-heavy and "
+        "host-heavy matrices interleaved; no kernel of its own). Replayed under contention in "
+        "determinism/kernels/test_muon_fused_elementwise.py; the optimizer and model tests check "
+        "parameters, momenta, Sinkhorn and Adam states and MXFP8 weights bit for bit against "
+        "today's clip and order (clip active and clamped to 1 with subnormal gradients, fallback "
+        "matrices, nested chains, LayerWise on four ranks).",
+    ),
+    KernelEntry(
+        name="sinkhorn_fused_step",
+        sources=("megatron/core/optimizer/sinkhorn_fused.py",),
+        tests=(K + "test_sinkhorn_fused.py", "tests/unit_tests/optimizer/test_sinkhorn_fused.py"),
+        kind="triton",
+        notes="Opt-in (MCORE_SINKHORN_FUSED=1) Sinkhorn optimizer step: a momentum/row-norm "
+        "pass and K + 1 sweeps over contiguous row chunks, one program per chunk, each "
+        "writing its own row-norm or column partial sums (no atomics), which a multi-level "
+        "kernel cascade adds in a fixed order, then a one-program column-factor update whose "
+        "power-of-two rebalancing of the factors comes from a fixed-order sum of the column "
+        "sums; launch configurations depend on the shapes only (pipeline stages on shared "
+        "memory, which does not change the arithmetic). Replayed bit-exactly under contention "
+        "for a padded 64K x 256 shard and a 2048 x 5120 matrix; optimizer/test_sinkhorn_fused.py "
+        "checks bit-identical momentum and updates within a few ulps of EO's step, row-sharded "
+        "groups of 2 and 4 ranks, tall matrices with up to 25 normalization steps and "
+        "degenerate inputs.",
+    ),
     # ---------------------------------------------------------------- Compressed sparse attention teacher LSE
+    KernelEntry(
+        name="csa2_cp_projection_compaction",
+        sources=("megatron/core/ops/attention/csa/compressor_projection.py",),
+        tests=(
+            K + "test_csa_packed_kernels.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_copy_nodes.py",
+        ),
+        kind="triton",
+        notes="Compiled narrow CP projection gather and unique-source inverse gather. "
+        "Bit-exact forward/backward replay and live-map graph replay cover r1/r2; CPU "
+        "compressor tests check hidden-storage ownership, NaN padding and wgrad accumulation. "
+        "cp_projection_maps(inplace=True) (MCORE_CSA2_COPY_KERNELS) masks its two new index "
+        "tensors in place; test_csa2_copy_nodes compares the maps with the default bit for bit.",
+    ),
+    KernelEntry(
+        name="csa2_cudnn_r2_pool",
+        sources=("megatron/core/ops/attention/csa/cudnn_pooling.py",),
+        tests=(
+            K + "test_fused_triton_kernels.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_copy_nodes.py",
+        ),
+        kind="dispatch",
+        notes="cuDNN ratio-2 forward/dKV/dGate replay with unused dAPE; native fallback under "
+        "strict determinism. BF16 padding and warmed CUDA Graph gradients are checked separately. "
+        "With mask_rows (MCORE_CSA2_FUSED_GROUP_MASKS passes the csa_padding_rows MaskRows "
+        "kernel) the input and output group masks give the masked_fill path's bits, forward and "
+        "backward, in test_csa2_copy_nodes.",
+    ),
     KernelEntry(
         name="csa2_shared_attention",
         sources=(
@@ -863,12 +1302,133 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/csa_utils/csa2_teacher_lse.py",
             "megatron/core/transformer/experimental_attention_variant/csa_utils/csa2_context_parallel.py",
             "megatron/core/transformer/experimental_attention_variant/csa_utils/thd_utils.py",
+            "megatron/core/transformer/experimental_attention_variant/csa_utils/"
+            "csa2_shared_layouts.py",
         ),
-        tests=("tests/unit_tests/transformer/experimental_attention_variant/test_csa2.py",),
+        tests=(
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_early_compressor.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/"
+            "test_csa2_reindex_chunk_rows.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_copy_nodes.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/"
+            "test_csa2_kv_gather_overlap.py",
+            K + "test_component_nvtx.py",
+            K + "test_csa_packed_kernels.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/"
+            "test_csa2_shared_cp_layout.py",
+        ),
         kind="triton",
         notes="CPU owner-gradient and packed-capacity contracts, plus window/sink teacher GPU parity "
-        "and bit-exact replay. Full FlashMLA attention and shared-K atomic gradients remain "
-        "unqualified for deterministic mode; this draft rejects that mode.",
+        "and bit-exact replay. The opt-in MCORE_CSA2_REUSE_INDICES (each index source's compact "
+        "attention indices, backward lengths and padding-row list built once and shared by its "
+        "consumers; one THD padding-row list per forward) and MCORE_CSA2_SHARED_KV (one "
+        "[local; global] KV buffer per KV source instead of a concatenation per attention call) "
+        "launch no new kernel; test_csa2 runs Full/Reindex/SWA/Reuse stacks with the real "
+        "kernels (CP 1 and 2, and captured in one CUDA graph) with each switch on and off "
+        "and checks that every FlashMLA forward and cuDNN backward receives bit-identical inputs "
+        "and, in cuDNN's deterministic mode, that outputs, losses, selections and gradients are "
+        "bit-identical, with fewer compactify and device-assert launches. "
+        "Full FlashMLA attention and shared-K atomic gradients remain "
+        "unqualified for deterministic mode; this draft rejects that mode. test_component_nvtx "
+        "covers the opt-in component NVTX ranges on the compressor, indexer and attention paths; "
+        "test_csa_packed_kernels checks that THD layouts are bit-identical with the opt-in device "
+        "metadata checks on and off, and that in-place THD padding-row zeroing "
+        "(MCORE_CSA2_SPARSE_PAD_ZERO) matches masked_fill bit for bit, forward and backward. "
+        "It also checks that compact Top-K selects the same keys with and without empty-K "
+        "padding segments (MCORE_CSA2_TOPK_PAD_SEGMENTS) and replays them bit-exactly, and that "
+        "candidate-source selections do not depend on the score-chunk budget "
+        "(MCORE_CSA2_CANDIDATE_CHUNK_MIB). MXFP8 compact Top-K and candidate-source selections "
+        "with H32 indexer heads scored natively (MCORE_CSA2_MXFP8_NATIVE_H32) are bit-identical "
+        "to those with the heads zero-padded to H64 and replay bit-exactly. The opt-in cuDNN "
+        "sparse indexer loss (MCORE_CSA2_CUDNN_INDEXER_LOSS, off by default) accumulates dK "
+        "with unordered FP32 adds and is not replay bit-exact; its slot-map Triton kernel "
+        "replays bit-exactly in test_csa_packed_kernels, and test_csa2 bounds the objective "
+        "against Triton. The opt-in MCORE_CSA2_FUSED_PAD_MASK runs the THD padding-row writes of "
+        "csa2 and thd_utils with the csa_padding_rows kernels and skips the unread masked copies "
+        "of x and qr in SWA and Reuse layers; test_csa2 compares the stacks with it off and on "
+        "bit for bit. The opt-in MCORE_CSA2_REINDEX_CHUNK_ROWS (Reindex selection chunks of N "
+        "query rows instead of 128) selects the same bits as the default chunks in "
+        "test_csa2_reindex_chunk_rows: at the 64K CP16 proxy shape on the first and last CP ranks "
+        "(chunks of 192 to 4096 rows, which run cuDNN's large-occupancy radix Top-K), on packed "
+        "segments with ragged chunks, on rows whose candidates all tie, and through a "
+        "Full/Reindex/Reuse stack; the larger chunks replay bit-exactly under contention and in a "
+        "CUDA graph. The opt-in MCORE_CSA2_COPY_KERNELS (integer metadata masked in place on the "
+        "new temporaries instead of through masked_fill's copy, backward lengths from one "
+        "torch.where, the candidate source's chunk results written straight into its output rows, "
+        "and the csa_device_copy kernel for the remaining device copies) and "
+        "MCORE_CSA2_FUSED_GROUP_MASKS (the compressor's and indexer's own row masks with the "
+        "csa_padding_rows MaskRows kernel) remove memcpy nodes without changing a value: "
+        "test_csa2_copy_nodes compares the layouts, maps, indexer inputs, masks and candidate "
+        "selections with the default bit for bit, and runs the CSA2 stacks with the measured "
+        "config's switches (CP 1 and 2, eager and replayed from one CUDA graph, whose memcpy "
+        "nodes it counts) and chained V4.1 TransformerLayers (CP 2) with the switches off and on: "
+        "kernel inputs, outputs, losses, selections and gradients match bit for bit. The opt-in "
+        "MCORE_CSA2_SHARED_CP_LAYOUT (csa2_shared_layouts: the compression layout, under CP the "
+        "CP compression layout and the compressor's projection maps, built by the first KV source "
+        "of each ratio and kept on the forward's CSA2State for the later ones) launches no new "
+        "kernel: test_csa2_shared_cp_layout compares the shared layouts and maps with per-layer "
+        "builds field by field (CP 1, 2 and 4, ratio 1 and 2, padded packings, "
+        "MCORE_CSA2_COPY_KERNELS off and on), and runs the CSA2 stacks (CP 1 and 2, kernel inputs "
+        "recorded) and chained V4.1 TransformerLayers with both ratios (CP 1, 2 and 4, main_grad, "
+        "eager and replayed from one CUDA graph) with the measured switches and the copy-kernel "
+        "switches (MCORE_CSA2_COPY_KERNELS, MCORE_CSA2_FUSED_GROUP_MASKS) off and on: outputs, "
+        "losses, selections and gradients match bit for bit, and no cached tensor changes by the "
+        "end of the backward. The opt-in MCORE_CSA2_DEFER_KV_GATHER_WAIT (a CP KV source joins its "
+        "global-KV all-gather after its indexer) and MCORE_CSA2_EARLY_KV_REDUCE_SCATTER (that "
+        "gather's reduce-scatter launched asynchronously before the indexer's projection backward; "
+        "csa2_kv_gather) launch no new kernel: the same collectives carry the same tensors in the "
+        "same order. test_csa2_kv_gather_overlap compares V4.1 attention stacks (CP 2 and 4, ratio "
+        "1 and 2, MXFP8 and BF16, with the CP halo, measured CSA2, shared-KV, "
+        "MCORE_CSA2_COPY_KERNELS and MCORE_CSA2_FUSED_GROUP_MASKS switches off and on, eagerly and "
+        "replayed from one CUDA graph) and the CSA2 CP2 stack's kernel inputs with the default bit "
+        "for bit, and checks where the join, the reduce-scatter launch and its wait now happen. "
+        "The opt-in MCORE_CSA2_EARLY_COMPRESSOR (csa2_early_compressor: a CP KV source's "
+        "compressor stage and shared-K gather launches run in the DSv4 QKV projection, before "
+        "wq_b) launches no new kernel; test_csa2_early_compressor compares V4.1 attention stacks "
+        "(CP 2 and 4, with the halo, shared-input-quantization, wq_a-dgrad, "
+        "MCORE_CSA2_COPY_KERNELS and MCORE_CSA2_FUSED_GROUP_MASKS switches off and on, eagerly and "
+        "replayed from one CUDA graph) with the default bit for bit.",
+    ),
+    KernelEntry(
+        name="csa_device_copy",
+        sources=("megatron/core/ops/attention/csa/device_copy.py",),
+        tests=(
+            K + "test_csa_device_copy.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_copy_nodes.py",
+        ),
+        kind="triton",
+        notes="Opt-in (MCORE_CSA2_COPY_KERNELS) copy of contiguous CUDA tensors as one Triton "
+        "launch instead of a cudaMemcpyAsync (a memcpy node in captured graphs): CSA2's shared-KV "
+        "buffer head and tail, the packed causal offsets and the layout's prefix snapshots. A "
+        "pure copy of integer words (8, 4, 2 or 1 bytes); each output word is written by one "
+        "program. test_csa_device_copy compares it with Tensor.copy_/clone bit for bit (NaN "
+        "payloads, infinities, signed zeros; odd sizes and offsets into a buffer; fallbacks), "
+        "checks the captured graph holds a kernel node instead of a memcpy node, and replays it "
+        "under contention and from a CUDA graph; test_csa2_copy_nodes runs the CSA2 stacks with "
+        "the switch off and on.",
+    ),
+    KernelEntry(
+        name="csa_padding_rows",
+        sources=("megatron/core/ops/attention/csa/padding_rows.py",),
+        tests=(
+            K + "test_csa_padding_rows.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2.py",
+        ),
+        kind="triton",
+        notes="Opt-in (MCORE_CSA2_FUSED_PAD_MASK) THD padding-row kernels: the padding-row list "
+        "(one program, a running cumsum over the flags), zeroing listed rows of up to three "
+        "tensors, saving and restoring them, and the masked row copy (MaskRows) for x, qr and "
+        "the CP boundary KV. Pure copies and stores of integer words, each output word written "
+        "by one program (duplicate list entries write equal values). test_csa_padding_rows "
+        "compares each kernel with the ATen path bit for bit (NaN, infinities and signed zeros "
+        "in padding rows; lists with unused, duplicate or no entries, capacity overflow; 4-, 2- "
+        "and 1-byte words; non-contiguous gradients) and replays them under contention and "
+        "from a CUDA graph; test_csa_packed_kernels runs both attention Functions with them "
+        "against masked_fill; test_csa2 runs the CSA2 stacks (CP 1 and 2, MCORE_CSA2_REUSE_"
+        "INDICES and MCORE_CSA2_SHARED_KV off and on, captured in one CUDA graph) with the "
+        "switch off and on: kernel inputs, outputs, losses, selections and gradients match bit "
+        "for bit.",
     ),
     KernelEntry(
         name="csa_teacher_lse",
@@ -891,19 +1451,140 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa2.py",
             K + "test_csa_packed_kernels.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_packed_cp.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_cp_halo_async.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_qkv_glue.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_copy_nodes.py",
         ),
         kind="triton",
         notes="Tensor-based packed layout, index sanitation and compiled KL. "
         "FlashMLA/cuDNN attention backward remains unqualified for bit-exact replay; "
-        "numerical CP parity is covered by test_dsv4_packed_cp.py.",
+        "numerical CP parity is covered by test_dsv4_packed_cp.py. The opt-in device metadata "
+        "checks (MCORE_CSA2_DEVICE_CHECKS) only validate; parity is in test_csa_packed_kernels, "
+        "which also compares the packed attention autograd Function with in-place padding-row "
+        "zeroing (MCORE_CSA2_SPARSE_PAD_ZERO) against masked_fill bit for bit. The shared-index "
+        "path (SparseIndexMetadata) and the shared-KV Function (CSASharedKVSparseAttnFunc) of "
+        "MCORE_CSA2_REUSE_INDICES / MCORE_CSA2_SHARED_KV are compared with the default Function "
+        "bit for bit in test_csa2, with FP64 stand-in kernels on the CPU and through "
+        "CSA2 stacks with the real kernels; it also checks that cuDNN compactify is idempotent. "
+        "The asynchronous CP halo exchange of cp_utils (MCORE_DSV4_CP_HALO_ASYNC: the same "
+        "SendRecvs, joined at the first reader) is compared with the blocking one bit for bit in "
+        "test_dsv4_cp_halo_async, alone and through V4.1 attention stacks (CP2 and CP4, eager "
+        "and in one captured CUDA graph). "
+        "The CP RoPE positions shared per forward (MCORE_DSV4_CP_SHARED_ROPE_POSITIONS) and the "
+        "halo received into the KV projection's buffer (MCORE_DSV4_CP_HALO_KV_BUFFER) are compared "
+        "with the default path bit for bit in test_dsv4_qkv_glue (CP 1, 2 and 4, eager and in one "
+        "CUDA graph). "
+        "With MCORE_CSA2_FUSED_PAD_MASK, both attention Functions save, zero and restore the "
+        "backward's padding rows with the csa_padding_rows kernels; test_csa_packed_kernels "
+        "compares them with masked_fill bit for bit. With MCORE_CSA2_COPY_KERNELS the shared-KV "
+        "Functions copy the local KV into the buffer's head with the csa_device_copy kernel and "
+        "build the backward lengths with one torch.where; test_csa2_copy_nodes compares them and "
+        "the CSA2 stacks with the default bit for bit.",
     ),
     KernelEntry(
         name="v41_engram_embedding",
-        sources=("megatron/core/models/engram/distributed_embedding.py",),
-        tests=("tests/unit_tests/models/test_v41_engram.py",),
-        kind="torch-op",
-        notes="Sorted repeated-row accumulation in deterministic mode; real Gloo EP lookup "
-        "and gradient parity, including uneven shards. NCCL GPU replay remains to be qualified.",
+        sources=(
+            "megatron/core/models/engram/distributed_embedding.py",
+            "megatron/core/models/deepseek_v41/engram.py",
+            "megatron/core/ops/engram.py",
+        ),
+        tests=(
+            "tests/unit_tests/models/test_v41_engram.py",
+            "tests/unit_tests/models/test_v41_engram_hash.py",
+            "tests/unit_tests/models/test_v41_engram_static.py",
+            "tests/unit_tests/ops/test_engram.py",
+            K + "test_te_wrappers.py",
+            "tests/unit_tests/models/test_v41_engram_gate.py",
+        ),
+        kind="triton",
+        notes="Prepared single-table symmetric lookup captures GPU dedup/count exchange and "
+        "forward/backward with fixed buffers, local bounds validation, int32 single-table "
+        "row IDs, direct LSA table reads, zero-copy registered GIN sources, alternating "
+        "slot cursors, and sequential FP32 duplicate reduction (accumulate and overwrite). "
+        "Replay changes hash IDs and parameter values, "
+        "and compares BF16/MXFP8 outputs and FP32 main_grad bit-exactly against the eager "
+        "NCCL runtime, including duplicate IDs, empty owners and zero tokens. "
+        "Fixed-runtime graphs cover two tables with two ring slots each, cross-stream "
+        "prefetch/deferred-gradient dependencies, shared owner scratch and per-table "
+        "gradient sources, accumulation/reset, in-place table updates, and forward-only "
+        "consume-on-demand replay. Storage invalidation is rejected after graph destruction. "
+        "Named training/validation schedules alternate replay with different microbatch counts, "
+        "shared slots and distinct hash sources; retained source storage is charged once. "
+        "Engram.forward's opt-in fused gate dispatch (MCORE_ENGRAM_FUSED_GATE) is compared "
+        "with its eager gate, including the TE projection tuple and MXFP8 row trimming, in "
+        "test_v41_engram_gate.py. "
+        "Sorted repeated-row gradients and real Gloo EP lookup parity, including "
+        "uneven shards and FP8 values/scales transport. Blackwell tests compare fused "
+        "gather/pack and reorder/columnwise quantization against native TE, and replay "
+        "payloads, scale padding, NCCL/HybridEP lookup, projection gradients and master "
+        "copy-back. HybridEP parity includes integer IDs, all BF16 bit patterns, MXFP8 "
+        "bytes/scales, interleaved nonblocking chunks, hotspots, empty ranks, independent "
+        "buffers and multiple live lookup plans through backward. CuTe/NCCL device "
+        "transport replays striped LSA/GIN exchanges with bounded slot reuse under "
+        "side-stream contention. Prepared fixed-buffer exchanges capture zero counts, "
+        "then replay GPU-varying gapped routes and reverse transfers against a bit-exact "
+        "NCCL oracle, covering empty ranks, hotspots, slot reuse, inactive-row guards and "
+        "actual LSA-domain skip masks. They interleave eager launches and graph replays "
+        "to check cumulative signal epochs. Prepared BF16/MXFP8 lookup graphs replay "
+        "changing IDs and weights against NCCL with one/four gradient rounds, shared "
+        "owner arenas across two pending lookups, duplicate accumulation, empty owners "
+        "and padding. Coverage also includes prepared BF16/FP8 table lookups with repeated IDs, "
+        "empty requesters, offset table views and padded scale strides. Fused owner-first "
+        "deduplication preserves native request/count/token mapping and replays under "
+        "side-stream contention, including uneven and empty shards. "
+        "EngramHasher's dispatch between the fused hash "
+        "(v41_engram_hash) and its PyTorch reference is compared bit for bit in "
+        "test_v41_engram_hash.py.",
+    ),
+    KernelEntry(
+        name="v41_engram_hash",
+        sources=("megatron/core/models/deepseek_v41/engram_hash_kernels.py",),
+        tests=(
+            K + "test_engram_hash_kernels.py",
+            "tests/unit_tests/models/test_v41_engram_hash.py",
+        ),
+        kind="triton",
+        notes="Fused EngramHasher addresses (MCORE_ENGRAM_FUSED_HASH, on by default): int64 "
+        "token-map lookup, n-gram history blocking, wrapping products, XOR and floored modulo "
+        "with one writer per output element and no reduction or atomics. The replay runs the "
+        "proxy shape (2 layers x 24 columns, 4096 tokens + 3-token halo, THD documents, mask) "
+        "under side-stream contention and equals the PyTorch reference; the model test "
+        "compares masks, documents, int32/negative/strided ids, overflowing multipliers, "
+        "CP 1/2/4 halos (neighbor exchange and tiny-shard all-gather) and CUDA-graph replay "
+        "bit for bit, and checks that one Triton variant serves every length, stride and "
+        "alignment. MCORE_ENGRAM_HASH_CHECKS adds a device-side token-id bounds assert "
+        "(torch._assert_async, no host sync) that changes no output.",
+    ),
+    KernelEntry(
+        name="v41_engram_static_exchange",
+        sources=("megatron/core/models/engram/static_exchange.py",),
+        tests=(
+            K + "test_engram_static_exchange.py",
+            "tests/unit_tests/models/test_v41_engram_static.py",
+        ),
+        kind="triton",
+        notes="Static-shape Engram lookup (communication_backend='static'): the pack kernel "
+        "writes one row ID or -1 per static slot and each request's slot, the owner gather "
+        "copies MXFP8 bytes/scales or BF16 rows, the gradient scatter has unique destinations, "
+        "and each sorted row segment has one writer that adds sequentially in FP32 (no "
+        "atomics; the only atomic is an integer count of out-of-range IDs). Replays cover hot "
+        "rows under contention and the complete EP lookup with its all-to-alls; the model "
+        "tests match the NCCL backend and _embedding_row_gradients bit for bit, also after "
+        "CUDA-graph replay.",
+    ),
+    KernelEntry(
+        name="v41_engram_fused_gate",
+        sources=("megatron/core/models/deepseek_v41/engram_gate.py",),
+        tests=(K + "test_engram_gate.py", "tests/unit_tests/models/test_v41_engram_gate.py"),
+        kind="triton",
+        notes="Opt-in (MCORE_ENGRAM_FUSED_GATE=1) Engram gate. One program per (token, stream) "
+        "for the forward and per token for the gate-gradient coefficients; token-chunk x "
+        "hidden-block programs for the input gradients, each writing its own slice of FP32 "
+        "q_weight/k_weight partials, which one kernel sums in chunk order. No atomics; launch "
+        "configurations depend on the shapes only. Replayed bit-exactly under contention at the "
+        "proxy shape for B=1, B=2 with token masks, and the MXFP8 lookup's padded [rows, width] "
+        "kv (pad rows of its gradient zeroed); test_v41_engram_gate checks FP64 autograd, the "
+        "eager gate, CUDA graph replay and Engram.forward dispatch.",
     ),
     KernelEntry(
         name="dsa_dispatch",

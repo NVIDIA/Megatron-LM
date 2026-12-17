@@ -137,7 +137,9 @@ class StaticBufferLoader:
                     StaticBufferLoader.static_buffers[stage][microbatch], inputs
                 )
         torch.cuda.current_stream().wait_stream(self.stream)
-        return StaticBufferLoader.static_buffers[stage][microbatch]
+        # A shallow copy: get_batch may rebind keys (e.g. to CP slices) without replacing the
+        # static buffers.
+        return dict(StaticBufferLoader.static_buffers[stage][microbatch])
 
 
 class FullCudaGraphWrapper:
@@ -152,6 +154,12 @@ class FullCudaGraphWrapper:
         self.static_loader = StaticBufferLoader()
         self.cuda_graph_warmup_steps = cuda_graph_warmup_steps
         self.use_single_mempool = use_single_mempool
+        # Optional callable, run after each training call has launched the graph replay (or run
+        # an eager warmup step) and before the deferred validations, which may wait for the
+        # device: the host is then free while the GPU executes the tail of the replay. The
+        # training loop sets it for one call (MCORE_FULL_CG_PREFETCH_BATCH prefetches the next
+        # step's batch there).
+        self.after_training_launch = None
 
     def data_read(self, data_iterator, model, training, num_microbatches):
         """Read all microbatch inputs from Dataloader and copy to static buffers."""
@@ -205,11 +213,26 @@ class FullCudaGraphWrapper:
 
         training = not kwargs['forward_only']
         data_iterator = kwargs['data_iterator']
-        data_list = self.data_read(data_iterator, model, training, num_microbatches)
-        kwargs['data_iterator'] = data_list
-
         training_str = 'training' if training else 'validation'
         curr_iteration = self.curr_iter(training_str)
+        prepare_inputs = getattr(kwargs.get('forward_step_func'), 'prepare_full_graph_inputs', None)
+        data_list = None
+        if prepare_inputs is not None:
+            # A model may need to preprocess dataclass inputs and bind communication
+            # storage before capture. The hook owns static loading when it returns
+            # prepared iterators; ordinary forward functions retain the default path.
+            data_list = prepare_inputs(
+                data_iterator,
+                model,
+                num_microbatches,
+                static_loader=self.static_loader,
+                forward_only=kwargs['forward_only'],
+                capture_pending=curr_iteration == self.cuda_graph_warmup_steps,
+            )
+        if data_list is None:
+            data_list = self.data_read(data_iterator, model, training, num_microbatches)
+        kwargs['data_iterator'] = data_list
+
         if curr_iteration == self.cuda_graph_warmup_steps:
             logger.info(f'Capture CUDA graph for {training_str}!!!')
             if hasattr(torch.autograd.graph, 'set_override_stale_capture_stream'):
@@ -251,6 +274,8 @@ class FullCudaGraphWrapper:
             FullCudaGraphWrapper.result[training_str] = self.forward_backward_func(*args, **kwargs)
         else:
             FullCudaGraphWrapper.cuda_graph[training_str].replay()
+        if training and self.after_training_launch is not None:
+            self.after_training_launch()
         self.next_iter(training_str)
         # Validate before returning to the training loop's rerun/update decision.
         get_rerun_state_machine().run_deferred_validations(training_str)

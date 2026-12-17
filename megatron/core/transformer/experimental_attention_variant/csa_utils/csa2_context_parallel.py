@@ -8,7 +8,13 @@ import torch
 from torch import Tensor
 
 from .cp_utils import get_cp_compressor_capacity
-from .thd_utils import CSA2THDCompressionLayout, CSA2THDLayout
+from .thd_utils import (
+    FUSED_GROUP_MASKS,
+    CSA2THDCompressionLayout,
+    CSA2THDLayout,
+    mask_group_rows,
+    masked_fill_owned,
+)
 
 
 @dataclass(frozen=True)
@@ -30,6 +36,9 @@ class CSA2CPCompressionLayout:
         if gathered.shape[0] != self.local.cp_size * self.local.capacity:
             raise ValueError("CSA2 gathered K must match the rank-major compression capacity")
         output = gathered.index_select(0, self.gather_indices)
+        if FUSED_GROUP_MASKS:
+            # One MaskRows kernel each way instead of masked_fill's memcpy node and pass.
+            return mask_group_rows(output, self.global_layout.valid_groups)
         invalid = ~self.global_layout.valid_groups.reshape(-1, *([1] * (gathered.ndim - 1)))
         return output.masked_fill(invalid, 0)
 
@@ -56,7 +65,8 @@ def build_csa2_cp_compression_layout(
     # when a sequence crosses an aligned CP boundary.
     first = (begin - ratio - starts).clamp_min(0).add(ratio - 1) // ratio
     stop = (ends.clamp_max(end) - starts).clamp_min(0) // ratio
-    counts = (stop - first).clamp_min(0).masked_fill(ends.clamp_max(end) <= begin, 0)
+    # The masked tensors below are new temporaries of this function (masked_fill_owned).
+    counts = masked_fill_owned((stop - first).clamp_min(0), ends.clamp_max(end) <= begin, 0)
     zero = cu.new_zeros(1)
     local_cu = torch.cat((zero, counts.cumsum(0).to(cu.dtype)))
     logical_counts = torch.minimum(
@@ -74,15 +84,17 @@ def build_csa2_cp_compression_layout(
         group_ids = rows - local_cu[sequence_ids] + first[sequence_ids]
         assigned = rows < local_cu[-1]
         valid = assigned & ((group_ids + 1) * ratio <= tokens.cu_seqlens.diff()[sequence_ids])
-        positions = (group_ids * ratio).masked_fill(~valid, 0)
-        sources = (
+        positions = masked_fill_owned(group_ids * ratio, ~valid, 0)
+        sources = masked_fill_owned(
             starts[sequence_ids, None]
             + group_ids[:, None] * ratio
             + torch.arange(ratio, device=cu.device)
             - begin
-            + halo_rows
-        ).masked_fill(~valid[:, None], 0)
-        sequence_ids = sequence_ids.masked_fill(~assigned, -1)
+            + halo_rows,
+            ~valid[:, None],
+            0,
+        )
+        sequence_ids = masked_fill_owned(sequence_ids, ~assigned, -1)
     local = CSA2THDCompressionLayout(
         ratio=ratio,
         total_tokens=tokens.total_tokens + halo_rows,
@@ -105,7 +117,11 @@ def build_csa2_cp_compression_layout(
         first_seq = torch.bucketize(rank_start, cu[1:], right=True).clamp_max(starts.numel() - 1)
         first_group = (rank_start - ratio - starts[first_seq]).clamp_min(0).add(ratio - 1) // ratio
         first_global = global_layout.cu_seqlens_padded[first_seq] + first_group
-        gather_indices = (
-            owner * capacity + torch.arange(global_layout.capacity, device=cu.device) - first_global
-        ).masked_fill(~global_layout.valid_groups, 0)
+        gather_indices = masked_fill_owned(
+            owner * capacity
+            + torch.arange(global_layout.capacity, device=cu.device)
+            - first_global,
+            ~global_layout.valid_groups,
+            0,
+        )
     return CSA2CPCompressionLayout(local, global_layout, gather_indices)

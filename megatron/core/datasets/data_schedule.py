@@ -8,6 +8,7 @@ import torch
 from megatron.core import parallel_state
 from megatron.core.datasets.data_schedule_utils import (
     _get_global_seqlens_and_ids,
+    _unpack_batch,
     broadcast_scalars,
     broadcast_tensor,
     broadcast_to_pp_group,
@@ -32,14 +33,18 @@ except ImportError:
 
 
 def _build_thd_padding_mask(
-    cu_seqlens: torch.Tensor, cu_seqlens_padded: torch.Tensor
+    cu_seqlens: torch.Tensor, cu_seqlens_padded: torch.Tensor, total_tokens: Optional[int] = None
 ) -> torch.Tensor:
-    """Build a 1D THD padding mask from scheduler sequence metadata."""
+    """Build a 1D THD padding mask from scheduler sequence metadata.
+
+    total_tokens (cu_seqlens_padded[-1]) can be passed from a tensor shape to avoid a host sync.
+    """
     assert cu_seqlens.dim() == 1
     assert cu_seqlens_padded.dim() == 1
     assert cu_seqlens.numel() == cu_seqlens_padded.numel()
 
-    total_tokens = int(cu_seqlens_padded[-1].item())
+    if total_tokens is None:
+        total_tokens = int(cu_seqlens_padded[-1].item())
     if total_tokens == 0:
         return torch.empty((0,), dtype=torch.bool, device=cu_seqlens.device)
 
@@ -739,6 +744,122 @@ def wrap_data_iterator(
     )
 
 
+def schedule_global_batch_locally(items: List[Any], config, dp_cp_group, dev):
+    """Schedule and pack one global batch on the host, without collectives or synchronization.
+
+    Returns what ``wrap_data_iterator`` would build from the same ``items`` (the microbatches it
+    reads from the data iterator, in order): the packed microbatch dicts with the same tensors,
+    bit for bit, their count and the two FLOPs sums. Only valid when this rank's data-parallel
+    group (without context parallelism) has a single rank and tensor and pipeline parallelism are
+    off, which the caller checks: every rank of the DPxCP group then loads the whole global batch,
+    so the gather of the sequence lengths returns this rank's own and the reroute moves no sample
+    between ranks (its all-to-alls exchange nothing but each rank's own samples).
+
+    The samples must be host tensors, as a data loader returns them. They are scheduled and packed
+    on the host, by ``build_packed_microbatches`` on the CPU (concatenations and integer prefix
+    sums, exact on any device), and each packed tensor is copied to ``dev`` from pinned memory by
+    a non-blocking copy on the current stream. Nothing waits for a stream or the device, so a
+    caller can run this while the device is busy and make the consumer wait for the copies.
+
+    Args:
+        items: The raw microbatches of one global batch (dicts or lists of dicts).
+        config: The config object with ``sequence_packing_scheduler`` and
+            ``max_seqlen_per_dp_cp_rank``.
+        dp_cp_group: Data parallel + context parallel process group; only its rank and size are
+            read.
+        dev: CUDA device of the packed tensors.
+
+    Returns:
+        new_samples: The packed microbatches of this rank, on ``dev``.
+        num_micro_batches: Number of packed microbatches.
+        seqlen_sum_this_global_batch: Total tokens for FLOPs calculation.
+        seqlen_squared_sum_this_global_batch: Sum of squared seqlens for FLOPs.
+
+    Raises:
+        ValueError: if a sample's tensors are not on the host or do not have the lengths the
+            reroute assumes, or a key mixes dtypes across samples (``wrap_data_iterator`` would
+            not pack them the same way).
+    """
+    scheduler_type = PackingSchedulerEnum[config.sequence_packing_scheduler.upper()]
+    # Data-parallel size 1: the context-parallel size is the DPxCP group size.
+    scheduler = scheduler_map[scheduler_type](
+        config.max_seqlen_per_dp_cp_rank, dp_cp_group.size(), 1, None
+    )
+
+    # Step 1 of DpBalancedScheduler.run: flatten, unpack and read the sequence lengths, here
+    # from the host copies instead of an all-gather of one rank.
+    batch = []
+    for item in items:
+        if isinstance(item, dict):
+            batch.append(item)
+        elif isinstance(item, list):
+            batch.extend(item)
+        else:
+            raise ValueError(f"Invalid item type: {type(item)}")
+    batch = _unpack_batch(batch)
+    seqlens = torch.cat([sample["padded_seq_len"] for sample in batch]).to(torch.int32).tolist()
+    global_id_seqlens = [(i, seqlens[i]) for i in range(len(seqlens))]
+
+    # Steps 2 and 3: required keys, schedule.
+    for key in scheduler.get_required_sample_keys():
+        assert (
+            key in batch[0]
+        ), f"Batch missing required key {key}, provided keys: {batch[0].keys()}"
+    sample_id_groups = scheduler.get_groups_and_subsamples(global_id_seqlens)
+    set_gbs = set()
+    for group in sample_id_groups:
+        for sub in group:
+            set_gbs.update(sub)
+    assert len(set_gbs) == len(
+        global_id_seqlens
+    ), f"set_gbs length: {len(set_gbs)} != global_id_seqlens length: {len(global_id_seqlens)}"
+
+    # Step 4, the reroute: this rank holds every sample. reroute_samples_to_dcp_ranks sends each
+    # key of the samples as one concatenation of their flattened tensors and cuts the received
+    # tensor into lengths taken from the schedule; with only local samples that returns each
+    # flattened tensor, which requires the lengths to match and one dtype per key.
+    dcp_rank = dp_cp_group.rank()
+    data_keys = list(batch[0].keys())
+    for key in data_keys:
+        dtypes = {sample[key].dtype for sample in batch}
+        if len(dtypes) != 1:
+            raise ValueError(f"Key {key} mixes dtypes {dtypes} across samples")
+    samples_this_rank_with_id = {}
+    for gid in sorted({gid for group in sample_id_groups for gid in group[dcp_rank]}):
+        sample = {}
+        for key in data_keys:
+            tensor = batch[gid][key]
+            if tensor.device.type != "cpu":
+                raise ValueError(f"Sample {gid} has {key} on {tensor.device}, not on the host")
+            length = 1 if key in ["original_seq_len", "padded_seq_len"] else seqlens[gid]
+            if tensor.numel() != length:
+                raise ValueError(
+                    f"Sample {gid} has {tensor.numel()} elements of {key}, the schedule {length}"
+                )
+            sample[key] = tensor.reshape(-1)
+        samples_this_rank_with_id[gid] = sample
+
+    # Steps 5 and 6: pack on the host and copy each packed tensor to the device without waiting;
+    # FLOPs sums. Steps 7 and 8 (PP and TP broadcasts) have no peers.
+    num_micro_batches = len(sample_id_groups)
+    grouped_samples = [
+        [samples_this_rank_with_id[sample_id] for sample_id in sample_id_groups[i][dcp_rank]]
+        for i in range(num_micro_batches)
+    ]
+    new_samples = [
+        {key: value.pin_memory().to(dev, non_blocking=True) for key, value in sample.items()}
+        for sample in build_packed_microbatches(grouped_samples, torch.device("cpu"))
+    ]
+    seqlen_sum_this_global_batch = float(sum(seqlens))
+    seqlen_squared_sum_this_global_batch = float(sum(seqlen**2 for seqlen in seqlens))
+    return (
+        new_samples,
+        num_micro_batches,
+        seqlen_sum_this_global_batch,
+        seqlen_squared_sum_this_global_batch,
+    )
+
+
 def get_batch_on_this_rank_for_sequence_packing(
     data_iterator,
     vpp_size: Optional[int] = None,
@@ -806,8 +927,13 @@ def get_batch_on_this_rank_for_sequence_packing(
     # Build padding_mask before CP slicing while tensors still have the full
     # packed length represented by cu_seqlens_padded[-1].
     if is_tp_rank_0:
+        # Stages that own tokens size the mask from its shape (no host sync); metadata-only
+        # batches (middle PP stages, non-owning VPP chunks) read cu_seqlens_padded[-1] instead.
+        tokens = batch.get('tokens')
         batch['padding_mask'] = _build_thd_padding_mask(
-            batch['cu_seqlens'], batch['cu_seqlens_padded']
+            batch['cu_seqlens'],
+            batch['cu_seqlens_padded'],
+            total_tokens=None if tokens is None else tokens.numel(),
         )
         _sanitize_thd_padding_values(batch, batch['padding_mask'])
 
@@ -822,7 +948,8 @@ def get_batch_on_this_rank_for_sequence_packing(
             # cu_seqlens to get the correct result.
             # TODO: Revert this workaround once TE fixes the issue.
             cu_seqlens = batch["cu_seqlens_padded"]
-            total_tokens = int(cu_seqlens[-1].item())
+            # Equals cu_seqlens_padded[-1]; the mask is not CP-sliced yet. No host sync.
+            total_tokens = batch['padding_mask'].numel()
             if cp_layout == "contiguous":
                 if total_tokens % cp_size:
                     raise ValueError("Packed token capacity must be divisible by CP size")
@@ -923,7 +1050,12 @@ def get_batch_on_this_rank_for_sequence_packing(
     padding_mask = batch['padding_mask']
     cu_seqlens = batch['cu_seqlens']
     cu_seqlens_padded = batch['cu_seqlens_padded']
-    max_seqlen = batch['max_seqlen'].item()
+    if torch.cuda.is_current_stream_capturing():
+        # A captured graph is replayed on other batches: use the bound every batch satisfies, the
+        # logical packed length, instead of this batch's value.
+        max_seqlen = total_tokens * cp_group.size()
+    else:
+        max_seqlen = batch['max_seqlen'].item()
 
     # Transformer Engine has a bug of cu_seqlens, we must treat cu_seqlens_padded as cu_seqlens to
     # get the correct result.

@@ -12,6 +12,11 @@ from typing import Any, Optional, Tuple
 import torch
 from torch import Tensor
 
+from megatron.core.component_nvtx import forward_range
+from megatron.core.ops.attention.csa.output_rope import (
+    OutputRopeParams,
+    undo_output_rope_for_backward,
+)
 from megatron.core.tensor_parallel.mappings import async_reduce_scatter_along_first_dim
 from megatron.core.utils import nvtx_range_pop, nvtx_range_push
 
@@ -26,6 +31,17 @@ from .fused_sparse_attention import (
 )
 from .fused_sparse_attention import _get_topk_alignment as get_flash_mla_topk_alignment
 from .fused_sparse_attention import _kl_loss_from_dense_scores
+from .thd_utils import (
+    FUSED_PAD_MASK,
+    SPARSE_PAD_ZERO,
+    copy_into_,
+    lengths_with_padding_rows,
+    padding_rows,
+    restore_rows_,
+    save_rows,
+    zero_backward_padding_rows_,
+    zero_rows_,
+)
 
 _DSA: Any = None
 
@@ -108,6 +124,175 @@ def _validate_kv_reconstruction_parts(
         )
 
 
+class SparseIndexMetadata:
+    """Compact sparse-attention indices that several attention calls share, and what the
+    attention Functions derive from them.
+
+    ``indices`` must be compact (each row's valid entries first, then -1, as
+    ``_compact_flat_topk_idxs`` returns them), ``topk_length`` the length of each row's valid
+    prefix and ``q_padding_mask`` the THD padding rows, or None. CSA2 builds one per index
+    source and per forward (MCORE_CSA2_REUSE_INDICES): its consumers skip the compaction, and
+    the first one that needs them builds the FlashMLA-aligned forward indices, the backward's
+    clamped indices and lengths and the padding-row list, which the others then reuse instead
+    of recomputing the same values. All tensors are read-only once built.
+    """
+
+    def __init__(
+        self, indices: Tensor, topk_length: Tensor, q_padding_mask: Optional[Tensor] = None
+    ):
+        self.indices = indices
+        self.topk_length = topk_length
+        self.q_padding_mask = q_padding_mask
+        self._forward_indices: dict[int, Tensor] = {}
+        self._backward_indices: dict[int, Tensor] = {}
+        self._backward_length: Optional[Tensor] = None
+        self._pad_rows: Optional[Tuple[Tensor, Tensor]] = None
+
+    def forward_indices(self, alignment: int) -> Tensor:
+        """``indices`` padded with -1 to a multiple of ``alignment`` columns (itself if aligned)."""
+        pad = -self.indices.shape[-1] % alignment
+        if not pad:
+            return self.indices
+        if alignment not in self._forward_indices:
+            self._forward_indices[alignment] = torch.nn.functional.pad(
+                self.indices, (0, pad), value=-1
+            )
+        return self._forward_indices[alignment]
+
+    def backward_indices(self, forward_indices: Tensor) -> Tensor:
+        """``forward_indices`` (``indices`` or one of its paddings) with -1 clamped to 0."""
+        width = forward_indices.shape[-1]
+        if width not in self._backward_indices:
+            self._backward_indices[width] = forward_indices.clamp_min(0)
+        return self._backward_indices[width]
+
+    def backward_length(self) -> Tensor:
+        """``topk_length`` with padding rows set to 1 (out of cuDNN DSA's zero-tile path)."""
+        if self._backward_length is None:
+            # clone and masked_fill_, or one torch.where (MCORE_CSA2_COPY_KERNELS).
+            self._backward_length = lengths_with_padding_rows(self.topk_length, self.q_padding_mask)
+        return self._backward_length
+
+    def pad_rows(self) -> Tuple[Tensor, Tensor]:
+        """:func:`padding_rows` of ``q_padding_mask``."""
+        if self._pad_rows is None:
+            self._pad_rows = padding_rows(self.q_padding_mask)
+        return self._pad_rows
+
+
+def _attention_forward(
+    ctx,
+    q: Tensor,
+    kv: Tensor,
+    attn_sink: Tensor,
+    topk_idxs: Tensor,
+    topk_length: Optional[Tensor],
+    softmax_scale: float,
+    indexer_topk: int,
+    q_padding_mask: Optional[Tensor],
+    out_rope: Optional[OutputRopeParams],
+    index_metadata: Optional[SparseIndexMetadata],
+) -> Tuple[Tensor, Tensor, Optional[Tensor], Tensor]:
+    """FlashMLA forward of the packed Functions, and the metadata their backward reads.
+
+    Returns ``out, lse, lse_indexer`` and the indices to save for backward. With
+    ``index_metadata`` (whose tensors ``topk_idxs``, ``topk_length`` and ``q_padding_mask``
+    must be), the padded and clamped indices, the backward lengths and the padding-row list
+    come from it instead of being derived again.
+    """
+    if index_metadata is None:
+        topk_idxs = torch.nn.functional.pad(
+            topk_idxs, (0, -topk_idxs.shape[-1] % get_flash_mla_topk_alignment()), value=-1
+        )
+    else:
+        topk_idxs = index_metadata.forward_indices(get_flash_mla_topk_alignment())
+    out, lse, lse_indexer = _csa_fwd_flash_mla(
+        q,
+        kv,
+        topk_idxs,
+        softmax_scale,
+        attn_sink=attn_sink,
+        topk_length=topk_length,
+        indexer_topk=indexer_topk,
+    )
+
+    if topk_length is not None:
+        if index_metadata is None:
+            topk_idxs = topk_idxs.clamp_min(0)
+            # clone and masked_fill_, or one torch.where (MCORE_CSA2_COPY_KERNELS).
+            topk_length = lengths_with_padding_rows(topk_length, q_padding_mask)
+        else:
+            topk_idxs = index_metadata.backward_indices(topk_idxs)
+            topk_length = index_metadata.backward_length()
+    ctx.pad_rows = None
+    if q_padding_mask is not None:
+        # This Function owns out: clear undefined padding without retaining
+        # another full output allocation outside the autograd boundary.
+        if SPARSE_PAD_ZERO and out.is_contiguous():
+            # Touch only the padding rows; backward reuses their indices.
+            ctx.pad_rows = (
+                padding_rows(q_padding_mask)
+                if index_metadata is None
+                else index_metadata.pad_rows()
+            )
+            zero_rows_(out, *ctx.pad_rows)
+        else:
+            out.masked_fill_(q_padding_mask[:, None, None], 0)
+    if out_rope is not None:
+        out_rope.apply_(out)
+    ctx.out_rope = out_rope
+    ctx.q_padding_mask = q_padding_mask
+    ctx.softmax_scale = softmax_scale
+    ctx.topk_length = topk_length
+    return out, lse, lse_indexer, topk_idxs
+
+
+def _attention_backward(ctx, q, kv, attn_sink, topk_idxs, out, lse, dO):
+    """cuDNN DSA backward of the packed Functions, keeping THD padding rows out of it."""
+    restore = ()
+    restore_fused = None
+    if ctx.q_padding_mask is not None:
+        with forward_range("pad_mask.bwd"):
+            if SPARSE_PAD_ZERO and FUSED_PAD_MASK and q.is_cuda:
+                # The same writes in three launches, the restore included.
+                dO, lse, restore_fused = zero_backward_padding_rows_(
+                    q, dO, lse, *(ctx.pad_rows or padding_rows(ctx.q_padding_mask))
+                )
+            elif SPARSE_PAD_ZERO:
+                rows, keep = ctx.pad_rows or padding_rows(ctx.q_padding_mask)
+                if q.is_contiguous():
+                    # mla_up_proj recompute refills q, zeroed in place by csa2, with raw
+                    # padding rows, which backward scores against lse 0 (exp can overflow).
+                    zero_rows_(q, rows, keep)
+                # Zero dO/lse padding rows in place for the kernel and restore them after
+                # it: the incoming gradient may be shared with another autograd consumer,
+                # and lse is this Function's saved tensor.
+                dO, lse = dO.contiguous(), lse.contiguous()
+                restore = tuple((t, save_rows(t, rows)) for t in (dO, lse))
+                zero_rows_(dO, rows, keep)
+                zero_rows_(lse, rows, keep)
+            else:
+                dO = dO.masked_fill(ctx.q_padding_mask[:, None, None], 0)
+                lse = lse.masked_fill(ctx.q_padding_mask[:, None], 0)
+    out, dO = undo_output_rope_for_backward(ctx.out_rope, out, dO)
+    dq, dkv, d_sink = _csa_sparse_attention_backward(
+        q,
+        kv,
+        out,
+        dO,
+        lse,
+        attn_sink,
+        topk_idxs,
+        softmax_scale=ctx.softmax_scale,
+        topk_length=ctx.topk_length,
+    )
+    for tensor, saved in restore:
+        restore_rows_(tensor, rows, saved)
+    if restore_fused is not None:
+        restore_fused()
+    return dq, dkv, d_sink
+
+
 class CSASparseAttnFunc(torch.autograd.Function):
     """Sparse attention fwd + bwd on flat tensors.
 
@@ -127,27 +312,24 @@ class CSASparseAttnFunc(torch.autograd.Function):
         indexer_topk: int,
         kv_reconstruction_parts: Tuple[Tensor, Tensor, Tensor] | None = None,
         q_padding_mask: Tensor | None = None,
+        out_rope: Optional[OutputRopeParams] = None,
+        index_metadata: Optional[SparseIndexMetadata] = None,
     ) -> Tuple[Tensor, Tensor, Optional[Tensor]]:
         """Run FlashMLA sparse-attention forward and save tensors for backward."""
-        topk_idxs = torch.nn.functional.pad(
-            topk_idxs, (0, -topk_idxs.shape[-1] % get_flash_mla_topk_alignment()), value=-1
-        )
-        out, lse, lse_indexer = _csa_fwd_flash_mla(
+        out, lse, lse_indexer, topk_idxs = _attention_forward(
+            ctx,
             q,
             kv,
+            attn_sink,
             topk_idxs,
+            topk_length,
             softmax_scale,
-            attn_sink=attn_sink,
-            topk_length=topk_length,
-            indexer_topk=indexer_topk,
+            indexer_topk,
+            q_padding_mask,
+            out_rope,
+            index_metadata,
         )
-
-        if topk_length is not None:
-            topk_idxs = topk_idxs.clamp_min(0)
-            topk_length = topk_length.clone()
-            if q_padding_mask is not None:
-                topk_length.masked_fill_(q_padding_mask, 1)
-        ctx.q_padding_mask = q_padding_mask
+        ctx.num_forward_inputs = len(ctx.needs_input_grad)
         ctx.reconstruct_kv_for_backward = kv_reconstruction_parts is not None
         if ctx.reconstruct_kv_for_backward:
             assert kv_reconstruction_parts is not None
@@ -155,8 +337,6 @@ class CSASparseAttnFunc(torch.autograd.Function):
             ctx.save_for_backward(q, *kv_reconstruction_parts, attn_sink, topk_idxs, out, lse)
         else:
             ctx.save_for_backward(q, kv, attn_sink, topk_idxs, out, lse)
-        ctx.softmax_scale = softmax_scale
-        ctx.topk_length = topk_length
         return out, lse, lse_indexer
 
     @staticmethod
@@ -171,22 +351,76 @@ class CSASparseAttnFunc(torch.autograd.Function):
             kv = torch.cat((boundary_kv, local_kv, compressed_kv), dim=0)
         else:
             q, kv, attn_sink, topk_idxs, out, lse = ctx.saved_tensors
+        dq, dkv, d_sink = _attention_backward(ctx, q, kv, attn_sink, topk_idxs, out, lse, dO)
+        return (dq, dkv, d_sink, *([None] * 8))[: ctx.num_forward_inputs]
 
-        if ctx.q_padding_mask is not None:
-            dO = dO.masked_fill(ctx.q_padding_mask[:, None, None], 0)
-            lse = lse.masked_fill(ctx.q_padding_mask[:, None], 0)
-        dq, dkv, d_sink = _csa_sparse_attention_backward(
+
+class CSASharedKVSparseAttnFunc(torch.autograd.Function):
+    """:class:`CSASparseAttnFunc` for one of several layers that attend to the same global KV.
+
+    The kernels read KV from ``kv_buffer``, ``[local rows; global rows]``, whose tail already
+    holds ``global_kv`` (its owner writes it once, MCORE_CSA2_SHARED_KV). Forward and backward
+    each copy this layer's ``local_kv`` into the head before their kernel, instead of
+    concatenating local and global KV into a new tensor each time: the kernels read the same
+    values, and the KV gradient splits between ``local_kv`` and ``global_kv`` as the
+    concatenation's backward would split it. Several layers write the same head in turn, so
+    the buffer is not saved for backward as a tensor (each backward writes the head again).
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        q: Tensor,
+        local_kv: Tensor,
+        global_kv: Tensor,
+        attn_sink: Tensor,
+        topk_idxs: Tensor,
+        topk_length: Optional[Tensor],
+        softmax_scale: float,
+        kv_buffer: Tensor,
+        q_padding_mask: Optional[Tensor] = None,
+        out_rope: Optional[OutputRopeParams] = None,
+        index_metadata: Optional[SparseIndexMetadata] = None,
+    ) -> Tensor:
+        """Write the local KV into the buffer's head, then run the shared forward."""
+        rows = local_kv.shape[0]
+        if kv_buffer.shape != (rows + global_kv.shape[0], *global_kv.shape[1:]) or not (
+            kv_buffer.dtype == local_kv.dtype == global_kv.dtype
+        ):
+            raise ValueError(
+                "The shared KV buffer must hold the local rows, then the global rows, "
+                "in their dtype"
+            )
+        # MCORE_CSA2_COPY_KERNELS: a copy kernel instead of a memcpy node.
+        copy_into_(kv_buffer[:rows], local_kv)
+        out, lse, _, topk_idxs = _attention_forward(
+            ctx,
             q,
-            kv,
-            out,
-            dO,
-            lse,
+            kv_buffer,
             attn_sink,
             topk_idxs,
-            softmax_scale=ctx.softmax_scale,
-            topk_length=ctx.topk_length,
+            topk_length,
+            softmax_scale,
+            0,
+            q_padding_mask,
+            out_rope,
+            index_metadata,
         )
-        return dq, dkv, d_sink, None, None, None, None, None, None
+        ctx.kv_buffer = kv_buffer
+        ctx.num_forward_inputs = len(ctx.needs_input_grad)
+        ctx.save_for_backward(q, local_kv, attn_sink, topk_idxs, out, lse)
+        return out
+
+    @staticmethod
+    def backward(ctx, dO):
+        """Write the local KV into the buffer's head again, then run the shared backward."""
+        _ensure_dsa_namespace()
+        q, local_kv, attn_sink, topk_idxs, out, lse = ctx.saved_tensors
+        rows = local_kv.shape[0]
+        kv = ctx.kv_buffer
+        copy_into_(kv[:rows], local_kv)
+        dq, dkv, d_sink = _attention_backward(ctx, q, kv, attn_sink, topk_idxs, out, lse, dO)
+        return (dq, dkv[:rows], dkv[rows:], d_sink, *([None] * 7))[: ctx.num_forward_inputs]
 
 
 def csa_sparse_attn(
@@ -198,14 +432,43 @@ def csa_sparse_attn(
     topk_length=None,
     kv_reconstruction_parts=None,
     q_padding_mask=None,
+    out_rope=None,
+    *,
+    index_metadata=None,
+    shared_kv=None,
 ):
-    """Run fused attention for flat packed Q/KV and physical indices."""
-    if query.ndim != 3 or kv.ndim != 2:
+    """Run fused attention for flat packed Q/KV and physical indices.
+
+    ``index_metadata`` (a :class:`SparseIndexMetadata`) replaces ``topk_idxs``, ``topk_length``
+    and ``q_padding_mask`` with its already compact tensors and shares what the Function derives
+    from them. ``shared_kv=(kv_buffer, local_kv, global_kv)`` replaces ``kv`` and
+    ``kv_reconstruction_parts`` (see :class:`CSASharedKVSparseAttnFunc`).
+    """
+    if query.ndim != 3 or (shared_kv is None and kv.ndim != 2):
         raise ValueError("Packed CSA requires query [tokens, heads, dim] and KV [tokens, dim].")
-    if topk_length is not None:
+    if index_metadata is not None:
+        topk_idxs, topk_length = index_metadata.indices, index_metadata.topk_length
+        q_padding_mask = index_metadata.q_padding_mask
+    elif topk_length is not None:
         # Short windows can leave holes before valid compressed keys. The backend
         # interprets topk_length as a valid prefix, so compact those holes first.
         topk_idxs, topk_length = _compact_flat_topk_idxs(topk_idxs)
+    if shared_kv is not None:
+        kv_buffer, local_kv, global_kv = shared_kv
+        out = CSASharedKVSparseAttnFunc.apply(
+            query,
+            local_kv,
+            global_kv,
+            attn_sink,
+            topk_idxs,
+            topk_length,
+            softmax_scale,
+            kv_buffer,
+            q_padding_mask,
+            out_rope,
+            index_metadata,
+        )
+        return out.flatten(1)
     out, _, _ = CSASparseAttnFunc.apply(
         query,
         kv,
@@ -216,6 +479,8 @@ def csa_sparse_attn(
         0,
         kv_reconstruction_parts,
         q_padding_mask,
+        out_rope,
+        index_metadata,
     )
     return out.flatten(1)
 
@@ -303,6 +568,7 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
         compressed_kv_reduce_scatter_state: _DeferredReduceScatterState,
         logical_window_width: int,
         kv_reconstruction_parts: Tuple[Tensor, Tensor, Tensor] | None,
+        out_rope: Optional[OutputRopeParams] = None,
     ) -> Tuple[Tensor, Tensor]:
         """Run packed attention with positive indexer loss and deferred CP reductions."""
         if loss_coeff <= 0:
@@ -500,6 +766,12 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
         ctx.indexer_k_reduce_scatter_state = indexer_k_reduce_scatter_state
         ctx.compressed_kv_reduce_scatter_state = compressed_kv_reduce_scatter_state
         ctx.indexer_grad_is_sequence_major = not sparse_loss
+        if q_padding_mask is not None:
+            out_flat.masked_fill_(q_padding_mask[:, None, None], 0)
+        if out_rope is not None:
+            out_rope.apply_(out_flat)
+        ctx.out_rope = out_rope
+        ctx.num_forward_inputs = len(ctx.needs_input_grad)
         ctx.reconstruct_kv_for_backward = kv_reconstruction_parts is not None
         if ctx.reconstruct_kv_for_backward:
             assert kv_reconstruction_parts is not None
@@ -592,6 +864,7 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
         if ctx.q_padding_mask is not None:
             dO_flat = dO_flat.masked_fill(ctx.q_padding_mask[:, None, None], 0)
             lse = lse.masked_fill(ctx.q_padding_mask[:, None], 0)
+        out_flat, dO_flat = undo_output_rope_for_backward(ctx.out_rope, out_flat, dO_flat)
         nvtx_range_push("dsv4_cp_sparse_attention_backward")
         dq, dkv, d_sink = _csa_sparse_attention_backward(
             query,
@@ -679,7 +952,8 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
             None,
             None,
             None,
-        )
+            None,
+        )[: ctx.num_forward_inputs]
 
 
 def indexer_topk(

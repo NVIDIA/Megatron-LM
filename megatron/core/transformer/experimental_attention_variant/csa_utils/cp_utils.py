@@ -7,11 +7,21 @@ from typing import Optional, Tuple
 import torch
 import torch.distributed as dist
 
+from megatron.core.env_flags import env_flag
 from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
 from megatron.core.models.common.embeddings.rope_utils import _apply_rotary_pos_emb_bshd
 
 from . import packed_layout
 from .packed_sparse_attention import indexer_topk
+from .thd_utils import metadata_checks_enabled
+
+# MCORE_DSV4_CP_HALO_ASYNC (read once at import; off by default): DSv4 attention joins its CP
+# left-boundary (halo) exchange where the KV projection first reads the halo, instead of right
+# after launching it, so that the Q projections overlap the forward SendRecv; the gradient
+# exchange starts as soon as the halo's gradient is complete and overlaps the Q projections'
+# backward. The SendRecv runs on the CP communicator's NCCL stream either way; only the join
+# (an event wait) moves. See exchange_cp_boundary_hidden(async_op=True).
+HALO_ASYNC = env_flag("MCORE_DSV4_CP_HALO_ASYNC", False)
 
 
 def _thd_cp_position_ids(
@@ -42,8 +52,14 @@ def apply_thd_cp_local_rope_fused(
     cu_seqlens_padded: torch.Tensor,
     global_start: int,
     inverse: bool = False,
+    position_ids: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Apply fused non-interleaved RoPE to local THD CP rows."""
+    """Apply fused non-interleaved RoPE to local THD CP rows.
+
+    ``position_ids``: the rows' positions if the caller already has them, equal to
+    ``_thd_cp_position_ids(cu_seqlens_padded, global_start, x.shape[0])``, which is computed
+    otherwise (MCORE_DSV4_CP_SHARED_ROPE_POSITIONS shares them between layers).
+    """
     squeezed_batch = x.ndim == 4 and x.shape[1] == 1
     squeezed_head = x.ndim == 2
     rope_input = x.squeeze(1) if squeezed_batch else x
@@ -51,6 +67,8 @@ def apply_thd_cp_local_rope_fused(
     if inverse:
         # The fused kernel is in-place, but sparse-attention backward needs its original output.
         rope_input = rope_input.clone()
+    if position_ids is None:
+        position_ids = _thd_cp_position_ids(cu_seqlens_padded, global_start, x.shape[0])
     output = fused_mla_rope_inplace(
         rope_input,
         cos,
@@ -60,7 +78,7 @@ def apply_thd_cp_local_rope_fused(
         cu_seqlens_q=cu_seqlens_padded,
         inverse=inverse,
         remove_interleaving=True,
-        position_ids=_thd_cp_position_ids(cu_seqlens_padded, global_start, x.shape[0]),
+        position_ids=position_ids,
     )
     if squeezed_batch:
         return output.unsqueeze(1)
@@ -105,12 +123,41 @@ def apply_thd_cp_local_rope_unfused(
     return output
 
 
+def _receive_buffer(
+    tensor: torch.Tensor, d_window: int, recv: Optional[torch.Tensor]
+) -> torch.Tensor:
+    """The tensor the left boundary is received into: ``recv`` if the caller provides one
+    (MCORE_DSV4_CP_HALO_KV_BUFFER: rows of the KV projection's input buffer, already zero on
+    CP rank 0, which receives nothing), else a new zero tensor."""
+    shape = (d_window,) + tuple(tensor.shape[1:])
+    if recv is None:
+        return tensor.new_zeros(shape)
+    if (
+        tuple(recv.shape) != shape
+        or recv.dtype != tensor.dtype
+        or recv.device != tensor.device
+        or not recv.is_contiguous()
+    ):
+        raise ValueError(
+            f"DSv4 CP boundary receive buffer must be a contiguous {shape} {tensor.dtype} "
+            f"tensor on {tensor.device}, got {tuple(recv.shape)} {recv.dtype} on {recv.device}"
+        )
+    return recv
+
+
 class _LeftBoundaryExchange(torch.autograd.Function):
     """Exchange fixed left-boundary windows and scatter gradients back to senders."""
 
     @staticmethod
-    def forward(ctx, tensor: torch.Tensor, d_window: int, cp_group: torch.distributed.ProcessGroup):
-        """Receive fixed left-boundary hidden rows needed by this CP rank."""
+    def forward(
+        ctx,
+        tensor: torch.Tensor,
+        d_window: int,
+        cp_group: torch.distributed.ProcessGroup,
+        recv: Optional[torch.Tensor] = None,
+    ):
+        """Receive fixed left-boundary hidden rows needed by this CP rank (into ``recv``, if
+        given; see _receive_buffer)."""
         cp_size = cp_group.size()
         cp_rank = cp_group.rank()
         ctx.cp_group = cp_group
@@ -121,7 +168,7 @@ class _LeftBoundaryExchange(torch.autograd.Function):
                 "DSv4 CP boundary exchange requires local rows >= D_window: "
                 f"local_rows={tensor.shape[0]}, D_window={d_window}."
             )
-        boundary = tensor.new_zeros((d_window,) + tuple(tensor.shape[1:]))
+        boundary = _receive_buffer(tensor, d_window, recv)
 
         ops = []
         if cp_rank > 0:
@@ -169,7 +216,166 @@ class _LeftBoundaryExchange(torch.autograd.Function):
             req.wait()
         if cp_rank + 1 < cp_size:
             grad_input[-d_window:] = recv_grad
+        return grad_input, None, None, None
+
+
+class _AsyncBoundaryState:
+    """The in-flight SendRecv of one asynchronous boundary exchange, shared by its two nodes.
+
+    ``launch`` starts a batched SendRecv on the CP communicator's NCCL stream without waiting;
+    ``wait`` makes the current stream wait for it (an event wait: no host synchronization, so
+    it is capturable in CUDA graphs) and releases the tensors kept alive for it.
+    """
+
+    def __init__(self, cp_group: torch.distributed.ProcessGroup, d_window: int, input_shape):
+        self.cp_group = cp_group
+        self.d_window = d_window
+        self.input_shape = input_shape
+        self._works = None
+        self._tensors = ()
+
+    def launch(self, ops, tensors):
+        """Start ``ops`` (the same P2P ops, in the same order, as _LeftBoundaryExchange)."""
+        if self._works is not None:
+            raise RuntimeError("DSv4 CP halo exchange launched again before its wait")
+        self._works = dist.batch_isend_irecv(ops) if ops else []
+        self._tensors = tensors
+
+    def wait(self):
+        """Join the in-flight exchange into the current stream; a no-op when none is in flight."""
+        works, self._works, self._tensors = self._works, None, ()
+        for work in works or []:
+            work.wait()
+
+
+class _AsyncLeftBoundaryStart(torch.autograd.Function):
+    """_LeftBoundaryExchange split in two: this node launches, _AsyncLeftBoundaryWait joins.
+
+    Forward starts the exchange and returns the receive buffer, which holds the boundary rows
+    only after _AsyncLeftBoundaryWait. Backward joins the gradient exchange that
+    _AsyncLeftBoundaryWait.backward started and scatters the received rows into a zero gradient
+    of the full input, as _LeftBoundaryExchange.backward does.
+    """
+
+    @staticmethod
+    def forward(
+        ctx, tensor: torch.Tensor, state: _AsyncBoundaryState, recv: Optional[torch.Tensor] = None
+    ):
+        """Launch the receive of this rank's left boundary (into ``recv``, if given; see
+        _receive_buffer) and the send of its tail rows."""
+        cp_group = state.cp_group
+        cp_size = cp_group.size()
+        cp_rank = cp_group.rank()
+        d_window = state.d_window
+        ctx.state = state
+        if cp_size > 1 and tensor.shape[0] < d_window:
+            raise RuntimeError(
+                "DSv4 CP boundary exchange requires local rows >= D_window: "
+                f"local_rows={tensor.shape[0]}, D_window={d_window}."
+            )
+        boundary = _receive_buffer(tensor, d_window, recv)
+
+        ops = []
+        send_tail = None
+        if cp_rank > 0:
+            ops.append(
+                dist.P2POp(
+                    dist.irecv, boundary, dist.get_global_rank(cp_group, cp_rank - 1), cp_group
+                )
+            )
+        if cp_rank + 1 < cp_size:
+            send_tail = tensor[-d_window:].contiguous()
+            ops.append(
+                dist.P2POp(
+                    dist.isend, send_tail, dist.get_global_rank(cp_group, cp_rank + 1), cp_group
+                )
+            )
+        state.launch(ops, (boundary, send_tail))
+        return boundary
+
+    @staticmethod
+    def backward(ctx, grad_received: torch.Tensor):
+        """Join the gradient exchange; ``grad_received`` holds the right neighbour's rows."""
+        state = ctx.state
+        state.wait()
+        cp_group = state.cp_group
+        grad_input = grad_received.new_zeros(state.input_shape)
+        if cp_group.rank() + 1 < cp_group.size():
+            grad_input[-state.d_window :] = grad_received
         return grad_input, None, None
+
+
+class _AsyncLeftBoundaryWait(torch.autograd.Function):
+    """Join the exchange that _AsyncLeftBoundaryStart launched; start its gradient exchange.
+
+    Every reader of the boundary rows must read this node's output, so that its backward runs
+    once all of them have added their gradients. It then sends the gradient to the left
+    neighbour and receives the right neighbour's without waiting, and returns the receive
+    buffer as _AsyncLeftBoundaryStart's incoming gradient: autograd runs this node, created
+    after the work that overlapped the forward exchange, before that work's backward, which
+    then overlaps the gradient exchange up to _AsyncLeftBoundaryStart.backward.
+    """
+
+    @staticmethod
+    def forward(ctx, boundary: torch.Tensor, state: _AsyncBoundaryState):
+        """Make the current stream wait for the boundary rows."""
+        state.wait()
+        ctx.state = state
+        return boundary
+
+    @staticmethod
+    def backward(ctx, grad_boundary: torch.Tensor):
+        """Launch the gradient exchange of _LeftBoundaryExchange.backward, in the same order."""
+        state = ctx.state
+        cp_group = state.cp_group
+        cp_size = cp_group.size()
+        cp_rank = cp_group.rank()
+
+        ops = []
+        send_grad = recv_grad = None
+        if cp_rank > 0:
+            send_grad = grad_boundary.contiguous()
+            ops.append(
+                dist.P2POp(
+                    dist.isend, send_grad, dist.get_global_rank(cp_group, cp_rank - 1), cp_group
+                )
+            )
+        if cp_rank + 1 < cp_size:
+            recv_grad = grad_boundary.new_empty(grad_boundary.shape)
+            ops.append(
+                dist.P2POp(
+                    dist.irecv, recv_grad, dist.get_global_rank(cp_group, cp_rank + 1), cp_group
+                )
+            )
+        state.launch(ops, (send_grad, recv_grad))
+        # The last rank receives nothing; _AsyncLeftBoundaryStart.backward does not read the
+        # gradient it gets then.
+        return (grad_boundary if recv_grad is None else recv_grad), None
+
+
+class PendingCPBoundary:
+    """A CP left-boundary exchange in flight (``exchange_cp_boundary_hidden(async_op=True)``).
+
+    ``wait()`` joins the exchange into the current stream (an event wait, capturable in CUDA
+    graphs) and returns the boundary rows, shaped as the blocking exchange returns them. The
+    first call adds the autograd node whose backward starts the gradient exchange; later calls
+    return the same tensor. Every reader of the rows must use ``wait()``'s result: the gradient
+    exchange starts once all of them have produced their gradients.
+    """
+
+    def __init__(self, pending: torch.Tensor, state: _AsyncBoundaryState, shape):
+        self._pending = pending
+        self._state = state
+        self._shape = shape
+        self._boundary = None
+
+    def wait(self) -> torch.Tensor:
+        """Return the joined boundary rows."""
+        if self._boundary is None:
+            boundary = _AsyncLeftBoundaryWait.apply(self._pending, self._state)
+            self._boundary = boundary.reshape(self._shape)
+            self._pending = None
+        return self._boundary
 
 
 def exchange_cp_boundary_hidden(
@@ -177,13 +383,29 @@ def exchange_cp_boundary_hidden(
     compress_ratio: int,
     csa_window_size: int,
     cp_group: torch.distributed.ProcessGroup,
-) -> torch.Tensor:
-    """Exchange hidden-state rows immediately left of this rank's token block."""
+    async_op: bool = False,
+    recv: Optional[torch.Tensor] = None,
+) -> torch.Tensor | PendingCPBoundary:
+    """Exchange hidden-state rows immediately left of this rank's token block.
+
+    With ``async_op`` (MCORE_DSV4_CP_HALO_ASYNC), return a PendingCPBoundary instead of
+    waiting: the caller joins it where it first reads the rows, and the gradient exchange
+    overlaps the backward of the work done in between. The same SendRecvs carry the same
+    rows either way. ``recv`` (MCORE_DSV4_CP_HALO_KV_BUFFER): a contiguous tensor of the
+    returned shape to receive the rows into, which must hold zeros on CP rank 0; the returned
+    rows then share its storage.
+    """
     d_comp = 8 if compress_ratio == 4 else compress_ratio if compress_ratio > 1 else 0
     d_window = max(int(csa_window_size), d_comp)
     hidden_flat = hidden_states.view(hidden_states.shape[0], -1)
-    boundary_hidden = _LeftBoundaryExchange.apply(hidden_flat, d_window, cp_group)
-    return boundary_hidden.reshape((d_window,) + tuple(hidden_states.shape[1:]))
+    shape = (d_window,) + tuple(hidden_states.shape[1:])
+    recv_flat = None if recv is None else recv.view(d_window, -1)
+    if async_op:
+        state = _AsyncBoundaryState(cp_group, d_window, hidden_flat.shape)
+        pending = _AsyncLeftBoundaryStart.apply(hidden_flat, state, recv_flat)
+        return PendingCPBoundary(pending, state, shape)
+    boundary_hidden = _LeftBoundaryExchange.apply(hidden_flat, d_window, cp_group, recv_flat)
+    return boundary_hidden.reshape(shape)
 
 
 def get_cp_compressor_capacity(local_rows: int, ratio: int) -> int:
@@ -365,13 +587,14 @@ def validate_packed_inputs(packed_seq_params, config, cp_group):
                 "Packed DSv4 cumulative lengths must be matching int32 tensors on one device."
             )
 
-    if q.data_ptr() != kv.data_ptr():
+    # Device-side value checks are opt-in (MCORE_CSA2_DEVICE_CHECKS, see thd_utils).
+    if metadata_checks_enabled(q.device) and q.data_ptr() != kv.data_ptr():
         torch._assert_async((q == kv).all(), "DSv4 packed CSA supports self attention only.")
     padded_q = packed_seq_params.cu_seqlens_q_padded
     padded_kv = packed_seq_params.cu_seqlens_kv_padded
     physical_q = q if padded_q is None else padded_q
     physical_kv = kv if padded_kv is None else padded_kv
-    if physical_q.data_ptr() != physical_kv.data_ptr():
+    if metadata_checks_enabled(q.device) and physical_q.data_ptr() != physical_kv.data_ptr():
         torch._assert_async(
             (physical_q == physical_kv).all(),
             "Packed CSA requires matching physical Q/KV document boundaries.",

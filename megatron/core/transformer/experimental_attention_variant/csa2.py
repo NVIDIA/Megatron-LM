@@ -12,19 +12,25 @@ no activation state or inference caches.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
+from megatron.core.component_nvtx import component
+from megatron.core.env_flags import env_flag
 from megatron.core.fp8_utils import get_fp8_disabled_context
 from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
 from megatron.core.ops._backends import require
+from megatron.core.ops.attention.csa.compressor_projection import compact_cp_projection
+from megatron.core.ops.attention.csa.cudnn_pooling import get_cudnn_r2_pool
+from megatron.core.ops.attention.csa.output_rope import OutputRopeParams
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.mappings import async_gather_from_sequence_parallel_region
+from megatron.core.transformer.attention import QKVLayout
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.experimental_attention_variant.csa import (
     CompressedSparseAttentionSubmodules,
@@ -36,6 +42,7 @@ from megatron.core.transformer.experimental_attention_variant.csa import (
 )
 from megatron.core.transformer.experimental_attention_variant.csa_utils import (
     cp_utils,
+    csa2_kv_gather,
     packed_layout,
 )
 from megatron.core.transformer.experimental_attention_variant.dsa import (
@@ -51,37 +58,111 @@ from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.utils import get_pg_size
 
+from .csa_utils import csa2_early_compressor
 from .csa_utils.csa2_candidates import (
     CSA2CandidateBlocks,
     candidate_blocks_from_scores,
     fused_candidate_blocks,
 )
-from .csa_utils.csa2_context_parallel import (
-    CSA2CPCompressionLayout,
-    build_csa2_cp_compression_layout,
-)
+from .csa_utils.csa2_context_parallel import CSA2CPCompressionLayout
 from .csa_utils.csa2_indexer import (
     CSA2IndexerInputs,
     fused_candidate_topk,
+    fused_compact_topk,
     fused_csa2_indexer_loss,
     fused_csa2_indexer_sparse_attn,
-    fused_mxfp8_topk,
     prepare_csa2_indexer_inputs,
+)
+from .csa_utils.csa2_shared_layouts import (
+    SHARED_CP_LAYOUT,
+    shared_compression_layout,
+    shared_cp_compression_layout,
+    shared_projection_maps,
+)
+from .csa_utils.csa2_shared_state import (
+    CSA2SharedStatePlan,
+    gather_shared_state,
+    scatter_shared_state,
 )
 from .csa_utils.fused_sparse_attention import (
     _compact_flat_topk_idxs,
     build_flat_topk_idxs,
     csa_sparse_attn,
 )
+from .csa_utils.packed_sparse_attention import SparseIndexMetadata
 from .csa_utils.packed_sparse_attention import csa_sparse_attn as packed_csa_sparse_attn
 from .csa_utils.packed_sparse_attention import get_flash_mla_topk_alignment
 from .csa_utils.thd_utils import (
+    COPY_KERNELS,
+    FUSED_GROUP_MASKS,
+    FUSED_PAD_MASK,
+    SPARSE_PAD_ZERO,
     CSA2THDCompressionLayout,
     CSA2THDLayout,
     build_csa2_thd_layout,
+    copy_into_,
     get_thd_token_metadata,
     get_window_topk_idxs_thd,
+    mask_group_rows,
+    mask_padding_rows,
+    padding_rows,
+    zero_padding_rows_,
 )
+
+# MCORE_CSA2_REUSE_INDICES=1 (opt-in; read once at import) computes the attention metadata that
+# several layers share once instead of in every layer; every output and gradient stays
+# bit-identical. Each consumer of an index source (its Full/Reindex owner and the Reuse layers
+# after it) receives the source's compact attention indices, lengths and THD padding mask and,
+# built by the first consumer that needs them, the indices padded and clamped for the kernels,
+# the backward's lengths and the padding-row list (packed_sparse_attention.SparseIndexMetadata),
+# so the Reuse layers no longer compact the already compact indices again (cuDNN compactify)
+# nor rebuild the padding-row list, whose cumsum/scatter/argmax chain includes a
+# torch._assert_async. forward() also builds the padding-row list of the packed layout once per
+# CSA2State, for zeroing the query and key padding rows of every layer.
+REUSE_INDICES = env_flag("MCORE_CSA2_REUSE_INDICES", False)
+# MCORE_CSA2_SHARED_KV=1 (opt-in; read once at import) gives the layers that attend to the same
+# shared global KV one KV buffer, [local rows; global rows], instead of concatenating local and
+# global KV in every layer's forward and again in its backward. The first consumer writes the
+# global KV into the tail once per KV source; every forward and backward then copies only its
+# own local KV (a few MiB) into the head before its kernel (packed_sparse_attention.
+# CSASharedKVSparseAttnFunc). The kernels read the same values and the gradient splits as the
+# concatenation's, so results stay bit-identical. Costs one buffer of the global KV's size per
+# KV source while its consumers' backward is outstanding (CSA2State.shared_kv_buffer).
+SHARED_KV = env_flag("MCORE_CSA2_SHARED_KV", False)
+
+
+@component("pad_mask")
+def _zero_padding_rows(invalid: torch.Tensor, *tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """Zero THD padding rows out of place (``invalid`` broadcasts over each tensor)."""
+    return tuple(t.masked_fill(invalid, 0) for t in tensors)
+
+
+@component("pad_mask")
+def _mask_padding_rows(
+    valid_rows: torch.Tensor, *tensors: torch.Tensor
+) -> tuple[torch.Tensor, ...]:
+    """:func:`_zero_padding_rows` of ``~valid_rows`` (flags of dim 0) with one kernel per tensor
+    and direction (MCORE_CSA2_FUSED_PAD_MASK); the same bits."""
+    return tuple(mask_padding_rows(t, valid_rows) for t in tensors)
+
+
+@component("pad_mask")
+def _zero_padding_rows_inplace(
+    valid_rows: torch.Tensor,
+    *tensors: torch.Tensor,
+    rows: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, ...]:
+    """Zero THD padding rows (``valid_rows`` flags dim 0).
+
+    With MCORE_CSA2_SPARSE_PAD_ZERO (the default) and contiguous tensors, only those rows
+    are written, in place; otherwise each tensor is masked out of place. ``rows`` is the
+    padding-row list of ``~valid_rows`` if it was already built (CSA2State.token_padding_rows).
+    """
+    if SPARSE_PAD_ZERO and all(t.is_contiguous() for t in tensors):
+        if rows is not None:
+            return zero_padding_rows_(None, *tensors, rows=rows)
+        return zero_padding_rows_(~valid_rows, *tensors)
+    return tuple(t.masked_fill(~valid_rows.view(-1, *[1] * (t.ndim - 1)), 0) for t in tensors)
 
 
 @dataclass
@@ -96,7 +177,8 @@ class CSA2State:
     so every consumer contributes to its Full owner's gradient. Create a fresh state for each
     forward, including when another microbatch's backward is still outstanding.
     Under CP, queries and selections stay local while canonical shared K spans
-    all ranks; its gather edge receives every local consumer's gradient.
+    all ranks. An optional local-consumer plan keeps K partitioned outside its
+    use interval; the consumer's gather edge receives every local gradient.
 
     The fused path packs global/indexer K once per Full owner. ``fused_indices``
     contains compact physical addresses for batch-major local+global KV, with
@@ -134,6 +216,19 @@ class CSA2State:
     # capture. A zero gradient on an unused hidden output must not inject aux loss.
     defer_indexer_loss: bool = False
     indexer_loss: torch.Tensor | None = None
+    # Static local-consumer layout; tensor boundaries can carry CP shards. These
+    # host flags describe representation, never data-dependent routing or grads.
+    shared_state_plan: CSA2SharedStatePlan | None = None
+    shared_state_sharded_fields: frozenset[str] = frozenset()
+    # Built on first use and shared by later layers of this forward (see index_metadata,
+    # shared_kv_buffer and token_padding_rows); each is rebuilt when its source changes.
+    # They belong to this state object: V41StateCodec.restore creates a fresh state at graph,
+    # pipeline and recompute boundaries, whose layers rebuild them.
+    fused_index_metadata: SparseIndexMetadata | None = None
+    fused_kv_owner: int | None = None
+    fused_kv_buffer: torch.Tensor | None = None
+    fused_kv_buffer_source: torch.Tensor | None = None
+    token_pad_rows: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def attention_kwargs(self, layer_number: int | None = None) -> dict[str, Any]:
         """Supply state only to this component's declared attention consumers."""
@@ -147,15 +242,118 @@ class CSA2State:
         return tuple(tensor for tensor in (self.global_kv, self.indexer_k) if tensor is not None)
 
     def prepare_fused_kv(self) -> None:
-        """Pack canonical shared K once per owner or pipeline receiver, retaining its graph."""
-        if self.global_kv is not None and self.global_kv_flat is None:
+        """Pack materialized shared K for attention, retaining its autograd graph."""
+        if (
+            self.global_kv is not None
+            and self.global_kv_flat is None
+            and 'global_kv' not in self.shared_state_sharded_fields
+        ):
             self.global_kv_flat = (
                 self.global_kv.transpose(0, 1).reshape(-1, self.global_kv.shape[-1]).contiguous()
             )
-        if self.indexer_k is not None and self.indexer_k_flat is None:
+        if (
+            self.indexer_k is not None
+            and self.indexer_k_flat is None
+            and 'indexer_k' not in self.shared_state_sharded_fields
+        ):
             self.indexer_k_flat = (
                 self.indexer_k.transpose(0, 1).reshape(-1, self.indexer_k.shape[-1]).contiguous()
             )
+
+    def prepare_shared_tensors(self, layer_idx, cp_group) -> None:
+        """Restore only this layer's first local KV/K uses, inside attention capture.
+
+        The full tensor remains a graph-connected boundary value until its last
+        local consumer. Reuse layers never materialize a forwarded indexer K.
+        """
+        plan = self.shared_state_plan
+        if plan is None or not plan.enabled:
+            return
+        for key in ('global_kv', 'indexer_k'):
+            if not plan.needs_gather(key, layer_idx):
+                continue
+            tensor = getattr(self, key)
+            if tensor is None:
+                continue  # The attention ownership check reports missing fields.
+            if key not in self.shared_state_sharded_fields:
+                raise ValueError(f'CSA2 first consumer expected a CP shard for {key}')
+            if self.compressed_layout is None:
+                raise ValueError('CSA2 CP shared state requires a packed compressed layout')
+            full_shape = (self.compressed_layout.capacity, *tensor.shape[1:])
+            setattr(self, key, gather_shared_state(tensor, full_shape, cp_group))
+            setattr(self, f'{key}_flat', None)
+            self.shared_state_sharded_fields = self.shared_state_sharded_fields - {key}
+
+    def finish_shared_tensors(self, layer_idx, cp_group) -> None:
+        """Export shards after attention and indexer loss finish reading full keys."""
+        plan = self.shared_state_plan
+        if plan is None or not plan.enabled:
+            return
+        for key in ('global_kv', 'indexer_k'):
+            if not plan.needs_scatter(key, layer_idx):
+                continue
+            setattr(self, key, scatter_shared_state(getattr(self, key), cp_group))
+            setattr(self, f'{key}_flat', None)
+            self.shared_state_sharded_fields = self.shared_state_sharded_fields | {key}
+            if key == 'global_kv':
+                # MCORE_CSA2_SHARED_KV: this was the full KV's last local consumer. Drop the
+                # state's buffer over it (the consumers' attention keeps what its backward reads)
+                # so that the state carries only the shard from here on.
+                self.fused_kv_buffer = self.fused_kv_buffer_source = None
+
+    def index_metadata(self) -> SparseIndexMetadata:
+        """The current index source's compact attention indices, with the tensors the attention
+        Functions derive from them, shared by all its consumers (MCORE_CSA2_REUSE_INDICES)."""
+        metadata = self.fused_index_metadata
+        if (
+            metadata is None
+            or metadata.indices is not self.fused_indices
+            or metadata.topk_length is not self.fused_topk_length
+            or metadata.q_padding_mask is not self.fused_q_padding_mask
+        ):
+            metadata = SparseIndexMetadata(
+                self.fused_indices, self.fused_topk_length, self.fused_q_padding_mask
+            )
+            self.fused_index_metadata = metadata
+        return metadata
+
+    def shared_kv_buffer(self, local: torch.Tensor) -> torch.Tensor | None:
+        """KV buffer ``[local rows; global rows]`` of the current KV source (MCORE_CSA2_SHARED_KV).
+
+        Its tail holds ``global_kv_flat``, copied once per KV source (and local row count) by the
+        first consumer; each consumer's attention Function writes its own local KV into the head.
+        Returns None, and the caller concatenates as before, when the KV source did not run in
+        this state (a state restored at a graph or recompute boundary, which later layers do not
+        share, so a buffer would only add a copy of the global KV per layer), or when ``local``
+        cannot share a buffer with the global KV (where torch.cat would promote or reject it).
+        """
+        flat = self.global_kv_flat
+        if (
+            self.fused_kv_owner is None
+            or self.fused_kv_owner != self.kv_source_layer
+            or local.ndim != 2
+            or flat.ndim != 2
+            or local.shape[1] != flat.shape[1]
+            or local.dtype != flat.dtype
+            or local.device != flat.device
+        ):
+            return None
+        rows = local.shape[0] + flat.shape[0]
+        buffer = self.fused_kv_buffer
+        if buffer is None or self.fused_kv_buffer_source is not flat or buffer.shape[0] != rows:
+            buffer = flat.new_empty((rows, flat.shape[1]))
+            # MCORE_CSA2_COPY_KERNELS: a copy kernel instead of a memcpy node.
+            copy_into_(buffer[local.shape[0] :], flat.detach())
+            self.fused_kv_buffer, self.fused_kv_buffer_source = buffer, flat
+        return buffer
+
+    def token_padding_rows(self, layout: CSA2THDLayout) -> tuple[torch.Tensor, torch.Tensor]:
+        """Padding-row list of this forward's packed layout, built by the first layer that asks
+        (MCORE_CSA2_REUSE_INDICES). All layers of one forward share the layout's values
+        (validate_forward rejects a state reused across forwards or layouts)."""
+        if self.token_pad_rows is None:
+            self.token_pad_rows = padding_rows(~layout.valid_tokens)
+        return self.token_pad_rows
 
     def validate_forward(
         self, layer_idx: int, query: torch.Tensor, *, thd_layout: CSA2THDLayout | None = None
@@ -248,6 +446,9 @@ def apply_csa2_thd_rope(x, rotary_pos_emb, config, layout, cp_group, *, rotary_d
             mscale=1.0,
         )
         output = torch.cat((content, rotary), -1)
+    if FUSED_GROUP_MASKS:
+        # One MaskRows kernel each way instead of masked_fill's memcpy node and pass.
+        return mask_group_rows(output, valid)
     return output.masked_fill(~valid.reshape(-1, *([1] * (x.ndim - 1))), 0)
 
 
@@ -316,6 +517,22 @@ def select_candidate_blocks_thd(
     )
 
 
+def _weight_requires_single_cp_projection(weight: nn.Parameter) -> bool:
+    """Detect wgrad overwrite contracts before FSDP's first pre-forward hook."""
+    if getattr(weight, "overwrite_main_grad", False):
+        return True
+    fsdp = getattr(weight, "_megatron_fsdp_model", None)
+    if fsdp is None:
+        return False
+    strategy = getattr(fsdp, "data_parallel_sharding_strategy", "no_shard")
+    if strategy == "no_shard":
+        return False
+    return getattr(fsdp, "enable_fine_grained_param_gather_hook", False) or strategy in (
+        "optim",
+        "optim_grads",
+    )
+
+
 class CSA2Compressor(MegatronModule):
     """Produce pre-RoPE global latents from complete, non-overlapping token groups."""
 
@@ -332,6 +549,9 @@ class CSA2Compressor(MegatronModule):
         self.compress_ratio = compress_ratio
         self.tp_group = pg_collection.tp
         self.use_fused_compressor = use_fused_dsa_kernels(config)
+        self._fused_r2_pool = (
+            get_cudnn_r2_pool() if compress_ratio == 2 and self.use_fused_compressor else None
+        )
         linear_kwargs = dict(
             config=config,
             init_method=config.init_method,
@@ -358,6 +578,7 @@ class CSA2Compressor(MegatronModule):
             eps=config.attention_latent_norm_epsilon,
         )
 
+    @component("compressor")
     def forward(
         self,
         x: torch.Tensor,
@@ -366,6 +587,7 @@ class CSA2Compressor(MegatronModule):
         thd_layout: CSA2THDLayout | None = None,
         input_is_sanitized: bool = False,
         boundary_hidden: torch.Tensor | None = None,
+        layout_cache: CSA2State | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, CSA2THDCompressionLayout | CSA2CPCompressionLayout]:
         """Compress SBHD input or return THD latents with their physical layout.
 
@@ -378,6 +600,8 @@ class CSA2Compressor(MegatronModule):
         unused tokens, including incomplete groups, are cleared before Linear.
         CP requires ``boundary_hidden`` from DSv4's exchange and returns local
         latents plus a ``CSA2CPCompressionLayout`` describing local/global rows.
+        ``layout_cache``, the forward's CSA2State (MCORE_CSA2_SHARED_CP_LAYOUT), keeps the
+        compression layout and CP projection maps for the forward's later KV sources.
         """
         if packed_seq_params is not None or thd_layout is not None:
             if x.ndim != 3 or x.shape[1] != 1:
@@ -393,10 +617,16 @@ class CSA2Compressor(MegatronModule):
             if thd_layout.cp_size > 1:
                 if boundary_hidden is None:
                     raise ValueError("CSA2 CP compression requires the DSv4 left boundary")
-                return self._forward_thd_cp(x, boundary_hidden, thd_layout)
+                return self._forward_thd_cp(
+                    x,
+                    boundary_hidden,
+                    thd_layout,
+                    input_is_sanitized=input_is_sanitized,
+                    layout_cache=layout_cache,
+                )
             return self._forward_thd(
                 x,
-                thd_layout.for_compression(self.compress_ratio),
+                shared_compression_layout(layout_cache, thd_layout, self.compress_ratio),
                 thd_layout.cu_seqlens_padded,
                 input_is_sanitized=input_is_sanitized,
             )
@@ -409,8 +639,21 @@ class CSA2Compressor(MegatronModule):
             gate = self.linear_wgate(x)[0] if self.linear_wgate is not None else None
         return latent, gate
 
-    @torch.compile
     def _pool_r2(self, latent, gate, dtype, valid_groups=None):
+        if self._fused_r2_pool is not None:
+            if FUSED_GROUP_MASKS and valid_groups is not None:
+                # The pooling inputs' and output's group masks as MaskRows kernels.
+                pooled = self._fused_r2_pool(
+                    latent, gate, dtype, valid_groups, mask_rows=mask_group_rows
+                )
+            else:
+                pooled = self._fused_r2_pool(latent, gate, dtype, valid_groups)
+            if pooled is not None:
+                return pooled
+        return self._pool_r2_native(latent, gate, dtype, valid_groups)
+
+    @torch.compile
+    def _pool_r2_native(self, latent, gate, dtype, valid_groups=None):
         """Pool non-overlapping pairs in FP32, with one final activation cast."""
         shape = (latent.shape[0] // 2, 2, *latent.shape[1:])
         pooled = (latent.float().reshape(shape) * gate.float().reshape(shape).softmax(1)).sum(1)
@@ -447,35 +690,113 @@ class CSA2Compressor(MegatronModule):
             latent = latent * self.norm.weight
         else:
             latent = self.norm(latent)
+        if FUSED_GROUP_MASKS:
+            return mask_group_rows(latent, layout.valid_groups)
         return latent.masked_fill(~layout.valid_groups[:, None, None], 0)
 
-    def _forward_thd_cp(self, x, boundary_hidden, token_layout):
-        """Compress DSv4's compact local/halo groups before any K communication."""
+    def _cp_requires_single_projection(self):
+        """Deferred or overwriting wgrad cannot consume two calls to one Linear."""
+        return self.config.delay_wgrad_compute or any(
+            _weight_requires_single_cp_projection(linear.weight)
+            for linear in (self.linear_wkv, self.linear_wgate)
+            if linear is not None
+        )
+
+    def _forward_thd_cp(
+        self, x, boundary_hidden, token_layout, *, input_is_sanitized=False, layout_cache=None
+    ):
+        """Project original local/halo storage before compacting narrow KV/gate.
+
+        Reuse the caller's sanitized local hidden rather than saving a separate
+        hidden-size compact allocation. Both
+        projections share the source/inverse maps and the small sanitized halo.
+        With a ``layout_cache`` (MCORE_CSA2_SHARED_CP_LAYOUT) the layout and maps are built
+        once per CSA2State and ratio.
+        """
         if boundary_hidden.ndim != x.ndim or boundary_hidden.shape[1:] != x.shape[1:]:
             raise ValueError("CSA2 compressor boundary must match local hidden dimensions")
-        layout = build_csa2_cp_compression_layout(
-            token_layout, self.compress_ratio, boundary_hidden.shape[0]
+        layout = shared_cp_compression_layout(
+            layout_cache, token_layout, self.compress_ratio, boundary_hidden.shape[0]
         )
-        if self.use_fused_compressor and x.is_cuda and x.dtype == torch.bfloat16:
-            inputs, *_ = cp_utils.prepare_cp_compressor_input(
-                x,
-                boundary_hidden,
-                token_layout.cu_seqlens_padded,
-                token_layout.global_start,
-                token_layout.cp_size,
-                self.compress_ratio,
+        if self._cp_requires_single_projection():
+            # FSDP may set overwrite_main_grad only inside Linear's pre-forward
+            # hook; inspect wrapping state above, before splitting the GEMMs.
+            latent = self._forward_thd_cp_single_projection(
+                x, boundary_hidden, token_layout, layout
             )
-            # DSv4 compaction follows physical lengths; remove logical padding
-            # before either Linear so NaN padding cannot affect weight gradients.
+        else:
+            halo_rows = self.compress_ratio
+            sources, inverse = shared_projection_maps(
+                layout_cache,
+                layout.local.source_indices,
+                layout.local.valid_groups,
+                boundary_hidden.shape[0],
+                halo_rows,
+                x.shape[0],
+                inplace=COPY_KERNELS,
+            )
+            local = x
+            if FUSED_GROUP_MASKS:
+                # The same row masks as MaskRows kernels (forward and backward).
+                if not input_is_sanitized:
+                    local = mask_group_rows(local, inverse[halo_rows:] >= 0)
+                halo = mask_group_rows(boundary_hidden[-halo_rows:], inverse[:halo_rows] >= 0)
+            else:
+                if not input_is_sanitized:
+                    # Standalone calls may contain NaN padding. Attention forwards
+                    # pass their already sanitized storage without another copy.
+                    local = local.masked_fill((inverse[halo_rows:] < 0)[:, None, None], 0)
+                halo = boundary_hidden[-halo_rows:].masked_fill(
+                    (inverse[:halo_rows] < 0)[:, None, None], 0
+                )
+            projections = []
+            with get_fp8_disabled_context(self.config):
+                for linear in (self.linear_wkv, self.linear_wgate):
+                    if linear is None:
+                        continue
+                    cache_setting = getattr(linear, "disable_parameter_transpose_cache", None)
+                    if cache_setting is not None:
+                        # TELinear then passes is_first_microbatch=None. Both
+                        # backwards must accumulate, including microbatch one.
+                        linear.disable_parameter_transpose_cache = True
+                    try:
+                        local_projected, _ = linear(local)
+                        halo_projected, _ = linear(halo)
+                    finally:
+                        if cache_setting is not None:
+                            linear.disable_parameter_transpose_cache = cache_setting
+                    projections.append(
+                        compact_cp_projection(local_projected, halo_projected, sources, inverse)
+                    )
+            latent = projections[0]
+            if self.compress_ratio == 2:
+                latent = self._pool_r2(latent, projections[1], x.dtype, layout.local.valid_groups)
+        return self._normalize_thd(latent.to(x.dtype), layout.local), layout
+
+    def _forward_thd_cp_single_projection(self, x, boundary_hidden, token_layout, layout):
+        """Preserve a single wgrad GEMM for delayed/overwrite-only contracts."""
+        inputs, *_ = cp_utils.prepare_cp_compressor_input(
+            x,
+            boundary_hidden,
+            token_layout.cu_seqlens_padded,
+            token_layout.global_start,
+            token_layout.cp_size,
+            self.compress_ratio,
+        )
+        # Physical compaction includes logical padding; clear it before Linear
+        # so a zero output gradient cannot multiply a saved NaN input in wgrad.
+        if FUSED_GROUP_MASKS:
+            inputs = mask_group_rows(
+                inputs, layout.local.valid_groups.repeat_interleave(self.compress_ratio)
+            )
+        else:
             inputs = inputs.masked_fill(
                 ~layout.local.valid_groups.repeat_interleave(self.compress_ratio)[:, None, None], 0
             )
-            latent, gate = self._project(inputs)
-            if self.compress_ratio == 2:
-                latent = self._pool_r2(latent, gate, x.dtype, layout.local.valid_groups)
-        else:
-            latent = self._forward_thd_grouped(torch.cat((boundary_hidden, x)), layout.local)
-        return self._normalize_thd(latent.to(x.dtype), layout.local), layout
+        latent, gate = self._project(inputs)
+        if self.compress_ratio == 2:
+            latent = self._pool_r2(latent, gate, x.dtype, layout.local.valid_groups)
+        return latent
 
     def _forward_thd_projected(self, x, layout, cu_seqlens_padded, *, input_is_sanitized):
         """Project token-order inputs before gathering the smaller KV/gate tensors."""
@@ -496,16 +817,25 @@ class CSA2Compressor(MegatronModule):
                 layout.source_indices.flatten(),
                 layout.valid_groups[:, None].expand(-1, ratio).reshape(-1).int(),
             )
-            inputs = inputs.masked_fill((counts == 0)[:, None, None], 0)
+            if FUSED_GROUP_MASKS:
+                inputs = mask_group_rows(inputs, counts != 0)
+            else:
+                inputs = inputs.masked_fill((counts == 0)[:, None, None], 0)
         latent, gate = self._project(inputs)
         if ratio == 1:
             # r1 physical compressed addresses equal the original token addresses.
+            if FUSED_GROUP_MASKS:
+                return mask_group_rows(latent, layout.valid_groups)
             return latent.masked_fill(~layout.valid_groups[:, None, None], 0)
         # Unsupported frontend/device or deterministic mode: gather only the
         # smaller projections and retain the FP32-intermediate pooling reference.
-        invalid = ~layout.valid_groups[:, None, None, None]
-        latent = latent[layout.source_indices].masked_fill(invalid, 0)
-        gate = gate[layout.source_indices].masked_fill(invalid, 0)
+        if FUSED_GROUP_MASKS:
+            latent = mask_group_rows(latent[layout.source_indices], layout.valid_groups)
+            gate = mask_group_rows(gate[layout.source_indices], layout.valid_groups)
+        else:
+            invalid = ~layout.valid_groups[:, None, None, None]
+            latent = latent[layout.source_indices].masked_fill(invalid, 0)
+            gate = gate[layout.source_indices].masked_fill(invalid, 0)
         shape = (layout.capacity * ratio, 1, latent.shape[-1])
         return self._pool_r2(
             latent.reshape(shape), gate.reshape(shape), x.dtype, layout.valid_groups
@@ -579,6 +909,9 @@ class CSA2Indexer(MegatronModule):
             self.n_heads * self.head_dim,
             **linear_kwargs,
         )
+        self.linear_wq_b.weight.qkv_layout = QKVLayout.from_mla_head_components(
+            self.n_heads, (self.head_dim,)
+        )
         # HF keeps head weights and the new latent-to-key projection in BF16.
         # Q remains inside the enclosing quantization context, as in V4.
         with get_fp8_disabled_context(config, is_init=True):
@@ -591,6 +924,10 @@ class CSA2Indexer(MegatronModule):
                 self.linear_wk = build_module(
                     submodules.linear_wk, config.v_head_dim, self.head_dim, **linear_kwargs
                 )
+            # Full owns the single shared key head; Reindex reuses that parameter.
+            self.linear_wk.weight.qkv_layout = QKVLayout.from_mla_head_components(
+                1, (self.head_dim,)
+            )
             self.k_norm = build_module(
                 submodules.k_norm,
                 config=config,
@@ -598,6 +935,7 @@ class CSA2Indexer(MegatronModule):
                 eps=config.attention_latent_norm_epsilon,
             )
 
+    @component("indexer")
     def project_keys(
         self,
         latent: torch.Tensor,
@@ -617,17 +955,18 @@ class CSA2Indexer(MegatronModule):
                 or latent.device != thd_layout.valid_groups.device
             ):
                 raise ValueError("CSA2 indexer latent must match its THD compression layout.")
-            latent = latent.masked_fill(~thd_layout.valid_groups[:, None, None], 0)
+            if FUSED_GROUP_MASKS:
+                # Also the new tensor that linear_wk saves: the caller rotates the latent in
+                # place afterwards (apply_csa2_thd_rope).
+                latent = mask_group_rows(latent, thd_layout.valid_groups)
+            else:
+                latent = latent.masked_fill(~thd_layout.valid_groups[:, None, None], 0)
         with get_fp8_disabled_context(self.config):
             k, _ = self.linear_wk(latent)
         # An incomplete first compression group produces no key rows.
         k = self.k_norm(k) if k.shape[0] else k * self.k_norm.weight
         key_dtype = k.dtype
-        rotary_dtype = torch.float32 if self.precision == "bf16" else None
-        # Fused RoPE keeps BF16 I/O and promotes arithmetic with FP32 tables.
-        # The unfused PyTorch path still needs FP32 inputs for one final cast.
-        if self.precision == "bf16" and not self.config.apply_rope_fusion:
-            k = k.float()
+        # Match V4's activation-dtype tables independently of scorer precision.
         if thd_layout is not None:
             return apply_csa2_thd_rope(
                 k,
@@ -635,7 +974,6 @@ class CSA2Indexer(MegatronModule):
                 self.config,
                 thd_layout,
                 cp_group if cp_group is not None else self.cp_group,
-                rotary_dtype=rotary_dtype,
             ).to(key_dtype)
         pos_dim = self.config.qk_pos_emb_head_dim
         return _apply_rope(
@@ -648,7 +986,6 @@ class CSA2Indexer(MegatronModule):
             ratio=self.compress_ratio,
             cp_group=self.cp_group,
             inplace=False,
-            rotary_dtype=rotary_dtype,
         ).to(key_dtype)
 
     def _project_inputs(
@@ -673,9 +1010,13 @@ class CSA2Indexer(MegatronModule):
                 raise ValueError("CSA2 indexer compression ratio must match its THD layout.")
             if x.shape[:2] != (thd_layout.total_tokens, 1) or qr.shape[:2] != x.shape[:2]:
                 raise ValueError("CSA2 THD indexer inputs must have shape [total_tokens, 1, dim].")
-            invalid = ~thd_layout.valid_tokens[:, None, None]
-            x = x.masked_fill(invalid, 0)
-            qr = qr.masked_fill(invalid, 0)
+            if FUSED_GROUP_MASKS:
+                x = mask_group_rows(x, thd_layout.valid_tokens)
+                qr = mask_group_rows(qr, thd_layout.valid_tokens)
+            else:
+                invalid = ~thd_layout.valid_tokens[:, None, None]
+                x = x.masked_fill(invalid, 0)
+                qr = qr.masked_fill(invalid, 0)
         elif compressed_layout is not None:
             raise ValueError("CSA2 compressed THD layout requires a token layout.")
         if indexer_k is None:
@@ -689,20 +1030,19 @@ class CSA2Indexer(MegatronModule):
         q, _ = self.linear_wq_b(qr)
         q = q.reshape(*q.shape[:-1], self.n_heads, self.head_dim)
         query_dtype = q.dtype
-        rotary_dtype = torch.float32 if self.precision == "bf16" else None
-        if self.precision == "bf16" and not self.config.apply_rope_fusion:
-            q = q.float()
         if thd_layout is not None:
             if indexer_k.shape[:2] != (compressed_layout.capacity, 1):
                 raise ValueError("CSA2 shared indexer keys must match the THD compression layout.")
-            indexer_k = indexer_k.masked_fill(~compressed_layout.valid_groups[:, None, None], 0)
+            if FUSED_GROUP_MASKS:
+                indexer_k = mask_group_rows(indexer_k, compressed_layout.valid_groups)
+            else:
+                indexer_k = indexer_k.masked_fill(~compressed_layout.valid_groups[:, None, None], 0)
             q = apply_csa2_thd_rope(
                 q,
                 rotary_pos_emb,
                 self.config,
                 thd_layout,
                 cp_group if cp_group is not None else self.cp_group,
-                rotary_dtype=rotary_dtype,
             )
             with get_fp8_disabled_context(self.config):
                 weights, _ = self.linear_weights_proj(x)
@@ -716,7 +1056,6 @@ class CSA2Indexer(MegatronModule):
             config=self.config,
             rotary_seq_len=q.shape[0],
             cp_group=self.cp_group,
-            rotary_dtype=rotary_dtype,
         )
         with get_fp8_disabled_context(self.config):
             weights, _ = self.linear_weights_proj(x)
@@ -812,15 +1151,10 @@ class CSA2Indexer(MegatronModule):
 
     @torch.no_grad()
     def _fused_topk(self, inputs: CSA2IndexerInputs) -> torch.Tensor:
-        """Select physical packed indices with compact MXFP8 or bounded BF16 scoring."""
+        """Select physical packed indices with the shared BF16/MXFP8 compact scorer."""
         if inputs.candidates is not None:
             return fused_candidate_topk(inputs, self.topk, self.precision)
-        if self.precision == "mxfp8":
-            return fused_mxfp8_topk(inputs, self.topk)
-        indices, _ = fused_candidate_blocks(
-            inputs, topk_blocks=0, block_size=1, precision=self.precision, token_topk=self.topk
-        )
-        return indices
+        return fused_compact_topk(inputs, self.topk, self.precision)
 
     @torch.no_grad()
     def _candidate_blocks(
@@ -875,6 +1209,7 @@ class CSA2Indexer(MegatronModule):
             self.config.csa2_candidate_block_size,
         )
 
+    @component("indexer")
     def forward_with_scores(
         self,
         x: torch.Tensor,
@@ -1089,7 +1424,15 @@ class CompressedSparseAttention2(MegatronModule):
         """Publish or consume graph tensors and indices in compressed KV coordinates."""
         thd_layout = state.thd_layout
         cp_group = self.pg_collection.cp if cp_group is None else cp_group
-        if self.is_kv_source:
+        if not self.is_kv_source:
+            state.prepare_shared_tensors(self.layer_idx, cp_group)
+        pending_kv = None
+        early = csa2_early_compressor.take(state, self.layer_idx) if self.is_kv_source else None
+        if early is not None:
+            # MCORE_CSA2_EARLY_COMPRESSOR: the QKV projection ran the compressor and launched the
+            # gathers; join the indexer keys and publish the state as below.
+            pending_kv = early.publish(state, self)
+        elif self.is_kv_source:
             cp_layout = None
             if thd_layout is None:
                 latent = self.compressor(x)
@@ -1103,6 +1446,8 @@ class CompressedSparseAttention2(MegatronModule):
                     thd_layout=thd_layout,
                     input_is_sanitized=True,
                     boundary_hidden=boundary_hidden,
+                    # MCORE_CSA2_SHARED_CP_LAYOUT: layouts and maps built once per state.
+                    **({"layout_cache": state} if SHARED_CP_LAYOUT else {}),
                 )
                 if isinstance(local_layout, CSA2CPCompressionLayout):
                     cp_layout = local_layout
@@ -1131,18 +1476,15 @@ class CompressedSparseAttention2(MegatronModule):
                     # The indexer's linear backward retains this same latent,
                     # including when its input was detached from the compressor.
                     inplace=False,
-                    rotary_dtype=torch.float32,
                 )
             else:
                 state.global_kv = apply_csa2_thd_rope(
-                    latent,
-                    self.rotary_pos_emb,
-                    self.config,
-                    local_layout,
-                    cp_group,
-                    rotary_dtype=torch.float32,
+                    latent, self.rotary_pos_emb, self.config, local_layout, cp_group
                 )
-            if cp_layout is not None:
+            if cp_layout is not None and csa2_kv_gather.defers_kv_gather(self.is_index_source):
+                # MCORE_CSA2_DEFER_KV_GATHER_WAIT: the global KV is joined after the indexer.
+                pending_kv = csa2_kv_gather.gather_shared_k(state, cp_layout, cp_group)
+            elif cp_layout is not None:
                 # One autograd edge per shared tensor: reduce-scatter runs after
                 # all local consumers contribute, including future Reindex/Reuse.
                 indexer_gather = async_gather_from_sequence_parallel_region(
@@ -1154,11 +1496,15 @@ class CompressedSparseAttention2(MegatronModule):
                 state.indexer_k = cp_layout.to_sequence_major(indexer_gather.wait())
                 state.global_kv = cp_layout.to_sequence_major(kv_gather.wait())
             state.kv_source_layer = self.layer_idx
+            # A new Full owner replaces any incoming shards with canonical keys.
+            state.shared_state_sharded_fields = frozenset()
             # Pack shared K once per owner, with graph-connected views/copies.
             # All supervised consumers use the same storage and autograd edge.
             state.global_kv_flat = state.indexer_k_flat = None
             if self.use_fused_kernels:
-                state.prepare_fused_kv()
+                # MCORE_CSA2_SHARED_KV: this owner's consumers may share one KV buffer
+                # (shared_kv_buffer). The packing itself follows below, as for every layer.
+                state.fused_kv_owner = self.layer_idx
             state.global_indices = state.candidates = None
             state.index_source_layer = state.candidate_source_layer = None
         elif (
@@ -1171,6 +1517,9 @@ class CompressedSparseAttention2(MegatronModule):
                 f"{'and indexer K ' if self.is_index_source else ''}from Full layer "
                 f"{self.kv_source_layer} in the same forward's CSA2State."
             )
+
+        if self.use_fused_kernels:
+            state.prepare_fused_kv()
 
         scores = None
         if thd_layout is not None and (
@@ -1222,6 +1571,8 @@ class CompressedSparseAttention2(MegatronModule):
                 f"CSA2 Reuse layer {self.layer_idx} requires indices from layer "
                 f"{self.index_source_layer} in the same forward's CSA2State."
             )
+        if pending_kv is not None:
+            csa2_kv_gather.join_shared_kv(state, pending_kv, pack=self.use_fused_kernels)
         return state.global_kv, state.global_indices, scores if use_indexer_loss else None
 
     def _compute_indexer_loss(
@@ -1397,18 +1748,30 @@ class CompressedSparseAttention2(MegatronModule):
         state.fused_window_size = window_size
         return state.fused_indices
 
-    def _fused_attention(self, query, local, window, global_kv=None, topk=None, state=None):
+    def _fused_attention(
+        self, query, local, window, global_kv=None, topk=None, state=None, out_rope=None
+    ):
         """Use main's sparse kernels and packed backward padding contract."""
         is_thd = query.ndim == 3
         halo = local.shape[0] - query.shape[0] if is_thd else 0
         if global_kv is None and not is_thd:
             indices, lengths = build_flat_topk_idxs(window, batch_size=query.shape[1], compact=True)
             return csa_sparse_attn(
-                query, local, self.attn_sink, indices, self.softmax_scale, topk_length=lengths
+                query,
+                local,
+                self.attn_sink,
+                indices,
+                self.softmax_scale,
+                topk_length=lengths,
+                out_rope=out_rope,
             )
+        metadata = shared_kv = None
         if global_kv is None:
             indices, lengths, padding = self._build_fused_thd_indices(query, None, state, halo=halo)
             kv, parts = local.contiguous(), None
+            if REUSE_INDICES:
+                # Already compact: the attention wrapper need not compact them again.
+                metadata = SparseIndexMetadata(indices, lengths, padding)
         else:
             indices = self._fused_indices(query, window, topk, state, halo=halo)
             lengths, padding = state.fused_topk_length, state.fused_q_padding_mask
@@ -1417,8 +1780,14 @@ class CompressedSparseAttention2(MegatronModule):
                 if is_thd
                 else local.transpose(0, 1).reshape(-1, local.shape[-1]).contiguous()
             )
-            kv = torch.cat((local_flat, state.global_kv_flat))
-            parts = (local_flat[:0], local_flat, state.global_kv_flat)
+            if REUSE_INDICES:
+                metadata = state.index_metadata()
+            buffer = state.shared_kv_buffer(local_flat) if SHARED_KV else None
+            if buffer is None:
+                kv = torch.cat((local_flat, state.global_kv_flat))
+                parts = (local_flat[:0], local_flat, state.global_kv_flat)
+            else:
+                kv, parts, shared_kv = None, None, (buffer, local_flat, state.global_kv_flat)
         output = packed_csa_sparse_attn(
             query.reshape(-1, query.shape[-2], query.shape[-1]),
             kv,
@@ -1428,11 +1797,14 @@ class CompressedSparseAttention2(MegatronModule):
             topk_length=lengths,
             kv_reconstruction_parts=parts,
             q_padding_mask=padding,
+            out_rope=out_rope,
+            index_metadata=metadata,
+            shared_kv=shared_kv,
         )
         return output if is_thd else output.reshape(query.shape[0], query.shape[1], -1)
 
     def _forward_unfused(
-        self, query, local, window, x, qr, state, use_indexer_loss, **shared_kwargs
+        self, query, local, window, x, qr, state, use_indexer_loss, out_rope=None, **shared_kwargs
     ):
         """Native semantic reference, also handling empty packed batches."""
         loss = None
@@ -1447,16 +1819,32 @@ class CompressedSparseAttention2(MegatronModule):
                 )
             kv, indices = self._attention_inputs(local, window, global_kv, topk)
         # Repeated KV positions accumulate their gradients in FP32.
+        is_thd = query.ndim == 3
         output = unfused_compressed_sparse_attn(
-            query, kv.float(), self.attn_sink, indices, self.softmax_scale
+            query.unsqueeze(1) if is_thd else query,
+            kv.float().unsqueeze(1) if is_thd else kv.float(),
+            self.attn_sink,
+            indices.unsqueeze(0) if is_thd else indices,
+            self.softmax_scale,
         )
+        if is_thd:
+            output = output.squeeze(1)
+        if out_rope is not None:
+            # An empty fused batch also reaches this native fallback. Keep its
+            # identity gradient; nonempty fallbacks need differentiable RoPE.
+            flat = output.reshape(-1, query.shape[-2], self.config.v_head_dim)
+            output = out_rope.apply(flat).view_as(output)
         return output, loss
 
-    def _forward_fused_no_indexer(self, query, local, window, state):
+    @component("swa")
+    def _forward_fused_no_indexer(self, query, local, window, state, out_rope=None):
         """Window-only layer: one sparse-attention forward/backward."""
-        return self._fused_attention(query, local, window, state=state), None
+        return self._fused_attention(query, local, window, state=state, out_rope=out_rope), None
 
-    def _forward_fused_indexer_training(self, query, local, window, x, qr, state, **shared_kwargs):
+    @component("csa")
+    def _forward_fused_indexer_training(
+        self, query, local, window, x, qr, state, out_rope=None, **shared_kwargs
+    ):
         """Full/Reindex with supervision: shared selection, joint attention/KL autograd."""
         global_kv, topk, scores = self._shared_global_attention(
             x, qr, state, use_indexer_loss=True, **shared_kwargs
@@ -1487,42 +1875,57 @@ class CompressedSparseAttention2(MegatronModule):
                 attention_indices=indices,
                 attention_topk_length=state.fused_topk_length,
                 q_padding_mask=state.fused_q_padding_mask,
+                out_rope=out_rope,
+                kv_buffer=(
+                    state.shared_kv_buffer(local)
+                    if SHARED_KV and state.thd_layout is not None
+                    else None
+                ),
+                index_metadata=state.index_metadata() if REUSE_INDICES else None,
             )
         # Keep independently selectable native indexer math for diagnosis.
-        output = self._fused_attention(query, local, window, global_kv, topk, state)
+        output = self._fused_attention(query, local, window, global_kv, topk, state, out_rope)
         loss = self._compute_indexer_loss(
             query, local, global_kv, window, topk, scores, thd_layout=state.thd_layout
         )
         return output, loss
 
-    def _forward_fused_indexer_no_loss(self, query, local, window, x, qr, state, **shared_kwargs):
+    @component("csa")
+    def _forward_fused_indexer_no_loss(
+        self, query, local, window, x, qr, state, out_rope=None, **shared_kwargs
+    ):
         """Full/Reindex without auxiliary supervision; selection stays discrete."""
         global_kv, topk, _ = self._shared_global_attention(x, qr, state, **shared_kwargs)
-        return self._fused_attention(query, local, window, global_kv, topk, state), None
+        return self._fused_attention(query, local, window, global_kv, topk, state, out_rope), None
 
-    def _forward_fused_reuse(self, query, local, window, x, qr, state, **shared_kwargs):
+    @component("csa")
+    def _forward_fused_reuse(
+        self, query, local, window, x, qr, state, out_rope=None, **shared_kwargs
+    ):
         """Consume the owner's shared KV/Top-K without indexer projection or loss."""
         global_kv, topk, _ = self._shared_global_attention(x, qr, state, **shared_kwargs)
-        return self._fused_attention(query, local, window, global_kv, topk, state), None
+        return self._fused_attention(query, local, window, global_kv, topk, state, out_rope), None
 
     def _forward_attention(
-        self, query, local, window, x, qr, state, use_indexer_loss, **shared_kwargs
+        self, query, local, window, x, qr, state, use_indexer_loss, out_rope=None, **shared_kwargs
     ):
         """Dispatch the same selection, supervision and attention paths for CP=1 and CP>1."""
         if not self.use_fused_kernels or query.shape[0] == 0:
             return self._forward_unfused(
-                query, local, window, x, qr, state, use_indexer_loss, **shared_kwargs
+                query, local, window, x, qr, state, use_indexer_loss, out_rope, **shared_kwargs
             )
         if not self.compress_ratio:
-            return self._forward_fused_no_indexer(query, local, window, state)
+            return self._forward_fused_no_indexer(query, local, window, state, out_rope)
         if not self.is_index_source:
-            return self._forward_fused_reuse(query, local, window, x, qr, state, **shared_kwargs)
+            return self._forward_fused_reuse(
+                query, local, window, x, qr, state, out_rope, **shared_kwargs
+            )
         if use_indexer_loss:
             return self._forward_fused_indexer_training(
-                query, local, window, x, qr, state, **shared_kwargs
+                query, local, window, x, qr, state, out_rope, **shared_kwargs
             )
         return self._forward_fused_indexer_no_loss(
-            query, local, window, x, qr, state, **shared_kwargs
+            query, local, window, x, qr, state, out_rope, **shared_kwargs
         )
 
     def _forward_thd_cp(
@@ -1536,6 +1939,7 @@ class CompressedSparseAttention2(MegatronModule):
         state: CSA2State,
         cp_group: torch.distributed.ProcessGroup,
         use_indexer_loss: bool,
+        out_rope: OutputRopeParams | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Address halo/local KV, then use the shared Full/Reindex/Reuse training paths."""
         layout = state.thd_layout
@@ -1548,7 +1952,10 @@ class CompressedSparseAttention2(MegatronModule):
         _, _, boundary_valid = get_thd_token_metadata(
             layout.cu_seqlens, layout.cu_seqlens_padded, boundary_rows
         )
-        boundary_kv = boundary_kv.masked_fill(~boundary_valid[:, None, None], 0)
+        if FUSED_PAD_MASK:
+            (boundary_kv,) = _mask_padding_rows(boundary_valid, boundary_kv)
+        else:
+            (boundary_kv,) = _zero_padding_rows(~boundary_valid[:, None, None], boundary_kv)
         local = torch.cat((boundary_kv, key), dim=0).squeeze(1)
         window = None
         if not self.use_fused_kernels or query.shape[0] == 0:
@@ -1578,6 +1985,7 @@ class CompressedSparseAttention2(MegatronModule):
             qr,
             state,
             use_indexer_loss,
+            out_rope=out_rope,
             boundary_hidden=boundary_hidden,
             cp_group=cp_group,
         )
@@ -1596,6 +2004,7 @@ class CompressedSparseAttention2(MegatronModule):
         boundary_kv: torch.Tensor | None = None,
         csa2_state: CSA2State | None = None,
         thd_layout: CSA2THDLayout | None = None,
+        out_rope: OutputRopeParams | None = None,
     ) -> torch.Tensor:
         """Attend jointly to causal window and selected global latents using one softmax.
 
@@ -1612,6 +2021,7 @@ class CompressedSparseAttention2(MegatronModule):
         elif boundary_hidden is not None or boundary_kv is not None:
             raise ValueError("CSA2 boundary tensors require a CP group larger than one")
         is_thd = packed_seq_params is not None
+        token_rows = None
         if is_thd:
             if packed_seq_params.qkv_format != "thd":
                 raise NotImplementedError("CSA2 packed sequences require qkv_format='thd'.")
@@ -1623,6 +2033,16 @@ class CompressedSparseAttention2(MegatronModule):
                 )
             else:
                 thd_layout.validate_compatible(packed_seq_params, query.shape[0], cp_group)
+            if out_rope is not None:
+                # Use query-document positions, including contiguous CP slices
+                # and zero positions for logical padding/unassigned capacity.
+                out_rope = replace(
+                    out_rope,
+                    cu_seqlens_q=thd_layout.cu_seqlens_padded,
+                    position_ids=thd_layout.position_ids,
+                    cp_rank=0,
+                    cp_size=1,
+                )
             # The DSv4 QKV wrapper returns packed qr without its dummy batch axis.
             if qr.ndim == 2:
                 qr = qr.unsqueeze(1)
@@ -1630,11 +2050,26 @@ class CompressedSparseAttention2(MegatronModule):
                 raise ValueError(
                     "CSA2 THD hidden states and query latents must have shape [T, 1, dim]."
                 )
-            invalid = ~thd_layout.valid_tokens[:, None, None]
-            query = query.masked_fill(invalid, 0)
-            key = key.masked_fill(invalid, 0)
-            x = x.masked_fill(invalid, 0)
-            qr = qr.masked_fill(invalid, 0)
+            invalid = None if FUSED_PAD_MASK else ~thd_layout.valid_tokens[:, None, None]
+            if REUSE_INDICES and SPARSE_PAD_ZERO and csa2_state is not None:
+                token_rows = csa2_state.token_padding_rows(thd_layout)
+            # Query and key are the large ones. x and qr also feed the indexer and the
+            # compressor; keep them out of place.
+            query, key = _zero_padding_rows_inplace(
+                thd_layout.valid_tokens, query, key, rows=token_rows
+            )
+            # MCORE_CSA2_EARLY_COMPRESSOR: a KV source's QKV projection masked them already.
+            masked = csa2_early_compressor.masked_inputs(csa2_state, self.layer_idx, x, qr)
+            if masked is not None:
+                x, qr = masked
+            elif not FUSED_PAD_MASK:
+                x, qr = _zero_padding_rows(invalid, x, qr)
+            elif self.compress_ratio and (self.is_kv_source or self.is_index_source):
+                x, qr = _mask_padding_rows(thd_layout.valid_tokens, x, qr)
+            else:
+                # Only the compressor and the indexer of Full and Reindex layers read x and qr
+                # (_shared_global_attention); SWA and Reuse layers need no masked copies.
+                x = qr = None
         elif thd_layout is not None:
             raise ValueError("CSA2 THD layout requires packed sequence metadata.")
         elif query.ndim != 4 or query.shape[0] == 0:
@@ -1664,6 +2099,7 @@ class CompressedSparseAttention2(MegatronModule):
                 csa2_state,
                 cp_group,
                 use_indexer_loss,
+                out_rope=out_rope,
             )
         else:
             if is_thd and self.use_fused_kernels and query.is_cuda and seq_len > 0:
@@ -1690,10 +2126,10 @@ class CompressedSparseAttention2(MegatronModule):
                 )
             local = key.squeeze(-2)
             output, indexer_loss = self._forward_attention(
-                query, local, indices, x, qr, csa2_state, use_indexer_loss
+                query, local, indices, x, qr, csa2_state, use_indexer_loss, out_rope
             )
-        if is_thd:
-            output = output.masked_fill(~thd_layout.valid_tokens[:, None], 0)
+        if is_thd and (out_rope is None or not self.use_fused_kernels or seq_len == 0):
+            (output,) = _zero_padding_rows_inplace(thd_layout.valid_tokens, output, rows=token_rows)
         if indexer_loss is not None:
             # The tracker averages microbatches, so report a token mean in either
             # reduction mode. Backward still receives the raw sum in per-token mode.
@@ -1712,6 +2148,9 @@ class CompressedSparseAttention2(MegatronModule):
                 csa2_state.indexer_loss = indexer_loss
             else:
                 output = DSAIndexerLossAutoScaler.apply(output, indexer_loss)
+        # Keep this after attention and auxiliary-loss construction: both need
+        # canonical keys. The slice and its backward are captured with attention.
+        csa2_state.finish_shared_tensors(self.layer_idx, cp_group)
         csa2_state.last_layer = self.layer_idx
         return output
 

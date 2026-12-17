@@ -19,6 +19,9 @@ from megatron.core.transformer.experimental_attention_variant.csa2 import (
 from megatron.core.transformer.experimental_attention_variant.csa_utils.csa2_candidates import (
     CSA2CandidateBlocks,
 )
+from megatron.core.transformer.experimental_attention_variant.csa_utils.csa2_shared_state import (
+    CSA2SharedStatePlan,
+)
 from megatron.core.transformer.experimental_attention_variant.csa_utils.thd_utils import (
     build_csa2_thd_layout,
     get_thd_compressed_capacity,
@@ -80,14 +83,19 @@ def live_fields(config, boundary):
 
 
 class V41StateCodec:
-    """One V4.1-specific schema shared by checkpoint, graph and PP boundaries.
+    """Describe the execution representation declared by CSA2's local consumers.
 
-    Derived packed layouts and flattened KV are rebuilt at boundaries. Eager layers
-    keep their cached views. Integer selection fields never receive gradients.
+    Packed layouts are rebuilt at boundaries. Eager layers keep their cached views.
+    Pipeline, checkpoint and graph boundaries share one schema; CSA2 performs
+    KV/K materialization and flattened-view preparation inside attention. Integer
+    selection fields never receive gradients.
     """
 
-    def __init__(self, config, shape: BatchShape, cp_group=None):
+    def __init__(self, config, shape: BatchShape, cp_group=None, *, stage_start=0, stage_end=None):
         self.config, self.shape, self.cp_group = config, shape, cp_group
+        self.shared_state_plan = CSA2SharedStatePlan(
+            config, shape.cp_size, stage_start=stage_start, stage_end=stage_end
+        )
         options = getattr(config, 'engram_config', None)
         self.last_token_layer = (
             max((2 * i for i in options.layer_ids), default=-1) if options else -1
@@ -99,6 +107,7 @@ class V41StateCodec:
         fields = []
 
         def add(key, shape, dtype, grad=False):
+            shape = self.shared_state_plan.tensor_shape(key, boundary, shape)
             fields.append(TensorField(key, tuple(shape), dtype, 'contiguous', grad))
 
         if boundary > 0 and c.mhc_single_pass:
@@ -146,6 +155,12 @@ class V41StateCodec:
             add('indexer_loss', (), torch.float32, True)
         return TensorSchema(tuple(fields))
 
+    def _validate_pipeline_cp_group(self):
+        if self.shared_state_plan.enabled and (
+            self.cp_group is None or self.cp_group.size() != self.shape.cp_size
+        ):
+            raise ValueError('Pipeline state sharding requires an explicit matching CP group')
+
     def packed(self, state):
         """Restore packed metadata from explicitly transported prefix tensors."""
         if not self.shape.packed:
@@ -161,10 +176,21 @@ class V41StateCodec:
             cp_group=self.cp_group,
         )
 
-    def restore(self, state, boundary):
-        """Create fresh Python state; original float tensors keep their gradient edges."""
+    def restore(self, state, boundary, *, previous=None):
+        """Create fresh Python state; original float tensors keep their gradient edges.
+
+        ``previous`` is this microbatch's state at an earlier boundary. Packed layouts depend
+        only on the transported prefixes and the compression ratio, so its layouts are reused.
+        """
+        self._validate_pipeline_cp_group()
         c = self.config
         result = CSA2State(attention_layer_ids=frozenset(range(0, c.num_layers, 2)))
+        result.shared_state_plan = self.shared_state_plan
+        result.shared_state_sharded_fields = frozenset(
+            key
+            for key in ('global_kv', 'indexer_k')
+            if self.shared_state_plan.is_sharded(key, boundary)
+        )
         result.defer_indexer_loss = True
         result.global_kv = state.get('global_kv')
         result.indexer_k = state.get('indexer_k')
@@ -180,18 +206,19 @@ class V41StateCodec:
             result.candidate_source_layer = c.csa2_candidate_source_layer
         packed = self.packed(state)
         if packed is not None:
-            result.thd_layout = build_csa2_thd_layout(
-                packed, self.shape.sequence, cp_group=self.cp_group
-            )
+            layout = None if previous is None else previous.thd_layout
+            if layout is None:
+                layout = build_csa2_thd_layout(packed, self.shape.sequence, cp_group=self.cp_group)
+            result.thd_layout = layout
             if prior:
-                result.compressed_layout = result.thd_layout.for_compression(
-                    c.csa_compress_ratios[prior[-1]]
-                )
-        if c.dsa_kernel_backend == 'cudnn':
-            result.prepare_fused_kv()
+                ratio = c.csa_compress_ratios[prior[-1]]
+                compressed = None if previous is None else previous.compressed_layout
+                if compressed is None or compressed.ratio != ratio:
+                    compressed = layout.for_compression(ratio)
+                result.compressed_layout = compressed
         return result, SinglePassMHCState(state.get('mhc')), packed
 
-    def snapshot(self, csa, mhc, state, boundary, *, loss=False):
+    def snapshot(self, csa, mhc, state, boundary, *, loss=False, schema=None):
         """Publish live fields and discard consumed owners without detaching their uses."""
         values = dict(state)
         values.update(
@@ -205,7 +232,7 @@ class V41StateCodec:
             values.update(
                 candidate_ids=csa.candidates.indices, candidate_counts=csa.candidates.lengths
             )
-        schema = self.schema(boundary, loss=loss)
+        schema = self.schema(boundary, loss=loss) if schema is None else schema
         values = {f.key: values[f.key] for f in schema.fields}
         for field in schema.fields:
             if not field.differentiable:
@@ -214,7 +241,7 @@ class V41StateCodec:
         return values
 
     def descriptor(self, boundary):
-        """Prepare a wire schema before any activation has been computed."""
+        """Prepare the shared boundary schema before activations are computed."""
         c, p = self.config, self.shape
         width = c.hidden_size * c.mhc_num_residual_streams
         hidden = TensorField(
@@ -226,7 +253,8 @@ class V41StateCodec:
         return PipelinePayloadSpec(specs, astuple(p), f'v41:{boundary}')
 
     def payload(self, hidden, state, boundary):
-        """Create an owned hidden root while sharing side-field storage with autograd."""
+        """Wrap existing roots without copying or transforming CSA2 state."""
+        self._validate_pipeline_cp_group()
         payload = TensorStatePayload.from_state(
             hidden, state, self.schema(boundary), boundary_id=f'v41:{boundary}'
         )

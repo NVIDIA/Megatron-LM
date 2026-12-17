@@ -9,6 +9,7 @@ Selection is discrete; indexer supervision keeps the original projection graph.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -16,6 +17,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from megatron.core.env_flags import env_flag
 from megatron.core.ops.attention.csa.indexer_quantization import (
     create_indexer_mxfp8_quantization_buffers,
     indexer_mxfp8_thd_scale_capacity,
@@ -25,7 +27,7 @@ from megatron.core.ops.attention.csa.indexer_quantization import (
 )
 
 from . import fused_sparse_attention
-from .thd_utils import CSA2THDCompressionLayout, CSA2THDLayout
+from .thd_utils import COPY_KERNELS, CSA2THDCompressionLayout, CSA2THDLayout
 
 if TYPE_CHECKING:
     from .csa2_indexer import CSA2IndexerInputs
@@ -41,10 +43,42 @@ except ImportError:
     HAVE_TRITON = False
 
 
+def _score_chunk_max_bytes() -> int:
+    """Parse MCORE_CSA2_CANDIDATE_CHUNK_MIB, a positive number of MiB (default 152)."""
+    value = os.environ.get("MCORE_CSA2_CANDIDATE_CHUNK_MIB")
+    if value is None:
+        return 152 * 1024 * 1024
+    try:
+        mib = int(value)
+    except ValueError:
+        mib = 0
+    if mib < 1:
+        raise ValueError(
+            f"Environment variable MCORE_CSA2_CANDIDATE_CHUNK_MIB={value!r} is not a positive "
+            "integer"
+        )
+    return mib * 1024 * 1024
+
+
 # Score tiles are transient, including on the candidate-source layer. The
 # unavoidable output is [queries, topk_blocks], never [queries, global keys].
-_SCORE_CHUNK_MAX_BYTES = 32 * 1024 * 1024
+# MCORE_CSA2_CANDIDATE_CHUNK_MIB sets the per-chunk score budget (default 152 MiB; it was
+# 32 MiB). Rows are scored, ranked and blocked independently, so selections do not depend
+# on it. A dense-scorer launch has only rows * heads / 128 MMA tiles: at 64K keys, 32 MiB
+# chunks hold 128 rows, which occupy 64 (H64) or 32 (H32) SMs.
+_SCORE_CHUNK_MAX_BYTES = _score_chunk_max_bytes()
 _QUERY_CHUNK_SIZE = 2048
+# cuDNN's MXFP8 selection scorers (dense chunks here, compact Top-K in csa2_indexer) take H32
+# indexer heads natively, four query tokens per 128-row MMA tile. MCORE_CSA2_MXFP8_NATIVE_H32=0
+# restores the zero-padding to H64 (two tokens, each with 32 zero heads, per tile). The
+# quantized real heads, their tile products and the head-reduction order are the same on both
+# paths, and their scores and selections compare equal bit for bit.
+_MXFP8_NATIVE_H32 = env_flag("MCORE_CSA2_MXFP8_NATIVE_H32", True)
+
+
+def mxfp8_selection_heads(num_heads: int) -> int:
+    """Return the head count cuDNN MXFP8 selection scores: H32 natively or padded to H64."""
+    return 64 if num_heads == 32 and not _MXFP8_NATIVE_H32 else num_heads
 
 
 @dataclass(frozen=True)
@@ -215,9 +249,17 @@ if HAVE_TRITON:
 
 @torch.no_grad()
 def _select_blocks(
-    scores: Tensor, visible: Tensor, topk_blocks: int, block_size: int
+    scores: Tensor,
+    visible: Tensor,
+    topk_blocks: int,
+    block_size: int,
+    *,
+    out_indices: Tensor | None = None,
+    out_lengths: Tensor | None = None,
 ) -> CSA2CandidateBlocks:
-    """Reduce one score chunk and reuse cuDNN radix selection on its block maxima."""
+    """Reduce one score chunk and reuse cuDNN radix selection on its block maxima.
+
+    ``out_indices`` / ``out_lengths``: see :func:`select_compact_positions`."""
     rows, width = scores.shape
     num_blocks = (width + block_size - 1) // block_size
     topk = min(topk_blocks, num_blocks)
@@ -239,29 +281,59 @@ def _select_blocks(
         32,
         triton.next_power_of_2(block_size),
     )
-    indices, lengths = select_compact_positions(block_scores, block_lengths, topk)
+    if out_indices is None and out_lengths is None:
+        indices, lengths = select_compact_positions(block_scores, block_lengths, topk)
+    else:
+        indices, lengths = select_compact_positions(
+            block_scores, block_lengths, topk, out_indices=out_indices, out_lengths=out_lengths
+        )
     return CSA2CandidateBlocks(indices, lengths, block_size)
 
 
 @torch.no_grad()
 def select_compact_positions(
-    scores: Tensor, valid_lengths: Tensor, topk: int
+    scores: Tensor,
+    valid_lengths: Tensor,
+    topk: int,
+    *,
+    out_indices: Tensor | None = None,
+    out_lengths: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Reuse radix Top-K and compact exact winners with stable boundary ties.
 
     FP32 score rows must be 32-byte aligned; masked positions contain -inf.
     Valid output positions are sorted, followed by -1. Candidate block scores
     may contain +inf to retain the newest block.
+    ``out_indices`` (contiguous int32 [rows, topk]) and ``out_lengths`` (contiguous
+    [rows], ``valid_lengths``' dtype) receive the results in place of new tensors
+    (MCORE_CSA2_COPY_KERNELS: the caller's output rows, without a copy). The kernels
+    write every entry of both.
     """
     rows, score_stride = scores.shape
     if scores.stride(0) % 8 or scores.stride(1) != 1 or not 0 < topk <= score_stride:
         raise ValueError("Radix scores require aligned rows and 0 < topk <= row width")
+    if out_indices is not None and (
+        out_indices.shape != (rows, topk)
+        or out_indices.dtype != torch.int32
+        or not out_indices.is_contiguous()
+    ):
+        raise ValueError("out_indices must be a contiguous int32 [rows, topk] tensor")
+    if out_lengths is not None and (
+        out_lengths.shape != valid_lengths.shape
+        or out_lengths.dtype != valid_lengths.dtype
+        or not out_lengths.is_contiguous()
+    ):
+        raise ValueError("out_lengths must be a contiguous tensor like valid_lengths")
     fused_sparse_attention._ensure_dsa_namespace()
     result = fused_sparse_attention._DSA.indexer_top_k_wrapper(
         scores, valid_lengths, top_k=topk, next_n=1, return_val=False
     )
-    indices = torch.empty((rows, topk), dtype=torch.int32, device=scores.device)
-    lengths = torch.empty_like(valid_lengths)
+    indices = (
+        torch.empty((rows, topk), dtype=torch.int32, device=scores.device)
+        if out_indices is None
+        else out_indices
+    )
+    lengths = torch.empty_like(valid_lengths) if out_lengths is None else out_lengths
     _compact_blocks_kernel[(rows,)](
         scores,
         result["indices"],
@@ -340,7 +412,7 @@ def fused_candidate_blocks(
     cu_q, cu_k, max_q, score_max_k = inputs.packed_metadata
     causal_offsets = inputs.packed_causal_offsets
     # Account for cuDNN's four-float row alignment. Even a single very long
-    # row needs its own score buffer; otherwise cap the chunk at 32 MiB.
+    # row needs its own score buffer; otherwise cap the chunk at the score budget.
     row_bytes = ((score_max_k + 3) // 4 * 4) * 4
     chunk_size = min(_QUERY_CHUNK_SIZE, max(1, _SCORE_CHUNK_MAX_BYTES // row_bytes))
     kernel_k = k
@@ -350,10 +422,11 @@ def fused_candidate_blocks(
         # these buffers would synchronize once for K and once per Q chunk.
         num_sequences = cu_q.numel() - 1
         chunk_rows = min(chunk_size, q.shape[0])
-        q_scale_capacity = indexer_mxfp8_thd_scale_capacity(chunk_rows, num_sequences, 64)
+        kernel_heads = mxfp8_selection_heads(num_heads)
+        q_scale_capacity = indexer_mxfp8_thd_scale_capacity(chunk_rows, num_sequences, kernel_heads)
         k_scale_capacity = indexer_mxfp8_thd_scale_capacity(k.shape[0], num_sequences, 1)
         q_scale = torch.empty(
-            indexer_mxfp8_thd_scale_shape(q_scale_capacity, 64, q.shape[-1]),
+            indexer_mxfp8_thd_scale_shape(q_scale_capacity, kernel_heads, q.shape[-1]),
             dtype=torch.float8_e8m0fnu,
             device=q.device,
         )
@@ -368,9 +441,9 @@ def fused_candidate_blocks(
         )
         precision_kwargs.update(k_scale=k_scale, cu_seqlens_k_scale_padded=k_scale_prefix)
         q_buffers = None
-        if num_heads == 32:
-            padded_q = q.new_zeros((chunk_rows, 64, q.shape[-1]))
-            padded_w = weights.new_zeros((chunk_rows, 64))
+        if kernel_heads != num_heads:
+            padded_q = q.new_zeros((chunk_rows, kernel_heads, q.shape[-1]))
+            padded_w = weights.new_zeros((chunk_rows, kernel_heads))
 
     for start in range(0, q.shape[0], chunk_size):
         end = min(start + chunk_size, q.shape[0])
@@ -379,9 +452,9 @@ def fused_candidate_blocks(
         kernel_q = q[start:end]
         kernel_w = scaled_weights[start:end]
         if precision == "mxfp8":
-            # The existing MXFP8 scorer needs H64. Pad only this chunk; keep
-            # real H32 scaling and avoid doubling the full projected Q storage.
-            if num_heads == 32:
+            # MCORE_CSA2_MXFP8_NATIVE_H32=0 scores H32 as H64. Pad only this chunk;
+            # keep real H32 scaling and avoid doubling the projected Q storage.
+            if kernel_heads != num_heads:
                 padded_q[: end - start, :num_heads].copy_(kernel_q)
                 padded_w[: end - start, :num_heads].copy_(kernel_w)
                 kernel_q, kernel_w = padded_q[: end - start], padded_w[: end - start]
@@ -417,12 +490,31 @@ def fused_candidate_blocks(
             aligned = triton.cdiv(max(scores.shape[1], token_width), 8) * 8
             if scores.stride(0) % 8 or aligned > scores.shape[1]:
                 token_scores = F.pad(scores, (0, aligned - scores.shape[1]), value=-torch.inf)
-            selected_tokens, _ = select_compact_positions(
-                token_scores, visible[start:end], token_width
+            if COPY_KERNELS:
+                # The chunk's selections land in their output rows (no memcpy node).
+                select_compact_positions(
+                    token_scores,
+                    visible[start:end],
+                    token_width,
+                    out_indices=token_indices[start:end],
+                )
+                del token_scores
+            else:
+                selected_tokens, _ = select_compact_positions(
+                    token_scores, visible[start:end], token_width
+                )
+                token_indices[start:end].copy_(selected_tokens)
+                del token_scores, selected_tokens
+        if topk_blocks and COPY_KERNELS:
+            _select_blocks(
+                scores[:, :max_k],
+                visible[start:end],
+                topk_blocks,
+                block_size,
+                out_indices=indices[start:end],
+                out_lengths=lengths[start:end],
             )
-            token_indices[start:end].copy_(selected_tokens)
-            del token_scores, selected_tokens
-        if topk_blocks:
+        elif topk_blocks:
             selected = _select_blocks(
                 scores[:, :max_k], visible[start:end], topk_blocks, block_size
             )
