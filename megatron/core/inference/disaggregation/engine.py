@@ -2,7 +2,6 @@
 
 """Dynamic inference engine composed with the KV/state hand-off behavior."""
 
-import asyncio
 import logging
 
 from megatron.core.inference.disaggregation.coordinator_setup import NativeDisaggregationConfig
@@ -15,9 +14,8 @@ from megatron.core.inference.inference_request import (
     DynamicInferenceRequest,
     FinishedRequestRecord,
     OffloadedRequestPayload,
-    RequestPayloadStager,
 )
-from megatron.core.utils import internal_api, trace_async_exceptions
+from megatron.core.utils import internal_api
 
 logger = logging.getLogger(__name__)
 
@@ -80,42 +78,17 @@ class StateHandoffDynamicInferenceEngine(InferenceStateHandoffMixin, DynamicInfe
                     "from the prompt's end"
                 )
             return
-        payload = OffloadedRequestPayload.from_request(request)
-        task = asyncio.get_running_loop().create_task(
-            self._stage_handoff(
+        # The handoff reply goes out now, without waiting for this write: the decode
+        # engine pulls the KV cache while the prompt's routing is staged.
+        self._start_staging_task(
+            self._stage_payload(
                 stager,
-                request.uid,
-                payload,
+                request,
+                OffloadedRequestPayload.from_request(request),
                 FinishedRequestRecord.from_request(request),
-                request.offload_params,
-            )
-        )
-        # Shares the completions' staging task set, so shutdown waits for it too.
-        self._staging_tasks.add(task)
-        task.add_done_callback(self._staging_tasks.discard)
-        self._staging_tasks_peak = max(self._staging_tasks_peak, len(self._staging_tasks))
-
-    @staticmethod
-    @trace_async_exceptions
-    async def _stage_handoff(
-        stager: RequestPayloadStager,
-        uid: str,
-        payload: OffloadedRequestPayload,
-        finished_metadata: FinishedRequestRecord,
-        offload_params: dict | None,
-    ) -> None:
-        """Run one handoff ``stage()`` call on a worker thread; log a failure."""
-        try:
-            await asyncio.to_thread(
-                stager.stage,
-                uid,
-                payload,
-                finished_metadata=finished_metadata,
-                offload_params=offload_params,
                 handoff=True,
             )
-        except Exception:  # pylint: disable=broad-except
-            logger.exception("Handoff payload staging failed for request %s", uid)
+        )
 
     def _send_requests_to_coordinator(self, requests: list[DynamicInferenceRequest]) -> None:
         """Register external handoffs before publishing their source descriptors."""
