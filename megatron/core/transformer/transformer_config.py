@@ -5540,6 +5540,11 @@ class TransformerConfig(ModelParallelConfig):
                     "Context parallelism for DSA over GQA requires a min-memory "
                     f"dsa_kernel_backend; got {self.dsa_kernel_backend!r}."
                 )
+                assert self.context_parallel_size == 1 or self.attention_cp_layout == "zigzag", (
+                    "Context parallelism for DSA over GQA currently supports "
+                    "attention_cp_layout='zigzag' only; "
+                    f"got {self.attention_cp_layout!r}."
+                )
                 # Packed DSA-GQA slices each document on the host via cu_seqlens.tolist(),
                 # which cannot run during CUDA graph capture.
                 assert not (

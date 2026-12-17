@@ -704,7 +704,13 @@ def _valid_rows_in_tile(global_q_start: int, tile_len: int, valid_query_len: int
 
 
 def _query_segments(sq_local: int, cp_group) -> Tuple[Tuple[int, int, int], ...]:
-    """Return ``(local_start, local_end, global_start)`` segments for this rank's queries."""
+    """Return ``(local_start, local_end, global_start)`` segments for zigzag CP queries.
+
+    Assumes ``attention_cp_layout='zigzag'`` (enforced by ``TransformerConfig`` and
+    ``DSGQACoreAttention._forward_min_memory``), where rank ``r`` holds symmetric
+    prefix/suffix halves ``[r * half, (r + 1) * half)`` and
+    ``[(2 * cp_size - r - 1) * half, (2 * cp_size - r) * half)``.
+    """
     cp_size = get_pg_size(cp_group)
     if cp_size <= 1:
         return ((0, sq_local, 0),)

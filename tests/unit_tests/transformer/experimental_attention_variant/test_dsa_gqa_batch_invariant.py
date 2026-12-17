@@ -237,6 +237,10 @@ def test_dsa_gqa_cp_config_validation():
             dsa_kernel_backend="reference",
             batch_invariant_mode=False,
         )
+    with pytest.raises(AssertionError, match="attention_cp_layout='zigzag'"):
+        _bi_cp_config(
+            context_parallel_size=2, cp_comm_type="all_gather", attention_cp_layout="contiguous"
+        )
     with pytest.raises(AssertionError, match="CUDA graph capture"):
         _bi_cp_config(
             sequence_packing_scheduler="dp_balanced",
@@ -366,6 +370,7 @@ def test_dsa_gqa_all_gather_cp_matches_cp1(qkv_format, cp_size, sparse_loss):
     )
     from megatron.core.transformer.enums import AttnMaskType
     from megatron.core.transformer.experimental_attention_variant.dsa import (
+        DSAIndexerLossAutoScaler,
         DSAIndexerLossLoggingHelper,
     )
     from tests.unit_tests.test_utilities import Utils
@@ -443,6 +448,7 @@ def test_dsa_gqa_all_gather_cp_matches_cp1(qkv_format, cp_size, sparse_loss):
             q1 = q_full.detach().clone().requires_grad_(True)
             k1 = k_full.detach().clone().requires_grad_(True)
             v1 = v_full.detach().clone().requires_grad_(True)
+            DSAIndexerLossAutoScaler.set_loss_scale(torch.ones((), device=device))
             ref_out = core1(
                 q1,
                 k1,
@@ -454,6 +460,7 @@ def test_dsa_gqa_all_gather_cp_matches_cp1(qkv_format, cp_size, sparse_loss):
                 packed_seq_params=packed_params,
             )
             assert torch.equal(ref_out, ref_nograd)
+            ref_loss = DSAIndexerLossLoggingHelper.tracker["values"][0].detach().clone()
             ref_out.backward(grad_out_full)
             ref_dq, ref_dk, ref_dv = (
                 q1.grad.detach().clone(),
@@ -464,6 +471,7 @@ def test_dsa_gqa_all_gather_cp_matches_cp1(qkv_format, cp_size, sparse_loss):
             ref_dwk = core1.indexer.linear_k.weight.grad.detach().clone()
         DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
     finally:
+        DSAIndexerLossAutoScaler.main_loss_backward_scale = None
         Utils.destroy_model_parallel()
 
     # CP=cp_size run.
@@ -503,6 +511,9 @@ def test_dsa_gqa_all_gather_cp_matches_cp1(qkv_format, cp_size, sparse_loss):
             qc = q_loc.detach().clone().requires_grad_(True)
             kc = k_loc.detach().clone().requires_grad_(True)
             vc = v_loc.detach().clone().requires_grad_(True)
+            # Mirror schedules.py:422, which scales the indexer loss backward by cp_size
+            # to cancel DDP's 1/(dp_size * cp_size) gradient average.
+            DSAIndexerLossAutoScaler.set_loss_scale(torch.tensor(float(cp_size), device=device))
             cp_out = core(
                 qc,
                 kc,
@@ -515,15 +526,18 @@ def test_dsa_gqa_all_gather_cp_matches_cp1(qkv_format, cp_size, sparse_loss):
             )
             assert torch.equal(_cp_gather(cp_out, cp_group, cu), ref_out)
 
+            cp_loss = DSAIndexerLossLoggingHelper.tracker["values"][0].detach().clone()
             cp_out.backward(grad_out_loc)
             dq = _cp_gather(qc.grad, cp_group, cu)
             dk = _cp_gather(kc.grad, cp_group, cu)
             dv = _cp_gather(vc.grad, cp_group, cu)
             dwq = core.indexer.linear_q.weight.grad.detach().clone()
             dwk = core.indexer.linear_k.weight.grad.detach().clone()
+            torch.distributed.all_reduce(cp_loss, op=torch.distributed.ReduceOp.AVG, group=cp_group)
             torch.distributed.all_reduce(dwq, op=torch.distributed.ReduceOp.AVG, group=cp_group)
             torch.distributed.all_reduce(dwk, op=torch.distributed.ReduceOp.AVG, group=cp_group)
 
+        torch.testing.assert_close(cp_loss, ref_loss, rtol=1e-4, atol=1e-5)
         torch.testing.assert_close(dq, ref_dq, rtol=1e-2, atol=2e-2)
         torch.testing.assert_close(dk, ref_dk, rtol=2e-2, atol=2e-2)
         torch.testing.assert_close(dv, ref_dv, rtol=2e-2, atol=2e-2)
@@ -531,6 +545,7 @@ def test_dsa_gqa_all_gather_cp_matches_cp1(qkv_format, cp_size, sparse_loss):
         torch.testing.assert_close(dwk, ref_dwk, rtol=2e-2, atol=2e-2)
         DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
     finally:
+        DSAIndexerLossAutoScaler.main_loss_backward_scale = None
         Utils.destroy_model_parallel()
 
 
@@ -807,6 +822,7 @@ def test_dsa_gqa_packed_padding_excluded_from_indexer_loss(sparse_loss):
     )
     from megatron.core.transformer.enums import AttnMaskType
     from megatron.core.transformer.experimental_attention_variant.dsa import (
+        DSAIndexerLossAutoScaler,
         DSAIndexerLossLoggingHelper,
     )
     from tests.unit_tests.test_utilities import Utils
@@ -838,28 +854,32 @@ def test_dsa_gqa_packed_padding_excluded_from_indexer_loss(sparse_loss):
             p_off += p_len
         return torch.cat(parts, dim=0)
 
-    def _run_step(core, q, k, v, h, grad_out, packed_params):
+    def _run_step(core, q, k, v, h, grad_out, packed_params, loss_scale: float = 1.0):
         DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
-        core.zero_grad(set_to_none=True)
-        q_in = q.detach().clone().requires_grad_(True)
-        k_in = k.detach().clone().requires_grad_(True)
-        v_in = v.detach().clone().requires_grad_(True)
-        out = core(
-            q_in,
-            k_in,
-            v_in,
-            None,
-            hidden_states=h,
-            use_indexer_rope=True,
-            attn_mask_type=AttnMaskType.padding_causal,
-            packed_seq_params=packed_params,
-        )
-        loss_val = DSAIndexerLossLoggingHelper.tracker["values"][0].detach().clone()
-        out.backward(grad_out)
-        dwq = core.indexer.linear_q.weight.grad.detach().clone()
-        dwk = core.indexer.linear_k.weight.grad.detach().clone()
-        DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
-        return out.detach(), loss_val, dwq, dwk
+        DSAIndexerLossAutoScaler.set_loss_scale(torch.tensor(loss_scale, device=q.device))
+        try:
+            core.zero_grad(set_to_none=True)
+            q_in = q.detach().clone().requires_grad_(True)
+            k_in = k.detach().clone().requires_grad_(True)
+            v_in = v.detach().clone().requires_grad_(True)
+            out = core(
+                q_in,
+                k_in,
+                v_in,
+                None,
+                hidden_states=h,
+                use_indexer_rope=True,
+                attn_mask_type=AttnMaskType.padding_causal,
+                packed_seq_params=packed_params,
+            )
+            loss_val = DSAIndexerLossLoggingHelper.tracker["values"][0].detach().clone()
+            out.backward(grad_out)
+            dwq = core.indexer.linear_q.weight.grad.detach().clone()
+            dwk = core.indexer.linear_k.weight.grad.detach().clone()
+            return out.detach(), loss_val, dwq, dwk
+        finally:
+            DSAIndexerLossAutoScaler.main_loss_backward_scale = None
+            DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
 
     Utils.initialize_model_parallel(context_parallel_size=1)
     try:
@@ -977,6 +997,7 @@ def test_dsa_gqa_packed_padding_excluded_from_indexer_loss(sparse_loss):
                     h_pad1.index_select(0, local_idx).contiguous(),
                     g_pad.index_select(0, local_idx).contiguous(),
                     padded_params,
+                    loss_scale=2.0,
                 )
 
             assert torch.equal(_extract_real(_cp_gather(cp_out, cp_group, cu_pad)), ref_out)
