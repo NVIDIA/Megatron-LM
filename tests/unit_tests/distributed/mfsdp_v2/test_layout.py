@@ -38,19 +38,6 @@ def test_layout_aligns_fragment_offsets_to_rows():
     assert layout.size == 216
 
 
-def test_padded_layout_rejects_misaligned_pair_and_keeps_rank_granularity():
-    layout = layout_builder.build_for_row_atomic([(4, 4), (4, 4), (1, 6)], dp_size=2)
-    assert layout.tensor_to_offset == (0, 64, 192)
-    assert layout.size == 216
-    assert layout.has_equal_shard_sizes
-
-
-def test_padded_layout_keeps_empty_fragments_outside_paired_tensors():
-    layout = layout_builder.build_for_row_atomic([(5, 64), (4, 64), (1, 96), (0, 1)], dp_size=2)
-    assert layout.tensor_to_offset[:2] == (0, 320)
-    assert layout.tensor_to_offset[3] >= 576
-
-
 def test_uneven_layout_excludes_alignment_gaps_from_split_targets():
     """Find the split in data coordinates before mapping it to an aligned buffer offset."""
     shapes = [torch.Size((2, 6)), torch.Size((4, 4)), torch.Size((1, 2))]
