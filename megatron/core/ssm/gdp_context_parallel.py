@@ -196,7 +196,7 @@ class GDPContextParallel:
         z_v = z.view(l, b, cp, self.d_inner_local_tpcp).permute(2, 0, 1, 3)
 
         V_v = V.view(l, b, M, cp, self.d_inner_local_tpcp).permute(3, 0, 1, 2, 4)
-        V_views = [V_v[:, :, :, i, :] for i in range(M)]
+        V_views = V_v.unbind(dim=3)
 
         k_dim = self.ngroups_local_tpcp * self.d_state
         if self.group_repeat_count > 1:
@@ -215,10 +215,10 @@ class GDPContextParallel:
         else:
             K_v = K.view(l, b, M, cp, k_dim).permute(3, 0, 1, 2, 4)
             Q_v = Q.view(l, b, cp, k_dim).permute(2, 0, 1, 3)
-        K_views = [K_v[:, :, :, i, :] for i in range(M)]
+        K_views = K_v.unbind(dim=3)
 
         b_v = b_proj.view(l, b, M, cp, self.nheads_local_tpcp).permute(3, 0, 1, 2, 4)
-        b_views = [b_v[:, :, :, i, :] for i in range(M)]
+        b_views = b_v.unbind(dim=3)
 
         a_v = a.view(l, b, cp, self.nheads_local_tpcp).permute(2, 0, 1, 3)
 
