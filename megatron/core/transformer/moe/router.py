@@ -1220,6 +1220,7 @@ class TopKRouter(Router):
             and not config.moe_virtual_expert_load_balance
             and config.moe_expert_capacity_factor is None
             and self.router_replay is None
+            and not config.moe_router_replay_on_recompute
             and set(routing_types) <= {"aux_loss", "seq_aux_loss", "global_aux_loss", "none"}
             # TE's fused top-k has no pre-softmax option.
             and not (self.score_function == "softmax" and config.moe_router_pre_softmax)
@@ -1386,6 +1387,7 @@ class TopKRouter(Router):
                 router_replay=self.router_replay,
                 topk_indices=topk_indices,
                 dense_output=dense_output and not fused,
+                checkpoint_router_replay=self.config.moe_router_replay_on_recompute,
             )
             if fused and self._compact_route_probs(dense_output):
                 # TE returns compact IDs but full-width probabilities; normalize the pair.

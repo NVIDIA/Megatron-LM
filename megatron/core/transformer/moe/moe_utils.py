@@ -2,7 +2,7 @@
 
 import inspect
 import math
-from typing import List, Optional, Tuple, Union
+from typing import Callable, List, Optional, Tuple, Union
 
 import torch
 
@@ -31,7 +31,10 @@ from megatron.core.transformer.moe.batch_invariant import (
 )
 from megatron.core.transformer.moe.batch_invariant import unpermute as batch_invariant_unpermute
 from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
-from megatron.core.transformer.moe.router_replay import RouterReplay
+from megatron.core.transformer.moe.router_replay import (
+    RouterReplay,
+    get_active_checkpoint_router_replay,
+)
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import deprecated, internal_api, is_te_min_version
 
@@ -923,6 +926,7 @@ def topk_routing_with_score_function(
     allow_batch_invariant_sigmoid_topk: bool = True,
     qb_bias_space: str = "score",
     qb_logit_span: Optional[torch.Tensor] = None,
+    checkpoint_router_replay: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute the routing probabilities and map for top-k selection with score function.
 
@@ -964,6 +968,11 @@ def topk_routing_with_score_function(
             logits plus bias ("logit"). Contribution weights always use unbiased scores.
         qb_logit_span (torch.Tensor, optional): FP32 scalar collecting the maximum within-token
             logit range for a logit-space histogram, without a forward-pass collective.
+        checkpoint_router_replay (bool): When True and an invocation-scoped
+            ``CheckpointRouterReplayScope`` is active (with no external ``router_replay`` action
+            or explicit ``precomputed_indices``), compute top-k selection under ``torch.no_grad()``
+            on forward, stash compact expert indices, and run an identical differentiable gather
+            graph on both forward and recomputation. Defaults to False.
 
     Returns:
         Tuple[torch.Tensor, torch.Tensor]:
@@ -1031,9 +1040,22 @@ def topk_routing_with_score_function(
             raise ValueError("qb_histogram must have dtype torch.int32.")
         if qb_bin_bounds.shape != (2,) or qb_bin_bounds.dtype != torch.float32:
             raise ValueError("qb_bin_bounds must be an FP32 tensor with shape [2].")
+    external_replay_active = (
+        router_replay is not None and router_replay.router_replay_action is not None
+    )
+    ckpt_replay_state = (
+        get_active_checkpoint_router_replay()
+        if (
+            checkpoint_router_replay
+            and precomputed_indices is None
+            and not external_replay_active
+            and not use_quantile_balancing
+        )
+        else None
+    )
     assert not (
-        fused and precomputed_indices is not None
-    ), "precomputed_indices is not supported with the fused top-k score function."
+        fused and (precomputed_indices is not None or ckpt_replay_state is not None)
+    ), "precomputed_indices / checkpoint_router_replay is not supported with the fused top-k score function."
     if fused:
         if not HAVE_TE or fused_topk_with_score_function is None:
             raise ValueError(
@@ -1094,6 +1116,7 @@ def topk_routing_with_score_function(
         and qb_bias_space == "score"
         and router_replay is None
         and precomputed_indices is None
+        and ckpt_replay_state is None
         and not use_quantile_balancing
         and _use_batch_invariant_sigmoid_topk(
             logits, topk, score_function, expert_bias, use_pre_softmax, num_groups, group_topk
@@ -1115,6 +1138,7 @@ def topk_routing_with_score_function(
         topk: int,
         num_groups: Optional[int] = None,
         group_topk: Optional[int] = None,
+        sorted: Optional[bool] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Compute the top-k indices for the given scores.
 
@@ -1125,6 +1149,9 @@ def topk_routing_with_score_function(
                                         Defaults to None.
             group_topk (int, optional): The number of top-k indices to compute for each group.
                                         Defaults to None.
+            sorted (bool, optional): Explicit ``sorted`` flag forwarded to ``torch.topk``.
+                                     Defaults to ``torch.is_grad_enabled() or
+                                     is_batch_invariant_mode_enabled()``.
 
         Returns:
             Tuple[torch.Tensor, torch.Tensor]: The top-k indices and the top-k scores.
@@ -1139,13 +1166,28 @@ def topk_routing_with_score_function(
                 group_topk=group_topk,
             )
         else:
-            # Sorting top-k turned off during inference
-            return torch.topk(
-                scores,
-                k=topk,
-                dim=1,
-                sorted=torch.is_grad_enabled() or is_batch_invariant_mode_enabled(),
+            use_sorted = (
+                (torch.is_grad_enabled() or is_batch_invariant_mode_enabled())
+                if sorted is None
+                else sorted
             )
+            # Sorting top-k turned off during inference
+            return torch.topk(scores, k=topk, dim=1, sorted=use_sorted)
+
+    def _resolve_checkpoint_replay_indices(
+        selection_scores_fn: Callable[[], torch.Tensor],
+    ) -> torch.Tensor:
+        """Select and record indices on forward (under no_grad) or replay them on recompute."""
+        assert ckpt_replay_state is not None
+        if ckpt_replay_state.is_recompute:
+            return ckpt_replay_state.replay(device=logits.device)
+        with torch.no_grad():
+            selection_scores = selection_scores_fn()
+            _, selected_indices = _compute_topk(
+                selection_scores, topk, num_groups=num_groups, group_topk=group_topk, sorted=True
+            )
+        ckpt_replay_state.record(selected_indices, num_experts=num_experts)
+        return selected_indices
 
     def compute_topk(scores, topk, num_groups=None, group_topk=None):
         # Default behavior if no replay is active
@@ -1164,12 +1206,16 @@ def topk_routing_with_score_function(
     if score_function == "softmax":
         if use_pre_softmax:
             scores = torch.softmax(logits, dim=-1, dtype=torch.float32)
+            if precomputed_indices is None and ckpt_replay_state is not None:
+                precomputed_indices = _resolve_checkpoint_replay_indices(lambda: scores.detach())
             if precomputed_indices is not None:
                 top_indices = precomputed_indices
                 probs = torch.gather(scores, dim=1, index=top_indices)
             else:
                 probs, top_indices = compute_topk(scores, topk, num_groups, group_topk)
         else:
+            if precomputed_indices is None and ckpt_replay_state is not None:
+                precomputed_indices = _resolve_checkpoint_replay_indices(lambda: logits.detach())
             if precomputed_indices is not None:
                 top_indices = precomputed_indices
                 scores = torch.gather(logits, dim=1, index=top_indices)
@@ -1181,6 +1227,14 @@ def topk_routing_with_score_function(
             scores = torch.sigmoid(logits.float())
         else:
             scores = torch.nn.functional.softplus(logits.float()).sqrt()
+        if precomputed_indices is None and ckpt_replay_state is not None:
+            precomputed_indices = _resolve_checkpoint_replay_indices(
+                lambda: (
+                    scores.detach() + expert_bias.float()
+                    if expert_bias is not None
+                    else scores.detach()
+                )
+            )
         if precomputed_indices is not None:
             top_indices = precomputed_indices
             scores = torch.gather(scores, dim=1, index=top_indices)
