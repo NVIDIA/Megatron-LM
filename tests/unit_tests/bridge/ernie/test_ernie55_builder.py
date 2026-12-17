@@ -44,6 +44,7 @@ from megatron.core.models.hybrid.hybrid_layer_specs import (
 )
 from megatron.core.optimizer import optimizer as mcore_optimizer
 from tests.unit_tests.bridge.ernie.ernie55_hf_configs import proxy_config
+from tests.unit_tests.bridge.ernie.ernie55_test_utils import SINGLE_PROCESS_SKIP
 from tests.unit_tests.bridge.ernie.test_ernie55_bridge_config import _hf
 from tests.unit_tests.bridge.ernie.test_ernie55_mhc_mtp import (  # noqa: F401 - pytest fixtures
     _cpu_nvtx,
@@ -55,7 +56,7 @@ from tests.unit_tests.bridge.ernie.test_ernie55_mhc_mtp import (  # noqa: F401 -
 )
 
 # Every ERNIE 5.5 model with H layers needs Megatron-Core's _post_o_group_proj hook.
-pytestmark = [pytest.mark.unit, needs_hook]
+pytestmark = [pytest.mark.unit, needs_hook, SINGLE_PROCESS_SKIP]
 
 VOCAB = 97
 

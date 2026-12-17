@@ -33,6 +33,7 @@ _REAL_CURRENT_DEVICE = torch.cuda.current_device
 # Test modules written for a single process: they build ERNIE 5.5 layers on CPU in a single-process gloo world, or
 # check the files that an HF checkpoint save writes.
 SINGLE_PROCESS_MODULES = (
+    "test_ernie55_builder.py",
     "test_ernie55_hca.py",
     "test_ernie55_latent_mqa.py",
     "test_ernie55_mappings.py",
