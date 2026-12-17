@@ -1749,7 +1749,7 @@ def validate_args(args, defaults={}):
     )
     if (args.logits_save_inputs or args.logits_load_inputs or args.logits_save_corpus_source
             or args.logits_load_corpus_blend or args.logits_load_shuffle_shards is not None):
-        from megatron.training.distillation.v3_runtime import validate_options
+        from megatron.training.distillation.runtime import validate_options
 
         validate_options(args)
 

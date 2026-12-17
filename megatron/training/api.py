@@ -85,7 +85,7 @@ def pretrain(
     set_run_config(config)
     if paired_student:
         from megatron.training.datasets.providers import is_dataset_built_on_rank
-        from megatron.training.distillation.v3_datasets import build_validation_datasets
+        from megatron.training.distillation.runtime import build_validation_datasets
 
         provider = partial(
             build_validation_datasets,

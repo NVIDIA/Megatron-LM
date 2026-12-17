@@ -10,9 +10,10 @@ import torch.distributed as dist
 
 import megatron.core.parallel_state as mpu
 import megatron.training.checkpointing as checkpointing
-from megatron.training.distillation import logits_saver
-from megatron.training.distillation import v3_format as codec
-from megatron.training.distillation import v3_runtime, v3_storage
+from megatron.training.distillation import runtime as v3_runtime
+from megatron.training.distillation import saver as logits_saver
+from megatron.training.distillation import storage as v3_storage
+from megatron.training.distillation.format import contract as codec
 from tests.unit_tests.training.distillation.v3_test_helpers import (
     Storage,
     dump_args,

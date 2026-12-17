@@ -230,7 +230,7 @@ The student run's parallelism does not need to match the teacher run's:
   slices out its own CP zigzag chunk locally, so CP size can change freely as long as
   sequence length stays divisible by `2 * context_parallel_size`.
 
-A `LogprobsReshardPlan` (`megatron/training/distillation/utils.py`) computes, for each
+A `LogprobsReshardPlan` (`megatron/training/distillation/legacy/utils.py`) computes, for each
 load-side microbatch, which saved DP-rank shard(s) and row ranges to read.
 
 ## Related Arguments

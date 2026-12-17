@@ -20,10 +20,10 @@ import torch
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig, MockGPTDataset
 from megatron.training.config import DataConfig
 from megatron.training.datasets.sft_dataset import MockSFTDataset
-from megatron.training.distillation import cached_logits_loss
-from megatron.training.distillation import utils as distillation_utils
-from megatron.training.distillation.cached_logits_loss import make_teacher_tar_dataset
-from megatron.training.distillation.utils import (
+from megatron.training.distillation.legacy import cached_logits_loss
+from megatron.training.distillation.legacy import utils as distillation_utils
+from megatron.training.distillation.legacy.cached_logits_loss import make_teacher_tar_dataset
+from megatron.training.distillation.legacy.utils import (
     LOGPROBS_TAR_MEMBER_SUFFIX,
     META_TAR_MEMBER,
     slice_tensor_for_cp_rank,

@@ -15,12 +15,12 @@ import megatron.core.num_microbatches_calculator as num_microbatches_calculator
 import megatron.core.parallel_state as mpu
 import megatron.training
 import megatron.training.global_vars as global_vars
-from megatron.training.distillation import corpus_saver
-from megatron.training.distillation import utils as distillation_utils
-from megatron.training.distillation import v3_format as codec
-from megatron.training.distillation import v3_replay as replay
-from megatron.training.distillation import v3_runtime, v3_saver, v3_storage
+from megatron.training.distillation import reader as replay
+from megatron.training.distillation import runtime as v3_runtime
+from megatron.training.distillation import saver as v3_saver
+from megatron.training.distillation import storage as v3_storage
 from megatron.training.distillation.format import arrow
+from megatron.training.distillation.format import contract as format_contract
 from megatron.training.distillation.format import corpus as corpus_format
 
 Storage = v3_storage.Storage
@@ -109,7 +109,7 @@ def settings(
         "builder": "GPTDataset",
     }
     for key, value in (contract or {}).items():
-        (noted if key in codec.RECORDED_KEYS else required)[key] = value
+        (noted if key in format_contract.RECORDED_KEYS else required)[key] = value
     noted.update(recorded or {})
     return {
         "format_version": 3,
@@ -133,11 +133,11 @@ def make_record(captured: dict, contract: dict) -> tuple:
     """
     target_ids = captured["tokens"].to(torch.int64).reshape(-1, 1)
     values = (0.5 + (target_ids % 7).float() / 20).log()
-    return codec.finalize_record(
+    return v3_saver.finalize_record(
         captured,
         values,
         target_ids,
-        codec.tail_logprob(values),
+        format_contract.tail_logprob(values),
         isolated=contract["attention_mode"] == "isolated_segments",
     )
 
@@ -170,7 +170,7 @@ def write_flush(
         batch = (source or inputs)(ids, packed=packed)
         batches.append(
             arrow.samples_batch(
-                *make_record(codec.capture_batch(batch), contract), vocab_size=vocab_size
+                *make_record(v3_saver.capture_batch(batch), contract), vocab_size=vocab_size
             )
         )
     data, part = arrow.write_file(batches, metadata, block_bytes=block_bytes)
@@ -323,7 +323,7 @@ def batch_targets(batch) -> tuple:
         if "indices_high" in batch.schema.names
         else None
     )
-    indices = codec.join_indices(arrow._flat(batch.column("indices_low"))[1], high)
+    indices = format_contract.join_indices(arrow._flat(batch.column("indices_low"))[1], high)
     tail = arrow._flat(batch.column("tail"))[1]
     return arrow._tensor(values), arrow._tensor(indices), tail
 
@@ -334,7 +334,7 @@ def packed_capture(weights: list[float], *, bounds: tuple[int, ...] = (0, 4, 8))
     source["cu_seqlens"] = torch.tensor([list(bounds)])
     source["position_ids"] = torch.tensor([[0, 1, 2, 3, 0, 1, 2, 3]])  # SFT restarts per document.
     source["loss_mask"] = torch.tensor([weights], dtype=torch.float32)
-    return codec.capture_batch(source)
+    return v3_saver.capture_batch(source)
 
 
 class CountingStorage(Storage):
@@ -427,9 +427,9 @@ def runtime_environment_context(monkeypatch):
         num_microbatches_calculator, "get_current_global_batch_size", lambda: args.global_batch_size
     )
 
-    monkeypatch.setattr(distillation_utils, "_broadcast_without_pp", lambda factory: factory())
+    monkeypatch.setattr(v3_runtime, "_broadcast_without_pp", lambda factory: factory())
     monkeypatch.setattr(
-        distillation_utils,
+        v3_runtime,
         "_blend_identifiers",
         lambda _args: {"kind": "blend", "blend": [[1.0, "corpus"]]},
     )
@@ -438,7 +438,6 @@ def runtime_environment_context(monkeypatch):
     monkeypatch.setattr(v3_saver, "get_tensorboard_writer", lambda: None)
     monkeypatch.setattr(v3_saver, "get_tokenizer", lambda: tokenizer)
     monkeypatch.setattr(v3_saver, "get_args", lambda: args)
-    monkeypatch.setattr(corpus_saver, "get_args", lambda: args)
 
     monkeypatch.setattr(dist, "is_initialized", lambda: False)
     monkeypatch.setattr(dist, "all_reduce", lambda *a, **kw: None)
@@ -508,7 +507,7 @@ def build_loader_iterator(args: types.SimpleNamespace, consumed: int):
 @contextlib.contextmanager
 def shared_flush(batches):
     """Build the same small descriptor that a teacher hands to its async worker."""
-    from megatron.training.distillation.v3_buffer import SharedFlushBuffer
+    from megatron.training.distillation.shm_buffer import SharedFlushBuffer
 
     buffer = SharedFlushBuffer(max_bytes=16 << 20)
     try:
@@ -543,7 +542,7 @@ def corpus_source(
     metadata = metadata or settings(contract=contract)
     metadata["recorded"].pop("train_samples", None)
     metadata["recorded"].pop("split", None)
-    for key in codec.REPLAY_KEYS:
+    for key in format_contract.REPLAY_KEYS:
         metadata["contract"].pop(key, None)
     metadata["contract"]["num_samples"] = samples  # Required for corpus sources.
     storage = Storage(str(root / name))
@@ -557,7 +556,7 @@ def corpus_source(
             ids = [i for i in range(begin * 8, min(end * 8, samples)) if (i // 2) % 2 == rank]
             if not ids:
                 continue
-            captured = codec.capture_batch(
+            captured = v3_saver.capture_batch(
                 inputs(
                     [base + i for i in ids],
                     packed=metadata["contract"]["attention_mode"] == "isolated_segments",

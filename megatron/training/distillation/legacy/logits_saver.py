@@ -50,7 +50,7 @@ from megatron.core.models.common.language_module.language_module import Language
 from megatron.core.msc_utils import MultiStorageClientFeature
 from megatron.core.num_microbatches_calculator import get_num_microbatches
 from megatron.training import get_tensorboard_writer
-from megatron.training.distillation.utils import (
+from megatron.training.distillation.legacy.utils import (
     CACHED_LOGITS_INDEX_SENTINEL,
     CACHED_LOGITS_LOGPROB_SENTINEL,
     LOGPROBS_FORMAT_VERSION,
@@ -72,44 +72,19 @@ from megatron.training.distillation.utils import (
     v2_batched_tar_filename,
     v2_pack_indices,
 )
+from megatron.training.distillation.saver import (
+    TopKLogitsHooks,
+    check_logits_saver_failure,
+    get_logits_saver,
+    set_logits_saver,
+)
 from megatron.training.global_vars import get_run_config
 from megatron.training.utils import print_rank_last
 
 logger = logging.getLogger(__name__)
 
-# Module-level reference so checkpoint/shutdown code can call flush().
-_ACTIVE_LOGITS_SAVER: Optional["LogitsSaverHooks"] = None
 
-
-def get_logits_saver() -> Optional["LogitsSaverHooks"]:
-    """Return the active :class:`LogitsSaverHooks` instance, or *None*."""
-    return _ACTIVE_LOGITS_SAVER
-
-
-def check_logits_saver_failure() -> None:
-    """Raise if the async logits-saver background write has failed.
-
-    ``_write_batched_tar`` runs in a persistent async worker process whose
-    completion queue only ever reports "done", never "failed" -- an
-    uncaught exception there silently kills the worker with no signal back
-    to the main training process (see ``_failure_event`` on
-    :class:`LogitsSaverHooks`).  Call this once per iteration from the main
-    training loop so a dead/broken logits-saver worker surfaces promptly as
-    a training crash instead of an unnoticed stall that only manifests much
-    later (e.g. a hang at the next blocking checkpoint finalize).
-    """
-    saver = get_logits_saver()
-    if saver is not None and saver._failure_event.is_set():
-        raise RuntimeError(
-            "Cached-logits saver background write failed (async worker for "
-            f"save_dir='{saver.save_dir}' hit an unrecoverable error and "
-            "exited). Check the worker process log for the original "
-            "traceback. Aborting training rather than silently continuing "
-            "with a stalled logits-saver worker."
-        )
-
-
-class LogitsSaverHooks:
+class LogitsSaverHooks(TopKLogitsHooks):
     """
     Hook-based utility to save top-K log-probabilities during training with minimal overhead.
 
@@ -324,8 +299,7 @@ class LogitsSaverHooks:
         storage_makedirs(self.save_dir, exist_ok=True)
 
         # Register as the active saver so checkpoint code can flush
-        global _ACTIVE_LOGITS_SAVER
-        _ACTIVE_LOGITS_SAVER = self
+        set_logits_saver(self)
 
     def set_current_cu_seqlens(self, cu_seqlens_padded: Optional[torch.Tensor]) -> None:
         """Record the document boundaries for the microbatch about to run.

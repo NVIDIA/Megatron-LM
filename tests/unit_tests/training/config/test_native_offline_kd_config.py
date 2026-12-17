@@ -10,10 +10,7 @@ import pytest
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig
 from megatron.training.config import LogitsLoadConfig, LogitsSaveConfig, OfflineDistillationConfig
 from megatron.training.datasets.sft_dataset import SFTDatasetConfig
-from megatron.training.distillation.native_config import (
-    prepare_native_config,
-    validate_native_config,
-)
+from megatron.training.distillation.config import prepare_native_config, validate_native_config
 
 
 @pytest.fixture

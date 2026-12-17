@@ -12,8 +12,8 @@ from pathlib import Path
 import pytest
 import torch
 
-from megatron.training.distillation import v3_prefetch as prefetch
-from megatron.training.distillation import v3_replay as replay
+from megatron.training.distillation import reader as replay
+from megatron.training.distillation import storage as prefetch
 from tests.unit_tests.training.distillation.v3_test_helpers import (
     Storage,
     groups,

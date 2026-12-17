@@ -29,7 +29,7 @@ from typing import Any
 
 import numpy as np
 
-from ..v3_storage import Storage
+from ..storage import Storage
 from .contract import blend_contract
 from .corpus import check_chunk, check_chunk_metadata, relative_path
 

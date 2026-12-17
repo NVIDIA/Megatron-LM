@@ -16,21 +16,18 @@ import torch.distributed as dist
 from megatron.core import parallel_state as mpu
 from megatron.training import checkpointing, global_vars
 from megatron.training.datasets import providers as dataset_providers
-from megatron.training.distillation import (
-    corpus_runtime,
-    logits_saver,
-    v3_runtime,
-    v3_saver,
-    v3_storage,
-)
+from megatron.training.distillation import corpus_runtime
+from megatron.training.distillation import runtime as v3_runtime
+from megatron.training.distillation import saver as logits_saver
+from megatron.training.distillation import saver as v3_saver
+from megatron.training.distillation import storage as v3_storage
+from megatron.training.distillation.config import _RunOptions, runtime_options
 from megatron.training.distillation.format import arrow, blend, corpus
 from megatron.training.distillation.format.contract import FORMAT_VERSION
-from megatron.training.distillation.format.index_cache import BoundedIndexCache
-from megatron.training.distillation.v3_datasets import _ValidationConfig, build_validation_datasets
-from megatron.training.distillation.v3_options import _RunOptions, runtime_options
-from megatron.training.distillation.v3_replay import ReplayReader
-from megatron.training.distillation.v3_saver import TRACKER, PairedLogitsSaver
-from megatron.training.distillation.v3_storage import Storage
+from megatron.training.distillation.reader import BoundedIndexCache, ReplayReader
+from megatron.training.distillation.runtime import _ValidationConfig, build_validation_datasets
+from megatron.training.distillation.saver import TRACKER, PairedLogitsSaver
+from megatron.training.distillation.storage import Storage
 from megatron.training.state import TrainState
 
 

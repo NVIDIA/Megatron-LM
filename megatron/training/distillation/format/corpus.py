@@ -3,7 +3,7 @@
 """Independent corpus parts, published together by a consolidated chunk index.
 
 Megatron names chunks ``chunk-<start>-<end>`` by teacher iteration and parts
-``part-<rank>.arrow`` by the writer's DP rank (see ``v3_storage``). Consumers follow
+``part-<rank>.arrow`` by the writer's DP rank (see ``storage``). Consumers follow
 the explicit paths in the index and never interpret that layout. A snapshot
 lists once and reads each chunk index once; all subsequent planning and decoding
 uses those cached indexes. Only producers interpret the optional resume information.
@@ -14,7 +14,7 @@ import os
 from pathlib import PurePosixPath
 from typing import Any
 
-from ..v3_storage import Storage
+from ..storage import Storage
 from .arrow import check_parts
 from .contract import mismatched_corpus_order, mismatched_settings, validate_metadata
 

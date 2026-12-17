@@ -17,7 +17,8 @@ from megatron.training.config import (
     LogitsSaveConfig,
     OfflineDistillationConfig,
 )
-from megatron.training.distillation import v3_options, v3_runtime
+from megatron.training.distillation import config as v3_options
+from megatron.training.distillation import runtime as v3_runtime
 from megatron.training.state import TrainState
 
 

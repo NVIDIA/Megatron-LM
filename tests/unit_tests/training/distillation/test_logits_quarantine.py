@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from megatron.training.distillation import utils as distillation_utils
-from megatron.training.distillation.utils import (
+from megatron.training.distillation.legacy import utils as distillation_utils
+from megatron.training.distillation.legacy.utils import (
     STALE_TAR_SUFFIX,
     detect_saved_dp_size,
     quarantine_contained_tars,

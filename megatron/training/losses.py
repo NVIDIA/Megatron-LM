@@ -102,7 +102,7 @@ def build_loss_func(cfg: "PretrainConfigContainer") -> LossFunction:
         and offline_kd_cfg.student_load is not None
         and offline_kd_cfg.student_load.paired_inputs
     ):
-        from megatron.training.distillation.v3_loss import replay_loss
+        from megatron.training.distillation.loss import replay_loss
 
         # V3 replay pairs each batch with its own targets instead of reading a cache.
         loss_func = partial(replay_loss, alpha=offline_kd_cfg.student_load.loss_alpha)

@@ -14,10 +14,10 @@ from megatron.training.models.hybrid import HybridModelConfig
 def _before_forward(cp_batch, vp_stage, *, replay: bool) -> None:
     """Stage paired targets and preserve V2/V3 savers' packed-document boundaries."""
     if replay:
-        from megatron.training.distillation.v3_runtime import stage_targets
+        from megatron.training.distillation.runtime import stage_targets
 
         stage_targets(vp_stage=vp_stage)
-    from megatron.training.distillation.logits_saver import get_logits_saver
+    from megatron.training.distillation.saver import get_logits_saver
 
     saver = get_logits_saver()
     if saver is not None:
@@ -50,13 +50,13 @@ def forward_step(data_iterator, model, return_schedule_plan=False, *, loss_func)
     replay_training = replay and model.training
     options = {}
     if (paired_dump and model.training) or replay_training:
-        from megatron.training.distillation.v3_runtime import on_tp0_batch
+        from megatron.training.distillation.runtime import on_tp0_batch
 
         options["_tp0_batch_transform"] = partial(
             on_tp0_batch, hybrid=isinstance(cfg.model, HybridModelConfig)
         )
     if replay_training:
-        from megatron.training.distillation.v3_runtime import replay_batch_options
+        from megatron.training.distillation.runtime import replay_batch_options
 
         options["_batch_options"] = replay_batch_options()
     elif not model.training and cfg.data.dataset is not None:

@@ -107,7 +107,8 @@ def test_tp0_interception_precedes_transfer_and_broadcast(run_config, monkeypatc
 def test_native_step_pairs_inputs_targets_boundaries_and_loss(
     run_config, monkeypatch, hybrid, mode
 ):
-    from megatron.training.distillation import logits_saver, v3_runtime
+    from megatron.training.distillation import runtime as v3_runtime
+    from megatron.training.distillation import saver as logits_saver
 
     cfg = run_config
     if hybrid:
@@ -189,7 +190,7 @@ def test_native_step_pairs_inputs_targets_boundaries_and_loss(
 
 
 def test_replay_validation_uses_validation_layout_without_staging_targets(run_config, monkeypatch):
-    from megatron.training.distillation import v3_runtime
+    from megatron.training.distillation import runtime as v3_runtime
 
     cfg = run_config
     cfg.offline_distillation = OfflineDistillationConfig(
@@ -224,7 +225,7 @@ def test_replay_validation_uses_validation_layout_without_staging_targets(run_co
 def test_native_api_selects_kd_step_and_validation_only_provider(
     run_config, monkeypatch, model_type, paired
 ):
-    from megatron.training.distillation.v3_datasets import build_validation_datasets
+    from megatron.training.distillation.runtime import build_validation_datasets
 
     cfg = run_config
     cfg.model = model_type(transformer=cfg.model.transformer, vocab_size=128)
@@ -252,7 +253,7 @@ def test_native_api_selects_kd_step_and_validation_only_provider(
     if paired:
         # Non-VPP startup calls the provider with only sample counts; VPP startup
         # overrides the same default with its virtual stage number.
-        from megatron.training.distillation import v3_runtime
+        from megatron.training.distillation import runtime as v3_runtime
 
         monkeypatch.setattr(v3_runtime, "use_hybrid_layout", MagicMock())
         cfg.validation.eval_iters = 0
@@ -286,7 +287,7 @@ def test_native_api_rejects_offline_vlm_before_launch(run_config, monkeypatch):
 
 @pytest.mark.parametrize("base", [GPTModelConfig, HybridModelConfig])
 def test_text_bridge_subclasses_are_accepted_by_native_offline_kd(run_config, monkeypatch, base):
-    from megatron.training.distillation.native_config import validate_native_config
+    from megatron.training.distillation.config import validate_native_config
     from megatron.training.models import is_text_model_config
 
     class TextBridgeConfig(base):
@@ -414,7 +415,7 @@ def test_native_api_validates_before_building_step_and_preserves_bound_loss(
 
 
 def test_v3_validation_config_preserves_gpt_dataset_isinstance():
-    from megatron.training.distillation.v3_datasets import _ValidationConfig
+    from megatron.training.distillation.runtime import _ValidationConfig
 
     source = GPTDatasetConfig(
         random_seed=1234,

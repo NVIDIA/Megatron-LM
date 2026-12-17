@@ -26,7 +26,7 @@ from megatron.training.config import (
     OfflineDistillationConfig,
     TokenizerConfig,
 )
-from megatron.training.distillation import v3_runtime
+from megatron.training.distillation import runtime as v3_runtime
 from megatron.training.forward_steps.llm_step import forward_step
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils

@@ -99,7 +99,8 @@ def test_caller_owns_and_reuses_offline_reader(monkeypatch):
 
 def test_v3_replay_pairs_staged_targets_instead_of_reading_a_cache(monkeypatch):
     from megatron.training import distillation
-    from megatron.training.distillation import v3_loss, v3_runtime
+    from megatron.training.distillation import loss as v3_loss
+    from megatron.training.distillation import runtime as v3_runtime
 
     monkeypatch.setattr(distillation, 'LossFuncCallable', Mock(side_effect=AssertionError))
     monkeypatch.setattr(v3_runtime, 'take_targets', lambda: 'staged targets')

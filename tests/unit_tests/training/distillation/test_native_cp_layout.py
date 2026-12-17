@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from megatron.core.context_parallel import get_batches_on_this_cp_rank
-from megatron.training.distillation.v3_replay import layout_options, token_map
+from megatron.training.distillation.reader import layout_options, token_map
 
 
 def _options(*, native=True, linear="zigzag", attention="zigzag", inter_document=False):

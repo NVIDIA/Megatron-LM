@@ -698,7 +698,7 @@ class PretrainConfigContainer(ConfigContainerBase):
         from megatron.training.global_vars import get_args
 
         if get_args() is None:
-            from megatron.training.distillation.native_config import validate_native_config
+            from megatron.training.distillation.config import validate_native_config
 
             validate_native_config(self)
 
@@ -1066,7 +1066,7 @@ class PretrainConfigContainer(ConfigContainerBase):
         from megatron.training.global_vars import get_args
 
         if get_args() is None:
-            from megatron.training.distillation.native_config import prepare_native_config
+            from megatron.training.distillation.config import prepare_native_config
 
             prepare_native_config(self)
         # Apply convenience configs, if provided, as firstmost step so that model, ddp, 

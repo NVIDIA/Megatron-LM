@@ -2,6 +2,7 @@
 
 """Small integration hooks for paired dumping, replay, and checkpoint resume."""
 
+import copy
 import json
 import os
 from typing import Any, Callable
@@ -9,18 +10,16 @@ from typing import Any, Callable
 import torch
 import torch.distributed as dist
 
+from .config import runtime_options
 from .format.arrow import require_pyarrow
-from .v3_format import (
+from .format.contract import (
     FORMAT_VERSION,
-    attention_mode_for_layout,
     hf_tokenizer_identity,
     mismatched_settings,
-    segment_padding_divisor,
     tokenizer_fingerprint,
     validate_metadata,
 )
-from .v3_options import runtime_options
-from .v3_replay import (
+from .reader import (
     CorpusReader,
     ReplayIterator,
     ReplayReader,
@@ -28,7 +27,8 @@ from .v3_replay import (
     discover_groups,
     layout_options,
 )
-from .v3_storage import (
+from .saver import attention_mode_for_layout, segment_padding_divisor
+from .storage import (
     INDEX,
     REPLAY,
     Storage,
@@ -46,6 +46,94 @@ _HYBRID_LAYOUT = False
 _PENDING_TARGETS = None
 _STAGED_TARGETS = None
 _ITERATORS: list["_ContextParallelReplay"] = []
+
+
+def _broadcast_without_pp(factory: Callable[[], Any]) -> Any:
+    """Run ``factory`` on this pipeline stage's TP×DP×CP src rank and broadcast."""
+    if not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1):
+        return factory()
+    from megatron.core import parallel_state as mpu
+
+    group = mpu.get_tensor_and_data_parallel_group(with_context_parallel=True)
+    src = dist.get_process_group_ranks(group)[0]
+    payload = [factory() if dist.get_rank() == src else None]
+    dist.broadcast_object_list(payload, src=src, group=group)
+    return payload[0]
+
+
+def _blend_identifiers(dataset: Any) -> dict[str, Any]:
+    """Build a path-agnostic representation of the training data blend."""
+    blend, blend_per_split = dataset.blend, dataset.blend_per_split
+
+    def _normalise(blend_tuple: Any) -> list[list[Any]] | None:
+        if blend_tuple is None:
+            return None
+        prefixes, weights = blend_tuple
+        if weights is None:
+            weights = [1.0] * len(prefixes)
+        return [
+            [float(w), os.path.splitext(os.path.basename(str(p)))[0]]
+            for w, p in zip(weights, prefixes)
+        ]
+
+    if blend is not None:
+        return {"kind": "blend", "blend": _normalise(blend)}
+    if blend_per_split is not None:
+        # Index 0 is the train split (see megatron.core.datasets.utils.Split).
+        return {"kind": "blend_per_split", "train": _normalise(blend_per_split[0])}
+    return {"kind": "mock", "mock": True}
+
+
+class _ValidationConfig:
+    """Suppress training while preserving the source config's validation boundaries.
+
+    Core's split_matrix is now a derived property. A read-only view avoids changing
+    split weights (which would move validation boundaries) or the run-owned config.
+    """
+
+    def __init__(self, source: Any):
+        self.source = source
+
+    @property
+    def __class__(self) -> type:
+        return type(object.__getattribute__(self, "source"))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "source"), name)
+
+    @property
+    def split_matrix(self) -> Any:
+        matrix = self.source.split_matrix
+        return [None, *matrix[1:]] if matrix is not None else None
+
+    @property
+    def blend_per_split(self) -> Any:
+        blends = self.source.blend_per_split
+        return [None, *blends[1:]] if blends is not None else None
+
+
+def build_validation_datasets(
+    sample_counts: list, vp_stage: int | None, built_on_rank: Callable, *, hybrid: bool = False
+) -> tuple:
+    """Use the native GPT provider with the training split suppressed for V3."""
+    from megatron.training.datasets.providers import build_gpt_datasets
+    from megatron.training.global_vars import get_run_config
+
+    config = get_run_config()
+    if hybrid:
+        use_hybrid_layout()
+    if not config.validation.eval_iters and not config.validation.full_validation:
+        return None, None, None
+    if config.data.dataset is None:
+        raise ValueError("V3 validation requires an explicit validation dataset")
+    data = copy.copy(config.data)
+    _, dataset, _ = data.builder_inputs()
+    if not (dataset.mock or dataset.blend or dataset.blend_per_split):
+        raise ValueError("V3 validation requires an explicit validation dataset or --mock-data")
+    data.dataset = _ValidationConfig(dataset)
+    return build_gpt_datasets(
+        [0, *sample_counts[1:]], vp_stage, data_config=data, built_on_rank=built_on_rank
+    )
 
 
 def _is_pipeline_first_stage(mpu: Any, vp_stage: int | None) -> bool:
@@ -255,11 +343,15 @@ def _teacher_precision(args: Any) -> str:
 def _dump_settings(saver: Any) -> dict[str, Any]:
     """This dump job's metadata: required settings (minus ``first_iteration``), recorded
     settings, and provenance."""
-    from .utils import _blend_identifiers
-    from .v3_options import get_args
+    from .config import get_args
 
     args = get_args()
-    targets = saver.metadata_dict["saver"]
+    targets = (getattr(saver, "metadata_dict", None) or {}).get("saver") or {
+        "k": saver.k,
+        "p": saver.p,
+        "min_k": saver.min_k,
+        "save_dtype": getattr(saver, "_save_dtype_name", "fp16"),
+    }
     settings = {
         "format_version": FORMAT_VERSION,
         "contract": {
@@ -334,8 +426,7 @@ def _report_recorded_differences(differing: list[str], where: str) -> None:
 
 def initialize_dump_metadata(saver: Any) -> dict:
     """Check this dump job against the cache and unpublish what it replaces, collectively."""
-    from .utils import _broadcast_without_pp
-    from .v3_options import get_args
+    from .config import get_args
 
     args = get_args()
     expected = _dump_settings(saver)
@@ -432,7 +523,7 @@ def _check_student_compatibility(args: Any, metadata: dict, *, replay: bool = Tr
         raise ValueError(
             f"Student attention_mode {mode} differs from the cache's {contract['attention_mode']}"
         )
-    # Sample lengths are checked per sample at collation (see v3_replay._layout_sample),
+    # Sample lengths are checked per sample at collation (see reader._layout_sample),
     # not against the producer's recorded sequence length or padding divisor.
     if args.context_parallel_size > 1 and args.seq_length % (2 * args.context_parallel_size):
         raise ValueError("Student sequence length must be divisible by 2 * CP")
@@ -812,7 +903,7 @@ def on_tp0_batch(batch: dict, *, hybrid: bool = False, vp_stage: int | None = No
     global _PENDING_TARGETS
     from megatron.core import parallel_state as mpu
 
-    from .v3_options import get_args
+    from .config import get_args
 
     args = get_args()
     if getattr(args, "logits_save_inputs", False):
@@ -854,7 +945,7 @@ def capture_dump_batch(batch: dict, *, hybrid: bool = False, vp_stage: int | Non
     """Call before the entrypoint mutates its CPU dataloader batch."""
     from megatron.core import parallel_state as mpu
 
-    from .logits_saver import get_logits_saver
+    from .saver import get_logits_saver
 
     saver = get_logits_saver()
     if saver is not None and hasattr(saver, "capture") and _is_pipeline_last_stage(mpu, vp_stage):
@@ -867,7 +958,7 @@ def replay_batch_options() -> dict:
     Isolated documents use Core's SFT partition consistently for input and target
     views, even when the teacher originally used inter-document pretraining.
     """
-    from .v3_options import get_args
+    from .config import get_args
 
     if _PLAN is None:
         raise RuntimeError("Initialize V3 replay before requesting batch options")
@@ -882,7 +973,7 @@ def replay_batch_options() -> dict:
 
 def prepare_replay_batch(batch: dict) -> tuple[dict, dict | None]:
     """Separate this CP rank's already-mapped targets from the model batch fields."""
-    from .v3_options import get_args
+    from .config import get_args
 
     args = get_args()
     result = dict(batch)
@@ -959,26 +1050,24 @@ def bind_student_logits(sidecar: dict | None) -> dict | None:
     """Own the current forward's differentiable logits in its loss closure."""
     if sidecar is None:
         return None
-    from .cached_logits_loss import get_student_logits_capture
+    from .loss import get_student_logits_capture
 
     return {**sidecar, "logits": get_student_logits_capture().pop()}
 
 
-def v3_saver_class(args: Any) -> type:
-    """The teacher saver for a v3 dump: a corpus source, or a replay cache."""
+def saver_class(args: Any) -> type:
+    """The teacher saver for a dump: a corpus source, or a replay cache."""
     args = runtime_options(args)
+    from .saver import CorpusLogitsSaver, PairedLogitsSaver
+
     if getattr(args, "logits_save_corpus_source", None):
-        from .corpus_saver import CorpusLogitsSaver
-
         return CorpusLogitsSaver
-    from .v3_saver import PairedLogitsSaver
-
     return PairedLogitsSaver
 
 
 def begin_attempt() -> None:
     """Discard provisional saver data before a train-step attempt (rerun-safe dumps)."""
-    from .logits_saver import get_logits_saver
+    from .saver import get_logits_saver
 
     saver = get_logits_saver()  # None off the last pipeline stage.
     if saver is not None:
@@ -987,7 +1076,7 @@ def begin_attempt() -> None:
 
 def commit_attempt() -> None:
     """Commit the accepted train-step attempt's saver data."""
-    from .logits_saver import get_logits_saver
+    from .saver import get_logits_saver
 
     saver = get_logits_saver()
     if saver is not None:
@@ -996,7 +1085,7 @@ def commit_attempt() -> None:
 
 def finish_dump() -> None:
     """Flush the final teacher tail synchronously after draining async writes."""
-    from .logits_saver import get_logits_saver
+    from .saver import get_logits_saver
 
     saver = get_logits_saver()  # None off the last pipeline stage.
     if saver is not None:
@@ -1025,13 +1114,13 @@ def reset_runtime() -> None:
                 pass
     _PLAN = None
     _HYBRID_LAYOUT = False
-    from . import cached_logits_loss, logits_saver
+    from . import loss, saver
 
-    saver = getattr(logits_saver, "_ACTIVE_LOGITS_SAVER", None)
-    if hasattr(saver, "close"):  # Only V3 savers own a result manager.
+    active_saver = getattr(saver, "_ACTIVE_LOGITS_SAVER", None)
+    if hasattr(active_saver, "close"):  # Only paired savers own a result manager.
         try:
-            saver.close()
+            active_saver.close()
         except Exception:
             pass
-    logits_saver._ACTIVE_LOGITS_SAVER = None
-    cached_logits_loss._ACTIVE_STUDENT_LOGITS_CAPTURE = None
+    saver._ACTIVE_LOGITS_SAVER = None
+    loss._ACTIVE_STUDENT_LOGITS_CAPTURE = None

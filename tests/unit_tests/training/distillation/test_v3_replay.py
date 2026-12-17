@@ -18,12 +18,14 @@ from megatron.core.utils import (
     _get_batch_on_this_cp_rank_per_sequence_balancing,
     flatten_batch_for_packed_sequences,
 )
-from megatron.training.distillation import cached_logits_loss
-from megatron.training.distillation import v3_format as codec
-from megatron.training.distillation import v3_loss
-from megatron.training.distillation import v3_replay as replay
-from megatron.training.distillation import v3_runtime, v3_storage
+from megatron.training.distillation import loss as cached_logits_loss
+from megatron.training.distillation import loss as v3_loss
+from megatron.training.distillation import reader as replay
+from megatron.training.distillation import runtime as v3_runtime
+from megatron.training.distillation import saver as v3_saver
+from megatron.training.distillation import storage as v3_storage
 from megatron.training.distillation.format import arrow
+from megatron.training.distillation.format import contract as format_contract
 from tests.unit_tests.training.distillation.v3_test_helpers import (
     TEST_VOCAB,
     CountingStorage,
@@ -58,7 +60,7 @@ def runtime_environment(monkeypatch):
 def shared_replay_cache(tmp_path_factory):
     """Create a 4-iteration replay cache once for read-only/resume replay tests."""
     root = tmp_path_factory.mktemp("shared_replay")
-    contract = {"tokenizer": {"sha256": codec.tokenizer_fingerprint(TEST_VOCAB, len(TEST_VOCAB))}}
+    contract = {"tokenizer": {"sha256": format_contract.tokenizer_fingerprint(TEST_VOCAB, len(TEST_VOCAB))}}
     storage, metadata = write_cache(root, iterations=4, contract=contract)
     return root, storage, metadata
 
@@ -541,7 +543,7 @@ def test_collation_maps_targets_for_every_cp_rank(tmp_path, packed):
     samples = live.samples([0, 1], 2)
     live.close()
     result = replay.collate_samples(samples, 8, cp_size=2)
-    captured = codec.capture_batch(
+    captured = v3_saver.capture_batch(
         {
             key: result[key]
             for key in ("tokens", "labels", "position_ids", "loss_mask", "cu_seqlens")
@@ -561,7 +563,7 @@ def test_collation_maps_targets_for_every_cp_rank(tmp_path, packed):
     [(False, "zigzag"), (False, "contiguous"), (True, "zigzag"), (True, "contiguous")],
 )
 def test_cp_token_maps_cover_every_token_and_match_targets(packed, layout):
-    captured = codec.capture_batch(inputs([0, 1], length=16, packed=packed))
+    captured = v3_saver.capture_batch(inputs([0, 1], length=16, packed=packed))
     values = captured["tokens"].float().reshape(-1, 1)
     indices = captured["tokens"].long().reshape(-1, 1)
     maps = [replay.token_map(captured, rank, 4, layout=layout) for rank in range(4)]
@@ -576,7 +578,7 @@ def test_cp_token_maps_cover_every_token_and_match_targets(packed, layout):
 
 
 def test_packed_cp_padding_validation():
-    captured = codec.capture_batch(inputs([0], length=8, packed=True))
+    captured = v3_saver.capture_batch(inputs([0], length=8, packed=True))
     captured["cu_seqlens"] = [torch.tensor([0, 2, 8])]
     with pytest.raises(ValueError, match="padding"):
         replay.token_map(captured, 0, 2)
@@ -590,7 +592,7 @@ def test_token_maps_match_megatron_cpu_partitioning(packed, layout, monkeypatch)
     """Compare against the actual entrypoint flattening and CP helpers."""
     source = inputs([0, 1, 2], length=16, packed=packed)
     source["tokens"] = torch.arange(48).reshape(3, 16)
-    captured = codec.capture_batch(source)
+    captured = v3_saver.capture_batch(source)
     full = flatten_batch_for_packed_sequences(dict(source))
     helper = (
         _get_batch_on_this_cp_rank_per_sequence_balancing
@@ -606,7 +608,7 @@ def test_token_maps_match_megatron_cpu_partitioning(packed, layout, monkeypatch)
 
 
 def test_hybrid_padded_cp_mapping_uses_core_metadata_and_masks_inserted_padding():
-    captured = codec.capture_batch(inputs([0, 1], length=8, packed=True))
+    captured = v3_saver.capture_batch(inputs([0, 1], length=8, packed=True))
     captured["cu_seqlens"] = [torch.tensor([0, 3, 8], dtype=torch.int32)] * 2
     boundaries = torch.tensor([0, 3, 8, 11, 16], dtype=torch.int32)
     meta = _build_thd_zigzag_metadata(boundaries, boundaries, 2, 4)
@@ -1021,7 +1023,7 @@ def test_paired_loss_uses_explicit_targets_and_keeps_gradients(
         {
             "values": teacher,
             "indices": torch.arange(3).expand(8, 2, -1),
-            "tail": codec.tail_logprob(teacher),
+            "tail": format_contract.tail_logprob(teacher),
         }
     )
     mask = torch.ones(2, 8)
@@ -1056,7 +1058,7 @@ def test_paired_loss_uses_explicit_targets_and_keeps_gradients(
 def test_missing_kd_targets_keep_ce_loss_and_gradients(runtime_environment, alpha, missing_rows):
     teacher = torch.tensor([[2.0, 0.0, -1.0], [0.0, 2.0, -1.0], [1.0, 1.0, 0.0]]).log_softmax(-1)
     values = teacher.clone()
-    values[missing_rows] = codec.LOGPROB_SENTINEL
+    values[missing_rows] = format_contract.LOGPROB_SENTINEL
     sample = {
         "tokens": torch.tensor([0, 1, 2], dtype=torch.int32),
         "labels": torch.tensor([1, 2, 0], dtype=torch.int32),
@@ -1066,7 +1068,7 @@ def test_missing_kd_targets_keep_ce_loss_and_gradients(runtime_environment, alph
         "sample_id": 0,
         "teacher_values": values,
         "teacher_indices": torch.arange(3).expand(3, -1),
-        "teacher_tail": codec.tail_logprob(values),
+        "teacher_tail": format_contract.tail_logprob(values),
     }
     batch = replay.collate_samples([sample], 4)
     logits = torch.tensor(
@@ -1104,7 +1106,7 @@ def test_top_p_encoded_sentinel_is_excluded_from_kl_and_ghost_mass():
     # With a u16 encoding, -1 decodes as 65535, a real vocabulary ID at the limit.
     values = torch.tensor([[0.7, 0.0]]).log().clamp_min(-1e3)
     values, indices, tail = target_roundtrip(
-        values, torch.tensor([[0, -1]]), codec.tail_logprob(values), vocab_size=1 << 16
+        values, torch.tensor([[0, -1]]), format_contract.tail_logprob(values), vocab_size=1 << 16
     )
     assert torch.allclose(tail, torch.tensor([0.3]).log())
     assert indices[0, 1] == 65535

@@ -14,10 +14,12 @@ input columns, with one ranged read and decode it with the shared schema, never
 touching the rest of the data file. The data files keep their own footers, so each
 stays self-describing.
 
-Columns start with the input columns in their fixed order (input-only reads select them
-by position), followed by ``values``, ``indices_low``, optionally ``indices_high``, and
-``tail``. Readers select the other columns by name and ignore ones they do not know;
-data that must not be ignored is declared in the contract's ``features``.
+Columns are accessed by name. Input columns (the standard text columns plus any
+feature-gated columns such as visual metadata) prefix the record batch body so
+``inputs_only`` readers can fetch them with a single ranged read, followed by the
+target suffix (``values``, ``indices_low``, optionally ``indices_high``, and ``tail``).
+Readers ignore unknown optional columns; data that must not be ignored is declared in
+the contract's ``features``.
 """
 
 from __future__ import annotations
@@ -47,8 +49,21 @@ from .contract import (
 META_KEY = b"offline_kd"
 INPUT_COLUMNS = ("tokens", "labels", "position_ids", "loss_mask", "segments")
 TOKEN_COLUMNS = ("tokens", "labels", "position_ids", "loss_mask")
+TARGET_COLUMNS = ("values", "indices_low", "indices_high", "tail")
+REQUIRED_TARGET_COLUMNS = ("values", "indices_low", "tail")
 DEFAULT_BLOCK_BYTES = 32 << 20
 _MAGIC_BYTES = 8  # "ARROW1" plus padding at the start of an IPC file.
+
+
+def input_column_names(schema: pa.Schema) -> list[str]:
+    """Return the schema's input column names (every column before the target section)."""
+    target_positions = [
+        schema.get_field_index(name)
+        for name in TARGET_COLUMNS
+        if schema.get_field_index(name) >= 0
+    ]
+    end = min(target_positions) if target_positions else len(schema.names)
+    return list(schema.names[:end])
 
 
 def require_pyarrow() -> None:
@@ -155,11 +170,31 @@ def _row_bytes(table: pa.Table) -> np.ndarray:
     """Approximate uncompressed bytes per row, for block sizing."""
     sizes = np.zeros(table.num_rows, dtype=np.int64)
     for column in table.itercolumns():
-        lengths = column.combine_chunks().value_lengths().to_numpy(zero_copy_only=False)
-        item = column.type.value_type
-        width = item.list_size if pa.types.is_fixed_size_list(item) else 1
-        base = item.value_type if pa.types.is_fixed_size_list(item) else item
-        sizes += lengths * width * max(1, base.bit_width // 8)
+        col_type = column.type
+        if (
+            pa.types.is_binary(col_type)
+            or pa.types.is_large_binary(col_type)
+            or pa.types.is_string(col_type)
+            or pa.types.is_large_string(col_type)
+        ):
+            import pyarrow.compute as pc
+
+            sizes += (
+                pc.binary_length(column.combine_chunks())
+                .fill_null(0)
+                .to_numpy(zero_copy_only=False)
+            )
+        elif pa.types.is_list(col_type) or pa.types.is_large_list(col_type):
+            lengths = column.combine_chunks().value_lengths().to_numpy(zero_copy_only=False)
+            item = col_type.value_type
+            width = item.list_size if pa.types.is_fixed_size_list(item) else 1
+            base = item.value_type if pa.types.is_fixed_size_list(item) else item
+            sizes += lengths * width * max(1, base.bit_width // 8)
+        elif pa.types.is_fixed_size_list(col_type):
+            base = col_type.value_type
+            sizes += col_type.list_size * max(1, base.bit_width // 8)
+        else:
+            sizes += max(1, col_type.bit_width // 8)
     return sizes
 
 
@@ -184,7 +219,7 @@ def _options() -> pa.ipc.IpcWriteOptions:
 def _input_body_size(block: pa.RecordBatch) -> int:
     """Body size of the block's input columns alone, which prefix the full body."""
     sink = pa.BufferOutputStream()
-    inputs = block.select(list(INPUT_COLUMNS))
+    inputs = block.select(input_column_names(block.schema))
     with pa.ipc.new_stream(sink, inputs.schema, options=_options()) as writer:
         writer.write_batch(inputs)
     reader = pa.BufferReader(sink.getvalue())
@@ -339,17 +374,24 @@ def share_schemas(parts: list[dict[str, Any]]) -> tuple[list[str], list[dict[str
 
 
 def load_schema(encoded: str) -> pa.Schema:
-    """Decode an index schema; it must hold the format's columns, input columns first."""
+    """Decode an index schema; required input columns must precede the target section."""
     try:
         schema = pa.ipc.read_schema(pa.py_buffer(base64.b64decode(encoded, validate=True)))
     except Exception as error:
         raise ValueError("Invalid offline KD index schema") from error
     names = tuple(schema.names)
-    missing = [name for name in ("values", "indices_low", "tail") if name not in names]
-    if names[: len(INPUT_COLUMNS)] != INPUT_COLUMNS or missing:
+    missing = [name for name in (*INPUT_COLUMNS, *REQUIRED_TARGET_COLUMNS) if name not in names]
+    if missing:
         raise ValueError(
-            f"Offline KD columns {', '.join(names)} must start with "
-            f"{', '.join(INPUT_COLUMNS)} and include values, indices_low and tail"
+            f"Offline KD columns {', '.join(names)} must include "
+            f"{', '.join(INPUT_COLUMNS)}, values, indices_low and tail"
+        )
+    input_names = set(input_column_names(schema))
+    misplaced = [name for name in INPUT_COLUMNS if name not in input_names]
+    if misplaced:
+        raise ValueError(
+            f"Offline KD columns {', '.join(names)} must place required input columns "
+            f"({', '.join(misplaced)}) before target columns"
         )
     return schema
 
@@ -406,7 +448,8 @@ def read_block_bytes(
     stream = np.zeros(header.size + length, dtype=np.uint8)
     stream[: header.size] = np.frombuffer(header, dtype=np.uint8)
     stream[header.size : header.size + len(raw)] = np.frombuffer(raw, dtype=np.uint8)
-    options = pa.ipc.IpcReadOptions(included_fields=list(range(len(INPUT_COLUMNS))))
+    included = [schema.get_field_index(name) for name in input_column_names(schema)]
+    options = pa.ipc.IpcReadOptions(included_fields=included)
     return pa.ipc.open_stream(pa.py_buffer(stream), options=options).read_next_batch()
 
 
@@ -479,9 +522,12 @@ __all__ = [
     "INPUT_COLUMNS",
     "LOGPROB_SENTINEL",
     "META_KEY",
+    "REQUIRED_TARGET_COLUMNS",
+    "TARGET_COLUMNS",
     "block_range",
     "check_parts",
     "decode_block",
+    "input_column_names",
     "load_schema",
     "read_block_bytes",
     "samples_batch",

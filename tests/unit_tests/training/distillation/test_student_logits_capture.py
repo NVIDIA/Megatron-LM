@@ -11,8 +11,8 @@ import torch.nn.functional as F
 from megatron.core.models.common.language_module.language_module import LanguageModule
 from megatron.core.ops.loss.cross_entropy import unfused_cross_entropy
 from megatron.core.ops.loss.fused_cross_entropy import fused_vocab_parallel_cross_entropy
-from megatron.training.distillation import cached_logits_loss
-from megatron.training.distillation.cached_logits_loss import StudentLogitsCapture, topk_kl_div
+from megatron.training.distillation import loss as kd_loss
+from megatron.training.distillation.loss import StudentLogitsCapture, topk_kl_div
 
 
 class _SingleRankTPGroup:
@@ -48,7 +48,7 @@ class _Model(torch.nn.Module):
 @pytest.fixture
 def capture(monkeypatch):
     """Provide an isolated ``StudentLogitsCapture`` and clean up hooks after each test."""
-    monkeypatch.setattr(cached_logits_loss, "_ACTIVE_STUDENT_LOGITS_CAPTURE", None)
+    monkeypatch.setattr(kd_loss, "_ACTIVE_STUDENT_LOGITS_CAPTURE", None)
     logits_capture = StudentLogitsCapture()
     yield logits_capture
     logits_capture.remove_hooks()

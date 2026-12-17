@@ -57,7 +57,7 @@ from megatron.training.argument_utils import (
 from megatron.training.arguments import parse_and_validate_args
 from megatron.training.datasets.providers import build_gpt_datasets, is_dataset_built_on_rank
 from megatron.training.datasets.utils import get_dataset_input_length
-from megatron.training.distillation.v3_options import paired_phases
+from megatron.training.distillation.config import paired_phases
 from megatron.training.global_vars import get_run_config, set_run_config
 from megatron.training.losses import build_loss_func, language_model_loss
 from megatron.training.training import accumulate_seqlen_stats
@@ -165,7 +165,7 @@ def get_batch(
     if tp_rank == 0:
         batch = next(data_iterator).copy()
         if any(paired_phases(cfg)):
-            from megatron.training.distillation.v3_runtime import on_tp0_batch
+            from megatron.training.distillation.runtime import on_tp0_batch
 
             batch = on_tp0_batch(batch, hybrid=True, vp_stage=vp_stage)
         for key in BATCH_KEYS:
@@ -241,7 +241,7 @@ def get_batch(
         tokens_per_sample=seq_length,
     )
     if paired_phases(cfg)[1]:
-        from megatron.training.distillation.v3_runtime import stage_targets
+        from megatron.training.distillation.runtime import stage_targets
 
         stage_targets(vp_stage=vp_stage)
     return cp_batch
@@ -283,7 +283,7 @@ def forward_step(data_iterator, model: HybridModel, *, loss_func=language_model_
         # document-aware CP reassembly of packed (--sft) sequences. cu_seqlens
         # (unpadded) is left in place of cu_seqlens_padded above cp_size == 1,
         # where the batch dict never populates the padded variant.
-        from megatron.training.distillation.logits_saver import get_logits_saver
+        from megatron.training.distillation.saver import get_logits_saver
 
         saver = get_logits_saver()
         if saver is not None:
@@ -317,7 +317,7 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
     predicate.
     """
     if paired_phases(get_run_config())[1]:
-        from megatron.training.distillation.v3_datasets import build_validation_datasets
+        from megatron.training.distillation.runtime import build_validation_datasets
 
         return build_validation_datasets(
             train_val_test_num_samples, vp_stage, is_dataset_built_on_rank, hybrid=True

@@ -24,10 +24,10 @@ from typing import Any, Callable
 import torch
 import torch.distributed as dist
 
+from .config import runtime_options
 from .format.contract import blend_contract
 from .format.corpus import CorpusInventory, check_chunk, check_chunk_metadata
-from .v3_options import runtime_options
-from .v3_storage import CHUNK, Storage, discard_range, flush_dir, object_spans
+from .storage import CHUNK, Storage, discard_range, flush_dir, object_spans
 
 # Placeholder budget until the epoch length is known (set once the dataset is built).
 _UNTIL_EPOCH_END = 1 << 40
@@ -58,9 +58,9 @@ def producer_settings(args: Any) -> dict:
 
 def initialize_corpus_metadata(saver: Any, expected: dict) -> dict:
     """Validate the source, then unpublish the chunks this job rewrites (collective)."""
-    from .utils import _broadcast_without_pp
-    from .v3_options import get_args
-    from .v3_runtime import (
+    from .config import get_args
+    from .runtime import (
+        _broadcast_without_pp,
         _report_recorded_differences,
         check_rewrite_bounds,
         dump_range,

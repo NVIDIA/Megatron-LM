@@ -5,8 +5,10 @@ from collections import OrderedDict
 
 import pytest
 
-from megatron.training.distillation import logits_saver
-from megatron.training.distillation.logits_saver import LogitsSaverHooks, check_logits_saver_failure
+from megatron.training.distillation import saver
+from megatron.training.distillation.legacy import logits_saver
+from megatron.training.distillation.legacy.logits_saver import LogitsSaverHooks
+from megatron.training.distillation.saver import check_logits_saver_failure
 
 zstandard = pytest.importorskip("zstandard")
 # The V3 saver shares check_logits_saver_failure; only the V2 tar writer is disabled.
@@ -81,19 +83,19 @@ class _FakeSaver:
 
 
 def test_check_logits_saver_failure_raises_when_event_set(monkeypatch):
-    monkeypatch.setattr(logits_saver, "_ACTIVE_LOGITS_SAVER", _FakeSaver(set_failure=True))
+    monkeypatch.setattr(saver, "_ACTIVE_LOGITS_SAVER", _FakeSaver(set_failure=True))
 
     with pytest.raises(RuntimeError, match="background write failed"):
         check_logits_saver_failure()
 
 
 def test_check_logits_saver_failure_noop_when_event_clear(monkeypatch):
-    monkeypatch.setattr(logits_saver, "_ACTIVE_LOGITS_SAVER", _FakeSaver(set_failure=False))
+    monkeypatch.setattr(saver, "_ACTIVE_LOGITS_SAVER", _FakeSaver(set_failure=False))
 
     check_logits_saver_failure()  # should not raise
 
 
 def test_check_logits_saver_failure_noop_when_no_active_saver(monkeypatch):
-    monkeypatch.setattr(logits_saver, "_ACTIVE_LOGITS_SAVER", None)
+    monkeypatch.setattr(saver, "_ACTIVE_LOGITS_SAVER", None)
 
     check_logits_saver_failure()  # should not raise

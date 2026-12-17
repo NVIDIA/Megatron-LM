@@ -12,11 +12,11 @@ import torch
 
 import megatron.training
 from megatron.training.distillation import corpus_runtime as corpus
-from megatron.training.distillation import corpus_saver
-from megatron.training.distillation import v3_format as codec
-from megatron.training.distillation import v3_replay as replay
-from megatron.training.distillation import v3_runtime
+from megatron.training.distillation import reader as replay
+from megatron.training.distillation import runtime as v3_runtime
+from megatron.training.distillation import saver as corpus_saver
 from megatron.training.distillation.format import arrow, blend
+from megatron.training.distillation.format import contract as codec
 from tests.unit_tests.training.distillation.v3_test_helpers import (
     TEST_VOCAB,
     Storage,
@@ -149,7 +149,7 @@ def test_corpus_saver_drops_fillers_by_global_position(runtime_environment):
     # The last global batch (positions 16-23) of a 20-sample epoch; with MBS 2 this
     # writer holds positions 18, 19, 22 and 23, in that order.
     args.logits_save_corpus_samples, args.consumed_train_samples = 20, 16
-    captured = codec.capture_batch(inputs([18, 19, 22, 23]))
+    captured = corpus_saver.capture_batch(inputs([18, 19, 22, 23]))
     ids = captured["tokens"].long().reshape(-1, 1)
     kept, values, indices, tail = saver._prepare_record(
         captured, ids.float(), ids, torch.zeros(len(ids))
@@ -175,7 +175,7 @@ def test_corpus_writers_publish_chunks_that_jobs_rewrite_from_their_start(
 
     def stage(start, end):  # One writer's real samples of global samples [start, end).
         record = make_record(
-            codec.capture_batch(inputs(list(range(start, end)))), metadata["contract"]
+            corpus_saver.capture_batch(inputs(list(range(start, end)))), metadata["contract"]
         )
         batch = arrow.samples_batch(*record, vocab_size=len(TEST_VOCAB))
         saver._buffer_record({"start": start, "end": end, "batch": batch})

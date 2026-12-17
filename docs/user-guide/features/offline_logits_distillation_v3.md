@@ -540,7 +540,7 @@ partially selected block uses its average per-sample count and is approximate.
 
 The rest of this section is the producer-neutral specification. Megatron is one producer;
 other producers (for example a vLLM-based dumper) and consumers (for example ModelOpt's
-Hugging Face loader) implement the same rules. `v3_format.py` has no Megatron dependencies and
+Hugging Face loader) implement the same rules. `format/` has no Megatron dependencies and
 can be reused directly, as can `format/contract.py` and `format/arrow.py`, which import
 nothing from Megatron. Golden dumps under `tests/unit_tests/training/distillation/v3_fixtures/` must decode
 identically in every implementation.
@@ -740,7 +740,7 @@ rows back at their positions; positions without a row get sentinel targets.
 - `tail` (required) is the log of the
   probability mass outside each row's retained entries, including entries masked by
   top-P: `log(1 - sum(exp(retained)))`. Writers compute it from full-precision log
-  probabilities **before** casting values to `save_dtype` (`v3_format.tail_logprob`);
+  probabilities **before** casting values to `save_dtype` (`format.contract.tail_logprob`);
   computing it afterwards from rounded values distorts small tails of confident rows
   (with fp16 values, a 0.1% tail can be off by about 2%). A row whose
   distribution is fully retained stores `-1000`. Readers reject a stored tail unless
@@ -798,7 +798,7 @@ For example, a three-token tokenizer would use this object:
 ```
 
 For Hugging Face tokenizers, `vocab` is `get_vocab()` (including added tokens) sorted by
-ID and `size` is `len(tokenizer)` (`v3_format.hf_tokenizer_identity`). Megatron
+ID and `size` is `len(tokenizer)` (`format.contract.hf_tokenizer_identity`). Megatron
 fingerprints its wrapped Hugging Face tokenizer the same way. Special-token roles (which
 token is pad, unk, bos or eos) are excluded: stored data never depends on them, and
 training scripts commonly assign a pad token, such as EOS, to a tokenizer without one.
@@ -1039,21 +1039,20 @@ boundaries.
 
 ## Implementation map
 
-The new modules in `megatron/training/distillation/` isolate the format, publication,
-replay and token mappings, saver, runtime hooks, and paired loss (`v3_*.py`). The
+The top-level modules in `megatron/training/distillation/` isolate configuration
+(`config.py`), storage and remote whole-file lookahead (`storage.py`), shared-memory
+staging (`shm_buffer.py`), teacher capture and async savers (`saver.py`), replay and
+corpus readers (`reader.py`), paired KD loss and student logits capture (`loss.py`),
+and runtime/corpus lifecycle hooks (`runtime.py`, `corpus_runtime.py`). Legacy V1/V2
+tar-based savers, readers, and resharding utilities live under `legacy/`. The
 producer-neutral parts (target encodings, tokenizer fingerprint, metadata validation,
 the Arrow file and index layout, and the corpus blend planner) live in `format/`, which
-imports nothing from Megatron during local/HF use. Corpus dumps and blends add
-`format/corpus.py` for chunk indexes and inventories, `corpus_saver.py` for filler
-filtering and publication, `corpus_runtime.py` for producer resume, and `CorpusReader`
-in `v3_replay.py`. The latter reuses the existing lane/block prefetch machinery.
+imports nothing from Megatron during local/HF use.
 Small hooks in `arguments.py`, `training.py`, `checkpointing.py`, `pretrain_gpt.py`, and
-`pretrain_hybrid.py` select the V3 path. V3 reuses existing sparse top-K extraction,
-student output capture, the shared LM/sparse-KD loss and reporting, and the persistent
-asynchronous writer queue.
+`pretrain_hybrid.py` select the V3 path.
 
-`v3_options.py` resolves V3's shared settings through the live run configuration and
-sample counters through `TrainState`; V3-specific flags remain in the CLI namespace.
-`v3_datasets.py` uses the shared GPT dataset provider for validation-only student data.
-Its read-only split view suppresses training without changing validation boundaries or
-mutating the run-owned dataset config.
+`config.py` validates/normalizes native recipes and resolves V3's shared settings through
+the live run configuration and sample counters through `TrainState`; V3-specific flags
+remain in the CLI namespace. `build_validation_datasets` in `runtime.py` uses the shared
+GPT dataset provider for validation-only student data; its read-only split view suppresses
+training without changing validation boundaries or mutating the run-owned dataset config.

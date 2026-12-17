@@ -19,8 +19,8 @@ import torch
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig, MockGPTDataset
 from megatron.training.config import DataConfig
 from megatron.training.datasets.sft_dataset import MockSFTDataset
-from megatron.training.distillation import logits_saver
-from megatron.training.distillation.logits_saver import LogitsSaverHooks
+from megatron.training.distillation.legacy import logits_saver
+from megatron.training.distillation.legacy.logits_saver import LogitsSaverHooks
 
 zstandard = pytest.importorskip("zstandard")
 pytestmark = pytest.mark.skip(reason="V2 dumping is disabled; teachers write V3 caches")

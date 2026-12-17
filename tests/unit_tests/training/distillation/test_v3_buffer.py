@@ -13,14 +13,14 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 
-from megatron.training.distillation import v3_buffer
+from megatron.training.distillation import shm_buffer as v3_buffer
 from megatron.training.distillation.format import arrow
-from megatron.training.distillation.v3_storage import Storage
+from megatron.training.distillation.storage import Storage
 from tests.unit_tests.training.distillation.v3_test_helpers import inputs, make_record, settings
 
 
 def _batch(ids, *, fractional=False):
-    from megatron.training.distillation.v3_format import capture_batch
+    from megatron.training.distillation.saver import capture_batch
 
     source = inputs(ids)
     if fractional:

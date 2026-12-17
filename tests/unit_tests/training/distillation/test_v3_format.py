@@ -15,10 +15,11 @@ import pyarrow as pa
 import pytest
 import torch
 
-from megatron.training.distillation import v3_format as codec
-from megatron.training.distillation import v3_replay as replay
-from megatron.training.distillation import v3_storage
+from megatron.training.distillation import reader as replay
+from megatron.training.distillation import saver as capture
+from megatron.training.distillation import storage as v3_storage
 from megatron.training.distillation.format import arrow
+from megatron.training.distillation.format import contract as codec
 from megatron.training.distillation.format import contract as format_contract
 from tests.unit_tests.training.distillation.v3_test_helpers import (
     TEST_BLOCK_BYTES,
@@ -56,7 +57,7 @@ def test_capture_owns_a_compact_snapshot():
     source = inputs([0, 1], packed=True)
     source["labels"][0, 0] = -100
     source["cu_seqlens"] = torch.tensor([[0, 4, 8, 8], [0, 2, 8, 8]])
-    captured = codec.capture_batch(source)
+    captured = capture.capture_batch(source)
     assert captured["tokens"].dtype == torch.int32
     assert captured["loss_mask"].dtype == torch.bool
     assert captured["labels"][0] == -100
@@ -68,12 +69,12 @@ def test_capture_owns_a_compact_snapshot():
 def test_fractional_mask_and_integer_overflow():
     source = inputs([0])
     source["loss_mask"][0, 2] = 0.25
-    captured = codec.capture_batch(source)
+    captured = capture.capture_batch(source)
     assert captured["loss_mask"].dtype == torch.float32
     assert captured["loss_mask"][2] == 0.25
     source["tokens"][0, 0] = 1 << 40
     with pytest.raises(ValueError, match="int32"):
-        codec.capture_batch(source)
+        capture.capture_batch(source)
 
 
 def test_files_are_plain_arrow_ipc_with_settings_in_the_schema(tmp_path):
@@ -123,8 +124,8 @@ def test_binary_and_fractional_loss_masks_share_one_file():
     for weight in (1.0, 0.25):
         source = inputs([0])
         source["loss_mask"][0, 2] = weight
-        record = codec.finalize_record(
-            codec.capture_batch(source),
+        record = capture.finalize_record(
+            capture.capture_batch(source),
             torch.zeros(8, 1),
             torch.zeros(8, 1, dtype=torch.long),
             torch.zeros(8),
@@ -143,8 +144,8 @@ def test_binary_and_fractional_loss_masks_share_one_file():
 
 def test_oversized_sample_gets_its_own_block():
     values = torch.zeros(24, 1)  # All of each row's mass is retained.
-    record = codec.finalize_record(
-        codec.capture_batch(inputs([0, 1, 2])),
+    record = capture.finalize_record(
+        capture.capture_batch(inputs([0, 1, 2])),
         values,
         torch.zeros(24, 1, dtype=torch.long),
         codec.tail_logprob(values),
@@ -262,10 +263,10 @@ def test_targets_are_stored_only_where_loss_is_applied():
     weights = [0, 0, 1, 1, 0, 0, 1, 0]
     source = inputs([0])
     source["loss_mask"] = torch.tensor([weights], dtype=torch.float32)
-    captured = codec.capture_batch(source)
+    captured = capture.capture_batch(source)
     ids = captured["tokens"].long().reshape(-1, 1)
     values = (0.5 + (ids % 7).float() / 20).log()
-    record, kept, kept_ids, kept_tail = codec.finalize_record(
+    record, kept, kept_ids, kept_tail = capture.finalize_record(
         captured, values, ids, codec.tail_logprob(values), isolated=False
     )
     assert record["tokens"].tolist() == [0, 1, 2, 3, 4, 5, 6]  # Only the padding is stripped.
@@ -274,7 +275,7 @@ def test_targets_are_stored_only_where_loss_is_applied():
     with pytest.raises(ValueError, match="one row per nonzero loss weight"):
         arrow.samples_batch(record, kept[:2], kept_ids[:2], kept_tail[:2], vocab_size=1 << 17)
     assert torch.equal(targets[1].reshape(-1), kept_ids.reshape(-1))
-    sample = {field: inputs_[field] for field in codec.TOKEN_FIELDS}
+    sample = {field: inputs_[field] for field in capture.TOKEN_FIELDS}
     sample.update(
         segments=inputs_["segment_lengths"],
         sample_id=0,
@@ -388,7 +389,7 @@ def test_required_and_recorded_comparisons():
 )
 def test_effective_attention_mode(sft, inter_document, reset, create, expected):
     assert (
-        codec.attention_mode_for_layout(
+        capture.attention_mode_for_layout(
             sft=sft,
             inter_document_masking=inter_document,
             reset_attention_mask=reset,
@@ -439,7 +440,7 @@ def test_finalize_strips_only_trailing_zero_weight_positions():
     captured = packed_capture([0, 1, 1, 0, 0, 1, 0, 0])
     targets = torch.arange(8).reshape(-1, 1)
     tail = -torch.arange(8, dtype=torch.float32)
-    record, values, indices, kept_tail = codec.finalize_record(
+    record, values, indices, kept_tail = capture.finalize_record(
         captured, targets.float(), targets, tail, isolated=True
     )
     # Leading prompts (positions 0 and 4) stay; trailing padding/masked tails go.
@@ -461,10 +462,10 @@ def test_finalize_drops_fully_masked_segments_and_samples():
     captured = packed_capture([0, 0, 0, 0, 0, 1, 1, 1])
     targets = torch.arange(8).reshape(-1, 1)
     tail = torch.zeros(8)
-    record, *_ = codec.finalize_record(captured, targets.float(), targets, tail, isolated=True)
+    record, *_ = capture.finalize_record(captured, targets.float(), targets, tail, isolated=True)
     assert record["segment_lengths"].tolist() == [4]
     empty = packed_capture([0] * 8)
-    record, values, _, kept_tail = codec.finalize_record(
+    record, values, _, kept_tail = capture.finalize_record(
         empty, targets.float(), targets, tail, isolated=True
     )
     assert record["sample_offsets"].tolist() == [0, 0]
@@ -477,9 +478,9 @@ def test_finalize_drops_fully_masked_segments_and_samples():
 def test_unpacked_samples_are_one_segment():
     source = inputs([0, 1])
     source["loss_mask"][1, 6:] = 0
-    captured = codec.capture_batch(source)
+    captured = capture.capture_batch(source)
     targets = torch.arange(16).reshape(-1, 1)
-    record, *_ = codec.finalize_record(
+    record, *_ = capture.finalize_record(
         captured, targets.float(), targets, torch.zeros(16), isolated=False
     )
     assert record["sample_offsets"].tolist() == [0, 8, 14]
@@ -488,7 +489,7 @@ def test_unpacked_samples_are_one_segment():
 
 @pytest.mark.parametrize("case", ["zero", "sum", "misaligned"])
 def test_malformed_blocks_rejected(case):
-    record = codec.finalize_record(
+    record = capture.finalize_record(
         packed_capture([0, 1, 1, 0, 0, 1, 0, 0]),
         torch.zeros(8, 1),
         torch.zeros(8, 1, dtype=torch.long),
@@ -542,7 +543,7 @@ def test_shared_schema_decodes_blocks_without_their_footer():
     for ids, teacher in (([0, 1, 2], "/teacher@1"), ([3, 4], "/teacher@2")):
         metadata = settings(recorded={"teacher": teacher})
         batch = arrow.samples_batch(
-            *make_record(codec.capture_batch(inputs(ids)), metadata["contract"]),
+            *make_record(capture.capture_batch(inputs(ids)), metadata["contract"]),
             vocab_size=len(TEST_VOCAB),
         )
         files.append(arrow.write_file([batch], metadata, block_bytes=TEST_BLOCK_BYTES))
@@ -566,8 +567,8 @@ def test_shared_schema_decodes_blocks_without_their_footer():
 def _column_layout_batch():
     """One stored sample whose rows retain all their mass (u16+u8 indices)."""
     values = torch.zeros(8, 1)
-    record = codec.finalize_record(
-        codec.capture_batch(inputs([0])),
+    record = capture.finalize_record(
+        capture.capture_batch(inputs([0])),
         values,
         torch.zeros(8, 1, dtype=torch.long),
         codec.tail_logprob(values),
@@ -576,25 +577,32 @@ def _column_layout_batch():
     return arrow.samples_batch(*record, vocab_size=1 << 17)
 
 
-@pytest.mark.parametrize("change", [*arrow.INPUT_COLUMNS, "tail", "order"])
+@pytest.mark.parametrize("change", [*arrow.INPUT_COLUMNS, "tail", "misplaced_input"])
 def test_only_the_formats_column_layout_is_accepted(change):
     def encode(schema):
         return base64.b64encode(schema.serialize().to_pybytes()).decode()
 
     batch = _column_layout_batch()
     assert arrow.load_schema(encode(batch.schema)) == batch.schema
-    # An optional column a reader does not know is ignored; required data uses features.
+    # An optional column after targets is ignored by readers and excluded from inputs_only.
     entropy = pa.array([[0.5]], pa.large_list(pa.float32()))
     extra = batch.append_column("teacher_entropy", entropy)
     assert arrow.load_schema(encode(extra.schema)) == extra.schema
+    assert "teacher_entropy" not in arrow.input_column_names(extra.schema)
     arrow.decode_block(extra, vocab_size=1 << 17)
-    if change == "order":  # Input-only reads select the input columns by position.
-        names = batch.schema.names
-        batch = batch.select([names[1], names[0], *names[2:]])
+    # Reordering input columns before target columns stays valid because access is by name.
+    names = batch.schema.names
+    reordered = batch.select([names[1], names[0], *names[2:]])
+    assert arrow.load_schema(encode(reordered.schema)) == reordered.schema
+    arrow.decode_block(reordered, vocab_size=1 << 17)
+    if change == "misplaced_input":  # Required input columns must precede target columns.
+        batch = batch.select([*names[1:], names[0]])
+        with pytest.raises(ValueError, match="before target columns"):
+            arrow.load_schema(encode(batch.schema))
     else:  # A missing input column, or a missing tail.
         batch = batch.drop_columns([change])
-    with pytest.raises(ValueError, match="must start with"):
-        arrow.load_schema(encode(batch.schema))
+        with pytest.raises(ValueError, match="must include"):
+            arrow.load_schema(encode(batch.schema))
 
 
 def test_blocks_need_the_vocabulary_index_width():
@@ -617,16 +625,16 @@ def test_eod_reset_documents_are_stored_as_segments():
     }
     values = torch.zeros(6, 1)
     targets = (values, tokens.reshape(-1, 1), codec.tail_logprob(values))
-    record, rows, _, _ = codec.finalize_record(captured, *targets, isolated=False, eod_id=2)
+    record, rows, _, _ = capture.finalize_record(captured, *targets, isolated=False, eod_id=2)
     assert record["segment_lengths"].tolist() == [2, 3, 1] and rows.shape[0] == 6
     # With EOD tokens unscored (``--eod-mask-loss``), each document drops its EOD.
     captured["loss_mask"] = torch.tensor([True, False, True, True, False, True])
-    record, rows, _, _ = codec.finalize_record(captured, *targets, isolated=False, eod_id=2)
+    record, rows, _, _ = capture.finalize_record(captured, *targets, isolated=False, eod_id=2)
     assert record["tokens"].tolist() == [5, 6, 7, 8]
     assert record["position_ids"].tolist() == [0, 2, 3, 5]  # Teacher positions are kept.
     assert record["segment_lengths"].tolist() == [1, 2, 1] and rows.shape[0] == 4
     # Without EOD resets, the whole sample is one segment.
-    record, _, _, _ = codec.finalize_record(captured, *targets, isolated=False)
+    record, _, _, _ = capture.finalize_record(captured, *targets, isolated=False)
     assert record["segment_lengths"].tolist() == [6]
 
 
@@ -674,7 +682,7 @@ def test_golden_fixtures_decode(tmp_path, name):
         want_reader.close()
     for a, b in zip(got, want):
         for key in (
-            *codec.TOKEN_FIELDS,
+            *capture.TOKEN_FIELDS,
             "segments",
             "teacher_values",
             "teacher_indices",
@@ -689,3 +697,69 @@ def test_golden_fixtures_decode(tmp_path, name):
     for sample in got:
         mass = sample["teacher_values"].exp().sum(-1) + sample["teacher_tail"].exp()
         assert torch.allclose(mass, torch.ones_like(mass))
+
+
+def test_arrow_inputs_only_and_schema_validation_are_key_driven(tmp_path):
+    """Extra input columns before target columns are included in single-GET inputs_only reads."""
+    base = arrow.samples_batch(
+        *make_record(capture.capture_batch(inputs([0, 1])), settings()["contract"]),
+        vocab_size=1 << 17,
+    )
+    # Place extra input columns (e.g. future VLM metadata/payloads) before the target suffix.
+    extra_grid = pa.array([[1, 2, 2], [1, 4, 4]], type=pa.large_list(pa.int32()))
+    extra_blob = pa.array([b"img0", b"img1"], type=pa.large_binary())
+    target_start = base.schema.get_field_index("values")
+    fields = (
+        list(base.schema)[:target_start]
+        + [
+            pa.field("image_grid_thw", extra_grid.type),
+            pa.field("media_ref", extra_blob.type),
+        ]
+        + list(base.schema)[target_start:]
+    )
+    arrays = (
+        [base.column(i) for i in range(target_start)]
+        + [extra_grid, extra_blob]
+        + [base.column(i) for i in range(target_start, base.num_columns)]
+    )
+    extended = pa.RecordBatch.from_arrays(arrays, schema=pa.schema(fields))
+
+    # Exercise both write_file and IncrementalFileWriter.
+    data, part = arrow.write_file([extended], settings())
+    schema = arrow.load_schema(part["schema"])
+    assert arrow.input_column_names(schema) == [
+        *arrow.INPUT_COLUMNS,
+        "image_grid_thw",
+        "media_ref",
+    ]
+    block = part["blocks"][0]
+    offset, size = arrow.block_range(block, inputs_only=True)
+    inputs_only_batch = arrow.read_block_bytes(
+        schema, data[offset : offset + size], block["length"], inputs_only=True
+    )
+    assert inputs_only_batch.schema.names == arrow.input_column_names(schema)
+    assert inputs_only_batch["image_grid_thw"].to_pylist() == [[1, 2, 2], [1, 4, 4]]
+    assert inputs_only_batch["media_ref"].to_pylist() == [b"img0", b"img1"]
+    decoded_inputs, decoded_targets = arrow.decode_block(inputs_only_batch)
+    assert decoded_targets is None
+    assert decoded_inputs["tokens"].numel() == len(base["tokens"].values)
+
+    inc_path = tmp_path / "inc.arrow"
+    writer = arrow.IncrementalFileWriter(str(inc_path), settings(), extended.schema)
+    writer.append(extended)
+    inc_part = writer.finish()
+    inc_data = inc_path.read_bytes()
+    inc_block = inc_part["blocks"][0]
+    inc_off, inc_sz = arrow.block_range(inc_block, inputs_only=True)
+    inc_batch = arrow.read_block_bytes(
+        arrow.load_schema(inc_part["schema"]),
+        inc_data[inc_off : inc_off + inc_sz],
+        inc_block["length"],
+        inputs_only=True,
+    )
+    assert inc_batch["media_ref"].to_pylist() == [b"img0", b"img1"]
+
+    # Columns placed after target columns are excluded from inputs_only (not treated as inputs).
+    tail_extra = pa.schema(list(base.schema) + [pa.field("teacher_entropy", extra_grid.type)])
+    tail_encoded = base64.b64encode(tail_extra.serialize().to_pybytes()).decode()
+    assert "teacher_entropy" not in arrow.input_column_names(arrow.load_schema(tail_encoded))

@@ -12,11 +12,12 @@ import torch
 import torch.distributed as dist
 
 from megatron.core import msc_utils
-from megatron.training.distillation import logits_saver
-from megatron.training.distillation import v3_format as codec
-from megatron.training.distillation import v3_replay as replay
-from megatron.training.distillation import v3_saver, v3_storage
+from megatron.training.distillation import reader as replay
+from megatron.training.distillation import saver as v3_saver
+from megatron.training.distillation import storage as v3_storage
 from megatron.training.distillation.format import arrow
+from megatron.training.distillation.format import contract as format_contract
+from megatron.training.distillation.legacy import logits_saver
 from tests.unit_tests.training.distillation.v3_test_helpers import (
     Storage,
     batch_targets,
@@ -150,7 +151,7 @@ def test_saver_writes_files_readable_by_replay(tmp_path, runtime_environment):
         start, end = iteration * 8, (iteration + 1) * 8
         for rank in (0, 1):
             ids = [start + (mb * 2 + rank) * 2 + j for mb in range(2) for j in range(2)]
-            record = make_record(codec.capture_batch(inputs(ids)), metadata["contract"])
+            record = make_record(v3_saver.capture_batch(inputs(ids)), metadata["contract"])
             writes.setdefault(rank, {})[(start, end)] = {
                 "start": start,
                 "end": end,
@@ -404,7 +405,7 @@ def test_msc_opt_in_and_worker_enable_are_preserved(runtime_environment, monkeyp
     monkeypatch.setattr(msc_utils.MultiStorageClientFeature, "_enabled", False)
     with pytest.raises(RuntimeError, match="enable-msc"):
         Storage("msc://test/dump")
-    from megatron.training.distillation import v3_buffer
+    from megatron.training.distillation import shm_buffer as v3_buffer
 
     staged = tmp_path / "staged.arrow"
     staged.write_bytes(b"test")
@@ -434,11 +435,11 @@ def test_msc_opt_in_and_worker_enable_are_preserved(runtime_environment, monkeyp
 @pytest.mark.parametrize("packed", [False, True])
 def test_cp_saver_reassembles_canonical_token_targets(runtime_environment, monkeypatch, packed):
     monkeypatch.setattr(v3_saver, "get_num_microbatches", lambda: 1)
-    captured = codec.capture_batch(inputs([0, 1], packed=packed))
+    captured = v3_saver.capture_batch(inputs([0, 1], packed=packed))
     maps = [replay.token_map(captured, rank, 2) for rank in range(2)]
     full_ids = captured["tokens"].long().reshape(-1, 1)
     full_values = -(full_ids.float() + 1) / 1000  # Distinct log probabilities per token.
-    full_tail = codec.tail_logprob(full_values)
+    full_tail = format_contract.tail_logprob(full_values)
     mapped = [replay.map_targets(full_values, full_ids, full_tail, m) for m in maps]
     parts = [maps, *([part[field] for part in mapped] for field in range(3))]
     calls = []
@@ -476,7 +477,7 @@ def test_v3_async_write_failure_sets_shared_event(runtime_environment, monkeypat
     def broken(*args):
         raise OSError("failed publication")
 
-    from megatron.training.distillation import v3_buffer
+    from megatron.training.distillation import shm_buffer as v3_buffer
 
     staged = tmp_path / "staged.arrow"
     staged.write_bytes(b"test")
@@ -532,14 +533,11 @@ def test_attach_hooks_skips_mtp_outputs_only_when_stage_runs_mtp(
     monkeypatch.setattr(parallel_state, "get_data_parallel_rank", lambda: 0)
     monkeypatch.setattr(parallel_state, "get_data_parallel_world_size", lambda: 1)
     monkeypatch.setattr(dist, "get_global_rank", lambda group, rank: 0)
-    monkeypatch.setattr(logits_saver, "compute_dataset_hash", lambda cfg: ("h", {}))
-    monkeypatch.setattr(logits_saver, "is_packed_sequence_run", lambda data: False)
     fake_manager = lambda: types.SimpleNamespace(
         Event=lambda: types.SimpleNamespace(is_set=lambda: False, set=lambda: None),
         dict=dict,
         shutdown=lambda: None,
     )
-    monkeypatch.setattr(logits_saver.mp, "Manager", fake_manager)
     monkeypatch.setattr(v3_saver.mp, "Manager", fake_manager)
 
     run_cfg = types.SimpleNamespace(
@@ -556,7 +554,7 @@ def test_attach_hooks_skips_mtp_outputs_only_when_stage_runs_mtp(
         data=types.SimpleNamespace(),
     )
     monkeypatch.setattr(global_vars, "get_run_config", lambda: run_cfg)
-    monkeypatch.setattr(logits_saver, "get_run_config", lambda: run_cfg)
+    monkeypatch.setattr(v3_saver, "get_run_config", lambda: run_cfg)
 
     class _DummyModel(torch.nn.Module):
         def __init__(self):
@@ -593,7 +591,7 @@ def test_attach_hooks_skips_mtp_outputs_only_when_stage_runs_mtp(
         )
     finally:
         saver.close()
-        logits_saver._ACTIVE_LOGITS_SAVER = None
+        v3_saver._ACTIVE_LOGITS_SAVER = None
 
 
 @pytest.mark.parametrize(
