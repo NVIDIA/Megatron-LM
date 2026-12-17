@@ -1897,6 +1897,28 @@ def validate_args(args, defaults={}):
         assert args.moe_latent_size > 0, "MoE latent projection dimension has to be greater than zero."
         assert args.num_experts is not None, "MoE latent projections are applicable only for MoE models."
 
+    if args.moe_head_parallel_size > 1:
+        assert args.moe_num_heads is not None, "--moe-head-parallel-size > 1 requires --moe-num-heads."
+        assert (
+            args.expert_model_parallel_size % args.moe_head_parallel_size == 0
+        ), "--expert-model-parallel-size must be a multiple of --moe-head-parallel-size."
+    if args.moe_num_heads is not None:
+        assert args.moe_num_heads > 0, "--moe-num-heads must be greater than zero."
+        assert args.num_experts is not None, "--moe-num-heads requires --num-experts to be set."
+        assert (
+            args.num_experts % args.moe_num_heads == 0
+        ), "--num-experts must be divisible by --moe-num-heads."
+        routed_width = args.moe_latent_size if args.moe_latent_size is not None else args.hidden_size
+        assert (
+            routed_width % args.moe_num_heads == 0
+        ), "MoE routed width (moe_latent_size or hidden_size) must be divisible by --moe-num-heads."
+        assert (
+            args.moe_num_heads % args.moe_head_parallel_size == 0
+        ), "--moe-num-heads must be divisible by --moe-head-parallel-size."
+        assert (
+            args.expert_tensor_parallel_size == 1
+        ), "--moe-num-heads requires --expert-tensor-parallel-size=1."
+
     # Print arguments.
     _print_args("arguments", args)
 

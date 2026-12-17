@@ -640,15 +640,28 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             "tests/unit_tests/transformer/moe/test_moe_ep_invariant_combine.py",
             K + "test_moe_kernels.py",
+            K + "test_multi_head_latent_moe.py",
         ),
         kind="torch-op",
-        notes="MoELayer replay through the allgather / alltoall dispatchers (EP=1, EP=2) and flex+DeepEP when available; "
+        notes="MoELayer replay through the allgather / alltoall dispatchers (EP=1, EP=2), "
+        "Multi-Head MoE Ulysses HP + dispatcher paths, and flex+DeepEP when available; "
         "virtual-expert routing metadata and probability gradients replay under stream contention; "
         "the FlashInfer per-token NVFP4 value pass (moe_training_matches_inference) with recompute "
         "backward, and its MXFP8 training-stack quantization. The megakernel branch passes the "
         "padding mask to a stand-in backend that runs MOK route compaction: replayed under stream "
         "contention against the reference semantics, and in a CUDA graph whose static mask "
         "changes between replays.",
+    ),
+    KernelEntry(
+        name="multi_head_latent_moe",
+        sources=("megatron/core/transformer/moe/multi_head_latent_moe.py",),
+        tests=(
+            K + "test_multi_head_latent_moe.py",
+            "tests/unit_tests/transformer/moe/test_multi_head_latent_moe.py",
+        ),
+        kind="torch-op",
+        notes="MultiHeadTopKRouter (single-head and multi-head index/prob scatter) and "
+        "Multi-Head MoELayer replayed bit-for-bit under CUDA stream contention.",
     ),
     KernelEntry(
         name="moe_experts",
