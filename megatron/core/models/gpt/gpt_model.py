@@ -31,9 +31,10 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.utils import get_quant_config_or_none
-from megatron.core.tensor_observation import observe_tensor
+from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
+from megatron.core.transformer.linear_cross_entropy import LinearCrossEntropyModule
 from megatron.core.transformer.module import GraphableMegatronModule
 from megatron.core.transformer.moe.paged_stash import paged_stash_init_chunk_handler
 from megatron.core.transformer.multi_token_prediction import (
@@ -257,6 +258,11 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             vp_size=self.config.virtual_pipeline_model_parallel_size,
         )
 
+        self.fuse_linear_cross_entropy = (
+            self.config.cross_entropy_loss_fusion
+            and self.config.cross_entropy_fusion_impl == "linear"
+        )
+
         if self.pre_process or self.mtp_process:
             self.embedding = LanguageModelEmbedding(
                 config=self.config,
@@ -364,7 +370,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             output_layer_cls = (
                 TELMHeadColumnParallelLinear
                 if is_mxfp8_output_proj_active(config)
-                else tensor_parallel.ColumnParallelLinear
+                else LinearCrossEntropyModule
             )
             self.output_layer = output_layer_cls(
                 config.hidden_size,
@@ -952,40 +958,50 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                 reshaped = hidden_states.squeeze(1).unsqueeze(0)
                 hidden_states = inference_context.last_token_logits(reshaped).unsqueeze(1)
 
-        # Inference consumes logits in fp32: emit them so when the head can, upcast otherwise.
-        emit_fp32 = in_inference_mode and self.lm_head_can_emit_fp32
-        logits, _ = self.output_layer(
-            hidden_states,
-            weight=output_weight,
-            runtime_gather_output=runtime_gather_output,
-            output_dtype=torch.float32 if emit_fp32 else None,
-        )
+        if (
+            has_config_logger_enabled(self.config)
+            or labels is None
+            or is_observing_tensor("output_logits")
+        ):
+            # Inference consumes logits in fp32: emit them so when the head can, upcast otherwise.
+            emit_fp32 = in_inference_mode and self.lm_head_can_emit_fp32
+            logits, _ = self.output_layer(
+                hidden_states,
+                weight=output_weight,
+                runtime_gather_output=runtime_gather_output,
+                output_dtype=torch.float32 if emit_fp32 else None,
+            )
+        else:
+            # Training with labels: the logits are produced (and muP-scaled) below, either by
+            # the fused linear + cross-entropy loss or by the output layer.
+            logits = None
 
-        # Apply MuP output scaling to logits
-        logits = self._scale_logits(logits)
-        if in_inference_mode:
-            logits = logits.float()
-        # Dynamic inference under CUDA graphs: write the logits into the controller's
-        # persistent buffer and return a view of it, so no graph pins its own copy.
-        logits_buffer = getattr(inference_context, "logits_output_buffer", None)
-        if logits_buffer is not None:
-            buffer_rows = logits_buffer[0, : logits.shape[0]]
-            buffer_rows.copy_(logits.squeeze(1))
-            logits = buffer_rows.unsqueeze(1)
-        gather_output = (
-            self.output_layer.gather_output
-            if runtime_gather_output is None
-            else runtime_gather_output
-        )
-        observe_tensor(
-            self.output_layer,
-            "output_logits",
-            "output_logits",
-            logits,
-            tp_shard_dim=None if gather_output else -1,
-            sequence_dim=0,
-            batch_dim=1,
-        )
+        if logits is not None:
+            # Apply MuP output scaling to logits
+            logits = self._scale_logits(logits)
+            if in_inference_mode:
+                logits = logits.float()
+            # Dynamic inference under CUDA graphs: write the logits into the controller's
+            # persistent buffer and return a view of it, so no graph pins its own copy.
+            logits_buffer = getattr(inference_context, "logits_output_buffer", None)
+            if logits_buffer is not None:
+                buffer_rows = logits_buffer[0, : logits.shape[0]]
+                buffer_rows.copy_(logits.squeeze(1))
+                logits = buffer_rows.unsqueeze(1)
+            gather_output = (
+                self.output_layer.gather_output
+                if runtime_gather_output is None
+                else runtime_gather_output
+            )
+            observe_tensor(
+                self.output_layer,
+                "output_logits",
+                "output_logits",
+                logits,
+                tp_shard_dim=None if gather_output else -1,
+                sequence_dim=0,
+                batch_dim=1,
+            )
 
         # Restore sequence parallel execution to the output layer if necessary.
         if sequence_parallel_override:
@@ -1012,7 +1028,23 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             # [s b h] => [b s h]
             return logits.transpose(0, 1).contiguous()
 
-        loss = self.compute_language_model_loss(labels, logits)
+        output_layer_kwargs = dict(
+            weight=output_weight, runtime_gather_output=runtime_gather_output
+        )
+        if self.fuse_linear_cross_entropy:
+            # The fused loss never materialises the logits, so muP's output scaling goes on the
+            # layer input (the layer has no bias).
+            loss = self.output_layer(
+                input_=self._scale_fused_cross_entropy_input(hidden_states),
+                output_cross_entropy_loss=True,
+                labels=labels,
+                **output_layer_kwargs,
+            )
+        else:
+            if logits is None:
+                logits, _ = self.output_layer(input_=hidden_states, **output_layer_kwargs)
+                logits = self._scale_logits(logits)
+            loss = self.compute_language_model_loss(labels, logits)
 
         return loss
 

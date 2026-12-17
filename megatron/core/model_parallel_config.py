@@ -403,9 +403,12 @@ class ModelParallelConfig:
        Defaults to False.
     """
 
-    cross_entropy_fusion_impl: Literal['native', 'te', 'liger'] = 'native'
+    cross_entropy_fusion_impl: Literal['native', 'te', 'linear', 'liger'] = 'native'
     """If 'native', MCore based CE loss fusion is used; if 'te', parallel CE from
-       Transformer Engine is used; if 'liger', Liger's vocab-parallel CE is used.
+       Transformer Engine is used; if 'linear', the output layer computes the loss of the LM
+       and MTP heads itself, a tile of tokens at a time, without materializing their logits
+       (with no logits, MTP acceptance rates are not measured); if 'liger', Liger's
+       vocab-parallel CE is used.
        Liger requires the optional ``liger_kernel.megatron.LigerMegatronCrossEntropy``
        export and always allocates an FP32 logits-sized buffer, so with FP32 logits it
        needs one more such buffer than 'native'. It gives tokens labelled -100 zero loss

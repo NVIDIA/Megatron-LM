@@ -552,8 +552,8 @@ class MTPLossLoggingHelper:
     @staticmethod
     def save_metrics_to_tracker(
         loss: torch.Tensor,
-        correct: torch.Tensor,
-        total: torch.Tensor,
+        correct: Optional[torch.Tensor],
+        total: Optional[torch.Tensor],
         layer_number: int,
         num_layers: int,
         reduce_group: torch.distributed.ProcessGroup = None,
@@ -627,8 +627,10 @@ class MTPLossLoggingHelper:
             if "ce_loss_values" not in tracker:
                 tracker["ce_loss_values"] = ce_loss.new_zeros(num_layers, dtype=torch.float32)
             tracker["ce_loss_values"][layer_number] += ce_loss.detach()
-        tracker["correct_values"][layer_number] += correct.detach()
-        tracker["total_values"][layer_number] += total.detach()
+        # A head whose logits were never materialised has no acceptance counts.
+        if correct is not None:
+            tracker["correct_values"][layer_number] += correct.detach()
+            tracker["total_values"][layer_number] += total.detach()
         tracker["reduce_group"] = reduce_group
         tracker["avg_group"] = avg_group
 
@@ -1296,6 +1298,13 @@ def process_mtp_loss(
                 teacher_logits, config.mtp_kd_logit_temperature, tp_group
             )
 
+    # Fused linear cross entropy (`--cross-entropy-fusion-impl linear`) returns each head's loss
+    # without materialising its logits. KD needs the student logits, so it keeps the unfused path.
+    fuse_linear_cross_entropy = (
+        config.cross_entropy_loss_fusion
+        and config.cross_entropy_fusion_impl == "linear"
+        and not kd_enabled
+    )
     cumulative_mtp_input_mask = None
     rolled_num_tokens = original_num_tokens
     # LanguageModule's loss can return the argmax of the logits from its cross entropy, which
@@ -1317,6 +1326,25 @@ def process_mtp_loss(
         ``correct``/``total`` are None when not training. All [s, b, v] allocations for
         one head lives here so ``mtp_loss_early_backward`` can run and release it as a unit.
         """
+        if fuse_linear_cross_entropy:
+            if scale_logits_fn is not None:
+                # The output layer has no bias, so muP's logit scaling goes on its input.
+                head_hidden = scale_logits_fn(head_hidden)
+            ce_loss = layer_loss_mask * output_layer(
+                head_hidden,
+                weight=output_weight,
+                runtime_gather_output=False,
+                output_cross_entropy_loss=True,
+                labels=head_labels,
+            )
+            # No logits, so no acceptance counts for this head.
+            return (
+                getattr(config, "mtp_ce_loss_weight", 1.0) * ce_loss,
+                None,
+                None,
+                ce_loss.detach().sum(),
+                None,
+            )
         mtp_logits, _ = output_layer(head_hidden, weight=output_weight, runtime_gather_output=False)
         if scale_logits_fn is not None:
             mtp_logits = scale_logits_fn(mtp_logits)
