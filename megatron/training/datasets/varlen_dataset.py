@@ -324,8 +324,9 @@ class VarlenDataset(SFTDataset):
     pack variable-length samples across the DP×CP grid with no per-sample
     padding waste.
 
-    Truncation: samples longer than ``config.sequence_length`` are truncated
-    on the right; an EOD token is appended if the truncation removed it.
+    Right truncation keeps up to ``config.sequence_length + 1`` tokens for
+    the next-token shift. A missing EOD is appended only if the full sample
+    leaves room for it.
     """
 
     def __init__(
@@ -394,18 +395,14 @@ class VarlenDataset(SFTDataset):
             tokens_list = [eod, eod]
             targets_list = [eod, eod]
 
-        # 3. Right-truncate to ``sequence_length + 1`` (we drop the last token
-        #    after the input/label shift below). Keep an EOD at the end so a
-        #    truncated assistant turn still has a valid stop token.
+        # 3. Keep one extra token for the shift. The last target must retain
+        #    the actual next token or IGNORE_INDEX if the prompt is masked.
         if len(tokens_list) > max_len + 1:
             tokens_list = tokens_list[: max_len + 1]
             targets_list = targets_list[: max_len + 1]
-            if tokens_list[-1] != eod:
-                tokens_list[-1] = eod
-                targets_list[-1] = eod
 
-        # 4. Ensure EOD is the last token (unconditional for short samples).
-        if tokens_list[-1] != eod:
+        # 4. Append EOD only if it fits after the complete sample.
+        if len(tokens_list) <= max_len and tokens_list[-1] != eod:
             tokens_list.append(eod)
             targets_list.append(eod)
 
