@@ -47,6 +47,8 @@ from .mappings import (
 )
 from .random import get_cuda_rng_tracker, get_expert_parallel_rng_tracker_name
 from .utils import VocabUtility
+from .vocab_parallel_lookup import HAVE_TRITON as HAVE_VOCAB_PARALLEL_LOOKUP
+from .vocab_parallel_lookup import vocab_parallel_lookup
 
 _grad_accum_fusion_available = True
 try:
@@ -468,12 +470,8 @@ class VocabParallelEmbedding(torch.nn.Module):
             and not hasattr(weight, "__fsdp_param__")
         )
 
-    def forward(self, input_):
-        """Forward.
-
-        Args:
-            input_ (torch.Tensor): Input tensor.
-        """
+    def _masked_lookup(self, input_):
+        """This rank's embedding rows of `input_`, zeros for ids outside its vocab shard."""
         if self.tp_group.size() > 1:
             # Build the mask.
             input_mask = (input_ < self.vocab_start_index) | (input_ >= self.vocab_end_index)
@@ -500,6 +498,32 @@ class VocabParallelEmbedding(torch.nn.Module):
         # Mask the output embedding.
         if self.tp_group.size() > 1:
             output_parallel[input_mask, :] = 0.0
+        return output_parallel
+
+    def _use_fused_inference_lookup(self) -> bool:
+        """Whether `_masked_lookup` runs as one `vocab_parallel_lookup` launch (bit-identical):
+        inference under tensor parallelism, without autograd or GTP rematerialization."""
+        return (
+            HAVE_VOCAB_PARALLEL_LOOKUP
+            and self.tp_group.size() > 1
+            and InferenceMode.is_active()
+            and not torch.is_grad_enabled()
+            and self.gtp_remat_size == 1
+            and self.weight.is_cuda
+        )
+
+    def forward(self, input_):
+        """Forward.
+
+        Args:
+            input_ (torch.Tensor): Input tensor.
+        """
+        if self._use_fused_inference_lookup():
+            output_parallel = vocab_parallel_lookup(
+                input_, self.weight, self.vocab_start_index, self.vocab_end_index
+            )
+        else:
+            output_parallel = self._masked_lookup(input_)
 
         if self.reduce_scatter_embeddings:
             # Data format change to avoid explicit tranposes : [b s h] --> [s b h].
