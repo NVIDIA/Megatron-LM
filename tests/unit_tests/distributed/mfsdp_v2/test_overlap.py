@@ -248,16 +248,15 @@ def test_overlaps_communication_and_compute(
     assert allgather_streams.isdisjoint(gemm_streams)
     assert reduce_scatter_streams.isdisjoint(gemm_streams)
 
-    overlap_counts = torch.tensor(
-        [
-            sum(
-                any(event_groups_overlap(group, gemm_group) for gemm_group in gemm_groups)
-                for group in collective_groups
-            )
-            for collective_groups in (allgather_groups, reduce_scatter_groups)
-        ],
-        device=device,
+    allgather_overlap_count = sum(
+        any(event_groups_overlap(group, gemm_group) for gemm_group in gemm_groups)
+        for group in allgather_groups
     )
+    reduce_scatter_overlap_count = sum(
+        any(event_groups_overlap(group, gemm_group) for gemm_group in gemm_groups)
+        for group in reduce_scatter_groups
+    )
+
     # Assert on the rank with the most overlap. This only matters for ZeRO-1,
     # whose reduce_outer_gradients reduce-scatters are not rate-limited: compute
     # never waits for them. ZeRO-2/3 reduce-scatters are rate-limited because
@@ -267,8 +266,14 @@ def test_overlaps_communication_and_compute(
     # their later reduce-scatters overlap nothing. The lagging rank never waits
     # for a peer, so its count reflects the schedule MFSDP issued.
     # https://github.com/NVIDIA/Megatron-LM/issues/10801
-    dist.all_reduce(overlap_counts, op=dist.ReduceOp.MAX, group=dp_group)
-    allgather_overlap_count, reduce_scatter_overlap_count = overlap_counts.tolist()
+    def max_across_ranks(count: int) -> int:
+        count_tensor = torch.tensor(count, device=device)
+        dist.all_reduce(count_tensor, op=dist.ReduceOp.MAX, group=dp_group)
+        return int(count_tensor.item())
+
+    allgather_overlap_count = max_across_ranks(allgather_overlap_count)
+    reduce_scatter_overlap_count = max_across_ranks(reduce_scatter_overlap_count)
+
     if not use_symmetric_memory:
         assert allgather_overlap_count == expected_allgather_overlap_count, (
             f"Expected exactly {expected_allgather_overlap_count} all-gathers to "
