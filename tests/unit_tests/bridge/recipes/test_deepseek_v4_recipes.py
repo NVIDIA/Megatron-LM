@@ -12,9 +12,9 @@ from transformers import DeepseekV4Config
 
 from megatron.bridge.models.deepseek.deepseek_v4 import deepseek_v4_bridge
 from megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_config import DeepSeekV4ModelConfig
-from megatron.bridge.models.deepseek.recipes.gb200 import deepseek_v4 as gb200_recipes
-from megatron.bridge.models.deepseek.recipes.gb300 import deepseek_v4 as gb300_recipes
-from megatron.bridge.models.deepseek.recipes.h100 import deepseek_v4 as h100_recipes
+from megatron.bridge.models.deepseek.deepseek_v4.recipes.gb200 import deepseek_v4 as gb200_recipes
+from megatron.bridge.models.deepseek.deepseek_v4.recipes.gb300 import deepseek_v4 as gb300_recipes
+from megatron.bridge.models.deepseek.deepseek_v4.recipes.h100 import deepseek_v4 as h100_recipes
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols, parse_hybrid_pattern
 from megatron.core.optimizer.optimizer_config import resolve_layer_wise_distributed_optimizer
