@@ -122,6 +122,33 @@ Contributions are welcome. Ways to contribute:
 
 **→ [Contributing Guide](https://docs.nvidia.com/megatron-core/developer-guide/latest/developer/contribute.html)**
 
+### Check rank-local process group initialization
+
+Run from the repository root in a Megatron development environment with eight GPUs.
+The check uses Python 3.12, PyTorch 2.14.1 with CUDA 13.0, NCCL 2.30.7,
+Transformer Engine 3.0 (development build), pytest, einops and eight B300 GPUs.
+Use an unbound NCCL default group and the default initialization barrier setting
+to exercise rank-local creation. Older PyTorch builds that name groups by the
+number of registered groups use global creation instead.
+
+The tests compare ordered membership and run collectives with eight ranks,
+including two tensor shards across four pipeline stages, two shared sequence
+shards, and a four-rank grid starting at rank four. The 32,768-rank cases
+count group creation calls without allocating communicators.
+
+```bash
+python -m torch.distributed.run --standalone --nproc-per-node=8 -m pytest -q \
+  -m 'not flaky_in_dev and not large and not experimental' \
+  tests/unit_tests/test_parallel_state_local_pg_init.py \
+  tests/unit_tests/test_parallel_state.py tests/unit_tests/test_hyper_comm_grid.py \
+  tests/unit_tests/test_gtp_parallel_layout.py \
+  tests/unit_tests/generalized_tensor_parallel/test_gtp_cp_overlap.py \
+  tests/unit_tests/test_dynamic_process_groups_config.py \
+  tests/unit_tests/test_parallel_state_teardown.py \
+  tests/unit_tests/test_parallel_state_teardown_resources.py \
+  tests/unit_tests/test_parallel_state_teardown_fp8.py
+```
+
 ## Citation
 
 If you use Megatron in your research or project, use the following citation:
