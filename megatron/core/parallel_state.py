@@ -35,7 +35,7 @@ import logging
 import os
 import warnings
 from datetime import timedelta
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -43,7 +43,7 @@ import torch
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 
 from ._local_pg_sync import advance_local_group_count, can_use_local_sync
-from .tensor_parallel.gtp_parallel_layout import GTPParallelLayout
+from .tensor_parallel.gtp_parallel_layout import GTPParallelLayout, _RankView
 from .utils import GlobalMemoryBuffer, is_torch_min_version
 
 if TYPE_CHECKING:
@@ -65,8 +65,8 @@ _GTP_WEIGHT_REMAT_GROUP = None
 _GTP_WEIGHT_REMAT_GLOBAL_RANKS = None
 # All dense replica rank lists, also used to construct a separate optimizer AG communicator.
 _WEIGHT_REPLICA_RANK_SETS = None
-# O(1) (RankGenerator, token) spec to reconstruct replica rank sets on demand.
-_WEIGHT_REPLICA_RANK_SPEC: Optional[Tuple["RankGenerator", str]] = None
+# O(1) (RankGenerator | _RankView, token) spec to reconstruct replica rank sets on demand.
+_WEIGHT_REPLICA_RANK_SPEC: Optional[Tuple[Union["RankGenerator", _RankView], str]] = None
 # Whether the active parallel state was initialized with rank-local synchronization.
 _USE_LOCAL_SYNCHRONIZATION = False
 # Inter-layer model parallel group that the current rank belongs to.
@@ -743,7 +743,7 @@ class RankGenerator(object):
         assert (
             self.gtp_remat == gtp_remat_size
         ), f"gtp_remat axis size ({self.gtp_remat}) != requested gtp_remat_size ({gtp_remat_size})"
-        return self._iter_ranks('gtp_remat', local_rank=local_rank)
+        return self._iter_ranks("gtp_remat", local_rank=local_rank)
 
 
 def default_embedding_ranks(pp_ranks):
@@ -1200,7 +1200,11 @@ def initialize_model_parallel(
     global _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO
     assert _DATA_PARALLEL_GROUP is None, "data parallel group is already initialized"
 
-    num_weight_replicas = len(weight_replica_rank_sets[0])
+    num_weight_replicas = (
+        layout.num_weight_replicas
+        if layout is not None
+        else data_parallel_size * context_parallel_size
+    )
     assert (
         num_weight_replicas % num_distributed_optimizer_instances == 0
     ), "Data parallel size should be divisible by partial DistOpt shard factor"
@@ -1352,7 +1356,7 @@ def initialize_model_parallel(
                 data_parallel_size * context_parallel_size
             )
             for tp_dp_cp_ranks in token_rank_generator._iter_ranks(
-                'tp-dp-cp', local_rank=local_rank
+                "tp-dp-cp", local_rank=local_rank
             ):
                 if local_sync:
                     dp_cp_lanes = [
@@ -1749,7 +1753,7 @@ def initialize_model_parallel(
     # Build the expert model parallel group
     global _EXPERT_MODEL_PARALLEL_GROUP, _EXPERT_MODEL_PARALLEL_RANKS
     assert _EXPERT_MODEL_PARALLEL_GROUP is None, 'Expert parallel group is already initialized'
-    for ranks in expert_decoder_rank_generator._iter_ranks('ep', local_rank=local_rank):
+    for ranks in expert_decoder_rank_generator._iter_ranks("ep", local_rank=local_rank):
         group = create_group(
             ranks,
             timeout=timeout,
@@ -1766,7 +1770,7 @@ def initialize_model_parallel(
     assert (
         _EXPERT_TENSOR_PARALLEL_GROUP is None
     ), 'Expert tensor model parallel group is already initialized'
-    for ranks in expert_decoder_rank_generator._iter_ranks('tp', local_rank=local_rank):
+    for ranks in expert_decoder_rank_generator._iter_ranks("tp", local_rank=local_rank):
         group = create_group(
             ranks,
             timeout=timeout,
@@ -1782,7 +1786,7 @@ def initialize_model_parallel(
     assert (
         _EXPERT_TENSOR_AND_MODEL_PARALLEL_GROUP is None
     ), 'Expert tensor + model parallel group is already initialized'
-    for ranks in expert_decoder_rank_generator._iter_ranks('tp-ep', local_rank=local_rank):
+    for ranks in expert_decoder_rank_generator._iter_ranks("tp-ep", local_rank=local_rank):
         group = create_group(
             ranks,
             timeout=timeout,
@@ -1798,7 +1802,7 @@ def initialize_model_parallel(
     assert (
         _EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP is None
     ), 'The expert_tensor_model_pipeline parallel group is already initialized'
-    for ranks in expert_decoder_rank_generator._iter_ranks('tp-ep-pp', local_rank=local_rank):
+    for ranks in expert_decoder_rank_generator._iter_ranks("tp-ep-pp", local_rank=local_rank):
         group = create_group(
             ranks,
             timeout=timeout,
@@ -1816,7 +1820,7 @@ def initialize_model_parallel(
     # (Optimizer state) for the DCP-collision rationale.
     global _EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP_WITH_EGTP
     for ranks in expert_decoder_rank_generator._iter_ranks(
-        'tp-ep-gtp_remat-pp', local_rank=local_rank
+        "tp-ep-gtp_remat-pp", local_rank=local_rank
     ):
         group = create_group(
             ranks,
@@ -2161,7 +2165,7 @@ def create_all_gather_groups(
         inner_expert_dp_size = get_expert_data_parallel_group(
             with_gtp_remat=False, partial_expert_data_parallel=True
         ).size()
-        for expert_dp_ranks in expert_rank_gen._iter_ranks('dp', local_rank=local_rank):
+        for expert_dp_ranks in expert_rank_gen._iter_ranks("dp", local_rank=local_rank):
             for start in _chunk_starts(expert_dp_ranks, rank, inner_expert_dp_size, local_sync):
                 shard_ranks = expert_dp_ranks[start : start + inner_expert_dp_size]
                 expert_dp_ag = create_group(
