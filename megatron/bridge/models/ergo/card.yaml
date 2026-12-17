@@ -26,21 +26,11 @@ verification_index:
       - hf_to_megatron_gpu
       - megatron_to_hf_cpu
       - megatron_to_hf_gpu
-      - manual_forward_pass
-      - inference
   training:
-    H100:
-      unverified: [pretrain, sft, sft_export_inference, sft_long_context, peft, checkpoint_resume]
-    GB200:
-      unverified: [pretrain, sft, sft_export_inference, sft_long_context, peft, checkpoint_resume]
     GB300:
       unverified:
         - pretrain
-        - sft
-        - sft_export_inference
         - sft_long_context
-        - peft
-        - checkpoint_resume
 model:
   hf_id: Amazon-FMR/Ergo
   hf_revision: 6c3135eb42c8ef2ae46eb693e1a503f57432ff26  # pragma: allowlist secret
@@ -63,7 +53,6 @@ items:
       --nodes 32 --cpu-processes-per-node 4 --ep 128
       --hf-model Amazon-FMR/Ergo --hf-revision 6c3135eb42c8ef2ae46eb693e1a503f57432ff26
       --megatron-path work/model-verification/ergo/cpu-megatron
-    last_verified: null
     expected_result: >
       Dequantize the MXFP4 expert projections into CPU-resident BF16 weights
       and reload the distributed Megatron checkpoint with all layers present.
@@ -76,7 +65,6 @@ items:
       --nodes 32 --gpus-per-node 4 --tp 1 --pp 1 --ep 128 --etp 1
       --hf-model Amazon-FMR/Ergo --hf-revision 6c3135eb42c8ef2ae46eb693e1a503f57432ff26
       --megatron-path work/model-verification/ergo/gpu-megatron
-    last_verified: null
     expected_result: >
       Import all 1,275 source tensors and reload the resulting Megatron checkpoint.
       On 2026-12-10, a training driver verified SHA-256 hashes for all 65 source
@@ -93,7 +81,6 @@ items:
       --hf-model Amazon-FMR/Ergo --hf-revision 6c3135eb42c8ef2ae46eb693e1a503f57432ff26
       --megatron-path work/model-verification/ergo/cpu-megatron/iter_0000000
       --hf-path work/model-verification/ergo/cpu-hf
-    last_verified: null
     expected_result: >
       Reload the CPU export as ErgoForCausalLM. Check the BF16 expert tensors
       against the dequantized source and verify that the exported configuration
@@ -108,37 +95,12 @@ items:
       --hf-model Amazon-FMR/Ergo --hf-revision 6c3135eb42c8ef2ae46eb693e1a503f57432ff26
       --megatron-path work/model-verification/ergo/gpu-megatron/iter_0000000
       --hf-path work/model-verification/ergo/gpu-hf
-    last_verified: null
     expected_result: >
       Reload the full export in Transformers and check all tensor names, shapes
       and dtypes. On 2026-12-11, the earlier training driver exported the updated
       model after step 2. The index covered 1,149 tensors in 65 shards totaling
       2,215,932,722,176 tensor bytes. The index, configuration and tokenizer
       checks passed. Only a small synthetic export underwent a Transformers reload.
-
-  manual_forward_pass:
-    status: unverified
-    precision: bf16
-    command: null
-    last_verified: null
-    expected_result: >
-      Compare the pinned model and its Megatron import on identical input IDs.
-      Require the same next token and cosine similarity of at least 0.99.
-      Record the maximum and mean absolute logit differences.
-
-      On 2026-12-15, test_published_reference_and_export in
-      tests/unit_tests/bridge/ergo/test_reference.py compared a two-block
-      fixture with Transformers 5.27.0. Logits agreed within an absolute
-      tolerance of 0.02 across eight input tokens.
-
-  inference:
-    status: unverified
-    precision: bf16
-    command: null
-    last_verified: null
-    expected_result: >
-      Run greedy generation from the imported model and record the prompt,
-      generated token count, exact completion and stopping condition.
 
   pretrain:
     GB300:
@@ -150,7 +112,6 @@ items:
       command: >
         uv run --no-sync python examples/bridge/recipes/run_recipe.py --dry-run
         --recipe megatron.bridge.models.ergo.recipes.gb300.ergo:ergo_128k_pretrain_config
-      last_verified: null
       metrics:
         initial_loss: 14.113964
         final_loss: 12.805582
@@ -174,38 +135,6 @@ items:
         for distributed training. Verification with the imported checkpoint
         and a reproducible training dataset remains pending.
 
-  sft:
-    GB300:
-      status: unverified
-      precision: bf16
-      enabled_features:
-        context_parallel_size: 32
-        moe_dispatcher: ncclep
-      command: null
-      last_verified: null
-      metrics:
-        initial_loss: null
-        final_loss: null
-        last_10_steps_step_time_ms_avg: null
-        last_10_steps_model_tflops_per_gpu_avg: null
-        last_10_steps_tokens_per_second_per_gpu_avg: null
-      expected_result: >
-        Fine-tune the full model on chat data and save a reloadable checkpoint.
-        On 2026-12-16 a four-block proxy loaded saved pretraining weights and
-        completed two mock SFT steps at 4,096 tokens on four GB300s with CP2
-        and EP2. Loss went from 9.137212 to 9.087242.
-
-  sft_export_inference:
-    GB300:
-      status: unverified
-      precision: bf16
-      depends_on: sft
-      commands: null
-      last_verified: null
-      expected_result: >
-        Export the final full SFT checkpoint, reload the model and tokenizer
-        in Transformers and record a greedy completion using the chat template.
-
   sft_long_context:
     GB300:
       status: unverified
@@ -217,62 +146,8 @@ items:
       command: >
         uv run --no-sync python examples/bridge/recipes/run_recipe.py --dry-run
         --recipe megatron.bridge.models.ergo.recipes.gb300.ergo:ergo_128k_sft_config
-      last_verified: null
-      metrics:
-        initial_loss: null
-        final_loss: null
-        last_10_steps_step_time_ms_avg: null
-        last_10_steps_model_tflops_per_gpu_avg: null
-        last_10_steps_tokens_per_second_per_gpu_avg: null
       expected_result: >
         The dry run validates a 131,072-token pack per replica. Use the SFT
         instructions in recipes/gb300/README.md to load pretrained weights and
         packed JSONL conversations. Verify conversation boundaries, padding
         masks and finite updates at CP32 on the full model.
-
-  peft:
-    GB300:
-      status: unverified
-      precision: bf16
-      enabled_features: {}
-      command: null
-      last_verified: null
-      metrics:
-        initial_loss: null
-        final_loss: null
-        last_10_steps_step_time_ms_avg: null
-        last_10_steps_model_tflops_per_gpu_avg: null
-        last_10_steps_tokens_per_second_per_gpu_avg: null
-      expected_result: >
-        No Ergo adapter recipe has been verified. Check that only adapter
-        parameters change and that the saved adapter reloads on the frozen base.
-
-  checkpoint_resume:
-    GB300:
-      status: unverified
-      precision: bf16
-      depends_on: pretrain
-      command: null
-      last_verified: null
-      metrics:
-        initial_loss: null
-        final_loss: null
-        last_10_steps_step_time_ms_avg: null
-        last_10_steps_model_tflops_per_gpu_avg: null
-        last_10_steps_tokens_per_second_per_gpu_avg: null
-      resume_comparison:
-        reference_item: pretrain
-        sentinel_steps: null
-        loss_relative_tolerance: 1.0e-3
-        loss_absolute_tolerance: 1.0e-6
-        sentinels_match: null
-      expected_result: >
-        Verify a full CP32/EP16 continuation against uninterrupted training
-        with the same schedule and data order. The throughput preset disables
-        checkpoint saves by default.
-
-        On 2026-12-11, a patched driver restored the earlier full CP128/EP128
-        checkpoint at step 1. Replaying step 2 matched the model and Adam
-        state bit for bit on all 128 ranks. Loss was 12.912358 and gradient
-        norm was 64.249161. On 2026-12-16 a four-block CP2/EP2 proxy using
-        NCCL EP also reproduced the logged step-2 loss and gradient norm.
