@@ -31,7 +31,37 @@ class _ModelCollateSpec:
 
 
 # Model-owned registrations are added alongside their recipe/model ports.
-_MODEL_COLLATE_SPECS: dict[str, _ModelCollateSpec] = {}
+_MODEL_COLLATE_SPECS: dict[str, _ModelCollateSpec] = {
+    "Exaone4_5_Processor": _ModelCollateSpec(
+        "megatron.bridge.models.exaone.exaone45.exaone45_collate", "exaone45_collate_fn"
+    ),
+    "Gemma4Processor": _ModelCollateSpec(
+        "megatron.bridge.models.gemma.gemma_vl.gemma4_vl_collate", "gemma4_vl_collate_fn"
+    ),
+    # Inkling2's processor renders the reference framing token by token instead of a chat template.
+    "Inkling2Processor": _ModelCollateSpec(
+        "megatron.bridge.models.inkling.inkling2.inkling2_collate",
+        "inkling2_collate_fn",
+        always_use_model_collate=True,
+    ),
+    "MuseGlimmerProcessor": _ModelCollateSpec(
+        "megatron.bridge.models.muse.muse_glimmer.muse_glimmer_collate", "muse_glimmer_collate_fn"
+    ),
+    # Muse Spark Open shares Muse Glimmer's chat markers and THW-grid image inputs.
+    "MuseSparkProcessor": _ModelCollateSpec(
+        "megatron.bridge.models.muse.muse_glimmer.muse_glimmer_collate", "muse_glimmer_collate_fn"
+    ),
+    # Nemotron-3 Nano Omni checkpoints ship this processor as remote code.
+    "NemotronH_Nano_Omni_Reasoning_V3Processor": _ModelCollateSpec(
+        "megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_collate",
+        "nemotron_omni_vlm_collate_fn",
+        always_use_model_collate=True,
+    ),
+    # Qwen3.5-VL checkpoints ship the Qwen3-VL processor.
+    "Qwen3VLProcessor": _ModelCollateSpec(
+        "megatron.bridge.models.qwen.qwen35.qwen35_vl_collate", "qwen2_5_collate_fn"
+    ),
+}
 
 
 def always_use_model_collate(processor_type: str) -> bool:
