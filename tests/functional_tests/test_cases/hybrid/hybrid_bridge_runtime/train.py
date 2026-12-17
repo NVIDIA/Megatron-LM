@@ -50,6 +50,7 @@ class LanguageWrapper(MegatronModule):
         self.language_model = language_model
         for name in (
             "pg_collection",
+            "cp_required_layouts",
             "pre_process",
             "post_process",
             "vp_stage",

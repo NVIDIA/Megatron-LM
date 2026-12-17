@@ -495,18 +495,21 @@ async def test_abort_uses_megatron_request_id_recorded_for_context():
 
 
 @pytest.mark.asyncio
-async def test_release_reregisters_after_coordinator_replacement():
+async def test_release_reregisters_after_coordinator_replacement(tmp_path):
     context = zmq.asyncio.Context()
     engines = [MegatronLLMEngine(_config("decode")) for _ in range(2)]
-    address = None
+    # The replacement binds the same address. A released TCP port can be taken
+    # by another process before the rebind; an IPC path cannot.
+    address = f"ipc://{tmp_path / 'coordinator'}"
     try:
         for instance_id in ("original", "replacement"):
             router = context.socket(zmq.ROUTER)
-            if address is None:
-                port = router.bind_to_random_port("tcp://127.0.0.1")
-                address = f"tcp://127.0.0.1:{port}"
-            else:
+            try:
                 router.bind(address)
+            except zmq.ZMQError:
+                # An unclosed socket would block context.term() below forever.
+                router.close(linger=0)
+                raise
             coordinator = SimpleNamespace(
                 instance_id=instance_id,
                 known_clients=set(),
