@@ -1,0 +1,6 @@
+[
+  {
+    "source_dirs": ["megatron/bridge", "examples/bridge"],
+    "unit_test_dir": "tests/unit_tests/bridge"
+  }
+]
