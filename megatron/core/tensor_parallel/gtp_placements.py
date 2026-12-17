@@ -34,7 +34,8 @@ class RowShardPlacement:
 
     @staticmethod
     def gather(weights, outputs, *, fwd, async_op) -> GTPCollectiveResult:
-        """Materialize full matrices through the existing dense or quantized row gather."""
+        """Materialize full matrices with the dense or quantized gather on the caller stream."""
+        del async_op
         # These helpers also depend on the GTP runtime; defer the import to avoid a cycle.
         from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
 
@@ -46,23 +47,23 @@ class RowShardPlacement:
         else:
             inputs = [weight.get_padded_shard() for weight in weights]
         if len(weights) > 1:
-            gathered, handle = gtp.grouped_gather_along_first_dim(
+            gathered, _ = gtp.grouped_gather_along_first_dim(
                 inputs,
                 weights[0].group,
-                async_op=async_op,
+                async_op=False,
                 quantizers=quantizers,
                 output_tensors=outputs,
             )
         else:
-            gathered, handle = gtp.gather_along_first_dim(
+            gathered, _ = gtp.gather_along_first_dim(
                 inputs[0],
                 weights[0].group,
-                async_op=async_op,
+                async_op=False,
                 quantizer=quantizers[0],
                 output_tensor=outputs[0] if outputs is not None else None,
             )
             gathered = [gathered]
-        return GTPCollectiveResult(gathered, handle)
+        return GTPCollectiveResult(gathered)
 
     @staticmethod
     def reduce_scatter(
@@ -75,17 +76,17 @@ class RowShardPlacement:
         if fp32_accumulation:
             return _reduce_row_shards_fp32(grads, outputs, group, async_op=async_op)
         if len(grads) == 1:
-            output, handle = gtp.reduce_scatter_along_first_dim(
-                grads[0], group, async_op=async_op, output=outputs[0]
+            output, _ = gtp.reduce_scatter_along_first_dim(
+                grads[0], group, async_op=False, output=outputs[0]
             )
-            return GTPCollectiveResult([output], handle)
+            return GTPCollectiveResult([output])
 
         reduced = []
-        with torch.distributed._coalescing_manager(group=group, async_ops=async_op) as manager:
+        with torch.distributed._coalescing_manager(group=group, async_ops=False):
             for grad, output in zip(grads, outputs):
                 value, _ = gtp.reduce_scatter_along_first_dim(grad, group, output=output)
                 reduced.append(value)
-        return GTPCollectiveResult(reduced, manager if async_op else None)
+        return GTPCollectiveResult(reduced)
 
 
 def _reduce_row_shards_fp32(grads, outputs, group, *, async_op):

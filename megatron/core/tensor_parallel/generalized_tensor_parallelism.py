@@ -91,7 +91,9 @@ try:
         _NVFP4AllGatherAsyncHandle,
         gather_along_first_dim,
         in_fp8_activation_recompute_phase,
-        reduce_scatter_along_first_dim,
+    )
+    from transformer_engine.pytorch.distributed import (
+        reduce_scatter_along_first_dim as _te_reduce_scatter_along_first_dim,
     )
     from transformer_engine.pytorch.quantized_tensor import QuantizedTensor
     from transformer_engine.pytorch.tensor import MXFP8TensorStorage, NVFP4TensorStorage
@@ -102,6 +104,8 @@ try:
         round_up_to_nearest_multiple,
     )
 
+    # Re-export for placement transport and collective instrumentation.
+    reduce_scatter_along_first_dim = _te_reduce_scatter_along_first_dim
     HAVE_TE = True
 except (ImportError, ModuleNotFoundError):
     # TE unavailable/too old -> stub the TE-backed names so this module still imports,
@@ -1959,13 +1963,8 @@ class GTPShardedParam(torch.nn.Parameter):
             # on-demand); overlap with compute comes from ag_stream + ag_event, not c10d async_op.
             placement = get_gtp_placement(self)
             nvtx_range_push(f"{nvtx_label}.{placement.name}_ag")
-            collective = placement.gather(
-                weights,
-                out_buffers,
-                fwd=fwd,
-                async_op=False,
-            )
-            results, handle = collective.outputs, collective.handle
+            collective = placement.gather(weights, out_buffers, fwd=fwd, async_op=False)
+            results = collective.outputs
             nvtx_range_pop(f"{nvtx_label}.{placement.name}_ag")
 
             # Record each asynchronous gather's completion on ag_stream at issue time, before
@@ -1976,7 +1975,7 @@ class GTPShardedParam(torch.nn.Parameter):
 
         result = results if self.is_routed_expert else results[0]
 
-        # 6. Wrap host-side AG lifecycle handle (no c10d Work; tracks _inflight_comm_params,
+        # 5. Wrap host-side AG lifecycle handle (no c10d Work; tracks _inflight_comm_params,
         #    capture-comm registration, and optional check_param_states transitions).
         if async_op:
             handle = GTPShardHandle(None, weights)
