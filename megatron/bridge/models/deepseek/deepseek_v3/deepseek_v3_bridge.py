@@ -58,6 +58,8 @@ class DeepSeekV3Bridge(MegatronModelBridge):
     # weights, so strict saving must not wait for these keys: otherwise every shard holding one is
     # left unwritten.
     DEQUANTIZED_SOURCE_KEY_SUFFIXES = ("_scale_inv",)
+    # vLLM's DeepSeek-V2/V3 MLA loads K/V-cache scales only under k_proj / v_proj names.
+    KV_SCALES_ON_KV_PROJECTIONS = True
 
     @staticmethod
     def generate_pipeline_layout(num_layers: int, pp: int, mtp_layers: int = 1) -> list[list[str]]:
