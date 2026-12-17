@@ -17,10 +17,8 @@
 
 """Tests of the ERNIE 5.5 export of the shared MTP body copies that build no model (``ernie55_mappings``).
 
-``conftest.py`` leaves ``test_ernie55_*.py`` out of the default collection, because building an ERNIE 5.5 model needs
-Megatron-Core dev and CI runs Megatron-Core main. The cases here build no model: they read a config and call the
-export hooks of the registered bridge on hand-built tensors and conversion tasks. They live outside that pattern so
-that CI runs them, and can go back into ``test_ernie55_mappings.py`` once the exclusion is lifted. They cover:
+The cases here build no model: they read a config and call the export hooks of the registered bridge on hand-built
+tensors and conversion tasks. They cover:
 
 * the names under which a checkpoint may store the shared MTP body a second time;
 * the export hook, which adds the copies the source checkpoint holds to the tensors of a task;

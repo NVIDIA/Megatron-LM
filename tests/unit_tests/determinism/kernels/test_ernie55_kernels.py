@@ -8,6 +8,10 @@ THD rows in the H layers. The SiTU-GLU and RoPE kernels are elementwise. The mul
 one partial sum per block for the range and scale gradients, and the host sums the blocks in a fixed
 order. Shapes follow ERNIE 5.5 Flash: fc1 rows ``2 x 2048`` wide (the latent experts), the
 201,216-entry vocabulary, and the H layers' 64 heads of 512 channels with a 64-channel rotary part.
+
+The router's learned per-expert scale (``modeling_ernie55/moe.py``) is read as ``rho[top_indices]``,
+so its gradient is an accumulating ``index_put_`` over every token that picked an expert; its replay
+checks that sum bit for bit.
 """
 
 import pytest
@@ -18,6 +22,7 @@ from megatron.bridge.models.ernie.modeling_ernie55.fused_ops import (
     fused_situ_glu,
     fused_thd_cp_local_rope,
 )
+from megatron.bridge.models.ernie.modeling_ernie55.moe import ernie55_topk_routing
 from megatron.core.models.common.embeddings import RotaryEmbedding
 from tests.unit_tests.determinism.kernels.harness import (
     CONTENTION_TOKENS,
@@ -86,3 +91,31 @@ def test_thd_cp_local_rope_replay(inverse):
         what=f"THD-CP local RoPE inverse={inverse}",
     )
     assert len(grads) == 1
+
+
+@pytest.mark.parametrize("normalize", [False, True], ids=("raw_topk", "normalized_topk"))
+def test_router_scale_gradient_replay(normalize):
+    """Each expert's scale gradient sums the upstream gradients of the tokens that picked it."""
+    seeded()
+    experts, topk = 512, 8
+    # Split-feature scores lie in (0, 2); the expert bias only selects. It stays below the spacing of
+    # each token's top scores so that every expert is picked: a larger bias would decide the selection.
+    scores = (2 * torch.rand(CONTENTION_TOKENS, experts, device="cuda")).requires_grad_()
+    expert_bias = 1e-3 * torch.randn(experts, device="cuda")
+    scale = (1.0 + 0.3 * torch.randn(experts, device="cuda")).requires_grad_()
+    _, routing_map = ernie55_topk_routing(
+        scores.detach(), expert_bias, scale.detach(), topk=topk, normalize=normalize
+    )
+    # Every expert is picked many times, so a different summation order would change its bits.
+    assert routing_map.sum(dim=0).min() > 1
+    _, grads = assert_replays_bit_exact(
+        lambda scores, scale: ernie55_topk_routing(
+            scores, expert_bias, scale, topk=topk, normalize=normalize
+        ),
+        (scores, scale),
+        grad_outputs={"out[0]": torch.randn(CONTENTION_TOKENS, experts, device="cuda")},
+        contention=True,
+        what=f"router scale normalize={normalize}",
+    )
+    # The scores and scale gradients.
+    assert len(grads) == 2

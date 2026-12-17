@@ -1567,6 +1567,16 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "kernels in fused_ops.py for CUDA tensors in the layouts they take; everything else keeps "
         "the eager path. The kernels' replays are in test_ernie55_kernels.py.",
     ),
+    KernelEntry(
+        name="ernie55_router_scale",
+        sources=("megatron/bridge/models/ernie/modeling_ernie55/moe.py",),
+        tests=(K + "test_ernie55_kernels.py",),
+        kind="torch-op",
+        notes="ernie55_topk_routing reads the learned per-expert scale as rho[top_indices], so its "
+        "backward is an accumulating index_put_ over every token that picked an expert. "
+        "test_ernie55_kernels.py replays the routing with each expert picked by hundreds of tokens "
+        "and non-uniform upstream gradients, and compares the scale gradient bitwise.",
+    ),
 )
 
 

@@ -17,10 +17,7 @@
 
 """Tests of the RoPE base in the ERNIE 5.5 Hugging Face config's ``rope_parameters`` (``Ernie55Config``).
 
-``conftest.py`` leaves ``test_ernie55_*.py`` out of the default collection, because building an ERNIE 5.5 model needs
-Megatron-Core dev and CI runs Megatron-Core main. The cases here build no model and map no config: they construct,
-save and reload an ``Ernie55Config``. They live outside that pattern so that CI runs them, and can go back into
-``test_ernie55_bridge_config.py`` once the exclusion is lifted.
+The cases here build no model and map no config: they construct, save and reload an ``Ernie55Config``.
 
 The case that exports a config from a Megatron checkpoint is
 ``test_checkpoint_export_config_carries_the_rope_base`` in ``test_ernie55_bridge_config.py``.

@@ -17,10 +17,7 @@
 
 """Tests of the ERNIE 5.5 FP8 checkpoint import that build no model (``ernie55_mappings``).
 
-``conftest.py`` leaves ``test_ernie55_*.py`` out of the default collection, because building an ERNIE 5.5 model needs
-Megatron-Core dev and CI runs Megatron-Core main. The cases here build no model: they read a config, a list of tensor
-names or a state dict. They live outside that pattern so that CI runs them, and can go back into
-``test_ernie55_mappings.py`` once the exclusion is lifted. They cover:
+The cases here build no model: they read a config, a list of tensor names or a state dict. They cover:
 
 * the block size a config's ``quantization_config`` declares, and the quantizations that are refused;
 * the checkpoint key check, which accepts the ``*_scale_inv`` companions of an FP8 checkpoint;

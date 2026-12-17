@@ -94,6 +94,7 @@ from megatron.core.transformer.mlp import MLPSubmodules
 from megatron.core.transformer.moe.experts import SequentialMLP, TEGroupedMLP
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.utils import PARAM_READY_CALLBACK_ATTR
 from tests.unit_tests.bridge.ernie.ernie55_test_utils import (
     SINGLE_PROCESS_SKIP,
     CallRecorder,
@@ -766,6 +767,43 @@ class TestHyperConnectionArithmetic:
         if _HAS_KEEP_MAPPINGS_IN_FP32:
             native.config.mhc_keep_mappings_in_fp32 = True
             assert _bf16_ulps(step(native), expected).max() <= 1.0
+
+
+class TestParameterPublication:
+    def test_compute_mappings_publishes_the_projection_weight_before_reading_it(self):
+        """With ``overlap_param_gather``, DDP marks each parameter with its bucket's readiness callback.
+
+        ``compute_mappings`` reads ``mapping_proj.weight`` without calling ``mapping_proj``, so that module's
+        forward pre-hook never waits for the gather; the read must publish the weight itself. Here the weight
+        holds other values until its callback writes the gathered ones, as an unfinished gather would leave it.
+        """
+        module = _random_hyper_connection(seed=7)
+        use_ernie55_hyper_connections(module)
+        x = _streams(dtype=torch.float32, seed=8)
+        with torch.no_grad():
+            expected = module.compute_mappings(x)
+        weight = module.mapping_proj.weight
+        gathered = weight.detach().clone()
+        stale = torch.randn(weight.shape, generator=torch.Generator().manual_seed(9))
+        published = []
+
+        def publish() -> None:
+            published.append(True)
+            with torch.no_grad():
+                weight.copy_(gathered)
+
+        with torch.no_grad():
+            weight.copy_(stale)
+        setattr(weight, PARAM_READY_CALLBACK_ATTR, publish)
+        try:
+            with torch.no_grad():
+                actual = module.compute_mappings(x)
+        finally:
+            delattr(weight, PARAM_READY_CALLBACK_ATTR)
+
+        assert published == [True]
+        for name, got, want in zip(("h_pre", "h_post", "h_res"), actual, expected):
+            assert torch.equal(got, want), name
 
 
 class TestHyperConnectionConversion:

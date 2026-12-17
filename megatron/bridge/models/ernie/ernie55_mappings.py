@@ -485,7 +485,7 @@ class _Ernie55TensorMapping(ReplicatedMapping):
         hf_dtype: torch.dtype,
         keep_fp32: bool = False,
         transpose: bool = False,
-    ):
+    ) -> None:
         if keep_fp32 and hf_dtype != _FP32:
             raise ValueError(
                 f"ERNIE 5.5 mapping {hf_param}: a keep-in-fp32 tensor is F32, not {hf_dtype}."
@@ -569,7 +569,7 @@ class _Ernie55RopeRowsMapping(_Ernie55TensorMapping):
         block: int,
         offset: int,
         rope_dim: int,
-    ):
+    ) -> None:
         super().__init__(megatron_param, hf_param, hf_dtype=hf_dtype)
         self.block, self.offset, self.rope_dim = block, offset, rope_dim
         self._perm = rope_row_permutation(rope_dim)
@@ -618,7 +618,7 @@ class _Ernie55KVUpMapping(_Ernie55TensorMapping):
         hf_dtype: torch.dtype,
         part: str,
         dims: Ernie55DLayerDims,
-    ):
+    ) -> None:
         if part not in ("k", "v") or not megatron_param.endswith(f"{part}_b_proj"):
             raise ValueError(
                 f"ERNIE 5.5 K/V up-projection mapping: bad part {part!r} for {megatron_param}."
@@ -739,7 +739,7 @@ class _Ernie55GatedMLPMapping(GatedMLPMapping):
         *,
         hf_dtype: torch.dtype,
         glu_interleave: str | None = None,
-    ):
+    ) -> None:
         if glu_interleave not in (None, "routed", "shared"):
             raise ValueError(
                 f"ERNIE 5.5 gated MLP mapping: unknown glu_interleave {glu_interleave!r}."
@@ -797,7 +797,7 @@ class _Ernie55ExpertFc2Mapping(RowParallelMapping):
     Import requires the checkpoint tensor to be ``hf_dtype``.
     """
 
-    def __init__(self, megatron_param: str, hf_param: str, *, hf_dtype: torch.dtype):
+    def __init__(self, megatron_param: str, hf_param: str, *, hf_dtype: torch.dtype) -> None:
         super().__init__(megatron_param, hf_param)
         self.hf_dtype = hf_dtype
 

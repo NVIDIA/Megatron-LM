@@ -68,6 +68,7 @@ from torch import Tensor
 
 from megatron.core.transformer.hyper_connection import HyperConnectionModule
 from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.utils import ensure_params_ready
 
 __all__ = [
     "Ernie55HyperConnectionModule",
@@ -181,6 +182,9 @@ class Ernie55HyperConnectionModule(HyperConnectionModule):
         s, b, width = x.shape
         n = self.n
         x_fp32 = x.float()
+        # mapping_proj is read here, not called, so its forward pre-hook never publishes it: with
+        # overlap_param_gather its bucket may still be in flight.
+        ensure_params_ready([self.mapping_proj.weight])
         with torch.autocast(device_type=x.device.type, enabled=False):
             # The projection multiplies by a contiguous copy of W^T: the operand layout of the
             # reference implementation, which selects the GEMM kernel and with it the rounding.

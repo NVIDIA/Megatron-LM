@@ -130,6 +130,7 @@ __all__ = [
     "Ernie55LatentProjection",
     "Ernie55MoELayer",
     "Ernie55SplitFeatureRouter",
+    "ernie55_topk_routing",
     "validate_ernie55_moe_config",
 ]
 
@@ -258,6 +259,42 @@ def validate_ernie55_moe_config(config: TransformerConfig) -> None:
     )
 
 
+def ernie55_topk_routing(
+    scores: torch.Tensor,
+    expert_bias: torch.Tensor,
+    routed_scaling_factor: torch.Tensor,
+    *,
+    topk: int,
+    normalize: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select the experts on the biased scores and weight them with the unbiased, scaled ones.
+
+    Steps 2-4 of the module docstring. The learned scale is read as ``routed_scaling_factor[I]``, so its
+    gradient accumulates over every token that picked an expert (an accumulating ``index_put_``);
+    ``tests/unit_tests/determinism/kernels/test_ernie55_kernels.py`` replays that gradient bit for bit.
+
+    Args:
+        scores: fp32 split-feature scores ``[tokens, num_experts]``.
+        expert_bias: ``[num_experts]`` fp32 selection bias; it never enters the gate values.
+        routed_scaling_factor: ``[num_experts]`` fp32 learned per-expert scale.
+        topk: Experts per token.
+        normalize: Divide the selected scores by their sum (``ernie_norm_topk_prob``); applies only when
+            ``topk > 1``.
+
+    Returns:
+        ``(probs, routing_map)``: fp32 probabilities ``[tokens, num_experts]`` with ``topk`` non-zero
+        entries per row, and the matching boolean map.
+    """
+    top_indices = torch.topk(scores + expert_bias, k=topk, dim=-1).indices
+    probs = scores.gather(-1, top_indices)
+    if normalize and topk > 1:
+        probs = probs / (probs.sum(dim=-1, keepdim=True) + _TOPK_NORM_EPS)
+    probs = probs * routed_scaling_factor[top_indices]
+    routing_probs = torch.zeros_like(scores).scatter(-1, top_indices, probs)
+    routing_map = torch.zeros_like(scores, dtype=torch.bool).scatter(-1, top_indices, True)
+    return routing_probs, routing_map
+
+
 class Ernie55SplitFeatureRouter(TopKRouter):
     """Megatron-Core ``TopKRouter`` with ERNIE 5.5's split-feature gating and learned per-expert scale.
 
@@ -373,13 +410,13 @@ class Ernie55SplitFeatureRouter(TopKRouter):
             padding_mask = padding_mask.reshape(-1)
         scores = self.apply_z_loss(scores, padding_mask=padding_mask)
         # noaux_tc: the expert bias selects the experts but never enters the gate values.
-        top_indices = torch.topk(scores + self.expert_bias, k=self.topk, dim=-1).indices
-        probs = scores.gather(-1, top_indices)
-        if self.config.ernie_norm_topk_prob and self.topk > 1:
-            probs = probs / (probs.sum(dim=-1, keepdim=True) + _TOPK_NORM_EPS)
-        probs = probs * self.routed_scaling_factor_param[top_indices]
-        routing_probs = torch.zeros_like(scores).scatter(-1, top_indices, probs)
-        routing_map = torch.zeros_like(scores, dtype=torch.bool).scatter(-1, top_indices, True)
+        routing_probs, routing_map = ernie55_topk_routing(
+            scores,
+            self.expert_bias,
+            self.routed_scaling_factor_param,
+            topk=self.topk,
+            normalize=self.config.ernie_norm_topk_prob,
+        )
         if not self.frozen_expert_bias:
             # Megatron-Core counts only while autograd is enabled (once per token under full recompute).
             self._apply_expert_bias(routing_map, padding_mask=padding_mask)
