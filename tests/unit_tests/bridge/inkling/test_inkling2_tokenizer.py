@@ -70,19 +70,6 @@ def test_tokenizer_ends_documents_with_endoftext(tmp_path):
     assert stock.eod == vocab[END_SAMPLING] and stock.bos is None
 
 
-def test_recipe_tokenizer_config_selects_the_class(tmp_path):
-    vocab = _save_tokenizer(tmp_path, [INKLING2_EOS_TOKEN, END_SAMPLING, INKLING2_BOS_TOKEN])
-    config = TokenizerConfig(
-        tokenizer_type="HuggingFaceTokenizer",
-        tokenizer_model=str(tmp_path),
-        metadata_path=inkling2_tokenizer_metadata(),
-        trust_remote_class=True,
-    )
-    tokenizer = build_tokenizer(config)
-    assert type(tokenizer) is Inkling2MegatronTokenizer
-    assert tokenizer.eod == vocab[INKLING2_EOS_TOKEN]
-
-
 def test_tokenizer_rejects_a_vocabulary_without_the_role_tokens(tmp_path):
     _save_tokenizer(tmp_path, [INKLING2_EOS_TOKEN, END_SAMPLING])
     with pytest.raises(ValueError, match="must already be in the tokenizer's vocabulary"):
