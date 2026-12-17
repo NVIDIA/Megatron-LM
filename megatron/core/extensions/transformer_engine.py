@@ -738,10 +738,16 @@ def _gtp_attach_post_init(module, gtp_ctx, is_grouped=False, replica_group=None)
     # super().__init__): downstream code reads it, e.g. the grouped-MLP fusion gate checks
     # fc1.out_features == 2 * fc2.in_features (a shard-sized fc1 would silently disable fusion).
     module.out_features = logical_out_features
+    placement = module.config.expert_gtp_storage_placement if is_grouped else "row_shard"
     attach_gtp_to_presharded_module(
-        module, gtp_remat_group, pad_length, is_grouped=is_grouped, replica_group=replica_group
+        module,
+        gtp_remat_group,
+        pad_length,
+        is_grouped=is_grouped,
+        replica_group=replica_group,
+        storage_placement=placement,
     )
-    if is_grouped and module.config.expert_gtp_storage_placement == "whole_matrix":
+    if placement == "whole_matrix":
         from megatron.core.tensor_parallel.gtp_whole_matrix import initialize_whole_matrix_storage
 
         initialize_whole_matrix_storage(module)

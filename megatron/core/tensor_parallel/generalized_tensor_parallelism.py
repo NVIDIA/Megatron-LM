@@ -939,8 +939,11 @@ def _gtp_attach_attrs(
         gtp_shard.chain_id = GTPChain.UNGRAPHED.value
     gtp_shard.group = gtp_remat_group
     gtp_shard.gtp_remat_size = gtp_remat_group.size()
-    # Flag to indicate that this GTP parameter needs symmetric ub backing for GTP all-gather
-    gtp_shard.needs_nccl_mem = uses_gtp_symm_pool(gtp_remat_group, collective="ag")
+    # Whole-matrix AG packs separate buffers; asymmetric owner storage must not be registered.
+    gtp_shard.needs_nccl_mem = (
+        uses_gtp_symm_pool(gtp_remat_group, collective="ag")
+        and getattr(gtp_shard, "gtp_storage_placement", "row_shard") != "whole_matrix"
+    )
     if replica_group is not None:
         gtp_shard.gtp_replica_group = replica_group
     global _GTP_PARAMS
@@ -1031,7 +1034,13 @@ def _move_weight_to_symm_pool(param, gtp_remat_group):
 
 
 def attach_gtp_to_presharded_module(
-    module, gtp_remat_group, pad_length, is_grouped=False, replica_group=None
+    module,
+    gtp_remat_group,
+    pad_length,
+    is_grouped=False,
+    replica_group=None,
+    *,
+    storage_placement="row_shard",
 ):
     """Turn each pre-sharded weight into a GTP param (FP8/BF16) and attach GTP wiring.
 
@@ -1060,7 +1069,10 @@ def attach_gtp_to_presharded_module(
             # Quantized parameters are pooled now, before an outside owner can
             # take part of its storage. Plain BF16 parameters are placed after
             # wrapping via move_gtp_weights_to_symm_pool.
-            _move_weight_to_symm_pool(param, gtp_remat_group)
+            # Whole-matrix conversion discards these row shards; pooling them can make
+            # collective segment registration depend on rank-local garbage collection.
+            if storage_placement != "whole_matrix":
+                _move_weight_to_symm_pool(param, gtp_remat_group)
             gtp_param = _gtp_reclass_native_fp8_shard(param)
         else:
             gtp_param = _gtp_wrap_bf16_shard(module, name, param)

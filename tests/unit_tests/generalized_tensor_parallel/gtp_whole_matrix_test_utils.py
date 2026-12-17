@@ -55,6 +55,8 @@ class _OwnerHarness(_FP8Harness):
             for p in g["params"]
         }
         for p in experts:
+            assert not p.needs_nccl_mem
+            assert not getattr(p, "is_in_symm_pool", False)
             assert id(p) in buffered and tuple(p.main_grad.shape) == tuple(p.shape)
             if p.gtp_is_owner:
                 assert tuple(p.shape) == tuple(p.gtp_matrix_shape)

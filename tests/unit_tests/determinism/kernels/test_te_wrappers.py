@@ -2138,7 +2138,15 @@ def test_whole_matrix_lm_loss(mode, monkeypatch, storage):
                 grad_reduce_in_bf16=True,
             )
         else:
-            kwargs.update(gtp_expert_remat_nccl_ub=["ag", "rs"])
+            kwargs.update(
+                gtp_expert_remat_nccl_ub=["ag", "rs"],
+                num_layers=6,
+                hybrid_layer_pattern="*E*E*E",
+                hidden_size=1024,
+                ffn_hidden_size=1024,
+                moe_ffn_hidden_size=1024,
+                num_experts=16,
+            )
         with _owner_harness() as harness:
             losses.append(harness._run_test_helper(1, "mxfp8", num_steps=4, **kwargs))
             if mode != "symmetric_buffers":
