@@ -12,6 +12,7 @@ from megatron.core.shared_prefix.plan import (
     check_shared_prefix_rows,
     check_shared_prefix_support,
     ensure_shared_prefix_support,
+    find_shared_prefixes,
     get_rank_major_rows,
     get_shared_prefix_plan,
 )
@@ -25,6 +26,7 @@ __all__ = [
     "check_shared_prefix_rows",
     "check_shared_prefix_support",
     "ensure_shared_prefix_support",
+    "find_shared_prefixes",
     "get_rank_major_rows",
     "get_shared_prefix_plan",
 ]

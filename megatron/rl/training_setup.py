@@ -15,6 +15,8 @@ from megatron.core.num_microbatches_calculator import (
     init_num_microbatches_calculator,
     update_num_microbatches,
 )
+from megatron.core.shared_prefix import check_shared_prefix_support
+from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.utils import get_model_config, log_single_rank
 from megatron.rl.inference.disagg import build_disagg_inference_model
 from megatron.rl.rl_utils import inference_model_alloc_context
@@ -180,6 +182,49 @@ def reinitialize_grpo_microbatch_calculator(args: Any, data_parallel_size: int) 
     print_rank_0(f"> GRPO training: num_microbatches set to {get_num_microbatches()}")
 
 
+def _global_aux_loss_coeff(config: Any) -> float:
+    """The coefficient of global_aux_loss, or 0 when the router does not use it."""
+    types, coeffs = config.moe_router_load_balancing_type, config.moe_aux_loss_coeff
+    if isinstance(types, str):
+        types, coeffs = [types], [coeffs]
+    return next((coeff for name, coeff in zip(types, coeffs) if name == "global_aux_loss"), 0.0)
+
+
+def check_share_prefixes_model(config: Any, model: Any) -> None:
+    """At launch, refuse what bins with shared prefixes do not support: their first forward
+    comes after the first rollouts. megatron/core checks the model chunks in ``model``. The
+    entries below are what that check does not cover. One error gives every reason."""
+    option = "--rl-sequence-packing-share-prefixes"
+    # Chunks with the same settings give the same message.
+    core_errors: dict[str, NotImplementedError] = {}
+    for chunk in model:
+        try:
+            check_shared_prefix_support(chunk)
+        except NotImplementedError as error:
+            core_errors.setdefault(str(error), error)
+    messages = [f"{option}: {message}." for message in core_errors]
+    partial_moe_graphs = {CudaGraphModule.moe_router, CudaGraphModule.moe_preprocess}
+    unsupported = [
+        reason
+        for hit, reason in (
+            # An MoE layer built with these graphs calls its router without packed_seq_params.
+            (
+                config.cuda_graph_impl == "local"
+                and not partial_moe_graphs.isdisjoint(config.cuda_graph_modules),
+                "CUDA graphs of the MoE router",
+            ),
+            # This loss reduces over the data-parallel ranks. A bin without the fields takes its
+            # rows times the ranks as the token count, a bin with them the tokens of the ranks.
+            (_global_aux_loss_coeff(config) > 0, "global_aux_loss"),
+        )
+        if hit
+    ]
+    if unsupported:
+        messages.append(f"{option} does not support " + ", ".join(unsupported) + ".")
+    if messages:
+        raise ValueError(" ".join(messages)) from next(iter(core_errors.values()), None)
+
+
 def describe_run_mode(rl_config: Any, *, skip_train: bool, optimizer_built: bool) -> str:
     """The start-up line naming an RL run's mode."""
     if skip_train:
@@ -211,6 +256,8 @@ class RLSetupCallback(Callback):
         cfg = get_run_config()
         self.model = context.model
         self.optimizer = context.optimizer
+        if self._rl_config.rl_sequence_packing_share_prefixes and not cfg.validation.skip_train:
+            check_share_prefixes_model(get_model_config(self.model[0]), self.model)
         self.inference_model = build_rl_inference_model(
             self._rl_config,
             args,
