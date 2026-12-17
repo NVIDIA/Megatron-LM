@@ -2990,8 +2990,22 @@ def setup_model_and_optimizer(
     return model, optimizer, opt_param_scheduler
 
 
-def dummy_train_step(data_iterator):
-    """Single dummy training step."""
+def dummy_train_step(data_iterator, forward_step_func=None):
+    """Consume one iteration without a model forward or backward pass."""
+    from megatron.training.datasets.providers import uses_vlm_batch_reader
+
+    if uses_vlm_batch_reader(forward_step_func):
+        # A skipped VLM batch has no consumer. Advance each pipeline chunk's iterator
+        # only on its TP reader, without inspecting or broadcasting batch fields.
+        iterators = data_iterator if isinstance(data_iterator, list) else [data_iterator]
+        reader = mpu.get_tensor_model_parallel_rank() == 0
+        while get_rerun_state_machine().should_run_forward_backward(data_iterator):
+            if reader:
+                for _ in range(get_num_microbatches()):
+                    for iterator in iterators:
+                        next(iterator)
+        return
+
     cfg = get_run_config()
     sequence_length = cfg.model.transformer.max_seq_length_per_sample
     tp_rank = mpu.get_tensor_model_parallel_rank()
@@ -5190,7 +5204,7 @@ def train(
                 getattr(config, "sequence_packing_scheduler", None) is None
             ), "Sequence packing scheduler is not supported in skip iteration mode"
             # Dummy train_step to fast forward train_data_iterator.
-            dummy_train_step(train_data_iterator)
+            dummy_train_step(train_data_iterator, forward_step_func)
             if iteration == start_iteration:
                 start_iteration = iteration + 1
             train_state.iteration += 1
