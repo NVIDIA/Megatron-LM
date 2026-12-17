@@ -148,11 +148,13 @@ RUN uv pip install --python /opt/venv/bin/python --no-deps --no-cache \
     find /opt/venv -uid 0 -exec chown -h 1000:1000 {} +
 WORKDIR /workspace
 RUN --mount=type=bind,source=docker/framework/common/with_driverless_cuda.sh,target=/tmp/with_driverless_cuda.sh \
+    export PYTHONDONTWRITEBYTECODE=1 && \
     if [ "${MBRIDGE_INSTALL_DEEPEP}" = "True" ]; then \
         bash /tmp/with_driverless_cuda.sh python -c 'from deep_ep import HybridEPBuffer; import deep_ep_cpp; import hybrid_ep_cpp'; \
     fi && \
     bash /tmp/with_driverless_cuda.sh python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json && \
-    cd /opt/Megatron-Bridge && bash /tmp/with_driverless_cuda.sh python /opt/NeMo-FW/bridge_source.py
+    cd /opt/Megatron-Bridge && bash /tmp/with_driverless_cuda.sh python /opt/NeMo-FW/bridge_source.py && \
+    find /opt/Megatron-LM /opt/Megatron-Bridge /opt/NeMo-FW -uid 0 -exec chown -h 1000:1000 {} +
 USER 1000
 LABEL com.nvidia.mcore.revision="${MCORE_SHA}" \
       com.nvidia.mcore.requested-ref="${MCORE_REF}" \
