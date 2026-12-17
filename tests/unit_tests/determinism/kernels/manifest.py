@@ -761,7 +761,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(C + "test_ssm_conv1d.py",),
         kind="external-lib",
         notes="Dao-AILab causal_conv1d; channel-last backward reduces dweight/dbias with "
-        "atomicAdd unless CAUSAL_CONV1D_DETERMINISTIC (>=1.6.0) picks the workspace path.",
+        "atomicAdd unless CAUSAL_CONV1D_DETERMINISTIC (>=1.6.0) picks the workspace path. The "
+        "channel-first redo of the first outputs of shared-prefix dependents replays through "
+        "the mixer.",
     ),
     KernelEntry(
         name="ssm_mamba2_varlen_kernels",
@@ -1174,7 +1176,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "(ops/mamba2/cudnn_ssd.py). Module-level replay, on both training backends: "
         "test_ssm_conv1d.py::TestMambaMixerDeterminism; "
         "kernels replayed piecewise in test_ssm_kernels.py. Runtime helper projections, "
-        "convolution and CP collectives are replayed in runtime/test_ssm_replay.py.",
+        "convolution and CP collectives are replayed in runtime/test_ssm_replay.py. A "
+        "shared-prefix pack is a packed layout of test_mixer_replays_bit_exactly in "
+        "TestMambaMixerDeterminism, under torch deterministic algorithms.",
     ),
     KernelEntry(
         name="ssm_runtime_cp_collectives",
