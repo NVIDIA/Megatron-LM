@@ -9,7 +9,7 @@ import re
 from collections import ChainMap, defaultdict
 from dataclasses import dataclass, replace
 from logging import getLogger
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import torch
 import torch.nn.functional
@@ -425,6 +425,26 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         }
 
     @classmethod
+    def _filter_gbuf_range_map(
+        cls, gbuf_range_map: Dict, optimizer_params: Set[torch.nn.Parameter]
+    ) -> Dict:
+        """Filter grad-buffer range maps to the params owned by this optimizer instance."""
+        return {
+            dtype: [
+                {
+                    **range_map,
+                    "param_map": {
+                        param: param_range
+                        for param, param_range in range_map["param_map"].items()
+                        if param in optimizer_params
+                    },
+                }
+                for range_map in range_maps
+            ]
+            for dtype, range_maps in gbuf_range_map.items()
+        }
+
+    @classmethod
     def _build_model_param_gbuf_map(
         cls, gbuf_ranges: List[Dict]
     ) -> Dict[torch.nn.Parameter, Tuple]:
@@ -584,7 +604,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         # precision at the beginning of training (this problem will not occur if the
                         # training is long enough or if the main params are loaded from a
                         # checkpoint).
-                        if is_nvfp4tensor(model_param) or cls._is_distopt_quantized_param(
+                        if cls._is_distopt_quantized_param(model_param) or is_nvfp4tensor(
                             model_param
                         ):
                             if hasattr(model_param, 'get_high_precision_init_val'):
@@ -906,6 +926,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         for model_idx, buffers in self.per_model_buffers.items():
             self.per_model_bucket_groups[model_idx] = partition_buckets(buffers)
 
+        optimizer_params = {
+            param for param_group in self.optimizer.param_groups for param in param_group['params']
+        }
         self.gbuf_ranges = []
         self.per_bucket_numel = []
         self.per_bucket_numel_unpadded = []
@@ -925,7 +948,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     ]
                 }
             )
-            self.gbuf_ranges.append(self._build_gbuf_range_map(buffer))
+            self.gbuf_ranges.append(
+                self._filter_gbuf_range_map(self._build_gbuf_range_map(buffer), optimizer_params)
+            )
         self.model_param_gbuf_map = self._build_model_param_gbuf_map(self.gbuf_ranges)
 
         self._word_embedding_params = []
@@ -979,6 +1004,20 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         ) = self._build_model_and_main_param_groups(
             self.gbuf_ranges, self.model_param_gbuf_map, self.opt_group_ranges, config
         )
+
+        # _build_model_and_main_param_groups() installs each group's params as
+        # [*fp32 shards, *fp32-from-float16 shards], which reorders a group
+        # whenever it mixes fp32 and float16 model params (they live in
+        # different-dtype grad buffers, so the gbuf-iteration order used by
+        # _build_optimizer_group_ranges() interleaves them). Rebuild each
+        # param's group_order to match the installed order; the map is read by
+        # every optimizer-state save/load path via
+        # _get_main_param_and_optimizer_states().
+        for group_index, (model_fp32_params, model_float16_params) in enumerate(
+            zip(self.model_fp32_groups, self.model_float16_groups)
+        ):
+            for group_order, model_param in enumerate([*model_fp32_params, *model_float16_params]):
+                self.model_param_group_index_map[model_param] = (group_index, group_order)
 
         if isinstance(self.optimizer, HybridDeviceOptimizer):
             self.optimizer = HybridDeviceOptimizer(
@@ -1173,6 +1212,13 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         }
         return dtype_map.get(key, torch.float32)
 
+    @staticmethod
+    def _common_group_step(param_groups):
+        """Return the step shared by non-empty groups, or None if none has a step."""
+        steps = {group["step"] for group in param_groups if group["params"] and "step" in group}
+        assert len(steps) <= 1, f"steps: {steps}"
+        return next(iter(steps), None)
+
     def state_dict(self):
         """
         The state dict contains all non-DP-rank-dependent (i.e., non-parameter-
@@ -1199,19 +1245,14 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     assert len(steps) == 1, f"steps: {optimizer.state}"
                     step = steps[0]
                     break
+            if step is None:
+                # No CPU-owned state on this rank: use the FusedAdam counters that
+                # the hybrid optimizer mirrors into its groups, so that groups that
+                # are empty on this rank are still saved with the current step.
+                step = self._common_group_step(self.optimizer.param_groups)
         elif USING_TE_OPTIMIZER or USING_APEX_OPTIMIZER:
             # Extract 'step', for TE FusedAdam support.
-            steps = list(
-                set(
-                    [
-                        g["step"]
-                        for g in inner_state_dict["param_groups"]
-                        if len(g["params"]) > 0 and "step" in g
-                    ]
-                )
-            )
-            assert len(steps) <= 1, f"steps: {steps}"
-            step = steps[0] if len(steps) == 1 else None
+            step = self._common_group_step(inner_state_dict["param_groups"])
 
         # Optimizer state (do not store parameter state here).
         state_dict['optimizer'] = {k: v for k, v in inner_state_dict.items() if k != "state"}
@@ -1373,7 +1414,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
             for s in state_dict_state.values():
                 # Native PyTorch state dict requires step (i.e., iteration).
-                s["step"] = step
+                s["step"] = step.detach().clone()
         elif isinstance(self.optimizer, HybridDeviceOptimizer):
             # Handle Torch AdamW special case, which, unlike FusedAdam, Torch AdamW
             # has an extra optimizer state "step".
@@ -1384,7 +1425,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 assert len(steps) == 1, f"steps: {steps}"
                 step = torch.tensor(steps[0], dtype=torch.float32, device="cpu")
                 for v in state_dict_state.values():
-                    v["step"] = step.detach().clone()
+                    if "step" in v:
+                        v["step"] = step.detach().clone()
 
         # Optimizer.
         optimizer_state_dict = {"state": state_dict_state, "param_groups": state_dict_param_groups}
@@ -1555,7 +1597,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
             sharded_model_param = self.optimizer.param_groups[group_index]["params"][group_order]
             for k, v in tensors.items():
-                if not isinstance(v, torch.Tensor):
+                if k == "step" or not isinstance(v, torch.Tensor):
+                    # Scalar counters are restored separately from param_groups.
                     continue
                 if isinstance(self.optimizer, HybridDeviceOptimizer):
                     # HDO's scalar step is restored from param_groups.
@@ -1577,13 +1620,27 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             for k, v in optim_state.items():
                 if isinstance(v, torch.Tensor):
                     dst_tensors[k] = v
-            for key in dst_tensors:
-                # HDO's scalar step is restored from param_groups.
-                if isinstance(self.optimizer, HybridDeviceOptimizer) and key == "step":
-                    continue
-                if not isinstance(tensors[key], torch.Tensor):
-                    continue
-                dst_tensors[key].copy_(tensors[key])
+            # For fp32 model params, main_param is an autograd-tracked view of
+            # the model param (built without detach() in
+            # _build_model_and_main_param_groups), so the in-place copy must
+            # run under no_grad.
+            with torch.no_grad():
+                for key in dst_tensors:
+                    if key == "step":
+                        # Scalar counters are restored separately from param_groups.
+                        continue
+                    source_key = key
+                    if (
+                        isinstance(self.optimizer, HybridDeviceOptimizer)
+                        and key == "master_param"
+                        and key not in tensors
+                    ):
+                        # Fully reshardable checkpoints store the FP32 main weight
+                        # once, under "param", including the CPU-owned master copy.
+                        source_key = "param"
+                    if not isinstance(tensors[source_key], torch.Tensor):
+                        continue
+                    dst_tensors[key].copy_(tensors[source_key])
 
     def get_parameter_state_dp_reshardable(self):
         """Get internal representation of parameter state without any copies and modifications.
@@ -2520,6 +2577,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         # Main param & optimizer states.
                         self._set_main_param_and_optimizer_states(model_param, src_tensors)
 
+        if isinstance(self.optimizer, HybridDeviceOptimizer):
+            self.optimizer._sync_hdo_state_to_sub_optimizers()
+
     @torch.no_grad()
     def load_parameter_state_from_fs_model_space(self, state_dict):
         """Loads the parameter state from a "model space" representation.
@@ -2600,13 +2660,15 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     ]
                     assert sum(model_numels) == sum(checkpoint_numels)
                 for key in ("param",) + self.optimizer_state_keys:
-                    legacy_world_tensors = self._update_legacy_world_tensors(
-                        state_dict[gbuf_idx][torch.float32][key],
-                        [
-                            self.buffers[gbuf_idx].buckets[bi].numel_unpadded
-                            for bi in range(len(gbuf_range_map_for_all_buckets))
-                        ],
-                    )
+                    legacy_world_tensors = None
+                    if data_parallel_rank == 0:
+                        legacy_world_tensors = self._update_legacy_world_tensors(
+                            state_dict[gbuf_idx][torch.float32][key],
+                            [
+                                self.buffers[gbuf_idx].buckets[bi].numel_unpadded
+                                for bi in range(len(gbuf_range_map_for_all_buckets))
+                            ],
+                        )
                     offset_in_world_tensors = 0
                     for bucket_idx, gbuf_range_map in enumerate(gbuf_range_map_for_all_buckets):
                         # Compute local DP contiguous shard's size.
@@ -2678,6 +2740,15 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                             tensor_to_copy_into.data.copy_(
                                 recv_tensor[gbuf_local_start:gbuf_local_end]
                             )
+                            if key == "param" and isinstance(self.optimizer, HybridDeviceOptimizer):
+                                # Legacy conversion also needs the FP32 owner copy;
+                                # the model/main parameter alone can be lower precision.
+                                master = self.optimizer.state[main_param].get("master_param")
+                                if master is not None:
+                                    master.copy_(recv_tensor[gbuf_local_start:gbuf_local_end])
+
+        if isinstance(self.optimizer, HybridDeviceOptimizer):
+            self.optimizer._sync_hdo_state_to_sub_optimizers()
 
     def load_parameter_state_from_dp_zero(self, state_dict, *, update_legacy_format=False):
         """Load parameter state (i.e., parameter & optimizer tensors) from DP 0 rank,
@@ -2782,6 +2853,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
                 for model_param, tensors in recv_tensors.items():
                     self._set_main_param_and_optimizer_states(model_param, tensors)
+
+        # ChainedOptimizer's legacy loader calls this method directly, bypassing
+        # load_state_dict. Refresh the child owners only after every shard is loaded.
+        if isinstance(self.optimizer, HybridDeviceOptimizer):
+            self.optimizer._sync_hdo_state_to_sub_optimizers()
 
     @torch.no_grad()
     def load_parameter_state_from_fully_reshardable(self, state_dict: dict):
@@ -3309,12 +3385,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         world_range.start : world_range.end
                     ]
 
-                    if self._is_distopt_quantized_param(model_param):
-                        # FP8 params are quantized in the above "quantize_param_shard" function.
-                        continue
-                    elif is_nvfp4tensor(model_param):
-                        # NVFP4 params are quantized in the above "quantize_nvfp4_param_shard"
-                        # function.
+                    if self._is_distopt_quantized_param(model_param) or is_nvfp4tensor(model_param):
+                        # Quantized params are handled above.
                         continue
                     else:
                         shard_model_param.data.copy_(shard_main_param)

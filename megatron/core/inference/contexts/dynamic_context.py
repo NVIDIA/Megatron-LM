@@ -29,6 +29,7 @@ from megatron.core.inference.sampling_params import (
     is_no_op_top_k,
     is_no_op_top_p,
 )
+from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.inference.unified_memory import (
     UnifiedMemoryUnsupportedError,
     create_unified_mempool,
@@ -277,6 +278,7 @@ class PrefixMatch:
     effective_prefill_chunk_length: int
     backed_off_blocks: int = 0
     speculative_reserve_blocks: int = 0
+    mtp_declined_block_id: Optional[int] = None
 
 
 @dataclass
@@ -407,6 +409,22 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         self.enable_prefix_caching = inference_config.enable_prefix_caching
         self.prefix_caching_eviction_policy = inference_config.prefix_caching_eviction_policy
         self.prefix_caching_coordinator_policy = inference_config.prefix_caching_coordinator_policy
+        # An external router (Dynamo) splits work without shards, so only native
+        # disaggregation can be checked here; its factory sets the role first.
+        assert (
+            inference_config.disaggregation_shards is None
+            or inference_config.disaggregation_role is not None
+        ), (
+            "disaggregation_shards is set but disaggregation_role is not; build the engine "
+            "with build_dynamic_inference_engine or set the role before the context"
+        )
+        # Decode imports each handoff straight into live SSM state and never
+        # restores a cached one, so it holds no Mamba prefix cache.
+        self.prefix_caching_mamba_gb = (
+            None
+            if inference_config.disaggregation_role == "decode"
+            else inference_config.prefix_caching_mamba_gb
+        )
 
         # Hyperparameter for choosing to prioritize prefix hit matches vs minimizing idle load
         self.prefix_caching_routing_alpha = inference_config.prefix_caching_routing_alpha
@@ -640,6 +658,25 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 "in batch-invariant mode."
             )
 
+        if (
+            model_config.transformer_impl == "inference_optimized"
+            and tp_size > 1
+            and not model_config.inference_disable_triton_nvls_kernels
+        ):
+            # Eager prefill can exceed the graph budget. Reserve every local shard's
+            # full output before KV-cache sizing and graph capture.
+            local_shards = (model_config.batch_invariant_tp_shards or tp_size) // tp_size
+            # MTP's embedding/hidden projection also gathers twice the hidden width.
+            buffer_width = model_config.hidden_size * max(
+                local_shards, 2 if model_config.mtp_num_layers else 1
+            )
+            nbytes = self.max_tokens * buffer_width * model_config.params_dtype.itemsize
+            SymmetricMemoryManager.get_buffer(
+                "tp",
+                process_group=inference_config.resolve_pg_collection().tp,
+                size_mb=math.ceil(nbytes / (1 << 20)),
+            )
+
         self._mtp_initialize_kv_cache(model_config, inference_config.mtp_layer_type_list)
 
         if self.num_attention_layers == 0:
@@ -858,8 +895,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             # stage (see `_compute_prefix_match`), so it stays available.
             mamba_prefix_cache_requested = (
                 self.enable_prefix_caching
-                and inference_config.prefix_caching_mamba_gb is not None
-                and inference_config.prefix_caching_mamba_gb > 0
+                and self.prefix_caching_mamba_gb is not None
+                and self.prefix_caching_mamba_gb > 0
             )
             if (
                 mamba_prefix_cache_requested
@@ -983,9 +1020,15 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             ), "Router recording/replay requested but no MoE experts specified!"
             self.moe_routing_metadata = RoutingMetadata(self, model_config.moe_router_topk)
 
+        # MoE layers cannot be built without num_moe_experts, so a model without it is dense
+        # and must not set up dispatcher state: the NVLS buffers need a symmetric-memory
+        # rendezvous over the tp_ep group, which equals the TP group for a dense model.
+        has_moe_layers = model_config.num_moe_experts is not None
+
         # are we using the inference_optimized nccl ep dispatcher for MoEs?
         self._nccl_ep_dispatcher = (
-            get_pg_size(self.expert_model_parallel_group) > 1
+            has_moe_layers
+            and get_pg_size(self.expert_model_parallel_group) > 1
             and model_config.inference_moe_token_dispatcher_type == 'nccl'
         )
 
@@ -993,7 +1036,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         # The NVLS dispatcher gathers over the tp_ep group, so it is also active
         # for EP == 1 with expert tensor parallelism (ETP > 1).
         self._nvls_dispatcher = (
-            get_pg_size(self.expert_tensor_and_model_parallel_group) > 1
+            has_moe_layers
+            and get_pg_size(self.expert_tensor_and_model_parallel_group) > 1
             and model_config.inference_moe_token_dispatcher_type == 'nvls'
         )
 
@@ -1211,7 +1255,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                     f"{get_mem_size_str(spec_total_bytes)}",
                 ]
 
-            prefix_caching_mamba_gb = inference_config.prefix_caching_mamba_gb
+            prefix_caching_mamba_gb = self.prefix_caching_mamba_gb
             if (
                 inference_config.enable_prefix_caching
                 and prefix_caching_mamba_gb is not None
@@ -1304,8 +1348,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             # The prefix-cached subclass carries the intermediate-state extraction machinery.
             use_prefix_cached = (
                 self.config.enable_prefix_caching
-                and self.config.prefix_caching_mamba_gb is not None
-                and self.config.prefix_caching_mamba_gb > 0
+                and self.prefix_caching_mamba_gb is not None
+                and self.prefix_caching_mamba_gb > 0
             )
             if use_prefix_cached:
                 self.mamba_metadata = PrefixCachedMambaMetadata(
@@ -1886,12 +1930,17 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         self.mamba_slot_allocator: Optional[MambaSlotAllocator] = None
         if (
             self.is_hybrid_model
-            and self.config.prefix_caching_mamba_gb is not None
-            and self.config.prefix_caching_mamba_gb > 0
+            and self.prefix_caching_mamba_gb is not None
+            and self.prefix_caching_mamba_gb > 0
             and self.config.enable_prefix_caching
         ):
-            self._allocate_mamba_cache(self.config.prefix_caching_mamba_gb)
-        elif self.is_hybrid_model and self.config.enable_prefix_caching:
+            self._allocate_mamba_cache(self.prefix_caching_mamba_gb)
+        elif (
+            self.is_hybrid_model
+            and self.config.enable_prefix_caching
+            # Decode skips the cache by design; the warning is for a forgotten budget.
+            and self.config.disaggregation_role != "decode"
+        ):
             # Memory-only mode: prefix caching on a hybrid model without a Mamba
             # cache budget deduplicates identical KV prefixes for memory savings,
             # but does NOT cache Mamba recurrent state. Prefill skipping is
@@ -1906,7 +1955,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 "memory savings, but Mamba state caching and prefill skipping are "
                 "disabled (every token is recomputed). Set prefix_caching_mamba_gb "
                 "> 0 to enable full prefix caching.",
-                self.config.prefix_caching_mamba_gb,
+                self.prefix_caching_mamba_gb,
             )
 
         self._mtp_allocate_buffers()
@@ -3658,8 +3707,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             req, already_allocated_blocks, overall_required_blocks
         )
 
-        matched_block_ids, mtp_backed_off_blocks = self._mtp_trim_prefix_match(
-            req, matched_block_ids, already_allocated_blocks
+        matched_block_ids, mtp_backed_off_blocks, mtp_declined_block_id = (
+            self._mtp_trim_prefix_match(req, matched_block_ids, already_allocated_blocks)
         )
 
         num_matched = len(matched_block_ids)
@@ -3722,6 +3771,11 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 req._mamba_num_matched_blocks = 0
             prefix_skip_tokens = 0
 
+        # A continuation chunk holding the MTP boundary carry must start at `finished`, where
+        # the carry is consumable, so it inherits its matched blocks without skipping them.
+        if self.enable_mtp_kv_cache and self.mtp_metadata.chunk_boundary_req_id == req.request_id:
+            prefix_skip_tokens = 0
+
         # A one-token chunk is fine: `initialize_attention_state` keeps max_seqlen_q >= 2
         # for any batch containing prefill.
 
@@ -3743,6 +3797,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             effective_prefill_chunk_length=effective_prefill_chunk_length,
             backed_off_blocks=mtp_backed_off_blocks,
             speculative_reserve_blocks=speculative_reserve_blocks,
+            mtp_declined_block_id=mtp_declined_block_id,
         )
 
     def check_availability(
@@ -3902,6 +3957,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         if num_matched_blocks > 0:
             matched_tensor = torch.tensor(matched_block_ids, dtype=torch.int32, device='cpu')
             self.kv_block_allocator.pc_state.retain(matched_tensor, self.prefix_cache_lru_clock)
+
+        # Before drawing from the pool, so an evicted declined block is reusable right away.
+        mtp_replaced_declined_block = self._mtp_try_replace_declined_block(match)
 
         new_block_ids = None
         if num_blocks_from_pool > 0:
@@ -4096,7 +4154,11 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             total_tokens_after = req.finished_chunk_token_count + prefill_chunk_length
             num_complete_blocks = total_tokens_after // self.block_size_tokens
             previously_complete = req.finished_chunk_token_count // self.block_size_tokens
-            if match.backed_off_blocks and req.mtp_private_suffix_start is None:
+            if (
+                match.backed_off_blocks
+                and not mtp_replaced_declined_block
+                and req.mtp_private_suffix_start is None
+            ):
                 req.mtp_private_suffix_start = already_allocated_blocks + num_matched_blocks
 
             def _register_range(start: int, end: int):

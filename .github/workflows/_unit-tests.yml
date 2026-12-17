@@ -62,9 +62,14 @@ jobs:
         with:
           ref: ${{ inputs.sha }}
 
-      # Keep cache transport from this workflow even if the baseline predates it.
+      # Keep the CPU planner and the PR recipe when CI checks out an older baseline,
+      # so the per-bucket Testmon opt-out still applies to that checkout.
       - name: Save CPU planner
-        run: cp .github/scripts/select_unit_tests.py "$RUNNER_TEMP/select_unit_tests.py"
+        env:
+          RECIPE_PLATFORM: ${{ inputs.platform }}
+        run: |
+          cp .github/scripts/select_unit_tests.py "$RUNNER_TEMP/select_unit_tests.py"
+          cp "tests/test_utils/recipes/${RECIPE_PLATFORM#dgx_}/unit-tests.yaml" "$RUNNER_TEMP/unit-tests.yaml"
 
       - name: Restore prepared unit-test checkout
         id: testmon-checkout
@@ -196,7 +201,7 @@ jobs:
           container-image: ${{ inputs.container-image }}
           platform: ${{ inputs.platform }}
           sha: ${{ inputs.sha }}
-          unit_testmon_mode: ${{ inputs.unit_testmon_mode == 'enforce' && (inputs.unit_testmon_target_branch == 'main' || inputs.unit_testmon_target_branch == 'dev') && 'enforce' || 'full' }}
+          unit_testmon_mode: ${{ matrix.mode != 'testmon-disabled' && inputs.unit_testmon_mode == 'enforce' && (inputs.unit_testmon_target_branch == 'main' || inputs.unit_testmon_target_branch == 'dev') && 'enforce' || 'full' }}
           unit_testmon_target_branch: ${{ inputs.unit_testmon_target_branch }}
           unit_testmon_baseline_run_id: ${{ matrix.baseline_run_id }}
           unit_testmon_baseline_artifact_id: ${{ matrix.baseline_artifact_id }}

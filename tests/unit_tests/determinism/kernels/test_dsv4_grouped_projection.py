@@ -29,13 +29,15 @@ _PROXY_SHAPE = (4096, 1, 8, 4096, 1024)
 
 
 def _einsum_projection(x, weight):
-    """The grouped projection that MCORE_DSV4_GROUP_PROJ_BMM=0 (the default) keeps."""
+    """The legacy grouped projection selected by MCORE_DSV4_GROUP_PROJ_BMM=0."""
     groups, width = x.shape[-2:]
     return torch.einsum("...gd,grd->...gr", x, weight.view(groups, -1, width))
 
 
 def _bmm_projection(x, weight):
-    return dsv4_attention._GroupedProjectionBMM.apply(x, weight)
+    groups = x.size(-2)
+    output = dsv4_attention._GroupedOutputProjection.apply(x.flatten(-2), weight, groups)
+    return output.unflatten(-1, (groups, -1))
 
 
 def _inputs(shape, input_grad=True, weight_grad=True):
@@ -80,7 +82,7 @@ def test_grouped_projection_bmm_matches_einsum(shape, input_grad, weight_grad):
 
 def test_grouped_projection_dispatch(monkeypatch):
     """_apply_linear_o_group_proj takes the strided-batched GEMMs only while the switch is on
-    and only for nonempty contiguous inputs; every path matches einsum bit for bit."""
+    and only for nonempty inputs; every path matches einsum bit for bit."""
     seeded()
     groups, width, rank = 4, 64, 32
     weight = torch.nn.Parameter(
@@ -89,21 +91,20 @@ def test_grouped_projection_dispatch(monkeypatch):
     module = SimpleNamespace(
         _uses_te_batched_linear=False,
         _linear_o_group_proj_weight=weight,
-        o_local_groups=groups,
-        config=SimpleNamespace(o_lora_rank=rank),
+        output_projection_local_groups=groups,
     )
     calls = []
-    apply = dsv4_attention._GroupedProjectionBMM.apply
+    apply = dsv4_attention._GroupedOutputProjection.apply
 
     def counted_apply(*args):
         calls.append(args[0].shape)
         return apply(*args)
 
-    monkeypatch.setattr(dsv4_attention._GroupedProjectionBMM, "apply", counted_apply)
+    monkeypatch.setattr(dsv4_attention._GroupedOutputProjection, "apply", counted_apply)
     x = torch.randn(16, 2, groups, width, device="cuda").bfloat16()
     cases = {
         "contiguous": (x, 1),
-        "strided": (x.transpose(0, 1).contiguous().transpose(0, 1), 0),
+        "strided": (x.transpose(0, 1).contiguous().transpose(0, 1), 1),
         "empty": (x[:0], 0),
     }
     project = dsv4_attention.DSv4HybridAttention._apply_linear_o_group_proj

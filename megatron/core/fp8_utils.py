@@ -11,6 +11,7 @@ from typing import List, Optional, Union
 import torch
 
 from megatron.core.enums import Fp4Recipe, Fp8Recipe
+from megatron.core.ops.collectives.ordered_reduce import use_ordered_tp_reduce
 from megatron.core.tensor_parallel import (
     ColumnParallelLinear,
     RowParallelLinear,
@@ -1027,7 +1028,9 @@ if HAVE_TE:
         _pad_func = Fp8Padding(1)
         _unpad_func = Fp8Unpadding(1)
 
-        original_forward = module.forward
+        # Ordered TP reductions must see the unpadded local GEMM output.
+        wrap_te_forward = type(module).forward is TELinear.forward
+        original_forward = module._te_forward if wrap_te_forward else module.forward
 
         @wraps(original_forward)
         def padded_forward(input_tensor, *args, **kwargs):
@@ -1081,7 +1084,9 @@ if HAVE_TE:
                 # Reduce-scatter after unpadding
                 if is_row_parallel_linear(module):
                     unpadded_output = reduce_scatter_to_sequence_parallel_region(
-                        unpadded_output, group=module.tp_group
+                        unpadded_output,
+                        group=module.tp_group,
+                        ordered=use_ordered_tp_reduce(module.tp_group, unpadded_output.dtype),
                     )
 
                 # Reset sequence parallelism flag on the module
@@ -1092,8 +1097,15 @@ if HAVE_TE:
             else:
                 return unpadded_output
 
-        module.forward = padded_forward
+        if wrap_te_forward:
+            module._te_forward = padded_forward
+        else:
+            module.forward = padded_forward
         _fp8_inference_wrapped_modules.add(module)
+
+    def is_wrapped_for_fp8_inference(module: torch.nn.Module) -> bool:
+        """Whether prepare_model_for_fp8_inference padded this module's sequence dim (dim 0)."""
+        return module in _fp8_inference_wrapped_modules
 
     def prepare_model_for_fp8_inference(model):
         """Prepare a model for FP8 inference by wrapping TE linear layers with padding support.
@@ -1118,9 +1130,45 @@ if HAVE_TE:
 
 else:
 
+    def is_wrapped_for_fp8_inference(module: torch.nn.Module) -> bool:
+        """Without TE no module is wrapped for FP8 inference."""
+        return False
+
     def prepare_model_for_fp8_inference(model):
         """If trys using prepare_model_for_fp8_inference without TE we error"""
         raise RuntimeError(
             "prepare_model_for_fp8_inference requires Transformer Engine to be installed. "
             "Please install transformer-engine to use FP8 inference."
         )
+
+
+def get_layer_fp8_context(config: TransformerConfig, layer_no: int, is_mtp_layer: bool = False):
+    """FP8 context for one layer of a block whose enclosing FP8 state cannot be inherited.
+
+    Chunk-wise CUDA graphs capture a whole block under one ``fp8_autocast`` (the outer
+    context enables the quantization bookkeeping for every layer of the block). While it warms
+    up and captures, TE wraps the ``__call__`` of the *class* of every graphed module in that
+    autocast, so an instance of the same class that is not itself one of the graphed callables
+    (the MTP's inner stack, captured as a sub-module of the post-process block's graph) runs
+    with FP8 disabled during the capture, and its graph is recorded in that state. The
+    ``nullcontext`` that ``get_fp8_context`` returns for a layer that needs no context of its own
+    would inherit whichever of the two happens to be active, so under chunk graphs both kinds of
+    layer state their precision explicitly:
+
+    * a BF16 boundary layer (``first_last_layers_bf16``, ``0 <= layer_no < num_layers``) opts
+      out of the block-wide FP8 context;
+    * an MTP layer (``is_mtp_layer``) runs in FP8. Its inner stack numbers layers from 1, so by
+      arithmetic ``is_first_last_bf16_layer`` would take it for a BF16 boundary layer, but its
+      parameters are built under ``fp8_model_init`` (MTP only uses the global FP8 context);
+      running it with FP8 disabled makes TE dequantize the weights and lose the
+      wgrad-accumulation ``main_grad`` binding.
+
+    Outside chunk graphs this is exactly ``get_fp8_context``.
+    """
+    if not config.fp8 or getattr(config, "cuda_graph_impl", "none") != "chunk_wise":
+        return get_fp8_context(config, layer_no)
+    if is_mtp_layer:
+        return get_fp8_context(config)
+    if 0 <= layer_no < config.num_layers and is_first_last_bf16_layer(config, layer_no):
+        return get_fp8_disabled_context(config)
+    return get_fp8_context(config, layer_no)

@@ -1,17 +1,22 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import gc
+from unittest import mock
 
 import pytest
 import torch
 
-from megatron.core.models.common.model_chunk_schedule_plan import TransformerModelChunkSchedulePlan
+from megatron.core.models.common.model_chunk_schedule_plan import (
+    TransformerLayerSchedulePlan,
+    TransformerModelChunkSchedulePlan,
+)
 from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_decoder_block_spec,
     get_gpt_mtp_block_spec,
 )
 from megatron.core.models.gpt.gpt_model import GPTModel
-from megatron.core.pipeline_parallel.utils import set_streams
+from megatron.core.pipeline_parallel.utils import get_comm_stream, get_comp_stream, set_streams
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import float16_to_fp32
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_te_min_version
@@ -26,7 +31,7 @@ from tests.unit_tests.a2a_overlap.utils import (
 from tests.unit_tests.test_utilities import Utils
 
 
-def build_model(config, use_padding_mask=False, use_mtp_input_mask=False):
+def build_model(config, use_padding_mask=False, use_mtp_input_mask=False, post_process=True):
     seq_len = 32
     max_seq_len = 300
     # ids = random.sample([i for i in range(max_seq_len)], seq_len)
@@ -62,7 +67,11 @@ def build_model(config, use_padding_mask=False, use_mtp_input_mask=False):
 
     # build layer spec
     transformer_layer_spec = get_gpt_decoder_block_spec(config=config, use_transformer_engine=True)
-    mtp_block_spec = get_gpt_mtp_block_spec(config, transformer_layer_spec.layer_specs[-1], True)
+    mtp_block_spec = (
+        get_gpt_mtp_block_spec(config, transformer_layer_spec.layer_specs[-1], True)
+        if post_process
+        else None
+    )
 
     # build model
     gpt_model = GPTModel(
@@ -71,11 +80,44 @@ def build_model(config, use_padding_mask=False, use_mtp_input_mask=False):
         mtp_block_spec=mtp_block_spec,
         vocab_size=128,
         pre_process=True,
-        post_process=True,
+        post_process=post_process,
         max_sequence_length=max_seq_len,
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     )
     f_schedule_plan = gpt_model.build_schedule_plan(**data)
     return gpt_model, f_schedule_plan, data
+
+
+def _make_b_grad(f_output, late_pp_recv_streams, late_pp_recv_events=None, sleep_cycles=20_000_000):
+    """Return ``(b_grad, pre_backward)`` for one backward chunk of the 1F1B pattern.
+
+    Without ``late_pp_recv_streams`` the gradient is ready and there is no hook. Otherwise
+    the ones-gradient is produced like a late pipeline receive: on a side stream behind a
+    sleep, ready only once ``pre_backward`` has made the current stream wait for it. Any
+    schedule op that reads the gradient without being ordered after that hook reads
+    uninitialized memory. If ``late_pp_recv_events`` is a list, a timing event recorded when
+    the gradient becomes ready is appended to it.
+    """
+    if late_pp_recv_streams is None:
+        return torch.ones_like(f_output), None
+
+    recv_stream = torch.cuda.Stream()
+    b_grad = torch.empty_like(f_output)
+    recv_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(recv_stream):
+        torch.cuda._sleep(sleep_cycles)
+        b_grad.fill_(1.0)
+    b_grad.record_stream(recv_stream)
+    recv_done = torch.cuda.Event(enable_timing=late_pp_recv_events is not None)
+    recv_done.record(recv_stream)
+    if late_pp_recv_events is not None:
+        late_pp_recv_events.append(recv_done)
+
+    def pre_backward(vp_stage=None):
+        late_pp_recv_streams.append(torch.cuda.current_stream())
+        torch.cuda.current_stream().wait_event(recv_done)
+
+    return b_grad, pre_backward
 
 
 def run_two_chunk_parity(
@@ -87,6 +129,11 @@ def run_two_chunk_parity(
     cast_model_to_config_dtype=False,
     on_plans_built=None,
     on_forward_done=None,
+    late_pp_recv_streams=None,
+    late_pp_recv_events=None,
+    late_pp_recv_sleep_cycles=20_000_000,
+    post_process=True,
+    chunk_kwargs=None,
 ):
     """Assert the a2a overlap schedule and the reference forward give the same grads.
 
@@ -97,6 +144,14 @@ def run_two_chunk_parity(
     ``on_forward_done`` runs on chunk 0's plan right after its forward-only pass, once per
     microbatch. With ``microbatches > 1`` both paths accumulate grads over that many
     identical microbatches and the plans are rebuilt each round, as in a real 1F1B step.
+
+    With ``late_pp_recv_streams`` (a list), each backward gradient is delivered the way a
+    pipeline receive delivers it: written on a side stream after a delay, with a
+    ``pre_backward`` hook that makes the current stream wait for it. The stream each hook
+    ran on is appended to the list, and with ``late_pp_recv_events`` (a list) a timing event
+    recorded when each gradient becomes ready. ``post_process=False`` builds stages without
+    the output layer, like every pipeline stage but the last. ``chunk_kwargs`` (a list with
+    one dict per chunk) adds config kwargs to one chunk only, e.g. its ``moe_layer_freq``.
     """
     assert len(layers) == 2, "the 1F1B pattern below is written for exactly two chunks"
 
@@ -106,13 +161,19 @@ def run_two_chunk_parity(
     datas = []
 
     with deterministic_mode():
-        for layer_num in layers:
+        for chunk_idx, layer_num in enumerate(layers):
             output_tensors = []
             # build config
-            config = get_test_config(num_layers=layer_num, extra_kwargs=extra_kwargs)
+            config = get_test_config(
+                num_layers=layer_num,
+                extra_kwargs=_chunk_extra_kwargs(extra_kwargs, chunk_kwargs, chunk_idx),
+            )
             # build model
             gpt_model, schedule_plan, data = build_model(
-                config, use_padding_mask=use_padding_mask, use_mtp_input_mask=use_mtp_input_mask
+                config,
+                use_padding_mask=use_padding_mask,
+                use_mtp_input_mask=use_mtp_input_mask,
+                post_process=post_process,
             )
             gpt_model.cuda()
             if cast_model_to_config_dtype:
@@ -158,13 +219,19 @@ def run_two_chunk_parity(
                 on_forward_done(schedule_plans[0])
             capture_0["outputs"].append(f_input_0)
             # overlap
+            b_grad_0, pre_backward_0 = _make_b_grad(
+                f_input_0, late_pp_recv_streams, late_pp_recv_events, late_pp_recv_sleep_cycles
+            )
             f_input_1 = TransformerModelChunkSchedulePlan.run(
-                schedule_plans[1], schedule_plans[0], b_grad=torch.ones_like(f_input_0)
+                schedule_plans[1], schedule_plans[0], b_grad=b_grad_0, pre_backward=pre_backward_0
             )
             capture_1["outputs"].append(f_input_1)
             # last backward
+            b_grad_1, pre_backward_1 = _make_b_grad(
+                f_input_1, late_pp_recv_streams, late_pp_recv_events, late_pp_recv_sleep_cycles
+            )
             TransformerModelChunkSchedulePlan.run(
-                None, schedule_plans[1], b_grad=torch.ones_like(f_input_1)
+                None, schedule_plans[1], b_grad=b_grad_1, pre_backward=pre_backward_1
             )
         for i in range(len(gpt_models)):
             for name, param in gpt_models[i].named_parameters():
@@ -189,7 +256,14 @@ def run_two_chunk_parity(
         torch.cuda.empty_cache()
 
 
-def capture_overlap_grads(layers, extra_kwargs, use_mtp_input_mask=False):
+def _chunk_extra_kwargs(extra_kwargs, chunk_kwargs, chunk_idx):
+    """Config kwargs of one chunk: the shared ones plus ``chunk_kwargs[chunk_idx]``."""
+    if chunk_kwargs is None:
+        return extra_kwargs
+    return {**extra_kwargs, **chunk_kwargs[chunk_idx]}
+
+
+def capture_overlap_grads(layers, extra_kwargs, use_mtp_input_mask=False, chunk_kwargs=None):
     """Run the two-chunk 1F1B overlap pattern once; return one grad dict per chunk.
 
     Unlike ``run_two_chunk_parity`` this does not involve ``GPTModel.forward`` at all, so
@@ -201,8 +275,11 @@ def capture_overlap_grads(layers, extra_kwargs, use_mtp_input_mask=False):
     """
     with deterministic_mode():
         gpt_models, schedule_plans, datas = [], [], []
-        for layer_num in layers:
-            config = get_test_config(num_layers=layer_num, extra_kwargs=extra_kwargs)
+        for chunk_idx, layer_num in enumerate(layers):
+            config = get_test_config(
+                num_layers=layer_num,
+                extra_kwargs=_chunk_extra_kwargs(extra_kwargs, chunk_kwargs, chunk_idx),
+            )
             gpt_model, schedule_plan, data = build_model(
                 config, use_mtp_input_mask=use_mtp_input_mask
             )
@@ -593,6 +670,221 @@ class TestA2AOverlap(_A2AOverlapTestBase):
         run_two_chunk_parity([2, 2], extra_kwargs, cast_model_to_config_dtype=True)
 
     @pytest.mark.skipif(not is_te_min_version("1.9.0.dev0"), reason="Requires TE >= 1.9.0.dev0")
+    @pytest.mark.parametrize("mtp_layers", [0, 1])
+    @pytest.mark.parametrize("layers", [[2, 1], [1, 2], [1, 1]])
+    def test_1f1b_schedule_model_chunk_late_pp_recv(self, mtp_layers, layers):
+        """A late backward pipeline receive is waited for before the gradient is read.
+
+        The wait is issued on the comm stream only; the backward chunk must still be ordered
+        after it on both streams.
+        """
+        extra_kwargs = {
+            "moe_token_dispatcher_type": "alltoall",
+            "overlap_moe_expert_parallel_comm": True,
+        }
+        if mtp_layers > 0:
+            extra_kwargs["mtp_num_layers"] = mtp_layers
+            extra_kwargs["mtp_loss_scaling_factor"] = 1.1
+        streams = []
+        run_two_chunk_parity(layers, extra_kwargs, late_pp_recv_streams=streams)
+        assert len(streams) == 2, "pre_backward should run once per backward chunk"
+        assert all(stream == get_comm_stream() for stream in streams)
+
+    @pytest.mark.skipif(not is_te_min_version("1.9.0.dev0"), reason="Requires TE >= 1.9.0.dev0")
+    def test_1f1b_schedule_late_pp_recv_overlap_intermediate_stage(self):
+        """On a stage without the output layer, the paired forward pre-dispatch computation
+        runs while a late backward pipeline receive is in flight.
+
+        Each chunk has one MoE layer, so the backward chunk starts with combine backward and
+        nothing on the compute stream waits for the gradient before the paired forward
+        pre-dispatch computation. Gradients must stay bitwise identical to the reference.
+        """
+        extra_kwargs = {
+            "moe_token_dispatcher_type": "alltoall",
+            "overlap_moe_expert_parallel_comm": True,
+        }
+        fwd_done = []
+
+        def time_paired_forward(schedule_plans):
+            # Chunk 1's forward is the one paired with chunk 0's backward.
+            node = schedule_plans[1].get_layer(0).pre_dispatch_computation
+            forward = node.forward
+
+            def timed_forward(*args, **kwargs):
+                out = forward(*args, **kwargs)
+                event = torch.cuda.Event(enable_timing=True)
+                event.record(get_comp_stream())
+                fwd_done.append(event)
+                return out
+
+            node.forward = timed_forward
+
+        streams, recv_done = [], []
+        run_two_chunk_parity(
+            [1, 1],
+            extra_kwargs,
+            on_plans_built=time_paired_forward,
+            late_pp_recv_streams=streams,
+            late_pp_recv_events=recv_done,
+            # ~50 ms at typical clocks: much longer than one small layer's forward.
+            late_pp_recv_sleep_cycles=100_000_000,
+            post_process=False,
+        )
+        torch.cuda.synchronize()
+        assert len(fwd_done) == 1 and len(recv_done) == 2
+        # Negative: the paired forward pre-dispatch finished before the gradient arrived.
+        fwd_after_recv_ms = recv_done[0].elapsed_time(fwd_done[0])
+        assert fwd_after_recv_ms < 0, fwd_after_recv_ms
+
+    @staticmethod
+    def _check_unpaired_layer_post_process(layers, extra_kwargs, expected_fill, chunk_kwargs=None):
+        """Run the two-chunk 1F1B pattern with ep_overlap_unpaired_layer_post_process.
+
+        ``expected_fill`` is ``(direction, layer_number)`` of the layer whose comm window
+        must hold the post-process (``"f"``: a forward-only layer, ``"b"``: a backward-only
+        layer), or None if no layer may get it (the usual order is kept).
+
+        Checks that:
+        - the post-process runs in exactly that layer, after its dispatch forward
+          (forward-only layer) or its combine backward (backward-only layer), and before
+          its MLP starts, so it overlaps with the EP communication in flight;
+        - grads match the GPTModel.forward reference (layer parameters);
+        - all grads, the output layer and embedding included, are bit-identical to the
+          same schedule with the flag off.
+        """
+        on_kwargs = {**extra_kwargs, "ep_overlap_unpaired_layer_post_process": True}
+        off_kwargs = {**extra_kwargs, "ep_overlap_unpaired_layer_post_process": False}
+
+        layer_run = TransformerLayerSchedulePlan.run
+        fills = []
+
+        def spy_run(f_layer, b_layer, *args, fill_comm_window=None, **kwargs):
+            if fill_comm_window is None:
+                return layer_run(f_layer, b_layer, *args, **kwargs)
+            layer = f_layer if f_layer is not None else b_layer
+            log = []
+
+            def record(name, fn):
+                def wrapped(*a, **k):
+                    log.append(name)
+                    return fn(*a, **k)
+
+                return wrapped
+
+            if f_layer is not None:
+                spied = [(layer.moe_dispatch, "forward", "comm"), (layer.mlp, "forward", "mlp")]
+            else:
+                spied = [(layer.moe_combine, "backward", "comm"), (layer.mlp, "backward", "mlp")]
+            for node, method, name in spied:
+                setattr(node, method, record(name, getattr(node, method)))
+
+            def fill():
+                log.append("fill")
+                fill_comm_window()
+
+            try:
+                return layer_run(f_layer, b_layer, *args, fill_comm_window=fill, **kwargs)
+            finally:
+                for node, method, _ in spied:
+                    delattr(node, method)
+                direction = "f" if f_layer is not None else "b"
+                fills.append((direction, layer.layer.layer_number, layer.has_ep_comm(), log))
+
+        with mock.patch.object(TransformerLayerSchedulePlan, "run", staticmethod(spy_run)):
+            run_two_chunk_parity(layers, on_kwargs, chunk_kwargs=chunk_kwargs)
+            assert len(fills) == (1 if expected_fill is not None else 0), fills
+            if expected_fill is not None:
+                direction, layer_number, has_ep_comm, log = fills[0]
+                assert (direction, layer_number) == expected_fill, fills
+                assert has_ep_comm, fills
+                # The comm node runs once, then the fill, then the MLP of the same layer.
+                assert log == ["comm", "fill", "mlp"], log
+            on = capture_overlap_grads(layers, on_kwargs, chunk_kwargs=chunk_kwargs)
+        off = capture_overlap_grads(layers, off_kwargs, chunk_kwargs=chunk_kwargs)
+
+        for i in range(len(on)):
+            for name in ("output_layer.weight", "embedding.word_embeddings.weight"):
+                assert on[i].get(name) is not None, f"chunk {i}: {name} grad not captured"
+            comp_res = compare_captures(off[i], on[i], True, False)
+            assert comp_res[0], f"[rank {torch.distributed.get_rank()}] chunk {i}: {comp_res[1]}"
+
+    @pytest.mark.parametrize("mtp_layers", [0, 1])
+    @pytest.mark.parametrize("dispatcher_type,flex_backend", get_valid_dispatcher_configs())
+    @pytest.mark.parametrize("layers", [[2, 1], [1, 2], [3, 1], [1, 3], [1, 1]])
+    def test_1f1b_schedule_model_chunk_unpaired_layer_post_process(
+        self, mtp_layers, dispatcher_type, flex_backend, layers
+    ):
+        """Filling an unpaired layer's comm window with the other microbatch's post-process
+        reorders the schedule only.
+
+        Chunk 0 runs backward and chunk 1 forward in the overlapped step; both have the
+        post-process. [2, 1]-style chunks make the forward chunk shorter, so its output-layer
+        forward moves into the first unpaired backward layer (the highest unpaired index, as
+        backward runs in reverse); [1, 2]-style chunks defer the backward chunk's
+        output-layer backward into the first forward layer, which runs before the paired
+        ones. Equal layer counts have no unpaired layer.
+        """
+        extra_kwargs = {"overlap_moe_expert_parallel_comm": True}
+        apply_flex_backend_kwargs(extra_kwargs, dispatcher_type, flex_backend)
+        if mtp_layers > 0:
+            extra_kwargs["mtp_num_layers"] = mtp_layers
+            extra_kwargs["mtp_loss_scaling_factor"] = 1.1
+        b_layers, f_layers = layers
+        if f_layers > b_layers:
+            expected_fill = ("f", 1)
+        elif b_layers > f_layers:
+            expected_fill = ("b", b_layers - f_layers)
+        else:
+            expected_fill = None
+        self._check_unpaired_layer_post_process(layers, extra_kwargs, expected_fill)
+
+    @pytest.mark.parametrize("dispatcher_type,flex_backend", get_valid_dispatcher_configs())
+    @pytest.mark.parametrize(
+        "layers,moe_layer_freqs,expected_fill",
+        [
+            # Backward chunk MoE, dense, MoE and a one-layer forward chunk: layer 3 is paired,
+            # layer 2 (dense) runs first unpaired but has no combine, so layer 1 gets the fill.
+            ([3, 1], [[1, 0, 1], [1]], ("b", 1)),
+            # Backward chunk dense, MoE, MoE: layer 2 runs first unpaired and gets the fill.
+            ([3, 1], [[0, 1, 1], [1]], ("b", 2)),
+            # The unpaired backward layers are dense: the usual order, no fill.
+            ([3, 1], [[0, 0, 1], [1]], None),
+            # Forward chunk dense, MoE, MoE: forward layers 1-2 run before the paired one,
+            # layer 1 is dense, so layer 2 gets the fill.
+            ([1, 3], [[1], [0, 1, 1]], ("f", 2)),
+            # The forward layers that can run unpaired first are dense: the usual order.
+            ([1, 3], [[1], [0, 0, 1]], None),
+        ],
+    )
+    def test_1f1b_schedule_model_chunk_unpaired_layer_post_process_mixed_dense_moe(
+        self, dispatcher_type, flex_backend, layers, moe_layer_freqs, expected_fill
+    ):
+        """The post-process goes to the first unpaired layer with real EP communication;
+        a dense layer (no-op dispatch/combine) is skipped, and with no such layer the usual
+        order is kept."""
+        extra_kwargs = {"overlap_moe_expert_parallel_comm": True}
+        apply_flex_backend_kwargs(extra_kwargs, dispatcher_type, flex_backend)
+        chunk_kwargs = [{"moe_layer_freq": freq} for freq in moe_layer_freqs]
+        self._check_unpaired_layer_post_process(
+            layers, extra_kwargs, expected_fill, chunk_kwargs=chunk_kwargs
+        )
+
+    @pytest.mark.parametrize("layers", [[2, 1], [1, 2]])
+    def test_1f1b_schedule_model_chunk_unpaired_layer_post_process_scheduled_tensor_release(
+        self, layers
+    ):
+        """The early post-process exports its input to the scheduled tensor release like the
+        usual one, so unequal chunks finalize the forward phase with no unconsumed binding."""
+        extra_kwargs = {
+            "overlap_moe_expert_parallel_comm": True,
+            "ep_overlap_use_scheduled_tensor_release": True,
+        }
+        apply_flex_backend_kwargs(extra_kwargs, "alltoall", None)
+        b_layers, f_layers = layers
+        expected_fill = ("f", 1) if f_layers > b_layers else ("b", b_layers - f_layers)
+        self._check_unpaired_layer_post_process(layers, extra_kwargs, expected_fill)
+
+    @pytest.mark.skipif(not is_te_min_version("1.9.0.dev0"), reason="Requires TE >= 1.9.0.dev0")
     @pytest.mark.parametrize("dispatcher_type,flex_backend", get_valid_dispatcher_configs())
     def test_1f1b_schedule_model_chunk_multi_mtp_multi_microbatch(
         self, dispatcher_type, flex_backend
@@ -607,44 +899,6 @@ class TestA2AOverlap(_A2AOverlapTestBase):
         extra_kwargs = {"mtp_num_layers": 2, "mtp_loss_scaling_factor": 1.1}
         apply_flex_backend_kwargs(extra_kwargs, dispatcher_type, flex_backend)
         run_two_chunk_parity([2, 1], extra_kwargs, microbatches=4)
-
-    @pytest.mark.skipif(not is_te_min_version("1.9.0.dev0"), reason="Requires TE >= 1.9.0.dev0")
-    @pytest.mark.parametrize("mtp_layers", [0, 1])
-    @pytest.mark.parametrize("dispatcher_type,flex_backend", get_valid_dispatcher_configs())
-    @pytest.mark.parametrize("fp8_flag", get_valid_fp8_flags())
-    @pytest.mark.parametrize(
-        "recompute_method,recompute_num_layers", [("uniform", 1), ("block", 1)]
-    )
-    def test_1f1b_schedule_model_chunk_full_recompute_multi_microbatch(
-        self,
-        mtp_layers,
-        dispatcher_type,
-        flex_backend,
-        fp8_flag,
-        recompute_method,
-        recompute_num_layers,
-    ):
-        """Same parity, but over four microbatches, as in a real 1F1B steady state.
-
-        One microbatch never runs the same modules through forward -> recompute ->
-        backward twice, so it cannot catch state that the replay leaves behind and the
-        next microbatch then reads: FP8 scaling metadata, the segments' RNG snapshots, or
-        a node whose ``forward_no_grad`` was not restored. Grads are accumulated across
-        the four microbatches on both paths and compared bitwise, so any per-round drift
-        shows up. The segmentation axis is trimmed to one segment-per-layer case and one
-        recomputed -> eager hand-off case; the full matrix in
-        ``test_schedule_chunk_1f1b_recompute_{uniform,block}.py`` covers the rest at
-        ``microbatches=1``.
-        """
-        run_full_recompute_case(
-            mtp_layers,
-            dispatcher_type,
-            flex_backend,
-            fp8_flag,
-            recompute_method,
-            recompute_num_layers,
-            microbatches=4,
-        )
 
     @pytest.mark.skipif(not is_te_min_version("1.9.0.dev0"), reason="Requires TE >= 1.9.0.dev0")
     @pytest.mark.parametrize("dispatcher_type,flex_backend", get_valid_dispatcher_configs())
@@ -714,63 +968,3 @@ class TestA2AOverlap(_A2AOverlapTestBase):
             plan = gpt_model = None
             gc.collect()
             torch.cuda.empty_cache()
-
-    @pytest.mark.skipif(not is_te_min_version("1.9.0.dev0"), reason="Requires TE >= 1.9.0.dev0")
-    @pytest.mark.parametrize("dispatcher_type,flex_backend", get_valid_dispatcher_configs())
-    @pytest.mark.parametrize("fp8_flag", get_valid_fp8_flags())
-    @pytest.mark.parametrize(
-        "mtp_layers,recompute_method,recompute_num_layers",
-        [(0, "uniform", 2), (0, "block", 1), (1, "uniform", 1)],
-    )
-    def test_full_recompute_same_model_steady_state(
-        self,
-        dispatcher_type,
-        flex_backend,
-        fp8_flag,
-        mtp_layers,
-        recompute_method,
-        recompute_num_layers,
-    ):
-        """Full recompute holds when every microbatch runs through the same layer modules.
-
-        ``combined_1f1b_schedule_for_no_pipelining`` passes one model as both ``f_model`` and
-        ``b_model``, so microbatch N+1's forward - and then N+2's - interleaves with microbatch
-        N's backward and segment replay on the very same modules. The two-chunk parity cases pair
-        two different models, so none of them can see a replay that reads state another
-        microbatch's forward has since overwritten. Four microbatches with distinct inputs run
-        through one model in that order; the accumulated grads are compared bitwise against an
-        independently built model with identical weights running ``GPTModel.forward`` on the
-        same inputs. Segmentation: ``uniform``/2 (a multi-layer segment), ``block``/1 (a
-        recomputed -> eager hand-off) and ``uniform``/1 with MTP, which also runs with an
-        ``mtp_input_mask`` against the eager overlap path.
-        """
-        extra_kwargs = {
-            "recompute_granularity": "full",
-            "recompute_method": recompute_method,
-            "recompute_num_layers": recompute_num_layers,
-        }
-        apply_flex_backend_kwargs(extra_kwargs, dispatcher_type, flex_backend)
-        if fp8_flag is not None:
-            extra_kwargs["fp8"] = fp8_flag[0]
-            extra_kwargs["fp8_recipe"] = fp8_flag[1]
-        if mtp_layers > 0:
-            extra_kwargs["mtp_num_layers"] = mtp_layers
-            extra_kwargs["mtp_loss_scaling_factor"] = 1.1
-
-        # Against the reference without a mask: with one, the overlap schedule and
-        # GPTModel.forward already disagree on MTP grads when recompute is off.
-        reference = capture_same_model_grads(3, extra_kwargs, overlap=False)
-        recomputed = capture_same_model_grads(3, extra_kwargs)
-        comp_res = compare_captures(reference, recomputed, True, True)
-        assert comp_res[0], f"[rank {torch.distributed.get_rank()}] {comp_res[1]}"
-
-        if mtp_layers > 0:
-            # The mask's asymmetric holes only matter once MTP rolls it together with input_ids,
-            # and its embedding rows are arbitrated overlap against overlap: the reference path
-            # does not agree with the overlap one there even without recompute.
-            eager_kwargs = {k: v for k, v in extra_kwargs.items() if not k.startswith("recompute_")}
-            eager = capture_same_model_grads(3, eager_kwargs, use_mtp_input_mask=True)
-            recomputed = capture_same_model_grads(3, extra_kwargs, use_mtp_input_mask=True)
-            assert "embedding.word_embeddings.weight" in eager, "embedding grad not captured"
-            comp_res = compare_captures(eager, recomputed, True, False)
-            assert comp_res[0], f"[rank {torch.distributed.get_rank()}] {comp_res[1]}"

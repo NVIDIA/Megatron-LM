@@ -649,7 +649,7 @@ class TransformerConfig(ModelParallelConfig):
         """
         return bool(
             self.dsa_cp_balance_indexer
-            and self.cuda_graph_impl == "transformer_engine"
+            and self.cuda_graph_impl in ("transformer_engine", "chunk_wise")
             and cuda_graph_captures_attention(self)
             and self.sequence_packing_scheduler == "dp_balanced"
         )
@@ -904,7 +904,8 @@ class TransformerConfig(ModelParallelConfig):
     activation_func_tanh_clamp_scale is set."""
 
     fused_single_qkv_rope: bool = False
-    """If set, avoid splitting QKV before ROPE forward and avoid concatenating ROPE dgrads."""
+    """If set, avoid splitting QKV before ROPE forward and avoid concatenating ROPE dgrads.
+    With qk_layernorm (TE RMSNorm), the Q/K norm is fused into the same Triton kernel."""
 
     use_transformer_engine_op_fuser: bool = False
     """If True, submodules may use Transformer Engine's operation fuser
@@ -1062,6 +1063,16 @@ class TransformerConfig(ModelParallelConfig):
     under the MXFP8 autocast context. Only active when fp8=True and
     fp8_recipe='mxfp8', or with fp4, where the LM head runs under its own MXFP8 autocast."""
 
+    cross_entropy_mxfp8_grad: bool = False
+    """With the MXFP8 LM head (fp8_output_proj) and Transformer Engine's fused cross entropy
+    (cross_entropy_loss_fusion=True, cross_entropy_fusion_impl='te'), let the cross entropy
+    backward return the gradient of the logits already quantized to MXFP8, in the LM head's
+    gradient format, so the LM head does not quantize it again. Transformer Engine writes it
+    from the loss kernel directly with tensor parallel size 1, BF16 logits and token count and
+    vocabulary multiples of 128, and quantizes the BF16 gradient otherwise. Either way the
+    gradient has the bytes the LM head's own quantization would produce. Requires a Transformer
+    Engine whose parallel_cross_entropy accepts grad_quantizer."""
+
     fp8_recipe_attrs: Optional[Dict[str, Any]] = None
     """Attributes to set in the FP8 recipe."""
 
@@ -1087,6 +1098,19 @@ class TransformerConfig(ModelParallelConfig):
 
     use_kitchen: bool = False
     """Use the kitchen extension for transformer quantization."""
+
+    rmsnorm_impl: Literal["te", "liger"] = "te"
+    """Norm backend of the HybridModel stack spec. HybridModel only; GPTModel rejects it.
+
+    The Hybrid builders and HybridModel's default spec apply it with `with_norm_backend`, so
+    "liger" builds every norm slot of the spec (layer, QK, MoE pre-MLP, MTP and final norms) with
+    Liger-Kernel; a spec passed to HybridModel directly chooses its own norms. Norms fused into a
+    Transformer Engine linear, Mamba's gated norm and norms built outside the spec (MoE's latent
+    fc2 norm, shortcut-MoE norms) stay Transformer Engine. It is not a speedup: Liger is usually
+    slower than Transformer Engine's norms.
+    Requires `normalization="RMSNorm"` and `transformer_impl="transformer_engine"`; see
+    `__post_init__` for the other restrictions.
+    """
 
     use_kitchen_attention: bool = False
     """Use the kitchen extension for attention (instead of TE's attention)."""
@@ -1485,6 +1509,19 @@ class TransformerConfig(ModelParallelConfig):
     ``__post_init__``.
     """
 
+    moe_router_fused_aux_scores: bool = False
+    """Compute the top-k routing, the aux-loss scores and both token counts (aux loss and expert
+    bias) in one Transformer Engine kernel (``fused_topk_with_aux_loss_scores``) for the 'deepep'
+    / 'ncclep' flex dispatcher. Like the unfused router for these backends, it returns dense
+    [num_tokens, topk] indices with compact [num_tokens, topk] probabilities; with expert TP 1
+    the probabilities are float32, the dtype the dispatcher uses. Results are bitwise identical
+    to ``moe_router_fusion`` with ``moe_router_aux_loss_fusion``, which it requires. TE runs
+    DeepSeek-V3 routing (sigmoid scores, 256 experts, top-8, optionally 8 groups with group
+    top-4) as a single kernel in each direction and composes other router configurations from its
+    separate router kernels. Used for training steps without padding mask, token dropping or
+    router replay, and not with moe_router_pre_softmax (softmax scores); all other calls take the
+    unfused path."""
+
     moe_apply_probs_on_input: bool = False
     """Apply probs on input of experts instead of applying after activation and glu."""
 
@@ -1638,10 +1675,11 @@ class TransformerConfig(ModelParallelConfig):
     determines the scope of graph capture."""
 
     cuda_graph_use_single_mempool: bool = True
-    """For cuda_graph_impl "full_iteration" only.
+    """For cuda_graph_impl "full_iteration" and "chunk_wise".
 
     When True, full-iteration graph replay (training and evaluation) and optimizer graph
-    capture/replay share the same CUDA graph memory pool."""
+    capture/replay share the same CUDA graph memory pool. With cuda_graph_impl "chunk_wise" it
+    lets the block graphs and the optimizer graph share one pool."""
 
     cuda_graph_retain_backward_graph: bool = False
     """When set to true, cudagraph backward passes will be graph captured with 'retain_grad=True'
@@ -1653,11 +1691,19 @@ class TransformerConfig(ModelParallelConfig):
     minimum of 2 per-graph warmup steps regardless of this value, because the first warmup builds
     the weight-prefetch chain and the second exercises the prefetch path before capture."""
 
+    cuda_graph_pair_hybrid_layers: bool = False
+    """With cuda_graph_impl="transformer_engine", capture each Hybrid mixer layer and the MoE or
+    MLP layer that follows it as one CUDA graph instead of two, and also graph the layers of
+    Hybrid MTP blocks. Layers that cannot be paired keep their own graphs, and unsupported
+    configurations fall back with a warning; see docs/user-guide/features/cuda_graph.md."""
+
     external_cuda_graph: bool = False
     """DEPRECATED and replaced by cuda_graph_impl.
     When set to true, TransformerLayer layers are swapped with user provided CUDA graphs."""
 
-    cuda_graph_impl: Literal['none', 'local', 'transformer_engine', 'full_iteration'] = "none"
+    cuda_graph_impl: Literal[
+        'none', 'local', 'transformer_engine', 'full_iteration', 'chunk_wise'
+    ] = "none"
     """Determines the CUDA graph capture implementation.
     "none": no CUDA graph.
     "local": MCore CUDA graph implementation. During training, graphable modules own per-layer
@@ -1669,8 +1715,17 @@ class TransformerConfig(ModelParallelConfig):
     "full_iteration": full-iteration CUDA graph implementation for the training iteration
     (1 CUDA graph for the whole forward-backward path excluding the optimizer step). Inference
     CUDA graphs are not supported; inference_cuda_graph_scope must be "none".
+    "chunk_wise": Transformer Engine CUDA graphs of whole decoder blocks. TE
+    make_graphed_callables() captures the decoder block of every PP/VPP model chunk as one graph
+    per microbatch and, on the last pipeline stage of packed-sequence (THD) runs, also the
+    post-process (MTP block, LM head and loss). Activation recompute, MoE dispatch and the
+    hyper-connection residual streams are recorded inside the graph. With optimizer_cuda_graph the
+    optimizer step graph is captured into the same memory pool when
+    cuda_graph_use_single_mempool is on (the default) and Transformer Engine's
+    make_graphed_callables() takes a pool. Inference CUDA graphs are not supported;
+    inference_cuda_graph_scope must be "none".
     cuda_graph_modules has no effect when cuda_graph_impl="none" and must be empty when
-    cuda_graph_impl="full_iteration"."""
+    cuda_graph_impl="full_iteration" or "chunk_wise"."""
 
     cuda_graph_thd_max_packed_sequences: Optional[int] = None
     """THD metadata capacity, including the dummy padding document.
@@ -1693,7 +1748,8 @@ class TransformerConfig(ModelParallelConfig):
     "moe_router".
     "mamba": captures the mamba layer.
     An empty list means capturing the whole Transformer layer.
-    This field is meaningless when cuda_graph_impl="full_iteration" and must be empty.
+    This field is meaningless when cuda_graph_impl="full_iteration" or "chunk_wise" and must
+    be empty.
     Backward compatibility: "full" is deprecated but kept for backward compatibility; it is
     transformed to an empty list in __post_init__. The deprecated values "full_iteration" and
     "full_iteration_inference" are also accepted and migrated to the new API in __post_init__."""
@@ -1753,7 +1809,8 @@ class TransformerConfig(ModelParallelConfig):
 
     cuda_graph_dynamic_microbatches: bool = False
     """Allow CUDA graph replay when runtime microbatch count varies across iterations.
-    This option is only meaningful for cuda_graph_impl=transformer_engine. For THD sequence
+    This option is only meaningful for cuda_graph_impl=transformer_engine and chunk_wise (which
+    requires it with THD sequence packing). For THD sequence
     packing, capture uses a conservative upper bound on the packed microbatch count so graph
     replay can cover iterations whose real packed microbatch count changes at a fixed source
     global batch size. Increasing the source global batch size with step_batch_size_schedule
@@ -1867,6 +1924,11 @@ class TransformerConfig(ModelParallelConfig):
 
     ``None`` places all local layers in one block. This setting requires selective
     recomputation with ``"residual_stream"`` in ``recompute_modules``.
+
+    In HybridStack, ``1`` finalizes replay inside each execution layer's call so
+    its FSDP backward-pre hook can gather weights before replay. A Shortcut-MoE
+    pair stays in one region and must share an FSDP owner for replayed parameters.
+    Shorter regions retain more residual-stream boundary activations.
     """
 
     ####################
@@ -1961,14 +2023,22 @@ class TransformerConfig(ModelParallelConfig):
     as "te_native"."""
 
     batch_invariant_collective: Literal["ordered", "multimem"] = "ordered"
-    """Cross-rank EP combine collective under batch_invariant_mode. "ordered"
-    (default) reduces with an explicit fixed rank-order fp32 Triton kernel —
-    deterministic by construction on any hardware. "multimem" keeps the native
+    """Cross-rank EP combine collective under batch_invariant_mode (TP reductions always use
+    the fp32 rank-order fold of ops/collectives/ordered_reduce.py). "ordered" (default)
+    reduces with an explicit fixed rank-order fp32 Triton kernel — deterministic by
+    construction on any hardware. "multimem" keeps the native
     NVLS in-switch reduce-scatter: measured to return the correctly-rounded
     exact fp32 sum (bitwise-equal to an fp64 reference over 16.7M adversarial
     channels on B200), deterministic and batch-invariant, with better scaling
     at large NVLink domains; software paths that must match it bitwise should
     accumulate in fp64."""
+
+    batch_invariant_peer_tp_size: Optional[int] = None
+    """The other model's tensor-parallel size when matching training and inference forward
+    bits under batch_invariant_mode. Set this to inference TP on the trainer and training
+    TP on inference. Row-parallel linears and native vocab-parallel cross entropy use a
+    common reduction partition derived from both TP sizes. Both models must use the same
+    padded vocabulary. None keeps reductions tied to this model's TP size."""
 
     moe_ep_invariant_combine: bool = False
     """Under batch_invariant_mode, combine each token's expert outputs over one fixed fp32
@@ -2144,17 +2214,23 @@ class TransformerConfig(ModelParallelConfig):
     )
     """Controls usage of the memory efficient path for Mamba layers."""
 
-    gdp_cutedsl_kernel: bool = False
-    """Whether to use the CuTeDSL kernel for the GatedDeltaProduct mixer."""
+    mamba_kernel_backend: Literal["triton", "cudnn"] = "triton"
+    """Kernel backend for the Mamba layers' training conv + SSD, the MambaMixer
+    ``split_conv1d_scan`` submodule when its spec leaves it unset. ``triton`` runs mamba_ssm's
+    fused kernel. ``cudnn`` runs causal-conv1d plus the cuDNN frontend's CuTe DSL Mamba-2
+    kernels (nvidia-cudnn-frontend[cutedsl]>=1.33.0), which need SM100 / SM103 / SM107,
+    mamba_head_dim=64 and mamba_state_dim=128. The selected backend is required to be
+    available; there is no automatic fallback. Inference and the non-memory-efficient path
+    always use the Triton kernels."""
 
-    gdp_num_chunk_states_to_recompute: int = 2
-    """Checkpoint-coarsening ratio N in [0, 64] for the CuTeDSL GatedDeltaProduct kernel.
-    N=0 checkpoints every chunk state for the backward pass (dense, no recompute). N>=1
-    stores one checkpoint per group of N+1 chunks (1/(N+1) the checkpoint memory) and the
-    backward recomputes each group's N missing chunk states, trading recompute time for
-    activation memory monotonically in N (sweet spot N=2..3). Only honored by kernel
-    builds that expose ``recompute_chunk_num`` or the legacy
-    ``num_chunk_states_to_recompute`` argument."""
+    gdp_backend: Literal["cudnn", "fla"] = "cudnn"
+    """GDP training kernel provider, defaulting to cuDNN Frontend.
+    The selected backend must be installed and does not fall back."""
+
+    gdp_checkpoint_every_n_tokens: int = 192
+    """cuDNN FE GDP checkpoint interval in expanded sub-token rows, a positive multiple of 64.
+    Checkpoints use FP32 at every interval. Larger intervals save fewer states and
+    require more backward recomputation. Only used when cuDNN Frontend is selected."""
 
     mlp_chunks_for_prefill: int = 1
     """The number of chunks along the sequence dimension to use for MLP computation
@@ -2244,6 +2320,13 @@ class TransformerConfig(ModelParallelConfig):
     offload for that name. 1 = at most one not-yet-waited offload per name, etc. None = do not
     insert these joins. This feature is particularly useful when using with full-iteration CUDA
     graphs"""
+
+    fine_grained_offloading_graph_keep_last_group: bool = False
+    """Chunk-wise CUDA graphs only. Keep the last offload group of every module resident in
+    each captured slot instead of offloading it. A slot's backward graph cannot be prefetched by the
+    previous slot (its graphs are self-contained), so the first group it consumes is otherwise
+    reloaded synchronously; keeping it resident trades part of the offload memory saving for
+    step time (measurements in docs/user-guide/features/cuda_graph.md)."""
 
     moe_paged_stash: bool = False
     """If True, enable paged stash for all routed-expert activations needed for backward"""
@@ -2482,13 +2565,14 @@ class TransformerConfig(ModelParallelConfig):
         ):
             raise ValueError("linear_cp_mode='chunkwise' requires linear_cp_layout='contiguous'.")
         if (
-            self.context_parallel_size > 1
-            and self.attention_cp_layout == "contiguous"
+            self.attention_cp_layout == "contiguous"
             and self.experimental_attention_variant != "dsv4_hybrid"
-        ):
-            raise ValueError(
-                "attention_cp_layout='contiguous' is not yet supported with context parallelism."
+            and (
+                self.dynamic_context_parallel
+                or (self.context_parallel_size > 1 and self.sequence_packing_scheduler is not None)
             )
+        ):
+            raise ValueError("Contiguous attention CP does not support dynamic CP.")
         if (
             self.context_parallel_size > 1
             and self.linear_cp_layout != self.attention_cp_layout
@@ -2701,6 +2785,13 @@ class TransformerConfig(ModelParallelConfig):
                 "enable_attention_residuals is not yet supported with: " + "; ".join(unsupported)
             )
 
+    @property
+    def batch_invariant_tp_shards(self) -> Optional[int]:
+        """Common reduction partition for this model and its batch-invariant peer."""
+        if self.batch_invariant_peer_tp_size is None:
+            return None
+        return math.lcm(self.tensor_model_parallel_size, self.batch_invariant_peer_tp_size)
+
     def __post_init__(self):
         """Python dataclass method that is used to modify attributes after initialization.
         See https://docs.python.org/3/library/dataclasses.html#post-init-processing for more
@@ -2734,6 +2825,23 @@ class TransformerConfig(ModelParallelConfig):
                 self.mtp_detach_heads = True
         self._normalize_sync_compatibility_fields()
         self._validate_dsv4_execution_scope()
+        if self.rmsnorm_impl not in ("te", "liger"):
+            raise ValueError(f"rmsnorm_impl must be 'te' or 'liger', not {self.rmsnorm_impl!r}.")
+        for unsupported, requirement in (
+            (self.normalization != "RMSNorm", "normalization='RMSNorm'"),
+            (
+                self.transformer_impl != "transformer_engine",
+                "transformer_impl='transformer_engine'",
+            ),
+            (
+                self.fused_residual_rmsnorm,
+                "fused_residual_rmsnorm=False (Liger has no residual fusion)",
+            ),
+            (self.use_kitchen, "use_kitchen=False"),
+            (self.experimental_attention_variant is not None, "no experimental_attention_variant"),
+        ):
+            if self.rmsnorm_impl == "liger" and unsupported:
+                raise ValueError(f"rmsnorm_impl='liger' requires {requirement}.")
         self._validate_cp_layouts()
 
         for name in ("mtp_ce_loss_weight", "mtp_kl_loss_weight"):
@@ -2763,6 +2871,13 @@ class TransformerConfig(ModelParallelConfig):
         # downstream reads a plain bool.
         if self.moe_router_aux_loss_fusion is None:
             self.moe_router_aux_loss_fusion = self.moe_router_fusion
+        if self.moe_router_fused_aux_scores and not (
+            self.moe_router_fusion and self.moe_router_aux_loss_fusion
+        ):
+            raise ValueError(
+                "moe_router_fused_aux_scores requires moe_router_fusion and "
+                "moe_router_aux_loss_fusion."
+            )
 
         if self.wide_residual is not None:
             if self.enable_mhc_connections:
@@ -3105,6 +3220,12 @@ class TransformerConfig(ModelParallelConfig):
                     f"release; use dsa_kernel_backend={legacy_backend!r} instead.",
                 )
                 self.dsa_kernel_backend = legacy_backend
+
+        if self.mamba_kernel_backend not in {"triton", "cudnn"}:
+            raise ValueError(
+                "mamba_kernel_backend must be one of {'triton', 'cudnn'}, "
+                f"got {self.mamba_kernel_backend!r}."
+            )
 
         if self.dsa_indexer_weights_proj_output_dtype not in ("bf16", "fp32"):
             raise ValueError(
@@ -3548,6 +3669,20 @@ class TransformerConfig(ModelParallelConfig):
             if self.fp8_recipe != Fp8Recipe.mxfp8:
                 raise ValueError(
                     f"fp8_output_proj requires fp8_recipe='mxfp8', got " f"'{self.fp8_recipe}'."
+                )
+
+        if self.cross_entropy_mxfp8_grad:
+            if not self.fp8_output_proj:
+                raise ValueError("cross_entropy_mxfp8_grad requires fp8_output_proj=True.")
+            if not (self.cross_entropy_loss_fusion and self.cross_entropy_fusion_impl == "te"):
+                raise ValueError(
+                    "cross_entropy_mxfp8_grad requires cross_entropy_loss_fusion=True and "
+                    "cross_entropy_fusion_impl='te'."
+                )
+            if self.use_mup:
+                raise ValueError(
+                    "cross_entropy_mxfp8_grad does not support use_mup: the MuP logit scaling "
+                    "between the LM head and the loss would take the MXFP8 gradient."
                 )
 
         # FP4 validation
@@ -4836,10 +4971,15 @@ class TransformerConfig(ModelParallelConfig):
                         f"with expert_fc1 or moe_act. Remove: {moe_partial_offload}"
                     )
 
-        if self.gdp_cutedsl_kernel:
-            assert 0 <= self.gdp_num_chunk_states_to_recompute <= 64, (
-                "gdp_num_chunk_states_to_recompute must be in range [0, 64], got "
-                f"{self.gdp_num_chunk_states_to_recompute}."
+        if self.gdp_backend not in ("cudnn", "fla"):
+            raise ValueError(f"Unsupported GDP backend: {self.gdp_backend!r}.")
+        if self.gdp_backend == "cudnn":
+            assert (
+                self.gdp_checkpoint_every_n_tokens > 0
+                and self.gdp_checkpoint_every_n_tokens % 64 == 0
+            ), (
+                "gdp_checkpoint_every_n_tokens must be a positive multiple of 64, got "
+                f"{self.gdp_checkpoint_every_n_tokens}."
             )
 
         if self.gtp_remat_opt_in_modules:
@@ -5612,6 +5752,7 @@ class TransformerConfig(ModelParallelConfig):
             "transformer_engine",
             "local",
             "full_iteration",
+            "chunk_wise",
         ], f"Invalid cuda graph implementation: {self.cuda_graph_impl}"
 
         if self.cuda_graph_thd_max_packed_sequences is not None:
@@ -5674,29 +5815,65 @@ class TransformerConfig(ModelParallelConfig):
                 "Chunked MoE training does not support CUDA graphs that capture MoE routing "
                 "or dispatch. Use attention-only capture or unchunked MoE execution."
             )
+        is_te_chunk_graph = self.cuda_graph_impl == "chunk_wise"
 
         if self.moe_megakernel_backend in ("mok", "cutemok"):
             if self.cuda_graph_impl in ("local", "transformer_engine"):
-                # Empty modules mean whole-layer capture here, not full_iteration.
-                # Per-layer replay needs per-microbatch ownership or recomputation
-                # of MOK's saved schedule/activations; this bridge has no stash integration.
-                if not self.cuda_graph_modules:
-                    raise ValueError(
-                        "MOK does not support per-layer whole-layer CUDA Graph capture"
-                    )
-                if any(
-                    scope in self.cuda_graph_modules
-                    for scope in (
-                        CudaGraphModule.moe,
-                        CudaGraphModule.moe_router,
-                        CudaGraphModule.moe_preprocess,
-                    )
-                ):
+                if CudaGraphModule.moe_preprocess in self.cuda_graph_modules:
                     raise ValueError(
                         "MOK does not support per-layer CUDA Graph scopes containing "
-                        "moe/moe_router/moe_preprocess"
+                        "moe_preprocess"
                     )
-            elif self.cuda_graph_impl not in ("none", "full_iteration"):
+                if CudaGraphModule.moe_router in self.cuda_graph_modules:
+                    # That graph would end between the router and the megakernel. The graph of a
+                    # MOK layer contains both or neither.
+                    raise ValueError(
+                        "MOK does not support the moe_router CUDA Graph scope; capture the MoE "
+                        "layer with the moe scope or whole-layer capture (empty "
+                        "cuda_graph_modules) and cuda_graph_impl='transformer_engine', or leave "
+                        "the MoE layer out of the CUDA Graph"
+                    )
+                # With the moe scope, or with empty modules (whole-layer capture here, not
+                # full_iteration), the graph covers the router and the megakernel, and its output
+                # is the layer output: MOK has static shapes and no host synchronization after
+                # warm-up. Only the TE implementation refreshes MOK's weight views eagerly before
+                # each replay (TECudaGraphTransformerLayerMixin._before_te_cuda_graph_replay).
+                if not self.cuda_graph_modules:
+                    graph_scope = "whole-layer CUDA Graph capture (empty cuda_graph_modules)"
+                elif CudaGraphModule.moe in self.cuda_graph_modules:
+                    graph_scope = "the moe CUDA Graph scope"
+                else:
+                    graph_scope = None
+                if graph_scope is not None:
+                    if self.cuda_graph_impl != "transformer_engine":
+                        raise ValueError(
+                            f"MOK supports {graph_scope} only with "
+                            "cuda_graph_impl='transformer_engine'"
+                        )
+                    if self.pipeline_model_parallel_size > 1:
+                        # Validated only without pipeline parallelism, where each microbatch's
+                        # backward runs before the next microbatch replays the layer's graph.
+                        # Pipeline schedules keep several microbatches in flight, and per-layer
+                        # MOK replay has not been validated there.
+                        raise ValueError(
+                            f"MOK with {graph_scope} requires pipeline_model_parallel_size=1"
+                        )
+                    if self.recompute_granularity == "selective" and "moe" in (
+                        self.recompute_modules or []
+                    ):
+                        raise ValueError(
+                            f"MOK does not support {graph_scope} with 'moe' in recompute_modules"
+                        )
+                    if not is_te_min_version("2.19.0"):
+                        # Older TE clones every returned parameter gradient on replay; MOK returns
+                        # full-size gradient sentinels for its routed weights.
+                        raise ValueError(
+                            f"MOK with {graph_scope} requires Transformer Engine >= 2.19"
+                        )
+            elif self.cuda_graph_impl not in ("none", "full_iteration", "chunk_wise"):
+                # Whole-iteration and whole-block captures record the megakernel inside the
+                # graph; MoK's MXFP8 scale refresh is recorded into the captured block
+                # (MoKMegakernel.quantized_routed_weights), so both precisions are supported.
                 raise ValueError(f"MOK does not support cuda_graph_impl={self.cuda_graph_impl!r}")
         if (
             self.fine_grained_activation_offloading
@@ -5768,14 +5945,14 @@ class TransformerConfig(ModelParallelConfig):
         # its forward.
         if (
             use_mhc_recompute
-            and self.cuda_graph_impl == "full_iteration"
+            and (self.cuda_graph_impl == "full_iteration" or is_te_chunk_graph)
             and (self.hidden_dropout != 0.0 or self.attention_dropout != 0.0)
         ):
             raise ValueError(
-                "mHC recompute with cuda_graph_impl='full_iteration' requires "
-                "hidden_dropout=0 and attention_dropout=0: RNG state cannot be "
-                "rewound inside CUDA graph capture, so a captured recompute "
-                "would replay a different dropout mask than its forward pass."
+                "mHC recompute with cuda_graph_impl='full_iteration' or chunk-wise "
+                "Transformer Engine CUDA graphs requires hidden_dropout=0 and "
+                "attention_dropout=0: RNG state cannot be rewound inside CUDA graph capture, so "
+                "a captured recompute would replay a different dropout mask than its forward pass."
             )
 
         # local per-layer capture: CheckpointWithoutOutput.checkpoint() bypasses
@@ -5957,7 +6134,7 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError(
                 "dsa_cp_balance_indexer with attention-capturing CUDA graphs currently "
                 "supports PP/VPP only when dynamic-pack routing is inferred from "
-                "cuda_graph_impl='transformer_engine' and "
+                "cuda_graph_impl='transformer_engine' or 'chunk_wise' and "
                 "sequence_packing_scheduler='dp_balanced'. Use those settings, disable "
                 "attention capture, or disable pipeline parallelism."
             )
@@ -5971,6 +6148,35 @@ class TransformerConfig(ModelParallelConfig):
         ):
             warnings.warn(PACKED_DSA_CP_CUDA_GRAPH_WARNING, stacklevel=2)
 
+        if is_te_chunk_graph and self.sequence_packing_scheduler is not None:
+            packed_gated_delta_net_layers = is_gated_delta_net_variant(
+                self.experimental_attention_variant
+            )
+            if self.hybrid_layer_pattern:
+                # A hybrid stack selects GDN / KDA layers per pattern symbol, whatever the
+                # variant says (the captured block re-checks its actual layers).
+                from megatron.core.models.hybrid.layers.utils import Symbols
+
+                packed_gated_delta_net_layers = packed_gated_delta_net_layers or any(
+                    symbol in self.hybrid_layer_pattern for symbol in (Symbols.GDN, Symbols.KDA)
+                )
+            if packed_gated_delta_net_layers:
+                # The FLA kernels behind GDN / KDA build their chunk index tensors (and the CP
+                # context) on the host from the *values* of cu_seqlens and cache them by
+                # tensor identity. A captured block graph refreshes the static cu_seqlens
+                # buffer in place, so every replay keeps the chunk layout of the capture sample
+                # and silently computes wrong results as soon as the pack layout changes
+                # between microbatches.
+                raise ValueError(
+                    "cuda_graph_impl='chunk_wise' does not support packed-sequence (THD) "
+                    "training with GDN / KDA layers (experimental_attention_variant="
+                    f"{self.experimental_attention_variant!r}, hybrid_layer_pattern="
+                    f"{self.hybrid_layer_pattern!r}): the FLA kernels derive their chunk "
+                    "indices on the host from the cu_seqlens values and cache them per tensor, "
+                    "so a captured graph replays the pack layout of the capture sample. Use "
+                    "fixed-length sequences (no sequence_packing_scheduler) with chunk-wise "
+                    "graphs, or run the model without CUDA graphs."
+                )
         cp_layout_conversion_required = is_gated_delta_net_variant(
             self.experimental_attention_variant
         )
@@ -6009,6 +6215,216 @@ class TransformerConfig(ModelParallelConfig):
             if self.cpu_offloading and self.cuda_graph_impl != "full_iteration":
                 raise ValueError("CUDA graphs not supported with CPU offloading.")
 
+            if self.cuda_graph_impl == "chunk_wise":
+                if self.cuda_graph_modules:
+                    raise ValueError(
+                        "cuda_graph_impl='chunk_wise' captures the whole decoder chunk; "
+                        "cuda_graph_modules must be empty."
+                    )
+                if self.enable_autocast:
+                    # The schedule opens torch.autocast around every forward step. The graphs
+                    # are recorded outside of it, and a replay runs none of the block's Python,
+                    # so the recorded kernels would not be the autocast ones.
+                    raise ValueError(
+                        "cuda_graph_impl='chunk_wise' does not support enable_autocast: the "
+                        "block graphs are recorded outside the torch.autocast of the forward "
+                        "step, which a replay cannot apply."
+                    )
+                if self.gtp_weight_remat_size > 1 or self.expert_gtp_weight_remat_size > 1:
+                    # GTP gathers and reduces its weight shards on side streams and reports
+                    # gradient readiness from Python. Its CUDA graph integration joins those
+                    # streams and replays that report for the local and the full-iteration
+                    # graphs; a block capture ends with unjoined work on the capturing stream.
+                    raise ValueError(
+                        "cuda_graph_impl='chunk_wise' does not support GTP weight "
+                        "rematerialization (tensor_parallel_num_weight_shards / "
+                        "expert_tensor_parallel_num_weight_shards above the tensor-parallel "
+                        "size): GTP's CUDA graph integration covers cuda_graph_impl 'local' and "
+                        "'full_iteration' only."
+                    )
+                balancing = self.moe_router_load_balancing_type
+                balancing = balancing if isinstance(balancing, (list, tuple)) else [balancing]
+                if "sinkhorn" in balancing and (self.num_moe_experts or 0) > 1:
+                    # The Sinkhorn normalisation iterates until an error that the host reads
+                    # falls below its tolerance: a capture can neither record that read nor
+                    # the iteration count of a later batch.
+                    raise ValueError(
+                        "cuda_graph_impl='chunk_wise' does not support sinkhorn routing "
+                        "(moe_router_load_balancing_type): its normalisation loop ends on a "
+                        "host-side read of the error, which a block graph cannot record."
+                    )
+                # The captured block includes the MoE dispatch, which needs static shapes.
+                validate_moe_cuda_graph_support(self)
+                if self.moe_hybridep_pad_variable_tokens:
+                    # Every dispatcher rank holds the same static token count under chunk
+                    # graphs (fixed-length batches, or packed ones padded to
+                    # max_seqlen_per_dp_cp_rank), so HybridEP's runtime padding is redundant,
+                    # and its per-layer all-reduce plus host read cannot be captured.
+                    warnings.warn(
+                        "cuda_graph_impl='chunk_wise' captures the MoE dispatch with the same "
+                        "static token count on every rank; moe_hybridep_pad_variable_tokens "
+                        "is redundant there and cannot be captured (an all-reduce and a host "
+                        "read per MoE layer), so it is disabled."
+                    )
+                    self.moe_hybridep_pad_variable_tokens = False
+                    self.moe_hybridep_pad_uneven_dispatch_inputs = False
+                if self.overlap_moe_expert_parallel_comm or self.delay_wgrad_compute:
+                    raise ValueError(
+                        "cuda_graph_impl='chunk_wise' is incompatible with "
+                        "overlap_moe_expert_parallel_comm and delay_wgrad_compute: those "
+                        "schedules invoke the layers individually."
+                    )
+                if self.log_moe_overload_factor and (self.num_moe_experts or 0) > 1:
+                    # The overload tracker is a host-side timeline: Python inside the MoE
+                    # forward and backward appends every dispatch to it, and a replay runs
+                    # neither, so the report would repeat the entries of the capture.
+                    raise ValueError(
+                        "cuda_graph_impl='chunk_wise' does not support log_moe_overload_factor: "
+                        "the token counts are recorded by Python inside the MoE forward and "
+                        "backward, which a block replay does not run."
+                    )
+                if self.moe_enable_routing_replay and (self.num_moe_experts or 0) > 1:
+                    # The router records its top-k indices into Python lists and takes the
+                    # indices to replay from Python state, per forward: a block graph would
+                    # record nothing after the capture and replay the capture's routes.
+                    raise ValueError(
+                        "cuda_graph_impl='chunk_wise' does not support moe_enable_routing_replay: "
+                        "the router records and replays its top-k indices through Python state "
+                        "of every forward, which a block replay does not run."
+                    )
+                if (
+                    self.overlap_dispatch_backward_with_experts_wgrad
+                    and (self.num_moe_experts or 0) > 1
+                ):
+                    # The expert GEMMs are built with a delayed weight gradient, for which
+                    # Transformer Engine wants a backward graph of its own next to every
+                    # block; a chunk capture has none, so the capture would abort after the
+                    # warm-up steps.
+                    raise ValueError(
+                        "cuda_graph_impl='chunk_wise' is incompatible with "
+                        "overlap_dispatch_backward_with_experts_wgrad: the delayed expert "
+                        "weight gradient needs a separate backward graph per layer."
+                    )
+                if (
+                    self.sequence_packing_scheduler is not None
+                    and self.defer_embedding_wgrad_compute
+                ):
+                    # With packed sequences the LM head is part of the captured post-process:
+                    # its weight gradient has to be computed inside the backward graph, while
+                    # the deferral hands the inputs of that GEMM to the schedule through
+                    # Python lists that a replay never refills.
+                    warnings.warn(
+                        "cuda_graph_impl='chunk_wise' with packed sequences captures the LM head "
+                        "with the post-process, so its weight gradient is computed inside the "
+                        "graph; defer_embedding_wgrad_compute is disabled."
+                    )
+                    self.defer_embedding_wgrad_compute = False
+                if self.sequence_packing_scheduler is not None and self.mtp_hsm:
+                    # The roll of the hidden-state history depends on whether the data path
+                    # shares the padded and the query boundaries of a pack (one tensor in both
+                    # roles), which the capture learns from an eager step.
+                    assert self.cuda_graph_warmup_steps >= 1, (
+                        "cuda_graph_impl='chunk_wise' with packed sequences and mtp_hsm needs "
+                        "cuda_graph_warmup_steps >= 1: the captured post-process rebuilds the "
+                        "packed sequence metadata the way an eager step received it."
+                    )
+                if (
+                    self.sequence_packing_scheduler is not None
+                    and self.mtp_loss_early_backward
+                    and (self.mtp_num_layers or 0) > 0
+                ):
+                    # The MTP loss is part of a captured post-process as well. An early
+                    # backward needs a live autograd graph, so a capture records the deferred
+                    # one, while the eager warm-up steps would still run the early one: the LM
+                    # head's gradient hooks then fire a different number of times before and
+                    # after the capture, which the distributed optimizer's overlapped gradient
+                    # reduction counts. Whether a stage captures its post-process is only known
+                    # when the graphs are discovered, so the option is off for every packed run.
+                    warnings.warn(
+                        "cuda_graph_impl='chunk_wise' with packed sequences: a captured "
+                        "post-process records the backward of the MTP loss in its backward "
+                        "graph; mtp_loss_early_backward is disabled."
+                    )
+                    self.mtp_loss_early_backward = False
+                if self.dynamic_context_parallel:
+                    # The context-parallel collectives of a captured block are recorded with
+                    # the communicator of the capture sample.
+                    raise ValueError(
+                        "cuda_graph_impl='chunk_wise' does not support dynamic_context_parallel: "
+                        "the captured block records the context-parallel communicator of the "
+                        "capture sample, so a microbatch scheduled on a different CP group "
+                        "cannot be replayed."
+                    )
+                if self.sequence_packing_scheduler is None and self.cuda_graph_dynamic_microbatches:
+                    # Fixed-length batches give every step the same microbatch count, and the
+                    # capture takes its slots from the step (one without pipeline parallelism,
+                    # one per microbatch with it) in the order the schedule runs them. Dynamic
+                    # slots would capture the order of a larger count (the
+                    # topology floor of the PP / VPP schedule) and lend buffers between slots
+                    # by that order; an interleaved schedule whose last microbatch group is
+                    # short runs the slots in another order.
+                    warnings.warn(
+                        "cuda_graph_impl='chunk_wise' with fixed-length batches sizes its "
+                        "graph slots from the microbatches of a step; "
+                        "cuda_graph_dynamic_microbatches only applies to packed sequences and "
+                        "is disabled."
+                    )
+                    self.cuda_graph_dynamic_microbatches = False
+                if (
+                    self.sequence_packing_scheduler is not None
+                    and not self.cuda_graph_dynamic_microbatches
+                ):
+                    raise ValueError(
+                        "Packed-sequence (THD) chunk CUDA graphs require "
+                        "cuda_graph_dynamic_microbatches so the capture uses the conservative "
+                        "upper bound on the packed microbatch count."
+                    )
+                if (
+                    self.sequence_packing_scheduler is not None
+                    and self.pipeline_model_parallel_size > 1
+                    and not self.pipeline_p2p_fixed_shape
+                    and not self.mtp_standalone
+                ):
+                    # Packing marks the sequence length variable, so every pipeline P2P first
+                    # exchanges shapes (a host synchronization that waits for the producing
+                    # graph replay), although pad_packed_seq_alignment="max" makes the
+                    # inter-stage shape static.
+                    warnings.warn(
+                        "cuda_graph_impl='chunk_wise' with packed sequences pads every "
+                        "microbatch to max_seqlen_per_dp_cp_rank, so the pipeline P2P shape is "
+                        "static; set pipeline_p2p_fixed_shape=True to skip the per-call shape "
+                        "exchange and its host synchronization."
+                    )
+                if self.recompute_granularity == "full" and (
+                    self.hidden_dropout != 0.0
+                    or self.attention_dropout != 0.0
+                    or self.moe_input_jitter_eps is not None
+                ):
+                    # The recompute is captured into the backward graph, where the RNG state
+                    # cannot be rewound to the forward's draw.
+                    raise ValueError(
+                        "cuda_graph_impl='chunk_wise' with full activation recompute requires "
+                        "hidden_dropout=0, attention_dropout=0 and no moe_input_jitter_eps: a "
+                        "captured recompute cannot reproduce those random draws."
+                    )
+                if (
+                    self.moe_router_force_load_balancing or self.moe_router_force_biased is not None
+                ) and (
+                    self.recompute_granularity == "full"
+                    or (
+                        self.recompute_granularity == "selective"
+                        and "moe" in (self.recompute_modules or [])
+                    )
+                ):
+                    warnings.warn(
+                        "cuda_graph_impl='chunk_wise' with activation recompute of the MoE "
+                        "router (full recompute, or selective recompute of 'moe') and "
+                        "moe_router_force_load_balancing / moe_router_force_biased: the "
+                        "benchmark's random router logits are drawn again in the recompute, so "
+                        "the recomputed routing can differ from the forward's. Throughput numbers "
+                        "are unaffected; do not use this combination for numerical comparisons."
+                    )
+
             # Check cuda graph scopes for per-layer implementations.
             if self.cuda_graph_impl in ("local", "transformer_engine"):
                 if self.cuda_graph_impl == "local":
@@ -6026,7 +6442,7 @@ class TransformerConfig(ModelParallelConfig):
                 if self.cuda_graph_impl != "transformer_engine":
                     assert not self.cuda_graph_dynamic_microbatches, (
                         "cuda_graph_dynamic_microbatches is only supported with "
-                        "cuda_graph_impl=transformer_engine."
+                        "cuda_graph_impl=transformer_engine or chunk_wise."
                     )
 
                 assert (
@@ -6064,7 +6480,11 @@ class TransformerConfig(ModelParallelConfig):
                         self.moe_expert_capacity_factor is None
                         or not self.moe_pad_expert_input_to_capacity
                     ):
-                        if CudaGraphModule.moe in self.cuda_graph_modules:
+                        # A megakernel backend has static shapes without drop-and-pad.
+                        if (
+                            CudaGraphModule.moe in self.cuda_graph_modules
+                            and self.moe_megakernel_backend is None
+                        ):
                             validate_moe_cuda_graph_support(self)
                         if self.moe_token_dispatcher_type == 'alltoall' and (
                             self.moe_expert_capacity_factor is not None
@@ -6076,7 +6496,7 @@ class TransformerConfig(ModelParallelConfig):
                             )
 
             te_whole_moe_paged_stash = (
-                self.cuda_graph_impl == "transformer_engine"
+                self.cuda_graph_impl in ("transformer_engine", "chunk_wise")
                 and is_whole_moe_cuda_graph_scope(self.cuda_graph_modules)
                 and self.moe_paged_stash
             )
@@ -6086,14 +6506,17 @@ class TransformerConfig(ModelParallelConfig):
                         "Transformer Engine whole-MoE CUDA graphs with paged stash require "
                         f"Transformer Engine >= 2.19.0, but found {get_te_version()}."
                     )
-                assert not self.cuda_graph_dynamic_microbatches, (
+                # Chunk graphs key the stash by runtime (vp, layer, microbatch) coordinates and
+                # do not replay TE's recorded per-layer order, so the count may vary.
+                assert not self.cuda_graph_dynamic_microbatches or is_te_chunk_graph, (
                     "Transformer Engine whole-MoE CUDA graphs with paged stash require a fixed "
                     "runtime microbatch schedule; cuda_graph_dynamic_microbatches is not "
                     "supported."
                 )
                 assert self.cuda_graph_warmup_steps >= 2, (
                     "Transformer Engine whole-MoE CUDA graphs with paged stash require at least "
-                    "2 cuda_graph_warmup_steps to record the pipeline schedule before capture."
+                    "2 cuda_graph_warmup_steps: the stash discovers its schedule and its "
+                    "capacities in them, before the capture."
                 )
 
             if self.cuda_graph_impl == "full_iteration" and self.moe_paged_stash:
@@ -6105,9 +6528,11 @@ class TransformerConfig(ModelParallelConfig):
 
             if self.recompute_granularity:
                 if self.recompute_granularity != "selective":
-                    assert (
-                        self.cuda_graph_impl == "full_iteration"
-                    ), "full recompute is only supported with full iteration CUDA graph."
+                    # Both captures record the checkpointed forward and its recompute as one unit.
+                    assert self.cuda_graph_impl == "full_iteration" or is_te_chunk_graph, (
+                        "full recompute is only supported with full iteration CUDA graphs or "
+                        "chunk-wise Transformer Engine CUDA graphs."
+                    )
                 else:
                     # The recompute module should be inside or outside of the graph scope.
                     # Recompute module coverring graph scope is not allowed.
@@ -6200,12 +6625,13 @@ class TransformerConfig(ModelParallelConfig):
                     and CudaGraphModule.moe not in self.cuda_graph_modules
                 )
                 assert (
-                    self.cuda_graph_impl in ("transformer_engine", "full_iteration")
+                    self.cuda_graph_impl in ("transformer_engine", "full_iteration", "chunk_wise")
                     or local_partial_moe_offload
                 ), (
-                    "fine-grained activation offloading is only supported with "
-                    "transformer_engine CUDA graph implementation or local CUDA graph "
-                    "implementation with partial MoE offload. Local partial CUDA graphs "
+                    "fine-grained activation offloading is only supported with the "
+                    "transformer_engine, full_iteration or chunk_wise CUDA graph "
+                    "implementation, or the local one with partial MoE offload. Local partial "
+                    "CUDA graphs "
                     "are supported only for expert_fc1, moe_act, or fused_group_mlp "
                     "offload when the full MoE module is not captured."
                 )
@@ -6466,6 +6892,21 @@ class TransformerConfig(ModelParallelConfig):
                 'ep_overlap_use_scheduled_tensor_release'
             )
 
+        if self.ep_overlap_unpaired_layer_post_process:
+            assert self.overlap_moe_expert_parallel_comm, (
+                'overlap_moe_expert_parallel_comm must be enabled when enabling '
+                'ep_overlap_unpaired_layer_post_process'
+            )
+            # TE partial CUDA graphs capture the layers of a 1F1B step in the paired order
+            # (get_te_cuda_graph_overlap_moe_expert_parallel_comm_order). This flag runs the
+            # unpaired forward layers before the paired ones, so a replay could reuse a static
+            # input buffer that a pending backward still needs.
+            assert self.cuda_graph_impl != "transformer_engine", (
+                'ep_overlap_unpaired_layer_post_process is not supported with '
+                'cuda_graph_impl="transformer_engine" (TE partial CUDA graphs): the TE capture '
+                'order does not match the reordered layer schedule'
+            )
+
         if has_context_parallelism and self.cp_comm_type is not None:
             if isinstance(self.cp_comm_type, list):
                 assert len(self.cp_comm_type) == self.num_layers, (
@@ -6650,14 +7091,13 @@ class TransformerConfig(ModelParallelConfig):
                     "'tilelang' and 'cudnn' select fused kernels and are MLA-only."
                 )
                 # DSA over MLA supports CP/SP (upstream gates CP on cp_comm_type=allgather
-                # below). The GQA path does not: its min-memory kernels have no
-                # sequence-parallel gather and no CP support yet.
+                # below). The GQA path has no CP support yet. Sequence parallelism is supported
+                # by dynamic-batching inference only: its indexer gathers the sequence shards.
+                # Training and static inference (DSGQACoreAttention.forward) reject it at run
+                # time, since the min-memory kernels have no sequence-parallel gather.
                 assert (
                     self.context_parallel_size == 1
                 ), "Context parallelism is not supported by DSA over GQA."
-                assert (
-                    not self.sequence_parallel
-                ), "Sequence parallelism is not supported by DSA over GQA."
                 # Fused RoPE packing covers DSA over MLA only; it is untested on the GQA path.
                 assert not self.apply_rope_fusion, "RoPE fusion is not supported by DSA over GQA."
             if min_memory_dsa_backend:
@@ -6686,6 +7126,12 @@ class TransformerConfig(ModelParallelConfig):
             assert (
                 self.num_moe_experts is None
             ), "--inference-fuse-tp-communication is not supported for MoE models."
+            # The fused reduce-scatter + add + norm + all-gather is an NVLS multimem kernel;
+            # batch-invariant mode reduces with the ordered sum instead, and the next layer
+            # would read a symmetric buffer that the fused kernel never wrote.
+            assert (
+                not self.batch_invariant_mode
+            ), "inference_fuse_tp_communication with batch_invariant_mode is not built yet."
 
         if self.inference_disable_triton_nvls_kernels:
             assert self.transformer_impl == "inference_optimized", (
@@ -6698,6 +7144,43 @@ class TransformerConfig(ModelParallelConfig):
                 "flash_attention_version must be one of 2, 3, or 4, got "
                 f"{self.flash_attention_version}"
             )
+
+        if self.batch_invariant_peer_tp_size is not None:
+            assert (
+                self.batch_invariant_mode
+            ), "batch_invariant_peer_tp_size requires batch_invariant_mode"
+            assert (
+                isinstance(self.batch_invariant_peer_tp_size, int)
+                and not isinstance(self.batch_invariant_peer_tp_size, bool)
+                and self.batch_invariant_peer_tp_size > 0
+            ), "batch_invariant_peer_tp_size must be a positive integer"
+            if self.cross_entropy_loss_fusion and self.cross_entropy_fusion_impl == "te":
+                raise ValueError(
+                    "batch_invariant_peer_tp_size needs the native cross entropy: TE's fused "
+                    "cross entropy sums each rank's vocab slice, which depends on the TP size."
+                )
+            if self.batch_invariant_tp_shards > self.tensor_model_parallel_size:
+                # Several shards per rank: the row-parallel forward is one batched cuBLAS GEMM
+                # over the rank's shards plus the ordered reduction, outside TE's linear.
+                unsupported = {
+                    # An MXFP8 GEMM per K-shard is not built yet; per-tensor-scaled FP8/FP4
+                    # would also need one scale per shard to match a rank holding one shard.
+                    "fp8": self.fp8 is not None,
+                    "fp4": self.fp4 is not None,
+                    "quant_recipe": self.quant_recipe is not None,
+                    # The weight gradient is computed in the backward, not deferred to TE.
+                    "delay_wgrad_compute": self.delay_wgrad_compute,
+                    "tp_comm_overlap": self.tp_comm_overlap,
+                    # The caller would reduce one partial per rank, not one per shard.
+                    "moe_shared_expert_overlap": self.moe_shared_expert_overlap,
+                }
+                names = sorted(name for name, enabled in unsupported.items() if enabled)
+                if names:
+                    raise ValueError(
+                        f"Matching peer TP {self.batch_invariant_peer_tp_size} from "
+                        f"tensor_model_parallel_size ({self.tensor_model_parallel_size}) is not "
+                        f"supported with {', '.join(names)} yet."
+                    )
 
         if self.moe_ep_invariant_combine:
             if not self.batch_invariant_mode:
@@ -6771,11 +7254,23 @@ class TransformerConfig(ModelParallelConfig):
                     "shape. Setting it after import has no effect; relaunch with it set."
                 )
 
-            # Context parallelism routes through TE's FA2 fwd/bwd kernels directly, which
-            # cannot be pinned to another version; dropout is not batch-invariant.
-            assert (
-                self.context_parallel_size == 1
-            ), "Batch invariant mode does not support context parallelism"
+            # Batch-invariant CP must give each query row the same FlashAttention call as CP=1.
+            # Under all-gather CP, TE runs one FA4 call per local query chunk on the gathered
+            # K/V prefix. P2P merges partial outputs through their LSE, so it is not invariant.
+            # Dropout is not batch-invariant.
+            if self.context_parallel_size > 1:
+                cp_comm_types = (
+                    self.cp_comm_type
+                    if isinstance(self.cp_comm_type, list)
+                    else [self.cp_comm_type]
+                )
+                assert all(cp_comm_type == "all_gather" for cp_comm_type in cp_comm_types), (
+                    "Batch invariant mode supports context parallelism only with "
+                    f"cp_comm_type='all_gather' (got {self.cp_comm_type!r})."
+                )
+                assert (
+                    self.hierarchical_context_parallel_sizes is None
+                ), "Batch invariant mode does not support hierarchical context parallelism."
             assert (
                 self.attention_dropout == 0.0
             ), "Batch invariant mode does not support attention dropout"
@@ -7003,7 +7498,23 @@ class MLATransformerConfig(TransformerConfig):
     at run time; custom recipes use the unfused path), zero attention
     dropout and qk_head_dim=128, qk_pos_emb_head_dim=64, v_head_dim=128; layers with TP or CP
     above 1, THD inputs, FP16 inputs, recomputed up-projections or checkpointed core attention,
-    NVTE_FP8_DPA_BWD=0 and evaluation use the unfused path."""
+    NVTE_FP8_DPA_BWD=0 and evaluation use the unfused path.
+
+    When Transformer Engine provides the kernels, the query RoPE and its quantization also run in
+    one kernel, and the query and key/value kernels write the MXFP8 scales in the layout attention
+    consumes (BHSD-permuted, GEMM-swizzled), so that the separate scale permute and swizzle
+    (mxfp8_transpose_swizzle) does not run. Also bitwise identical. It needs BF16 RoPE tables and a
+    BF16 key/value up-projection output below 2 GiB, and is not combined with
+    use_fused_mla_q_uproj, whose query is already quantized; otherwise only the key/value kernel
+    is fused.
+
+    On that path, when Transformer Engine provides the kernels and both up-projections are TE
+    linears whose backward quantizes grad_output to MXFP8 E4M3 (an MXFP8 recipe with fp8_format
+    E4M3, outside TE debug iterations), the query RoPE backward and the key/value split backward
+    also write the gradients of the query and key/value up-projection outputs already quantized
+    to MXFP8 (row-wise and column-wise, GEMM-swizzled scales), which the projections' backward uses
+    as its grad_output, instead of BF16 gradients that the projections then quantize. Also bitwise
+    identical."""
 
     q_lora_rank: int = 512
     """Rank of Query tensor's low rank representation."""

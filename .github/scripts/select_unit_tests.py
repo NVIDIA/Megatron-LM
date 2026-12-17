@@ -12,6 +12,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import yaml
+
 logger = logging.getLogger(__name__)
 
 # Artifact baselines come only from this workflow's push or dispatch runs on the
@@ -20,6 +22,18 @@ PRODUCER_WORKFLOW = ".github/workflows/populate-build-cache.yml"
 PRODUCER_EVENTS = {"push", "workflow_dispatch"}
 PRODUCER_RUNS = 5
 SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def _disabled_buckets(recipe: Path) -> set[str]:
+    """Buckets the recipe marks ``testmon: false``: they always run in full."""
+    if not recipe.exists():
+        return set()
+    return {
+        bucket
+        for product in yaml.safe_load(recipe.read_text())["products"]
+        if product.get("testmon") is False
+        for bucket in product["test_case"]
+    }
 
 
 def _actions(operation: str, *args: str) -> None:
@@ -145,6 +159,18 @@ def main() -> None:
     baseline_generation = os.environ.get("TESTMON_GENERATION", "")
     target_arguments = [] if target_branch == "main" else ["--target-branch", target_branch]
     temporary = Path(os.environ["RUNNER_TEMP"])
+    working_recipe = (
+        Path("tests/test_utils/recipes") / platform.removeprefix("dgx_") / "unit-tests.yaml"
+    )
+    # The PR recipe opt-out survives a baseline checkout via the saved snapshot; absent
+    # a prepared checkout the working tree already carries the PR recipe.
+    saved_recipe = temporary / "unit-tests.yaml"
+    testmon_disabled_buckets = _disabled_buckets(
+        saved_recipe if saved_recipe.exists() else working_recipe
+    )
+    if baseline_generation:
+        # The baseline recipe view applies even when it predates the PR recipe flag.
+        testmon_disabled_buckets.update(_disabled_buckets(working_recipe))
     cache_dir = Path("assets_dir/testmon")
     plan = "assets_dir/testmon-plan/plan.json"
     matrix = []
@@ -163,6 +189,12 @@ def main() -> None:
     # Restore sequentially: the path is part of the existing cache version.
     for entry in json.loads(os.environ["BUCKETS"]):
         bucket = entry["bucket"]
+        if bucket in testmon_disabled_buckets:
+            matrix.append({**entry, "mode": "testmon-disabled"})
+            summary.append(
+                f"| `{bucket}` | (bypassed) | full (Testmon disabled in recipe) | true |"
+            )
+            continue
         logger.info("Selecting %s", bucket)
         # Rejects target branches without a trusted baseline producer.
         identity = _python(

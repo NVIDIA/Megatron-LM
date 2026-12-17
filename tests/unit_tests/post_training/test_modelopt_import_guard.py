@@ -3,11 +3,11 @@
 """Regression tests for optional ModelOpt imports and config selection."""
 
 import ast
-import inspect
 from pathlib import Path
 
 ROOT = Path(__file__).parents[3]
 ENTRYPOINTS = (ROOT / "pretrain_gpt.py", ROOT / "pretrain_hybrid.py")
+MODEL_CONFIG = ROOT / "megatron" / "post_training" / "model_config.py"
 
 
 def _import_guard(path: Path) -> ast.Try:
@@ -34,45 +34,48 @@ def test_modelopt_import_guards_only_suppress_missing_modelopt():
         assert any(isinstance(node, ast.Raise) for node in ast.walk(handler))
 
 
-def test_modelopt_configs_resolve_specialized_builders():
-    """ModelOpt configs must retain their specialized builders and converter hook."""
-    from megatron.post_training.model_builder import (
-        ModelOptGPTModelBuilder,
-        ModelOptHybridModelBuilder,
-        ModelOptHybridModelConfig,
-        ModelOptModelConfig,
-    )
+def test_modelopt_builds_use_stock_builder_with_setup_hooks():
+    """ModelOpt builds go through the stock builder plus ModelOpt pre-wrap hooks.
 
-    assert ModelOptModelConfig.builder.endswith("ModelOptGPTModelBuilder")
-    assert ModelOptHybridModelConfig.builder.endswith("ModelOptHybridModelBuilder")
-    assert "modelopt_gpt_hybrid_builder" in inspect.getsource(ModelOptGPTModelBuilder.build_model)
-    assert ModelOptGPTModelBuilder.build_model is ModelOptHybridModelBuilder.build_model
+    The specialized ModelOpt builder module was removed: configs keep their regular
+    builder (``config.get_builder_cls()``) and the ModelOpt state is restored by
+    ``modelopt_setup_hooks`` registered as pre-wrap hooks on a config copy.
+    """
+    module = ast.parse(MODEL_CONFIG.read_text())
+    build_fn = next(
+        node
+        for node in ast.walk(module)
+        if isinstance(node, ast.FunctionDef) and node.name == "build_inference_models"
+    )
+    source = ast.get_source_segment(MODEL_CONFIG.read_text(), build_fn)
+    # The model is built by its regular builder, not a ModelOpt-specialized one.
+    assert "get_builder_cls()" in source
+    # ModelOpt setup hooks are attached ahead of the config's own pre-wrap hooks.
+    assert "modelopt_setup_hooks" in source
+    # No specialized builder module is referenced anymore.
+    assert "model_builder" not in source
 
 
 def test_entrypoints_select_modelopt_configs():
-    """Both entrypoints must pass the ModelOpt config class when enabled."""
-    for path, builder, config_name in (
-        (ENTRYPOINTS[0], "gpt_config_from_args", "ModelOptModelConfig"),
-        (ENTRYPOINTS[1], "hybrid_config_from_args", "ModelOptHybridModelConfig"),
+    """Both entrypoints must apply the ModelOpt config when enabled."""
+    for path, config_from_args in (
+        (ENTRYPOINTS[0], "gpt_config_from_args"),
+        (ENTRYPOINTS[1], "hybrid_config_from_args"),
     ):
         calls = [
             node for node in ast.walk(ast.parse(path.read_text())) if isinstance(node, ast.Call)
         ]
+        # The config comes from the standard <arch>_config_from_args helper.
         assert any(
-            isinstance(call.func, ast.Name) and call.func.id == "maybe_enable_modelopt"
+            isinstance(call.func, ast.Name) and call.func.id == config_from_args for call in calls
+        )
+        # ModelOpt is enabled only when should_use_modelopt_config(args) holds, and is applied
+        # by mutating the stock config via apply_modelopt_model_config.
+        assert any(
+            isinstance(call.func, ast.Name) and call.func.id == "should_use_modelopt_config"
             for call in calls
         )
         assert any(
-            isinstance(call.func, ast.Name)
-            and call.func.id == builder
-            and call.args
-            and isinstance(call.args[0], ast.Name)
-            and call.args[0].id == "args"
-            and any(
-                keyword.arg == "model_config_cls"
-                and isinstance(keyword.value, ast.Name)
-                and keyword.value.id == config_name
-                for keyword in call.keywords
-            )
+            isinstance(call.func, ast.Name) and call.func.id == "apply_modelopt_model_config"
             for call in calls
         )

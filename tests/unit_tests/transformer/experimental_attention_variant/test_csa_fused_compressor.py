@@ -192,10 +192,10 @@ def test_numerics_vs_eager(lens, d):
 
 
 def test_fixed_total_comp_padding():
-    """Static-capacity padding rows: eager-matching forward, ignored padding gradients."""
+    """Static-capacity padding rows: zero forward rows, ignored padding gradients."""
     _require_fused()
-    # Leading segment shorter than ratio (0 compressed blocks), so padding rows gather
-    # tokens [0, ratio) that span a segment boundary — exactly like the eager gather.
+    # Leading segment shorter than ratio (0 compressed blocks), so the eager padding rows
+    # gather tokens [0, ratio) that span a segment boundary.
     lens, d, ratio, coff, pad = [3, 515, 1024, 129], 128, 4, 2, 8
     kv, score, ape, cu, cuc, total_true, _ = _make_inputs(lens, d, ratio, coff)
     capacity = total_true + pad
@@ -208,11 +208,15 @@ def test_fixed_total_comp_padding():
     r_fused = _run_fused(kv, score, ape, cu, cuc, capacity, ratio, d, coff, go)
     r_fp32 = _run_eager(kv, score, ape, cu, cuc, capacity, ratio, d, coff, go_zero_pad, mode="fp32")
 
-    # Forward: padding rows replicate row 0's window exactly like the eager code, so the
-    # full padded output (valid + padding rows) obeys the same criteria as the unpadded
-    # comparison.
-    assert (r_fused[0] != r_fp32[0]).sum().item() <= max(1, int(0.001 * r_fused[0].numel()))
-    assert (r_fused[0].float() - r_fp32[0].float()).abs().max().item() <= 1.6e-2
+    # Forward: the valid rows obey the same criteria as the unpadded comparison. The fused
+    # cuDNN Frontend (>= 1.33) kernel writes exact zeros to the capacity-only padding rows,
+    # which downstream index lowering never reads, while the eager reference still gathers
+    # row 0's window there. Check the padding rows separately.
+    assert r_fused[0].shape[0] == capacity
+    fused_valid, eager_valid = r_fused[0][:total_true], r_fp32[0][:total_true]
+    assert (fused_valid != eager_valid).sum().item() <= max(1, int(0.001 * fused_valid.numel()))
+    assert (fused_valid.float() - eager_valid.float()).abs().max().item() <= 1.6e-2
+    assert torch.count_nonzero(r_fused[0][total_true:]).item() == 0
 
     # Backward: incoming gradients on padding rows are ignored by design — the fused
     # gradients (computed with NONZERO padding-row grads) match the eager reference run
@@ -830,7 +834,16 @@ class TestCompressorFusedIntegration:
 
         assert out_fused.shape == out_eager.shape
         assert torch.equal(cuc_fused, cuc_eager)
-        assert torch.allclose(out_fused.float(), out_eager.float(), rtol=0, atol=0.1)
+        # The valid rows obey the original tolerance. The fused cuDNN Frontend (>= 1.33)
+        # kernel writes exact zeros to the capacity-only padding rows past
+        # ``cu_seqlens_compressed[-1]``, which downstream index lowering never reads, while
+        # the eager path still gathers row 0's window there. Check the padding rows separately.
+        num_valid = int(cuc_fused[-1].item())
+        assert 0 < num_valid < out_fused.shape[0]
+        assert torch.allclose(
+            out_fused[:num_valid].float(), out_eager[:num_valid].float(), rtol=0, atol=0.1
+        )
+        assert torch.count_nonzero(out_fused[num_valid:]).item() == 0
 
         # Missing/old cudnn-frontend: bitwise the same eager path as the kill switch.
         with pytest.MonkeyPatch.context() as mp:

@@ -184,9 +184,7 @@ def nemotron_language_config(
     config.context_parallel_size = cp_size
     config.tensor_parallel_num_weight_shards, config.gtp_weight_remat_size = (
         resolve_tensor_parallel_weight_shards(
-            tp_size,
-            config.tensor_parallel_num_weight_shards,
-            config.gtp_weight_remat_size,
+            tp_size, config.tensor_parallel_num_weight_shards, config.gtp_weight_remat_size
         )
     )
     config.expert_tensor_parallel_num_weight_shards, config.expert_gtp_weight_remat_size = (
@@ -332,7 +330,7 @@ def language_model_spec(
                 make_vocab_size_divisible_by=cfg.model.make_vocab_size_divisible_by,
                 tensor_model_parallel_size=cfg.model.transformer.tensor_model_parallel_size,
             ),
-            "max_sequence_length": args.seq_length,
+            "max_sequence_length": cfg.model.seq_length,
             "pre_process": pp_rank == 0,
             "post_process": pp_rank == pp_size - 1,
             "hybrid_layer_pattern": cfg.model.hybrid_layer_pattern,

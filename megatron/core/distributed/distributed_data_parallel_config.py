@@ -35,9 +35,6 @@ class DistributedDataParallelConfig:
     PP stage will independently launch as needed.
     """
 
-    create_all_gather_group: bool = False
-    """Create separate data-parallel process groups for parameter all-gathers."""
-
     gtp_remat_reduce_scatter_with_fp32_accumulation: bool = False
     """Accumulate the GTP weight-rematerialization reduce-scatter in FP32."""
 
@@ -46,9 +43,26 @@ class DistributedDataParallelConfig:
        originally allocated model parameters, otherwise issue all-reduce collectives.
     """
 
+    disable_grad_buffers_cpu_backup: bool = False
+    """If true, allocate DDP gradient buffers in a torch_memory_saver region without CPU backup."""
+
+    disable_param_buffers_cpu_backup: bool = False
+    """If true, allocate DDP parameter buffers in a torch_memory_saver region without CPU backup."""
+
     num_distributed_optimizer_instances: int = 1
     """Sets the factor by which the DP domain is sharded to have the partial DistOpt
        enabled. Defaults to 1, which means DistOpt is across entire DP domain.
+    """
+
+    use_layer_wise_param_layout: bool = False
+    """Layer-wise (Muon) optimizer only. When True, LayerWise-managed buffers use
+       the shard-aligned padded LayerWise param layout. When False (default), the compact
+       decoupled layout is selected instead.
+    """
+
+    expert_num_distributed_optimizer_instances: Optional[int] = None
+    """Same as `num_distributed_optimizer_instances`, for experts; only MFSDP v2 supports a
+       different value. None is replaced with `num_distributed_optimizer_instances`.
     """
 
     check_for_nan_in_grad: bool = False
@@ -178,16 +192,6 @@ class DistributedDataParallelConfig:
     again without disturbing persistent parameter storage.
     """
 
-    disable_grad_buffers_cpu_backup: bool = False
-    """If true, allocate the gradient buffers in a torch_memory_saver region without CPU backup,
-    so that pausing that memory (e.g. between RL phases) drops their content instead of copying
-    it to host memory. Ignored, with a warning, when torch_memory_saver is not installed. Not
-    supported with ``nccl_ub``."""
-
-    disable_param_buffers_cpu_backup: bool = False
-    """Like ``disable_grad_buffers_cpu_backup``, for the parameter buffers of the distributed
-    optimizer. A buffer that MXFP8 parameters share with gradients needs both flags equal."""
-
     fsdp_double_buffer: bool = False
     """If true, enable persistent communication-buffer pools for Megatron FSDP.
       The legacy option name is retained for compatibility; the number of buffers in
@@ -235,7 +239,8 @@ class DistributedDataParallelConfig:
     """Sharding strategy for the outer expert data-parallel group in MFSDP v2.
     Valid values are ``'no_shard'``, ``'optim'``, ``'optim_grads'``, and
     ``'optim_grads_params'``. None is replaced with
-    ``outer_dp_sharding_strategy`` during finalization.
+    ``outer_dp_sharding_strategy`` during finalization (``'no_shard'`` if only dense parameters
+    have an outer axis).
     """
 
     disable_symmetric_registration: bool = False
@@ -355,10 +360,22 @@ class DistributedDataParallelConfig:
 
     def _canonicalize(self) -> None:
         """Resolve local defaults and aliases after recipe edits."""
+        if self.expert_num_distributed_optimizer_instances is None:
+            self.expert_num_distributed_optimizer_instances = (
+                self.num_distributed_optimizer_instances
+            )
         if self.expert_data_parallel_sharding_strategy is None:
             self.expert_data_parallel_sharding_strategy = self.data_parallel_sharding_strategy
         if self.expert_outer_dp_sharding_strategy is None:
-            self.expert_outer_dp_sharding_strategy = self.outer_dp_sharding_strategy
+            # Experts without an outer axis cannot inherit a dense outer sharding strategy.
+            only_dense_outer = (
+                self.expert_num_distributed_optimizer_instances
+                <= 1
+                < self.num_distributed_optimizer_instances
+            )
+            self.expert_outer_dp_sharding_strategy = (
+                "no_shard" if only_dense_outer else self.outer_dp_sharding_strategy
+            )
         if self.megatron_fsdp_max_pool_double_buffer or self._nccl_ub_requires_buffer_pool():
             # NCCL user buffers and MaxPoolAllocator require persistent buffer pools.
             self.fsdp_double_buffer = True
@@ -393,6 +410,15 @@ class DistributedDataParallelConfig:
                 raise ValueError(
                     f"{name} must be one of {list(_SHARDING_STRATEGIES)}, got {value!r}."
                 )
+        if (
+            self.expert_num_distributed_optimizer_instances is not None
+            and self.expert_num_distributed_optimizer_instances
+            != self.num_distributed_optimizer_instances
+            and not (self.use_megatron_fsdp and self.megatron_fsdp_version == 2)
+        ):
+            raise ValueError(
+                "expert_num_distributed_optimizer_instances can only differ with MFSDP v2."
+            )
         if self.use_megatron_fsdp and self.grad_reduce_in_fp32:
             if self.megatron_fsdp_main_grads_dtype != torch.float32:
                 raise ValueError(
