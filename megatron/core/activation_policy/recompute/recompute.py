@@ -1,54 +1,125 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 from contextlib import nullcontext
+from dataclasses import replace
 from typing import List, Optional, Set, Tuple, Union
 
 from torch import Tensor
 
 from megatron.core.fp4_utils import get_fp4_context
 from megatron.core.fp8_utils import get_fp8_context
-from megatron.core.models.hybrid.layers import utils as hybrid_layer_utils
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.ssm.mamba_layer_config import MambaLayerConfig
 from megatron.core.tensor_observation import observe_layer_residuals
+from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.module import MegatronModule
-from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.transformer.utils import precision_aware_checkpoint
 from megatron.core.utils import make_viewless_tensor
+
+
+def _checkpoint_rope(
+    pos_emb: Tensor | tuple[Tensor | None, Tensor | None] | None,
+) -> tuple[Tensor | None, Tensor | None]:
+    """Use two tensor slots because checkpointing cannot save a tuple for backward."""
+    if not isinstance(pos_emb, (tuple, list)):
+        return None, pos_emb
+    if len(pos_emb) != 2:
+        raise ValueError("Dual RoPE requires a local and a global embedding.")
+    return pos_emb[0], pos_emb[1]
+
+
+def _pack_checkpoint_inputs(inputs: AuxInputs) -> tuple[AuxInputs, tuple[Tensor | None, ...]]:
+    """Separate replay metadata from tensors saved by the checkpoint."""
+    metadata = replace(
+        inputs,
+        attention_mask=None,
+        context=None,
+        context_mask=None,
+        rotary=replace(inputs.rotary, pos_emb=None),
+        padding_mask=None,
+        input_ids=None,
+    )
+    tensors = (
+        inputs.attention_mask,
+        inputs.context,
+        inputs.context_mask,
+        *_checkpoint_rope(inputs.rotary.pos_emb),
+        inputs.padding_mask,
+        inputs.input_ids,
+    )
+    return metadata, tensors
+
+
+def _unpack_checkpoint_inputs(
+    metadata: AuxInputs, tensors: tuple[Tensor | None, ...], *, is_dual_rope: bool
+) -> AuxInputs:
+    """Restore one bundle per chunk, preserving dual RoPE even when one side is None."""
+    attention_mask, context, context_mask, local_rope, global_rope, padding_mask, input_ids = (
+        tensors
+    )
+    pos_emb = (local_rope, global_rope) if is_dual_rope else global_rope
+    return replace(
+        metadata,
+        attention_mask=attention_mask,
+        context=context,
+        context_mask=context_mask,
+        rotary=replace(metadata.rotary, pos_emb=pos_emb),
+        padding_mask=padding_mask,
+        input_ids=input_ids,
+    )
 
 
 def checkpointed_forward(
     self: MegatronModule,
     hidden_states: Tensor,
-    attention_mask: Tensor,
-    context: Optional[Tensor],
-    context_mask: Optional[Tensor],
-    rotary_pos_emb: Tensor,
-    attention_bias: Optional[Tensor],
-    packed_seq_params: PackedSeqParams,
-    use_inner_quantization_context: bool,
+    attention_mask: Optional[Tensor] = None,
+    context: Optional[Tensor] = None,
+    context_mask: Optional[Tensor] = None,
+    rotary_pos_emb: Tensor | tuple[Tensor | None, Tensor | None] | None = None,
+    attention_bias: Optional[Tensor] = None,
+    packed_seq_params: Optional[PackedSeqParams] = None,
+    use_inner_quantization_context: bool = False,
     padding_mask: Optional[Tensor] = None,
     extract_layer_indices: Optional[Set[int]] = None,
     layer_offset: int = 0,
-    packed_sequence_cp_metadata: object | None = None,
-    input_ids: Optional[Tensor] = None,
-) -> Union[Tensor, Tuple[Tensor, Tensor]]:
-    """Forward method with activation checkpointing.
+    *,
+    aux_inputs: AuxInputs | None = None,
+) -> Union[Tensor, Tuple[Tensor, List[Tensor]]]:
+    """Run a block with full activation checkpointing.
 
-    Args:
-        extract_layer_indices (Set[int], optional): Global layer
-            indices (across all pipeline stages) from which to
-            extract features.
-        layer_offset (int): The global layer offset for the current
-            pipeline stage. Used to convert local layer indices to
-            global indices when checking extract_layer_indices.
-        packed_sequence_cp_metadata (optional): Packed-sequence CP metadata for Mamba layers.
-        input_ids (Tensor, optional): Boundary-layout token IDs for hash-routed MoE
-            and custom layers.
+    TransformerBlock passes flat arguments and threads cross-attention context through
+    the layers. HybridStack supplies aux_inputs for its forward_interface calls.
 
-    Returns:
-        If extract_layer_indices is empty: hidden_states tensor
-        If extract_layer_indices is non-empty: (hidden_states, intermediate_hidden_states) tuple
+    If extract_layer_indices contains global layer indices, also return the requested
+    intermediate hidden states. layer_offset is the first global index on this stage.
     """
+    metadata = None
+    quant_context = None
+    if aux_inputs is not None:
+        if use_inner_quantization_context or any(
+            value is not None
+            for value in (
+                attention_mask,
+                context,
+                context_mask,
+                rotary_pos_emb,
+                attention_bias,
+                packed_seq_params,
+                padding_mask,
+            )
+        ):
+            raise TypeError("Pass either aux_inputs or flat checkpoint arguments.")
+        metadata, tensors = _pack_checkpoint_inputs(aux_inputs)
+        attention_mask, context, *static_tensors = tensors
+        packed_seq_params = aux_inputs.packed_seq_params
+        is_dual_rope = isinstance(aux_inputs.rotary.pos_emb, (tuple, list))
+    else:
+        is_dual_rope = isinstance(rotary_pos_emb, (tuple, list))
+        static_tensors = [context_mask, *_checkpoint_rope(rotary_pos_emb), padding_mask, None]
+        if use_inner_quantization_context:
+            if self.config.fp8:
+                quant_context = get_fp8_context
+            elif self.config.fp4:
+                quant_context = get_fp4_context
+
     if extract_layer_indices is None:
         extract_layer_indices = set()
     intermediate_hidden_states: List[Tensor] = []
@@ -68,128 +139,45 @@ def checkpointed_forward(
         dsa_index_share_carrier = _DSAIndexShareCarrier()
         dsa_index_share_carrier_scope = _dsa_index_share_carrier_scope
 
-    # Wrap non-dual RoPE to tuple to unify custom_forward interface.
-    is_dual_rope = isinstance(rotary_pos_emb, (tuple, list))
-    assert not is_dual_rope or len(rotary_pos_emb) == 2, "Dual RoPE input length is not equal to 2"
-    rotary_pos_emb = rotary_pos_emb if is_dual_rope else (None, rotary_pos_emb)
-
     def custom(start: int, end: int):
-        def custom_forward(
-            hidden_states,
-            attention_mask,
-            context,
-            context_mask,
-            rotary_pos_emb_local,
-            rotary_pos_emb_global,
-            padding_mask=None,
-            input_ids=None,
-        ):
-            rotary_pos_emb = (
-                (rotary_pos_emb_local, rotary_pos_emb_global)
-                if is_dual_rope
-                else rotary_pos_emb_global
+        def custom_forward(hidden_states, *tensors):
+            if metadata is not None:
+                replay_inputs = _unpack_checkpoint_inputs(
+                    metadata, tensors, is_dual_rope=is_dual_rope
+                )
+                for index in range(start, end):
+                    hidden_states = self._apply_layer(index, hidden_states, replay_inputs)
+                return hidden_states, replay_inputs.context
+
+            attention_mask, context, context_mask, local_rope, global_rope, padding_mask, _ = (
+                tensors
             )
-
+            rotary_pos_emb = (local_rope, global_rope) if is_dual_rope else global_rope
             for index in range(start, end):
-                # Use self.layers[index] (not self._get_layer) so this
-                # function works for both TransformerBlock and HybridStack.
                 layer = self.layers[index]
-                layer_packed_seq_params = packed_seq_params
-                # Branch-local conversion leaves the residual and token metadata unchanged.
-                residual_accumulator = hidden_states
-                layer_padding_mask = padding_mask
-
-                # Get appropriate inner quantization context
-                if use_inner_quantization_context:
-                    if self.config.fp8:
-                        inner_quantization_context = get_fp8_context(
-                            self.config, layer.layer_number - 1
-                        )
-                    # TODO: check if fp4 is supported in this case
-                    elif self.config.fp4:
-                        inner_quantization_context = get_fp4_context(
-                            self.config, layer.layer_number - 1
-                        )
-                    else:
-                        inner_quantization_context = nullcontext()
+                residual = hidden_states
+                quant = (
+                    quant_context(self.config, layer.layer_number - 1)
+                    if quant_context is not None
+                    else nullcontext()
+                )
+                with quant:
+                    output = layer(
+                        hidden_states,
+                        attention_mask=attention_mask,
+                        context=context,
+                        context_mask=context_mask,
+                        rotary_pos_emb=rotary_pos_emb,
+                        attention_bias=attention_bias,
+                        inference_context=None,
+                        packed_seq_params=packed_seq_params,
+                        padding_mask=padding_mask,
+                    )
+                if isinstance(output, tuple):
+                    hidden_states, context = output
                 else:
-                    inner_quantization_context = nullcontext()
-
-                # Build the full TransformerLayer kwarg set. Hybrid mHC wrappers expose
-                # an explicit capability flag so this module does not need to import
-                # hybrid_block (which would create a circular import).
-                layer_kwargs = dict(
-                    attention_mask=attention_mask,
-                    context=context,
-                    context_mask=context_mask,
-                    rotary_pos_emb=rotary_pos_emb,
-                    attention_bias=attention_bias,
-                    inference_context=None,
-                    packed_seq_params=layer_packed_seq_params,
-                    padding_mask=layer_padding_mask,
-                )
-                inner_layer = getattr(layer, "inner_layer", layer)
-                router = getattr(getattr(inner_layer, "mlp", None), "router", None)
-                is_custom_layer = (
-                    hybrid_layer_utils.get_custom_layer_type(getattr(layer, "config", None))
-                    is not None
-                )
-                layer_input_ids = input_ids
-                if input_ids is not None and (
-                    is_custom_layer or getattr(router, "is_hash_layer", False)
-                ):
-                    layer_kwargs["input_ids"] = layer_input_ids
-                with inner_quantization_context:
-                    if is_custom_layer and not getattr(
-                        layer, "supports_hybrid_recompute_kwargs", False
-                    ):
-                        hidden_states = hybrid_layer_utils.invoke_custom_layer(
-                            layer,
-                            hidden_states,
-                            attention_mask=attention_mask,
-                            rotary_pos_emb=rotary_pos_emb,
-                            packed_seq_params=layer_packed_seq_params,
-                            padding_mask=layer_padding_mask,
-                            input_ids=layer_input_ids,
-                        )
-                    elif isinstance(layer, TransformerLayer):
-                        hidden_states, context = layer(hidden_states, **layer_kwargs)
-                    elif getattr(layer, "supports_hybrid_recompute_kwargs", False):
-                        # HyperConnectionHybridLayer accepts the routing metadata
-                        # consumed by wrapped MoE layers, but not cross-attention kwargs
-                        # from the TransformerLayer interface. This also covers a wrapper
-                        # around a MambaLayer; the wrapper narrows kwargs for its inner layer.
-                        for k in ("context", "context_mask", "attention_bias"):
-                            layer_kwargs.pop(k, None)
-                        if packed_sequence_cp_metadata is not None:
-                            layer_kwargs["packed_sequence_cp_metadata"] = (
-                                packed_sequence_cp_metadata
-                            )
-                        hidden_states, context = layer(hidden_states, **layer_kwargs)
-                    else:  # MambaLayer (HybridStack `M` slot)
-                        for k in (
-                            "context",
-                            "context_mask",
-                            "attention_bias",
-                            "padding_mask",
-                            "input_ids",
-                        ):
-                            layer_kwargs.pop(k, None)
-                        if (
-                            packed_sequence_cp_metadata is not None
-                            and type(layer.config) is MambaLayerConfig
-                            and layer.config.linear_cp_mode == "chunkwise"
-                        ):
-                            layer_kwargs["packed_sequence_cp_metadata"] = (
-                                packed_sequence_cp_metadata
-                            )
-                        hidden_states = layer(hidden_states, **layer_kwargs)
-                        context = None
-
-                # Some layer paths may still return a tuple (defensive).
-                if isinstance(hidden_states, tuple):
-                    hidden_states = hidden_states[0]
-                observe_layer_residuals(layer, residual_accumulator, hidden_states)
+                    hidden_states = output
+                observe_layer_residuals(layer, residual, hidden_states)
             return hidden_states, context
 
         if dsa_index_share_carrier_scope is None:
@@ -211,16 +199,8 @@ def checkpointed_forward(
             hidden_states = make_viewless_tensor(
                 inp=hidden_states, requires_grad=True, keep_graph=True
             )
-        # Unpack the RoPE tuple as torch cannot save tuples for backward pass.
-        args = (
-            hidden_states,
-            attention_mask,
-            context,
-            context_mask,
-            *rotary_pos_emb,
-            padding_mask,
-            input_ids,
-        )
+        # TransformerBlock may update its cross-attention context between chunks.
+        args = (hidden_states, attention_mask, context, *static_tensors)
         if use_checkpoint:
             hidden_states, context = precision_aware_checkpoint(
                 cf,
@@ -230,8 +210,6 @@ def checkpointed_forward(
                 distribute_saved_activations=self.config.distribute_saved_activations,
             )
         else:
-            # Note: original block-branch no-checkpoint path omitted padding_mask
-            # (relied on its default=None); restored here for consistency.
             hidden_states, context = cf(*args)
 
         if self.config.recompute_method == "uniform":

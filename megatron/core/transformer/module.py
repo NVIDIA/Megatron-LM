@@ -12,6 +12,13 @@ from torch.nn.parameter import Parameter
 
 from megatron.core import parallel_state
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
+from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    LayerOutput,
+)
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import (
     ensure_metadata_has_dp_cp_group,
@@ -55,22 +62,41 @@ def estimate_layer_flops(
     return estimate(include_backward=include_backward, **batch_stats)
 
 
-class TwoStageAttentionLayer:
-    """Interface for attention-like modules that expose core and post-core stages."""
+def call_layer_for_bda(layer: LayerInterface, hidden_states: torch.Tensor, aux_inputs: AuxInputs):
+    """Pass a bare activation to identity BDA and an output/bias pair to active branches."""
+    output, aux_outputs = layer.forward_interface(hidden_states, aux_inputs)
+    return output if isinstance(layer, IdentityOp) else (output, aux_outputs.bias)
+
+
+class TwoStageAttentionLayer(LayerInterface):
+    """Share input mapping across full and split calls unless a wrapper handles both."""
 
     def supports_two_stage_attention(self) -> bool:
         """Return whether this module instance supports two-stage execution."""
         return True
 
-    def forward_pre_attn_and_core_attn(
-        self, *args: Any, packed_sequence_cp_metadata: Any = None, **kwargs: Any
-    ) -> Any:
-        """Run the pre-attention and core-attention stage."""
+    def forward_pre_attn_and_core_attn(self, *args: Any, **kwargs: Any) -> Any:
+        """Run the native pre-projection stage with the concrete layer's forward inputs."""
         raise NotImplementedError
 
     def forward_post_core_attn(self, *args: Any, **kwargs: Any) -> Any:
         """Run the post-core-attention stage."""
         raise NotImplementedError
+
+    def _call_with_aux_inputs(self, forward, hidden_states: torch.Tensor, aux_inputs: AuxInputs):
+        """Call the supplied full or pre-projection function with this core's inputs."""
+        raise NotImplementedError
+
+    def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Run the full module through its hooks and expose any deferred projection bias."""
+        output, bias = self._call_with_aux_inputs(self, hidden_states, aux_inputs)
+        return output, LayerAuxOutputs(bias=bias)
+
+    def core_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> Any:
+        """Return the pre-projection tensor or the wrapper's intermediate state."""
+        return self._call_with_aux_inputs(
+            self.forward_pre_attn_and_core_attn, hidden_states, aux_inputs
+        )
 
 
 def param_is_not_shared(param):  # pylint: disable=missing-function-docstring

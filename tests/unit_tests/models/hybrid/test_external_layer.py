@@ -18,7 +18,6 @@ from megatron.core.models.hybrid.hybrid_layer_allocation import (
     parse_hybrid_layer_config_list,
 )
 from megatron.core.models.hybrid.hybrid_model import HybridModel
-from megatron.core.models.hybrid.layers import utils as layer_utils
 from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -26,6 +25,7 @@ from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.attention_layer_config import AttentionLayerConfig
 from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -121,6 +121,18 @@ def test_external_config_rejects_invalid_layer_binding(bad_type):
         parse_hybrid_layer_config_list([InvalidGainConfig.from_config(_root_config())])
 
 
+def test_custom_layer_requires_forward_interface():
+    class LegacyLayer(MegatronModule):
+        def forward(self, hidden_states, **kwargs):
+            return hidden_states
+
+    class LegacyConfig(ExternalGainConfig):
+        layer_type = LegacyLayer
+
+    with pytest.raises(TypeError, match="layer_type must implement LayerInterface"):
+        parse_hybrid_layer_config_list([LegacyConfig.from_config(_root_config())])
+
+
 def test_external_config_parser_preserves_pipeline_and_mtp_identity():
     root = _root_config()
     custom = ExternalGainConfig.from_config(root)
@@ -137,7 +149,8 @@ def test_external_config_parser_preserves_pipeline_and_mtp_identity():
 
 
 @pytest.mark.parametrize("shortcut", [False, True])
-def test_external_layer_cpu_stack_forward_backward_and_context(shortcut):
+@pytest.mark.parametrize("with_layout_masks", [False, True])
+def test_external_layer_cpu_stack_forward_backward_and_context(shortcut, with_layout_masks):
     root = _root_config(
         num_layers=2,
         moe_shortcut_connection=shortcut,
@@ -173,15 +186,19 @@ def test_external_layer_cpu_stack_forward_backward_and_context(shortcut):
         attention_mask=attention_mask,
         rotary_pos_emb=rotary,
         padding_mask=padding_mask,
+        padding_mask_by_layout={"zigzag": padding_mask} if with_layout_masks else None,
         input_ids=input_ids,
     )
     torch.testing.assert_close(output, hidden * source.gain_init**2)
+    if not with_layout_masks:
+        assert stack.layers[0].last_forward_inputs is stack.layers[1].last_forward_inputs
     for layer in stack.layers:
         observed = layer.last_forward_inputs
-        assert observed[0] is attention_mask
-        assert observed[1] is rotary
-        assert observed[3] is padding_mask
-        assert observed[4] is input_ids
+        assert observed.cp_layout.padding_mask_by_layout is None
+        assert observed.attention_mask is attention_mask
+        assert observed.rotary.pos_emb is rotary
+        assert observed.padding_mask is padding_mask
+        assert observed.input_ids is input_ids
     output.square().mean().backward()
     assert hidden.grad is not None
     before = stack.layers[0].gain.detach().clone()
@@ -192,13 +209,86 @@ def test_external_layer_cpu_stack_forward_backward_and_context(shortcut):
     assert source.gain_init == 1.25
 
 
-def test_external_forward_receives_packing():
+def test_custom_layer_converts_token_inputs_and_restores_boundary(monkeypatch):
+    """A custom layer sees its declared layout while the stack preserves token order."""
+    root = _root_config(num_layers=1, global_cp_layout="contiguous")
+    groups = _single_rank_groups()
+    groups.cp = SimpleNamespace(size=lambda: 2, rank=lambda: 0)
+    monkeypatch.setattr(ExternalGainLayer, "cp_input_layout", "zigzag", raising=False)
+    stack = HybridStack(
+        config=root,
+        submodules=HybridStackSubmodules(),
+        layer_config_list=[ExternalGainConfig.from_config(root)],
+        pg_collection=groups,
+        post_layer_norm=False,
+    )
+    layer = stack.layers[0]
+    monkeypatch.setattr(
+        "megatron.core.context_parallel.module.convert_cp_partition_mode",
+        lambda x, seq_dim=0, **kwargs: x.flip(seq_dim),
+    )
+    observed = []
+    monkeypatch.setattr(
+        "megatron.core.models.hybrid.hybrid_block.observe_layer_residuals",
+        lambda module, residual, output: observed.append((residual, output)),
+    )
+    hidden = torch.randn(4, 1, root.hidden_size, requires_grad=True)
+    ids = torch.arange(4).unsqueeze(0)
+    mask = ids == 0
+    output = stack(hidden, attention_mask=None, input_ids=ids, padding_mask=mask)
+    inputs = layer.last_forward_inputs
+    assert inputs.packed_seq_params.cp_partition_mode == "zigzag"
+    torch.testing.assert_close(inputs.input_ids, ids.flip(1))
+    torch.testing.assert_close(inputs.padding_mask, mask.flip(1))
+    # Residual statistics compare the same tokens before and after the layer.
+    torch.testing.assert_close(observed, [(hidden, output)])
+    torch.testing.assert_close(output, hidden * layer.gain)
+    output.sum().backward()
+    torch.testing.assert_close(hidden.grad, layer.gain.expand_as(hidden))
+
+
+def test_custom_layer_preserves_packing_and_forward_hooks():
     config = ExternalGainConfig.from_config(_root_config())
     layer = config.layer_type(config=config, pg_collection=_single_rank_groups(), layer_number=1)
+    layer.register_forward_hook(lambda module, args, output: (output[0] * 2, output[1]))
     hidden = torch.randn(4, 1, config.hidden_size)
-    packed = PackedSeqParams(qkv_format="thd")
-    layer_utils.invoke_custom_layer(layer, hidden, packed_seq_params=packed)
-    assert layer.last_forward_inputs[2] is packed
+    inputs = AuxInputs(packed_seq_params=PackedSeqParams(qkv_format="thd"))
+    output, _ = layer.forward_interface(hidden, inputs)
+    assert layer.last_forward_inputs is inputs
+    torch.testing.assert_close(output, hidden * config.gain_init * 2)
+
+
+@pytest.mark.parametrize("full_recompute", [False, True])
+def test_custom_forward_interface_eager_and_recompute(gpu_model_parallel, full_recompute):
+    class TokenScaleLayer(ExternalGainLayer):
+        def forward_interface(self, hidden_states, aux_inputs):
+            return self(hidden_states, aux_inputs.input_ids), LayerAuxOutputs()
+
+        def forward(self, hidden_states, token_ids):
+            return hidden_states * token_ids.T.unsqueeze(-1) * self.gain
+
+    class TokenScaleConfig(ExternalGainConfig):
+        layer_type = TokenScaleLayer
+
+    root = _root_config(num_layers=1)
+    if full_recompute:
+        root.recompute_granularity = "full"
+        root.recompute_method = "uniform"
+        root.recompute_num_layers = 1
+    stack = HybridStack(
+        config=root,
+        submodules=HybridStackSubmodules(),
+        layer_config_list=[TokenScaleConfig.from_config(root)],
+        pg_collection=gpu_model_parallel,
+        post_layer_norm=False,
+    ).cuda()
+    hidden = torch.randn(4, 2, root.hidden_size, device="cuda", requires_grad=True)
+    ids = torch.arange(8, device="cuda").reshape(2, 4)
+    scale = ids.T.unsqueeze(-1) * stack.layers[0].config.gain_init
+    output = stack(hidden, attention_mask=None, input_ids=ids)
+    torch.testing.assert_close(output, hidden * scale)
+    output.sum().backward()
+    torch.testing.assert_close(hidden.grad, scale.expand_as(hidden))
 
 
 @pytest.mark.parametrize("recompute", [False, True])
@@ -286,17 +376,18 @@ def test_external_layer_cp_token_ids_match_unsharded_reference(
     gpu_context_parallel, boundary_layout, recompute_method, with_mhc
 ):
     class TokenGainLayer(ExternalGainLayer):
-        def forward(self, hidden_states, *, input_ids=None, **kwargs):
+        def forward(self, hidden_states, aux_inputs):
+            input_ids = aux_inputs.input_ids
             assert input_ids is not None
-            output = super().forward(hidden_states, input_ids=input_ids, **kwargs)
+            output, aux_outputs = super().forward(hidden_states, aux_inputs)
             token_scale = 1 + input_ids.transpose(0, 1).unsqueeze(-1).to(output.dtype) / 16
-            return output * token_scale
+            return output * token_scale, aux_outputs
 
     class TokenGainConfig(ExternalGainConfig):
         layer_type = TokenGainLayer
 
     other_layout = "zigzag" if boundary_layout == "contiguous" else "contiguous"
-    # Consecutive layers reuse converted IDs, then the last layer needs the original IDs.
+    # Two layers consume converted IDs, then the last layer needs the original IDs.
     layouts = [other_layout, other_layout, boundary_layout]
 
     def make_stack(groups, method):
@@ -365,7 +456,7 @@ def test_external_layer_cp_token_ids_match_unsharded_reference(
     for layer, layout in zip(actual.layers, layouts, strict=True):
         inner = layer.inner_layer if with_mhc else layer
         torch.testing.assert_close(
-            inner.last_forward_inputs[-1], token_ids.index_select(1, positions_for(layout))
+            inner.last_forward_inputs.input_ids, token_ids.index_select(1, positions_for(layout))
         )
     for name, parameter in actual.named_parameters():
         assert parameter.grad is not None, name
@@ -437,13 +528,12 @@ def test_external_layer_mhc_matches_eager(gpu_model_parallel, recompute_mode):
     torch.testing.assert_close(actual_input.grad, eager_input.grad)
     assert seen_shapes and all(shape == hidden.shape for shape in seen_shapes)
     for layer in actual.layers:
-        for observed, supplied in zip(
-            layer.inner_layer.last_forward_inputs, inputs.values(), strict=True
-        ):
-            if isinstance(supplied, torch.Tensor):
-                torch.testing.assert_close(observed, supplied)
-            else:
-                assert observed is supplied
+        observed = layer.inner_layer.last_forward_inputs
+        torch.testing.assert_close(observed.attention_mask, inputs["attention_mask"])
+        torch.testing.assert_close(observed.rotary.pos_emb, inputs["rotary_pos_emb"])
+        assert observed.packed_seq_params is inputs["packed_seq_params"]
+        torch.testing.assert_close(observed.padding_mask, inputs["padding_mask"])
+        torch.testing.assert_close(observed.input_ids, inputs["input_ids"])
         for parameter in (layer.inner_layer.gain, layer.hyper_connection.mapping_proj.weight):
             assert parameter.grad is not None
             assert torch.isfinite(parameter.grad).all()

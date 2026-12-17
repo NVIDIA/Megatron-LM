@@ -15,6 +15,13 @@ from megatron.core.ssm.context_parallel.chunkwise import PackedSequenceCPMetadat
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.hyper_connection import HyperConnectionModule
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    LayerOutput,
+    RotaryInputs,
+)
 from megatron.core.transformer.module import (
     GraphableMegatronModule,
     MegatronModule,
@@ -25,7 +32,7 @@ from megatron.core.transformer.transformer_layer import TransformerLayer
 
 
 class HyperConnectionHybridLayer(
-    TECudaGraphHyperConnectionHybridLayerMixin, GraphableMegatronModule
+    TECudaGraphHyperConnectionHybridLayerMixin, GraphableMegatronModule, LayerInterface
 ):
     """Layer-boundary mHC wrapper for HybridStack layers.
 
@@ -37,11 +44,10 @@ class HyperConnectionHybridLayer(
     switch between mHC-enabled and ordinary HybridStacks without key migration.
     """
 
-    supports_hybrid_recompute_kwargs = True
-
     def __init__(self, config: TransformerConfig, layer: MegatronModule) -> None:
         super().__init__(config=config)
         self.inner_layer = layer
+        self._is_custom_layer = layer_utils.get_custom_layer_type(config) is not None
         self.layer_number = layer.layer_number
         if config.cuda_graph_impl == "transformer_engine":
             self._validate_te_graph_inner_layer()
@@ -86,17 +92,15 @@ class HyperConnectionHybridLayer(
         padding_mask: Optional[Tensor],
         input_ids: Optional[Tensor] = None,
     ) -> Tuple[Tensor, Optional[Tensor]]:
-        if layer_utils.get_custom_layer_type(getattr(self.inner_layer, "config", None)) is not None:
-            output = layer_utils.invoke_custom_layer(
-                self.inner_layer,
-                hidden_states,
+        if self._is_custom_layer:
+            inputs = AuxInputs(
                 attention_mask=attention_mask,
-                rotary_pos_emb=rotary_pos_emb,
+                rotary=RotaryInputs(pos_emb=rotary_pos_emb),
                 packed_seq_params=packed_seq_params,
                 padding_mask=padding_mask,
                 input_ids=input_ids,
             )
-            return output, None
+            return layer_utils.invoke_custom_layer(self.inner_layer, hidden_states, inputs), None
         from megatron.core.transformer.cuda_graphs import is_graph_capturing
 
         inner = self.inner_layer.forward if is_graph_capturing() else self.inner_layer
@@ -147,9 +151,7 @@ class HyperConnectionHybridLayer(
         layers, bypass the inner layer's local residual/BDA and let the mHC BDA
         own that operation directly.
         """
-        if not isinstance(self.inner_layer, TransformerLayer):
-            return None
-        if layer_utils.get_custom_layer_type(self.inner_layer.config) is not None:
+        if self._is_custom_layer or not isinstance(self.inner_layer, TransformerLayer):
             return None
 
         layer = self.inner_layer
@@ -198,6 +200,32 @@ class HyperConnectionHybridLayer(
             )
             layer.mlp_norm_manager = None
         return output_with_bias, None, layer.hidden_dropout, layer.config.bias_dropout_fusion
+
+    def forward_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Adapt stack inputs to the named arguments shared by mHC forward and TE replay."""
+        if aux_inputs.recompute.residual_stream_context is not None:
+            raise TypeError("Hybrid mHC uses mhc_recompute_manager for recomputation.")
+
+        # Only custom layers and hash routers consume token IDs.
+        input_ids = aux_inputs.input_ids
+        if input_ids is not None and not self._is_custom_layer:
+            router = getattr(getattr(self.inner_layer, "mlp", None), "router", None)
+            if not getattr(router, "is_hash_layer", False):
+                input_ids = None
+
+        output, _ = self(
+            hidden_states,
+            attention_mask=aux_inputs.attention_mask,
+            inference_context=aux_inputs.inference_context,
+            rotary_pos_emb=aux_inputs.rotary.pos_emb,
+            sequence_len_offset=aux_inputs.sequence_len_offset,
+            packed_seq_params=aux_inputs.packed_seq_params,
+            padding_mask=aux_inputs.padding_mask,
+            packed_sequence_cp_metadata=aux_inputs.packed_sequence_cp_metadata,
+            mhc_recompute_manager=aux_inputs.recompute.mhc_manager,
+            input_ids=input_ids,
+        )
+        return output, LayerAuxOutputs()
 
     def forward(
         self,

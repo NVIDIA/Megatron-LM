@@ -37,10 +37,18 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.enums import CudaGraphModule, InferenceCudaGraphScope, LayerType
 from megatron.core.transformer.identity_op import IdentityFuncOp, IdentityOp
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    LayerOutput,
+    RotaryInputs,
+)
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.module import (
     GraphableMegatronModule,
     TwoStageAttentionLayer,
+    call_layer_for_bda,
     estimate_layer_flops,
 )
 from megatron.core.transformer.moe.router_replay import ChunkedRouterReplay
@@ -238,7 +246,7 @@ def get_transformer_layer_offset(
     return offset
 
 
-class MlpInterface(Protocol):
+class MlpInterface(LayerInterface, Protocol):
     """Interface for MLP implementations in the transformer layer."""
 
     def estimate_flops(
@@ -288,12 +296,12 @@ class TransformerLayerSubmodules:
 
     Args:
         input_layernorm: Specification for the input layer normalization.
-        self_attention (Union[ModuleSpec, type]): Specification for the self-attention mechanism.
+        self_attention: Specification for a self-attention module implementing LayerInterface.
         self_attn_bda (Union[ModuleSpec, type]): Specification for the bias-dropout-add operation
             after self-attention.
         pre_cross_attn_layernorm: Specification for the layer
             normalization before cross-attention.
-        cross_attention (Union[ModuleSpec, type]): Specification for the cross-attention mechanism.
+        cross_attention: Specification for a cross-attention module implementing LayerInterface.
         cross_attn_bda (Union[ModuleSpec, type]): Specification for the bias-dropout-add operation
             after cross-attention.
         pre_mlp_layernorm: Specification for the layer normalization
@@ -307,12 +315,12 @@ class TransformerLayerSubmodules:
 
     input_layernorm: LayerNormBuilder = IdentityOp
     self_attention_hyper_connection: Union[ModuleSpec, type] = IdentityOp
-    self_attention: Union[ModuleSpec, type] = IdentityOp
+    self_attention: Union[ModuleSpec, type[LayerInterface]] = IdentityOp
     self_attn_bda: Union[ModuleSpec, type] = IdentityFuncOp
 
     pre_cross_attn_layernorm: LayerNormBuilder = IdentityOp
     cross_attention_hyper_connection: Union[ModuleSpec, type] = IdentityOp
-    cross_attention: Union[ModuleSpec, type] = IdentityOp
+    cross_attention: Union[ModuleSpec, type[LayerInterface]] = IdentityOp
     cross_attn_bda: Union[ModuleSpec, type] = IdentityFuncOp
 
     pre_mlp_layernorm: LayerNormBuilder = IdentityOp
@@ -743,17 +751,22 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             attention_bias=attention_bias,
             inference_context=inference_context,
         )
-        attention_output_with_bias = self.self_attention(
+        attention_output_with_bias = call_layer_for_bda(
+            self.self_attention,
             input_layernorm_output,
-            attention_mask=attention_mask,
-            inference_context=inference_context,
-            rotary_pos_emb=rotary_pos_emb,
-            rotary_pos_cos=rotary_pos_cos,
-            rotary_pos_sin=rotary_pos_sin,
-            rotary_pos_cos_sin=rotary_pos_cos_sin,
-            attention_bias=attention_bias,
-            packed_seq_params=packed_seq_params,
-            sequence_len_offset=sequence_len_offset,
+            AuxInputs(
+                attention_mask=attention_mask,
+                inference_context=inference_context,
+                rotary=RotaryInputs(
+                    pos_emb=rotary_pos_emb,
+                    cos=rotary_pos_cos,
+                    sin=rotary_pos_sin,
+                    cos_sin=rotary_pos_cos_sin,
+                ),
+                attention_bias=attention_bias,
+                packed_seq_params=packed_seq_params,
+                sequence_len_offset=sequence_len_offset,
+            ),
         )
         nvtx_range_pop(suffix="self_attention")
 
@@ -896,17 +909,22 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 attention_bias=attention_bias,
                 inference_context=inference_context,
             )
-            attention_output_with_bias = self.self_attention(
+            attention_output_with_bias = call_layer_for_bda(
+                self.self_attention,
                 input_layernorm_output,
-                attention_mask=attention_mask,
-                inference_context=inference_context,
-                rotary_pos_emb=rotary_pos_emb,
-                rotary_pos_cos=rotary_pos_cos,
-                rotary_pos_sin=rotary_pos_sin,
-                rotary_pos_cos_sin=rotary_pos_cos_sin,
-                attention_bias=attention_bias,
-                packed_seq_params=packed_seq_params,
-                sequence_len_offset=sequence_len_offset,
+                AuxInputs(
+                    attention_mask=attention_mask,
+                    inference_context=inference_context,
+                    rotary=RotaryInputs(
+                        pos_emb=rotary_pos_emb,
+                        cos=rotary_pos_cos,
+                        sin=rotary_pos_sin,
+                        cos_sin=rotary_pos_cos_sin,
+                    ),
+                    attention_bias=attention_bias,
+                    packed_seq_params=packed_seq_params,
+                    sequence_len_offset=sequence_len_offset,
+                ),
             )
         nvtx_range_pop(suffix="self_attention")
 
@@ -921,6 +939,20 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             inference_context=inference_context,
             attn_state=attn_state,
             residual_stream_recompute_context=residual_stream_recompute_context,
+        )
+
+    def core_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs):
+        """Run the split attention stage through its native entry point."""
+        return self.forward_pre_attn_and_core_attn(
+            hidden_states,
+            attention_mask=aux_inputs.attention_mask,
+            context=aux_inputs.context,
+            context_mask=aux_inputs.context_mask,
+            rotary_pos_emb=aux_inputs.rotary.pos_emb,
+            attention_bias=aux_inputs.attention_bias,
+            packed_seq_params=aux_inputs.packed_seq_params,
+            packed_sequence_cp_metadata=aux_inputs.packed_sequence_cp_metadata,
+            residual_stream_recompute_context=aux_inputs.recompute.residual_stream_context,
         )
 
     def forward_pre_attn_and_core_attn(
@@ -953,13 +985,15 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 attention_mask=attention_mask,
                 attention_bias=attention_bias,
             )
-            attention_intermediate = self.self_attention.forward_pre_attn_and_core_attn(
+            attention_intermediate = self.self_attention.core_interface(
                 input_layernorm_output,
-                attention_mask=attention_mask,
-                rotary_pos_emb=rotary_pos_emb,
-                attention_bias=attention_bias,
-                packed_seq_params=packed_seq_params,
-                packed_sequence_cp_metadata=packed_sequence_cp_metadata,
+                AuxInputs(
+                    attention_mask=attention_mask,
+                    rotary=RotaryInputs(pos_emb=rotary_pos_emb),
+                    attention_bias=attention_bias,
+                    packed_seq_params=packed_seq_params,
+                    packed_sequence_cp_metadata=packed_sequence_cp_metadata,
+                ),
             )
         nvtx_range_pop(suffix="self_attention")
 
@@ -1255,11 +1289,12 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
 
         if self.config.fp32_residual_connection:
             residual = residual.float()
-        attention_output_with_bias = self.cross_attention(
+        attention_output_with_bias = call_layer_for_bda(
+            self.cross_attention,
             pre_cross_attn_layernorm_output,
-            attention_mask=context_mask,
-            key_value_states=context,
-            inference_context=inference_context,
+            AuxInputs(
+                context=context, context_mask=context_mask, inference_context=inference_context
+            ),
         )
 
         if isinstance(attention_output_with_bias, dict) and "context" in attention_output_with_bias:
@@ -1309,6 +1344,28 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             ):
                 residual_stream_recompute_context.finalize(output)
             return output, context
+
+    def forward_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Run the complete residual layer through its normal module call."""
+        output = self(
+            hidden_states,
+            attention_mask=aux_inputs.attention_mask,
+            inference_context=aux_inputs.inference_context,
+            padding_mask=aux_inputs.padding_mask,
+            packed_seq_params=aux_inputs.packed_seq_params,
+            context=aux_inputs.context,
+            context_mask=aux_inputs.context_mask,
+            input_ids=aux_inputs.input_ids,
+            residual_stream_recompute_context=aux_inputs.recompute.residual_stream_context,
+            rotary_pos_emb=aux_inputs.rotary.pos_emb,
+            rotary_pos_cos=aux_inputs.rotary.cos,
+            rotary_pos_sin=aux_inputs.rotary.sin,
+            rotary_pos_cos_sin=aux_inputs.rotary.cos_sin,
+            attention_bias=aux_inputs.attention_bias,
+            sequence_len_offset=aux_inputs.sequence_len_offset,
+        )
+        # Local graphs may return only the hidden state, wrapped in a tuple.
+        return (output[0] if isinstance(output, tuple) else output), LayerAuxOutputs()
 
     def _forward_pre_mlp_layernorm(
         self,
@@ -1657,6 +1714,30 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             residual_stream_recompute_context=residual_stream_recompute_context,
         )
 
+    def _call_mlp_forward_interface(
+        self,
+        hidden_states,
+        padding_mask,
+        input_ids=None,
+        packed_seq_params=None,
+        replay_topk_idx=None,
+        router_input=None,
+        shared_expert_input=None,
+    ):
+        """Pack inputs for one MLP call, including a checkpoint replay or sequence chunk."""
+        return call_layer_for_bda(
+            self.mlp,
+            hidden_states,
+            AuxInputs(
+                padding_mask=padding_mask,
+                input_ids=input_ids,
+                packed_seq_params=packed_seq_params,
+                replay_topk_idx=replay_topk_idx,
+                router_input=router_input,
+                shared_expert_input=shared_expert_input,
+            ),
+        )
+
     def _run_mlp(
         self,
         pre_mlp_layernorm_output: Tensor,
@@ -1710,7 +1791,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
 
         if self.recompute_mlp:
             mlp_output_with_bias = precision_aware_checkpoint(
-                apply_module(self.mlp),
+                self._call_mlp_forward_interface,
                 self.config,
                 self.pg_collection.tp,
                 pre_mlp_layernorm_output,
@@ -1734,7 +1815,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 # Set the residual for fused reduce-scatter + add + layer-norm + all-gather
                 # operation in MLP's fc2.
                 self._set_fc2_residual(residual)
-            mlp_output_with_bias = apply_module(self.mlp)(
+            mlp_output_with_bias = self._call_mlp_forward_interface(
                 pre_mlp_layernorm_output, padding_mask=padding_mask, **moe_kwargs
             )
 
@@ -1821,7 +1902,9 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             if replay_topk_idx is not None:
                 chunk_moe_kwargs["replay_topk_idx"] = replay_topk_idx
             outputs.append(
-                apply_module(self.mlp)(chunk, padding_mask=padding_mask_chunk, **chunk_moe_kwargs)
+                self._call_mlp_forward_interface(
+                    chunk, padding_mask=padding_mask_chunk, **chunk_moe_kwargs
+                )
             )
             replay.after_chunk()
         replay.finish()
