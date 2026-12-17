@@ -23,12 +23,13 @@ documents: 15.5 s per step, up to 193 GiB per GPU. (The two eager timings were t
 the Muon SYRK kernels, which change a step by about 0.1 s; the first of them before the Engram
 gate ran on its fused kernel.)
 
-For the released model on 128 GPUs (not run), scale the experts, the expert-parallel size, the
-Engram tables and the batch together: model.transformer.num_moe_experts=384
-model.transformer.expert_model_parallel_size=64
-model.transformer.engram_table_vocab_size=8000000 train.global_batch_size=256. The released
-tables (engram_table_vocab_size=16000000) are sharded over the expert-parallel ranks and need
-twice the memory per GPU.
+deepseek_v41_flash_pretrain_128gpu_cuda_graph_config is the graph recipe for the whole released
+model on 128 GB300: all 384 experts over 64 expert-parallel ranks, the released Engram tables
+and 8 data-parallel replicas, 256 microbatches per step. A step takes 16.1 s (the median of 18
+steps was 16.13 s) and allocates up to 207 GiB per GPU; 256 GiB of a GPU's 277 GiB are in use,
+46 GiB of them outside PyTorch's allocator, mostly NCCL's channel buffers. With the compact
+layout of Megatron's layer-wise optimizer in place of the scalar optimizer for the Engram
+projection (see that recipe), a step took 16.6 to 16.7 s and allocated up to 200 GiB.
 
 Replace cfg.data and cfg.tokenizer together to train on tokenized real data.
 """
@@ -214,4 +215,38 @@ def deepseek_v41_flash_pretrain_16gpu_cuda_graph_config() -> PretrainConfigConta
         dataset_type=MockGPTDataset,
         dataloader=DataloaderConfig(num_workers=0, dataloader_type="single"),
     )
+    return cfg
+
+
+def deepseek_v41_flash_pretrain_128gpu_cuda_graph_config() -> PretrainConfigContainer:
+    """Return the CUDA-graph recipe for the whole released model on 128 GPUs.
+
+    All 384 experts over 64 expert-parallel ranks (6 per GPU, as on 16 GPUs), the released
+    Engram tables of 16M rows each over the same 64 ranks (6M rows of each Engram layer per
+    GPU, twice the 16-GPU recipe's), and 8 data-parallel replicas of the 16 context-parallel
+    ranks: a step is 256 microbatches of 64K tokens, 32 per replica. The megakernel needs an
+    expert-parallel group inside one NVLink domain, so the job takes two racks of 16 nodes,
+    each holding one group.
+
+    The Engram projection is updated by the scalar optimizer here, not by Muon. Megatron's
+    layer-wise optimizer gives each of the 128 ranks that share the Muon-updated weights a
+    shard the size of the largest of them. With the projection among them (157M elements,
+    four times the next) the buffer of the quantized weights' gradients has 20B elements on
+    every GPU, 5.4B without it: 28 GiB less, without which the released tables do not fit
+    a 277 GiB GPU. Setting cfg.optimizer.layer_wise_param_layout = "compact" instead (and
+    engram_projection_use_muon back to True) keeps the projection under Muon without the
+    padding, at a slower step; launch that with NCCL_GRAPH_REGISTER=0, without which the
+    replay of the graph crashed in NCCL 2.31.
+
+    On 128 GB300 a step takes 16.1 s from the third on, with single steps up to 3 s slower in
+    the measured run and up to 207 GiB allocated per GPU. The first step runs eagerly and
+    builds the kernels (about 7 minutes), the second captures the graph (52 s).
+    """
+    cfg = deepseek_v41_flash_pretrain_16gpu_cuda_graph_config()
+    transformer = cfg.model.transformer
+    transformer.num_moe_experts = 384
+    transformer.expert_model_parallel_size = 64
+    transformer.engram_table_vocab_size = 16_000_000
+    transformer.engram_projection_use_muon = False
+    cfg.train.global_batch_size = 256
     return cfg

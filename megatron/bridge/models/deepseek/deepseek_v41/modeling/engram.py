@@ -629,6 +629,8 @@ class V41Engram(nn.Module):
             init_method,
             config,
         )
+        if not getattr(config, "engram_projection_use_muon", True):
+            self.wkv.weight.use_muon = False
         # Only their product is used; both are kept because the checkpoint stores both.
         self.q_weight = nn.Parameter(torch.ones(self.n * self.hidden_size))
         self.k_weight = nn.Parameter(torch.ones(self.n * self.hidden_size))

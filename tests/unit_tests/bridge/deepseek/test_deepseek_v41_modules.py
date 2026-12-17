@@ -378,6 +378,18 @@ def test_layer_roles_follow_the_config():
 
 
 # ---------------------------------------------------------------------------- sharded tables
+@pytest.mark.parametrize("use_muon", [True, False])
+def test_engram_projection_follows_the_optimizer_choice(use_muon):
+    """Megatron leaves a weight tagged ``use_muon = False`` to the scalar optimizer."""
+    config = _config()
+    config.engram_projection_use_muon = use_muon
+    constants = reference.engram_constants(config, torch.randint(0, VOCAB // 2, (VOCAB,)))
+    module = engram.V41Engram(
+        config, constants["table_sizes"][0], constants["multiplier_rows"][0], constants["token_map"]
+    )
+    assert getattr(module.wkv.weight, "use_muon", True) is use_muon
+
+
 def test_table_row_ranges_are_balanced_and_contiguous():
     for rows, world in ((10, 1), (10, 3), (97, 8), (5, 8)):
         ranges = [engram.table_row_range(rows, rank, world) for rank in range(world)]

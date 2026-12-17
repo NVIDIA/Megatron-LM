@@ -111,6 +111,12 @@ class DeepSeekV41TransformerConfig(TransformerConfig):
     engram_pad_token_id: int | None = None
     """Token that stands in for a lookback before the start of a document."""
 
+    engram_projection_use_muon: bool = True
+    """Whether Muon updates an Engram's projection of the looked-up rows, as it does the other
+    weight matrices. With False the scalar optimizer updates it. The projection is the largest
+    matrix by far (157M elements in the released model), and the padded layout of Megatron's
+    layer-wise optimizer gives every data-parallel rank a shard of the largest tensor's size."""
+
     engram_compressed_vocab_size: int | None = None
     """Size of the compressed token ID space that the n-grams are hashed over."""
 
