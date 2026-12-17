@@ -41,6 +41,9 @@ from megatron.bridge.models.gemma.gemma4_config import (
 from megatron.bridge.models.gemma.gemma_vl.gemma4_vl_bridge import Gemma4VLBridge
 from megatron.bridge.models.gemma.modeling_gemma4.model import Gemma4OutputLayer
 from megatron.core.activations import fast_gelu
+from megatron.core.distributed.finalize_model_grads import (
+    _allreduce_non_tensor_model_parallel_grads,
+)
 from megatron.training.models.gpt import GPTModelBuilder
 
 pytestmark = pytest.mark.unit
@@ -155,6 +158,36 @@ class TestGemma4ModelConfigFromHF:
         assert transformer.per_layer_embed_vocab_size == 1024
         assert transformer.scale_embeddings_by_hidden_size is True
         assert transformer.activation_func is fast_gelu
+
+    def test_dense_qk_norm_gradients_are_summed_without_sequence_parallelism(self):
+        config = Gemma4Bridge().hf_config_to_model_config(_dense_hf_config()).transformer
+        config.tensor_model_parallel_size = 2
+        config.sequence_parallel = False
+        layer = nn.Module()
+        layer.ddp_config = SimpleNamespace(use_megatron_fsdp=False)
+        layer.q_layernorm = nn.LayerNorm(2, bias=False)
+        layer.k_layernorm = nn.LayerNorm(2, bias=False)
+        for param in layer.parameters():
+            param.main_grad = torch.ones_like(param)
+
+        group = MagicMock()
+        group.size.return_value = 2
+
+        def add_peer_gradient(grad, op, group):
+            assert op == torch.distributed.ReduceOp.SUM
+            grad.add_(2)
+
+        with (
+            patch(
+                "megatron.core.distributed.finalize_model_grads.get_tensor_model_parallel_group_if_none",
+                return_value=group,
+            ),
+            patch.object(torch.distributed, "all_reduce", side_effect=add_peer_gradient),
+        ):
+            _allreduce_non_tensor_model_parallel_grads([layer], config, group)
+
+        for param in layer.parameters():
+            torch.testing.assert_close(param.main_grad, torch.full_like(param, 3))
 
     def test_moe_architecture_fields(self):
         model_config = Gemma4Bridge().hf_config_to_model_config(_moe_hf_config())

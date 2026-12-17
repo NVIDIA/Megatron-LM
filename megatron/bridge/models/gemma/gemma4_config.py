@@ -63,6 +63,9 @@ def validate_gemma4_moe_orchestration(config: TransformerConfig) -> None:
 class Gemma4DenseTransformerConfig(TransformerConfig):
     """Gemma 4 dense decoder fields not represented by MCore's base config."""
 
+    # Gradient finalization reads the model config, while attention enables
+    # Q/K norms on a layer-local copy. Their weights are replicated across TP.
+    qk_layernorm: bool = True
     scale_embeddings_by_hidden_size: bool = True
     global_kv_channels: int = 512
     num_global_query_groups: int = 2
