@@ -1066,3 +1066,47 @@ class TestGemma4WeightRoundTrip:
         for name, tensor in exported.items():
             assert tensor.dtype == expected[name].dtype, name
             torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0, msg=name)
+
+
+@pytest.mark.parametrize("layer_types", [["full_attention"], None])
+@pytest.mark.parametrize("tied", [True, False])
+def test_gemma4_global_lora_export_and_merge(tied, layer_types):
+    from types import SimpleNamespace
+
+    from megatron.bridge.conversion.peft_bridge import ABSENT_PROJECTION
+
+    bridge = Gemma4Bridge()
+    bridge.hf_config = SimpleNamespace(
+        num_hidden_layers=1, layer_types=layer_types, attention_k_eq_v=tied
+    )
+    config = SimpleNamespace(
+        num_attention_heads=2,
+        num_query_groups=2,
+        kv_channels=1,
+        global_head_dim=2,
+        num_global_key_value_heads=1,
+        attention_k_eq_v=tied,
+        num_moe_experts=None,
+    )
+    models = [SimpleNamespace(config=config)]
+    names = [f"model.layers.0.self_attn.{p}_proj.weight" for p in "qkv"]
+    fused = torch.arange(16, dtype=torch.float32).reshape(8, 2)
+    expected = dict(zip(names, fused.split([4, 2, 2])))
+    slices = bridge._get_fused_adapter_linear_out_slices(models, names, fused)
+    adapter = SimpleNamespace(
+        global_base_prefix="decoder.layers.0.self_attention.linear_qkv",
+        adapter_key=None,
+        alpha=2,
+        dim=2,
+        linear_in_weight=SimpleNamespace(weight=torch.eye(2)),
+        linear_out_weight=SimpleNamespace(weight=fused),
+    )
+    base = {name: torch.zeros_like(value) for name, value in expected.items()}
+    merged = bridge._merge_lora_adapter_weights(models, base, [adapter])
+    if tied:
+        assert slices[names[2]] is ABSENT_PROJECTION
+        del expected[names[2]]
+    assert merged.keys() == expected.keys()
+    for name, rows in expected.items():
+        torch.testing.assert_close(slices[name], rows)
+        torch.testing.assert_close(merged[name], rows)

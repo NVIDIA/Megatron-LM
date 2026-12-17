@@ -1512,7 +1512,9 @@ class MegatronPeftBridge:
         )
         is_fused_qkv = self._is_fused_qkv(weight_names) and not is_expert
         qkv_linear_out_weights = (
-            self._split_qkv_linear_out_weight(megatron_model, linear_out_weight)
+            self._get_fused_adapter_linear_out_slices(
+                megatron_model, list(weight_names), linear_out_weight
+            )
             if is_fused_qkv
             else None
         )
@@ -1546,10 +1548,10 @@ class MegatronPeftBridge:
                 else:
                     raise ValueError(f"Unknown weight name: {hf_name}")
             elif is_fused_qkv and qkv_linear_out_weights is not None:
-                projection_key = self._infer_qkv_projection_from_name(hf_name)
-                if projection_key is None:
-                    raise ValueError(f"Unknown weight name: {hf_name}")
-                current_linear_out_weight = qkv_linear_out_weights[projection_key]
+                current_linear_out_weight = qkv_linear_out_weights[hf_name]
+                if current_linear_out_weight is ABSENT_PROJECTION:
+                    del converted_weights_dict[hf_name]
+                    continue
 
             merged_weight = self._merge_single_adapter_weight(
                 base_weight, alpha, dim, current_linear_in_weight, current_linear_out_weight
