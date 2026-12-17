@@ -699,6 +699,7 @@ def _llm_step_tp_rank(rank, world_size, store_path, source_path, pack_path, resu
             dist.destroy_process_group()
 
 
+@pytest.mark.skip(reason="Re-enable after Megatron-LM #10594 fixes packed-offset TP broadcast.")
 def test_llm_step_gives_every_tp_rank_the_same_padded_pack(tmp_path):
     """Every TP rank must get the same batch and attention metadata from llm_step.get_batch.
 
