@@ -58,11 +58,7 @@ class _TorchGroupedLinearFn(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx,
-        x: torch.Tensor,
-        offs: torch.Tensor,
-        use_main_grad: bool,
-        *weights: torch.Tensor,
+        ctx, x: torch.Tensor, offs: torch.Tensor, use_main_grad: bool, *weights: torch.Tensor
     ) -> torch.Tensor:
         gmm = _get_grouped_mm_fn()
         if gmm is None:

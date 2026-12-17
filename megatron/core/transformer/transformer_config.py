@@ -1168,6 +1168,15 @@ class TransformerConfig(ModelParallelConfig):
     graphs. Enabling the Transformer Engine operation fuser also enables this option.
     """
 
+    moe_use_torch_grouped_mm: bool = False
+    """Use PyTorch native ``torch._grouped_mm`` inside ``TEGroupedMLP`` for BF16/FP16 experts.
+
+    Avoids the blocking ``tokens_per_expert.tolist()`` host synchronization and TE's per-expert
+    GEMM loop fallback when ``moe_grouped_gemm=True``, ``moe_use_grouped_tensor=False``,
+    ``use_transformer_engine_op_fuser=False``, ``fp8=None``, ``fp4=None``,
+    ``add_bias_linear=False``, and ``expert_tensor_parallel_size=1``.
+    """
+
     moe_single_grouped_weight: bool = False
     """When using TE GroupedLinear for MoE experts, store expert weights as a single grouped
     parameter via Transformer Engine's `GroupedTensor`. Requires ``moe_grouped_gemm=True`` and

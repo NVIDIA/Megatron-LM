@@ -4,7 +4,6 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
-import os
 import warnings
 import weakref
 from collections.abc import Callable, Iterable
@@ -447,7 +446,7 @@ class TEGroupedMLP(MegatronModule):
 
         self._use_grouped_tensor = self.config.moe_use_grouped_tensor
         self._use_torch_grouped_mm = (
-            os.environ.get("MEGATRON_MOE_USE_TORCH_GROUPED_MM", "0") == "1"
+            self.config.moe_use_torch_grouped_mm
             and is_torch_grouped_mm_available()
             and not self._with_fused_impl
             and not self._use_grouped_tensor

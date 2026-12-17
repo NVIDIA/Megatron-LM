@@ -44,14 +44,7 @@ def test_accum_main_grad_contract():
     not (torch.cuda.is_available() and is_torch_grouped_mm_available()),
     reason="Requires CUDA and PyTorch native torch._grouped_mm",
 )
-@pytest.mark.parametrize(
-    "splits",
-    [
-        [16, 16, 16, 16],
-        [0, 1, 7, 0, 15, 0, 33, 0],
-        [0, 0, 0, 0],
-    ],
-)
+@pytest.mark.parametrize("splits", [[16, 16, 16, 16], [0, 1, 7, 0, 15, 0, 33, 0], [0, 0, 0, 0]])
 def test_torch_grouped_linear_fn_parity_cuda(splits):
     dev = torch.device("cuda")
     e_cnt, h_in, h_out = len(splits), 64, 128
