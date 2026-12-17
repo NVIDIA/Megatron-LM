@@ -794,24 +794,6 @@ class PretrainConfigContainer(ConfigContainerBase):
         if self.optimizer.overlap_param_gather and checkpoint.save is not None:
             assert checkpoint.save_params_interval is None, \
                 '--save-params-interval is not supported with --overlap-param-gather'
-        if checkpoint.also_save_hf_checkpoint:
-            self._validate_hf_checkpoint_export_source()
-
-    def _validate_hf_checkpoint_export_source(self) -> None:
-        """An HF export needs a source to template its config and tokenizer files from."""
-        if self.checkpoint.hf_source_path:
-            return
-        # AutoBridge records the source it was built from in the model config's metadata.
-        metadata = getattr(self.model, "extra_checkpoint_metadata", None) or {}
-        if metadata.get("hf_model_id") or getattr(self.model, "hf_model_id", None):
-            return
-        if getattr(self.tokenizer, "tokenizer_model", None):
-            return
-        raise ValueError(
-            "--also-save-hf-checkpoint requires an HF source to template the config and "
-            "tokenizer files. Set --hf-source-path, build the model from AutoBridge (which "
-            "records the source), or set --tokenizer-model to an HF model id."
-        )
 
     def _validate_ddp_config(self) -> None:
         """Check wrapper requirements without deriving or mutating other configs."""

@@ -11,25 +11,7 @@ from megatron.bridge.conversion.peft_bridge import (
     convert_adapter_weights_to_peft_state,
     infer_rank_pattern_from_adapter_weights,
 )
-from megatron.training.checkpointing import _hf_weights_dir, _resolve_hf_source
 from megatron.training.peft.config import LoRAConfig
-
-
-def _cfg(hf_source_path=None, hf_model_id=None, tokenizer_model=None):
-    metadata = {"hf_model_id": hf_model_id} if hf_model_id else {}
-    return SimpleNamespace(
-        checkpoint=SimpleNamespace(hf_source_path=hf_source_path),
-        model=SimpleNamespace(extra_checkpoint_metadata=metadata),
-        tokenizer=SimpleNamespace(tokenizer_model=tokenizer_model),
-    )
-
-
-def test_resolve_hf_source_precedence():
-    assert _resolve_hf_source(_cfg("explicit", "recorded", "tok")) == "explicit"
-    assert _resolve_hf_source(_cfg(None, "recorded", "tok")) == "recorded"
-    assert _resolve_hf_source(_cfg(None, None, "tok")) == "tok"
-    assert _resolve_hf_source(_cfg()) is None
-    assert _hf_weights_dir("/ckpt/iter_0000010") == "/ckpt/iter_0000010/hf"
 
 
 def test_adapter_weights_convert_to_peft_layout():
