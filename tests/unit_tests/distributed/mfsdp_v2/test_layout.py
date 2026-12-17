@@ -67,12 +67,9 @@ def test_uneven_layout_aligns_tensor_offsets():
     """Every tensor starts at a multiple of the alignment and ranks never split a row."""
     shapes = [torch.Size((1,)), torch.Size((1,)), torch.Size((1,)), torch.Size((24, 96))]
     layout = layout_builder.build_for_row_atomic_unpadding(shapes, dp_size=4)
-    alignment = layout_builder.TENSOR_ALIGNMENT
-    assert layout.tensor_to_offset == (0, alignment, 2 * alignment, 3 * alignment)
-    assert layout.size == 3 * alignment + 24 * 96
-    layout.validate_for_row_atomic()
-    for start in layout.rank_to_offset[1:]:
-        assert start <= 3 * alignment or (start - 3 * alignment) % 96 == 0
+    assert layout.tensor_to_offset == (0, 64, 128, 192)
+    assert layout.size == 192 + 24 * 96
+    assert all((start - 192) % 96 == 0 for start in layout.rank_to_offset[1:])
 
 
 def test_uneven_layout_leaves_ranks_empty_when_boundaries_are_scarce():

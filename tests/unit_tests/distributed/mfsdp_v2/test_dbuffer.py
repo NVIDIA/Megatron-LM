@@ -98,13 +98,7 @@ def test_compute_layout_fills_lcm_padding_gaps(distributed_setup):
         pytest.skip("LCM padding-gap layout test requires at least 5 ranks.")
 
     # P0-P4 are zero-based logical tensor names matching tensor indices.
-    shapes = [
-        torch.Size((2, 96)),  # P0
-        torch.Size((4, 64)),  # P1
-        torch.Size((4, 64)),  # P2
-        torch.Size((1, 32)),  # P3
-        torch.Size((1, 96)),  # P4
-    ]
+    shapes = [(2, 96), (4, 64), (4, 64), (1, 32), (1, 96)]
 
     mesh = init_device_mesh(distributed_setup.device.type, (5,))
     if mesh.get_coordinate() is None:
@@ -118,20 +112,19 @@ def test_compute_layout_fills_lcm_padding_gaps(distributed_setup):
         device=distributed_setup.device,
     )
     layout = buffer.layout
-    expected_local_shapes_by_rank = [
-        [(2, 96), (0, 64), (0, 64), (0, 32), (0, 96)],
-        [(0, 96), (3, 64), (0, 64), (0, 32), (0, 96)],
-        [(0, 96), (1, 64), (1, 64), (1, 32), (0, 96)],
-        [(0, 96), (0, 64), (3, 64), (0, 32), (0, 96)],
-        [(0, 96), (0, 64), (0, 64), (0, 32), (1, 96)],
+    expected_rows_by_rank = [
+        (2, 0, 0, 0, 0),
+        (0, 3, 0, 0, 0),
+        (0, 1, 1, 1, 0),
+        (0, 0, 3, 0, 0),
+        (0, 0, 0, 0, 1),
     ]
 
     assert layout.tensor_shapes == tuple(shapes)
     assert layout.tensor_to_offset == (0, 192, 512, 448, 768)
     assert layout.size == 960
-    expected_local_shapes = expected_local_shapes_by_rank[mesh.get_local_rank(0)]
-    for index, expected_shape in enumerate(expected_local_shapes):
-        assert buffer.get_tensor_view(index).shape == torch.Size(expected_shape)
+    for index, rows in enumerate(expected_rows_by_rank[mesh.get_local_rank(0)]):
+        assert buffer.get_tensor_view(index).shape == (rows, shapes[index][1])
         assert buffer.get_dtensor(index).shape == shapes[index]
     assert layout.has_equal_shard_sizes
     assert layout.dp_size == 5
@@ -1267,11 +1260,7 @@ def test_replicate_view_to_tensor_atomic_rejects_split_tensors(distributed_setup
         pytest.skip("DBuffer layout test requires at least 2 ranks.")
 
     mesh = init_device_mesh(distributed_setup.device.type, (distributed_setup.world_size,))
-    # Each rank owns two rows, so the first tensor necessarily spans ranks.
-    tensors = [
-        torch.ones((2 * mesh.size() - 1, 64), device=distributed_setup.device),
-        torch.ones((1, 64), device=distributed_setup.device),
-    ]
+    tensors = [torch.ones((mesh.size(), 64), device=distributed_setup.device)]
 
     replicated_buffer = DBuffer.distribute_tensors(tensors, mesh, [Replicate()])
     with pytest.raises(ValueError, match="incompatible"):
