@@ -47,9 +47,12 @@ def check_if_safe_class(
         return
 
     error_message = _get_error_message(tokenizer_class)
+    # Require a real bool True: config paths may pass strings such as "false" or "0",
+    # which are truthy and must not enable loading custom classes.
+    trusted = trust_remote_class is True
     if not isinstance(tokenizer_class, str):
         if tokenizer_class not in SAFE_CLASSES:
-            if not trust_remote_class:
+            if not trusted:
                 raise ValueError(error_message)
     else:
         assert tokenizer_class_path is not None
@@ -57,7 +60,7 @@ def check_if_safe_class(
             tokenizer_class == cls.__name__ and tokenizer_class_path == cls.__module__
             for cls in SAFE_CLASSES
         ):
-            if not trust_remote_class:
+            if not trusted:
                 raise ValueError(error_message)
 
 

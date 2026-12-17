@@ -873,6 +873,19 @@ def test_check_if_safe_class():
         check_if_safe_class("MegatronTokenizerText", tokenizer_class_path="evil.module")
 
 
+@pytest.mark.parametrize("value", ["false", "False", "0", "true", 1, "yes"])
+def test_non_bool_trust_remote_class_rejected(value):
+    # Only a real ``True`` may enable custom classes; truthy strings/ints must be rejected.
+    with pytest.raises(ValueError, match="CustomTokenizerClass"):
+        check_if_safe_class(CustomTokenizerClass, trust_remote_class=value)
+    with pytest.raises(ValueError, match="CustomTokenizerClass"):
+        check_if_safe_class(
+            "CustomTokenizerClass",
+            trust_remote_class=value,
+            tokenizer_class_path="nonexistent.module_should_not_import",
+        )
+
+
 def test_unsafe_class_requires_trust(tmp_path):
     tokenizer_path = str(tmp_path)
     metadata_path = str(tmp_path / "test_metadata.json")
