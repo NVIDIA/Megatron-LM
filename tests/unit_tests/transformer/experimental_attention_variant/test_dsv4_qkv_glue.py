@@ -18,8 +18,8 @@ the zero-copy row join equals torch.cat forward and backward; the norm into the 
 RMSNorm bit for bit, outputs and gradients); and chained TransformerLayers (TE RMSNorm input norm +
 DSv4HybridSelfAttention with the CSA2 core and its fused kernels: Full, Reindex, Reuse and SWA
 layers; TE linears, MXFP8 or BF16, FP32 main_grad accumulation) on packed input with padding rows
-and a document crossing the CP cuts, CP 1, 2 and 4, with and without mla_up_proj recompute,
-eagerly and captured in one CUDA graph (as with
+and a document crossing the CP cuts, CP 1, 2 and 4, with MCORE_DSV4_CP_HALO_ASYNC off and on,
+with and without mla_up_proj recompute, eagerly and captured in one CUDA graph (as with
 ``--cuda-graph-impl full_iteration``): outputs, indexer losses and all parameter gradients,
 main_grads and input gradients match the default path bit for bit, while the position builds and
 the halo concatenations go away as intended. Run with 2 ranks per node (CP2; CP4 cases need 4).
@@ -216,12 +216,16 @@ _RATIOS = (1, 1, 1, 0)
 
 # (MCORE_DSV4_CP_SHARED_ROPE_POSITIONS, MCORE_DSV4_CP_HALO_KV_BUFFER)
 _NEW = {"off": (False, False), "pos": (True, False), "buf": (False, True), "both": (True, True)}
+# (MCORE_DSV4_CP_HALO_ASYNC,)
+_HALO = {"plain": (False,), "async": (True,)}
 
 
-def _set(monkeypatch, new):
+def _set(monkeypatch, new, halo):
     positions, buffer = _NEW[new]
+    (halo_async,) = _HALO[halo]
     monkeypatch.setattr(attention, "_CP_SHARED_ROPE_POSITIONS", positions)
     monkeypatch.setattr(attention, "_CP_HALO_KV_BUFFER", buffer)
+    monkeypatch.setattr(cp_utils, "HALO_ASYNC", halo_async)
 
 
 def _require_kernels():
@@ -418,7 +422,7 @@ def _stack_case(monkeypatch, groups, *, mxfp8, recompute):
 def _unstable(reference, again):
     """Gradients that differ between two runs with the switches fixed, plus, with the Triton
     indexer loss, the indexer's K projection and norm: its relaxed atomics add their dK in any
-    order, so two runs can also match by chance (as test_csa2)."""
+    order, so two runs can also match by chance (as test_csa2 and test_dsv4_cp_halo_async)."""
     unstable = {key for key, grad in reference[1].items() if not bytes_equal(grad, again[1][key])}
     if not csa2_indexer._CUDNN_INDEXER_LOSS:
         unstable |= {k for k in reference[1] if "indexer.linear_wk" in k or "indexer.k_norm" in k}
@@ -458,23 +462,24 @@ def _assert_counts(name, counts, cp_size, recompute):
     )
 
 
-def _off_vs_on(monkeypatch, groups, *, mxfp8, recompute, news=tuple(_NEW)):
+def _off_vs_on(monkeypatch, groups, *, mxfp8, recompute, halos, news=tuple(_NEW)):
     run = _stack_case(monkeypatch, groups, mxfp8=mxfp8, recompute=recompute)
     cp_size = groups.cp.size()
     results = {}
     joins = {}
-    for new in news:
-        _set(monkeypatch, new)
-        results[new] = run()
-        if new == "off":
-            results["off again"] = run()
-        joins[new] = results[new][2]
-    reference = results["off"]
-    again = results.pop("off again")
+    for halo in halos:
+        for new in news:
+            _set(monkeypatch, new, halo)
+            results[(new, halo)] = run()
+            if new == "off" and halo == halos[0]:
+                results[("off again", halo)] = run()
+            joins[(new, halo)] = results[(new, halo)][2]
+    reference = results[("off", halos[0])]
+    again = results.pop(("off again", halos[0]))
     unstable = _unstable(reference, again)
     print(f"gradients not reproducible with the switches fixed: {sorted(unstable)}")
-    for new, result in results.items():
-        _assert_same(new, result, reference, unstable)
+    for (new, halo), result in results.items():
+        _assert_same(f"{new}/{halo}", result, reference, unstable)
         _assert_counts(new, result[2], cp_size, recompute)
     return joins
 
@@ -485,21 +490,24 @@ def _off_vs_on(monkeypatch, groups, *, mxfp8, recompute, news=tuple(_NEW)):
     ids=["cp2-mxfp8", "cp2-bf16", "cp4-mxfp8", "cp2-bf16-recompute", "cp1-mxfp8"],
 )
 def test_qkv_glue_bit_identical(monkeypatch, cp_size, mxfp8, recompute):
-    """Chained V4.1 layers, every combination of the two switches."""
+    """Chained V4.1 layers, every combination of the two switches with MCORE_DSV4_CP_HALO_ASYNC
+    off and on."""
     _require_kernels()
     if Utils.world_size < cp_size:
         pytest.skip(f"requires {cp_size} ranks")
     Utils.initialize_model_parallel(1, 1, context_parallel_size=cp_size)
     try:
         groups = ProcessGroupCollection.use_mpu_process_groups()
-        joins = _off_vs_on(monkeypatch, groups, mxfp8=mxfp8, recompute=recompute)
-        for new, counts in joins.items():
+        halos = ("plain", "async") if cp_size > 1 else ("plain",)
+        joins = _off_vs_on(monkeypatch, groups, mxfp8=mxfp8, recompute=recompute, halos=halos)
+        for (new, halo), counts in joins.items():
             buffer = _NEW[new][1] and cp_size > 1
             # One norm into the buffer and one zero-copy join per layer (the recompute
             # checkpoint runs the KV projection again in backward), or none.
             expected = len(_RATIOS) if buffer else 0
             assert counts.get("apply", 0) == expected * (3 if recompute and buffer else 2), (
                 new,
+                halo,
                 counts,
             )
     finally:
@@ -508,9 +516,9 @@ def test_qkv_glue_bit_identical(monkeypatch, cp_size, mxfp8, recompute):
 
 @pytest.mark.parametrize("cp_size", [1, 2, 4])
 def test_qkv_glue_captures_in_one_cuda_graph(monkeypatch, cp_size):
-    """With both switches on, the stack's forward and backward capture in one CUDA graph (as with
-    ``--cuda-graph-impl full_iteration``) and its replays reproduce the eager run with everything
-    off, bit for bit."""
+    """With both switches on, with MCORE_DSV4_CP_HALO_ASYNC on and off, the stack's forward and
+    backward capture in one CUDA graph (as with ``--cuda-graph-impl full_iteration``) and its
+    replays reproduce the eager run with everything off, bit for bit."""
     _require_kernels()
     if Utils.world_size < cp_size:
         pytest.skip(f"requires {cp_size} ranks")
@@ -518,41 +526,42 @@ def test_qkv_glue_captures_in_one_cuda_graph(monkeypatch, cp_size):
     try:
         groups = ProcessGroupCollection.use_mpu_process_groups()
         run = _stack_case(monkeypatch, groups, mxfp8=True, recompute=False)
-        _set(monkeypatch, "off")
+        _set(monkeypatch, "off", "plain")
         reference, again = run(), run()
         # Every collective runs before the first assertion, so that a rank that fails cannot
         # leave the others waiting in a SendRecv.
         checks = []
-        _set(monkeypatch, "both")
-        checks.append(("both eager", run()))
-        torch.distributed.barrier()
-        torch.cuda.synchronize()
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        graph = torch.cuda.CUDAGraph()
-        # Thread-local capture mode, as the full-iteration graph uses: NCCL's watchdog thread
-        # queries events while the halo SendRecvs are captured.
-        with (
-            torch.cuda.stream(stream),
-            torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"),
-        ):
-            captured = run(sync=False)
-        torch.cuda.current_stream().wait_stream(stream)
-        torch.cuda.synchronize()
-        checks.append(("both capture counts", captured[2]))
-        for index in range(2):
-            graph.replay()
+        for halo in ("async", "plain"):
+            _set(monkeypatch, "both", halo)
+            checks.append((f"both/{halo} eager", run()))
+            torch.distributed.barrier()
             torch.cuda.synchronize()
-            checks.append(
-                (
-                    f"both replay {index}",
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            graph = torch.cuda.CUDAGraph()
+            # Thread-local capture mode, as the full-iteration graph uses: NCCL's watchdog thread
+            # queries events while the halo SendRecvs are captured.
+            with (
+                torch.cuda.stream(stream),
+                torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"),
+            ):
+                captured = run(sync=False)
+            torch.cuda.current_stream().wait_stream(stream)
+            torch.cuda.synchronize()
+            checks.append((f"both/{halo} capture counts", captured[2]))
+            for index in range(2):
+                graph.replay()
+                torch.cuda.synchronize()
+                checks.append(
                     (
-                        [t.clone() for t in captured[0]],
-                        {k: g.clone() for k, g in captured[1].items()},
-                    ),
+                        f"both/{halo} replay {index}",
+                        (
+                            [t.clone() for t in captured[0]],
+                            {k: g.clone() for k, g in captured[1].items()},
+                        ),
+                    )
                 )
-            )
-        del graph, captured
+            del graph, captured
         unstable = _unstable(reference, again)
         for name, result in checks:
             if name.endswith("capture counts"):
@@ -612,7 +621,7 @@ def test_halo_kv_buffer_publishes_the_norm_weight_under_ddp(monkeypatch):
 
         # Consistent parameters, then one warm-up forward (compilation, caches) on the default path.
         ddp.start_param_sync(force_sync=True)
-        _set(monkeypatch, "off")
+        _set(monkeypatch, "off", "plain")
         forward()
         snapshots = [
             (bucket_group, bucket, bucket.param_data.detach().clone())
@@ -635,7 +644,7 @@ def test_halo_kv_buffer_publishes_the_norm_weight_under_ddp(monkeypatch):
 
         outputs, buffer_norms = {}, {}
         for variant in ("off", "buf", "unpublished"):
-            _set(monkeypatch, "off" if variant == "off" else "buf")
+            _set(monkeypatch, "off" if variant == "off" else "buf", "plain")
             if variant == "unpublished":
                 monkeypatch.setattr(attention, "ensure_params_ready", lambda params: None)
             simulated_step()

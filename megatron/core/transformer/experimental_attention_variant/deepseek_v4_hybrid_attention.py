@@ -705,11 +705,14 @@ class DSv4HybridAttention(Attention):
 
         boundary_hidden = None
         if use_thd_cp:
+            # With MCORE_DSV4_CP_HALO_ASYNC this is a PendingCPBoundary: the QKV projection
+            # joins the exchange where it first reads the rows, after the Q projections.
             boundary_hidden = cp_utils.exchange_cp_boundary_hidden(
                 hidden_states,
                 self._dsv4_compress_ratio,
                 self.config.csa_window_size,
                 self.pg_collection.cp,
+                async_op=cp_utils.HALO_ASYNC,
                 **({"recv": halo_head} if halo_head is not None else {}),
             )
 
@@ -727,6 +730,9 @@ class DSv4HybridAttention(Attention):
             boundary_hidden=boundary_hidden,
             **({"csa2_state": csa2_state} if _CP_SHARED_ROPE_POSITIONS else {}),
         )
+        if isinstance(boundary_hidden, cp_utils.PendingCPBoundary):
+            # Already joined by the KV projection; the compressor must read the same tensor.
+            boundary_hidden = boundary_hidden.wait()
         if use_thd_cp:
             query, key, value, q_compressed, kv_compressed, boundary_kv = qkv
         else:
@@ -1157,6 +1163,9 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
         kv_compressed = hidden_states
         k_pos_emb = None
         boundary_kv_compressed = boundary_hidden
+        # MCORE_DSV4_CP_HALO_ASYNC: the boundary exchange is still in flight. join_boundary
+        # waits for it and squeezes the rows as below, at its first reader.
+        boundary_pending = isinstance(boundary_hidden, cp_utils.PendingCPBoundary)
 
         if packed_seq_params is not None:
             # If sequence packing, TE expect [t, h, d] shaped qkv input.
@@ -1164,8 +1173,13 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             # So we need to reshape qkv from [t, 1, h, d] to [t, h, d].
             q_compressed = q_compressed.squeeze(1)
             kv_compressed = kv_compressed.squeeze(1)
-            if boundary_kv_compressed is not None:
+            if boundary_kv_compressed is not None and not boundary_pending:
                 boundary_kv_compressed = boundary_kv_compressed.squeeze(1)
+
+        def join_boundary(pending):
+            """Join the boundary exchange; shape the rows like the tensor branch above."""
+            boundary = pending.wait()
+            return boundary.squeeze(1) if packed_seq_params is not None else boundary
 
         # =========================================
         # Apply norm
@@ -1204,6 +1218,9 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
 
             boundary_rows = 0
             if boundary_kv_compressed is not None:
+                if isinstance(boundary_kv_compressed, cp_utils.PendingCPBoundary):
+                    # The Q projections above overlapped the exchange.
+                    boundary_kv_compressed = join_boundary(boundary_kv_compressed)
                 boundary_rows = boundary_kv_compressed.shape[0]
                 if _CP_HALO_KV_BUFFER and _rows_adjacent(boundary_kv_compressed, kv_compressed):
                     # The input norm wrote the hidden rows right behind the received rows
@@ -1372,6 +1389,10 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             return query, key, value, boundary_kv
 
         if self.recompute_up_proj:
+            if boundary_pending:
+                # The checkpoint saves tensor arguments: join before it. q_down_proj and
+                # q_layernorm still overlap the exchange.
+                boundary_kv_compressed = join_boundary(boundary_kv_compressed)
             quantization = self.config.fp8 or self.config.fp4
             self.qkv_up_checkpoint = tensor_parallel.CheckpointWithoutOutput(fp8=quantization)
             if boundary_kv_compressed is None:
