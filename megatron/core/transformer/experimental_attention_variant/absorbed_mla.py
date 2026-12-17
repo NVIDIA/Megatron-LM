@@ -48,7 +48,7 @@ from megatron.core.transformer.mla_qk_norm_config import QKNormConfigResolver
 from megatron.core.transformer.module import estimate_layer_flops
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module, name_kwarg_if_accepted
 from megatron.core.transformer.transformer_config import MLATransformerConfig
-from megatron.core.utils import deprecate_inference_params, get_pg_size
+from megatron.core.utils import deprecate_inference_params, ensure_params_ready, get_pg_size
 
 try:
     from megatron.core.fusions.fused_mla_yarn_rope_apply import (
@@ -764,6 +764,9 @@ class AbsorbedMLASelfAttention(Attention):
         expected_rows = self.num_attention_heads_per_partition * (
             self.config.qk_head_dim + self.config.v_head_dim
         )
+        # Read the weight directly, ahead of linear_kv_up_proj's own forward pre-hook, so
+        # finish its param all-gather (overlap_param_gather) first.
+        ensure_params_ready((self.linear_kv_up_proj.weight,))
         assert self.linear_kv_up_proj.weight.size(0) == expected_rows
         assert self.linear_kv_up_proj.weight.size(1) == self.config.kv_lora_rank
         kv_up_weight = self.linear_kv_up_proj.weight.view(

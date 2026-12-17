@@ -65,6 +65,42 @@ def test_flashinfer_mxfp8_active_row_policy(token_capacity, use_bounded_rows, ex
     )
 
 
+@pytest.mark.parametrize(("offset", "padding_expert"), [(0, 2), (2, 0)])
+def test_clamped_routing_preserves_fp32_and_masks_padding(monkeypatch, offset, padding_expert):
+    adapter = flashinfer_mxfp8_module
+    hidden = torch.ones(1, 128, dtype=torch.bfloat16)
+    weight = SimpleNamespace(
+        data=torch.empty(2, 128, 128), logical_cols=128, logical_rows=128, padded_cols=128
+    )
+    out = torch.zeros_like(hidden)
+    limit = torch.full((2,), 0.5)
+
+    def launch(x, scale, routing, fc1, fc2, **kwargs):
+        ids, probs = routing
+        torch.testing.assert_close(ids, torch.tensor([[1, padding_expert]], dtype=torch.int32))
+        torch.testing.assert_close(probs, torch.tensor([[0.123456, 0.0]]), rtol=0, atol=0)
+        assert kwargs["activation_clamp_limit"] is limit
+        assert kwargs["local_expert_offset"] == offset
+        return hidden
+
+    monkeypatch.setattr(adapter, "quantize_routed_mxfp8_input", lambda x, cols: (x, None))
+    monkeypatch.setattr(adapter, "flashinfer_routed_mxfp8_moe_prequantized", launch)
+    actual = adapter.flashinfer_routed_mxfp8_moe(
+        hidden,
+        torch.tensor([[1, -1]]),
+        torch.tensor([[0.123456, 1.0]]),
+        weight,
+        weight,
+        num_experts=4,
+        local_expert_offset=offset,
+        activation_type=12,
+        activation_clamp_limit=limit,
+        out=out,
+    )
+    assert actual is out
+    torch.testing.assert_close(out, hidden)
+
+
 def test_prepare_cutlass_mxfp8_weights_reuses_existing_swizzled_scale_bytes(monkeypatch):
     monkeypatch.setattr(flashinfer_mxfp8_module, "HAVE_FLASHINFER_CUTLASS_MXFP8", True)
     experts, rows, cols = 2, 128, 128
@@ -178,7 +214,7 @@ def _make_bounded_mxfp8_config(**overrides):
         num_layers=1,
         hidden_size=128,
         num_attention_heads=4,
-        num_moe_experts=2,
+        num_moe_experts=4,
         moe_ffn_hidden_size=128,
         moe_grouped_gemm=True,
         moe_router_dtype="fp32",
@@ -258,6 +294,8 @@ def test_flashinfer_clamped_relu2_config_accepts_supported_precisions(fp8, laten
     # MXFP8 alignment applies to the latent expert width, not model hidden size;
     # BF16 does not require either expert dimension to be divisible by 128.
     config = _make_bounded_mxfp8_config(
+        tensor_model_parallel_size=2,
+        sequence_parallel=True,
         hidden_size=192 if latent else 128,
         moe_latent_size=(128 if fp8 else 192) if latent else None,
         moe_ffn_hidden_size=192 if latent and not fp8 else 128,
@@ -278,9 +316,15 @@ def test_flashinfer_clamped_relu2_config_accepts_supported_precisions(fp8, laten
         ),
         ({"inference_flashinfer_mxfp8_token_capacity": 1024}, "unclamped routed backend"),
         ({"batch_invariant_mode": True}, "does not support batch_invariant_mode"),
+        (
+            {"inference_flashinfer_backend": "cutlass", "activation_func_tanh_clamp_scale": None},
+            "requires inference-optimized FlashInfer MXFP8",
+        ),
         ({"add_bias_linear": True}, "requires add_bias_linear=False"),
         ({"activation_func_tanh_clamp_scale": float("nan")}, "finite clamp scale"),
         ({"activation_func_tanh_clamp_scale": float("inf")}, "finite clamp scale"),
+        ({"num_moe_experts": 2, "moe_router_topk": 1}, "inference-flashinfer-backend cutlass"),
+        ({"num_moe_experts": 4, "moe_router_topk": 4}, "inference-flashinfer-backend cutlass"),
         ({"hidden_size": 192}, "dimensions divisible by 128"),
         ({"moe_latent_size": 192}, "dimensions divisible by 128"),
         ({"moe_ffn_hidden_size": 192}, "dimensions divisible by 128"),
@@ -295,7 +339,25 @@ def test_flashinfer_clamped_relu2_rejects_unsupported_options(overrides, message
         _make_bounded_mxfp8_config(**kwargs)
 
 
-def test_flashinfer_clamp_limit_remains_fp32_after_module_conversion():
+def test_flashinfer_auto_selects_cutlass_for_two_experts():
+    config = _make_bounded_mxfp8_config(
+        num_moe_experts=2,
+        moe_router_topk=1,
+        moe_router_pre_softmax=True,
+        inference_flashinfer_backend="auto",
+        inference_flashinfer_mxfp8_token_capacity=None,
+        activation_func_tanh_clamp_scale=16.0,
+    )
+    assert config.inference_flashinfer_backend == "cutlass"
+
+
+@pytest.mark.parametrize(
+    ("mxfp8", "backend", "expected_shape"),
+    [(False, "trtllm", (1,)), (True, "trtllm", (2,)), (True, "cutlass", (1,))],
+)
+def test_flashinfer_clamp_limit_remains_fp32_after_module_conversion(
+    mxfp8, backend, expected_shape
+):
     from megatron.core.inference.moe import InferenceGroupedGemmBackend
     from megatron.core.transformer.moe.experts import InferenceGroupedMLP
 
@@ -303,14 +365,17 @@ def test_flashinfer_clamp_limit_remains_fp32_after_module_conversion():
     module.inference_grouped_gemm_backend = InferenceGroupedGemmBackend.FLASHINFER
     module._activation_clamp_scale = 16.0
     module._flashinfer_clamp_limit = None
+    module._uses_mxfp8_weights = mxfp8
+    module.config = SimpleNamespace(inference_flashinfer_backend=backend)
+    module.num_local_experts = 2
     module.bfloat16()
     InferenceGroupedMLP._build_flashinfer_clamp_limit(module, torch.device("cpu"))
     limit = module._flashinfer_clamp_limit
     module.bfloat16()
     assert module._flashinfer_clamp_limit is limit
     assert limit.dtype == torch.float32
-    assert limit.shape == (1,)
-    assert limit.item() == 16.0
+    assert limit.shape == expected_shape
+    assert torch.all(limit == 16.0)
     assert "_flashinfer_clamp_limit" not in module.state_dict()
 
 
