@@ -28,7 +28,6 @@ from typing import Tuple
 import torch
 
 from megatron.bridge.conversion.param_mapping import QKVGMapping
-from megatron.bridge.conversion.utils import remove_non_pickleables
 
 
 def _geometry(config) -> Tuple[int, int, int, int]:
@@ -84,28 +83,6 @@ class BeamQKVGateMapping(QKVGMapping):
             )
         return self._tp_mapping.hf_to_megatron(merged, megatron_module)
 
-    def megatron_to_hf(
-        self, megatron_weights: torch.Tensor | None, megatron_module: torch.nn.Module | None
-    ) -> dict[str, torch.Tensor]:
-        """Gather the fused weight and split Beam's four attention projections."""
-        if megatron_weights is not None:
-            megatron_weights = self.maybe_dequantize(megatron_weights)
-
-        config = None
-        if megatron_module is not None:
-            config = remove_non_pickleables(self._get_config(megatron_module), max_depth=3)
-        config = self.broadcast_obj_from_pp_rank(config, "beam_qkvg_config")
-
-        packed_dict = self._tp_mapping.megatron_to_hf(megatron_weights, megatron_module)
-        if not packed_dict:
-            return {}
-        packed = next(iter(packed_dict.values()))
-        if packed.ndim == 1:
-            raise NotImplementedError("BeamQKVGateMapping handles weights only.")
-        q, k, v, g = split_qkv_gate_weights(config, packed)
-        return {
-            self.hf_param["q"]: q,
-            self.hf_param["k"]: k,
-            self.hf_param["v"]: v,
-            self.hf_param["g"]: g,
-        }
+    def split_output_rows(self, rows, config, *, tp_size):
+        """Beam has a full-width gate, with one row per query feature."""
+        return dict(zip(self.hf_param.values(), split_qkv_gate_weights(config, rows), strict=True))
