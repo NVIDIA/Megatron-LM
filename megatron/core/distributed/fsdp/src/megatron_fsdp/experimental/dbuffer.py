@@ -630,17 +630,18 @@ class DBuffer:
             dist.reduce_scatter_tensor(
                 output=out.local_buffer, input=self.local_buffer, op=reduce_op, group=group
             )
-        elif symmetric:
-            symmetric_reduce_scatter(
-                self.local_buffer,
-                out.local_buffer,
-                out.offset - self.offset,
-                group,
-                barrier_channel(self.mesh, axis),
-            )
         else:
-            chunks = self._peer_chunks(self, placements, axis)
-            dist.reduce_scatter(out.local_buffer, chunks, op=reduce_op, group=group)
+            if symmetric:
+                symmetric_reduce_scatter(
+                    self.local_buffer,
+                    out.local_buffer,
+                    out.offset - self.offset,
+                    group,
+                    barrier_channel(self.mesh, axis),
+                )
+            else:
+                chunks = self._peer_chunks(self, placements, axis)
+                dist.reduce_scatter(out.local_buffer, chunks, op=reduce_op, group=group)
 
         if scale_after:
             out.local_buffer.div_(self.mesh.size(axis))
