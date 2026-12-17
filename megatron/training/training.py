@@ -171,6 +171,7 @@ from megatron.training.logging.packed_sequence_stats import (
     consume_packed_sequence_stats_in_iteration,
     update_packed_sequence_stats,
 )
+from megatron.training.next_batch_prefetch import get_next_batch_prefetcher
 from megatron.training.utils import is_gtp_remat_active, is_hybrid_model
 
 # Local.
@@ -3331,6 +3332,10 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
                                      (iteration + 1) % args.save_wgrads_interval == 0)
     save_dgrads_in_this_iteration = (args.save_dgrads_interval is not None and
                                      (iteration + 1) % args.save_dgrads_interval == 0)
+    # MCORE_FULL_CG_PREFETCH_BATCH: the first pass of this step reads the microbatches prefetched
+    # while the previous step's graph replayed, and prefetches the next step's during its own.
+    batch_prefetcher = get_next_batch_prefetcher(args, forward_backward_func, data_iterator)
+    prefetch_data_iterator = data_iterator
     while rerun_state_machine.should_run_forward_backward(data_iterator):
         # Set grad to zero.
         for model_chunk in model:
@@ -3385,13 +3390,21 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
                 for optim_instance in mxfp8_overlap_optimizers:
                     optim_instance._copy_main_params_to_param_buffer()
 
+        step_data_iterator, packed_batch = data_iterator, None
+        if batch_prefetcher is not None:
+            step_data_iterator, packed_batch = batch_prefetcher.take(
+                data_iterator, get_num_microbatches()
+            )
         if getattr(config, "sequence_packing_scheduler", None) is not None:
+            if packed_batch is None:
+                packed_batch = wrap_data_iterator(step_data_iterator, config, get_num_microbatches())
             (
                 data_iterator,
                 scheduled_num_microbatches,
                 total_real_tokens_in_batch,
                 seqlen_squared_sum_in_batch,
-            ) = wrap_data_iterator(data_iterator, config, get_num_microbatches())
+            ) = packed_batch
+            step_data_iterator = data_iterator
             set_seqlen_stats_in_iteration(
                 total_real_tokens_in_batch,
                 seqlen_squared_sum_in_batch,
@@ -3411,10 +3424,14 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
             span_cm("megatron.train.iteration.forward_backward", tracer=_otel_step_tracer, num_microbatches=scheduled_num_microbatches)
             if _otel_sg_enabled('forward_backward') and _otel_step_tracer is not None else nullcontext()
         )
+        if batch_prefetcher is not None:
+            forward_backward_func.after_training_launch = functools.partial(
+                batch_prefetcher.prefetch, prefetch_data_iterator, get_num_microbatches(), config
+            )
         with grad_context, _fb_cm:
             losses_reduced = forward_backward_func(
                 forward_step_func=forward_step_func,
-                data_iterator=data_iterator,
+                data_iterator=step_data_iterator,
                 model=model,
                 num_microbatches=scheduled_num_microbatches,
                 seq_length=args.seq_length,
@@ -3426,6 +3443,10 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
                 p2p_communicator=p2p_communicator,
                 pg_collection=pg_collection,
             )
+        if batch_prefetcher is not None:
+            forward_backward_func.after_training_launch = None
+            # A rerun of this step reads its microbatches again through data_iterator.
+            batch_prefetcher = None
         if save_activations_in_this_iteration:
             save_activations(iteration + 1)
             disable_activation_logging()

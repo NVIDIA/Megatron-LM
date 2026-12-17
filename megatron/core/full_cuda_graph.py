@@ -154,6 +154,12 @@ class FullCudaGraphWrapper:
         self.static_loader = StaticBufferLoader()
         self.cuda_graph_warmup_steps = cuda_graph_warmup_steps
         self.use_single_mempool = use_single_mempool
+        # Optional callable, run after each training call has launched the graph replay (or run
+        # an eager warmup step) and before the deferred validations, which may wait for the
+        # device: the host is then free while the GPU executes the tail of the replay. The
+        # training loop sets it for one call (MCORE_FULL_CG_PREFETCH_BATCH prefetches the next
+        # step's batch there).
+        self.after_training_launch = None
 
     def data_read(self, data_iterator, model, training, num_microbatches):
         """Read all microbatch inputs from Dataloader and copy to static buffers."""
@@ -268,6 +274,8 @@ class FullCudaGraphWrapper:
             FullCudaGraphWrapper.result[training_str] = self.forward_backward_func(*args, **kwargs)
         else:
             FullCudaGraphWrapper.cuda_graph[training_str].replay()
+        if training and self.after_training_launch is not None:
+            self.after_training_launch()
         self.next_iter(training_str)
         # Validate before returning to the training loop's rerun/update decision.
         get_rerun_state_machine().run_deferred_validations(training_str)
