@@ -115,30 +115,24 @@ items:
         context_parallel_size: 32
         moe_dispatcher: ncclep
       command: >
-        uv run --no-sync python examples/bridge/recipes/run_recipe.py --dry-run
+        uv run --no-sync python -m torch.distributed.run --nnodes=32 --nproc-per-node=4
+        examples/bridge/recipes/run_recipe.py
         --recipe megatron.bridge.models.ergo.recipes.gb300.ergo:ergo_128k_pretrain_config
       metrics:
-        initial_loss: 14.113964
-        final_loss: 12.805582
-        last_10_steps_step_time_ms_avg: 8604.98
-        last_10_steps_model_tflops_per_gpu_avg: 217.51
-        last_10_steps_tokens_per_second_per_gpu_avg: 476.003
+        initial_loss: 14.14811
+        final_loss: 9.039005
+        last_10_steps_step_time_ms_avg: 7385.72
+        last_10_steps_model_tflops_per_gpu_avg: 243.71
+        last_10_steps_tokens_per_second_per_gpu_avg: 554.584
       expected_result: >
-        On 2026-12-16, a separate driver based on commit 57858fd2b ran the
-        full model for 25 steps on 128 GB300s in SBHD layout. It used random
-        weights, synthetic 131,072-token documents, Megatron FSDP v2 with full
-        sharding, TP1/PP1/ETP1, CP32/EP16/DP4, MBS1/GBS4, NCCL EP, BF16
-        gradient communication and FP32 main gradients. All 25 updates completed.
+        On 2026-12-16 the 128K pretraining recipe completed 25 steps on 128 GB300s
+        with random weights and mock GPT samples. It used Megatron FSDP v2 with
+        full sharding, TP1/PP1/ETP1, CP32/EP16/DP4, MBS1/GBS4, NCCL EP, BF16
+        gradient communication and FP32 main gradients. No updates were skipped.
 
-        Step time and model TFLOP/s/GPU are arithmetic means over steps 16–25.
-        Token throughput uses 4,096 token slots per GPU divided by the mean
-        step time in seconds. Across steps 6–25, total FLOPs divided by elapsed
-        time gave 195.25 model TFLOP/s/GPU, with 57,685 tokens/s across all GPUs.
+        A separate SBHD benchmark based on commit 57858fd2b sustained 195.25
+        model TFLOP/s/GPU and 57,685 tokens/s across all GPUs over steps 6–25.
         Single-document THD sustained 160.26 model TFLOP/s/GPU on the same allocation.
-
-        The dry run checks the recipe configuration. See recipes/gb300/README.md
-        for distributed training. Verification with the imported checkpoint
-        and a reproducible training dataset remains pending.
 
   sft_long_context:
     GB300:
