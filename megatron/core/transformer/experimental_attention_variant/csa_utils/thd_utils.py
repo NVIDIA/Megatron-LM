@@ -234,13 +234,16 @@ def restore_rows_(tensor: Tensor, rows: Tensor, saved: Tensor | None) -> Tensor:
     return tensor
 
 
-def zero_padding_rows_(invalid: Tensor, *tensors: Tensor) -> tuple[Tensor, ...]:
+def zero_padding_rows_(
+    invalid: Tensor | None, *tensors: Tensor, rows: tuple[Tensor, Tensor] | None = None
+) -> tuple[Tensor, ...]:
     """In-place counterpart of ``masked_fill(invalid, 0)`` over dim 0 for contiguous tensors.
 
     Zeroes the padding rows of each tensor and, through a gradient hook, the same rows of
-    each tensor's gradient, as masked_fill's backward does.
+    each tensor's gradient, as masked_fill's backward does. ``rows``, the
+    :func:`padding_rows` of ``invalid`` built earlier, replaces ``invalid``.
     """
-    rows, keep = padding_rows(invalid)
+    rows, keep = padding_rows(invalid) if rows is None else rows
 
     def zero_grad_rows(grad):
         """Zero the padding rows of an incoming gradient."""

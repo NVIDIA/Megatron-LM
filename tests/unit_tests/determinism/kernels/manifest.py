@@ -1047,7 +1047,16 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         kind="triton",
         notes="CPU owner-gradient and packed-capacity contracts, plus window/sink teacher GPU parity "
-        "and bit-exact replay. Full FlashMLA attention and shared-K atomic gradients remain "
+        "and bit-exact replay. The opt-in MCORE_CSA2_REUSE_INDICES (each index source's compact "
+        "attention indices, backward lengths and padding-row list built once and shared by its "
+        "consumers; one THD padding-row list per forward) and MCORE_CSA2_SHARED_KV (one "
+        "[local; global] KV buffer per KV source instead of a concatenation per attention call) "
+        "launch no new kernel; test_csa2 runs Full/Reindex/SWA/Reuse stacks with the real "
+        "kernels (CP 1 and 2, and captured in one CUDA graph) with each switch on and off "
+        "and checks that every FlashMLA forward and cuDNN backward receives bit-identical inputs "
+        "and, in cuDNN's deterministic mode, that outputs, losses, selections and gradients are "
+        "bit-identical, with fewer compactify and device-assert launches. "
+        "Full FlashMLA attention and shared-K atomic gradients remain "
         "unqualified for deterministic mode; this draft rejects that mode. test_component_nvtx "
         "covers the opt-in component NVTX ranges on the compressor, indexer and attention paths; "
         "test_csa_packed_kernels checks that THD layouts are bit-identical with the opt-in device "
@@ -1084,9 +1093,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "in padding rows; lists with unused, duplicate or no entries, capacity overflow; 4-, 2- "
         "and 1-byte words; non-contiguous gradients) and replays them under contention and "
         "from a CUDA graph; test_csa_packed_kernels runs both attention Functions with them "
-        "against masked_fill; test_csa2 runs the CSA2 stacks (CP 1 and 2, captured in one CUDA "
-        "graph) with the switch off and on: kernel inputs, outputs, losses, selections and "
-        "gradients match bit for bit.",
+        "against masked_fill; test_csa2 runs the CSA2 stacks (CP 1 and 2, MCORE_CSA2_REUSE_"
+        "INDICES and MCORE_CSA2_SHARED_KV off and on, captured in one CUDA graph) with the "
+        "switch off and on: kernel inputs, outputs, losses, selections and gradients match bit "
+        "for bit.",
     ),
     KernelEntry(
         name="csa_teacher_lse",
@@ -1116,8 +1126,12 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "numerical CP parity is covered by test_dsv4_packed_cp.py. The opt-in device metadata "
         "checks (MCORE_CSA2_DEVICE_CHECKS) only validate; parity is in test_csa_packed_kernels, "
         "which also compares the packed attention autograd Function with in-place padding-row "
-        "zeroing (MCORE_CSA2_SPARSE_PAD_ZERO) against masked_fill bit for bit. With "
-        "MCORE_CSA2_FUSED_PAD_MASK, both attention Functions save, zero and restore the "
+        "zeroing (MCORE_CSA2_SPARSE_PAD_ZERO) against masked_fill bit for bit. The shared-index "
+        "path (SparseIndexMetadata) and the shared-KV Function (CSASharedKVSparseAttnFunc) of "
+        "MCORE_CSA2_REUSE_INDICES / MCORE_CSA2_SHARED_KV are compared with the default Function "
+        "bit for bit in test_csa2, with FP64 stand-in kernels on the CPU and through "
+        "CSA2 stacks with the real kernels; it also checks that cuDNN compactify is idempotent. "
+        "With MCORE_CSA2_FUSED_PAD_MASK, both attention Functions save, zero and restore the "
         "backward's padding rows with the csa_padding_rows kernels; test_csa_packed_kernels "
         "compares them with masked_fill bit for bit.",
     ),

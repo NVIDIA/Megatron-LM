@@ -12,6 +12,7 @@ K gradients still reach the owning Full layer.
 import warnings
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
+from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor
@@ -50,6 +51,9 @@ from .thd_utils import (
     zero_backward_padding_rows_,
     zero_rows_,
 )
+
+if TYPE_CHECKING:
+    from .packed_sparse_attention import SparseIndexMetadata
 
 try:
     import triton
@@ -1166,7 +1170,12 @@ class _CSA2IndexerSparseAttn(torch.autograd.Function):
 
     Keep the producer's local/global KV tensors, not a concatenated KV allocation
     per consumer. The same shared global storage is reused by every layer and
-    concatenated only while a forward or backward kernel is running.
+    concatenated only while a forward or backward kernel is running. With
+    ``kv_buffer`` (MCORE_CSA2_SHARED_KV), the kernels read a buffer whose tail
+    already holds ``global_kv``, and forward and backward copy only ``local`` into
+    its head (see packed_sparse_attention.CSASharedKVSparseAttnFunc). With
+    ``index_metadata`` (MCORE_CSA2_REUSE_INDICES), the backward's indices, lengths
+    and padding-row list are shared with the index source's other consumers.
     """
 
     @staticmethod
@@ -1191,10 +1200,24 @@ class _CSA2IndexerSparseAttn(torch.autograd.Function):
         options,
         query_shape,
         out_rope=None,
+        kv_buffer=None,
+        index_metadata=None,
     ):
         """Evaluate sparse attention and its detached teacher objective."""
         width, mode, block_size, scale, coefficient = options
-        kv = torch.cat((local, global_kv))
+        if kv_buffer is None:
+            kv = torch.cat((local, global_kv))
+        else:
+            if kv_buffer.shape != (
+                local.shape[0] + global_kv.shape[0],
+                *global_kv.shape[1:],
+            ) or not (kv_buffer.dtype == local.dtype == global_kv.dtype):
+                raise ValueError(
+                    "The shared KV buffer must hold the local rows, then the global rows, "
+                    "in their dtype"
+                )
+            kv = kv_buffer
+            kv[: local.shape[0]].copy_(local)
         out, lse, _ = fused_sparse_attention._csa_fwd_flash_mla(
             q, kv, indices, scale, attn_sink=sink, topk_length=topk_length
         )
@@ -1242,21 +1265,30 @@ class _CSA2IndexerSparseAttn(torch.autograd.Function):
             else:
                 loss, gradients = _precompute_indexer_loss(*loss_args, full_lse=sparse)
         if topk_length is not None:
-            indices = indices.clamp_min(0)
-            topk_length = topk_length.clone()
-            if q_padding_mask is not None:
-                topk_length.masked_fill_(q_padding_mask, 1)
+            if index_metadata is None:
+                indices = indices.clamp_min(0)
+                topk_length = topk_length.clone()
+                if q_padding_mask is not None:
+                    topk_length.masked_fill_(q_padding_mask, 1)
+            else:
+                indices = index_metadata.backward_indices(indices)
+                topk_length = index_metadata.backward_length()
         ctx.pad_rows = None
         if q_padding_mask is not None:
             if SPARSE_PAD_ZERO and out.is_contiguous():
                 # Touch only the padding rows; backward reuses their indices.
-                ctx.pad_rows = padding_rows(q_padding_mask)
+                ctx.pad_rows = (
+                    padding_rows(q_padding_mask)
+                    if index_metadata is None
+                    else index_metadata.pad_rows()
+                )
                 zero_rows_(out, *ctx.pad_rows)
             else:
                 out.masked_fill_(q_padding_mask[:, None, None], 0)
         if out_rope is not None:
             out_rope.apply_(out)
         ctx.out_rope = out_rope
+        ctx.kv_buffer = kv_buffer
         ctx.num_forward_inputs = len(ctx.needs_input_grad)
         ctx.save_for_backward(
             q, local, global_kv, sink, indices, topk_length, q_padding_mask, out, lse, *gradients
@@ -1273,7 +1305,12 @@ class _CSA2IndexerSparseAttn(torch.autograd.Function):
         )
         dq = dlocal = dglobal = dsink = None
         if grad_out is not None:
-            kv = torch.cat((local, global_kv))
+            if ctx.kv_buffer is None:
+                kv = torch.cat((local, global_kv))
+            else:
+                # Other consumers have written their local KV into the head since forward.
+                kv = ctx.kv_buffer
+                kv[: local.shape[0]].copy_(local)
             restore = ()
             restore_fused = None
             if q_padding_mask is not None:
@@ -1313,7 +1350,7 @@ class _CSA2IndexerSparseAttn(torch.autograd.Function):
             if grad_loss is None
             else tuple(g * grad_loss for g in (diq, dik, dw))
         )
-        return (dq, dlocal, dglobal, dsink, *gradients, *([None] * 12))[: ctx.num_forward_inputs]
+        return (dq, dlocal, dglobal, dsink, *gradients, *([None] * 14))[: ctx.num_forward_inputs]
 
 
 def fused_csa2_indexer_sparse_attn(
@@ -1334,6 +1371,8 @@ def fused_csa2_indexer_sparse_attn(
     attention_topk_length: Tensor | None = None,
     q_padding_mask: Tensor | None = None,
     out_rope: OutputRopeParams | None = None,
+    kv_buffer: Tensor | None = None,
+    index_metadata: "SparseIndexMetadata | None" = None,
 ) -> tuple[Tensor, Tensor]:
     """Keep V4 attention layout; pack the detached teacher only for the loss work.
 
@@ -1341,6 +1380,11 @@ def fused_csa2_indexer_sparse_attn(
     allocation for the following projection, especially at SBHD batch > 1.
     THD sparse loss reuses the main attention LSE and can omit ``window_indices``
     when final ``attention_indices`` have already been built.
+
+    ``kv_buffer`` (THD only, MCORE_CSA2_SHARED_KV) holds ``[local rows; global rows]``
+    with the global rows already written. ``index_metadata`` (MCORE_CSA2_REUSE_INDICES,
+    a packed_sparse_attention.SparseIndexMetadata) supplies the compact attention
+    indices, lengths and padding mask in place of the three arguments.
     """
     if window_indices is None and (
         inputs.thd_layout is None or not sparse_loss or attention_indices is None
@@ -1380,6 +1424,12 @@ def fused_csa2_indexer_sparse_attn(
         ids = torch.empty((iq.shape[0], 0), dtype=torch.int32, device=q.device)
         width, mode, block_size = max_keys, 0, 1
     divisor = inputs.loss_divisor(calculate_per_token_loss)
+    if index_metadata is not None:
+        attention_indices = index_metadata.indices
+        attention_topk_length = index_metadata.topk_length
+        q_padding_mask = index_metadata.q_padding_mask
+    if kv_buffer is not None and inputs.thd_layout is None:
+        raise ValueError("The shared KV buffer requires THD input")
     if attention_indices is None:
         attention_indices = torch.cat(
             (window, torch.where(topk >= 0, topk + local.shape[0], -1)), -1
@@ -1417,6 +1467,8 @@ def fused_csa2_indexer_sparse_attn(
         (width, mode, block_size, softmax_scale, loss_coeff),
         (seq_len, batch) if inputs.thd_layout is None else None,
         out_rope,
+        kv_buffer,
+        index_metadata,
     )
     if inputs.thd_layout is None:
         output = output.reshape(seq_len, batch, -1)

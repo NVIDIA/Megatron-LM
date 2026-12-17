@@ -284,6 +284,7 @@ def test_zero_padding_rows_hooks_match_default(monkeypatch):
     through the kernel, the same bits as the default path (forward and backward)."""
     seeded()
     invalid = _invalid("mixed")
+    rows = _rows(monkeypatch, invalid, False)
     q = _values(invalid, (4, 64), torch.bfloat16)
     k = _values(invalid, (1, 512), torch.bfloat16)
     upstream = {
@@ -292,7 +293,7 @@ def test_zero_padding_rows_hooks_match_default(monkeypatch):
     }
 
     def run(q, k):
-        return thd_utils.zero_padding_rows_(invalid, q * 2, k * 2)
+        return thd_utils.zero_padding_rows_(None, q * 2, k * 2, rows=rows)
 
     launches = []
     zero = kernels.zero_rows_

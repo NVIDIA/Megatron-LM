@@ -40,6 +40,7 @@ from megatron.core.transformer.experimental_attention_variant.csa_utils import (
 )
 from megatron.core.transformer.experimental_attention_variant.csa_utils import (
     fused_sparse_attention,
+    packed_layout,
     packed_sparse_attention,
     thd_utils,
 )
@@ -1611,6 +1612,323 @@ def test_mxfp8_selection_heads(monkeypatch, native):
     assert csa2_candidates.mxfp8_selection_heads(64) == 64
 
 
+# ---- MCORE_CSA2_REUSE_INDICES and MCORE_CSA2_SHARED_KV against the default path ---------------
+#
+# Both switches (csa2.REUSE_INDICES, csa2.SHARED_KV, set by monkeypatching in each test) only change
+# where the attention kernels' inputs come from, never their values:
+#
+# * MCORE_CSA2_REUSE_INDICES gives every consumer of an index source the source's compact indices
+#   and what the attention Functions derive from them (packed_sparse_attention.SparseIndexMetadata),
+#   so Reuse layers skip a second cuDNN compaction and the padding-row list with its device
+#   assert; forward() builds the packed layout's padding-row list once per CSA2State.
+# * MCORE_CSA2_SHARED_KV gives the consumers of one shared global KV a buffer whose tail holds it;
+#   each attention forward and backward copies its local KV into the head instead of
+#   concatenating local and global KV.
+#
+# Checked: cuDNN compactify is idempotent (the compaction the Reuse layers skip returned its
+# input); SparseIndexMetadata derives what the Functions derived per call; the packed Functions
+# with FP64 stand-in kernels (CPU) give the same outputs and gradients through two consumers of
+# one buffer; and CSA2 stacks with the real kernels on packed input (Full, Reindex, SWA and Reuse
+# layers, two KV sources; CP 1, CP 2 and captured in one CUDA graph) hand every FlashMLA forward
+# and cuDNN backward call bit-identical inputs and, with cuDNN's deterministic backward, give
+# bit-identical outputs, losses, selections and gradients, with fewer compactify and assert
+# launches.
+
+# (MCORE_CSA2_REUSE_INDICES, MCORE_CSA2_SHARED_KV)
+SWITCHES = {
+    "off": (False, False),
+    "indices": (True, False),
+    "kv": (False, True),
+    "both": (True, True),
+}
+
+
+def _set_switches(monkeypatch, name):
+    reuse_indices, shared_kv = SWITCHES[name]
+    monkeypatch.setattr(csa2, "REUSE_INDICES", reuse_indices)
+    monkeypatch.setattr(csa2, "SHARED_KV", shared_kv)
+
+
+def _require_compactify():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("cuDNN compactify needs an SM90+ GPU")
+    pytest.importorskip("cudnn")
+    try:
+        fused_sparse_attention._ensure_dsa_namespace()
+    except ImportError as error:
+        pytest.skip(str(error))
+
+
+# ---- the compaction the Reuse layers skip -------------------------------------------------------
+
+
+@pytest.mark.parametrize("width", [64, 640, 1088])
+def test_cudnn_compactify_is_idempotent(width):
+    """Compacting compact indices again returns them and their lengths unchanged, bit for bit:
+    the packed wrapper's second compaction of a source's indices was a no-op."""
+    _require_compactify()
+    seeded()
+    rows = 4096
+    indices = torch.randint(0, 1 << 20, (rows, width), device="cuda", dtype=torch.int32)
+    holes = torch.rand(rows, width, device="cuda") < 0.4
+    indices = indices.masked_fill(holes, -1)
+    indices[::7] = -1  # padding rows: nothing valid
+    indices[1::11] = torch.arange(width, device="cuda", dtype=torch.int32)  # everything valid
+    once, lengths = fused_sparse_attention._compact_flat_topk_idxs(indices)
+    twice, lengths_twice = fused_sparse_attention._compact_flat_topk_idxs(once)
+    assert bytes_equal(twice, once) and bytes_equal(lengths_twice, lengths)
+    # The first compaction moved the holes: the test would notice a non-idempotent kernel.
+    assert not bytes_equal(once, indices)
+    assert bool((once[lengths == 0] == -1).all())
+
+
+def test_cudnn_compactify_is_idempotent_on_packed_attention_indices():
+    """The same on the indices CSA2 lowers for packed attention (window, then selected keys)."""
+    _require_compactify()
+    seeded()
+    cu = torch.tensor([0, 1000, 1000, 3000, 4096], device="cuda", dtype=torch.int32)
+    real = torch.tensor([0, 990, 990, 2971, 4000], device="cuda", dtype=torch.int32)
+    compressed = torch.tensor([0, 500, 500, 1500, 2048], device="cuda", dtype=torch.int32)
+    topk = torch.randint(-1, 600, (4096, 512), device="cuda", dtype=torch.int64)
+    indices, _, _, _ = packed_layout.build_attention_indices(
+        cu,
+        0,
+        4096,
+        0,
+        128,
+        2,
+        512,
+        compressed_topk=topk,
+        cu_seqlens_compressed=compressed,
+        seq_to_rank_row=torch.arange(2048, device="cuda"),
+        compressed_rows=2048,
+        cu_seqlens_unpadded=real,
+        output_alignment=64,
+    )
+    once, lengths = fused_sparse_attention._compact_flat_topk_idxs(indices)
+    twice, lengths_twice = fused_sparse_attention._compact_flat_topk_idxs(once)
+    assert bytes_equal(twice, once) and bytes_equal(lengths_twice, lengths)
+    assert bool((lengths > 0).any()) and bool((lengths == 0).any())
+
+
+# ---- SparseIndexMetadata ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("width", [40, 64])
+@pytest.mark.parametrize("padding", [False, True])
+def test_index_metadata_matches_per_call_derivation(device, width, padding):
+    """What SparseIndexMetadata derives once equals what each Function derived per call, and a
+    second request returns the same tensors instead of new ones."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    seeded()
+    rows = 300
+    indices = torch.randint(0, 5000, (rows, width), device=device, dtype=torch.int32)
+    lengths = torch.randint(0, width + 1, (rows,), device=device, dtype=torch.int32)
+    mask = None
+    if padding:
+        mask = torch.rand(rows, device=device) < 0.1
+        lengths = lengths.masked_fill(mask, 0)
+    indices = indices.masked_fill(
+        torch.arange(width, device=device)[None, :] >= lengths[:, None], -1
+    )
+    metadata = packed_sparse_attention.SparseIndexMetadata(indices, lengths, mask)
+    for alignment in (64, 128):
+        padded = torch.nn.functional.pad(indices, (0, -width % alignment), value=-1)
+        forward = metadata.forward_indices(alignment)
+        assert bytes_equal(forward, padded)
+        assert metadata.forward_indices(alignment) is forward
+        assert (forward is indices) == (width % alignment == 0)
+        backward = metadata.backward_indices(forward)
+        assert bytes_equal(backward, padded.clamp_min(0))
+        assert metadata.backward_indices(forward) is backward
+    length = lengths.clone()
+    if mask is not None:
+        length.masked_fill_(mask, 1)
+    assert bytes_equal(metadata.backward_length(), length)
+    assert metadata.backward_length() is metadata.backward_length()
+    if padding:
+        rows_once = metadata.pad_rows()
+        assert all(bytes_equal(a, b) for a, b in zip(rows_once, thd_utils.padding_rows(mask)))
+        assert metadata.pad_rows() is rows_once
+
+
+# ---- packed Functions with FP64 stand-in kernels -----------------------------------------------
+
+
+def _reference_attention(q, kv, indices, scale, sink, topk_length):
+    """Sparse attention over each row's valid index prefix, with sink, in the inputs' dtype."""
+    width = indices.shape[-1]
+    valid = (indices >= 0) & (torch.arange(width)[None, :] < topk_length[:, None])
+    keys = kv[indices.long().clamp_min(0)]
+    scores = torch.einsum("thd,tkd->thk", q, keys) * scale
+    scores = scores.masked_fill(~valid[:, None, :], float("-inf"))
+    sinks = sink.to(scores.dtype)[None, :, None].expand(q.shape[0], -1, 1)
+    lse = torch.logsumexp(torch.cat((scores, sinks), -1), -1)
+    out = torch.einsum("thk,tkd->thd", torch.exp(scores - lse[..., None]), keys)
+    return out, lse
+
+
+def _stand_in_kernels(monkeypatch, calls):
+    """FP64 reference kernels for FlashMLA's forward and cuDNN's backward on the CPU, recording
+    the inputs MCore hands them."""
+
+    def forward(q, kv, indices, scale, *, attn_sink, topk_length=None, indexer_topk=0, **_):
+        calls.append(("fwd", [t.clone() for t in (q, kv, indices, topk_length)]))
+        out, lse = _reference_attention(
+            q.double(), kv.double(), indices, scale, attn_sink, topk_length
+        )
+        return out.to(q.dtype), lse.float(), None
+
+    def backward(q, kv, out, d_out, lse, sink, indices, softmax_scale, topk_length):
+        calls.append(("bwd", [t.clone() for t in (q, kv, out, d_out, lse, indices, topk_length)]))
+        # Autograd runs Function.backward with gradients disabled.
+        with torch.enable_grad():
+            leaves = [t.detach().double().requires_grad_() for t in (q, kv, sink)]
+            result, _ = _reference_attention(
+                leaves[0], leaves[1], indices, softmax_scale, leaves[2], topk_length
+            )
+            dq, dkv, dsink = torch.autograd.grad(result, leaves, d_out.double())
+        return dq.to(q.dtype), dkv.to(kv.dtype), dsink.float()
+
+    monkeypatch.setattr(packed_sparse_attention, "_csa_fwd_flash_mla", forward)
+    monkeypatch.setattr(packed_sparse_attention, "_csa_sparse_attention_backward", backward)
+    monkeypatch.setattr(packed_sparse_attention, "_ensure_dsa_namespace", lambda: None)
+    monkeypatch.setattr(packed_sparse_attention, "get_flash_mla_topk_alignment", lambda: 8)
+
+
+def _two_consumer_inputs(rows=24, halo=3, global_rows=10, heads=2, dim=8, window=4, topk=6):
+    """Two layers' query/local KV, one shared global KV and compact indices with padding rows."""
+    generator = torch.Generator().manual_seed(7)
+
+    def randn(*shape):
+        return torch.randn(*shape, generator=generator).bfloat16()
+
+    local_rows = halo + rows
+    position = torch.arange(rows)[:, None]
+    window_ids = halo + position - torch.arange(window)[None, :]
+    selected = torch.randint(-1, global_rows, (rows, topk), generator=generator)
+    indices = torch.cat((window_ids, torch.where(selected >= 0, selected + local_rows, -1)), -1)
+    padding = torch.zeros(rows, dtype=torch.bool)
+    padding[[5, 17, 23]] = True
+    indices = indices.masked_fill(padding[:, None], -1).int()
+    indices, lengths = fused_sparse_attention._compact_flat_topk_idxs(indices)
+    return dict(
+        queries=[randn(rows, heads, dim) for _ in range(2)],
+        locals=[randn(local_rows, dim) for _ in range(2)],
+        global_kv=randn(global_rows, dim),
+        sink=torch.randn(heads, generator=generator),
+        indices=indices,
+        lengths=lengths,
+        padding=padding,
+    )
+
+
+def _run_two_consumers(monkeypatch, inputs, reuse_indices, shared_kv):
+    calls = []
+    _stand_in_kernels(monkeypatch, calls)
+    queries = [q.clone().requires_grad_() for q in inputs["queries"]]
+    locals_ = [kv.clone().requires_grad_() for kv in inputs["locals"]]
+    global_kv = inputs["global_kv"].clone().requires_grad_()
+    sink = inputs["sink"].clone().requires_grad_()
+    metadata = None
+    if reuse_indices:
+        metadata = packed_sparse_attention.SparseIndexMetadata(
+            inputs["indices"], inputs["lengths"], inputs["padding"]
+        )
+    buffer = None
+    if shared_kv:
+        buffer = global_kv.new_empty((locals_[0].shape[0] + global_kv.shape[0], global_kv.shape[1]))
+        buffer[locals_[0].shape[0] :].copy_(global_kv.detach())
+    outputs = []
+    for q, local in zip(queries, locals_):
+        kv = parts = shared = None
+        if buffer is None:
+            kv = torch.cat((local, global_kv))
+            parts = (local[:0], local, global_kv)
+        else:
+            shared = (buffer, local, global_kv)
+        outputs.append(
+            packed_sparse_attention.csa_sparse_attn(
+                q,
+                kv,
+                sink,
+                inputs["indices"],
+                0.25,
+                topk_length=inputs["lengths"],
+                kv_reconstruction_parts=parts,
+                q_padding_mask=inputs["padding"],
+                index_metadata=metadata,
+                shared_kv=shared,
+            )
+        )
+    # The second consumer's backward runs first and leaves its KV in the shared buffer's head.
+    sum((y.float() * (i + 1)).square().sum() for i, y in enumerate(outputs)).backward()
+    grads = [t.grad for t in (*queries, *locals_, global_kv, sink)]
+    return [y.detach() for y in outputs], grads, calls
+
+
+@pytest.mark.parametrize("switches", ["indices", "kv", "both"])
+def test_packed_function_shared_inputs_match_default(monkeypatch, switches):
+    """Two consumers of one global KV and one index source: the same kernel inputs, outputs
+    and gradients (q, both local KVs, the accumulated global KV and the sink) as the default."""
+    monkeypatch.setattr(packed_sparse_attention, "SPARSE_PAD_ZERO", True)
+    inputs = _two_consumer_inputs()
+    reference = _run_two_consumers(monkeypatch, inputs, False, False)
+    result = _run_two_consumers(monkeypatch, inputs, *SWITCHES[switches])
+    for got, want in zip(result[0], reference[0]):
+        assert bytes_equal(got, want)
+    for index, (got, want) in enumerate(zip(result[1], reference[1])):
+        assert got is not None and bytes_equal(got, want), f"gradient {index}"
+    assert [kind for kind, _ in result[2]] == [kind for kind, _ in reference[2]]
+    for (kind, got), (_, want) in zip(result[2], reference[2]):
+        assert all(bytes_equal(a, b) for a, b in zip(got, want)), kind
+    assert bool(reference[1][4].abs().sum() > 0), "degenerate test: no global KV gradient"
+
+
+def test_shared_kv_buffer_only_in_the_kv_source_state():
+    """CSA2State.shared_kv_buffer copies the global KV into the tail once per KV source and local
+    row count, and gives no buffer in a state the KV source did not run in (a state restored at a
+    graph or recompute boundary is not shared by later layers) or for a mismatched local KV."""
+    state = CSA2State()
+    state.global_kv_flat = torch.randn(6, 4)
+    state.kv_source_layer = 3
+    local = torch.randn(5, 4)
+    assert state.shared_kv_buffer(local) is None  # restored: the owner did not run here
+    state.fused_kv_owner = 3
+    buffer = state.shared_kv_buffer(local)
+    assert buffer.shape == (11, 4) and bytes_equal(buffer[5:], state.global_kv_flat)
+    assert state.shared_kv_buffer(torch.randn(5, 4)) is buffer
+    assert state.shared_kv_buffer(torch.randn(7, 4)).shape == (13, 4)
+    for other in (torch.randn(5, 3), torch.randn(5, 4).double(), torch.randn(5, 1, 4)):
+        assert state.shared_kv_buffer(other) is None
+    state.global_kv_flat, state.kv_source_layer = torch.randn(2, 4), 7  # the next KV source
+    assert state.shared_kv_buffer(local) is None
+    state.fused_kv_owner = 7
+    replaced = state.shared_kv_buffer(local)
+    assert replaced.shape == (7, 4) and bytes_equal(replaced[5:], state.global_kv_flat)
+
+
+def test_shared_kv_function_rejects_mismatched_buffer():
+    q = torch.zeros(4, 2, 8, dtype=torch.bfloat16)
+    local = torch.zeros(5, 8, dtype=torch.bfloat16)
+    global_kv = torch.zeros(3, 8, dtype=torch.bfloat16)
+    indices = torch.zeros(4, 8, dtype=torch.int32)
+    lengths = torch.ones(4, dtype=torch.int32)
+    for buffer in (torch.zeros(7, 8, dtype=torch.bfloat16), torch.zeros(8, 8)):
+        with pytest.raises(ValueError, match="shared KV buffer"):
+            packed_sparse_attention.csa_sparse_attn(
+                q,
+                None,
+                torch.zeros(2),
+                indices,
+                1.0,
+                topk_length=lengths,
+                shared_kv=(buffer, local, global_kv),
+            )
+
+
 # ---- CSA2 stacks with the real kernels ----------------------------------------------------------
 
 
@@ -1862,6 +2180,59 @@ def _stack_case(monkeypatch, *, ratio, precision, candidates, cudnn_loss, output
     return run
 
 
+def _stack_off_vs_on(monkeypatch, *, output_rope, cudnn_loss, **case):
+    """Run the stack with each switch setting and compare with the default (section comment)."""
+    run = _stack_case(monkeypatch, output_rope=output_rope, cudnn_loss=cudnn_loss, **case)
+    results = {}
+    for name in ("off", "off again", "indices", "kv", "both"):
+        _set_switches(monkeypatch, name.split()[0])
+        results[name] = run()
+    reference = results["off"]
+    for selected in reference[0][len(_RATIOS) + len(_INDEX_SOURCES) :]:
+        assert bool((selected >= 0).any()), "degenerate test: nothing selected"
+    # Gradients that unordered atomics outside the attention kernels change run to run with the
+    # switches fixed get a tolerance: the Triton indexer loss adds the shared indexer dK with
+    # relaxed atomics, which feed the K projection and norm weights. The kernel inputs recorded
+    # below are bit-identical either way.
+    unstable = {
+        name
+        for name, grad in reference[1].items()
+        if not bytes_equal(grad, results["off again"][1][name])
+        or (not cudnn_loss and ("indexer.linear_wk" in name or "indexer.k_norm" in name))
+    }
+    print(f"gradients not reproducible with the switches fixed: {sorted(unstable)}")
+    _assert_same_gradients(results, reference, unstable)
+    # Reuse layers skip their compaction and padding-row list, SWA layers the attention
+    # wrapper's second compaction.
+    reuse_layers = sum(1 for i, r in enumerate(_RATIOS) if r and i not in _INDEX_SOURCES)
+    swa_layers = _RATIOS.count(0)
+    for name in ("indices", "kv", "both"):
+        forward, grads, recorded, compactify, asserts = results[name]
+        assert len(forward) == len(reference[0])
+        for index, (got, want) in enumerate(zip(forward, reference[0])):
+            assert bytes_equal(got, want), f"{name}: forward tensor {index}"
+        assert [c[0] for c in recorded] == [c[0] for c in reference[2]], name
+        for index, (got, want) in enumerate(zip(recorded, reference[2])):
+            for position, (a, b) in enumerate(zip(got[2], want[2])):
+                same = (a is None and b is None) or bytes_equal(a, b)
+                assert same, f"{name}: kernel call {index} ({got[0]}) input {position}"
+        if SWITCHES[name][0]:
+            assert compactify == reference[3] - reuse_layers - swa_layers, name
+            # The layout's list is built once instead of per layer (twice per layer without
+            # output RoPE: query/key and output), and Reuse layers build no attention list.
+            per_layer = 1 if output_rope else 2
+            assert asserts == reference[4] - (len(_RATIOS) * per_layer - 1) - reuse_layers, name
+        else:
+            assert (compactify, asserts) == (reference[3], reference[4]), name
+        if SWITCHES[name][1]:
+            # Every consumer of one KV source reads the same buffer (one forward call per layer).
+            forward_calls = [c for c in recorded if c[0] == "fwd"]
+            assert len(forward_calls) == len(_RATIOS)
+            for first, last in zip(_KV_SOURCES, _KV_SOURCES[1:] + [len(_RATIOS)]):
+                pointers = {forward_calls[i][1] for i in range(first, last) if _RATIOS[i]}
+                assert len(pointers) == 1, (name, first, pointers)
+
+
 def _assert_same_gradients(results, reference, unstable):
     """Every result's gradients equal the reference's: bit for bit, or within the tolerance of
     the unordered atomics for the ``unstable`` ones."""
@@ -1876,6 +2247,81 @@ def _assert_same_gradients(results, reference, unstable):
                 assert bytes_equal(grads[key], want), f"{name}: gradient {key}"
 
 
+@pytest.mark.parametrize(
+    "ratio,precision,candidates,cudnn_loss,output_rope",
+    [
+        (2, "mxfp8", False, True, True),  # measured r2 Full layers: compact Top-K, cuDNN loss
+        (1, "mxfp8", True, True, True),  # measured r1 candidate source and Reindex layers
+        (2, "mxfp8", True, False, False),  # Triton loss, no output RoPE
+        (1, "bf16", False, False, False),
+    ],
+    ids=["r2-mxfp8-cudnn-rope", "r1-mxfp8-reindex-cudnn-rope", "r2-reindex-triton", "r1-bf16"],
+)
+def test_thd_stack_bit_identical(
+    monkeypatch, ratio, precision, candidates, cudnn_loss, output_rope
+):
+    """CompressedSparseAttention2 end to end on packed input with the real kernels."""
+    _stack_off_vs_on(
+        monkeypatch,
+        ratio=ratio,
+        precision=precision,
+        candidates=candidates,
+        cudnn_loss=cudnn_loss,
+        output_rope=output_rope,
+    )
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_thd_cp2_stack_bit_identical(monkeypatch, ratio):
+    """The same through the CP path (left KV halo, all-gathered shared K) on two ranks."""
+    if Utils.world_size < 2:
+        pytest.skip("requires 2 ranks")
+    Utils.initialize_model_parallel(1, 1, context_parallel_size=2)
+    try:
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        _stack_off_vs_on(
+            monkeypatch,
+            ratio=ratio,
+            precision="mxfp8",
+            candidates=ratio == 1,
+            cudnn_loss=True,
+            output_rope=True,
+            cp=groups,
+        )
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def test_thd_stack_with_both_switches_captures_in_one_cuda_graph(monkeypatch):
+    """With both switches, the whole stack's forward and backward capture in one CUDA graph, as
+    with ``--cuda-graph-impl full_iteration`` (no host synchronization, no data-dependent shapes),
+    and its replays reproduce the eager run: the cached indices, padding-row lists and KV buffer
+    are built and reused inside the graph."""
+    run = _stack_case(
+        monkeypatch, ratio=1, precision="mxfp8", candidates=True, cudnn_loss=True, output_rope=True
+    )
+    # A device scale: the indexer-loss backward would copy a host scale inside the capture.
+    monkeypatch.setattr(
+        DSAIndexerLossAutoScaler, "main_loss_backward_scale", torch.tensor(1.0, device="cuda")
+    )
+    _set_switches(monkeypatch, "both")
+    eager, eager_again = run(), run()
+    unstable = {name for name, g in eager[1].items() if not bytes_equal(g, eager_again[1][name])}
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+        captured = run(sync=False)
+    torch.cuda.current_stream().wait_stream(stream)
+    for _ in range(2):
+        graph.replay()
+        torch.cuda.synchronize()
+        for index, (got, want) in enumerate(zip(captured[0], eager[0])):
+            assert bytes_equal(got, want), f"replay: forward tensor {index}"
+        _assert_same_gradients({"replay": captured}, eager, unstable)
+    assert captured[3:] == eager[3:], "the capture launches the same compactify and asserts"
+
+
 # ---- MCORE_CSA2_FUSED_PAD_MASK against the default path -----------------------------------------
 #
 # The switch (thd_utils.FUSED_PAD_MASK, imported by name into csa2, packed_sparse_attention and
@@ -1883,12 +2329,12 @@ def _assert_same_gradients(results, reference, unstable):
 # launch each (megatron.core.ops.attention.csa.padding_rows): the padding-row lists, the zeroing
 # of query/key, of the attention output and of the backward's q/dO/LSE with its save and restore,
 # the gradient hooks, and the masked copies of x, qr and the CP boundary KV. It also skips the
-# masked copies of x and qr in SWA and Reuse layers, which never read them. The stack above
-# (Full, Reindex, SWA, Reuse; CP 1 and 2), eager and captured in one CUDA graph, must hand every
-# FlashMLA forward and cuDNN backward call bit-identical inputs and give bit-identical outputs,
-# losses, selections and gradients, with the same compactify and assert counts. The kernels
-# themselves are compared with the ATen ops in
-# tests/unit_tests/determinism/kernels/test_csa_padding_rows.py.
+# masked copies of x and qr in SWA and Reuse layers, which never read them. The stacks above
+# (Full, Reindex, SWA, Reuse; CP 1 and 2) with MCORE_CSA2_REUSE_INDICES and MCORE_CSA2_SHARED_KV
+# off and on, eager and captured in one CUDA graph, must hand every FlashMLA forward and cuDNN
+# backward call bit-identical inputs and give bit-identical outputs, losses, selections and
+# gradients, with the same compactify and assert counts. The kernels themselves are compared
+# with the ATen ops in tests/unit_tests/determinism/kernels/test_csa_padding_rows.py.
 
 
 def _set_fused(monkeypatch, on):
@@ -1909,10 +2355,11 @@ def _count_masked_copies(monkeypatch):
     return counts
 
 
-def _stack_fused_off_vs_on(monkeypatch, *, output_rope, cudnn_loss, cp=None, **case):
-    """Run the stack with FUSED_PAD_MASK off and on and compare the on runs with the off run bit
-    for bit."""
+def _stack_fused_off_vs_on(monkeypatch, *, switches, output_rope, cudnn_loss, cp=None, **case):
+    """Run the stack with FUSED_PAD_MASK off and on (the other switches as ``switches``) and
+    compare the on runs with the off run bit for bit."""
     run = _stack_case(monkeypatch, output_rope=output_rope, cudnn_loss=cudnn_loss, cp=cp, **case)
+    _set_switches(monkeypatch, switches)
     copies = _count_masked_copies(monkeypatch)
     results = {}
     for name in ("off", "off again", "on", "on again"):
@@ -1946,6 +2393,7 @@ def _stack_fused_off_vs_on(monkeypatch, *, output_rope, cudnn_loss, cp=None, **c
         assert masked == 2 * len(_INDEX_SOURCES) + (len(_RATIOS) if cp is not None else 0), name
 
 
+@pytest.mark.parametrize("switches", ["off", "indices", "both"])
 @pytest.mark.parametrize(
     "ratio,precision,candidates,cudnn_loss,output_rope",
     [
@@ -1957,11 +2405,12 @@ def _stack_fused_off_vs_on(monkeypatch, *, output_rope, cudnn_loss, cp=None, **c
     ids=["r2-mxfp8-cudnn-rope", "r1-mxfp8-reindex-cudnn-rope", "r2-reindex-triton", "r1-bf16"],
 )
 def test_thd_stack_fused_pad_mask_bit_identical(
-    monkeypatch, ratio, precision, candidates, cudnn_loss, output_rope
+    monkeypatch, ratio, precision, candidates, cudnn_loss, output_rope, switches
 ):
     """The CSA2 stack on packed input with padding rows, FUSED_PAD_MASK off vs on."""
     _stack_fused_off_vs_on(
         monkeypatch,
+        switches=switches,
         ratio=ratio,
         precision=precision,
         candidates=candidates,
@@ -1970,8 +2419,9 @@ def test_thd_stack_fused_pad_mask_bit_identical(
     )
 
 
+@pytest.mark.parametrize("switches", ["off", "both"])
 @pytest.mark.parametrize("ratio", [1, 2])
-def test_thd_cp2_stack_fused_pad_mask_bit_identical(monkeypatch, ratio):
+def test_thd_cp2_stack_fused_pad_mask_bit_identical(monkeypatch, ratio, switches):
     """The same through the CP path on two ranks: masked boundary KV halos (all padding on the
     first rank), a sequence crossing the CP cut, all-gathered shared K."""
     if Utils.world_size < 2:
@@ -1981,6 +2431,7 @@ def test_thd_cp2_stack_fused_pad_mask_bit_identical(monkeypatch, ratio):
         groups = ProcessGroupCollection.use_mpu_process_groups()
         _stack_fused_off_vs_on(
             monkeypatch,
+            switches=switches,
             ratio=ratio,
             precision="mxfp8",
             candidates=ratio == 1,
@@ -1992,7 +2443,8 @@ def test_thd_cp2_stack_fused_pad_mask_bit_identical(monkeypatch, ratio):
         Utils.destroy_model_parallel()
 
 
-def test_thd_stack_fused_pad_mask_captures_in_one_cuda_graph(monkeypatch):
+@pytest.mark.parametrize("switches", ["off", "both"])
+def test_thd_stack_fused_pad_mask_captures_in_one_cuda_graph(monkeypatch, switches):
     """With FUSED_PAD_MASK, the whole stack's forward and backward capture in one CUDA graph
     (static launch shapes, no host synchronization) and its replays reproduce the eager run with
     the switch off bit for bit."""
@@ -2003,6 +2455,7 @@ def test_thd_stack_fused_pad_mask_captures_in_one_cuda_graph(monkeypatch):
     monkeypatch.setattr(
         DSAIndexerLossAutoScaler, "main_loss_backward_scale", torch.tensor(1.0, device="cuda")
     )
+    _set_switches(monkeypatch, switches)
     _set_fused(monkeypatch, False)
     default, default_again = run(), run()
     unstable = {
@@ -2194,6 +2647,26 @@ class TestCSA2SharedStatePlan(unittest.TestCase):
             plan.attention_fields(48),
             frozenset(("global_kv", "global_indices", "indexer_k", "indexer_loss")),
         )
+
+    def test_scatter_drops_the_shared_kv_buffer(self):
+        """MCORE_CSA2_SHARED_KV's [local; global] buffer (CSA2State.shared_kv_buffer) goes with
+        the full KV at its last local consumer's scatter: the state carries only the shard on."""
+        group = SimpleNamespace(size=lambda: 4, rank=lambda: 1)  # all the scatter asks for
+        state = CSA2State()
+        state.shared_state_plan = self.plan(40, 44)
+        state.global_kv = torch.arange(24.0).view(8, 1, 3)
+        state.global_kv_flat = state.global_kv.view(8, 3)
+        state.fused_kv_buffer = torch.zeros(12, 3)
+        state.fused_kv_buffer_source = state.global_kv_flat
+        state.finish_shared_tensors(41, group)  # a window-only layer: nothing moves
+        self.assertIs(state.fused_kv_buffer_source, state.global_kv_flat)
+        self.assertEqual(state.shared_state_sharded_fields, frozenset())
+        state.finish_shared_tensors(42, group)  # the full KV's last local consumer
+        self.assertIsNone(state.fused_kv_buffer)
+        self.assertIsNone(state.fused_kv_buffer_source)
+        self.assertIsNone(state.global_kv_flat)
+        self.assertEqual(state.shared_state_sharded_fields, frozenset({"global_kv"}))
+        self.assertTrue(torch.equal(state.global_kv, torch.arange(6.0, 12.0).view(2, 1, 3)))
 
 
 class TestCSA2DelayedRestoration(unittest.TestCase):

@@ -20,6 +20,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from megatron.core.component_nvtx import component
+from megatron.core.env_flags import env_flag
 from megatron.core.fp8_utils import get_fp8_disabled_context
 from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
 from megatron.core.ops._backends import require
@@ -86,6 +87,7 @@ from .csa_utils.fused_sparse_attention import (
     build_flat_topk_idxs,
     csa_sparse_attn,
 )
+from .csa_utils.packed_sparse_attention import SparseIndexMetadata
 from .csa_utils.packed_sparse_attention import csa_sparse_attn as packed_csa_sparse_attn
 from .csa_utils.packed_sparse_attention import get_flash_mla_topk_alignment
 from .csa_utils.thd_utils import (
@@ -97,8 +99,30 @@ from .csa_utils.thd_utils import (
     get_thd_token_metadata,
     get_window_topk_idxs_thd,
     mask_padding_rows,
+    padding_rows,
     zero_padding_rows_,
 )
+
+# MCORE_CSA2_REUSE_INDICES=1 (opt-in; read once at import) computes the attention metadata that
+# several layers share once instead of in every layer; every output and gradient stays
+# bit-identical. Each consumer of an index source (its Full/Reindex owner and the Reuse layers
+# after it) receives the source's compact attention indices, lengths and THD padding mask and,
+# built by the first consumer that needs them, the indices padded and clamped for the kernels,
+# the backward's lengths and the padding-row list (packed_sparse_attention.SparseIndexMetadata),
+# so the Reuse layers no longer compact the already compact indices again (cuDNN compactify)
+# nor rebuild the padding-row list, whose cumsum/scatter/argmax chain includes a
+# torch._assert_async. forward() also builds the padding-row list of the packed layout once per
+# CSA2State, for zeroing the query and key padding rows of every layer.
+REUSE_INDICES = env_flag("MCORE_CSA2_REUSE_INDICES", False)
+# MCORE_CSA2_SHARED_KV=1 (opt-in; read once at import) gives the layers that attend to the same
+# shared global KV one KV buffer, [local rows; global rows], instead of concatenating local and
+# global KV in every layer's forward and again in its backward. The first consumer writes the
+# global KV into the tail once per KV source; every forward and backward then copies only its
+# own local KV (a few MiB) into the head before its kernel (packed_sparse_attention.
+# CSASharedKVSparseAttnFunc). The kernels read the same values and the gradient splits as the
+# concatenation's, so results stay bit-identical. Costs one buffer of the global KV's size per
+# KV source while its consumers' backward is outstanding (CSA2State.shared_kv_buffer).
+SHARED_KV = env_flag("MCORE_CSA2_SHARED_KV", False)
 
 
 @component("pad_mask")
@@ -118,14 +142,19 @@ def _mask_padding_rows(
 
 @component("pad_mask")
 def _zero_padding_rows_inplace(
-    valid_rows: torch.Tensor, *tensors: torch.Tensor
+    valid_rows: torch.Tensor,
+    *tensors: torch.Tensor,
+    rows: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """Zero THD padding rows (``valid_rows`` flags dim 0).
 
     With MCORE_CSA2_SPARSE_PAD_ZERO (the default) and contiguous tensors, only those rows
-    are written, in place; otherwise each tensor is masked out of place.
+    are written, in place; otherwise each tensor is masked out of place. ``rows`` is the
+    padding-row list of ``~valid_rows`` if it was already built (CSA2State.token_padding_rows).
     """
     if SPARSE_PAD_ZERO and all(t.is_contiguous() for t in tensors):
+        if rows is not None:
+            return zero_padding_rows_(None, *tensors, rows=rows)
         return zero_padding_rows_(~valid_rows, *tensors)
     return tuple(t.masked_fill(~valid_rows.view(-1, *[1] * (t.ndim - 1)), 0) for t in tensors)
 
@@ -185,6 +214,15 @@ class CSA2State:
     # host flags describe representation, never data-dependent routing or grads.
     shared_state_plan: CSA2SharedStatePlan | None = None
     shared_state_sharded_fields: frozenset[str] = frozenset()
+    # Built on first use and shared by later layers of this forward (see index_metadata,
+    # shared_kv_buffer and token_padding_rows); each is rebuilt when its source changes.
+    # They belong to this state object: V41StateCodec.restore creates a fresh state at graph,
+    # pipeline and recompute boundaries, whose layers rebuild them.
+    fused_index_metadata: SparseIndexMetadata | None = None
+    fused_kv_owner: int | None = None
+    fused_kv_buffer: torch.Tensor | None = None
+    fused_kv_buffer_source: torch.Tensor | None = None
+    token_pad_rows: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def attention_kwargs(self, layer_number: int | None = None) -> dict[str, Any]:
         """Supply state only to this component's declared attention consumers."""
@@ -251,6 +289,64 @@ class CSA2State:
             setattr(self, key, scatter_shared_state(getattr(self, key), cp_group))
             setattr(self, f'{key}_flat', None)
             self.shared_state_sharded_fields = self.shared_state_sharded_fields | {key}
+            if key == 'global_kv':
+                # MCORE_CSA2_SHARED_KV: this was the full KV's last local consumer. Drop the
+                # state's buffer over it (the consumers' attention keeps what its backward reads)
+                # so that the state carries only the shard from here on.
+                self.fused_kv_buffer = self.fused_kv_buffer_source = None
+
+    def index_metadata(self) -> SparseIndexMetadata:
+        """The current index source's compact attention indices, with the tensors the attention
+        Functions derive from them, shared by all its consumers (MCORE_CSA2_REUSE_INDICES)."""
+        metadata = self.fused_index_metadata
+        if (
+            metadata is None
+            or metadata.indices is not self.fused_indices
+            or metadata.topk_length is not self.fused_topk_length
+            or metadata.q_padding_mask is not self.fused_q_padding_mask
+        ):
+            metadata = SparseIndexMetadata(
+                self.fused_indices, self.fused_topk_length, self.fused_q_padding_mask
+            )
+            self.fused_index_metadata = metadata
+        return metadata
+
+    def shared_kv_buffer(self, local: torch.Tensor) -> torch.Tensor | None:
+        """KV buffer ``[local rows; global rows]`` of the current KV source (MCORE_CSA2_SHARED_KV).
+
+        Its tail holds ``global_kv_flat``, copied once per KV source (and local row count) by the
+        first consumer; each consumer's attention Function writes its own local KV into the head.
+        Returns None, and the caller concatenates as before, when the KV source did not run in
+        this state (a state restored at a graph or recompute boundary, which later layers do not
+        share, so a buffer would only add a copy of the global KV per layer), or when ``local``
+        cannot share a buffer with the global KV (where torch.cat would promote or reject it).
+        """
+        flat = self.global_kv_flat
+        if (
+            self.fused_kv_owner is None
+            or self.fused_kv_owner != self.kv_source_layer
+            or local.ndim != 2
+            or flat.ndim != 2
+            or local.shape[1] != flat.shape[1]
+            or local.dtype != flat.dtype
+            or local.device != flat.device
+        ):
+            return None
+        rows = local.shape[0] + flat.shape[0]
+        buffer = self.fused_kv_buffer
+        if buffer is None or self.fused_kv_buffer_source is not flat or buffer.shape[0] != rows:
+            buffer = flat.new_empty((rows, flat.shape[1]))
+            buffer[local.shape[0] :].copy_(flat.detach())
+            self.fused_kv_buffer, self.fused_kv_buffer_source = buffer, flat
+        return buffer
+
+    def token_padding_rows(self, layout: CSA2THDLayout) -> tuple[torch.Tensor, torch.Tensor]:
+        """Padding-row list of this forward's packed layout, built by the first layer that asks
+        (MCORE_CSA2_REUSE_INDICES). All layers of one forward share the layout's values
+        (validate_forward rejects a state reused across forwards or layouts)."""
+        if self.token_pad_rows is None:
+            self.token_pad_rows = padding_rows(~layout.valid_tokens)
+        return self.token_pad_rows
 
     def validate_forward(
         self, layer_idx: int, query: torch.Tensor, *, thd_layout: CSA2THDLayout | None = None
@@ -1331,6 +1427,10 @@ class CompressedSparseAttention2(MegatronModule):
             # Pack shared K once per owner, with graph-connected views/copies.
             # All supervised consumers use the same storage and autograd edge.
             state.global_kv_flat = state.indexer_k_flat = None
+            if self.use_fused_kernels:
+                # MCORE_CSA2_SHARED_KV: this owner's consumers may share one KV buffer
+                # (shared_kv_buffer). The packing itself follows below, as for every layer.
+                state.fused_kv_owner = self.layer_idx
             state.global_indices = state.candidates = None
             state.index_source_layer = state.candidate_source_layer = None
         elif (
@@ -1589,9 +1689,13 @@ class CompressedSparseAttention2(MegatronModule):
                 topk_length=lengths,
                 out_rope=out_rope,
             )
+        metadata = shared_kv = None
         if global_kv is None:
             indices, lengths, padding = self._build_fused_thd_indices(query, None, state, halo=halo)
             kv, parts = local.contiguous(), None
+            if REUSE_INDICES:
+                # Already compact: the attention wrapper need not compact them again.
+                metadata = SparseIndexMetadata(indices, lengths, padding)
         else:
             indices = self._fused_indices(query, window, topk, state, halo=halo)
             lengths, padding = state.fused_topk_length, state.fused_q_padding_mask
@@ -1600,8 +1704,14 @@ class CompressedSparseAttention2(MegatronModule):
                 if is_thd
                 else local.transpose(0, 1).reshape(-1, local.shape[-1]).contiguous()
             )
-            kv = torch.cat((local_flat, state.global_kv_flat))
-            parts = (local_flat[:0], local_flat, state.global_kv_flat)
+            if REUSE_INDICES:
+                metadata = state.index_metadata()
+            buffer = state.shared_kv_buffer(local_flat) if SHARED_KV else None
+            if buffer is None:
+                kv = torch.cat((local_flat, state.global_kv_flat))
+                parts = (local_flat[:0], local_flat, state.global_kv_flat)
+            else:
+                kv, parts, shared_kv = None, None, (buffer, local_flat, state.global_kv_flat)
         output = packed_csa_sparse_attn(
             query.reshape(-1, query.shape[-2], query.shape[-1]),
             kv,
@@ -1612,6 +1722,8 @@ class CompressedSparseAttention2(MegatronModule):
             kv_reconstruction_parts=parts,
             q_padding_mask=padding,
             out_rope=out_rope,
+            index_metadata=metadata,
+            shared_kv=shared_kv,
         )
         return output if is_thd else output.reshape(query.shape[0], query.shape[1], -1)
 
@@ -1688,6 +1800,12 @@ class CompressedSparseAttention2(MegatronModule):
                 attention_topk_length=state.fused_topk_length,
                 q_padding_mask=state.fused_q_padding_mask,
                 out_rope=out_rope,
+                kv_buffer=(
+                    state.shared_kv_buffer(local)
+                    if SHARED_KV and state.thd_layout is not None
+                    else None
+                ),
+                index_metadata=state.index_metadata() if REUSE_INDICES else None,
             )
         # Keep independently selectable native indexer math for diagnosis.
         output = self._fused_attention(query, local, window, global_kv, topk, state, out_rope)
@@ -1827,6 +1945,7 @@ class CompressedSparseAttention2(MegatronModule):
         elif boundary_hidden is not None or boundary_kv is not None:
             raise ValueError("CSA2 boundary tensors require a CP group larger than one")
         is_thd = packed_seq_params is not None
+        token_rows = None
         if is_thd:
             if packed_seq_params.qkv_format != "thd":
                 raise NotImplementedError("CSA2 packed sequences require qkv_format='thd'.")
@@ -1856,9 +1975,13 @@ class CompressedSparseAttention2(MegatronModule):
                     "CSA2 THD hidden states and query latents must have shape [T, 1, dim]."
                 )
             invalid = None if FUSED_PAD_MASK else ~thd_layout.valid_tokens[:, None, None]
+            if REUSE_INDICES and SPARSE_PAD_ZERO and csa2_state is not None:
+                token_rows = csa2_state.token_padding_rows(thd_layout)
             # Query and key are the large ones. x and qr also feed the indexer and the
             # compressor; keep them out of place.
-            query, key = _zero_padding_rows_inplace(thd_layout.valid_tokens, query, key)
+            query, key = _zero_padding_rows_inplace(
+                thd_layout.valid_tokens, query, key, rows=token_rows
+            )
             if not FUSED_PAD_MASK:
                 x, qr = _zero_padding_rows(invalid, x, qr)
             elif self.compress_ratio and (self.is_kv_source or self.is_index_source):
@@ -1926,7 +2049,7 @@ class CompressedSparseAttention2(MegatronModule):
                 query, local, indices, x, qr, csa2_state, use_indexer_loss, out_rope
             )
         if is_thd and (out_rope is None or not self.use_fused_kernels or seq_len == 0):
-            (output,) = _zero_padding_rows_inplace(thd_layout.valid_tokens, output)
+            (output,) = _zero_padding_rows_inplace(thd_layout.valid_tokens, output, rows=token_rows)
         if indexer_loss is not None:
             # The tracker averages microbatches, so report a token mean in either
             # reduction mode. Backward still receives the raw sum in per-token mode.
