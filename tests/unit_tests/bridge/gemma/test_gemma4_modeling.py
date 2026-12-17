@@ -2109,6 +2109,40 @@ class TestGemma4SharedKVTraining:
         )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+class TestGemma4DenseDocumentMaskContextParallel:
+    """Context-parallel ranks hold different query rows, so they must reject a mask together."""
+
+    def setup_method(self):
+        if Utils.world_size < 2 or Utils.world_size % 2:
+            pytest.skip("needs an even number of ranks")
+        Utils.initialize_model_parallel(1, 1, context_parallel_size=2)
+
+    def teardown_method(self):
+        Utils.destroy_model_parallel()
+
+    def test_every_rank_rejects_a_mask_that_only_one_rank_sees(self):
+        cp_group = parallel_state.get_context_parallel_group()
+        tokens = torch.tensor([10, 11, 12, 13, 14, 0, 20, 21], device="cuda")  # 0 ends a document
+        mask, _, _ = _get_ltor_masks_and_position_ids(
+            tokens,
+            eod_token=0,
+            reset_position_ids=False,
+            reset_attention_mask=True,
+            eod_mask_loss=False,
+            create_attention_mask=True,
+        )
+        batch = get_batch_on_this_cp_rank(
+            {"attention_mask": mask[None]}, dynamic_cp=False, cp_group=cp_group
+        )
+        local_mask = batch["attention_mask"]
+        # Only rank 0 holds rows of the second document, which hide the first token.
+        assert bool(local_mask[..., 0].any()) == (cp_group.rank() == 0)
+
+        with pytest.raises(ValueError, match="reset_attention_mask"):
+            reject_gemma4_dense_document_masks(local_mask, None, cp_group)
+
+
 @pytest.mark.skipif(
     not (torch.cuda.is_available() and HAVE_TE), reason="needs a GPU and Transformer Engine"
 )
