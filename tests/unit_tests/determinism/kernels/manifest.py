@@ -109,11 +109,12 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(K + "test_csa_output_rope.py",),
         kind="triton",
         notes="Alias-safe output/gradient reconstruction, SBHD B>1 and THD/CP positions. The "
-        "opt-in in-place un-rotation of the saved output (MCORE_OUTPUT_ROPE_O_INPLACE) runs the "
-        "same kernel without its NoPE copy; the test checks that it hands the backward the same "
-        "bits and leaves dq, dkv, d_sink and the parameter gradients bit-identical through the "
-        "packed, joint and SBHD Functions and wo_a, with stand-in kernels and, on SM10x, with "
-        "FlashMLA and cuDNN's deterministic backward.",
+        "opt-in in-place un-rotation (MCORE_OUTPUT_ROPE_DO_INPLACE for the output gradient, "
+        "MCORE_OUTPUT_ROPE_O_INPLACE for the saved output) runs the same kernel without its NoPE "
+        "copy; the test checks that it hands the backward the same bits and leaves dq, dkv, "
+        "d_sink and the parameter gradients bit-identical through the packed, joint and SBHD "
+        "Functions and wo_a, with stand-in kernels and, on SM10x, with FlashMLA and cuDNN's "
+        "deterministic backward.",
     ),
     KernelEntry(
         name="cross_layer_tensor_state",

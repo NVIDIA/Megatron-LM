@@ -5,8 +5,9 @@
 The attention Function owns and rotates its output in place. By default, backward
 reconstructs both the raw output and its gradient into private storage. Reconstruction
 trades one additional low-precision rotation for not retaining a second output activation.
-An opt-in switch un-rotates in place instead, rewriting only the rotary columns:
-MCORE_OUTPUT_ROPE_O_INPLACE for the saved output (see undo_output_rope_for_backward).
+Two opt-in switches un-rotate in place instead, rewriting only the rotary columns:
+MCORE_OUTPUT_ROPE_DO_INPLACE for the gradient and MCORE_OUTPUT_ROPE_O_INPLACE for the
+saved output (see undo_output_rope_for_backward).
 """
 
 from dataclasses import dataclass
@@ -25,10 +26,12 @@ from megatron.core.fusions.fused_mla_yarn_rope_apply import (
     fused_mla_rope_out_of_place,
 )
 
-# Read once at import, off by default; undo_output_rope_for_backward dispatches on it.
-# MCORE_OUTPUT_ROPE_O_INPLACE un-rotates the saved output in place, where its producer allows it
-# (OutputRopeParams.backward_may_overwrite_output), instead of copying all of it into a fresh
-# buffer.
+# Read once at import, both off by default; undo_output_rope_for_backward dispatches on them.
+# MCORE_OUTPUT_ROPE_DO_INPLACE un-rotates the incoming output gradient in place, as
+# NVIDIA/Megatron-LM#7036 does, instead of copying all of it into a fresh buffer.
+OUTPUT_ROPE_DO_INPLACE = env_flag("MCORE_OUTPUT_ROPE_DO_INPLACE", False)
+# MCORE_OUTPUT_ROPE_O_INPLACE does the same for the saved output, where its producer allows it
+# (OutputRopeParams.backward_may_overwrite_output).
 OUTPUT_ROPE_O_INPLACE = env_flag("MCORE_OUTPUT_ROPE_O_INPLACE", False)
 
 
@@ -396,7 +399,7 @@ _TUNED_LAUNCH_KEYS = set()
 def _unrotate_for_backward(out_rope: OutputRopeParams, t: Tensor, in_place: bool) -> Tensor:
     """Return the pre-RoPE values of ``t``: ``t`` itself when un-rotated in place, else a copy."""
     key = None
-    if OUTPUT_ROPE_O_INPLACE and t.numel() > 0:
+    if (OUTPUT_ROPE_DO_INPLACE or OUTPUT_ROPE_O_INPLACE) and t.numel() > 0:
         key = out_rope._launch_key(t)
         if in_place and key in _TUNED_LAUNCH_KEYS:
             return out_rope.undo(t, out=t)
@@ -415,6 +418,11 @@ def undo_output_rope_for_backward(
     By default neither the saved output nor the upstream gradient changes. Either may be
     shared with another autograd consumer, and ``contiguous()`` alone does not establish
     exclusive ownership, so both are reconstructed into separate destinations.
+
+    MCORE_OUTPUT_ROPE_DO_INPLACE un-rotates the gradient in place (after ``contiguous()``,
+    which copies only a non-contiguous gradient). The caller must own it: no other autograd
+    consumer, hook or retained ``.grad`` may see it. In DSv4 attention it is the fresh input
+    gradient of the grouped output projection.
 
     MCORE_OUTPUT_ROPE_O_INPLACE un-rotates the saved output in place when its producer
     allows it (``backward_may_overwrite_output``), and bumps its autograd version. A saved
@@ -436,6 +444,4 @@ def undo_output_rope_for_backward(
     if o_unrot is out_flat:
         torch.autograd.graph.increment_version(out_flat)
     dO_flat = dO_flat.contiguous()
-    do_unrot = torch.empty_like(dO_flat)
-    out_rope.undo(dO_flat, out=do_unrot)
-    return o_unrot, do_unrot
+    return o_unrot, _unrotate_for_backward(out_rope, dO_flat, OUTPUT_ROPE_DO_INPLACE)

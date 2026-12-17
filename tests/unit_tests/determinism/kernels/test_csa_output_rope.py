@@ -1,9 +1,9 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Output-RoPE reconstruction, replay and shared-storage regression coverage.
 
-Also the opt-in in-place un-rotation of the saved output in backward (MCORE_OUTPUT_ROPE_O_INPLACE):
-it must hand the sparse-attention backward the same bits, so that dq, dkv, d_sink and the
-parameter gradients do not change.
+Also the opt-in in-place un-rotation in backward (MCORE_OUTPUT_ROPE_DO_INPLACE for the output
+gradient, MCORE_OUTPUT_ROPE_O_INPLACE for the saved output): it must hand the sparse-attention
+backward the same bits, so that dq, dkv, d_sink and the parameter gradients do not change.
 """
 
 import inspect
@@ -129,19 +129,18 @@ def test_output_rope_shared_expanded_gradient():
 
 
 # ----------------------------------------------------------------------------------------------
-# In-place un-rotation of the saved output in backward (MCORE_OUTPUT_ROPE_O_INPLACE)
+# In-place un-rotation in backward (MCORE_OUTPUT_ROPE_DO_INPLACE, MCORE_OUTPUT_ROPE_O_INPLACE)
 # ----------------------------------------------------------------------------------------------
 
 # Switch settings: (un-rotate the output gradient in place, un-rotate the saved output in place).
-# Only the saved output is un-rotated in place; the output gradient always gets a fresh tensor.
-_SWITCHES = {"O": (False, True)}
+_SWITCHES = {"dO": (True, False), "O": (False, True), "dO+O": (True, True)}
 _KERNEL_INPUTS = ("q", "kv", "out", "dO", "lse")
 _REAL_SPARSE_ATTENTION_BACKWARD = fused_sparse_attention._csa_sparse_attention_backward
 
 
 def _set_switches(monkeypatch, do_in_place, o_in_place):
-    """Toggle the switch, which the module otherwise reads once at import."""
-    assert not do_in_place, "the output gradient is un-rotated out of place"
+    """Toggle the switches, which the module otherwise reads once at import."""
+    monkeypatch.setattr(output_rope, "OUTPUT_ROPE_DO_INPLACE", do_in_place)
     monkeypatch.setattr(output_rope, "OUTPUT_ROPE_O_INPLACE", o_in_place)
 
 
@@ -164,7 +163,7 @@ def test_output_rope_in_place_reconstruction_matches(monkeypatch, switches, layo
     """In place, backward gets the out-of-place bits, and only the tensors it may own change.
 
     The first launch of a shape reconstructs the saved output out of place, which tunes the
-    kernel for it.
+    kernel for it; the gradient follows that launch, so it is in place from the first call.
     """
     seeded()
     _forget_launch_keys(monkeypatch)
@@ -455,7 +454,7 @@ def _mismatches(result, reference):
 @pytest.mark.parametrize("switches", list(_SWITCHES))
 @pytest.mark.parametrize("function", ["packed", "joint", "sbhd"])
 def test_output_rope_in_place_gradients_are_bit_identical(monkeypatch, function, switches):
-    """dq, dkv, d_sink and the parameter gradients keep their bits with the switch on.
+    """dq, dkv, d_sink and the parameter gradients keep their bits with the switches on.
 
     Runs CSA2's packed and joint (attention plus indexer loss) Functions with THD padding rows,
     and the SBHD one, through their output RoPE and the grouped output projection wo_a: its
@@ -481,7 +480,7 @@ def test_output_rope_in_place_gradients_are_bit_identical(monkeypatch, function,
         _assert_output_storage(result)
 
 
-@pytest.mark.parametrize("switches", ["off", "O"])
+@pytest.mark.parametrize("switches", ["off", "dO", "O"])
 def test_output_rope_in_place_output_rejects_a_second_backward(monkeypatch, switches):
     """A saved reference read after the output was un-rotated raises instead of reading it.
 
