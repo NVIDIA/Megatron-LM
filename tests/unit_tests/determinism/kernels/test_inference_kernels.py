@@ -87,7 +87,7 @@ def test_expert_weight_build_protects_source_storage(precision, monkeypatch):
     assert len(recorded) == len(sources)
 
 
-@pytest.mark.parametrize("precision", ["bf16", "mxfp8"])
+@pytest.mark.parametrize("precision", ["bf16", "mxfp8_trtllm", "mxfp8_cutlass"])
 @pytest.mark.parametrize("ep_rank", [0, 1])
 def test_flashinfer_clamped_relu2_replays(precision, ep_rank):
     """Replay the MCore adapter, including graph capture and local-EP expert offsets.
@@ -105,7 +105,10 @@ def test_flashinfer_clamped_relu2_replays(precision, ep_rank):
     ):
         pytest.skip("requires FlashInfer #5696")
 
-    from megatron.core.inference.moe.flashinfer_mxfp8 import prepare_cutlass_mxfp8_weights
+    from megatron.core.inference.moe.flashinfer_mxfp8 import (
+        prepare_cutlass_mxfp8_weights,
+        prepare_routed_mxfp8_weights,
+    )
     from megatron.core.inference.moe.fused_moe import ActivationType as MCoreActivationType
     from megatron.core.inference.moe.fused_moe import mcore_fused_moe
     from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
@@ -123,7 +126,7 @@ def test_flashinfer_clamped_relu2_replays(precision, ep_rank):
             -2, 2, (local_experts, hidden, hidden // 32), device="cuda"
         )
         weights = (weights * block_scales.repeat_interleave(32, dim=-1)).to(torch.bfloat16)
-        if precision == "mxfp8":
+        if precision != "bf16":
             parts = [MXFP8Tensor.from_bf16(w, backend="triton") for w in weights]
             weights = MXFP8Tensor(
                 data=torch.stack([w.data for w in parts]),
@@ -132,18 +135,27 @@ def test_flashinfer_clamped_relu2_replays(precision, ep_rank):
                 dtype=torch.bfloat16,
             )
         canonical_weights.append(weights)
-        execution_weights.append(
-            prepare_cutlass_mxfp8_weights(weights) if precision == "mxfp8" else weights
-        )
+        if precision == "mxfp8_trtllm":
+            weights = prepare_routed_mxfp8_weights(weights)
+        elif precision == "mxfp8_cutlass":
+            weights = prepare_cutlass_mxfp8_weights(weights)
+        execution_weights.append(weights)
     clamp_scale = 0.5
     module = SimpleNamespace(
-        _uses_mxfp8_weights=precision == "mxfp8",
+        _uses_mxfp8_weights=precision != "bf16",
         _nvfp4_weights=None,
         _fc1_weight=execution_weights[0],
         _fc2_weight=execution_weights[1],
         _flashinfer_activation_type=ActivationType.ClampedRelu2,
         _activation_clamp_scale=clamp_scale,
-        _flashinfer_clamp_limit=torch.full((1,), clamp_scale, device="cuda", dtype=torch.float32),
+        _flashinfer_clamp_limit=torch.full(
+            (local_experts if precision == "mxfp8_trtllm" else 1,),
+            clamp_scale,
+            device="cuda",
+            dtype=torch.float32,
+        ),
+        num_local_experts=local_experts,
+        _flashinfer_mxfp8_token_capacity=None,
         _nvls_dispatcher=False,
         ep_group=SimpleNamespace(size=lambda: 2, rank=lambda: ep_rank),
     )
@@ -175,13 +187,13 @@ def test_flashinfer_clamped_relu2_replays(precision, ep_rank):
         routing_map=routing,
         activation_clamp_scale=clamp_scale,
     )
-    # MCore materializes BF16 FC1 output; CUTLASS applies the activation to FP32
+    # MCore materializes BF16 FC1 output; FlashInfer applies the activation to FP32
     # accumulators. MXFP8 additionally rounds/requantizes the activated values.
     # Check aggregate relative error as well as elementwise error near zero.
-    rtol, atol, relative_l2 = (0.1, 0.03, 0.06) if precision == "mxfp8" else (0.02, 0.01, 0.02)
+    rtol, atol, relative_l2 = (0.1, 0.03, 0.06) if precision != "bf16" else (0.02, 0.01, 0.02)
     difference = expected.float() - reference.float()
     error_l2 = torch.linalg.vector_norm(difference) / torch.linalg.vector_norm(reference.float())
-    # CUTLASS returns BF16; MCore's unpermute returns FP32. Compare values in
+    # FlashInfer returns BF16; MCore's unpermute returns FP32. Compare values in
     # FP32 without rounding the reference down or relaxing numerical tolerances.
     assert expected.dtype == torch.bfloat16
     torch.testing.assert_close(expected.float(), reference.float(), rtol=rtol, atol=atol)
@@ -285,11 +297,11 @@ def _padded_layout(rows, ffn, n_used):
     return perm, _dev_scalar(n_used)
 
 
-def test_inference_moe_activations_replay():
+@pytest.mark.parametrize("rows,ffn,n_used", [(8192, 2688, 6000), (4096, 96, 37)])
+def test_inference_moe_activations_replay(rows, ffn, n_used):
     from megatron.core.inference.moe import activations
 
     seeded()
-    rows, ffn, n_used = 8192, 2688, 6000
     perm, n_used_t = _padded_layout(rows, ffn, n_used)
     x2 = torch.randn(rows, 2 * ffn, device="cuda", dtype=torch.bfloat16)
     x1 = torch.randn(rows, ffn, device="cuda", dtype=torch.bfloat16) * 5
@@ -328,9 +340,15 @@ def test_inference_moe_activations_replay():
 
 
 def test_batch_invariant_swiglu_matches_training():
-    """Exercise rounding boundaries that sigmoid-based SiLU evaluates differently."""
-    from megatron.core.fusions.fused_bias_swiglu import weighted_swiglu
-    from megatron.core.inference.moe.batch_invariant import swiglu_with_probs
+    """Both batch-invariant SwiGLU kernels match training bit for bit.
+
+    The reference is weighted_bias_swiglu_impl, which is what MoE training calls.
+    """
+    from megatron.core.fusions.fused_bias_swiglu import weighted_bias_swiglu_impl
+    from megatron.core.inference.moe.batch_invariant import (
+        swiglu_with_probs,
+        weighted_silu_mul_bounded,
+    )
 
     gate = torch.tensor(
         [0.032470703125, -1.078125, -5.0625, -12.0625], device="cuda", dtype=torch.bfloat16
@@ -345,8 +363,10 @@ def test_batch_invariant_swiglu_matches_training():
     x = torch.cat((gate[:, None].expand(-1, 768), up[:, None].expand(-1, 768)), dim=-1)
     perm = torch.arange(4, device="cuda", dtype=torch.int32)
     used = _dev_scalar(4)
-    expected = weighted_swiglu(x, probs[:, None])
+    expected = weighted_bias_swiglu_impl(x, None, probs[:, None])
     actual = swiglu_with_probs(x, perm, used, probs, zero_padding=True)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    actual = weighted_silu_mul_bounded(x, probs, _dev_scalar(x.numel() // 2, torch.int64))
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
@@ -488,7 +508,7 @@ def test_mxfp8_quantize_rows_replays():
 )
 def test_mixed_precision_parameter_conversion_replays():
     """Converting MXFP8 storage replays exactly while BF16 parameters remain unchanged."""
-    import transformer_engine_torch as tex
+    import transformer_engine.pytorch as te
     from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
 
     from megatron.core.inference.quantization.utils import quantize_model_to_mxfp8
@@ -496,7 +516,7 @@ def test_mixed_precision_parameter_conversion_replays():
     seeded()
     attention = torch.randn(64, 128, device="cuda", dtype=torch.bfloat16)
     expert = torch.randn(64, 128, device="cuda", dtype=torch.bfloat16)
-    quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=False)
+    quantizer = MXFP8Quantizer(te.DType.kFloat8E4M3, rowwise=True, columnwise=False)
 
     def convert(attention, expert):
         root = torch.nn.Module()
