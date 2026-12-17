@@ -158,6 +158,7 @@ def _create(
     param_layout='padded',
     optimizer_name='muon',
     clip_grad=1.0,
+    loss_scale=None,
     use_layer_wise=True,
     overlap_param_gather=False,
     optimizer_overlap_param_gather=None,
@@ -214,6 +215,7 @@ def _create(
             bf16=True,
             use_distributed_optimizer=False,
             clip_grad=clip_grad,
+            loss_scale=loss_scale,
             overlap_param_gather=optimizer_overlap_param_gather,
             embedding_min_norm=embedding_min_norm,
             muon_tp_mode="duplicated",
@@ -243,7 +245,7 @@ def _train_step(model, optimizer, step):
     generator = torch.Generator(device='cuda').manual_seed(100 * step + dp_rank)
     x = torch.randn(8, in_features, generator=generator, device='cuda', dtype=torch.bfloat16)
     model.zero_grad_buffer()
-    model(x).float().pow(2).mean().backward()
+    optimizer.scale_loss(model(x).float().pow(2).mean()).backward()
     model.finish_grad_sync()
     success, grad_norm, _ = optimizer.step()
     assert success
@@ -381,8 +383,16 @@ class TestLayerWiseOptimizer:
                 super().__init__()
                 self.fc1.weight.is_embedding_or_output_parameter = True
 
-        model, optimizer, _ = _create(OutputOnlyModel, param_layout=param_layout)
+        model, optimizer, _ = _create(OutputOnlyModel, param_layout=param_layout, loss_scale=8)
         assert not _layer_wise(optimizer).chained_optimizers
+        # Summing the outputs for one all-ones input gives unit weight and bias gradients.
+        model.zero_grad_buffer()
+        x = torch.ones(1, model.module.fc1.in_features, device="cuda", dtype=torch.bfloat16)
+        optimizer.scale_loss(model(x).float().sum()).backward()
+        model.finish_grad_sync()
+        assert not optimizer.prepare_grads()
+        for param in optimizer.get_parameters():
+            torch.testing.assert_close(param.grad, torch.ones_like(param.grad), rtol=0, atol=0)
         _assert_trains_like_reference(model, optimizer, steps=2)
 
     @pytest.mark.parametrize('param_layout', PARAM_LAYOUTS)
