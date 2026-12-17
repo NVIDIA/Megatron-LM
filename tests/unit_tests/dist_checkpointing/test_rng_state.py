@@ -83,21 +83,18 @@ class TestRNGStateCheckpoint:
             )
 
 
-@pytest.mark.parametrize('legacy', [False, True])
+@pytest.mark.parametrize('layout', ['rank_local', 'dp', 'dp_cp'])
 @pytest.mark.parametrize('dp_random_init', [False, True])
 def test_fsdp_rng_roundtrip_with_expert_parallelism(
-    tmp_path_dist_ckpt, monkeypatch, legacy, dp_random_init
+    tmp_path_dist_ckpt, run_config, layout, dp_random_init
 ):
     """Exercise DCP's flattened metadata and the actual tensors it populates on each rank."""
     import torch.distributed.checkpoint as dcp
 
     Utils.initialize_model_parallel(1, 1, context_parallel_size=2, expert_model_parallel_size=2)
     try:
-        monkeypatch.setattr(
-            checkpointing,
-            'get_run_config',
-            lambda: SimpleNamespace(rng=SimpleNamespace(data_parallel_random_init=dp_random_init)),
-        )
+        run_config.rng.data_parallel_random_init = dp_random_init
+        run_config.checkpoint.save_rng_state_per_dp_rank = False
         dp = mpu.get_data_parallel_group()
         dp_cp = mpu.get_data_parallel_group(with_context_parallel=True)
         tp = mpu.get_tensor_model_parallel_group()
@@ -108,17 +105,21 @@ def test_fsdp_rng_roundtrip_with_expert_parallelism(
                 'fsdp_dtensor', tp, pp, dp_cp_group=dp_cp, dp_group=dp
             )
 
-        # Old pair keys contain at most one list entry for each DP rank across all CP
-        # and EP ranks. Use distinct CPU streams per DP rank to verify list selection.
-        cpu_seed = dp.rank() if legacy and dp_random_init else 0 if legacy else Utils.rank
+        # Pair keys were gathered over DP alone in older checkpoints, then over DP x CP.
+        gather_group = dp if layout == 'dp' else dp_cp
+        cpu_seed = Utils.rank
+        if layout != 'rank_local':
+            cpu_seed = gather_group.rank() if dp_random_init else 0
         torch.manual_seed(123 + cpu_seed)
         tensor_parallel.model_parallel_cuda_manual_seed(123)
         expected_cpu = torch.get_rng_state().clone()
         expected = {
             k: v.clone() for k, v in tensor_parallel.get_cuda_rng_tracker().get_states().items()
         }
-        if legacy:
-            saved = {'(0, 0)': checkpointing.get_rng_state('torch', tp, pp, dp_cp, dp)}
+        if layout != 'rank_local':
+            saved = {
+                '(0, 0)': checkpointing.get_rng_state('torch', tp, pp, dp_cp_group=gather_group)
+            }
         else:
             saved = local_state()
             assert isinstance(next(iter(saved.values())), dict)
@@ -128,19 +129,14 @@ def test_fsdp_rng_roundtrip_with_expert_parallelism(
             tensor_parallel.model_parallel_cuda_manual_seed(456)
             metadata = dcp.FileSystemReader(ckpt_dir).read_metadata().state_dict_metadata
             template = checkpointing._fsdp_rng_load_template(
-                local_state(),
-                metadata,
-                0,
-                0,
-                (1, 1, dp_cp.size()),
-                dp.size() if dp_random_init else 1,
+                local_state(), metadata, 0, 0, (1, 1, dp_cp.size()), dp.size()
             )
             assert template is not None
             state = {'rng_state': template}
             dcp.load(state, checkpoint_id=ckpt_dir)
         restored = next(iter(state['rng_state'].values()))
-        if legacy:
-            restored = restored[dp.rank() if dp_random_init else 0]
+        if layout != 'rank_local':
+            restored = checkpointing._select_rng_state(restored, dp_random_init, dp_cp, dp)
         else:
             for name, rng in expected.items():
                 assert torch.equal(restored['rng_tracker_states'][name], rng), (Utils.rank, name)

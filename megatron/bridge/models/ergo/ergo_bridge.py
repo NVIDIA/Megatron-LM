@@ -430,6 +430,9 @@ class ErgoBridge(MegatronModelBridge):
 
     @staticmethod
     def _cast_export_weight_dtype(weights, weight_dtype):
+        if weight_dtype != "source":
+            return MegatronModelBridge._cast_export_weight_dtype(weights, weight_dtype)
+
         # V2 exposes FP32 optimizer master weights. Preserve FP32 routing, embeddings,
         # gains and residuals, and restore each projected matrix's checkpoint dtype.
         def projection(key):
@@ -447,7 +450,7 @@ class ErgoBridge(MegatronModelBridge):
             )
 
         return {
-            name: tensor.to((weight_dtype or torch.bfloat16) if projection(name) else torch.float32)
+            name: tensor.to(torch.bfloat16 if projection(name) else torch.float32)
             for name, tensor in weights.items()
         }
 
@@ -650,12 +653,10 @@ class ErgoBridge(MegatronModelBridge):
         return chunks
 
     def postprocess_hf_export_artifacts(self, path: Path):
-        """The export stores floating-point tensors in Amazon's released BF16 layout."""
+        """Describe the dequantized weights using the export config's floating dtype."""
         config = path / "config.json"
         with config.open() as stream:
             data = json.load(stream)
         data.pop("quantization_config", None)
-        if "dtype" in data:
-            data["dtype"] = "bfloat16"
-        data["torch_dtype"] = "bfloat16"
+        data["torch_dtype"] = data.get("dtype") or data.get("torch_dtype") or "bfloat16"
         config.write_text(json.dumps(data, indent=2) + "\n")
