@@ -23,6 +23,7 @@ from megatron.core.transformer.module import (
     GraphableMegatronModule,
     MegatronModule,
     convert_module_to_dtype_except_fp32_marked,
+    estimate_layer_flops,
 )
 from megatron.core.transformer.transformer_layer import TransformerLayer
 
@@ -688,6 +689,12 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
         if group_tail is not None:
             submodules += group_tail._get_submodules_under_cudagraphs()
         return submodules
+
+    def estimate_flops(self, *, forward_grad_enabled: bool | None = None, **kwargs) -> float:
+        """Delegate to the wrapped layer; residual mixing remains outside the estimate."""
+        return estimate_layer_flops(
+            self.inner_layer, forward_grad_enabled=forward_grad_enabled, **kwargs
+        )
 
     def mamba_state_shapes_per_request(self) -> Optional[Tuple[Tuple[int], Tuple[int]]]:
         """Delegate Mamba inference state shape requests to the wrapped layer."""

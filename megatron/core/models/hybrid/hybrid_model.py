@@ -30,9 +30,13 @@ from megatron.core.quantization.utils import get_quant_config_or_none
 from megatron.core.tensor_observation import observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.chunk_cuda_graph import (
+    ChunkCudaGraphPostProcessBlock,
+    build_postprocess_block,
+)
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
 from megatron.core.transformer.linear_cross_entropy import LinearCrossEntropyModule
-from megatron.core.transformer.module import GraphableMegatronModule
+from megatron.core.transformer.module import GraphableMegatronModule, estimate_layer_flops
 from megatron.core.transformer.moe.paged_stash import paged_stash_init_chunk_handler
 from megatron.core.transformer.multi_token_prediction import (
     MultiTokenPredictionBlock,
@@ -115,6 +119,60 @@ def _validate_hash_moe_pipeline_placement(
             "Currently, all hash MoE layers must be in the same pipeline/virtual-pipeline "
             "stage as the embedding because only that stage owns input_ids. This "
             f"non-embedding stage contains hash MoE layer(s) {local_hash_layer_numbers}."
+        )
+
+
+class HybridPostProcessBlock(ChunkCudaGraphPostProcessBlock):
+    """``HybridModel`` post-process (MTP block, LM head, loss) as a chunk CUDA graph callable."""
+
+    def eager_only_reason(self):
+        """Also stay eager where every pack arrives with a context-parallel layout plan.
+
+        With context parallelism and ``linear_cp_layout`` different from
+        ``attention_cp_layout`` the data pipeline builds the contiguous / zigzag route of every
+        pack, and the MTP consumes it on the host. The model then calls the eager post-process
+        for every microbatch: a captured one would never be replayed.
+        """
+        config = self.config
+        # getattr: unit tests build the block on stand-in configs.
+        if getattr(config, "context_parallel_size", 1) > 1 and getattr(
+            config, "linear_cp_layout", None
+        ) != getattr(config, "attention_cp_layout", None):
+            return (
+                "linear_cp_layout differs from attention_cp_layout, so every pack carries a "
+                "context-parallel layout plan that the MTP reads on the host"
+            )
+        return super().eager_only_reason()
+
+    def forward(
+        self,
+        hidden_states,
+        mhc_multistream=None,
+        input_ids=None,
+        position_ids=None,
+        labels=None,
+        loss_mask=None,
+        attention_mask=None,
+        packed_seq_params=None,
+        padding_mask=None,
+        rotary_pos_emb=None,
+    ):
+        """Run the owner's training post-process on the (static) graph inputs."""
+        return self._owner._postprocess_after_decoder(
+            hidden_states=hidden_states,
+            mhc_multistream=mhc_multistream,
+            input_ids=input_ids,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            labels=labels,
+            loss_mask=loss_mask,
+            inference_context=None,
+            inference_params=None,
+            runtime_gather_output=None,
+            packed_seq_params=packed_seq_params,
+            padding_mask=padding_mask,
+            rotary_pos_emb=rotary_pos_emb,
+            in_inference_mode=False,
         )
 
 
@@ -208,8 +266,9 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             from megatron.core.models.hybrid.hybrid_layer_specs import (
                 hybrid_stack_spec as default_hybrid_stack_spec,
             )
+            from megatron.core.models.hybrid.hybrid_layer_specs import with_norm_backend
 
-            hybrid_stack_spec = default_hybrid_stack_spec
+            hybrid_stack_spec = with_norm_backend(default_hybrid_stack_spec, config.rmsnorm_impl)
         # Snapshot the container immediately. If the root config is also used as a layer entry,
         # detach it before applying model-level normalization so that entry remains caller-owned.
         hybrid_layer_config_list_snapshot = (
@@ -231,6 +290,12 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 "Use the ordinary pipeline schedule for multi-stream residuals."
             )
         super().__init__(config=config, pg_collection=pg_collection)
+        if self.config.cross_entropy_mxfp8_grad:
+            # Only GPTModel builds the MXFP8 LM head that takes an MXFP8 logits gradient.
+            raise ValueError(
+                "cross_entropy_mxfp8_grad requires GPTModel's MXFP8 LM head; "
+                "HybridModel builds a BF16 LM head."
+            )
 
         if has_config_logger_enabled(config):
             log_config_to_disk(config, locals(), prefix=type(self).__name__)
@@ -659,6 +724,89 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 quant_config = get_quant_config_or_none(name, self.config.quant_recipe)
                 module.finish_init(quant_config)
 
+        # Chunk CUDA graphs of packed-sequence (THD) runs also capture the post-process of the
+        # last pipeline stage.
+        self.postprocess_block = build_postprocess_block(self, HybridPostProcessBlock)
+
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+        forward_grad_enabled: bool | None = None,
+        compute_mtp_loss: bool = True,
+        has_mtp_targets: bool = True,
+        num_output_tokens: int | None = None,
+    ) -> float:
+        """Estimate this chunk's work for a global batch.
+
+        Pass the same compute_mtp_loss flag as forward. Set has_mtp_targets to False
+        when neither labels nor input IDs are available for MTP. num_output_tokens
+        counts the rows sent to the main vocabulary head and defaults to all real tokens.
+        A forward-only estimate defaults to the model's training mode. Set forward_grad_enabled
+        to model a different forward. Including backward implies a grad-enabled forward.
+        A frozen MTP decoder always runs without gradients.
+        """
+        batch_stats = dict(
+            total_real_tokens_in_batch=total_real_tokens_in_batch,
+            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+        )
+        if forward_grad_enabled is None:
+            forward_grad_enabled = self.training
+        forward_grad_enabled = include_backward or forward_grad_enabled
+        frozen_decoder = self.training and self.config.freeze_base_model_for_mtp
+        decoder_backward = include_backward and not frozen_decoder
+        flops = estimate_layer_flops(
+            self.decoder,
+            **batch_stats,
+            include_backward=decoder_backward,
+            forward_grad_enabled=forward_grad_enabled and not frozen_decoder,
+        )
+        run_mtp = self.mtp_process and compute_mtp_loss and not InferenceMode.is_active()
+        process_mtp_targets = run_mtp and has_mtp_targets
+        if run_mtp:
+            # Training keeps a zero gradient connection even when both objectives are disabled.
+            mtp_backward = include_backward and (
+                not self.post_process
+                or (has_mtp_targets and (self.training or self.config.mtp_ce_loss_weight > 0))
+            )
+            flops += estimate_layer_flops(
+                self.mtp,
+                **batch_stats,
+                include_backward=mtp_backward,
+                forward_grad_enabled=forward_grad_enabled,
+            )
+        if self.post_process:
+            # Each projection has a forward matmul and up to two gradient matmuls.
+            head_matmuls = 1
+            weight_backward = False
+            if include_backward:
+                weight = (
+                    self.shared_embedding_or_output_weight()
+                    if self.share_embeddings_and_output_weights
+                    else self.output_layer.weight
+                )
+                weight_backward = weight.requires_grad
+                # process_mtp_loss attaches the MTP losses to the main hidden states.
+                head_matmuls += int(decoder_backward or process_mtp_targets) + int(weight_backward)
+            output_rows = (
+                total_real_tokens_in_batch if num_output_tokens is None else num_output_tokens
+            )
+            projected_rows = output_rows * head_matmuls
+            if process_mtp_targets:
+                teacher = self.training and self.config.mtp_kl_loss_weight > 0
+                if teacher:
+                    projected_rows += total_real_tokens_in_batch  # Forward-only teacher logits.
+                if teacher or self.config.mtp_ce_loss_weight > 0:
+                    student_matmuls = 1 + int(include_backward)
+                    student_matmuls += int(weight_backward and not self.config.mtp_detach_heads)
+                    projected_rows += (
+                        total_real_tokens_in_batch * self.config.mtp_num_layers * student_matmuls
+                    )
+            flops += 2 * projected_rows * self.config.hidden_size * self.vocab_size
+        return flops
+
     def set_input_tensor(self, input_tensor: Tensor) -> None:
         """Sets input tensor to the model.
 
@@ -1002,6 +1150,18 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 cp_layout_plan=cp_layout_plan,
                 input_ids=hash_input_ids,
             )
+        # Chunk-wise CUDA graphs with fine-grained offloading: the eager warm-up marks on the
+        # microbatch's offload template where the decoder's groups end and where the forward's
+        # groups end (a backward-time recompute appends its groups after that), so each captured
+        # callable's keep-last policy covers its own range only. No-ops once the capture starts.
+        mark_offload_group_ends = (
+            getattr(self.config, "cuda_graph_impl", "none") == "chunk_wise"
+            and getattr(self.config, "fine_grained_activation_offloading", False)
+            and self.training
+        )
+        if mark_offload_group_ends:
+            off_interface.mark_decoder_groups_end()
+
         # With MTP the outer HybridStack may return one auxiliary value: mHC's
         # pre-contraction multi-stream tensor or AttnRes's complete trunk source
         # tuple. The modes are mutually exclusive, so disambiguate by config.
@@ -1015,6 +1175,113 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         else:
             hidden_states = decoder_output
 
+        postprocess_block = getattr(self, 'postprocess_block', None)
+        if (
+            postprocess_block is not None
+            and self.training
+            and labels is not None
+            and not in_inference_mode
+            # The captured post-process takes the decoder's layout and tensors only: no CP
+            # layout conversion plan, no precomputed MTP embeddings, no MTP conditioning mask,
+            # no per-call logits gathering, MTP on.
+            and compute_mtp_loss
+            and (cp_batch is None or cp_batch.thd_plan is None)
+            and mtp_input_mask is None
+            and not use_precomputed_mtp_embeddings
+            and runtime_gather_output is None
+            and output_processor is None
+            # A graph cannot be replayed without a tensor it was captured with.
+            and postprocess_block.receives_every_captured_input(
+                labels=labels,
+                loss_mask=loss_mask,
+                packed_seq_params=packed_seq_params,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                padding_mask=padding_mask,
+            )
+        ):
+            # Captured into / replayed from the chunk CUDA graphs.
+            output = postprocess_block(
+                hidden_states,
+                mhc_multistream=mhc_multistream,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                labels=labels,
+                loss_mask=loss_mask,
+                attention_mask=attention_mask,
+                packed_seq_params=packed_seq_params,
+                padding_mask=padding_mask,
+                rotary_pos_emb=rotary_pos_emb,
+            )
+            if mark_offload_group_ends:
+                off_interface.mark_forward_groups_end()
+            return output
+
+        # Through the class: forward also runs on duck-typed stand-ins of the model.
+        output = HybridModel._postprocess_after_decoder(
+            self,
+            hidden_states=hidden_states,
+            mhc_multistream=mhc_multistream,
+            input_ids=input_ids,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            labels=labels,
+            loss_mask=loss_mask,
+            inference_context=inference_context,
+            inference_params=inference_params,
+            runtime_gather_output=runtime_gather_output,
+            packed_seq_params=packed_seq_params,
+            padding_mask=padding_mask,
+            rotary_pos_emb=rotary_pos_emb,
+            in_inference_mode=in_inference_mode,
+            decoder_input=decoder_input,
+            use_precomputed_mtp_embeddings=use_precomputed_mtp_embeddings,
+            mtp_input_mask=mtp_input_mask,
+            compute_mtp_loss=compute_mtp_loss,
+            cp_batch=cp_batch,
+            packed_seq_params_by_layout=packed_seq_params_by_layout,
+            cp_layout_plan=cp_layout_plan,
+            output_processor=output_processor,
+            output_processor_context=output_processor_context,
+            attn_res_sources=attn_res_sources,
+        )
+        if mark_offload_group_ends:
+            off_interface.mark_forward_groups_end()
+        return output
+
+    def _postprocess_after_decoder(
+        self,
+        *,
+        hidden_states,
+        mhc_multistream,
+        input_ids,
+        position_ids,
+        attention_mask,
+        labels,
+        loss_mask,
+        inference_context,
+        inference_params,
+        runtime_gather_output,
+        packed_seq_params,
+        padding_mask,
+        rotary_pos_emb,
+        in_inference_mode,
+        decoder_input=None,
+        use_precomputed_mtp_embeddings=False,
+        mtp_input_mask=None,
+        compute_mtp_loss=True,
+        cp_batch=None,
+        packed_seq_params_by_layout=None,
+        cp_layout_plan=None,
+        output_processor=None,
+        output_processor_context=None,
+        attn_res_sources=None,
+    ):
+        """MTP block, LM head and loss: everything that follows the decoder.
+
+        Shared by ``forward`` and the chunk CUDA graph post-process block
+        (``HybridPostProcessBlock``).
+        """
         output_weight = None
         if self.share_embeddings_and_output_weights:
             output_weight = self.shared_embedding_or_output_weight()

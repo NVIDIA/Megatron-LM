@@ -16,6 +16,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from megatron.core import parallel_state
+from megatron.core.fp8_utils import is_wrapped_for_fp8_inference
 from megatron.core.inference.contexts import BaseInferenceContext, DynamicInferenceContext
 from megatron.core.inference.contexts.attention_context.triton.tensor_ops import (
     tensor_masked_update,
@@ -31,9 +32,13 @@ from megatron.core.ssm.ops.common.intermediate_extraction import (
     scatter_intermediate_ssm,
 )
 from megatron.core.ssm.ops.mamba2.batch_invariant_decode import MambaBatchInvariantDecode
+from megatron.core.ssm.ops.mamba2.cudnn_ssd import (
+    cudnn_mamba2_unsupported_reason,
+    cudnn_mamba_split_conv1d_scan_combined,
+)
 from megatron.core.ssm.ops.mamba2.mamba_ssm import selective_state_update
 from megatron.core.ssm.ops.mamba2.mamba_ssm_replay import selective_state_update_replayssm_spec
-from megatron.core.ssm.packed_seq_helpers import build_packed_seq_idx
+from megatron.core.ssm.packed_seq_helpers import build_packed_seq_idx, get_cu_seqlens
 from megatron.core.ssm.ssm_inference import SSMDynamicInferenceMixin
 from megatron.core.ssm.utils import _split_tensor_factory, _validate_dynamic_cp_head_geometry
 from megatron.core.tensor_parallel import get_cuda_rng_tracker
@@ -154,21 +159,184 @@ class MambaInferenceParamCache:
     stale: bool = True
 
 
+class TritonMambaSplitConv1dScan(nn.Module):
+    """The fused causal conv1d + SSD scan of the memory-efficient training path, on mamba_ssm's
+    Triton kernel `mamba_split_conv1d_scan_combined` (``mamba_kernel_backend='triton'``).
+
+    Takes the batch-first in_proj output ``zxBCdt``, [b, l, d], and the context-parallel-local
+    conv and SSM parameters, and returns the gated SSM output, [b, l, d_inner].
+    """
+
+    def __init__(
+        self,
+        config: TransformerConfig,
+        *,
+        headdim: int,
+        d_state: int,
+        D_has_hdim: bool,
+        chunk_size: int,
+        activation: str,
+        norm_before_gate: bool,
+    ):
+        super().__init__()
+        self.headdim = headdim
+        self.D_has_hdim = D_has_hdim
+        self.chunk_size = chunk_size
+        self.activation = activation
+        self.norm_before_gate = norm_before_gate
+        self.state_dtype_kwarg = (
+            {"state_dtype": config.mamba_training_ssm_states_dtype or config.params_dtype}
+            if MAMBA_HAS_STATE_DTYPE
+            else {}
+        )
+
+    def forward(
+        self,
+        zxBCdt: torch.Tensor,
+        conv1d_weight: torch.Tensor,
+        conv1d_bias: torch.Tensor,
+        dt_bias: torch.Tensor,
+        A: torch.Tensor,
+        D: torch.Tensor,
+        *,
+        ngroups: int,
+        seq_idx: Optional[torch.Tensor] = None,
+        packed_seq_params: Optional[PackedSeqParams] = None,
+    ) -> torch.Tensor:
+        """Runs the conv and scan; ``seq_idx`` alone delimits packed sequences."""
+        return mamba_split_conv1d_scan_combined(
+            zxBCdt,
+            conv1d_weight,
+            conv1d_bias,
+            dt_bias,
+            A,
+            D=D,
+            chunk_size=self.chunk_size,
+            activation=self.activation,
+            headdim=None if self.D_has_hdim else self.headdim,
+            ngroups=ngroups,
+            norm_before_gate=self.norm_before_gate,
+            seq_idx=seq_idx,
+            **self.state_dtype_kwarg,
+        )
+
+
+class CudnnMambaSplitConv1dScan(nn.Module):
+    """`TritonMambaSplitConv1dScan` on causal-conv1d plus the cuDNN frontend's CuTe DSL Mamba-2
+    kernels (``mamba_kernel_backend='cudnn'``), with the same inputs and output.
+    """
+
+    def __init__(
+        self,
+        config: TransformerConfig,
+        *,
+        headdim: int,
+        d_state: int,
+        D_has_hdim: bool,
+        chunk_size: int,
+        activation: str,
+        norm_before_gate: bool,
+    ):
+        super().__init__()
+        if not config.use_mamba_mem_eff_path:
+            raise ValueError(
+                "mamba_kernel_backend='cudnn' replaces the memory-efficient training kernel "
+                "and cannot be combined with use_mamba_mem_eff_path=False."
+            )
+        if config.mamba_training_ssm_states_dtype is not None:
+            raise ValueError(
+                "mamba_kernel_backend='cudnn' does not support mamba_training_ssm_states_dtype."
+            )
+        reason = cudnn_mamba2_unsupported_reason(headdim, d_state)
+        if reason is not None:
+            raise ValueError(f"mamba_kernel_backend='cudnn' is unavailable: {reason}.")
+        self.config = config
+        self.headdim = headdim
+
+    def forward(
+        self,
+        zxBCdt: torch.Tensor,
+        conv1d_weight: torch.Tensor,
+        conv1d_bias: torch.Tensor,
+        dt_bias: torch.Tensor,
+        A: torch.Tensor,
+        D: torch.Tensor,
+        *,
+        ngroups: int,
+        seq_idx: Optional[torch.Tensor] = None,
+        packed_seq_params: Optional[PackedSeqParams] = None,
+    ) -> torch.Tensor:
+        """Runs the conv and scan; the kernels also take the sequence boundaries as cu_seqlens."""
+        batch, seqlen, _ = zxBCdt.shape
+        if packed_seq_params is not None:
+            assert batch == 1, "Packed sequences must be passed with a batch size of 1."
+            # Like build_packed_seq_idx, the tokens after cu_seqlens[-1] form one more
+            # (possibly empty) sequence. Padded boundaries can run past the packed length,
+            # which the kernel would read beyond.
+            cu_seqlens = get_cu_seqlens(packed_seq_params)
+            cu_seqlens = torch.cat([cu_seqlens, cu_seqlens.new_full((1,), seqlen)])
+            cu_seqlens = cu_seqlens.clamp(max=seqlen)
+        else:
+            cu_seqlens = torch.arange(
+                0, (batch + 1) * seqlen, seqlen, dtype=torch.int32, device=zxBCdt.device
+            )
+        return cudnn_mamba_split_conv1d_scan_combined(
+            zxBCdt,
+            conv1d_weight,
+            conv1d_bias,
+            dt_bias,
+            A,
+            D=D,
+            cu_seqlens=cu_seqlens,
+            headdim=self.headdim,
+            ngroups=ngroups,
+            seq_idx=seq_idx,
+            batch_invariant=self.config.batch_invariant_mode,
+        )
+
+
 @dataclass
 class MambaMixerSubmodules:
     """
-    Contains the module specs for the input and output linear layers.
+    Contains the module specs for the input and output linear layers, and for the training
+    path's fused conv1d + SSD scan.
     """
 
     in_proj: Union[ModuleSpec, type] = None
     out_proj: Union[ModuleSpec, type] = None
+    split_conv1d_scan: Union[ModuleSpec, type, None] = None
+    """`TritonMambaSplitConv1dScan`, `CudnnMambaSplitConv1dScan` or a module with their
+    interface; None picks the one for ``config.mamba_kernel_backend``."""
+
+
+def _mamba_mixer_flops(
+    config: TransformerConfig, tokens: float, *, hidden: int, inner: int, heads: int
+) -> float:
+    """Estimate projection and scan FLOPs using the existing SSD approximation."""
+    return (
+        2
+        * tokens
+        * hidden
+        * (2 * inner + 2 * config.mamba_num_groups * config.mamba_state_dim + heads)
+        + 7 * tokens * inner * config.mamba_state_dim  # Approximate scan cost.
+        + 2 * tokens * inner * hidden
+    )
+
+
+def mamba_mixer_flops(config: TransformerConfig, tokens: float) -> float:
+    """Estimate a standard Mamba mixer from its configured dimensions."""
+    hidden = config.hidden_size
+    head_dim = config.mamba_head_dim
+    heads = config.mamba_num_heads or (2 * hidden // head_dim)
+    return _mamba_mixer_flops(config, tokens, hidden=hidden, inner=heads * head_dim, heads=heads)
 
 
 class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLayer):
     """
     Args:
         config: The config of the model.
-        submodules: Contains the module specs for the input and output linear layers.
+        submodules: Contains the module specs for the input and output linear layers, and for
+            the training path's fused conv1d + SSD scan.
         d_model: The hidden size of the model.
         d_state: The state size of the SSM.
         d_conv: The number of channels in the causal convolution.
@@ -195,27 +363,22 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
             parallel.
     """
 
-    @classmethod
     def estimate_flops(
-        cls,
-        config: TransformerConfig,
+        self,
         *,
         total_real_tokens_in_batch: float,
         seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
     ) -> float:
-        """Estimate forward projection and scan FLOPs using the existing SSD approximation."""
-        tokens = total_real_tokens_in_batch
-        hidden = config.hidden_size
-        inner = 2 * hidden
-        heads = config.mamba_num_heads or inner // config.mamba_head_dim
-        return (
-            2
-            * tokens
-            * hidden
-            * (2 * inner + 2 * config.mamba_num_groups * config.mamba_state_dim + heads)
-            + 7 * tokens * inner * config.mamba_state_dim  # Approximate scan cost.
-            + 2 * tokens * inner * hidden
+        """Estimate projection and scan FLOPs using the existing SSD approximation."""
+        forward = _mamba_mixer_flops(
+            self.config,
+            total_real_tokens_in_batch,
+            hidden=self.d_model,
+            inner=self.d_inner,
+            heads=self.nheads,
         )
+        return (3 if include_backward else 1) * forward
 
     def __init__(
         self,
@@ -433,6 +596,24 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
         self.activation = "silu"
         self.act = nn.SiLU()
 
+        split_conv1d_scan = submodules.split_conv1d_scan
+        if split_conv1d_scan is None:
+            split_conv1d_scan = (
+                CudnnMambaSplitConv1dScan
+                if self.config.mamba_kernel_backend == "cudnn"
+                else TritonMambaSplitConv1dScan
+            )
+        self.split_conv1d_scan = build_module(
+            split_conv1d_scan,
+            config=self.config,
+            headdim=self.headdim,
+            d_state=self.d_state,
+            D_has_hdim=self.D_has_hdim,
+            chunk_size=self.chunk_size,
+            activation=self.activation,
+            norm_before_gate=self.norm_before_gate,
+        )
+
         with get_cuda_rng_tracker().fork():
             if self.config.perform_initialization:
                 # Initialize dt bias so that F.softplus(dt_bias) is between dt_min and dt_max
@@ -556,6 +737,13 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
         runtime_cp_group = resolve_cp_group(self.cp.cp_group, packed_seq_params)
         runtime_cp = self.cp.for_context_parallel_group(runtime_cp_group)
 
+        batch_first = self._use_batch_first_ssm(inference_mode)
+        if batch_first:
+            # The gate keeps dynamic CP sequence-first, so no microbatch gets runtime CP here.
+            assert runtime_cp.cp_size == 1, "Batch-first Mamba layout requires CP size 1"
+            # l b h -> b l h on the d_model-wide input instead of the wider in_proj output.
+            hidden_states = hidden_states.transpose(0, 1).contiguous()
+
         zxBCdt, _ = self.in_proj(hidden_states)
         zxBCdt = runtime_cp.pre_conv_ssm(zxBCdt, packed_seq_params)
 
@@ -570,9 +758,55 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
             )
         else:
             assert ssm_state is None
-            y = self._ssm_training(zxBCdt, packed_seq_params, runtime_cp=runtime_cp)
+            y = self._ssm_training(
+                zxBCdt, packed_seq_params, runtime_cp=runtime_cp, batch_first=batch_first
+            )
 
         return y
+
+    def _use_batch_first_ssm(self, inference_mode: bool) -> bool:
+        """Whether the training path keeps in_proj, the SSM and out_proj batch-first.
+
+        The SSM kernel is batch-first, so this moves the two l<->b transposes from the
+        in_proj/SSM outputs to the d_model-wide input and output. Sequence parallel and context
+        parallel (static, or dynamic CP that can pick CP > 1 per packed microbatch at runtime)
+        communicate along the sequence dim, and the FP8 inference padding wrapper pads
+        dim 0 as the sequence, so they keep the sequence-first layout. So does residual-stream or
+        mHC recompute, which discards the mixer input that in_proj would otherwise save, and any
+        config where batch-first could copy more (TP shards the in_proj/SSM outputs only).
+        """
+        # Copies per token, forward + backward. Sequence-first: the in_proj output and its grad,
+        # and the SSM output (the kernel reads its strided grad in place): 2 * in_proj + d_inner.
+        # Batch-first: the input, the output and the out_proj grad, plus the input grad, which its
+        # producer either copies (a separate norm, the wide-residual read) or adds into the
+        # residual grad with a strided, non-vectorized add that costs about as much: ~4 * d_model
+        # with TE linears. MCore-local linears copy each strided grad twice, on both sides.
+        in_proj_width = (
+            2 * self.d_inner_local_tp
+            + 2 * self.ngroups_local_tp * self.d_state
+            + self.nheads_local_tp
+        )
+        replays_mixer_input = self.config.recompute_granularity == "selective" and any(
+            module in ("residual_stream", "mhc") for module in self.config.recompute_modules or ()
+        )
+        return (
+            self.use_mem_eff_path
+            and not inference_mode
+            and self.cp.cp_size == 1
+            and not self.config.dynamic_context_parallel
+            and not self.config.sequence_parallel
+            and not replays_mixer_input
+            and 4 * self.d_model < 2 * in_proj_width + self.d_inner_local_tp
+            and not is_wrapped_for_fp8_inference(self.in_proj)
+            and not is_wrapped_for_fp8_inference(self.out_proj)
+        )
+
+    def _out_proj(self, y: torch.Tensor, batch_first: bool):
+        """Apply out_proj, returning the output in [sequence, batch, hidden] layout."""
+        out, out_bias = self.out_proj(y)
+        if batch_first:
+            out = out.transpose(0, 1).contiguous()
+        return out, out_bias
 
     def forward_pre_attn_and_core_attn(
         self,
@@ -592,7 +826,7 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
 
     def forward_post_core_attn(self, y):
         """Apply the Mamba output projection to an SSM output tensor."""
-        return self.out_proj(y)
+        return self._out_proj(y, self._use_batch_first_ssm(inference_mode=False))
 
     def forward(
         self,
@@ -630,7 +864,7 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
             packed_seq_params=packed_seq_params,
             inference_mode=in_inference_mode,
         )
-        return self.out_proj(y)
+        return self._out_proj(y, self._use_batch_first_ssm(in_inference_mode))
 
     # ==================================================================
     # Static / eager inference
@@ -794,19 +1028,21 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
         zxBCdt: torch.Tensor,
         packed_seq_params: Optional[PackedSeqParams] = None,
         runtime_cp: Optional[MambaContextParallel] = None,
+        batch_first: bool = False,
     ) -> torch.Tensor:
         """
         Performs SSM computation for training step.
 
-        Uses the memory-efficient kernel `mamba_split_conv1d_scan_combined` which reduces the size
-        of forward activations stored for backprop and therefore reduces memory pressure during
-        training.
+        Runs the conv and scan in `split_conv1d_scan`, by default the memory-efficient kernel
+        `mamba_split_conv1d_scan_combined` which reduces the size of forward activations stored
+        for backprop and therefore reduces memory pressure during training.
         """
 
         runtime_cp = self.cp if runtime_cp is None else runtime_cp
 
-        # transpose: l b pd --> b l pd
-        zxBCdt = rearrange(zxBCdt, "l b d -> b l d").contiguous()
+        if not batch_first:
+            # transpose: l b pd --> b l pd
+            zxBCdt = rearrange(zxBCdt, "l b d -> b l d").contiguous()
 
         # (nheads_local_tpcp)
         A = -torch.exp(runtime_cp.get_A_log().float())
@@ -821,10 +1057,7 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
             if seq_idx is None:
                 seq_idx = build_packed_seq_idx(packed_seq_params, zxBCdt.shape[1])
 
-        state_dtype_kwarg = (
-            {"state_dtype": self.mamba_training_ssm_states_dtype} if MAMBA_HAS_STATE_DTYPE else {}
-        )
-        y = mamba_split_conv1d_scan_combined(
+        y = self.split_conv1d_scan(
             zxBCdt,
             rearrange(runtime_cp.get_conv1d_weight(), "d 1 w -> d w"),
             runtime_cp.get_conv1d_bias(),
@@ -835,16 +1068,13 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
                 if self.D_has_hdim
                 else runtime_cp.get_D()
             ),
-            chunk_size=self.chunk_size,
-            activation=self.activation,
-            headdim=None if self.D_has_hdim else self.headdim,
             ngroups=runtime_cp.ngroups_local_tpcp,
-            norm_before_gate=self.norm_before_gate,
             seq_idx=seq_idx,
-            **state_dtype_kwarg,
+            packed_seq_params=packed_seq_params,
         )
 
-        y = rearrange(y, "b l d -> l b d").contiguous()
+        if not batch_first:
+            y = rearrange(y, "b l d -> l b d").contiguous()
         y = runtime_cp.post_conv_ssm(y, packed_seq_params)
 
         if self.rmsnorm:

@@ -254,6 +254,25 @@ class BaseMoELayer(MegatronModule, ABC):
         self.router.set_layer_number(layer_number)
 
 
+def moe_flops(config: TransformerConfig, total_real_tokens_in_batch: float) -> float:
+    """Estimate FLOPs for routed/shared experts and latent projections."""
+    tokens = total_real_tokens_in_batch
+    projections = 3 if config.gated_linear_unit else 2
+    expert_width = config.moe_ffn_hidden_size or config.ffn_hidden_size
+    routed_hidden = config.hidden_size if config.moe_latent_size is None else config.moe_latent_size
+    routed = 2 * projections * tokens * routed_hidden * expert_width * config.moe_router_topk
+    if config.moe_latent_size is not None:
+        routed += 4 * tokens * config.hidden_size * config.moe_latent_size
+    shared = (
+        2
+        * projections
+        * tokens
+        * config.hidden_size
+        * (config.moe_shared_expert_intermediate_size or 0)
+    )
+    return routed + shared
+
+
 class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
     """Mixture of Experts layer.
 
@@ -262,32 +281,16 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
     strategies such as All-to-All and All-Gather.
     """
 
-    @classmethod
     def estimate_flops(
-        cls,
-        config: TransformerConfig,
+        self,
         *,
         total_real_tokens_in_batch: float,
         seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
     ) -> float:
-        """Estimate forward FLOPs for routed/shared experts and latent projections."""
-        tokens = total_real_tokens_in_batch
-        projections = 3 if config.gated_linear_unit else 2
-        expert_width = config.moe_ffn_hidden_size or config.ffn_hidden_size
-        routed_hidden = (
-            config.hidden_size if config.moe_latent_size is None else config.moe_latent_size
-        )
-        routed = 2 * projections * tokens * routed_hidden * expert_width * config.moe_router_topk
-        if config.moe_latent_size is not None:
-            routed += 4 * tokens * config.hidden_size * config.moe_latent_size
-        shared = (
-            2
-            * projections
-            * tokens
-            * config.hidden_size
-            * (config.moe_shared_expert_intermediate_size or 0)
-        )
-        return routed + shared
+        """Estimate FLOPs for routed/shared experts and latent projections."""
+        forward = moe_flops(self.config, total_real_tokens_in_batch)
+        return (3 if include_backward else 1) * forward
 
     def __init__(
         self,
@@ -953,6 +956,12 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 )
 
             def megakernel_forward(hidden_states, padding_mask):
+                # NOTE(nightly-sync 24_11_2026): dev #8497 runs MoK with TP/SP, and main #8654
+                # gives the backend a padding mask. Localize the batch-first mask once so the
+                # router and the backend both see the SP-local tokens of ``hidden_states``.
+                padding_mask = self._align_batch_first_to_sequence_parallel(
+                    padding_mask, hidden_states
+                )
                 shared_output = None
                 if not self.megakernel_fuses_shared_expert:
                     shared_output = self.shared_experts_compute(hidden_states)
@@ -963,10 +972,16 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                     packed_seq_params=packed_seq_params,
                     replay_topk_idx=replay_topk_idx,
                 )
+                # Like dropless HybridEP, the megakernel gives padding tokens no routes and skips
+                # them.
                 if self.megakernel_fuses_shared_expert:
-                    return apply_module(self.megakernel_experts)(hidden_states, probs, routing_map)
+                    return apply_module(self.megakernel_experts)(
+                        hidden_states, probs, routing_map, padding_mask
+                    )
                 hidden_states, probs = self.preprocess(hidden_states, probs, routing_map)
-                output = apply_module(self.megakernel_experts)(hidden_states, probs, routing_map)
+                output = apply_module(self.megakernel_experts)(
+                    hidden_states, probs, routing_map, padding_mask
+                )
                 return self.postprocess(output, shared_output)
 
             if self.moe_layer_recompute and self.training:

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from megatron.training.config import TrainingConfig
 from megatron.training.distillation import cached_logits_loss
 from megatron.training.distillation import utils as distillation_utils
 from megatron.training.distillation.cached_logits_loss import (
@@ -113,7 +114,7 @@ def _assert_dataset_indices(
     expected_iterations: int,
 ) -> None:
     args = SimpleNamespace(micro_batch_size=mbs_load, global_batch_size=gbs_load)
-    monkeypatch.setattr(cached_logits_loss, "get_args", lambda: args)
+    monkeypatch.setattr(cached_logits_loss, "get_run_config", lambda: SimpleNamespace(train=args))
 
     num_mb_load = gbs_load // (mbs_load * dp_load)
     for dp_rank in range(dp_load):
@@ -364,9 +365,7 @@ def test_call_defaults_to_consumed_train_samples(monkeypatch):
 
 def test_init_dataloader_rejects_partial_global_batch(monkeypatch):
     loss = _bare_kd_loss([])
-    monkeypatch.setattr(
-        cached_logits_loss, "get_args", lambda: SimpleNamespace(global_batch_size=8)
-    )
+    loss._global_batch_size = 8
 
     with pytest.raises(RuntimeError, match="not a multiple of the global batch"):
         loss._init_dataloader(12)
@@ -380,7 +379,7 @@ def test_dataset_yields_global_start_sample_when_resuming(tmp_path, monkeypatch,
     else:
         _write_v2_cache(tmp_path, mbs=1, dp=2, gbs=gbs, iterations=3)
     args = SimpleNamespace(micro_batch_size=1, global_batch_size=gbs)
-    monkeypatch.setattr(cached_logits_loss, "get_args", lambda: args)
+    monkeypatch.setattr(cached_logits_loss, "get_run_config", lambda: SimpleNamespace(train=args))
 
     dataset = make_teacher_tar_dataset(
         str(tmp_path),
@@ -514,3 +513,34 @@ def test_teacher_shorter_than_student_is_not_trimmed_known_gap(monkeypatch):
 
     # Unchanged: still the teacher's original (shorter) sequence length.
     assert captured["teacher_values"].size(0) == 2
+
+
+def test_dataset_identity_preserves_the_existing_cache_schema():
+    cfg = SimpleNamespace(
+        train=TrainingConfig(train_iters=5, micro_batch_size=1, global_batch_size=8),
+        # The dataset's own seed orders the samples; the RNG seed may differ in a config.
+        rng=SimpleNamespace(seed=99),
+        data=SimpleNamespace(
+            dataset=SimpleNamespace(
+                random_seed=1234,
+                blend=(["/new/mount/a", "/new/mount/b"], [0.25, 0.75]),
+                blend_per_split=None,
+            )
+        ),
+    )
+    digest, identifiers = distillation_utils.compute_dataset_hash(cfg)
+    assert identifiers == {
+        "seed": 1234,
+        "train_samples": 40,
+        "blend": {"kind": "blend", "blend": [[0.25, "a"], [0.75, "b"]]},
+    }
+    # The identity stored in pre-config-refactor cache metadata for this sample stream.
+    assert digest == "c80444069b8dba1182ad29ea78127ba9"
+
+
+def test_sample_position_follows_live_train_state(monkeypatch):
+    state = SimpleNamespace(consumed_train_samples=16)
+    monkeypatch.setattr(distillation_utils, "get_train_state", lambda: state)
+    assert distillation_utils.get_consumed_train_samples() == 16
+    state.consumed_train_samples = 24
+    assert distillation_utils.get_consumed_train_samples() == 24

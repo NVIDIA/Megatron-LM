@@ -7,7 +7,9 @@ import torch
 from torch import Tensor
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import FsdpModule
-from megatron.core.models.common.combined_1f1b_mfsdp_scheduler import reshard_fsdp_module
+from megatron.core.models.common.combined_1f1b_mfsdp_scheduler import (
+    register_fsdp_ep_overlap_schedule_hooks,
+)
 from megatron.core.pipeline_parallel.combined_1f1b_tensor_release import Combined1F1BTensorRelease
 from megatron.core.pipeline_parallel.utils import (
     AbstractSchedulePlan,
@@ -429,20 +431,23 @@ class TransformerLayerSchedulePlan:
         else:
             self.mtp_post_process = NoopScheduleNode()
 
-    def set_fsdp_reshard_hooks(self, post_forward_hook, post_backward_hook):
-        """Wire FSDP parameter release callbacks for the fine-grained overlap schedule.
+    def set_fsdp_schedule_callbacks(self, post_forward_hook, post_backward_hook):
+        """Wire FSDP parameter release and backward completion into the overlap schedule.
 
         The EP overlap schedule bypasses the normal FSDP forward/backward hooks
         (registered on the FSDP unit module) because it calls sub-modules directly
         instead of going through TransformerLayer.forward(). This method attaches
-        explicit release hooks to individual schedule nodes so that all-gathered
-        parameters are freed at the right time.
+        explicit callbacks to individual schedule nodes to release gathered
+        parameters and complete gradient handling at the schedule boundaries.
+
+        The post-backward callback belongs to ``pre_dispatch_computation``, the
+        first forward node and last backward node. ``TransformerLayerNode`` fires
+        it after ``backward()``, or after ``backward_dw()`` when wgrad is delayed.
 
         Args:
-            post_forward_hook: Callable(module) that releases forward-pass params
-                (bwd=False). Typically ``fsdp_wrapper.post_forward_release_module``.
-            post_backward_hook: Callable(module) that releases backward-pass params
-                (bwd=True). Typically ``fsdp_wrapper.post_backward_release_module``.
+            post_forward_hook: Callable(module) invoked after the last forward node.
+            post_backward_hook: Callable(module) invoked after the last backward
+                operation, including delayed weight-gradient computation.
         """
         from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionLayer
         from megatron.core.transformer.transformer_layer import TransformerLayer
@@ -543,6 +548,15 @@ class TransformerLayerSchedulePlan:
         if dispatcher is not None:
             dispatcher.reset_transient_forward_state()
 
+    def has_ep_comm(self) -> bool:
+        """Whether the layer has real EP communication (MoE dispatch and combine).
+
+        A dense layer has NoopScheduleNode placeholders, so it has no comm window to fill.
+        """
+        return not isinstance(self.moe_dispatch, NoopScheduleNode) and not isinstance(
+            self.moe_combine, NoopScheduleNode
+        )
+
     def get_low_precision_context(self):
         """Get the low-precision context for the transformer layer."""
         return self.layer.get_inner_quantization_context()
@@ -552,7 +566,14 @@ class TransformerLayerSchedulePlan:
         return self.get_low_precision_context()
 
     @staticmethod
-    def run(f_layer, b_layer, f_input=None, b_grad=None, is_last_layer_in_bwd=False):
+    def run(
+        f_layer,
+        b_layer,
+        f_input=None,
+        b_grad=None,
+        is_last_layer_in_bwd=False,
+        fill_comm_window: Optional[Callable[[], None]] = None,
+    ):
         """Schedule one-forward-one-backward operations for a single transformer layer.
 
         This function interleaves forward and backward operations, overlapping the communications
@@ -577,6 +598,10 @@ class TransformerLayerSchedulePlan:
             b_grad (Tensor): Gradient for backward computation
             is_last_layer_in_bwd (bool):
                 Whether the current layer is the last layer in the backward pass.
+            fill_comm_window (callable or None): Only for an unpaired layer (exactly one of
+                f_layer / b_layer). Computation issued on the computation stream while the
+                layer's EP communication is in flight: after the dispatch of a forward-only
+                layer, or after the combine backward of a backward-only layer.
 
         Returns:
             Functions or values for next iteration's computation
@@ -592,6 +617,13 @@ class TransformerLayerSchedulePlan:
             b_grad = b_layer.mhc_post.backward(b_grad)
             b_grad = b_layer.moe_combine.backward(b_grad)
 
+        if fill_comm_window is not None:
+            assert (f_layer is None) != (
+                b_layer is None
+            ), "fill_comm_window is only supported for an unpaired layer"
+        if fill_comm_window is not None and f_layer is None:
+            fill_comm_window()
+
         if f_layer is not None:
             # Full recompute: retain this segment's input for the backward-time replay.
             if f_layer.recompute_segment is not None:
@@ -605,6 +637,9 @@ class TransformerLayerSchedulePlan:
         if f_layer is not None:
             with f_layer.get_low_precision_context():
                 f_input = f_layer.moe_dispatch.forward(f_input)
+
+        if fill_comm_window is not None and b_layer is None:
+            fill_comm_window()
 
         if b_layer is not None:
             b_layer.mlp.backward_dw()
@@ -738,7 +773,8 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
         # Full activation recompute; see RecomputeSegment. This plan is only built for
         # the EP A2A overlap scheduler, so recompute_granularity alone decides (not
         # re-checking overlap_moe_expert_parallel_comm keeps the schedule unit-testable).
-        self.recompute_full = model.config.recompute_granularity == 'full'
+        self.recompute_full = model.config.recompute_granularity == "full"
+        self.unpaired_layer_post_process = model.config.ep_overlap_unpaired_layer_post_process
         self._recompute_segments = []
         self._num_decoder_layers = 0
 
@@ -790,26 +826,12 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
                 model, self._model_chunk_state, self._event, get_comp_stream
             )
 
-        # setup FSDP hooks
         has_fsdp_module = any(isinstance(submodule, FsdpModule) for submodule in model.modules())
         if has_fsdp_module:
             assert (
                 model.config.recompute_granularity != "full"
             ), "EP-overlap full recompute is not yet supported with Megatron FSDP v2."
-            for layer_plan in self._transformer_layers:
-                # Forward resharding follows the schedule. Backward resharding and
-                # reduction are triggered by each FsdpModule's gradient countdown.
-                #
-                # One hook per layer plan pins the reshard boundary to "one transformer
-                # layer == one FSDP unit": the plan registers it on its own layer module
-                # (TransformerLayer / HybridStack / MTP layer) and fires it on that layer's
-                # last forward node, so the layer's all-gathered parameters are released at
-                # the layer boundary. That only holds while the FSDP unit is the layer
-                # itself -- the granularity `set_fsdp_reshard_hooks` asserts and the MFSDP
-                # v2 adapter forms for EP overlap (``fsdp_unit_modules``). A sub-layer unit
-                # would need a hook per unit; a coarser one would need this hoisted to the
-                # enclosing plan.
-                layer_plan.set_fsdp_reshard_hooks(reshard_fsdp_module, lambda _: None)
+        self._on_backward_complete: Optional[Callable[[], None]] = None
 
         # Split into segments; pre_process and post_process keep their graphs.
         self._build_recompute_segments(model.config)
@@ -957,6 +979,12 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
         stream = torch.cuda.current_stream()
         self.event.wait(stream)
 
+    def register_fsdp_hooks(self, model: torch.nn.Module) -> None:
+        """Configure FSDP completion using this chunk's outer model and wrappers."""
+        self._on_backward_complete = register_fsdp_ep_overlap_schedule_hooks(
+            model, self._transformer_layers
+        )
+
     def get_layer(self, i):
         """Gets the transformer layer at the specified index."""
         assert i < self.num_layers()
@@ -977,6 +1005,7 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
 
     def release_state(self):
         """Release reference, this helps avoid memory leak."""
+        self._on_backward_complete = None
         self._recompute_segments = []
         self._model_chunk_state.model = None
         self.pre_process.model_chunk_state = None
@@ -996,6 +1025,20 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
         for segment in self._recompute_segments:
             for layer in segment.layers:
                 layer.reset_for_recompute()
+
+    @staticmethod
+    def _post_process_forward(f_schedule_plan, f_input):
+        """Run the forward post-process (output layer + loss) of a model chunk."""
+        if f_schedule_plan.tensor_release is not None:
+            # Post-processing is outside the managed layer-node chain.  Its input
+            # remains live, but no later managed node should consume this binding.
+            # Both the usual and the early (unpaired-layer) post-process come here.
+            f_schedule_plan.tensor_release.export(f_input)
+        if f_schedule_plan.recompute_full and f_input is not None and not f_input.requires_grad:
+            # The last layer ran under no_grad, so post_process needs a grad-tracking
+            # leaf to seed the replayed last segment's backward.
+            f_input.requires_grad_(True)
+        return f_schedule_plan.post_process.forward(f_input)
 
     @staticmethod
     def run(
@@ -1042,29 +1085,112 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
             f_schedule_plan.record_current_stream()
             f_input = f_schedule_plan.pre_process.forward()
 
-        if b_schedule_plan:
-            b_schedule_plan.record_current_stream()
-            assert b_grad is not None
-            if pre_backward is not None:
-                pre_backward(b_schedule_plan.vp_stage)
-                b_schedule_plan.record_current_stream()
-
-            # Before any layer backward: post_process keeps its own graph and detaches
-            # its input, and releasing it first avoids co-materializing a large vocab
-            # graph with a recomputed segment on the last PP stage.
-            if b_schedule_plan.post_process is not None:
-                b_grad = b_schedule_plan.post_process.backward(b_grad)
-
         f_num_layers = f_schedule_plan.num_layers() if f_schedule_plan is not None else 0
         b_num_layers = b_schedule_plan.num_layers() if b_schedule_plan is not None else 0
         overlapped_layers = min(f_num_layers, b_num_layers)
 
+        # Unpaired layers (the chunks have different layer counts) have no partner to hide
+        # their EP communication behind. Optionally fill the comm window of the first
+        # unpaired layer with real EP communication (a MoE layer, not a dense one) with the
+        # other microbatch's post-process (output layer + loss). If no unpaired layer has EP
+        # communication, the usual order is kept.
+        # - defer_b_post: the backward chunk has the post-process and fewer layers; its
+        #   output-layer backward fills the dispatch window of forward layer fill_f_idx.
+        # - early_f_post: the forward chunk has the post-process and fewer layers; its
+        #   output-layer forward fills the combine-backward window of backward layer
+        #   fill_b_idx.
+        fill_f_idx = fill_b_idx = None
+        if (
+            b_schedule_plan is not None
+            and b_schedule_plan.unpaired_layer_post_process
+            and b_schedule_plan.post_process is not None
+            and f_num_layers > b_num_layers
+        ):
+            # The unpaired forward layers run first (see below), so the candidates are the
+            # first f_num_layers - b_num_layers forward layers.
+            fill_f_idx = next(
+                (
+                    i
+                    for i in range(f_num_layers - b_num_layers)
+                    if f_schedule_plan.get_layer(i).has_ep_comm()
+                ),
+                None,
+            )
+        if (
+            f_schedule_plan is not None
+            and f_schedule_plan.unpaired_layer_post_process
+            and f_schedule_plan.post_process is not None
+            and b_num_layers > f_num_layers
+        ):
+            # Backward layers run in reverse order; the unpaired ones are the layers with
+            # index < b_num_layers - f_num_layers, and the first one to run has the highest
+            # index.
+            fill_b_idx = next(
+                (
+                    i
+                    for i in reversed(range(b_num_layers - f_num_layers))
+                    if b_schedule_plan.get_layer(i).has_ep_comm()
+                ),
+                None,
+            )
+        defer_b_post = fill_f_idx is not None
+        early_f_post = fill_b_idx is not None
+
+        if b_schedule_plan:
+            b_schedule_plan.record_current_stream()
+            assert b_grad is not None
+            if pre_backward is not None:
+                # The received gradient only gates the backward chunk, whose first layer op
+                # (combine backward) runs on the comm stream. Wait for it there, so the paired
+                # forward layer's pre-dispatch computation is not held behind it. Comm-stream
+                # work queued after this wait (including the paired forward dispatch, which
+                # follows combine backward) still waits for the receive.
+                with torch.cuda.stream(get_comm_stream()):
+                    b_schedule_plan.wait_current_stream()
+                    pre_backward(b_schedule_plan.vp_stage)
+                    b_schedule_plan.record_current_stream()
+
+            # Before any layer backward: post_process keeps its own graph and detaches
+            # its input, and releasing it first avoids co-materializing a large vocab
+            # graph with a recomputed segment on the last PP stage.
+            # With defer_b_post it still runs before any layer backward, inside the first
+            # unpaired forward layer below.
+            if b_schedule_plan.post_process is not None and not defer_b_post:
+                b_grad = b_schedule_plan.post_process.backward(b_grad)
+
         f_layer = b_layer = None
+        # Index of the first forward layer that is paired with a backward layer.
+        f_start = 0
+        if defer_b_post:
+            # The backward layers need the post-process gradient, so the unpaired forward
+            # layers run first and the remaining forward layers pair with all backward layers.
+            # pop() so that the box does not keep a gradient alive after it is consumed.
+            b_grad_box = [b_grad]
+
+            def b_post_process_backward():
+                b_grad_box.append(b_schedule_plan.post_process.backward(b_grad_box.pop()))
+
+            f_start = f_num_layers - b_num_layers
+            for i in range(f_start):
+                f_layer = f_schedule_plan.get_layer(i)
+                nvtx_msg = f"layer_{i}f"
+                nvtx_range_push(nvtx_msg)
+                f_input, _ = TransformerLayerSchedulePlan.run(
+                    f_layer,
+                    None,
+                    f_input=f_input,
+                    fill_comm_window=b_post_process_backward if i == fill_f_idx else None,
+                )
+                nvtx_range_pop(nvtx_msg)
+            # The post-process backward ran in layer fill_f_idx, before any layer backward.
+            assert len(b_grad_box) == 1
+            b_grad = b_grad_box.pop()
+
         # combined forward and backward pass for overlapped layers
         for i in range(overlapped_layers):
-            f_layer = f_schedule_plan.get_layer(i)
+            f_layer = f_schedule_plan.get_layer(f_start + i)
             b_layer = b_schedule_plan.pop_layer()
-            nvtx_msg = f"layer_{i}f-layer_{b_schedule_plan.num_layers()}b"
+            nvtx_msg = f"layer_{f_start + i}f-layer_{b_schedule_plan.num_layers()}b"
             nvtx_range_push(nvtx_msg)
             f_input, b_grad = TransformerLayerSchedulePlan.run(
                 f_layer,
@@ -1077,20 +1203,39 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
                 b_layer.release_state()
             nvtx_range_pop(nvtx_msg)
 
+        # With early_f_post the forward chunk is done here; the box holds its output hidden
+        # state and then the post-process output.
+        f_post_box = []
+        f_post_process_forward = None
+        if early_f_post:
+            f_post_box.append(f_input)
+
+            def f_post_process_forward():
+                f_post_box.append(
+                    TransformerModelChunkSchedulePlan._post_process_forward(
+                        f_schedule_plan, f_post_box.pop()
+                    )
+                )
+
         # backward pass for the remaining layers
         for i in range(overlapped_layers, b_num_layers):
             b_layer = b_schedule_plan.pop_layer()
-            nvtx_msg = f"layer_{b_schedule_plan.num_layers()}b"
+            b_idx = b_schedule_plan.num_layers()
+            nvtx_msg = f"layer_{b_idx}b"
             nvtx_range_push(nvtx_msg)
             _, b_grad = TransformerLayerSchedulePlan.run(
-                None, b_layer, b_grad=b_grad, is_last_layer_in_bwd=(i == b_num_layers - 1)
+                None,
+                b_layer,
+                b_grad=b_grad,
+                is_last_layer_in_bwd=(i == b_num_layers - 1),
+                fill_comm_window=f_post_process_forward if b_idx == fill_b_idx else None,
             )
             if i < b_num_layers - 1:
                 b_layer.release_state()
             nvtx_range_pop(nvtx_msg)
 
         # forward pass for the remaining layers
-        for i in range(overlapped_layers, f_num_layers):
+        for i in range(f_start + overlapped_layers, f_num_layers):
             f_layer = f_schedule_plan.get_layer(i)
             nvtx_msg = f"layer_{i}f"
             nvtx_range_push(nvtx_msg)
@@ -1118,16 +1263,14 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
             b_layer.release_state()
 
         # post process forward
-        if f_schedule_plan is not None and f_schedule_plan.post_process is not None:
-            if f_schedule_plan.tensor_release is not None:
-                # Post-processing is outside the managed layer-node chain.  Its input
-                # remains live, but no later managed node should consume this binding.
-                f_schedule_plan.tensor_release.export(f_input)
-            if f_schedule_plan.recompute_full and f_input is not None and not f_input.requires_grad:
-                # The last layer ran under no_grad, so post_process needs a grad-tracking
-                # leaf to seed the replayed last segment's backward.
-                f_input.requires_grad_(True)
-            f_input = f_schedule_plan.post_process.forward(f_input)
+        if early_f_post:
+            # The post-process forward ran in backward layer fill_b_idx.
+            assert len(f_post_box) == 1
+            f_input = f_post_box.pop()
+        elif f_schedule_plan is not None and f_schedule_plan.post_process is not None:
+            f_input = TransformerModelChunkSchedulePlan._post_process_forward(
+                f_schedule_plan, f_input
+            )
         # pre process backward
         if b_schedule_plan is not None:
             if b_schedule_plan.tensor_release is not None:
@@ -1152,11 +1295,8 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
                 b_schedule_plan.tensor_release.finalize_phase(
                     b_schedule_plan.event, phase="backward"
                 )
-            model = b_schedule_plan._model_chunk_state.model
-            if isinstance(model, FsdpModule):
-                # This schedule bypasses the root's autograd completion callback.
-                # Finish this microbatch's weight cleanup; gradient sync stays caller-managed.
-                model.context.post_backward()
+            if b_schedule_plan._on_backward_complete is not None:
+                b_schedule_plan._on_backward_complete()
             # Release reference as early as possible, this helps avoid memory leak.
             b_schedule_plan.release_state()
 

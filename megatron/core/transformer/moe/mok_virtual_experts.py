@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import torch
 
+from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
 from megatron.core.transformer.moe.virtual_expert_load_balancer import (
     MAX_VIRTUAL_EXPERT_WEIGHT_SMS,
     VirtualExpertPlan,
@@ -229,3 +230,6 @@ class MoKVirtualExperts:
             workspace.destroy()
         cls._pools.clear()
         cls._planners.clear()
+
+
+register_model_parallel_teardown(TeardownStage.RELEASE_COMMUNICATION, MoKVirtualExperts.finalize)

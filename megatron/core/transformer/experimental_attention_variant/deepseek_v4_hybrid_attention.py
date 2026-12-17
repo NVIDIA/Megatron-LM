@@ -4,7 +4,7 @@
 import warnings
 from dataclasses import dataclass
 from functools import partial
-from typing import Callable, NoReturn, Optional, Union
+from typing import Callable, NoReturn, Optional, Protocol, Union
 
 import torch
 
@@ -32,6 +32,9 @@ from megatron.core.transformer.attention import Attention, QKVLayout
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.experimental_attention_variant.csa import _build_csa_submodule
 from megatron.core.transformer.experimental_attention_variant.csa_utils import cp_utils
+from megatron.core.transformer.experimental_attention_variant.dsa_kernels import (
+    use_fused_dsa_kernels,
+)
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.typed_torch import apply_module
@@ -58,6 +61,65 @@ def _initialize_grouped_output_projection(
 
 def _skip_initialization(weight: torch.Tensor) -> None:
     """Leave the weight uninitialized when ``perform_initialization`` is disabled."""
+
+
+class _GroupedOutputProjectionContext(Protocol):
+    """State supplied by autograd and saved by the grouped projection."""
+
+    groups: int
+    x_shape: torch.Size
+    needs_input_grad: tuple[bool, ...]
+
+    @property
+    def saved_tensors(self) -> tuple[torch.Tensor, ...]:
+        """Return tensors stored by ``save_for_backward``."""
+        ...
+
+    def save_for_backward(self, *tensors: torch.Tensor) -> None:
+        """Save tensors for the backward pass."""
+        ...
+
+
+class _GroupedOutputProjection(torch.autograd.Function):
+    """Per-group projection ``y[..., g, :] = x[..., g, :] @ w[g].T`` without layout copies.
+
+    Same math as ``einsum("...gd,grd->...gr")`` + reshape, but each batched GEMM reads and
+    writes the token-major ``[tokens, groups, dim]`` layout through strides, so neither the
+    output nor the input/weight gradients need a transpose copy.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: _GroupedOutputProjectionContext, x: torch.Tensor, weight: torch.Tensor, groups: int
+    ) -> torch.Tensor:
+        """x: [s, b, groups * d]; weight: [groups * r, d]. Returns [s, b, groups * r]."""
+        x3 = x.reshape(-1, groups, x.size(-1) // groups)
+        w3 = weight.view(groups, -1, x3.size(-1))
+        y = x.new_empty(x3.size(0), groups, w3.size(1))
+        torch.bmm(x3.transpose(0, 1), w3.transpose(1, 2), out=y.transpose(0, 1))
+        ctx.save_for_backward(x3, weight)
+        ctx.groups = groups
+        ctx.x_shape = x.shape
+        return y.view(*x.shape[:-1], -1)
+
+    @staticmethod
+    def backward(
+        ctx: _GroupedOutputProjectionContext, grad_y: torch.Tensor
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, None]:
+        """Writes both gradients straight into contiguous buffers."""
+        x3, weight = ctx.saved_tensors
+        groups = ctx.groups
+        w3 = weight.view(groups, -1, x3.size(-1))
+        gy = grad_y.reshape(x3.size(0), groups, w3.size(1)).transpose(0, 1)
+        grad_x = grad_w = None
+        if ctx.needs_input_grad[0]:
+            grad_x = x3.new_empty(x3.shape)
+            torch.bmm(gy, w3, out=grad_x.transpose(0, 1))
+            grad_x = grad_x.view(ctx.x_shape)
+        if ctx.needs_input_grad[1]:
+            grad_w = weight.new_empty(weight.shape)
+            torch.bmm(gy.transpose(1, 2), x3.transpose(0, 1), out=grad_w.view(w3.shape))
+        return grad_x, grad_w, None
 
 
 @dataclass
@@ -229,7 +291,7 @@ class DSv4HybridAttention(Attention):
             warnings.warn(
                 "transformer_engine.pytorch.ops.BatchedLinear is unavailable. Please upgrade "
                 "Transformer Engine to avoid a performance regression; "
-                "DSv4HybridAttention.linear_o_group_proj is falling back to torch.einsum.",
+                "DSv4HybridAttention.linear_o_group_proj is falling back to PyTorch batched GEMMs.",
                 stacklevel=2,
             )
             group_proj_out_size = self.config.o_groups * self.config.o_lora_rank
@@ -418,13 +480,17 @@ class DSv4HybridAttention(Attention):
         return sharded_state_dict
 
     def _apply_linear_o_group_proj(self, input_: torch.Tensor) -> torch.Tensor:
-        """Apply TE BatchedLinear when available, otherwise use the legacy einsum."""
+        """Apply TE BatchedLinear when available, otherwise copy-free batched GEMMs.
+
+        The fallback computes the legacy ``einsum("...gd,grd->...gr")`` on ``[s, b, g, d]``.
+        """
         if self._uses_te_batched_linear:
             return self.linear_o_group_proj(input_)
-        weight = self._linear_o_group_proj_weight.reshape(
-            self.o_local_groups, self.config.o_lora_rank, -1
+        groups = self.output_projection_local_groups
+        output = _GroupedOutputProjection.apply(
+            input_.flatten(-2), self._linear_o_group_proj_weight, groups
         )
-        return torch.einsum("...gd,grd->...gr", input_, weight)
+        return output.unflatten(-1, (groups, -1))
 
     def _post_o_group_proj(
         self, attn_out: torch.Tensor, q_compressed: torch.Tensor
@@ -606,6 +672,84 @@ class DSv4HybridAttention(Attention):
         return output, bias
 
 
+def dsv4_attention_flops(
+    config: MLATransformerConfig,
+    *,
+    compress_ratio: int,
+    total_real_tokens_in_batch: float,
+    seqlen_squared_sum_in_batch: float,
+    include_backward: bool = False,
+) -> float:
+    """Estimate W/C/H attention, including projections, compression and indexing.
+
+    Packed top-k saturation uses the token-weighted mean sequence length, as the
+    batch aggregates do not retain individual document lengths. At CP=1 without a
+    packing scheduler, the indexer backward estimate assumes SBHD. Includes FMA x2.
+    """
+    if compress_ratio not in (0, 4, 128):
+        raise ValueError(f"Unsupported CSA compression ratio: {compress_ratio}")
+    if total_real_tokens_in_batch == 0:
+        return 0
+    hidden = config.hidden_size
+    heads = config.num_attention_heads
+    # The stack config may still carry ordinary MLA's qk_head_dim default.
+    head_dim = config.v_head_dim
+    q_rank = config.q_lora_rank
+    output_rank = config.output_projection_lora_rank
+    output_groups = config.output_projection_groups
+    sequence_length = seqlen_squared_sum_in_batch / total_real_tokens_in_batch
+    token_term = (
+        q_rank * (hidden + heads * head_dim + 1)
+        + hidden * head_dim
+        + head_dim
+        + heads * head_dim * output_rank
+        + output_groups * output_rank * hidden
+        + heads * config.csa_window_size * head_dim * 2
+    )
+    core_term = 0
+    score_flops = 0
+    if compress_ratio == 128:
+        token_term += hidden * head_dim * 2
+        core_term += heads * head_dim / 128
+    elif compress_ratio == 4:
+        # Ratio-4 compression overlaps two windows.
+        token_term += hidden * (2 * head_dim) * 2
+        if config.csa_dense_mode:
+            core_term += heads * head_dim / 4
+        else:
+            indexer_heads = config.dsa_indexer_n_heads
+            indexer_dim = config.dsa_indexer_head_dim
+            topk = min(config.dsa_indexer_topk, sequence_length // 4)
+            average_compressed_keys = topk * (1 - topk * 4 / (2 * sequence_length))
+            token_term += heads * average_compressed_keys * head_dim * 2
+            token_term += (
+                hidden * (2 * indexer_dim) * 2
+                + q_rank * indexer_heads * indexer_dim
+                + hidden * indexer_heads
+            )
+            pair_flops = 2 * indexer_heads * indexer_dim
+            dense_pairs = seqlen_squared_sum_in_batch / compress_ratio
+            score_flops = pair_flops * dense_pairs
+            if include_backward:
+                native_sbhd = (
+                    config.sequence_packing_scheduler is None
+                    and config.context_parallel_size == 1
+                    and not use_fused_dsa_kernels(config)
+                )
+                # Native SBHD uses dense gradient matmuls even for a masked or zero loss.
+                if native_sbhd or (config.dsa_indexer_loss_coeff or 0.0) > 0:
+                    backward_pairs = (
+                        total_real_tokens_in_batch * average_compressed_keys
+                        if not native_sbhd and config.dsa_indexer_use_sparse_loss
+                        else dense_pairs
+                    )
+                    score_flops += 2 * pair_flops * backward_pairs
+    forward = 2 * (
+        token_term * total_real_tokens_in_batch + core_term * seqlen_squared_sum_in_batch
+    )
+    return (3 if include_backward else 1) * forward + score_flops
+
+
 class DSv4HybridSelfAttention(DSv4HybridAttention):
     """DSv4Hybrid Self-attention layer class
 
@@ -613,62 +757,20 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
     and returns output of the same size.
     """
 
-    @classmethod
     def estimate_flops(
-        cls,
-        config: MLATransformerConfig,
+        self,
         *,
         total_real_tokens_in_batch: float,
         seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
     ) -> float:
-        """Estimate forward W/C/H attention, including projections, compression and indexing.
-
-        Packed top-k saturation uses the token-weighted mean sequence length, as the
-        batch aggregates do not retain individual document lengths. Includes FMA x2.
-        """
-        if config.compress_ratio not in (0, 4, 128):
-            raise ValueError(f"Unsupported CSA compression ratio: {config.compress_ratio}")
-        if total_real_tokens_in_batch == 0:
-            return 0
-        hidden = config.hidden_size
-        heads = config.num_attention_heads
-        # The stack config may still carry ordinary MLA's qk_head_dim default.
-        head_dim = config.v_head_dim
-        q_rank = config.q_lora_rank
-        output_rank = config.output_projection_lora_rank
-        output_groups = config.output_projection_groups
-        sequence_length = seqlen_squared_sum_in_batch / total_real_tokens_in_batch
-        token_term = (
-            q_rank * (hidden + heads * head_dim + 1)
-            + hidden * head_dim
-            + head_dim
-            + heads * head_dim * output_rank
-            + output_groups * output_rank * hidden
-            + heads * config.csa_window_size * head_dim * 2
-        )
-        core_term = 0
-        if config.compress_ratio == 128:
-            token_term += hidden * head_dim * 2
-            core_term += heads * head_dim / 128
-        elif config.compress_ratio == 4:
-            # Ratio-4 compression overlaps two windows.
-            token_term += hidden * (2 * head_dim) * 2
-            if config.csa_dense_mode:
-                core_term += heads * head_dim / 4
-            else:
-                indexer_heads = config.dsa_indexer_n_heads
-                indexer_dim = config.dsa_indexer_head_dim
-                topk = min(config.dsa_indexer_topk, sequence_length // 4)
-                average_compressed_keys = topk * (1 - topk * 4 / (2 * sequence_length))
-                token_term += heads * average_compressed_keys * head_dim * 2
-                token_term += (
-                    hidden * (2 * indexer_dim) * 2
-                    + q_rank * indexer_heads * indexer_dim
-                    + hidden * indexer_heads
-                )
-                core_term += indexer_heads * indexer_dim / 4
-        return 2 * (
-            token_term * total_real_tokens_in_batch + core_term * seqlen_squared_sum_in_batch
+        """Estimate W/C/H attention, including projections, compression and indexing."""
+        return dsv4_attention_flops(
+            self.config,
+            compress_ratio=self._dsv4_compress_ratio,
+            total_real_tokens_in_batch=total_real_tokens_in_batch,
+            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+            include_backward=include_backward,
         )
 
     def __init__(

@@ -105,19 +105,75 @@ def test_disagg_refit_reads_migrated_rl_config(monkeypatch):
         pass
 
 
+@pytest.mark.parametrize("separate", [False, True])
+def test_colocated_inference_finishes_param_gathers_before_the_offload(monkeypatch, separate):
+    """An overlapped chunk holds the previous step in other ranks' shards until its gather. The
+    gathers finish while the optimizer state and the gradient buffers are on the device, once:
+    the inference mode is given no optimizer to synchronize again."""
+    events = []
+
+    class Entered(Exception):
+        pass
+
+    def inference_mode(inference_model, optimizer, *args, **kwargs):
+        events.append(("inference", optimizer))
+        raise Entered
+
+    def training_chunk(overlap):
+        chunk = MagicMock(spec=DistributedDataParallel)
+        chunk.ddp_config = SimpleNamespace(overlap_param_gather=overlap)
+        chunk.start_param_sync.side_effect = lambda force_sync: events.append(
+            ("gather", force_sync)
+        )
+        return chunk
+
+    model, optimizer = [training_chunk(True), training_chunk(False)], MagicMock()
+    optimizer.prepare_model_params_for_param_sync.side_effect = lambda: events.append("stage")
+    model[0].offload_grad_buffers.side_effect = lambda: events.append("offload gradients")
+    optimizer.offload_to_cpu.side_effect = lambda: events.append("offload optimizer")
+    rl_config = RLConfig(rl_offload_optimizer_during_inference=True)
+    monkeypatch.setattr(rl_utils, "get_args", lambda: SimpleNamespace(cuda_graph_impl="none"))
+    monkeypatch.setattr(rl_utils, "get_run_config", lambda: SimpleNamespace(rl=rl_config))
+    monkeypatch.setattr(rl_utils, "get_train_state", MagicMock())
+    monkeypatch.setattr(rl_utils, "get_nvtx_range", lambda: lambda *a, **k: nullcontext())
+    monkeypatch.setattr(rl_utils, "get_asyncio_loop", MagicMock())
+    monkeypatch.setattr(rl_utils, "unwrap_model", MagicMock())
+    monkeypatch.setattr(rl_utils, "_maybe_prefetch_separate_inference_model_weights", MagicMock())
+    monkeypatch.setattr(rl_utils, "refit_inference_model", lambda *a: events.append("refit") or 1)
+    monkeypatch.setattr(rl_utils, "megatron_rl_inference_mode", inference_mode)
+
+    with pytest.raises(Entered):
+        rl_utils.colocated_inference(
+            model, ["inference"] if separate else None, optimizer, n_prompts=2, samples_per_group=1
+        )
+    assert events == [
+        "stage",
+        ("gather", True),  # the overlapped chunk alone
+        "offload gradients",
+        "offload optimizer",
+        *(["refit"] if separate else []),
+        ("inference", None),
+    ]
+
+
 @pytest.mark.parametrize(
-    "skip_train, rollout_only, optimizer",
+    "skip_train, rollout_only, optimizer, skip_logprobs, mode",
     [
-        (False, False, "optimizer"),
-        (False, True, "optimizer"),
-        (False, True, None),  # --rl-rollout-only --no-load-optim still builds the GRPO state
-        (True, False, None),
+        (False, False, "optimizer", False, ("train", "built", "run")),
+        (False, True, "optimizer", False, ("rollout-only", "built", "run")),
+        # --rl-skip-optimizer still builds the GRPO state.
+        (False, True, None, False, ("rollout-only", "not built", "run")),
+        # --rl-skip-trainer-logprobs keeps no reference weights.
+        (False, True, "optimizer", True, ("rollout-only", "built", "not run")),
+        (True, False, None, False, ("eval-only (--skip-train)", "not built", "not run")),
     ],
 )
-def test_setup_callback(monkeypatch, skip_train, rollout_only, optimizer):
-    """on_data_init_start keeps the loop's model and optimizer, builds the inference model, and
-    loads the reference weights and reinitializes the GRPO calculator unless --skip-train makes
-    the run eval-only."""
+def test_setup_callback(
+    monkeypatch, caplog, skip_train, rollout_only, optimizer, skip_logprobs, mode
+):
+    """on_data_init_start keeps the loop's model and optimizer, builds the inference model, logs
+    the run mode, and loads the reference weights and reinitializes the GRPO calculator unless
+    --skip-train makes the run eval-only."""
     calls = []
     args = SimpleNamespace()
     run_config = SimpleNamespace(validation=SimpleNamespace(skip_train=skip_train))
@@ -140,7 +196,9 @@ def test_setup_callback(monkeypatch, skip_train, rollout_only, optimizer):
         "reinitialize_grpo_microbatch_calculator",
         lambda *a: calls.append(("mb", a)),
     )
-    cfg = RLConfig(rl_rollout_only=rollout_only)
+    monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: 0)
+    caplog.set_level("INFO", logger=training_setup.__name__)
+    cfg = RLConfig(rl_rollout_only=rollout_only, rl_skip_trainer_logprobs=skip_logprobs)
     callback = training_setup.RLSetupCallback(cfg, model_provider="provider", model_type="type")
 
     callback.on_data_init_start(
@@ -148,16 +206,18 @@ def test_setup_callback(monkeypatch, skip_train, rollout_only, optimizer):
     )
 
     loop_runs = not skip_train
+    loads_reference = loop_runs and not skip_logprobs
     expected = [("inference", (cfg, args, "config(chunk)", "provider", "type"))]
+    if loads_reference:
+        expected.append(("ref", (["chunk"], {"ckpt": 1}, args), {"rollout_only": rollout_only}))
     if loop_runs:
-        expected += [
-            ("ref", (["chunk"], {"ckpt": 1}, args), {"rollout_only": rollout_only}),
-            ("mb", (args, 4)),
-        ]
+        expected.append(("mb", (args, 4)))
     assert calls == expected
     assert (callback.model, callback.optimizer) == (["chunk"], optimizer)
     assert callback.inference_model == "inference_model"
-    assert callback.ref_state_dict == ({"w": 1} if loop_runs else None)
+    assert callback.ref_state_dict == ({"w": 1} if loads_reference else None)
+    line = "RL run mode: {}; optimizer: {}; trainer log-prob passes: {}.".format(*mode)
+    assert [r.getMessage() for r in caplog.records if r.name == training_setup.__name__] == [line]
 
 
 @pytest.mark.parametrize(
@@ -169,7 +229,7 @@ def test_next_rollout_iterator_forwards_the_grpo_schedule(
 ):
     """The data hook rebuilds rollouts through get_grpo_data_iterator with the section's knobs,
     the current iterator as the buffer and grad disabled; the CUDA cache is released only when
-    the run has no optimizer (--rl-rollout-only --no-load-optim)."""
+    the run has no optimizer (--rl-rollout-only --rl-skip-optimizer)."""
     seen = {}
 
     def grpo_iterator(model, inference_model, opt, iteration, ref, **kwargs):
@@ -223,6 +283,8 @@ def test_evaluate_rollouts_refits_before_scoring(monkeypatch, separate):
     attached; without one it scores the training model as-is."""
     calls = []
     inf_core = object()
+    optimizer = MagicMock()
+    optimizer.prepare_model_params_for_param_sync.side_effect = lambda: calls.append("stage")
     monkeypatch.setattr(rl_utils, "get_args", lambda: "args")
     monkeypatch.setattr(
         rl_utils, "unwrap_model", lambda chunk: calls.append(("unwrap", chunk)) or inf_core
@@ -245,7 +307,7 @@ def test_evaluate_rollouts_refits_before_scoring(monkeypatch, separate):
     rl_utils.evaluate_rollouts(
         model=["train"],
         inference_model=["inf"] if separate else None,
-        optimizer="optimizer",
+        optimizer=optimizer,
         prefix="iteration 3 on validation set",
         iteration=3,
         verbose=True,
@@ -257,11 +319,40 @@ def test_evaluate_rollouts_refits_before_scoring(monkeypatch, separate):
         assert calls == [
             ("unwrap", "inf"),
             ("prefetch", inf_core, False),
+            "stage",  # the training weights' gathers finish before the refit reads them
             ("refit", ["train"], ["inf"], "args"),
-            ("eval", (["inf"], "optimizer", 3), eval_kwargs),
+            ("eval", (["inf"], optimizer, 3), eval_kwargs),
         ]
     else:
-        assert calls == [("eval", (["train"], "optimizer", 3), eval_kwargs)]
+        assert calls == [("eval", (["train"], optimizer, 3), eval_kwargs)]
+
+
+def test_rl_inference_interface_shutdown_returns_and_clears_resources(monkeypatch):
+    """Teardown returns (no hard exit), closes rollouts before killing the interface, clears
+    the globals, and is a no-op when called again."""
+    events = []
+
+    async def close_rollouts():
+        events.append("close")
+
+    async def kill_interface():
+        events.append("kill")
+
+    loop = asyncio.new_event_loop()
+    monkeypatch.setattr(rl_utils, "get_asyncio_loop", lambda: loop)
+    monkeypatch.setattr(rl_utils, "_ROLLOUT_GENERATOR", SimpleNamespace(aclose=close_rollouts))
+    monkeypatch.setattr(rl_utils, "_ROLLOUT_PIPELINE", object())
+    monkeypatch.setattr(rl_utils, "_INFERENCE_INTERFACE", SimpleNamespace(kill=kill_interface))
+    monkeypatch.setattr(rl_utils.os, "_exit", lambda code: pytest.fail("shutdown must return"))
+    try:
+        assert rl_utils.rl_inference_interface_shutdown() is None
+        assert rl_utils._ROLLOUT_GENERATOR is None
+        assert rl_utils._ROLLOUT_PIPELINE is None
+        assert rl_utils._INFERENCE_INTERFACE is None
+        assert rl_utils.rl_inference_interface_shutdown() is None
+        assert events == ["close", "kill"]
+    finally:
+        loop.close()
 
 
 class MockModel(LanguageModule):
@@ -296,6 +387,22 @@ class MockModel(LanguageModule):
 
     def set_input_tensor(self, input_tensor):
         pass
+
+
+class StatefulMockModel(MockModel):
+    state_dict = torch.nn.Module.state_dict
+    load_state_dict = torch.nn.Module.load_state_dict
+
+    def __init__(self, weight, offset):
+        torch.nn.Module.__init__(self)  # MockModel skips it; parameters and buffers need it.
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.tensor(weight))
+        self.register_buffer("offset", torch.tensor(offset))
+
+    def __call__(self, *args, **kwargs):
+        logits = super().__call__(*args, **kwargs)
+        logits[..., 0] += self.weight + self.offset
+        return logits
 
 
 class MockTokenizer:
@@ -584,6 +691,15 @@ class TestRLUtils:
             rollout, rollout.trajectory[-1], seq_len=16, eod=99
         )
 
+    @pytest.mark.parametrize("last_token, ok", [(2, True), (7, False)])
+    def test_compute_group_stats_single_turn_end_tokens(self, last_token, ok):
+        """A single-turn rollout may end in any end token the model declares, and in no other."""
+        tokenizer = MockTokenizer()
+        tokenizer.eod, tokenizer.generation_config = 11, {"eos_token_id": [2, 11]}
+        rollout = make_token_rollout([[1, 5, last_token]], [[0.1, 0.2]], [[False, True, True]])
+        with nullcontext() if ok else pytest.raises(AssertionError, match="must end in eod"):
+            rl_utils.compute_group_stats([[rollout]], tokenizer, 8, _ledger_for(rollout))
+
     def test_rl_granularity_defaults(self):
         args = self.create_test_args(perform_rl_step=True, grpo_prompts_per_step=8)
         cfg = _default_config_from_args(RLConfig, args)
@@ -839,7 +955,14 @@ class TestRLUtils:
         )
         monkeypatch.setattr(rl_utils, "set_decode_expert_padding", MagicMock())
         monkeypatch.setattr(rl_utils.dist, "get_rank", lambda: 0)
-        return interface, loop
+        cached = []
+
+        def allocate(*_args, **_kwargs):
+            if cached:
+                raise MemoryError(f"training cache is still reserved: {cached}")
+
+        monkeypatch.setattr(rl_utils.torch.cuda, "empty_cache", cached.clear)
+        return interface, SimpleNamespace(cached=cached, allocate=allocate)
 
     def _make_toggle_cuda_graphs_mock(self):
         def _toggle(lang_module, set_to):
@@ -910,7 +1033,7 @@ class TestRLUtils:
         toggle_cuda_graphs = self._make_toggle_cuda_graphs_mock()
         monkeypatch.setattr(rl_utils, "toggle_cuda_graphs", toggle_cuda_graphs)
 
-        # --rl-rollout-only --no-load-optim runs the loop with no optimizer: no param sync.
+        # --rl-rollout-only --rl-skip-optimizer runs the loop with no optimizer: no param sync.
         optimizer = MagicMock() if has_optimizer else None
         training_refs = cached_embedding_refs()
         with rl_utils.megatron_rl_inference_mode(
@@ -953,6 +1076,70 @@ class TestRLUtils:
         elif has_optimizer:
             optimizer.prepare_model_params_for_param_sync.assert_not_called()
 
+    def test_megatron_rl_inference_mode_releases_training_cache(self, monkeypatch):
+        """Optimizer and gradient-buffer offload leave their bytes in the training cache, which is
+        released before the engine's resume allocates."""
+        args = SimpleNamespace(
+            num_experts=None,
+            cuda_graph_impl="none",
+            cuda_graph_modules=[],
+            inference_cuda_graph_scope=InferenceCudaGraphScope.none,
+        )
+        interface, allocator = self._patch_rl_inference_mode_deps(
+            monkeypatch, args, RLConfig(rl_training_cuda_graphs=False)
+        )
+        interface.resume.side_effect = allocator.allocate
+        config = SimpleNamespace()
+        model = [MagicMock(config=config, module=DummyLangModule(config))]
+        model[0].offload_grad_buffers.side_effect = lambda: allocator.cached.append("gradients")
+        optimizer = MagicMock()
+        optimizer.offload_to_cpu.side_effect = lambda: allocator.cached.append("optimizer")
+
+        with rl_utils.megatron_rl_inference_mode(model, optimizer, "none", True):
+            interface.resume.assert_called_once_with()
+        assert model[0].offload_grad_buffers.called and optimizer.offload_to_cpu.called
+
+    @pytest.mark.parametrize(
+        "offload, uvm_level, paused, to_cpu, calls, released",
+        [
+            pytest.param(True, 0, True, False, ["resume"], True, id="saver-resume"),
+            pytest.param(True, 1, False, False, ["advise", "prefetch"], True, id="uvm-prefetch"),
+            pytest.param(False, 0, True, False, [], False, id="offload-disabled"),
+            pytest.param(True, 0, False, True, ["pause"], False, id="cpu-offload"),
+            pytest.param(True, 0, False, False, [], False, id="saver-already-active"),
+        ],
+    )
+    def test_prefetch_inference_model_weights_releases_training_cache(
+        self, monkeypatch, offload, uvm_level, paused, to_cpu, calls, released
+    ):
+        """Bringing offloaded inference-model weights back to the device allocates, so the training
+        cache is released first; every other path leaves the cache alone."""
+        prefetch_weights = rl_utils._maybe_prefetch_separate_inference_model_weights  # mocked below
+        rl_config = RLConfig(
+            rl_offload_inference_model_weights=offload,
+            rl_inference_model_unified_memory_level=uvm_level,
+        )
+        _, allocator = self._patch_rl_inference_mode_deps(monkeypatch, None, rl_config)
+        driver = MagicMock()
+        driver.resume.side_effect = allocator.allocate
+        driver.prefetch.side_effect = lambda *args, **kwargs: allocator.allocate() or 0
+        monkeypatch.setattr(rl_utils, "HAVE_TORCH_MEMORY_SAVER", True)
+        monkeypatch.setattr(rl_utils, "torch_memory_saver", driver, raising=False)
+        monkeypatch.setattr(rl_utils, "_INFERENCE_MODEL_IS_PAUSED", paused)
+        monkeypatch.setattr(rl_utils, "device_memory_summary", lambda: "")
+        monkeypatch.setattr(
+            rl_utils, "advise_managed_module_parameters_preferred_location", driver.advise
+        )
+        monkeypatch.setattr(rl_utils, "prefetch_managed_module_parameters", driver.prefetch)
+        monkeypatch.setattr(rl_utils.torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(rl_utils.torch.cuda, "synchronize", lambda: None)
+        allocator.cached.append("training")
+
+        prefetch_weights(object(), to_cpu=to_cpu)
+
+        assert [name for name, _, _ in driver.mock_calls] == calls
+        assert bool(allocator.cached) is not released
+
     @pytest.mark.parametrize("do_train", [True, False], ids=["training", "eval_only"])
     def test_evaluate_and_print_results_rl_wandb_step_handling(self, monkeypatch, do_train):
         """Only eval-only runs (--skip-train never enters the loop, so do_train=False) take the
@@ -972,7 +1159,14 @@ class TestRLUtils:
 
         monkeypatch.setattr(rl_utils, "get_args", lambda: args)
         monkeypatch.setattr(rl_utils, "get_train_state", lambda: train_state)
-        monkeypatch.setattr(rl_utils, "get_run_config", lambda: SimpleNamespace(rl=rl_config))
+        monkeypatch.setattr(
+            rl_utils,
+            "get_run_config",
+            lambda: SimpleNamespace(
+                rl=rl_config,
+                model=SimpleNamespace(transformer=SimpleNamespace(max_seq_length_per_sample=SEQ)),
+            ),
+        )
         monkeypatch.setattr(
             rl_utils, "megatron_rl_inference_mode", lambda *_a, **_k: nullcontext(MagicMock())
         )
@@ -1260,6 +1454,95 @@ class TestRLUtils:
             if sliced:
                 assert torch.all(grad[:, -1, :] == 0)
 
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_vocab_parallel_selective_log_softmax_writes_gradient_into_logits(
+        self, dtype, monkeypatch
+    ):
+        """Owning the logits of a model (an intermediate result of the graph), the backward pass
+        writes their gradient into their own storage and allocates no second tensor of their
+        size. Log-probs and gradients equal, bit for bit, those of the allocating path, which a
+        leaf still takes, called with the slice logits[:, :-1, :] as get_logprobs called it."""
+        monkeypatch.setattr(rl_utils, "is_batch_invariant_mode_enabled", lambda: False)
+        torch.manual_seed(0)
+        # Chunks of 3 rows over 9 positions a sequence: a chunk spans both sequences.
+        batch, seq, vocab, chunk = 2, 9, 32, 3
+        values = torch.randn(batch, seq, vocab, dtype=dtype)
+        tokens = torch.randint(0, vocab, (batch, seq))
+        grad_out = torch.randn(batch, seq - 1, dtype=dtype)
+
+        def sliced(logits):
+            return rl_utils.vocab_parallel_selective_log_softmax(
+                logits[:, :-1, :], tokens[:, 1:], chunk_tokens=chunk
+            )
+
+        def whole(logits, **kwargs):
+            """As get_logprobs calls it: a dummy label for the last position, dropped after."""
+            labels = torch.cat([tokens[:, 1:], tokens[:, -1:]], dim=1)
+            return rl_utils.vocab_parallel_selective_log_softmax(
+                logits, labels, chunk_tokens=chunk, **kwargs
+            )[:, :-1]
+
+        def owned(logits):
+            return whole(logits, owns_logits=True)
+
+        # A leaf, or a view of one, is the caller's tensor: it keeps its values.
+        leaf = values.clone().requires_grad_(True)
+        want = sliced(leaf)
+        want.backward(grad_out)
+        assert torch.equal(leaf.detach(), values)
+        for logits_of in (lambda kept: kept, lambda kept: kept.view_as(kept)):
+            kept = values.clone().requires_grad_(True)
+            owned(logits_of(kept)).backward(grad_out)
+            assert torch.equal(kept.detach(), values) and torch.equal(kept.grad, leaf.grad)
+
+        source = values.clone().requires_grad_(True)
+        logits = source.clone()
+        got = owned(logits)
+        assert got.dtype == want.dtype and torch.equal(got, want)
+        got.backward(grad_out, retain_graph=True)
+        assert torch.equal(source.grad, leaf.grad)
+        assert torch.all(source.grad[:, -1] == 0)
+        # The logits' storage now holds their gradient.
+        assert torch.equal(logits.detach(), source.grad)
+        # Autograd knows: it refuses a backward pass that would read the logits again.
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            got.backward(grad_out)
+
+        # A second consumer of the logits whose backward pass does not read them.
+        grads = []
+        for function, logits_of in ((sliced, lambda leaf: leaf), (owned, torch.clone)):
+            source = values.clone().requires_grad_(True)
+            logits = logits_of(source)
+            other = (logits.float() * 0.5).sum()
+            torch.autograd.backward([function(logits), other], [grad_out, torch.ones(())])
+            grads.append(source.grad)
+        assert torch.equal(grads[1], grads[0])
+
+        # Not owned (the default), the logits stay as they are for whoever saved them for its
+        # own backward pass: their producer (tanh) or a second loss (square).
+        for produce, other_of in ((torch.tanh, torch.zeros_like), (torch.clone, torch.square)):
+            grads = []
+            for function in (sliced, whole):
+                source = values.clone().requires_grad_(True)
+                logits = produce(source)
+                (other_of(logits).sum() + (function(logits) * grad_out).sum()).backward()
+                grads.append(source.grad)
+            assert torch.equal(grads[1], grads[0])
+
+        # Only the dropped position overflows (finite hidden state and weight, infinite logits):
+        # its normalizer is NaN, and it still adds exactly zero to the gradients.
+        hidden = values.clone()
+        hidden[:, -1] = torch.finfo(dtype).max
+        weight = torch.tensor(2.0, dtype=dtype, requires_grad=True)
+        results = []
+        for function in (sliced, owned):
+            logits = hidden * weight
+            logprobs = function(logits)
+            weight_grad, logits_grad = torch.autograd.grad(logprobs, [weight, logits], grad_out)
+            assert torch.all(logits_grad[:, -1] == 0)
+            results.append((logprobs, weight_grad, logits_grad))
+        assert all(torch.equal(got, want) for got, want in zip(results[1], results[0]))
+
     @pytest.mark.parametrize(
         "ratio, advantage, clamp_eps, kl_beta, entropy_weight, expected",
         [
@@ -1387,7 +1670,7 @@ class TestRLUtils:
             batch, expected = (torch.tensor(0),), len(seq_indices)
         else:
             mask = torch.zeros(3, SEQ + 1, device="cuda")  # forward_step drops its first column
-            batch, expected = (tokens, values, values, mask, tokens, values, values), 3
+            batch, expected = (tokens, values, mask, tokens, values, values, values), 3
 
         _, loss_fn = train_rl.forward_step(iter([batch]), MagicMock())
         report = loss_fn(values)[2]
@@ -1404,9 +1687,11 @@ class TestRLUtils:
         ],
         indirect=["initialize_model_parallel"],
     )
-    def test_prepare_data_for_update(self, initialize_model_parallel):
+    @pytest.mark.parametrize("skip_logprobs", [False, True])
+    def test_prepare_data_for_update(self, monkeypatch, initialize_model_parallel, skip_logprobs):
         """Logprobs path runs; single-turn EOD guard holds; multi-turn rollouts collapse to one
-        row each, padded to a DP*microbatch multiple to size the microbatch calculator."""
+        row each, padded to a DP*microbatch multiple to size the microbatch calculator. Under
+        --rl-skip-trainer-logprobs no pass runs and the batch carries no log-probs."""
         world_size, dp, tp, pp = initialize_model_parallel
         # Here I assume that we will be consuming all data in one step.
         group_size = 2
@@ -1419,10 +1704,13 @@ class TestRLUtils:
             global_batch_size=dp * 2,
             grpo_prompts_per_step=dp,
             grpo_group_size=group_size,
+            rl_skip_trainer_logprobs=skip_logprobs,
         )
 
         model = MockModel()
         tokenizer = MockTokenizer()
+        passes = MagicMock(wraps=rl_utils.compute_logprobs_batch)
+        monkeypatch.setattr(rl_utils, "compute_logprobs_batch", passes)
 
         # A single-turn rollout whose only turn is short and lacks eod must be rejected:
         # a single-turn completion has no tool-call boundary to justify stopping early.
@@ -1500,7 +1788,7 @@ class TestRLUtils:
 
         rollouts = [[r1(), r2()] for _ in range(dp)]
         request_ledger = _ledger_for(*(r for g in rollouts for r in g))
-        data_iter, _, _ = rl_utils.prepare_data_for_update(
+        data_iter, group_stats, _ = rl_utils.prepare_data_for_update(
             [model],
             {},
             rollouts,
@@ -1510,10 +1798,56 @@ class TestRLUtils:
             request_ledger=request_ledger,
         )
 
-        _, _, old_logprobs, _, _, _, _ = next(data_iter)
+        assert passes.called is not skip_logprobs
+        if skip_logprobs:
+            # No log-prob columns and none of the statistics the old-policy pass fills in.
+            assert len(next(data_iter)) == 4 and group_stats.mean_inf_prob is None
+            return
+        _, _, _, _, old_logprobs, _, _ = next(data_iter)
         # All logits are ones in the MockModel.
         # All probabilities should be uniform.
         torch.testing.assert_close(old_logprobs.exp(), torch.ones_like(old_logprobs) / VOCAB)
+
+    def test_prepare_data_for_update_follows_logit_dtype(self, monkeypatch):
+        """bf16 with --output-logit-dtype fp32: both logprob passes get fp32 from the model."""
+        self.create_test_args(
+            bf16=True,
+            logit_dtype="fp32",
+            micro_batch_size=2,
+            seq_length=4,
+            curr_iteration=1,
+            global_batch_size=2 * Utils.world_size,
+            grpo_prompts_per_step=Utils.world_size,
+            grpo_group_size=2,
+            rl_inference_logprobs_is_correction=True,
+        )
+        tokenizer = MockTokenizer()
+        logprobs = torch.tensor([[-0.1, -0.2, -0.3], [-0.4, -0.5, -0.6]])
+        rollouts = [
+            make_token_rollout([[1, 2, 3, tokenizer.eod]], [row], [[False, True, True, True]])
+            for row in logprobs.tolist()
+        ]
+        monkeypatch.setattr(
+            rl_utils, "get_forward_backward_func", lambda: lambda **kwargs: [logprobs]
+        )
+        monkeypatch.setattr(rl_utils, "is_pp_last_stage", lambda group: True)
+        monkeypatch.setattr(rl_utils, "get_pg_size", lambda group: 1)
+        monkeypatch.setattr(rl_utils.mpu, "get_data_parallel_world_size", lambda: 1)
+        monkeypatch.setattr(rl_utils.mpu, "get_data_parallel_rank", lambda: 0)
+        monkeypatch.setattr(torch.Tensor, "cuda", lambda tensor, *args, **kwargs: tensor)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
+        monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+        data_iterator, _, _ = rl_utils.prepare_data_for_update(
+            [DummyLogprobsModel(SimpleNamespace(), SimpleNamespace())],
+            {},
+            [rollouts],
+            tokenizer,
+            sequence_packing=False,
+            is_correction=True,
+            request_ledger=_ledger_for(*rollouts),
+        )
+        _, _, old_logprobs, _, _, ref_logprobs, _ = next(data_iterator)
+        assert old_logprobs.dtype == ref_logprobs.dtype == torch.float32
 
     @pytest.mark.parametrize(
         "initialize_model_parallel",
@@ -1614,6 +1948,133 @@ class TestRLUtils:
             request_ledger=request_ledger,
         )
         assert get_num_microbatches() == expected_microbatches
+
+    @pytest.mark.parametrize(
+        "initialize_model_parallel",
+        [pytest.param((1, 1), id="tp1-pp1")],
+        indirect=["initialize_model_parallel"],
+    )
+    def test_prepare_data_for_update_restores_policy_weights(self, initialize_model_parallel):
+        """The reference logprobs come from the reference weights; the policy's parameter, buffer
+        and output are then restored exactly, from a snapshot kept on the weights' device."""
+        _, dp, _, _ = initialize_model_parallel
+        self.create_test_args(
+            micro_batch_size=2,
+            seq_length=4,
+            global_batch_size=dp * 2,
+            grpo_prompts_per_step=dp,
+            grpo_group_size=2,
+        )
+        tokenizer = MockTokenizer()
+        # Token 0's logit exceeds the others by weight + offset: 0 under the policy (uniform
+        # probabilities), log(VOCAB + 1) under the reference (the others at half of uniform).
+        policy = {"weight": 1.0, "offset": -1.0}
+        model = StatefulMockModel(**policy).cuda()
+        ref_state_dict = {"weight": torch.tensor(0.0), "offset": torch.tensor(math.log(VOCAB + 1))}
+        tokens = torch.zeros(BATCH, SEQ, dtype=torch.long, device="cuda")
+        policy_output = model(tokens, None, None)
+        model.load_state_dict = MagicMock(wraps=model.load_state_dict)
+
+        def rollout():
+            return make_token_rollout(
+                [[1, 2, 3, tokenizer.eod]], [[-0.1, -0.2, -0.3]], [[False, True, True, True]]
+            )
+
+        rollouts = [[rollout(), rollout()] for _ in range(dp)]
+        data_iter, _, _ = rl_utils.prepare_data_for_update(
+            [model],
+            ref_state_dict,
+            rollouts,
+            tokenizer,
+            sequence_packing=False,
+            is_correction=False,
+            request_ledger=_ledger_for(*(r for g in rollouts for r in g)),
+        )
+
+        _, _, _, _, _, ref_logprobs, _ = next(data_iter)
+        torch.testing.assert_close(ref_logprobs.exp(), torch.ones_like(ref_logprobs) / (2 * VOCAB))
+        assert {k: v.item() for k, v in model.state_dict().items()} == policy
+        assert torch.equal(model(tokens, None, None), policy_output)
+        # The restoring load is the last one, and the only place the snapshot is visible.
+        snapshot = model.load_state_dict.call_args.args[0]
+        assert {v.device for v in snapshot.values()} == {model.weight.device}
+
+    @pytest.mark.parametrize(
+        "initialize_model_parallel",
+        [pytest.param((1, 1), id="tp1-pp1")],
+        indirect=["initialize_model_parallel"],
+    )
+    @pytest.mark.parametrize("recompute_module", ["moe", "layernorm"])
+    def test_prepare_data_for_update_restores_moe_recompute(
+        self, initialize_model_parallel, recompute_module
+    ):
+        """A MoE layer built with the engine's local CUDA graphs does not checkpoint itself.
+        Preparing the update switches the graphs off and restores a selective "moe"
+        recomputation: the trainer's eager pass checkpoints the layer and an eval pass does not.
+        A layer that recomputes another module is never checkpointed."""
+        world_size, dp, tp, pp = initialize_model_parallel
+        self.create_test_args(
+            micro_batch_size=2,
+            seq_length=4,
+            curr_iteration=1,
+            tensor_model_parallel_size=tp,
+            pipeline_model_parallel_size=pp,
+            global_batch_size=dp * 2,
+            grpo_prompts_per_step=dp,
+            grpo_group_size=2,
+            cuda_graph_impl="local",
+        )
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=64,
+            num_attention_heads=4,
+            num_moe_experts=2,
+            moe_grouped_gemm=False,
+            add_bias_linear=False,
+            hidden_dropout=0.0,
+            use_cpu_initialization=True,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            cuda_graph_impl="local",
+            recompute_granularity="selective",
+            recompute_modules=[recompute_module],
+        )
+        spec = get_gpt_layer_with_transformer_engine_spec(num_experts=2, moe_grouped_gemm=False)
+        moe_layer = spec.submodules.mlp(config).cuda()
+        assert not moe_layer.moe_layer_recompute
+
+        tokenizer = MockTokenizer()
+        model = MockModel()
+        # As under a lower-precision wrapper: MockModel cannot register a submodule itself.
+        model.module = SimpleNamespace(module=moe_layer)
+        rollouts = [
+            [
+                make_token_rollout(
+                    [[1, 2, 3, tokenizer.eod]], [[-0.1, -0.2, -0.3]], [[False, True, True, True]]
+                )
+                for _ in range(2)
+            ]
+            for _ in range(dp)
+        ]
+        rl_utils.prepare_data_for_update(
+            [model],
+            {},
+            rollouts,
+            tokenizer,
+            sequence_packing=False,
+            is_correction=False,
+            request_ledger=_ledger_for(*(r for g in rollouts for r in g)),
+        )
+
+        hidden = torch.randn(SEQ, BATCH, config.hidden_size, dtype=torch.bfloat16, device="cuda")
+        with patch(
+            "megatron.core.transformer.moe.moe_layer.precision_aware_checkpoint"
+        ) as checkpoint:
+            moe_layer.train()(hidden)
+            assert checkpoint.called is (recompute_module == "moe")
+            checkpoint.reset_mock()
+            moe_layer.eval()(hidden)
+            checkpoint.assert_not_called()
 
     def test_prepare_trajectories(self):
         """Every row kind becomes one padded training row in a single batch: a single-turn
@@ -2323,7 +2784,6 @@ class TestRLUtils:
                 trajs_batch_size=micro_batch_size,
                 seq_length=sequence_length,
                 logprobs_batch_size=micro_batch_size,
-                decoder_seq_length=sequence_length,
                 dtype=torch.bfloat16,
                 pp_group=gpt_model.pg_collection.pp,
                 is_correction=False,
