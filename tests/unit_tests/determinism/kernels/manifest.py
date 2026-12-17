@@ -282,6 +282,19 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "under contention with explicit TP groups.",
     ),
     KernelEntry(
+        name="fused_linear_cross_entropy",
+        sources=(
+            "megatron/core/fusions/fused_linear_cross_entropy.py",
+            "megatron/core/fusions/linear_cross_entropy/generic.py",
+            "megatron/core/fusions/linear_cross_entropy/utils.py",
+        ),
+        tests=(K + "test_linear_cross_entropy.py",),
+        kind="torch-op",
+        notes="Loss, input and weight gradients through the public fused loss, over several "
+        "tiles (its label scatter_add_ writes one column per row), alone and over TP and SP "
+        "groups.",
+    ),
+    KernelEntry(
         name="te_batched_linear_matrix_parameter",
         sources=(
             "megatron/core/extensions/te_batched_linear.py",
