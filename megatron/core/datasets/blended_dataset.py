@@ -13,7 +13,7 @@ import torch
 
 from megatron.core.datasets.blended_megatron_dataset_config import BlendedMegatronDatasetConfig
 from megatron.core.datasets.megatron_dataset import MegatronDataset
-from megatron.core.datasets.utils import normalize
+from megatron.core.datasets.utils import is_cache_builder_rank, normalize
 from megatron.core.safe_globals import safe_numpy_load
 from megatron.core.utils import log_single_rank
 
@@ -152,8 +152,7 @@ class BlendedDataset(torch.utils.data.Dataset):
             cache_hit = False
 
         if not path_to_cache or (
-            not cache_hit
-            and (not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0)
+            not cache_hit and is_cache_builder_rank(self.config.node_local_cache)
         ):
             log_single_rank(
                 logger, logging.INFO, f"Build and save the {type(self).__name__} indices"
