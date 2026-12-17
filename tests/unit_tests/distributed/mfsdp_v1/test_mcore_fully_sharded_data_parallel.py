@@ -13,6 +13,7 @@ from torch.testing import assert_close
 import megatron.core.parallel_state as mpu
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.distributed.finalize_model_grads import finalize_model_grads
+from megatron.core.distributed.fsdp.mcore_adapter_v1 import FullyShardedDataParallelV1
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
 from megatron.core.distributed.fsdp.src.megatron_fsdp.mixed_precision import HAVE_TE_MXFP8TENSOR
 from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import find_megatron_fsdp
@@ -22,10 +23,12 @@ from megatron.core.hyper_comm_grid import HyperCommGrid
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.moe.experts import TEGroupedMLP
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.utils import is_te_min_version, is_torch_min_version
 from tests.unit_tests.distributed.mfsdp_v1.utils import (
@@ -34,7 +37,19 @@ from tests.unit_tests.distributed.mfsdp_v1.utils import (
     pretrain_forward_backward,
     set_manual_seed,
 )
+from tests.unit_tests.grouped_mlp_test_utils import (  # noqa: F401
+    assert_canonical_fused,
+    canonical_config,
+    canonical_experts,
+    canonical_recipe,
+    requires_canonical_glu_hardware,
+    traced_canonical_glu,
+)
 from tests.unit_tests.test_utilities import Utils
+
+if HAVE_TE:
+    import transformer_engine.pytorch as te
+    from transformer_engine.pytorch.optimizers import FusedAdam
 
 
 # Test model for testing FSDP
@@ -117,6 +132,155 @@ class TestFullyShardedDataParallel:
             fsdp_unit_modules=[torch.nn.Linear],
         )
         return fsdp_model
+
+    def test_embedding_min_norm_rejected_without_marked_weights(self):
+        if not is_torch_min_version("2.4.0"):
+            pytest.skip("Megatron FSDP requires torch >= 2.4.0")
+
+        fsdp_model = self._build_fsdp_model()
+        config = OptimizerConfig(lr=1e-3, use_distributed_optimizer=True, embedding_min_norm=1.0)
+        with pytest.raises(
+            ValueError, match="embedding_min_norm is not supported with Megatron FSDP"
+        ):
+            get_megatron_optimizer(config, [fsdp_model])
+
+    def test_embedding_min_norm_rejected_by_fsdp_v2_wrapper(self):
+        """MFSDP v2 also drops the word-embedding marker, so its wrapper rejects the floor."""
+        config = OptimizerConfig(lr=1e-3, embedding_min_norm=1.0)
+        with pytest.raises(
+            ValueError, match="embedding_min_norm is not supported with Megatron FSDP"
+        ):
+            FullyShardedOptimizer(None, config, None, None, model_chunks=[torch.nn.Linear(2, 2)])
+
+    @requires_canonical_glu_hardware
+    @pytest.mark.launch_on_gb200
+    @pytest.mark.parametrize("precision", ["bf16", "mxfp8", "nvfp4"])
+    def test_canonical_grouped_experts_reshard_and_update(
+        self, distributed_setup, monkeypatch, precision, traced_canonical_glu
+    ):
+        """V1 canonical cuDNN experts retain gradients and updates across real reshard cycles.
+
+        All recipes use ordinary BF16 per-expert parameters. The unsharded reference
+        uses the same fused arithmetic to isolate FSDP communication and buffer lifetime.
+        Native low-precision parameter storage is outside this integration contract.
+        """
+        if distributed_setup.world_size < 2:
+            pytest.skip("V1 canonical experts require at least two ranks for parameter sharding.")
+        monkeypatch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
+        calls = traced_canonical_glu
+        recipe = canonical_recipe(precision)
+        config = canonical_config(
+            precision,
+            num_attention_heads=4,
+            moe_use_grouped_tensor=True,
+            # These manually supplied expert counts need local quantization padding.
+            moe_router_padding_for_quantization=False,
+            gradient_accumulation_fusion=False,
+        )
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        torch.manual_seed(125)
+        reference = canonical_experts(config, pg).cuda()
+        module = canonical_experts(config, pg).cuda()
+        module.load_state_dict(reference.state_dict())
+        reference_weights = dict(reference.named_parameters())
+        masters = {
+            name: torch.nn.Parameter(parameter.detach().float().clone())
+            for name, parameter in reference_weights.items()
+        }
+        reference_optimizer = FusedAdam(list(masters.values()), lr=1.0e-3, weight_decay=0.0)
+        model = FullyShardedDataParallel(
+            config=config,
+            ddp_config=DistributedDataParallelConfig(
+                use_megatron_fsdp=True,
+                megatron_fsdp_version=1,
+                data_parallel_sharding_strategy="optim_grads_params",
+                use_distributed_optimizer=True,
+                megatron_fsdp_main_params_dtype=torch.float32,
+                megatron_fsdp_main_grads_dtype=torch.float32,
+                megatron_fsdp_grad_comm_dtype=torch.float32,
+            ),
+            module=module,
+            fsdp_unit_modules=[TEGroupedMLP],
+            pg_collection=pg,
+        )
+        assert isinstance(model, FullyShardedDataParallelV1)
+        optimizer = get_megatron_optimizer(
+            OptimizerConfig(
+                lr=1.0e-3,
+                weight_decay=0.0,
+                bf16=True,
+                params_dtype=torch.bfloat16,
+                use_distributed_optimizer=True,
+                clip_grad=0.0,
+            ),
+            [model],
+            use_gloo_process_groups=False,
+        )
+        assert isinstance(optimizer, DistributedOptimizer)
+        pgb = model.param_and_grad_buffer
+        assert all(group.has_sharded_model_weights() for group in pgb.parameter_groups)
+        try:
+            for step, sizes in enumerate(((256, 0, 512), (128, 256, 384))):
+                optimizer.zero_grad()
+                model.zero_grad_buffer()
+                reference.zero_grad(set_to_none=True)
+                reference_optimizer.zero_grad(set_to_none=True)
+                torch.manual_seed(780 + step + 10 * distributed_setup.rank)
+                source = torch.randn(sum(sizes), 256, device="cuda", dtype=torch.bfloat16)
+                probabilities = torch.rand(sum(sizes), device="cuda", dtype=torch.float32)
+                upstream = torch.randn_like(source) / 128
+                counts = torch.tensor(sizes, device="cuda", dtype=torch.int64)
+                results = []
+                for current in (reference, model):
+                    x = source.clone().requires_grad_()
+                    probs = probabilities.clone().requires_grad_()
+                    with te.autocast(enabled=recipe is not None, recipe=recipe):
+                        output, bias = current(x, counts, probs)
+                    assert bias is None
+                    output.backward(upstream)
+                    results.append((output.detach(), x.grad, probs.grad))
+                    experts = reference if current is reference else module
+                    assert_canonical_fused(experts, precision)
+                model.finish_grad_sync()
+                assert model.module.is_param_fsdp_distributed
+                for index, (expected, actual) in enumerate(zip(*results)):
+                    tolerance = dict(rtol=2e-5, atol=2e-7) if index == 2 else dict(rtol=0, atol=0)
+                    torch.testing.assert_close(actual, expected, **tolerance)
+                for group in pgb.parameter_groups:
+                    buffer = group.main_grad_buffer
+                    assert buffer.is_data_distributed
+                    for index, parameter in enumerate(group.params):
+                        name = pgb.param_to_name[parameter]
+                        expected = reference_weights[name].grad.float()
+                        torch.distributed.all_reduce(expected, op=torch.distributed.ReduceOp.AVG)
+                        masters[name].grad = expected
+                        start, end = buffer.locate_item_in_global_item(index)
+                        torch.testing.assert_close(
+                            buffer.get_item(index),
+                            expected.flatten()[start:end],
+                            rtol=2e-5,
+                            atol=2e-7,
+                        )
+                success, _, _ = optimizer.step()
+                assert success
+                reference_optimizer.step()
+                for group in pgb.parameter_groups:
+                    buffer = group.main_weight_buffer
+                    for index, parameter in enumerate(group.params):
+                        name = pgb.param_to_name[parameter]
+                        start, end = buffer.locate_item_in_global_item(index)
+                        torch.testing.assert_close(
+                            buffer.get_item(index),
+                            masters[name].flatten()[start:end],
+                            rtol=1e-5,
+                            atol=2e-7,
+                        )
+                        with torch.no_grad():
+                            reference_weights[name].copy_(masters[name])
+            assert {direction for direction, _, _ in calls} == {"fwd", "bwd"}
+            assert all(layout == "gate_then_up" and discrete for _, layout, discrete in calls)
+        finally:
+            model.stop_communication()
 
     def test_fsdp_mp_policy_with_default_args(self):
         """Test that FullyShardedDataParallel with default dtype args produces the expected policy."""
