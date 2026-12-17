@@ -118,9 +118,7 @@ def test_a_recorded_revision_only_applies_to_the_recorded_source():
     assert build.call_args_list[0] == mock.call(
         "org/recorded", trust_remote_code=False, text_only=True, revision="abc"
     )
-    assert build.call_args_list[1] == mock.call(
-        "/other", trust_remote_code=False, text_only=True
-    )
+    assert build.call_args_list[1] == mock.call("/other", trust_remote_code=False, text_only=True)
 
 
 def test_the_hf_weights_go_to_an_hf_subdirectory():
@@ -173,9 +171,7 @@ def test_peft_exports_the_adapter_instead_of_the_full_model():
     bridge, _ = _bridge()
     peft = object()
     cfg = _cfg(
-        hf_source_path="org/model",
-        model=SimpleNamespace(peft=peft),
-        also_save_hf_checkpoint=True,
+        hf_source_path="org/model", model=SimpleNamespace(peft=peft), also_save_hf_checkpoint=True
     )
     ensure = _run_export(bridge, cfg)
     # The collective adapter writer creates the directory and propagates filesystem errors.

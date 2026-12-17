@@ -471,7 +471,9 @@ def _megatron_local_name_to_global(
     is_grouped_expert_param = ".experts.linear_fc" in param_name
     is_local_expert_param = ".experts.local_experts." in param_name
     # Adapters are not sharded across EP ranks.
-    is_expert_param = (is_grouped_expert_param or is_local_expert_param) and ".adapter." not in param_name
+    is_expert_param = (
+        is_grouped_expert_param or is_local_expert_param
+    ) and ".adapter." not in param_name
     ep_group = _get_ep_group(models) if is_expert_param else None
     if is_expert_param and ep_group is not None and get_pg_size(ep_group) > 1:
         num_experts = config.num_moe_experts
@@ -1198,7 +1200,9 @@ class MegatronModelBridge(
             for local_param_name, _ in _named_conversion_parameters(
                 model, exclude_module_types, exclude_param_patterns=exclude_param_patterns
             ):
-                if "_extra_state" in local_param_name or self._is_adapter_param_name(local_param_name):
+                if "_extra_state" in local_param_name or self._is_adapter_param_name(
+                    local_param_name
+                ):
                     continue
                 local_param_name = self._unwrap_name(local_param_name)
                 global_param_name = _megatron_local_name_to_global(

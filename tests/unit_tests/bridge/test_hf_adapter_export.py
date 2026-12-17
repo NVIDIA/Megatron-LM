@@ -49,9 +49,7 @@ def test_adapter_weights_convert_to_peft_layout():
     assert list(infer_rank_pattern_from_adapter_weights(weights, default_rank=32).values()) == [8]
 
     config = build_adapter_config_dict(
-        LoRAConfig(dim=8, alpha=16.0),
-        target_modules=["q_proj"],
-        base_model_name_or_path="org/base",
+        LoRAConfig(dim=8, alpha=16.0), target_modules=["q_proj"], base_model_name_or_path="org/base"
     )
     assert config["peft_type"] == "LORA"
     assert (config["r"], config["lora_alpha"]) == (8, 16.0)

@@ -131,12 +131,16 @@ class AdapterWeight:
     linear_out_weight: "MegatronWeightTuple"
 
 
-def _select_hf_base_param_name(base_mapping, adapter_key: Optional[str], expected_suffix: str) -> Optional[str]:
+def _select_hf_base_param_name(
+    base_mapping, adapter_key: Optional[str], expected_suffix: str
+) -> Optional[str]:
     """Return the HF base parameter name associated with this adapter."""
 
     hf_param = base_mapping.hf_param
     if isinstance(hf_param, str):
-        return hf_param if hf_param.endswith(expected_suffix) or expected_suffix == ".weight" else None
+        return (
+            hf_param if hf_param.endswith(expected_suffix) or expected_suffix == ".weight" else None
+        )
 
     if isinstance(hf_param, dict):
         if adapter_key:
@@ -211,7 +215,9 @@ class MegatronPeftBridge:
         lora_module, _ = get_module_and_param_from_name(megatron_model, local_base_prefix, vp_stage)
         adapter = getattr(lora_module, "adapter", None)
         if adapter is None:
-            lora_module, _ = get_module_and_param_from_name(megatron_model, local_base_prefix + ".to_wrap", vp_stage)
+            lora_module, _ = get_module_and_param_from_name(
+                megatron_model, local_base_prefix + ".to_wrap", vp_stage
+            )
         return getattr(lora_module, "adapter", None), getattr(lora_module, "to_wrap", None)
 
     def _resolve_hf_adapter_param_name(
@@ -232,14 +238,14 @@ class MegatronPeftBridge:
         """
 
         hf_suffix = MEGATRON_TO_HF_LORA_SUFFIX.get(megatron_adapter_suffix)
-        assert hf_suffix is not None, (
-            f"Unsupported adapter suffix '{megatron_adapter_suffix}'. Update MEGATRON_TO_HF_LORA_SUFFIX."
-        )
+        assert (
+            hf_suffix is not None
+        ), f"Unsupported adapter suffix '{megatron_adapter_suffix}'. Update MEGATRON_TO_HF_LORA_SUFFIX."
 
         base_mapping = mapping_registry.megatron_to_hf_lookup(f"{global_base_prefix}{base_suffix}")
-        assert base_mapping is not None, (
-            f"Expected mapping for adapter base '{global_base_prefix}{base_suffix}' but none found"
-        )
+        assert (
+            base_mapping is not None
+        ), f"Expected mapping for adapter base '{global_base_prefix}{base_suffix}' but none found"
 
         # Strip expert layers numbering
         base_suffix = base_suffix.rstrip(digits)
@@ -327,7 +333,10 @@ class MegatronPeftBridge:
         has_gate_up = (
             bool(names)
             and len(names) % 2 == 0
-            and all(self._is_fused_fc1_gate_proj(name) or self._is_fused_fc1_up_proj(name) for name in names)
+            and all(
+                self._is_fused_fc1_gate_proj(name) or self._is_fused_fc1_up_proj(name)
+                for name in names
+            )
             and any(self._is_fused_fc1_gate_proj(name) for name in names)
             and any(self._is_fused_fc1_up_proj(name) for name in names)
         )
@@ -415,7 +424,9 @@ class MegatronPeftBridge:
         # Pass the LoRA rank as feature_dim so split_qkv_weights doesn't
         # mistake it for an FP8 compressed hidden_size.
         feature_dim = linear_out_weight.shape[-1] if linear_out_weight.ndim == 2 else None
-        q_out, k_out, v_out = split_qkv_weights(model.config, linear_out_weight, feature_dim=feature_dim)
+        q_out, k_out, v_out = split_qkv_weights(
+            model.config, linear_out_weight, feature_dim=feature_dim
+        )
         return {"q_proj": q_out, "k_proj": k_out, "v_proj": v_out}
 
     def _split_gdn_in_proj_linear_out_weight(
@@ -429,22 +440,23 @@ class MegatronPeftBridge:
         tp_size = parallel_state.get_tensor_model_parallel_world_size()
         feature_dim = linear_out_weight.shape[1]
         qkvz, ba = split_gdn_linear_weights(
-            model.config,
-            linear_out_weight,
-            tp_size=tp_size,
-            feature_dim=feature_dim,
+            model.config, linear_out_weight, tp_size=tp_size, feature_dim=feature_dim
         )
-        qkv, z, b, a = _split_gdn_grouped_to_separate(model.config, qkvz, ba, feature_dim=feature_dim)
+        qkv, z, b, a = _split_gdn_grouped_to_separate(
+            model.config, qkvz, ba, feature_dim=feature_dim
+        )
         return {"in_proj_qkv": qkv, "in_proj_z": z, "in_proj_b": b, "in_proj_a": a}
 
     def _build_lora_hf_names(self, base_hf_weight_names: List[str]) -> tuple[List[str], List[str]]:
         """Build LoRA A/B names for a list of HF base parameter names."""
 
         linear_in_hf_names = [
-            self._make_lora_param_name(base_name, ".linear_in.weight") for base_name in base_hf_weight_names
+            self._make_lora_param_name(base_name, ".linear_in.weight")
+            for base_name in base_hf_weight_names
         ]
         linear_out_hf_names = [
-            self._make_lora_param_name(base_name, ".linear_out.weight") for base_name in base_hf_weight_names
+            self._make_lora_param_name(base_name, ".linear_out.weight")
+            for base_name in base_hf_weight_names
         ]
         return linear_in_hf_names, linear_out_hf_names
 
@@ -479,18 +491,12 @@ class MegatronPeftBridge:
         for expert_idx in range(num_moe_experts):
             per_expert_linear_in.append(
                 self._select_expert_adapter_weight(
-                    linear_in_tensor,
-                    expert_linear_in_gathered,
-                    expert_idx,
-                    num_moe_experts,
+                    linear_in_tensor, expert_linear_in_gathered, expert_idx, num_moe_experts
                 )
             )
             per_expert_linear_out.append(
                 self._select_expert_adapter_weight(
-                    linear_out_tensor,
-                    expert_linear_out_gathered,
-                    expert_idx,
-                    num_moe_experts,
+                    linear_out_tensor, expert_linear_out_gathered, expert_idx, num_moe_experts
                 )
             )
         return per_expert_linear_in, per_expert_linear_out
@@ -509,10 +515,7 @@ class MegatronPeftBridge:
 
         # Handle fused adapters (qkv/gate_up/gdn in_proj) by splitting per-expert then stacking.
         per_base_linear_out = self._get_fused_adapter_linear_out_slices(
-            megatron_model,
-            base_hf_weight_names,
-            per_expert_linear_out[0],
-            is_expert=is_expert,
+            megatron_model, base_hf_weight_names, per_expert_linear_out[0], is_expert=is_expert
         )
         if per_base_linear_out is None:
             stacked = torch.stack(per_expert_linear_out, dim=0)
@@ -521,22 +524,18 @@ class MegatronPeftBridge:
         per_base_stacks: Dict[str, List[torch.Tensor]] = {name: [] for name in base_hf_weight_names}
         for expert_out in per_expert_linear_out:
             per_base = self._get_fused_adapter_linear_out_slices(
-                megatron_model,
-                base_hf_weight_names,
-                expert_out,
-                is_expert=is_expert,
+                megatron_model, base_hf_weight_names, expert_out, is_expert=is_expert
             )
             assert per_base is not None, "Expected fused adapter split for expert LoRA"
             for base_name in base_hf_weight_names:
                 per_base_stacks[base_name].append(per_base[base_name])
 
-        return {base_name: torch.stack(parts, dim=0) for base_name, parts in per_base_stacks.items()}
+        return {
+            base_name: torch.stack(parts, dim=0) for base_name, parts in per_base_stacks.items()
+        }
 
     def _split_fused_fc1_linear_out_weight(
-        self,
-        linear_out_weight: torch.Tensor,
-        *,
-        is_expert: bool,
+        self, linear_out_weight: torch.Tensor, *, is_expert: bool
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Split fused FC1 LoRA linear_out into gate/up with TP-aware ordering."""
 
@@ -559,24 +558,19 @@ class MegatronPeftBridge:
         up = torch.cat(up_parts, dim=0)
         return gate, up
 
-    def _gather_expert_adapter_weight(
-        self,
-        weight: torch.Tensor,
-    ) -> Optional[List[torch.Tensor]]:
+    def _gather_expert_adapter_weight(self, weight: torch.Tensor) -> Optional[List[torch.Tensor]]:
         """Gather expert-sharded adapter weights across EP ranks when needed."""
         ep_size = parallel_state.get_expert_model_parallel_world_size()
         if ep_size <= 1:
             return None
         gathered = [torch.empty_like(weight) for _ in range(ep_size)]
-        torch.distributed.all_gather(gathered, weight, group=parallel_state.get_expert_model_parallel_group())
+        torch.distributed.all_gather(
+            gathered, weight, group=parallel_state.get_expert_model_parallel_group()
+        )
         return gathered
 
     def _select_expert_adapter_weight(
-        self,
-        weight: torch.Tensor,
-        gathered: List[torch.Tensor],
-        expert_idx: int,
-        num_experts: int,
+        self, weight: torch.Tensor, gathered: List[torch.Tensor], expert_idx: int, num_experts: int
     ) -> torch.Tensor:
         """Select the per-expert adapter weight slice if present."""
 
@@ -621,16 +615,20 @@ class MegatronPeftBridge:
                     megatron_model, model_config, local_param_name, vp_stage
                 )
                 # only collect linear_in.weight for deduplication
-                if not self._is_adapter_param_name(global_param_name) or not global_param_name.endswith(
-                    ".linear_in.weight"
-                ):
+                if not self._is_adapter_param_name(
+                    global_param_name
+                ) or not global_param_name.endswith(".linear_in.weight"):
                     continue
 
                 local_base_prefix = local_param_name.partition(".adapter.")[0]
                 global_base_name = global_param_name[: -len(".linear_in.weight")]
-                adapter, to_wrap = self._get_adapter_wrap_module(local_base_prefix, megatron_model, vp_stage)
+                adapter, to_wrap = self._get_adapter_wrap_module(
+                    local_base_prefix, megatron_model, vp_stage
+                )
                 if isinstance(adapter, ModuleDict):
-                    adapter_name = local_param_name.removeprefix(local_base_prefix + ".adapter.").split(".")[0]
+                    adapter_name = local_param_name.removeprefix(
+                        local_base_prefix + ".adapter."
+                    ).split(".")[0]
                     adapter = adapter[adapter_name]
                 if (
                     hasattr(adapter, "linear_in")
@@ -670,7 +668,9 @@ class MegatronPeftBridge:
                 )
 
         gathered_global_param_objects = [None] * pp_group.size()
-        torch.distributed.all_gather_object(gathered_global_param_objects, global_param_objects, group=pp_group)
+        torch.distributed.all_gather_object(
+            gathered_global_param_objects, global_param_objects, group=pp_group
+        )
 
         # flatten the list, sort it and remove duplicates
         # the order matters here, casually re-order will cause a hang.
@@ -678,7 +678,9 @@ class MegatronPeftBridge:
 
         # the order cannot be changed, this sync for all ranks for conversion
         # change this might cause a hang
-        gathered_global_param_objects = sorted(flattened_names, key=lambda x: extract_sort_key(x[0]))
+        gathered_global_param_objects = sorted(
+            flattened_names, key=lambda x: extract_sort_key(x[0])
+        )
 
         self._cached_param_objects_adapter = gathered_global_param_objects
 
@@ -763,7 +765,10 @@ class MegatronPeftBridge:
                 global_base_prefix, adapter_key
             )
             # In case the adapter doesn't exist locally, we use the global names
-            local_linear_in_name, local_linear_out_name = global_linear_in_name, global_linear_out_name
+            local_linear_in_name, local_linear_out_name = (
+                global_linear_in_name,
+                global_linear_out_name,
+            )
 
             base_suffix = ".weight"
             if is_expert_linear(global_base_prefix) and ".local_experts." not in global_base_prefix:
@@ -780,7 +785,9 @@ class MegatronPeftBridge:
             linear_in_module, linear_in_weight = None, None
             linear_out_module, linear_out_weight = None, None
             if parallel_state.get_pipeline_model_parallel_rank() == pp_rank:
-                adapter, _ = self._get_adapter_wrap_module(local_base_prefix, megatron_model, vp_stage)
+                adapter, _ = self._get_adapter_wrap_module(
+                    local_base_prefix, megatron_model, vp_stage
+                )
                 if isinstance(adapter, ModuleDict):
                     adapter = adapter[adapter_key]
                 linear_in_module, linear_in_weight = adapter.linear_in, adapter.linear_in.weight
@@ -791,7 +798,9 @@ class MegatronPeftBridge:
 
             # Pick mapping strategies based on base layer parallelism
             if base_linear_is_parallel:
-                linear_in_mapping_cls = RowParallelMapping if input_is_parallel else ColumnParallelMapping
+                linear_in_mapping_cls = (
+                    RowParallelMapping if input_is_parallel else ColumnParallelMapping
+                )
                 linear_out_mapping_cls = ColumnParallelMapping
             else:
                 linear_in_mapping_cls = ReplicatedMapping
@@ -801,8 +810,7 @@ class MegatronPeftBridge:
                 param_name=local_linear_in_name,
                 global_param_name=global_linear_in_name,
                 mapping=linear_in_mapping_cls(
-                    megatron_param=local_linear_in_name,
-                    hf_param=hf_linear_in_name,
+                    megatron_param=local_linear_in_name, hf_param=hf_linear_in_name
                 ),
                 pp_rank=pp_rank,
                 vp_stage=vp_stage,
@@ -814,8 +822,7 @@ class MegatronPeftBridge:
                 param_name=local_linear_out_name,
                 global_param_name=global_linear_out_name,
                 mapping=linear_out_mapping_cls(
-                    megatron_param=local_linear_out_name,
-                    hf_param=hf_linear_out_name,
+                    megatron_param=local_linear_out_name, hf_param=hf_linear_out_name
                 ),
                 pp_rank=pp_rank,
                 vp_stage=vp_stage,
@@ -837,7 +844,9 @@ class MegatronPeftBridge:
 
         return tasks_by_base
 
-    def materialize_adapter_weights(self, adapter_tasks: List[AdapterWeightConversionTask]) -> List[AdapterWeight]:
+    def materialize_adapter_weights(
+        self, adapter_tasks: List[AdapterWeightConversionTask]
+    ) -> List[AdapterWeight]:
         """Run adapter merge tasks to gather full adapter weights."""
 
         from megatron.bridge.conversion.model_bridge import MegatronWeightTuple
@@ -845,14 +854,14 @@ class MegatronPeftBridge:
         materialized: List[AdapterWeight] = []
         for adapter_task in adapter_tasks:
             if adapter_task.requires_expert_splits:
-                linear_in_tp_axis = 2 if isinstance(adapter_task.linear_in_task.mapping, RowParallelMapping) else 1
+                linear_in_tp_axis = (
+                    2 if isinstance(adapter_task.linear_in_task.mapping, RowParallelMapping) else 1
+                )
                 linear_in_tensor = self._materialize_grouped_expert_adapter_tensor(
-                    adapter_task.linear_in_task,
-                    tp_axis=linear_in_tp_axis,
+                    adapter_task.linear_in_task, tp_axis=linear_in_tp_axis
                 )
                 linear_out_tensor = self._materialize_grouped_expert_adapter_tensor(
-                    adapter_task.linear_out_task,
-                    tp_axis=1,
+                    adapter_task.linear_out_task, tp_axis=1
                 )
             else:
                 linear_in_dict = adapter_task.linear_in_task.mapping.megatron_to_hf(
@@ -889,10 +898,7 @@ class MegatronPeftBridge:
         return materialized
 
     def _materialize_grouped_expert_adapter_tensor(
-        self,
-        task: "WeightConversionTask",
-        *,
-        tp_axis: int,
+        self, task: "WeightConversionTask", *, tp_axis: int
     ) -> torch.Tensor:
         """Broadcast and gather grouped-expert adapter weights on their real expert-TP axis."""
 
@@ -958,8 +964,7 @@ class MegatronPeftBridge:
 
         num_moe_experts = megatron_model[0].config.num_moe_experts
         adapter_tasks_by_base = self.build_adapter_conversion_tasks(
-            megatron_model,
-            exclude_adapter_base_prefixes=exclude_adapter_base_prefixes,
+            megatron_model, exclude_adapter_base_prefixes=exclude_adapter_base_prefixes
         )
         adapter_tasks = list(itertools.chain.from_iterable(adapter_tasks_by_base.values()))
         if not adapter_tasks:
@@ -968,18 +973,27 @@ class MegatronPeftBridge:
         assert hasattr(self, "mapping_registry"), "MegatronModelBridge must define mapping_registry"
         mapping_registry = self.mapping_registry()  # type: ignore[attr-defined]
 
-        for adapter_task in self._with_progress_tracking(adapter_tasks, "Streaming adapter weights", show_progress):
+        for adapter_task in self._with_progress_tracking(
+            adapter_tasks, "Streaming adapter weights", show_progress
+        ):
             adapter_weight = self.materialize_adapter_weights([adapter_task])[0]
 
             linear_in_tensor = adapter_weight.linear_in_weight.weight
             linear_out_tensor = adapter_weight.linear_out_weight.weight
             # Megatron weight names behind lora_A / lora_B, surfaced with ``with_megatron_names``.
-            source_names = (adapter_weight.linear_in_weight.param_name, adapter_weight.linear_out_weight.param_name)
+            source_names = (
+                adapter_weight.linear_in_weight.param_name,
+                adapter_weight.linear_out_weight.param_name,
+            )
             emit_in = functools.partial(self._make_hf_weight, source_names[0], with_megatron_names)
             emit_out = functools.partial(self._make_hf_weight, source_names[1], with_megatron_names)
             is_expert = is_expert_linear(adapter_task.global_base_prefix)
-            is_grouped_expert = is_expert and ".local_experts." not in adapter_task.global_base_prefix
-            is_shared_outer_lora = is_grouped_expert and linear_in_tensor.ndim != linear_out_tensor.ndim
+            is_grouped_expert = (
+                is_expert and ".local_experts." not in adapter_task.global_base_prefix
+            )
+            is_shared_outer_lora = (
+                is_grouped_expert and linear_in_tensor.ndim != linear_out_tensor.ndim
+            )
 
             if is_shared_outer_lora:
                 yield from self._stream_shared_outer_adapter_weights(
@@ -1000,12 +1014,8 @@ class MegatronPeftBridge:
             expert_linear_in_gathered = None
             expert_linear_out_gathered = None
             if is_grouped_expert:
-                expert_linear_in_gathered = self._gather_expert_adapter_weight(
-                    linear_in_tensor,
-                )
-                expert_linear_out_gathered = self._gather_expert_adapter_weight(
-                    linear_out_tensor,
-                )
+                expert_linear_in_gathered = self._gather_expert_adapter_weight(linear_in_tensor)
+                expert_linear_out_gathered = self._gather_expert_adapter_weight(linear_out_tensor)
 
             base_suffixes = [".weight"]
             if is_grouped_expert:
@@ -1028,13 +1038,17 @@ class MegatronPeftBridge:
                     packed_expert = True
 
             if packed_expert:
-                linear_in_hf_names, linear_out_hf_names = self._build_lora_hf_names(base_hf_weight_names)
-                per_expert_linear_in, per_expert_linear_out = self._collect_packed_expert_adapter_tensors(
-                    linear_in_tensor,
-                    linear_out_tensor,
-                    expert_linear_in_gathered,
-                    expert_linear_out_gathered,
-                    num_moe_experts,
+                linear_in_hf_names, linear_out_hf_names = self._build_lora_hf_names(
+                    base_hf_weight_names
+                )
+                per_expert_linear_in, per_expert_linear_out = (
+                    self._collect_packed_expert_adapter_tensors(
+                        linear_in_tensor,
+                        linear_out_tensor,
+                        expert_linear_in_gathered,
+                        expert_linear_out_gathered,
+                        num_moe_experts,
+                    )
                 )
 
                 if not per_expert_linear_in or not per_expert_linear_out:
@@ -1055,7 +1069,9 @@ class MegatronPeftBridge:
                     )
                 else:
                     shared_linear_out = torch.stack(per_expert_linear_out, dim=0)
-                    linear_out_by_base = {base_name: shared_linear_out for base_name in base_hf_weight_names}
+                    linear_out_by_base = {
+                        base_name: shared_linear_out for base_name in base_hf_weight_names
+                    }
 
                 for index, base_name in enumerate(base_hf_weight_names):
                     linear_out_stacked = linear_out_by_base[base_name]
@@ -1072,16 +1088,10 @@ class MegatronPeftBridge:
                 if is_grouped_expert:
                     expert_idx = int(base_suffix[len(".weight") :])
                     current_linear_in_tensor = self._select_expert_adapter_weight(
-                        linear_in_tensor,
-                        expert_linear_in_gathered,
-                        expert_idx,
-                        num_moe_experts,
+                        linear_in_tensor, expert_linear_in_gathered, expert_idx, num_moe_experts
                     )
                     current_linear_out_tensor = self._select_expert_adapter_weight(
-                        linear_out_tensor,
-                        expert_linear_out_gathered,
-                        expert_idx,
-                        num_moe_experts,
+                        linear_out_tensor, expert_linear_out_gathered, expert_idx, num_moe_experts
                     )
 
                 if cpu:
@@ -1094,7 +1104,9 @@ class MegatronPeftBridge:
                     adapter_task.adapter_key,
                     base_suffix,
                 )
-                linear_in_hf_names, linear_out_hf_names = self._build_lora_hf_names(base_hf_weight_names)
+                linear_in_hf_names, linear_out_hf_names = self._build_lora_hf_names(
+                    base_hf_weight_names
+                )
                 if adapter_task.adapter_key is None:
                     # Handle fused adapters (e.g., gate/up or q/k/v) by splitting the fused tensor
                     # into per-base slices keyed by the HF weight names.
@@ -1186,10 +1198,15 @@ class MegatronPeftBridge:
                 current = current.unsqueeze(0)
 
                 base_hf_weight_names = self._get_base_hf_param_names_for_adapter(
-                    mapping_registry, adapter_task.global_base_prefix, adapter_task.adapter_key, ".weight0"
+                    mapping_registry,
+                    adapter_task.global_base_prefix,
+                    adapter_task.adapter_key,
+                    ".weight0",
                 )
                 for base_name in base_hf_weight_names:
-                    hf_name = self._make_lora_param_name(self._strip_hf_expert_index(base_name), side_suffix)
+                    hf_name = self._make_lora_param_name(
+                        self._strip_hf_expert_index(base_name), side_suffix
+                    )
                     yield emit(hf_name, current)
                 continue
 
@@ -1216,14 +1233,21 @@ class MegatronPeftBridge:
             # single projection is emitted directly.
             gathered = self._gather_expert_adapter_weight(side_tensor)
             for expert_idx in range(num_moe_experts):
-                current = self._select_expert_adapter_weight(side_tensor, gathered, expert_idx, num_moe_experts)
+                current = self._select_expert_adapter_weight(
+                    side_tensor, gathered, expert_idx, num_moe_experts
+                )
                 if cpu:
                     current = current.cpu()
 
                 base_hf_weight_names = self._get_base_hf_param_names_for_adapter(
-                    mapping_registry, adapter_task.global_base_prefix, adapter_task.adapter_key, f".weight{expert_idx}"
+                    mapping_registry,
+                    adapter_task.global_base_prefix,
+                    adapter_task.adapter_key,
+                    f".weight{expert_idx}",
                 )
-                side_hf_names = [self._make_lora_param_name(name, side_suffix) for name in base_hf_weight_names]
+                side_hf_names = [
+                    self._make_lora_param_name(name, side_suffix) for name in base_hf_weight_names
+                ]
 
                 per_base = None
                 if side_suffix == ".linear_out.weight" and adapter_task.adapter_key is None:
@@ -1276,19 +1300,19 @@ class MegatronPeftBridge:
         # Resolve the HF base names for expert 0 to discover this adapter's projection
         # (gate_up vs down) and the expert-agnostic stem (...experts).
         base_hf_weight_names = self._get_base_hf_param_names_for_adapter(
-            mapping_registry,
-            adapter_task.global_base_prefix,
-            adapter_task.adapter_key,
-            ".weight0",
+            mapping_registry, adapter_task.global_base_prefix, adapter_task.adapter_key, ".weight0"
         )
         if not base_hf_weight_names:
             return
 
         is_gate_up = any(
-            self._is_fused_fc1_gate_proj(n) or self._is_fused_fc1_up_proj(n) for n in base_hf_weight_names
+            self._is_fused_fc1_gate_proj(n) or self._is_fused_fc1_up_proj(n)
+            for n in base_hf_weight_names
         )
         # stem e.g. "model.layers.0.mlp.experts.gate_proj.weight" -> "...mlp.experts".
-        stem = self._strip_hf_expert_index(base_hf_weight_names[0]).split(".experts")[0] + ".experts"
+        stem = (
+            self._strip_hf_expert_index(base_hf_weight_names[0]).split(".experts")[0] + ".experts"
+        )
 
         # --- lora_A: shared linear_in (r, in) -> broadcast to (E, r, in) ---
         # Shared-outer keeps lora_A as a 2D tensor reused across experts; expand it
@@ -1300,7 +1324,9 @@ class MegatronPeftBridge:
             gathered_in = self._gather_expert_adapter_weight(linear_in_tensor)
             lora_a_3d = torch.stack(
                 [
-                    self._select_expert_adapter_weight(linear_in_tensor, gathered_in, i, num_moe_experts)
+                    self._select_expert_adapter_weight(
+                        linear_in_tensor, gathered_in, i, num_moe_experts
+                    )
                     for i in range(num_moe_experts)
                 ],
                 dim=0,
@@ -1320,7 +1346,9 @@ class MegatronPeftBridge:
         else:
             linear_out_all = torch.stack(
                 [
-                    self._select_expert_adapter_weight(linear_out_tensor, gathered_out, i, num_moe_experts)
+                    self._select_expert_adapter_weight(
+                        linear_out_tensor, gathered_out, i, num_moe_experts
+                    )
                     for i in range(num_moe_experts)
                 ],
                 dim=0,
@@ -1330,8 +1358,12 @@ class MegatronPeftBridge:
             lora_b_3d = lora_b_3d.cpu()
 
         suffix = "base_layer." if is_gate_up else ""
-        yield self._make_hf_weight(in_name, with_megatron_names, f"{stem}.{suffix}lora_A.weight", lora_a_3d)
-        yield self._make_hf_weight(out_name, with_megatron_names, f"{stem}.{suffix}lora_B.weight", lora_b_3d)
+        yield self._make_hf_weight(
+            in_name, with_megatron_names, f"{stem}.{suffix}lora_A.weight", lora_a_3d
+        )
+        yield self._make_hf_weight(
+            out_name, with_megatron_names, f"{stem}.{suffix}lora_B.weight", lora_b_3d
+        )
 
     def _get_fused_adapter_linear_out_slices(
         self,
@@ -1348,7 +1380,9 @@ class MegatronPeftBridge:
         """
 
         if self._is_fused_qkv(base_hf_weight_names):
-            qkv_linear_out_weights = self._split_qkv_linear_out_weight(megatron_model, linear_out_tensor)
+            qkv_linear_out_weights = self._split_qkv_linear_out_weight(
+                megatron_model, linear_out_tensor
+            )
             per_base: Dict[str, torch.Tensor] = {}
             for base_name in base_hf_weight_names:
                 projection_key = self._infer_qkv_projection_from_name(base_name)
@@ -1358,7 +1392,9 @@ class MegatronPeftBridge:
             return per_base
 
         if self._is_gdn_in_proj_split(base_hf_weight_names):
-            gdn_linear_out_weights = self._split_gdn_in_proj_linear_out_weight(megatron_model, linear_out_tensor)
+            gdn_linear_out_weights = self._split_gdn_in_proj_linear_out_weight(
+                megatron_model, linear_out_tensor
+            )
             per_base = {}
             for base_name in base_hf_weight_names:
                 projection_key = self._infer_gdn_in_proj_projection_from_name(base_name)
@@ -1370,8 +1406,7 @@ class MegatronPeftBridge:
         is_fused_fc1 = self._is_fused_fc1_gate_up(base_hf_weight_names, linear_out_tensor)
         if is_fused_fc1:
             gate_weight, up_weight = self._split_fused_fc1_linear_out_weight(
-                linear_out_tensor,
-                is_expert=is_expert,
+                linear_out_tensor, is_expert=is_expert
             )
             per_base = {}
             for base_name in base_hf_weight_names:
@@ -1398,9 +1433,13 @@ class MegatronPeftBridge:
             return converted_weights_dict
 
         if all(w.adapter_key in ADAPTER_NAME_MAP.values() for w in adapter_weights):
-            return self._merge_canonical_adapter_from_weights(megatron_model, converted_weights_dict, adapter_weights)
+            return self._merge_canonical_adapter_from_weights(
+                megatron_model, converted_weights_dict, adapter_weights
+            )
 
-        assert len(adapter_weights) == 1, "Expected a single adapter weight for standard LoRA merging"
+        assert (
+            len(adapter_weights) == 1
+        ), "Expected a single adapter weight for standard LoRA merging"
 
         adapter_weight = adapter_weights[0]
         alpha, dim = adapter_weight.alpha, adapter_weight.dim
@@ -1430,19 +1469,20 @@ class MegatronPeftBridge:
 
             base_device = base_weight.device
             linear_out_on_base = (
-                linear_out_weight if linear_out_weight.device == base_device else linear_out_weight.to(base_device)
+                linear_out_weight
+                if linear_out_weight.device == base_device
+                else linear_out_weight.to(base_device)
             )
             linear_in_on_base = (
-                linear_in_weight if linear_in_weight.device == base_device else linear_in_weight.to(base_device)
+                linear_in_weight
+                if linear_in_weight.device == base_device
+                else linear_in_weight.to(base_device)
             )
-            dummy_base = torch.zeros((fused_dim0, hidden_size), device=base_device, dtype=base_weight.dtype)
+            dummy_base = torch.zeros(
+                (fused_dim0, hidden_size), device=base_device, dtype=base_weight.dtype
+            )
             lora_weight = LoRAMerge().merge(
-                dummy_base,
-                linear_out_on_base,
-                linear_in_on_base,
-                alpha,
-                dim,
-                tp_group=None,
+                dummy_base, linear_out_on_base, linear_in_on_base, alpha, dim, tp_group=None
             )
 
             tp_size = parallel_state.get_tensor_model_parallel_world_size()
@@ -1457,17 +1497,22 @@ class MegatronPeftBridge:
                 converted_weights_dict[hf_name] = base_tensor + gdn_slices[projection_key]
 
             return converted_weights_dict
-        linear_out_weight_shape_view = linear_out_weight[0] if linear_out_weight.ndim > 2 else linear_out_weight
-        is_fused_fc1 = self._is_fused_fc1_gate_up(weight_names, linear_out_weight_shape_view, base_weight_shape)
+        linear_out_weight_shape_view = (
+            linear_out_weight[0] if linear_out_weight.ndim > 2 else linear_out_weight
+        )
+        is_fused_fc1 = self._is_fused_fc1_gate_up(
+            weight_names, linear_out_weight_shape_view, base_weight_shape
+        )
         is_fused_qkv = self._is_fused_qkv(weight_names) and not is_expert
         qkv_linear_out_weights = (
-            self._split_qkv_linear_out_weight(megatron_model, linear_out_weight) if is_fused_qkv else None
+            self._split_qkv_linear_out_weight(megatron_model, linear_out_weight)
+            if is_fused_qkv
+            else None
         )
         fc1_gate_weight = fc1_up_weight = None
         if is_fused_fc1 and not is_expert:
             fc1_gate_weight, fc1_up_weight = self._split_fused_fc1_linear_out_weight(
-                linear_out_weight,
-                is_expert=is_expert,
+                linear_out_weight, is_expert=is_expert
             )
 
         for hf_name, base_weight in list(converted_weights_dict.items()):
@@ -1477,22 +1522,15 @@ class MegatronPeftBridge:
                 expert_idx = self._infer_hf_expert_idx(hf_name)
                 if expert_idx is not None:
                     current_linear_in_weight = self._select_expert_adapter_weight(
-                        linear_in_weight,
-                        expert_linear_in_gathered,
-                        expert_idx,
-                        num_moe_experts,
+                        linear_in_weight, expert_linear_in_gathered, expert_idx, num_moe_experts
                     )
                     current_linear_out_weight = self._select_expert_adapter_weight(
-                        linear_out_weight,
-                        expert_linear_out_gathered,
-                        expert_idx,
-                        num_moe_experts,
+                        linear_out_weight, expert_linear_out_gathered, expert_idx, num_moe_experts
                     )
             if is_fused_fc1:
                 if is_expert:
                     fc1_gate_weight, fc1_up_weight = self._split_fused_fc1_linear_out_weight(
-                        current_linear_out_weight,
-                        is_expert=is_expert,
+                        current_linear_out_weight, is_expert=is_expert
                     )
                 if self._is_fused_fc1_gate_proj(hf_name):
                     current_linear_out_weight = fc1_gate_weight
@@ -1507,11 +1545,7 @@ class MegatronPeftBridge:
                 current_linear_out_weight = qkv_linear_out_weights[projection_key]
 
             merged_weight = self._merge_single_adapter_weight(
-                base_weight,
-                alpha,
-                dim,
-                current_linear_in_weight,
-                current_linear_out_weight,
+                base_weight, alpha, dim, current_linear_in_weight, current_linear_out_weight
             )
             converted_weights_dict[hf_name] = merged_weight
 
@@ -1591,10 +1625,10 @@ class MegatronPeftBridge:
         if is_grouped_expert:
             for adapter_key, adapter_weight in adapter_lookup.items():
                 expert_linear_in_gathered[adapter_key] = self._gather_expert_adapter_weight(
-                    adapter_weight.linear_in_weight.weight,
+                    adapter_weight.linear_in_weight.weight
                 )
                 expert_linear_out_gathered[adapter_key] = self._gather_expert_adapter_weight(
-                    adapter_weight.linear_out_weight.weight,
+                    adapter_weight.linear_out_weight.weight
                 )
 
         for hf_name, base_weight in converted_weights_dict.items():
@@ -1674,9 +1708,7 @@ def _lora_rank_of(lora_suffix: str, tensor: torch.Tensor) -> int:
 
 
 def _classify_shared_outer_expert_export(
-    base_name: str,
-    weights: Dict[str, torch.Tensor],
-    module_weights: Dict[str, torch.Tensor],
+    base_name: str, weights: Dict[str, torch.Tensor], module_weights: Dict[str, torch.Tensor]
 ) -> Optional[str]:
     """Return the shared LoRA suffix of a shared-outer MoE LoRA export, or ``None`` otherwise.
 
@@ -1725,7 +1757,9 @@ def _classify_shared_outer_expert_export(
         sibling = re.compile(
             rf"^{re.escape(prefix)}\.experts\.\d+\.{re.escape(projection)}{re.escape(partner_suffix)}$"
         )
-        partners = [tensor for name, tensor in module_weights.items() if separator and sibling.match(name)]
+        partners = [
+            tensor for name, tensor in module_weights.items() if separator and sibling.match(name)
+        ]
         if not partners:
             raise ValueError(
                 f"Shared-outer MoE LoRA export for {base_name} has a shared {shared_suffix[1:-7]} factor of shape "
@@ -1809,8 +1843,7 @@ def _build_target_parameter_prefixes(target_parameters: List[str]) -> Dict[str, 
 
 
 def _pack_target_parameter_adapter_weights(
-    lora_a: torch.Tensor,
-    lora_b: torch.Tensor,
+    lora_a: torch.Tensor, lora_b: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Convert exported target-parameter LoRA tensors into PEFT's ParamWrapper layout.
 
@@ -1823,16 +1856,16 @@ def _pack_target_parameter_adapter_weights(
         num_experts, rank, in_features = lora_a.shape
         out_features = lora_b.shape[1]
         packed_lora_a = lora_a.reshape(num_experts * rank, in_features).contiguous()
-        packed_lora_b = lora_b.permute(1, 2, 0).reshape(out_features, rank * num_experts).contiguous()
+        packed_lora_b = (
+            lora_b.permute(1, 2, 0).reshape(out_features, rank * num_experts).contiguous()
+        )
         return packed_lora_a, packed_lora_b
 
     return lora_a, lora_b
 
 
 def convert_adapter_weights_to_peft_state(
-    adapter_weights: Iterable["HFWeightTuple"],
-    *,
-    allow_serving_layout: bool = False,
+    adapter_weights: Iterable["HFWeightTuple"], *, allow_serving_layout: bool = False
 ) -> tuple[Dict[str, torch.Tensor], List[str], List[str]]:
     """Rewrite exported adapter weights into the PEFT on-disk state-dict layout.
 
@@ -1886,7 +1919,10 @@ def convert_adapter_weights_to_peft_state(
     shared_outer_targets = [
         base_name
         for base_name in target_parameters
-        if _classify_shared_outer_expert_export(base_name, parameter_weights[base_name], module_weights) is not None
+        if _classify_shared_outer_expert_export(
+            base_name, parameter_weights[base_name], module_weights
+        )
+        is not None
     ]
     if shared_outer_targets and not allow_serving_layout:
         raise ValueError(
@@ -1901,7 +1937,9 @@ def convert_adapter_weights_to_peft_state(
             name = f"{base_name}{lora_suffix}"
             adapter_state[f"base_model.model.{name}"] = tensor
             module_weight_names.append(name)
-    target_parameters = [base_name for base_name in target_parameters if base_name not in shared_outer_targets]
+    target_parameters = [
+        base_name for base_name in target_parameters if base_name not in shared_outer_targets
+    ]
 
     target_parameters = _order_target_parameters(target_parameters)
     parameter_prefixes = _build_target_parameter_prefixes(target_parameters)
@@ -1913,8 +1951,7 @@ def convert_adapter_weights_to_peft_state(
             if ".lora_A.weight" not in weights or ".lora_B.weight" not in weights:
                 raise ValueError(f"Incomplete adapter export for target parameter: {base_name}")
             packed_lora_a, packed_lora_b = _pack_target_parameter_adapter_weights(
-                weights[".lora_A.weight"],
-                weights[".lora_B.weight"],
+                weights[".lora_A.weight"], weights[".lora_B.weight"]
             )
         adapter_state[f"{target_prefix}.lora_A.weight"] = packed_lora_a
         adapter_state[f"{target_prefix}.lora_B.weight"] = packed_lora_b
@@ -1923,9 +1960,7 @@ def convert_adapter_weights_to_peft_state(
 
 
 def infer_rank_pattern_from_adapter_weights(
-    adapter_weights: Iterable["HFWeightTuple"],
-    *,
-    default_rank: int,
+    adapter_weights: Iterable["HFWeightTuple"], *, default_rank: int
 ) -> Dict[str, int]:
     """Infer PEFT ``rank_pattern`` entries from exported adapter tensors."""
 
@@ -1946,7 +1981,9 @@ def infer_rank_pattern_from_adapter_weights(
             )
         rank_by_target[base_name] = rank
 
-    return {target_name: rank for target_name, rank in rank_by_target.items() if rank != default_rank}
+    return {
+        target_name: rank for target_name, rank in rank_by_target.items() if rank != default_rank
+    }
 
 
 def build_adapter_config_dict(
