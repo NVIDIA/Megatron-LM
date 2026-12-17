@@ -407,7 +407,7 @@ class _SeqPermute(torch.autograd.Function):
 def _get_thd_load_balance_indices(
     packed_seq_params: PackedSeqParams, total_tokens: int, cp_size: int, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return cached (redo_index, undo_index) bijections for THD CP load balancing."""
+    """Return (redo_index, undo_index) bijections for THD CP load balancing."""
     assert tex is not None and is_te_min_version("1.10.0"), (
         "Please update Transformer Engine to >= 1.10 to use "
         "Context Parallel with THD format data"
@@ -416,23 +416,16 @@ def _get_thd_load_balance_indices(
         cu_seqlens = packed_seq_params.cu_seqlens_q_padded
     else:
         cu_seqlens = packed_seq_params.cu_seqlens_q
-    try:
-        version = cu_seqlens._version
-    except RuntimeError:
-        version = None
-    cached = getattr(packed_seq_params, "_cp_load_balance_cache", None)
-    if (
-        cached is not None
-        and version is not None
-        and cached[0] is cu_seqlens
-        and cached[1] == version
-        and cached[2] == total_tokens
-        and cached[3] == cp_size
-        and cached[4].device == device
-    ):
-        return cached[4], cached[5]
 
     assert total_tokens % cp_size == 0
+    # Append total_tokens on-device so trailing padding beyond cu_seqlens[-1] is partitioned
+    # bijectively without host synchronization (safe during CUDA graph capture).
+    cu_seqlens = torch.cat(
+        [
+            cu_seqlens,
+            torch.full((1,), total_tokens, dtype=cu_seqlens.dtype, device=cu_seqlens.device),
+        ]
+    )
     seqlen_per_rank = total_tokens // cp_size
     redo_index = torch.empty(total_tokens, device=device, dtype=torch.int32)
     for cp_rank in range(cp_size):
@@ -443,17 +436,6 @@ def _get_thd_load_balance_indices(
         )
     undo_index = torch.empty_like(redo_index)
     undo_index[redo_index] = torch.arange(total_tokens, device=device, dtype=redo_index.dtype)
-    if version is not None and not (
-        device.type == "cuda" and torch.cuda.is_current_stream_capturing()
-    ):
-        packed_seq_params._cp_load_balance_cache = (
-            cu_seqlens,
-            version,
-            total_tokens,
-            cp_size,
-            redo_index,
-            undo_index,
-        )
     return redo_index, undo_index
 
 

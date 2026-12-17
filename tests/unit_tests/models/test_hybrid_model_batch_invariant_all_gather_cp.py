@@ -644,14 +644,14 @@ class TestBatchInvariantAllGatherContextParallel:
         tr_model = (
             HybridModel(
                 config=tr_cfg,
-                hybrid_stack_spec=gated_delta_product_inference_stack_spec,
+                hybrid_stack_spec=gated_delta_product_stack_spec,
                 vocab_size=vocab,
                 max_sequence_length=128,
                 hybrid_layer_pattern="M*M",
             )
             .cuda()
             .bfloat16()
-            .eval()
+            .train()
         )
         tr_model.load_state_dict(state_dict)
         cp_group = parallel_state.get_context_parallel_group()
@@ -659,14 +659,16 @@ class TestBatchInvariantAllGatherContextParallel:
         index = tex.thd_get_partitioned_indices(
             packed.cu_seqlens_q_padded, total_len, 4, cp_group.rank()
         ).long()
-        with set_batch_invariant_mode(True, backend="te_native"), torch.no_grad():
+        with set_batch_invariant_mode(True, backend="te_native"):
             tr_shard = tr_model(
                 input_ids=packed_ids[:, index],
                 position_ids=packed_pos[:, index],
                 attention_mask=None,
                 packed_seq_params=packed,
                 runtime_gather_output=True,
-            ).float()
+            )
+            assert tr_shard.requires_grad
+            tr_shard = tr_shard.detach().float()
             shards = [torch.empty_like(tr_shard) for _ in range(4)]
             torch.distributed.all_gather(shards, tr_shard.contiguous(), group=cp_group)
             tr_logits = torch.empty_like(gen_logits)
