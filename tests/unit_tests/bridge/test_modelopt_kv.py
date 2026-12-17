@@ -160,9 +160,10 @@ class TestKVExportPlan:
 
     @pytest.mark.parametrize("kv_format", ["FP8", "NVFP4"])
     @pytest.mark.parametrize("query", [False, True, "constant"])
+    @pytest.mark.parametrize("clamp", [True, False])
     @pytest.mark.parametrize("on_kv_projections", [False, True])
     def test_checkpoint_plan_writes_kv_scales_like_modelopt_exporters(
-        self, kv_format, query, on_kv_projections
+        self, kv_format, query, clamp, on_kv_projections
     ):
         from modelopt.torch.export.quant_utils import get_kv_cache_scaling_factor
 
@@ -170,7 +171,8 @@ class TestKVExportPlan:
         plan = modelopt_utils._checkpoint_export_plan(
             modelopt_utils.build_modelopt_export_plan(
                 [task], model=[model], kv_scales_on_kv_projections=on_kv_projections
-            )
+            ),
+            clamp,
         )
         prepared = modelopt_utils.prepare_modelopt_export_tasks(plan)[0]
         outputs = dict(
@@ -180,9 +182,10 @@ class TestKVExportPlan:
         )
 
         prefix = "model.layers.0.self_attn"
-        # FP8 K/V scales are raised to at least one; a Q scale is written only for a calibrated
-        # query, since a constant-amax query's scale 1 is what deployment assumes without one.
-        k_scale, v_scale = get_kv_cache_scaling_factor(attention)
+        # FP8 K/V scales are raised to at least one unless unclamped; a Q scale is written only for
+        # a calibrated query, since a constant-amax query's scale 1 is what deployment assumes
+        # without one.
+        k_scale, v_scale = get_kv_cache_scaling_factor(attention, clamp_fp8_scales=clamp)
         # Named after k_proj / v_proj for deployments that load them only so; Q stays.
         kv_prefix = {
             axis: f"{prefix}.{axis}_proj" if on_kv_projections else prefix for axis in "kv"
