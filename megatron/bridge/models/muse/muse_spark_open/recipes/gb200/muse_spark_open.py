@@ -530,6 +530,8 @@ def muse_spark_open_sft_192gpu_gb200_bf16_coderforge_64k_config() -> PretrainCon
     """Return a 20-step Muse Spark Open full SFT recipe on packed 64K CoderForge agent trajectories
     with CP4 for 192 GB200 GPUs.
 
+    Early, unoptimized recipe: it uses full activation recompute on every layer.
+
     SWE-Rebench trajectories are long single sequences (median about 46K tokens), so they exercise
     the 2,048-token sliding window and long-range full attention under context parallelism, unlike
     packed short chat rows. TP4/PP6/CP4/EP32 with sequence parallelism keeps 4K tokens per GPU and
