@@ -2192,7 +2192,6 @@ class MegatronModelBridge(
                         megatron_model,
                         converted_weights_dict,
                         materialized_adapters[base_prefix],
-                        hf_state_dict=hf_state_dict,
                     )
             # --- Grouped export path: accumulate per-expert weights, yield when complete ---
             if grouped_export:
