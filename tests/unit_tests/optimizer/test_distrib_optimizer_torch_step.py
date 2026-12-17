@@ -32,15 +32,20 @@ def _set_gradients(params, iteration):
 
 @pytest.mark.parametrize('param_count', [1, 2, 4])
 @pytest.mark.parametrize('foreach', [False, True])
-def test_torch_adam_checkpoint_next_update(monkeypatch, param_count, foreach):
-    """Restored counters advance once per update and retain Adam bias correction."""
+@pytest.mark.parametrize('optimizer_cls', [torch.optim.Adam, torch.optim.AdamW])
+@pytest.mark.parametrize('override_lr', [False, True])
+def test_torch_adam_checkpoint_next_update(
+    monkeypatch, param_count, foreach, optimizer_cls, override_lr
+):
+    """Restored counters advance once per update, even when LR bounds change."""
     # Exercise the native Adam fallback even when the CI image has TE/Apex installed.
     monkeypatch.setattr(distrib_optimizer, 'HAVE_APEX_OR_TE', False)
     params = [
         torch.nn.Parameter(torch.tensor([0.5 + index, -0.25 - index]))
         for index in range(param_count)
     ]
-    optimizer = torch.optim.Adam(params, lr=0.03, foreach=foreach)
+    optimizer = optimizer_cls(params, lr=0.03, foreach=foreach)
+    optimizer.param_groups[0].update(max_lr=0.03, min_lr=0.003)
     for iteration in range(1, 13):
         _set_gradients(params, iteration)
         optimizer.step()
@@ -49,14 +54,21 @@ def test_torch_adam_checkpoint_next_update(monkeypatch, param_count, foreach):
 
     reference_params = [torch.nn.Parameter(param.detach().clone()) for param in params]
     resumed_params = [torch.nn.Parameter(param.detach().clone()) for param in params]
-    reference = torch.optim.Adam(reference_params, lr=0.03, foreach=foreach)
-    resumed = torch.optim.Adam(resumed_params, lr=0.03, foreach=foreach)
+    reference = optimizer_cls(reference_params, lr=0.03, foreach=foreach)
+    resumed = optimizer_cls(resumed_params, lr=0.03, foreach=foreach)
     reference.load_state_dict(copy.deepcopy(full_state))
     # Parameter moments are loaded separately from DistributedOptimizer's common metadata.
     # Preallocate them here so this regression does not require CUDA buffer allocation.
     resumed.load_state_dict(copy.deepcopy(full_state))
-    _checkpoint_wrapper(resumed).load_state_dict(checkpoint)
+    for state in resumed.state.values():
+        state['step'].zero_()  # Only the checkpoint metadata can restore the correct step.
+    if override_lr:
+        for opt in (reference, resumed):
+            opt.param_groups[0].update(lr=0.01, max_lr=0.01, min_lr=0.001)
+    _checkpoint_wrapper(resumed).load_state_dict(checkpoint, override_lr=override_lr)
 
+    for key in ('lr', 'max_lr', 'min_lr'):
+        assert resumed.param_groups[0][key] == reference.param_groups[0][key]
     assert all(state['step'].item() == 12 for state in resumed.state.values())
     _set_gradients(reference_params, 13)
     _set_gradients(resumed_params, 13)
