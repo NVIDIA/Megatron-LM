@@ -13,8 +13,9 @@ from megatron.core.inference.engines.dynamic_engine import DynamicInferenceEngin
 from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_request import (
     DynamicInferenceRequest,
-    RoutingFragment,
-    RoutingFragmentStager,
+    FinishedRequestRecord,
+    OffloadedRequestPayload,
+    RequestPayloadStager,
 )
 from megatron.core.utils import internal_api, trace_async_exceptions
 
@@ -39,7 +40,7 @@ class StateHandoffDynamicInferenceEngine(InferenceStateHandoffMixin, DynamicInfe
     ) -> dict | None:
         """A prefill handoff is intermediate, not a ledger/stager completion."""
         if request.disaggregated_params:
-            self._stage_handoff_routing(request)
+            self._stage_handoff_payload(request)
             routing = getattr(request, "routing_indices", None)
             if routing is None:
                 return request.serialize()
@@ -51,59 +52,70 @@ class StateHandoffDynamicInferenceEngine(InferenceStateHandoffMixin, DynamicInfe
                 request.routing_indices = routing
         return super()._record_and_serialize_finished_request(request)
 
-    def _stage_handoff_routing(self, request: DynamicInferenceRequest) -> None:
-        """Hand a prefill handoff's prompt routing to the routing stager, without waiting.
+    def _stage_handoff_payload(self, request: DynamicInferenceRequest) -> None:
+        """Hand a prefill handoff's payload to the payload stager, without waiting.
 
-        Side: prefill engine, model-parallel rank zero. The decode engine reports routing
-        only from the prompt's end, so this is the prompt's only record. Staging runs on a
-        worker thread while the handoff goes on; the fragment holds a host copy of the
-        routing, which stays valid after the request's KV blocks are released.
+        Side: prefill engine, model-parallel rank zero. The stager sees the handoff with
+        ``handoff=True`` (see :class:`RequestPayloadStager`). With MoE routing replay, the
+        payload carries the prompt's routing, its only record: the decode engine reports
+        routing only from the prompt's end. Staging runs on a worker thread while the
+        handoff goes on; the payload holds host copies, which stay valid after the
+        request's KV blocks are released.
         """
-        routing = getattr(request, "routing_indices", None)
-        if routing is None:
-            if getattr(getattr(self, "context", None), "moe_enable_routing_replay", False):
-                logger.warning(
-                    "Prefill handoff has no prompt routing to stage (a prompt block holds no "
-                    "routing): request_id=%s uid=%s",
-                    request.request_id,
-                    request.uid,
-                )
-            return
-        stager = self.routing_stager
+        routing_replay = getattr(getattr(self, "context", None), "moe_enable_routing_replay", False)
+        if routing_replay and getattr(request, "routing_indices", None) is None:
+            logger.warning(
+                "Prefill handoff has no prompt routing to stage (a prompt block holds no "
+                "routing): request_id=%s uid=%s",
+                request.request_id,
+                request.uid,
+            )
+        stager = self.payload_stager
         if stager is None:
-            if not getattr(self, "_warned_unstaged_routing", False):
+            if routing_replay and not getattr(self, "_warned_unstaged_routing", False):
                 self._warned_unstaged_routing = True
                 logger.warning(
-                    "MoE routing replay is on, but this prefill engine has no routing_stager; "
+                    "MoE routing replay is on, but this prefill engine has no payload_stager; "
                     "prompt routing is dropped and decode completions report routing only "
                     "from the prompt's end"
                 )
             return
-        fragment = RoutingFragment(
-            request_uid=request.uid,
-            token_offset=request.routing_token_offset,
-            routing_indices=routing,
-            policy_epoch=None if request.policy_epoch is None else list(request.policy_epoch),
-            offload_params=request.offload_params,
-        )
+        payload = OffloadedRequestPayload.from_request(request)
         task = asyncio.get_running_loop().create_task(
-            self._stage_routing_fragment(stager, fragment)
+            self._stage_handoff(
+                stager,
+                request.uid,
+                payload,
+                FinishedRequestRecord.from_request(request),
+                request.offload_params,
+            )
         )
-        # Shares the payload stager's task set, so shutdown waits for it too.
+        # Shares the completions' staging task set, so shutdown waits for it too.
         self._staging_tasks.add(task)
         task.add_done_callback(self._staging_tasks.discard)
         self._staging_tasks_peak = max(self._staging_tasks_peak, len(self._staging_tasks))
 
     @staticmethod
     @trace_async_exceptions
-    async def _stage_routing_fragment(
-        stager: RoutingFragmentStager, fragment: RoutingFragment
+    async def _stage_handoff(
+        stager: RequestPayloadStager,
+        uid: str,
+        payload: OffloadedRequestPayload,
+        finished_metadata: FinishedRequestRecord,
+        offload_params: dict | None,
     ) -> None:
-        """Run one ``stage_routing()`` call on a worker thread; log a failure."""
+        """Run one handoff ``stage()`` call on a worker thread; log a failure."""
         try:
-            await asyncio.to_thread(stager.stage_routing, fragment)
+            await asyncio.to_thread(
+                stager.stage,
+                uid,
+                payload,
+                finished_metadata=finished_metadata,
+                offload_params=offload_params,
+                handoff=True,
+            )
         except Exception:  # pylint: disable=broad-except
-            logger.exception("Routing staging failed for request %s", fragment.request_uid)
+            logger.exception("Handoff payload staging failed for request %s", uid)
 
     def _send_requests_to_coordinator(self, requests: list[DynamicInferenceRequest]) -> None:
         """Register external handoffs before publishing their source descriptors."""
@@ -137,7 +149,7 @@ class DisaggDynamicInferenceEngine(StateHandoffDynamicInferenceEngine):
     ) -> dict | None:
         """Send handoff metadata and canonical tokens on the internal decode hop."""
         if self._is_disaggregated_role("prefill") and request.disaggregated_params:
-            self._stage_handoff_routing(request)
+            self._stage_handoff_payload(request)
             return {
                 "request_id": request.request_id,
                 "disaggregated_params": request.disaggregated_params,

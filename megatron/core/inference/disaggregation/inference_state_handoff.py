@@ -56,10 +56,7 @@ from megatron.core.utils import get_pg_rank, get_pg_size
 
 if TYPE_CHECKING:
     from megatron.core.inference.engines.dynamic_engine import RequestEntry
-    from megatron.core.inference.inference_request import (
-        DynamicInferenceRequest,
-        RoutingFragmentStager,
-    )
+    from megatron.core.inference.inference_request import DynamicInferenceRequest
     from megatron.core.inference.sampling_params import SamplingParams
 
 _SSM_STATE_KINDS = ("conv", "recurrent")
@@ -113,8 +110,6 @@ class InferenceStateHandoffMixin:
     """Optional KV/SSM handoff behavior composed into the dynamic engine."""
 
     requires_recurrent_state_dummy_slot = True
-    # Default for engines built without __init__ (tests build the engine via __new__).
-    routing_stager: RoutingFragmentStager | None = None
 
     def _finalize_request(self, request_entry: RequestEntry) -> DynamicInferenceRequest:
         """Attach merged RL history before the completion is consumed or sent."""
@@ -130,9 +125,6 @@ class InferenceStateHandoffMixin:
         """Initialize state without importing or constructing a transfer backend."""
 
         self._disagg_config: NativeDisaggregationConfig | None = None
-        # A prefill engine hands each handoff's prompt routing to this stager (see
-        # RoutingFragmentStager). Consumer-owned, like the payload stager.
-        self.routing_stager: RoutingFragmentStager | None = None
         self._warned_unstaged_routing = False
         self._require_handoff_claim = False
         self._pinned_handoff_blocks: Dict[int, list] = {}  # Request ID -> pinned KV block IDs.
@@ -356,8 +348,8 @@ class InferenceStateHandoffMixin:
                 "offload and recompute invalidate registered transfer buffers"
             )
         if self.context.moe_enable_routing_replay and get_pg_size(self.pg_collection.pp) > 1:
-            # Each engine reports the routing it records (see RoutingFragment); a handoff
-            # carries none. Routing is recorded per pipeline stage and reported from the
+            # Each engine reports the routing it records (a prefill engine through its
+            # payload stager, with handoff=True); a handoff carries none. Routing is recorded per pipeline stage and reported from the
             # first one, which would hold only that stage's layers.
             raise ValueError(
                 "Disaggregated KV transfer supports MoE routing replay only with "
@@ -1526,7 +1518,7 @@ class InferenceStateHandoffMixin:
         """Report an imported request's routing from the end of its prompt.
 
         Side: decode engine. The prefill engine ran the prompt forward and reports its
-        routing itself (``routing_stager``); the handoff carries none, so this engine's
+        routing itself (``payload_stager``, ``handoff=True``); the handoff carries none, so this engine's
         prompt blocks hold no routing. Its routing starts at the first generated token,
         which may sit in the middle of the prompt's last block.
 

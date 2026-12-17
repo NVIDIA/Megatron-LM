@@ -786,6 +786,8 @@ def test_handoff_records_rl_metadata_only_on_final_decode(
     prefill.socket_for_receiving_requests = mock.Mock()
     prefill.finished_request_count = 0
     prefill.context = mock.Mock()
+    prefill._staging_tasks = set()
+    prefill._staging_tasks_peak = 0
     source = DynamicInferenceRequest(
         request_id=7,
         uid="chatcmpl-source",
@@ -817,9 +819,16 @@ def test_handoff_records_rl_metadata_only_on_final_decode(
             completed = prefill._complete_request(entry)
             merge.assert_called_once_with()
     assert entry.future.result() is completed
-    prefill._send_requests_to_coordinator([completed])
+
+    async def send_and_drain():
+        prefill._send_requests_to_coordinator([completed])
+        await prefill._drain_staging_tasks()
+
+    handoff_loop.run_until_complete(send_and_drain())
     assert prefill.local_metadata_ledger == {}
-    prefill.payload_stager.stage.assert_not_called()
+    # A handoff is never staged as a completion: the stager sees it only as a handoff.
+    prefill.payload_stager.stage.assert_called_once()
+    assert prefill.payload_stager.stage.call_args.kwargs["handoff"] is True
     wire = msgpack.unpackb(
         prefill.socket_for_receiving_requests.send_multipart.call_args.args[0][1]
     )
@@ -2735,8 +2744,7 @@ def _routing_prefill(cls, *, stager):
     engine._kv_transfer_role = "prefill"
     engine.context = SimpleNamespace(moe_enable_routing_replay=True)
     engine.local_metadata_ledger_enabled = False
-    engine.payload_stager = None
-    engine.routing_stager = stager
+    engine.payload_stager = stager
     engine.socket_for_receiving_requests = mock.Mock()
     engine._staging_tasks = set()
     engine._staging_tasks_peak = 0
@@ -2761,7 +2769,9 @@ def _routed_handoff(routing):
 @pytest.mark.parametrize(
     "engine_cls", [DisaggDynamicInferenceEngine, StateHandoffDynamicInferenceEngine]
 )
-def test_prefill_stages_prompt_routing_and_keeps_it_out_of_the_handoff(handoff_loop, engine_cls):
+def test_prefill_stages_prompt_routing_as_a_handoff_and_keeps_it_out_of_the_reply(
+    handoff_loop, engine_cls
+):
     routing = np.arange(6 * 3 * 2, dtype=np.int32).reshape(6, 3, 2)
     stager = mock.Mock()
     prefill = _routing_prefill(engine_cls, stager=stager)
@@ -2771,12 +2781,14 @@ def test_prefill_stages_prompt_routing_and_keeps_it_out_of_the_handoff(handoff_l
         await prefill._drain_staging_tasks()
 
     handoff_loop.run_until_complete(send_and_drain())
-    stager.stage_routing.assert_called_once()
-    fragment = stager.stage_routing.call_args.args[0]
-    assert (fragment.request_uid, fragment.token_offset) == ("chatcmpl-source", 0)
-    np.testing.assert_array_equal(fragment.routing_indices, routing)
-    assert fragment.policy_epoch == [(0, 2)]
-    assert fragment.offload_params == {"call": "gym-1"}
+    stager.stage.assert_called_once()
+    (uid, payload), kwargs = stager.stage.call_args
+    assert uid == "chatcmpl-source"
+    assert kwargs["handoff"] is True
+    assert kwargs["offload_params"] == {"call": "gym-1"}
+    assert kwargs["finished_metadata"].policy_epoch == [(0, 2)]
+    assert payload.routing_token_offset == 0
+    np.testing.assert_array_equal(payload.routing_indices, routing)
     # The handoff reply the decode side receives carries no routing.
     frames = prefill.socket_for_receiving_requests.send_multipart.call_args.args[0]
     reply = msgpack.unpackb(frames[1], raw=False)
@@ -2785,7 +2797,7 @@ def test_prefill_stages_prompt_routing_and_keeps_it_out_of_the_handoff(handoff_l
 
 def test_failed_routing_staging_does_not_block_the_handoff(handoff_loop):
     stager = mock.Mock()
-    stager.stage_routing.side_effect = RuntimeError("store down")
+    stager.stage.side_effect = RuntimeError("store down")
     prefill = _routing_prefill(StateHandoffDynamicInferenceEngine, stager=stager)
 
     async def send_and_drain():
@@ -2793,7 +2805,7 @@ def test_failed_routing_staging_does_not_block_the_handoff(handoff_loop):
         await prefill._drain_staging_tasks()
 
     handoff_loop.run_until_complete(send_and_drain())
-    stager.stage_routing.assert_called_once()
+    stager.stage.assert_called_once()
     prefill.socket_for_receiving_requests.send_multipart.assert_called_once()
 
 

@@ -64,7 +64,7 @@ def final_routing(final: dict[str, Any]) -> tuple[int, np.ndarray] | None:
 
     An aggregated engine routes every token but the last, from position 0. A decode engine
     behind a prefill handoff routes from the prompt's end; the prefill engine reports the
-    prompt's routing to its ``routing_stager``.
+    prompt's routing to its ``payload_stager`` (``handoff=True``).
 
     Args:
         final (dict[str, Any]): The finished request as the engine serialized it (and

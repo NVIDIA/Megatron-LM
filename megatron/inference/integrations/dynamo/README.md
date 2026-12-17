@@ -263,7 +263,8 @@ python -m torch.distributed.run --standalone --nproc-per-node=1 -m pytest -q \
   `MegatronLLMEngine._final_engine_data`; `final_routing` reads the finished
   record's MoE routing and the position of its first token.
 - With MoE routing replay, no handoff carries routing. The prefill engine hands
-  the prompt's routing to its `routing_stager`, and the decode engine's final
+  the prompt's routing to its payload stager (`stage(..., handoff=True)`), and
+  the decode engine's final
   record carries routing from the prompt's end (`routing_token_offset`).
 - Engine failures are returned as errors, including failures received through
   the normal final-result channel. Selected-token logprobs and

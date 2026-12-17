@@ -1875,6 +1875,14 @@ class RequestPayloadStager(Protocol):
     * ``stage()`` must use only its arguments and the stager's own state. It must not
       touch engine state, the engine's ZMQ sockets, or anything else owned by the engine
       loop's thread.
+
+    With disaggregated inference, a prefill engine also calls ``stage()`` once per request
+    it hands off to a decode engine, with ``handoff=True``. The handoff is not a
+    completion: the payload covers only what the prefill engine ran, and its MoE routing
+    (``routing_indices``, from ``routing_token_offset``) is the prompt's only record, since
+    the handoff carries none. The engine does not wait for the call, and ignores its
+    result. The decode engine's completion is staged as usual, with routing from the
+    prompt's end, under the same ``uid``.
     """
 
     def stage(
@@ -1884,54 +1892,9 @@ class RequestPayloadStager(Protocol):
         *,
         finished_metadata: FinishedRequestRecord,
         offload_params: Optional[Dict[str, Any]] = None,
+        handoff: bool = False,
     ) -> Optional[RequestPayloadStageResult]:
         """Stage a payload, or return ``None`` to keep it on the normal reply path."""
-        ...
-
-
-@dataclass(frozen=True)
-class RoutingFragment:
-    """MoE routing one engine recorded for part of a request's sequence.
-
-    With disaggregated inference, no engine runs a whole request forward: the prefill engine
-    runs the prompt and the decode engine runs the generated tokens. Each reports the routing
-    it recorded, and a consumer joins the fragments by ``request_uid`` and ``token_offset``.
-    The decode engine's fragment is the completion's payload
-    (``OffloadedRequestPayload.routing_indices`` from ``routing_token_offset``); the prefill
-    engine's is handed to a :class:`RoutingFragmentStager`.
-
-    Attributes:
-        request_uid: The request's uid. A prefill handoff keeps it on the decode engine, so
-            both engines' fragments carry the same one; a retried request gets a new uid.
-        token_offset: Absolute token position of the first row.
-        routing_indices: Expert IDs shaped ``[num_tokens, num_moe_layers, topk]``, a host copy
-            that stays valid after the request's KV blocks are released.
-        policy_epoch: The request's ``(token_index, epoch)`` boundaries, to check that both
-            engines ran the same weights.
-        offload_params: The request's consumer-owned metadata (see
-            ``DynamicInferenceRequest.offload_params``).
-    """
-
-    request_uid: str
-    token_offset: int
-    routing_indices: np.ndarray
-    policy_epoch: Optional[List[Tuple[int, int]]] = None
-    offload_params: Optional[Dict[str, Any]] = None
-
-
-class RoutingFragmentStager(Protocol):
-    """Receives a prefill engine's routing for a request it hands off to a decode engine.
-
-    A prefill handoff is not a completion, so it never reaches the
-    :class:`RequestPayloadStager`. The engine calls ``stage_routing()`` once per handoff, on
-    a worker thread, without waiting for it: the handoff and the decode engine's work go on
-    while it runs. The rules of :class:`RequestPayloadStager` apply. An exception is logged
-    and the fragment is dropped; a consumer that needs the routing must detect the missing
-    fragment.
-    """
-
-    def stage_routing(self, fragment: RoutingFragment) -> None:
-        """Stage one fragment."""
         ...
 
 
