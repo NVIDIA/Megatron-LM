@@ -23,11 +23,11 @@ pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="Collectives run over the NCCL test world."
 )
 
+from modelopt.torch.quantization.config import QuantizerAttributeConfig
+from modelopt.torch.quantization.nn import TensorQuantizer
 from safetensors.torch import load_file
 
-from megatron.bridge.conversion.utils import extract_sort_key
 from megatron.bridge.models import AutoBridge
-from megatron.bridge.utils.common import extract_expert_number_from_param
 from megatron.core.tensor_parallel import model_parallel_cuda_manual_seed
 from megatron.core.utils import unwrap_model
 from tests.unit_tests.bridge.test_modelopt_export_parity import save_toy_checkpoint
@@ -38,7 +38,8 @@ _FP8 = {"num_bits": (4, 3), "axis": None}
 _EXPERTS_FP8 = {
     "quant_cfg": [
         {"quantizer_name": "*", "enable": False},
-        {"quantizer_name": "*mlp.experts*weight_quantizer", "cfg": _FP8},
+        # Routed and shared experts.
+        {"quantizer_name": "*mlp.*experts*weight_quantizer", "cfg": _FP8},
         {"quantizer_name": "*mlp.experts*input_quantizer", "cfg": _FP8},
     ],
     "algorithm": "max",
@@ -47,28 +48,23 @@ _EXPERTS_FP8 = {
 _LAYER, _EXPERTS = 1, 4
 
 
-def test_grouped_expert_quantizers_pair_up_across_ep_ranks():
-    """Each EP rank sorts its i-th local expert's tensors to the same position for the EP gather."""
+def _load(path) -> dict[str, torch.Tensor]:
+    tensors = {}
+    for shard in path.glob("*.safetensors"):
+        tensors.update(load_file(shard))
+    return tensors
 
-    def local_experts(ep_rank: int, per_rank: int = 8) -> list[int]:
-        names = [
-            f"decoder.layers.0.mlp.experts.linear_fc{fc}.{kind}{per_rank * ep_rank + local}{suffix}"
-            for fc in (1, 2)
-            for local in range(per_rank)
-            for kind, suffix in (("weight", ""), ("weight_quantizer.", "._amax"))
-        ]
-        return [
-            extract_expert_number_from_param(name) % per_rank
-            for name in sorted(names, key=extract_sort_key)
-        ]
 
-    assert local_experts(1) == local_experts(0)
+def _fake_quant(weight: torch.Tensor, amax: torch.Tensor) -> torch.Tensor:
+    quantizer = TensorQuantizer(QuantizerAttributeConfig(**_FP8)).cuda()
+    quantizer.amax = amax
+    return quantizer(weight.cuda().float()).to(weight.dtype).cpu()
 
 
 @pytest.mark.parametrize("grouped_gemm", [True, False], ids=["grouped", "sequential"])
 @pytest.mark.parametrize("ep", [1, 2], ids=["ep1", "ep2"])
-def test_expert_quantizers_export_under_hf_expert_names(tmp_path_dist_ckpt, ep, grouped_gemm):
-    """Each expert's weight and input quantizer is written under its global HF expert name."""
+def test_expert_weights_must_be_folded(tmp_path_dist_ckpt, ep, grouped_gemm):
+    """Unfolded expert weights are refused; folded ones export their own fake-quantized weights."""
     Utils.initialize_distributed()
     if torch.distributed.get_world_size() % ep:
         pytest.skip(f"EP={ep} needs a world size divisible by {ep}")
@@ -93,37 +89,49 @@ def test_expert_quantizers_export_under_hf_expert_names(tmp_path_dist_ckpt, ep, 
                 for name, module in unwrap_model(chunk).named_modules():
                     if name.endswith("input_quantizer") and module.is_enabled:
                         module.amax = torch.tensor(1.0 + ep_rank, device="cuda")
+
+            with pytest.raises(
+                ValueError, match=r"fold the weights first \(mtq\.fold_weight\)"
+            ) as error:
+                bridge.save_hf_pretrained(models, root / "unfolded", show_progress=False)
+            # One entry per MoE layer; the shared experts are a dense MLP and export as before.
+            assert f"['decoder.layers.{_LAYER}.mlp.experts (unfolded" in str(error.value)
+            assert "shared_experts" not in str(error.value)
+
+            for chunk in models:
+                mtq.fold_weight(unwrap_model(chunk))
             bridge.save_hf_pretrained(models, root / "out", show_progress=False)
 
             if torch.distributed.get_rank() == 0:
                 recipe = yaml.safe_load((root / "out" / "quant_recipe.yaml").read_text())
                 state = torch.load(root / "out" / "quantizer_state.pth")
-                hf = {}
-                for shard in (root / "hf").glob("*.safetensors"):
-                    hf.update(load_file(shard))
+                hf, out = _load(root / "hf"), _load(root / "out")
                 prefix = f"model.layers.{_LAYER}.mlp.experts"
-                projections = ("gate_proj", "up_proj", "down_proj")
                 expected = {
-                    f"{prefix}.{expert}.{projection}.{kind}_quantizer"
+                    f"{prefix}.{expert}.{projection}.input_quantizer"
                     for expert in range(_EXPERTS)
-                    for projection in projections
-                    for kind in ("weight", "input")
+                    for projection in ("gate_proj", "up_proj", "down_proj")
                 }
                 assert set(recipe["quantizers"]) == expected
-                assert {name.removesuffix("._amax") for name in state} == expected
+                assert set(state) == {f"{name}._amax" for name in expected}
                 for expert in range(_EXPERTS):
-                    weights = {p: hf[f"{prefix}.{expert}.{p}.weight"].float() for p in projections}
-                    # gate_proj and up_proj share linear_fc1's range.
-                    fc1 = max(weights["gate_proj"].abs().max(), weights["up_proj"].abs().max())
-                    ranges = {"gate_proj": fc1, "up_proj": fc1}
-                    ranges["down_proj"] = weights["down_proj"].abs().max()
-                    for projection, amax in ranges.items():
-                        name = f"{prefix}.{expert}.{projection}"
+                    name = f"{prefix}.{expert}"
+                    weights = {
+                        p: hf[f"{name}.{p}.weight"] for p in ("gate_proj", "up_proj", "down_proj")
+                    }
+                    # Each expert's own range; gate_proj and up_proj share linear_fc1's.
+                    fc1 = torch.cat([weights["gate_proj"], weights["up_proj"]]).float().abs().max()
+                    amaxes = {"gate_proj": fc1, "up_proj": fc1}
+                    amaxes["down_proj"] = weights["down_proj"].float().abs().max()
+                    for projection, amax in amaxes.items():
                         torch.testing.assert_close(
-                            state[f"{name}.weight_quantizer._amax"].float().cpu(), amax
+                            out[f"{name}.{projection}.weight"],
+                            _fake_quant(weights[projection], amax),
+                            rtol=0,
+                            atol=0,
                         )
                         torch.testing.assert_close(
-                            state[f"{name}.input_quantizer._amax"].float().cpu(),
+                            state[f"{name}.{projection}.input_quantizer._amax"].float().cpu(),
                             torch.tensor(1.0 + expert // (_EXPERTS // ep)),
                         )
             torch.distributed.barrier()
