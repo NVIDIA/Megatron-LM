@@ -940,20 +940,28 @@ class TransformerConfig(ModelParallelConfig):
     """Add the gradients of the MoE layer input inside the pre-MLP RMSNorm backward.
 
     The normalized MoE input feeds the token dispatch, the router gating GEMM and the shared
-    experts. By default autograd adds their three input gradients with two elementwise adds
-    before the norm backward. With this option the pre-MLP RMSNorm returns one output per
-    consumer (``multi_read_rmsnorm``; the outputs share one storage), and one Triton kernel adds
-    the consumers' gradients in FP32, runs the RMSNorm backward and, with
-    ``fused_residual_rmsnorm``, adds the residual gradient. This removes both adds and the
-    write and re-read of their sum.
+    experts. By default autograd adds their input gradients with elementwise adds before the
+    norm backward. With this option the pre-MLP RMSNorm returns one output per reader
+    (``multi_read_rmsnorm``; the outputs share one storage), and one Triton kernel adds the
+    readers' gradients in FP32, runs the RMSNorm backward and, with ``fused_residual_rmsnorm``,
+    adds the residual gradient. This removes the adds and the write and re-read of their sum:
+    2 adds with shared experts, 1 add with ``moe_shared_expert_overlap`` or without shared
+    experts (the shared experts then do not read a separate output).
 
     The config rejects the settings it does not support: no MoE, a norm other than RMSNorm,
     fp32_residual_connection, full recompute, 'layernorm' or 'moe' in recompute_modules,
     'mlp_norm' in offload_modules, mlp_chunks_for_training > 1, moe_training_matches_inference,
-    moe_megakernel_backend, mHC connections, wide_residual and moe_shortcut_connection. Layers
-    whose MLP is not an MoE layer, a residual connection module, packed-sequence un-flattening,
-    partial MoE CUDA graphs and evaluation use the default path. The sum and the norm backward round once, so the input
-    gradient is not bitwise identical to the default path.
+    moe_megakernel_backend, overlap_moe_expert_parallel_comm, mHC connections, wide_residual
+    and moe_shortcut_connection. These use the default path: layers whose MLP is not an MoE
+    layer, a residual connection module, packed sequences (``tokens_per_sample`` is set, for
+    all micro-batch sizes), the partial MoE CUDA graphs of ``cuda_graph_impl="local"``, and
+    evaluation. With ``cuda_graph_impl="transformer_engine"`` and the ``moe_router`` scope, the
+    multi-read norm runs inside the captured graph.
+
+    The Triton kernels replace both the norm forward and the norm backward, so the norm output
+    and all gradients can differ from the default path in the last bit. During the MoE
+    backward, up to 2 more [tokens, hidden] gradient tensors stay alive (one autograd slot per
+    reader) until the norm backward runs.
     """
 
     use_grouped_gemm_for_shared_expert: bool = False
@@ -5887,6 +5895,8 @@ class TransformerConfig(ModelParallelConfig):
             "mlp_chunks_for_training > 1": self.mlp_chunks_for_training > 1,
             "moe_training_matches_inference": self.moe_training_matches_inference,
             "moe_megakernel_backend": self.moe_megakernel_backend is not None,
+            # The EP-overlap callables run the pre-MLP norm themselves.
+            "overlap_moe_expert_parallel_comm": self.overlap_moe_expert_parallel_comm,
             "enable_mhc_connections": self.enable_mhc_connections,
             # The wide-residual seams fuse this norm and its gradient reads themselves.
             "wide_residual": self.wide_residual is not None,

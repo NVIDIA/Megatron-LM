@@ -135,6 +135,14 @@ class TestMoEFuseInputGrad:
                 "'layernorm' in recompute_modules",
             ),
             ({"mlp_chunks_for_training": 2}, "mlp_chunks_for_training > 1"),
+            (
+                {
+                    "overlap_moe_expert_parallel_comm": True,
+                    "expert_model_parallel_size": 2,
+                    "bf16": True,
+                },
+                "overlap_moe_expert_parallel_comm",
+            ),
         ],
     )
     def test_config_rejects_unsupported_settings(self, options, message):
