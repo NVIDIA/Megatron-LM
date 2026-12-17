@@ -58,6 +58,7 @@ from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.utils import get_pg_size
 
+from .csa_utils import csa2_early_compressor
 from .csa_utils.csa2_candidates import (
     CSA2CandidateBlocks,
     candidate_blocks_from_scores,
@@ -1426,7 +1427,12 @@ class CompressedSparseAttention2(MegatronModule):
         if not self.is_kv_source:
             state.prepare_shared_tensors(self.layer_idx, cp_group)
         pending_kv = None
-        if self.is_kv_source:
+        early = csa2_early_compressor.take(state, self.layer_idx) if self.is_kv_source else None
+        if early is not None:
+            # MCORE_CSA2_EARLY_COMPRESSOR: the QKV projection ran the compressor and launched the
+            # gathers; join the indexer keys and publish the state as below.
+            pending_kv = early.publish(state, self)
+        elif self.is_kv_source:
             cp_layout = None
             if thd_layout is None:
                 latent = self.compressor(x)
@@ -2052,7 +2058,11 @@ class CompressedSparseAttention2(MegatronModule):
             query, key = _zero_padding_rows_inplace(
                 thd_layout.valid_tokens, query, key, rows=token_rows
             )
-            if not FUSED_PAD_MASK:
+            # MCORE_CSA2_EARLY_COMPRESSOR: a KV source's QKV projection masked them already.
+            masked = csa2_early_compressor.masked_inputs(csa2_state, self.layer_idx, x, qr)
+            if masked is not None:
+                x, qr = masked
+            elif not FUSED_PAD_MASK:
                 x, qr = _zero_padding_rows(invalid, x, qr)
             elif self.compress_ratio and (self.is_kv_source or self.is_index_source):
                 x, qr = _mask_padding_rows(thd_layout.valid_tokens, x, qr)

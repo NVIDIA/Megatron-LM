@@ -31,7 +31,10 @@ from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.experimental_attention_variant.csa import (
     CompressedSparseAttentionBuilder,
 )
-from megatron.core.transformer.experimental_attention_variant.csa_utils import cp_utils
+from megatron.core.transformer.experimental_attention_variant.csa_utils import (
+    cp_utils,
+    csa2_early_compressor,
+)
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module, get_module
 from megatron.core.transformer.torch_norm import LayerNormBuilder
 from megatron.core.transformer.transformer_config import MLATransformerConfig
@@ -749,7 +752,11 @@ class DSv4HybridAttention(Attention):
             packed_seq_params,
             inference_context=inference_context,
             boundary_hidden=boundary_hidden,
-            **({"csa2_state": csa2_state} if _CP_SHARED_ROPE_POSITIONS else {}),
+            **(
+                {"csa2_state": csa2_state}
+                if _CP_SHARED_ROPE_POSITIONS or csa2_early_compressor.EARLY_COMPRESSOR
+                else {}
+            ),
         )
         if isinstance(boundary_hidden, cp_utils.PendingCPBoundary):
             # Already joined by the KV projection; the compressor must read the same tensor.
@@ -1227,6 +1234,19 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
         if self.config.q_lora_rank is not None:
             # q_compressed: [num_tokens, q_lora_rank]
             q_compressed = apply_module(self.q_layernorm)(q_compressed)
+
+        if csa2_early_compressor.EARLY_COMPRESSOR and not self.recompute_up_proj:
+            # MCORE_CSA2_EARLY_COMPRESSOR: a CSA2 KV source runs its compressor and launches its
+            # shared-K gathers here, so that the backward of wq_b, wkv and their norms and RoPE
+            # (created after it) runs while the gathers' reduce-scatters are in flight.
+            csa2_early_compressor.run(
+                self.core_attention,
+                hidden_states,
+                q_compressed,
+                boundary_hidden,
+                packed_seq_params,
+                csa2_state,
+            )
 
         # =========================================
         # QKV up projection and RoPE apply

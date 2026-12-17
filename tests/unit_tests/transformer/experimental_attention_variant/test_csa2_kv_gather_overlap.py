@@ -37,6 +37,7 @@ from megatron.core.transformer.experimental_attention_variant import csa2
 from megatron.core.transformer.experimental_attention_variant.csa_utils import (
     csa2_candidates,
     csa2_context_parallel,
+    csa2_early_compressor,
     csa2_kv_gather,
     thd_utils,
 )
@@ -74,6 +75,8 @@ def _defaults(monkeypatch):
     """Both switches and the copy-kernel switches off (also when exported) and a unit loss scale."""
     _set_mode(monkeypatch, "off")
     _set_copy_kernels(monkeypatch, False)
+    # MCORE_CSA2_EARLY_COMPRESSOR changes the order checked here (test_csa2_early_compressor).
+    monkeypatch.setattr(csa2_early_compressor, "EARLY_COMPRESSOR", False)
     monkeypatch.setattr(DSAIndexerLossAutoScaler, "main_loss_backward_scale", torch.tensor(1.0))
 
 

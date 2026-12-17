@@ -213,6 +213,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
         ),
         tests=(
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_early_compressor.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa2.py",
             K + "test_fused_activations.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_hybrid_attention.py",
@@ -251,6 +252,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
         ),
         tests=(
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_early_compressor.py",
             K + "test_dsv4_grouped_projection.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_hybrid_attention.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_cp_halo_async.py",
@@ -439,6 +441,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
         ),
         tests=(
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_early_compressor.py",
             K + "test_te_wgrad_overlap.py",
             "tests/unit_tests/extension/test_te_wgrad_overlap.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_hybrid_attention.py",
@@ -465,6 +468,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
         ),
         tests=(
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_early_compressor.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_qkv_glue.py",
         ),
         kind="dispatch",
@@ -1240,6 +1244,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "csa2_shared_layouts.py",
         ),
         tests=(
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_early_compressor.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa2.py",
             "tests/unit_tests/transformer/experimental_attention_variant/"
             "test_csa2_reindex_chunk_rows.py",
@@ -1315,7 +1320,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "1 and 2, MXFP8 and BF16, with the CP halo, measured CSA2, shared-KV, "
         "MCORE_CSA2_COPY_KERNELS and MCORE_CSA2_FUSED_GROUP_MASKS switches off and on, eagerly and "
         "replayed from one CUDA graph) and the CSA2 CP2 stack's kernel inputs with the default bit "
-        "for bit, and checks where the join, the reduce-scatter launch and its wait now happen.",
+        "for bit, and checks where the join, the reduce-scatter launch and its wait now happen. "
+        "The opt-in MCORE_CSA2_EARLY_COMPRESSOR (csa2_early_compressor: a CP KV source's "
+        "compressor stage and shared-K gather launches run in the DSv4 QKV projection, before "
+        "wq_b) launches no new kernel; test_csa2_early_compressor compares V4.1 attention stacks "
+        "(CP 2 and 4, with the halo, MCORE_CSA2_COPY_KERNELS and MCORE_CSA2_FUSED_GROUP_MASKS "
+        "switches off and on, eagerly and replayed from one CUDA graph) with the default bit for "
+        "bit.",
     ),
     KernelEntry(
         name="csa_device_copy",
