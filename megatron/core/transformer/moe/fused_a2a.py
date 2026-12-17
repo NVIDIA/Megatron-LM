@@ -590,12 +590,12 @@ def init_hybrid_ep_buffer(
     init_params = inspect.signature(HybridEPBuffer.__init__).parameters
     # HybridEP's custom allgather gives up after ~20 s if a rank is late and continues with that
     # rank's routing rows from the previous dispatch, silently corrupting it. Use NCCL instead.
-    if 'enable_custom_allgather' in init_params:
-        kwargs['enable_custom_allgather'] = False
-    if 'load_cached_kernels' in init_params:
-        kwargs['load_cached_kernels'] = os.environ.get(
-            'HYBRID_EP_LOAD_CACHED_KERNELS', '1'
-        ).strip().lower() not in ('0', 'false', 'no', 'off')
+    if "enable_custom_allgather" in init_params:
+        kwargs["enable_custom_allgather"] = False
+    if "load_cached_kernels" in init_params:
+        kwargs["load_cached_kernels"] = os.environ.get(
+            "HYBRID_EP_LOAD_CACHED_KERNELS", "1"
+        ).strip().lower() not in ("0", "false", "no", "off")
     _hybrid_ep_buffer = HybridEPBuffer(
         group=group,
         hidden_dim=hidden_dim,
