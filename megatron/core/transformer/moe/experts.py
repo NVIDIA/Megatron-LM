@@ -58,10 +58,6 @@ from megatron.core.transformer.moe.moe_utils import (
     get_align_size_for_quantization,
     skip_routed_expert_padding,
 )
-from megatron.core.transformer.moe.torch_grouped_mm import (
-    is_torch_grouped_mm_available,
-    torch_grouped_linear,
-)
 from megatron.core.transformer.moe.paged_stash import (
     get_paged_stash_context,
     paged_stash_group_commit,
@@ -70,6 +66,13 @@ from megatron.core.transformer.moe.paged_stash import (
 from megatron.core.transformer.moe.token_dispatcher_inference import (
     InferenceAllGatherDispatcherBase,
     NVLSAllGatherVDispatcher,
+)
+from megatron.core.transformer.moe.torch_grouped_mm import (
+    has_grouped_mm_aligned_shapes,
+    is_torch_grouped_mm_available,
+    is_torch_grouped_mm_supported,
+    tokens_per_expert_to_offsets,
+    torch_grouped_linear,
 )
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import (
@@ -445,18 +448,6 @@ class TEGroupedMLP(MegatronModule):
             )
 
         self._use_grouped_tensor = self.config.moe_use_grouped_tensor
-        self._use_torch_grouped_mm = (
-            self.config.moe_use_torch_grouped_mm
-            and is_torch_grouped_mm_available()
-            and not self._with_fused_impl
-            and not self._use_grouped_tensor
-            and not self.config.fp8
-            and not self.config.fp4
-            and not self.config.add_bias_linear
-            and self.config.expert_tensor_parallel_size == 1
-            and hasattr(self.linear_fc1, "weight0")
-            and hasattr(self.linear_fc2, "weight0")
-        )
 
         # Imported lazily: a module-scope import can silently flip HAVE_GTP to False
         from megatron.core.tensor_parallel import gtp_api
@@ -500,6 +491,108 @@ class TEGroupedMLP(MegatronModule):
             self.quantization_unpadding = Fp8Unpadding(
                 self.num_local_experts, align_size=align_size
             )
+        self._use_torch_grouped_mm = self._torch_grouped_mm_supported_by_config(
+            has_gtp_sharded_weights
+        )
+
+    def _torch_grouped_mm_supported_by_config(self, has_gtp_sharded_weights: bool) -> bool:
+        """Static checks for ``moe_use_torch_grouped_mm``; per-forward checks run in forward().
+
+        Any configuration outside the BF16, unsharded, bias-free, non-quantized case keeps the
+        TE GroupedLinear path, which handles it.
+        """
+        if not self.config.moe_use_torch_grouped_mm:
+            return False
+        linears = (self.linear_fc1, self.linear_fc2)
+        weights0 = [getattr(linear, "weight0", None) for linear in linears]
+        blockers = {
+            "torch._grouped_mm is unavailable": not is_torch_grouped_mm_available(),
+            "the TE op-fuser path is active": self._with_fused_impl,
+            "moe_use_grouped_tensor is set": self._use_grouped_tensor,
+            "params are not BF16": not self.config.bf16,
+            "fp8/fp4 is enabled": bool(self.config.fp8 or self.config.fp4),
+            "add_bias_linear is set": self.config.add_bias_linear,
+            "expert_tensor_parallel_size > 1": self.config.expert_tensor_parallel_size != 1,
+            "expert weights are GTP-sharded": has_gtp_sharded_weights,
+            # grouped_mm cannot write dW into FP32 main_grad; TE accumulates it in FP32.
+            "gradient_accumulation_fusion is set": self.config.gradient_accumulation_fusion,
+            # DDP waits on TE's backward_dw callback for these weights.
+            "delay_wgrad_compute is set": bool(
+                self.config.delay_wgrad_compute
+                or any(getattr(linear, "delay_wgrad_compute", False) for linear in linears)
+            ),
+            "expert weights are not per-expert weight0..N": any(w is None for w in weights0),
+            "expert weight dims are not multiples of 8": not any(w is None for w in weights0)
+            and not has_grouped_mm_aligned_shapes(*weights0),
+        }
+        reasons = [reason for reason, blocked in blockers.items() if blocked]
+        if reasons:
+            logger.warning(
+                "moe_use_torch_grouped_mm is set but disabled for this layer (%s); "
+                "using TE GroupedLinear.",
+                "; ".join(reasons),
+            )
+            return False
+        return True
+
+    def _torch_grouped_mm_offsets(
+        self, hidden_states: torch.Tensor, tokens_per_expert: torch.Tensor | list[int]
+    ) -> Optional[torch.Tensor]:
+        """Return device expert offsets if this forward can use torch._grouped_mm, else None.
+
+        Checks that can change after __init__ (adapters wrapping the linears, per-layer
+        quantization recipes for the current train/eval mode, CUDA graph capture, dtype and
+        GPU support) run here, before any weight is read.
+        """
+        if not self._use_torch_grouped_mm:
+            return None
+        linears = (self.linear_fc1, self.linear_fc2)
+        if not all(hasattr(linear, "weight0") for linear in linears):
+            return None  # e.g. LoRA wrapped the linears after __init__.
+        if any(
+            _get_fp8_autocast_recipe_for_quant_params(
+                getattr(linear, "te_quant_params", None), linear.training
+            )
+            is not None
+            for linear in linears
+        ):
+            return None
+        capturing = torch.cuda.is_current_stream_capturing()
+        if not is_torch_grouped_mm_supported(hidden_states, allow_probe=not capturing):
+            return None
+        device = hidden_states.device
+        if self.config.moe_pad_expert_input_to_capacity:
+            # Every expert holds the same capacity; build offsets on device (graph-safe).
+            capacity = hidden_states.shape[0] // self.num_local_experts
+            return torch.arange(
+                capacity,
+                capacity * (self.num_local_experts + 1),
+                capacity,
+                device=device,
+                dtype=torch.int32,
+            )
+        if capturing and not (
+            isinstance(tokens_per_expert, torch.Tensor) and tokens_per_expert.device == device
+        ):
+            return None  # host-to-device copies are not allowed during capture.
+        return tokens_per_expert_to_offsets(tokens_per_expert, device)
+
+    def _run_linear_pre_forward_hooks(self) -> None:
+        """Call FC1/FC2 submodule pre-forward hooks for paths that bypass their forward().
+
+        This is intended for DistributedDataParallel/FSDP hooks that wait for parameter
+        all-gathers. It does not support hooks that modify the input tensor.
+        """
+        for submodule in chain(self.linear_fc1.modules(), self.linear_fc2.modules()):
+            for hook in submodule._forward_pre_hooks.values():
+                # Assume that hook does not interact with input
+                ret = hook(submodule, None)
+                if ret is not None:
+                    raise RuntimeError(
+                        f"Bypassing linear_fc1/linear_fc2 forward in {self.__class__.__name__}, "
+                        f"but a {submodule.__class__.__name__} submodule "
+                        "has a pre-forward hook that modifies the input tensor."
+                    )
 
     def bind_virtual_experts(self, load_balancer) -> None:
         """Bind native and virtual runtime weights after main gradients are initialized."""
@@ -869,16 +962,7 @@ class TEGroupedMLP(MegatronModule):
         """
 
         def forward_pre_hook(module, *_) -> None:
-            for submodule in chain(self.linear_fc1.modules(), self.linear_fc2.modules()):
-                for hook in submodule._forward_pre_hooks.values():
-                    # Assume that hook does not interact with input
-                    ret = hook(submodule, None)
-                    if ret is not None:
-                        raise RuntimeError(
-                            f"Applying a fused implementation for {self.__class__.__name__}, "
-                            f"but a {submodule.__class__.__name__} submodule "
-                            "has a pre-forward hook that modifies the input tensor."
-                        )
+            self._run_linear_pre_forward_hooks()
             self._ensure_main_grad_for_fused_impl()
 
         return forward_pre_hook
@@ -1087,8 +1171,13 @@ class TEGroupedMLP(MegatronModule):
         permuted_local_hidden_states: torch.Tensor,
         tokens_per_expert: torch.Tensor | list[int],
         permuted_probs: torch.Tensor,
+        grouped_mm_offsets: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Run FC1, activation, and FC2 without the TE operation fuser."""
+        """Run FC1, activation, and FC2 without the TE operation fuser.
+
+        If ``grouped_mm_offsets`` (device expert offsets) is given, FC1 and FC2 run with
+        ``torch._grouped_mm`` instead of TE GroupedLinear.
+        """
         if self.config.moe_apply_probs_on_input:
             assert (
                 self.config.moe_router_topk == 1
@@ -1232,13 +1321,12 @@ class TEGroupedMLP(MegatronModule):
                 offload_expert_fc1, permuted_local_hidden_states, "expert_fc1"
             )
             with expert_fc1_manager as permuted_local_hidden_states:
-                if self._use_torch_grouped_mm:
+                if grouped_mm_offsets is not None:
                     fc1_output, bias_parallel = torch_grouped_linear(
                         permuted_local_hidden_states,
-                        tokens_per_expert,
+                        grouped_mm_offsets,
                         self.linear_fc1,
                         self.num_local_experts,
-                        use_main_grad=self.config.gradient_accumulation_fusion,
                     )
                 else:
                     fc1_output, bias_parallel = apply_module(self.linear_fc1)(
@@ -1264,13 +1352,9 @@ class TEGroupedMLP(MegatronModule):
         # fc2 runs outside the group-MLP offload group's saved-tensor hooks: with moe_act
         # recompute its saved input is discarded (storage resized to 0) right after fc2, and an
         # offload group must not hold such a tensor. The commit still happens after fc2 (below).
-        if self._use_torch_grouped_mm:
+        if grouped_mm_offsets is not None:
             output, output_bias = torch_grouped_linear(
-                bias_act_output,
-                tokens_per_expert,
-                self.linear_fc2,
-                self.num_local_experts,
-                use_main_grad=self.config.gradient_accumulation_fusion,
+                bias_act_output, grouped_mm_offsets, self.linear_fc2, self.num_local_experts
             )
         else:
             output, output_bias = apply_module(self.linear_fc2)(bias_act_output, tokens_per_expert)
@@ -1368,18 +1452,27 @@ class TEGroupedMLP(MegatronModule):
                 tokens_per_expert = tokens_per_expert.to(
                     device=permuted_local_hidden_states.device, dtype=torch.int64, non_blocking=True
                 )
-        elif self._use_torch_grouped_mm:
-            # Keep tokens_per_expert on GPU to avoid blocking host .tolist() sync.
-            pass
-        elif isinstance(tokens_per_expert, torch.Tensor):
-            tokens_per_expert = tokens_per_expert.tolist()
+        grouped_mm_offsets = None
+        if not self._use_grouped_tensor:
+            # Built once for FC1 and FC2; None means this forward stays on TE GroupedLinear.
+            grouped_mm_offsets = self._torch_grouped_mm_offsets(
+                permuted_local_hidden_states, tokens_per_expert
+            )
+            if grouped_mm_offsets is not None:
+                # The weights are read directly, so wait for DDP/FSDP param gathers first.
+                self._run_linear_pre_forward_hooks()
+            elif isinstance(tokens_per_expert, torch.Tensor):
+                tokens_per_expert = tokens_per_expert.tolist()
 
         permuted_local_hidden_states, stash_context = self._get_paged_stash_scope(
             permuted_local_hidden_states, tokens_per_expert
         )
         with stash_context:
             output = self._unfused_forward(
-                permuted_local_hidden_states, tokens_per_expert, permuted_probs
+                permuted_local_hidden_states,
+                tokens_per_expert,
+                permuted_probs,
+                grouped_mm_offsets=grouped_mm_offsets,
             )
 
         # upad and concat the output
