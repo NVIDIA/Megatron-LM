@@ -1,7 +1,8 @@
 # Agent-readable model verification card.
 # status: unverified | verified | unsupported | not_applicable
 # Status applies to the full checkpoint and the indicated workflow.
-# Earlier runs and small-model checks are recorded separately in expected_result.
+# Training metrics can describe random-weight benchmarks. See expected_result
+# for the data, measurement window and limits of each run.
 
 title: amazon_ergo
 summary: >
@@ -151,24 +152,27 @@ items:
         --recipe megatron.bridge.models.ergo.recipes.gb300.ergo:ergo_128k_pretrain_config
       last_verified: null
       metrics:
-        initial_loss: null
-        final_loss: null
-        last_10_steps_step_time_ms_avg: null
-        last_10_steps_model_tflops_per_gpu_avg: null
-        last_10_steps_tokens_per_second_per_gpu_avg: null
+        initial_loss: 14.113964
+        final_loss: 12.805582
+        last_10_steps_step_time_ms_avg: 8604.98
+        last_10_steps_model_tflops_per_gpu_avg: 217.51
+        last_10_steps_tokens_per_second_per_gpu_avg: 476.003
       expected_result: >
-        The dry run validates the configuration. Follow recipes/gb300/README.md
-        for distributed training. Full verification requires the imported model
-        and a reproducible training dataset.
+        On 2026-12-16, a separate driver based on commit 57858fd2b ran the
+        full model for 25 steps on 128 GB300s in SBHD layout. It used random
+        weights, synthetic 131,072-token documents, Megatron FSDP v2 with full
+        sharding, TP1/PP1/ETP1, CP32/EP16/DP4, MBS1/GBS4, NCCL EP, BF16
+        gradient communication and FP32 main gradients. All 25 updates completed.
 
-        On 2026-12-16 a separate driver ran 25 steps from random weights with
-        synthetic 131,072-token documents on 128 GB300s. It used Megatron FSDP v2
-        with full sharding, TP1/PP1/ETP1, CP32/EP16/DP4, MBS1/GBS4, NCCL EP,
-        BF16 gradient communication and FP32 main gradients. All steps completed
-        with no skipped updates. Loss went from 14.113964 to 12.805582.
-        Steps 6–25 sustained 195.25 model TFLOP/s/GPU and 57,685 tokens/s
-        across all GPUs in SBHD layout. Single-document THD sustained 160.26
-        model TFLOP/s/GPU on the same allocation.
+        Step time and model TFLOP/s/GPU are arithmetic means over steps 16–25.
+        Token throughput uses 4,096 token slots per GPU divided by the mean
+        step time in seconds. Across steps 6–25, total FLOPs divided by elapsed
+        time gave 195.25 model TFLOP/s/GPU, with 57,685 tokens/s across all GPUs.
+        Single-document THD sustained 160.26 model TFLOP/s/GPU on the same allocation.
+
+        The dry run checks the recipe configuration. See recipes/gb300/README.md
+        for distributed training. Verification with the imported checkpoint
+        and a reproducible training dataset remains pending.
 
   sft:
     GB300:
