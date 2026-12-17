@@ -63,3 +63,9 @@ class MimoBuildConfig(ModelConfig):
 
     tp_comm_overlap_cfg: str | dict[str, Any] | None = None
     """Transformer Engine user-buffer overrides, as a YAML path or dictionary."""
+
+    def validate(self) -> None:
+        """Reject PEFT until the MIMO builder supports adapter setup on its grids."""
+        super().validate()
+        if self.peft is not None:
+            raise ValueError("Native PEFT does not support MIMO yet")

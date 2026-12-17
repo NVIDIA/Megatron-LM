@@ -27,8 +27,10 @@ from torch.distributed.tensor.placement_types import Placement
 
 from . import layout_builder
 from .layout import GlobalLayout, Shape, non_leading_numel
+from .mesh_utils import barrier_channel
 from .placement import BlockAtomic, ShardLayout, TensorAtomic
 from .range import Range, intersect_ranges
+from .uneven_all_gather import symmetric_all_gather
 
 if TYPE_CHECKING:
     from .quantized_dbuffer import QuantizedDBuffer
@@ -566,13 +568,15 @@ class DBuffer:
                 dist.all_gather_into_tensor(
                     output_tensor=view.local_buffer, input_tensor=inp.local_buffer, group=group
                 )
+            elif out.is_symmetric_memory:
+                symmetric_all_gather(
+                    inp.local_buffer,
+                    out.local_buffer,
+                    inp.offset - out.offset,
+                    group,
+                    barrier_channel(self.mesh, axis),
+                )
             else:
-                # Uneven all_gather uses grouped NCCL broadcasts, which cannot use
-                # symmetric-memory kernels: https://github.com/pytorch/pytorch/issues/198344.
-                if out.is_symmetric_memory:
-                    raise NotImplementedError(
-                        "Symmetric-memory allgather() requires equal shard sizes."
-                    )
                 chunks = self._peer_chunks(view, input_placements, axis)
                 dist.all_gather(chunks, inp.local_buffer, group=group)
             inp = view

@@ -421,6 +421,19 @@ def test_container_applies_precision_before_expert_overlap_checks(
         assert not cfg._finalized
 
 
+@pytest.mark.parametrize(
+    "metric", ["layer-residual-accumulator-l2:10", "layer-residual-contribution-l2:5"]
+)
+def test_shortcut_fusion_tensor_metrics(run_config, metric):
+    run_config.logger.tensor_metrics = [metric]
+    run_config.validate()
+    run_config.model.transformer.moe_shortcut_wide_residual_norm_fusion = True
+    with pytest.raises(ValueError, match=metric.split(":")[0]):
+        run_config.validate()
+    run_config.logger.tensor_metrics = ["global-param-l2:10"]
+    run_config.validate()
+
+
 @pytest.mark.parametrize("packed", [False, True])
 def test_dataset_content_limit_and_execution_bound_are_distinct(run_config, packed):
     cfg = run_config
@@ -511,6 +524,35 @@ def test_llava_requires_the_language_execution_width():
         model.validate()
     model.position_embedding_type = "rope"
     model.validate()
+
+
+@pytest.mark.parametrize(
+    "cp,global_layout,linear_layout,rejected",
+    [
+        (1, "contiguous", "auto", False),
+        (2, "zigzag", "auto", False),
+        (2, "contiguous", "auto", True),
+        (2, "auto", "contiguous", True),
+    ],
+)
+def test_llava_config_keeps_its_legacy_cp_boundary(cp, global_layout, linear_layout, rejected):
+    transformer = TransformerConfig(
+        num_layers=2,
+        hidden_size=32,
+        num_attention_heads=4,
+        context_parallel_size=cp,
+        global_cp_layout=global_layout,
+        linear_attention_cp_layout=linear_layout,
+        max_seq_length_per_sample=32,
+    )
+    model = LLaVAModelConfig(transformer=transformer, seq_length=32)
+    if rejected:
+        with pytest.raises(
+            ValueError, match="LLaVA context parallelism.*global_cp_layout='zigzag'"
+        ):
+            model.validate()
+    else:
+        model.validate()
 
 
 @pytest.mark.parametrize(
@@ -614,6 +656,34 @@ def test_validation_is_read_only_and_finalization_runs_once(
     model_finalize.assert_called_once_with()
     assert "_finalized" not in after
     assert copy.deepcopy(cfg)._finalized
+
+
+@pytest.mark.parametrize(
+    "eval_interval,eval_iters,rl_training_cuda_graphs,expected",
+    [
+        (10, 100, False, True),
+        (10, 0, False, False),
+        (None, 100, False, False),
+        (None, 0, True, True),
+    ],
+    ids=["periodic-validation", "no-eval-iters", "final-validation-only", "rl-training-graphs"],
+)
+def test_finalization_captures_eval_cuda_graphs_only_when_replayed(
+    monkeypatch, run_config, eval_interval, eval_iters, rl_training_cuda_graphs, expected
+):
+    monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", None)
+    run_config.model.transformer.cuda_graph_impl = "local"
+    run_config.train.micro_batch_size = 1
+    run_config.train.global_batch_size = 8
+    run_config.validation.eval_interval = eval_interval
+    run_config.validation.eval_iters = eval_iters
+    run_config.rl = RLConfig(
+        perform_rl_step=rl_training_cuda_graphs, rl_training_cuda_graphs=rl_training_cuda_graphs
+    )
+
+    run_config.finalize()
+
+    assert run_config.model.transformer.cuda_graph_capture_eval is expected
 
 
 @pytest.mark.parametrize(
