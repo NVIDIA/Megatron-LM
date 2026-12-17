@@ -4,7 +4,7 @@ Several sequences of a packed batch can start with the same prompt. A shared-pre
 stores that prompt once, and the other sequences read it. The batch is an ordinary THD pack:
 a `PackedSeqParams` with `qkv_format="thd"` and three more fields. Every consumer in
 `megatron/core` reads the values of `seq_prefix` and `seq_prefix_len` through
-`get_shared_prefix_plan` in `megatron/core/shared_prefix.py`. `check_shared_prefix_mtp` reads
+`get_shared_prefix_plan` of `megatron.core.shared_prefix`. `check_shared_prefix_mtp` reads
 `seq_prefix_halo` from the pack and compares it with the MTP depth. A consumer in
 `megatron/core` that does not handle the fields refuses the batch through `require_flat` in
 `megatron/core/packed_seq_params.py`. Four model ports under `megatron/bridge` refuse it too.
@@ -46,7 +46,7 @@ The producer is the code that builds the pack.
   The model refuses a capture only when the captured batch is a shared-prefix pack. A graph
   of the whole iteration (`FullCudaGraphWrapper`) that was captured on flat packs replays the
   flat computation for every later pack, and no check runs.
-- Call `check_shared_prefix_support(model)` of `megatron/core/shared_prefix.py` when the run
+- Call `check_shared_prefix_support(model)` of `megatron.core.shared_prefix` when the run
   is set up, on the model that will receive the packs. The check covers that model and every
   module it holds. It raises `NotImplementedError` for the settings that the modules of the
   model state in `shared_prefix_unsupported`, such as dropout and batch-invariant mode. A
