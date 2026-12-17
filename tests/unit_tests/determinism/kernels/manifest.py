@@ -1141,6 +1141,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         tests=(
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa2.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/"
+            "test_csa2_reindex_chunk_rows.py",
             K + "test_component_nvtx.py",
             K + "test_csa_packed_kernels.py",
         ),
@@ -1173,7 +1175,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "against Triton. The opt-in MCORE_CSA2_FUSED_PAD_MASK runs the THD padding-row writes of "
         "csa2 and thd_utils with the csa_padding_rows kernels and skips the unread masked copies "
         "of x and qr in SWA and Reuse layers; test_csa2 compares the stacks with it off and on "
-        "bit for bit.",
+        "bit for bit. The opt-in MCORE_CSA2_REINDEX_CHUNK_ROWS (Reindex selection chunks of N "
+        "query rows instead of 128) selects the same bits as the default chunks in "
+        "test_csa2_reindex_chunk_rows: at the 64K CP16 proxy shape on the first and last CP ranks "
+        "(chunks of 192 to 4096 rows, which run cuDNN's large-occupancy radix Top-K), on packed "
+        "segments with ragged chunks, on rows whose candidates all tie, and through a "
+        "Full/Reindex/Reuse stack; the larger chunks replay bit-exactly under contention and in a "
+        "CUDA graph.",
     ),
     KernelEntry(
         name="csa_padding_rows",

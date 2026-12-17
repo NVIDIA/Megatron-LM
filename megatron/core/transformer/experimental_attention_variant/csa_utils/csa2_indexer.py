@@ -9,6 +9,7 @@ and unit-loss gradients; backward only scales those gradients, as in V4. Shared
 K gradients still reach the owning Full layer.
 """
 
+import os
 import warnings
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
@@ -84,6 +85,35 @@ _CUDNN_INDEXER_LOSS = env_flag("MCORE_CSA2_CUDNN_INDEXER_LOSS", False)
 _CUDNN_LOSS_BLOCK = 128
 _CUDNN_LOSS_MAX_SLOTS = 2048
 _SCORE_CHUNK_MAX_BYTES = 32 * 1024 * 1024
+
+
+def _positive_env_int(name: str) -> int | None:
+    """Parse the environment variable ``name`` as a positive integer; None when it is unset."""
+    value = os.environ.get(name)
+    if value is None:
+        return None
+    try:
+        number = int(value)
+    except ValueError:
+        number = 0
+    if number < 1:
+        raise ValueError(f"Environment variable {name}={value!r} is not a positive integer")
+    return number
+
+
+# MCORE_CSA2_REINDEX_CHUNK_ROWS=N (opt-in; unset keeps _chunk_rows, 128 rows here) sets the query
+# rows of each chunk of the Reindex selection loop (fused_candidate_topk). Every chunk launches the
+# scorer, cuDNN's radix Top-K, the compaction and the map kernel once; with 128 rows the last
+# three have fewer CTAs than the GPU has SMs, so at the 64K CP16 proxy shape (4096 rows, 16,384
+# candidate keys) a call is 32 rounds of latency-bound launches. Rows are scored, ranked and
+# mapped independently, and the compaction keeps the radix's exact winners with boundary ties
+# broken by column (it reads only their minimum score), so every N selects the same bits, also
+# above 148 rows, where cuDNN compiles another radix specialization that may pick other tied
+# winners. A chunk holds FP32 scores and the radix's int32 scratch (two words per score), 12 B
+# per candidate key and row (192 KiB at the proxy shape), within N / 128 times the default's
+# 32 MiB: N = 128 chunks like the default at every width, and wider candidate sets get fewer
+# rows. Read once at import.
+_REINDEX_CHUNK_ROWS = _positive_env_int("MCORE_CSA2_REINDEX_CHUNK_ROWS")
 
 
 @dataclass(frozen=True)
@@ -265,6 +295,16 @@ def prepare_csa2_indexer_inputs(
 def _chunk_rows(width: int) -> int:
     # A loss chunk has scores, teacher mass, and (in backward) score gradients.
     return min(_QUERY_CHUNK_SIZE, max(1, _SCORE_CHUNK_MAX_BYTES // (max(width, 1) * 12)))
+
+
+def _reindex_chunk_rows(width: int) -> int:
+    """Query rows per Reindex selection chunk: MCORE_CSA2_REINDEX_CHUNK_ROWS, else _chunk_rows."""
+    if _REINDEX_CHUNK_ROWS is None:
+        return _chunk_rows(width)
+    # FP32 scores plus the radix's two int32 scratch words per score, within N / 128 times the
+    # default's budget (multiplied first, so N = 128 gets exactly the default's 32 MiB).
+    budget = _SCORE_CHUNK_MAX_BYTES * _REINDEX_CHUNK_ROWS // _QUERY_CHUNK_SIZE
+    return min(_REINDEX_CHUNK_ROWS, max(1, budget // (max(width, 1) * 12)))
 
 
 @torch.compile
@@ -787,8 +827,9 @@ def fused_candidate_topk(inputs: CSA2IndexerInputs, topk: int, precision: str) -
     stride = triton.cdiv(max(width, topk), 8) * 8
     flat_output = output.reshape(q.shape[0], topk)
     kernel_k, k_scale = quantize_indexer_mxfp8_logical(k) if precision == "mxfp8" else (k, None)
-    for start in range(0, q.shape[0], _chunk_rows(stride)):
-        end = min(start + _chunk_rows(stride), q.shape[0])
+    chunk_rows = _reindex_chunk_rows(stride)
+    for start in range(0, q.shape[0], chunk_rows):
+        end = min(start + chunk_rows, q.shape[0])
         kernel_q, q_scale = (
             quantize_indexer_mxfp8_logical(q[start:end])
             if precision == "mxfp8"

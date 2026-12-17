@@ -178,6 +178,7 @@ _SWITCH_SETS = {
     "default": {},
     "measured": {
         (csa2_indexer, "_CUDNN_INDEXER_LOSS"): True,
+        (csa2_indexer, "_REINDEX_CHUNK_ROWS"): 1024,
         (csa2, "REUSE_INDICES"): True,
         (csa2, "SHARED_KV"): True,
     },
