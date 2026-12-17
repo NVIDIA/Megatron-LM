@@ -26,7 +26,7 @@ from megatron.core.utils import (
     log_single_rank,
 )
 
-from . import sinkhorn_fused
+from . import muon_fused, sinkhorn_fused
 from .optimizer_config import ParamKey, ParamPredicate
 
 logger = logging.getLogger(__name__)
@@ -699,6 +699,15 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
             scale_factor = get_muon_scale_factor(size[0], size[1], mode=scale_mode)
             return orth_grad * scale_factor * extra_scale_factor
 
+        # What MCORE_MUON_FUSED_ELEMENTWISE reproduces (see step); a replaced function has none.
+        scaled_orthogonalize_fn.muon_fused_settings = {
+            "scale_mode": scale_mode,
+            "extra_scale_factor": extra_scale_factor,
+            "num_ns_steps": num_ns_steps,
+            "coefficient_type": coefficient_type,
+            "use_syrk": use_syrk,
+        }
+
         self.pg_collection = pg_collection
         self.tp_mode = tp_mode
         self.split_qkv = split_qkv
@@ -1187,6 +1196,202 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         else:
             grad = self.scaled_orthogonalize_fn_with_gtp_remat(p, grad, tp_group, partition_dim)
         return grad
+
+    @torch.no_grad()
+    def step(self, closure: Optional[Callable] = None) -> Optional[float]:
+        """Emerging-Optimizers' step, or with ``MCORE_MUON_FUSED_ELEMENTWISE=1`` the same step
+        with the elementwise work of eligible matrices fused (see ``muon_fused``)."""
+        if not (muon_fused.MUON_FUSED_ELEMENTWISE and muon_fused.HAVE_TRITON):
+            return super().step(closure)
+        if closure is not None:
+            raise ValueError("closure is not supported")
+        return self._step_with_fused_elementwise()
+
+    def _step_with_fused_elementwise(self):
+        """EO's step loop with the eligible matrices updated by ``muon_fused``.
+
+        Parameters keep their order, and every other one runs EO's own step on a one-parameter
+        view of its group, so the collectives of the reference path (TP and GTP gathers) line
+        up across ranks whatever each rank selects.
+        """
+        for group in self.param_groups:
+            self._init_group(group)
+            for param in group["params"]:
+                if param.grad is None:
+                    continue
+                plan = self._fused_elementwise_plan(param, group)
+                if plan is not None:
+                    self._fused_elementwise_update(param, group, *plan)
+                    continue
+                param_groups = self.param_groups
+                self.param_groups = [{**group, "params": [param]}]
+                try:
+                    super().step()
+                finally:
+                    self.param_groups = param_groups
+        return None
+
+    def _fused_elementwise_plan(self, param, group):
+        """``(shape, decay_alpha)`` if the fused kernels compute exactly EO's step for ``param``.
+
+        ``shape`` is the view of the Nesterov matrix that the reference orthogonalizes (the
+        parameter's shape, or [heads, head rows, columns] for a per-head QKV split) and
+        ``decay_alpha`` the alpha of the weight decay ``p.add_(p, alpha)`` (None without).
+        None when anything differs from the case the kernels reproduce: RMS scaling of this
+        class's ``scaled_orthogonalize_fn``; no-op update hooks and functions; plain-number
+        settings; an unsharded matrix (TP size 1, no GTP) whose ``orthogonalize`` reaches one
+        unsharded Newton-Schulz call; FP32 contiguous CUDA tensors.
+        """
+        hook = getattr(self, "_weight_update_hook", None)
+        if (
+            not self._fused_elementwise_optimizer_ok()
+            or not (
+                hook is None
+                or (_NoOpWeightUpdateHook is not None and type(hook) is _NoOpWeightUpdateHook)
+            )
+            or any(type(group[name]) not in (int, float) for name in ("lr", "momentum"))
+            or type(group["weight_decay"]) not in (int, float)
+            or not muon_fused.tensors_supported(
+                param, param.grad, self.state[param].get("momentum_buffer")
+            )
+        ):
+            return None
+
+        lr, weight_decay = group["lr"], group["weight_decay"]
+        decay_alpha = None
+        if weight_decay != 0.0:
+            method = getattr(self, "weight_decay_method", "l2")
+            if method == "decoupled":
+                decay_alpha = -weight_decay * lr
+            elif method == "independent":
+                decay_alpha = -weight_decay
+            elif method == "palm":
+                decay_alpha = -(weight_decay * lr * lr)
+            else:  # "l2" changes the gradient before the momentum update.
+                return None
+
+        if self.pg_collection:
+            tp_group = (
+                self.pg_collection.expt_tp
+                if getattr(param, 'expert_tp', False)
+                else self.pg_collection.tp
+            )
+        else:
+            tp_group = None
+        if get_pg_size(tp_group) != 1:
+            return None
+        gtp_group = self._get_gtp_remat_group(param) if self.pg_collection else None
+        if getattr(param, 'is_gtp_weight_remat', False) and get_pg_size(gtp_group) > 1:
+            return None
+
+        if self.split_qkv and self.is_qkv_fn(param):  # type: ignore[misc]
+            shape = self._fused_qkv_head_shape(param)
+        else:
+            partition_dim = (
+                None if self.tp_mode == "blockwise" else getattr(param, "partition_dim", None)
+            )
+            if partition_dim == -1:
+                partition_dim = None
+            # newton_schulz_tp validates the mode against partition_dim before its
+            # unsharded fallback; leave invalid combinations to the reference to raise.
+            ns_mode = "duplicated" if self.tp_mode in ("blockwise", "auto") else self.tp_mode
+            if partition_dim is not None and (
+                ns_mode not in ("duplicated", "distributed")
+                or (ns_mode == "distributed" and partition_dim not in (0, 1))
+            ):
+                return None
+            shape = tuple(param.shape)
+        if shape is None:
+            return None
+        return shape, decay_alpha
+
+    def _fused_elementwise_optimizer_ok(self) -> bool:
+        """The optimizer-level conditions of the fused path (checked once per optimizer): RMS
+        scaling by this class's ``scaled_orthogonalize_fn``, a Newton-Schulz configuration that
+        ``muon_fused`` reproduces, and no overridden update or orthogonalization method."""
+        cached = self.__dict__.get("_muon_fused_optimizer_ok")
+        if cached is not None:
+            return cached
+        settings = getattr(self.scaled_orthogonalize_fn, "muon_fused_settings", None)
+        ok = (
+            settings is not None
+            and settings["scale_mode"] == "rms"
+            and muon_fused.newton_schulz_supported(
+                settings["coefficient_type"], settings["num_ns_steps"], settings["use_syrk"]
+            )
+            and all(
+                _inherited(self, name, OrthogonalizedOptimizer)
+                for name in (
+                    "_apply_weight_decay_inplace",
+                    "pre_weight_update_fn_inplace",
+                    "post_weight_update_fn_inplace",
+                )
+            )
+            and all(
+                getattr(type(self), name, None) is getattr(TensorParallelMuon, name, None)
+                and name not in vars(self)
+                for name in (
+                    "orthogonalize",
+                    "scaled_orthogonalize_fn_with_gtp_remat",
+                    "_orthogonalize_qkv_per_head",
+                    "_gather_qkv_grad",
+                    "_orthogonalize_split_qkv",
+                    "_restore_local_qkv_grad",
+                )
+            )
+        )
+        self.__dict__["_muon_fused_optimizer_ok"] = ok
+        return ok
+
+    def _fused_qkv_head_shape(self, param):
+        """[heads, head rows, columns] of an unsharded per-head QKV split, as
+        ``_orthogonalize_qkv_per_head`` and ``_orthogonalize_split_qkv`` reshape it; None for
+        projection splits, uneven heads, padding and the layouts the reference rejects."""
+        if not self.split_qkv_per_head or param.dim() != 2:
+            return None
+        split_shapes = getattr(param, "qkv_split_shapes_global", None)
+        if split_shapes is None:
+            # Rows are not sharded here (TP size 1, no GTP), so the rank-local split applies.
+            split_shapes = getattr(param, "qkv_split_shapes", None)
+        if split_shapes is None:
+            split_shapes = self.qkv_split_shapes
+        if (
+            not split_shapes
+            or any(type(size) is not int or size <= 0 for size in split_shapes)
+            or len(set(split_shapes)) != 1
+            or sum(split_shapes) != param.shape[0]
+            or int(getattr(param, "qkv_gtp_pad_length", 0)) != 0
+            or not is_emerging_optimizers_min_version(_BATCHED_NS_MIN_EO_VERSION)
+        ):
+            return None
+        heads, head_rows, cols = len(split_shapes), split_shapes[0], param.shape[1]
+        # The reference views the transposed per-head result back as the parameter, which
+        # fails for more than one head.
+        if heads > 1 and head_rows > cols:
+            return None
+        return heads, head_rows, cols
+
+    def _fused_elementwise_update(self, param, group, shape, decay_alpha) -> None:
+        """EO's step body for one matrix with Muon's RMS scaling, fused (see ``muon_fused``)."""
+        from emerging_optimizers.utils import fp32_matmul_precision
+
+        settings = self.scaled_orthogonalize_fn.muon_fused_settings
+        if self.split_qkv and self.is_qkv_fn(param):  # type: ignore[misc]
+            self._warn_distributed_qkv_fallback(param)
+        nesterov_grad = muon_fused.momentum_update(
+            param.grad, self.state[param]["momentum_buffer"], group["momentum"], self.nesterov
+        )
+        with fp32_matmul_precision(self.fp32_matmul_prec):
+            muon_fused.newton_schulz_rms_update(
+                param,
+                nesterov_grad.view(shape),
+                lr=group["lr"],
+                decay_alpha=decay_alpha,
+                num_ns_steps=settings["num_ns_steps"],
+                coefficient_type=settings["coefficient_type"],
+                use_syrk=settings["use_syrk"],
+                scale=settings["extra_scale_factor"],
+            )
 
 
 class TensorParallelAdaptiveMuon(TensorParallelMuon, AdaptiveMuon):

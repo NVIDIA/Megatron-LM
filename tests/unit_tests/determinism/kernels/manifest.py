@@ -999,6 +999,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_optimizer_kernels.py",
             K + "test_sinkhorn_fused.py",
             "tests/unit_tests/optimizer/test_sinkhorn_fused.py",
+            K + "test_muon_fused_elementwise.py",
+            "tests/unit_tests/optimizer/test_muon_fused_elementwise.py",
         ),
         kind="dispatch",
         notes="TensorParallelMuon dispatches batched Newton-Schulz for complete query heads "
@@ -1009,7 +1011,32 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "with zero and near-zero rows under contention, through EO's step and, with "
         "MCORE_SINKHORN_FUSED, through Sinkhorn.step's dispatch to the fused kernels "
         "(sinkhorn_fused); optimizer/test_sinkhorn_fused.py checks which parameters dispatch "
-        "and that the others run EO's step in their original order.",
+        "and that the others run EO's step in their original order. With "
+        "MCORE_MUON_FUSED_ELEMENTWISE, TensorParallelMuon.step dispatches RMS-scaled unsharded "
+        "matrices (and uniform per-head QKV splits) to muon_fused around the same EO "
+        "Newton-Schulz steps; optimizer/test_muon_fused_elementwise.py checks bit-identity "
+        "with EO's step, the dispatch and the order of the others.",
+    ),
+    KernelEntry(
+        name="muon_fused_elementwise",
+        sources=("megatron/core/optimizer/muon_fused.py",),
+        tests=(
+            K + "test_muon_fused_elementwise.py",
+            "tests/unit_tests/optimizer/test_muon_fused_elementwise.py",
+            "tests/unit_tests/test_muon_fused_elementwise_e2e.py",
+        ),
+        kind="triton",
+        notes="Opt-in (MCORE_MUON_FUSED_ELEMENTWISE=1) elementwise passes of the Muon step with "
+        "RMS scaling: momentum/Nesterov, prenormalization with the BF16 cast, absmax, squares and "
+        "the (transposing) update with weight decay, flat or register-tiled, one program per "
+        "block, no reductions except the absmax's per-program maxima combined by integer atomic "
+        "max of non-negative FP32 bit patterns (exact in any order); the norm and mean "
+        "reductions and the Newton-Schulz GEMMs stay the reference's PyTorch / EO calls. "
+        "Replayed bit-exactly under contention for the proxy's expert fc1 and transposed fc2 "
+        "shapes and a 64-head batch, and the absmax with ties and NaN; "
+        "optimizer/test_muon_fused_elementwise.py checks every pass against the PyTorch ops it "
+        "replaces and whole steps bit-identical to EO's, and test_muon_fused_elementwise_e2e.py "
+        "whole model trajectories (Muon + Adam, LayerWise, MXFP8 primary weights) on and off.",
     ),
     KernelEntry(
         name="sinkhorn_fused_step",
