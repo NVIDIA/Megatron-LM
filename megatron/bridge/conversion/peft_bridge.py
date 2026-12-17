@@ -24,6 +24,7 @@ import functools
 import itertools
 import re
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from string import digits
 from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Tuple, TypeVar, Union
@@ -1432,6 +1433,8 @@ class MegatronPeftBridge:
         megatron_model: List[MegatronModel],
         converted_weights_dict: Dict[str, torch.Tensor],
         adapter_weights: List[AdapterWeight],
+        *,
+        hf_state_dict: Mapping[str, torch.Tensor] | None = None,
     ) -> Dict[str, torch.Tensor]:
         """Merge LoRA adapter weights back into the base tensor for HF export."""
 
@@ -1550,7 +1553,9 @@ class MegatronPeftBridge:
             elif is_fused_qkv and qkv_linear_out_weights is not None:
                 current_linear_out_weight = qkv_linear_out_weights[hf_name]
                 if current_linear_out_weight is ABSENT_PROJECTION:
-                    del converted_weights_dict[hf_name]
+                    # Some Gemma checkpoints store dormant K/V. Preserve their base values.
+                    if not hf_state_dict or hf_name not in hf_state_dict:
+                        del converted_weights_dict[hf_name]
                     continue
 
             merged_weight = self._merge_single_adapter_weight(

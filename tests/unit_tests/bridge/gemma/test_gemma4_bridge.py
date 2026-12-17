@@ -1068,16 +1068,21 @@ class TestGemma4WeightRoundTrip:
             torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0, msg=name)
 
 
-@pytest.mark.parametrize("layer_types", [["full_attention"], None])
-@pytest.mark.parametrize("tied", [True, False])
-def test_gemma4_global_lora_export_and_merge(tied, layer_types):
+@pytest.mark.parametrize("layer_types", [["full_attention", "full_attention"], None])
+@pytest.mark.parametrize("layout", ["untied", "tied", "shared", "shared_with_dormant_kv"])
+def test_gemma4_global_lora_export_and_merge(layout, layer_types):
     from types import SimpleNamespace
 
     from megatron.bridge.conversion.peft_bridge import ABSENT_PROJECTION
 
+    tied = layout == "tied"
+    shared = layout.startswith("shared")
     bridge = Gemma4Bridge()
     bridge.hf_config = SimpleNamespace(
-        num_hidden_layers=1, layer_types=layer_types, attention_k_eq_v=tied
+        num_hidden_layers=2,
+        num_kv_shared_layers=int(shared),
+        layer_types=layer_types,
+        attention_k_eq_v=tied,
     )
     config = SimpleNamespace(
         num_attention_heads=2,
@@ -1089,24 +1094,31 @@ def test_gemma4_global_lora_export_and_merge(tied, layer_types):
         num_moe_experts=None,
     )
     models = [SimpleNamespace(config=config)]
-    names = [f"model.layers.0.self_attn.{p}_proj.weight" for p in "qkv"]
+    names = [f"model.layers.1.self_attn.{p}_proj.weight" for p in "qkv"]
     fused = torch.arange(16, dtype=torch.float32).reshape(8, 2)
     expected = dict(zip(names, fused.split([4, 2, 2])))
     slices = bridge._get_fused_adapter_linear_out_slices(models, names, fused)
     adapter = SimpleNamespace(
-        global_base_prefix="decoder.layers.0.self_attention.linear_qkv",
+        global_base_prefix="decoder.layers.1.self_attention.linear_qkv",
         adapter_key=None,
         alpha=2,
         dim=2,
         linear_in_weight=SimpleNamespace(weight=torch.eye(2)),
         linear_out_weight=SimpleNamespace(weight=fused),
     )
-    base = {name: torch.zeros_like(value) for name, value in expected.items()}
-    merged = bridge._merge_lora_adapter_weights(models, base, [adapter])
+    base = {name: torch.full_like(value, 7) for name, value in expected.items()}
+    reference = {name: weight.clone() for name, weight in base.items()}
     if tied:
-        assert slices[names[2]] is ABSENT_PROJECTION
-        del expected[names[2]]
-    assert merged.keys() == expected.keys()
-    for name, rows in expected.items():
-        torch.testing.assert_close(slices[name], rows)
-        torch.testing.assert_close(merged[name], rows)
+        del reference[names[2]]
+    elif layout == "shared":
+        reference = {names[0]: reference[names[0]]}
+    merged = bridge._merge_lora_adapter_weights(models, base, [adapter], hf_state_dict=reference)
+    assert merged.keys() == reference.keys()
+    for name, delta in expected.items():
+        if (shared and name in names[1:]) or (tied and name == names[2]):
+            assert slices[name] is ABSENT_PROJECTION
+            if name in reference:
+                torch.testing.assert_close(merged[name], reference[name])
+        else:
+            torch.testing.assert_close(slices[name], delta)
+            torch.testing.assert_close(merged[name], reference[name] + delta)
