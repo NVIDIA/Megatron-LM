@@ -206,6 +206,35 @@ def test_post_fusion_revalidates_each_forward(model_parallel, pre_fusion):
         assert norm.call_count == 2
 
 
+def test_post_fusion_with_inference_stack_out_norm(model_parallel):
+    """The inference stack's GDN output norm (a FlashInfer-backed TE RMSNorm subclass when
+    FlashInfer is installed) passes the fused path's validation and matches the unfused path."""
+    from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_inference_stack_spec
+    from megatron.core.tensor_parallel.inference_layers import HAVE_FLASHINFER_RMSNORM
+    from megatron.core.transformer.spec_utils import build_module
+
+    config = _config(transformer_impl="inference_optimized", add_bias_linear=False)
+    spec = hybrid_inference_stack_spec.submodules.gdn_layer.submodules.self_attention
+    groups = ProcessGroupCollection(
+        tp=parallel_state.get_tensor_model_parallel_group(),
+        cp=parallel_state.get_context_parallel_group(),
+    )
+    model = build_module(spec, config, layer_number=1, pg_collection=groups)
+    model = model.cuda().to(config.params_dtype).eval()
+    if HAVE_FLASHINFER_RMSNORM:
+        assert type(model.out_norm).__name__ != "RMSNorm"
+    hidden = torch.randn(17, 1, 256, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        expected, _ = model(hidden, None)
+        model.config.gdn_gated_output_norm_fusion = True
+        with patch.object(
+            gated_norm, "fused_gated_norm", wraps=gated_norm.fused_gated_norm
+        ) as norm:
+            actual, _ = model(hidden, None)
+        assert norm.call_count == 1
+    _assert_close(actual, expected, {}, {})
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize(
     "pre_fusion,batch,heads,dim",
