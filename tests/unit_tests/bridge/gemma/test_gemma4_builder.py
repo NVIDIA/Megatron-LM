@@ -350,7 +350,7 @@ class TestGemma4ModelBuilder:
                 GPTModelBuilder, "build_model", autospec=True, side_effect=fake_build_model
             ),
             patch(
-                f"{_BUILDER}.Gemma3LanguageModelEmbedding", return_value=scaled_embedding
+                f"{_BUILDER}.Gemma4LanguageModelEmbedding", return_value=scaled_embedding
             ) as embedding,
             patch(f"{_BUILDER}.Gemma4RotaryEmbedding", return_value="dual-rope") as rope,
             patch(f"{_BUILDER}._install_tied_kv") as tied_kv,
@@ -490,7 +490,7 @@ class TestGemma4MoELayerSpec:
                 "megatron.training.models.gpt.GPTModel",
                 side_effect=lambda **kw: _FakeGPTModel(kw["config"]),
             ),
-            patch(f"{_BUILDER}.Gemma3LanguageModelEmbedding", return_value=nn.Identity()),
+            patch(f"{_BUILDER}.Gemma4LanguageModelEmbedding", return_value=nn.Identity()),
             patch(f"{_BUILDER}.Gemma4RotaryEmbedding", return_value="dual-rope"),
             patch(f"{_BUILDER}._install_tied_kv"),
         ):
