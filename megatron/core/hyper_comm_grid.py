@@ -5,6 +5,7 @@ import logging as _std_logging
 import numbers
 import os
 from dataclasses import dataclass
+from math import prod
 from typing import Any, Optional, Union
 
 import numpy as np
@@ -13,20 +14,20 @@ import torch.distributed as dist
 from megatron.core._local_pg_sync import advance_local_group_count, can_use_local_sync
 from megatron.core._rank_utils import log_single_rank
 
-try:
-    from absl import logging
+logging: _std_logging.Logger
 
-    HAVE_ABSL = True
+try:
+    from absl import logging as absl_logging
+
+    logging = absl_logging.get_absl_logger()
 except ImportError:
-    import logging
     import warnings
 
-    logging = logging.getLogger(__name__)
+    logging = _std_logging.getLogger(__name__)
     warnings.warn(
         "absl.logging is not installed. Using logging.getLogger(__name__) instead. "
         "Please install absl.logging with `pip install absl-py` to use absl.logging."
     )
-    HAVE_ABSL = False
 
 
 def _is_process_group_member(pg: Optional[dist.ProcessGroup]) -> bool:
@@ -98,8 +99,8 @@ class HyperCommGrid:
         rank_offset: Starting rank when the grid doesn't span the entire communication world.
             Default 0.
         backend: Backend for creating process group. Default None and will use default backend.
-        use_local_synchronization: If True (and supported by ``dist.new_group`` with
-            ``TORCH_DIST_INIT_BARRIER != "1"``), create only the local rank's process group via
+        use_local_synchronization: On supported unbound process groups with counter-based
+            naming and no initialization barrier, create only the local group via
             ``dist.new_group(..., use_local_synchronization=True)`` instead of enumerating all
             subgroups. Default False.
     """
@@ -149,7 +150,7 @@ class HyperCommGrid:
         }
         # Base-view groups are keyed by their dash-joined dim string (unchanged from the
         # single-view design); view-private groups are keyed by ``(view_name, dims_tuple)``.
-        self._pgs: dict[Union[str, tuple[str, tuple[str, ...]]], dist.ProcessGroup] = {}
+        self._pgs: dict[Union[str, tuple[str, tuple[str, ...]]], Optional[dist.ProcessGroup]] = {}
 
     def register_view(
         self,
@@ -191,26 +192,16 @@ class HyperCommGrid:
                     f"Shared dim {dim!r} of view {name!r} is not in the view's dim_names "
                     f"{dim_names}"
                 )
-            base_dims, _ = self._order_dims_for(self.dim_names, dim)
-            base_enum = self._gen_rank_enum_for(self.shape, self.dim_names, base_dims)
-            view_dims, _ = self._order_dims_for(dim_names, dim)
-            view_enum = self._gen_rank_enum_for(shape, dim_names, view_dims)
-            if base_enum != view_enum:
-                raise ValueError(
-                    f"Shared dim {dim!r} has different membership across views: base "
-                    f"enumeration {base_enum} != view {name!r} enumeration {view_enum}"
-                )
-
-        if len(shared_dims) > 1:
-            base_dims, _ = self._order_dims_for(self.dim_names, shared_dims)
-            base_enum = self._gen_rank_enum_for(self.shape, self.dim_names, base_dims)
-            view_dims, _ = self._order_dims_for(dim_names, shared_dims)
-            view_enum = self._gen_rank_enum_for(shape, dim_names, view_dims)
-            if base_enum != view_enum:
-                raise ValueError(
-                    f"Shared dims {shared_dims!r} have different membership across views: base "
-                    f"enumeration {base_enum} != view {name!r} enumeration {view_enum}"
-                )
+            # A coordinate is (rank // stride) % size. Equal coordinates for
+            # each shared axis also guarantee equal groups for their product.
+            # Singleton axes have the same membership regardless of stride.
+            base_axis = self.dim_names.index(dim)
+            view_axis = dim_names.index(dim)
+            size = self.shape[base_axis]
+            if size != shape[view_axis] or (
+                size > 1 and prod(self.shape[:base_axis]) != prod(shape[:view_axis])
+            ):
+                raise ValueError(f"Shared dim {dim!r} has different membership across views")
 
         self._views[name] = _RankViewSpec(name, shape[:], dim_names[:], shared_dims[:])
 
@@ -278,7 +269,7 @@ class HyperCommGrid:
             if use_local_synchronization is None
             else use_local_synchronization
         )
-        if can_use_local_sync(effective_local_sync) and dist.is_initialized():
+        if can_use_local_sync(effective_local_sync, self.backend) and dist.is_initialized():
             local_ranks = self._gen_local_rank_list_for(
                 enum_view.shape, enum_view.dim_names, enum_dims, dist.get_rank()
             )
@@ -290,15 +281,15 @@ class HyperCommGrid:
                     **kwargs,
                 )
             else:
-                advance_local_group_count(1, backend=self.backend)
-                pg = getattr(getattr(dist, "GroupMember", None), "NON_GROUP_MEMBER", None)
+                advance_local_group_count()
+                pg = None
             label = (
                 unique_group_key
                 if self._is_base_pg_key(unique_group_key)
                 else f"view {view_spec.name!r} {ordered_dims}"
             )
             log_single_rank(
-                logging.get_absl_logger() if HAVE_ABSL else logging,
+                logging,
                 _std_logging.INFO,
                 f"Generated local process group for {label} with {len(local_ranks)} rank(s)",
                 rank=0,
@@ -339,7 +330,7 @@ class HyperCommGrid:
 
     def get_pg(
         self, dims: Union[str, list[str]], *, view: Optional[str] = None
-    ) -> dist.ProcessGroup:
+    ) -> dist.ProcessGroup | None:
         r"""Get a process group based on a list of dimension names
 
         Args:
@@ -486,6 +477,8 @@ class HyperCommGrid:
     ) -> tuple[list[str], str]:
         r"""Reorder ``dims`` against a registered view and report missing dims clearly."""
         requested_dims = [dims] if not isinstance(dims, list) else dims
+        if len(set(requested_dims)) != len(requested_dims):
+            raise ValueError(f"Duplicate dimensions: {requested_dims}")
         missing_dims = [d for d in requested_dims if d not in view.dim_names]
         if missing_dims:
             raise ValueError(
