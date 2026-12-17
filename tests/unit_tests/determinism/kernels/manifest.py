@@ -211,13 +211,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_fused_activations.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_hybrid_attention.py",
             K + "test_component_nvtx.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_qkv_glue.py",
         ),
         kind="torch.compile",
         notes="Weightless query RMS norm compiled with torch.compile (row reduction over head_dim); "
         "standalone replay is in test_fused_activations. The DSv4 module tests cover static-spec "
         "construction and optional latent norms around the registered TE / RoPE / CSA kernels. "
         "test_component_nvtx checks that the opt-in component NVTX ranges leave the module code "
-        "untouched when off and its numerics bit-identical when on.",
+        "untouched when off and its numerics bit-identical when on. test_dsv4_qkv_glue checks "
+        "that the shared CP RoPE positions (MCORE_DSV4_CP_SHARED_ROPE_POSITIONS) and the in-place "
+        "halo KV-projection buffer (MCORE_DSV4_CP_HALO_KV_BUFFER) keep V4.1 layer stacks' outputs "
+        "and gradients bit-identical, main_grad included, eagerly and in a CUDA graph.",
     ),
     KernelEntry(
         name="dsv4_batched_output_projection",
@@ -240,6 +244,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             K + "test_dsv4_grouped_projection.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_hybrid_attention.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_qkv_glue.py",
         ),
         kind="torch-op",
         notes="Legacy (non-TE) grouped output projection as cuBLAS strided-batched GEMMs on the "
@@ -390,6 +395,24 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="TE Linear / LayerNormLinear / Norm / GroupedLinear / DotProductAttention / fused RoPE replayed standalone; "
         "FP8/FP4 recipes in the model-level suite. Runtime CP binding and restoration are "
         "replayed through packed SelfAttention in test_runtime_cp_attention.py.",
+    ),
+    KernelEntry(
+        name="dsv4_rmsnorm_into_halo_buffer",
+        sources=(
+            "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
+        ),
+        tests=(
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_qkv_glue.py",
+        ),
+        kind="dispatch",
+        notes="Opt-in (MCORE_DSV4_CP_HALO_KV_BUFFER): under context parallelism the layer's input "
+        "RMSNorm runs as TE's rmsnorm_fwd / rmsnorm_bwd with transformer_engine.pytorch.RMSNorm's "
+        "arguments, writing into rows D_window.. of the KV projection's input buffer, which the "
+        "projection then reads in place instead of a torch.cat. test_dsv4_qkv_glue compares the "
+        "output and the input and weight gradients with te.RMSNorm bit for bit, and V4.1 layer "
+        "stacks (CP 1, 2 and 4, MXFP8 and BF16, mla_up_proj recompute) with the switch off, "
+        "eagerly and in one CUDA graph, main_grad included, and under DDP with the distributed "
+        "optimizer and an overlapped parameter all-gather.",
     ),
     KernelEntry(
         name="kitchen_extension",
@@ -1119,6 +1142,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa2.py",
             K + "test_csa_packed_kernels.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_packed_cp.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_qkv_glue.py",
         ),
         kind="triton",
         notes="Tensor-based packed layout, index sanitation and compiled KL. "
@@ -1131,9 +1155,12 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "MCORE_CSA2_REUSE_INDICES / MCORE_CSA2_SHARED_KV are compared with the default Function "
         "bit for bit in test_csa2, with FP64 stand-in kernels on the CPU and through "
         "CSA2 stacks with the real kernels; it also checks that cuDNN compactify is idempotent. "
-        "With MCORE_CSA2_FUSED_PAD_MASK, both attention Functions save, zero and restore the "
-        "backward's padding rows with the csa_padding_rows kernels; test_csa_packed_kernels "
-        "compares them with masked_fill bit for bit.",
+        "The CP RoPE positions shared per forward (MCORE_DSV4_CP_SHARED_ROPE_POSITIONS) and the "
+        "halo received into the KV projection's buffer (MCORE_DSV4_CP_HALO_KV_BUFFER) are "
+        "compared with the default path bit for bit in test_dsv4_qkv_glue (CP 1, 2 and 4, eager "
+        "and in one CUDA graph). With MCORE_CSA2_FUSED_PAD_MASK, both attention Functions save, "
+        "zero and restore the backward's padding rows with the csa_padding_rows kernels; "
+        "test_csa_packed_kernels compares them with masked_fill bit for bit.",
     ),
     KernelEntry(
         name="v41_engram_embedding",

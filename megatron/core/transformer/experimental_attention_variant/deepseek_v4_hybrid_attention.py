@@ -33,7 +33,7 @@ from megatron.core.transformer.spec_utils import ModuleSpec, build_module, get_m
 from megatron.core.transformer.torch_norm import LayerNormBuilder
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.typed_torch import apply_module, not_none
-from megatron.core.utils import get_pg_size, is_te_min_version
+from megatron.core.utils import ensure_params_ready, get_pg_size, is_te_min_version
 
 try:
     from megatron.core.fusions.fused_mla_yarn_rope_apply import (
@@ -120,6 +120,183 @@ class _GroupedProjectionBMM(torch.autograd.Function):
         if ctx.needs_input_grad[1]:
             grad_weight = torch.bmm(grad.transpose(1, 2), x.transpose(0, 1)).view(weight.shape)
         return grad_input, grad_weight
+
+
+def _cp_halo_rows(compress_ratio: int, csa_window_size: int) -> int:
+    """The number of hidden rows cp_utils.exchange_cp_boundary_hidden sends (its D_window)."""
+    d_comp = 8 if compress_ratio == 4 else compress_ratio if compress_ratio > 1 else 0
+    return max(int(csa_window_size), d_comp)
+
+
+# MCORE_DSV4_CP_SHARED_ROPE_POSITIONS (read once at import; off by default): with context
+# parallelism, the fused Q and KV RoPE of get_query_key_value_tensors each looked up their rows'
+# positions within the packed sequences (cp_utils._thd_cp_position_ids: arange, searchsorted,
+# clamp, two gathers, compares and a where, 14 small kernels), for the Q rows and again for the
+# KV rows (the halo rows, then the same local rows), in every layer and microbatch: 28 of the 61
+# kernels of a layer's QKV projection, about 51 us per layer and microbatch at the 64K CP16
+# proxy shape (66 ms per step in the 1040 TF/GPU profile). A row's position depends only on the
+# packed prefixes and the row, which all layers of a forward share. With the switch the KV
+# rows' positions are computed once per CSA2State (one forward of the stack), and the Q rows'
+# (and the CP output RoPE's) are slices of them. The RoPE kernels read the same positions, so
+# outputs and gradients are bit-identical.
+_CP_SHARED_ROPE_POSITIONS = env_flag("MCORE_DSV4_CP_SHARED_ROPE_POSITIONS", False)
+
+
+def _cp_rope_positions(
+    state, cu_seqlens: torch.Tensor, global_start: int, rows: int
+) -> torch.Tensor:
+    """``cp_utils._thd_cp_position_ids(cu_seqlens, global_start, rows)``, shared per forward.
+
+    With a ``state`` (the forward's CSA2State; MCORE_DSV4_CP_SHARED_ROPE_POSITIONS), the first
+    call computes the positions and keeps them on the state; a later call for the same prefix
+    tensor (by identity) and rows within the kept range returns a view of them, since each
+    row's position depends only on the prefixes and the row. Other calls compute their own.
+    """
+    cached = getattr(state, "dsv4_cp_rope_positions", None)
+    if cached is not None:
+        prefix, start, positions = cached
+        offset = int(global_start) - start
+        if prefix is cu_seqlens and offset >= 0 and offset + rows <= positions.shape[0]:
+            return positions[offset : offset + rows]
+    positions = cp_utils._thd_cp_position_ids(cu_seqlens, global_start, rows)
+    if state is not None:
+        # A Python attribute of this forward's state: CSA2State is created per forward.
+        state.dsv4_cp_rope_positions = (cu_seqlens, int(global_start), positions)
+    return positions
+
+
+# MCORE_DSV4_CP_HALO_KV_BUFFER (read once at import; off by default): with context parallelism,
+# the KV projection reads the D_window (128) halo rows received from the previous CP rank and
+# then this rank's hidden rows, and torch.cat built that input ([128 + 4096, 5120] at the 64K
+# CP16 proxy shape, a 43 MB copy, 17 us per layer and microbatch: 22 ms per step in the 1040
+# TF/GPU profile). With the switch the layer's input RMSNorm writes its output into rows 128..
+# of a buffer of 128 + 4096 rows (DSv4HybridAttention.norm_input_into_halo_buffer, which
+# TransformerLayer._run_input_layernorm calls), the halo exchange receives into rows 0..127, and
+# the KV projection reads the buffer in place (_JoinAdjacentRows, whose backward hands on the
+# two row ranges of the gradient as torch.cat's does). The halo receive buffer's zero fill then
+# runs only on CP rank 0, which receives nothing. The norm calls TE's rmsnorm_fwd/rmsnorm_bwd
+# with the arguments of transformer_engine.pytorch.RMSNorm, and the KV projection reads the
+# same values: bit-identical. Other norms, offloaded or checkpointed input norms and other
+# callers keep torch.cat.
+_CP_HALO_KV_BUFFER = env_flag("MCORE_DSV4_CP_HALO_KV_BUFFER", False)
+
+
+class _RMSNormIntoHaloBuffer(torch.autograd.Function):
+    """transformer_engine.pytorch.RMSNorm writing into rows ``head_rows..`` of a new buffer.
+
+    The same rmsnorm_fwd and rmsnorm_bwd calls, with the same arguments, as TE's RMSNorm
+    operation (MCORE_DSV4_CP_HALO_KV_BUFFER). Returns the normalized rows and the buffer's
+    first ``head_rows`` rows (zeros if ``zero_head``, else uninitialized: the CP halo
+    exchange receives into them), both views of the buffer. Nothing may modify the buffer in
+    place afterwards: autograd would then rebuild these views' history from the buffer, which
+    has none. The exchange's receive and the norm's own write are not tracked by autograd.
+    """
+
+    @staticmethod
+    def forward(
+        ctx, x, weight, head_rows, zero_head, eps, zero_centered_gamma, sm_margin, bwd_sm_margin
+    ):
+        """Normalize ``x`` into the new buffer; return (normalized rows, head rows)."""
+        import transformer_engine_torch as tex
+        from transformer_engine.pytorch.constants import TE_DType
+
+        ctx.set_materialize_grads(False)
+        inner = weight.numel()
+        buffer = torch.empty(
+            (head_rows + x.shape[0],) + tuple(x.shape[1:]), dtype=x.dtype, device=x.device
+        )
+        if zero_head:
+            buffer[:head_rows].zero_()
+        out = buffer[head_rows:]
+        x_2d = x.contiguous().view(-1, inner)
+        _, _, rstdevs = tex.rmsnorm_fwd(
+            x_2d,
+            weight.view(inner),
+            eps,
+            out.view(-1, inner),
+            None,
+            TE_DType[x.dtype],
+            sm_margin,
+            zero_centered_gamma,
+        )
+        ctx.save_for_backward(x_2d, rstdevs, weight)
+        ctx.zero_centered_gamma = zero_centered_gamma
+        ctx.bwd_sm_margin = bwd_sm_margin
+        return out, buffer[:head_rows]
+
+    @staticmethod
+    def backward(ctx, grad_out, grad_head):
+        """TE RMSNorm's backward; the head rows are not outputs of the norm."""
+        import transformer_engine_torch as tex
+        from transformer_engine.pytorch.utils import clear_tensor_data
+
+        if grad_out is None:
+            return (None,) * 8
+        x_2d, rstdevs, weight = ctx.saved_tensors
+        dy = grad_out.contiguous().view(x_2d.size())
+        dx, dw = tex.rmsnorm_bwd(
+            dy, x_2d, rstdevs, weight.view(-1), ctx.bwd_sm_margin, ctx.zero_centered_gamma
+        )
+        clear_tensor_data(x_2d)
+        clear_tensor_data(rstdevs)
+        return dx.view(grad_out.size()), dw.view(weight.shape), None, None, None, None, None, None
+
+
+def _norm_into_halo_buffer_supported(norm, hidden_states: torch.Tensor) -> bool:
+    """Whether ``norm`` is a plain TE RMSNorm that _RMSNormIntoHaloBuffer reproduces exactly."""
+    if not HAVE_TE:
+        return False
+    import transformer_engine.pytorch as te
+
+    weight = getattr(norm, "weight", None)
+    return (
+        type(norm) is te.RMSNorm
+        and not getattr(norm, "returns_residual", False)
+        and isinstance(getattr(norm, "_sm_margins", None), dict)
+        and isinstance(weight, torch.Tensor)
+        and type(weight) is torch.nn.Parameter
+        and weight.dtype == hidden_states.dtype
+        and hidden_states.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and hidden_states.is_cuda
+        and hidden_states.ndim >= 2
+        and hidden_states.shape[-1] == weight.numel()
+        and not torch.is_autocast_enabled("cuda")
+    )
+
+
+class _JoinAdjacentRows(torch.autograd.Function):
+    """``torch.cat((head, tail))`` of two contiguous row blocks that are adjacent in memory.
+
+    Returns a view spanning both (MCORE_DSV4_CP_HALO_KV_BUFFER: the received halo rows and the
+    hidden rows written by the input norm), without copying; backward returns the two row
+    ranges of the gradient, as torch.cat's backward does.
+    """
+
+    @staticmethod
+    def forward(ctx, head, tail):
+        """View head and tail as one tensor."""
+        ctx.rows = head.shape[0]
+        shape = (head.shape[0] + tail.shape[0],) + tuple(head.shape[1:])
+        return head.as_strided(shape, tail.stride(), head.storage_offset())
+
+    @staticmethod
+    def backward(ctx, grad):
+        """The rows of each input."""
+        return grad[: ctx.rows], grad[ctx.rows :]
+
+
+def _rows_adjacent(head: torch.Tensor, tail: torch.Tensor) -> bool:
+    """Whether contiguous ``tail`` starts right where contiguous ``head`` ends in one storage."""
+    return (
+        head.is_contiguous()
+        and tail.is_contiguous()
+        and head.dtype == tail.dtype
+        and head.device == tail.device
+        and head.ndim == tail.ndim
+        and head.shape[1:] == tail.shape[1:]
+        and head.untyped_storage().data_ptr() == tail.untyped_storage().data_ptr()
+        and head.data_ptr() + head.numel() * head.element_size() == tail.data_ptr()
+    )
 
 
 @dataclass
@@ -365,6 +542,47 @@ class DSv4HybridAttention(Attention):
             # the quantized tensor.
             set_save_original_input(self.linear_proj)
 
+    def norm_input_into_halo_buffer(self, norm, hidden_states: torch.Tensor):
+        """Run the layer's input norm into the KV projection's input buffer, or return None.
+
+        TransformerLayer._run_input_layernorm calls this before running ``norm`` itself. With
+        MCORE_DSV4_CP_HALO_KV_BUFFER, context parallelism and a TE RMSNorm, it normalizes
+        ``hidden_states`` into rows D_window.. of a new buffer whose first D_window rows the halo
+        exchange receives into (zeros on CP rank 0), and returns the normalized rows, tagged with
+        those head rows for forward(). Returns None otherwise; the layer then runs ``norm`` as
+        usual.
+        """
+        if not _CP_HALO_KV_BUFFER:
+            return None
+        cp_group = self.pg_collection.cp
+        if cp_group is None or cp_group.size() <= 1:
+            return None
+        if not _norm_into_halo_buffer_supported(norm, hidden_states):
+            return None
+        rows = _cp_halo_rows(self._dsv4_compress_ratio, self.config.csa_window_size)
+        if hidden_states.shape[0] < rows:
+            return None
+        # The norm module's __call__ does not run on this path, and with it neither does DDP's
+        # forward pre-hook, which publishes the weight under --overlap-param-gather (the first
+        # layer's norm would read last step's weight on the ranks that do not own its shard).
+        ensure_params_ready([norm.weight])
+        needs_grad = torch.is_grad_enabled() and (
+            hidden_states.requires_grad or norm.weight.requires_grad
+        )
+        margins = norm._sm_margins
+        output, head = _RMSNormIntoHaloBuffer.apply(
+            hidden_states,
+            norm.weight,
+            rows,
+            cp_group.rank() == 0,
+            norm.eps,
+            norm.zero_centered_gamma,
+            margins["forward" if needs_grad else "inference"],
+            margins["backward"],
+        )
+        output._dsv4_cp_halo_head = head
+        return output
+
     @property
     def _linear_o_group_proj_weight(self) -> torch.nn.Parameter:
         """Return the grouped output-projection weight from either implementation."""
@@ -479,6 +697,11 @@ class DSv4HybridAttention(Attention):
         elif cp_size > 1:
             raise ValueError("DSv4 context parallelism requires packed THD input.")
         use_thd_cp = cp_size > 1
+        # MCORE_DSV4_CP_HALO_KV_BUFFER: the rows in front of the hidden rows that the input norm
+        # wrote into the KV projection's buffer (norm_input_into_halo_buffer), received into.
+        halo_head = getattr(hidden_states, "_dsv4_cp_halo_head", None) if use_thd_cp else None
+        if halo_head is not None and not _rows_adjacent(halo_head, hidden_states):
+            halo_head = None
 
         boundary_hidden = None
         if use_thd_cp:
@@ -487,6 +710,7 @@ class DSv4HybridAttention(Attention):
                 self._dsv4_compress_ratio,
                 self.config.csa_window_size,
                 self.pg_collection.cp,
+                **({"recv": halo_head} if halo_head is not None else {}),
             )
 
         # =====================
@@ -501,6 +725,7 @@ class DSv4HybridAttention(Attention):
             packed_seq_params,
             inference_context=inference_context,
             boundary_hidden=boundary_hidden,
+            **({"csa2_state": csa2_state} if _CP_SHARED_ROPE_POSITIONS else {}),
         )
         if use_thd_cp:
             query, key, value, q_compressed, kv_compressed, boundary_kv = qkv
@@ -525,13 +750,19 @@ class DSv4HybridAttention(Attention):
             cos, sin = self.rotary_pos_emb.get_cached_cos_sin(
                 rope_seqlen, dtype=hidden_states.dtype, packed_seq=packed_seq, mscale=1.0
             )
-            positions = (
-                cp_utils._thd_cp_position_ids(
-                    cu_seqlens, cp_group.rank() * query.shape[0], query.shape[0]
+            if use_thd_cp and _CP_SHARED_ROPE_POSITIONS:
+                # The Q rows' positions, which the QKV projection already shared.
+                positions = _cp_rope_positions(
+                    csa2_state, cu_seqlens, cp_group.rank() * query.shape[0], query.shape[0]
                 )
-                if use_thd_cp
-                else None
-            )
+            else:
+                positions = (
+                    cp_utils._thd_cp_position_ids(
+                        cu_seqlens, cp_group.rank() * query.shape[0], query.shape[0]
+                    )
+                    if use_thd_cp
+                    else None
+                )
             out_rope = OutputRopeParams(
                 cos,
                 sin,
@@ -846,9 +1077,13 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
         *,
         inference_params=None,
         boundary_hidden=None,
+        csa2_state=None,
     ):
         """
         Derives `query`, `key` and `value` tensors from `hidden_states`.
+
+        ``csa2_state`` (MCORE_DSV4_CP_SHARED_ROPE_POSITIONS) is the forward's CSA2State, which
+        keeps the CP RoPE positions for the later layers of the forward.
 
         Returns:
             Tuple of ``(query, key, value, q_compressed, kv_compressed)``. The THD CP
@@ -970,7 +1205,14 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             boundary_rows = 0
             if boundary_kv_compressed is not None:
                 boundary_rows = boundary_kv_compressed.shape[0]
-                kv_projection_input = torch.cat([boundary_kv_compressed, kv_compressed], dim=0)
+                if _CP_HALO_KV_BUFFER and _rows_adjacent(boundary_kv_compressed, kv_compressed):
+                    # The input norm wrote the hidden rows right behind the received rows
+                    # (norm_input_into_halo_buffer): read them in place.
+                    kv_projection_input = _JoinAdjacentRows.apply(
+                        boundary_kv_compressed, kv_compressed
+                    )
+                else:
+                    kv_projection_input = torch.cat([boundary_kv_compressed, kv_compressed], dim=0)
             else:
                 kv_projection_input = kv_compressed
 
@@ -988,6 +1230,13 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
                     cp_rank = cp_group.rank()
                     # Rank r owns global rows [r * local_rows, (r + 1) * local_rows).
                     global_start = cp_rank * q.shape[0]
+                    q_positions = kv_positions = None
+                    if _CP_SHARED_ROPE_POSITIONS:
+                        # The KV rows are the halo rows, then the Q rows.
+                        kv_positions = _cp_rope_positions(
+                            csa2_state, cu_seqlens_q, global_start - boundary_rows, kv.shape[0]
+                        )
+                        q_positions = kv_positions[boundary_rows:]
                     query = cp_utils.apply_thd_cp_local_rope_fused(
                         q,
                         rotary_pos_cos,
@@ -996,6 +1245,7 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
                         self.config.qk_pos_emb_head_dim,
                         cu_seqlens_q,
                         global_start,
+                        position_ids=q_positions,
                     )
                     kv = kv.unsqueeze(-2)
                     kv = cp_utils.apply_thd_cp_local_rope_fused(
@@ -1006,6 +1256,7 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
                         self.config.qk_pos_emb_head_dim,
                         cu_seqlens_q,
                         global_start - boundary_rows,
+                        position_ids=kv_positions,
                     )
                     if boundary_kv_compressed is not None:
                         boundary_kv = kv[:boundary_rows]

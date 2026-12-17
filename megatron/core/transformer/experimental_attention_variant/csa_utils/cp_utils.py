@@ -43,8 +43,14 @@ def apply_thd_cp_local_rope_fused(
     cu_seqlens_padded: torch.Tensor,
     global_start: int,
     inverse: bool = False,
+    position_ids: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Apply fused non-interleaved RoPE to local THD CP rows."""
+    """Apply fused non-interleaved RoPE to local THD CP rows.
+
+    ``position_ids``: the rows' positions if the caller already has them, equal to
+    ``_thd_cp_position_ids(cu_seqlens_padded, global_start, x.shape[0])``, which is computed
+    otherwise (MCORE_DSV4_CP_SHARED_ROPE_POSITIONS shares them between layers).
+    """
     squeezed_batch = x.ndim == 4 and x.shape[1] == 1
     squeezed_head = x.ndim == 2
     rope_input = x.squeeze(1) if squeezed_batch else x
@@ -52,6 +58,8 @@ def apply_thd_cp_local_rope_fused(
     if inverse:
         # The fused kernel is in-place, but sparse-attention backward needs its original output.
         rope_input = rope_input.clone()
+    if position_ids is None:
+        position_ids = _thd_cp_position_ids(cu_seqlens_padded, global_start, x.shape[0])
     output = fused_mla_rope_inplace(
         rope_input,
         cos,
@@ -61,7 +69,7 @@ def apply_thd_cp_local_rope_fused(
         cu_seqlens_q=cu_seqlens_padded,
         inverse=inverse,
         remove_interleaving=True,
-        position_ids=_thd_cp_position_ids(cu_seqlens_padded, global_start, x.shape[0]),
+        position_ids=position_ids,
     )
     if squeezed_batch:
         return output.unsqueeze(1)
@@ -106,12 +114,41 @@ def apply_thd_cp_local_rope_unfused(
     return output
 
 
+def _receive_buffer(
+    tensor: torch.Tensor, d_window: int, recv: Optional[torch.Tensor]
+) -> torch.Tensor:
+    """The tensor the left boundary is received into: ``recv`` if the caller provides one
+    (MCORE_DSV4_CP_HALO_KV_BUFFER: rows of the KV projection's input buffer, already zero on
+    CP rank 0, which receives nothing), else a new zero tensor."""
+    shape = (d_window,) + tuple(tensor.shape[1:])
+    if recv is None:
+        return tensor.new_zeros(shape)
+    if (
+        tuple(recv.shape) != shape
+        or recv.dtype != tensor.dtype
+        or recv.device != tensor.device
+        or not recv.is_contiguous()
+    ):
+        raise ValueError(
+            f"DSv4 CP boundary receive buffer must be a contiguous {shape} {tensor.dtype} "
+            f"tensor on {tensor.device}, got {tuple(recv.shape)} {recv.dtype} on {recv.device}"
+        )
+    return recv
+
+
 class _LeftBoundaryExchange(torch.autograd.Function):
     """Exchange fixed left-boundary windows and scatter gradients back to senders."""
 
     @staticmethod
-    def forward(ctx, tensor: torch.Tensor, d_window: int, cp_group: torch.distributed.ProcessGroup):
-        """Receive fixed left-boundary hidden rows needed by this CP rank."""
+    def forward(
+        ctx,
+        tensor: torch.Tensor,
+        d_window: int,
+        cp_group: torch.distributed.ProcessGroup,
+        recv: Optional[torch.Tensor] = None,
+    ):
+        """Receive fixed left-boundary hidden rows needed by this CP rank (into ``recv``, if
+        given; see _receive_buffer)."""
         cp_size = cp_group.size()
         cp_rank = cp_group.rank()
         ctx.cp_group = cp_group
@@ -122,7 +159,7 @@ class _LeftBoundaryExchange(torch.autograd.Function):
                 "DSv4 CP boundary exchange requires local rows >= D_window: "
                 f"local_rows={tensor.shape[0]}, D_window={d_window}."
             )
-        boundary = tensor.new_zeros((d_window,) + tuple(tensor.shape[1:]))
+        boundary = _receive_buffer(tensor, d_window, recv)
 
         ops = []
         if cp_rank > 0:
@@ -170,7 +207,7 @@ class _LeftBoundaryExchange(torch.autograd.Function):
             req.wait()
         if cp_rank + 1 < cp_size:
             grad_input[-d_window:] = recv_grad
-        return grad_input, None, None
+        return grad_input, None, None, None
 
 
 def exchange_cp_boundary_hidden(
@@ -178,13 +215,21 @@ def exchange_cp_boundary_hidden(
     compress_ratio: int,
     csa_window_size: int,
     cp_group: torch.distributed.ProcessGroup,
+    recv: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Exchange hidden-state rows immediately left of this rank's token block."""
+    """Exchange hidden-state rows immediately left of this rank's token block.
+
+    ``recv`` (MCORE_DSV4_CP_HALO_KV_BUFFER): a contiguous tensor of the returned shape to
+    receive the rows into, which must hold zeros on CP rank 0; the returned rows then share
+    its storage.
+    """
     d_comp = 8 if compress_ratio == 4 else compress_ratio if compress_ratio > 1 else 0
     d_window = max(int(csa_window_size), d_comp)
     hidden_flat = hidden_states.view(hidden_states.shape[0], -1)
-    boundary_hidden = _LeftBoundaryExchange.apply(hidden_flat, d_window, cp_group)
-    return boundary_hidden.reshape((d_window,) + tuple(hidden_states.shape[1:]))
+    shape = (d_window,) + tuple(hidden_states.shape[1:])
+    recv_flat = None if recv is None else recv.view(d_window, -1)
+    boundary_hidden = _LeftBoundaryExchange.apply(hidden_flat, d_window, cp_group, recv_flat)
+    return boundary_hidden.reshape(shape)
 
 
 def get_cp_compressor_capacity(local_rows: int, ratio: int) -> int:

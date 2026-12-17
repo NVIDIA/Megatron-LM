@@ -1029,7 +1029,18 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
                 )
         else:
             with self.attn_norm_manager as hidden_states:
-                input_layernorm_output = apply_module(self.input_layernorm)(hidden_states)
+                input_layernorm_output = None
+                # MCORE_DSV4_CP_HALO_KV_BUFFER: DSv4 attention under context parallelism may run
+                # the norm into its KV projection's input buffer; None if it does not.
+                into_halo_buffer = getattr(self.self_attention, "norm_input_into_halo_buffer", None)
+                if (
+                    into_halo_buffer is not None
+                    and not self.offload_attn_norm
+                    and not self._input_layernorm_returns_residual
+                ):
+                    input_layernorm_output = into_halo_buffer(self.input_layernorm, hidden_states)
+                if input_layernorm_output is None:
+                    input_layernorm_output = apply_module(self.input_layernorm)(hidden_states)
 
         if recompute_context is not None and self.config.fine_grained_activation_offloading:
             output = (
