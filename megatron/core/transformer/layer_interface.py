@@ -57,7 +57,7 @@ class RecomputeInputs:
 @experimental_api
 @dataclass(frozen=True, kw_only=True, eq=False)
 class AuxInputs:
-    """Invocation data shared between a model, its blocks and their compute layers."""
+    """Carry shared inputs through models and blocks to the layer cores that use them."""
 
     attention_mask: Tensor | None = None
     inference_context: BaseInferenceContext | None = None
@@ -83,6 +83,8 @@ class AuxInputs:
 class LayerAuxOutputs:
     """Deferred bias or the decoder residual streams used for multi-token prediction."""
 
+    # Layer cores can defer bias addition to the caller. Complete residual layers
+    # apply any bias themselves and leave this field unset.
     bias: Tensor | None = None
     mhc_multistream: Tensor | None = None
 
@@ -93,13 +95,14 @@ register_dataclass(RecomputeInputs)
 register_dataclass(AuxInputs)
 register_dataclass(LayerAuxOutputs)
 
-LayerOutput = tuple[Tensor, LayerAuxOutputs]
+# Partial MoE graph capture returns the ordered tensors needed to resume execution.
+LayerOutput = tuple[Tensor | list[Tensor], LayerAuxOutputs]
 
 
 @experimental_api
 @runtime_checkable
 class LayerInterface(Protocol):
-    """Common entry point for both compute cores and complete residual layers."""
+    """Common entry point for interchangeable layer cores and complete residual layers."""
 
     def forward_interface(
         self: Callable[[Tensor, AuxInputs], LayerOutput],

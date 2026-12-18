@@ -1883,7 +1883,11 @@ class MultiTokenPredictionLayer(MegatronModule):
         padding_mask: Tensor | None = None,
         packed_seq_params: PackedSeqParams | None = None,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor | None, Tensor | None]:
-        """Return the embedding and the shifted IDs, positions, validity and padding masks."""
+        """Shift conditioning inputs by one token and embed the shifted IDs.
+
+        Return the embedding, token IDs, position IDs, MTP input mask, and padding mask
+        in that order. The next prediction depth reuses the shifted IDs and masks.
+        """
         if input_ids is None or position_ids is None or embedding is None:
             raise ValueError("Token-based MTP requires input_ids, position_ids, and an embedding.")
         cp_group = resolve_cp_group(self.cp_group, packed_seq_params)
@@ -2057,7 +2061,11 @@ class MultiTokenPredictionLayer(MegatronModule):
     def _proj_and_transformer_layer(
         self, hidden_states: Tensor, decoder_input: Tensor, layer_inputs: AuxInputs
     ) -> torch.Tensor:
-        """Concatenate embeddings, then run the inner layer and MTP postprocessing."""
+        """Project the concatenated inputs and run the nested layer.
+
+        With mHC, the enclosing block contracts the streams and applies the final norm
+        so the next depth can still use the uncontracted streams.
+        """
         if self.config.sequence_parallel:
             rng_context = tensor_parallel.get_cuda_rng_tracker().fork()
         else:
@@ -2183,7 +2191,11 @@ class MultiTokenPredictionLayer(MegatronModule):
     def _checkpointed_forward(
         self, hidden_states: Tensor, decoder_input: Tensor, layer_inputs: AuxInputs
     ) -> Tensor:
-        """Checkpoint the projection and GPT layer, restoring auxiliary tensors on replay."""
+        """Checkpoint the projection and GPT layer for uniform recomputation.
+
+        Replay rebuilds AuxInputs from checkpointed tensors. Block recomputation falls
+        back to eager execution here. Hybrid MTP handles replay inside HybridStack.
+        """
         assert (
             not self.is_hybrid_mtp
         ), "Hybrid MTP delegates full activation recomputation to its nested HybridStack."
@@ -2494,7 +2506,11 @@ class MultiTokenPredictionBlock(MegatronModule):
     ) -> tuple[
         Tensor, AuxInputs, dict[str, Tensor | None], dict[str, Tensor | PackedSeqParams | None]
     ]:
-        """Align layer inputs and the keyword arguments for MTP and its loss to one CP layout."""
+        """Align activations, conditioning inputs, and loss targets to the MTP attention layout.
+
+        Return the hidden states, layer inputs, keyword arguments for the prediction
+        block, and keyword arguments for ``process_mtp_loss``, in that order.
+        """
         packed_seq_params = layer_inputs.packed_seq_params
         source_layout = (
             cp_batch.boundary_layout
@@ -2677,8 +2693,10 @@ class MultiTokenPredictionBlock(MegatronModule):
     ) -> Tensor:
         """Append each prediction depth's hidden states along the sequence dimension.
 
-        Shift precomputed decoder_input when supplied. Otherwise, shift the token
-        and position IDs and embed them at each depth.
+        Each depth shifts the precomputed embeddings in ``decoder_input`` when supplied.
+        Otherwise it requires ``input_ids``, ``position_ids``, and ``embedding`` to embed
+        the shifted tokens. The nested layer receives the corresponding padding mask
+        through ``layer_inputs``.
         """
         padding_mask = layer_inputs.padding_mask
         packed_seq_params = layer_inputs.packed_seq_params

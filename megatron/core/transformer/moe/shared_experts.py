@@ -211,7 +211,7 @@ class SharedExpertMLP(MLP):
             self.stream = SharedExpertMLP.stream
 
     def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
-        """Shared experts apply their bias inside the module."""
+        """Shared experts disallow linear bias, so there is no bias to return."""
         return self(hidden_states), LayerAuxOutputs()
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:

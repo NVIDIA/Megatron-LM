@@ -154,12 +154,12 @@ def get_custom_layer_type(layer_config: object) -> type[MegatronModule] | None:
 
 
 def uses_chunkwise_cp(config: TransformerConfig) -> bool:
-    """Only chunkwise Mamba layers consume packed sequence CP metadata."""
+    """Check whether a Mamba layer uses chunkwise context parallelism."""
     return type(config) is MambaLayerConfig and config.linear_cp_mode == "chunkwise"
 
 
 def invoke_custom_layer(layer: MegatronModule, hidden_states: Tensor, inputs: AuxInputs) -> Tensor:
-    """Run a custom residual layer in its declared CP layout and restore the stack layout."""
+    """Run a custom layer in its declared CP layout and restore the HybridStack layout."""
     input_ids = inputs.input_ids
     padding_mask = inputs.padding_mask
     # Compatibility boundary for external layers that declare a whole-module layout.
@@ -204,7 +204,7 @@ def invoke_custom_layer(layer: MegatronModule, hidden_states: Tensor, inputs: Au
 
 
 def validate_custom_layer_output(hidden_states: Tensor, result: LayerOutput) -> Tensor:
-    """Custom hybrid layers own their residual connection and must preserve the input shape."""
+    """Require a shape-preserving activation with no deferred bias from a custom layer."""
     if not (
         isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], LayerAuxOutputs)
     ):

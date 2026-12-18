@@ -33,6 +33,8 @@ class IdentityOp(torch.nn.Module, LayerInterface):
 
     def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
         """Skip a compute branch while preserving module hooks."""
+        # Transitional glue for empty branches in split TransformerLayers. The wrapper
+        # calls every branch through LayerInterface, even when the spec omits the layer core.
         return self(hidden_states), LayerAuxOutputs()
 
     def forward(self, x: T, *args: object, **kwargs: object) -> T:

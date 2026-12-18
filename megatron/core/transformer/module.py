@@ -63,9 +63,14 @@ def estimate_layer_flops(
 
 
 def call_layer_for_bda(layer: LayerInterface, hidden_states: torch.Tensor, aux_inputs: AuxInputs):
-    """Pass a bare activation to identity BDA and an output/bias pair to active branches."""
+    """Return the output and bias for BDA, passing identity and partial graph outputs through."""
+    # Transitional glue until HybridStack calls layer cores directly. TransformerLayer and
+    # MambaLayer expect (output, bias) for BDA, a bare tensor for identity branches,
+    # and a flat list of intermediates for partial MoE graph capture.
     output, aux_outputs = layer.forward_interface(hidden_states, aux_inputs)
-    return output if isinstance(layer, IdentityOp) else (output, aux_outputs.bias)
+    if isinstance(layer, IdentityOp) or isinstance(output, list):
+        return output
+    return output, aux_outputs.bias
 
 
 class TwoStageAttentionLayer(LayerInterface):
@@ -84,7 +89,7 @@ class TwoStageAttentionLayer(LayerInterface):
         raise NotImplementedError
 
     def _call_with_aux_inputs(self, forward, hidden_states: torch.Tensor, aux_inputs: AuxInputs):
-        """Call the supplied full or pre-projection function with this core's inputs."""
+        """Pass the layer core's inputs to the full or pre-projection call."""
         raise NotImplementedError
 
     def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:

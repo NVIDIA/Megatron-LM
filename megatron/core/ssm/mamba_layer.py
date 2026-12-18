@@ -248,6 +248,8 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
 
     def _call_with_aux_inputs(self, forward, hidden_states: Tensor, aux_inputs: AuxInputs):
         """Select the Mamba layer inputs shared by full and split execution."""
+        # Transitional glue until HybridStack and shortcuts call the mixer directly.
+        # Both MambaLayer entry points still take the replay context as a named argument.
         return forward(
             hidden_states,
             inference_context=aux_inputs.inference_context,
@@ -295,6 +297,8 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
         branch_input, packed_seq_params, cp_reverse = prepare_module_cp_input(
             self, prepared.branch_input, packed_seq_params, target_layout=self.cp_input_layout
         )
+        # The split wrapper temporarily rebuilds AuxInputs after converting to the
+        # mixer's CP layout so the mixer sees the updated packed sequence parameters.
         ssm_output = self.mixer.core_interface(
             branch_input,
             AuxInputs(
@@ -336,6 +340,8 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
 
     def forward_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
         """Run the complete residual layer through its native entry point."""
+        # Transitional glue for MambaLayer's graph return format. HybridStack needs
+        # only the activation because MambaLayer already applied the bias and residual.
         output = self._call_with_aux_inputs(self, hidden_states, aux_inputs)
         return (output[0] if isinstance(output, tuple) else output), LayerAuxOutputs()
 
@@ -400,6 +406,8 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
                     target_layout=self.cp_input_layout,
                     inference_context=inference_context,
                 )
+                # Transitional glue while MambaLayer owns the residual add. The mixer
+                # takes AuxInputs, but the local BDA still expects an output and bias.
                 mixer_out_with_bias = call_layer_for_bda(
                     self.mixer,
                     branch_input,

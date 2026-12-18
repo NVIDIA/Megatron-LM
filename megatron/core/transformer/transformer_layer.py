@@ -724,6 +724,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         inference_params: Optional[Any] = None,
     ):
         """Run input norm and self-attention, returning the raw output before BDA."""
+        # Transitional glue for hybrid mHC. It needs the attention output before the local
+        # residual add until it can call the attention layer core directly.
         inference_context = deprecate_inference_params(inference_context, inference_params)
 
         input_layernorm_output, residual, attn_state = self._run_input_layernorm(
@@ -909,6 +911,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 attention_bias=attention_bias,
                 inference_context=inference_context,
             )
+            # Transitional glue while TransformerLayer takes flat arguments. Rebuild the
+            # layer core's inputs after CP conversion and preserve the local BDA convention.
             attention_output_with_bias = call_layer_for_bda(
                 self.self_attention,
                 input_layernorm_output,
@@ -943,6 +947,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
 
     def core_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs):
         """Run the split attention stage through its native entry point."""
+        # Transitional glue for shortcuts. TransformerLayer still owns the normalization
+        # and residual state that must survive across the two attention stages.
         return self.forward_pre_attn_and_core_attn(
             hidden_states,
             attention_mask=aux_inputs.attention_mask,
@@ -985,6 +991,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 attention_mask=attention_mask,
                 attention_bias=attention_bias,
             )
+            # Until shortcuts call the layer core directly, repack the split layer's flat inputs
+            # with the sequence layout chosen for this attention call.
             attention_intermediate = self.self_attention.core_interface(
                 input_layernorm_output,
                 AuxInputs(
@@ -1289,6 +1297,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
 
         if self.config.fp32_residual_connection:
             residual = residual.float()
+        # Transitional glue for the flat cross-attention API. The layer core reads encoder
+        # context from AuxInputs, while the layer still consumes a BDA pair.
         attention_output_with_bias = call_layer_for_bda(
             self.cross_attention,
             pre_cross_attn_layernorm_output,
@@ -1347,6 +1357,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
 
     def forward_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
         """Run the complete residual layer through its normal module call."""
+        # Transitional glue until HybridStack calls layer cores directly. Keep named inputs
+        # for TransformerLayer hooks and graph replay, then expose the completed residual.
         output = self(
             hidden_states,
             attention_mask=aux_inputs.attention_mask,
@@ -1584,6 +1596,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         mhc_recompute_manager: Optional['CheckpointWithoutOutputManager'] = None,
     ) -> tuple[tuple[Tensor, Tensor | None], Tensor]:
         """Run pre-MLP norm and MLP/MoE, returning the raw output before BDA."""
+        # Transitional glue for hybrid mHC. It owns the residual add but still relies
+        # on TransformerLayer to normalize the input and run the MLP layer core.
         moe_reads = (
             self._moe_input_multi_read(hidden_states, inference_context, packed_seq_params)
             if mhc_recompute_manager is None
@@ -1725,6 +1739,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         shared_expert_input=None,
     ):
         """Pack inputs for one MLP call, including a checkpoint replay or sequence chunk."""
+        # Transitional glue while TransformerLayer passes flat tensors through checkpointing
+        # and chunking. Give the layer core this call's mask and router indices via AuxInputs.
         return call_layer_for_bda(
             self.mlp,
             hidden_states,

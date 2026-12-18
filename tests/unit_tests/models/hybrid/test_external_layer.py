@@ -210,7 +210,7 @@ def test_external_layer_cpu_stack_forward_backward_and_context(shortcut, with_la
 
 
 def test_custom_layer_converts_token_inputs_and_restores_boundary(monkeypatch):
-    """A custom layer sees its declared layout while the stack preserves token order."""
+    """A custom layer sees its declared layout while HybridStack preserves token order."""
     root = _root_config(num_layers=1, global_cp_layout="contiguous")
     groups = _single_rank_groups()
     groups.cp = SimpleNamespace(size=lambda: 2, rank=lambda: 0)

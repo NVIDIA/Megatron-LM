@@ -193,6 +193,8 @@ def _split_hybrid_layers_for_overlap(layers, configs):
 
 
 def _run_moe_preprocess(layer, node: ScheduleNode, hidden_states: Tensor):
+    # Transitional glue while the schedule splits a TransformerLayer across nodes.
+    # Save the wrapper's norm and residual state until the MoE combine step.
     pre_mlp_layernorm_output = layer._forward_pre_mlp_layernorm(hidden_states)
     # A subsequent microbatch can reuse this layer before this node combines.
     node.layer_state.mlp_norm_manager = layer.mlp_norm_manager
@@ -284,6 +286,7 @@ def _run_moe_combine(layer, node: ScheduleNode, output: Tensor):
     # would run the layernorm recompute before attention's backward in the same
     # pre-dispatch slot of a bracketed group (``[*E]``), which corrupts the attention
     # gradients.
+    # TransformerLayer's BDA still requires a bias slot even though MoE has no deferred bias.
     mlp_output_with_bias = (output, None)
     with layer.bias_dropout_add_exec_handler():
         output = layer.mlp_bda(layer.training, layer.config.bias_dropout_fusion)(
@@ -312,6 +315,8 @@ def build_hybrid_stack_callables(layers, configs):
     )
 
     def pre_dispatch_computation(node: ScheduleNode, hidden_states: Tensor):
+        # Transitional glue until the schedule runs layer cores directly. Unpack only the
+        # fields used by each wrapper's forward or attention stage.
         inputs = node.chunk_state.aux_inputs
         for item_type, item_layer in pre_layers:
             with _get_inner_quant_context(item_layer):
@@ -389,6 +394,7 @@ def build_hybrid_stack_callables(layers, configs):
     def mlp(node: ScheduleNode, hidden_states: Tensor):
         if terminal_type is layer_utils.MLPLayerConfig:
             with _get_inner_quant_context(terminal_layer):
+                # Use the wrapper's MLP stage until the schedule owns its residual add.
                 return terminal_layer._forward_mlp(
                     hidden_states, padding_mask=node.chunk_state.aux_inputs.padding_mask
                 )
