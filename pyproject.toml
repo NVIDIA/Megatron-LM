@@ -119,7 +119,7 @@ dev = [
     "megatron-energon[av_decode]~=7.0",
     "av",
     "Pillow>=13.0.0",
-    "flashinfer-python>=0.7.6,<0.8.0",
+    "flashinfer-python>=0.7.7,<0.8.0",
     "flash-attn-4[cu13]==4.0.0b34",
     "nvidia-cudnn-frontend[cutedsl]==1.35.0",
     # Optional Liger backends; its Triton dependency only ships Linux wheels.
@@ -148,25 +148,25 @@ inference = [
     "pyzmq",
     "quart",
     # The DSA kernels (flashinfer.sdsa, flashinfer.token_sparse) need >=0.7.5.post1; the floor matches the
-    # 0.7.6 pin below so every platform resolves a single flashinfer-python version.
-    "flashinfer-python>=0.7.6,<0.8.0",
+    # 0.7.7 pin below so every platform resolves a single flashinfer-python version.
+    "flashinfer-python>=0.7.7,<0.8.0",
     # flashinfer-jit-cache ships pre-compiled CUTLASS MoE kernels and must match
     # flashinfer-python exactly; bump both together. The wheels are CUDA-major
     # specific and only published on flashinfer.ai (cu130 to match the dev image).
     # The pin must also satisfy the dev group's flashinfer-python range.
-    "flashinfer-python==0.7.6; sys_platform == 'linux'",
-    "flashinfer-jit-cache==0.7.6; sys_platform == 'linux'",
+    "flashinfer-python==0.7.7; sys_platform == 'linux'",
+    "flashinfer-jit-cache==0.7.7; sys_platform == 'linux'",
     # flashinfer-jit-cache is split into per-arch packages that also live only on
     # flashinfer.ai. uv only applies [tool.uv.sources] to direct dependencies, so
     # each one is listed here (same pin) and routed to the flashinfer index below.
-    "flashinfer-jit-cache-sm80==0.7.6; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm89==0.7.6; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm90a==0.7.6; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm100a==0.7.6; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm103a==0.7.6; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm110a==0.7.6; sys_platform == 'linux' and platform_machine == 'aarch64'",
-    "flashinfer-jit-cache-sm120f==0.7.6; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm121a==0.7.6; sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "flashinfer-jit-cache-sm80==0.7.7; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm89==0.7.7; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm90a==0.7.7; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm100a==0.7.7; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm103a==0.7.7; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm110a==0.7.7; sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "flashinfer-jit-cache-sm120f==0.7.7; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm121a==0.7.7; sys_platform == 'linux' and platform_machine == 'aarch64'",
     "tilelang>=0.1.12; sys_platform == 'linux'",
 ]
 
@@ -199,6 +199,24 @@ ssm = [
     "mamba-ssm",
     "causal-conv1d~=1.5",
     "flash-linear-attention==0.5.1",
+]
+
+# Runtime dependencies used by standalone Bridge recipes; install alongside bridge and MCore extras.
+bridge-training = [
+    "comet-ml>=3.50.0",
+    "diffusers>=0.36.0",
+    "flash-linear-attention==0.6.0",
+    # Keep this pin in lockstep with flashinfer-python in inference.
+    "flashinfer-cubin==0.7.6; sys_platform == 'linux'",
+    "hydra-core>=1.3.4,<1.4",
+    "librosa",
+    "mistral-common>=1.10.0",
+    "mlflow>=3.16.0",
+    "open-clip-torch>=3.2.0",
+    "opencv-python-headless>=4.7.0.72",
+    "peft>=0.20.0,<=0.21.0",
+    "qwen-vl-utils",
+    "timm",
 ]
 
 [dependency-groups]
@@ -245,6 +263,8 @@ no_pypi_wheels = ["flash_mla", "emerging_optimizers"]
 
 [tool.uv]
 managed = true
+# Bridge recipes and MCore SSM kernels use different FLA versions.
+conflicts = [[{ extra = "ssm" }, { extra = "bridge-training" }]]
 default-groups = ["linting", "build", "test"]
 # CUTLASS 4.8 moved CuTe APIs used by older Quack releases.
 constraint-dependencies = ["quack-kernels>=0.6.5", "virtualenv>=21.14.9"]
@@ -311,16 +331,16 @@ requires-dist = ["torch", "packaging", "ninja"]
 # Keep this in sync with the flashinfer-jit-cache pin in the inference extra.
 [[tool.uv.dependency-metadata]]
 name = "flashinfer-jit-cache"
-version = "0.7.6+cu130"
+version = "0.7.7+cu130"
 requires-dist = [
-    "flashinfer-jit-cache-sm80==0.7.6",
-    "flashinfer-jit-cache-sm89==0.7.6",
-    "flashinfer-jit-cache-sm90a==0.7.6",
-    "flashinfer-jit-cache-sm100a==0.7.6",
-    "flashinfer-jit-cache-sm103a==0.7.6",
-    "flashinfer-jit-cache-sm110a==0.7.6; platform_machine == 'aarch64'",
-    "flashinfer-jit-cache-sm120f==0.7.6",
-    "flashinfer-jit-cache-sm121a==0.7.6; platform_machine == 'aarch64'",
+    "flashinfer-jit-cache-sm80==0.7.7",
+    "flashinfer-jit-cache-sm89==0.7.7",
+    "flashinfer-jit-cache-sm90a==0.7.7",
+    "flashinfer-jit-cache-sm100a==0.7.7",
+    "flashinfer-jit-cache-sm103a==0.7.7",
+    "flashinfer-jit-cache-sm110a==0.7.7; platform_machine == 'aarch64'",
+    "flashinfer-jit-cache-sm120f==0.7.7",
+    "flashinfer-jit-cache-sm121a==0.7.7; platform_machine == 'aarch64'",
 ]
 
 [tool.uv.sources]
@@ -335,6 +355,7 @@ fast-hadamard-transform = { git = "https://github.com/Dao-AILab/fast-hadamard-tr
 mamba-ssm = { git = "https://github.com/state-spaces/mamba.git", rev = "0048fbf2e7b2f214dcbe703ea3dec2b9647595e1" }
 nemo-lens = { git = "https://github.com/NVIDIA-NeMo/Lens.git", rev = "b85578fc2b736a1804705e537001b5f45e9c715d" }
 torch-memory-saver = { git = "https://github.com/fzyzcjy/torch_memory_saver.git", rev = "9bc9a442e6d108c7b7903def199896a005143aaf" }
+flashinfer-cubin = { index = "flashinfer" }
 flashinfer-jit-cache = { index = "flashinfer-cu130" }
 flashinfer-jit-cache-sm80 = { index = "flashinfer-cu130" }
 flashinfer-jit-cache-sm89 = { index = "flashinfer-cu130" }
@@ -344,6 +365,11 @@ flashinfer-jit-cache-sm103a = { index = "flashinfer-cu130" }
 flashinfer-jit-cache-sm110a = { index = "flashinfer-cu130" }
 flashinfer-jit-cache-sm120f = { index = "flashinfer-cu130" }
 flashinfer-jit-cache-sm121a = { index = "flashinfer-cu130" }
+
+[[tool.uv.index]]
+name = "flashinfer"
+url = "https://flashinfer.ai/whl/"
+explicit = true
 
 [[tool.uv.index]]
 name = "flashinfer-cu130"
