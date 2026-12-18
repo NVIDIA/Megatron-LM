@@ -302,7 +302,7 @@ class ContextTests(unittest.TestCase):
                 "comet-ml>=3.50.0",
                 "diffusers>=0.36.0",
                 "flash-linear-attention==0.6.0",
-                "flashinfer-cubin==0.7.6; sys_platform == 'linux'",
+                "flashinfer-cubin==0.7.7; sys_platform == 'linux'",
                 "hydra-core>=1.3.4,<1.4",
                 "librosa",
                 "mistral-common>=1.10.0",
@@ -330,14 +330,59 @@ class ContextTests(unittest.TestCase):
             self.assertEqual(baseline_conflicts, conflicts)
         baseline_runtime = baseline["project"]["optional-dependencies"].pop("bridge-training", None)
         if baseline_runtime is not None:
-            self.assertEqual(baseline_runtime, runtime)
+            self.assertEqual(
+                [
+                    (
+                        "flashinfer-cubin==0.7.7; sys_platform == 'linux'"
+                        if requirement == "flashinfer-cubin==0.7.6; sys_platform == 'linux'"
+                        else requirement
+                    )
+                    for requirement in baseline_runtime
+                ],
+                runtime,
+            )
         baseline_source = baseline["tool"]["uv"]["sources"].pop("flashinfer-cubin", None)
         if baseline_source is not None:
             self.assertEqual(baseline_source, {"index": "flashinfer"})
         if flashinfer_index in baseline["tool"]["uv"]["index"]:
             baseline["tool"]["uv"]["index"].remove(flashinfer_index)
+        locked_metadata = [
+            {
+                "name": "mamba-ssm",
+                "version": "2.3.2.post1",
+                "requires-dist": [
+                    "apache-tvm-ffi",
+                    "einops",
+                    "ninja",
+                    "packaging",
+                    "quack-kernels",
+                    "setuptools",
+                    "tilelang",
+                    "torch; sys_platform == 'never'",
+                    "transformers",
+                    "triton; sys_platform == 'never'",
+                ],
+            },
+            {"name": "torch-memory-saver", "version": "0.0.10b1", "requires-dist": []},
+        ]
+        for metadata in locked_metadata:
+            self.assertIn(metadata, root_project["tool"]["uv"]["dependency-metadata"])
+            root_project["tool"]["uv"]["dependency-metadata"].remove(metadata)
+            if metadata in baseline["tool"]["uv"]["dependency-metadata"]:
+                baseline["tool"]["uv"]["dependency-metadata"].remove(metadata)
         self.assertEqual(root_project, baseline)
         lock = tomllib.loads((ROOT / "uv.lock").read_text())
+        for metadata in locked_metadata:
+            package = next(p for p in lock["package"] if p["name"] == metadata["name"])
+            self.assertEqual(metadata["version"], package["version"])
+            self.assertEqual(
+                metadata["requires-dist"],
+                [
+                    dependency["name"]
+                    + (f"; {dependency['marker']}" if "marker" in dependency else "")
+                    for dependency in package.get("dependencies", [])
+                ],
+            )
         locked_root = next(
             package for package in lock["package"] if package["name"] == "megatron-core"
         )
