@@ -158,7 +158,8 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_config() -> PretrainConfigConta
 def deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config() -> PretrainConfigContainer:
     """Return the scalable DeepSeek-V4-Flash MXFP8 recipe for 64 GB200 GPUs (TP1, PP4, VPP4, EP16).
 
-    Selective recompute without activation offload. Expert capacity, paged stash, CUDA graphs and
+    Recompute the MLA up-projection and the whole MoE block to fit the expert MLP backward on
+    64 GB200 GPUs without activation offload. Expert capacity, paged stash, CUDA graphs and
     forced load balancing stay off to keep natural-routing training semantics.
 
     Besides the module's launch environment, Bridge also exports CUDA_DEVICE_MAX_CONNECTIONS=32,
@@ -177,7 +178,7 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config() -> PretrainCon
     transformer.moe_flex_dispatcher_num_sms = 32
     transformer.moe_mlp_glu_interleave_size = 32
     transformer.use_transformer_engine_op_fuser = True
-    transformer.recompute_modules = ["mhc", "mla_up_proj"]
+    transformer.recompute_modules = ["mla_up_proj", "moe"]
     transformer.fine_grained_activation_offloading = False
     transformer.offload_modules = None
     transformer.fine_grained_offloading_max_inflight_offloads = None

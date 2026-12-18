@@ -235,5 +235,13 @@ def test_shorter_runs_keep_the_bridge_decay_horizon(name, world_size, launch_siz
     assert cfg.scheduler.lr_decay_iters == (1_000_000 if fixed else 100)
 
 
+def test_mxfp8_library_recomputes_whole_moe_block(launch_size):
+    launch_size(64)
+    cfg = gb200_recipes.deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config()
+    cfg.finalize()
+    assert cfg.model.transformer.recompute_granularity == "selective"
+    assert cfg.model.transformer.recompute_modules == ["mla_up_proj", "moe"]
+
+
 def test_module_exports_its_recipes():
     assert sorted(gb200_recipes.__all__) == sorted(NAMES)
