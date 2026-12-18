@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,6 +14,8 @@
 # limitations under the License.
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/cce825743d2c6f0ae46ea9cf3dce1811d90e4d6d/tests/unit_tests/models/ernie/test_ernie55_mappings.py
+# Source license: Apache-2.0.
+# Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/tests/unit_tests/models/ernie/test_ernie55_mappings.py
 # Source license: Apache-2.0.
 
 """CPU tests of the ERNIE 5.5 Hugging Face <-> Megatron weight mappings (``ernie55_mappings``).
@@ -40,6 +43,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 import zlib
 from pathlib import Path
@@ -56,6 +60,7 @@ from megatron.bridge.models.ernie.ernie55_mappings import (  # noqa: E402
     Ernie55HFLayout,
     Ernie55WeightConversionMixin,
     check_ernie55_checkpoint_keys,
+    dequantize_ernie55_fp8,
     ernie55_hf_param_dtypes,
     ernie55_mapping_registry,
     ernie55_param_mappings,
@@ -1658,6 +1663,177 @@ class TestImportChecks:
                 assert torch.equal(exported[name], source.to(_BF16).float()), name
                 rounded += 1
         assert rounded > 0
+
+
+# ---------------------------------------------------------------------------------------------
+# FP8 block-scaled checkpoints (the released ERNIE-5.5-Flash-Base)
+# ---------------------------------------------------------------------------------------------
+
+
+def _blocks(shape: tuple[int, int], block: tuple[int, int]):
+    """Every (row slice, column slice, block index) of a matrix in ``block``-sized (edge: partial) blocks."""
+    for i, r0 in enumerate(range(0, shape[0], block[0])):
+        for j, c0 in enumerate(range(0, shape[1], block[1])):
+            yield slice(r0, r0 + block[0]), slice(c0, c0 + block[1]), (i, j)
+
+
+def _quantize_fp8(weight: torch.Tensor, block: tuple[int, int], *, ue8m0: bool = True):
+    """Block-quantize ``weight`` to E4M3 the way the released checkpoint is stored (power-of-two scales)."""
+    w = weight.double()
+    limit = torch.finfo(torch.float8_e4m3fn).max
+    grid = (-(-w.shape[0] // block[0]), -(-w.shape[1] // block[1]))
+    scale = torch.empty(grid, dtype=torch.float32)
+    quantized = torch.empty(w.shape, dtype=torch.float8_e4m3fn)
+    for rows, cols, index in _blocks(tuple(w.shape), block):
+        amax = w[rows, cols].abs().max().clamp(min=1e-30) / limit
+        value = torch.exp2(torch.ceil(torch.log2(amax))) if ue8m0 else amax
+        scale[index] = value.float()
+        scaled = (w[rows, cols] / scale[index].double()).clamp(-limit, limit)
+        quantized[rows, cols] = scaled.to(torch.float8_e4m3fn)
+    return quantized, scale
+
+
+def _dequantize_reference(
+    quantized: torch.Tensor, scale: torch.Tensor, block: tuple[int, int], dtype
+) -> torch.Tensor:
+    """The definition, one block at a time: ``weight[block] * scale_inv[block index]``."""
+    out = torch.empty(quantized.shape, dtype=torch.float32)
+    for rows, cols, index in _blocks(tuple(quantized.shape), block):
+        out[rows, cols] = quantized[rows, cols].float() * scale[index]
+    return out.to(dtype)
+
+
+class TestFP8Checkpoint:
+    @pytest.mark.parametrize(
+        ("shape", "block"),
+        [
+            ((256, 384), (128, 128)),
+            ((300, 200), (128, 64)),
+            ((576, 4096), (128, 128)),
+            ((5, 7), (16, 8)),
+        ],
+    )
+    @pytest.mark.parametrize("ue8m0", [True, False])
+    def test_dequant_matches_the_blockwise_definition(self, shape, block, ue8m0):
+        weight = (
+            torch.randn(
+                shape, generator=torch.Generator().manual_seed(sum(shape)), dtype=torch.float64
+            )
+            * 3
+        )
+        quantized, scale = _quantize_fp8(weight, block, ue8m0=ue8m0)
+        expected = _dequantize_reference(quantized, scale, block, torch.bfloat16)
+        actual = dequantize_ernie55_fp8(quantized, scale, name="w", block=block)
+        assert actual.dtype == torch.bfloat16 and torch.equal(actual, expected)
+        # Power-of-two scales make the bf16 result exact (E4M3 has 4 significant bits).
+        if ue8m0:
+            assert torch.equal(
+                actual.float(), _dequantize_reference(quantized, scale, block, torch.float32)
+            )
+        # The scale is applied per block: perturb one scale and only its block moves.
+        bumped = scale.clone()
+        bumped[-1, -1] *= 2
+        moved = dequantize_ernie55_fp8(quantized, bumped, name="w", block=block) != actual
+        rows, cols = (shape[0] - 1) // block[0] * block[0], (shape[1] - 1) // block[1] * block[1]
+        assert not moved[:rows].any() and not moved[:, :cols].any()
+
+    def test_dequant_rejects_mismatched_scales_and_dtypes(self):
+        quantized, scale = _quantize_fp8(torch.randn(300, 200, dtype=torch.float64), (128, 128))
+        with pytest.raises(
+            ValueError,
+            match=r"is \(3, 2\), but a 300 x 200 weight in 128 x 64 blocks needs \(3, 4\)",
+        ):
+            dequantize_ernie55_fp8(quantized, scale, name="w", block=(128, 64))
+        with pytest.raises(ValueError, match="needs"):
+            dequantize_ernie55_fp8(quantized, scale.T, name="w")
+        with pytest.raises(TypeError, match="not torch.float8_e4m3fn"):
+            dequantize_ernie55_fp8(quantized.float(), scale, name="w")
+
+
+_PUBLIC_HF_DIR = os.environ.get("ERNIE55_PUBLIC_HF_DIR")
+
+
+@pytest.mark.skipif(
+    not _PUBLIC_HF_DIR, reason="set ERNIE55_PUBLIC_HF_DIR to a dir with the release's config/index"
+)
+class TestPublicCheckpointIndex:
+    """The released ERNIE-5.5-Flash-Base index against the registry (no tensor data needed).
+
+    ``ERNIE55_PUBLIC_HF_DIR`` holds its ``config.json`` and ``model.safetensors.index.json``, and optionally
+    safetensors headers saved as ``header_*.json`` (the JSON header of a shard) for the dtype/shape checks.
+    """
+
+    @staticmethod
+    def _load():
+        root = Path(_PUBLIC_HF_DIR)
+        config = json.loads((root / "config.json").read_text())
+        keys = list(json.loads((root / "model.safetensors.index.json").read_text())["weight_map"])
+        headers = {}
+        for path in sorted(root.glob("header_*.json")):
+            headers.update(
+                {k: v for k, v in json.loads(path.read_text()).items() if k != "__metadata__"}
+            )
+        return config, keys, headers
+
+    def test_every_index_tensor_is_read_exactly_once(self):
+        config, keys, _ = self._load()
+        check_ernie55_checkpoint_keys(config, keys)
+        layout = Ernie55HFLayout.from_hf_config(config)
+        # Routed experts have two alternative Megatron layouts (grouped ``linear_fc1.weight<e>`` and sequential
+        # ``local_experts.<e>``); a model has one of them, so each layout must read the same names once.
+        readers: dict[str, int] = {}
+        sequential: dict[str, int] = {}
+        for mapping in ernie55_param_mappings(layout):
+            names = (
+                [mapping.hf_param]
+                if isinstance(mapping.hf_param, str)
+                else list(mapping.hf_param.values())
+            )
+            counts = sequential if ".local_experts." in mapping.megatron_param else readers
+            for name in names:
+                for hf_name in (
+                    [name.replace("*", str(e)) for e in range(layout.num_experts)]
+                    if "*" in name
+                    else [name]
+                ):
+                    counts[hf_name] = counts.get(hf_name, 0) + 1
+        assert sequential and set(sequential.values()) == {1}
+        assert set(sequential) == {
+            name for name in readers if ".experts." in name and ".shared_experts." not in name
+        }
+        twice = {name for name, count in readers.items() if count != 1}
+        # kv_b_proj feeds the D layer's k_b_proj and v_b_proj: two mappings read it.
+        assert all(name.endswith("kv_b_proj.weight") for name in twice), sorted(twice)[:5]
+        assert all(readers[name] == 2 for name in twice)
+        copies = mappings.ernie55_mtp_body_copy_keys(config)
+        scales = {name for name in keys if name.endswith("_scale_inv")}
+        assert {name[: -len("_scale_inv")] for name in scales} <= set(keys)
+        assert set(keys) == set(readers) | (copies & set(keys)) | scales
+
+    def test_headers_have_the_registry_dtypes_and_fp8_block_scales(self):
+        config, keys, headers = self._load()
+        if not headers:
+            pytest.skip("no header_*.json in ERNIE55_PUBLIC_HF_DIR")
+        dtypes = ernie55_hf_param_dtypes(config)
+        block = mappings.ernie55_fp8_block_size(config)
+        assert block is not None
+        checked = 0
+        for name, info in headers.items():
+            if name.endswith("_scale_inv"):
+                weight = headers[name[: -len("_scale_inv")]]
+                assert weight["dtype"] == "F8_E4M3" and info["dtype"] == "F32", name
+                rows, cols = weight["shape"]
+                assert info["shape"] == [-(-rows // block), -(-cols // block)], name
+                continue
+            if name not in dtypes:  # an MTP body copy
+                continue
+            checked += 1
+            if info["dtype"] == "F8_E4M3":
+                assert name + "_scale_inv" in headers, name
+            else:
+                torch_dtype = {"BF16": torch.bfloat16, "F32": torch.float32}[info["dtype"]]
+                mappings._check_hf_dtype(name, torch.empty(0, dtype=torch_dtype), dtypes[name])
+        assert checked > 1000
 
 
 # ---------------------------------------------------------------------------------------------

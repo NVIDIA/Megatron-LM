@@ -13,6 +13,7 @@ from megatron.core.transformer.experimental_attention_variant import dsa as dsa_
 from megatron.core.transformer.experimental_attention_variant import (
     dsa_cudnn_kernels,
     dsa_fused_safety,
+    dsa_kernels,
     dsa_layout,
     dsa_masking,
 )
@@ -1994,11 +1995,15 @@ def test_cudnn_fused_hooks_reject_non_relu_scoring(hook):
             )
 
 
-def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatch):
+@pytest.mark.parametrize("reuse_selection", [False, True], ids=["score", "replay"])
+def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatch, reuse_selection):
+    """Score once and preserve loss-slot alignment, including when replaying saved scores."""
+
     class Config:
         kv_lora_rank = 512
+        dsa_kernel_backend = "cudnn"
 
-    seen = {}
+    seen = {"scans": 0}
 
     def fake_indexer_topk(
         q_bshd,
@@ -2022,6 +2027,7 @@ def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatc
         packed_cp_size=1,
         varlen_is_plain_causal=False,
     ):
+        seen["scans"] += 1
         seen["return_scores"] = return_scores
         seen["return_topk_scores"] = return_topk_scores
         seen["varlen_starts"] = varlen_starts
@@ -2046,6 +2052,8 @@ def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatc
 
     def fake_sparse_loss_and_grads(**kwargs):
         seen["loss_topk"] = kwargs["topk_indices_cmp"].detach().clone()
+        seen["loss_lengths"] = kwargs["topk_length_cmp"].detach().clone()
+        seen["loss_scores"] = kwargs["indexer_score_payload"].detach().clone()
         seen["tp_group"] = kwargs["tp_group"]
         q_grad = torch.ones_like(kwargs["q_idx_bshd"]).permute(1, 0, 2, 3).contiguous()
         k_grad = torch.full_like(kwargs["k_idx_bsd"], 2.0).permute(1, 0, 2).contiguous()
@@ -2067,7 +2075,7 @@ def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatc
         tp = object()
 
     pg_collection = FakeProcessGroupCollection()
-    topk_indices, topk_length, indexer_loss = dsa_cudnn_kernels.run_fused_qk_topk_with_loss(
+    common = dict(
         config=Config(),
         q=q,
         k=k,
@@ -2076,6 +2084,19 @@ def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatc
         starts=torch.tensor([0, 0], dtype=torch.int32),
         ends=torch.tensor([1, 2], dtype=torch.int32),
         block_size=128,
+        varlen_is_plain_causal=True,
+    )
+    cached = None
+    if reuse_selection:
+        with torch.no_grad():
+            attention_ids, lengths, loss_ids, scores = dsa_kernels.run_fused_qk_topk(
+                **common, return_selected_scores=True
+            )
+        cached = (loss_ids, lengths, scores)
+
+    topk_indices, topk_length, indexer_loss = dsa_kernels.run_fused_qk_topk_with_loss(
+        **common,
+        cached_topk=cached,
         query=torch.zeros((2, 1, 1, Config.kv_lora_rank), dtype=torch.bfloat16),
         key=torch.zeros((3, 1, 1, Config.kv_lora_rank), dtype=torch.bfloat16),
         softmax_scale=1.0,
@@ -2085,9 +2106,12 @@ def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatc
         use_relu=True,
         use_local_indexer_varlen=False,
         single_packed_thd_sequence=False,
-        varlen_is_plain_causal=True,
     )
 
+    assert seen["scans"] == 1
+    if reuse_selection:
+        torch.testing.assert_close(attention_ids, topk_indices)
+        torch.testing.assert_close(lengths, topk_length)
     torch.testing.assert_close(topk_indices, torch.tensor([[[0, 1], [2, -1]]], dtype=torch.int32))
     torch.testing.assert_close(topk_length, torch.tensor([[2, 1]], dtype=torch.int32))
     assert indexer_loss.item() == 4.0
@@ -2107,11 +2131,53 @@ def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatc
         seen["loss_topk"], torch.tensor([[[1, 0], [2, -1]]], dtype=torch.int32)
     )
 
+    torch.testing.assert_close(seen["loss_lengths"], topk_length)
+    torch.testing.assert_close(
+        seen["loss_scores"], torch.tensor([[[3.0, 1.0], [2.0, torch.finfo(torch.float32).min]]])
+    )
+
     indexer_loss.backward()
 
     torch.testing.assert_close(q.grad, torch.ones_like(q))
     torch.testing.assert_close(k.grad, torch.full_like(k, 2.0))
     torch.testing.assert_close(weights.grad, torch.full_like(weights, 3.0))
+
+
+@pytest.mark.parametrize("invalid", ["shape", "ids", "lengths", "scores", "device"])
+def test_cudnn_split_topk_rejects_incompatible_selection(monkeypatch, invalid):
+    """Reject a different shape, dtype or device before passing storage to cuDNN."""
+    monkeypatch.setattr(dsa_cudnn_kernels, "_ensure_dsa_namespace", lambda: None)
+    ids = torch.tensor([[[1, 0], [2, -1]]], dtype=torch.int32)
+    lengths = torch.tensor([[2, 1]], dtype=torch.int32)
+    scores = torch.ones_like(ids, dtype=torch.float32)
+    if invalid == "shape":
+        scores = scores[..., :1]
+    elif invalid == "ids":
+        ids = ids.long()
+    elif invalid == "lengths":
+        lengths = lengths.float()
+    elif invalid == "scores":
+        scores = scores.bfloat16()
+    elif invalid == "device":
+        scores = scores.to("meta")
+
+    with pytest.raises(ValueError, match="Stored indexer selection"):
+        dsa_cudnn_kernels.run_fused_qk_topk_with_loss(
+            q=torch.zeros(2, 1, 1, 1),
+            k=torch.zeros(3, 1, 1),
+            weights=torch.zeros(2, 1, 1),
+            index_topk=2,
+            starts=torch.tensor([0, 0], dtype=torch.int32),
+            ends=torch.tensor([2, 3], dtype=torch.int32),
+            block_size=128,
+            query=torch.zeros(2, 1, 1, 512),
+            key=torch.zeros(3, 1, 1, 512),
+            softmax_scale=1.0,
+            loss_coeff=0.01,
+            pg_collection=SimpleNamespace(tp=None),
+            config=SimpleNamespace(kv_lora_rank=512),
+            cached_topk=(ids, lengths, scores),
+        )
 
 
 def test_cudnn_split_topk_with_loss_declines_unsupported_flashmla_value_dim(monkeypatch):

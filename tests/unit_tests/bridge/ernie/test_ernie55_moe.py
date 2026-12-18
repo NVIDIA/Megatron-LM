@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,6 +14,8 @@
 # limitations under the License.
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/cce825743d2c6f0ae46ea9cf3dce1811d90e4d6d/tests/unit_tests/models/ernie/test_ernie55_moe.py
+# Source license: Apache-2.0.
+# Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/tests/unit_tests/models/ernie/test_ernie55_moe.py
 # Source license: Apache-2.0.
 
 """CPU tests of the ERNIE 5.5 MoE stack against an independent fp64 re-derivation of its math.
@@ -56,6 +59,7 @@ from megatron.bridge.models.ernie.modeling_ernie55 import (
     ernie55_hybrid_stack_spec,
     validate_ernie55_moe_config,
 )
+from megatron.bridge.models.ernie.modeling_ernie55.norm import Ernie55RMSNorm
 from megatron.bridge.models.ernie.modeling_ernie55.stack_spec import _copy_spec_tree
 from megatron.core import parallel_state
 from megatron.core.distributed.finalize_model_grads import (
@@ -667,6 +671,50 @@ def test_tokens_are_counted_only_under_grad(pg_collection):
     assert int(router.local_tokens_per_expert.sum()) == TOPK * (SEQ * BATCH - 3)
 
 
+def test_bf16_bias_counts_round_each_unpadded_microbatch(pg_collection):
+    """Only the ERNIE router opts into BF16 counts, leaving the checkpoint bias in FP32."""
+    config = _config(num_moe_experts=4, moe_router_topk=2, moe_router_bias_bf16_counts=True)
+    router = _router(config, pg_collection)
+    assert (
+        TopKRouter(config, pg_collection=pg_collection).local_tokens_per_expert.dtype == torch.int64
+    )
+    assert router.local_tokens_per_expert.dtype == torch.bfloat16
+    assert "local_tokens_per_expert" not in router.state_dict()
+    assert router.expert_bias.dtype == torch.float32
+
+    scores = torch.full((515, 4), 0.1)
+    scores[:, 0] = 1.0
+    scores[:513, 1] = 1.0
+    scores[513:, 2] = 1.0
+    padding = torch.zeros(515, dtype=torch.bool)
+    padding[-1] = True
+    with torch.no_grad():
+        router.routing(scores, padding_mask=padding)
+    router.eval().routing(scores, padding_mask=padding)
+    assert not router.local_tokens_per_expert.any()
+    router.train()
+    for _ in range(3):
+        router.routing(scores, padding_mask=padding)
+    # Each microbatch routes [514, 513, 1, 0]. Rounding 514 three times
+    # produces 1536, whereas converting the total 1542 once gives 1544.
+    expected = torch.tensor([1536, 1536, 3, 0], dtype=torch.bfloat16)
+    assert torch.equal(router.local_tokens_per_expert, expected)
+
+    _update_router_expert_bias([router], config, tp_dp_cp_group=pg_collection.tp_dp_cp)
+    step = torch.tensor(RATE, dtype=torch.bfloat16).float()
+    torch.testing.assert_close(
+        router.expert_bias, torch.tensor([-1.0, -1.0, 1.0, 1.0]) * step, rtol=0, atol=0
+    )
+    reset_model_temporary_tensors(config, [router])
+    assert not router.local_tokens_per_expert.any()
+
+
+@pytest.mark.parametrize("overrides", [{"bf16": False}, {"moe_router_enable_expert_bias": False}])
+def test_bf16_bias_counts_require_bf16_and_expert_bias(overrides):
+    with pytest.raises(ValueError, match="moe_router_bias_bf16_counts"):
+        _config(moe_router_bias_bf16_counts=True, **overrides)
+
+
 def test_full_recompute_counts_each_token_once(pg_collection):
     """Reentrant checkpointing runs the forward without grad and replays it with grad: one count per token."""
     router = _router(_config(), pg_collection, seed=19)
@@ -978,9 +1026,14 @@ def test_moe_layer_matches_oracle(pg_collection, activation):
 
 
 @pytest.mark.parametrize("use_norm", [False, True])
-def test_latent_moe_matches_oracle(pg_collection, latent_moe_without_te, use_norm):
+@pytest.mark.parametrize("reference_norm", [False, True])
+def test_latent_moe_matches_oracle(pg_collection, latent_moe_without_te, use_norm, reference_norm):
     """Latent MoE: fp32 projections cast to the activation dtype, experts at latent width, optional norm."""
-    config = _config(moe_latent_size=LATENT, moe_use_norm_before_up_proj=use_norm)
+    config = _config(
+        moe_latent_size=LATENT,
+        moe_use_norm_before_up_proj=use_norm,
+        ernie_reference_rmsnorm=reference_norm,
+    )
     moe = _moe(config, pg_collection, seed=37)
     for name, shape in (
         ("fc1_latent_proj", (LATENT, HIDDEN)),
@@ -993,6 +1046,9 @@ def test_latent_moe_matches_oracle(pg_collection, latent_moe_without_te, use_nor
             projection.weight, "keep_in_fp32", False
         ) and is_managed_by_layer_wise_optimizer(projection.weight)
     assert hasattr(moe, "fc2_norm") is use_norm
+    if use_norm:
+        assert isinstance(moe.fc2_norm, Ernie55RMSNorm) is reference_norm
+        assert set(moe.fc2_norm.state_dict()) == {"weight"}
     assert moe.experts.local_experts[0].linear_fc1.weight.shape == (2 * MOE_FFN, LATENT)
     _check_moe_against_oracle(moe, config, seed=14)
 

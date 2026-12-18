@@ -3275,7 +3275,13 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         )
 
     def _model_grad_shard(self, model_param: torch.nn.Parameter) -> torch.Tensor:
-        """This rank's shard of ``model_param.main_grad``, as read by the conversion."""
+        """Return the local, reduced gradient for this optimizer shard."""
+        owner_grad = getattr(model_param, "_dense_owner_grad", None)
+        if owner_grad is not None:
+            grad = owner_grad.local_gradient
+            if grad is None:
+                raise RuntimeError("Missing owner gradient for a local optimizer shard")
+            return grad
         span = self._get_model_param_range_map(model_param)["param"]
         return model_param.main_grad.view(-1)[span.start : span.end]
 
@@ -3287,12 +3293,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             for model_group, shard_main_group in zip(model_groups, shard_main_groups):
                 for model_param, shard_main_param in zip(model_group, shard_main_group):
 
-                    param_range_map = self._get_model_param_range_map(model_param)
-                    param_range = param_range_map["param"]
-                    assert param_range.size == shard_main_param.nelement()
-
-                    model_grad = model_param.main_grad
-                    shard_model_grad = model_grad.view(-1)[param_range.start : param_range.end]
+                    shard_model_grad = self._model_grad_shard(model_param)
+                    assert shard_model_grad.numel() == shard_main_param.numel()
                     if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
                         # Pytorch requires a param and its' grad to be the same dtype, but we want
                         # their types to be different in precision-aware optimizer. So we use

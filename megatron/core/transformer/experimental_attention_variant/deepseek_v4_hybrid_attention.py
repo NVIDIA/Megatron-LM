@@ -15,7 +15,10 @@ from megatron.core.dist_checkpointing.mapping import (
     ShardedTensor,
     ShardedTensorFactory,
 )
+from megatron.core.enums import Fp4Recipe, Fp8Recipe
 from megatron.core.extensions.transformer_engine import HAVE_TE
+from megatron.core.fp4_utils import get_fp4_align_size
+from megatron.core.fp8_utils import get_fp8_align_size
 from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
 from megatron.core.models.common.embeddings import (
     RotaryEmbedding,
@@ -61,6 +64,73 @@ def _initialize_grouped_output_projection(
 
 def _skip_initialization(weight: torch.Tensor) -> None:
     """Leave the weight uninitialized when ``perform_initialization`` is disabled."""
+
+
+def _kv_projection_alignment(projection: torch.nn.Module) -> int:
+    """Resolve the actual KV linear's quantization, including TE per-module overrides."""
+    if not HAVE_TE:
+        return 1
+    from megatron.core.extensions.transformer_engine import (
+        FP8GlobalStateManager,
+        _get_fp8_autocast_recipe_for_quant_params,
+    )
+
+    override = _get_fp8_autocast_recipe_for_quant_params(
+        getattr(projection, "te_quant_params", None), projection.training
+    )
+    if override is not None:
+        if override.fp4_quantization_recipe is not None:
+            return get_fp4_align_size(override.fp4_quantization_recipe)
+        if override.fp8_quantization_recipe is not None:
+            return get_fp8_align_size(override.fp8_quantization_recipe)
+        return 1
+    if not FP8GlobalStateManager.is_fp8_enabled():
+        return 1
+    recipe = FP8GlobalStateManager.get_fp8_recipe()
+    if recipe.nvfp4():
+        return get_fp4_align_size(Fp4Recipe.nvfp4)
+    return get_fp8_align_size(Fp8Recipe.mxfp8 if recipe.mxfp8() else Fp8Recipe.tensorwise)
+
+
+def _project_zigzag_kv(
+    projection: torch.nn.Module, halo: torch.Tensor, local: torch.Tensor
+) -> torch.Tensor:
+    """Project packed THD rows, excluding any GEMM padding from normalization and RoPE."""
+    # The scheduler aligns local rows, but each rank receives a different halo length.
+    # Concatenate only once. The slice's backward supplies zero cotangents for padding.
+    rows = halo.shape[0] + local.shape[0]
+    padding = -rows % _kv_projection_alignment(projection)
+    parts = [halo, local]
+    if padding:
+        parts.append(local.new_zeros((padding, local.shape[-1])))
+    kv, _ = projection(torch.cat(parts, dim=0))
+    return kv[:rows] if padding else kv
+
+
+def _thd_physical_cu_seqlens(packed_seq_params) -> torch.Tensor:
+    """Padded THD cumulative lengths when present, else the real ones (the CP row domain)."""
+    if packed_seq_params.cu_seqlens_q_padded is not None:
+        return packed_seq_params.cu_seqlens_q_padded
+    return packed_seq_params.cu_seqlens_q
+
+
+def _uses_dsv4_zigzag_cp(config, packed_seq_params) -> bool:
+    """Whether a THD CP microbatch takes the zigzag DSv4 path; reject mismatched metadata.
+
+    The contiguous partition is the default. The zigzag partition needs the
+    ``dsv4_cp_zigzag`` opt-in, and an opted-in config must receive zigzag rows.
+    """
+    mode = packed_seq_params.cp_partition_mode
+    opted_in = bool(getattr(config, "dsv4_cp_zigzag", False))
+    if mode == "contiguous" and not opted_in:
+        return False
+    if mode == "zigzag" and opted_in:
+        return True
+    raise ValueError(
+        "DSv4 THD CP requires a contiguous CP partition, or a zigzag partition with "
+        f"dsv4_cp_zigzag=True; got cp_partition_mode={mode!r} with "
+        f"dsv4_cp_zigzag={opted_in}."
+    )
 
 
 class _GroupedOutputProjectionContext(Protocol):
@@ -571,12 +641,25 @@ class DSv4HybridAttention(Attention):
         if cp_size > 1 and qkv_format != 'thd':
             raise ValueError("DSv4 Hybrid with CP requires qkv_format='thd'.")
         use_thd_cp = cp_size > 1 and qkv_format == 'thd'
-        if use_thd_cp and packed_seq_params.cp_partition_mode != "contiguous":
-            raise ValueError("DSv4 THD CP requires a contiguous CP partition.")
+        use_zigzag_cp = use_thd_cp and _uses_dsv4_zigzag_cp(self.config, packed_seq_params)
         self.pg_collection.cp = cp_group
 
         boundary_hidden = None
-        if use_thd_cp:
+        zigzag_cp_layout = None
+        if use_zigzag_cp:
+            # Rows are MCore's per-sequence zigzag chunks r and 2*CP-1-r. The layout is
+            # built once per microbatch and shared with CSA and the other layers.
+            zigzag_cp_layout = cp_utils.get_dsv4_zigzag_cp_layout(
+                packed_seq_params,
+                _thd_physical_cu_seqlens(packed_seq_params),
+                cp_group,
+                hidden_states.shape[0],
+                self._dsv4_compress_ratio,
+                self.config.csa_window_size,
+                self.config,
+            )
+            boundary_hidden = zigzag_cp_layout.exchange(hidden_states, cp_group)
+        elif use_thd_cp:
             boundary_hidden = cp_utils.exchange_cp_boundary_hidden(
                 hidden_states,
                 self._dsv4_compress_ratio,
@@ -589,6 +672,9 @@ class DSv4HybridAttention(Attention):
         # =====================
         # Get the query, key and value tensors based on the type of attention -
         # self or cross attn.
+        # Pass the zigzag layout only when it is used, so overrides of
+        # get_query_key_value_tensors keep working on the contiguous path.
+        zigzag_kwargs = {} if zigzag_cp_layout is None else {"zigzag_cp_layout": zigzag_cp_layout}
         qkv = self.get_query_key_value_tensors(
             hidden_states,
             key_value_states,
@@ -596,6 +682,7 @@ class DSv4HybridAttention(Attention):
             packed_seq_params,
             inference_context=inference_context,
             boundary_hidden=boundary_hidden,
+            **zigzag_kwargs,
         )
         if use_thd_cp:
             query, key, value, q_compressed, kv_compressed, boundary_kv = qkv
@@ -885,9 +972,13 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
         *,
         inference_params=None,
         boundary_hidden=None,
+        zigzag_cp_layout=None,
     ):
         """
         Derives `query`, `key` and `value` tensors from `hidden_states`.
+
+        ``zigzag_cp_layout`` supplies explicit RoPE positions for zigzag THD CP.
+        ``boundary_hidden`` holds the left halos in document and segment order.
 
         Returns:
             Tuple of ``(query, key, value, q_compressed, kv_compressed)``. The THD CP
@@ -1006,13 +1097,18 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             q = _q_rms_norm(q, self.config.layernorm_epsilon)
 
             boundary_rows = 0
-            if boundary_kv_compressed is not None:
-                boundary_rows = boundary_kv_compressed.shape[0]
-                kv_projection_input = torch.cat([boundary_kv_compressed, kv_compressed], dim=0)
+            if boundary_kv_compressed is None:
+                kv, _ = self.linear_kv_proj(kv_compressed)
             else:
-                kv_projection_input = kv_compressed
-
-            kv, _ = self.linear_kv_proj(kv_projection_input)
+                boundary_rows = boundary_kv_compressed.shape[0]
+                if zigzag_cp_layout is not None:
+                    kv = _project_zigzag_kv(
+                        self.linear_kv_proj, boundary_kv_compressed, kv_compressed
+                    )
+                else:
+                    kv, _ = self.linear_kv_proj(
+                        torch.cat((boundary_kv_compressed, kv_compressed), dim=0)
+                    )
             kv = self.kv_layernorm(kv)
             boundary_kv = None
 
@@ -1022,7 +1118,31 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
 
             cp_size = cp_group.size()
             if self.config.apply_rope_fusion:
-                if cp_size > 1 and packed_seq:
+                if cp_size > 1 and packed_seq and zigzag_cp_layout is not None:
+                    # Each document contributes two segments with its own RoPE origin.
+                    query = cp_utils.apply_thd_cp_local_rope_fused(
+                        q,
+                        rotary_pos_cos,
+                        rotary_pos_sin,
+                        self.config.qk_head_dim,
+                        self.config.qk_pos_emb_head_dim,
+                        cu_seqlens_q,
+                        None,
+                        position_ids=zigzag_cp_layout.q_position_ids,
+                    )
+                    kv = cp_utils.apply_thd_cp_local_rope_fused(
+                        kv.unsqueeze(-2),
+                        rotary_pos_cos,
+                        rotary_pos_sin,
+                        self.config.qk_head_dim,
+                        self.config.qk_pos_emb_head_dim,
+                        cu_seqlens_q,
+                        None,
+                        position_ids=zigzag_cp_layout.kv_position_ids,
+                    )
+                    boundary_kv = kv[:boundary_rows]
+                    kv = kv[boundary_rows:]
+                elif cp_size > 1 and packed_seq:
                     cp_rank = cp_group.rank()
                     # Rank r owns global rows [r * local_rows, (r + 1) * local_rows).
                     global_start = cp_rank * q.shape[0]
@@ -1076,7 +1196,31 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
                 key = kv
                 value = kv
             else:
-                if packed_seq and cp_size > 1:
+                if packed_seq and cp_size > 1 and zigzag_cp_layout is not None:
+                    query = cp_utils.apply_thd_cp_local_rope_unfused(
+                        q,
+                        rotary_pos_emb,
+                        self.config.qk_head_dim,
+                        self.config.qk_pos_emb_head_dim,
+                        cu_seqlens_q,
+                        None,
+                        self.config,
+                        position_ids=zigzag_cp_layout.q_position_ids,
+                    )
+                    kv = cp_utils.apply_thd_cp_local_rope_unfused(
+                        kv.unsqueeze(-2),
+                        rotary_pos_emb,
+                        self.config.qk_head_dim,
+                        self.config.qk_pos_emb_head_dim,
+                        cu_seqlens_kv,
+                        None,
+                        self.config,
+                        position_ids=zigzag_cp_layout.kv_position_ids,
+                    )
+                    boundary_kv = kv[:boundary_rows]
+                    kv = kv[boundary_rows:]
+                    key = value = kv
+                elif packed_seq and cp_size > 1:
                     global_start = cp_group.rank() * q.shape[0]
                     query = cp_utils.apply_thd_cp_local_rope_unfused(
                         q,

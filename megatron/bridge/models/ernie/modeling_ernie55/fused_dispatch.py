@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,6 +14,8 @@
 # limitations under the License.
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/cce825743d2c6f0ae46ea9cf3dce1811d90e4d6d/src/megatron/bridge/models/ernie/modeling_ernie55/fused_dispatch.py
+# Source license: Apache-2.0.
+# Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/src/megatron/bridge/models/ernie/modeling_ernie55/fused_dispatch.py
 # Source license: Apache-2.0.
 
 """Dispatch of the ERNIE 5.5 fused Triton kernels (``ernie_fused_ops``).
@@ -60,6 +63,19 @@ The reference's column-sliced remote top-k rewrites the Python top-k loop of its
 D-layer core. Bridge's D layers have no such loop: Megatron-Core's cuDNN DSA plans select their top-k, and at
 context_parallel_size > 1 the ``PACKED_THD_GENERAL`` plan already scores only each document's causal columns.
 
+The fused fp32 hyper-connection kernels (:mod:`~megatron.bridge.models.ernie.modeling_ernie55.fused_mhc`) have their
+own flag, ``ernie_fused_mhc`` (default ``False``), which the hyper-connection modules read from their config
+(:class:`~megatron.bridge.models.ernie.modeling_ernie55.hyper_connection.Ernie55HyperConnectionModule`); they
+count and log their launches here as well.
+
+Bridge's own kernel for the routed experts' SiTU-GLU times the routing probability
+(:mod:`~megatron.bridge.models.ernie.modeling_ernie55.fused_situ_prob`) has the flag ``ernie_fused_situ_prob``
+(default ``False``, which needs ``ernie_fused_ops``). With it the routed experts are
+:class:`~megatron.bridge.models.ernie.modeling_ernie55.moe.Ernie55GroupedMLP`, which calls
+:func:`fused_situ_glu_prob` for exactly the calls whose SiTU-GLU the ``situ_glu`` dispatcher would hand to the
+SiTU-GLU kernel and whose probabilities are fp32, one per row (:func:`situ_glu_prob_unfit_reason`); every other
+call keeps the unfused path.
+
 Proof of use: every fused launch counts in :data:`FUSED_OP_CALLS` under ``"<op>@<site>"``, and the first launch at
 each site logs one INFO line on global rank 0.
 """
@@ -70,13 +86,14 @@ import collections
 import functools
 import importlib
 import logging
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import torch
 from torch import Tensor
 
-from megatron.bridge.models.ernie.modeling_ernie55 import fused_ops
+from megatron.bridge.models.ernie.modeling_ernie55 import fused_ops, fused_situ_prob
 from megatron.core.utils import log_single_rank
 
 logger = logging.getLogger(__name__)
@@ -84,20 +101,30 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "CP_UTILS_MODULE",
     "FUSED_OP_CALLS",
+    "ROUTED_EXPERTS_SITE",
     "SITU_GLU_SITES",
     "ernie55_fused_ops_enabled",
     "fused_kernels_support",
     "fused_multimax",
     "fused_situ_glu",
+    "fused_situ_glu_prob",
     "fused_thd_cp_local_rope",
     "install_ernie55_fused_ops",
+    "log_once",
+    "record_fused_launch",
+    "situ_glu_prob_unfit_reason",
     "thd_cp_rope_layout_fits",
     "triton_available",
 ]
 
 FUSED_OP_CALLS: collections.Counter[str] = collections.Counter()
 """Fused forward launches per ``"<op>@<site>"``: ``situ_glu@<Megatron-Core module>`` (see :data:`SITU_GLU_SITES`),
-``multimax@output_layer``, and ``thd_cp_local_rope@forward`` / ``thd_cp_local_rope@inverse``."""
+``multimax@output_layer``, ``thd_cp_local_rope@forward`` / ``thd_cp_local_rope@inverse``, with ``ernie_fused_mhc``
+``mhc_mappings@hyper_connection``, ``mhc_aggregate@hyper_connection`` and ``mhc_post_bda@hyper_connection``, and with
+``ernie_fused_situ_prob`` ``situ_glu_prob@routed_experts`` (:data:`ROUTED_EXPERTS_SITE`)."""
+
+ROUTED_EXPERTS_SITE = "routed_experts"
+"""Call-site label of the fused SiTU-GLU x probability kernel in the routed experts."""
 
 SITU_GLU_SITES = (
     "megatron.core.transformer.mlp",
@@ -196,12 +223,47 @@ def thd_cp_rope_layout_fits(x: Tensor, rotary_pos_emb: Tensor, nope_dim: int, po
     )
 
 
-def _log_once(key: str, message: str, *args: object, level: int = logging.INFO) -> None:
-    """Log ``message`` once per process and ``key``, on global rank 0."""
+def _log_once(
+    key: str, message: str, *args: object, level: int = logging.INFO, all_ranks: bool = False
+) -> None:
+    """Log ``message`` once per process and ``key``: on global rank 0, or on every rank with ``all_ranks``."""
     if key in _STATE.logged:
         return
     _STATE.logged.add(key)
-    log_single_rank(logger, level, message, *args)
+    if all_ranks:
+        logger.log(level, message, *args)
+    else:
+        log_single_rank(logger, level, message, *args)
+
+
+def log_once(
+    key: str, message: str, *args: object, level: int = logging.INFO, all_ranks: bool = False
+) -> None:
+    """Log ``message`` (``%``-formatted with ``args``) once per process and ``key``.
+
+    By default only global rank 0 logs. ``all_ranks=True`` logs on every rank that reaches the call, for
+    per-rank conditions (such as a fused-kernel fallback on a pipeline stage rank 0 does not hold) that rank 0
+    cannot report.
+
+    Args:
+        key: Deduplication key.
+        message: Log message.
+        *args: Arguments of ``message``.
+        level: Logging level.
+        all_ranks: Log on every rank instead of global rank 0 only.
+    """
+    _log_once(key, message, *args, level=level, all_ranks=all_ranks)
+
+
+def record_fused_launch(op: str, site: str, tensor: Tensor) -> None:
+    """Count a fused launch in :data:`FUSED_OP_CALLS` under ``"<op>@<site>"`` and log the first one at the site.
+
+    Args:
+        op: Operation name.
+        site: Call-site label.
+        tensor: The launch's main input (its shape and dtype are logged).
+    """
+    _record(op, site, tensor)
 
 
 def _record(op: str, site: str, tensor: Tensor) -> None:
@@ -260,20 +322,107 @@ def fused_thd_cp_local_rope(
     nope_dim: int,
     pos_dim: int,
     cu_seqlens_padded: Tensor,
-    global_start: int,
+    global_start: int | None,
     inverse: bool = False,
+    position_ids: Tensor | None = None,
 ) -> Tensor:
     """Count, log and run the Triton THD-CP local RoPE (:func:`fused_ops.fused_thd_cp_local_rope`).
 
-    Arguments are those of ``cp_utils.apply_thd_cp_local_rope_unfused`` without the config.
+    Arguments are those of ``cp_utils.apply_thd_cp_local_rope_unfused`` without the config: exactly one of
+    ``global_start`` (the contiguous partition) and ``position_ids`` (explicit per-row positions, the zigzag
+    partition of ``dsv4_cp_zigzag``).
 
     Returns:
         A new tensor with the shape and dtype of ``x``.
     """
     _record("thd_cp_local_rope", "inverse" if inverse else "forward", x)
+    # The contiguous partition's call is unchanged; only the zigzag partition adds the per-row positions.
+    row_kwargs = {} if position_ids is None else {"position_ids": position_ids}
     return fused_ops.fused_thd_cp_local_rope(
-        x, rotary_pos_emb, nope_dim, pos_dim, cu_seqlens_padded, global_start, inverse
+        x, rotary_pos_emb, nope_dim, pos_dim, cu_seqlens_padded, global_start, inverse, **row_kwargs
     )
+
+
+def fused_situ_glu_prob(
+    x: Tensor,
+    probs: Tensor,
+    gate_scale: float,
+    linear_scale: float | None = None,
+    *,
+    site: str = ROUTED_EXPERTS_SITE,
+) -> Tensor:
+    """Count, log and run the fused SiTU-GLU x probability kernel (:func:`fused_situ_prob.fused_situ_glu_prob`).
+
+    Args:
+        x: Contiguous CUDA fc1 output ``[..., 2 * n]``: the gate half, then the up half.
+        probs: Contiguous fp32 probabilities on the device of ``x``, one per row of ``x``.
+        gate_scale: ``activation_func_tanh_clamp_scale`` (the reference's ``beta``).
+        linear_scale: ``activation_func_tanh_clamp_scale_linear`` (``linear_beta``); ``None`` for a linear up half.
+        site: Call-site label for :data:`FUSED_OP_CALLS`.
+
+    Returns:
+        ``[..., n]`` in the dtype of ``x``: ``(situ_glu(x) * probs).to(x.dtype)``.
+    """
+    _record("situ_glu_prob", site, x)
+    return fused_situ_prob.fused_situ_glu_prob(x, probs, gate_scale, linear_scale)
+
+
+def _situ_glu_kernel_unfit_reason(
+    x: Tensor, gate_scale: float, linear_scale: float | None, linear_offset: float
+) -> str | None:
+    """Why the ``situ_glu`` dispatchers keep Megatron-Core's ``situ_glu`` for this call; ``None`` runs the kernel.
+
+    The reasons name no shapes, so that one log line per reason stays one line.
+    """
+    if (gate_scale, linear_scale) not in _STATE.situ_glu_scales:
+        return f"no model built with ernie_fused_ops=True has the SiTU-GLU scales {(gate_scale, linear_scale)}"
+    if linear_offset != 0.0:
+        return "glu_linear_offset is not 0"
+    if x.ndim < 1 or x.shape[-1] % 2:
+        return "the input has no even last dimension"
+    if not x.is_contiguous():
+        return "the input is not contiguous"
+    if not fused_kernels_support(x):
+        return "the input is not a CUDA bf16, fp16 or fp32 tensor, or Triton does not import"
+    return None
+
+
+def situ_glu_prob_unfit_reason(
+    x: Tensor,
+    probs: Tensor,
+    gate_scale: float,
+    linear_scale: float | None = None,
+    linear_offset: float = 0.0,
+) -> str | None:
+    """Why :func:`fused_situ_glu_prob` cannot replace ``(situ_glu(x) * probs).to(x.dtype)``; ``None`` if it can.
+
+    The fused kernel computes SiTU-GLU with the arithmetic of Bridge's SiTU-GLU kernel, so it takes exactly the calls
+    for which the ``situ_glu`` dispatchers would run that kernel (the model's scales recorded with
+    ``ernie_fused_ops=True``, no linear offset, a contiguous CUDA input, Triton), with fp32 probabilities on the same
+    device, contiguous and one per row of ``x``. Megatron-Core's routed experts pass ``[rows, 1]``.
+
+    Args:
+        x: The fc1 output ``[..., 2 * n]``.
+        probs: The routing probabilities of its rows.
+        gate_scale: ``activation_func_tanh_clamp_scale``.
+        linear_scale: ``activation_func_tanh_clamp_scale_linear``.
+        linear_offset: ``glu_linear_offset``.
+
+    Returns:
+        ``None`` if the fused kernel applies, else the reason, for logging.
+    """
+    reason = _situ_glu_kernel_unfit_reason(x, gate_scale, linear_scale, linear_offset)
+    if reason is not None:
+        return reason
+    if probs.dtype != torch.float32:
+        return f"the probabilities are {str(probs.dtype).removeprefix('torch.')}, not float32"
+    if probs.device != x.device:
+        return "the probabilities are not on the input's device"
+    if not probs.is_contiguous():
+        return "the probabilities are not contiguous"
+    if probs.numel() != math.prod(x.shape[:-1]):
+        return "the probabilities do not hold one value per row of the input"
+    return None
 
 
 def _situ_glu_dispatcher(eager: Callable[..., Tensor], site: str) -> Callable[..., Tensor]:
@@ -282,14 +431,7 @@ def _situ_glu_dispatcher(eager: Callable[..., Tensor], site: str) -> Callable[..
     def situ_glu(
         x: Tensor, gate_scale: float, linear_scale: float | None = None, linear_offset: float = 0.0
     ) -> Tensor:
-        if (
-            (gate_scale, linear_scale) in _STATE.situ_glu_scales
-            and linear_offset == 0.0
-            and x.ndim >= 1
-            and x.shape[-1] % 2 == 0
-            and x.is_contiguous()
-            and fused_kernels_support(x)
-        ):
+        if _situ_glu_kernel_unfit_reason(x, gate_scale, linear_scale, linear_offset) is None:
             return fused_situ_glu(x, gate_scale, linear_scale, site=site)
         return eager(x, gate_scale, linear_scale, linear_offset)
 
@@ -300,7 +442,12 @@ def _situ_glu_dispatcher(eager: Callable[..., Tensor], site: str) -> Callable[..
 
 
 def _thd_cp_local_rope_dispatcher(unfused: Callable[..., Tensor]) -> Callable[..., Tensor]:
-    """Wrap ``cp_utils.apply_thd_cp_local_rope_unfused``: the Triton kernel for ERNIE configs, else ``unfused``."""
+    """Wrap ``cp_utils.apply_thd_cp_local_rope_unfused``: the Triton kernel for ERNIE configs, else ``unfused``.
+
+    The wrapper keeps Megatron-Core's signature, including the ``position_ids`` keyword (explicit per-row positions
+    instead of ``global_start``) that the zigzag partition of the H layers (``dsv4_cp_zigzag``) passes; it reaches
+    ``unfused`` only when given, so a Megatron-Core build without it keeps its own call.
+    """
 
     def apply_thd_cp_local_rope_unfused(
         x: Tensor,
@@ -308,9 +455,10 @@ def _thd_cp_local_rope_dispatcher(unfused: Callable[..., Tensor]) -> Callable[..
         nope_dim: int,
         pos_dim: int,
         cu_seqlens_padded: Tensor,
-        global_start: int,
+        global_start: int | None,
         config: object,
         inverse: bool = False,
+        position_ids: Tensor | None = None,
     ) -> Tensor:
         if (
             ernie55_fused_ops_enabled(config)
@@ -319,10 +467,26 @@ def _thd_cp_local_rope_dispatcher(unfused: Callable[..., Tensor]) -> Callable[..
             and fused_kernels_support(x)
         ):
             return fused_thd_cp_local_rope(
-                x, rotary_pos_emb, nope_dim, pos_dim, cu_seqlens_padded, global_start, inverse
+                x,
+                rotary_pos_emb,
+                nope_dim,
+                pos_dim,
+                cu_seqlens_padded,
+                global_start,
+                inverse,
+                position_ids,
             )
+        row_kwargs = {} if position_ids is None else {"position_ids": position_ids}
         return unfused(
-            x, rotary_pos_emb, nope_dim, pos_dim, cu_seqlens_padded, global_start, config, inverse
+            x,
+            rotary_pos_emb,
+            nope_dim,
+            pos_dim,
+            cu_seqlens_padded,
+            global_start,
+            config,
+            inverse,
+            **row_kwargs,
         )
 
     apply_thd_cp_local_rope_unfused.__doc__ = "ERNIE 5.5 dispatcher around Megatron-Core's apply_thd_cp_local_rope_unfused (see fused_dispatch)."

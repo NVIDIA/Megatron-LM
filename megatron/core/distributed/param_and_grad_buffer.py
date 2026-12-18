@@ -1,4 +1,4 @@
-# Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import fnmatch
 import functools
@@ -1097,6 +1097,7 @@ class _ParamAndGradBuffer:
         nccl_ub: bool,
         pg_collection: Optional[ProcessGroupCollection] = None,
         param_layout: Optional['PerBufferParamLayout'] = None,
+        owner_sharded_grads: bool = False,
     ):
 
         if pg_collection is None:
@@ -1268,6 +1269,9 @@ class _ParamAndGradBuffer:
             # If nccl_ub is False, the allocation context is nullcontext.
             mem_alloc_context = nullcontext
 
+        if owner_sharded_grads and (uses_shared_param_grad_buffer or grad_dtype != torch.float32):
+            raise ValueError("Owner-sharded dense buffers require separate FP32 gradient storage")
+
         if uses_shared_param_grad_buffer:
             # MXFP8 parameter all-gather and gradient reduce-scatter share this storage.
             # Offload-capable layouts reject this case above.
@@ -1298,6 +1302,10 @@ class _ParamAndGradBuffer:
                 )
 
             def allocate_grad_buffer() -> None:
+                if owner_sharded_grads:
+                    # Preserve optimizer layout and checkpoint offsets without allocating HBM.
+                    self.grad_data = torch.empty(self.numel, dtype=self.grad_dtype, device="meta")
+                    return
                 self.grad_data = torch.zeros(
                     self.numel,
                     dtype=self.grad_dtype,

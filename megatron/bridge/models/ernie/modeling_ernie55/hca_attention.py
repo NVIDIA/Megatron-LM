@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,6 +14,8 @@
 # limitations under the License.
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/cce825743d2c6f0ae46ea9cf3dce1811d90e4d6d/src/megatron/bridge/models/ernie/modeling_ernie55/hca_attention.py
+# Source license: Apache-2.0.
+# Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/src/megatron/bridge/models/ernie/modeling_ernie55/hca_attention.py
 # Source license: Apache-2.0.
 
 """ERNIE 5.5 H layer (``compress_ratio == 128``) on Megatron-Core's DSv4 hybrid attention.
@@ -73,7 +76,9 @@ reference implementation:
 At context_parallel_size > 1 the rows' RoPE (q, kv and the inverse on the output) goes through
 Megatron-Core's ``cp_utils.apply_thd_cp_local_rope_unfused``; with ``ernie_fused_ops`` it runs the
 reference implementation's Triton kernel on CUDA
-(:mod:`~megatron.bridge.models.ernie.modeling_ernie55.fused_dispatch`).
+(:mod:`~megatron.bridge.models.ernie.modeling_ernie55.fused_dispatch`). In the contiguous partition a rank's rows
+are one interval of global positions; in Megatron-Core's opt-in zigzag partition (``dsv4_cp_zigzag``) they are two
+chunks, and Megatron-Core passes their positions explicitly (``position_ids``), which both paths honour.
 
 Expected numerical differences from the reference implementation (rounding only):
 
@@ -101,6 +106,9 @@ from torch import Tensor
 
 from megatron.bridge.models.ernie.modeling_ernie55.context_parallel import (
     validate_ernie55_context_parallel_config,
+)
+from megatron.bridge.models.ernie.modeling_ernie55.cuda_graph import (
+    validate_ernie55_cuda_graph_config,
 )
 from megatron.bridge.models.ernie.modeling_ernie55.latent_mqa_attention import (
     Ernie55LatentMQASelfAttention,
@@ -151,20 +159,28 @@ def validate_ernie55_hca_config(config: TransformerConfig) -> None:
     """Raise ``ValueError`` if ``config`` is outside the supported ERNIE 5.5 H-layer envelope.
 
     Supported: Megatron-Core's DSv4 hybrid attention variant with TP = 1, BF16 (no FP8/FP4, no
-    Kitchen quantization), no CUDA graphs and no delayed weight gradients, RMSNorm q/kv/compressor
-    norms, no linear biases, a q latent (``q_lora_rank``, the gate input), a positive
-    ``ernie_vha_rank``, RoPE on every positional channel (``rotary_percent == 1``) and
-    ``dsa_kernel_backend`` ``"cudnn"`` (with a fused ``attention_backend``) or ``"none"``.
+    Kitchen quantization), no delayed weight gradients, RMSNorm q/kv/compressor norms, no linear
+    biases, a q latent (``q_lora_rank``, the gate input), a positive ``ernie_vha_rank``, RoPE on
+    every positional channel (``rotary_percent == 1``) and ``dsa_kernel_backend`` ``"cudnn"`` (with
+    a fused ``attention_backend``) or ``"none"``.
+
+    CUDA graphs: per-layer Transformer Engine graphs of the H layers' mHC wrappers
+    (``cuda_graph_impl="transformer_engine"``, ``cuda_graph_modules=["attn"]``) within the envelope of
+    :func:`~megatron.bridge.models.ernie.modeling_ernie55.cuda_graph.validate_ernie55_cuda_graph_config`;
+    no other CUDA graphs.
 
     Context parallelism (CP > 1) is Megatron-Core's: DSv4 runs it in the contiguous partition on
     packed THD input (it exchanges the CP-boundary rows the window and the compressor need and
-    gathers the compressed keys). The ERNIE additions are per row (VHA, gate) or per layer (plain
+    gathers the compressed keys), or, with Megatron-Core's opt-in ``dsv4_cp_zigzag`` and
+    ``cp_partition_mode="zigzag"``, in the per-sequence zigzag partition (two chunks per rank, two boundary halos).
+    The ERNIE additions are per row (VHA, gate) or per layer (plain
     RoPE or YaRN, see :meth:`Ernie55HCASelfAttention._use_plain_rope`). The CP envelope is shared with the D
     layer
     (:func:`~megatron.bridge.models.ernie.modeling_ernie55.context_parallel.validate_ernie55_context_parallel_config`):
     a Megatron-Core build with the CP partition converter (dev; main is not validated and raises)
     and static CP. Megatron-Core's DSv4 CP path builds its compressor layout with CuTe DSL
-    kernels, so H layers at CP > 1 run on GPUs only.
+    kernels, so H layers at CP > 1 run on GPUs only. The zigzag partition keeps the eager compressor:
+    ``ernie_hca_fused_compressor`` is not validated with it and is rejected.
 
     Args:
         config: Stack-level or per-layer transformer config.
@@ -193,10 +209,16 @@ def validate_ernie55_hca_config(config: TransformerConfig) -> None:
         config.quant_recipe is None and not config.use_kitchen and not config.use_kitchen_attention,
         "quant_recipe and Kitchen quantization are not supported.",
     )
+    validate_ernie55_cuda_graph_config(config, layer="H")
     require(
-        getattr(config, "cuda_graph_impl", "none") in (None, "none")
-        and not getattr(config, "enable_cuda_graph", False),
-        "CUDA graphs are not supported.",
+        not (
+            config.context_parallel_size > 1
+            and getattr(config, "dsv4_cp_zigzag", False)
+            and getattr(config, "ernie_hca_fused_compressor", False)
+        ),
+        "ernie_hca_fused_compressor is not validated with the zigzag context-parallel partition (dsv4_cp_zigzag=True) "
+        "yet (its kernels have not been checked on the rank's two-chunk compressor layout). Keep the eager compressor "
+        "(ernie_hca_fused_compressor=False) or use cp_partition_mode='contiguous'.",
     )
     require(not config.delay_wgrad_compute, "delay_wgrad_compute is not supported.")
     require(not config.add_bias_linear, "add_bias_linear must be False.")
@@ -291,7 +313,8 @@ class Ernie55HCACoreAttention(CompressedSparseAttention):
     * ``attn_sink`` seeding: the all-zero sink is drawn from ``N(0, 0.1)`` at construction when
       ``perform_initialization`` is set (never in ``forward``).
     * ``forward`` returns ``vha_postmix(core_output)``, computed out of place
-      (``ernie_vha_bf16_mix`` selects the bf16 or the fp32 contract).
+      (``ernie_vha_bf16_mix`` selects the bf16 or the fp32 contract; ``ernie_vha_batched_mix`` applies the bf16
+      mix as one batched GEMM over the tokens, without the layout copies of ``torch.matmul``).
 
     The constructor forwards every argument to ``CompressedSparseAttention`` unchanged. Megatron-Core's
     ``Attention.__init__`` first builds a throwaway core without ``compress_ratio`` (a window-only layer) before
@@ -312,6 +335,7 @@ class Ernie55HCACoreAttention(CompressedSparseAttention):
                 f"ERNIE 5.5 H layers need a positive integer ernie_vha_rank, got {vha_rank!r}."
             )
         self.vha_bf16_mix = bool(getattr(config, "ernie_vha_bf16_mix", True))
+        self.vha_batched_mix = bool(getattr(config, "ernie_vha_batched_mix", False))
 
         device = _param_device(config)
         num_heads = config.num_attention_heads
@@ -343,6 +367,7 @@ class Ernie55HCACoreAttention(CompressedSparseAttention):
             u=self.vha_postmix_u,
             v=self.vha_postmix_v,
             bf16_mix=self.vha_bf16_mix,
+            batched_mix=self.vha_batched_mix,
         )
         return mixed.reshape(output.shape)
 
@@ -460,9 +485,9 @@ class Ernie55HCASelfAttention(DSv4HybridSelfAttention):
         embedding is rebound to one ``RotaryEmbedding(qk_pos_emb_head_dim,
         rotary_base=csa_compress_rotary_base, cp_group=<the layer's CP group>)``, so the forward,
         the compressor and the core's inverse RoPE all read the same plain table. The context-parallel
-        path reads the same holders: it applies the table at the rows' global contiguous positions
-        (``cp_utils.apply_thd_cp_local_rope_*``), the compressor rotates its blocks with its own
-        ``rotary_pos_emb`` and the core's inverse RoPE (``_OutputInverseRope``) reads the core's.
+        path reads the same holders: it applies the table at the rows' positions, one contiguous interval or, under
+        ``dsv4_cp_zigzag``, the two zigzag chunks (``cp_utils.apply_thd_cp_local_rope_*``), the compressor rotates its
+        blocks with its own ``rotary_pos_emb`` and the core's inverse RoPE (``_OutputInverseRope``) reads the core's.
 
         Afterwards no rotary embedding other than the plain one may be reachable from the layer, as a
         registered submodule or as a plain attribute (also inside a list, tuple, dict or partial), so a

@@ -19,6 +19,13 @@ if TYPE_CHECKING:
 _SHARED_EXPERT_BF16_WARNING_EMITTED = False
 
 
+def _address_table(tensors) -> torch.Tensor:
+    """CuTe MoK's main-grad storage table: per-expert base addresses, int64 [E_local] on device."""
+    return torch.tensor(
+        [t.data_ptr() for t in tensors], dtype=torch.int64, device=tensors[0].device
+    )
+
+
 def prepare_shared_expert_config(config: TransformerConfig) -> TransformerConfig:
     """Construct MOK shared experts as native BF16 MCore modules.
 
