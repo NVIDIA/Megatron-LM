@@ -713,6 +713,41 @@ def test_fused_forward_rejects_different_precision_before_te_calls(
     assert state.enabled is True and module._with_fused_impl is True
 
 
+def test_fused_forward_markers_through_checkpoint_and_precision_switch(monkeypatch):
+    """Keep the first marker on the original forward and re-read precision on each step."""
+    from torch.utils.checkpoint import checkpoint
+
+    monkeypatch.setattr(te_extension, "_TE_SEQUENTIAL_SUPPORTS_FIRST_MICROBATCH", True)
+    module, state = _make_precision_fused_forward_module(monkeypatch)
+    linears = (module.linear_fc1, module.linear_fc2)
+    for linear in linears:
+        linear.config = module.config
+        linear.disable_parameter_transpose_cache = False
+        linear.is_first_microbatch = False
+    bf16 = te_extension.TEQuantizationParams(
+        training_recipe=te_extension.TEQuantizationRecipe(), evaluation_recipe=None
+    )
+    for override in (None, bf16, None):
+        for linear in linears:
+            linear.te_quant_params = override
+        module.set_is_first_microbatch()
+        state.calls.clear()
+        inputs = [torch.randn(2, 4, requires_grad=True) for _ in range(2)]
+        outputs = [
+            checkpoint(
+                module._fused_forward, x, torch.tensor([1, 1]), torch.ones(2), use_reentrant=True
+            )
+            for x in inputs
+        ]
+        for x, output in zip(inputs, outputs):
+            output.sum().backward()
+            torch.testing.assert_close(x.grad, torch.ones_like(x))
+        assert [call.grad_enabled for call in state.calls] == [False, False, True, True]
+        assert [call.enabled for call in state.calls] == [override is None] * 4
+        assert [call.first for call in state.calls] == [True, False, False, False]
+        assert state.enabled and state.builds == 1
+
+
 def test_fused_forward_rereads_precision_for_train_eval_and_recompute(monkeypatch):
     module, state = _make_precision_fused_forward_module(monkeypatch)
     args = (torch.zeros(2, 4), torch.tensor([1, 1]), torch.ones(2))
