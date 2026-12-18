@@ -38,6 +38,7 @@ from megatron.bridge.models.exaone.exaone45.exaone45_collate import (
     _normalize_exaone45_example,
     exaone45_collate_fn,
 )
+from megatron.bridge.models.exaone.exaone45.modeling.utils import reorganize_inputs
 
 _SPECIAL_TOKENS = [
     "<|system|>",
@@ -229,6 +230,57 @@ def test_exaone45_collate_caps_image_resolution_but_not_video_resolution(process
     assert int((batch["input_ids"][1] == processor.video_token_id).sum()) == 16
     assert _supervised_ids(batch, 0) == _ids(processor, "A cat.<|endofturn|>\n")
     assert _supervised_ids(batch, 1) == _ids(processor, "A cat.<|endofturn|>\n")
+
+
+@pytest.mark.parametrize("video_first", [False, True], ids=["image_first", "video_first"])
+def test_exaone45_mixed_batch_with_a_multi_patch_video_reorganizes_in_token_order(
+    processor, video_first
+):
+    video_row = {
+        "conversation": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "video", "video": np.zeros((4, 112, 112, 3), dtype=np.uint8)},
+                    {"type": "text", "text": "Describe"},
+                ],
+            },
+            {"role": "assistant", "content": "A cat."},
+        ]
+    }
+    examples = [_image_row(_image(112), "A cat."), video_row]
+    if video_first:
+        examples.reverse()
+
+    batch = exaone45_collate_fn(examples, processor)
+
+    visual_inputs = batch["visual_inputs"]
+    # Four frames make two temporal patches, which EXAONE 4.5's processor writes as one span.
+    assert visual_inputs.video_grid_thw.tolist() == [[2, 8, 8]]
+    video_tokens = batch["input_ids"] == processor.video_token_id
+    positions = torch.nonzero(video_tokens[0 if video_first else 1]).flatten().tolist()
+    assert positions == list(range(positions[0], positions[0] + 32))
+
+    vision_values, vision_grid_thw, vision_mask = reorganize_inputs(
+        input_ids=batch["input_ids"],
+        pixel_values=visual_inputs.pixel_values,
+        pixel_values_videos=visual_inputs.pixel_values_videos,
+        image_grid_thw=visual_inputs.image_grid_thw,
+        video_grid_thw=visual_inputs.video_grid_thw,
+        image_token_id=processor.image_token_id,
+        video_token_id=processor.video_token_id,
+    )
+
+    media = [
+        (visual_inputs.pixel_values, [1, 8, 8]),
+        (visual_inputs.pixel_values_videos, [2, 8, 8]),
+    ]
+    if video_first:
+        media.reverse()
+    assert vision_grid_thw.tolist() == [thw for _, thw in media]
+    assert torch.equal(vision_values, torch.cat([values for values, _ in media]))
+    assert torch.equal(vision_mask, (batch["input_ids"] == processor.image_token_id) | video_tokens)
+    assert int(vision_mask.sum()) * 4 == vision_values.shape[0]
 
 
 @pytest.mark.parametrize(
