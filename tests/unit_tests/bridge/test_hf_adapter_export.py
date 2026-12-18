@@ -69,7 +69,8 @@ def test_muse_glimmer_fused_lora_rejects_unsupported_projection_split(monkeypatc
         bridge._merge_lora_adapter_weights(models, base, [adapter])
 
 
-def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config):
+@pytest.mark.parametrize("layout", ["matching", "extra_saved_layer", "missing_saved_layer"])
+def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config, layout):
     """The checkpoint export recovers both factors; merged export applies alpha/r * B @ A."""
     from safetensors.torch import load_file
     from transformers import LlamaConfig, LlamaForCausalLM
@@ -102,8 +103,12 @@ def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config):
         bridge = AutoBridge.from_hf_pretrained(tmp_path / "base")
         config = bridge.get_model_config()
         config.transformer.hetereogenous_dist_checkpoint = True
+        # At PP=2 each stage can match its local layer zero, producing two global adapters.
+        local_target = "decoder.layers.0.self_attention.linear_proj"
         config.peft = LoRAConfig(
-            dim=4, alpha=8, target_modules=["decoder.layers.0.self_attention.linear_proj"]
+            dim=4,
+            alpha=8,
+            target_modules=["linear_proj" if layout == "extra_saved_layer" else local_target],
         )
         models = bridge.get_model(config, wrap_with_ddp=False)
         apply_lora(
@@ -128,8 +133,21 @@ def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config):
             ),
             str(checkpoint),
         )
+        config.peft.target_modules = [
+            "linear_proj" if layout == "missing_saved_layer" else local_target
+        ]
         run_config.model = config
         run_config.to_yaml(str(checkpoint / "run_config.yaml"))
+        if layout != "matching":
+            error = (
+                "absent from the reconstructed model"
+                if layout == "extra_saved_layer"
+                else "Missing checkpoint weights"
+            )
+            with pytest.raises(ValueError, match=error + ".*layers.1"):
+                bridge.export_adapter_ckpt(checkpoint, tmp_path / "hf", show_progress=False)
+            assert not (tmp_path / "hf").exists()
+            return
         bridge.export_adapter_ckpt(checkpoint, tmp_path / "hf", show_progress=False)
         assert json.loads((tmp_path / "hf" / "adapter_config.json").read_text())[
             "target_modules"

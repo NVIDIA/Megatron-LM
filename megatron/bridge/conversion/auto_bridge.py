@@ -2273,6 +2273,7 @@ class AutoBridge(Generic[MegatronModelT]):
         """
         from megatron.bridge.conversion.checkpoint import (
             _model_state_dict,
+            _validate_adapter_checkpoint_keys,
             load_model_config,
             resolve_checkpoint_path,
             temporary_distributed_context,
@@ -2317,6 +2318,7 @@ class AutoBridge(Generic[MegatronModelT]):
             template = apply_peft_adapter_filter_to_state_dict(
                 _model_state_dict(models, metadata), lambda key: ".adapter." in f".{key}"
             )
+            _validate_adapter_checkpoint_keys(checkpoint, template)
             loaded = dist_checkpointing.load(template, str(checkpoint))
             for index, chunk in enumerate(unwrap_model(models)):
                 chunk.load_state_dict(
