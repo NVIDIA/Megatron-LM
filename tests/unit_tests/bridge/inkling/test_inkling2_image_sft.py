@@ -563,6 +563,17 @@ class TestCollator:
                 _conversation(None), tools=[{"type": "function", "function": {"description": "x"}}]
             )
 
+    def test_a_cut_that_leaves_no_assistant_token_is_rejected(self, checkpoint: Path) -> None:
+        processor = Inkling2Processor.from_pretrained(checkpoint)
+        example = {"conversation": _conversation(None)}
+        # The processor alone still cuts text to fit; the training collator refuses a row whose
+        # cut leaves no assistant target.
+        assert processor([example["conversation"]], max_length=5)["assistant_masks"].sum() == 0
+        with pytest.raises(ValueError, match="removes every assistant token"):
+            inkling2_collate_fn([example], processor, sequence_length=5)
+        batch = inkling2_collate_fn([example], processor, sequence_length=64)
+        assert batch["loss_mask"].sum() > 0
+
     def test_energon_task_encoder_collates_with_the_registry_collator(
         self, checkpoint: Path
     ) -> None:

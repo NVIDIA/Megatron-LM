@@ -480,6 +480,7 @@ class Inkling2Processor:
         *,
         max_length: int | None = None,
         chat_template_kwargs: Sequence[Mapping[str, Any]] | None = None,
+        require_assistant_tokens: bool = False,
         text: str | Sequence[str] | None = None,
         images: Any = None,
         **kwargs: Any,
@@ -492,6 +493,8 @@ class Inkling2Processor:
                 image placeholders would be cut is rejected, since its image features could not be placed.
             chat_template_kwargs: One mapping of chat template arguments per conversation: ``tools`` and
                 ``reasoning_effort``, the arguments the template reads; see :meth:`render`.
+            require_assistant_tokens: Reject a conversation whose cut to ``max_length`` leaves no assistant
+                token to predict, as a training row would then have no targets.
             text: Prompts already rendered, for example by :meth:`apply_chat_template`, with one image placeholder
                 per image. Given instead of ``conversations``.
             images: The images for ``text``'s placeholders, in order: one image or a list of them, possibly
@@ -506,7 +509,8 @@ class Inkling2Processor:
 
         Raises:
             ValueError: If an image does not fit in ``max_length``, the images do not match the text's image
-                placeholders, or a conversation's template arguments are ones the chat template does not read.
+                placeholders, a conversation's template arguments are ones the chat template does not read,
+                or ``require_assistant_tokens`` is set and the cut leaves no assistant token to predict.
         """
         if text is not None:
             if conversations is not None:
@@ -535,6 +539,16 @@ class Inkling2Processor:
                     raise ValueError(
                         f"A sample needs {len(input_ids)} tokens, and its image placeholders do not fit in "
                         f"{max_length}; raise the sequence length."
+                    )
+                # Token 0 is never a target, so the cut keeps supervision only past it.
+                if (
+                    require_assistant_tokens
+                    and any(assistant_mask)
+                    and not any(assistant_mask[1:max_length])
+                ):
+                    raise ValueError(
+                        f"A sample needs {len(input_ids)} tokens, and cutting it to {max_length} removes every "
+                        "assistant token it trains on; raise the sequence length or filter overlength samples."
                     )
                 input_ids, assistant_mask = input_ids[:max_length], assistant_mask[:max_length]
             rows.append(input_ids)
