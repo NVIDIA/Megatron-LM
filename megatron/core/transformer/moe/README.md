@@ -684,13 +684,16 @@ TE can fuse standard SwiGLU experts on Blackwell (SM100/SM103) and Rubin (SM107)
 BF16 or MXFP8 when the installed TE build provides the corresponding EP GEMM kernels.
 Use `--moe-single-grouped-weight` and, for MXFP8 compute, enable MXFP8 communication in
 both directions shown below. TE checks fusion eligibility and can fall back to separate
-operations. Routing stays in MCore.
+operations. Verify that TE selected `FusedMoE` when measuring overlap. MCore retains
+routing and can pass compact top-k probabilities and expert IDs directly. A custom router
+that returns these tensors must declare `returns_compact_routes = True`. The default
+is a dense probability tensor and a token-to-expert mask.
 
 ```bash
 --moe-megakernel-backend te \
 --bf16 --swiglu --disable-bias-linear \
 --expert-model-parallel-size 2 --expert-tensor-parallel-size 1 \
---moe-router-dtype fp32 --moe-single-grouped-weight \
+--moe-router-dtype fp32 --moe-grouped-gemm --moe-single-grouped-weight \
 --moe-megakernel-backend-config '{"max_tokens_per_rank": 4096}'
 ```
 
@@ -716,10 +719,19 @@ Optional shared experts execute through their native MCore module and are added 
 The token bound defaults to the first forward's maximum token count across EP ranks,
 rounded up to a multiple of 64; later layers share that bound.
 Set `max_tokens_per_rank` explicitly for variable-length workloads and consistently across layers.
-CUDA graph capture requires a fixed receive capacity via `moe_expert_rank_capacity_factor`
-and warmup before capture. Dynamic receive sizing synchronizes with the host and cannot
-be captured. Capture the whole MoE operation or full iteration; partial `moe_router` and
-`moe_preprocess` scopes are not supported by this backend.
+
+Warm up before CUDA graph capture. Dynamic receive sizing synchronizes with the host,
+so use `--moe-expert-rank-capacity-factor` whenever the graph includes the experts.
+
+| CUDA graph scope | Receive capacity |
+| --- | --- |
+| TE attention only, or `moe_router` with optional `moe_preprocess` | Dynamic or fixed. Dispatch, experts, combine and shared experts run outside the graph. |
+| TE whole layer (empty scope) or `moe` | Fixed |
+| `local` (including `attn` and `mlp`) or `full_iteration` | Fixed |
+
+For example, `--cuda-graph-impl transformer_engine --cuda-graph-modules attn moe_router moe_preprocess`
+captures attention, routing and fixed-shape route preparation. The graph returns hidden
+states, probabilities and expert IDs to the eager expert backend.
 
 With fixed receive capacity, `--moe-paged-stash` packs marked expert activations into
 the existing paged CUDA pool. Set `--moe-paged-stash-buffer-size-factor-cpu` above
