@@ -1184,7 +1184,7 @@ def test_gpt_forward_step_uses_dataset_length_for_packed_metadata(monkeypatch):
     import torch
 
     import pretrain_gpt
-    from megatron.training.distillation import logits_saver
+    from megatron.training.distillation import saver as logits_saver
 
     args = Namespace(seq_length=32)
     dataset = GPTDatasetConfig(

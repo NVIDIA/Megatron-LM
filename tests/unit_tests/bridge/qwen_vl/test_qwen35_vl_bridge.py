@@ -656,3 +656,48 @@ def test_vl_mapping_splits_only_language_blocks():
             registry.megatron_to_hf_lookup(name).hf_param
             == vision.megatron_to_hf_lookup(name).hf_param
         )
+
+
+@pytest.mark.parametrize("tie_word_embeddings", [False, True])
+def test_text_only_pretrained_projects_language_config_and_weights(tmp_path, tie_word_embeddings):
+    from safetensors.torch import save_file
+
+    from megatron.bridge.models.qwen.qwen35.qwen35_bridge import Qwen35Bridge
+
+    hf_config = _qwen35_vl_config(moe=False, tie_word_embeddings=tie_word_embeddings)
+    hf_config.text_config.tie_word_embeddings = not tie_word_embeddings
+    hf_config.text_config.auto_map = {"AutoModel": "custom.VLModel"}
+    tensors = {
+        "model.language_model.embed_tokens.weight": torch.arange(12.0).reshape(3, 4),
+        "lm_head.weight": torch.arange(12.0).reshape(3, 4) + 20,
+        "model.visual.patch_embed.proj.weight": torch.ones(2, 2),
+        "mtp.layers.0.weight": torch.ones(2, 2) * 3,
+    }
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+    pretrained = PreTrainedCausalLM(tmp_path, device="cpu", torch_dtype=torch.float32)
+    pretrained.config = hf_config
+
+    projected = Qwen35VLBridge().text_only_pretrained(pretrained)
+
+    assert projected.config.architectures == ["Qwen3_5ForCausalLM"]
+    assert projected.config.tie_word_embeddings is tie_word_embeddings
+    assert not hasattr(projected.config, "auto_map")
+    assert projected._processor is None and projected._image_processor is None
+    assert hasattr(hf_config.text_config, "auto_map")
+    assert hf_config.text_config.tie_word_embeddings is (not tie_word_embeddings)
+    text_kwargs = Qwen35Bridge().hf_config_to_model_config_kwargs(projected.config)
+    assert text_kwargs["share_embeddings_and_output_weights"] is tie_word_embeddings
+    source = projected.state.source
+    assert set(source.get_all_keys()) == {
+        "model.embed_tokens.weight",
+        "lm_head.weight",
+        "mtp.layers.0.weight",
+    }
+    loaded = source.load_tensors(
+        ["model.embed_tokens.weight", "lm_head.weight", "mtp.layers.0.weight"]
+    )
+    torch.testing.assert_close(
+        loaded["model.embed_tokens.weight"], tensors["model.language_model.embed_tokens.weight"]
+    )
+    torch.testing.assert_close(loaded["lm_head.weight"], tensors["lm_head.weight"])
+    torch.testing.assert_close(loaded["mtp.layers.0.weight"], tensors["mtp.layers.0.weight"])

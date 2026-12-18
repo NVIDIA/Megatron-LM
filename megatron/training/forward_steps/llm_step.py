@@ -50,7 +50,8 @@ from megatron.core.utils import (
 )
 from megatron.training import get_timers
 from megatron.training.datasets.utils import get_dataset_input_length
-from megatron.training.distillation.utils import prepare_cached_logits_batch
+from megatron.training.distillation.config import paired_phases
+from megatron.training.distillation.legacy.utils import prepare_cached_logits_batch
 from megatron.training.global_vars import get_run_config
 from megatron.training.models.hybrid import HybridModelConfig
 from megatron.training.training import update_seqlen_stats_from_cu_seqlens
@@ -77,6 +78,8 @@ def get_batch(
     *,
     pg_collection: ProcessGroupCollection,
     vp_stage: int | None,
+    _tp0_batch_transform: Callable[[dict], dict] | None = None,
+    _batch_options: dict | None = None,
     required_cp_layouts=None,
 ) -> ContextParallelBatch:
     """Read on TP rank zero, broadcast required fields, and prepare Core's CP views."""
@@ -108,7 +111,11 @@ def get_batch(
     vp_size = config.virtual_pipeline_model_parallel_size
     is_first = is_pp_first_stage(pg_collection.pp) and is_vp_first_stage(vp_stage, vp_size)
     is_last = is_pp_last_stage(pg_collection.pp) and is_vp_last_stage(vp_stage, vp_size)
-    has_cu_seqlens = cfg.data.has_cu_seqlens()
+    has_cu_seqlens = (
+        _batch_options["has_cu_seqlens"]
+        if _batch_options is not None
+        else cfg.data.has_cu_seqlens()
+    )
     if not is_first and not is_last and not use_mtp and not has_cu_seqlens:
         return ContextParallelBatch.from_single_layout(
             boundary_layout, dict.fromkeys(_BATCH_KEYS), None
@@ -122,21 +129,35 @@ def get_batch(
     batch = {}
     if tp_rank == 0:
         sample = next(data_iterator)
+        if _tp0_batch_transform is not None:
+            sample = _tp0_batch_transform(sample)
         batch = {
             key: sample[key].cuda(non_blocking=True) if sample.get(key) is not None else None
             for key in _BATCH_KEYS
         }
-    seq_length = get_dataset_input_length(cfg.data.dataset)
+    seq_length = (
+        _batch_options["seq_length"]
+        if _batch_options is not None
+        else get_dataset_input_length(cfg.data.dataset)
+    )
     batch = get_batch_on_this_tp_rank(
         batch,
         broadcast_src_rank=torch.distributed.get_global_rank(pg_collection.tp, 0),
         broadcast_group=pg_collection.tp,
         has_cu_seqlens=has_cu_seqlens,
         dynamic_cp=False,
-        create_attention_mask_in_dataloader=cfg.data.creates_attention_mask(),
+        create_attention_mask_in_dataloader=(
+            _batch_options["create_attention_mask_in_dataloader"]
+            if _batch_options is not None
+            else cfg.data.creates_attention_mask()
+        ),
         cp_size=cp_size,
         tp_rank=tp_rank,
-        micro_batch_size=cfg.train.micro_batch_size,
+        micro_batch_size=(
+            _batch_options.get("micro_batch_size", cfg.train.micro_batch_size)
+            if _batch_options is not None
+            else cfg.train.micro_batch_size
+        ),
         seq_length=seq_length,
         mtp_on_this_rank=use_mtp,
         pipeline_model_parallel_size=pg_collection.pp.size(),
@@ -171,9 +192,12 @@ def get_batch(
 
 
 def masked_next_token_loss(
-    loss_mask: torch.Tensor, output_tensor: torch.Tensor
+    loss_mask: torch.Tensor, output_tensor: torch.Tensor, *, model: torch.nn.Module | None = None
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
-    """Return the masked loss sum, valid-token count, and MLM reporting metrics."""
+    """Return the masked loss sum, valid-token count, and MLM reporting metrics.
+
+    ``model`` is unused; it keeps the signature shared by every MLM loss function.
+    """
     losses = output_tensor.view(-1).float()
     loss_mask = loss_mask.view(-1).float()
     loss = torch.sum(losses * loss_mask)
@@ -206,7 +230,14 @@ def masked_next_token_loss(
 
 
 def forward_step(
-    data_iterator: Iterator | None, model: torch.nn.Module, return_schedule_plan: bool = False
+    data_iterator: Iterator | None,
+    model: torch.nn.Module,
+    return_schedule_plan: bool = False,
+    *,
+    _tp0_batch_transform: Callable[[dict], dict] | None = None,
+    _before_forward: Callable[[ContextParallelBatch, int | None], None] | None = None,
+    _loss_func: Callable | None = None,
+    _batch_options: dict | None = None,
 ) -> tuple[torch.Tensor, Callable]:
     """Run a GPT/Hybrid microbatch and return the masked next-token loss callback."""
     cfg = get_run_config()
@@ -215,17 +246,28 @@ def forward_step(
     vp_stage = get_attr_wrapped_model(model, "vp_stage")
     timers("batch-generator", log_level=2).start()
     with stimer(bdata=True):
-        cp_batch = get_batch(
-            data_iterator,
-            pg_collection=pg_collection,
-            vp_stage=vp_stage,
-            required_cp_layouts=(
+        batch_options = {
+            "required_cp_layouts": (
                 get_attr_wrapped_model(model, "cp_required_layouts")
                 if isinstance(cfg.model, HybridModelConfig)
                 else None
-            ),
+            )
+        }
+        if _batch_options is not None:
+            batch_options["_batch_options"] = _batch_options
+        if _tp0_batch_transform is not None:
+            batch_options["_tp0_batch_transform"] = partial(_tp0_batch_transform, vp_stage=vp_stage)
+        cp_batch = get_batch(
+            data_iterator, pg_collection=pg_collection, vp_stage=vp_stage, **batch_options
         )
-        prepare_cached_logits_batch(cp_batch, pg_collection=pg_collection)
+        if paired_phases(cfg)[0]:
+            from megatron.training.distillation.runtime import bind_dump_layout
+
+            bind_dump_layout(cp_batch, pg_collection=pg_collection, vp_stage=vp_stage)
+        elif not paired_phases(cfg)[1]:
+            prepare_cached_logits_batch(
+                cp_batch, pg_collection=pg_collection, training=model.training
+            )
         batch = cp_batch.get_batch()
         # The scheduler already supplies global totals. Otherwise each physical rank
         # counts a logical microbatch only once, not once per virtual model chunk.
@@ -235,6 +277,8 @@ def forward_step(
             and batch.get("cu_seqlens") is not None
         ):
             update_seqlen_stats_from_cu_seqlens(batch["cu_seqlens"].squeeze(0))
+        if _before_forward is not None:
+            _before_forward(cp_batch, vp_stage)
     timers("batch-generator").stop()
 
     padding_mask = batch.get("padding_mask")
@@ -272,4 +316,5 @@ def forward_step(
             if isinstance(cfg.model, HybridModelConfig):
                 forward_args["cp_batch"] = cp_batch
             output = model(**forward_args)
-    return output, partial(masked_next_token_loss, batch.get("loss_mask"))
+    loss_func = _loss_func or masked_next_token_loss
+    return output, partial(loss_func, batch.get("loss_mask"), model=model)

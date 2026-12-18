@@ -43,6 +43,8 @@ TRAIN_STATE_KEYS = {
     "consumed_valid_samples",
     "floating_point_operations_so_far",
     "release",
+    "offline_kd_replay_end",
+    "offline_kd_corpus_manifest_hash",
 }
 
 

@@ -24,4 +24,6 @@ Guides for Megatron Core training and inference features.
 - [Megatron Energon](megatron_energon.md)
 - [Megatron RL](megatron_rl.md)
 - [Offline Logits Knowledge Distillation](offline_logits_distillation.md)
+- [Offline Logits Knowledge Distillation V3](offline_logits_distillation_v3.md)
+- [Offline Quantization-Aware Distillation](offline_qad.md)
 - [Inference User Guide](../../mcore-inference-user-guide.md)
