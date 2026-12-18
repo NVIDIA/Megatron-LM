@@ -5,7 +5,12 @@ import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import CheckpointError, checkpoint
 
-from megatron.core.transformer.moe.moe_utils import topk_routing_with_score_function
+from megatron.core.transformer.moe.moe_utils import (
+    apply_router_token_dropping,
+    compute_routing_scores_for_aux_loss,
+    switch_load_balancing_loss_func,
+    topk_routing_with_score_function,
+)
 from megatron.core.transformer.moe.router_replay import (
     CheckpointRouterReplayScope,
     RouterReplay,
@@ -751,3 +756,406 @@ def test_moe_layer_recompute_and_non_reentrant_replay():
         assert get_active_checkpoint_router_replay() is None
     finally:
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize(
+    "outer_reentrant,inner_reentrant", [(True, True), (True, False), (False, True), (False, False)]
+)
+def test_nested_checkpoints_preserve_router_scope_ownership(outer_reentrant, inner_reentrant):
+    """Nested replay checkpoints keep parent and child scopes isolated across both passes.
+
+    Even when the outer checkpoint uses ``use_reentrant=True`` (running forward under
+    ``torch.no_grad()`` and recomputation with gradients enabled), the inner router and the
+    following outer router must each replay their own forward expert IDs across backward and
+    repeated ``retain_graph=True`` passes.
+    """
+    device = _device()
+    num_tokens, num_experts, topk = 8, 8, 1
+
+    # Inner router selects expert 0; following outer router selects expert 5.
+    w1 = torch.zeros(num_experts, num_experts, device=device, dtype=torch.float32)
+    w1[:, 0] = 2.0
+    w2 = torch.zeros(num_experts, num_experts, device=device, dtype=torch.float32)
+    w2[:, 5] = 2.0
+    # Distinct expert weights so replaying expert 0 instead of expert 5 produces a huge grad error.
+    expert_scales = torch.arange(1, num_experts + 1, device=device, dtype=torch.float32)
+
+    x0 = torch.ones(num_tokens, num_experts, device=device, dtype=torch.float32) * 0.5
+
+    def _run_model(x, w1_p, w2_p, use_ckpt: bool, perturb_on_recompute: bool):
+        calls = {"inner": 0, "outer": 0}
+        replayed = {"inner": [], "outer": []}
+
+        def inner_block(h):
+            calls["inner"] += 1
+            logits = h @ w1_p
+            if perturb_on_recompute and calls["inner"] > 1:
+                # Perturb recomputed logits so naive re-selection would pick expert 3.
+                delta = torch.zeros_like(logits)
+                delta[:, 3] = 20.0
+                logits = logits + delta
+            probs, routing_map = topk_routing_with_score_function(
+                logits, topk=topk, score_function="sigmoid", checkpoint_router_replay=use_ckpt
+            )
+            replayed["inner"].append(routing_map.int().argmax(dim=-1).detach().clone())
+            return h + (probs * expert_scales).sum(dim=-1, keepdim=True)
+
+        def outer_block(h):
+            if use_ckpt:
+                h = checkpoint_with_router_replay(
+                    inner_block, h, enabled=True, use_reentrant=inner_reentrant
+                )
+            else:
+                h = inner_block(h)
+            calls["outer"] += 1
+            logits = h @ w2_p
+            if perturb_on_recompute and calls["outer"] > 1:
+                delta = torch.zeros_like(logits)
+                delta[:, 7] = 20.0
+                logits = logits + delta
+            probs, routing_map = topk_routing_with_score_function(
+                logits, topk=topk, score_function="sigmoid", checkpoint_router_replay=use_ckpt
+            )
+            replayed["outer"].append(routing_map.int().argmax(dim=-1).detach().clone())
+            return (probs * expert_scales).sum(dim=-1, keepdim=True) * h
+
+        if use_ckpt:
+            out = checkpoint_with_router_replay(
+                outer_block, x, enabled=True, use_reentrant=outer_reentrant
+            )
+        else:
+            out = outer_block(x)
+        return out, replayed
+
+    x_ref = x0.clone().requires_grad_(True)
+    w1_ref = w1.clone().requires_grad_(True)
+    w2_ref = w2.clone().requires_grad_(True)
+    out_ref, _ = _run_model(x_ref, w1_ref, w2_ref, use_ckpt=False, perturb_on_recompute=False)
+    out_ref.square().sum().backward()
+
+    x_ck = x0.clone().requires_grad_(True)
+    w1_ck = w1.clone().requires_grad_(True)
+    w2_ck = w2.clone().requires_grad_(True)
+    out_ck, replayed = _run_model(x_ck, w1_ck, w2_ck, use_ckpt=True, perturb_on_recompute=True)
+    loss_ck = out_ck.square().sum()
+    loss_ck.backward(retain_graph=True)
+
+    torch.testing.assert_close(out_ck, out_ref, rtol=0, atol=0)
+    torch.testing.assert_close(x_ck.grad, x_ref.grad, rtol=0, atol=0)
+    torch.testing.assert_close(w1_ck.grad, w1_ref.grad, rtol=0, atol=0)
+    torch.testing.assert_close(w2_ck.grad, w2_ref.grad, rtol=0, atol=0)
+
+    # Every inner execution must select expert 0, and every outer execution must select expert 5.
+    assert len(replayed["inner"]) >= 2
+    assert len(replayed["outer"]) >= 2
+    for idx in replayed["inner"]:
+        assert torch.all(idx == 0)
+    for idx in replayed["outer"]:
+        assert torch.all(idx == 5)
+
+    # Verify retain_graph=True second backward pass also stays exact.
+    x_ck.grad.zero_()
+    w1_ck.grad.zero_()
+    w2_ck.grad.zero_()
+    loss_ck.backward()
+    torch.testing.assert_close(x_ck.grad, x_ref.grad, rtol=0, atol=0)
+    torch.testing.assert_close(w1_ck.grad, w1_ref.grad, rtol=0, atol=0)
+    torch.testing.assert_close(w2_ck.grad, w2_ref.grad, rtol=0, atol=0)
+    assert get_active_checkpoint_router_replay() is None
+
+
+@pytest.mark.parametrize("replay_val", ["omitted", False, True])
+def test_yaml_config_moe_router_replay_on_recompute_key(replay_val):
+    """Existing YAML configs omitting moe_router_replay_on_recompute load cleanly as False."""
+    from argparse import ArgumentParser, Namespace
+
+    from megatron.training import arguments
+    from megatron.training.yaml_arguments import core_transformer_config_from_yaml
+
+    parser = ArgumentParser()
+    arguments.add_megatron_arguments(parser)
+    args = parser.parse_args([])
+    args.params_dtype = torch.float32
+    language_model = vars(TransformerConfig(num_layers=2, hidden_size=32, num_attention_heads=4))
+    del language_model["moe_router_replay_on_recompute"]
+    if replay_val != "omitted":
+        language_model["moe_router_replay_on_recompute"] = replay_val
+    args.language_model = Namespace(**language_model)
+    args.language_model.activation_func = "gelu"
+    args.language_model.embedding_init_method = "xavier_uniform"
+    args.model_parallel = Namespace()
+
+    config = core_transformer_config_from_yaml(args)
+    expected = False if replay_val == "omitted" else replay_val
+    assert config.moe_router_replay_on_recompute is expected
+
+
+def test_precision_aware_checkpoint_accepts_minimal_config_without_replay_attr(monkeypatch):
+    """precision_aware_checkpoint tolerates minimal mock configs lacking moe_router_replay_on_recompute."""
+    from types import SimpleNamespace
+
+    from megatron.core import tensor_parallel
+    from megatron.core.activation_policy.recompute import checkpointing as ckpt_mod
+
+    called = []
+
+    def fake_checkpoint(function, distribute_saved_activations, *args, tp_group):
+        called.append((distribute_saved_activations, tp_group))
+        return function(*args)
+
+    monkeypatch.setattr(tensor_parallel, "checkpoint", fake_checkpoint)
+    minimal_cfg = SimpleNamespace(fp8=None, fp4=None)
+    out = ckpt_mod.precision_aware_checkpoint(lambda v: v * 2, minimal_cfg, None, 5)
+    assert out == 10
+    assert called == [(False, None)]
+
+
+@pytest.mark.parametrize("use_reentrant", [False, True])
+@pytest.mark.parametrize("drop_policy", ["probs", "position"])
+@pytest.mark.parametrize("pad_to_capacity", [False, True])
+def test_capacity_token_dropping_replays_under_recompute_score_swap(
+    use_reentrant, drop_policy, pad_to_capacity
+):
+    """Recompute-only score swap with unchanged expert IDs cannot flip token dropping under replay."""
+    device = _device()
+    # Two tokens both select expert 0, expert capacity = 1 (2 * 1 / 2 * 1.0 = 1).
+    # Lowering token 0's recomputed logit by 0.002 keeps both tokens on expert 0 while
+    # swapping which token has the higher probability under drop_policy="probs".
+    logits0 = torch.tensor([[1.001, -5.0], [1.000, -5.0]], device=device, dtype=torch.float32)
+
+    def _run(logits, use_ckpt: bool, replay_enabled: bool, perturb_recompute: bool):
+        calls = [0]
+
+        def block(inp):
+            calls[0] += 1
+            cur = inp
+            if perturb_recompute and calls[0] > 1:
+                delta = torch.zeros_like(inp)
+                delta[0, 0] = -0.002
+                cur = inp + delta
+            probs, routing_map = topk_routing_with_score_function(
+                cur, topk=1, score_function="sigmoid", checkpoint_router_replay=replay_enabled
+            )
+            probs, routing_map = apply_router_token_dropping(
+                probs,
+                routing_map,
+                router_topk=1,
+                capacity_factor=1.0,
+                drop_policy=drop_policy,
+                pad_to_capacity=pad_to_capacity,
+                checkpoint_router_replay=replay_enabled,
+            )
+            return probs, routing_map
+
+        if use_ckpt:
+            probs, _ = checkpoint_with_router_replay(
+                block, logits, enabled=replay_enabled, use_reentrant=use_reentrant
+            )
+        else:
+            probs, _ = block(logits)
+        return probs
+
+    # Reference without checkpointing or perturbation.
+    x_ref = logits0.clone().requires_grad_(True)
+    out_ref = _run(x_ref, use_ckpt=False, replay_enabled=False, perturb_recompute=False)
+    out_ref.sum().backward()
+
+    # Negative control: with drop_policy="probs" and no replay, the -0.002 recompute perturbation
+    # keeps expert IDs identical but silently moves the gradient from token 0 to token 1.
+    if drop_policy == "probs" and not pad_to_capacity:
+        x_bad = logits0.clone().requires_grad_(True)
+        out_bad = _run(x_bad, use_ckpt=True, replay_enabled=False, perturb_recompute=True)
+        out_bad.sum().backward()
+        assert x_bad.grad[0, 0].item() == 0.0 and x_bad.grad[1, 0].item() > 0.0
+        assert x_ref.grad[0, 0].item() > 0.0 and x_ref.grad[1, 0].item() == 0.0
+
+    # With checkpoint-scoped replay enabled, capacity selection matches forward even under
+    # recompute score swap (only the continuous sigmoid derivative shifts by O(1e-3), while
+    # the surviving token mask stays identical, and unperturbed replay matches bit-for-bit).
+    x_exact = logits0.clone().requires_grad_(True)
+    out_exact = _run(x_exact, use_ckpt=True, replay_enabled=True, perturb_recompute=False)
+    out_exact.sum().backward()
+    torch.testing.assert_close(out_exact, out_ref, rtol=0, atol=0)
+    torch.testing.assert_close(x_exact.grad, x_ref.grad, rtol=0, atol=0)
+
+    x_pert = logits0.clone().requires_grad_(True)
+    out_pert = _run(x_pert, use_ckpt=True, replay_enabled=True, perturb_recompute=True)
+    out_pert.sum().backward()
+    torch.testing.assert_close(out_pert, out_ref, rtol=0, atol=0)
+    # Token 0 still owns the gradient; token 1 remains dropped (zero gradient).
+    assert (x_pert.grad[:, 0] != 0).equal(x_ref.grad[:, 0] != 0)
+    torch.testing.assert_close(x_pert.grad, x_ref.grad, rtol=1e-2, atol=1e-3)
+    assert get_active_checkpoint_router_replay() is None
+
+
+@pytest.mark.parametrize("use_reentrant", [False, True])
+@pytest.mark.parametrize("score_function", ["sigmoid", "softmax"])
+def test_aux_loss_routing_replays_under_recompute_flip(use_reentrant, score_function):
+    """Auxiliary-loss top-k assignments stay locked to forward under recompute logit flips."""
+    device = _device()
+    # Two tokens near a tie: forward selects expert 0 for both ([2, 0]);
+    # recompute perturbation flips token 1 to expert 1 ([1, 1]) if unguarded.
+    logits0 = torch.tensor([[1.0, -1.0], [0.001, 0.0]], device=device, dtype=torch.float32)
+
+    def _run(logits, use_ckpt: bool, replay_enabled: bool, perturb_recompute: bool):
+        calls = [0]
+        observed_counts = []
+
+        def block(inp):
+            calls[0] += 1
+            cur = inp
+            if perturb_recompute and calls[0] > 1:
+                delta = torch.zeros_like(inp)
+                delta[1, 1] = 0.01
+                cur = inp + delta
+            aux_map, aux_scores = compute_routing_scores_for_aux_loss(
+                cur,
+                topk=1,
+                score_function=score_function,
+                fused=False,
+                checkpoint_router_replay=replay_enabled,
+            )
+            counts = aux_map.sum(dim=0).float()
+            observed_counts.append(counts.detach().clone())
+            loss = switch_load_balancing_loss_func(
+                probs=aux_scores,
+                tokens_per_expert=counts,
+                total_num_tokens=cur.shape[0],
+                topk=1,
+                num_experts=2,
+                moe_aux_loss_coeff=1.0,
+            )
+            return loss
+
+        if use_ckpt:
+            loss = checkpoint_with_router_replay(
+                block, logits, enabled=replay_enabled, use_reentrant=use_reentrant
+            )
+        else:
+            loss = block(logits)
+        return loss, observed_counts
+
+    x_ref = logits0.clone().requires_grad_(True)
+    loss_ref, counts_ref = _run(
+        x_ref, use_ckpt=False, replay_enabled=False, perturb_recompute=False
+    )
+    loss_ref.backward()
+    assert counts_ref[0].tolist() == [2.0, 0.0]
+
+    # Negative control: without replay, recompute flips counts to [1, 1], driving aux grad to ~0.
+    x_bad = logits0.clone().requires_grad_(True)
+    loss_bad, counts_bad = _run(x_bad, use_ckpt=True, replay_enabled=False, perturb_recompute=True)
+    loss_bad.backward()
+    assert counts_bad[-1].tolist() == [1.0, 1.0]
+    assert x_bad.grad.abs().max().item() < 1e-5
+    assert x_ref.grad.abs().max().item() > 0.05
+
+    # Exact parity without perturbation.
+    x_exact = logits0.clone().requires_grad_(True)
+    loss_exact, counts_exact = _run(
+        x_exact, use_ckpt=True, replay_enabled=True, perturb_recompute=False
+    )
+    loss_exact.backward()
+    torch.testing.assert_close(loss_exact, loss_ref, rtol=0, atol=0)
+    torch.testing.assert_close(x_exact.grad, x_ref.grad, rtol=0, atol=0)
+    assert all(c.tolist() == [2.0, 0.0] for c in counts_exact)
+
+    # With replay enabled under recompute perturbation, aux counts stay [2, 0] and grad is preserved.
+    x_pert = logits0.clone().requires_grad_(True)
+    loss_pert, counts_pert = _run(
+        x_pert, use_ckpt=True, replay_enabled=True, perturb_recompute=True
+    )
+    loss_pert.backward()
+    assert all(c.tolist() == [2.0, 0.0] for c in counts_pert)
+    torch.testing.assert_close(x_pert.grad, x_ref.grad, rtol=2e-2, atol=5e-3)
+    assert get_active_checkpoint_router_replay() is None
+
+
+@pytest.mark.parametrize("use_reentrant", [False, True])
+def test_topk_router_replays_aux_loss_and_token_dropping_end_to_end(use_reentrant):
+    """TopKRouter.routing replays dispatch, capacity dropping, and aux-loss assignments cleanly
+    under both non-reentrant and reentrant activation checkpointing."""
+    from types import SimpleNamespace
+
+    from megatron.core.transformer.moe.moe_utils import MoEAuxLossAutoScaler
+    from megatron.core.transformer.moe.router import TopKRouter
+
+    class _SingleRankGroup:
+        def size(self):
+            return 1
+
+        def rank(self):
+            return 0
+
+    g = _SingleRankGroup()
+    pg = SimpleNamespace(tp=g, expt_tp=g, cp=g, tp_cp=g, tp_dp_cp=g)
+
+    device = _device()
+    cfg_kwargs = dict(
+        num_layers=1,
+        hidden_size=4,
+        num_attention_heads=1,
+        num_moe_experts=2,
+        moe_router_topk=1,
+        moe_router_score_function="sigmoid",
+        moe_router_load_balancing_type="aux_loss",
+        moe_aux_loss_coeff=1.0,
+        moe_expert_capacity_factor=1.0,
+        moe_token_drop_policy="probs",
+        moe_token_dispatcher_type="alltoall",
+        use_cpu_initialization=True,
+    )
+    router_ref = TopKRouter(TransformerConfig(**cfg_kwargs), pg_collection=pg).to(device).train()
+    router_ck = (
+        TopKRouter(
+            TransformerConfig(**cfg_kwargs, moe_router_replay_on_recompute=True), pg_collection=pg
+        )
+        .to(device)
+        .train()
+    )
+    router_ck.load_state_dict(router_ref.state_dict())
+
+    MoEAuxLossAutoScaler.set_loss_scale(torch.tensor(1.0, device=device))
+
+    # Craft logits where both tokens choose expert 0 (near tie on token 1 for aux loss,
+    # and close probs for token dropping).
+    logits0 = torch.tensor([[[1.001, -1.0]], [[0.001, 0.0]]], device=device, dtype=torch.float32)
+
+    l_ref = logits0.clone().requires_grad_(True)
+    probs_ref, map_ref = router_ref.routing(l_ref)
+    probs_ref.sum().backward()
+
+    calls = [0]
+
+    def ckpt_routing(inp):
+        calls[0] += 1
+        cur = inp
+        if calls[0] > 1:
+            # Flip both the token-dropping rank and the aux-loss near tie on recompute.
+            delta = torch.zeros_like(inp)
+            delta[0, 0, 0] = -1.002
+            delta[1, 0, 1] = 0.01
+            cur = inp + delta
+        return router_ck.routing(cur)
+
+    # First check exact unperturbed parity.
+    l_exact = logits0.clone().requires_grad_(True)
+    probs_exact, map_exact = checkpoint_with_router_replay(
+        router_ck.routing, l_exact, enabled=True, use_reentrant=use_reentrant
+    )
+    probs_exact.sum().backward()
+    torch.testing.assert_close(probs_exact, probs_ref, rtol=0, atol=0)
+    assert torch.equal(map_exact, map_ref)
+    torch.testing.assert_close(l_exact.grad, l_ref.grad, rtol=0, atol=0)
+
+    # Next verify recompute-only perturbation preserves routing_map and aux-loss gradient sign.
+    l_pert = logits0.clone().requires_grad_(True)
+    probs_pert, map_pert = checkpoint_with_router_replay(
+        ckpt_routing, l_pert, enabled=True, use_reentrant=use_reentrant
+    )
+    probs_pert.sum().backward()
+    assert torch.equal(map_pert, map_ref)
+    # Token 0 remains selected for dispatch; token 1 still receives non-trivial aux-loss grad.
+    assert l_pert.grad[0, 0, 0].item() > 0.0
+    assert l_pert.grad[1, 0, 0].item() > 0.05
+    assert get_active_checkpoint_router_replay() is None

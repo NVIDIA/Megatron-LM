@@ -47,7 +47,11 @@ from megatron.core.transformer.moe.experts import (
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.moe.ops.virtual_expert_triton import VirtualExpertPlannerWorkspace
 from megatron.core.transformer.moe.router import InferenceTopKRouter, TopKRouter
-from megatron.core.transformer.moe.router_replay import RouterReplay, RouterReplayAction
+from megatron.core.transformer.moe.router_replay import (
+    RouterReplay,
+    RouterReplayAction,
+    checkpoint_with_router_replay,
+)
 from megatron.core.transformer.moe.shared_experts import FusedSharedExpertMLP
 from megatron.core.transformer.moe.token_dispatcher import (
     _NCCLEPManager,
@@ -743,6 +747,78 @@ def test_topk_routing_replays(case, fused, det_algos):
         assert_replays_bit_exact(
             fn, (logits,), replays=3, what=f"topk routing[{case}, fused={fused}]"
         )
+
+
+@pytest.mark.parametrize("drop_policy", [None, "probs", "position"])
+@pytest.mark.single_rank
+def test_checkpoint_router_replay_ops_replays(drop_policy):
+    """Checkpoint-scoped router replay (topk, optional capacity dropping, and aux-loss routing)
+    replays bit-exactly under side-stream contention and matches uncheckpointed outputs/grads."""
+    seeded()
+    logits = torch.randn(4096, 64, device="cuda", dtype=torch.float32, requires_grad=True)
+    expert_bias = torch.randn(64, device="cuda", dtype=torch.float32) * 0.01
+
+    def route(x, replay_enabled):
+        probs, routing_map = moe_utils.topk_routing_with_score_function(
+            x,
+            topk=4,
+            score_function="sigmoid",
+            scaling_factor=2.5,
+            expert_bias=expert_bias,
+            checkpoint_router_replay=replay_enabled,
+        )
+        if drop_policy is not None:
+            probs, routing_map = moe_utils.apply_router_token_dropping(
+                probs,
+                routing_map,
+                router_topk=4,
+                capacity_factor=1.0,
+                drop_policy=drop_policy,
+                checkpoint_router_replay=replay_enabled,
+            )
+        aux_map, aux_scores = moe_utils.compute_routing_scores_for_aux_loss(
+            x,
+            topk=4,
+            score_function="sigmoid",
+            fused=False,
+            checkpoint_router_replay=replay_enabled,
+        )
+        aux_loss = moe_utils.switch_load_balancing_loss_func(
+            probs=aux_scores,
+            tokens_per_expert=aux_map.sum(dim=0).float(),
+            total_num_tokens=x.shape[0],
+            topk=4,
+            num_experts=64,
+            moe_aux_loss_coeff=0.01,
+        )
+        return probs, routing_map, aux_map, aux_loss
+
+    def ckpt_fn(x):
+        return checkpoint_with_router_replay(
+            lambda t: route(t, True), x, enabled=True, use_reentrant=False
+        )
+
+    def ref_fn(x):
+        return route(x, False)
+
+    with deterministic_algorithms(True):
+        out, grad = assert_replays_bit_exact(
+            ckpt_fn,
+            (logits,),
+            replays=3,
+            contention=True,
+            what=f"checkpoint_router_replay_ops[drop={drop_policy}]",
+        )
+        ref_out, ref_grad = assert_replays_bit_exact(
+            ref_fn,
+            (logits,),
+            replays=2,
+            what=f"checkpoint_router_replay_ops_ref[drop={drop_policy}]",
+        )
+    for reference, current in ((ref_out, out), (ref_grad, grad)):
+        assert reference.keys() == current.keys()
+        for name in reference:
+            assert bytes_equal(reference[name], current[name]), name
 
 
 @pytest.mark.parametrize("num_tokens", [64, 4096], ids=["decode", "prefill"])
@@ -2425,6 +2501,93 @@ class TestMoEModules:
             assert reference.keys() == current.keys()
             for name in reference:
                 assert bytes_equal(reference[name], current[name]), name
+        moe_utils.get_moe_metrics_tracker().clear()
+
+    @pytest.mark.parametrize("recompute_mode", ["selective", "non_reentrant", "reentrant"])
+    @pytest.mark.single_rank
+    def test_moe_layer_checkpoint_router_replay_replays(self, recompute_mode, monkeypatch):
+        """MoELayer with ``moe_router_replay_on_recompute=True`` (including aux loss and expert
+        bias) replays bit-exactly under contention and matches uncheckpointed outputs and grads."""
+        self._init()
+        seeded()
+        common_kwargs = dict(
+            moe_token_dispatcher_type="alltoall",
+            moe_grouped_gemm=False,
+            moe_router_fusion=False,
+            moe_router_aux_loss_fusion=False,
+            moe_router_score_function="sigmoid",
+            moe_router_topk_scaling_factor=2.5,
+            moe_router_enable_expert_bias=True,
+            moe_router_load_balancing_type="aux_loss",
+            moe_aux_loss_coeff=0.01,
+        )
+        mlp_spec = get_gpt_layer_local_submodules(num_experts=8, moe_grouped_gemm=False).mlp
+
+        ref_config = _moe_config(**common_kwargs, moe_router_replay_on_recompute=False)
+        ref_layer = MoELayer(ref_config, get_submodules(mlp_spec)).cuda().train()
+        ref_layer.set_layer_number(1)
+        ref_layer.router.expert_bias.copy_(torch.linspace(-0.05, 0.05, 8, device="cuda"))
+
+        replay_extra = (
+            {"recompute_granularity": "selective", "recompute_modules": ["moe"]}
+            if recompute_mode == "selective"
+            else {}
+        )
+        replay_config = _moe_config(
+            **common_kwargs, moe_router_replay_on_recompute=True, **replay_extra
+        )
+        replay_layer = MoELayer(replay_config, get_submodules(mlp_spec)).cuda().train()
+        replay_layer.set_layer_number(1)
+        replay_layer.load_state_dict(ref_layer.state_dict())
+
+        class _CheckpointedMoE(torch.nn.Module):
+            def __init__(self, inner, use_reentrant):
+                super().__init__()
+                self.inner = inner
+                self.use_reentrant = use_reentrant
+
+            def forward(self, hidden_states):
+                return checkpoint_with_router_replay(
+                    self.inner, hidden_states, enabled=True, use_reentrant=self.use_reentrant
+                )
+
+        target_module = (
+            replay_layer
+            if recompute_mode == "selective"
+            else _CheckpointedMoE(replay_layer, use_reentrant=(recompute_mode == "reentrant"))
+        )
+
+        monkeypatch.setattr(
+            moe_utils.MoEAuxLossAutoScaler,
+            "main_loss_backward_scale",
+            torch.tensor(1.0, device="cuda"),
+        )
+        hidden = torch.randn(2048, 2, 1024, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+
+        with deterministic_algorithms(True):
+            outputs, grads = assert_module_replays_bit_exact(
+                target_module,
+                {"hidden_states": hidden},
+                replays=3,
+                contention=True,
+                what=f"MoELayer[moe_router_replay_on_recompute, {recompute_mode}]",
+            )
+            ref_outputs, ref_grads = assert_module_replays_bit_exact(
+                ref_layer,
+                {"hidden_states": hidden},
+                replays=2,
+                what="MoELayer[moe_router_replay_on_recompute_ref]",
+            )
+
+        assert ref_outputs.keys() == outputs.keys()
+        for name in ref_outputs:
+            assert bytes_equal(ref_outputs[name], outputs[name]), name
+        normalized_grads = {
+            k.replace(".inner.", ".").removeprefix("inner."): v for k, v in grads.items()
+        }
+        assert ref_grads.keys() == normalized_grads.keys()
+        for name, ref_tensor in ref_grads.items():
+            assert bytes_equal(ref_tensor, normalized_grads[name]), name
         moe_utils.get_moe_metrics_tracker().clear()
 
     @pytest.mark.single_rank

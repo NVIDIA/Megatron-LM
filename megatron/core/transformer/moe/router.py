@@ -40,7 +40,10 @@ from megatron.core.transformer.moe.moe_utils import (
     z_loss_func,
 )
 from megatron.core.transformer.moe.router_diagnostics import build_router_diagnostics
-from megatron.core.transformer.moe.router_replay import RouterReplay
+from megatron.core.transformer.moe.router_replay import (
+    RouterReplay,
+    get_active_checkpoint_router_replay,
+)
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import log_single_rank
 
@@ -1347,6 +1350,11 @@ class TopKRouter(Router):
             logits, padding_mask, bsz, topk_indices_dtype, observe_router_diagnostics
         ):
             return self._fused_aux_scores_routing(logits, seq_length, bsz, packed_seq_params)
+        external_replay_active = (
+            self.router_replay is not None and self.router_replay.router_replay_action is not None
+        )
+        use_ckpt_replay = self.config.moe_router_replay_on_recompute and not external_replay_active
+
         if self.is_hash_layer:
             assert input_ids is not None, (
                 "input_ids is required for hash-based routing. Pass token IDs through "
@@ -1387,7 +1395,7 @@ class TopKRouter(Router):
                 router_replay=self.router_replay,
                 topk_indices=topk_indices,
                 dense_output=dense_output and not fused,
-                checkpoint_router_replay=self.config.moe_router_replay_on_recompute,
+                checkpoint_router_replay=use_ckpt_replay,
             )
             if fused and self._compact_route_probs(dense_output):
                 # TE returns compact IDs but full-width probabilities; normalize the pair.
@@ -1402,6 +1410,7 @@ class TopKRouter(Router):
                 capacity_factor=self.config.moe_expert_capacity_factor,
                 drop_policy=self.config.moe_token_drop_policy,
                 pad_to_capacity=self.config.moe_pad_expert_input_to_capacity,
+                checkpoint_router_replay=use_ckpt_replay,
             )
 
         # Reuse the unbiased aux-loss routing calculation for due router diagnostics.
@@ -1409,7 +1418,14 @@ class TopKRouter(Router):
         aux_loss_enabled = not self.is_hash_layer and self.is_aux_loss_enabled()
         apply_aux_loss = torch.is_grad_enabled() and aux_loss_enabled
         compute_aux_inputs = self.training and (observe_router_diagnostics or apply_aux_loss)
-        if compute_aux_inputs:
+        ckpt_replay_state = get_active_checkpoint_router_replay() if use_ckpt_replay else None
+        record_aux_for_replay = (
+            ckpt_replay_state is not None
+            and not ckpt_replay_state.is_recompute
+            and self.training
+            and aux_loss_enabled
+        )
+        if compute_aux_inputs or record_aux_for_replay:
             score_context = nullcontext() if apply_aux_loss else torch.no_grad()
             with score_context:
                 routing_map_for_aux_loss, scores_for_aux_loss = compute_routing_scores_for_aux_loss(
@@ -1418,6 +1434,7 @@ class TopKRouter(Router):
                     self.score_function,
                     fused=self.config.moe_router_aux_loss_fusion,
                     padding_mask=padding_mask,
+                    checkpoint_router_replay=use_ckpt_replay and aux_loss_enabled,
                 )
             if observe_router_diagnostics:
                 # Micro-batch QB subtracts beta; global-batch QB adds expert_bias

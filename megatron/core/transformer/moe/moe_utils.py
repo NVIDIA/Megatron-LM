@@ -1336,6 +1336,7 @@ def compute_routing_scores_for_aux_loss(
     score_function: str,
     fused: bool = False,
     padding_mask: Optional[torch.Tensor] = None,
+    checkpoint_router_replay: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute routing scores based on the score function.
 
@@ -1348,10 +1349,16 @@ def compute_routing_scores_for_aux_loss(
         padding_mask (torch.Tensor, optional): Boolean mask indicating padding positions.
                                                Shape [num_tokens]. True = padding (exclude),
                                                False = valid (include). Defaults to None.
+        checkpoint_router_replay (bool, optional): If True and called inside an active
+            ``CheckpointRouterReplayScope``, record discrete aux-loss top-k expert assignments on
+            forward and replay them on recomputation while still computing differentiable scores.
+            Defaults to False.
 
     Returns:
         Tuple[torch.Tensor, torch.Tensor]: The routing map and the normalized routing scores.
     """
+    ckpt_replay_state = get_active_checkpoint_router_replay() if checkpoint_router_replay else None
+    num_experts = logits.shape[-1]
     if fused:
         if not HAVE_TE or fused_compute_score_for_moe_aux_loss is None:
             raise ValueError(
@@ -1365,10 +1372,28 @@ def compute_routing_scores_for_aux_loss(
         routing_map, scores = fused_compute_score_for_moe_aux_loss(
             logits=logits, topk=topk, score_function=score_function
         )
+        if ckpt_replay_state is not None:
+            if ckpt_replay_state.is_recompute:
+                top_indices = ckpt_replay_state.replay_aux_indices(device=logits.device)
+                routing_map = torch.zeros_like(logits).int().scatter(1, top_indices, 1).bool()
+            else:
+                with torch.no_grad():
+                    _, top_indices = torch.topk(
+                        routing_map.to(dtype=torch.int8), k=topk, dim=1, sorted=False
+                    )
+                ckpt_replay_state.record_aux_indices(top_indices, num_experts=num_experts)
     else:
         scores = compute_normalized_router_scores(logits, score_function)
 
-        _, top_indices = torch.topk(scores, k=topk, dim=1)
+        if ckpt_replay_state is not None:
+            if ckpt_replay_state.is_recompute:
+                top_indices = ckpt_replay_state.replay_aux_indices(device=logits.device)
+            else:
+                with torch.no_grad():
+                    _, top_indices = torch.topk(scores, k=topk, dim=1, sorted=True)
+                ckpt_replay_state.record_aux_indices(top_indices, num_experts=num_experts)
+        else:
+            _, top_indices = torch.topk(scores, k=topk, dim=1)
         routing_map = torch.zeros_like(logits).int().scatter(1, top_indices, 1).bool()
 
     # Apply padding mask to scores if provided
@@ -1387,6 +1412,7 @@ def apply_router_token_dropping(
     capacity_factor: float,
     drop_policy: str = "probs",
     pad_to_capacity: bool = False,
+    checkpoint_router_replay: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Apply token dropping to top-k expert selection.
 
@@ -1403,6 +1429,11 @@ def apply_router_token_dropping(
         drop_policy (str, optional): Policy to drop tokens - "probs" or "position".
                                      Defaults to "probs".
         pad_to_capacity (bool, optional): Whether to pad to capacity. Defaults to False.
+        checkpoint_router_replay (bool, optional): If True and called inside an active
+            ``CheckpointRouterReplayScope``, record compact capacity-selected token indices on
+            forward (under ``torch.no_grad()``) and replay them on recomputation so recomputed
+            score perturbations cannot change which tokens survive capacity limits.
+            Defaults to False.
 
     Returns:
         Tuple[torch.Tensor, torch.Tensor]:
@@ -1418,21 +1449,38 @@ def apply_router_token_dropping(
         capacity_factor=capacity_factor,
     )
 
+    ckpt_replay_state = get_active_checkpoint_router_replay() if checkpoint_router_replay else None
+
     # Create capacity mask based on drop policy
     if expert_capacity > num_tokens:
         # No need to drop tokens if capacity exceeds the number of tokens
         capacity_mask = torch.ones_like(routing_probs).bool()
     else:
-        if drop_policy == "probs":
+        if drop_policy not in ("probs", "position"):
+            raise ValueError(f"Invalid drop_policy: {drop_policy}")
+        if ckpt_replay_state is not None:
+            if ckpt_replay_state.is_recompute:
+                capacity_indices = ckpt_replay_state.replay_drop_indices(
+                    device=routing_probs.device
+                )
+            else:
+                with torch.no_grad():
+                    if drop_policy == "probs":
+                        _, capacity_indices = torch.topk(
+                            routing_probs, k=expert_capacity, dim=0, sorted=False
+                        )
+                    else:
+                        _, capacity_indices = torch.topk(
+                            routing_map.int(), k=expert_capacity, dim=0, sorted=False
+                        )
+                ckpt_replay_state.record_drop_indices(capacity_indices, num_tokens=num_tokens)
+        elif drop_policy == "probs":
             _, capacity_indices = torch.topk(routing_probs, k=expert_capacity, dim=0, sorted=False)
-            capacity_mask = torch.zeros_like(routing_probs).scatter(0, capacity_indices, 1).bool()
-        elif drop_policy == "position":
+        else:
             _, capacity_indices = torch.topk(
                 routing_map.int(), k=expert_capacity, dim=0, sorted=False
             )
-            capacity_mask = torch.zeros_like(routing_probs).scatter(0, capacity_indices, 1).bool()
-        else:
-            raise ValueError(f"Invalid drop_policy: {drop_policy}")
+        capacity_mask = torch.zeros_like(routing_probs).scatter(0, capacity_indices, 1).bool()
 
     # Apply capacity constraints
     if pad_to_capacity:

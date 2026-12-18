@@ -1023,10 +1023,11 @@ class TransformerConfig(ModelParallelConfig):
     """If True, enable the routing replay feature for MoE layers."""
 
     moe_router_replay_on_recompute: bool = False
-    """If True, record discrete top-k expert indices in compact int16/int32 buffers during the
-    forward pass of activation checkpointing and replay them through an identical differentiable
-    gather graph during backward recomputation. Prevents CheckpointError mismatches and silent
-    wrong gradients caused by boundary-token routing flips under activation recomputation.
+    """If True, record discrete top-k expert indices, capacity-based token-dropping indices, and
+    auxiliary-loss routing assignments in compact int16/int32 buffers during the forward pass of
+    activation checkpointing and replay them through identical differentiable graphs during
+    backward recomputation. Prevents CheckpointError mismatches and silent wrong gradients caused
+    by boundary-token routing, token-dropping, or aux-loss flips under activation recomputation.
     External RouterReplay actions take precedence when active."""
 
     moe_router_topk_limited_devices: Optional[int] = None

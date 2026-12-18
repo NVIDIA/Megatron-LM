@@ -584,6 +584,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "router gating GEMM, TE fused permutation/router kernels, global-batch quantile "
         "score/logit histogram accumulation, pooled logit ranges, and bias updates. "
         "Real TE score/logit routing, compact outputs, and histograms replay in test_te_wrappers.py. "
+        "Checkpoint-scoped router replay (topk routing, capacity token dropping, and aux-loss routing "
+        "under reentrant and non-reentrant checkpointing) replays bit-exactly under contention. "
         "Fused aux loss uses TE's "
         "fixed-order reduction when explicitly requested, with torch deterministic algorithms on or off; "
         "the default atomic branch is a negative control.",
@@ -635,7 +637,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "input and router-weight gradients with fused TopK routing, and compare to the unfused reference. "
         "Flex deepep/ncclep dense routing replays dense indices with compact probs gathered at them. "
         "moe_router_fused_aux_scores (TE fused_topk_with_aux_loss_scores: per-token warp math, "
-        "integer-atomic token counts) replays compact probs, indices, expert-bias counts and gradients.",
+        "integer-atomic token counts) replays compact probs, indices, expert-bias counts and gradients. "
+        "moe_router_replay_on_recompute replays top-k indices, capacity token dropping, and aux-loss "
+        "assignments bit-exactly across recompute modes and matches uncheckpointed MoELayer outputs/grads.",
     ),
     KernelEntry(
         name="moe_token_dispatchers",

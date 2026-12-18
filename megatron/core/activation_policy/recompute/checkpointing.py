@@ -782,10 +782,12 @@ def precision_aware_checkpoint(
     """
     from megatron.core import tensor_parallel
 
-    if config.moe_router_replay_on_recompute and torch.is_grad_enabled():
-        from megatron.core.transformer.moe.router_replay import CheckpointRouterReplayScope
+    if getattr(config, 'moe_router_replay_on_recompute', False):
+        from megatron.core.transformer.moe.router_replay import acquire_checkpoint_replay_scope
 
-        function = CheckpointRouterReplayScope().wrap(function)
+        replay_scope = acquire_checkpoint_replay_scope()
+        if replay_scope is not None:
+            function = replay_scope.wrap(function)
 
     if config.fp8 or config.fp4:
         # Imported lazily to avoid a circular import.
