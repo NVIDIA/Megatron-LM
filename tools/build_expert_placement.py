@@ -38,6 +38,7 @@ This is a pure-CPU offline tool (numpy, no ``megatron`` import):
 from __future__ import annotations
 
 import glob
+import itertools
 import json
 import os
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -94,7 +95,8 @@ def kl_partition(
     preserve group sizes, so the result stays perfectly balanced in expert COUNT.
 
     ``max_load_ratio > 0`` additionally balances token LOAD, starting from a
-    load-balanced grouping. The diagonal of ``coact`` is the number of tokens
+    load-balanced grouping whose over-cap ranks are first repaired by load-only swaps
+    (:func:`_rebalance_load`). The diagonal of ``coact`` is the number of tokens
     that selected each expert, so a rank's
     load is the sum of its members' diagonals. A swap is accepted only if both
     ranks end up at or below ``max_load_ratio * mean_rank_load``, or if it does
@@ -115,17 +117,21 @@ def kl_partition(
     W = coact.astype(np.float64).copy()
     load = np.diag(W).copy()  # tokens that selected each expert
     np.fill_diagonal(W, 0.0)  # self-count must not drive grouping
+    if mean_load is None:
+        mean_load = load.sum() / ep_size
+    load_cap = max_load_ratio * mean_load if max_load_ratio > 0 else None
     rank = (np.arange(E) // cap).copy()
-    if max_load_ratio > 0:
+    if load_cap is not None:
         snake = np.concatenate([np.arange(ep_size), np.arange(ep_size)[::-1]])
         rank[np.argsort(-load, kind="stable")] = np.resize(snake, E)
+        # The snake deal can leave a rank over the cap (loads [2,1,1,1,1,0] over two ranks
+        # deal to [4, 2] where [3, 3] exists), and the affinity swaps below only fix that
+        # when the repairing swap also gains co-activation, so repair the load first.
+        _rebalance_load(load, rank, ep_size, load_cap)
     mem = {r: list(np.where(rank == r)[0]) for r in range(ep_size)}
     # WR[e, r] = total co-activation weight from expert e to experts on rank r.
     WR = np.stack([W[:, mem[r]].sum(1) for r in range(ep_size)], axis=1)
     rank_load = np.array([load[mem[r]].sum() for r in range(ep_size)])
-    if mean_load is None:
-        mean_load = rank_load.mean()
-    load_cap = max_load_ratio * mean_load if max_load_ratio > 0 else None
 
     for _ in range(max_iter):
         best_gain, best = 1e-9, None
@@ -164,6 +170,56 @@ def kl_partition(
         rank_load[rb] += load[a] - load[b]
 
     return rank
+
+
+def _rebalance_load(load: np.ndarray, rank: np.ndarray, ep_size: int, load_cap: float) -> None:
+    """Exchange experts between ranks, in place, until every rank's load is within ``load_cap``.
+
+    Each step takes the hottest rank and makes the exchange with another rank that most
+    lowers the larger of the two ranks' loads without pushing the other rank over the cap:
+    the best one-for-one swap, or a two-for-two exchange when no swap helps. Exchanges keep
+    every rank's expert count. Stops when all ranks are within the cap or nothing lowers
+    the hottest rank. The exact problem is NP-hard, so a cap reachable only by a larger
+    exchange can still be missed: the result is the best this local search finds.
+    """
+    rank_load = np.bincount(rank, weights=load, minlength=ep_size)
+    tol = 1e-9 * max(1.0, float(load_cap))
+    # Every exchange strictly lowers an over-cap rank and leaves the other rank within the
+    # cap, so this terminates; the bound is only a backstop.
+    for _ in range(rank.size * ep_size + 1):
+        hot = int(np.argmax(rank_load))
+        if rank_load[hot] <= load_cap + tol:
+            return
+        hot_members = np.where(rank == hot)[0]
+        best = None
+        for size in (1, 2):
+            if size > hot_members.size:
+                break
+            best_peak = rank_load[hot] - tol
+            hot_groups = np.array(list(itertools.combinations(hot_members, size)))
+            for r in range(ep_size):
+                if r == hot:
+                    continue
+                groups = np.array(list(itertools.combinations(np.where(rank == r)[0], size)))
+                moved = load[hot_groups].sum(1)[:, None] - load[groups].sum(1)[None, :]
+                # Never push another rank over the cap: when the cap is out of reach (one
+                # expert alone is too hot), leveling every rank up to the hot one would
+                # leave the affinity swaps no room for little gain at the peak.
+                partner = rank_load[r] + moved
+                peak = np.where(
+                    partner <= load_cap + tol, np.maximum(rank_load[hot] - moved, partner), np.inf
+                )
+                i, j = np.unravel_index(np.argmin(peak), peak.shape)
+                if peak[i, j] < best_peak:
+                    best_peak, best = peak[i, j], (hot_groups[i], groups[j], r, moved[i, j])
+            if best is not None:
+                break
+        if best is None:
+            return
+        out, back, r, moved = best
+        rank[out], rank[back] = r, hot
+        rank_load[hot] -= moved
+        rank_load[r] += moved
 
 
 def load_imbalance(coact: np.ndarray, order: List[int], ep_size: int) -> float:
@@ -217,6 +273,16 @@ def coactivation_placement(
             sub, per_node, max_load_ratio=max_load_ratio, mean_load=np.trace(coact) / ep_size
         )
         rank[members] = n * per_node + local_rank
+    if max_load_ratio > 0:
+        # A node split within the node-level cap can still hold experts that no split
+        # into its ranks keeps under the rank-level cap; the per-node passes above cannot
+        # move experts between nodes, so repair any remaining over-cap rank across nodes.
+        _rebalance_load(
+            np.diag(coact).astype(np.float64),
+            rank,
+            ep_size,
+            max_load_ratio * np.trace(coact) / ep_size,
+        )
     return rank_assignment_to_order(rank, ep_size)
 
 
