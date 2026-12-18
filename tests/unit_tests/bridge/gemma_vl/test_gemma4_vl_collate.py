@@ -150,7 +150,7 @@ def test_ministral3_packed_collate_processes_unpadded_rows_directly():
     assert batch["cu_seqlens_q"].tolist() == [0, 5, 10]
 
 
-def test_ministral3_nonpacked_collate_supervises_each_rows_last_real_token(monkeypatch):
+def test_ministral3_nonpacked_collate_keeps_each_rows_role_aware_mask(monkeypatch):
     class _MixedLengthProcessor(_Ministral3InstructionProcessor):
         def apply_chat_template(self, conversations, tokenize=False, **kwargs):
             if not tokenize:
@@ -172,16 +172,15 @@ def test_ministral3_nonpacked_collate_supervises_each_rows_last_real_token(monke
     monkeypatch.setattr(
         gemma4_vl_collate,
         "build_assistant_loss_mask",
-        lambda example, input_ids, *args, **kwargs: torch.zeros_like(
-            input_ids, dtype=torch.float32
-        ),
+        lambda example, input_ids, *args, **kwargs: (input_ids == 31).to(torch.float32),
     )
     examples = [{"conversation": [{"role": "user", "content": text}]} for text in ("long", "short")]
 
     batch = gemma4_vl_collate.ministral3_collate_fn(examples, _MixedLengthProcessor())
 
-    assert batch["loss_mask"].tolist() == [[0.0, 0.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 0.0, 0.0]]
-    assert batch["labels"][1].tolist() == [-100, 2, -100, -100, -100]
+    # Each row's last real token (</s>) stays out of the loss unless the role-aware mask has it.
+    assert batch["loss_mask"].tolist() == [[0.0, 0.0, 1.0, 0.0, 0.0], [0.0] * 5]
+    assert batch["labels"].tolist() == [[-100, -100, 31, -100, -100], [-100] * 5]
 
 
 class _Gemma4MmTokenTypeProcessor(_Ministral3InstructionProcessor):
@@ -369,8 +368,9 @@ class _Gemma4ChatProcessor:
         def __call__(self, text, add_special_tokens=False, **kwargs):
             return {"input_ids": self.encode(text)}
 
-    def __init__(self, model_max_length=1_000_000):
+    def __init__(self, model_max_length=1_000_000, final_newline=True):
         self.tokenizer = self._Tok(model_max_length)
+        self.final_newline = final_newline
 
     def _render(self, conversation):
         ids = [_BOS]
@@ -382,7 +382,7 @@ class _Gemma4ChatProcessor:
                 else:
                     ids += self.tokenizer.encode(item["text"])
             ids += [_TURN_END, _NL]
-        return ids
+        return ids if self.final_newline else ids[:-1]
 
     def apply_chat_template(
         self, conversations, tokenize=False, padding=False, truncation=False, **kwargs
@@ -443,10 +443,25 @@ _TWO_IMAGE_CHAT = {
 }
 # 13 tokens, no image.
 _SHORT_CHAT = {"conversation": [_turn("user", "hi"), _turn("assistant", "hello")]}
+# 31 tokens: the first answer of _TWO_IMAGE_CHAT at label positions 17-20, then a text-only
+# user turn whose <turn|> sits at 29.
+_USER_LAST_CHAT = {
+    "conversation": [
+        _turn("user", None, "what is this"),
+        _turn("assistant", "a red square"),
+        _turn("user", "and this one"),
+    ]
+}
 
 
 def _supervised_positions(batch):
     return [row.nonzero().flatten().tolist() for row in batch["loss_mask"]]
+
+
+def _assert_labels_follow_loss_mask(batch):
+    labels, loss_mask, input_ids = batch["labels"], batch["loss_mask"], batch["input_ids"]
+    next_tokens = torch.cat([input_ids[:, 1:], torch.full_like(input_ids[:, :1], -100)], dim=1)
+    assert torch.equal(labels, next_tokens.masked_fill(loss_mask == 0, -100))
 
 
 def test_gemma4_truncation_that_cuts_an_image_is_rejected():
@@ -480,3 +495,63 @@ def test_gemma4_truncation_after_the_last_image_keeps_tokens_and_images_aligned(
     assert int((batch["input_ids"] == _IMAGE).sum()) == 2 * _Gemma4ChatProcessor.image_soft_tokens
     # Position 39 keeps its target, the first token of the cut second answer.
     assert _supervised_positions(batch) == [[17, 18, 19, 20, 39]]
+
+
+@pytest.mark.parametrize("enable_in_batch_packing", [False, True])
+@pytest.mark.parametrize(
+    "model_max_length",
+    [34, 37],
+    ids=["inside_the_later_user_turn", "after_the_later_user_turn_end"],
+)
+def test_gemma4_processor_truncation_never_supervises_user_tokens(
+    model_max_length, enable_in_batch_packing
+):
+    batch = gemma4_vl_collate.gemma4_vl_collate_fn(
+        [_TWO_IMAGE_CHAT, _SHORT_CHAT],
+        _Gemma4ChatProcessor(model_max_length=model_max_length),
+        enable_in_batch_packing=enable_in_batch_packing,
+    )
+
+    # Only the surviving first answer is trained in the truncated row.
+    first_answer = [17, 18, 19, 20]
+    short_answer = [9, 10]
+    if enable_in_batch_packing:
+        expected = [first_answer + [model_max_length + position for position in short_answer]]
+    else:
+        expected = [first_answer, short_answer]
+    assert _supervised_positions(batch) == expected
+    _assert_labels_follow_loss_mask(batch)
+
+
+@pytest.mark.parametrize("enable_in_batch_packing", [False, True])
+def test_gemma4_chat_supervises_only_assistant_answers_and_their_turn_ends(enable_in_batch_packing):
+    """Each answer's targets end at its <turn|>.
+
+    Before, the last-token override also trained the "\n" after a conversation's final <turn|>
+    (positions 43 and 11 here); no other target changed.
+    """
+    batch = gemma4_vl_collate.gemma4_vl_collate_fn(
+        [_TWO_IMAGE_CHAT, _SHORT_CHAT],
+        _Gemma4ChatProcessor(),
+        enable_in_batch_packing=enable_in_batch_packing,
+    )
+
+    expected = [[17, 18, 19, 20, 39, 40, 41, 42], [9, 10]]
+    if enable_in_batch_packing:
+        expected = [expected[0] + [45 + position for position in expected[1]]]
+    assert _supervised_positions(batch) == expected
+    _assert_labels_follow_loss_mask(batch)
+
+
+@pytest.mark.parametrize("enable_in_batch_packing", [False, True])
+@pytest.mark.parametrize("final_newline", [True, False], ids=["turn_end_newline", "turn_end"])
+def test_gemma4_final_user_turn_stays_unsupervised(final_newline, enable_in_batch_packing):
+    batch = gemma4_vl_collate.gemma4_vl_collate_fn(
+        [_USER_LAST_CHAT],
+        _Gemma4ChatProcessor(final_newline=final_newline),
+        enable_in_batch_packing=enable_in_batch_packing,
+    )
+
+    # The answer and its <turn|>; the closing user turn, including its <turn|>, is not trained.
+    assert _supervised_positions(batch) == [[17, 18, 19, 20]]
+    _assert_labels_follow_loss_mask(batch)
