@@ -1387,6 +1387,22 @@ def test_partial_reduce_scatter_to_tensor_atomic(distributed_setup, tensor_owner
     _assert_dbuffer_local_tensors_close(replicated_buffer, expected_tensors)
 
 
+def test_skewed_reduce_scatter_staging(distributed_setup):
+    """Small skewed shards reduce-scatter accurately across repeated calls."""
+    if distributed_setup.world_size < 3:
+        pytest.skip("Requires more than twice as much padded data as real data.")
+    mesh = init_device_mesh(distributed_setup.device.type, (distributed_setup.world_size,))
+    layout = layout_builder.build_for_tensor_atomic(
+        [(16,)], dp_size=mesh.size(), tensor_owners=(0,)
+    )
+    partial = DBuffer(mesh, [Partial()], layout, torch.float32, distributed_setup.device)
+    partial.local_buffer.fill_(1)
+    for _ in range(2):
+        result = partial.reduce_scatter(0, TensorAtomic())
+        expected = torch.full_like(result.local_buffer, mesh.size())
+        torch.testing.assert_close(result.local_buffer, expected)
+
+
 def test_partial_reduce_scatter_to_tensor_atomic_average(distributed_setup):
     """Partial buffers reduce-scatter into TensorAtomic shards with AVG."""
     if distributed_setup.world_size < 3:

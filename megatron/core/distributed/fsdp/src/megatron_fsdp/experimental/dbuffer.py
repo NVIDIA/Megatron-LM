@@ -223,15 +223,12 @@ class DBuffer:
         Peers are the ranks of this rank's ``mesh_axis`` process group, in group-rank order.
         """
         placements = tuple(placements)
-        ranges = [
-            self.layout.get_rank_range(self.mesh, placements, peer)
-            for peer in dist.get_process_group_ranks(self.mesh.get_group(mesh_axis))
-        ]
+        ranges = self.layout.get_peer_ranges(self.mesh, placements, mesh_axis)
         local_buffer = buffer.local_buffer
         start = buffer.offset
         end = start + local_buffer.numel()
 
-        def _is_ranges_contiguous(parts: list[Range]) -> bool:
+        def _is_ranges_contiguous(parts: tuple[Range, ...]) -> bool:
             """Whether ``parts``, in order, cover ``[start, end)`` back to back."""
             offset = start
             for part in parts:
@@ -635,7 +632,22 @@ class DBuffer:
             )
         else:
             chunks = self._peer_chunks(self, placements, axis)
-            dist.reduce_scatter(out.local_buffer, chunks, op=reduce_op, group=group)
+            width = max(chunk.numel() for chunk in chunks)
+            # For small buffers even a high padding ratio can be cheaper than one
+            # reduction per peer. Bound the entire padded input in bytes.
+            if width and width * len(chunks) * self.local_buffer.element_size() <= 8 * 1024**2:
+                packed = self.local_buffer.new_zeros((len(chunks), width))
+                rows, sources = [], []
+                for peer, chunk in enumerate(chunks):
+                    if chunk.numel():
+                        rows.append(packed[peer, : chunk.numel()])
+                        sources.append(chunk)
+                torch._foreach_copy_(rows, sources)
+                reduced = self.local_buffer.new_empty(width)
+                dist.reduce_scatter_tensor(reduced, packed.view(-1), op=reduce_op, group=group)
+                out.local_buffer.copy_(reduced[: out.local_buffer.numel()])
+            else:
+                dist.reduce_scatter(out.local_buffer, chunks, op=reduce_op, group=group)
 
         if self.is_symmetric_memory and partial_placement.reduce_op == "avg":
             out.local_buffer.div_(self.mesh.size(axis))
