@@ -378,19 +378,14 @@ class FsdpModule:
             module.unshard(phase, wait=False)
             prefetch_size -= module.num_parameter_elements
 
-    def _allocate_partial_gradients(self) -> None:
-        """Prepare reduce-scatter inputs for fused wgrad or recorded backward lookahead."""
-        context = self.context
-        prefetch = (
-            not context.is_recording_execution_order
-            and context.prefetch_order is PrefetchOrder.RECORDED
-        )
-        inner_reduction_stream = context.inner_reduction_stream
+    def _allocate_partial_gradients(self, *, prefetch_non_fused: bool = False) -> None:
+        """Allocate fused-wgrad inputs and optionally prefetch non-fused inputs."""
+        inner_reduction_stream = self.context.inner_reduction_stream
         for group in self._parameter_groups:
             if not group.requires_grad:
                 continue
             if not group.fuse_wgrad_accumulation and (
-                not prefetch or not group.requires_inner_reduction
+                not prefetch_non_fused or not group.requires_inner_reduction
             ):
                 continue
             # The previous module may have already prepared this buffer during backward prefetch.
@@ -487,11 +482,15 @@ class FsdpModule:
         self.unshard(Phase.BACKWARD, wait=True)
         if not recording:
             self._prefetch_parameter_groups(order, self._schedule_policy.backward_prefetch_size)
+        prefetch_non_fused = not recording and context.prefetch_order is PrefetchOrder.RECORDED
 
         # The previous module in backward order allocated this module's fused partial_grads;
         # the first module allocates its own. Wait even when the previous module is this one's
         # parent, whose reductions have not run yet.
-        self._allocate_partial_gradients()
+        self._allocate_partial_gradients(
+            prefetch_non_fused=prefetch_non_fused
+            and self._schedule_policy.prefetch_non_fused_partial_grads
+        )
         self._bind_partial_gradients()
         # Fused groups write their RS input during backward, so wait here (PRE_BACKWARD).
         # Ordinary groups only consume theirs when packing, and wait in POST_ACCUMULATE_GRAD
@@ -511,7 +510,11 @@ class FsdpModule:
                 if phase is None:
                     continue
                 if phase is Phase.BACKWARD:
-                    cast(FsdpModule, next_event.module)._allocate_partial_gradients()
+                    next_module = cast(FsdpModule, next_event.module)
+                    next_module._allocate_partial_gradients(
+                        prefetch_non_fused=prefetch_non_fused
+                        and next_module._schedule_policy.prefetch_non_fused_partial_grads
+                    )
                 break
             order.advance()
 
