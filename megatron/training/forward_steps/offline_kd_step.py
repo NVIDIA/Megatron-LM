@@ -5,6 +5,7 @@
 from functools import partial
 
 from megatron.training.datasets.utils import get_dataset_input_length
+from megatron.training.distillation.config import paired_phases
 from megatron.training.forward_steps import llm_step
 from megatron.training.global_vars import get_run_config
 from megatron.training.losses import build_loss_func
@@ -17,6 +18,10 @@ def _before_forward(cp_batch, vp_stage, *, replay: bool) -> None:
         from megatron.training.distillation.runtime import stage_targets
 
         stage_targets(vp_stage=vp_stage)
+    # Legacy readers bind their producer layout in llm_step. Rebinding only the
+    # boundaries here would erase that layout before the output hook consumes it.
+    if not paired_phases(get_run_config())[0]:
+        return
     from megatron.training.distillation.saver import get_logits_saver
 
     saver = get_logits_saver()

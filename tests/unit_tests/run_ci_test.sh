@@ -659,6 +659,20 @@ run_large_tests() {
         # The next case waits for GPUs: free those of the next case to finish.
         status=0
         wait -n -p pid "${!held[@]}" || status=$?
+        if [[ ! -v pid ]]; then
+            # wait -n can fail without naming a case (status 127) when bash has already set
+            # aside one that finished (#10598). wait PID still reports such a case: free one
+            # whose process has ended, or else look again shortly.
+            for pid in "${!held[@]}"; do
+                kill -0 "$pid" 2>/dev/null || break
+            done
+            if kill -0 "$pid" 2>/dev/null; then
+                sleep 0.1
+                continue
+            fi
+            status=0
+            wait "$pid" || status=$?
+        fi
         (( status == 0 )) || failed+=("${owner[$pid]} (exit $status)")
         read -r -a released <<< "${held[$pid]}"
         free+=("${released[@]}")

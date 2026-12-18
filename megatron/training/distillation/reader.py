@@ -134,41 +134,26 @@ def token_map(
         raise ValueError("Variable-length v3 replay is reserved for a future packing adapter")
     packed = inputs.get("cu_seqlens") is not None
     length = lengths[0]
+    if packed:
+        from megatron.core.context_parallel import build_packed_cp_source_indices
+
+        boundaries = merged_boundaries(inputs["cu_seqlens"], lengths)
+        mapping = build_packed_cp_source_indices(
+            boundaries, cp_size=cp_size, tp_size=tp_alignment, layout=layout
+        )
+        return mapping[cp_rank].reshape(-1, 1)
     indices = torch.arange(int(offsets[-1]), dtype=torch.int64)
-    full = (
-        indices.reshape(-1, 1) if packed else indices.reshape(len(lengths), length).T.contiguous()
-    )
+    full = indices.reshape(len(lengths), length).T.contiguous()
     if cp_size == 1:
         return full
+    if full.shape[0] % (2 * cp_size):
+        raise ValueError("Offline KD sequence length must be divisible by 2 * student CP")
     if layout == "contiguous":
-        if full.shape[0] % (2 * cp_size):
-            raise ValueError("Offline KD sequence length must be divisible by 2 * student CP")
         return full.chunk(cp_size, dim=0)[cp_rank].contiguous()
     if layout != "zigzag":
         raise ValueError(f"Unsupported offline KD CP layout: {layout}")
-    boundaries = None
-    if packed:
-        boundaries = merged_boundaries(inputs["cu_seqlens"], lengths)
-        if hybrid_padded_zigzag:
-            from megatron.core.context_parallel.layout import _build_thd_zigzag_metadata
-
-            metadata = _build_thd_zigzag_metadata(boundaries, boundaries, cp_size, tp_alignment)
-            index = metadata.rank_order_indices.reshape(cp_size, -1)[cp_rank].to(torch.int64)
-            return index.reshape(-1, 1)
-    if boundaries is None or per_sequence:
-        boundaries = torch.tensor([0, full.shape[0]])
-    pieces = []
-    for a, b in zip(boundaries[:-1].tolist(), boundaries[1:].tolist()):
-        if (b - a) % (2 * cp_size):
-            raise ValueError("Saved offline KD document padding is incompatible with student CP")
-        chunk = (b - a) // (2 * cp_size)
-        pieces.extend(
-            (
-                full[a + cp_rank * chunk : a + (cp_rank + 1) * chunk],
-                full[a + (2 * cp_size - cp_rank - 1) * chunk : a + (2 * cp_size - cp_rank) * chunk],
-            )
-        )
-    return torch.cat(pieces, dim=0).contiguous()
+    chunks = full.chunk(2 * cp_size, dim=0)
+    return torch.cat((chunks[cp_rank], chunks[2 * cp_size - cp_rank - 1]), dim=0).contiguous()
 
 
 def map_targets(
@@ -190,29 +175,17 @@ def map_targets(
 
 
 def layout_options(args: Any, *, hybrid: bool = False) -> dict[str, Any]:
-    """Match the entrypoint's standard CP partitioning options."""
-    layout = "zigzag"
-    attention_layout = "zigzag"
-    # Native GPT and Hybrid both use the shared LLM step's configurable CP views.
-    # The legacy GPT entrypoint retains its original fixed zigzag partition.
-    configurable_layout = hybrid or bool(getattr(args, "native", False))
-    if configurable_layout:
-        config = getattr(args, "transformer_config", None)
-        if config is None:
-            from megatron.training.arguments import core_transformer_config_from_args
-
-            config = core_transformer_config_from_args(args)
-        layout = config.linear_cp_layout
-        attention_layout = config.attention_cp_layout
+    """Use the producer's resolved boundary policy for every text entrypoint."""
+    config = getattr(args, "transformer_config", None)
+    layout = (
+        config.global_cp_layout
+        if config is not None
+        else getattr(args, "global_cp_layout", "zigzag")
+    )
+    if layout not in ("contiguous", "zigzag"):
+        raise ValueError("Resolve global_cp_layout before preparing offline KD token mappings")
     return {
         "layout": layout,
-        "per_sequence": bool(args.dataloader_inter_document_masking and not args.sft),
-        "hybrid_padded_zigzag": configurable_layout
-        and layout == "zigzag"
-        and (
-            attention_layout == "contiguous"
-            or (args.dataloader_inter_document_masking and not args.sft)
-        ),
         "tp_alignment": args.tensor_model_parallel_size if args.sequence_parallel else 1,
     }
 

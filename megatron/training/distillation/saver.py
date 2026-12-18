@@ -242,10 +242,7 @@ class TopKLogitsHooks:
     # and the top-K selection, so targets are a distribution over real tokens only.
     _real_vocab_size: Optional[int] = None
 
-    _DTYPE_MAP = {
-        "fp16": torch.float16,
-        "fp32": torch.float32,
-    }
+    _DTYPE_MAP = {"fp16": torch.float16, "fp32": torch.float32}
 
     def __init__(
         self,
@@ -304,9 +301,12 @@ class TopKLogitsHooks:
 
         set_logits_saver(self)
 
-    def set_current_cu_seqlens(self, cu_seqlens_padded: Optional[torch.Tensor]) -> None:
+    def set_current_cu_seqlens(
+        self, cu_seqlens_padded: Optional[torch.Tensor], *, packed_layout=None
+    ) -> None:
         """Record the document boundaries for the microbatch about to run."""
         self._pending_cu_seqlens = cu_seqlens_padded
+        self._pending_packed_layout = packed_layout
 
     def _forward_hook(self, module: Any, inputs: Any, output: Any) -> None:
         raise NotImplementedError
@@ -352,18 +352,16 @@ class TopKLogitsHooks:
         values, indices = result
         return values.to(self._save_dtype), indices
 
-    def _topk_logprobs(
-        self, logits: torch.Tensor
-    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    def _topk_logprobs(self, logits: torch.Tensor) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
         """Process a single logits tensor and return fp32 top-K log-probability data."""
         local_vocab_size = logits.shape[-1]
         global_vocab_size = local_vocab_size * self.tp_size
         real_vocab_size = self._real_vocab_size or global_vocab_size
 
         max_vocab_size = self._max_vocab_size
-        assert real_vocab_size <= max_vocab_size, (
-            f"Vocab size {real_vocab_size} exceeds maximum supported {max_vocab_size}"
-        )
+        assert (
+            real_vocab_size <= max_vocab_size
+        ), f"Vocab size {real_vocab_size} exceeds maximum supported {max_vocab_size}"
 
         effective_k = min(self.k, real_vocab_size)
         local_k = min(effective_k, local_vocab_size)
@@ -430,8 +428,7 @@ class TopKLogitsHooks:
 
         # Pack logits, log-probs, and indices into a single tensor (fp32 exact up to 2^24).
         combined = torch.stack(
-            [local_logit_vals, local_logprob_vals.float(), global_indices.float()],
-            dim=-1,
+            [local_logit_vals, local_logprob_vals.float(), global_indices.float()], dim=-1
         )
 
         if self.tp_rank == 0:
@@ -454,9 +451,7 @@ class TopKLogitsHooks:
         return topk_logprobs, topk_global_indices
 
     def _apply_topp_truncation(
-        self,
-        values: torch.Tensor,
-        indices: torch.Tensor,
+        self, values: torch.Tensor, indices: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Apply top-P (nucleus) mask to already-sorted top-K log-probs."""
         probs = values.float().exp()
@@ -522,9 +517,7 @@ class PairedLogitsSaver(TopKLogitsHooks):
         # Under custom PP layouts, MTP can live on an earlier stage while the main
         # output_layer runs here with mtp_process=False (see GPTModel/HybridModel.forward).
         lm = getattr(model, "language_model", model)
-        self._mtp_outputs = (
-            self._configured_mtp_outputs if getattr(lm, "mtp_process", False) else 0
-        )
+        self._mtp_outputs = self._configured_mtp_outputs if getattr(lm, "mtp_process", False) else 0
 
     def initialize(self) -> None:
         """Initialize metadata after checkpoint restoration, once per run."""

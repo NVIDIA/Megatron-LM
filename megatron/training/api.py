@@ -8,7 +8,8 @@ from functools import partial
 from megatron.core.enums import ModelType
 from megatron.training.callbacks import Callback, CallbackManager
 from megatron.training.config import PretrainConfigContainer
-from megatron.training.datasets.providers import build_gpt_datasets
+from megatron.training.datasets import providers
+from megatron.training.datasets.base import CustomDatasetConfig, get_dataset_provider
 from megatron.training.global_vars import set_run_config
 from megatron.training.models import is_text_model_config
 from megatron.training.models.gpt import GPTModelConfig
@@ -24,7 +25,8 @@ def pretrain(
     """Run MLM's training loop directly from native configs, without parsing CLI args.
 
     Supports builder-backed GPT/Hybrid models (including their VLM subclasses)
-    with datasets and dataloaders described by ``config.data``. Custom
+    with datasets and dataloaders described by ``config.data``. The VLM step
+    reads on TP rank zero of each pipeline stage and broadcasts within TP. Custom
     model providers use ``megatron.training.training.pretrain`` directly.
     Config-only checkpoint save/resume currently supports ``torch_dist``;
     legacy CLI MoE upcycling is not supported by this entrypoint.
@@ -51,18 +53,19 @@ def pretrain(
         raise ValueError("Config-driven pretraining requires config.data.dataset")
     if config.checkpoint.ckpt_format != "torch_dist":
         raise ValueError("Config-only pretraining currently supports torch_dist checkpoints")
+    from megatron.training.forward_steps.vlm_step import forward_step as vlm_step
+
+    step = forward_step_func
+    has_bound_loss = False
+    while isinstance(step, partial):
+        if "loss_func" in (step.keywords or {}):
+            has_bound_loss = True
+        step = step.func
     if config.distillation is not None or offline is not None:
         from megatron.training.forward_steps.llm_step import forward_step as llm_step
         from megatron.training.forward_steps.offline_kd_step import build_forward_step
         from megatron.training.forward_steps.offline_kd_step import forward_step as offline_kd_step
-        from megatron.training.forward_steps.vlm_step import forward_step as vlm_step
 
-        step = forward_step_func
-        has_bound_loss = False
-        while isinstance(step, partial):
-            if "loss_func" in (step.keywords or {}):
-                has_bound_loss = True
-            step = step.func
         if config.distillation is not None and step in (llm_step, vlm_step, offline_kd_step):
             raise ValueError(
                 "The built-in LLM/VLM forward steps do not support online "
@@ -83,18 +86,30 @@ def pretrain(
     ):
         forward_step_func = build_forward_step(config)
     set_run_config(config)
+    dataset = config.data.dataset
+    built_on_rank = (
+        providers.is_vlm_dataset_rank if step is vlm_step else providers.is_dataset_built_on_rank
+    )
     if paired_student:
-        from megatron.training.datasets.providers import is_dataset_built_on_rank
         from megatron.training.distillation.runtime import build_validation_datasets
 
         provider = partial(
             build_validation_datasets,
             vp_stage=None,
-            built_on_rank=is_dataset_built_on_rank,
+            built_on_rank=built_on_rank,
             hybrid=isinstance(config.model, HybridModelConfig),
         )
+    elif isinstance(dataset, CustomDatasetConfig):
+        provider = partial(
+            providers.call_dataset_provider,
+            provider=get_dataset_provider(dataset),
+            data_config=config.data,
+            built_on_rank=built_on_rank,
+        )
     else:
-        provider = partial(build_gpt_datasets, data_config=config.data)
+        provider = partial(
+            providers.build_gpt_datasets, data_config=config.data, built_on_rank=built_on_rank
+        )
     provider.is_distributed = True
     pretrain_loop(
         config, provider, ModelType.encoder_or_decoder, forward_step_func, callbacks=callbacks

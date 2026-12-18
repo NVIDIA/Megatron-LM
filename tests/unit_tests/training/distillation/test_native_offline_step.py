@@ -34,6 +34,7 @@ def test_tp0_interception_precedes_transfer_and_broadcast(run_config, monkeypatc
     cfg.model.transformer.sequence_packing_scheduler = None
     cfg.model.transformer.dynamic_context_parallel = False
     cfg.model.transformer.sequence_parallel = False
+    cfg.model.transformer.global_cp_layout = "zigzag"
     monkeypatch.setattr(llm_step, "get_run_config", lambda: cfg)
     monkeypatch.setattr(llm_step, "mtp_on_this_rank", lambda **kwargs: False)
     monkeypatch.setattr(llm_step, "is_pp_first_stage", lambda group: True)
@@ -69,7 +70,7 @@ def test_tp0_interception_precedes_transfer_and_broadcast(run_config, monkeypatc
         llm_step,
         "get_batches_on_this_cp_rank",
         lambda batch, **kwargs: ContextParallelBatch.from_single_layout(
-            cfg.model.transformer.linear_cp_layout, batch, None
+            cfg.model.transformer.global_cp_layout, batch, None
         ),
     )
     tp = MagicMock()
@@ -111,6 +112,7 @@ def test_native_step_pairs_inputs_targets_boundaries_and_loss(
     from megatron.training.distillation import saver as logits_saver
 
     cfg = run_config
+    cfg.model.transformer.global_cp_layout = "zigzag"
     if hybrid:
         cfg.model = HybridModelConfig(transformer=cfg.model.transformer, vocab_size=128)
     loading = mode.endswith("load")
@@ -133,11 +135,16 @@ def test_native_step_pairs_inputs_targets_boundaries_and_loss(
     monkeypatch.setattr(llm_step, "stimer", MagicMock())
     monkeypatch.setattr(llm_step, "update_seqlen_stats_from_cu_seqlens", lambda _: None)
     events = []
+    monkeypatch.setattr(
+        llm_step,
+        "prepare_cached_logits_batch",
+        lambda *args, **kwargs: events.append(("legacy-layout", None)),
+    )
     boundaries = torch.tensor([0, 4], dtype=torch.int32)
     padded_boundaries = torch.tensor([0, 8], dtype=torch.int32)
     mask = torch.ones(1, 4)
     cp_batch = ContextParallelBatch.from_single_layout(
-        cfg.model.transformer.linear_cp_layout,
+        cfg.model.transformer.global_cp_layout,
         {"loss_mask": mask, "cu_seqlens": boundaries, "cu_seqlens_padded": padded_boundaries},
         None,
     )
@@ -180,9 +187,12 @@ def test_native_step_pairs_inputs_targets_boundaries_and_loss(
         assert names == (
             (["inputs"] if paired else [])
             + (["targets"] if paired and loading else [])
-            + ["boundaries", "model"]
+            + (["legacy-layout"] if not paired else [])
+            + (["boundaries"] if not loading else [])
+            + ["model"]
         )
-        assert events[-2][1] is padded_boundaries
+        if not loading:
+            assert events[-2][1] is padded_boundaries
         if paired:
             assert events[0][1] == {"hybrid": hybrid, "vp_stage": 2}
         assert ("cp_batch" in events[-1][1]) == hybrid

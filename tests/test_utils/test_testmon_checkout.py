@@ -118,6 +118,15 @@ def test_complete_pr_delta_excludes_newer_main_and_restores_bundle(
     assert (consumer / "new.bin").read_bytes() == b"\x00\xff\x80complete binary change"
     assert github_output.read_text() == f"sha={tested}\nbaseline_sha={baseline}\ngeneration=123-1\n"
 
+    # The unit-test workflow restores before it loads the test action. An action from an
+    # older Testmon baseline then checks out the original commit and restores once more.
+    git(consumer, "checkout", "--detach", head)
+    github_output.unlink()
+    subprocess.run(["bash", "-euo", "pipefail", "-c", restore], check=True)
+    assert git(consumer, "rev-parse", "HEAD") == tested
+    assert git(consumer, "status", "--porcelain") == ""
+    assert github_output.read_text() == f"sha={tested}\nbaseline_sha={baseline}\ngeneration=123-1\n"
+
 
 def test_conflict_preserves_checkout_and_metadata(repository, capsys):
     repo, _ = repository

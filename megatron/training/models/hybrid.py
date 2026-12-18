@@ -10,7 +10,9 @@ from megatron.core.distributed.distributed_data_parallel_config import Distribut
 from megatron.core.distributed.fsdp import mcore_adapter_v1
 from megatron.core.enums import ModelType
 from megatron.core.models.hybrid import HybridLayerEntry
-from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_inference_stack_spec
+from megatron.core.models.hybrid.hybrid_layer_specs import (
+    hybrid_inference_stack_spec,
+)
 from megatron.core.models.hybrid.hybrid_layer_specs import (
     hybrid_stack_spec as default_hybrid_stack_spec,
 )
@@ -137,6 +139,7 @@ class HybridModelConfig(ModelConfig):
 
     def validate(self) -> None:
         """Check the ModelOpt transformations against the transformer config."""
+        super().validate()
         if self.transformations is not None:
             self.transformations.validate(self.transformer)
 

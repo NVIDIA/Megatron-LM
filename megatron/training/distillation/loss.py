@@ -28,6 +28,7 @@ class StudentLogitsCapture:
 
     def __init__(self):
         self._logits: Optional[torch.Tensor] = None
+        self._packed_layout = None
         self._hook_handles: List[Any] = []
 
     def attach_hooks(self, model: LanguageModule) -> None:
@@ -65,12 +66,22 @@ class StudentLogitsCapture:
         self._logits = None
         return logits
 
+    def set_packed_layout(self, layout) -> None:
+        """Bind the current producer mapping before the microbatch forward."""
+        self._packed_layout = layout
+
+    def pop_packed_layout(self):
+        """Consume the mapping paired with the captured main-head logits."""
+        layout, self._packed_layout = self._packed_layout, None
+        return layout
+
     def remove_hooks(self) -> None:
         """Remove all registered hooks and clear captured state."""
         for handle in self._hook_handles:
             handle.remove()
         self._hook_handles.clear()
         self._logits = None
+        self._packed_layout = None
 
 
 def topk_kl_div(
