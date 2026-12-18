@@ -378,25 +378,17 @@ class FsdpModule:
             module.unshard(phase, wait=False)
             prefetch_size -= module.num_parameter_elements
 
-    def _allocate_partial_gradients(self, *, prefetch_non_fused: bool = False) -> None:
-        """Allocate fused-wgrad inputs and optionally prefetch non-fused inputs."""
+    def _ensure_partial_gradient(self, group: FsdpParameterGroup) -> None:
+        """Allocate a group's reduce-scatter input if it is not already present."""
+        if group.partial_grad is not None:
+            return
+        if not group.requires_inner_reduction:
+            group.partial_grad = group.main_grad
+            return
         inner_reduction_stream = self.context.inner_reduction_stream
-        for group in self._parameter_groups:
-            if not group.requires_grad:
-                continue
-            if not group.fuse_wgrad_accumulation and (
-                not prefetch_non_fused or not group.requires_inner_reduction
-            ):
-                continue
-            # The previous module may have already prepared this buffer during backward prefetch.
-            if group.partial_grad is not None:
-                continue
-            if not group.requires_inner_reduction:
-                group.partial_grad = group.main_grad
-                continue
-            with torch.cuda.stream(inner_reduction_stream):
-                group.allocate_partial_gradients()
-                inner_reduction_stream.record_event(self._partial_grad_allocated)
+        with torch.cuda.stream(inner_reduction_stream):
+            group.allocate_partial_gradients()
+            inner_reduction_stream.record_event(self._partial_grad_allocated)
 
     def _bind_partial_gradients(self) -> None:
         for group in self._parameter_groups:
@@ -482,15 +474,21 @@ class FsdpModule:
         self.unshard(Phase.BACKWARD, wait=True)
         if not recording:
             self._prefetch_parameter_groups(order, self._schedule_policy.backward_prefetch_size)
-        prefetch_non_fused = not recording and context.prefetch_order is PrefetchOrder.RECORDED
+        recorded_replay = not recording and context.prefetch_order is PrefetchOrder.RECORDED
+        prefetch_non_fused = (
+            recorded_replay and self._schedule_policy.prefetch_non_fused_partial_grads
+        )
 
         # The previous module in backward order allocated this module's fused partial_grads;
         # the first module allocates its own. Wait even when the previous module is this one's
         # parent, whose reductions have not run yet.
-        self._allocate_partial_gradients(
-            prefetch_non_fused=prefetch_non_fused
-            and self._schedule_policy.prefetch_non_fused_partial_grads
-        )
+        for group in self._parameter_groups:
+            if not group.requires_grad:
+                continue
+            if group.fuse_wgrad_accumulation or (
+                prefetch_non_fused and group.requires_inner_reduction
+            ):
+                self._ensure_partial_gradient(group)
         self._bind_partial_gradients()
         # Fused groups write their RS input during backward, so wait here (PRE_BACKWARD).
         # Ordinary groups only consume theirs when packing, and wait in POST_ACCUMULATE_GRAD
@@ -507,7 +505,7 @@ class FsdpModule:
             # post-accumulate as the lookahead target. Registration order only contains
             # static PRE_BACKWARD slots.
             next_event = None
-            if context.prefetch_order is PrefetchOrder.RECORDED:
+            if recorded_replay:
                 for candidate in order.successors():
                     if candidate.kind is ExecutionEvent.Kind.POST_ACCUMULATE_GRAD:
                         if candidate.module is not self:
@@ -520,10 +518,17 @@ class FsdpModule:
                         break
             if next_event is not None:
                 next_module = cast(FsdpModule, next_event.module)
-                next_module._allocate_partial_gradients(
-                    prefetch_non_fused=prefetch_non_fused
+                next_prefetch_non_fused = (
+                    recorded_replay
                     and next_module._schedule_policy.prefetch_non_fused_partial_grads
                 )
+                for group in next_module._parameter_groups:
+                    if not group.requires_grad:
+                        continue
+                    if group.fuse_wgrad_accumulation or (
+                        next_prefetch_non_fused and group.requires_inner_reduction
+                    ):
+                        next_module._ensure_partial_gradient(group)
             order.advance()
 
     def post_backward(self) -> None:
