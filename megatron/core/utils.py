@@ -2429,7 +2429,10 @@ def get_batch_on_this_tp_rank(
     For SFT and dynamic CP, variable-length metadata (``cu_seqlens``,
     ``cu_seqlens_padded``) is broadcast using a length-prefixed protocol: TP
     rank 0 first sends the numel, then the tensor itself, so receivers can
-    allocate the correct buffer size.
+    allocate the correct buffer size. Padded boundaries are needed even at CP=1
+    when sequence alignment inserts gaps between packed sequences. Packed batches
+    may also carry a boolean ``padding_mask`` of shape (micro_batch_size, sequence
+    length); its presence and contents are broadcast to every TP rank.
 
     For dynamic CP, the sequence length may differ per micro-batch (since it
     depends on `local_cp_size`), so the actual sequence length is broadcast
@@ -2462,7 +2465,8 @@ def get_batch_on_this_tp_rank(
         dict[str, torch.Tensor]: The batch dict with all tensors populated on
         every TP rank. Keys include 'tokens', 'labels', 'loss_mask',
         'position_ids', 'attention_mask', 'cu_seqlens', 'cu_seqlens_padded',
-        'max_seqlen', 'local_cp_size', and 'dynamic_cp_group'.
+        'max_seqlen', 'local_cp_size', and 'dynamic_cp_group'. Packed batches also
+        include 'padding_mask' (None when the source has no mask).
     """
 
     def _broadcast(item):
@@ -2500,8 +2504,7 @@ def get_batch_on_this_tp_rank(
             if has_cu_seqlens or dynamic_cp:
                 _broadcast_cu_seqlens(batch['cu_seqlens'])
                 _broadcast(batch['max_seqlen'])
-                if cp_size > 1:
-                    _broadcast_cu_seqlens(batch['cu_seqlens_padded'])
+                _broadcast_cu_seqlens(batch.get('cu_seqlens_padded'))
             if create_attention_mask_in_dataloader:
                 _broadcast(batch['attention_mask'])
             if dynamic_cp:
@@ -2516,8 +2519,7 @@ def get_batch_on_this_tp_rank(
             if has_cu_seqlens:
                 _broadcast_cu_seqlens(batch['cu_seqlens'])
                 _broadcast(batch['max_seqlen'])
-                if cp_size > 1:
-                    _broadcast_cu_seqlens(batch['cu_seqlens_padded'])
+                _broadcast_cu_seqlens(batch.get('cu_seqlens_padded'))
             if create_attention_mask_in_dataloader:
                 _broadcast(batch['attention_mask'])
 
@@ -2530,8 +2532,7 @@ def get_batch_on_this_tp_rank(
             if has_cu_seqlens:
                 _broadcast_cu_seqlens(batch['cu_seqlens'])
                 _broadcast(batch['max_seqlen'])
-                if cp_size > 1:
-                    _broadcast_cu_seqlens(batch['cu_seqlens_padded'])
+                _broadcast_cu_seqlens(batch.get('cu_seqlens_padded'))
             if create_attention_mask_in_dataloader:
                 _broadcast(batch['attention_mask'])
 
@@ -2545,8 +2546,7 @@ def get_batch_on_this_tp_rank(
 
             _broadcast_cu_seqlens(batch['cu_seqlens'])
             _broadcast(batch['max_seqlen'])
-            if cp_size > 1:
-                _broadcast_cu_seqlens(batch['cu_seqlens_padded'])
+            _broadcast_cu_seqlens(batch.get('cu_seqlens_padded'))
 
     else:
         if dynamic_cp:
@@ -2621,8 +2621,7 @@ def get_batch_on_this_tp_rank(
             if has_cu_seqlens or dynamic_cp:
                 cu_seqlens = _broadcast_cu_seqlens()
                 _broadcast(max_seqlen)
-                if cp_size > 1:
-                    cu_seqlens_padded = _broadcast_cu_seqlens()
+                cu_seqlens_padded = _broadcast_cu_seqlens()
             if create_attention_mask_in_dataloader:
                 _broadcast(attention_mask)
             if dynamic_cp:
@@ -2637,8 +2636,7 @@ def get_batch_on_this_tp_rank(
             if has_cu_seqlens:
                 cu_seqlens = _broadcast_cu_seqlens()
                 _broadcast(max_seqlen)
-                if cp_size > 1:
-                    cu_seqlens_padded = _broadcast_cu_seqlens()
+                cu_seqlens_padded = _broadcast_cu_seqlens()
             if create_attention_mask_in_dataloader:
                 _broadcast(attention_mask)
 
@@ -2651,8 +2649,7 @@ def get_batch_on_this_tp_rank(
             if has_cu_seqlens:
                 cu_seqlens = _broadcast_cu_seqlens()
                 _broadcast(max_seqlen)
-                if cp_size > 1:
-                    cu_seqlens_padded = _broadcast_cu_seqlens()
+                cu_seqlens_padded = _broadcast_cu_seqlens()
             if create_attention_mask_in_dataloader:
                 _broadcast(attention_mask)
 
@@ -2665,8 +2662,7 @@ def get_batch_on_this_tp_rank(
 
             cu_seqlens = _broadcast_cu_seqlens()
             _broadcast(max_seqlen)
-            if cp_size > 1:
-                cu_seqlens_padded = _broadcast_cu_seqlens()
+            cu_seqlens_padded = _broadcast_cu_seqlens()
 
         batch = {
             'tokens': tokens,
@@ -2680,6 +2676,29 @@ def get_batch_on_this_tp_rank(
             'local_cp_size': local_cp_size,
             'dynamic_cp_group': None,
         }
+
+    if has_cu_seqlens or dynamic_cp:
+        # Every TP rank must enter the same collectives, including when the source
+        # has no mask. Send its size first; dynamic CP may change the row width.
+        padding_mask = batch.get('padding_mask') if tp_rank == 0 else None
+        device = torch.cuda.current_device()
+        if padding_mask is not None:
+            assert isinstance(padding_mask, torch.Tensor) and padding_mask.dtype == torch.bool
+            assert padding_mask.ndim == 2 and padding_mask.shape[0] == micro_batch_size
+            # Some callers pass the mask straight from the CPU dataloader.
+            padding_mask = padding_mask.to(device=device, non_blocking=True).contiguous()
+        n = 0 if padding_mask is None else padding_mask.numel()
+        mask_numel = torch.tensor(n, dtype=torch.int64, device=device)
+        _broadcast(mask_numel)
+        if tp_rank != 0:
+            n = int(mask_numel.item())
+        if n > 0:
+            if tp_rank != 0:
+                padding_mask = torch.empty(
+                    (micro_batch_size, n // micro_batch_size), dtype=torch.bool, device=device
+                )
+            _broadcast(padding_mask)
+        batch['padding_mask'] = padding_mask
 
     return batch
 

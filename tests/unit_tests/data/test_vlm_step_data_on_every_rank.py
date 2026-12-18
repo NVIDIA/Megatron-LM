@@ -1,11 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Where ``megatron.training.api.pretrain`` builds GPT datasets, on 8 GPUs (TP2 x PP4).
-
-MLM's GPT provider builds the datasets on tensor-parallel rank 0 of the first and last pipeline
-stages. The VLM forward step reads its own batch on every model-parallel rank, so ``pretrain``
-builds them, and a loader, on every rank when given that step.
-"""
+"""Check TP reader ownership and VLM batch contents across pipeline stages."""
 
 from functools import partial
 
@@ -40,7 +35,7 @@ def model_parallel():
 
 
 @pytest.mark.parametrize(
-    "forward_step, every_rank",
+    "forward_step, is_vlm",
     [
         (vlm_step.forward_step, True),
         (partial(vlm_step.forward_step), True),
@@ -48,13 +43,9 @@ def model_parallel():
     ],
     ids=["vlm_step", "vlm_step_partial", "llm_step"],
 )
-def test_pretrain_builds_gpt_data_on_every_rank_for_the_vlm_step(
-    model_parallel, run_config, monkeypatch, forward_step, every_rank
+def test_pretrain_selects_tp_readers_for_each_pipeline_stage(
+    model_parallel, run_config, monkeypatch, forward_step, is_vlm
 ):
-    """Given the VLM step, the provider ``pretrain`` hands to the training loop builds the
-    datasets, and a loader, on every rank, so the step runs on the middle stages and on
-    tensor-parallel rank 1, and the ranks of a replica read the same sample. Given another step,
-    it keeps the GPT rule, and the VLM step stops on the ranks without data."""
     if torch.distributed.get_rank() == 0:
         compile_helpers()
     torch.distributed.barrier()
@@ -82,7 +73,9 @@ def test_pretrain_builds_gpt_data_on_every_rank_for_the_vlm_step(
     monkeypatch.setattr(vlm_step, "get_timers", lambda: Timers(0, "minmax"))
     providers = []
     monkeypatch.setattr(
-        api, "pretrain_loop", lambda config, provider, *args, **kwargs: providers.append(provider)
+        api,
+        "pretrain_loop",
+        lambda config, provider, model_type, step, **kw: providers.append(provider),
     )
 
     # pretrain registers the run config itself.
@@ -92,23 +85,44 @@ def test_pretrain_builds_gpt_data_on_every_rank_for_the_vlm_step(
     # Every rank calls the provider, as the training loop does.
     train, _, _ = provider((8, 0, 0))
     first, last = mpu.is_pipeline_first_stage(), mpu.is_pipeline_last_stage()
-    built = every_rank or (mpu.get_tensor_model_parallel_rank() == 0 and (first or last))
+    built = mpu.get_tensor_model_parallel_rank() == 0 and (is_vlm or first or last)
     assert (train is not None) is built
     loader = build_pretraining_data_loader(train, 0)
-    iterator = None if loader is None else iter(loader)
+    if not is_vlm:
+        return  # The native GPT reader rule is checked above.
+
+    def sample_with_image():
+        sample = next(iter(loader))
+        sample["visual_inputs"] = {
+            "pixel_values": torch.arange(12, dtype=torch.float32).reshape(1, 3, 2, 2),
+            "image_grid_thw": torch.tensor([[1, 2, 2]]),
+        }
+        yield sample
+
+    iterator = sample_with_image() if built else None
 
     class StageModel(torch.nn.Module):
         pre_process, post_process = first, last
 
-        def forward(self, input_ids, position_ids, attention_mask, labels, loss_mask):
+        def forward(
+            self,
+            input_ids,
+            position_ids,
+            attention_mask,
+            labels,
+            loss_mask,
+            image_grid_thw,
+            pixel_values=None,
+        ):
+            assert image_grid_thw.tolist() == [[1, 2, 2]]
+            if self.pre_process:
+                assert pixel_values.flatten().tolist() == list(range(12))
+            else:
+                assert pixel_values is None
             self.inputs = input_ids, labels
             return torch.ones(input_ids.shape, device=input_ids.device)
 
     model = StageModel()
-    if not built:
-        with pytest.raises(ValueError, match="every model-parallel rank"):
-            vlm_step.forward_step(iterator, model)
-        return
     output, loss_func = vlm_step.forward_step(iterator, model)
     input_ids, labels = model.inputs
     assert input_ids.is_cuda and input_ids.shape == (1, SEQ_LENGTH)
@@ -117,11 +131,8 @@ def test_pretrain_builds_gpt_data_on_every_rank_for_the_vlm_step(
     if last:
         loss, count, _ = loss_func(output)
         assert count > 0 and loss == count
-    if every_rank:
-        # The tensor-parallel ranks and pipeline stages of a replica read the same sample.
-        group = mpu.get_model_parallel_group()
-        gathered = [
-            torch.empty_like(input_ids) for _ in range(torch.distributed.get_world_size(group))
-        ]
-        torch.distributed.all_gather(gathered, input_ids, group=group)
-        assert all(torch.equal(other, input_ids) for other in gathered)
+    # The tensor-parallel ranks and pipeline stages of a replica read the same sample.
+    group = mpu.get_model_parallel_group()
+    gathered = [torch.empty_like(input_ids) for _ in range(torch.distributed.get_world_size(group))]
+    torch.distributed.all_gather(gathered, input_ids, group=group)
+    assert all(torch.equal(other, input_ids) for other in gathered)
