@@ -8,6 +8,7 @@ from typing import List, Optional
 
 import torch
 
+from megatron.core.activation_policy.recompute.checkpointing import precision_aware_checkpoint
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.typed_torch import apply_module
 from megatron.core.utils import internal_api, nvtx_range_pop, nvtx_range_push
@@ -32,7 +33,44 @@ class TEPartialCaptureMoEMixin:
             ):
                 self.run_shared_experts_after_router = False
 
-    def _te_cuda_graph_resume(self, cuda_graph_output, padding_mask, packed_seq_params=None):
+    def _te_cuda_graph_run_experts(self, hidden_states, probs, routing_map, padding_mask):
+        """Run the eager TE experts on the router or preprocess graph outputs."""
+        return apply_module(self.megakernel_experts)(
+            hidden_states,
+            probs,
+            routing_map,
+            padding_mask,
+            compact_routes=getattr(self.router, "returns_compact_routes", False),
+            routing_preprocessed=CudaGraphModule.moe_preprocess in self.config.cuda_graph_modules,
+        )
+
+    def _te_cuda_graph_checkpoint_moe(
+        self, hidden_states, probs, routing_map, padding_mask, input_ids, packed_seq_params
+    ):
+        """Checkpoint the full MoE from the graph's differentiable pre-MLP norm output."""
+
+        # The graph already routed this microbatch under no_grad. Consume those tensors
+        # once and release the references so the checkpoint cannot retain graph outputs
+        # or read a later microbatch's routes. Replay only the MoE, never the attention.
+        def forward(hidden_states, padding_mask, input_ids):
+            nonlocal probs, routing_map
+            if probs is not None:
+                output = self._te_cuda_graph_run_experts(
+                    hidden_states, probs, routing_map, padding_mask
+                )
+                probs = routing_map = None
+                return output
+            return self.megakernel_experts.forward_with_routing(
+                self, hidden_states, padding_mask, input_ids, packed_seq_params, None
+            )
+
+        return precision_aware_checkpoint(
+            forward, self.config, self.tp_group, hidden_states, padding_mask, input_ids
+        )
+
+    def _te_cuda_graph_resume(
+        self, cuda_graph_output, padding_mask, packed_seq_params=None, input_ids=None
+    ):
         """Restore captured intermediates and resume the eager MoE steps.
 
         The parent retains the residual. With EP overlap, the schedule owns the
@@ -44,16 +82,19 @@ class TEPartialCaptureMoEMixin:
             hidden_states, probs, routing_map = cuda_graph_output
             nvtx_range_push(suffix="mlp")
             try:
-                output = apply_module(self.megakernel_experts)(
-                    hidden_states,
-                    probs,
-                    routing_map,
-                    padding_mask,
-                    compact_routes=getattr(self.router, "returns_compact_routes", False),
-                    routing_preprocessed=(
-                        CudaGraphModule.moe_preprocess in self.config.cuda_graph_modules
-                    ),
-                )
+                if self.moe_layer_recompute and self.training:
+                    output = self._te_cuda_graph_checkpoint_moe(
+                        hidden_states,
+                        probs,
+                        routing_map,
+                        padding_mask,
+                        input_ids,
+                        packed_seq_params,
+                    )
+                else:
+                    output = self._te_cuda_graph_run_experts(
+                        hidden_states, probs, routing_map, padding_mask
+                    )
                 return output, None
             finally:
                 nvtx_range_pop(suffix="mlp")
