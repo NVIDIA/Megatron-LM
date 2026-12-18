@@ -10,7 +10,7 @@ model's 163840-token vocabulary, as in Bridge. Model weights are not downloaded.
 Constructing a recipe reads the Hugging Face model config of moonshotai/Moonlight-16B-A3B
 at revision 476b36a473d4467f94469414bef6cee75c9c8172 (or its cached copy).
 
-The ``*_sft_*`` recipes follow Bridge's Moonlight-16B H100 SFT recipes of the same names at
+The TP1 SFT recipe follows Bridge's Moonlight-16B H100 recipe of the same name at
 c935cf1354b6b5e953b5fddc2d031e6237374be6: full fine-tuning on SQuAD, packed offline by
 _sft_common() into rows of the recipe's sequence length, with Moonlight's own tokenizer and
 its 163842 rows. Training reads that tokenizer, which runs the repository's own code, and the
@@ -141,52 +141,6 @@ def moonlight_16b_pretrain_16gpu_h100_bf16_deterministic_config() -> PretrainCon
     return cfg
 
 
-def moonlight_16b_sft_8gpu_h100_bf16_config() -> PretrainConfigContainer:
-    """Return the 100-step Moonlight-16B-A3B full SFT recipe for 8 H100 GPUs (TP4, PP2, EP4).
-
-    2K offline packs at GBS 32. Sequence parallelism pads each packed sequence to a multiple
-    of 4, so this recipe packs SQuAD differently from the TP1 recipe, which pads to 1.
-    """
-    cfg = _sft_common()
-    cfg.model = AutoBridge.from_hf_pretrained(
-        "moonshotai/Moonlight-16B-A3B", revision="476b36a473d4467f94469414bef6cee75c9c8172"
-    ).get_model_config()
-    # All 163842 rows of the fine-tuning tokenizer, padded to a multiple of TP.
-    cfg.model.vocab_size = 163844
-    cfg.model.seq_length = 2048
-    transformer = cfg.model.transformer
-    transformer.pipeline_dtype = torch.bfloat16
-    transformer.tensor_model_parallel_size = 4
-    transformer.pipeline_model_parallel_size = 2
-    transformer.pipeline_model_parallel_layout = [
-        ["embedding"] + ["decoder"] * 14,
-        ["decoder"] * 13 + ["loss"],
-    ]
-    transformer.expert_model_parallel_size = 4
-    transformer.sequence_parallel = True
-    transformer.recompute_granularity = "selective"
-    cfg.mixed_precision = "bf16_mixed"
-    cfg.train.train_iters = 100
-    cfg.train.global_batch_size = 32
-    cfg.train.manual_gc = True
-    cfg.train.manual_gc_interval = 100
-    cfg.validation.eval_interval = 50
-    cfg.validation.eval_iters = 10
-    cfg.optimizer.adam_beta2 = 0.95
-    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
-    cfg.scheduler.lr_warmup_iters = 10
-    # Bridge fixes the decay horizon when it builds the recipe, so overriding train_iters keeps it.
-    cfg.scheduler.lr_decay_iters = 100
-    cfg.checkpoint.load = None
-    cfg.ddp.average_in_collective = True
-    cfg.data.dataset.offline_packing_specs.pad_seq_to_mult = 4
-    cfg.data.dataset.seed = 1234
-    cfg.tokenizer.tokenizer_model = "moonshotai/Moonlight-16B-A3B"
-    cfg.tokenizer.trust_remote_code = True
-    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
-    return cfg
-
-
 def moonlight_16b_sft_8gpu_h100_bf16_tp1_config() -> PretrainConfigContainer:
     """Return the bounded 100-step Moonlight-16B-A3B full SFT recipe for 8 H100 GPUs (TP1, EP8).
 
@@ -201,10 +155,14 @@ def moonlight_16b_sft_8gpu_h100_bf16_tp1_config() -> PretrainConfigContainer:
     NVLINK_DOMAIN_SIZE=8, NVTE_FWD_LAYERNORM_SM_MARGIN=20, NVTE_BWD_LAYERNORM_SM_MARGIN=20
     and USE_MNNVL=0.
     """
-    cfg = moonlight_16b_sft_8gpu_h100_bf16_config()
+    cfg = _sft_common()
+    cfg.model = AutoBridge.from_hf_pretrained(
+        "moonshotai/Moonlight-16B-A3B", revision="476b36a473d4467f94469414bef6cee75c9c8172"
+    ).get_model_config()
     cfg.model.vocab_size = 163842
     cfg.model.seq_length = 8192
     transformer = cfg.model.transformer
+    transformer.pipeline_dtype = torch.bfloat16
     transformer.tensor_model_parallel_size = 1
     transformer.pipeline_model_parallel_size = 1
     transformer.pipeline_model_parallel_layout = None
@@ -223,6 +181,7 @@ def moonlight_16b_sft_8gpu_h100_bf16_tp1_config() -> PretrainConfigContainer:
     transformer.delay_wgrad_compute = True
     # DDP must know too: it then reduces the delayed weight gradients from backward_dw().
     cfg.ddp.delay_wgrad_compute = True
+    cfg.ddp.average_in_collective = True
     # Bridge's communication-overlap setup keeps the overlaps on and sets this bucket size when
     # DP > 1. The optimizer owns the parameter-gather overlap natively.
     cfg.optimizer.overlap_param_gather = True
@@ -231,59 +190,27 @@ def moonlight_16b_sft_8gpu_h100_bf16_tp1_config() -> PretrainConfigContainer:
     cfg.mixed_precision = bf16_mixed()
     cfg.mixed_precision.grad_reduce_in_fp32 = False
     cfg.train.global_batch_size = 8
+    cfg.train.train_iters = 100
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
+    cfg.validation.eval_interval = 50
+    cfg.validation.eval_iters = 10
+    cfg.optimizer.adam_beta2 = 0.95
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+    cfg.scheduler.lr_warmup_iters = 10
+    # Bridge fixes the decay horizon when it builds the recipe, so overriding train_iters keeps it.
+    cfg.scheduler.lr_decay_iters = 100
     cfg.optimizer.use_precision_aware_optimizer = True
     cfg.optimizer.main_grads_dtype = torch.bfloat16
     cfg.optimizer.exp_avg_dtype = torch.bfloat16
     cfg.optimizer.exp_avg_sq_dtype = torch.bfloat16
+    cfg.checkpoint.load = None
     cfg.data.dataset.seq_length = 8192
     cfg.data.dataset.offline_packing_specs.packed_sequence_size = 8192
     cfg.data.dataset.offline_packing_specs.pad_seq_to_mult = 1
-    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
-    return cfg
-
-
-def moonlight_16b_sft_8gpu_h100_bf16_8k_config() -> PretrainConfigContainer:
-    """Return the 8K-context Moonlight-16B-A3B full SFT recipe for 8 H100 GPUs (TP2, CP2, EP8).
-
-    A 20-step long-context run at GBS 128 with its own optimizer settings (LR 1e-6, Adam
-    epsilon 1e-5) and per-token loss, instead of the 2K recipe's 100-step settings.
-    """
-    cfg = moonlight_16b_sft_8gpu_h100_bf16_config()
-    cfg.model.vocab_size = 163842
-    cfg.model.seq_length = 8192
-    transformer = cfg.model.transformer
-    transformer.tensor_model_parallel_size = 2
-    transformer.pipeline_model_parallel_size = 1
-    transformer.pipeline_model_parallel_layout = None
-    transformer.context_parallel_size = 2
-    transformer.expert_model_parallel_size = 8
-    transformer.cross_entropy_loss_fusion = False
-    transformer.calculate_per_token_loss = True
-    cfg.mixed_precision = bf16_mixed()
-    cfg.mixed_precision.grad_reduce_in_fp32 = False
-    cfg.train.train_iters = 20
-    cfg.train.global_batch_size = 128
-    cfg.train.manual_gc_interval = 5
-    cfg.validation.eval_interval = 0
-    cfg.validation.eval_iters = 0
-    cfg.optimizer.lr = 1e-6
-    cfg.optimizer.adam_beta2 = 0.98
-    cfg.optimizer.adam_eps = 1e-5
-    cfg.optimizer.use_precision_aware_optimizer = True
-    cfg.optimizer.main_grads_dtype = torch.bfloat16
-    cfg.optimizer.exp_avg_dtype = torch.bfloat16
-    cfg.optimizer.exp_avg_sq_dtype = torch.bfloat16
-    cfg.scheduler.lr_warmup_iters = 2
-    cfg.scheduler.lr_decay_iters = 20
-    cfg.checkpoint.save_interval = 50
-    # Bridge's communication-overlap setup keeps the overlaps on and sets this bucket size when
-    # DP > 1. The optimizer owns the parameter-gather overlap natively.
-    cfg.optimizer.overlap_param_gather = True
-    cfg.ddp.overlap_grad_reduce = True
-    cfg.ddp.bucket_size = 128 * 1024 * 1024
-    cfg.ddp.average_in_collective = False
-    cfg.data.dataset.seq_length = 8192
-    cfg.data.dataset.offline_packing_specs.packed_sequence_size = 8192
+    cfg.data.dataset.seed = 1234
+    cfg.tokenizer.tokenizer_model = "moonshotai/Moonlight-16B-A3B"
+    cfg.tokenizer.trust_remote_code = True
     cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
@@ -292,7 +219,5 @@ __all__ = [
     "moonlight_16b_pretrain_8gpu_h100_bf16_config",
     "moonlight_16b_pretrain_16gpu_h100_bf16_config",
     "moonlight_16b_pretrain_16gpu_h100_bf16_deterministic_config",
-    "moonlight_16b_sft_8gpu_h100_bf16_config",
     "moonlight_16b_sft_8gpu_h100_bf16_tp1_config",
-    "moonlight_16b_sft_8gpu_h100_bf16_8k_config",
 ]
