@@ -19,7 +19,6 @@ from megatron.core.inference.moe.flashinfer_nvfp4 import require_flashinfer_rout
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
-from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.megakernel import (
     build_megakernel_backend,
@@ -823,56 +822,9 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                     "CUDA-graph capture; remove moe_router/moe_preprocess from cuda_graph_modules"
                 )
 
-            def megakernel_forward(hidden_states, padding_mask):
-                probs, routing_map = self.route(
-                    hidden_states,
-                    padding_mask,
-                    input_ids,
-                    packed_seq_params=packed_seq_params,
-                    replay_topk_idx=replay_topk_idx,
-                )
-                kwargs = {}
-                if self.config.moe_megakernel_backend == "te":
-                    kwargs["compact_routes"] = getattr(self.router, "returns_compact_routes", False)
-                if (
-                    self.config.moe_megakernel_backend == "te"
-                    and self.config.cuda_graph_impl == "transformer_engine"
-                    and CudaGraphModule.moe_preprocess in self.config.cuda_graph_modules
-                    and self.training
-                ):
-                    from megatron.core.transformer.cuda_graphs import is_graph_capturing
-
-                    if is_graph_capturing():
-                        hidden_states, probs, routing_map = self.megakernel_experts.prepare_inputs(
-                            hidden_states, probs, routing_map, padding_mask, **kwargs
-                        )
-                        raise TEMoECudaGraphPartialCaptureSignal(
-                            self,
-                            "te_preprocess",
-                            hidden_states=hidden_states,
-                            probs=probs,
-                            routing_map=routing_map,
-                        )
-                # Like dropless HybridEP, the megakernel gives padding tokens no routes and skips
-                # them.
-                return apply_module(self.megakernel_experts)(
-                    hidden_states, probs, routing_map, padding_mask, **kwargs
-                )
-
-            try:
-                if self.moe_layer_recompute and self.training:
-                    output = precision_aware_checkpoint(
-                        megakernel_forward, self.config, self.tp_group, hidden_states, padding_mask
-                    )
-                else:
-                    output = megakernel_forward(hidden_states, padding_mask)
-            except TEMoECudaGraphPartialCaptureSignal as signal:
-                # The TE backend has no token dispatcher. Expose routing tensors directly;
-                # its experts, shared experts, EP buffers, and receive-size work stay eager.
-                if self.config.moe_megakernel_backend != "te":
-                    raise
-                return signal.get_early_return_outputs(hidden_states, None)
-            return output, None
+            return self.megakernel_experts.forward_moe(
+                self, hidden_states, padding_mask, input_ids, packed_seq_params, replay_topk_idx
+            )
 
         # MoE forward: route -> dispatch -> compute -> combine
         def custom_forward(hidden_states, intermediate_tensors=None, padding_mask=None):
