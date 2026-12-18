@@ -322,6 +322,10 @@ class _EhProjSplitMapping(MegatronParamMapping[torch.Tensor]):
     Export: gather both halves, concat along dim 1.
     """
 
+    adapter_export_error = (
+        "GLM MTP e_proj and h_proj form the two input halves of one HF eh_proj. "
+        "Exporting LoRA on either half is unsupported."
+    )
     _export_cache: dict = {}
 
     def __init__(self, megatron_param: str, hf_param: str, index: int):
