@@ -60,13 +60,8 @@ def _hybrid_logging_pg_kwargs(pg_collection: ProcessGroupCollection) -> dict:
     return {'tp_group': tp_group, 'dp_cp_group': dp_cp_group}
 
 
-def _get_hash_moe_layer_threshold(
-    main_pattern: str | Sequence[HybridLayerEntry] | None, n_hash_layers: int
-) -> int:
-    """Convert a leading hash-MoE count to a global hybrid layer-number threshold."""
-    if n_hash_layers <= 0:
-        return 0
-
+def _moe_layer_numbers(main_pattern: str | Sequence[HybridLayerEntry] | None) -> list[int]:
+    """Return one-based physical MoE positions across all pipeline stages."""
     from megatron.core.models.hybrid.hybrid_layer_allocation import (
         HybridLayerPattern,
         PipelineSplit,
@@ -80,11 +75,21 @@ def _get_hash_moe_layer_threshold(
         ).layers
     else:
         global_layers = [entry for entry in main_pattern if entry is not PipelineSplit]
-    moe_layer_numbers = [
+    return [
         layer_number
         for layer_number, layer_type in enumerate(global_layers, start=1)
         if layer_type == Symbols.MOE or type(layer_type) is MoELayerConfig
     ]
+
+
+def _get_hash_moe_layer_threshold(
+    main_pattern: str | Sequence[HybridLayerEntry] | None, n_hash_layers: int
+) -> int:
+    """Convert a leading hash-MoE count to a global hybrid layer-number threshold."""
+    if n_hash_layers <= 0:
+        return 0
+
+    moe_layer_numbers = _moe_layer_numbers(main_pattern)
     if n_hash_layers > len(moe_layer_numbers):
         raise ValueError(
             f"moe_num_hash_layers={n_hash_layers} exceeds the {len(moe_layer_numbers)} "
@@ -568,6 +573,16 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         schedule_kwargs = (
             {} if schedule_group_sizes is None else {"schedule_group_sizes": schedule_group_sizes}
         )
+        if self.config.moe_shortcut_connection and layer_offset:
+            main_layers = (
+                parsed_config_list.main_layer_config_list
+                if self.hybrid_layer_config_list is not None
+                else parsed_pattern.main_pattern
+            )
+            # A leading MoE has no predecessor and remains a standalone layer.
+            schedule_kwargs["preceding_shortcut_pairs"] = sum(
+                1 < number <= layer_offset for number in _moe_layer_numbers(main_layers)
+            )
         self.decoder = build_module(
             hybrid_stack_spec,
             self.config,

@@ -31,6 +31,7 @@ from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConn
 from megatron.core.models.hybrid.shortcut_block import (
     ShortcutMoEBlock,
     group_layers_into_shortcut_blocks,
+    shortcut_layer_groups,
 )
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -149,6 +150,7 @@ class HybridStack(MegatronModule):
         layer_config_list: Sequence[TransformerConfig] | None = None,
         boundary_layout: CPLayout | None = None,
         schedule_group_sizes: Sequence[int] | None = None,
+        preceding_shortcut_pairs: int = 0,
     ) -> None:
         """
         Args:
@@ -239,13 +241,25 @@ class HybridStack(MegatronModule):
             for layer_config in self.layer_config_list
         )
         required_cp_layouts = {self.boundary_layout}
+        # Match the eventual module hierarchy before weight initialization. Physical
+        # layer numbers still drive scheduling and quantization contexts.
+        layer_paths = []
+        if self.config.moe_shortcut_connection:
+            offset = pp_layer_offset - preceding_shortcut_pairs
+            for index, (_, paired) in enumerate(shortcut_layer_groups(layer_config_list), offset):
+                if paired:
+                    layer_paths.extend((f"{index}.compute_layer", f"{index}.moe_layer"))
+                else:
+                    layer_paths.append(str(index))
+
         # Build layers from the pre-selected segment
         self.layers = nn.ModuleList()
         for i, layer_config in enumerate(self.layer_config_list):
             layer_number = i + 1 + pp_layer_offset
             # Global, pipeline-aware name shared by every layer type, so per-module recipes and
             # finish_init() see the same name for this layer on every pipeline stage.
-            layer_name = f"{name}.layers.{i + pp_layer_offset}" if name is not None else None
+            path = layer_paths[i] if layer_paths else i + pp_layer_offset
+            layer_name = f"{name}.layers.{path}" if name is not None else None
             quant_init_context = get_quantization_context(
                 layer_config, i + pp_layer_offset, is_init=True
             )
