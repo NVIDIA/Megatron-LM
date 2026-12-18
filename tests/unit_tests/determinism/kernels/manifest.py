@@ -385,11 +385,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/extensions/te_batched_linear.py",
             "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
         ),
-        tests=(K + "test_te_batched_linear.py", K + "test_dsv4_grouped_projection.py"),
+        tests=(K + "test_te_batched_linear.py",),
         kind="external-lib",
         notes="TE batched GEMM with a 2D optimizer owner; BF16/MXFP8 and fused main-grad replay. "
-        "Also replays the PyTorch batched-GEMM fallback under contention and in a CUDA graph, "
-        "and compares its output and gradients against the legacy einsum.",
+        "Also replays the batched-GEMM fallback used when TE lacks BatchedLinear.",
     ),
     KernelEntry(
         name="jit_fuser",

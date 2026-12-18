@@ -383,22 +383,6 @@ def exchange_cp_boundary_hidden(
     return boundary_hidden.reshape((d_window,) + tuple(hidden_states.shape[1:]))
 
 
-def exchange_cp_zigzag_boundary_hidden(
-    hidden_states: torch.Tensor,
-    compress_ratio: int,
-    csa_window_size: int,
-    cp_group: torch.distributed.ProcessGroup,
-) -> torch.Tensor:
-    """Exchange the hidden-state rows left of both segments of a zigzag CP rank.
-
-    Returns ``[halo_A | halo_B]`` with ``2 * D_window`` rows; see ``_ZigzagBoundaryExchange``.
-    """
-    d_window = dsv4_cp_window_rows(compress_ratio, csa_window_size)
-    hidden_flat = hidden_states.view(hidden_states.shape[0], -1)
-    boundary_hidden = _ZigzagBoundaryExchange.apply(hidden_flat, d_window, cp_group)
-    return boundary_hidden.reshape((2 * d_window,) + tuple(hidden_states.shape[1:]))
-
-
 # =============================================================================
 # Zigzag Partition Geometry
 # =============================================================================
@@ -437,6 +421,26 @@ class DSv4ZigzagCpLayout(NamedTuple):
     q_position_ids: torch.Tensor
     kv_position_ids: torch.Tensor
     compressor_layout: Optional[thd_layout_kernels.CPCompressorLayout]
+
+    @property
+    def global_start(self) -> int:
+        """Global row of the first of the two segments."""
+        return self.segment_starts[0]
+
+    @property
+    def halo_rows(self) -> int:
+        """Both fixed-size halos include any leading zero rows."""
+        return 2 * self.d_window
+
+    def attention_index_kwargs(self) -> dict:
+        """Geometry of the two contiguous segments for the index kernel."""
+        return dict(segment_rows=self.segment_rows, second_global_start=self.segment_starts[1])
+
+    def exchange(self, hidden: torch.Tensor, group: torch.distributed.ProcessGroup) -> torch.Tensor:
+        """Exchange both fixed-size left halos in segment order."""
+        flat = hidden.view(hidden.shape[0], -1)
+        halos = _ZigzagBoundaryExchange.apply(flat, self.d_window, group)
+        return halos.view(self.halo_rows, *hidden.shape[1:])
 
 
 _ZIGZAG_LAYOUT_CACHE_ATTR = "_dsv4_zigzag_cp_layout_cache"

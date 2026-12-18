@@ -84,6 +84,16 @@ from the padded per-document boundaries. The causal length of each document
 still uses its actual token count. With CP16 a row may contain several documents
 of different sizes, including a final document with right padding.
 
-The CP16 distributed test runs the fused H layer on two groups with different
-document orders and compares each document's forward and backward to CP1. See
-[`TestPackedDSv4ZigzagCPDistributed`](../../tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_zigzag_cp.py).
+The two-segment and per-document layouts both expose `exchange()`, `halo_rows`
+and `attention_index_kwargs()`. Each layout describes the same row order to
+the KV projection and the sparse index kernel. A projection that requires
+aligned rows temporarily pads its combined halo and local input. The projection
+drops the extra output rows before normalization and RoPE.
+
+For example, CP4 with padded boundaries `[0, 64, 128]` and compression
+ratio 128 has no complete block in either document. Each rank still reserves
+one collective slot. Its compressed row map is empty and all queries use only
+the sliding window.
+
+[The distributed test](../../tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_zigzag_cp.py)
+compares outputs and gradients against CP1 on CP2, CP4, CP8 or CP16 groups.

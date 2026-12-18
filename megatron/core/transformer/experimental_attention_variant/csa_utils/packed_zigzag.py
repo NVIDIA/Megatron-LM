@@ -24,7 +24,21 @@ class PackedZigzagLayout:
     compressor_layout: Optional[CPCompressorLayout]
     d_window: int
 
-    def exchange(self, hidden, group):
+    @property
+    def global_start(self) -> int:
+        """The packed kernel reads the global query row from each row's geometry."""
+        return 0
+
+    @property
+    def halo_rows(self) -> int:
+        """Number of rows after restoring duplicates in the receive buffer."""
+        return self.recv_order.numel()
+
+    def attention_index_kwargs(self) -> dict:
+        """Physical addresses for the per-document index kernel."""
+        return dict(packed_row_geometry=self.row_geometry, packed_halo_rows=self.halo_rows)
+
+    def exchange(self, hidden: torch.Tensor, group: torch.distributed.ProcessGroup) -> torch.Tensor:
         """Gather left context for each segment and sum its gradients at their source."""
         from megatron.core.tensor_parallel.mappings import all_to_all
 
@@ -94,6 +108,10 @@ def build_packed_zigzag_layout(boundaries, cp_rank, cp_size, local_rows, ratio, 
     geometry[:, 3] += halo_rows
 
     def on_device(array):
+        # NumPy empty arrays can have zero stride even after contiguous(). The
+        # CuTe launcher requires a unit innermost stride, including empty maps.
+        if not array.size:
+            return torch.empty(array.shape, dtype=torch.from_numpy(array).dtype, device=device)
         return torch.as_tensor(array, device=device).contiguous()
 
     # Send each global row once per destination, even if two halos share it. The receive
@@ -162,7 +180,7 @@ def build_packed_zigzag_layout(boundaries, cp_rank, cp_size, local_rows, ratio, 
             halo_rows,
             0,
             cp_size,
-            boundary_segments=2 * len(lengths),
+            boundary_layout="packed",
         )
     return PackedZigzagLayout(
         on_device(q_pos),

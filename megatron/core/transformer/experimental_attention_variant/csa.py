@@ -1325,8 +1325,9 @@ class Compressor(MegatronModule):
         # request a single overwrite of main_grad. Preserve their single-call
         # contract instead of splitting a projection into two invocations.
         projected_kv_score = None
-        zigzag = layout.boundary_segments > 1
-        if zigzag and (pre_compacted_hidden is not None or self._cp_requires_single_projection()):
+        if layout.requires_split_projection and (
+            pre_compacted_hidden is not None or self._cp_requires_single_projection()
+        ):
             raise NotImplementedError(
                 "The zigzag CP compressor layout supports only the split projection path; "
                 "delay_wgrad_compute and FSDP-wrapped compressor weights are not supported."
@@ -1343,24 +1344,7 @@ class Compressor(MegatronModule):
                 self.compress_ratio,
             )
         else:
-            if boundary_hidden.shape[0] < layout.boundary_rows:
-                raise ValueError("CP boundary is shorter than the compressor halo.")
-            if layout.boundary_segments == 2:
-                # boundary_hidden is [halo_A | halo_B]; the layout's source buffer
-                # starts with the last d_comp rows of each halo.
-                d_window = boundary_hidden.shape[0] // 2
-                d_comp = layout.boundary_rows // 2
-                if d_window == d_comp:
-                    boundary = boundary_hidden
-                else:
-                    boundary = torch.cat(
-                        (
-                            boundary_hidden[d_window - d_comp : d_window],
-                            boundary_hidden[2 * d_window - d_comp :],
-                        )
-                    )
-            else:
-                boundary = boundary_hidden[boundary_hidden.shape[0] - layout.boundary_rows :]
+            boundary = layout.compressor_boundary(boundary_hidden)
             projections = []
             with get_fp8_disabled_context(self.config):
                 for linear in linears:
@@ -3507,8 +3491,7 @@ class CompressedSparseAttention(MegatronModule):
         max_seqlen_q = int(packed_seq_params.max_seqlen_q)
 
         # ---- Step 2: local CP rows, local KV, and boundary tensors ------------
-        # Zigzag CP (dsv4_cp_zigzag) holds two row segments, chunks r and 2*CP-1-r, with
-        # the raw KV layout [halo_A | halo_B | A | B]; contiguous CP holds one segment.
+        # Both zigzag layouts place all halo rows ahead of local KV rows.
         zigzag_layout = None
         zigzag_index_kwargs = {}
         if packed_seq_params.cp_partition_mode == "zigzag":
@@ -3521,18 +3504,8 @@ class CompressedSparseAttention(MegatronModule):
                 self.window_size,
                 self.config,
             )
-            if isinstance(zigzag_layout, cp_utils.PackedZigzagLayout):
-                global_start = 0  # Each query supplies its own global row.
-                zigzag_index_kwargs = dict(
-                    packed_row_geometry=zigzag_layout.row_geometry,
-                    packed_halo_rows=zigzag_layout.recv_order.numel(),
-                )
-            else:
-                global_start = zigzag_layout.segment_starts[0]
-                zigzag_index_kwargs = dict(
-                    segment_rows=zigzag_layout.segment_rows,
-                    second_global_start=zigzag_layout.segment_starts[1],
-                )
+            global_start = zigzag_layout.global_start
+            zigzag_index_kwargs = zigzag_layout.attention_index_kwargs()
             out_rope = _OutputInverseRope(
                 self,
                 x.dtype,
@@ -3565,11 +3538,7 @@ class CompressedSparseAttention(MegatronModule):
             d_window = boundary_hidden.shape[0]
         else:
             d_window = zigzag_layout.d_window
-            halo_rows = (
-                zigzag_layout.recv_order.numel()
-                if isinstance(zigzag_layout, cp_utils.PackedZigzagLayout)
-                else 2 * d_window
-            )
+            halo_rows = zigzag_layout.halo_rows
             if boundary_hidden.shape[0] != halo_rows or boundary_kv.shape[0] != halo_rows:
                 raise RuntimeError(
                     f"DSv4 zigzag CP expects {halo_rows} halo rows: D_window="

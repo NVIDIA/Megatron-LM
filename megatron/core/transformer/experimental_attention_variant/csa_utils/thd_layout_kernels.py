@@ -8,7 +8,7 @@ directly. Local THD RoPE reuses MCore's fused MLA implementation.
 """
 
 import math
-from typing import NamedTuple, Optional, Tuple
+from typing import Literal, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -1124,15 +1124,10 @@ def _run_compiled_launch(
 class CPCompressorLayout(NamedTuple):
     """Reusable, fixed-capacity CP compressor row maps and pooling metadata.
 
-    Source rows address the conceptual ``[boundary[-d_comp:], local]`` buffer;
-    neither the hidden states nor their concatenation is stored in this layout.
-    The inverse map is injective, so backward needs no atomics or reductions.
-    All tensor values are rebuilt on device for each pack, including graph replay.
-
-    A zigzag CP layout (``boundary_segments == 2``) describes a rank's two row segments
-    A and B: its source buffer is ``[halo_A[-d_comp:] | halo_B[-d_comp:] | A | B]``
-    (``boundary_rows == 2 * d_comp``), its compact groups are ``[A groups | B groups]``
-    and ``global_start`` is segment A's first row.
+    Source rows address a conceptual buffer of selected boundary rows followed by
+    local rows. Contiguous layouts take one halo tail, mirrored layouts take the
+    tail of each of two equal halos, and packed layouts address the entire ragged
+    halo buffer. The inverse map is injective, so backward needs no atomics.
     """
 
     compact_to_source: torch.Tensor
@@ -1146,7 +1141,31 @@ class CPCompressorLayout(NamedTuple):
     boundary_rows: int
     global_start: int
     cp_size: int
-    boundary_segments: int = 1
+    boundary_layout: Literal["contiguous", "mirrored", "packed"] = "contiguous"
+
+    @property
+    def requires_split_projection(self) -> bool:
+        """Only contiguous layouts can compact hidden states before projection."""
+        return self.boundary_layout != "contiguous"
+
+    def compressor_boundary(self, boundary: torch.Tensor) -> torch.Tensor:
+        """Gather the halo prefix addressed by this compressor's source map."""
+        rows = boundary.shape[0]
+        if rows < self.boundary_rows:
+            raise ValueError("CP boundary is shorter than the compressor halo.")
+        if self.boundary_layout == "packed":
+            if rows != self.boundary_rows:
+                raise ValueError("Packed compressor needs the complete ragged halo buffer.")
+            return boundary
+        if self.boundary_layout == "mirrored":
+            if rows % 2:
+                raise ValueError("Mirrored compressor needs two equal halos.")
+            if rows == self.boundary_rows:
+                return boundary
+            # The sliding window can be wider than the compressor's receptive field.
+            width = self.boundary_rows // 2
+            return torch.cat((boundary[rows // 2 - width : rows // 2], boundary[rows - width :]))
+        return boundary[rows - self.boundary_rows :]
 
 
 def _cp_compressor_capacity(l_local: int, ratio: int) -> Tuple[int, int]:
@@ -1371,7 +1390,7 @@ def build_cp_zigzag_compressor_layout(
         2 * d_comp,
         starts[0],
         cp_size,
-        boundary_segments=2,
+        boundary_layout="mirrored",
     )
 
 
@@ -1727,7 +1746,9 @@ def build_attention_indices(
                 "Rank-major DSv4 final indices require a sequence-to-physical-row map."
             )
         seq_major_rows = 0 if seq_to_rank_row is None else seq_to_rank_row.shape[0]
-    if seq_to_rank_row is None:
+    if seq_to_rank_row is None or seq_to_rank_row.numel() == 0:
+        # CuTe needs a valid device pointer even when every document is shorter than
+        # the compression ratio. Keep seq_major_rows zero so this slot is never read.
         seq_to_rank_row = torch.empty((1,), dtype=torch.int32, device=cu_seqlens.device)
 
     if (segment_rows is None) != (second_global_start is None):

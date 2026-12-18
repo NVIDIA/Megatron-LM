@@ -15,8 +15,10 @@ from megatron.core.dist_checkpointing.mapping import (
     ShardedTensor,
     ShardedTensorFactory,
 )
-from megatron.core.env_flags import env_flag
+from megatron.core.enums import Fp4Recipe, Fp8Recipe
 from megatron.core.extensions.transformer_engine import HAVE_TE
+from megatron.core.fp4_utils import get_fp4_align_size
+from megatron.core.fp8_utils import get_fp8_align_size
 from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
 from megatron.core.models.common.embeddings import (
     RotaryEmbedding,
@@ -64,9 +66,45 @@ def _skip_initialization(weight: torch.Tensor) -> None:
     """Leave the weight uninitialized when ``perform_initialization`` is disabled."""
 
 
-# Keep the copy-free grouped GEMMs enabled by default. Set the switch to 0 to
-# compare against the legacy einsum on the same input and weights.
-_GROUP_PROJ_BMM = env_flag("MCORE_DSV4_GROUP_PROJ_BMM", True)
+def _kv_projection_alignment(projection: torch.nn.Module) -> int:
+    """Resolve the actual KV linear's quantization, including TE per-module overrides."""
+    if not HAVE_TE:
+        return 1
+    from megatron.core.extensions.transformer_engine import (
+        FP8GlobalStateManager,
+        _get_fp8_autocast_recipe_for_quant_params,
+    )
+
+    override = _get_fp8_autocast_recipe_for_quant_params(
+        getattr(projection, "te_quant_params", None), projection.training
+    )
+    if override is not None:
+        if override.fp4_quantization_recipe is not None:
+            return get_fp4_align_size(override.fp4_quantization_recipe)
+        if override.fp8_quantization_recipe is not None:
+            return get_fp8_align_size(override.fp8_quantization_recipe)
+        return 1
+    if not FP8GlobalStateManager.is_fp8_enabled():
+        return 1
+    recipe = FP8GlobalStateManager.get_fp8_recipe()
+    if recipe.nvfp4():
+        return get_fp4_align_size(Fp4Recipe.nvfp4)
+    return get_fp8_align_size(Fp8Recipe.mxfp8 if recipe.mxfp8() else Fp8Recipe.tensorwise)
+
+
+def _project_zigzag_kv(
+    projection: torch.nn.Module, halo: torch.Tensor, local: torch.Tensor
+) -> torch.Tensor:
+    """Project packed THD rows, excluding any GEMM padding from normalization and RoPE."""
+    # The scheduler aligns local rows, but each rank receives a different halo length.
+    # Concatenate only once. The slice's backward supplies zero cotangents for padding.
+    rows = halo.shape[0] + local.shape[0]
+    padding = -rows % _kv_projection_alignment(projection)
+    parts = [halo, local]
+    if padding:
+        parts.append(local.new_zeros((padding, local.shape[-1])))
+    kv, _ = projection(torch.cat(parts, dim=0))
+    return kv[:rows] if padding else kv
 
 
 def _thd_physical_cu_seqlens(packed_seq_params) -> torch.Tensor:
@@ -323,7 +361,7 @@ class DSv4HybridAttention(Attention):
             warnings.warn(
                 "transformer_engine.pytorch.ops.BatchedLinear is unavailable. Please upgrade "
                 "Transformer Engine to avoid a performance regression; "
-                "DSv4HybridAttention.linear_o_group_proj is using its PyTorch grouped projection.",
+                "DSv4HybridAttention.linear_o_group_proj is falling back to PyTorch batched GEMMs.",
                 stacklevel=2,
             )
             group_proj_out_size = self.config.o_groups * self.config.o_lora_rank
@@ -512,18 +550,16 @@ class DSv4HybridAttention(Attention):
         return sharded_state_dict
 
     def _apply_linear_o_group_proj(self, input_: torch.Tensor) -> torch.Tensor:
-        """Apply TE BatchedLinear when available, otherwise use the PyTorch projection."""
+        """Apply TE BatchedLinear when available, otherwise copy-free batched GEMMs.
+
+        The fallback computes the legacy ``einsum("...gd,grd->...gr")`` on ``[s, b, g, d]``.
+        """
         if self._uses_te_batched_linear:
             return self.linear_o_group_proj(input_)
         groups = self.output_projection_local_groups
-        weight = self._linear_o_group_proj_weight
-        # The batched path infers its flattened output dimension from the token count.
-        # For an empty batch, keep the explicit group and rank dimensions instead.
-        if not _GROUP_PROJ_BMM or input_.numel() == 0:
-            return torch.einsum(
-                "...gd,grd->...gr", input_, weight.view(groups, -1, weight.size(-1))
-            )
-        output = _GroupedOutputProjection.apply(input_.flatten(-2), weight, groups)
+        output = _GroupedOutputProjection.apply(
+            input_.flatten(-2), self._linear_o_group_proj_weight, groups
+        )
         return output.unflatten(-1, (groups, -1))
 
     def _post_o_group_proj(
@@ -622,15 +658,7 @@ class DSv4HybridAttention(Attention):
                 self.config.csa_window_size,
                 self.config,
             )
-            if isinstance(zigzag_cp_layout, cp_utils.PackedZigzagLayout):
-                boundary_hidden = zigzag_cp_layout.exchange(hidden_states, cp_group)
-            else:
-                boundary_hidden = cp_utils.exchange_cp_zigzag_boundary_hidden(
-                    hidden_states,
-                    self._dsv4_compress_ratio,
-                    self.config.csa_window_size,
-                    self.pg_collection.cp,
-                )
+            boundary_hidden = zigzag_cp_layout.exchange(hidden_states, cp_group)
         elif use_thd_cp:
             boundary_hidden = cp_utils.exchange_cp_boundary_hidden(
                 hidden_states,
@@ -949,8 +977,8 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
         """
         Derives `query`, `key` and `value` tensors from `hidden_states`.
 
-        ``zigzag_cp_layout`` (a ``cp_utils.DSv4ZigzagCpLayout``) supplies explicit RoPE
-        positions for the zigzag THD CP rows; ``boundary_hidden`` then holds both halos.
+        ``zigzag_cp_layout`` supplies explicit RoPE positions for zigzag THD CP.
+        ``boundary_hidden`` holds the left halos in document and segment order.
 
         Returns:
             Tuple of ``(query, key, value, q_compressed, kv_compressed)``. The THD CP
@@ -1069,13 +1097,18 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             q = _q_rms_norm(q, self.config.layernorm_epsilon)
 
             boundary_rows = 0
-            if boundary_kv_compressed is not None:
-                boundary_rows = boundary_kv_compressed.shape[0]
-                kv_projection_input = torch.cat([boundary_kv_compressed, kv_compressed], dim=0)
+            if boundary_kv_compressed is None:
+                kv, _ = self.linear_kv_proj(kv_compressed)
             else:
-                kv_projection_input = kv_compressed
-
-            kv, _ = self.linear_kv_proj(kv_projection_input)
+                boundary_rows = boundary_kv_compressed.shape[0]
+                if zigzag_cp_layout is not None:
+                    kv = _project_zigzag_kv(
+                        self.linear_kv_proj, boundary_kv_compressed, kv_compressed
+                    )
+                else:
+                    kv, _ = self.linear_kv_proj(
+                        torch.cat((boundary_kv_compressed, kv_compressed), dim=0)
+                    )
             kv = self.kv_layernorm(kv)
             boundary_kv = None
 
@@ -1086,7 +1119,7 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             cp_size = cp_group.size()
             if self.config.apply_rope_fusion:
                 if cp_size > 1 and packed_seq and zigzag_cp_layout is not None:
-                    # Zigzag rows are two global segments: pass explicit positions.
+                    # Each document contributes two segments with its own RoPE origin.
                     query = cp_utils.apply_thd_cp_local_rope_fused(
                         q,
                         rotary_pos_cos,

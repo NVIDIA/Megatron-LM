@@ -826,27 +826,38 @@ def _run_cpu_post_o_group_proj_forward(monkeypatch, attention, qkv_format):
     return output, out_dims, captured
 
 
-@pytest.mark.parametrize("bmm_enabled", [False, True])
-def test_grouped_projection_preserves_configured_module(monkeypatch, bmm_enabled):
-    """The fallback switch preserves an installed projection module and its autograd path."""
+@pytest.mark.parametrize("alignment", [1, 16, 32])
+def test_zigzag_kv_projection_preserves_outputs_and_gradients(monkeypatch, alignment):
+    """Packing adds no visible KV rows or gradients, even for rank-dependent halos."""
     from megatron.core.transformer.experimental_attention_variant import (
         deepseek_v4_hybrid_attention as dsv4_attention,
     )
+    from megatron.core.transformer.experimental_attention_variant.csa_utils import cp_utils
 
-    monkeypatch.setattr(dsv4_attention, "_GROUP_PROJ_BMM", bmm_enabled)
-    projection = torch.nn.Linear(3, 2, bias=False)
-    with torch.no_grad():
-        projection.weight.copy_(torch.tensor([[0, 2, 0], [-1, 0, 0]]))
-    attention = SimpleNamespace(_uses_te_batched_linear=True, linear_o_group_proj=projection)
-    x = torch.arange(24, dtype=torch.float32).reshape(2, 4, 3).requires_grad_()
-    expected = torch.stack((2 * x[..., 1], -x[..., 0]), dim=-1)
-    upstream_grad = torch.arange(16, dtype=torch.float32).reshape_as(expected)
-    (expected_grad,) = torch.autograd.grad(expected, x, upstream_grad)
-    for _ in range(2):
-        actual = dsv4_attention.DSv4HybridAttention._apply_linear_o_group_proj(attention, x)
-        (actual_grad,) = torch.autograd.grad(actual, x, upstream_grad)
-        assert torch.equal(actual, expected)
-        assert torch.equal(actual_grad, expected_grad)
+    monkeypatch.setattr(dsv4_attention, "_kv_projection_alignment", lambda _: alignment)
+    generator = torch.Generator().manual_seed(123)
+    weight = torch.randn(4, 8, dtype=torch.float64, generator=generator, requires_grad=True)
+
+    def project(rows):
+        assert rows.shape[0] == logical_rows + (-logical_rows % alignment)
+        assert torch.count_nonzero(rows[logical_rows:]) == 0
+        return rows @ weight.T, None
+
+    for rank, logical_rows in enumerate((391, 518, 519, 519)):
+        layout = cp_utils.build_packed_zigzag_layout([0, 8, 1024], rank, 4, 256, 128, 128, "cpu")
+        assert layout.halo_rows + 256 == logical_rows
+        values = torch.randn(
+            logical_rows, 8, dtype=torch.float64, generator=generator, requires_grad=True
+        )
+        halo, local = values.split((layout.halo_rows, 256))
+        expected = values @ weight.T
+        actual = dsv4_attention._project_zigzag_kv(project, halo, local)
+        torch.testing.assert_close(actual, expected)
+        grad = torch.randn(expected.shape, dtype=expected.dtype, generator=generator)
+        inputs = (values, weight)
+        torch.testing.assert_close(
+            torch.autograd.grad(actual, inputs, grad), torch.autograd.grad(expected, inputs, grad)
+        )
 
 
 def test_post_o_group_proj_defaults_to_identity(monkeypatch):

@@ -288,12 +288,6 @@ def checkpointed_forward(
             distribute_saved_activations = self.config.distribute_saved_activations and not (
                 start == 0 and getattr(self.config, "cuda_graph_impl", "none") == "chunk_wise"
             )
-            # A custom stack config may wrap one checkpoint closure. The checkpoint engine
-            # invokes that same callable for forward and replay, with independent closures
-            # for other chunks and microbatches.
-            wrap = getattr(self.config, "wrap_full_recompute", None)
-            if wrap is not None:
-                cf = wrap(cf)
             hidden_states, context = precision_aware_checkpoint(
                 cf,
                 self.config,

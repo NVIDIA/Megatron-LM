@@ -179,6 +179,26 @@ def test_single_document_zigzag_falls_back_to_packed_layout(cp_size, segment_row
         assert torch.equal(single.recv_order, padded.recv_order)
 
 
+def test_packed_zigzag_has_no_compressed_keys_when_every_document_is_short():
+    """Two short documents never combine into one 128-token compression group."""
+    for rank in range(4):
+        group = SimpleNamespace(size=lambda: 4, rank=lambda: rank)
+        cu = torch.tensor([0, 64, 128], dtype=torch.int32)
+        layout = cp_utils.get_dsv4_zigzag_cp_layout(None, cu, group, 32, 128, 128, None)
+        compressor = layout.compressor_layout
+        assert compressor.cu_seqlens_compressed.tolist() == [0, 0, 0]
+        assert compressor.seq_to_rank_row.numel() == 0
+        assert compressor.seq_to_rank_row.dtype == torch.int32
+        assert compressor.seq_to_rank_row.stride() == (1,)
+        assert compressor.requires_split_projection
+        assert compressor.group_ids.tolist() == [-1]
+        assert (compressor.compact_to_source == -1).all()
+        assert (compressor.source_to_compact == -1).all()
+        assert layout.kv_position_ids.numel() == layout.halo_rows + 32
+        halo = torch.arange(layout.halo_rows)
+        assert torch.equal(compressor.compressor_boundary(halo), halo)
+
+
 def test_zigzag_layout_is_cached_per_microbatch(cpu_layout_kernels):
     """Layers of one microbatch share one layout; graphs and new microbatches rebuild it."""
     group = SimpleNamespace(size=lambda: 4, rank=lambda: 1)
@@ -289,7 +309,11 @@ def test_zigzag_compressor_layout_owns_every_block_once(
         layout = thd_layout_kernels.build_cp_zigzag_compressor_layout(
             cu, starts, segment_rows, cp_size, ratio
         )
-        assert layout.boundary_rows == 2 * d_comp and layout.boundary_segments == 2
+        assert layout.boundary_rows == 2 * d_comp
+        assert layout.requires_split_projection
+        # A wider attention window contributes only the suffix of each halo.
+        halo = _halo_rows(starts, d_comp + 7)
+        assert torch.equal(layout.compressor_boundary(halo), _halo_rows(starts, d_comp))
         assert layout.global_start == starts[0]
         assert layout.group_ids.shape == (2 * c_cap,)
         assert torch.equal(layout.local_cu_seqlens, torch.tensor([0, 1, 2]) * c_cap * ratio)
@@ -414,8 +438,7 @@ def test_zigzag_attention_indices_match_contiguous_keys(
             ratio,
             compressed_width,
             output_alignment=output_alignment,
-            segment_rows=segment_rows,
-            second_global_start=starts[1],
+            **layout.attention_index_kwargs(),
             **kwargs,
         )
         assert indices.shape[1] % output_alignment == 0
@@ -467,8 +490,11 @@ def _zigzag_exchange_worker(rank, world_size, store_path, d_window, segment_rows
         )
         rows = _zigzag_rows(rank, world_size, segment_rows)
         local = full[rows].clone().unsqueeze(1).requires_grad_(True)
-        halo = cp_utils.exchange_cp_zigzag_boundary_hidden(local, 0, d_window, group)
-        assert halo.shape == (2 * d_window, 1, width)
+        layout = cp_utils.build_dsv4_zigzag_cp_layout(
+            _cu(total), rank, world_size, 2 * segment_rows, 0, d_window
+        )
+        halo = layout.exchange(local, group)
+        assert halo.shape == (layout.halo_rows, 1, width)
         starts = (int(rows[0]), int(rows[segment_rows]))
         expected = _take_rows(full, _halo_rows(starts, d_window))
         assert torch.equal(halo.squeeze(1), expected), f"rank {rank} halo mismatch"
@@ -649,7 +675,7 @@ def _emulated_cp_core(model, x, freqs, window, ratio, cp_size, zigzag):
             compressor = layout.compressor_layout
             rope_q = dict(position_ids=layout.q_position_ids)
             rope_kv = dict(position_ids=layout.kv_position_ids)
-            index_kwargs = dict(segment_rows=layout.segment_rows, second_global_start=starts[1])
+            index_kwargs = layout.attention_index_kwargs()
         else:
             starts = (cp_rank * local_rows,)
             rows = torch.arange(starts[0], starts[0] + local_rows)
@@ -665,10 +691,7 @@ def _emulated_cp_core(model, x, freqs, window, ratio, cp_size, zigzag):
         local = x.index_select(0, rows)
         compressed = None
         if compressor is not None:
-            d_comp = compressor.boundary_rows // len(starts)
-            compressor_halo = torch.cat(
-                [halo[(s + 1) * d_window - d_comp : (s + 1) * d_window] for s in range(len(starts))]
-            )
+            compressor_halo = compressor.compressor_boundary(halo)
             groups = compressor.group_ids.shape[0]
             compressed = _pool(
                 model,
@@ -995,7 +1018,7 @@ def test_cuda_zigzag_layout_and_indices_match_oracles(
             ratio,
             total // ratio if ratio > 1 else 0,
         )
-        segments = dict(segment_rows=segment_rows, second_global_start=actual.segment_starts[1])
+        segments = actual.attention_index_kwargs()
         indices, lengths, _, _ = thd_layout_kernels.build_attention_indices(
             *args, output_alignment=output_alignment, **kwargs, **segments
         )
@@ -1009,24 +1032,30 @@ def test_cuda_zigzag_layout_and_indices_match_oracles(
 
 
 @pytest.mark.parametrize("rank", [0, 1])
-def test_cuda_packed_zigzag_window_and_compressed_keys_replay(rank):
+@pytest.mark.parametrize("all_short", [False, True])
+def test_cuda_packed_zigzag_window_and_compressed_keys_replay(rank, all_short):
     """Decode actual CuTe indices into global token/block IDs and compare every slot."""
     _require_cute_cuda()
-    # Distinct document sizes, an empty metadata slot, and a padded tail in each document.
-    boundaries = [0, 8, 8, 264, 392]
-    real_lengths = [7, 0, 251, 126]
-    cp_size, ratio, window = 2, 128, 5
+    ratio, window = 128, 5
+    if all_short:
+        # The all-gather still has one dummy slot per rank, but the logical map is empty.
+        cp_size, boundaries, real_lengths = 4, [0, 64, 128], [64, 64]
+        rank_rows, gathered_blocks = [], [-2] * cp_size
+    else:
+        # Distinct document sizes, a repeated boundary and a padded tail in each document.
+        cp_size, boundaries, real_lengths = 2, [0, 8, 8, 264, 392], [7, 0, 251, 126]
+        rank_rows, gathered_blocks = [2, 0, 1], [1, 2, 0, -2]
     total = boundaries[-1]
     cu = torch.tensor(boundaries, dtype=torch.int32, device="cuda")
-    real_cu = torch.tensor([0, 7, 7, 258, 384], dtype=torch.int32, device="cuda")
+    real_cu = torch.tensor([0, *real_lengths], device="cuda").cumsum(0, dtype=torch.int32)
     layout = cp_utils.build_packed_zigzag_layout(
         boundaries, rank, cp_size, total // cp_size, ratio, ratio, cu.device
     )
     compressor = layout.compressor_layout
 
     # [halo for each segment | local query rows | rank-major compressed blocks].
-    # Compressed blocks 0 and 1 finish on ranks 1 and 0 in the 256-row doc;
-    # block 2 finishes on rank 0 in the 128-row doc. Both ranks send two slots.
+    # In the mixed pack, blocks 0 and 1 finish on ranks 1 and 0 in the 256-row doc.
+    # Block 2 finishes on rank 0 in the 128-row doc.
     halo, local, expected, padding = [], [], [], []
     first_block = 0
     for start, stop, real_len in zip(boundaries[:-1], boundaries[1:], real_lengths):
@@ -1044,26 +1073,27 @@ def test_cuda_packed_zigzag_window_and_compressed_keys_replay(rank):
                 expected.append(keys)
         first_block += (stop - start) // ratio
     # Mark the unused compressed slot differently from an invalid top-k padding slot.
-    physical_to_logical = torch.tensor(halo + local + [total + 1, total + 2, total, -2])
-    assert compressor.seq_to_rank_row.tolist() == [2, 0, 1]
-    assert layout.recv_order.numel() == len(halo)
+    physical_to_logical = torch.tensor(
+        halo + local + [total + block if block >= 0 else -2 for block in gathered_blocks]
+    )
+    assert compressor.seq_to_rank_row.tolist() == rank_rows
+    assert layout.halo_rows == len(halo)
 
     def run():
         ids, lengths, _, mask = thd_layout_kernels.build_attention_indices(
             cu,
-            0,
+            layout.global_start,
             len(local),
-            ratio,
+            layout.d_window,
             window,
             ratio,
-            2,
+            max(stop - start for start, stop in zip(boundaries, boundaries[1:])) // ratio,
             cu_seqlens_compressed=compressor.cu_seqlens_compressed,
             seq_to_rank_row=compressor.seq_to_rank_row,
-            compressed_rows=4,
-            packed_row_geometry=layout.row_geometry,
-            packed_halo_rows=len(halo),
+            compressed_rows=len(gathered_blocks),
             cu_seqlens_unpadded=real_cu,
             output_alignment=8,
+            **layout.attention_index_kwargs(),
         )
         return ids.cpu(), lengths.cpu(), mask.cpu()
 
@@ -1214,7 +1244,10 @@ class TestDSv4ZigzagCPDistributed:
         halo_grads = torch.randn(cp_size, 2 * d_window, width, device="cuda", generator=generator)
         rows = _zigzag_rows(cp_rank, cp_size, segment_rows, "cuda")
         local = full[rows].clone().unsqueeze(1).requires_grad_(True)
-        halo = cp_utils.exchange_cp_zigzag_boundary_hidden(local, 0, d_window, group).squeeze(1)
+        layout = cp_utils.build_dsv4_zigzag_cp_layout(
+            _cu(total, "cuda"), cp_rank, cp_size, 2 * segment_rows, 0, d_window
+        )
+        halo = layout.exchange(local, group).squeeze(1)
         starts = (int(rows[0]), int(rows[segment_rows]))
         assert torch.equal(halo, _take_rows(full, _halo_rows(starts, d_window, "cuda")))
         halo.backward(halo_grads[cp_rank])
@@ -1422,6 +1455,75 @@ class TestPackedDSv4ZigzagCPDistributed:
         )
         yield cp_size
         Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize(
+        "recipe,alignment",
+        [("tensorwise", 16), pytest.param("mxfp8", 32, marks=pytest.mark.launch_on_gb200)],
+    )
+    def test_quantized_multi_document_halo_projection(self, packed_cp, recipe, alignment):
+        """Run the actual TE KV GEMM and its backward with unaligned, rank-dependent halos."""
+        te = pytest.importorskip("transformer_engine.pytorch")
+        from megatron.core.fp8_utils import get_fp8_context
+        from megatron.core.process_groups_config import ProcessGroupCollection
+        from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+        from tests.unit_tests.transformer.experimental_attention_variant.test_dsv4_hybrid_attention import (
+            _build_attention,
+            _make_config,
+        )
+        from tests.unit_tests.transformer.experimental_attention_variant.test_dsv4_hybrid_attention_cp import (
+            _make_thd_packed_seq_params,
+        )
+
+        supported = te.is_mxfp8_available if recipe == "mxfp8" else te.is_fp8_available
+        available, reason = supported(return_reason=True)
+        if not available:
+            pytest.skip(reason)
+        torch.manual_seed(524)
+        model_parallel_cuda_manual_seed(524)
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        rows = 1024 // packed_cp
+        # CP4: [8, 1016] creates [135, 262, 263, 263] halo rows on the four ranks.
+        packed = _make_thd_packed_seq_params([2 * packed_cp, 1024 - 2 * packed_cp])
+        packed.cp_partition_mode = "zigzag"
+        config = _make_config(
+            fp8="e4m3",
+            fp8_recipe=recipe,
+            context_parallel_size=packed_cp,
+            max_seqlen_per_dp_cp_rank=rows,
+            cp_partition_mode="zigzag",
+            sequence_packing_scheduler="dp_balanced",
+            dsv4_cp_zigzag=True,
+            csa_compress_ratios=[0, 128, 0, 128],
+            csa_window_size=128,
+            csa_dense_mode=True,
+            apply_rope_fusion=False,
+        )
+        attention = _build_attention(config, layer_number=2, pg_collection=pg).cuda()
+        layout = cp_utils.get_dsv4_zigzag_cp_layout(
+            packed, packed.cu_seqlens_q_padded, pg.cp, rows, 128, 128, config
+        )
+        local = torch.randn(
+            rows, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        halo = layout.exchange(local, pg.cp)
+        logical = halo.shape[0] + rows
+        assert logical % alignment != 0
+        projected_rows = []
+        attention.linear_kv_proj.register_forward_pre_hook(
+            lambda _module, args: projected_rows.append(args[0].shape[0])
+        )
+        with get_fp8_context(config):
+            query, key, _, _, _, boundary_kv = attention.get_query_key_value_tensors(
+                local, packed_seq_params=packed, boundary_hidden=halo, zigzag_cp_layout=layout
+            )
+        assert projected_rows == [logical + (-logical % alignment)]
+        assert key.shape[0] == query.shape[0] == rows
+        assert boundary_kv.shape[0] == layout.halo_rows
+        outputs = (query, key, boundary_kv)
+        torch.autograd.backward(outputs, tuple(torch.randn_like(x) for x in outputs))
+        for tensor in (*outputs, local.grad, attention.linear_kv_proj.weight.grad):
+            assert tensor is not None and torch.isfinite(tensor).all()
+            assert tensor.count_nonzero() > 0
 
     @pytest.mark.parametrize("layer_number", [1, 2], ids=["window_only", "ratio_128"])
     def test_multi_document_forward_backward_and_isolation(self, packed_cp, layer_number):
