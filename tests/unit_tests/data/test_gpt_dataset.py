@@ -247,5 +247,55 @@ def test_mask_cache_does_not_leak_padding():
     ), "padding from the first served sample leaked into a later sample's loss_mask"
 
 
+@pytest.mark.parametrize("add_extra_token_to_sequence", [0, 1])
+@pytest.mark.parametrize("drop_last_partial_sequence", [True, False])
+@pytest.mark.parametrize(
+    "sequence_length, tokens_per_epoch",
+    [
+        (1000, 20_000_001),
+        (1000, 150_000_003),
+        (1000, 150_003_000),
+        (2048, 67_108_865),
+        (4096, 67_108_865),
+    ],
+)
+def test_build_sample_idx_num_samples_large_epoch(
+    sequence_length, tokens_per_epoch, drop_last_partial_sequence, add_extra_token_to_sequence
+):
+    if torch.distributed.is_available():
+        Utils.initialize_distributed()
+        if torch.distributed.get_rank() == 0:
+            compile_helpers()
+        torch.distributed.barrier()
+    else:
+        compile_helpers()
+
+    from megatron.core.datasets import helpers
+
+    # Documents of near-equal length that add up to tokens_per_epoch
+    num_documents = 2000
+    sizes = numpy.full(num_documents, tokens_per_epoch // num_documents, dtype=numpy.int32)
+    sizes[: tokens_per_epoch - int(sizes.sum())] += 1
+    assert int(sizes.sum()) == tokens_per_epoch
+    document_indices = numpy.arange(num_documents, dtype=numpy.int32)
+
+    sample_index = helpers.build_sample_idx(
+        sizes,
+        document_indices,
+        sequence_length,
+        1,
+        tokens_per_epoch,
+        drop_last_partial_sequence,
+        add_extra_token_to_sequence,
+    )
+
+    num_tokens = tokens_per_epoch - add_extra_token_to_sequence
+    if drop_last_partial_sequence:
+        expected_num_samples = num_tokens // sequence_length
+    else:
+        expected_num_samples = -(-num_tokens // sequence_length)
+    assert sample_index.shape[0] - 1 == expected_num_samples
+
+
 if __name__ == "__main__":
     test_mock_gpt_dataset()
