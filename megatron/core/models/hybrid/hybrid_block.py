@@ -615,7 +615,7 @@ class HybridStack(MegatronModule, LayerInterface):
     def _get_inner_quant_context(
         self, config: TransformerConfig, layer_number: int
     ) -> AbstractContextManager:
-        """Use the stack's precision policy with the physical layer's config."""
+        """Select the physical layer's quantization context under HybridStack's precision policy."""
         if self.config.fp8 and self.config.fp8_recipe != Fp8Recipe.delayed:
             return get_fp8_context(config, layer_number)
         if self.config.fp4 is not None:
@@ -630,7 +630,7 @@ class HybridStack(MegatronModule, LayerInterface):
         *,
         is_shortcut: bool,
     ) -> AuxInputs:
-        """Reuse stack inputs unless this layer needs scoped metadata or replay state."""
+        """Reuse HybridStack inputs unless this layer needs local metadata or replay state."""
         metadata = inputs.packed_sequence_cp_metadata
         if physical_idx not in self._chunkwise_cp_layers:
             metadata = None
@@ -693,7 +693,9 @@ class HybridStack(MegatronModule, LayerInterface):
     def forward_interface(
         self, hidden_states: Tensor | WrappedTensor | None, aux_inputs: AuxInputs
     ) -> LayerOutput:
-        """Run the decoder or a nested MTP stack through its native forward."""
+        """Run HybridStack and expose any residual streams needed by MTP in LayerAuxOutputs."""
+        # Transitional glue until HybridStack.forward accepts AuxInputs. Existing callers
+        # use named arguments and MTP needs the optional residual streams in LayerAuxOutputs.
         output = self(
             hidden_states=hidden_states,
             attention_mask=aux_inputs.attention_mask,
@@ -854,6 +856,8 @@ class HybridStack(MegatronModule, LayerInterface):
             else ()
         )
 
+        # Rebuild the bundle from named arguments until HybridStack.forward can attach
+        # its local CP and recompute state directly to the incoming AuxInputs.
         inputs = AuxInputs(
             attention_mask=attention_mask,
             inference_context=inference_context,

@@ -879,6 +879,8 @@ class TECudaGraphHyperConnectionTransformerLayerMixin(TECudaGraphTransformerLaye
                 "owns the carried state."
             )
         nvtx_range_push(suffix="self_attention")
+        # Transitional glue for the mHC split graph. Its capture and replay entry points
+        # exchange flat tensors, so only the attention layer core sees the layer interface.
         attention_output, aux_outputs = self.self_attention.forward_interface(
             input_layernorm_output,
             AuxInputs(

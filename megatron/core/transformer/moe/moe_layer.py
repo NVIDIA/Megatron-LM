@@ -783,14 +783,17 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer, LayerInterface):
         return hidden_states, probs, residual
 
     def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
-        """Map shared inputs to this core's forward call."""
-        output, bias = self(
+        """Pass routing inputs to MoE and preserve partial graph outputs for replay."""
+        result = self(
             hidden_states,
             padding_mask=aux_inputs.padding_mask,
             input_ids=aux_inputs.input_ids,
             replay_topk_idx=aux_inputs.replay_topk_idx,
             packed_seq_params=aux_inputs.packed_seq_params,
         )
+        if isinstance(result, list):
+            return result, LayerAuxOutputs()
+        output, bias = result
         return output, LayerAuxOutputs(bias=bias)
 
     def forward(
@@ -801,7 +804,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer, LayerInterface):
         input_ids: Optional[torch.Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
         replay_topk_idx: Optional[torch.Tensor] = None,
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]] | list[torch.Tensor]:
         """Forward pass for the MoE layer.
 
         The forward pass comprises four main steps:

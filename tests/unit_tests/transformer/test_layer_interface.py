@@ -82,7 +82,7 @@ def _assert_layer_signature(method):
 
 
 def _bare_module(cls):
-    """Exercise the real adapter and PyTorch hooks without constructing model weights."""
+    """Initialize PyTorch's module hooks without constructing the layer's weights."""
     module = cls.__new__(cls)
     nn.Module.__init__(module)
     return module

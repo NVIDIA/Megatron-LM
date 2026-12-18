@@ -92,6 +92,8 @@ class HyperConnectionHybridLayer(
         padding_mask: Optional[Tensor],
         input_ids: Optional[Tensor] = None,
     ) -> Tuple[Tensor, Optional[Tensor]]:
+        # Transitional glue while mHC wraps complete layers. Custom layers take AuxInputs,
+        # but the built-in wrappers still expose different named arguments to graph capture.
         if self._is_custom_layer:
             inputs = AuxInputs(
                 attention_mask=attention_mask,
@@ -151,6 +153,8 @@ class HyperConnectionHybridLayer(
         layers, bypass the inner layer's local residual/BDA and let the mHC BDA
         own that operation directly.
         """
+        # This bypass is temporary. Calling the layer core directly will give mHC the branch
+        # output before TransformerLayer adds the residual.
         if self._is_custom_layer or not isinstance(self.inner_layer, TransformerLayer):
             return None
 
@@ -202,7 +206,9 @@ class HyperConnectionHybridLayer(
         return output_with_bias, None, layer.hidden_dropout, layer.config.bias_dropout_fusion
 
     def forward_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
-        """Adapt stack inputs to the named arguments shared by mHC forward and TE replay."""
+        """Map HybridStack inputs to the named arguments shared by mHC forward and TE replay."""
+        # Transitional glue until mHC calls layer cores directly. The wrapper must currently
+        # decide whether to forward token IDs before entering the captured layer.
         if aux_inputs.recompute.residual_stream_context is not None:
             raise TypeError("Hybrid mHC uses mhc_recompute_manager for recomputation.")
 

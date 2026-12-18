@@ -330,6 +330,8 @@ class ShortcutMoEBlock(MegatronModule, LayerInterface):
             self.off_interface.mark_not_offload(shortcut_input)
         packed_seq_params = aux_inputs.packed_seq_params
         padding_mask = aux_inputs.padding_mask
+        # Transitional glue while TransformerLayer owns the packed layout conversion.
+        # Its router needs the sample dimension restored before the shortcut dispatch.
         router_input, router_mask, _, mbs = self.moe_layer._maybe_unflatten_for_moe(
             shortcut_input, padding_mask, input_ids=None, packed_seq_params=packed_seq_params
         )
@@ -361,6 +363,8 @@ class ShortcutMoEBlock(MegatronModule, LayerInterface):
         Returns:
             `(shared_expert_output, moe_unflatten_mbs, residual, mlp_state)`.
         """
+        # Until the shortcut owns the residual update, carry TransformerLayer's norm
+        # and residual state across the shared and routed expert computations.
         recompute_context = aux_inputs.recompute.residual_stream_context
         if recompute_context is None:
             pre_mlp_output, residual, mlp_state = self.moe_layer._pre_mlp_layernorm_and_residual(
@@ -427,6 +431,8 @@ class ShortcutMoEBlock(MegatronModule, LayerInterface):
         if recompute_context is not None and self.config.fine_grained_activation_offloading:
             # Residual replay manages this write input; exclude it from saved-tensor offloading.
             self.off_interface.mark_not_offload(output)
+        # Finish the wrapper's residual update in its original layout. The temporary
+        # (output, None) pair satisfies its BDA API after the experts have been combined.
         output = self.moe_layer._maybe_reflatten_from_moe(
             output, aux_inputs.packed_seq_params, moe_unflatten_mbs
         )
@@ -580,7 +586,7 @@ class ShortcutMoEBlock(MegatronModule, LayerInterface):
             )
 
     def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
-        """Resolve the pair's schedule and pass only per-layer inputs to its children."""
+        """Resolve both replay contexts and strip pair-wide settings from child inputs."""
         quant_context_factory = aux_inputs.quant_context_factory
         if quant_context_factory is None:
             raise ValueError("ShortcutMoEBlock requires a quantization context factory")

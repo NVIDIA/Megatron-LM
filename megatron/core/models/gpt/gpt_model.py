@@ -853,6 +853,8 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
         if self.share_embeddings_and_output_weights:
             output_weight = self.shared_embedding_or_output_weight()
         if mtp_in_postprocess and not (in_inference_mode or is_spec_decode):
+            # Transitional glue for GPTModel's flat decoder inputs. HybridModel already
+            # has a bundle to pass to MTP, but GPTModel must build one here.
             # MTP predicts from shifted tokens without the decoder's KV cache.
             layer_inputs = AuxInputs(
                 attention_mask=attention_mask,

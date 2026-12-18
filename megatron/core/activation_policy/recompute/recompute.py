@@ -18,7 +18,7 @@ from megatron.core.utils import make_viewless_tensor
 def _checkpoint_rope(
     pos_emb: Tensor | tuple[Tensor | None, Tensor | None] | None,
 ) -> tuple[Tensor | None, Tensor | None]:
-    """Use two tensor slots because checkpointing cannot save a tuple for backward."""
+    """Pack RoPE into local and global slots, leaving the local slot empty for single RoPE."""
     if not isinstance(pos_emb, (tuple, list)):
         return None, pos_emb
     if len(pos_emb) != 2:
@@ -88,11 +88,14 @@ def checkpointed_forward(
     TransformerBlock passes flat arguments and threads cross-attention context through
     the layers. HybridStack supplies aux_inputs for its forward_interface calls.
 
-    If extract_layer_indices contains global layer indices, also return the requested
-    intermediate hidden states. layer_offset is the first global index on this stage.
+    With ``extract_layer_indices``, also return intermediate states at the requested
+    global layer indices. Uniform recomputation exposes only the last layer in each
+    chunk. ``layer_offset`` is the first global index on this stage.
     """
     metadata = None
     quant_context = None
+    # Transitional glue while TransformerBlock still passes flat arguments. Keep both
+    # callers on the same checkpoint loop and preserve the inputs each needs for replay.
     if aux_inputs is not None:
         if use_inner_quantization_context or any(
             value is not None
@@ -149,6 +152,8 @@ def checkpointed_forward(
                     hidden_states = self._apply_layer(index, hidden_states, replay_inputs)
                 return hidden_states, replay_inputs.context
 
+            # The legacy TransformerBlock path must thread updated cross-attention
+            # context between layers until it can use the same replay path as HybridStack.
             attention_mask, context, context_mask, local_rope, global_rope, padding_mask, _ = (
                 tensors
             )
