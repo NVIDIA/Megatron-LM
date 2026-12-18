@@ -451,8 +451,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
         ),
         kind="torch-op",
-        notes="VocabParallelEmbedding (weight[idx] deterministic branch vs F.embedding, and the main_grad "
-        "accumulation of gradient_accumulation_fusion) and local Column/RowParallelLinear "
+        notes="VocabParallelEmbedding (weight[idx] deterministic branch vs F.embedding, the GTP "
+        "accumulating lookup, and the main_grad accumulation of gradient_accumulation_fusion) "
+        "and local Column/RowParallelLinear "
         "incl. apex fused_weight_gradient_mlp_cuda gradient-accumulation fusion.",
     ),
     KernelEntry(
@@ -1376,6 +1377,16 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=("tests/unit_tests/generalized_tensor_parallel/test_gtp_dcp.py",),
         kind="dispatch",
         notes="Native-FP8 checkpoint copy/dequantization, with legacy TE class compatibility.",
+    ),
+    KernelEntry(
+        name="gtp_embedding_lookup",
+        sources=("megatron/core/tensor_parallel/generalized_tensor_parallelism.py",),
+        tests=(K + "test_tensor_parallel_kernels.py",),
+        kind="torch-op",
+        notes="GTPEmbeddingLookup's backward scatter-adds each use's rows into the held wgrad "
+        "buffer with index_put_(accumulate=True) (CUDA's sort-based kernel) before one "
+        "reduce-scatter; replayed across changing accumulation windows, with and without the "
+        "forward boundary.",
     ),
     KernelEntry(
         name="te_thd_partitioned_indices",

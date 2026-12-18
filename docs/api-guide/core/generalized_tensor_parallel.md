@@ -908,8 +908,12 @@ The chain stays a plain linear list — one slot per weight, no branching. MTP i
 
 - **Per-consume gradients accumulate.** Every consume produces its own wgrad and its own reduce-scatter, and the weight's `main_grad` ends up holding their sum — which is its true gradient. A weight keeps only one reduce-scatter in flight at a time, so an outstanding one is completed and accumulated before the next begins.
 
-  **`output_layer` is the exception**: eligible linear uses accumulate before the collective,
-  producing **one reduce-scatter per accumulation window**. The non-pipeline schedule calls
+  **`output_layer` and the embedding are the exceptions**: their eligible uses accumulate before
+  the collective, producing **one reduce-scatter per accumulation window**. `output_layer`'s
+  wgrad GEMM adds into the held buffer. The embedding's lookup (`GTPEmbeddingLookup`)
+  scatter-adds its rows into it, so no use builds a dense vocab-sized gradient. Because the
+  embedding heads its chain, its single reduce-scatter runs at its last use, at the end of
+  backward. The non-pipeline schedule calls
   `finalize_gtp_forward_counts(model)` after its last forward and before its last backward.
   `WgradAccumulationWindow` tracks outstanding uses: each counted forward adds one,
   and each backward removes one. Closing the forward window allows reduction when
@@ -932,7 +936,7 @@ The chain stays a plain linear list — one slot per weight, no branching. MTP i
 
 - **The deferred finalize follows issue order, not the chain.** Each reduce-scatter finalizes the one its chain issued before it, hiding that latency behind the next backward. Once backward stops following chain order, that is not the chain successor, so the in-flight reduce-scatters are queued per chain rather than looked up through `next_w`.
 
-The first rule applies with or without `async_reduction`, and so does output-layer accumulation. Deferred finalization applies only when that option is on; with it off, each issued reduce-scatter completes inline.
+The first rule applies with or without `async_reduction`, and so do output-layer and embedding accumulation. Deferred finalization applies only when that option is on; with it off, each issued reduce-scatter completes inline.
 
 > Both hazards are **silent**. A stale gather keeps the loss finite and merely wrong, and a dropped reduce-scatter trains on an incomplete gradient — neither raises. The state guard that would catch the first (`check_param_states`) is off outside debug builds.
 

@@ -5,7 +5,9 @@
 * ``VocabParallelEmbedding``: the deterministic branch (``weight[ids]``) and the default
   ``F.embedding`` path, with heavily duplicated ids so the backward accumulates thousands of
   rows into the same embedding row; with ``gradient_accumulation_fusion`` the weight gradient
-  goes straight into ``main_grad`` (``fused_embedding_wgrad``).
+  goes straight into ``main_grad`` (``fused_embedding_wgrad``). Under GTP, repeated lookups
+  scatter-add into one held wgrad buffer before a single reduce-scatter
+  (``GTPEmbeddingLookup``).
 * ``vocab_parallel_cross_entropy``: the unfused path deterministic mode relies on.
 * ``ColumnParallelLinear`` / ``RowParallelLinear``: cuBLAS GEMMs under the pinned workspace,
   with and without apex ``fused_weight_gradient_mlp_cuda`` gradient-accumulation fusion.
@@ -138,6 +140,66 @@ class TestTensorParallelLayers:
         try:
             outputs, _ = assert_replays_bit_exact(
                 run_windows, (x,), backward=False, replays=3, what="GTP dynamic accumulation"
+            )
+            assert all(torch.count_nonzero(value) > 0 for value in outputs.values())
+        finally:
+            gtp.reset_gtp_state()
+            gtp._GTP_PARAMS.clear()
+
+    @pytest.mark.parametrize("declare_boundary", [False, True])
+    def test_gtp_embedding_accumulation_replays(self, declare_boundary, monkeypatch):
+        """Repeated GTP embedding lookups scatter-add into one wgrad buffer and replay exactly."""
+        from megatron.core.process_groups_config import ProcessGroupCollection
+        from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
+
+        group = torch.distributed.group.WORLD
+        if not gtp.HAVE_TE or group.size() < 2:
+            pytest.skip("Requires GTP and at least two ranks")
+        seeded(1234 + group.rank())
+        monkeypatch.setattr(gtp.GTP_CONFIG, "async_reduction", False)
+        monkeypatch.setattr(gtp.GTP_CONFIG, "weight_prefetch", False)
+        model = torch.nn.Module()
+        model.embedding = torch.nn.Module()
+        # 64 rows per shard keeps every shard nonempty under GTP's 16-row alignment.
+        model.embedding.word_embeddings = VocabParallelEmbedding(
+            64 * group.size(),
+            1024,
+            init_method=init_method_normal(0.02),
+            config=_config(deterministic_mode=False),
+            tp_group=parallel_state.get_tensor_model_parallel_group(),
+            pg_collection=ProcessGroupCollection(gtp_remat=group),
+        )
+        gtp.classify_gtp_remat_chains(model)
+        embedding = model.embedding.word_embeddings
+        weight = embedding.weight
+        assert weight._wgrad_accum_enabled
+        weight.main_grad = torch.zeros_like(weight, dtype=torch.float32)
+        # 64 distinct ids spread over every shard: ~64 duplicates accumulate per row and use.
+        ids = torch.randint(0, 64, (2, 2048), device="cuda") * group.size()
+        grad = torch.randn(2, 2048, 1024, device="cuda", dtype=torch.bfloat16)
+
+        def run_windows(ids, grad):
+            results = []
+            for count in (2, 4, 1):
+                weight.main_grad.zero_()
+                weight.grad = None
+                for index in range(count):
+                    output = embedding(ids)
+                    if declare_boundary and index == count - 1:
+                        gtp.finalize_gtp_forward_counts(model)
+                    output.backward(grad * (index + 1))
+                gtp.wait_for_gtp_grad_reduction_on_current_stream()
+                results.append(weight.main_grad.detach().clone())
+            return results
+
+        try:
+            outputs, _ = assert_replays_bit_exact(
+                run_windows,
+                (ids, grad),
+                backward=False,
+                replays=3,
+                contention=True,
+                what="GTP embedding accumulation",
             )
             assert all(torch.count_nonzero(value) > 0 for value in outputs.values())
         finally:
