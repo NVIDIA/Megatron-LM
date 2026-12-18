@@ -34,6 +34,7 @@ import torch
 from megatron.bridge.conversion.gtp import _gather_gtp_weight
 from megatron.bridge.conversion.param_mapping import (
     ColumnParallelMapping,
+    ConcatenatedQKVMapping,
     MambaInProjMapping,
     ReplicatedMapping,
     RowParallelMapping,
@@ -729,6 +730,15 @@ class MegatronPeftBridge:
                 # To get expert layer hf mapping properly
                 base_suffix = ".weight0"
 
+            base_mapping = mapping_registry.megatron_to_hf_lookup(
+                f"{global_base_prefix}{base_suffix}"
+            )
+            if isinstance(base_mapping, ConcatenatedQKVMapping) and adapter_key is not None:
+                raise ValueError(
+                    f"Cannot export canonical Q/K/V adapters for {global_base_prefix} "
+                    f"as the single HF projection {base_mapping.hf_param}"
+                )
+
             hf_linear_in_name = self._resolve_hf_adapter_param_name(
                 mapping_registry, global_base_prefix, ".linear_in.weight", base_suffix, adapter_key
             )
@@ -739,7 +749,7 @@ class MegatronPeftBridge:
             linear_in_module, linear_in_weight = None, None
             linear_out_module, linear_out_weight = None, None
             if parallel_state.get_pipeline_model_parallel_rank() == pp_rank:
-                adapter, _ = self._get_adapter_wrap_module(
+                adapter, to_wrap = self._get_adapter_wrap_module(
                     local_base_prefix, megatron_model, vp_stage
                 )
                 if isinstance(adapter, ModuleDict):
@@ -756,15 +766,19 @@ class MegatronPeftBridge:
                     RowParallelMapping if input_is_parallel else ColumnParallelMapping
                 )
                 linear_out_mapping_cls = ColumnParallelMapping
-                base_mapping = mapping_registry.megatron_to_hf_lookup(
-                    f"{global_base_prefix}{base_suffix}"
-                )
                 if isinstance(base_mapping, MambaInProjMapping):
                     # LoRA B shares the base projection's per-rank z|x|B|C|dt layout.
                     linear_out_mapping_cls = MambaInProjMapping
             else:
                 linear_in_mapping_cls = ReplicatedMapping
                 linear_out_mapping_cls = ReplicatedMapping
+
+            if isinstance(base_mapping, ConcatenatedQKVMapping):
+                # LoRA B follows the same interleaved Q/K/V rows as the base weight.
+                linear_out_mapping_cls = ConcatenatedQKVMapping
+                if linear_out_module is not None and not base_linear_is_parallel:
+                    # A plain linear adapter has no attention config of its own.
+                    linear_out_module = to_wrap
 
             linear_in_task = WeightConversionTask(
                 param_name=local_linear_in_name,
