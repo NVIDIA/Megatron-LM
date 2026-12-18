@@ -550,12 +550,15 @@ def get_inference_config_from_model_and_args(model: MegatronModule, args):
         and args.rank == (args.world_size - 1)
     ):
         metrics_writer = get_experiment_writer()
-        if metrics_writer is None:
+        backends = list(getattr(metrics_writer, "backends", [])) if metrics_writer else []
+        if not backends:
+            metrics_writer = None
             log_single_rank(
                 logger,
                 logging.WARNING,
-                "WARNING: --rl-inference-logging-step-interval is set but no metrics writer "
-                "experiment backend is available. Inference logging will be disabled.",
+                "WARNING: --rl-inference-logging-step-interval is set but no experiment "
+                f"backend is available (active backends: {backends}). "
+                "Inference logging will be disabled.",
             )
 
     setup_cfg = inference_cfg_from_args(args)

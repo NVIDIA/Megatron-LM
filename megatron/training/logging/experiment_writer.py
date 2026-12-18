@@ -241,6 +241,15 @@ class ExperimentWriter:
         self._atexit_finish = functools.partial(self.finish, "KILLED", close_wandb=False)
         atexit.register(self._atexit_finish)
 
+    @property
+    def backends(self) -> list[str]:
+        """Names of the enabled backends, e.g. ``['wandb', 'comet']``; empty if none."""
+        return [
+            name
+            for name in ("wandb", "mlflow", "comet")
+            if getattr(self, name, None) is not None
+        ]
+
     def log(self, metrics: dict[str, Any], step: int) -> None:
         """Log scalars to every enabled backend at the supplied training step."""
         self._log_scalars(metrics, step)
