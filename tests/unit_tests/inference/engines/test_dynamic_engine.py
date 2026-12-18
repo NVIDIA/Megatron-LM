@@ -1281,6 +1281,48 @@ def test_request_to_one_rank_brings_its_ep_group_into_the_round(requested_rank):
     assert [reduced for _, reduced in results] == [1, 1, 1]
 
 
+def test_staged_reply_does_not_hide_a_request_from_the_idle_wait():
+    """A request that arrives while a staged reply is built still ends the idle wait."""
+    zmq = dynamic_engine_coordinator.zmq
+    context = zmq.Context()
+    router = context.socket(zmq.ROUTER)
+    port = router.bind_to_random_port("tcp://127.0.0.1")
+    dealer = context.socket(zmq.DEALER)
+    dealer.connect(f"tcp://127.0.0.1:{port}")
+    dealer.send(b"")
+    identity, _ = router.recv_multipart()
+
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine.is_mp_coordinator = True
+    engine.socket_for_receiving_requests = dealer
+    engine.tp_ep_world_size = 1
+
+    def serialize_while_a_request_arrives(request, stage_result):
+        router.send_multipart([identity, b"request"])
+        time.sleep(0.05)
+        return {"request_id": request.uid}
+
+    engine._serialize_finished_request = serialize_while_a_request_arrives
+    stager = SimpleNamespace(stage=lambda *args, **kwargs: None)
+    request = SimpleNamespace(uid=1, offload_params=None)
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        waiting = asyncio.ensure_future(engine._wait_while_idle(5.0))
+        await asyncio.sleep(0.05)
+        await engine._stage_and_reply(stager, request, None, None)
+        await waiting
+        return loop.time() - start
+
+    try:
+        assert asyncio.run(scenario()) < 2.0
+    finally:
+        dealer.close(linger=0)
+        router.close(linger=0)
+        context.term()
+
+
 class _ScriptedCoordinatorLoopEngine(DynamicInferenceEngine):
     """Runs the real coordinator loop over a script of (messages received, local work) pairs."""
 
@@ -1360,6 +1402,16 @@ def test_only_an_idle_group_is_announced_to():
 
     assert engine.announce_flags == [True, False]
     assert engine.steps == 2
+
+
+def test_idle_group_round_is_announced_while_a_kv_transfer_is_pending():
+    """A rank waiting on a KV transfer pulls its idle peers into each of its 1 ms rounds."""
+    engine = _ScriptedCoordinatorLoopEngine([(0, 0), (0, 0)])
+    engine.pending_kv_import_count = 1
+    engine.run()
+
+    assert engine.announce_flags == [True, True]
+    assert engine.idle_timeouts == [0.001, 0.001]
 
 
 @pytest.mark.parametrize("state", [EngineState.PAUSED, EngineState.SUSPENDED])

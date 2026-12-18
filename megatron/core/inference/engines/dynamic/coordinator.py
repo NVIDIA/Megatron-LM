@@ -5,7 +5,7 @@ import contextlib
 import logging
 import multiprocessing
 import time
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 import torch
 
@@ -141,6 +141,7 @@ class CoordinatorMixin:
 
     # Set only on the rank that spawns the coordinator process.
     inference_coordinator_process: Optional[multiprocessing.process.BaseProcess] = None
+    _recheck_idle_wait: Optional[Callable[[], None]] = None
 
     @internal_api
     async def start_listening_to_data_parallel_coordinator(
@@ -541,6 +542,8 @@ class CoordinatorMixin:
             request.status = Status.FAILED
             reply = self._serialize_finished_request(request, None)
             self.socket_for_receiving_requests.send_multipart(_engine_reply_frames([reply]))
+        if self._recheck_idle_wait is not None:
+            self._recheck_idle_wait()
 
     async def _drain_staging_tasks(self) -> None:
         """Wait for in-flight staging tasks so their replies are sent before teardown."""
@@ -1207,6 +1210,7 @@ class CoordinatorMixin:
 
         fd = incoming.getsockopt(zmq.FD)
         loop.add_reader(fd, on_readable)
+        self._recheck_idle_wait = on_readable
         try:
             with peers:
                 on_readable()
@@ -1214,6 +1218,7 @@ class CoordinatorMixin:
         except asyncio.TimeoutError:
             pass
         finally:
+            self._recheck_idle_wait = None
             loop.remove_reader(fd)
         await asyncio.sleep(0)
 

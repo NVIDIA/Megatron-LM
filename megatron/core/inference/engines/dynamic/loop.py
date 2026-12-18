@@ -782,7 +782,9 @@ class EngineLoopMixin:
                         #    had some work.
                         # In the worst case, this delays pausing by 20 steps which is around
                         # 200-400 milliseconds.
-                        announce = group_was_idle and (local_schedulable > 0 or received > 0)
+                        announce = group_was_idle and (
+                            local_schedulable > 0 or received > 0 or local_pending_transfers > 0
+                        )
                         self._last_ep_consensus = await self._ep_establish_consensus(
                             local_schedulable,
                             signal_consensus=(self.state == EngineState.PAUSING),

@@ -118,6 +118,7 @@ class AsyncZMQCommunicator:
         self.is_leader = self.rank == 0
         self._announce_out = None
         self._announce_in = None
+        self._gather_poller = None
         self._round = 0
         broadcast_pub_sub = RankedPubSub(b"AsyncZMQCommunicator.broadcast:")
         announce_pub_sub = RankedPubSub(b"AsyncZMQCommunicator.announce:")
@@ -150,6 +151,9 @@ class AsyncZMQCommunicator:
                 announce_in_addr = advertised_endpoint(
                     self._announce_in.getsockopt_string(zmq.LAST_ENDPOINT), local_ip
                 )
+                self._gather_poller = zmq.Poller()
+                self._gather_poller.register(self.gather_sock, zmq.POLLIN)
+                self._gather_poller.register(self._announce_in, zmq.POLLIN)
 
             # Share the socket addresses with all peers
             dist.broadcast_object_list(
@@ -265,6 +269,12 @@ class AsyncZMQCommunicator:
                     requested = self._latest_round(self._announce_in)
                     if requested:
                         self._announce(requested)
+                if (
+                    not async_op
+                    and self._gather_poller is not None
+                    and self.gather_sock not in dict(self._gather_poller.poll())
+                ):
+                    continue
                 try:
                     if async_op:
                         msg = self.gather_sock.recv(flags=zmq.NOBLOCK)

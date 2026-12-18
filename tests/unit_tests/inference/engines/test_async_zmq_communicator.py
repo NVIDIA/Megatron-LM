@@ -29,6 +29,7 @@ def _make_comm(rank=0, world_size=1):
     comm.bcast_sock = MagicMock(name="bcast_sock")
     comm._announce_out = None
     comm._announce_in = None
+    comm._gather_poller = None
     comm._round = 0
     return comm
 
@@ -152,6 +153,9 @@ async def _make_announce_group(context, world_size):
     announce_port = leader._announce_out.bind_to_random_port("tcp://127.0.0.1")
     leader._announce_in = context.socket(zmq.PULL)
     uplink_port = leader._announce_in.bind_to_random_port("tcp://127.0.0.1")
+    leader._gather_poller = zmq.Poller()
+    leader._gather_poller.register(leader.gather_sock, zmq.POLLIN)
+    leader._gather_poller.register(leader._announce_in, zmq.POLLIN)
     for comm in comms[1:]:
         comm.gather_sock = context.socket(zmq.PUSH)
         comm.gather_sock.connect(f"tcp://127.0.0.1:{gather_port}")
@@ -264,6 +268,28 @@ async def test_leader_forwards_an_announcement_while_reducing():
         assert await asyncio.wait_for(follower.all_reduce_max(1, announce=True), 2.0) == 1
         assert await asyncio.wait_for(leader_round, 2.0) == 1
         assert await asyncio.wait_for(idle, 2.0) == (True, 1)
+    finally:
+        _close_group(context, comms)
+
+
+async def test_synchronous_leader_forwards_an_announcement_that_trails_the_payload():
+    """A leader blocked in a synchronous reduction forwards an announcement sent before a payload
+    that overtook it."""
+    context = zmq.Context()
+    comms = await _make_announce_group(context, 3)
+    leader, follower, sleeper = comms
+    loop = asyncio.get_running_loop()
+    announce = follower._announce
+    follower._announce = lambda round_id: loop.call_later(0.05, announce, round_id)
+    try:
+        idle = asyncio.ensure_future(_join_when_announced(sleeper, 0))
+        leader_round = asyncio.ensure_future(
+            asyncio.to_thread(asyncio.run, leader.all_reduce_max(0, async_op=False))
+        )
+        await asyncio.sleep(0.05)
+        assert await asyncio.wait_for(follower.all_reduce_max(1, announce=True), 10.0) == 1
+        assert await asyncio.wait_for(idle, 10.0) == (True, 1)
+        assert await asyncio.wait_for(leader_round, 10.0) == 1
     finally:
         _close_group(context, comms)
 
