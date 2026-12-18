@@ -73,6 +73,8 @@ class ExperimentWriter:
         self._mlflow_module = None
         self.comet = None
         self._owns_mlflow_run = False
+        # Only a run created here has no earlier system-metric samples to continue.
+        self._mlflow_run_is_new = False
         self._mlflow_system_monitor = None
         self._mlflow_run_id = None
         self._finish_lock = Lock()
@@ -178,6 +180,7 @@ class ExperimentWriter:
                     )
                     self._mlflow_run_id = run.info.run_id
                     self._owns_mlflow_run = True
+                    self._mlflow_run_is_new = True
                 if self._owns_mlflow_run and logger_cfg.mlflow_description:
                     self.mlflow.set_tag(
                         self._mlflow_run_id, "mlflow.note.content", logger_cfg.mlflow_description
@@ -272,7 +275,10 @@ class ExperimentWriter:
         scalars = {name: float(value) for name, value in metrics.items()}
         if wandb_run is not _TRAINING_RUN:
             if wandb_run is not None:
-                wandb_run.log(scalars, step=step)
+                # No explicit step: the engine's step counter restarts when the engine is
+                # reset (--inference-repeat-n), and W&B drops explicit steps that go back.
+                # The inference step travels in the metrics as the custom x-axis.
+                wandb_run.log(scalars)
         elif self.wandb is not None:
             if independent_step:
                 # Custom axes carry their step in the metrics. Keep W&B's internal
@@ -350,6 +356,12 @@ class ExperimentWriter:
                     resume=settings["resume"],
                     # Keep the training run as wandb.run; requires a recent wandb.
                     reinit="create_new",
+                )
+                _guarded(
+                    "define W&B inference step axis",
+                    lambda: self._wandb_inference_run.define_metric(
+                        "inference/*", step_metric="inference/inference_step"
+                    ),
                 )
             except Exception:
                 self._wandb_inference_unavailable = True
@@ -480,8 +492,18 @@ class ExperimentWriter:
         try:
             from mlflow.system_metrics.system_metrics_monitor import SystemMetricsMonitor
 
+            # A run attached from mlflow.start_run(log_system_metrics=True) already has a
+            # sampler; a second one would duplicate the samples. That sampler is not ours
+            # to stop either.
+            monitors = getattr(
+                getattr(self._mlflow_module.tracking, "fluent", None),
+                "run_id_to_system_metrics_monitor",
+                None,
+            )
+            if isinstance(monitors, dict) and self._mlflow_run_id in monitors:
+                return
             monitor = SystemMetricsMonitor(
-                self._mlflow_run_id, resume_logging=not self._owns_mlflow_run
+                self._mlflow_run_id, resume_logging=not self._mlflow_run_is_new
             )
             monitor.start()
             self._mlflow_system_monitor = monitor

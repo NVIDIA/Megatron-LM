@@ -266,6 +266,38 @@ def test_system_metrics_follow_the_logger_setting(run_config, tracking_sdks, mon
         monitor_module.SystemMetricsMonitor.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "scenario, expected_resume",
+    [("resume", True), ("attach", True), ("monitored", None)],
+)
+def test_mlflow_system_sampler_follows_run_state(
+    run_config, tracking_sdks, monkeypatch, scenario, expected_resume
+):
+    mlflow, _ = tracking_sdks
+    monitor_module = Mock()
+    monkeypatch.setitem(sys.modules, "mlflow.system_metrics", Mock())
+    monkeypatch.setitem(sys.modules, "mlflow.system_metrics.system_metrics_monitor", monitor_module)
+    run_config.logger = logger_config(
+        wandb=False,
+        comet=False,
+        log_system_metrics=True,
+        mlflow_run_id="run-id" if scenario == "resume" else None,
+    )
+    if scenario != "resume":
+        mlflow.active_run.return_value = SimpleNamespace(info=SimpleNamespace(run_id="run-id"))
+    mlflow.tracking.fluent.run_id_to_system_metrics_monitor = (
+        {"run-id": Mock()} if scenario == "monitored" else {}
+    )
+    writer = ExperimentWriter(run_config)
+    writer.finish()
+    if expected_resume is None:
+        monitor_module.SystemMetricsMonitor.assert_not_called()
+    else:
+        monitor_module.SystemMetricsMonitor.assert_called_once_with(
+            "run-id", resume_logging=expected_resume
+        )
+
+
 def test_wandb_requires_an_experiment_name(monkeypatch, run_config):
     monkeypatch.setenv("WANDB_NAME", "ignored-environment-name")
     logger_config = LoggerConfig(wandb_project="project")
@@ -1024,7 +1056,9 @@ def test_inference_axis_and_resume_reach_all_backends(experiment_writer, trackin
     assert experiment_writer.start_inference_logging() == 12
     metrics = {"inference/inference_step": 13, "inference/active_request_count": 2}
     experiment_writer.log_inference(metrics)
-    experiment_writer.wandb.init.return_value.log.assert_called_once_with(metrics, step=13)
+    experiment_writer.wandb.init.return_value.log.assert_called_once_with(
+        {name: float(value) for name, value in metrics.items()}
+    )
     experiment_writer.wandb.log.assert_not_called()
     assert_mlflow_metric(tracking_sdks[0], "inference/active_request_count", 2, 13)
     comet_experiment(tracking_sdks).log_metrics.assert_called_once_with(metrics, step=13)
@@ -1045,12 +1079,25 @@ def test_inference_and_training_log_to_separate_wandb_runs(experiment_writer):
     assert kwargs["reinit"] == "create_new"
     wandb.log.assert_called_once_with({"loss": 2.0}, 3)  # Never committed out of order.
     wandb.init.return_value.log.assert_called_once_with(
-        {"inference/inference_step": 40.0, "inference/latency": 1.0}, step=40
+        {"inference/inference_step": 40.0, "inference/latency": 1.0}
     )
 
     experiment_writer.finish()
     assert wandb.init.return_value.finish.call_count == 1
     wandb.finish.assert_called_once_with(exit_code=0)
+
+
+def test_inference_wandb_steps_survive_engine_resets(experiment_writer):
+    """--inference-repeat-n restarts the engine's step count; W&B must not see steps go back."""
+    run = experiment_writer.wandb.init.return_value
+    for step in (1, 2, 1, 2):  # Two consecutive trials, each counting from one.
+        experiment_writer.log_inference({"inference/inference_step": step, "inference/latency": 1.0})
+
+    run.define_metric.assert_called_once_with(
+        "inference/*", step_metric="inference/inference_step"
+    )
+    assert run.log.call_count == 4
+    assert all("step" not in call.kwargs for call in run.log.call_args_list)
 
 
 def test_failed_inference_run_never_falls_back_to_the_training_run(experiment_writer):
