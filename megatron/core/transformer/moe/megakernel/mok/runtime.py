@@ -61,18 +61,19 @@ _CUTEMOK_PLANS: dict = {}
 _RETIRED_CUTEMOK_PLANS: list = []
 
 
-def _cutemok_plan(module: "MoKMegakernel", api, x: torch.Tensor):
+def _cutemok_plan(module: "MoKMegakernel", api, x: torch.Tensor, num_local_experts: int):
     """Return the CuTe MoK plan of ``module``'s configuration for ``x.shape[0]`` tokens per rank."""
     main_grad = getattr(module.routed_fc1_parameters[0], "main_grad", None)
     variant = dict(
         hidden_size=module.hidden_size,
         intermediate_size=module.intermediate_size,
-        num_local_experts=module.num_local_experts,
+        num_local_experts=num_local_experts,
         topk=module.topk,
         swiglu_clamped=module.swiglu_limit is not None,
         situ=module.situ_beta is not None,
         has_shared=module.shared_fc1_weight is not None,
-        split_routed_weights=not module.native_single_grouped_weights,
+        split_routed_weights=module.virtual_layout is not None
+        or not module.native_single_grouped_weights,
         shared_output_gate=module.shared_output_gate_weight is not None,
         backward=main_grad is not None,
         main_grad_dtype=None if main_grad is None else main_grad.dtype,
@@ -176,6 +177,17 @@ class _MoKAutograd(torch.autograd.Function):
                 f"got {len(parameters)}, expected {num_routed_parameters + 2}"
             )
         shared_fc1, shared_fc2 = parameters[num_routed_parameters:]
+        layout = module.virtual_layout
+        ctx.replica_plan = None
+        physical_experts = top_experts
+        num_local_experts = module.num_local_experts
+        if layout is not None:
+            # Each autograd context keeps its own route plan across GA, recompute and tied MTP.
+            # The rank/slot IDs only affect execution. Router probabilities and their original
+            # logical top-k positions are unchanged.
+            ctx.replica_plan = layout.transport.plan(top_experts)
+            physical_experts = ctx.replica_plan.virtual_experts.to(torch.int32)
+            num_local_experts *= 2
         if api is None:
             functional, _ = mok_modules()
             workspace = functional.get_workspace(
@@ -187,13 +199,15 @@ class _MoKAutograd(torch.autograd.Function):
                 topk=top_experts.shape[1],
             )
             schedule = functional.build_schedule(
-                workspace,
-                module.mok_config,
-                top_experts,
-                num_local_experts=module.num_local_experts,
+                workspace, module.mok_config, physical_experts, num_local_experts=num_local_experts
             )
-        fc1_weight_view, fc2_weight_view = module.quantized_routed_weights()
-        if module.use_mxfp8_weights and module.native_single_grouped_weights:
+        native_views = module.quantized_routed_weights()
+        fc1_weight_view, fc2_weight_view = native_views
+        if layout is not None:
+            fc1_forward, fc2_forward = layout.prepare_weights(
+                module, ctx.replica_plan, native_views, backward=False
+            )
+        elif module.use_mxfp8_weights and module.native_single_grouped_weights:
             # Single-weight MXFP8 forward consumes only rowwise data and scale.
             fc1_forward = fc1_weight_view[:2]
             fc2_forward = fc2_weight_view[:2]
@@ -224,10 +238,10 @@ class _MoKAutograd(torch.autograd.Function):
             )
         else:
             # The plan takes the workspace's role; the forward also builds the schedule.
-            workspace = _cutemok_plan(module, api, x)
+            workspace = _cutemok_plan(module, api, x, num_local_experts)
             output, schedule, forward_context = api.cutemok_forward(
                 x,
-                top_experts,
+                physical_experts,
                 router_weights,
                 *weight_args,
                 plan=workspace,
@@ -240,7 +254,7 @@ class _MoKAutograd(torch.autograd.Function):
         ctx.workspace = workspace
         ctx.schedule = schedule
         ctx.forward_context = forward_context
-        ctx.routed_weight_views = (fc1_weight_view, fc2_weight_view)
+        ctx.routed_weight_views = native_views
         # Backward reads routed weights through ctx.routed_weight_views and their main grads
         # through ctx.module; the routed parameters are inputs only so autograd delivers a
         # gradient to each one's AccumulateGrad node, which fires the DDP hooks.
@@ -254,7 +268,15 @@ class _MoKAutograd(torch.autograd.Function):
         # Routed-only MoK saves None for both shared FC weights.
         x, router_weights, shared_output_gate_weight, shared_fc1, shared_fc2 = ctx.saved_tensors
         fc1_weight_view, fc2_weight_view = ctx.routed_weight_views
-        if ctx.module.use_mxfp8_weights and ctx.module.native_single_grouped_weights:
+        layout = ctx.module.virtual_layout
+        owner_grads = None
+        if layout is not None:
+            # Other layers may already have overwritten the shared slots; re-push from the
+            # owners of this forward's logical experts, with both FC1 orientations available.
+            backward_fc1, backward_fc2 = layout.prepare_weights(
+                ctx.module, ctx.replica_plan, ctx.routed_weight_views, backward=True
+            )
+        elif ctx.module.use_mxfp8_weights and ctx.module.native_single_grouped_weights:
             # FC1 backward may need rowwise weights for recompute and columnwise weights for
             # dgrad, while FC2 only needs columnwise weights for dgrad.
             backward_fc1 = fc1_weight_view
@@ -265,7 +287,15 @@ class _MoKAutograd(torch.autograd.Function):
         weight_args = _MoKWeightArguments.from_combined(
             ctx.module.shared_fc1_gate_up(), shared_fc2, backward_fc1, backward_fc2
         )
-        main_grads, main_grad_storage_tables = ctx.module.mok_main_grad_arguments()
+        if layout is None:
+            main_grads, main_grad_storage_tables = ctx.module.mok_main_grad_arguments()
+        else:
+            main_grads, main_grad_storage_tables, owner_grads = layout.main_grad_arguments(
+                ctx.module
+            )
+            main_grads, main_grad_storage_tables = _gate_up_main_grad_arguments(
+                main_grads, main_grad_storage_tables, ctx.module.intermediate_size
+            )
         gate_kwargs = {}
         if shared_output_gate_weight is not None:
             gate_kwargs = {
@@ -308,6 +338,9 @@ class _MoKAutograd(torch.autograd.Function):
                 **gate_kwargs,
             )
 
+        if layout is not None:
+            # Complete the replica sum before returning dummy owner gradients to DDP.
+            layout.transport.reduce_gradients(ctx.replica_plan, owner_grads)
         routed_parameter_grads = ctx.module.finish_routed_weight_gradients()
         d_shared_fc1 = (
             _finish_weight_gradient(ctx.module.shared_fc1_weight)
@@ -330,6 +363,7 @@ class _MoKAutograd(torch.autograd.Function):
         ctx.schedule = None
         ctx.forward_context = None
         ctx.routed_weight_views = None
+        ctx.replica_plan = None
         return (
             None,
             d_x,
