@@ -538,6 +538,15 @@ def test_long_context_sft_recipe_rejects_unsupported_inputs():
         )
 
 
+def test_dynamic_cp_mxfp8_sft_recipe_rejects_unaligned_per_rank_lengths():
+    # 131104 passes the CP8 rule (a multiple of 16), but each rank's 16388 tokens are not a
+    # multiple of the 32 that MXFP8 pads to; 131072 + 256 keeps them aligned.
+    recipe = qwen35_text_35b_a3b_sft_long_context_16gpu_gb200_fp8mx_dynamic_cp_config
+    with pytest.raises(ValueError, match="divisible by 256"):
+        recipe(131104)
+    assert recipe(131072 + 256).model.transformer.max_seqlen_per_dp_cp_rank == 16416
+
+
 @pytest.mark.parametrize(
     "recipe, base, changed",
     [

@@ -323,7 +323,8 @@ def qwen35_text_35b_a3b_sft_long_context_16gpu_gb200_fp8mx_dynamic_cp_config(
     per GPU on CoderForge. It launches the recipe with the MXFP8 recipe's environment.
 
     Args:
-        seq_length: Packed token budget, a positive multiple of 16 for CP8.
+        seq_length: Packed token budget, a positive multiple of 256, so that each rank's
+            ``seq_length // 8`` tokens are a multiple of the 32 that MXFP8 pads to.
         hf_path: HF model ID or extracted local text checkpoint.
         hf_revision: Model config revision, or None for local inputs.
 
@@ -346,6 +347,14 @@ def qwen35_text_35b_a3b_sft_long_context_16gpu_gb200_fp8mx_dynamic_cp_config(
     # do not.
     cfg.validation.eval_iters = 2
     transformer = cfg.model.transformer
+    # Each rank runs max_seqlen_per_dp_cp_rank tokens and MXFP8 pads them to a multiple of 32,
+    # which a multiple of 16 for CP8 alone does not guarantee (131104 // 8 = 16388).
+    per_rank_multiple = 32 * transformer.context_parallel_size
+    if seq_length % per_rank_multiple:
+        raise ValueError(
+            f"seq_length must be divisible by {per_rank_multiple} for MXFP8 with dynamic context "
+            "parallelism, so that each rank's share is a multiple of 32 tokens."
+        )
     transformer.dynamic_context_parallel = True
     transformer.max_seqlen_per_dp_cp_rank = seq_length // transformer.context_parallel_size
     # Pad every packed bin to its group's full capacity with a masked dummy sequence, so a rank
