@@ -86,13 +86,20 @@ def deserialize_tensor(tensor_data: Any) -> torch.Tensor:
 
 
 def serialize_ndarray(arr: np.ndarray) -> dict:
-    """Serialize numpy array to a JSON-compatible dict."""
-    return {"data": arr.tolist(), "dtype": str(arr.dtype)}
+    """Serialize numpy array to a JSON-compatible dict.
+
+    The shape travels with the data: `tolist()` of an empty array, e.g. `(0, layers, topk)`
+    routing, is `[]`, which alone reads back as shape `(0,)`.
+    """
+    return {"data": arr.tolist(), "dtype": str(arr.dtype), "shape": list(arr.shape)}
 
 
 def deserialize_ndarray(obj: dict) -> np.ndarray:
     """Deserialize numpy array from dict."""
-    return np.array(obj["data"], dtype=np.dtype(obj["dtype"]))
+    arr = np.array(obj["data"], dtype=np.dtype(obj["dtype"]))
+    if "shape" in obj:  # Absent from dicts serialized before the shape was recorded.
+        arr = arr.reshape(obj["shape"])
+    return arr
 
 
 _NUMPY_SCALAR_TYPES = (np.bool_, np.integer, np.floating)
@@ -644,6 +651,16 @@ def resolve_multimodal_data_for_engine(
             f"Wire multi_modal_data[{modality!r}] must be list[bytes] or a "
             f"serialized tensor dict; got {type(modality_data)}."
         )
+
+
+def _routing_end(end: int, start: int) -> int:
+    """Clamp a routed range's end to its start.
+
+    A decode engine's routing starts at the prompt's end, so a request it holds with no
+    generated token (a zero budget, or a stop word stripped from the transferred token)
+    would otherwise get the negative range `[P, P - 1)`; it routes no token.
+    """
+    return max(end, start)
 
 
 def _merge_routing(
@@ -1296,7 +1313,7 @@ class DynamicInferenceRequest(InferenceRequest):
             end = prompt_len
         else:
             end = prompt_len + len(self.generated_tokens) - 1
-        return self.routing_token_offset, end
+        return self.routing_token_offset, _routing_end(end, self.routing_token_offset)
 
     @property
     def tracked_metadata(self) -> List[Any]:
@@ -1508,11 +1525,19 @@ class DynamicInferenceRequestRecord:
                     f"resumed generation has {name} boundaries outside the sequence it resumes"
                 )
         routing, total_tokens = resumed.routing_indices, prompt_length + len(tokens)
-        # The last token never ran forward: a sequence of T tokens routes T - 1 of them.
-        if routing is not None and routing.shape[0] != total_tokens - 1:
+        routing_offset = resumed.routing_token_offset
+        if routing_offset > prompt_length:
+            raise ValueError(
+                f"resumed generation has routing from token {routing_offset}, past its prompt "
+                f"of {prompt_length}"
+            )
+        # The last token never ran forward: a sequence of T tokens routes T - 1 of them,
+        # from the routing offset (a disaggregated decode engine routes from the prompt's end).
+        routed = _routing_end(total_tokens - 1, routing_offset) - routing_offset
+        if routing is not None and routing.shape[0] != routed:
             raise ValueError(
                 f"resumed generation has routing indices for {routing.shape[0]} tokens of a "
-                f"sequence of {total_tokens}"
+                f"sequence of {total_tokens} routed from token {routing_offset}"
             )
         first.sampling_params.num_tokens_to_generate = resumed.num_tokens_to_generate
         first.sampling_params.num_tokens_total = None
@@ -1525,6 +1550,7 @@ class DynamicInferenceRequestRecord:
         first.acceptance_step_lengths = list(resumed.acceptance_step_lengths)
         first.finish_reason = resumed.finish_reason
         first.routing_indices = routing
+        first.routing_token_offset = routing_offset
         first.policy_epoch = None if resumed.policy_epoch is None else list(resumed.policy_epoch)
         first.kv_cache_epoch = (
             None if resumed.kv_cache_epoch is None else list(resumed.kv_cache_epoch)
@@ -1694,6 +1720,7 @@ class DynamicInferenceRequestRecord:
             routing_end = len(prompt_tokens) + len(generated_tokens) - 1
             if getattr(first_request.sampling_params, "do_kv_handoff", False):
                 routing_end = len(prompt_tokens)  # See routing_token_range().
+            routing_end = _routing_end(routing_end, routing_token_offset)
             routing_indices = _merge_routing(routing_parts, routing_end, routing_token_offset)
 
         # Detach the merged result's outer epoch lists under the engine's append-only
@@ -1923,7 +1950,10 @@ class LiveRequestSnapshot:
         merged.media_tensors = None
         if routing_indices is not None:
             carried = [r.routing_indices for r in record.requests if r.routing_indices is not None]
-            total_rows = len(merged.prompt_tokens) + len(merged.generated_tokens) - 1
+            total_rows = _routing_end(
+                len(merged.prompt_tokens) + len(merged.generated_tokens) - 1,
+                merged.routing_token_offset,
+            )
             merged.routing_indices = _merge_routing(
                 [*carried, routing_indices], total_rows, merged.routing_token_offset
             )
@@ -1969,6 +1999,9 @@ class ResumedGeneration:
     generated_top_n_logprobs: Optional[List[Dict[str, float]]] = None
     acceptance_step_lengths: List[int] = field(default_factory=list)
     routing_indices: Optional[np.ndarray] = None
+    # Absolute token position of routing_indices' first row; see
+    # DynamicInferenceRequest.routing_token_offset.
+    routing_token_offset: int = 0
 
     def __post_init__(self):
         tokens, budget = self.token_ids, self.num_tokens_to_generate
@@ -2007,6 +2040,8 @@ class ResumedGeneration:
         routing = self.routing_indices
         if routing is not None and not (isinstance(routing, np.ndarray) and routing.ndim == 3):
             raise ValueError("resumed generation has malformed routing indices")
+        if type(self.routing_token_offset) is not int or self.routing_token_offset < 0:
+            raise ValueError("resumed generation has a malformed routing offset")
         for name, boundaries in (
             ("policy_epoch", self.policy_epoch),
             ("kv_cache_epoch", self.kv_cache_epoch),
@@ -2047,6 +2082,7 @@ class ResumedGeneration:
             generated_top_n_logprobs=as_list(payload.generated_top_n_logprobs),
             acceptance_step_lengths=list(payload.acceptance_step_lengths),
             routing_indices=payload.routing_indices,
+            routing_token_offset=payload.routing_token_offset,
         )
 
     def to_wire(self) -> Dict[str, Any]:
@@ -2078,6 +2114,7 @@ class ResumedGeneration:
             "routing_indices": (
                 None if self.routing_indices is None else serialize_ndarray(self.routing_indices)
             ),
+            "routing_token_offset": self.routing_token_offset,
         }
 
     @classmethod
@@ -2106,6 +2143,7 @@ class ResumedGeneration:
                     if obj["routing_indices"] is None
                     else deserialize_ndarray(obj["routing_indices"])
                 ),
+                routing_token_offset=obj["routing_token_offset"],
             )
         except (KeyError, TypeError) as unreadable:
             raise ValueError(

@@ -1238,6 +1238,7 @@ _WIRE = ResumedGeneration([1], 2).to_wire()
             {**_WIRE, "routing_indices": serialize_ndarray(np.zeros((1, 1)))},
             "has malformed routing indices",
         ),
+        ({**_WIRE, "routing_token_offset": -1}, "has a malformed routing offset"),
         (
             {k: v for k, v in _WIRE.items() if k != "token_ids"},
             "wire is malformed: KeyError: 'token_ids'",
@@ -1264,6 +1265,7 @@ _WIRE = ResumedGeneration([1], 2).to_wire()
         "step-lengths-over-tokens",
         "unknown-finish-reason",
         "flat-routing",
+        "negative-routing-offset",
         "missing-field",
         "not-a-mapping",
         "unlistable-tokens",
