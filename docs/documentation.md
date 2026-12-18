@@ -53,10 +53,10 @@ npm install -g "fern-api@$(jq -er .version fern/fern.config.json)"
 | `fern/docs.yml` | Site manifest: docs URL, title, theme, navbar links, redirects, and versions. |
 | `fern/redirects.yml` | Redirects from the legacy URLs to the Fern site. |
 | `fern/versions/` | The **Archives** version, which links to previous developer guides. |
-| `docs/index.yml` | Navigation for the **main** version (sidebar structure and page slugs). |
+| `docs/index.yml` | Navigation for the **nightly** version (sidebar structure and page slugs). |
 | `docs/**/*.md` | The documentation pages. |
 
-The [docs homepage](https://docs.nvidia.com/megatron) opens **main** by default.
+The [docs homepage](https://docs.nvidia.com/megatron) opens **nightly** by default.
 The version picker also offers **0.21.0 (latest)** from the
 `core_v0.21.0` release tag and **Archives** for older guides.
 
@@ -136,11 +136,11 @@ fern generate --docs --preview
 
 ### Publish
 
-Merging documentation changes into `main` automatically updates the shared
-`megatron-lm-staging` preview and triggers production publishing. The
-`fern-docs-publish.yml` workflow publishes after validation and any approvals
-configured for the `fern-publish` environment. To republish, run the workflow
-manually on `main`. Do not publish from a local machine.
+Merging documentation changes into `main` updates the shared `megatron-lm-staging`
+preview. The `fern-docs-publish.yml` workflow runs daily at 10:00 UTC and publishes
+from `main` after validation and any approvals configured for the `fern-publish`
+environment. To publish sooner, run the workflow manually on `main`. Do not publish
+from a local machine.
 
 To change the latest release, update its `display-name`, `ref` and `slug` in
 `fern/docs.yml` on `main`. The release archive workflow updates the Archives page

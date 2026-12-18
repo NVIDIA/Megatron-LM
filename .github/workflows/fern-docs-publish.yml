@@ -13,19 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Publish validated docs from main. Pull requests use the separate preview workflow.
+# Publish validated docs from main nightly or on manual dispatch.
 # Restrict the fern-publish environment to main and configure FERN_TOKEN for the nvidia org.
 
 name: Publish Fern Docs
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'docs/**'
-      - 'fern/**'
-      - '.github/actions/setup-fern/**'
-      - '.github/workflows/fern-docs-publish.yml'
+  schedule:
+    - cron: '0 10 * * *' # Daily at 10:00 UTC
   workflow_dispatch: {}
 
 permissions:

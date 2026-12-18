@@ -8,8 +8,8 @@
 #
 # - legacy /latest/  -> the default Fern version (unprefixed /megatron/<page>).
 #   If the default version changes, review that its slugs still match.
-# - legacy /nightly/ -> /megatron/nightly/<page>. The main guide keeps the
-#   nightly slug so existing links continue to work.
+# - legacy /nightly/ -> the Fern "nightly" version (/megatron/nightly/<page>),
+#   which stays valid whether or not nightly is the default version.
 #
 # Older numbered versions (0.15.0 - 0.20.0) are served from archive.docs.nvidia.com
 # and are intentionally not redirected. `fern docs dev` cannot test redirects,

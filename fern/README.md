@@ -1,6 +1,6 @@
 # Fern documentation CI
 
-Fern builds the default **main** guide and the site configuration from the `main` branch.
+Fern builds the default **nightly** guide and the site configuration from `main`.
 **0.21.0 (latest)** uses the `core_v0.21.0` release tag. **Archives** links to
 older guides. To promote a new release, update the release entry's `display-name`,
 `ref` and `slug` together in `fern/docs.yml` on `main`.
@@ -24,7 +24,7 @@ fern docs broken-links --strict
 | `fern-docs-preview-request.yml` | Docs changes pushed by the existing synchronization process to `pull-request/<number>`. Runs the project's pinned preflight without Fern credentials. |
 | `fern-docs-preview.yml` | After a successful preview-request run on a synchronized PR branch. Validates the revision, waits for `fern-preview` approval, then updates a stable preview and one bot comment, including for fork PRs. |
 | `fern-docs-staging.yml` | Docs changes on `main`, or manual runs on `main`. Updates the shared `megatron-lm-staging` preview and links it in the run summary. |
-| `fern-docs-publish.yml` | Changes to `docs/`, `fern/`, the Fern setup action or the publish workflow on `main`, and manual runs on `main`. Publishes the validated revision to production. |
+| `fern-docs-publish.yml` | Runs daily at 10:00 UTC or manually on `main`. Publishes the validated revision of `main` to production. |
 | `fern-docs-version-bump.yml` | Final `core_vX.Y.Z` releases, or a manually supplied version. Opens a draft PR adding the release to `versions/archives.mdx`. Existing entries are left unchanged. |
 
 Staging runs independently of validation. PR previews require their own validation
@@ -90,5 +90,5 @@ can run. The existing test-queue approval is not used: it skips docs-only PRs.
 
 Merge an archive-link PR once the versioned guide is available at the archive
 URL. For a pre-Fern release, select `publish-docs` when running the engineering
-release workflow to build its Sphinx archive. Merging the archive link into
-`main` triggers publication automatically.
+release workflow to build its Sphinx archive. The next nightly build publishes
+the archive link after it merges into `main`.
