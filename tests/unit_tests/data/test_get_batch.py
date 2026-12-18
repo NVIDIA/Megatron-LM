@@ -27,6 +27,7 @@ from megatron.core.utils import (
     _resolve_dynamic_cp_group_for_batch,
     flatten_batch_for_packed_sequences,
     get_batch_on_this_cp_rank,
+    get_batch_on_this_tp_rank,
 )
 from megatron.training import global_vars
 from megatron.training.argument_utils import (
@@ -46,6 +47,72 @@ def destroy_test_environment():
     yield
     destroy_global_vars()
     destroy_num_microbatches_calculator()
+
+
+@pytest.mark.parametrize(
+    "stage,cp_size,with_padding,dynamic_cp",
+    [
+        ("single", 1, True, False),
+        ("single", 2, True, False),
+        ("first", 1, True, False),
+        ("middle", 1, True, False),
+        ("last", 1, True, False),
+        ("mtp", 1, True, False),
+        ("single", 1, False, False),
+        ("single", 2, True, True),
+    ],
+)
+def test_tp_broadcast_preserves_packed_padding(stage, cp_size, with_padding, dynamic_cp):
+    """All TP ranks retain logical boundaries, physical boundaries, and padding masks."""
+    Utils.initialize_distributed()
+    group = torch.distributed.group.WORLD
+    rank = torch.distributed.get_rank(group)
+    if torch.distributed.get_world_size(group) < 2:
+        pytest.skip("Requires at least two ranks for TP sender/receiver coverage")
+    device = torch.cuda.current_device()
+    # Exercise each transport branch using one TP group; no CP or PP collectives are needed.
+    expected = {
+        "tokens": torch.arange(8, device=device).view(1, 8),
+        "labels": torch.arange(8, device=device).view(1, 8),
+        "position_ids": torch.arange(8, device=device).view(1, 8),
+        "loss_mask": torch.ones((1, 8), device=device),
+        "cu_seqlens": torch.tensor([[0, 3, 6]], dtype=torch.int32, device=device),
+        "cu_seqlens_padded": (
+            torch.tensor([[0, 4, 8]], dtype=torch.int32, device=device) if with_padding else None
+        ),
+        "padding_mask": (
+            torch.tensor([[False, False, False, True] * 2], device=device) if with_padding else None
+        ),
+        "max_seqlen": torch.tensor([4], dtype=torch.int32, device=device),
+        "local_cp_size": torch.tensor([cp_size], dtype=torch.int32, device=device),
+        "attention_mask": None,
+    }
+    source = expected.copy() if rank == 0 else {}
+    if stage == "first" and rank == 0:
+        # Legacy entrypoints pass the dataloader's CPU mask through to Core.
+        source["padding_mask"] = source["padding_mask"].cpu()
+    batch = get_batch_on_this_tp_rank(
+        source,
+        has_cu_seqlens=not dynamic_cp,
+        dynamic_cp=dynamic_cp,
+        create_attention_mask_in_dataloader=False,
+        broadcast_src_rank=0,
+        broadcast_group=group,
+        cp_size=cp_size,
+        tp_rank=rank,
+        micro_batch_size=1,
+        seq_length=32 if dynamic_cp else 8,
+        mtp_on_this_rank=stage == "mtp",
+        pipeline_model_parallel_size=1 if stage == "single" else 3,
+        is_pipeline_first_stage=stage == "first",
+        is_pipeline_last_stage=stage == "last",
+    )
+    for key in ("cu_seqlens", "cu_seqlens_padded", "max_seqlen", "padding_mask"):
+        if expected[key] is None:
+            assert batch.get(key) is None
+        else:
+            assert batch.get(key) is not None, f"TP rank {rank} lost {key}"
+            torch.testing.assert_close(batch[key], expected[key], rtol=0, atol=0)
 
 
 def initialize_test_environment(

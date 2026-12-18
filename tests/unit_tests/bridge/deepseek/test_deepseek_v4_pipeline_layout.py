@@ -94,6 +94,7 @@ def _model_config(logical_layers, pp, vp=None):
             num_moe_experts=8,
             moe_ffn_hidden_size=256,
             ffn_hidden_size=256,
+            moe_token_dispatcher_type="alltoall",
             mtp_num_layers=1,
             mtp_hybrid_override_pattern="WE",
             pipeline_model_parallel_size=pp,
