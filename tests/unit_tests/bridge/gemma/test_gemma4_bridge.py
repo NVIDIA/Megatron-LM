@@ -1122,3 +1122,34 @@ def test_gemma4_global_lora_export_and_merge(layout, layer_types):
         else:
             torch.testing.assert_close(slices[name], delta)
             torch.testing.assert_close(merged[name], reference[name] + delta)
+
+
+@pytest.mark.parametrize(
+    "shared_layers,active", [(0, {"adapter_q", "adapter_k"}), (1, {"adapter_q"})]
+)
+def test_gemma4_canonical_lora_tasks_only_include_active_projections(
+    monkeypatch, shared_layers, active
+):
+    from types import SimpleNamespace
+
+    from megatron.core import parallel_state
+
+    bridge = Gemma4Bridge()
+    bridge.hf_config = SimpleNamespace(
+        num_hidden_layers=2,
+        num_kv_shared_layers=shared_layers,
+        attention_k_eq_v=True,
+        layer_types=["sliding_attention", "full_attention"],
+    )
+    prefix = "decoder.layers.1.self_attention.linear_qkv"
+    # All three Megatron adapters exist even when HF shares or ties the projections.
+    discovered = [
+        (f"{prefix}.adapter.adapter_{role}", prefix, False, False, False, 2, 2, 0, 0)
+        for role in "qkv"
+    ]
+    monkeypatch.setattr(bridge, "_megatron_global_adapters_info_all_pp_ranks", lambda _: discovered)
+    monkeypatch.setattr(parallel_state, "get_pipeline_model_parallel_rank", lambda: 1)
+    # Both standalone export and merged export consume these tasks. A dormant base
+    # weight can therefore be kept on merged export without applying a canonical delta.
+    tasks = bridge.build_adapter_conversion_tasks([])
+    assert {task.adapter_key for task in tasks[prefix]} == active

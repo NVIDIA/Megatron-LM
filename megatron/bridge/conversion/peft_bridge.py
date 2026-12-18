@@ -733,6 +733,12 @@ class MegatronPeftBridge:
             base_mapping = mapping_registry.megatron_to_hf_lookup(
                 f"{global_base_prefix}{base_suffix}"
             )
+            if base_mapping is not None and adapter_key is not None:
+                # A canonical adapter can target a dormant projection (Gemma shared K/V).
+                if not self._get_base_hf_param_names_for_adapter(
+                    mapping_registry, global_base_prefix, adapter_key, base_suffix
+                ):
+                    continue
             if isinstance(base_mapping, ConcatenatedQKVMapping) and adapter_key is not None:
                 raise ValueError(
                     f"Cannot export canonical Q/K/V adapters for {global_base_prefix} "

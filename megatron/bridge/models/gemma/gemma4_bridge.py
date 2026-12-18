@@ -613,6 +613,16 @@ class Gemma4Bridge(MegatronModelBridge):
             for name in base_hf_weight_names
         }
 
+    def _get_base_hf_param_names_for_adapter(
+        self, mapping_registry, global_base_prefix, adapter_key, base_suffix
+    ):
+        names = super()._get_base_hf_param_names_for_adapter(
+            mapping_registry, global_base_prefix, adapter_key, base_suffix
+        )
+        if adapter_key in ("adapter_k", "adapter_v"):
+            return [name for name in names if not self._is_synthesized_kv_weight(name)]
+        return names
+
     def _is_synthesized_kv_weight(self, hf_name: str) -> bool:
         """Return whether a K/V projection or K norm exists only in the Megatron model.
 
@@ -638,13 +648,12 @@ class Gemma4Bridge(MegatronModelBridge):
             return True
 
         layer_types = getattr(text_config, "layer_types", None)
-        return (
-            weight == "v_proj"
-            and getattr(text_config, "attention_k_eq_v", False)
-            and isinstance(layer_types, (list, tuple))
-            and layer_index < len(layer_types)
-            and layer_types[layer_index] == "full_attention"
-        )
+        if weight != "v_proj" or not getattr(text_config, "attention_k_eq_v", False):
+            return False
+        if layer_types is None:
+            # Gemma4TextConfig defaults to global attention every sixth layer and on the last.
+            return (layer_index + 1) % 6 == 0 or layer_index + 1 == num_hidden_layers
+        return layer_index < len(layer_types) and layer_types[layer_index] == "full_attention"
 
     def maybe_modify_converted_hf_weight(
         self,
