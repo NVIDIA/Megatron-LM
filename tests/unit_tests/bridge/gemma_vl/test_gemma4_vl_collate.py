@@ -7,6 +7,9 @@ Ported from Megatron Bridge's collator tests at c935cf1354b6b5e953b5fddc2d031e62
 Ministral 3 collator it wraps.
 """
 
+import re
+
+import pytest
 import torch
 
 import megatron.bridge.models.gemma.gemma_vl.gemma4_vl_collate as gemma4_vl_collate
@@ -296,3 +299,169 @@ def test_ministral3_collate_no_image_position_ids_excluded():
     vi = batch["visual_inputs"]
     assert vi is not None
     assert vi.image_position_ids is None
+
+
+# Token ids of the Gemma 4 chat double below. Like Gemma 4's template, it renders each turn as
+# ``<|turn>role\n ... <turn|>\n`` and expands each image into ``<|image> <|image|>*N <image|>``.
+_EOS, _BOS, _TURN_START, _TURN_END, _NL, _USER, _MODEL, _BOI, _EOI, _IMAGE = range(1, 11)
+_GEMMA4_SPECIAL_TOKENS = {
+    "<pad>": 0,
+    "<eos>": _EOS,
+    "<bos>": _BOS,
+    "<|turn>": _TURN_START,
+    "<turn|>": _TURN_END,
+    "\n": _NL,
+    "user": _USER,
+    "model": _MODEL,
+    "<|image>": _BOI,
+    "<image|>": _EOI,
+    "<|image|>": _IMAGE,
+}
+_GEMMA4_WORDS = {
+    word: 100 + index
+    for index, word in enumerate("what is this a red square and one blue circle hi hello".split())
+}
+_GEMMA4_PIECE = re.compile(
+    r"<\|turn>|<turn\|>|<\|image\|>|<\|image>|<image\|>|<eos>|<bos>|<pad>|\n|[^\s<]+"
+)
+
+
+class _Gemma4ChatProcessor:
+    """Gemma 4 processor double with turn markers, image soft tokens, and processor truncation."""
+
+    chat_template = "{{ '<|turn>' + role + '\\n' + content + '<turn|>\\n' }}"
+    image_token_id = _IMAGE
+    image_soft_tokens = 4
+
+    class _Tok:
+        pad_token_id = 0
+        pad_token = "<pad>"
+        eos_token = "<eos>"
+        eos_token_id = _EOS
+        added_tokens_decoder = {}
+        padding_side = "left"
+        truncation_side = "right"
+
+        def __init__(self, model_max_length):
+            self.model_max_length = model_max_length
+
+        def encode(self, text, add_special_tokens=False):
+            return [
+                _GEMMA4_SPECIAL_TOKENS.get(piece, _GEMMA4_WORDS.get(piece, 99))
+                for piece in _GEMMA4_PIECE.findall(text)
+            ]
+
+        def __call__(self, text, add_special_tokens=False, **kwargs):
+            return {"input_ids": self.encode(text)}
+
+    def __init__(self, model_max_length=1_000_000):
+        self.tokenizer = self._Tok(model_max_length)
+
+    def _render(self, conversation):
+        ids = [_BOS]
+        for message in conversation:
+            ids += [_TURN_START, _MODEL if message["role"] == "assistant" else _USER, _NL]
+            for item in message["content"]:
+                if item["type"] == "image":
+                    ids += [_BOI, *[_IMAGE] * self.image_soft_tokens, _EOI]
+                else:
+                    ids += self.tokenizer.encode(item["text"])
+            ids += [_TURN_END, _NL]
+        return ids
+
+    def apply_chat_template(
+        self, conversations, tokenize=False, padding=False, truncation=False, **kwargs
+    ):
+        if not tokenize:
+            raise NotImplementedError("The Gemma 4 chat double only renders token ids.")
+        batch = [conversations] if isinstance(conversations[0], dict) else conversations
+        rows = [self._render(conversation) for conversation in batch]
+        if truncation:
+            rows = [row[: self.tokenizer.model_max_length] for row in rows]
+        if kwargs.get("return_tensors") != "pt":
+            return {"input_ids": rows}
+        width = max(len(row) for row in rows) if padding else len(rows[0])
+        pad_left = self.tokenizer.padding_side == "left"
+        input_ids, attention_mask = [], []
+        for row in rows:
+            pad = [0] * (width - len(row))
+            input_ids.append(pad + row if pad_left else row + pad)
+            mask = [1] * len(row)
+            attention_mask.append(pad + mask if pad_left else mask + pad)
+        result = {
+            "input_ids": torch.tensor(input_ids),
+            "attention_mask": torch.tensor(attention_mask),
+        }
+        result["mm_token_type_ids"] = (result["input_ids"] == _IMAGE).long()
+        num_images = sum(
+            item["type"] == "image"
+            for conversation in batch
+            for message in conversation
+            for item in message["content"]
+        )
+        if num_images:
+            result["pixel_values"] = torch.ones(num_images, self.image_soft_tokens, 3)
+            result["image_position_ids"] = torch.zeros(
+                num_images, self.image_soft_tokens, 2, dtype=torch.long
+            )
+        return result
+
+
+def _turn(role, *items):
+    return {
+        "role": role,
+        "content": [
+            {"type": "image"} if item is None else {"type": "text", "text": item} for item in items
+        ],
+    }
+
+
+# 45 tokens: image soft tokens at 5-8 and 27-30; the first answer's targets sit at label positions
+# 17-20 ("a red square <turn|>"), the user's second question ends at 34 and its <turn|>\n at 35-36.
+_TWO_IMAGE_CHAT = {
+    "conversation": [
+        _turn("user", None, "what is this"),
+        _turn("assistant", "a red square"),
+        _turn("user", None, "and this one"),
+        _turn("assistant", "a blue circle"),
+    ]
+}
+# 13 tokens, no image.
+_SHORT_CHAT = {"conversation": [_turn("user", "hi"), _turn("assistant", "hello")]}
+
+
+def _supervised_positions(batch):
+    return [row.nonzero().flatten().tolist() for row in batch["loss_mask"]]
+
+
+def test_gemma4_truncation_that_cuts_an_image_is_rejected():
+    processor = _Gemma4ChatProcessor()
+    examples = [_TWO_IMAGE_CHAT, _SHORT_CHAT]
+
+    with pytest.raises(
+        ValueError,
+        match=r"Truncating to sequence_length=29 would cut Gemma 4 image tokens in rows \[0\] while "
+        r"keeping their image data\. Increase sequence_length or filter overlength samples\.",
+    ):
+        gemma4_vl_collate.gemma4_vl_collate_fn(examples, processor, sequence_length=29)
+
+    # In-batch packing never truncates: it rejects the overlength row.
+    with pytest.raises(ValueError, match="exceeds configured sequence_length 29"):
+        gemma4_vl_collate.gemma4_vl_collate_fn(
+            examples, processor, sequence_length=29, enable_in_batch_packing=True
+        )
+
+
+def test_gemma4_truncation_after_the_last_image_keeps_tokens_and_images_aligned():
+    batch = gemma4_vl_collate.gemma4_vl_collate_fn(
+        [_TWO_IMAGE_CHAT], _Gemma4ChatProcessor(), sequence_length=40
+    )
+
+    visual_inputs = batch["visual_inputs"]
+    for key in ("input_ids", "labels", "loss_mask", "position_ids", "attention_mask"):
+        assert batch[key].shape == (1, 40), key
+    assert visual_inputs.mm_token_type_ids.shape == (1, 40)
+    assert visual_inputs.pixel_values.shape[0] == 2
+    assert int((batch["input_ids"] == _IMAGE).sum()) == 2 * _Gemma4ChatProcessor.image_soft_tokens
+    # Position 39 keeps its target, the first token of the cut second answer.
+    assert _supervised_positions(batch) == [[17, 18, 19, 20, 39]]
