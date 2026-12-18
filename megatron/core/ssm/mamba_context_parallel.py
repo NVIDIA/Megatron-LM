@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.ssm.packed_seq_helpers import is_thd_packed_seq
 from megatron.core.tensor_parallel.mappings import all_to_all_hp2sp, all_to_all_sp2hp
 from megatron.core.utils import is_te_min_version
 
@@ -447,7 +448,7 @@ def _undo_attention_load_balancing(
     For example (non-packed), for cp_size=3, converts 162534 to 123456 for
     sequential processing by the convolution and SSM.
     """
-    if packed_seq_params is None:
+    if not is_thd_packed_seq(packed_seq_params):
         num_chunks_div_2 = cp_size
         num_chunks = num_chunks_div_2 * 2
         chunks = torch.chunk(input_, chunks=num_chunks, dim=0)
@@ -471,7 +472,7 @@ def _redo_attention_load_balancing(
     For example (non-packed), for cp_size=3, converts 123456 to 162534 for
     efficient processing by attention.
     """
-    if packed_seq_params is None:
+    if not is_thd_packed_seq(packed_seq_params):
         num_chunks_div_2 = cp_size
         num_chunks = num_chunks_div_2 * 2
         chunks = torch.chunk(input_, chunks=num_chunks, dim=0)

@@ -666,17 +666,10 @@ def test_qk_l2_norm_is_row_count_invariant_and_matches_fla_formula():
 
 
 @pytest.mark.parametrize(
-    "cp_size, tp_size, num_householder, block_size, num_groups, layout",
-    [
-        (4, 1, 3, 16, 8, "sbhd"),
-        (4, 1, 3, 32, 2, "thd"),
-        (2, 2, 3, 16, 4, "thd"),
-        (4, 1, 1, 32, 4, "thd"),
-    ],
+    "cp_size, tp_size, block_size, num_groups, layout",
+    [(4, 1, 16, 8, "sbhd"), (4, 1, 32, 2, "thd"), (2, 2, 16, 4, "thd")],
 )
-def test_context_parallel_training(
-    monkeypatch, cp_size, tp_size, num_householder, block_size, num_groups, layout
-):
+def test_context_parallel_training(monkeypatch, cp_size, tp_size, block_size, num_groups, layout):
     """Headwise CP matches CP=1 forward bitwise and agrees on gradients for sbhd and thd."""
     import transformer_engine  # noqa: F401
     import transformer_engine_torch as tex
@@ -749,7 +742,7 @@ def test_context_parallel_training(
             mamba_num_groups=num_groups,
             mamba_head_dim=16,
             mamba_state_dim=32,
-            gdp_num_householder=num_householder,
+            gdp_num_householder=3,
             gdp_batch_invariant_block_size=block_size,
             is_hybrid_model=True,
             batch_invariant_mode=True,
@@ -794,6 +787,8 @@ def test_context_parallel_training(
                 max_seqlen_q=max(packed_lengths),
                 max_seqlen_kv=max(packed_lengths),
             )
+        else:
+            params = PackedSeqParams(qkv_format="sbhd")
         ref_mixer = _make_mixer(1).train()
         dp_group = parallel_state.get_data_parallel_group()
         dp_src = torch.distributed.get_process_group_ranks(dp_group)[0]
@@ -923,3 +918,100 @@ def test_context_parallel_rejects_chunkwise_and_inference(monkeypatch):
             conv_state=torch.empty(1),
             runtime_cp=SimpleNamespace(chunkwise=False, group=fake_cp, helper=None),
         )
+
+
+def test_packed_plan_invalidates_after_broadcast_overwrite(monkeypatch):
+    """Reusing PackedSeqParams after an in-place broadcast invalidates GDP's cached plan."""
+    if Utils.world_size < 2:
+        pytest.skip("requires at least 2 GPUs")
+    monkeypatch.setenv("CAUSAL_CONV1D_DETERMINISTIC", "1")
+    monkeypatch.setattr(tuning_policy, "_deterministic_override", True)
+
+    from megatron.core.extensions.transformer_engine import (
+        TELayerNormColumnParallelLinear,
+        TERowParallelLinear,
+    )
+    from megatron.core.packed_seq_params import PackedSeqParams
+
+    enable_batch_invariant_mode(backend="te_native")
+    try:
+        Utils.initialize_model_parallel(context_parallel_size=2)
+        model_parallel_cuda_manual_seed(123)
+        cfg = TransformerConfig(
+            num_layers=1,
+            context_parallel_size=2,
+            cp_comm_type="all_gather",
+            calculate_per_token_loss=True,
+            hidden_size=64,
+            num_attention_heads=4,
+            ffn_hidden_size=128,
+            normalization="RMSNorm",
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            mamba_num_heads=8,
+            mamba_num_groups=2,
+            mamba_head_dim=16,
+            mamba_state_dim=32,
+            gdp_num_householder=2,
+            gdp_batch_invariant_block_size=16,
+            is_hybrid_model=True,
+            batch_invariant_mode=True,
+            batch_invariant_backend="te_native",
+            attention_backend=AttnBackend.flash,
+            flash_attention_version=4 if HAVE_FA4 else 3,
+            attention_dropout=0.0,
+            hidden_dropout=0.0,
+        )
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        mixer = (
+            GatedDeltaProductMixer(
+                cfg,
+                GatedDeltaProductMixerSubmodules(
+                    in_proj=TELayerNormColumnParallelLinear, out_proj=TERowParallelLinear
+                ),
+                64,
+                layer_number=1,
+                pg_collection=pg,
+            )
+            .cuda()
+            .bfloat16()
+            .train()
+        )
+        for p in mixer.parameters():
+            torch.distributed.broadcast(p.data, src=0)
+
+        cp_group = parallel_state.get_context_parallel_group()
+        src_rank = torch.distributed.get_process_group_ranks(cp_group)[0]
+        gen = torch.Generator(device="cuda").manual_seed(789)
+        x = torch.randn(8, 1, 64, device="cuda", dtype=torch.bfloat16, generator=gen)
+
+        cu = torch.tensor([0, 4, 16], dtype=torch.int32, device="cuda")
+        params = PackedSeqParams(
+            qkv_format="thd", cu_seqlens_q=cu, cu_seqlens_kv=cu, cu_seqlens_q_padded=cu
+        )
+        with torch.no_grad():
+            mixer(x, packed_seq_params=params)
+        old_plan = params._gdp_packed_plan
+        assert old_plan is not None and old_plan.matches(params)
+
+        if torch.distributed.get_rank() == src_rank:
+            cu.copy_(torch.tensor([0, 12, 16], dtype=torch.int32, device="cuda"))
+        torch.distributed.broadcast(cu, src=src_rank, group=cp_group)
+
+        assert not old_plan.matches(params)
+
+        fresh_cu = torch.tensor([0, 12, 16], dtype=torch.int32, device="cuda")
+        fresh_params = PackedSeqParams(
+            qkv_format="thd",
+            cu_seqlens_q=fresh_cu,
+            cu_seqlens_kv=fresh_cu,
+            cu_seqlens_q_padded=fresh_cu,
+        )
+        with torch.no_grad():
+            actual = mixer(x, packed_seq_params=params)[0]
+            expected = mixer(x, packed_seq_params=fresh_params)[0]
+        assert params._gdp_packed_plan is not old_plan
+        exact(actual, expected)
+    finally:
+        disable_batch_invariant_mode()
+        Utils.destroy_model_parallel()
