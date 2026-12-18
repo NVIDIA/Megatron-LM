@@ -53,13 +53,18 @@ def temporary_distributed_context(backend: str = "gloo") -> Iterator[None]:
 
 
 def resolve_checkpoint_path(path: str | Path, *, ckpt_step: int | None = None) -> Path:
-    """Resolve a checkpoint root or iteration directory as training loads do."""
+    """Accept a torch_dist directory under any name, or resolve a checkpoint root as training
+    loads do."""
+    path = Path(path)
     # Conversion also runs on one rank or before any process group exists, so read the
     # trackers without the training collectives.
+    if dist_checkpointing.check_is_distributed_checkpoint(str(path)):
+        if ckpt_step is not None:
+            # Rejects a conflicting step, and a step for a directory without an iteration name.
+            resolve_checkpoint_iteration(str(path), ckpt_step=ckpt_step, collective=False)
+        return path
     selection = resolve_checkpoint_iteration(str(path), ckpt_step=ckpt_step, collective=False)
-    if not selection.found:
-        raise FileNotFoundError(f"No checkpoint found at {path}")
-    checkpoint = Path(selection.path)
+    checkpoint = Path(selection.path) if selection.found else path
     if not dist_checkpointing.check_is_distributed_checkpoint(str(checkpoint)):
         raise ValueError(f"Not a torch_dist checkpoint directory: {checkpoint}")
     return checkpoint

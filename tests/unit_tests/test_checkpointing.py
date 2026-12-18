@@ -37,12 +37,14 @@ from megatron.training.checkpointing import (
     checkpoint_exists,
     get_checkpoint_tracker_filename,
     get_checkpoint_version,
+    get_load_checkpoint_path,
     load_args_from_checkpoint,
     load_checkpoint,
     maybe_load_dataloader_state,
     maybe_save_dataloader_state,
     read_metadata,
     resolve_checkpoint_iteration,
+    resolve_checkpoint_load_dir,
     save_checkpoint,
     set_checkpoint_version,
 )
@@ -1919,6 +1921,51 @@ def test_an_explicit_iteration_is_not_replaced_by_a_newer_non_persistent_checkpo
         assert reads == [("non_persistent", 30)]
     else:
         assert reads == [("persistent", str(root), 10)]
+
+
+@pytest.mark.parametrize(
+    "resume_leaf, pretrained_leaf, expected",
+    [
+        # The run's step selects its own iteration even when its root has no tracker.
+        ("iter_0000007", None, ("resume", 7)),
+        # A genuine fallback selects the pretrained checkpoint's iteration, not the run's step.
+        (None, None, ("pretrained", 5)),
+        (None, "iter_0000005", ("pretrained", 5)),
+    ],
+)
+def test_ckpt_step_selects_in_the_load_directory_not_in_the_pretrained_fallback(
+    tmp_path, monkeypatch, resume_leaf, pretrained_leaf, expected
+):
+    resume_root, pretrained_root = tmp_path / "resume", tmp_path / "pretrained"
+    resume_root.mkdir()
+    leaves = [pretrained_root / "iter_0000005"]
+    if resume_leaf is not None:
+        leaves.append(resume_root / resume_leaf)
+    for leaf in leaves:
+        leaf.mkdir(parents=True)
+        (leaf / "metadata.json").write_text("{}")
+    _write_trackers(pretrained_root, tracker=5)
+    pretrained = pretrained_root / pretrained_leaf if pretrained_leaf else pretrained_root
+    checkpoint = CheckpointConfig(
+        load=str(resume_root), pretrained_checkpoint=str(pretrained), ckpt_step=7
+    )
+    reads = []
+
+    def read_persistent(directory, args, rank0, state_dict, iteration, release, **k):
+        reads.append((directory, iteration))
+        return {}, directory, release, CheckpointType.GLOBAL
+
+    monkeypatch.setattr(checkpointing, "_get_checkpoint_format", lambda *a, **k: "torch_dist")
+    monkeypatch.setattr(checkpointing, "_load_global_dist_base_checkpoint", read_persistent)
+    with mock.patch("torch.distributed.is_initialized", return_value=False):
+        load_dir, fallback = resolve_checkpoint_load_dir(checkpoint)
+        _load_base_checkpoint(load_dir, SimpleNamespace(), rank0=True, checkpoint=checkpoint)
+        path = get_load_checkpoint_path(load_dir, checkpoint)
+    which, iteration = expected
+    root = resume_root if which == "resume" else pretrained_root
+    assert fallback is (which == "pretrained")
+    assert reads == [(str(root), iteration)]
+    assert path == str(root / f"iter_{iteration:07d}")
 
 
 def _describe_metadata_run(

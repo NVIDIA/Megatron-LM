@@ -54,12 +54,13 @@ def test_auto_config_uses_tracker_not_newer_unpublished_directory(tmp_path_dist_
         ("step_zero", "iter_0000000"),
         ("iteration_dir", "iter_0000005"),
         ("release_dir", "release"),
+        ("named_dir", "export"),
     ],
 )
 def test_conversion_resolves_checkpoints_as_training_does(tmp_path, monkeypatch, case, leaf):
-    """Conversion selects through the training resolver (train-state tracker first, explicit
-    steps and iteration directories), and reads the trackers without collectives because it may
-    run on one rank."""
+    """Conversion reads a torch_dist directory under any name as given, and resolves a root
+    through the training resolver (train-state tracker first, explicit steps). It reads the
+    trackers without collectives because it may run on one rank."""
     from megatron.training.state import TrainState
     from megatron.training.utils.checkpoint_utils import get_checkpoint_train_state_filename
 
@@ -86,8 +87,16 @@ def test_conversion_resolves_checkpoints_as_training_does(tmp_path, monkeypatch,
     assert resolve_checkpoint_path(path, ckpt_step=ckpt_step) == selected
 
 
+def test_conversion_rejects_a_step_for_a_directory_without_an_iteration_name(tmp_path):
+    directory = tmp_path / "export"
+    directory.mkdir()
+    (directory / "metadata.json").write_text('{"sharded_backend": "torch_dist"}')
+    with pytest.raises(ValueError, match="iteration is unknown"):
+        resolve_checkpoint_path(directory, ckpt_step=5)
+
+
 def test_conversion_reports_a_missing_checkpoint(tmp_path):
-    with pytest.raises(FileNotFoundError, match="No checkpoint found"):
+    with pytest.raises(ValueError, match="Not a torch_dist checkpoint directory"):
         resolve_checkpoint_path(tmp_path)
 
 

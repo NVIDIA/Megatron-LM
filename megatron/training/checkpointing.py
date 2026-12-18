@@ -263,11 +263,25 @@ def resolve_checkpoint_load_dir(
     if load_dir is _UNSET:
         load_dir = checkpoint.load
     pretrained_dir = checkpoint.pretrained_checkpoint
-    if pretrained_dir is not None and not checkpoint_exists(load_dir):
+    if pretrained_dir is not None and not checkpoint_exists(
+        load_dir, ckpt_step=checkpoint.ckpt_step
+    ):
         if not checkpoint_exists(pretrained_dir):
             raise FileNotFoundError('No checkpoint found in load directory or pretrained directory')
         return pretrained_dir, True
     return load_dir, False
+
+
+def _ckpt_step_for(load_dir: Optional[str], checkpoint: CheckpointConfig) -> Optional[int]:
+    """``ckpt_step`` names an iteration of the run's load directory. A pretrained fallback
+    selects its own iteration."""
+    if (
+        load_dir is not None
+        and load_dir == checkpoint.pretrained_checkpoint
+        and load_dir != checkpoint.load
+    ):
+        return None
+    return checkpoint.ckpt_step
 
 
 @dataclass(frozen=True)
@@ -352,10 +366,12 @@ def resolve_checkpoint_iteration(
 
 def get_load_checkpoint_path(load_dir: str, checkpoint: CheckpointConfig) -> str:
     """The base directory a load reads: ``load_dir`` itself when it is an iteration directory,
-    otherwise the tracked iteration of that root (the directory the load resolved, after a
-    pretrained-checkpoint fallback) or ``checkpoint.ckpt_step``.
+    otherwise ``checkpoint.ckpt_step`` or the tracked iteration of that root (the directory the
+    load resolved; a pretrained-checkpoint fallback uses its own tracker).
     Does not check whether that directory exists."""
-    selection = resolve_checkpoint_iteration(load_dir, ckpt_step=checkpoint.ckpt_step)
+    selection = resolve_checkpoint_iteration(
+        load_dir, ckpt_step=_ckpt_step_for(load_dir, checkpoint)
+    )
     return get_checkpoint_name(
         selection.root, selection.iteration, selection.release, return_base_dir=True
     )
@@ -616,12 +632,16 @@ def get_checkpoint_tracker_filename(checkpoints_path):
     return os.path.join(checkpoints_path, 'latest_checkpointed_iteration.txt')
 
 
-def checkpoint_exists(checkpoints_path):
+def checkpoint_exists(checkpoints_path, *, ckpt_step=None):
     """Return whether a path is a checkpoint iteration directory, or a persistent root with a
-    train-state or legacy text tracker."""
+    train-state or legacy text tracker or, when ``ckpt_step`` is given, that iteration."""
     if checkpoints_path is None:
         return False
     if is_checkpoint_iteration_directory(checkpoints_path):
+        return True
+    if ckpt_step is not None and is_checkpoint_iteration_directory(
+        get_checkpoint_name(checkpoints_path, ckpt_step, return_base_dir=True)
+    ):
         return True
     return file_exists(
         get_checkpoint_train_state_filename(checkpoints_path, prefix="latest")
@@ -2560,7 +2580,9 @@ def _load_base_checkpoint(
     checkpoint = get_run_config().checkpoint if checkpoint is None else checkpoint
     if finetune is None:
         finetune = checkpoint.finetune
-    selection = resolve_checkpoint_iteration(load_dir, ckpt_step=checkpoint.ckpt_step)
+    selection = resolve_checkpoint_iteration(
+        load_dir, ckpt_step=_ckpt_step_for(load_dir, checkpoint)
+    )
     iteration, release, tracker_filename = (
         selection.iteration,
         selection.release,
@@ -3958,7 +3980,9 @@ def load_checkpoint(
                 # NOTE: this re-resolves the iteration the base load selected.
                 # This code should not be reached when reading from a non_persistent checkpoint
                 assert not is_torch_dist
-                selection = resolve_checkpoint_iteration(load_dir, ckpt_step=checkpoint.ckpt_step)
+                selection = resolve_checkpoint_iteration(
+                    load_dir, ckpt_step=_ckpt_step_for(load_dir, checkpoint)
+                )
                 iteration, release = selection.iteration, selection.release
                 model_checkpoint_name = get_checkpoint_name(selection.root, iteration, release)
                 optim_checkpoint_name = get_distributed_optimizer_checkpoint_name(
