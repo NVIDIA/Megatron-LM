@@ -369,6 +369,7 @@ def _check_te_mega_op_matches_native_moe(
                 # Compact router order need not match the adapter's expert-ID order.
                 candidate_weights = candidate_weights.flip(1)
                 candidate_routes = candidate_routes.flip(1).long()
+            monkeypatch.setattr(type(candidate.router), "returns_compact_routes", compact_routes)
             monkeypatch.setattr(
                 candidate,
                 "route",
@@ -718,6 +719,31 @@ def test_te_partial_cuda_graph_matches_eager(preprocess, compact_routes, tp, mon
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA route adapter")
+@pytest.mark.parametrize("compact", [False, True])
+def test_te_integer_routes_when_topk_equals_expert_count(compact):
+    """An all-ones mask routes to every expert, even if it looks like repeated IDs."""
+    from megatron.core.transformer.moe.megakernel.te_fused_moe_op.backend import TEFusedMoEOp
+
+    layer = SimpleNamespace(config=SimpleNamespace(moe_router_topk=4, num_moe_experts=4))
+    probs = torch.tensor(
+        [[0.0, 0.2, 0.3, 0.5], [0.1, 0.2, 0.3, 0.4]], device="cuda", requires_grad=True
+    )
+    ids = [3, 0, 1, 2] if compact else [0, 1, 2, 3]
+    routes = torch.tensor([ids if compact else [1] * 4] * 2, device="cuda", dtype=torch.int32)
+    mask = torch.tensor([[False, True]], device="cuda")
+    weights, indices = TEFusedMoEOp._routing_inputs(
+        layer, probs, routes, mask, compact_routes=compact
+    )
+    torch.testing.assert_close(indices, routes.new_tensor([ids, [-1] * 4]))
+    torch.testing.assert_close(weights, torch.stack([probs[0], torch.zeros_like(probs[1])]))
+    upstream = torch.arange(1, 9, device="cuda", dtype=torch.float32).view_as(weights)
+    weights.backward(upstream)
+    torch.testing.assert_close(
+        probs.grad, torch.stack([upstream[0], torch.zeros_like(upstream[1])])
+    )
+
+
 @pytest.mark.parametrize("padding", [False, True])
 def test_te_compact_routes_preserve_zero_weights_and_padding(padding, monkeypatch):
     """Compact routes bypass map conversion, with the same sequence-first padding semantics."""
@@ -733,7 +759,9 @@ def test_te_compact_routes_preserve_zero_weights_and_padding(padding, monkeypatc
         [[0.0, 0.3], [0.2, 0.5], [0.6, 0.2], [0.1, 0.8], [0.4, 0.0], [0.7, 0.1]], requires_grad=True
     )
     mask = torch.tensor([[False, True, False], [False, False, True]]) if padding else None
-    weights, routes = backend.TEFusedMoEOp._routing_inputs(layer, probabilities, indices, mask)
+    weights, routes = backend.TEFusedMoEOp._routing_inputs(
+        layer, probabilities, indices, mask, compact_routes=True
+    )
     expected_routes = indices.clone()
     expected_weights = probabilities.detach().clone()
     expected_gradient = torch.ones_like(probabilities)

@@ -49,6 +49,7 @@ class TEPartialCaptureMoEMixin:
                     probs,
                     routing_map,
                     padding_mask,
+                    compact_routes=getattr(self.router, "returns_compact_routes", False),
                     routing_preprocessed=(
                         CudaGraphModule.moe_preprocess in self.config.cuda_graph_modules
                     ),
