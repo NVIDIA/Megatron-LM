@@ -91,8 +91,12 @@ def contiguous_rows(x: torch.Tensor) -> torch.Tensor:
     """
     if x.is_contiguous():
         return x
+    # The kernel reads the stored values, so lazy negative and conjugate views (whose values
+    # PyTorch resolves at read time) and complex tensors use Tensor.contiguous.
+    if not HAVE_TRITON or not x.is_cuda or x.is_neg() or x.is_conj() or x.is_complex():
+        return x.contiguous()
     layout = _row_layout(x)
-    if not HAVE_TRITON or not x.is_cuda or layout is None:
+    if layout is None:
         return x.contiguous()
     return _RowContiguous.apply(x, *layout)
 
@@ -129,6 +133,11 @@ def cat_last_dim(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         torch.Tensor: The concatenation of ``a`` and ``b`` along the last dimension.
     """
     if not (HAVE_TRITON and a.is_cuda and torch.is_grad_enabled()):
+        return torch.cat((a, b), -1)
+    # With different dtypes torch.cat promotes the output, and its backward casts each gradient
+    # slice back to the input's dtype (a complex gradient to a real input takes the real part).
+    # This backward does not, so such inputs use torch.cat.
+    if a.dtype != b.dtype or a.is_complex():
         return torch.cat((a, b), -1)
     if not (a.requires_grad or b.requires_grad):
         return torch.cat((a, b), -1)
