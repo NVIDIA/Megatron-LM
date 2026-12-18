@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from megatron.core.transformer.moe.token_dedup import (
+    build_wire_recv_index,
     expand_token_dedup_received,
     pack_token_dedup_payload,
     permute_token_dedup_expert_output,
@@ -82,6 +83,65 @@ def test_packed_metadata_uses_same_wire_rows_and_preserves_gradients():
         torch.tensor([[2.0, 2.0, 2.0, 2.0], [0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0]]),
     )
     assert torch.equal(probs.grad, torch.tensor([[1.0, 1.0], [0.0, 0.0], [1.0, 1.0]]))
+
+
+_DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_empty_payload_stays_in_autograd_graph(device):
+    """A rank with no tokens must still produce a payload that backward reaches.
+
+    Otherwise that rank skips the dispatch all-to-all backward its peers run, and they hang.
+    """
+    hidden = torch.empty((0, 4), device=device, requires_grad=True)
+    probs = torch.empty((0, 2), device=device, requires_grad=True)
+    routes = torch.empty((0, 2), dtype=torch.long, device=device)
+    wire_tokens = torch.empty(0, dtype=torch.long, device=device)
+
+    packed = pack_token_dedup_payload(hidden, probs, wire_tokens, routes, routes, routes)
+
+    assert packed.shape == (0, 8)
+    assert packed.grad_fn is not None
+    packed.sum().backward()
+    assert hidden.grad.shape == (0, 4)
+    assert probs.grad.shape == (0, 2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_pack_kernel_reads_feature_strided_hidden_states():
+    """The Triton pack must honor the feature stride, matching the torch fallback."""
+    wide = torch.arange(3 * 16, dtype=torch.float32).view(3, 16)
+    hidden = wide[:, ::2]  # feature stride 2
+    probs = torch.tensor([[0.25, 0.75], [0.4, 0.6], [0.125, 0.875]])
+    wire_tokens = torch.tensor([0, 2, 1, 0])
+    wire_experts = torch.tensor([[1, -1], [0, 2], [1, 0], [-1, 3]])
+    token_wire_rows = torch.tensor([[0, 3], [2, -1], [1, -1]])
+    slot_wire_rows = torch.tensor([[0, 3], [2, 2], [1, 1]])
+    args = (wire_tokens, wire_experts, token_wire_rows, slot_wire_rows)
+
+    expected = pack_token_dedup_payload(hidden, probs, *args)
+    hidden_cuda = wide.cuda()[:, ::2]  # slice on the device: .cuda() would compact it
+    assert hidden_cuda.stride(1) == 2
+    packed = pack_token_dedup_payload(hidden_cuda, probs.cuda(), *(t.cuda() for t in args))
+
+    torch.testing.assert_close(packed.cpu(), expected, rtol=0, atol=0)
+
+
+def test_wire_recv_index_is_expert_major():
+    """Expert-major rows: experts ascending, wire rows ascending within each expert."""
+    received_experts = torch.tensor([[1, -1], [0, 1], [2, 0], [-1, 1]])
+    num_assignments = int((received_experts >= 0).sum())
+
+    wire_to_expert_rows, expert_wire_rows = build_wire_recv_index(received_experts, num_assignments)
+
+    expected_wire_rows, expected_map = [], torch.full_like(received_experts, -1)
+    for expert in range(int(received_experts.max()) + 1):
+        for row, slot in (received_experts == expert).nonzero().tolist():
+            expected_map[row, slot] = len(expected_wire_rows)
+            expected_wire_rows.append(row)
+    assert expert_wire_rows.tolist() == expected_wire_rows
+    assert torch.equal(wire_to_expert_rows, expected_map)
 
 
 def test_received_expansion_and_wire_permutation_preserve_gradients():
@@ -231,6 +291,53 @@ class TestTokenDedupDispatcher:
         torch.testing.assert_close(out_ded, out_ref, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(dx_ded, dx_ref, rtol=1e-4, atol=1e-4)
         assert len(dw_ref) == len(dw_ded) > 0
+        for g_ref, g_ded in zip(dw_ref, dw_ded):
+            torch.testing.assert_close(g_ded, g_ref, rtol=1e-4, atol=1e-4)
+
+    @pytest.mark.internal
+    @pytest.mark.timeout(120)
+    def test_empty_source_rank_backward_matches_stock_dispatcher(self):
+        """One EP rank routes no tokens; fwd+bwd must finish on every rank and match stock.
+
+        The empty rank still has to run the dispatch all-to-all backward with its peers;
+        a payload disconnected from autograd would leave the peers waiting (timeout).
+        """
+        if Utils.world_size % 2 != 0:
+            pytest.skip("needs a world size divisible by EP=2")
+        prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            container = _DedupContainer(
+                tp_size=1,
+                ep_size=2,
+                pp_size=1,
+                num_moe_experts=8,
+                moe_router_topk=2,
+                moe_router_dtype="fp64",
+            )
+            dedup_layer = container.moe_layer
+            stock_layer = container.new_moe_layer(moe_token_dedup=False)
+            stock_layer.load_state_dict(dedup_layer.state_dict())
+
+            rank = torch.distributed.get_rank()
+            torch.manual_seed(11 + rank)
+            num_tokens = 0 if rank % 2 == 1 else 16
+            x = torch.randn((num_tokens, 2, container.config.hidden_size), device="cuda")
+
+            def run(layer):
+                inp = x.clone().detach().requires_grad_(True)
+                out, _ = layer(inp)
+                out.sum().backward()
+                grads = [p.grad.detach().clone() for p in layer.experts.parameters()]
+                return out.detach(), inp.grad.detach(), grads
+
+            out_ref, dx_ref, dw_ref = run(stock_layer)
+            out_ded, dx_ded, dw_ded = run(dedup_layer)
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+        assert out_ded.shape == (num_tokens, 2, container.config.hidden_size)
+        torch.testing.assert_close(out_ded, out_ref, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(dx_ded, dx_ref, rtol=1e-4, atol=1e-4)
         for g_ref, g_ded in zip(dw_ref, dw_ded):
             torch.testing.assert_close(g_ded, g_ref, rtol=1e-4, atol=1e-4)
 

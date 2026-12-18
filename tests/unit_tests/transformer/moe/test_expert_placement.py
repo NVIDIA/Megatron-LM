@@ -100,6 +100,29 @@ class TestExpertPlacementParsing:
         assert res["default"] == [3, 1, 0, 2, 7, 5, 4, 6]
         assert res["layers"] == {5: list(range(8))}
 
+    def test_validate_moe_args_parses_valid_placement(self, tmp_path):
+        from argparse import Namespace
+
+        from megatron.training.arguments import validate_moe_args
+
+        p = tmp_path / "placement.json"
+        p.write_text(json.dumps({"num_experts": 8, "default": [3, 1, 0, 2, 7, 5, 4, 6]}))
+        args = Namespace(
+            moe_expert_placement_path=str(p),
+            num_experts=8,
+            expert_model_parallel_size=4,
+            moe_token_dispatcher_type="alltoall",
+            ckpt_format="torch_dist",
+            moe_token_dedup=True,
+            moe_expert_capacity_factor=None,
+            moe_pad_expert_input_to_capacity=False,
+            expert_tensor_parallel_size=1,
+        )
+
+        validate_moe_args(args)
+
+        assert args.moe_expert_placement["default"] == [3, 1, 0, 2, 7, 5, 4, 6]
+
     @pytest.mark.parametrize(
         "data",
         [

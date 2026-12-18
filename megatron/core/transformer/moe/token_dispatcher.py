@@ -1224,9 +1224,6 @@ class MoEDeduplicatingAlltoAllTokenDispatcher(MoEAlltoAllTokenDispatcher):
         ].tolist()
         self.dedup_output_splits = gathered_cpu[:, self.num_experts + self.ep_rank].tolist()
         self.cuda_sync_point = "no_sync"
-        self.tokens_per_expert_gpu = gathered[:, self.local_slot_start : self.local_slot_end].sum(
-            dim=0
-        )
         return local_expert_counts_cpu.sum(dim=0)
 
     def _build_send_buffers(
@@ -1242,13 +1239,21 @@ class MoEDeduplicatingAlltoAllTokenDispatcher(MoEAlltoAllTokenDispatcher):
         # routing probabilities, and alignment.
         self.dedup_row_elems = dedup_payload_width(hidden_size, topk, hidden_states.element_size())
         if num_tokens == 0:
-            self._dedup_num_tokens = 0
+            # Pack the empty payload through the autograd function, not a fresh tensor: a
+            # disconnected payload would skip this rank's dispatch all-to-all backward while
+            # its peers run it, and training would hang.
+            empty_routes = torch.empty((0, topk), dtype=torch.long, device=indices.device)
             self._dedup_topk = topk
-            self._dedup_token_wire_rows = torch.empty(
-                (0, topk), dtype=torch.long, device=indices.device
-            )
+            self._dedup_token_wire_rows = empty_routes
             self._dedup_wire_tokens = torch.empty(0, dtype=torch.long, device=indices.device)
-            return hidden_states.new_empty((0, self.dedup_row_elems))
+            return pack_token_dedup_payload(
+                hidden_states,
+                probs,
+                self._dedup_wire_tokens,
+                empty_routes,
+                empty_routes,
+                empty_routes,
+            )
         num_wire_rows = sum(self.dedup_input_splits)
         entries = _compact_mask_indices(self._dedup_hits, num_wire_rows)
         wire_destinations = torch.div(entries, num_tokens, rounding_mode="floor")
@@ -1314,7 +1319,7 @@ class MoEDeduplicatingAlltoAllTokenDispatcher(MoEAlltoAllTokenDispatcher):
             return received[:0]
         if fused_index_build_available(received.device):
             wire_to_expert_rows, expert_wire_rows = build_wire_recv_index(
-                received_experts, self.tokens_per_expert_gpu, num_assignments
+                received_experts, num_assignments
             )
             if num_assignments == received.shape[0]:
                 # No destination collisions: a permutation, gather-only backward.
@@ -1446,17 +1451,17 @@ class MoEDeduplicatingAlltoAllTokenDispatcher(MoEAlltoAllTokenDispatcher):
             self._dedup_topk = topk
             self._dedup_token_wire_rows = token_wire_rows
             self._dedup_wire_tokens = wire_tokens_full.narrow(0, 0, num_wire_rows)
-            if num_tokens == 0:
-                payload = hidden_states.new_empty((0, self.dedup_row_elems))
-            else:
-                payload = pack_token_dedup_payload(
-                    hidden_states,
-                    slot_probs,
-                    self._dedup_wire_tokens,
-                    wire_experts_full.narrow(0, 0, num_wire_rows),
-                    token_wire_rows,
-                    slot_wire_rows,
-                )
+            # Always pack through the autograd function, even with no tokens: a disconnected
+            # empty payload would skip this rank's dispatch all-to-all backward while its
+            # peers run it, and training would hang.
+            payload = pack_token_dedup_payload(
+                hidden_states,
+                slot_probs,
+                self._dedup_wire_tokens,
+                wire_experts_full.narrow(0, 0, num_wire_rows),
+                token_wire_rows,
+                slot_wire_rows,
+            )
         else:
             payload = self._build_send_buffers(hidden_states, slot_probs, indices)
         # Probabilities travel inside the payload; there is no separate probs tensor to
@@ -1501,9 +1506,7 @@ class MoEDeduplicatingAlltoAllTokenDispatcher(MoEAlltoAllTokenDispatcher):
         wire_slots = self._dedup_wire_to_expert_rows.index_select(0, wire_rows) == rows
         flat_slots = wire_rows * self._dedup_topk + wire_slots.to(torch.int8).argmax(dim=1)
         permuted_probs = received_probs.reshape(-1)[flat_slots].to(self.probs.dtype)
-        # Host-side per-local-expert counts, exactly as the stock dispatcher returns them;
-        # the device copy (self.tokens_per_expert_gpu) only drives the receive-side index
-        # build and is released in combine_postprocess.
+        # Host-side per-local-expert counts, exactly as the stock dispatcher returns them.
         tokens_per_expert = self.tokens_per_expert
         self.tokens_per_expert = None
         return expanded, tokens_per_expert, permuted_probs
@@ -1554,7 +1557,6 @@ class MoEDeduplicatingAlltoAllTokenDispatcher(MoEAlltoAllTokenDispatcher):
         self._dedup_expert_wire_rows = None
         self._dedup_destinations = None
         self._dedup_hits = None
-        self.tokens_per_expert_gpu = None
         if self.shared_experts is not None:
             output += self.shared_experts.get_output()
         # Router probs are no longer needed; retaining them pins the recomputed MoE

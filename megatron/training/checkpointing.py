@@ -703,8 +703,13 @@ class CheckpointType(Enum):
 
 
 def _check_legacy_checkpoint_expert_placement(state_dict, ckpt_type, args):
-    """Prevent remapping rank-local expert tensors from legacy torch checkpoints."""
-    if ckpt_type != CheckpointType.LEGACY:
+    """Prevent remapping rank-local expert tensors from torch and torch_dcp checkpoints.
+
+    Both formats key expert weights by local EP rank/slot rather than global expert id, so
+    loading them under a different --moe-expert-placement would silently hand each slot's
+    weights to a different expert. torch_dist and fsdp_dtensor key experts globally.
+    """
+    if ckpt_type not in (CheckpointType.LEGACY, CheckpointType.TORCH_DCP):
         return
 
     requested_path = getattr(args, 'moe_expert_placement_path', None)
@@ -720,9 +725,10 @@ def _check_legacy_checkpoint_expert_placement(state_dict, ckpt_type, args):
         return
 
     saved_desc = saved_path if saved_path is not None else '<none>'
+    ckpt_desc = "torch_dcp" if ckpt_type == CheckpointType.TORCH_DCP else "legacy torch"
     raise RuntimeError(
-        "Cannot safely load a legacy torch checkpoint with a different "
-        "--moe-expert-placement. Legacy torch checkpoints store expert "
+        f"Cannot safely load a {ckpt_desc} checkpoint with a different "
+        "--moe-expert-placement. This format stores expert "
         "weights by local EP rank/slot, so changing placement at load time "
         "assigns those tensors to different global experts and can diverge loss. "
         "Load this checkpoint with its original placement, then save a new "

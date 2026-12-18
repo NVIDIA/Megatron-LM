@@ -316,6 +316,35 @@ def placement_quality(coact: np.ndarray, order: List[int], ep_size: int) -> floa
 # ---------------------------------------------------------------------------
 
 
+def _warn_if_load_cap_missed(
+    label: str, coact: np.ndarray, order: List[int], ep_size: int, max_load_ratio: float
+) -> bool:
+    """Print a warning when ``order`` misses the ``max_load_ratio`` cap; return whether it did.
+
+    The cap is provably unreachable when the hottest expert plus the lightest experts that
+    must share its rank already exceed it; otherwise the local search may just have missed it.
+    """
+    if max_load_ratio <= 0:
+        return False
+    achieved = load_imbalance(coact, order, ep_size)
+    if achieved <= max_load_ratio * (1 + 1e-9):
+        return False
+    load = np.sort(np.diag(coact).astype(np.float64))
+    mean_load = load.sum() / ep_size
+    per_rank = load.size // ep_size
+    floor = (load[-1] + load[: per_rank - 1].sum()) / mean_load if mean_load > 0 else 1.0
+    reason = (
+        f"unreachable: its hottest expert's rank needs at least {floor:.3f}"
+        if floor > max_load_ratio * (1 + 1e-9)
+        else "the placement search did not find a placement within it"
+    )
+    print(
+        f"  WARNING: {label}: load {achieved:.3f} exceeds --max-load-ratio "
+        f"{max_load_ratio} ({reason})"
+    )
+    return True
+
+
 def build_placement_json(
     trace_dir: str,
     iters: Optional[Sequence[int]],
@@ -354,6 +383,7 @@ def build_placement_json(
             f"  load {load_imbalance(counts[m], order, ep_size):.3f}"
             f" ({load_imbalance(counts[m], contiguous, ep_size):.3f})"
         )
+        _warn_if_load_cap_missed(f"layer {layer_number}", counts[m], order, ep_size, max_load_ratio)
 
     if emit_default:
         agg = counts.sum(axis=0)
@@ -365,6 +395,7 @@ def build_placement_json(
             f"  load {load_imbalance(agg, default, ep_size):.3f}"
             f" ({load_imbalance(agg, contiguous, ep_size):.3f})"
         )
+        _warn_if_load_cap_missed("default", agg, default, ep_size, max_load_ratio)
     return out
 
 

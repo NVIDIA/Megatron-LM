@@ -91,15 +91,11 @@ def test_wire_recv_index_replays():
     tokens_per_local_expert = routing_map[:, :NUM_LOCAL_EXPERTS].sum(dim=0, dtype=torch.long)
     num_assignments = int(tokens_per_local_expert.sum())
 
-    def fn(received_experts, tokens_per_local_expert):
-        return build_wire_recv_index(received_experts, tokens_per_local_expert, num_assignments)
+    def fn(received_experts):
+        return build_wire_recv_index(received_experts, num_assignments)
 
     assert_replays_bit_exact(
-        fn,
-        (received_experts, tokens_per_local_expert),
-        backward=False,
-        contention=True,
-        what="wire recv index",
+        fn, (received_experts,), backward=False, contention=True, what="wire recv index"
     )
 
 
@@ -117,9 +113,7 @@ def _dedup_plan():
     received_experts = wire_experts[:num_recv].contiguous()
     tokens_per_local_expert = routing_map[:, :NUM_LOCAL_EXPERTS].sum(dim=0, dtype=torch.long)
     num_assignments = int(tokens_per_local_expert.sum())
-    wire_to_expert_rows, expert_wire_rows = build_wire_recv_index(
-        received_experts, tokens_per_local_expert, num_assignments
-    )
+    wire_to_expert_rows, expert_wire_rows = build_wire_recv_index(received_experts, num_assignments)
     return dict(
         routing_map=routing_map,
         indices=indices,

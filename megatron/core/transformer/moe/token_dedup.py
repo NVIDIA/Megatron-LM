@@ -39,7 +39,8 @@ if triton is not None:
         token_ptr,
         expert_ptr,
         output_ptr,
-        hidden_stride,
+        hidden_stride_0,
+        hidden_stride_1,
         hidden_size: tl.constexpr,
         topk: tl.constexpr,
         output_width: tl.constexpr,
@@ -52,7 +53,11 @@ if triton is not None:
         hidden_mask = columns < hidden_size
 
         token = tl.load(token_ptr + row)
-        hidden = tl.load(hidden_ptr + token * hidden_stride + columns, mask=hidden_mask, other=0.0)
+        hidden = tl.load(
+            hidden_ptr + token * hidden_stride_0 + columns * hidden_stride_1,
+            mask=hidden_mask,
+            other=0.0,
+        )
 
         expert_column = columns - hidden_size
         expert_mask = (columns >= hidden_size) & (columns < hidden_size + topk)
@@ -307,6 +312,7 @@ class _PackTokenDedup(torch.autograd.Function):
             wire_experts,
             output,
             hidden_states.stride(0),
+            hidden_states.stride(1),
             hidden_size=hidden_size,
             topk=topk,
             output_width=output_width,
@@ -318,6 +324,17 @@ class _PackTokenDedup(torch.autograd.Function):
     def backward(ctx, grad_output: torch.Tensor):
         wire_tokens, token_wire_rows, slot_wire_rows = ctx.saved_tensors
         num_tokens, hidden_size = ctx.hidden_shape
+        if num_tokens == 0:
+            # An empty source rank still runs this backward (so it joins the dispatch
+            # all-to-all backward of its peers); there is nothing to unpack.
+            return (
+                grad_output.new_zeros((0, hidden_size)),
+                torch.zeros(ctx.prob_shape, dtype=ctx.prob_dtype, device=grad_output.device),
+                None,
+                None,
+                None,
+                None,
+            )
         if triton is None or not grad_output.is_cuda:
             grad_hidden = grad_output.new_zeros((num_tokens, hidden_size))
             grad_hidden.index_add_(0, wire_tokens, grad_output[:, :hidden_size])
@@ -586,9 +603,7 @@ def build_wire_send_index(
     return indices, slot_wire_rows, token_wire_rows, wire_tokens, wire_experts
 
 
-def build_wire_recv_index(
-    received_experts: torch.Tensor, tokens_per_local_expert: torch.Tensor, num_assignments: int
-):
+def build_wire_recv_index(received_experts: torch.Tensor, num_assignments: int):
     """Build the receive-side expert-major indices.
 
     Returns ``(wire_to_expert_rows, expert_wire_rows)``: the former maps each
@@ -603,8 +618,7 @@ def build_wire_recv_index(
     ``[num_local_experts, rows * topk]`` membership prefix-sum ran as one scan
     block per expert (16 blocks for ~175k columns) and was the single most
     expensive dedup kernel per step; the sort is fully parallel and gives the
-    identical ordering. ``tokens_per_local_expert`` is kept for API
-    compatibility (the sort does not need the per-expert bases).
+    identical ordering.
     """
     num_rows, topk = received_experts.shape
     device = received_experts.device

@@ -1947,7 +1947,7 @@ def _parse_moe_expert_placement(path, num_experts, ep_size):
     return parsed
 
 
-def validate_moe_args(args, defaults={}):
+def validate_moe_args(args):
     """Validate the token-dedup / expert-placement MoE options and parse the placement file.
 
     Runs from validate_args once num_experts and expert_model_parallel_size are final. The CLI
