@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from megatron.core import tensor_parallel
+from megatron.core.tensor_parallel import random as tp_random
 from megatron.core.tensor_parallel.random import initialize_rng_tracker
 from megatron.core.utils import is_te_min_version
 from megatron.training.utils.rng import preserve_rng_state
@@ -32,24 +33,28 @@ TRACKERS = {
 }
 
 
+def _seed_tracker(seed=4, force_reset=True, **tracker_kind):
+    tensor_parallel.model_parallel_cuda_manual_seed(
+        seed,
+        tp_rank=0,
+        ep_rank=0,
+        etp_rank=0,
+        gtp_remat_rank=0,
+        egtp_remat_rank=0,
+        gtp_remat_world_size=1,
+        egtp_remat_world_size=1,
+        force_reset_rng=force_reset,
+        **tracker_kind,
+    )
+
+
 @pytest.fixture(params=TRACKERS.values(), ids=TRACKERS.keys())
 def seed_all(request):
-    def seed():
+    def seed(force_reset=True):
         random.seed(1)
         np.random.seed(2)
         torch.manual_seed(3)
-        tensor_parallel.model_parallel_cuda_manual_seed(
-            4,
-            tp_rank=0,
-            ep_rank=0,
-            etp_rank=0,
-            gtp_remat_rank=0,
-            egtp_remat_rank=0,
-            gtp_remat_world_size=1,
-            egtp_remat_world_size=1,
-            force_reset_rng=True,
-            **request.param,
-        )
+        _seed_tracker(force_reset=force_reset, **request.param)
 
     seed()
     yield seed
@@ -96,7 +101,8 @@ def test_a_failed_warmup_does_not_change_later_draws(seed_all):
     assert _draw() == expected
 
 
-def test_a_warmup_inside_a_tracker_fork_does_not_change_later_draws(seed_all):
+@pytest.mark.parametrize("warmup", ["draws", "reseed", "reseed_new_tracker"])
+def test_a_warmup_inside_a_tracker_fork_does_not_change_later_draws(seed_all, warmup):
     tracker = tensor_parallel.get_cuda_rng_tracker()
     with tracker.fork():
         expected = [torch.rand(1, device="cuda").item() for _ in range(2)]
@@ -105,8 +111,12 @@ def test_a_warmup_inside_a_tracker_fork_does_not_change_later_draws(seed_all):
     tracker = tensor_parallel.get_cuda_rng_tracker()
     with tracker.fork():
         with preserve_rng_state():
-            _draw()
+            if warmup == "draws":
+                _draw()
+            else:
+                seed_all(force_reset=warmup == "reseed_new_tracker")
             torch.rand(1, device="cuda")
+        assert tensor_parallel.get_cuda_rng_tracker() is tracker
         assert [torch.rand(1, device="cuda").item() for _ in range(2)] == expected
 
 
@@ -132,3 +142,20 @@ def test_an_uninitialized_tracker_stays_uninitialized():
         assert tracker.get_states() == {}
     finally:
         initialize_rng_tracker(force_reset=True)
+
+
+@pytest.mark.parametrize("warmup_creates_tracker", [False, True])
+def test_preserving_before_any_tracker_exists_leaves_the_tracker_choice_open(
+    monkeypatch, warmup_creates_tracker
+):
+    monkeypatch.setattr(tp_random, "_CUDA_RNG_STATE_TRACKER", None)
+    monkeypatch.setattr(tp_random, "_CUDA_RNG_STATE_TRACKER_INITIALIZED", False)
+
+    with preserve_rng_state():
+        if warmup_creates_tracker:
+            _seed_tracker(force_reset=False)
+
+    assert tp_random._CUDA_RNG_STATE_TRACKER is None
+    assert not tp_random._CUDA_RNG_STATE_TRACKER_INITIALIZED
+    _seed_tracker(force_reset=False, use_cudagraphable_rng=True)
+    assert tensor_parallel.is_graph_safe_cuda_rng_tracker(tensor_parallel.get_cuda_rng_tracker())
