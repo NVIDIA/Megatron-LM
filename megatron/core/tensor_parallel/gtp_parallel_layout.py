@@ -115,7 +115,7 @@ class GTPParallelLayout:
         """Number of copies of each TP-local weight shard."""
         return self.world_size // (self.tp * self.pp * self.weight_size)
 
-    def _groups(self, axes: set[str]) -> list[list[int]]:
+    def _axis_spec(self) -> tuple[tuple[str, ...], tuple[int, ...], list[int]]:
         names = ("tp", "gtp_remat_sequence_shards", "extra_data", "cp", "dp", "pp")
         sizes = (
             self.tp,
@@ -126,7 +126,11 @@ class GTPParallelLayout:
             self.pp,
         )
         strides = [prod(sizes[:i]) for i in range(len(sizes))]
-        groups = {}
+        return names, sizes, strides
+
+    def _groups(self, axes: set[str]) -> list[list[int]]:
+        names, sizes, strides = self._axis_spec()
+        groups: dict[tuple[int, ...], list[int]] = {}
         for rank in range(self.world_size):
             fixed = tuple(
                 (rank // stride) % size
@@ -135,6 +139,22 @@ class GTPParallelLayout:
             )
             groups.setdefault(fixed, []).append(rank + self.rank_offset)
         return list(groups.values())
+
+    def _local_group(self, axes: set[str], rank: int) -> list[int]:
+        local_rank = rank - self.rank_offset
+        if local_rank < 0 or local_rank >= self.world_size:
+            return []
+        names, sizes, strides = self._axis_spec()
+        base = self.rank_offset + sum(
+            ((local_rank // stride) % size) * stride
+            for name, size, stride in zip(names, sizes, strides)
+            if name not in axes
+        )
+        group_ranks = [base]
+        for name, size, stride in zip(names, sizes, strides):
+            if name in axes:
+                group_ranks = [r + k * stride for k in range(size) for r in group_ranks]
+        return group_ranks
 
     @property
     def data(self) -> "_RankView":
@@ -172,7 +192,20 @@ class _RankView:
     layout: GTPParallelLayout
     axes: dict[str, tuple[str, ...]]
 
+    def _resolve_axes(self, token: str) -> set[str]:
+        return {axis for name in token.split("-") for axis in self.axes[name]}
+
     def get_ranks(self, token: str) -> list[list[int]]:
         """Enumerate groups in a deterministic order on every process."""
-        axes = {axis for name in token.split("-") for axis in self.axes[name]}
-        return self.layout._groups(axes)
+        return self.layout._groups(self._resolve_axes(token))
+
+    def get_local_ranks(self, token: str, rank: int) -> list[int]:
+        """Return the single rank group containing ``rank`` in O(group_size)."""
+        return self.layout._local_group(self._resolve_axes(token), rank)
+
+    def _iter_ranks(self, token: str, local_rank: Optional[int] = None) -> list[list[int]]:
+        """Return either all rank groups or only the member group containing ``local_rank``."""
+        if local_rank is None:
+            return self.get_ranks(token)
+        ranks = self.get_local_ranks(token, local_rank)
+        return [ranks] if ranks else []

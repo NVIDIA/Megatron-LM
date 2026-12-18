@@ -123,6 +123,71 @@ Contributions are welcome. Ways to contribute:
 
 **→ [Contributing Guide](https://docs.nvidia.com/megatron-core/developer-guide/latest/developer/contribute.html)**
 
+### Check rank-local process group initialization
+
+For a CPU check of NumPy integer strides, run the following from the repository
+root in a Megatron test environment (Python 3.12, PyTorch 2.15 CPU, NumPy 2,
+pytest, einops and Triton). On a `[16, 16, 2]` grid with `int8` sizes, rank
+zero's pipeline group must be `[0, 256]`. This check needs no distributed launch.
+
+```bash
+python -m pytest -q tests/unit_tests/test_parallel_state_local_pg_init.py::test_numpy_integer_strides
+```
+
+Run from the repository root in a Megatron development environment with eight GPUs.
+The check uses Python 3.12, PyTorch 2.14.1 with CUDA 13.0, NCCL 2.30.7,
+Transformer Engine 3.0 (development build), pytest, einops and eight B300 GPUs.
+Use an unbound NCCL default group and the default initialization barrier setting
+to exercise rank-local creation. Model and grid initialization use global
+creation on PyTorch before 2.14 or on partial grids. Multi-stage pipelines
+and custom embedding callbacks create pipeline and embedding groups in
+global order on every rank.
+
+The tests compare ordered membership and run collectives with eight ranks,
+including two tensor shards across four pipeline stages, two shared sequence
+shards, and a four-rank grid starting at rank four. The 32,768-rank cases
+count group creation calls without allocating communicators. The second launch
+runs the four-rank GTP cases. Both launches compare a globally initialized
+reference against a locally initialized sharded layer. Look for `Local GTP groups:`
+in the output to confirm local creation on the supported setup.
+
+```bash
+python -m torch.distributed.run --standalone --nproc-per-node=8 -m pytest -q \
+  -m 'not flaky_in_dev and not large and not experimental' \
+  tests/unit_tests/test_parallel_state_local_pg_init.py \
+  tests/unit_tests/test_parallel_state.py tests/unit_tests/test_hyper_comm_grid.py \
+  tests/unit_tests/test_gtp_parallel_layout.py \
+  tests/unit_tests/generalized_tensor_parallel/test_gtp_cp_overlap.py \
+  tests/unit_tests/test_dynamic_process_groups_config.py \
+  tests/unit_tests/test_parallel_state_teardown.py \
+  tests/unit_tests/test_parallel_state_teardown_resources.py \
+  tests/unit_tests/test_parallel_state_teardown_fp8.py &&
+python -m torch.distributed.run --standalone --nproc-per-node=4 -m pytest -q \
+  tests/unit_tests/generalized_tensor_parallel/test_gtp_cp_overlap.py
+```
+
+For a CPU check on PyTorch 2.14 with Gloo, einops and Triton installed, run:
+
+```bash
+python -m torch.distributed.run --standalone --nproc-per-node=2 -m pytest -q \
+  tests/unit_tests/test_parallel_state_local_pg_init.py::test_partial_group_helpers
+```
+
+Both ranks create a hierarchy for rank zero and then sum their ranks over
+a new global group. The eight-rank launch also checks a partial dynamic
+context parallel group before the global sum.
+
+On PyTorch 2.10 with Gloo and Triton installed, run this CPU check. Rank zero
+creates a local singleton before both ranks form a global group and sum
+their ranks. Direct `create_group` calls preserve the caller's synchronization
+choice. PyTorch 2.14 counts local calls too, so this asymmetric sequence
+only applies to older versions.
+
+```bash
+python -m torch.distributed.run --standalone --nproc-per-node=2 -m pytest -q \
+  tests/unit_tests/test_parallel_state_local_pg_init.py::test_explicit_local_group_before_global_group
+```
+
 ## Citation
 
 If you use Megatron in your research or project, use the following citation:
