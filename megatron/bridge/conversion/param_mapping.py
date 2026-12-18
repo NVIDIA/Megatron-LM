@@ -2367,6 +2367,15 @@ class QKVMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
         q, k, v = split_qkv_weights(config, rows, feature_dim=rows.shape[-1])
         return {self.hf_param["q"]: q, self.hf_param["k"]: k, self.hf_param["v"]: v}
 
+    def gated_query_lora_rows(
+        self, rows: torch.Tensor, *, num_heads: int
+    ) -> dict[str, torch.Tensor]:
+        """HF packs Q and gate rows per head. Canonical query LoRA updates only Q."""
+        query = rows.reshape(num_heads, -1, rows.shape[-1])
+        return {
+            self.hf_param["q"]: torch.cat((query, torch.zeros_like(query)), dim=1).flatten(0, 1)
+        }
+
     def megatron_to_hf_quant(
         self,
         megatron_weights: Optional[torch.Tensor],
@@ -2989,9 +2998,17 @@ class GDNLinearMappingSeparate(MegatronParamMapping[Dict[str, torch.Tensor]]):
         if not packed_dict:
             return {}
 
-        packed_in_proj = next(iter(packed_dict.values()))
-        qkvz, ba = split_gdn_linear_weights(config, packed_in_proj, tp_size=self.tp_size)
-        qkv, z, b, a = _split_gdn_grouped_to_separate(config, qkvz, ba)
+        return self.split_output_rows(
+            next(iter(packed_dict.values())), config, tp_size=self.tp_size
+        )
+
+    def split_output_rows(
+        self, rows: torch.Tensor, config: TransformerConfig, *, tp_size: int
+    ) -> dict[str, torch.Tensor]:
+        """Split gathered base or adapter output rows into their four HF projections."""
+        feature_dim = rows.shape[-1]
+        qkvz, ba = split_gdn_linear_weights(config, rows, tp_size=tp_size, feature_dim=feature_dim)
+        qkv, z, b, a = _split_gdn_grouped_to_separate(config, qkvz, ba, feature_dim=feature_dim)
 
         return {
             self.hf_param["qkv"]: qkv,
