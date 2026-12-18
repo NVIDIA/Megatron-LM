@@ -1,7 +1,8 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 """A shared-prefix pack against the flat pack of the same sequences, on a built model: the
-parity table, the refusal table and the regression test of the key-value gather."""
+parity table, the refusal table and the regression tests of the key-value gather and of the
+router diagnostics."""
 
 from dataclasses import replace
 
@@ -11,6 +12,7 @@ import torch.nn.functional as F
 
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.shared_prefix import check_shared_prefix_support
+from megatron.core.tensor_observation import capture_tensor_observations
 from megatron.core.transformer.attention import Attention, _GatherRows
 from megatron.core.transformer.moe.router import TopKRouter
 from tests.unit_tests.shared_prefix.shared_prefix_test_utils import (
@@ -332,3 +334,25 @@ def test_gather_rows_adds_512_readers_in_fp32(deterministic):
     exact.index_add_(0, index, sent.double())
     error = float((value.grad.double() - exact).norm() / exact.norm())
     assert error < 4e-3, f"the value gradient differs from the fp64 sum by {error:.2e}"
+
+
+@pytest.mark.single_rank
+def test_router_diagnostics_count_no_token_when_every_row_is_masked():
+    """A padding mask on every row leaves the shared pack no token. The router diagnostics are
+    then those of a flat pack whose rows are all masked: one sequence without a token."""
+    row = Row(pattern="*E*E", config=MOE)
+    skip_unless_runnable(row)
+    observed = []
+    with model_parallel(row):
+        model = build_model(row)
+        router = next(m for m in model.modules() if isinstance(m, TopKRouter))
+        inputs, _ = model_inputs(row, build_batch(row.mtp + 1, row.cp)[1])
+        hidden = _decoder_input(model, inputs)["decoder_input"]
+        mask = torch.ones(hidden.shape[:2], dtype=torch.bool, device="cuda")
+        with capture_tensor_observations(
+            lambda *args: observed.append(args[3]), frozenset({"router_diagnostics"})
+        ):
+            router(hidden, mask, packed_seq_params=inputs["packed_seq_params"])
+    (diagnostics,) = observed
+    # Every channel is 0, the valid-token count and the bias of a new router included.
+    assert diagnostics.shape[0] == 1 and not diagnostics.any()
