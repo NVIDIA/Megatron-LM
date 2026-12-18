@@ -43,6 +43,38 @@ MUSE_GLIMMER_ASSISTANT_START = "<|start|>assistant to=user<|message|>"
 MUSE_GLIMMER_TURN_END = "<|eot|>"
 
 
+def _reject_truncated_media_tokens(
+    input_ids: torch.Tensor, processor: Any, *, sequence_length: int | None
+) -> None:
+    """Reject a batch whose truncation to ``sequence_length`` would cut media placeholder tokens.
+
+    Truncation shortens the token rows but keeps every image and video tensor, so the model's
+    ``_scatter_features`` would find fewer placeholder slots than vision features.
+    """
+    if sequence_length is None or not 1 <= sequence_length < input_ids.size(1):
+        return  # Nothing is cut; prepare_sequence_batch rejects a sequence_length below 1.
+    media_token_ids = torch.tensor(
+        [
+            token_id
+            for token_id in (
+                getattr(processor, "image_token_id", None),
+                getattr(processor, "video_token_id", None),
+            )
+            if token_id is not None
+        ],
+        dtype=input_ids.dtype,
+        device=input_ids.device,
+    )
+    cut_media = torch.isin(input_ids[:, sequence_length:], media_token_ids).any(dim=1)
+    rows = torch.nonzero(cut_media, as_tuple=False).flatten().tolist()
+    if rows:
+        raise ValueError(
+            f"Truncating to sequence_length={sequence_length} would cut Muse media tokens in rows "
+            f"{rows} while keeping their image or video data. Increase sequence_length or filter "
+            "overlength samples."
+        )
+
+
 def muse_glimmer_collate_fn(
     examples: list[dict[str, Any]],
     processor: Any,
@@ -174,6 +206,7 @@ def muse_glimmer_collate_fn(
 
     visual_kwargs = {key: batch.pop(key) for key in THW_GRID_VISUAL_KEYS if key in batch}
     batch["visual_inputs"] = GenericVisualInputs(**visual_kwargs) if visual_kwargs else None
+    _reject_truncated_media_tokens(input_ids, processor, sequence_length=sequence_length)
     prepare_sequence_batch(
         batch,
         sequence_length=sequence_length,
