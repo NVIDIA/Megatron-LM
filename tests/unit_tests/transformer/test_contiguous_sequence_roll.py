@@ -7,6 +7,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from megatron.core.context_parallel import sequence_roll
 from megatron.core.context_parallel.sequence_roll import (
     exchange_neighbor_tokens,
     roll_contiguous,
@@ -14,6 +15,7 @@ from megatron.core.context_parallel.sequence_roll import (
 )
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer import multi_token_prediction
 from megatron.core.transformer.multi_token_prediction import roll_tensor
 from tests.unit_tests.process_group_test_utils import cleanup_process_groups
 from tests.unit_tests.test_utilities import Utils
@@ -32,6 +34,93 @@ def test_roll_tensor_fill_value_contract():
 
 def _no_p2p(ops):
     raise AssertionError("Boundary exchanges must not use P2P on the CP group")
+
+
+def _record_all_to_all(monkeypatch):
+    """Record the group of each all-to-all and fail on any P2P launch."""
+    calls = []
+    original = dist.all_to_all_single
+
+    def record(output, tensor, *args, group=None, **kwargs):
+        calls.append(group)
+        return original(output, tensor, *args, group=group, **kwargs)
+
+    monkeypatch.setattr(dist, "all_to_all_single", record)
+    monkeypatch.setattr(dist, "batch_isend_irecv", _no_p2p)
+    return calls
+
+
+def _p2p_exchange(tokens, group, directions, *, wrap=False):
+    """The earlier batched P2P exchange, kept as an equivalence reference."""
+    rank = group.rank() if group is not None else 0
+    size = group.size() if group is not None else 1
+    received, ops = [], []
+    for token, direction in zip(tokens, directions):
+        send_rank, recv_rank = rank + direction, rank - direction
+        if wrap:
+            send_rank, recv_rank = send_rank % size, recv_rank % size
+        if 0 <= send_rank < size:
+            ops.append(
+                dist.P2POp(
+                    dist.isend, token.contiguous(), dist.get_global_rank(group, send_rank), group
+                )
+            )
+        recv = None
+        if 0 <= recv_rank < size:
+            recv = torch.empty_like(token, memory_format=torch.contiguous_format)
+            ops.append(dist.P2POp(dist.irecv, recv, dist.get_global_rank(group, recv_rank), group))
+        received.append(recv)
+    for work in dist.batch_isend_irecv(ops) if ops else []:
+        work.wait()
+    return received
+
+
+def _all_gather_exchange(tokens, group, directions, *, wrap=False):
+    """An all-gather exchange (every rank gathers every token), kept as an equivalence reference."""
+    rank, size = group.rank(), group.size()
+    sources = []
+    for direction in directions:
+        source = rank - direction
+        if wrap:
+            source %= size
+        sources.append(source if 0 <= source < size else None)
+    payload = [
+        token.detach().clone(memory_format=torch.contiguous_format).view(-1).view(torch.uint8)
+        for token in tokens
+    ]
+    send = torch.cat(payload)
+    gathered = send.new_empty(size * send.numel())
+    dist.all_gather_into_tensor(gathered, send, group=group)
+    gathered = gathered.view(size, send.numel())
+    received, offset = [], 0
+    for token, source, data in zip(tokens, sources, payload):
+        recv = None
+        if source is not None:
+            recv = gathered[source, offset : offset + data.numel()].clone()
+            recv = recv.view(token.dtype).view(token.shape)
+        received.append(recv)
+        offset += data.numel()
+    return received
+
+
+def _boundary_tokens(owner):
+    """Boundary tokens unique to their owner, with mixed shapes, dtypes and strides."""
+    hidden = torch.arange(6, device="cuda", dtype=torch.float32).view(2, 1, 3) + 10 * owner
+    return (
+        hidden,
+        torch.arange(5, device="cuda") < owner,
+        torch.tensor([owner, -owner], device="cuda"),
+        hidden.to(torch.bfloat16).transpose(0, 2),
+    )
+
+
+def _zigzag_shard(tensor, lengths, cp_size, cp_rank):
+    """Rank cp_rank's zigzag shard along dim 0: chunks r and 2 * cp - 1 - r of each sequence."""
+    shards = []
+    for sequence in tensor.split(lengths):
+        chunks = sequence.chunk(2 * cp_size)
+        shards += [chunks[cp_rank], chunks[2 * cp_size - 1 - cp_rank]]
+    return torch.cat(shards)
 
 
 def _reference_roll(tensor, params, dims=-1, fill_value=0):
@@ -88,15 +177,7 @@ def test_contiguous_roll_matches_whole_pack_and_gradients(
         rows = slice(group.rank() * local, (group.rank() + 1) * local)
         value = tokens[:, rows]
         padding = value == 0
-        calls = []
-        original = dist.all_gather_into_tensor
-
-        def record(output, tensor, group=None, **kwargs):
-            calls.append(group)
-            return original(output, tensor, group=group, **kwargs)
-
-        monkeypatch.setattr(dist, "all_gather_into_tensor", record)
-        monkeypatch.setattr(dist, "batch_isend_irecv", _no_p2p)
+        calls = _record_all_to_all(monkeypatch)
         expected, expected_padding = tokens, tokens == 0
         for _ in range(3):
             value, absent, padding = roll_contiguous_fields(
@@ -131,46 +212,94 @@ def test_contiguous_roll_matches_whole_pack_and_gradients(
 
 
 @pytest.mark.parametrize("wrap", [False, True], ids=["no-wrap", "wrap"])
-@pytest.mark.parametrize("cp_size", [2, 4, 8], ids=lambda cp: f"cp{cp}")
-def test_exchange_neighbor_tokens_uses_one_all_gather(cp_size, wrap, monkeypatch):
-    """Each token arrives from the neighbor its direction names, via one CP all-gather."""
+@pytest.mark.parametrize("cp_size", [2, 4, 8, 16], ids=lambda cp: f"cp{cp}")
+def test_exchange_neighbor_tokens_uses_one_all_to_all(cp_size, wrap, monkeypatch):
+    """Each token arrives from the neighbor its direction names, via one CP all-to-all."""
     if Utils.world_size % cp_size:
         pytest.skip(f"requires a world size divisible by CP{cp_size}")
     Utils.initialize_model_parallel(context_parallel_size=cp_size)
     try:
         group = ProcessGroupCollection.use_mpu_process_groups().cp
         rank = group.rank()
-        calls = []
-        original = dist.all_gather_into_tensor
-
-        def record(output, tensor, group=None, **kwargs):
-            calls.append(group)
-            return original(output, tensor, group=group, **kwargs)
-
-        monkeypatch.setattr(dist, "all_gather_into_tensor", record)
-        monkeypatch.setattr(dist, "batch_isend_irecv", _no_p2p)
-
-        def tokens(owner):
-            """Boundary tokens unique to their owner, with mixed shapes, dtypes and strides."""
-            hidden = torch.arange(6, device="cuda", dtype=torch.float32).view(2, 1, 3) + 10 * owner
-            return (
-                hidden,
-                torch.arange(5, device="cuda") < owner,
-                torch.tensor([owner, -owner], device="cuda"),
-                hidden.to(torch.bfloat16).transpose(0, 2),
-            )
-
+        calls = _record_all_to_all(monkeypatch)
         directions = (-1, 1, 1, -1)
-        received = exchange_neighbor_tokens(tokens(rank), group, directions, wrap=wrap)
+        received = exchange_neighbor_tokens(_boundary_tokens(rank), group, directions, wrap=wrap)
         assert len(calls) == 1 and calls[0] is group
         for index, (direction, actual) in enumerate(zip(directions, received)):
             source = (rank - direction) % cp_size if wrap else rank - direction
             if not 0 <= source < cp_size:
                 assert actual is None
                 continue
-            expected = tokens(source)[index]
+            expected = _boundary_tokens(source)[index]
             assert actual.dtype == expected.dtype and actual.is_contiguous()
             assert torch.equal(actual, expected)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("wrap", [False, True], ids=["no-wrap", "wrap"])
+@pytest.mark.parametrize("cp_size", [2, 4, 8, 16], ids=lambda cp: f"cp{cp}")
+def test_exchange_neighbor_tokens_matches_p2p_and_all_gather(cp_size, wrap):
+    """The all-to-all returns exactly what the batched P2P and all-gather exchanges return."""
+    if Utils.world_size % cp_size:
+        pytest.skip(f"requires a world size divisible by CP{cp_size}")
+    Utils.initialize_model_parallel(context_parallel_size=cp_size)
+    try:
+        group = ProcessGroupCollection.use_mpu_process_groups().cp
+        tokens = _boundary_tokens(group.rank())
+        for directions in [(-1,), (1,), (-1, 1), (1, -1), (-1, 1, 1, -1)]:
+            used = tokens[: len(directions)]
+            expected = exchange_neighbor_tokens(used, group, directions, wrap=wrap)
+            for reference in (_p2p_exchange, _all_gather_exchange):
+                actual = reference(used, group, directions, wrap=wrap)
+                for want, got in zip(expected, actual):
+                    assert (want is None) == (got is None), (reference.__name__, directions)
+                    if want is not None:
+                        assert want.dtype == got.dtype and want.shape == got.shape
+                        assert torch.equal(want, got), (reference.__name__, directions)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("cp_size", [2, 4, 8, 16], ids=lambda cp: f"cp{cp}")
+def test_rolls_match_p2p_and_all_gather_exchanges(cp_size, monkeypatch):
+    """Zigzag (packed and unpacked) and contiguous rolls give the same values and input
+    gradients whether boundaries go through P2P, an all-gather or the all-to-all."""
+    if Utils.world_size % cp_size:
+        pytest.skip(f"requires a world size divisible by CP{cp_size}")
+    Utils.initialize_model_parallel(context_parallel_size=cp_size)
+    try:
+        group = ProcessGroupCollection.use_mpu_process_groups().cp
+        rank = group.rank()
+        lengths = [2 * cp_size * k for k in (3, 1, 2)]  # zigzag needs multiples of 2 * CP
+        total = sum(lengths)
+        cu_seqlens = torch.tensor(
+            [0, *torch.tensor(lengths).cumsum(0).tolist()], dtype=torch.int32, device="cuda"
+        )
+        packed = PackedSeqParams(
+            cu_seqlens_q=cu_seqlens, cu_seqlens_kv=cu_seqlens, qkv_format="thd"
+        )
+        full = torch.arange(total * 6, device="cuda", dtype=torch.float32).view(total, 2, 3)
+
+        def rolls(exchange):
+            monkeypatch.setattr(sequence_roll, "exchange_neighbor_tokens", exchange)
+            monkeypatch.setattr(multi_token_prediction, "exchange_neighbor_tokens", exchange)
+            outputs = []
+            for params, shard_lengths in ((packed, lengths), (None, [total])):
+                x = _zigzag_shard(full, shard_lengths, cp_size, rank).requires_grad_()
+                y, _ = roll_tensor(x, shifts=-1, dims=0, cp_group=group, packed_seq_params=params)
+                y.backward(torch.arange(y.numel(), device="cuda").view_as(y).float() % 7 + 1)
+                outputs += [y.detach(), x.grad]
+            local = total // cp_size
+            x = full[rank * local : (rank + 1) * local].clone().requires_grad_()
+            y = roll_contiguous(x, 0, group, packed, fill_value=0)
+            y.backward(torch.arange(y.numel(), device="cuda").view_as(y).float() % 5 + 1)
+            return outputs + [y.detach(), x.grad]
+
+        expected = rolls(exchange_neighbor_tokens)
+        for reference in (_p2p_exchange, _all_gather_exchange):
+            for want, got in zip(expected, rolls(reference)):
+                torch.testing.assert_close(got, want, atol=0, rtol=0)
     finally:
         Utils.destroy_model_parallel()
 

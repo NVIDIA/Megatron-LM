@@ -5320,22 +5320,22 @@ class TestRollTensorWithCPSubgroup:
 
     @staticmethod
     def _spy_boundary_exchange(monkeypatch):
-        """Record the group of each all-gather and fail on any P2P launch.
+        """Record the group of each all-to-all and fail on any P2P launch.
 
         P2P would be the only point-to-point traffic on the CP communicator, so NCCL
         connects it lazily inside the first roll, which can hang when CP spans nodes.
         """
         seen_groups = []
-        real_all_gather = torch.distributed.all_gather_into_tensor
+        real_all_to_all = torch.distributed.all_to_all_single
 
-        def spy_all_gather(output, tensor, group=None, **kwargs):
+        def spy_all_to_all(output, tensor, *args, group=None, **kwargs):
             seen_groups.append(group)
-            return real_all_gather(output, tensor, group=group, **kwargs)
+            return real_all_to_all(output, tensor, *args, group=group, **kwargs)
 
         def no_p2p(ops):
             raise AssertionError("CP boundary exchange must not use P2P")
 
-        monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", spy_all_gather)
+        monkeypatch.setattr(torch.distributed, "all_to_all_single", spy_all_to_all)
         monkeypatch.setattr(torch.distributed, "batch_isend_irecv", no_p2p)
         return seen_groups
 
@@ -5352,7 +5352,7 @@ class TestRollTensorWithCPSubgroup:
         cp_size = cp_group.size()
         cp_rank = torch.distributed.get_rank(group=cp_group)
 
-        # Every boundary exchange must be one all-gather on the CP communicator, never
+        # Every boundary exchange must be one all-to-all on the CP communicator, never
         # P2P and never the default (WORLD) group.
         seen_groups = self._spy_boundary_exchange(monkeypatch)
 
@@ -5366,7 +5366,7 @@ class TestRollTensorWithCPSubgroup:
 
         assert torch.equal(rolled, expected_local)
         assert rolled_sum == expected_local.sum()
-        assert len(seen_groups) == 1, "CP boundary exchange must be one all-gather"
+        assert len(seen_groups) == 1, "CP boundary exchange must be one all-to-all"
         assert seen_groups[0] is cp_group
 
     @pytest.mark.parametrize("dtype", [torch.float32, torch.bool])
@@ -5405,7 +5405,7 @@ class TestRollTensorWithCPSubgroup:
 
         assert torch.equal(rolled, expected_local)
         assert rolled_sum == expected_local.sum()
-        assert len(seen_groups) == 1, "All packed documents must share one all-gather"
+        assert len(seen_groups) == 1, "All packed documents must share one all-to-all"
         assert seen_groups[0] is cp_group
 
     @pytest.mark.parametrize("sequence_parallel", [False, True])
