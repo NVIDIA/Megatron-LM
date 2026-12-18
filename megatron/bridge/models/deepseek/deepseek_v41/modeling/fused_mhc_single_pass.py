@@ -5,7 +5,10 @@
 # megatron/core/fusions/fused_mhc_single_pass.py (a pull request against the branch of
 # https://github.com/NVIDIA/Megatron-LM/pull/7224). It is kept in this package so that the port
 # adds nothing to Megatron Core. The code is unchanged apart from the paths of two imports
-# (env_flags and fused_mhc_single_pass_cute, which are in this package too).
+# (env_flags and fused_mhc_single_pass_cute, which are in this package too) and one barrier in
+# _sp_pre_bwd_fin_kernel, between the Sinkhorn iterations and their reverse pass, which
+# Megatron Core's Triton Sinkhorn backward has since
+# https://github.com/NVIDIA/Megatron-LM/pull/7704.
 # License: the Megatron-LM license (see LICENSE at the repository root).
 
 """Fast single-pass (V4.1) mHC: fewer passes over the residual and cheap launches.
@@ -703,6 +706,9 @@ if _TRITON_AVAILABLE:
             col_sum = tl.sum(m, axis=1)
             tl.store(ws_c + it * N, col_sum, mask=mask_t[:, None])
             m = m / (col_sum[:, None, :] + sk_eps)
+        # The reverse pass can read a state that another warp stored. Publish all stores of
+        # the loop above first, as Megatron Core's Triton Sinkhorn backward does.
+        tl.debug_barrier()
         grad = g3
         for it_rev in range(ITERS):
             it = ITERS - 1 - it_rev
