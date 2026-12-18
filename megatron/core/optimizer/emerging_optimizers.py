@@ -16,7 +16,6 @@ from typing import Any, Callable, Dict, Literal, Optional, get_args
 import torch
 from torch.optim.optimizer import ParamsT
 
-from megatron.core.muon_h_initialization import is_muon_parameter, validate_muon_h_radius
 from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
 from megatron.core.tensor_parallel.utils import (
     logical_frobenius_inner_product,
@@ -37,8 +36,10 @@ from .optimizer_config import (
     OptimizerConfig,
     ParamKey,
     ParamPredicate,
+    is_muon_parameter,
     muon_effective_dense_mode,
     muon_effective_expert_tp_mode,
+    validate_muon_h_radius,
 )
 
 try:
@@ -198,7 +199,7 @@ def _is_nonlinear_or_embedding(param):
 
 
 def _is_muon_excluded(param):
-    """True for parameters that should use the scalar optimizer instead of Muon."""
+    """Exclude parameters not managed by Muon from its matrix parameter groups."""
     return not is_muon_parameter(param)
 
 

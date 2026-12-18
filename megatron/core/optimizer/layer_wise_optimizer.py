@@ -36,7 +36,7 @@ from .optimizer import (
     _get_param_grad_norm_group,
     _validate_grad_norm_group,
 )
-from .optimizer_config import OptimizerConfig, validate_layer_wise_param_layout
+from .optimizer_config import OptimizerConfig, is_muon_parameter, validate_layer_wise_param_layout
 from .param_layout import (
     FullParamLayout,
     PerBufferParamLayout,
@@ -49,21 +49,8 @@ logger = logging.getLogger(__name__)
 
 
 def is_managed_by_layer_wise_optimizer(param: torch.nn.Parameter) -> bool:
-    """Whether a parameter is managed by :class:`LayerWiseDistributedOptimizer`.
-
-    Returns True for the 2D matrix-like weight parameters that Muon orthogonalizes
-    via Newton-Schulz, and False for parameters routed to Muon's scalar fallback:
-    explicit ``use_muon=False`` exclusions, embeddings, and non-matrix parameters.
-
-    This DDP-buffer ownership rule must match Muon's parameter-group routing.
-    """
-    if not getattr(param, 'use_muon', True):
-        return False
-    if not param.dim() == 2:
-        return False
-    if getattr(param, 'is_embedding_or_output_parameter', False):
-        return False
-    return True
+    """Keep layer-wise DDP buffer ownership aligned with Muon's matrix parameter groups."""
+    return is_muon_parameter(param)
 
 
 def _bucket_is_managed_by_layer_wise_optimizer(bucket) -> bool:

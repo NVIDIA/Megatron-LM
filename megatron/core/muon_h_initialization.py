@@ -2,11 +2,11 @@
 
 """Model-side initialization for MuonH and MuonHT."""
 
-import math
 from collections.abc import Iterable
 
 import torch
 
+from megatron.core.optimizer.optimizer_config import is_muon_parameter, validate_muon_h_radius
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.utils import (
     get_parameter_shard_groups,
@@ -16,28 +16,6 @@ from megatron.core.tensor_parallel.utils import (
     tp_partition_dim,
 )
 from megatron.core.utils import get_pg_rank, get_pg_size
-
-
-def validate_muon_h_radius(eps: float, radius: float | None) -> None:
-    """Validate the shared radius and tolerance before initialization or an optimizer step."""
-    if not math.isfinite(eps) or eps <= 0.0:
-        raise ValueError(f"hyperball_eps must be finite and positive, got {eps}")
-    if radius is None:
-        return
-    if not math.isfinite(radius) or radius < eps:
-        raise ValueError(
-            f"hyperball_radius must be finite and at least hyperball_eps={eps}, got {radius}"
-        )
-
-
-def is_muon_parameter(param: torch.Tensor) -> bool:
-    """Return whether a parameter is managed by Muon rather than its scalar fallback."""
-    return (
-        param.requires_grad
-        and getattr(param, "use_muon", True)
-        and not getattr(param, "is_embedding_or_output_parameter", False)
-        and param.ndim == 2
-    )
 
 
 def _initialize_fan_in_normal(param: torch.Tensor, pg_collection: ProcessGroupCollection) -> None:
