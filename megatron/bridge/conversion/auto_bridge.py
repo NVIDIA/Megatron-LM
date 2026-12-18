@@ -582,8 +582,6 @@ class AutoBridge(Generic[MegatronModelT]):
             FileNotFoundError: If run_config.yaml is not found in the Megatron path
         """
 
-        from transformers import AutoConfig
-
         from megatron.bridge.conversion.checkpoint import (
             get_hf_source_from_model_config,
             load_model_config,
@@ -626,7 +624,7 @@ class AutoBridge(Generic[MegatronModelT]):
             )
             hf_cfg = text_reference.hf_pretrained.config
         else:
-            hf_cfg = AutoConfig.from_pretrained(hf_model_id, trust_remote_code=trust_remote_code)
+            hf_cfg = safe_load_config_with_retry(hf_model_id, trust_remote_code=trust_remote_code)
         # 2. Translate Megatron config -> HF, conforming to reference config
         bridge = cls.from_hf_config(hf_cfg)
         megatron_hf_cfg_dict = bridge._model_bridge.megatron_to_hf_config(megatron_cfg)
@@ -1822,7 +1820,9 @@ class AutoBridge(Generic[MegatronModelT]):
             path,
             hf_tokenizer_path=hf_tokenizer_path,
             low_memory_save=low_memory_save,
-            hf_tokenizer_kwargs=hf_tokenizer_kwargs,
+            # Omitting False lets Transformers prompt to run code. The tokenizer
+            # may come from a separate repository with its own trust setting.
+            hf_tokenizer_kwargs={"trust_remote_code": False, **(hf_tokenizer_kwargs or {})},
         )
 
     def load_megatron_model(
