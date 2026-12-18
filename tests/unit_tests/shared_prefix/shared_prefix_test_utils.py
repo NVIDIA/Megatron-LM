@@ -583,7 +583,7 @@ class _RLModel(torch.nn.Module):
     """A model behind the call that get_logprobs makes, which is the call of Float16Module: it
     takes ``fp32_output``. The model runs under the autocast of the row."""
 
-    def __init__(self, model: torch.nn.Module, row: Row):
+    def __init__(self, model: torch.nn.Module, row: Row) -> None:
         super().__init__()
         self.module, self.config, self.autocast = model, model.config, row.mode == "autocast"
 
