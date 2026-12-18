@@ -937,8 +937,8 @@ def test_dsa_gqa_packed_padding_excluded_from_indexer_loss(sparse_loss):
         torch.testing.assert_close(pad0_dwq, ref_dwq, rtol=1e-3, atol=1e-3)
         torch.testing.assert_close(pad0_dwk, ref_dwk, rtol=1e-3, atol=1e-3)
 
-        # Also exercise the CP=1 batch builder, where cu_seqlens_q holds padded offsets for TE
-        # compatibility and logical_cu_seqlens_q carries the unpadded lengths.
+        # Also exercise the CP=1 batch builder, where cu_seqlens_q preserves the unpadded
+        # logical lengths while cu_seqlens_q_padded holds the padded physical offsets.
         from megatron.core.context_parallel import get_batches_on_this_cp_rank
 
         cu_real_b = torch.tensor(
@@ -960,9 +960,8 @@ def test_dsa_gqa_packed_padding_excluded_from_indexer_loss(sparse_loss):
             cp_group=parallel_state.get_context_parallel_group(),
         )
         builder_params = cp1_batch.get_packed_seq_params("contiguous")
-        assert torch.equal(builder_params.cu_seqlens_q, cu_pad_b[0])
+        assert torch.equal(builder_params.cu_seqlens_q, cu_real_b[0])
         assert torch.equal(builder_params.cu_seqlens_q_padded, cu_pad_b[0])
-        assert torch.equal(builder_params.logical_cu_seqlens_q, cu_real_b[0])
         with set_batch_invariant_mode(True):
             b_out, b_loss, b_dwq, b_dwk = _run_step(
                 core1, q_pad1, k_pad1, v_pad1, h_pad1, g_pad, builder_params

@@ -980,11 +980,7 @@ class DSGQACoreAttention(MegatronModule):
                 raise NotImplementedError(
                     "Packed DSA-GQA requires matching query and key/value cu_seqlens."
                 )
-            unpadded_cu_q = (
-                packed_seq_params.logical_cu_seqlens_q
-                if packed_seq_params.logical_cu_seqlens_q is not None
-                else packed_seq_params.cu_seqlens_q
-            )
+            unpadded_cu_q = packed_seq_params.cu_seqlens_q
             if unpadded_cu_q is not None and unpadded_cu_q is not cu_seqlens_q:
                 unpadded_list = unpadded_cu_q.tolist()
                 if len(unpadded_list) != len(cu_list):
