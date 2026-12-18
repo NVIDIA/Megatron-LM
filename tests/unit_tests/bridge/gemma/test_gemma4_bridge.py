@@ -1106,7 +1106,7 @@ def test_gemma4_global_lora_export_and_merge(layout, layer_types):
         registry, "decoder.layers.1.self_attention.linear_qkv", None, ".weight"
     )
     assert set(exported_names) == set(expected)
-    # Released checkpoints can store dormant K/V. Their actual HF keys take precedence.
+    # A saved dormant weight belongs in the merged base, but receives no adapter.
     bridge.hf_pretrained = SimpleNamespace(state=dict.fromkeys(names.values()))
     assert set(
         bridge._get_base_hf_param_names_for_adapter(
@@ -1141,6 +1141,7 @@ def test_gemma4_canonical_lora_tasks_only_include_active_projections(
 ):
     from types import SimpleNamespace
 
+    from megatron.bridge.conversion.param_mapping import QKVMapping
     from megatron.core import parallel_state
 
     bridge = Gemma4Bridge()
@@ -1158,6 +1159,11 @@ def test_gemma4_canonical_lora_tasks_only_include_active_projections(
     ]
     monkeypatch.setattr(bridge, "_megatron_global_adapters_info_all_pp_ranks", lambda _: discovered)
     monkeypatch.setattr(parallel_state, "get_pipeline_model_parallel_rank", lambda: 1)
+    # Simulate the geometry broadcast from the owning pipeline rank.
+    monkeypatch.setattr(
+        QKVMapping, "broadcast_layer_config",
+        lambda self, module, key: SimpleNamespace(attention_output_gate=False),
+    )
     # Both standalone export and merged export consume these tasks. A dormant base
     # weight can therefore be kept on merged export without applying a canonical delta.
     tasks = bridge.build_adapter_conversion_tasks([])

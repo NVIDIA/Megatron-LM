@@ -28,7 +28,7 @@ The Megatron model is a ``HybridModel`` with two hybrid layers per Beam layer ``
 attention at ``decoder.layers.{2i}`` and the dense MLP or MoE at ``decoder.layers.{2i+1}``.
 """
 
-from typing import Any, Collection, Iterable, Mapping
+from typing import Any, Collection, Mapping
 
 import torch
 
