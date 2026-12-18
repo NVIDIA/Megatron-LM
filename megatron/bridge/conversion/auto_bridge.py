@@ -2291,6 +2291,10 @@ class AutoBridge(Generic[MegatronModelT]):
             if peft.experts_shared_outer_loras
             else torch.float32
         )
+        # Layer-specific adapters may have been saved under separate per-layer keys.
+        config.transformer.hetereogenous_dist_checkpoint = (
+            saved_model.transformer.hetereogenous_dist_checkpoint
+        )
         config.transformer.params_dtype = dtype
         config.transformer.pipeline_dtype = dtype
         config.transformer.use_cpu_initialization = True

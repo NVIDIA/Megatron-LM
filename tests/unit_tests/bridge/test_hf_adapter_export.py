@@ -101,6 +101,7 @@ def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config):
         base.save_pretrained(tmp_path / "base")
         bridge = AutoBridge.from_hf_pretrained(tmp_path / "base")
         config = bridge.get_model_config()
+        config.transformer.hetereogenous_dist_checkpoint = True
         config.peft = LoRAConfig(
             dim=4, alpha=8, target_modules=["decoder.layers.0.self_attention.linear_proj"]
         )
