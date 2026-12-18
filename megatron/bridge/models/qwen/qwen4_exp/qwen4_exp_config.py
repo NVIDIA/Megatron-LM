@@ -127,10 +127,12 @@ class Qwen4ExpModelConfig(ModelConfigOverrideMixin, HybridModelConfig, ModelConf
             if self.linear_cp_mode != "headwise" or "contiguous" in (
                 self.attention_cp_layout,
                 self.linear_attention_cp_layout,
+                # PLE runs on the residual stream, in the boundary layout.
+                self.global_cp_layout,
             ):
                 raise NotImplementedError(
                     "Qwen4-Exp context parallelism currently requires linear_cp_mode='headwise' "
-                    "and zigzag attention layouts."
+                    "and zigzag attention and global layouts."
                 )
         if self.virtual_pipeline_model_parallel_size is not None:
             raise NotImplementedError("Qwen4-Exp virtual pipeline stages are not supported.")

@@ -297,6 +297,9 @@ class TestQwen4ExpModelConfig:
         text_config(context_parallel_size=2).finalize()
         with pytest.raises(NotImplementedError, match="tensor_model_parallel_size=1"):
             text_config(context_parallel_size=2, tensor_model_parallel_size=2).finalize()
+        # The per-layer embedding reads the boundary layout and maps zigzag rows only.
+        with pytest.raises(NotImplementedError, match="zigzag attention and global layouts"):
+            text_config(context_parallel_size=2, global_cp_layout="contiguous").finalize()
         config = Qwen4ExpBridge().hf_config_to_model_config(vl_config)
         config.context_parallel_size = 2
         with pytest.raises(NotImplementedError, match="vision-language"):
