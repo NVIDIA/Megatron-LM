@@ -748,6 +748,11 @@ class TransformerConfig(ModelParallelConfig):
     gdn_pre_gated_delta_rule_fusion: bool = False
     """Whether to use streamed Triton pre-GDR preprocessing for GDN-family attention."""
 
+    kda_pre_gdr_memory_efficient: bool = False
+    """Discard fused KDA preprocessing outputs and rebuild them before backward.
+    Requires gdn_pre_gated_delta_rule_fusion. Whole-block recomputation takes precedence.
+    """
+
     gdn_conv_pad_alignment: Optional[int] = None
     """When set, pad packed GDN causal-conv inputs to this token alignment.
     This is only valid without chunkwise CP: padding a chunk-local causal-conv input changes
@@ -3549,6 +3554,13 @@ class TransformerConfig(ModelParallelConfig):
                             "build or set dsa_kernel_backend='none'."
                         )
 
+        if self.kda_pre_gdr_memory_efficient and (
+            self.experimental_attention_variant != "kda" or not self.gdn_pre_gated_delta_rule_fusion
+        ):
+            raise ValueError(
+                "kda_pre_gdr_memory_efficient requires experimental_attention_variant='kda' "
+                "and gdn_pre_gated_delta_rule_fusion=True."
+            )
         if self.gdn_pre_gated_delta_rule_fusion and self.experimental_attention_variant not in (
             "gdn",
             "kda",

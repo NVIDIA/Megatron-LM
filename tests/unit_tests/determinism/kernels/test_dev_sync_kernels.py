@@ -689,3 +689,44 @@ def test_balanced_route_metadata_replays(rank, monkeypatch):
     assert_replays_bit_exact(
         build, (boundaries,), backward=False, contention=True, what="balanced route metadata"
     )
+
+
+def test_kda_pre_gdr_checkpoint_replays_inputs():
+    """Verify that the tensors FLA reads in backward match its forward inputs bit for bit."""
+    from dataclasses import replace
+
+    from megatron.core.fusions import fused_pre_kda
+    from megatron.core.ssm.gated_delta_net import kda
+    from tests.unit_tests.ssm.gated_delta_net.test_kda import _build_kda, _make_config
+    from tests.unit_tests.test_utilities import Utils
+
+    if kda.chunk_kda is None or fused_pre_kda.causal_conv1d_bwd_function is None:
+        pytest.skip("needs KDA and causal-conv1d")
+    Utils.initialize_model_parallel()
+    try:
+        seeded()
+        from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+
+        model_parallel_cuda_manual_seed(123)
+        config = replace(
+            _make_config(f_lora_rank=16),
+            gdn_pre_gated_delta_rule_fusion=True,
+            kda_pre_gdr_memory_efficient=True,
+        )
+        module = _build_kda(config)
+        states = torch.randn(128, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16)
+        outputs = []
+        forward = fused_pre_kda._triton_pre_kda_forward
+
+        def capture(*args, **kwargs):
+            result = forward(*args, **kwargs)
+            outputs.append(tuple(t.detach().clone() for t in result[:6]))
+            return result
+
+        with patch.object(fused_pre_kda, "_triton_pre_kda_forward", capture):
+            module(states.requires_grad_(), None)[0].float().sum().backward()
+        assert len(outputs) == 2
+        for initial, restored in zip(*outputs):
+            assert torch.equal(initial.view(torch.uint8), restored.view(torch.uint8))
+    finally:
+        Utils.destroy_model_parallel()
