@@ -33,8 +33,8 @@ forward step, which reads its own batch on every rank.
 Launch a recipe from the repository root with MLM's recipe runner:
 
     MODULE=megatron.bridge.models.nemotron.nemotron_omni.recipes.h100.nemotron_omni
-    python -m torch.distributed.run --nproc-per-node=4 examples/bridge/recipes/run_recipe.py \\
-        --recipe $MODULE:nemotron_omni_cord_v2_sft_4gpu_h100_bf16_config \\
+    python -m torch.distributed.run --nproc-per-node=8 examples/bridge/recipes/run_recipe.py \\
+        --recipe $MODULE:nemotron_omni_cord_v2_sft_8gpu_h100_bf16_config \\
         checkpoint.pretrained_checkpoint=<Megatron checkpoint of the model>
 
 Bridge launches every recipe with NCCL_GRAPH_REGISTER=0, NCCL_NVLS_ENABLE=0,
@@ -74,6 +74,11 @@ def nemotron_omni_cord_v2_sft_4gpu_h100_bf16_config() -> PretrainConfigContainer
 
     TP4 with sequence parallelism, no expert parallelism, MBS 1, GBS 64, sequence length 4096,
     LR 6e-6 over 2000 iterations. FP32 gradients and Adam state.
+
+    As in Bridge, the full model doesn't fit this recipe on H100: with no data parallelism to
+    shard them, its FP32 gradients, main parameters and Adam state take about 140 GB per GPU
+    before activations. On H100 it needs a reduced model, such as a cut to the checkpoint's
+    first layers. Train the full model with the 8-GPU recipe.
     """
     cfg = _sft_common()
     cfg.model = AutoBridge.from_hf_pretrained(
