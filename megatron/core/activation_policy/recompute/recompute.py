@@ -18,7 +18,7 @@ from megatron.core.utils import make_viewless_tensor
 def _checkpoint_rope(
     pos_emb: Tensor | tuple[Tensor | None, Tensor | None] | None,
 ) -> tuple[Tensor | None, Tensor | None]:
-    """Pack RoPE into local and global slots, leaving the local slot empty for single RoPE."""
+    """Store a single RoPE embedding in the global slot, or split a local/global pair."""
     if not isinstance(pos_emb, (tuple, list)):
         return None, pos_emb
     if len(pos_emb) != 2:
@@ -27,7 +27,7 @@ def _checkpoint_rope(
 
 
 def _pack_checkpoint_inputs(inputs: AuxInputs) -> tuple[AuxInputs, tuple[Tensor | None, ...]]:
-    """Separate replay metadata from tensors saved by the checkpoint."""
+    """Separate the tensors saved for backward from the metadata kept in the replay closure."""
     metadata = replace(
         inputs,
         attention_mask=None,
@@ -88,9 +88,8 @@ def checkpointed_forward(
     TransformerBlock passes flat arguments and threads cross-attention context through
     the layers. HybridStack supplies aux_inputs for its forward_interface calls.
 
-    With ``extract_layer_indices``, also return intermediate states at the requested
-    global layer indices. Uniform recomputation exposes only the last layer in each
-    chunk. ``layer_offset`` is the first global index on this stage.
+    ``extract_layer_indices`` uses global indices starting at ``layer_offset`` on this
+    stage. Uniform recomputation exposes only chunk-end states.
     """
     metadata = None
     quant_context = None

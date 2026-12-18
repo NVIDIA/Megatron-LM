@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 @experimental_api
 @dataclass(frozen=True, kw_only=True, eq=False)
 class RotaryInputs:
-    """Rotary position embeddings and their inference cache representations."""
+    """Rotary embeddings or cached sine and cosine values for inference."""
 
     pos_emb: Tensor | tuple[Tensor | None, Tensor | None] | None = None
     cos: Tensor | None = None
@@ -37,7 +37,7 @@ class RotaryInputs:
 @experimental_api
 @dataclass(frozen=True, kw_only=True, eq=False)
 class CPLayoutInputs:
-    """Per-layout inputs and plan for context-parallel execution."""
+    """Keep masks and packed sequence metadata aligned with each context-parallel layout."""
 
     plan: THDCPLayoutPlan | None = None
     padding_mask_by_layout: dict[CPLayout, Tensor | None] | None = None
@@ -47,7 +47,7 @@ class CPLayoutInputs:
 @experimental_api
 @dataclass(frozen=True, kw_only=True, eq=False)
 class RecomputeInputs:
-    """Residual-stream replay plan and the current layer's recompute state."""
+    """Carry HybridStack's replay plan or the recompute state selected for one layer."""
 
     residual_stream_context: ResidualStreamRecomputeContext | None = None
     mhc_manager: CheckpointWithoutOutputManager | None = None
@@ -57,7 +57,16 @@ class RecomputeInputs:
 @experimental_api
 @dataclass(frozen=True, kw_only=True, eq=False)
 class AuxInputs:
-    """Carry shared inputs through models and blocks to the layer cores that use them."""
+    """Carry shared inputs alongside hidden states through models, blocks, and helpers.
+
+    Different layer cores need different inputs. For example, attention uses rotary
+    embeddings while a hash router needs token IDs. Passing one bundle keeps intermediate
+    call signatures stable when a layer core needs a new input.
+
+    Pass the same frozen bundle through to the consumer. Each layer core's
+    ``forward_interface`` selects the fields its ``forward`` needs. Use ``dataclasses.replace``
+    for changes local to one call, such as a chunk's padding mask.
+    """
 
     attention_mask: Tensor | None = None
     inference_context: BaseInferenceContext | None = None
@@ -81,10 +90,19 @@ class AuxInputs:
 @experimental_api
 @dataclass(frozen=True)
 class LayerAuxOutputs:
-    """Deferred bias or the decoder residual streams used for multi-token prediction."""
+    """Carry optional outputs alongside the hidden states returned by ``forward_interface``.
 
-    # Layer cores can defer bias addition to the caller. Complete residual layers
-    # apply any bias themselves and leave this field unset.
+    This keeps the return signature the same across layer cores and complete residual
+    layers. Callers can unpack the pair and read only the fields they need.
+
+    A layer core can return ``bias`` for the caller to fuse with dropout and residual
+    addition. Complete residual layers apply any bias themselves and leave it unset.
+
+    With mHC and multi-token prediction enabled, HybridStack returns the contracted
+    hidden states as its main output and the original residual streams in
+    ``mhc_multistream`` for the prediction layers.
+    """
+
     bias: Tensor | None = None
     mhc_multistream: Tensor | None = None
 
@@ -95,19 +113,23 @@ register_dataclass(RecomputeInputs)
 register_dataclass(AuxInputs)
 register_dataclass(LayerAuxOutputs)
 
-# Partial MoE graph capture returns the ordered tensors needed to resume execution.
+# Partial MoE capture returns intermediate tensors in replay order.
 LayerOutput = tuple[Tensor | list[Tensor], LayerAuxOutputs]
 
 
 @experimental_api
 @runtime_checkable
 class LayerInterface(Protocol):
-    """Common entry point for interchangeable layer cores and complete residual layers."""
+    """Common entry point for interchangeable layer cores and complete residual layers.
+
+    For example, an MTP depth uses this interface to run either a TransformerLayer
+    or a HybridStack. Helpers that only pass AuxInputs along can keep their own signatures.
+    """
 
     def forward_interface(
         self: Callable[[Tensor, AuxInputs], LayerOutput],
         hidden_states: Tensor,
         aux_inputs: AuxInputs,
     ) -> LayerOutput:
-        """Preserve module hooks when forward already follows the layer interface."""
+        """Use the module's hooks when ``forward`` already matches this interface."""
         return self(hidden_states, aux_inputs)

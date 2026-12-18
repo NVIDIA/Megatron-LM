@@ -783,7 +783,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer, LayerInterface):
         return hidden_states, probs, residual
 
     def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
-        """Pass routing inputs to MoE and preserve partial graph outputs for replay."""
+        """Preserve the full list of intermediates needed to replay a partial MoE graph."""
         result = self(
             hidden_states,
             padding_mask=aux_inputs.padding_mask,

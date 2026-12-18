@@ -946,7 +946,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         )
 
     def core_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs):
-        """Run the split attention stage through its native entry point."""
+        """Return attention intermediates and residual state for the shortcut to resume."""
         # Transitional glue for shortcuts. TransformerLayer still owns the normalization
         # and residual state that must survive across the two attention stages.
         return self.forward_pre_attn_and_core_attn(
@@ -1356,7 +1356,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             return output, context
 
     def forward_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
-        """Run the complete residual layer through its normal module call."""
+        """Leave bias unset because TransformerLayer applies it during the residual update."""
         # Transitional glue until HybridStack calls layer cores directly. Keep named inputs
         # for TransformerLayer hooks and graph replay, then expose the completed residual.
         output = self(
@@ -1738,7 +1738,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         router_input=None,
         shared_expert_input=None,
     ):
-        """Pack inputs for one MLP call, including a checkpoint replay or sequence chunk."""
+        """Build AuxInputs for the current MLP call, chunk, or checkpoint replay."""
         # Transitional glue while TransformerLayer passes flat tensors through checkpointing
         # and chunking. Give the layer core this call's mask and router indices via AuxInputs.
         return call_layer_for_bda(

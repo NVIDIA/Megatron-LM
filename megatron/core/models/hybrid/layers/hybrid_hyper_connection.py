@@ -206,7 +206,7 @@ class HyperConnectionHybridLayer(
         return output_with_bias, None, layer.hidden_dropout, layer.config.bias_dropout_fusion
 
     def forward_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
-        """Map HybridStack inputs to the named arguments shared by mHC forward and TE replay."""
+        """Map HybridStack inputs to the arguments shared by mHC forward and TE replay."""
         # Transitional glue until mHC calls layer cores directly. The wrapper must currently
         # decide whether to forward token IDs before entering the captured layer.
         if aux_inputs.recompute.residual_stream_context is not None:

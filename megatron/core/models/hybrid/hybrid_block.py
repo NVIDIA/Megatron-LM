@@ -615,7 +615,7 @@ class HybridStack(MegatronModule, LayerInterface):
     def _get_inner_quant_context(
         self, config: TransformerConfig, layer_number: int
     ) -> AbstractContextManager:
-        """Select the physical layer's quantization context under HybridStack's precision policy."""
+        """Apply HybridStack's precision policy to the physical layer."""
         if self.config.fp8 and self.config.fp8_recipe != Fp8Recipe.delayed:
             return get_fp8_context(config, layer_number)
         if self.config.fp4 is not None:
@@ -630,7 +630,7 @@ class HybridStack(MegatronModule, LayerInterface):
         *,
         is_shortcut: bool,
     ) -> AuxInputs:
-        """Reuse HybridStack inputs unless this layer needs local metadata or replay state."""
+        """Reuse HybridStack inputs unless a layer needs its own metadata or replay state."""
         metadata = inputs.packed_sequence_cp_metadata
         if physical_idx not in self._chunkwise_cp_layers:
             metadata = None
@@ -693,7 +693,7 @@ class HybridStack(MegatronModule, LayerInterface):
     def forward_interface(
         self, hidden_states: Tensor | WrappedTensor | None, aux_inputs: AuxInputs
     ) -> LayerOutput:
-        """Run HybridStack and expose any residual streams needed by MTP in LayerAuxOutputs."""
+        """Expose the decoder's mHC streams to MTP without changing the main output."""
         # Transitional glue until HybridStack.forward accepts AuxInputs. Existing callers
         # use named arguments and MTP needs the optional residual streams in LayerAuxOutputs.
         output = self(

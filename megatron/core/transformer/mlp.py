@@ -297,7 +297,7 @@ class MLP(MegatronModule, LayerInterface):
         )
 
     def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
-        """Run the dense MLP on hidden states alone and expose any deferred output bias."""
+        """Run the dense MLP without auxiliary inputs."""
         output, bias = self(hidden_states)
         return output, LayerAuxOutputs(bias=bias)
 

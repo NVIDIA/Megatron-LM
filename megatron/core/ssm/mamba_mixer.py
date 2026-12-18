@@ -821,7 +821,7 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
         return self._out_proj(y, self._use_batch_first_ssm(inference_mode=False))
 
     def _call_with_aux_inputs(self, forward, hidden_states: torch.Tensor, aux_inputs: AuxInputs):
-        """Select the mixer inputs shared by full and split execution."""
+        """Pass inference state and packed sequence boundaries to the Mamba mixer."""
         return forward(
             hidden_states,
             inference_context=aux_inputs.inference_context,

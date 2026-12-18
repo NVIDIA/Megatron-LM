@@ -247,7 +247,7 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
         return ssm_output, state
 
     def _call_with_aux_inputs(self, forward, hidden_states: Tensor, aux_inputs: AuxInputs):
-        """Select the Mamba layer inputs shared by full and split execution."""
+        """Pass the layer's residual replay context along with the mixer inputs."""
         # Transitional glue until HybridStack and shortcuts call the mixer directly.
         # Both MambaLayer entry points still take the replay context as a named argument.
         return forward(
@@ -339,7 +339,7 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
         return None
 
     def forward_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
-        """Run the complete residual layer through its native entry point."""
+        """Return the hidden states after MambaLayer applies the mixer bias and residual."""
         # Transitional glue for MambaLayer's graph return format. HybridStack needs
         # only the activation because MambaLayer already applied the bias and residual.
         output = self._call_with_aux_inputs(self, hidden_states, aux_inputs)
