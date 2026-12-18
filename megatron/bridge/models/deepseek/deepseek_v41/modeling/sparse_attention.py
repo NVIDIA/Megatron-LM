@@ -330,8 +330,14 @@ class V41Indexer(nn.Module):
                     return selected, None
                 # The other ranks of a context-parallel group may hold positions. Every rank
                 # returns its share of the index keys' gradient, so this rank's (zero) loss
-                # must depend on them too.
-                scores = state.index_keys.new_zeros(x.size(0), seq_len, 0) + state.index_keys.sum()
+                # must depend on them too. It must also depend on the indexer's two projections:
+                # overlapped gradient reduction waits for a gradient of every trainable weight.
+                anchor = (
+                    state.index_keys.sum()
+                    + project(self.linear_wq_b, query_latent.detach()).sum()
+                    + self.linear_weights_proj(x.detach()).sum()
+                )
+                scores = state.index_keys.new_zeros(x.size(0), seq_len, 0) + anchor
                 return selected, IndexerSupervision(scores, selected.bool())
             query = project(self.linear_wq_b, query_latent.detach())
             query = ops.rotate_tail_(query, freqs, self.rope_dim, heads=self.n_heads)

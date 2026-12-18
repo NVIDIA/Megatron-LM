@@ -262,6 +262,29 @@ def test_indexer_loss_trains_the_indexer_and_nothing_else(sparse):
     assert trained.last_state.indexer_loss is None
 
 
+def test_indexer_loss_reaches_every_indexer_weight_without_compressed_positions():
+    """One-token documents give the layers that compress 2:1 nothing to select from.
+
+    Their loss is zero, but every weight of their indexers still gets a gradient: Megatron's
+    overlapped gradient reduction waits for one from every trainable parameter.
+    """
+    torch.manual_seed(7)
+    config = _config()
+    config.dsa_indexer_loss_coeff = 0.5
+    constants = reference.engram_constants(config, torch.randint(0, VOCAB // 2, (VOCAB,)))
+    sd = reference.released_state(config, VOCAB, constants, dense_ffn_width=64)
+    trained = _LocalStack(config, constants, sd)
+
+    trained(torch.randint(0, VOCAB, (2, 1)))
+    trained.last_state.indexer_loss.backward()
+    for name, parameter in trained.named_parameters():
+        if ".indexer." in name:
+            assert parameter.grad is not None, name
+            # Block 1 compresses 2:1 and owns its index keys.
+            if name.startswith("attention.1."):
+                assert not bool(parameter.grad.any()), name
+
+
 # Packed microbatches as (document boundaries, ends of the real tokens, positions).
 _PACKED = {
     # Documents of 11, 6 and 17 positions, the last two ending in a padded position, then 2
