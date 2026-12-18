@@ -53,6 +53,7 @@ from megatron.core.ssm.utils import _validate_dynamic_cp_head_geometry
 from megatron.core.tensor_parallel import get_cuda_rng_tracker
 from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
 from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.attention import _GatherRows
 from megatron.core.transformer.module import (
     MegatronModule,
     TwoStageAttentionLayer,
@@ -1867,14 +1868,17 @@ def _shared_prefix_states(
     householders = key.shape[1] // query.shape[1]
 
     def of_heads(tensor: torch.Tensor) -> torch.Tensor:
-        """The rows of the head tokens in a tensor with `householders` rows per token."""
-        return tensor.unflatten(1, (-1, householders))[:, forks.head_rows].flatten(1, 2)
+        """The rows of the head tokens in a tensor with 1 or `householders` rows per token."""
+        # Heads of several lengths on one independent segment hold the same rows. `_GatherRows`
+        # adds the gradients of such a row in fp32 and rounds once.
+        rows = tensor.squeeze(0).unflatten(0, (query.shape[1], -1))
+        return _GatherRows.apply(rows, forks.head_rows).flatten(0, 1)[None]
 
     _, states = kernel(
-        q=query[:, forks.head_rows],
+        q=of_heads(query),
         k=of_heads(key),
         v=of_heads(value),
-        g=g[:, forks.head_rows],
+        g=of_heads(g),
         beta=of_heads(beta),
         num_householder=householders,
         initial_state=None,

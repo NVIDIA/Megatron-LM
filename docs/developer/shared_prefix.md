@@ -137,6 +137,10 @@ for every THD pack.
 In the backward of attention, a head row gets one key gradient and one value gradient from
 every segment that reads it. Attention sums them in fp32 and casts the sum once to the dtype of
 the keys and values. A sum that runs in bf16 drops its small terms: 512 terms of 1 give 256.
+For the state at the end of a head, `_shared_prefix_scan` and `_shared_prefix_states` read a
+head row once for every fork whose head holds it. An independent segment has several forks
+when its dependent segments continue it at several head lengths. Both functions sum the
+gradients of these reads in fp32 too.
 
 ## What is refused
 
