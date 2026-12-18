@@ -6,6 +6,7 @@ The expected logits come from ``deepseek_v41_reference``, a port of DeepSeek's r
 pass, so these tests also cover Megatron Core's MoE layer under the DeepSeek-V4.1 settings.
 """
 
+import contextlib
 import json
 from types import SimpleNamespace
 
@@ -13,6 +14,7 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
+from megatron.bridge.conversion.model_bridge import suppress_hf_passthrough
 from megatron.bridge.models import AutoBridge
 from megatron.bridge.models.deepseek.deepseek_v41.deepseek_v41_bridge import (
     ENGRAM_TOKEN_MAP_FILENAME,
@@ -353,13 +355,16 @@ class TestDeepSeekV41ToyConversion:
         Utils.destroy_model_parallel()
 
     @staticmethod
-    def _import(directory):
+    def _import(directory, **settings):
+        """Import the toy checkpoint into an FP32 model built with the given config settings."""
         bridge = AutoBridge.from_hf_pretrained(directory / "checkpoint")
         config = bridge.get_model_config()
         config.params_dtype = torch.float32
         config.bf16 = config.fp16 = False
         config.pipeline_dtype = config.autocast_dtype = torch.float32
         config.gradient_accumulation_fusion = False
+        for name, value in settings.items():
+            setattr(config, name, value)
         models = bridge.get_model(config, wrap_with_ddp=False, mixed_precision_wrapper=None)
         return bridge, models
 
@@ -484,7 +489,7 @@ class TestDeepSeekV41ToyConversion:
         assert all(table.weight.requires_grad != frozen for table in tables)
 
         if rank == 0:
-            # Sharded experts and tables (trained ones collected from the group) export whole.
+            # Sharded experts and tables are collected from the group and export whole.
             assert set(exported) == set(source)
             for name, tensor in exported.items():
                 torch.testing.assert_close(tensor, source[name], rtol=0, atol=0, msg=name)
@@ -1071,19 +1076,23 @@ class TestDeepSeekV41ToyConversion:
                 tensor.contiguous().view(torch.uint8), source[name].contiguous().view(torch.uint8)
             ), name
 
-    @pytest.mark.parametrize("weight_dtype", ["megatron", torch.float32])
+    @pytest.mark.parametrize(
+        ("weight_dtype", "frozen"),
+        [("megatron", False), (torch.float32, True)],
+        ids=["megatron-trained", "fp32-frozen"],
+    )
     def test_plain_exports_leave_the_engram_tables_unencoded(
-        self, tmp_path_dist_ckpt, weight_dtype
+        self, tmp_path_dist_ckpt, weight_dtype, frozen
     ):
-        """Only a "source" export restores the released encoding of a trained table."""
+        """Only a "source" export restores the released encoding of a table, trained or frozen."""
         with TempNamedDir(tmp_path_dist_ckpt / "deepseek_v41_plain_export") as directory:
             if torch.distributed.get_rank() == 0:
                 _toy_checkpoint(directory, quantized=True)
             torch.distributed.barrier()
             bridge = AutoBridge.from_hf_pretrained(directory / "checkpoint")
-            models = bridge.get_model(
-                bridge.get_model_config(), wrap_with_ddp=False, mixed_precision_wrapper=None
-            )
+            config = bridge.get_model_config()
+            config.engram_freeze_tables = frozen
+            models = bridge.get_model(config, wrap_with_ddp=False, mixed_precision_wrapper=None)
             exported = dict(
                 bridge.export_hf_weights(
                     models, cpu=True, show_progress=False, weight_dtype=weight_dtype
@@ -1093,6 +1102,8 @@ class TestDeepSeekV41ToyConversion:
         expected = torch.float32 if weight_dtype is torch.float32 else torch.bfloat16
         for name in ("layers.1.engram.embed.weight", "layers.3.engram.embed.weight"):
             assert exported[name].dtype == expected, name
+            # A plain export holds no scale tensors, and a strict save accepts none.
+            assert name.replace(".weight", ".scale") not in exported, name
 
     @pytest.mark.launch_on_gb200
     def test_fp8_parameters_export_as_they_were_quantized(self, tmp_path_dist_ckpt):
@@ -1121,22 +1132,78 @@ class TestDeepSeekV41ToyConversion:
             rounded += difference > 1e-3 * source[name].float().norm()
         assert rounded > 50
 
-    def test_frozen_engram_tables_export_the_source_tensor(self, tmp_path_dist_ckpt):
+    def test_frozen_engram_tables_export_from_the_model(self, tmp_path_dist_ckpt):
+        """A frozen table is exported like a trained one: from the model, not from the source."""
         with TempNamedDir(tmp_path_dist_ckpt / "deepseek_v41_frozen_engram") as directory:
             if torch.distributed.get_rank() == 0:
                 _toy_checkpoint(directory)
             torch.distributed.barrier()
             source = load_file(directory / "checkpoint" / "model.safetensors")
-            bridge = AutoBridge.from_hf_pretrained(directory / "checkpoint")
-            config = bridge.get_model_config()
-            config.engram_freeze_tables = True
-            models = bridge.get_model(config, wrap_with_ddp=False, mixed_precision_wrapper=None)
-            for layer in models[0].decoder.layers:
-                if getattr(layer, "engram", None) is not None:
-                    assert not any(
-                        table.weight.requires_grad for table in layer.engram.embedding.tables
-                    )
+            bridge, models = self._import(directory, engram_freeze_tables=True)
+            tables = [
+                table
+                for layer in models[0].decoder.layers
+                if getattr(layer, "engram", None) is not None
+                for table in layer.engram.embedding.tables
+            ]
+            assert not any(table.weight.requires_grad for table in tables)
+            # The first table of the first Engram holds the first rows of its released tensor.
+            with torch.no_grad():
+                tables[0].weight.add_(1.0)
             exported = dict(bridge.export_hf_weights(models, cpu=True, show_progress=False))
 
-        for name in ("layers.1.engram.embed.weight", "layers.3.engram.embed.weight"):
-            torch.testing.assert_close(exported[name], source[name], rtol=0, atol=0, msg=name)
+        edited = source["layers.1.engram.embed.weight"].clone()
+        edited[: tables[0].weight.size(0)] += 1.0
+        torch.testing.assert_close(exported["layers.1.engram.embed.weight"], edited, rtol=0, atol=0)
+        untouched = "layers.3.engram.embed.weight"
+        torch.testing.assert_close(exported[untouched], source[untouched], rtol=0, atol=0)
+
+    @pytest.mark.parametrize("vpp_size", [None, 2], ids=["pp2", "pp2-vpp2"])
+    def test_engram_tables_export_across_pipeline_stages(self, tmp_path_dist_ckpt, vpp_size):
+        """A table reaches the saving rank from the stage and expert-parallel ranks that hold it.
+
+        The other ranks only drain the export, as a save has them do, and keep no table.
+        """
+        world_size, rank = torch.distributed.get_world_size(), torch.distributed.get_rank()
+        if world_size % 4:
+            pytest.skip(f"needs a world size that is a multiple of 4, got {world_size}")
+        Utils.initialize_model_parallel(
+            1, 2, virtual_pipeline_model_parallel_size=vpp_size, expert_model_parallel_size=2
+        )
+        model_parallel_cuda_manual_seed(123)
+        name = f"deepseek_v41_engram_pp2_{vpp_size}"
+        with TempNamedDir(tmp_path_dist_ckpt / name) as directory:
+            if rank == 0:
+                _toy_checkpoint(directory)
+            torch.distributed.barrier()
+            source = load_file(directory / "checkpoint" / "model.safetensors")
+            bridge, models = self._import(
+                directory,
+                pipeline_model_parallel_size=2,
+                virtual_pipeline_model_parallel_size=vpp_size,
+                expert_model_parallel_size=2,
+            )
+            with contextlib.nullcontext() if rank == 0 else suppress_hf_passthrough():
+                exported = dict(bridge.export_hf_weights(models, cpu=True, show_progress=False))
+            staged = dict(
+                bridge.export_hf_weights(
+                    models, cpu=True, show_progress=False, current_pp_stage_only=True
+                )
+            )
+
+        if rank == 0:
+            assert set(exported) == set(source)
+            for name, tensor in exported.items():
+                torch.testing.assert_close(tensor, source[name], rtol=0, atol=0, msg=name)
+        else:
+            assert not any(map(checkpoint_names.is_engram_table, exported))
+        # A stage-local export names a table after its block, not its place on the rank.
+        held = {
+            f"layers.{(layer.layer_number - 1) // 2}.engram.embed.weight"
+            for model in models
+            for layer in model.decoder.layers
+            if getattr(layer, "engram", None) is not None
+        }
+        assert set(filter(checkpoint_names.is_engram_table, staged)) == held
+        for name in held:
+            torch.testing.assert_close(staged[name], source[name], rtol=0, atol=0, msg=name)

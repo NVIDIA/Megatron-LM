@@ -68,20 +68,30 @@ def table_row_range(global_rows: int, rank: int, world_size: int) -> tuple[int, 
 
 
 class V41EngramTable(nn.Module):
-    """This rank's rows of one hash table."""
+    """This rank's rows of one hash table.
+
+    Args:
+        global_num_embeddings: Rows of the whole table.
+        embedding_dim: Width of a row.
+        ep_group: Expert-parallel group that shards the rows; None keeps the whole table.
+        device: Device of the rows.
+    """
 
     def __init__(
         self,
         global_num_embeddings: int,
         embedding_dim: int,
-        ep_rank: int,
-        ep_size: int,
+        ep_group: Any,
         device: torch.device | None,
     ) -> None:
         super().__init__()
         self.global_num_embeddings = global_num_embeddings
-        self.ep_rank, self.ep_size = ep_rank, ep_size
-        self.row_start, self.row_end = table_row_range(global_num_embeddings, ep_rank, ep_size)
+        self.ep_group = ep_group
+        self.ep_rank = dist.get_rank(ep_group) if ep_group is not None else 0
+        self.ep_size = dist.get_world_size(ep_group) if ep_group is not None else 1
+        self.row_start, self.row_end = table_row_range(
+            global_num_embeddings, self.ep_rank, self.ep_size
+        )
         self.weight = nn.Parameter(
             torch.empty(self.row_end - self.row_start, embedding_dim, device=device)
         )
@@ -94,6 +104,32 @@ class V41EngramTable(nn.Module):
         of the rows there.
         """
         return self.weight
+
+    @torch.no_grad()
+    def whole_table(self, keep: bool = True) -> Tensor | None:
+        """All rows of the table, collected from the expert-parallel group.
+
+        Every member of the group must call this, in the same order as its other collectives.
+
+        Args:
+            keep: Whether this rank wants the result; a rank that only serves its rows passes
+                False and gets None.
+        """
+        if self.ep_size == 1:
+            return self.weight.detach() if keep else None
+        # Shards differ by at most one row; pad them to a common size for the collective.
+        rows = -(-self.global_num_embeddings // self.ep_size)
+        padded = self.weight.new_zeros(rows, self.weight.size(1))
+        padded[: self.weight.size(0)] = self.weight
+        gathered = self.weight.new_empty(self.ep_size * rows, self.weight.size(1))
+        dist.all_gather_into_tensor(gathered, padded, group=self.ep_group)
+        if not keep:
+            return None
+        shards = []
+        for rank in range(self.ep_size):
+            start, end = table_row_range(self.global_num_embeddings, rank, self.ep_size)
+            shards.append(gathered[rank * rows : rank * rows + end - start])
+        return torch.cat(shards)
 
 
 class _RowExchange(torch.autograd.Function):
@@ -201,8 +237,7 @@ class V41EngramEmbedding(nn.Module):
                 "The fixed-size Engram exchange needs every rank to own a row of every table."
             )
         self.tables = nn.ModuleList(
-            V41EngramTable(size, embedding_dim, self.ep_rank, self.ep_size, device)
-            for size in table_sizes
+            V41EngramTable(size, embedding_dim, ep_group, device) for size in table_sizes
         )
         # The released checkpoint stores a layer's tables back to back in one tensor.
         offset = 0
@@ -501,34 +536,6 @@ class V41EngramEmbedding(nn.Module):
             returned = _FixedSizeExchange.apply(served, self)
             output = _PickRows.apply(returned.flatten(0, 2), picks)
         return output.view(*rows.shape, self.embedding_dim)
-
-    @torch.no_grad()
-    def whole_table(self, index: int, keep: bool = True) -> Tensor | None:
-        """All rows of one table, collected from the expert-parallel group.
-
-        Every member of the group must call this for the same table, in the same order.
-
-        Args:
-            index: Table to collect.
-            keep: Whether this rank wants the result; a rank that only serves its rows passes
-                False and gets None.
-        """
-        table = self.tables[index]
-        if self.ep_size == 1:
-            return table.weight.detach() if keep else None
-        # Shards differ by at most one row; pad them to a common size for the collective.
-        rows = -(-table.global_num_embeddings // self.ep_size)
-        padded = table.weight.new_zeros(rows, self.embedding_dim)
-        padded[: table.weight.size(0)] = table.weight
-        gathered = table.weight.new_empty(self.ep_size * rows, self.embedding_dim)
-        dist.all_gather_into_tensor(gathered, padded, group=self.ep_group)
-        if not keep:
-            return None
-        shards = []
-        for rank in range(self.ep_size):
-            start, end = table_row_range(table.global_num_embeddings, rank, self.ep_size)
-            shards.append(gathered[rank * rows : rank * rows + end - start])
-        return torch.cat(shards)
 
     def sharded_state_dict(
         self, prefix: str = "", sharded_offsets: tuple = (), metadata: dict | None = None

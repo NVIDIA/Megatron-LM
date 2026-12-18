@@ -32,9 +32,9 @@ DSpark draft head (``mtp.*``). Export copies those tensors from the source check
 
 Engram tables: a layer's tables are one tensor of about 384M rows in the release and one
 tensor per (n-gram order, hash head) in Megatron. Import reads each rank's rows straight from
-the safetensors file in bounded chunks. Export of frozen tables copies the source tensor; export
-of trainable tables collects every table from its expert-parallel group and assembles the fused
-tensor in the writer's host memory (about 200 GB per layer at the released size in BF16).
+the safetensors file in bounded chunks. Export collects every table, frozen or trainable, from
+its expert-parallel group and joins a layer's tables in the host memory of the ranks that save
+(about 200 GB per layer at the released size in BF16).
 
 The Engram hash needs the tokenizer-derived compressed token map. The bridge takes a file named
 ``engram_token_map.pt`` from a local checkpoint directory, and otherwise builds the map from the
@@ -54,6 +54,7 @@ from transformers import AutoTokenizer, PretrainedConfig
 
 from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.conversion.model_bridge import (
+    _SUPPRESS_HF_PASSTHROUGH,
     ExportWeightDtype,
     HFSourcedWeightTuple,
     HFWeightTuple,
@@ -67,7 +68,6 @@ from megatron.bridge.conversion.param_mapping import (
     MegatronParamMapping,
     ReplicatedMapping,
 )
-from megatron.bridge.conversion.utils import unwrap_model
 from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models.deepseek.deepseek_v41.deepseek_v41_config import (
     DeepSeekV41ModelConfig,
@@ -162,19 +162,53 @@ def resolve_engram_token_map(
     return str(path)
 
 
-class _EngramTableMapping(MegatronParamMapping[checkpoint_io.EngramRowSource]):
-    """One Megatron Engram table <- its row range of the released layer-wide table.
+def _join_tables(tables: dict[int, torch.Tensor]) -> torch.Tensor:
+    """Concatenate a layer's tables in table order, emptying ``tables``.
 
-    Import only: several tables share one released tensor, so the bridge writes that tensor
-    itself on export (see ``DeepSeekV41Bridge.stream_weights_megatron_to_hf``).
+    A layer's tables are about 200 GB at the released size, so each one is released as soon
+    as its rows are copied.
+    """
+    rows = sum(table.size(0) for table in tables.values())
+    fused = tables[0].new_empty(rows, tables[0].size(1))
+    offset = 0
+    for index in range(len(tables)):
+        table = tables.pop(index)
+        fused[offset : offset + table.size(0)] = table
+        offset += table.size(0)
+    return fused
+
+
+class _EngramTableMapping(MegatronParamMapping[checkpoint_io.EngramRowSource]):
+    """One Megatron Engram table <-> its row range of the released layer-wide table.
+
+    The tables of a layer share one released tensor. Import copies a rank's rows of a table out
+    of it. Export collects each table from its expert-parallel group, frozen or not, and the
+    mapping of the layer's last table to arrive returns the released tensor.
+
+    Args:
+        megatron_param: Name of the table's weight.
+        hf_param: Released name of the layer-wide table.
+        index: Position of the table among its layer's tables.
+        layer_tables: Collected tables of the layer by position, shared by the layer's mappings.
+        num_tables: Number of tables in the layer.
     """
 
-    def __init__(self, megatron_param: str, hf_param: str | dict[str, str]) -> None:
-        if isinstance(hf_param, str):
-            hf_param = {_ENGRAM_ROWS: hf_param}
-        super().__init__(megatron_param, hf_param)
+    def __init__(
+        self,
+        megatron_param: str,
+        hf_param: str,
+        index: int,
+        layer_tables: dict[int, torch.Tensor],
+        num_tables: int,
+    ) -> None:
+        super().__init__(megatron_param, {_ENGRAM_ROWS: hf_param})
         # All tables of a layer name the same released tensor.
         self.allow_hf_name_mismatch = True
+        self._index, self._layer_tables, self._num_tables = index, layer_tables, num_tables
+
+    def resolve(self, captures: tuple[str, ...]) -> "_EngramTableMapping":
+        """Return this mapping: its names hold no wildcard, and a copy would collect alone."""
+        return self
 
     def hf_to_megatron(
         self, hf_weights: checkpoint_io.EngramRowSource, megatron_module: nn.Module
@@ -188,8 +222,24 @@ class _EngramTableMapping(MegatronParamMapping[checkpoint_io.EngramRowSource]):
     def megatron_to_hf(
         self, megatron_weights: torch.Tensor | None, megatron_module: nn.Module | None
     ) -> dict[str, torch.Tensor]:
-        """Emit nothing; the bridge exports the fused table."""
-        return {}
+        """Collect this table; return the layer's released tensor once all its tables are here.
+
+        Every rank takes part in the collectives. A rank whose export the saver only drains
+        keeps nothing. The other ranks hold the tables in host memory, whatever device the
+        export asks for: a layer's tables do not fit on a GPU next to the model.
+        """
+        keep = not _SUPPRESS_HF_PASSTHROUGH.get()
+        table = None
+        if megatron_module is not None:
+            # A rank of another pipeline stage may want the table when this rank does not.
+            table = megatron_module.whole_table(keep=keep or self.pp_size > 1)
+        table = self.broadcast_from_pp_rank(table, cache_key=self.megatron_param)
+        if table is None or not keep:
+            return {}
+        self._layer_tables[self._index] = table.cpu()
+        if len(self._layer_tables) < self._num_tables:
+            return {}
+        return {self.hf_param[_ENGRAM_ROWS]: _join_tables(self._layer_tables)}
 
 
 class _FlattenedMapping(ReplicatedMapping):
@@ -202,11 +252,14 @@ class _FlattenedMapping(ReplicatedMapping):
     def megatron_to_hf(
         self, megatron_weights: torch.Tensor | None, megatron_module: nn.Module | None
     ) -> dict[str, torch.Tensor]:
-        """Restore the released ``[streams, hidden]`` shape."""
-        exported = super().megatron_to_hf(megatron_weights, megatron_module)
-        if megatron_module is None:
-            return exported
-        return {name: weight.reshape(megatron_module.n, -1) for name, weight in exported.items()}
+        """Restore the released ``[streams, hidden]`` shape.
+
+        The rank that holds the tensor reshapes it, so that the ranks of other pipeline stages
+        receive the released shape too.
+        """
+        if megatron_weights is not None and megatron_module is not None:
+            megatron_weights = megatron_weights.reshape(megatron_module.n, -1)
+        return super().megatron_to_hf(megatron_weights, megatron_module)
 
 
 def _hyper_connection_mappings(megatron_prefix: str, hf_prefix: str) -> list:
@@ -276,9 +329,14 @@ def _moe_layer_mappings(layer_prefix: str, ck: str) -> list:
 def _engram_mappings(layer_prefix: str, ck: str, num_tables: int) -> list:
     """Mappings of one Engram: the per-head tables, the projection and the gate weights."""
     engram = f"{layer_prefix}.engram"
+    layer_tables: dict[int, torch.Tensor] = {}
     mappings: list = [
         _EngramTableMapping(
-            f"{engram}.embedding.tables.{table}.weight", f"{ck}.{names.ENGRAM_TABLE_NAME}"
+            f"{engram}.embedding.tables.{table}.weight",
+            f"{ck}.{names.ENGRAM_TABLE_NAME}",
+            table,
+            layer_tables,
+            num_tables,
         )
         for table in range(num_tables)
     ]
@@ -439,31 +497,6 @@ class DeepSeekV41Bridge(MegatronModelBridge):
             result.update(checkpoint_io.quantize_like_release(name, weight, hf_state_dict))
         return result
 
-    @staticmethod
-    def _trainable_engram_tables(megatron_model: Any, keep: bool) -> dict[str, torch.Tensor]:
-        """Fused ``{released name: table}`` of every Engram whose tables are trainable.
-
-        The rows of a sharded table are collected from the expert-parallel group, so every rank
-        must call this; only a rank that passes ``keep`` gets the tables.
-        """
-        fused = {}
-        for model in unwrap_model(megatron_model):
-            for index, layer in enumerate(model.decoder.layers):
-                engram = getattr(layer, "engram", None)
-                if engram is None:
-                    continue
-                embedding = engram.embedding
-                if not any(table.weight.requires_grad for table in embedding.tables):
-                    continue
-                tables = [
-                    embedding.whole_table(table, keep) for table in range(len(embedding.tables))
-                ]
-                if keep:
-                    fused[f"layers.{index // 2}.{names.ENGRAM_TABLE_NAME}"] = torch.cat(
-                        [table.cpu() for table in tables], dim=0
-                    )
-        return fused
-
     @torch.no_grad()
     def stream_weights_megatron_to_hf(
         self,
@@ -476,7 +509,7 @@ class DeepSeekV41Bridge(MegatronModelBridge):
         with_megatron_names: bool = False,
         current_pp_stage_only: bool = False,
     ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple]:
-        """Export the language model, the Engram tables and the untouched source-only tensors."""
+        """Export the language model, then the source-only tensors untouched."""
         yield from super().stream_weights_megatron_to_hf(
             megatron_model,
             hf_pretrained,
@@ -487,38 +520,18 @@ class DeepSeekV41Bridge(MegatronModelBridge):
             with_megatron_names=with_megatron_names,
             current_pp_stage_only=current_pp_stage_only,
         )
-        writer = self._should_emit_hf_passthrough(
+        if not self._should_emit_hf_passthrough(
             megatron_model, current_pp_stage_only=current_pp_stage_only
-        )
-        # Sharded tables are collected with a collective, so every rank takes part.
-        trained_tables = self._trainable_engram_tables(megatron_model, keep=writer)
-        if not writer:
+        ):
             return
-        # These tensors have no single Megatron parameter as their source.
-        sources = () if with_megatron_names else None
         state = getattr(hf_pretrained, "state", None)
-        hf_state_dict: Mapping[str, torch.Tensor] = state if state is not None else {}
-
-        for name, table in trained_tables.items():
-            if weight_dtype == "source":
-                exported = checkpoint_io.quantize_like_release(name, table, hf_state_dict)
-            elif isinstance(weight_dtype, torch.dtype):
-                exported = {name: table.to(weight_dtype)}
-            else:
-                exported = {name: table}
-            for exported_name, tensor in exported.items():
-                yield from HFWeightTuple(exported_name, tensor).iter_finalized(
-                    cpu=cpu, megatron_param_names=sources
-                )
-
         source = getattr(state, "source", None)
         if source is None:
             return
-        rewritten = set(trained_tables) | {names.scale_name(name) for name in trained_tables}
+        # These tensors have no Megatron parameter as their source.
+        sources = () if with_megatron_names else None
         for name in source.get_all_keys():
-            # Frozen Engram tables are unchanged, so the source tensor is the export.
-            frozen_table = names.is_engram_table(name) and name not in rewritten
-            if names.is_source_only(name) or frozen_table:
+            if names.is_source_only(name):
                 yield from HFWeightTuple(name, state[name]).iter_finalized(
                     cpu=cpu, megatron_param_names=sources
                 )
