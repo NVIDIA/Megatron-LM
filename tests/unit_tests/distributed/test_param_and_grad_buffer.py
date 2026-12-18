@@ -1943,3 +1943,295 @@ def test_fp4_param_gather_rejects_other_quantized_params():
     with pytest.raises(ValueError, match="quantized params must be NVFP4 or MXFP8"):
         _make_fp4_model_ddp(model, _fp4_model_ddp_config())
     Utils.destroy_model_parallel()
+
+
+class _RunnableMLP(torch.nn.Module):
+    """Minimal multi-layer module with a real forward() for DDP backward/sync tests."""
+
+    def __init__(self, dim: int = 32, num_layers: int = 4):
+        super().__init__()
+        self.layers = torch.nn.ModuleList(
+            [torch.nn.Linear(dim, dim, bias=True) for _ in range(num_layers)]
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for layer in self.layers:
+            x = layer(x)
+        return x
+
+
+def test_overlap_grad_scaling_config_validation():
+    """overlap_grad_scaling defaults to False, is kw_only, and requires overlap_grad_reduce."""
+    default_cfg = DistributedDataParallelConfig()
+    default_cfg.finalize()
+    assert default_cfg.overlap_grad_scaling is False
+
+    # Existing positional callers must keep their exact field mapping.
+    pos_cfg = DistributedDataParallelConfig(False, True, False, False, False, True)
+    assert pos_cfg.grad_reduce_in_fp32 is False
+    assert pos_cfg.overlap_grad_reduce is True
+    assert pos_cfg.overlap_param_gather is False
+    assert pos_cfg.align_param_gather is False
+    assert pos_cfg.gtp_remat_reduce_scatter_with_fp32_accumulation is False
+    assert pos_cfg.use_distributed_optimizer is True
+    assert pos_cfg.overlap_grad_scaling is False
+
+    with pytest.raises(ValueError, match="overlap_grad_scaling requires overlap_grad_reduce"):
+        DistributedDataParallelConfig(
+            overlap_grad_reduce=False, overlap_grad_scaling=True
+        ).finalize()
+
+    valid_cfg = DistributedDataParallelConfig(overlap_grad_reduce=True, overlap_grad_scaling=True)
+    valid_cfg.finalize()
+    assert valid_cfg.overlap_grad_scaling is True
+
+
+def test_overlap_grad_scaling_bitwise_and_stream_ordering():
+    """overlap_grad_scaling runs grad prescaling on communication_stream and matches bitwise."""
+    Utils.initialize_model_parallel()
+    try:
+        common_kwargs = dict(
+            use_distributed_optimizer=True,
+            overlap_grad_reduce=True,
+            bucket_size=1500,
+            average_in_collective=False,
+        )
+        ref_cfg = DistributedDataParallelConfig(**common_kwargs, overlap_grad_scaling=False)
+        opt_cfg = DistributedDataParallelConfig(**common_kwargs, overlap_grad_scaling=True)
+
+        torch.manual_seed(42)
+        ref_model = _RunnableMLP(dim=32, num_layers=4).cuda().bfloat16()
+        torch.manual_seed(42)
+        opt_model = _RunnableMLP(dim=32, num_layers=4).cuda().bfloat16()
+
+        ref_ddp = DistributedDataParallel(
+            TransformerConfig(num_attention_heads=1, num_layers=1),
+            ddp_config=ref_cfg,
+            module=ref_model,
+        )
+        opt_ddp = DistributedDataParallel(
+            TransformerConfig(num_attention_heads=1, num_layers=1),
+            ddp_config=opt_cfg,
+            module=opt_model,
+        )
+
+        # Force non-unit scaling so prescaling actually executes even at DP=1.
+        for buf in ref_ddp.buffers + opt_ddp.buffers:
+            for bucket in buf.buckets:
+                bucket.gradient_scaling_factor = 0.125
+
+        assert len(opt_ddp.bucket_groups) >= 2
+        assert all(bg.communication_stream is None for bg in ref_ddp.bucket_groups)
+        assert all(bg.communication_stream is not None for bg in opt_ddp.bucket_groups)
+
+        x = torch.randn(4, 32, device="cuda", dtype=torch.bfloat16)
+        ref_ddp.zero_grad_buffer()
+        ref_ddp(x).sum().backward()
+        ref_ddp.finish_grad_sync()
+
+        opt_ddp.zero_grad_buffer()
+        opt_ddp(x).sum().backward()
+        opt_ddp.finish_grad_sync()
+
+        for ref_buf, opt_buf in zip(ref_ddp.buffers, opt_ddp.buffers):
+            assert torch.equal(ref_buf.grad_data, opt_buf.grad_data)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("scaling_factor", [0.125, 1.0])
+def test_overlap_grad_scaling_executes_on_comm_stream_with_mock(scaling_factor):
+    """Verify scaling runs on communication_stream only when scaling_factor != 1.0."""
+    from megatron.core.distributed.param_and_grad_buffer import _ParamAndGradBucketGroup
+
+    events = []
+    compute_stream = mock.MagicMock(name="compute_stream")
+    comm_stream = mock.MagicMock(name="comm_stream")
+    comm_stream.wait_stream.side_effect = lambda s: events.append(("comm_wait", s))
+    compute_stream.wait_stream.side_effect = lambda s: events.append(("compute_wait", s))
+
+    class _StreamCtx:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            events.append(("enter_stream", self.stream))
+
+        def __exit__(self, *args):
+            events.append(("exit_stream", self.stream))
+
+    class _FakeGrad:
+        def __init__(self, value):
+            self.value = value
+
+        def record_stream(self, stream):
+            events.append(("record_stream", stream))
+
+        def __imul__(self, factor):
+            events.append(("scale", factor))
+            self.value *= factor
+            return self
+
+    bucket = mock.MagicMock()
+    bucket.params_list = []
+    bucket.params_with_extra_main_grads = []
+    bucket.gradient_scaling_factor = scaling_factor
+    bucket.grad_data = _FakeGrad(8.0)
+
+    group = object.__new__(_ParamAndGradBucketGroup)
+    group.buckets = [bucket]
+    group.ddp_config = DistributedDataParallelConfig(
+        overlap_grad_reduce=True,
+        overlap_grad_scaling=True,
+        use_distributed_optimizer=False,
+        average_in_collective=False,
+    )
+    group.num_optimizer_shards = None
+    group.communication_stream = comm_stream
+    group.is_first_batch = False
+    group.previous_grad_reduce_bucket_group = None
+    group.grad_reduce_handle = None
+    group.grad_reduce_finished = False
+    group.param_gather_dispatched = False
+    group.data_parallel_group = mock.MagicMock()
+    group.intra_distributed_optimizer_instance_group = None
+
+    fake_cm = mock.MagicMock()
+    fake_cm.__enter__.return_value = fake_cm
+    fake_cm.__exit__.return_value = None
+    fake_cm.wait.side_effect = lambda: events.append(("handle_wait",))
+
+    with (
+        mock.patch("torch.cuda.current_stream", return_value=compute_stream),
+        mock.patch("torch.cuda.stream", side_effect=_StreamCtx),
+        mock.patch("torch.distributed.get_rank", return_value=0),
+        mock.patch(
+            "megatron.core.distributed.param_and_grad_buffer._coalescing_manager",
+            return_value=fake_cm,
+        ),
+        mock.patch(
+            "torch.distributed.all_reduce",
+            side_effect=lambda *args, **kwargs: events.append(("all_reduce",)),
+        ),
+    ):
+        group.start_grad_sync()
+        group.finish_grad_sync()
+
+    if scaling_factor != 1.0:
+        assert bucket.grad_data.value == 8.0 * scaling_factor
+        assert events == [
+            ("comm_wait", compute_stream),
+            ("enter_stream", comm_stream),
+            ("record_stream", comm_stream),
+            ("scale", scaling_factor),
+            ("exit_stream", comm_stream),
+            ("enter_stream", comm_stream),
+            ("all_reduce",),
+            ("exit_stream", comm_stream),
+            ("handle_wait",),
+            ("compute_wait", comm_stream),
+        ]
+    else:
+        assert bucket.grad_data.value == 8.0
+        assert events == [("all_reduce",), ("handle_wait",)]
+
+
+@pytest.mark.parametrize("overlap_grad_scaling", [False, True])
+def test_multi_distopt_instance_waits_after_compute_stream_scaling(overlap_grad_scaling):
+    """With num_distributed_optimizer_instances > 1, comm_stream must wait after compute-stream
+    scaling when overlap_grad_scaling=False, and wait before comm-stream scaling when True."""
+    from megatron.core.distributed.param_and_grad_buffer import _ParamAndGradBucketGroup
+
+    events = []
+    compute_stream = mock.MagicMock(name="compute_stream")
+    comm_stream = mock.MagicMock(name="comm_stream")
+    comm_stream.wait_stream.side_effect = lambda s: events.append(("comm_wait", s))
+    compute_stream.wait_stream.side_effect = lambda s: events.append(("compute_wait", s))
+
+    class _StreamCtx:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            events.append(("enter_stream", self.stream))
+
+        def __exit__(self, *args):
+            events.append(("exit_stream", self.stream))
+
+    class _FakeGrad:
+        def __init__(self, value):
+            self.value = value
+
+        def record_stream(self, stream):
+            events.append(("record_stream", stream))
+
+        def __imul__(self, factor):
+            events.append(("scale", factor))
+            self.value *= factor
+            return self
+
+    bucket = mock.MagicMock()
+    bucket.params_list = []
+    bucket.params_with_extra_main_grads = []
+    bucket.gradient_scaling_factor = 0.125
+    bucket.grad_data = _FakeGrad(8.0)
+
+    group = object.__new__(_ParamAndGradBucketGroup)
+    group.buckets = [bucket]
+    group.ddp_config = DistributedDataParallelConfig(
+        overlap_grad_reduce=True,
+        overlap_grad_scaling=overlap_grad_scaling,
+        use_distributed_optimizer=True,
+        num_distributed_optimizer_instances=2,
+        average_in_collective=False,
+    )
+    group.num_optimizer_shards = 2
+    group.communication_stream = comm_stream
+    group.is_first_batch = False
+    group.previous_grad_reduce_bucket_group = None
+    group.grad_reduce_handle = None
+    group.grad_reduce_finished = False
+    group.param_gather_dispatched = False
+    group.data_parallel_group = mock.MagicMock()
+    group.intra_distributed_optimizer_instance_group = mock.MagicMock()
+    group.intra_distributed_optimizer_instance_rank = 0
+    group.intra_distributed_optimizer_instance_size = 2
+    group.inter_distributed_optimizer_instance_group = mock.MagicMock()
+    group._local_shard_view = mock.MagicMock(return_value="local_shard")
+    group.cached_grad_buffer_shard_list = ["local_shard"]
+
+    fake_cm = mock.MagicMock()
+    fake_cm.__enter__.return_value = fake_cm
+    fake_cm.__exit__.return_value = None
+    fake_cm.wait.side_effect = lambda: events.append(("handle_wait",))
+
+    with (
+        mock.patch("torch.cuda.current_stream", return_value=compute_stream),
+        mock.patch("torch.cuda.stream", side_effect=_StreamCtx),
+        mock.patch("torch.distributed.get_rank", return_value=0),
+        mock.patch(
+            "megatron.core.distributed.param_and_grad_buffer._coalescing_manager",
+            return_value=fake_cm,
+        ),
+        mock.patch(
+            "megatron.core.distributed.param_and_grad_buffer.dist_reduce_scatter_func",
+            side_effect=lambda *args, **kwargs: events.append(("reduce_scatter",)),
+        ),
+        mock.patch(
+            "torch.distributed.all_reduce",
+            side_effect=lambda *args, **kwargs: events.append(("all_reduce",)),
+        ),
+    ):
+        group.start_grad_sync()
+        group.finish_grad_sync()
+
+    assert bucket.grad_data.value == 1.0
+    scale_idx = events.index(("scale", 0.125))
+    wait_idx = events.index(("comm_wait", compute_stream))
+    rs_idx = events.index(("reduce_scatter",))
+    if overlap_grad_scaling:
+        assert wait_idx < scale_idx < rs_idx
+        assert ("record_stream", comm_stream) in events
+    else:
+        assert scale_idx < wait_idx < rs_idx
+        assert ("record_stream", comm_stream) not in events
