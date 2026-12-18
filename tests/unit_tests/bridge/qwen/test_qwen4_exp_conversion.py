@@ -225,8 +225,9 @@ class TestQwen4ExpToyConversion:
             if rank == 0:
                 _save_text_checkpoint(str(hf_path))
             torch.distributed.barrier()
+            # Transformers 5.25 enables Hub kernels by default. Keep the HF reference local.
             hf_model = transformers.Qwen4ExpForCausalLM.from_pretrained(
-                str(hf_path), dtype=torch.float32
+                str(hf_path), dtype=torch.float32, use_kernels=False
             )
             hf_model = hf_model.cuda().eval()
             source = _load_safetensors(str(hf_path))
@@ -350,7 +351,7 @@ class TestQwen4ExpToyConversion:
             vl_logits_diff = 0.0
             if not text_only:
                 hf_model = transformers.Qwen4ExpForConditionalGeneration.from_pretrained(
-                    str(hf_path), dtype=torch.float32
+                    str(hf_path), dtype=torch.float32, use_kernels=False
                 )
                 hf_model = hf_model.cuda().eval()
                 model.eval()
