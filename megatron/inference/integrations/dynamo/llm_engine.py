@@ -500,15 +500,10 @@ class MegatronLLMEngine(LLMEngine):
                 log_probs = all_log_probs[completion_tokens:]
                 self._validate_log_probs(tokens, log_probs, params)
                 completion_tokens = len(all_tokens)
-                max_tokens = params.num_tokens_to_generate
                 chunk: GenerateChunk = {
                     "token_ids": tokens,
                     "index": 0,
-                    "finish_reason": (
-                        "length"
-                        if max_tokens is not None and completion_tokens >= max_tokens
-                        else "stop"
-                    ),
+                    "finish_reason": self._final_finish_reason(final, params, completion_tokens),
                     "completion_usage": {
                         "prompt_tokens": len(prompt_token_ids),
                         "completion_tokens": completion_tokens,
@@ -553,6 +548,23 @@ class MegatronLLMEngine(LLMEngine):
                 f"{len(log_probs)} selected log probabilities for "
                 f"{len(token_ids)} generated tokens"
             )
+
+    @staticmethod
+    def _final_finish_reason(
+        final: dict[str, Any], params: SamplingParams, completion_tokens: int
+    ) -> str:
+        """Return the engine's termination reason for a completed request.
+
+        The engine records "stop" (EOS or stop word) or "length" (token limit, including
+        the model's context window when no max_tokens was requested). Inferring it from
+        max_tokens alone reports a request cut off by the context window as "stop".
+        Results without a recorded reason fall back to the max_tokens comparison.
+        """
+        reason = final.get("finish_reason")
+        if reason in ("stop", "length"):
+            return reason
+        max_tokens = params.num_tokens_to_generate
+        return "length" if max_tokens is not None and completion_tokens >= max_tokens else "stop"
 
     @staticmethod
     def _validate_final_result(final: dict[str, Any]) -> None:
