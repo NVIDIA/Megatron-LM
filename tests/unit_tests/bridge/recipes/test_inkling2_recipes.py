@@ -153,7 +153,7 @@ def test_recipe_tokenizer_config_builds_the_inkling2_tokenizer(name, tmp_path):
     assert tokenizer.eod == vocab[INKLING2_EOS_TOKEN]
 
 
-@pytest.mark.parametrize("name", list(SFT_RECIPES))
+@pytest.mark.parametrize("name", [*SFT_RECIPES, *TEXT_PEFT_RECIPES])
 def test_sft_recipe_tokenizer_masks_the_assistant_turn(name, tmp_path):
     words = ["[UNK]", "hello", "world", INKLING2_EOS_TOKEN, INKLING2_BOS_TOKEN, *CHAT_MARKERS]
     vocab = {token: index for index, token in enumerate(words)}
