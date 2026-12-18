@@ -63,6 +63,32 @@ def _default_ministral3_assistant_mask_boundary_config(processor) -> AssistantMa
     )
 
 
+def _reject_truncation_that_cuts_image_tokens(
+    input_ids: torch.Tensor, processor, *, sequence_length: int | None
+) -> None:
+    """Raise if truncating to ``sequence_length`` would drop image soft tokens.
+
+    Truncation keeps every image's pixels, while the model fills each ``image_token_id`` position
+    with one image-encoder token and fails when the two counts differ.
+    """
+    image_token_id = getattr(processor, "image_token_id", None)
+    if (
+        not isinstance(image_token_id, int)
+        or sequence_length is None
+        or sequence_length < 1
+        or input_ids.size(1) <= sequence_length
+    ):
+        return
+    cut_rows = (input_ids[:, sequence_length:] == image_token_id).any(dim=1)
+    rows = torch.nonzero(cut_rows, as_tuple=False).flatten().tolist()
+    if rows:
+        raise ValueError(
+            f"Truncating to sequence_length={sequence_length} would cut Gemma 4 image tokens in "
+            f"rows {rows} while keeping their image data. Increase sequence_length or filter "
+            "overlength samples."
+        )
+
+
 def ministral3_collate_fn(
     examples: list,
     processor,
@@ -297,6 +323,9 @@ def ministral3_collate_fn(
         if key != "mm_token_type_ids" and key in batch:
             visual_kwargs[key] = batch.pop(key)
     has_mm_token_type_ids = isinstance(batch.get("mm_token_type_ids"), torch.Tensor)
+    _reject_truncation_that_cuts_image_tokens(
+        batch["input_ids"], processor, sequence_length=sequence_length
+    )
     prepare_sequence_batch(
         batch,
         sequence_length=sequence_length,
