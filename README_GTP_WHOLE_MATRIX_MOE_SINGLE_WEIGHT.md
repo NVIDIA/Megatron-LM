@@ -1,7 +1,12 @@
 # GTP `whole_matrix` + `moe_single_grouped_weight` (MXFP8 + AdamW)
 
-**Branch:** `shiqingf/gtp-whole-matrix-moe-single-weight` (`my_dev`)  
-**Summary:** Combines **GTP `whole_matrix` expert storage** with **packed single-parameter MoE weights** (`--moe-single-grouped-weight --moe-use-grouped-tensor`) for **BF16 and native MXFP8** training with **AdamW (`DistributedOptimizer`)**.
+**Branch:** `shiqingf/gtp-whole-matrix-moe-single-weight` (`my_dev`)
+
+### TL;DR — What We Have Achieved
+- **End-to-end feature complete:** Working **zero-shuffle** `GTP whole_matrix` + `--moe-single-grouped-weight` + `--moe-use-grouped-tensor` supporting **BF16 & native MXFP8**, **AdamW (`DistributedOptimizer`)**, standard & **one-shot FP32-accumulation RS**, and canonical per-expert **distributed checkpointing** (`ShardedTensorFactory`).
+- **Correctness verified:** **4/4 GPU unit tests pass** (BF16 bit-exact `0.0` rel diff, MXFP8 `≤ 0.13%` over 3 AdamW steps, exact checkpoint roundtrip); **16-GPU deterministic-mode NT4-Ultra LM loss is bit-exact (`+0.000000`)** across `row_shard`, `whole_matrix`, and `whole_matrix_single` on steps 1–4 (`≤ 0.028%` through step 11).
+- **16-GPU NT4-Ultra proxy (GB300, MXFP8 + AdamW):** **Fastest arm (`+0.74%` vs `row_shard`, `+0.98%` vs discrete `whole_matrix`, `1,137.1 TFLOP/s/GPU`)** and **lowest peak memory (`−1.83 GiB` allocated, `−1.34 GiB` reserved)**.
+- **256-GPU NT4-Ultra proxy (GB300, MXFP8 + AdamW) & Nsight root-cause complete:** Retains **`−1.83 GiB`** allocated / **`−1.57 GiB`** reserved memory savings, fastest optimizer (**`−18.2%` vs `row_shard`**), and **`−55.9 ms` (`−2.7%`)** of pure systems wins (`−3,300` fewer kernel launches/step, `−14.1 ms` exposed AG, `−11.8 ms` copies, `−39.2 ms` idle). End-to-end step time is currently `−3.7%` solely due to cuBLASLt's SM103 `ptrGroup` MXFP8 grouped-GEMM kernel (`+97.4 ms` under `NVTE_USE_CUTLASS_GROUPED_GEMM=0`), with a clear path to **~+2.7% net speedup** once GEMM parity is restored.
 
 ---
 
@@ -144,5 +149,5 @@ export NVTE_GROUPED_LINEAR_SINGLE_PARAM=1
 
 1. **Megatron-LM PR #9904 (`whole_matrix` GTP storage placement — required base PR):**
    This branch sits directly on top of PR #9904 (`780f663d3b`), which introduces `gtp_whole_matrix.py`, BF16/MXFP8 whole-matrix storage, shared placement transport, upstream GTP collective dispatch cleanups (#10571, #10739), and whole-matrix distributed checkpointing. PR #9904 must land first (or this branch must remain stacked on it).
-2. **Transformer Engine (`TE >= 2.20`):**
-   Requires TE `GroupedLinear` with `NVTE_GROUPED_LINEAR_SINGLE_PARAM=1` and `GroupedTensor` MXFP8 (`rowwise` / `columnwise` + E8M0 `scale_inv`) support (validated with PyTorch `26.07` / TE `2.20` container).
+2. **Transformer Engine (`TE >= 2.20`, tested on `2.20.0.dev0+d73cb805`):**
+   Requires TE `GroupedLinear` with `NVTE_GROUPED_LINEAR_SINGLE_PARAM=1` and `GroupedTensor` MXFP8 (`rowwise` / `columnwise` + E8M0 `scale_inv`) support (validated in PyTorch `2.13.0a0+9186a08b2c.nv26.7` / TE `2.20.0.dev0+d73cb805`; latest TE `main` is recommended for ongoing `GroupedTensor` / SM103 grouped-GEMM improvements).
