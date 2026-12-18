@@ -257,19 +257,15 @@ def init_checkpointing_mock_args(args, ckpt_dir, fully_parallel=False):
         raise ModuleNotFoundError('`nvidia-resiliency-ext` should be installed to run this test.')
 
 
-def _sync_run_config_optimizer_flags(
-    use_distributed_optimizer, use_layer_wise, param_layout='padded'
-):
+def _sync_run_config_optimizer_flags(use_distributed_optimizer, use_layer_wise):
     """Make the run config describe the optimizer the test is about to build.
 
-    Checkpoint saving derives the optimizer sharding metadata from the run config, not from args,
-    and get_model() wraps DDP for the run config's parameter layout.
+    Checkpoint saving derives the optimizer sharding metadata from the run config, not from args.
     """
     if is_run_config_initialized():
         optimizer_cfg = get_run_config().optimizer
         optimizer_cfg.use_distributed_optimizer = use_distributed_optimizer
         optimizer_cfg.use_layer_wise_distributed_optimizer = use_layer_wise
-        optimizer_cfg.layer_wise_param_layout = param_layout
 
 
 def setup_model_and_optimizer(
@@ -280,7 +276,7 @@ def setup_model_and_optimizer(
     bf16=True,
     dist_opt=True,
     optimizer='adam',
-    param_layout='padded',
+    use_param_layout=False,
     muon_scalar_optimizer='adam',
     cp=1,
     ep=1,
@@ -301,8 +297,13 @@ def setup_model_and_optimizer(
     if optimizer_type in ('muon', 'dist_muon') and dist_opt:
         use_layer_wise = True
 
-    ddp_use_dist_opt = dist_opt
-    ddp_use_layer_wise = use_layer_wise
+    # When use_layer_wise is True and use_param_layout is False, route DDP
+    # construction through the legacy path (no precomputed param layout, no
+    # ``use_distributed_optimizer=True`` flip). LayerWiseDistributedOptimizer
+    # then syncs via its legacy ``allgather_params()`` codepath rather than
+    # ``start_param_sync``.
+    ddp_use_dist_opt = dist_opt and not (use_layer_wise and not use_param_layout)
+    ddp_use_layer_wise = use_layer_wise and use_param_layout
 
     mock_args = parse_args(ignore_unknown_args=True)
     with mock.patch('megatron.training.training.get_args', new=lambda: mock_args):
@@ -339,7 +340,7 @@ def setup_model_and_optimizer(
             mock_args.optimizer = optimizer
         # get_model reads the layer-wise flag from the run config to tag params for DDP
         # buffer routing, so the run config must be in sync before the model is built.
-        _sync_run_config_optimizer_flags(ddp_use_dist_opt, ddp_use_layer_wise, param_layout)
+        _sync_run_config_optimizer_flags(ddp_use_dist_opt, ddp_use_layer_wise)
         ddp_config = get_megatron_ddp_config(mock_args, use_torch_fsdp2=mock_args.use_torch_fsdp2)
         # Checkpoint loading must use the same DDP settings as the model wrapper.
         get_run_config().ddp = ddp_config
@@ -379,7 +380,6 @@ def setup_model_and_optimizer(
         params_dtype=torch.bfloat16 if bf16 else torch.float,
         use_distributed_optimizer=ddp_use_dist_opt,
         use_layer_wise_distributed_optimizer=use_layer_wise,
-        layer_wise_param_layout=param_layout,
         optimizer=optimizer,
         muon_scalar_optimizer=muon_scalar_optimizer,
     )
@@ -476,7 +476,7 @@ def setup_moe_model_and_optimizer(
     use_grouped_mlp=False,
     use_glu=False,
     optimizer='adam',
-    param_layout='padded',
+    use_param_layout=False,
 ):
     optimizer_type = optimizer
     use_layer_wise = False
@@ -486,8 +486,9 @@ def setup_moe_model_and_optimizer(
     if optimizer_type in ('muon', 'dist_muon') and dist_opt:
         use_layer_wise = True
 
-    ddp_use_dist_opt = dist_opt
-    ddp_use_layer_wise = use_layer_wise
+    # See setup_model_and_optimizer for the use_param_layout semantics.
+    ddp_use_dist_opt = dist_opt and not (use_layer_wise and not use_param_layout)
+    ddp_use_layer_wise = use_layer_wise and use_param_layout
 
     mock_args = parse_args(ignore_unknown_args=True)
     with mock.patch('megatron.training.training.get_args', new=lambda: mock_args):
@@ -498,7 +499,7 @@ def setup_moe_model_and_optimizer(
             mock_args.optimizer = optimizer
         # get_model reads the layer-wise flag from the run config to tag params for DDP
         # buffer routing, so the run config must be in sync before the model is built.
-        _sync_run_config_optimizer_flags(ddp_use_dist_opt, ddp_use_layer_wise, param_layout)
+        _sync_run_config_optimizer_flags(ddp_use_dist_opt, ddp_use_layer_wise)
         model = get_model(
             partial(
                 initialize_fn,
@@ -537,7 +538,6 @@ def setup_moe_model_and_optimizer(
         params_dtype=torch.bfloat16 if bf16 else torch.float,
         use_distributed_optimizer=ddp_use_dist_opt,
         use_layer_wise_distributed_optimizer=use_layer_wise,
-        layer_wise_param_layout=param_layout,
         optimizer=optimizer,
     )
 
@@ -550,17 +550,11 @@ def setup_moe_model_and_optimizer(
     model_parallel_cuda_manual_seed(seed + 1)
 
     if optimizer_type in ('muon', 'dist_muon'):
-
-        def _init_states(opt):
-            # The padded and compact layouts nest LayerWise next to a DistOpt sibling, which
-            # seeds its state elsewhere.
-            if isinstance(opt, ChainedOptimizer):
-                for child_optimizer in opt.chained_optimizers:
-                    _init_states(child_optimizer)
-            elif hasattr(opt, 'init_state_fn'):
-                opt.init_state_fn(opt.optimizer if hasattr(opt, 'optimizer') else opt)
-
-        _init_states(optimizer)
+        for opt in optimizer.chained_optimizers:
+            if not hasattr(opt, 'optimizer'):
+                opt.init_state_fn(opt)
+            else:
+                opt.init_state_fn(opt.optimizer)
     else:
         for opt in optimizer.chained_optimizers:
             for group in opt.param_groups:
