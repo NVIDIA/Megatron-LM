@@ -53,6 +53,7 @@ from megatron.core.utils import (  # noqa: E402
     unwrap_model,
 )
 from megatron.inference.utils import (  # noqa: E402
+    exit_distributed_server,
     get_dynamic_inference_engine,
     get_inference_config_from_model_and_args,
     get_model_for_inference,
@@ -80,12 +81,6 @@ def add_text_generation_server_args(parser: argparse.ArgumentParser):
     parser = add_vlm_inference_args(parser)
     parser = add_multimodal_extra_args(parser)
     parser.add_argument("--port", type=int, default=5000, help="Port for Flask server to run on")
-    parser.add_argument(
-        "--host",
-        type=str,
-        default=None,
-        help="Hostname or IP address to bind the server to. Defaults to 0.0.0.0 (all interfaces).",
-    )
     parser.add_argument(
         "--parsers", type=str, nargs="+", default=[], help="Parsers to use for parsing the response"
     )
@@ -371,7 +366,9 @@ async def run_text_generation_server(
         engine (DynamicInferenceEngine): The dynamic inference engine.
         coordinator_port (int): The network port for the dynamic inference DP coordinator.
         server_port (int): The network for port the frontend text generation server.
-        hostname (str | None): Hostname or IP address for coordinator and HTTP traffic.
+        hostname (str | None): Address that the HTTP frontend binds to. None binds loopback
+            (``127.0.0.1``). The coordinator and engine sockets use the engine's
+            `coordinator_host` (``--coordinator-host``) instead.
         chat_template (str | None): Inline chat template or contents loaded from a file.
         default_temperature (float | None): Sampling default when a request omits
             `temperature`. None leaves it unset so the model's generation_config.json
@@ -386,7 +383,6 @@ async def run_text_generation_server(
     coordinator_addr = await engine.start_listening_to_data_parallel_coordinator(
         inference_coordinator_port=coordinator_port,
         launch_inference_coordinator=True,
-        hostname=hostname,
     )
 
     num_replicas = getattr(args, 'frontend_replicas', -1)
@@ -427,8 +423,10 @@ async def run_text_generation_server(
                 num_replicas=num_replicas,
                 hostname=hostname,
                 chat_template=chat_template,
-                multimodal_prompt_config=(
-                    engine.controller.inference_wrapped_model.multimodal_prompt_config
+                multimodal_prompt_config=getattr(
+                    engine.controller.inference_wrapped_model,
+                    "multimodal_prompt_config",
+                    None,
                 ),
                 default_temperature=default_temperature,
                 default_top_p=default_top_p,
@@ -538,26 +536,22 @@ if __name__ == "__main__":
 
         chat_template = _load_chat_template(getattr(args, 'chat_template', None))
 
-        engine = _build_engine_for_vlm_or_gpt(cfg, is_vlm=is_vlm)
-
-        try:
-            asyncio.run(
-                run_text_generation_server(
-                    engine,
-                    args.inference_coordinator_port,
-                    args.port,
-                    args.host,
-                    chat_template=chat_template,
-                    default_temperature=args.default_temperature,
-                    default_top_p=args.default_top_p,
-                    default_top_k=args.default_top_k,
-                    eval_mode=args.eval_mode,
+        with exit_distributed_server():
+            engine = _build_engine_for_vlm_or_gpt(cfg, is_vlm=is_vlm)
+            try:
+                asyncio.run(
+                    run_text_generation_server(
+                        engine,
+                        args.inference_coordinator_port,
+                        args.port,
+                        args.host,
+                        chat_template=chat_template,
+                        default_temperature=args.default_temperature,
+                        default_top_p=args.default_top_p,
+                        default_top_k=args.default_top_k,
+                        eval_mode=args.eval_mode,
+                    )
                 )
-            )
-        except KeyboardInterrupt:
-            # Catching at the top level ensures clean stdout without spamming the traceback
-            print("Server process interrupted by user.")
-        finally:
-            # Clean up PyTorch distributed groups properly
-            if torch.distributed.is_initialized():
-                torch.distributed.destroy_process_group()
+            except KeyboardInterrupt:
+                # Catching at the top level ensures clean stdout without spamming the traceback
+                print("Server process interrupted by user.")

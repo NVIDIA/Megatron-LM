@@ -195,6 +195,9 @@ class _NixlAgentContext:
         self.agent = nixl_agent(agent_name, agent_config)
         self.known_peers: Dict[str, Any] = {}
         self.ref_count = 0
+        # Exported metadata snapshots the agent's registrations, and peers load
+        # an agent once by name, so a later registration would be unreachable.
+        self.metadata_exported = False
 
     def acquire(self) -> Any:
         """Retain the shared agent for one buffer registration."""
@@ -326,6 +329,11 @@ class NixlTransferBackend:
 
         if self._agent_context is None:
             raise RuntimeError("cannot register a buffer on a closed NIXL backend")
+        if self._agent_context.metadata_exported:
+            raise RuntimeError(
+                f"NIXL agent {self._agent_context.agent_name!r} already exported its metadata; "
+                "register every state buffer before calling export_meta()"
+            )
         return type(self)(_shared_context=self._agent_context, **kwargs)
 
     def export_meta(self) -> Dict[str, Any]:
@@ -335,6 +343,7 @@ class NixlTransferBackend:
         source blocks into decode-owned blocks.
         """
         agent_metadata = self._agent.get_agent_metadata()
+        self._agent_context.metadata_exported = True
         meta = {
             "agent_name": self._agent_context.agent_name,
             "agent_metadata_b64": base64.b64encode(agent_metadata).decode("ascii"),
@@ -565,7 +574,10 @@ class NixlTransferBackend:
                     self._validate_peer(meta, blocks, dst_block_ids)
                     if meta.get("heads_per_partition") != layout.local_num_heads():
                         raise ValueError("peer heads_per_partition does not match its KV layout")
-                    if int(meta["num_outer"]) % layout.local_num_layers():
+                    # A pipeline stage without KV-cache layers owns no layer and sources no
+                    # transfer, though its buffer keeps one placeholder plane.
+                    peer_num_layers = layout.local_num_layers()
+                    if peer_num_layers and int(meta["num_outer"]) % peer_num_layers:
                         raise ValueError("peer num_outer is not divisible by its local layer count")
                     if layout.global_rank in peers_by_rank:
                         raise ValueError(
@@ -576,7 +588,9 @@ class NixlTransferBackend:
                 if not sources:
                     raise ValueError("KV handoff contains no source peer metadata")
 
-                local_planes = self._num_outer // self._layout.local_num_layers()
+                # A destination stage without KV-cache layers receives no transfer.
+                local_num_layers = self._layout.local_num_layers()
+                local_planes = self._num_outer // local_num_layers if local_num_layers else 0
                 for transfer in plan_kv_reshard(sources, [self._layout]):
                     meta, blocks, source_layout = peers_by_rank[transfer.src_rank]
                     source_planes = int(meta["num_outer"]) // source_layout.local_num_layers()

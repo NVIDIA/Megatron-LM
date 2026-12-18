@@ -41,9 +41,9 @@ from megatron.training.argument_utils import pretrain_cfg_container_from_args
 from megatron.training.arguments import parse_and_validate_args
 from megatron.training.config.container import InferenceConfigContainer
 from megatron.training.global_vars import get_run_config, set_run_config
+from megatron.training.losses import build_loss_func, language_model_loss
 from megatron.training.models import LLaVAModelConfig
 from megatron.training.vocab_utils import model_vocab_size
-from pretrain_gpt import loss_func
 
 
 def model_provider(
@@ -123,11 +123,16 @@ def model_provider(
         language_transformer_layer_spec = import_module(args.spec)
     elif language_transformer_config.transformer_impl == "transformer_engine":
         language_transformer_layer_spec = decoder_model_with_transformer_engine_default_spec(
-            language_transformer_config.num_moe_experts, language_transformer_config.moe_grouped_gemm
+            language_transformer_config.num_moe_experts,
+            language_transformer_config.moe_grouped_gemm,
+            qk_layernorm=language_transformer_config.qk_layernorm,
         )
     else:  # transformer_impl == "local"
         language_transformer_layer_spec = decoder_model_with_local_default_spec(
-            language_transformer_config.num_moe_experts, language_transformer_config.moe_grouped_gemm
+            language_transformer_config.num_moe_experts,
+            language_transformer_config.moe_grouped_gemm,
+            qk_layernorm=language_transformer_config.qk_layernorm,
+            normalization=language_transformer_config.normalization,
         )
 
     # Prepare mask type for any required padding to support CP/SP sequence sharding.
@@ -413,7 +418,7 @@ def get_batch(data_iterator):
     return tokens, position_ids, labels, images, loss_mask, attention_mask, packed_seq_params
 
 
-def forward_step(data_iterator, model: LLaVAModel):
+def forward_step(data_iterator, model: LLaVAModel, *, loss_func=language_model_loss):
     """Forward training step.
 
     Args:
@@ -443,7 +448,7 @@ def forward_step(data_iterator, model: LLaVAModel):
         packed_seq_params=packed_seq_params,
     )
 
-    return output_tensor, partial(loss_func, loss_mask)
+    return output_tensor, partial(loss_func, loss_mask, model=model)
 
 
 def add_vlm_extra_args(parser):
@@ -574,7 +579,7 @@ if __name__ == "__main__":
         full_config,
         train_valid_test_datasets_provider,
         ModelType.encoder_or_decoder,
-        forward_step,
+        partial(forward_step, loss_func=build_loss_func(full_config)),
         model_provider,
         get_embedding_ranks=llava_embedding_ranks,
         get_position_embedding_ranks=llava_position_embedding_ranks,

@@ -22,11 +22,13 @@ sys.path.append(
 )
 
 from megatron.core.inference.apis import MegatronAsyncLLM, ServeConfig
+from megatron.core.inference.bind_address import resolve_bind_host
 from megatron.core.inference.shards import build_inference_pg_collections_for_shards
 from megatron.core.inference.shards_spec import spec_declares_disaggregation
 from megatron.core.utils import configure_nvtx_profiling
 from megatron.inference.utils import (
     add_inference_args,
+    exit_distributed_server,
     get_inference_config_from_model_and_args,
     get_model_for_inference,
     inference_config_from_args,
@@ -39,9 +41,7 @@ from megatron.training.global_vars import get_run_config, get_tokenizer, set_run
 def add_serve_args(parser: ArgumentParser) -> ArgumentParser:
     parser = add_inference_args(parser)
     group = parser.add_argument_group(title='High-level inference server')
-    group.add_argument("--coordinator-host", type=str, default=None)
     group.add_argument("--coordinator-port", type=int, default=None)
-    group.add_argument("--host", type=str, default="0.0.0.0", help="HTTP bind host")
     group.add_argument("--port", type=int, default=5000, help="HTTP bind port")
     group.add_argument("--parsers", type=str, nargs="+", default=[], help="Response parser names")
     group.add_argument(
@@ -115,7 +115,7 @@ async def _serve(args, model, tokenizer, inference_config):
         coordinator_port=args.coordinator_port,
     ) as llm:
         serve_config = ServeConfig(
-            host=args.host,
+            host=resolve_bind_host(args.host),
             port=args.port,
             parsers=args.parsers,
             verbose=args.verbose,
@@ -129,10 +129,16 @@ async def _serve(args, model, tokenizer, inference_config):
 
 
 def main():
-    args = parse_and_validate_args(
-        extra_args_provider=add_serve_args,
-        args_defaults={'no_load_rng': True, 'no_load_optim': True},
-    )
+    # Validate args in inference mode, like the other inference entry points: validate_args()
+    # accepts inference-only settings such as --fp8-param-gather without a distributed optimizer
+    # only when grad is disabled. Only parsing is wrapped: the high-level API runs the engine loop
+    # on a runtime thread, which does not inherit inference mode, so the engine state built below
+    # must not be created as inference tensors.
+    with torch.inference_mode():
+        args = parse_and_validate_args(
+            extra_args_provider=add_serve_args,
+            args_defaults={'no_load_rng': True, 'no_load_optim': True},
+        )
     # Temporary args/config duplication during the training-loop refactor:
     # migrated settings use config; remaining settings still use legacy args.
     set_run_config(inference_config_from_args(args))
@@ -150,13 +156,11 @@ def main():
     tokenizer = get_tokenizer()
     model, inference_config = _build_model_and_inference_config(args)
 
-    try:
-        asyncio.run(_serve(args, model, tokenizer, inference_config))
-    except KeyboardInterrupt:
-        print("Server process interrupted by user.")
-    finally:
-        if torch.distributed.is_initialized():
-            torch.distributed.destroy_process_group()
+    with exit_distributed_server():
+        try:
+            asyncio.run(_serve(args, model, tokenizer, inference_config))
+        except KeyboardInterrupt:
+            print("Server process interrupted by user.")
 
 
 if __name__ == "__main__":

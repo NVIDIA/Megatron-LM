@@ -1,6 +1,7 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -12,12 +13,15 @@ from megatron.core import config
 from megatron.core.utils import is_te_min_version
 from tests.test_utils.python_scripts.download_unit_tests_dataset import download_and_extract_asset
 from tests.unit_tests.dist_checkpointing import TempNamedDir
+from tests.unit_tests.shard_selection import keep_shards, record_kept_tests
 from tests.unit_tests.test_utilities import (
     Utils,
     reset_transient_process_state,
     restore_process_state,
     snapshot_process_state,
+    te_reads_legacy_grouped_env,
 )
+from tests.unit_tests.testmon_selector import _SelectionOutput
 
 
 def pytest_configure(config):
@@ -34,6 +38,20 @@ def pytest_configure(config):
     """
     os.environ.setdefault("NCCL_MAX_NCHANNELS", "1")
     os.environ.setdefault("NCCL_NVLS_ENABLE", "0")
+    # run_ci_test.sh's unit-tests-large scope collects with UNIT_TEST_LARGE_PLAN set, and reads
+    # each case's ranks from the Testmon selector's output there.
+    plan = os.environ.get("UNIT_TEST_LARGE_PLAN")
+    if plan:
+        config.pluginmanager.register(_SelectionOutput(Path(plan)))
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _skip_inference_cpu_affinity_check():
+    """Unit-test launchers do not bind CPUs, so skip the inference CPU affinity check."""
+    # A session-scoped patch, so tests' own monkeypatch fixtures keep their teardown order.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("megatron.core.inference.cpu_affinity._gpu_local_cpus", lambda: None)
+        yield
 
 
 def pytest_addoption(parser):
@@ -49,6 +67,27 @@ def pytest_addoption(parser):
     )
 
 
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config, items):
+    """Keep this job's bucket shard and this packed shard's share of the selected tests.
+
+    UNIT_TEST_BUCKET_SHARD="<k>/<N>" (a recipe bucket with ``shards: N``) keeps the tests
+    whose node id hashes to shard k. UNIT_TEST_SHARD="<index>/<count>" (run_ci_test.sh packs
+    shards) then keeps every count-th remaining test, starting at index. Both run after
+    marker and keyword deselection, and every rank collects the same items in the same order,
+    so the shards split the selection without overlap and each test still runs on all ranks
+    of its shard (shard_selection.py). A bucket shard's full or baseline run records the number
+    of kept tests in UNIT_TEST_BUCKET_SHARD_RECORDS, so run_ci_test.sh can fail an empty shard.
+    """
+    keep_shards(
+        config,
+        items,
+        bucket_shard=os.environ.get("UNIT_TEST_BUCKET_SHARD", ""),
+        packed_shard=os.environ.get("UNIT_TEST_SHARD", ""),
+    )
+    record_kept_tests(os.environ.get("UNIT_TEST_BUCKET_SHARD_RECORDS", ""), len(items))
+
+
 def pytest_runtest_logreport(report):
     if report.failed:
         rank = os.environ.get("RANK", "?")
@@ -57,6 +96,14 @@ def pytest_runtest_logreport(report):
             file=sys.stderr,
             flush=True,
         )
+
+
+def pytest_runtest_setup(item):
+    """Run ``large`` tests only when the -m expression names the marker."""
+    if item.get_closest_marker("large") and not re.search(
+        r"\blarge\b", item.config.getoption("markexpr") or ""
+    ):
+        pytest.skip("large test: opt in with -m large")
 
 
 @pytest.fixture(autouse=True)
@@ -84,7 +131,8 @@ def grouped_mlp_fusions(monkeypatch):
         checks.append(legacy_check)
     try:
         with monkeypatch.context() as patch:
-            patch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
+            if te_reads_legacy_grouped_env():
+                patch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
             # Older TE caches a disabled flag and omits registration during import.
             # Re-evaluate its real support checks and keep registry changes test-local.
             patch.setattr(
@@ -177,6 +225,39 @@ def cleanup():
         torch.distributed.destroy_process_group()
 
 
+# The tests, by path under tests/unit_tests, whose NCCL groups are destroyed when they end: the
+# root files and the packages that create the most groups in their CI buckets. Elsewhere the
+# groups stay until the test process exits.
+DESTROY_NCCL_GROUPS_PATHS = frozenset(
+    {
+        "distributed",
+        "fusions",
+        "inference",
+        "optimizer",
+        "tensor_parallel",
+        "training",
+        "transformer",
+    }
+)
+
+
+def _destroys_nccl_groups(request):
+    parts = request.path.relative_to(Path(__file__).parent).parts
+    in_scope = len(parts) == 1 or parts[0] in DESTROY_NCCL_GROUPS_PATHS
+    return in_scope and not getattr(request.cls, "keep_nccl_process_groups", False)
+
+
+@pytest.fixture(autouse=True)
+def destroy_released_process_groups(request):
+    """For a test in DESTROY_NCCL_GROUPS_PATHS, destroy the NCCL groups it released
+    (Utils.destroy_nccl_process_groups) once it has ended, when nothing it built can still use
+    them."""
+    Utils.destroy_nccl_process_groups = _destroys_nccl_groups(request)
+    yield
+    Utils.destroy_released_process_groups()
+    Utils.destroy_nccl_process_groups = False
+
+
 @pytest.fixture(scope="function", autouse=True)
 def set_env():
     if is_te_min_version("1.3"):
@@ -189,10 +270,13 @@ def tmp_path_dist_ckpt(tmp_path_factory) -> Path:
     """Common directory for saving the checkpoint.
 
     Can't use pytest `tmp_path_factory` directly because directory must be shared between processes.
+    The ranks of one launch share it; packed shards (UNIT_TEST_SHARD) run concurrently on the same
+    node, so each gets its own.
     """
 
     tmp_dir = tmp_path_factory.mktemp('ignored', numbered=False)
-    tmp_dir = tmp_dir.parent.parent / 'tmp_dist_ckpt'
+    shard = os.environ.get("UNIT_TEST_SHARD", "").split("/")[0]
+    tmp_dir = tmp_dir.parent.parent / (f'tmp_dist_ckpt_shard{shard}' if shard else 'tmp_dist_ckpt')
 
     if Utils.rank == 0:
         with TempNamedDir(tmp_dir, sync=False):

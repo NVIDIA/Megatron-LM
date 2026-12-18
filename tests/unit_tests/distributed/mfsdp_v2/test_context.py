@@ -14,7 +14,7 @@ import torch
 import transformer_engine.pytorch as te
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import Shard
+from torch.distributed.tensor import Partial, Replicate, Shard
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
@@ -29,7 +29,6 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.execution_order import (
     ExecutionEvent,
 )
-from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.phase import Phase
 
 
 class NestedModel(nn.Module):
@@ -93,19 +92,30 @@ def _default_placements() -> Placements:
 
 
 def test_recorded_execution_order(distributed_setup):
-    """Recorded orders follow execution when submodules are registered in reverse."""
+    """Recording and replay complete while HSDP outer reduction is deferred."""
+    world_size = distributed_setup.world_size
+    if world_size < 4 or world_size % 2:
+        pytest.skip("Requires an even number of at least four ranks for inner and outer DP.")
+    inner_size = world_size // 2
 
     class Model(nn.Module):
         def __init__(self):
             super().__init__()
             self.second = nn.Linear(4, 4, bias=False)
             self.first = nn.Linear(4, 4, bias=False)
+            # All-ones weights make every gradient entry equal, so each rank can check its
+            # shard without knowing which part of the parameter it holds.
+            for layer in (self.first, self.second):
+                nn.init.ones_(layer.weight)
 
         def forward(self, x):
             return self.second(self.first(x))
 
     device = distributed_setup.device
-    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    mesh = init_device_mesh(device.type, (2, inner_size), mesh_dim_names=("outer", "inner"))
+    placements = Placements(
+        [0, 1], [Replicate(), Shard(0)], [Partial("avg"), Shard(0)], [Replicate(), Shard(0)]
+    )
     model = Model().to(device)
     unsharded_weights = {layer: layer.weight for layer in model.children()}
     with fully_shard_context(
@@ -114,16 +124,33 @@ def test_recorded_execution_order(distributed_setup):
         )
     ) as context:
         for layer in model.children():
-            fully_shard(layer, mesh, _default_placements())
-        fully_shard(model, mesh, _default_placements())
+            fully_shard(layer, mesh, placements)
+        fully_shard(model, mesh, placements)
 
-    inputs = torch.ones(2, 4, device=device)
+    # With all-ones weights, a (2, 4) input filled with c gives every gradient entry
+    # 2 * 4 * c. Outer replica r feeds c = r + 1, so its gradient is 8 * (r + 1) before
+    # the outer reduction and the outer mean 8 * 1.5 = 12 after it.
+    outer_rank = mesh.get_local_rank("outer")
+    inputs = torch.full((2, 4), float(outer_rank + 1), device=device)
     assert context.is_recording_execution_order
-    model(inputs).sum().backward()
+    # Recording ends after this microbatch even while outer reduction is skipped.
+    with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
+        model(inputs).sum().backward()
+    # finish_grad_sync() orders the copy after the inner reduction without blocking the CPU.
+    # Copy because .grad views the accumulator, which the next microbatch overwrites in place.
+    context.finish_grad_sync()
+    inner_only_grads = [parameter.grad.to_local().clone() for parameter in model.parameters()]
     assert not context.is_recording_execution_order
     assert list(context.execution_order) == [
-        ExecutionEvent(module, Phase.FORWARD) for module in [model, model.first, model.second]
-    ] + [ExecutionEvent(module, Phase.BACKWARD) for module in [model, model.second, model.first]]
+        ExecutionEvent(model, ExecutionEvent.Kind.PRE_FORWARD),
+        ExecutionEvent(model.first, ExecutionEvent.Kind.PRE_FORWARD),
+        ExecutionEvent(model.second, ExecutionEvent.Kind.PRE_FORWARD),
+        ExecutionEvent(model, ExecutionEvent.Kind.PRE_BACKWARD),
+        ExecutionEvent(model.second, ExecutionEvent.Kind.PRE_BACKWARD),
+        ExecutionEvent(model.second, ExecutionEvent.Kind.POST_ACCUMULATE_GRAD),
+        ExecutionEvent(model.first, ExecutionEvent.Kind.PRE_BACKWARD),
+        ExecutionEvent(model.first, ExecutionEvent.Kind.POST_ACCUMULATE_GRAD),
+    ]
 
     def check_prefetched(layer, _args):
         storage_bytes = unsharded_weights[layer].untyped_storage().nbytes()
@@ -133,8 +160,18 @@ def test_recorded_execution_order(distributed_setup):
         # Check before FSDP's own hooks, so on-demand unsharding cannot satisfy the assertion.
         layer.register_forward_pre_hook(check_prefetched, prepend=True)
         layer.register_full_backward_pre_hook(check_prefetched, prepend=True)
+    # Discard the unfinished sum, then run a microbatch that includes the outer reduction.
     model.zero_grad(set_to_none=True)
     model(inputs).sum().backward()
+    context.finish_grad_sync()
+
+    # Check values only now, so the CPU does not wait for the GPU between microbatches.
+    for parameter, inner_only_grad in zip(model.parameters(), inner_only_grads):
+        torch.testing.assert_close(
+            inner_only_grad, torch.full_like(inner_only_grad, 8.0 * (outer_rank + 1))
+        )
+        grad = parameter.grad.to_local()
+        torch.testing.assert_close(grad, torch.full_like(grad, 12.0))
 
 
 @pytest.mark.parametrize("prefetch_order", [PrefetchOrder.REGISTRATION, PrefetchOrder.RECORDED])
@@ -286,8 +323,12 @@ def test_sibling_roots_share_context_and_cross_root_orders(distributed_setup):
     assert model.layers[0].is_root()
     assert model.layers[1].is_root()
     assert list(context.execution_order) == [
-        ExecutionEvent(module, Phase.FORWARD) for module in [model.layers[0], model.layers[1]]
-    ] + [ExecutionEvent(module, Phase.BACKWARD) for module in [model.layers[1], model.layers[0]]]
+        ExecutionEvent(module, ExecutionEvent.Kind.PRE_FORWARD)
+        for module in [model.layers[0], model.layers[1]]
+    ] + [
+        ExecutionEvent(module, ExecutionEvent.Kind.PRE_BACKWARD)
+        for module in [model.layers[1], model.layers[0]]
+    ]
 
 
 @pytest.mark.parametrize(
@@ -309,7 +350,7 @@ def test_sibling_roots_finish_grad_sync_once_after_last_microbatch(
     finish_grad_sync = Mock(wraps=context.finish_grad_sync)
     monkeypatch.setattr(context, "finish_grad_sync", finish_grad_sync)
 
-    with context.finalize_gradients(mode=GradientFinalizationMode.SKIP_OUTER):
+    with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
         model(torch.ones(2, 4, device=device)).sum().backward()
     finish_grad_sync.assert_not_called()
 
@@ -340,10 +381,10 @@ def test_nested_prefetch_orders_use_dfs(distributed_setup):
 
     context = model.context
     assert list(context.execution_order) == [
-        ExecutionEvent(module, Phase.FORWARD)
+        ExecutionEvent(module, ExecutionEvent.Kind.PRE_FORWARD)
         for module in [model, model.left, model.left.inner, model.right]
     ] + [
-        ExecutionEvent(module, Phase.BACKWARD)
+        ExecutionEvent(module, ExecutionEvent.Kind.PRE_BACKWARD)
         for module in [model, model.right, model.left, model.left.inner]
     ]
 
@@ -385,10 +426,10 @@ def test_nested_and_sibling_roots_use_cross_root_orders(distributed_setup):
     assert model.right.is_root()
     assert not model.left.inner.is_root()
     assert list(context.execution_order) == [
-        ExecutionEvent(module, Phase.FORWARD)
+        ExecutionEvent(module, ExecutionEvent.Kind.PRE_FORWARD)
         for module in [model.left, model.left.inner, model.right]
     ] + [
-        ExecutionEvent(module, Phase.BACKWARD)
+        ExecutionEvent(module, ExecutionEvent.Kind.PRE_BACKWARD)
         for module in [model.right, model.left, model.left.inner]
     ]
 
@@ -453,7 +494,7 @@ def test_fully_shard_rejects_child_from_another_context(distributed_setup):
 
 
 @pytest.mark.parametrize(
-    "mode", [GradientFinalizationMode.SKIP_OUTER, GradientFinalizationMode.REDUCE_OUTER]
+    "mode", [GradientFinalizationMode.REDUCE_INNER_ONLY, GradientFinalizationMode.REDUCE_OUTER]
 )
 @pytest.mark.parametrize("initial_mode", list(GradientFinalizationMode))
 def test_finalize_gradients_scopes_context(distributed_setup, mode, initial_mode):
