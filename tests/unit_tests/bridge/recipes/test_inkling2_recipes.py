@@ -125,14 +125,15 @@ def test_recipe_reads_the_release_config_and_tokenizer(name, hf_config_reads):
     assert not cfg.model.freeze_language_model
 
 
-def test_recipe_tokenizer_config_builds_the_inkling2_tokenizer(tmp_path):
+@pytest.mark.parametrize("name", [RECIPE, *SFT_RECIPES])
+def test_recipe_tokenizer_config_builds_the_inkling2_tokenizer(name, tmp_path):
     specials = ["[UNK]", "hello", "world", INKLING2_EOS_TOKEN, INKLING2_BOS_TOKEN]
     vocab = {token: index for index, token in enumerate(specials)}
     backend = Tokenizer(models.WordLevel(vocab=vocab, unk_token="[UNK]"))
     backend.pre_tokenizer = pre_tokenizers.Whitespace()
     PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]").save_pretrained(tmp_path)
 
-    cfg = inkling2.inkling2_small_pretrain_128gpu_gb200_bf16_config()
+    cfg = getattr(inkling2, name)()
     cfg.tokenizer.tokenizer_model = str(tmp_path)
     tokenizer = build_tokenizer(cfg.tokenizer)
     assert type(tokenizer) is Inkling2MegatronTokenizer
