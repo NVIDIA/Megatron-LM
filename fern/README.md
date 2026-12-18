@@ -1,6 +1,6 @@
 # Fern documentation CI
 
-The Fern site uses `main` for **Nightly** (the default) and the site configuration.
+Fern builds the default **main** guide and the site configuration from the `main` branch.
 **0.21.0 (latest)** uses the `core_v0.21.0` release tag. **Archives** links to
 older guides. To promote a new release, update the release entry's `display-name`,
 `ref` and `slug` together in `fern/docs.yml` on `main`.

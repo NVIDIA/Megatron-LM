@@ -53,11 +53,11 @@ npm install -g "fern-api@$(jq -er .version fern/fern.config.json)"
 | `fern/docs.yml` | Site manifest: docs URL, title, theme, navbar links, redirects, and versions. |
 | `fern/redirects.yml` | Redirects from the legacy URLs to the Fern site. |
 | `fern/versions/` | The **Archives** version, which links to previous developer guides. |
-| `docs/index.yml` | Navigation for the **Nightly** version (sidebar structure and page slugs). |
+| `docs/index.yml` | Navigation for the **main** version (sidebar structure and page slugs). |
 | `docs/**/*.md` | The documentation pages. |
 
-The [docs homepage](https://docs.nvidia.com/megatron) opens **Nightly**, built from
-`docs/` on `main`. The version picker also offers **0.21.0 (latest)** from the
+The [docs homepage](https://docs.nvidia.com/megatron) opens **main** by default.
+The version picker also offers **0.21.0 (latest)** from the
 `core_v0.21.0` release tag and **Archives** for older guides.
 
 ### Add or Edit a Page

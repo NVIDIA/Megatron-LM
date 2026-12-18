@@ -21,7 +21,7 @@ experimental:
   basepath-aware: true
 
 versions:
-  - display-name: "Nightly"
+  - display-name: "main"
     path: ../docs/index.yml
     slug: nightly
     default: true
