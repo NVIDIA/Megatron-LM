@@ -212,7 +212,11 @@ def test_grouped_expert_adapter_export(layout, tmp_path_dist_ckpt, request):
 
     bridge = AutoBridge.from_hf_config(
         DeepseekV3Config(
-            architectures=["DeepseekV3ForCausalLM"], num_hidden_layers=1, num_nextn_predict_layers=0
+            architectures=["DeepseekV3ForCausalLM"],
+            num_hidden_layers=1,
+            num_nextn_predict_layers=0,
+            n_routed_experts=4,
+            first_k_dense_replace=0,
         )
     )
     output = tmp_path_dist_ckpt / layout

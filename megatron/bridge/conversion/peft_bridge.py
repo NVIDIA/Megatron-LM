@@ -167,6 +167,9 @@ class MegatronPeftBridge:
         """Return the exact HF module paths represented in the exported adapter."""
         return infer_target_modules_from_adapter_weights(adapter_weight_names)
 
+    def prepare_hf_adapter(self, adapter_state: dict, adapter_config: dict) -> None:
+        """Adapt the serialized PEFT weights and config to the HF model layout, if needed."""
+
     def _get_lora_unwrapped_name(self, megatron_param: str) -> str:
         """Remove `.to_wrap` from LoRA parameter names."""
         return megatron_param.replace(".to_wrap.", ".")

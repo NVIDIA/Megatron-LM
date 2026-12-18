@@ -1364,7 +1364,8 @@ class AutoBridge(Generic[MegatronModelT]):
                         or getattr(self.hf_pretrained, "name_or_path", "")
                     )
 
-                target_modules = self._model_bridge._adapter_target_modules(module_adapter_keys)
+                model_bridge = self._model_bridge
+                target_modules = model_bridge._adapter_target_modules(module_adapter_keys)
                 adapter_config = build_adapter_config_dict(
                     peft_config,
                     target_modules=target_modules,
@@ -1372,6 +1373,9 @@ class AutoBridge(Generic[MegatronModelT]):
                     base_model_name_or_path=base_model_name_or_path,
                     rank_pattern=rank_pattern,
                 )
+
+                if not allow_serving_layout:
+                    model_bridge.prepare_hf_adapter(adapter_state, adapter_config)
 
                 config_path = save_dir / "adapter_config.json"
                 with open(config_path, "w") as f:
