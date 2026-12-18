@@ -1190,8 +1190,8 @@ class AutoBridge(Generic[MegatronModelT]):
             show_progress: Display progress bar during export
             exclude_adapter_base_prefixes: Megatron adapter base prefixes to
                 skip before resolving HuggingFace parameter mappings.
-            expand_shared_outer: Replicate the shared factor across experts under per-expert
-                names (vLLM 2D ``pack_moe``) instead of a shared ``[1, ...]`` tensor (SGLang).
+            expand_shared_outer: Replicate the shared factor across experts, using numbered
+                module names or a stacked tensor according to the HF base layout.
                 Default ``False``; no effect for non-shared-outer adapters.
             stack_3d_moe: Emit shared-outer routed-expert LoRA as the two stacked 3D
                 tensors vLLM's 3D-MoE consumer (``FusedMoE3DWithLoRA``) looks up
@@ -1254,9 +1254,9 @@ class AutoBridge(Generic[MegatronModelT]):
             show_progress: Display progress bar during export.
             exclude_adapter_base_prefixes: Megatron adapter base prefixes to
                 skip before resolving HuggingFace parameter mappings.
-            expand_shared_outer: Replicate the shared factor of a shared-outer MoE LoRA across
-                experts under per-expert names (vLLM 2D ``pack_moe``); this is the PEFT-loadable
-                form of such an adapter. Default ``False`` keeps the shared ``[1, ...]`` factor as
+            expand_shared_outer: Replicate the shared factor across experts for PEFT loading.
+                Packed HF parameters receive a stack with one slice per expert. Numbered HF
+                modules receive a factor under each expert's name. Default ``False`` keeps the shared ``[1, ...]`` factor as
                 exported, which then requires ``allow_serving_layout``.
             allow_serving_layout: Write shared-outer MoE LoRA pairs in the serving layout (the
                 shared factor once as ``[1, ...]`` under the expert-agnostic name, next to its

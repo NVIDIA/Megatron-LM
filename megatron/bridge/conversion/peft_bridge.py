@@ -442,22 +442,6 @@ class MegatronPeftBridge:
 
         per_expert_linear_in: List[torch.Tensor] = []
         per_expert_linear_out: List[torch.Tensor] = []
-        if linear_in_tensor.ndim > 2 or linear_out_tensor.ndim > 2:
-            # Already carries local expert dim; concatenate across EP ranks if needed.
-            linear_in_all = (
-                torch.cat(expert_linear_in_gathered, dim=0)
-                if expert_linear_in_gathered is not None
-                else linear_in_tensor
-            )
-            linear_out_all = (
-                torch.cat(expert_linear_out_gathered, dim=0)
-                if expert_linear_out_gathered is not None
-                else linear_out_tensor
-            )
-            per_expert_linear_in = list(linear_in_all)
-            per_expert_linear_out = list(linear_out_all)
-            return per_expert_linear_in, per_expert_linear_out
-
         for expert_idx in range(num_moe_experts):
             per_expert_linear_in.append(
                 self._select_expert_adapter_weight(
@@ -971,7 +955,27 @@ class MegatronPeftBridge:
                 is_grouped_expert and linear_in_tensor.ndim != linear_out_tensor.ndim
             )
 
-            if is_shared_outer_lora:
+            base_suffixes = [".weight"]
+            if is_grouped_expert:
+                base_suffixes = [f".weight{expert_num}" for expert_num in range(num_moe_experts)]
+
+            # If the HF base names don't include experts.N, emit packed expert weights
+            # (stacked along dim 0) once per HF name instead of duplicating per expert.
+            packed_expert = False
+            base_hf_weight_names: List[str] = []
+            if is_grouped_expert:
+                base_hf_weight_names = self._get_base_hf_param_names_for_adapter(
+                    mapping_registry,
+                    adapter_task.global_base_prefix,
+                    adapter_task.adapter_key,
+                    base_suffixes[0],
+                )
+                if base_hf_weight_names and not any(
+                    self._infer_hf_expert_idx(name) is not None for name in base_hf_weight_names
+                ):
+                    packed_expert = True
+
+            if is_shared_outer_lora and (stack_3d_moe or not packed_expert):
                 yield from self._stream_shared_outer_adapter_weights(
                     megatron_model,
                     mapping_registry,
@@ -993,26 +997,6 @@ class MegatronPeftBridge:
                 expert_linear_in_gathered = self._gather_expert_adapter_weight(linear_in_tensor)
                 expert_linear_out_gathered = self._gather_expert_adapter_weight(linear_out_tensor)
 
-            base_suffixes = [".weight"]
-            if is_grouped_expert:
-                base_suffixes = [f".weight{expert_num}" for expert_num in range(num_moe_experts)]
-
-            # If the HF base names don't include experts.N, emit packed expert weights
-            # (stacked along dim 0) once per HF name instead of duplicating per expert.
-            packed_expert = False
-            base_hf_weight_names: List[str] = []
-            if is_grouped_expert:
-                base_hf_weight_names = self._get_base_hf_param_names_for_adapter(
-                    mapping_registry,
-                    adapter_task.global_base_prefix,
-                    adapter_task.adapter_key,
-                    base_suffixes[0],
-                )
-                if base_hf_weight_names and not any(
-                    self._infer_hf_expert_idx(name) is not None for name in base_hf_weight_names
-                ):
-                    packed_expert = True
-
             if packed_expert:
                 linear_in_hf_names, linear_out_hf_names = self._build_lora_hf_names(
                     base_hf_weight_names
@@ -1032,6 +1016,12 @@ class MegatronPeftBridge:
                         f"Expected to find per-expert adapter weights for grouped expert "
                         f"linear layer but none found, global_base_prefix={adapter_task.global_base_prefix}"
                     )
+                # Serving layouts keep the shared factor once. PEFT packs one slice per expert.
+                if is_shared_outer_lora and not expand_shared_outer:
+                    if linear_in_tensor.ndim == 2:
+                        per_expert_linear_in = per_expert_linear_in[:1]
+                    else:
+                        per_expert_linear_out = per_expert_linear_out[:1]
                 linear_in_stacked = torch.stack(per_expert_linear_in, dim=0)
                 if cpu:
                     linear_in_stacked = linear_in_stacked.cpu()

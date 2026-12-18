@@ -244,7 +244,7 @@ def test_grouped_expert_adapter_export(layout, tmp_path_dist_ckpt, request):
             tensor.float(), base[target + ".base_layer.weight"].float() + b @ a
         )
 
-    if layout == "per_expert":
+    if layout in ("per_expert", "shared_outer"):
         # GPT-OSS packs all experts in one HF parameter. Each slice must get
         # its own update even when the task gathers base weights from both ranks.
         from transformers import GptOssConfig
@@ -252,11 +252,29 @@ def test_grouped_expert_adapter_export(layout, tmp_path_dist_ckpt, request):
         packed = AutoBridge.from_hf_config(GptOssConfig(architectures=["GptOssForCausalLM"]))
         base = dict(packed.export_hf_weights([model], cpu=True, merge_adapter_weights=False))
         merged = dict(packed.export_hf_weights([model], cpu=True, merge_adapter_weights=True))
+        packed_dir = output / "packed"
+        packed.save_hf_adapter(
+            [model], packed_dir, peft, expand_shared_outer=True, show_progress=False
+        )
+        state = load_file(packed_dir / "adapter_model.safetensors")
         assert len(merged) == 2
         for name, tensor in merged.items():
+            # PEFT nests gate/up inside down and packs B with the expert index last.
+            parent, _, projection = name.rpartition(".")
+            key = (
+                "base_model.model."
+                + parent
+                + (".base_layer" if projection == "gate_up_proj" else "")
+            )
+            a = state[key + ".lora_A.weight"].reshape(4, peft.dim, -1)
+            b = state[key + ".lora_B.weight"].reshape(-1, peft.dim, 4)
             for expert in range(4):
-                delta = peft.dim * (1 + expert) ** 2
+                delta = peft.dim * (1 + expert) ** (2 if layout == "per_expert" else 1)
                 torch.testing.assert_close(tensor[expert], base[name][expert] + delta)
+                saved_delta = (b[:, :, expert].float() @ a[expert].float()).T
+                torch.testing.assert_close(
+                    saved_delta, torch.full_like(tensor[expert].float(), delta)
+                )
 
     if layout == "shared":
         # Rank zero cannot replace this directory with a JSON file. Its peers
