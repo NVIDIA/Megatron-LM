@@ -4180,6 +4180,13 @@ if HAVE_TE and is_te_min_version("1.13.0"):
             if any(
                 isinstance(layer, AdapterWrapper) for layer in (self.linear_fc1, self.linear_fc2)
             ):
+                if self.config.mlp_glu_interleave_size is not None:
+                    # The unfused MLP reads FC1 as [gate; up] halves, not interleaved blocks.
+                    raise ValueError(
+                        f"{self.__class__.__name__} runs the unfused MLP when PEFT adapters wrap "
+                        "its projections, which reads FC1 as [gate; up] halves, so adapters need "
+                        "mlp_glu_interleave_size=None."
+                    )
                 return MLP.forward(self, hidden_states, **kwargs)
 
             orig_shape = hidden_states.shape
