@@ -96,9 +96,9 @@ Model: 55-layer NT4-Ultra hybrid (`hidden=10240`, `moe_ffn=10240`, `latent=3072`
 
 <a id="figure-9"></a>
 
-![Figure 9: Persistent-kernel 2-wave quantization of cuBLASLt ptrGroup on 160-SM GB300 under NCCL overlap](docs/assets/gtp_whole_matrix_moe_single_weight/persistent_ptrgroup_2wave_quantization.svg)
+![Figure 9: Persistent-kernel 2-wave quantization of cuBLASLt ptrGroup on 152-SM GB300 under NCCL overlap](docs/assets/gtp_whole_matrix_moe_single_weight/persistent_ptrgroup_2wave_quantization.svg)
 
-**Figure 9. Root cause of the 256-GPU `ptrGroup` slowdown — Persistent-Kernel 2-Wave Quantization on 160-SM GB300.** In isolation (1-GPU microbenchmark `11.08 vs 11.18 ms`, and uncontended 256-GPU ops `1.365 ms`, `n=13`), `ptrGroup` is *faster* than discrete `8× _bz` (`1.44–1.50 ms`). However, without `NVTE_EXT_MARGIN_SM`, cuBLASLt launches `grid=152` persistent 2-CTA blocks; when concurrent 256-GPU NCCL AG/RS/SendRecv kernels occupy `9–18` SMs (`n=251`, 95% of ops), overflow CTAs cannot co-reside in Wave 1 and serialize into a full second wave (`1.25 + 1.23 = 2.48 ms`). Setting `NVTE_EXT_MARGIN_SM=24` or `32` caps `CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET` so `ptrGroup` fits cleanly in a single wave.
+**Figure 9. Root cause of the 256-GPU `ptrGroup` slowdown — Persistent-Kernel 2-Wave Quantization on 152-SM GB300.** In isolation (1-GPU microbenchmark `11.08 vs 11.18 ms`, and uncontended 256-GPU ops `1.365 ms`, `n=13`), `ptrGroup` is *faster* than discrete `8× _bz` (`1.44–1.50 ms`). However, without `NVTE_EXT_MARGIN_SM`, cuBLASLt launches `grid=152` (= 100% of GB300's 152 SMs) persistent 2-CTA blocks; when concurrent 256-GPU NCCL AG/RS/SendRecv kernels occupy `9–18` SMs (`n=251`, 95% of ops), overflow CTAs cannot co-reside in Wave 1 and serialize into a full second wave (`1.25 + 1.23 = 2.48 ms`). Setting `NVTE_EXT_MARGIN_SM=24` or `32` caps `CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET` (`128` / `120` SMs) so `ptrGroup` fits cleanly in a single wave.
 
 ---
 
