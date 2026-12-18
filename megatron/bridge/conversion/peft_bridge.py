@@ -97,6 +97,7 @@ class AdapterWeightConversionTask:
     linear_in_task: "WeightConversionTask"
     linear_out_task: "WeightConversionTask"
     requires_expert_splits: bool = False
+    adapter_output_to_hf: Callable[[torch.Tensor], torch.Tensor] | None = None
     split_output_rows: Callable[[torch.Tensor], dict[str, torch.Tensor]] | None = None
 
 
@@ -644,16 +645,17 @@ class MegatronPeftBridge:
                     f"No HF mapping for adapter base {global_base_prefix}{base_suffix}"
                 )
             if base_mapping.adapter_export_error:
-                raise ValueError(f"Cannot export LoRA for {global_base_prefix}: {base_mapping.adapter_export_error}")
+                raise ValueError(
+                    f"Cannot export LoRA for {global_base_prefix}: {base_mapping.adapter_export_error}"
+                )
             if adapter_key is not None:
                 # A canonical adapter can target a dormant projection (Gemma shared K/V).
                 if not self._get_base_hf_param_names_for_adapter(
                     mapping_registry, global_base_prefix, adapter_key, base_suffix
                 ):
                     continue
-            if (
-                adapter_key in ("adapter_q", "adapter_k", "adapter_v")
-                and isinstance(base_mapping.hf_param, str)
+            if adapter_key in ("adapter_q", "adapter_k", "adapter_v") and isinstance(
+                base_mapping.hf_param, str
             ):
                 raise ValueError(
                     f"Cannot export canonical Q/K/V adapters for {global_base_prefix} "
@@ -754,6 +756,7 @@ class MegatronPeftBridge:
                     dim=dim,
                     requires_expert_splits=requires_expert_splits,
                     split_output_rows=split_output_rows,
+                    adapter_output_to_hf=getattr(base_mapping, "adapter_output_to_hf", None),
                     linear_in_task=linear_in_task,
                     linear_out_task=linear_out_task,
                 )
@@ -792,6 +795,9 @@ class MegatronPeftBridge:
                     adapter_task.linear_out_task.megatron_module,
                 )
                 linear_out_tensor = next(iter(linear_out_dict.values()))
+
+            if adapter_task.adapter_output_to_hf is not None:
+                linear_out_tensor = adapter_task.adapter_output_to_hf(linear_out_tensor)
 
             materialized.append(
                 AdapterWeight(
