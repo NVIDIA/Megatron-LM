@@ -753,8 +753,11 @@ class TransformerConfig(ModelParallelConfig):
     This is only valid without chunkwise CP: padding a chunk-local causal-conv input changes
     the sequence seen by later chunks and therefore changes the GDN recurrence numerics."""
 
+    gdn_output_gate_activation: Optional[Literal["silu", "sigmoid"]] = None
+    """Override GDN's default SiLU gate after RMSNorm without changing the convolution."""
+
     gdn_gated_output_norm_fusion: bool = False
-    """Fuse GDN-family output RMSNorm with SiLU gating for GDN or sigmoid gating for KDA.
+    """Fuse output RMSNorm with the selected GDN gate or KDA's fixed sigmoid gate.
     Unsupported configurations and layouts raise on every forward; see
     docs/developer/gdn_ew_fusion.md for requirements."""
 
@@ -3557,6 +3560,15 @@ class TransformerConfig(ModelParallelConfig):
                 "gdn_pre_gated_delta_rule_fusion is only supported with "
                 "experimental_attention_variant='gdn' or 'kda'."
             )
+
+        if self.gdn_output_gate_activation is not None:
+            if self.experimental_attention_variant != "gdn":
+                raise ValueError(
+                    "gdn_output_gate_activation requires experimental_attention_variant='gdn'."
+                )
+            if self.gdn_output_gate_activation not in ("silu", "sigmoid"):
+                raise ValueError("gdn_output_gate_activation must be 'silu' or 'sigmoid'.")
+
         # Explicit allow-list: GDN_ATTENTION_VARIANTS also contains "gdn2", which has no
         # fused gated output norm. The deprecated "gated_delta_net" alias is already
         # normalized to "gdn" above.
