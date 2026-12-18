@@ -134,8 +134,23 @@ def _qwen_vision_inputs(
     """Return a conversation's images, its videos and each video's frame metadata.
 
     ``qwen_vl_utils`` samples every video's frames itself. Their metadata (source fps and frame
-    indices) lets the processor keep those frames and stamp them with their source times.
+    indices) lets the processor keep those frames and stamp them with their source times. Only
+    conversations with a video ask for it: ``return_video_metadata`` needs qwen-vl-utils 0.0.14 or
+    later, and image-only rows keep working with older releases.
     """
+    has_video = any(
+        isinstance(part, dict) and (part.get("type") == "video" or "video" in part)
+        for message in conversation
+        if isinstance(message.get("content"), list)
+        for part in message["content"]
+    )
+    if not has_video:
+        images, _ = process_vision_info(conversation)
+        if images is None:
+            images = []
+        elif not isinstance(images, list):
+            images = [images]
+        return images, [], []
     images, videos = process_vision_info(conversation, return_video_metadata=True)
     if images is None:
         images = []
