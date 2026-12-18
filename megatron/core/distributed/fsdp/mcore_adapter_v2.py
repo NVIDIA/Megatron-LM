@@ -349,7 +349,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
     def load_state_dict(self, state_dict, strict=True):
         """Load main weights and refresh the buffers used for forward compute."""
         super().load_state_dict(state_dict, strict=strict)
-        # DCP writes into FP32 main-weight DTensors. BF16 and quantized compute
+        # DCP writes into the FP32 main weights. BF16 and quantized compute
         # buffers have separate storage and must be refreshed before the first
         # resumed forward, just as they are after every optimizer step.
         sync_model_weights_from_main_weights(self.module.parameters())
@@ -569,7 +569,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 assert not any(
                     placement.is_partial() for placement in buffer.placements
                 ), "MFSDP v2 gradient scaling requires finalized gradients."
-                grads.append(parameter.grad.to_local())
+                grads.append(parameter.grad)
         if grads:
             torch._foreach_mul_(grads, scaling_factor)
 
