@@ -5,7 +5,7 @@
 import logging
 import time
 from abc import ABC, abstractmethod
-from typing import List
+from typing import List, Optional, Protocol, Union, runtime_checkable
 
 import torch
 
@@ -25,6 +25,15 @@ except:
     dist_all_gather_func = torch.distributed._all_gather_base
 
 logger = logging.getLogger(__name__)
+
+
+@runtime_checkable
+class ScalarLogWriter(Protocol):
+    """Experiment writer (e.g. wandb, MLflow, Comet wrappers) exposing ``log``."""
+
+    def log(self, metrics: dict[str, float], step: int) -> None:
+        """Record scalar ``metrics`` at the given ``step``."""
+        ...
 
 
 class TimerBase(ABC):
@@ -457,7 +466,7 @@ class Timers:
     def write(
         self,
         names: List[str],
-        writer,
+        writer: Optional[Union['SummaryWriter', ScalarLogWriter]],
         iteration: int,
         normalizer: float = 1.0,
         reset: bool = True,
@@ -485,5 +494,5 @@ class Timers:
                 _, max_time = name_to_min_max_time[name]
                 if SummaryWriter is not None and isinstance(writer, SummaryWriter):
                     writer.add_scalar(name + '-time', max_time, iteration)
-                elif hasattr(writer, 'log'):
+                elif isinstance(writer, ScalarLogWriter):
                     writer.log({name + '-time': max_time}, iteration)
