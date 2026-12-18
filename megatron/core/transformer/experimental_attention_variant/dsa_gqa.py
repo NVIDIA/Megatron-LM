@@ -1028,11 +1028,9 @@ class DSGQACoreAttention(MegatronModule):
             global_seq_len = query.size(0) * cp_size
             segments = [(0, global_seq_len, global_seq_len)]
         total_valid_tokens = sum(valid_len for _, _, valid_len in segments)
-        loss_denom = (
-            1
-            if getattr(self.config, "calculate_per_token_loss", False)
-            else max(total_valid_tokens, 1) * query.size(1)
-        )
+        calculate_per_token_loss = getattr(self.config, "calculate_per_token_loss", False)
+        mean_loss_denom = max(total_valid_tokens, 1) * query.size(1)
+        loss_denom = 1 if calculate_per_token_loss else mean_loss_denom
         detached_hidden_states = hidden_states.detach()
         seg_sequence_parallel = sequence_parallel
         if packed_seq_params is not None and sequence_parallel:
@@ -1046,6 +1044,20 @@ class DSGQACoreAttention(MegatronModule):
             if seg_sequence_parallel:
                 return detached_hidden_states
             return detached_hidden_states[local_start:local_end]
+
+        def _log_indexer_loss(loss: torch.Tensor, loss_coeff: float) -> None:
+            # Under calculate_per_token_loss, indexer_loss stays an unnormalized token sum for
+            # DSAIndexerLossAutoScaler (finalize_model_grads divides gradients by total_num_tokens),
+            # while tracker logging divides by global valid tokens so the logged metric is a
+            # per-token mean invariant to batch and sequence length.
+            logged_loss = loss.detach() / mean_loss_denom if calculate_per_token_loss else loss
+            DSAIndexerLossLoggingHelper.save_loss_to_tracker(
+                loss=logged_loss,
+                raw_loss=logged_loss / loss_coeff,
+                layer_number=self.layer_number,
+                num_layers=self.config.num_layers,
+                reduce_group=cp_group if cp_size > 1 else None,
+            )
 
         def _gather_cp_kv(tensor: torch.Tensor, reorder_idx: torch.Tensor) -> torch.Tensor:
             return gather_from_sequence_parallel_region(tensor, group=cp_group).index_select(
@@ -1137,13 +1149,7 @@ class DSGQACoreAttention(MegatronModule):
                 for start, end, valid_len in segments
             ]
             indexer_loss = losses[0] if len(losses) == 1 else torch.stack(losses).sum()
-            DSAIndexerLossLoggingHelper.save_loss_to_tracker(
-                loss=indexer_loss,
-                raw_loss=indexer_loss / indexer_loss_coeff,
-                layer_number=self.layer_number,
-                num_layers=self.config.num_layers,
-                reduce_group=cp_group if cp_size > 1 else None,
-            )
+            _log_indexer_loss(indexer_loss, indexer_loss_coeff)
             return DSAIndexerLossAutoScaler.apply(output, indexer_loss)
 
         del attention_mask
@@ -1259,13 +1265,7 @@ class DSGQACoreAttention(MegatronModule):
             losses.append(loss_seg)
         output = _finalize_outputs(outputs, segments[-1][1] // cp_size)
         indexer_loss = losses[0] if len(losses) == 1 else torch.stack(losses).sum()
-        DSAIndexerLossLoggingHelper.save_loss_to_tracker(
-            loss=indexer_loss,
-            raw_loss=indexer_loss / indexer_loss_coeff,
-            layer_number=self.layer_number,
-            num_layers=self.config.num_layers,
-            reduce_group=cp_group if cp_size > 1 else None,
-        )
+        _log_indexer_loss(indexer_loss, indexer_loss_coeff)
         return DSAIndexerLossAutoScaler.apply(output, indexer_loss)
 
 

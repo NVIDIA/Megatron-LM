@@ -1202,3 +1202,211 @@ def test_dsa_gqa_bi_skips_rescore_without_sparse_loss_and_chunks_torch_fallback(
         DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
     finally:
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize(
+    ("dense_warmup", "sparse_loss"),
+    [(False, True), (False, False), (True, False)],
+    ids=["sparse-fwd-sparse-loss", "sparse-fwd-dense-loss", "dense-warmup"],
+)
+def test_dsa_gqa_per_token_loss_gradients_and_normalized_logging(dense_warmup, sparse_loss):
+    """Per-token loss scales indexer grads by valid token count while keeping logged loss mean."""
+    from megatron.core import parallel_state
+    from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+        set_batch_invariant_mode,
+    )
+    from megatron.core.transformer.enums import AttnMaskType
+    from megatron.core.transformer.experimental_attention_variant.dsa import (
+        DSAIndexerLossAutoScaler,
+        DSAIndexerLossLoggingHelper,
+    )
+    from tests.unit_tests.test_utilities import Utils
+
+    def _attach_dummy_dense_attn(core):
+        if dense_warmup:
+            core.dense_core_attention = lambda q, k, v, *args, **kwargs: q.reshape(
+                *q.shape[:-2], -1
+            )
+
+    def _run_step(core, q, k, v, h, g, *, mask_type, packed_params=None):
+        core.zero_grad(set_to_none=True)
+        DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
+        q_req = q.detach().clone().requires_grad_(True)
+        k_req = k.detach().clone().requires_grad_(True)
+        v_req = v.detach().clone().requires_grad_(True)
+        with set_batch_invariant_mode(True):
+            out = core(
+                q_req,
+                k_req,
+                v_req,
+                None,
+                hidden_states=h,
+                use_indexer_rope=True,
+                attn_mask_type=mask_type,
+                packed_seq_params=packed_params,
+            )
+            logged = DSAIndexerLossLoggingHelper.tracker["values"][0].detach().clone()
+            raw_logged = DSAIndexerLossLoggingHelper.tracker["raw_values"][0].detach().clone()
+            out.backward(g)
+            dwq = core.indexer.linear_q.weight.grad.detach().clone()
+            dwk = core.indexer.linear_k.weight.grad.detach().clone()
+        DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
+        return logged, raw_logged, dwq, dwk
+
+    # 1. Single-rank SBHD: doubling identical rows doubles per-token grads but leaves logged
+    # loss invariant and equal to calculate_per_token_loss=False.
+    Utils.initialize_model_parallel(context_parallel_size=1)
+    try:
+        device = torch.device("cuda")
+        seq_len, hidden = 128, 256
+        torch.manual_seed(83)
+        q1 = torch.randn(seq_len, 1, HEADS, HEAD_DIM, device=device, dtype=torch.bfloat16)
+        k1 = torch.randn(seq_len, 1, 1, HEAD_DIM, device=device, dtype=torch.bfloat16)
+        v1 = torch.randn(seq_len, 1, 1, HEAD_DIM, device=device, dtype=torch.bfloat16)
+        h1 = torch.randn(seq_len, 1, hidden, device=device, dtype=torch.bfloat16)
+        g1 = torch.randn(seq_len, 1, HEADS * HEAD_DIM, device=device, dtype=torch.bfloat16)
+
+        torch.manual_seed(84)
+        mean_core = _build_core_attention(
+            _bi_cp_config(
+                context_parallel_size=1,
+                dsa_fwd_use_dense_attn=dense_warmup,
+                dsa_indexer_use_sparse_loss=sparse_loss,
+                calculate_per_token_loss=False,
+            )
+        )
+        _attach_dummy_dense_attn(mean_core)
+        state = {k: v.detach().clone() for k, v in mean_core.state_dict().items()}
+
+        pt_core = _build_core_attention(
+            _bi_cp_config(
+                context_parallel_size=1,
+                dsa_fwd_use_dense_attn=dense_warmup,
+                dsa_indexer_use_sparse_loss=sparse_loss,
+                calculate_per_token_loss=True,
+            )
+        )
+        pt_core.load_state_dict(state)
+        _attach_dummy_dense_attn(pt_core)
+
+        DSAIndexerLossAutoScaler.set_loss_scale(torch.ones((), device=device))
+        mean_loss, mean_raw, mean_dwq, mean_dwk = _run_step(
+            mean_core, q1, k1, v1, h1, g1, mask_type=AttnMaskType.causal
+        )
+        pt_loss_1, pt_raw_1, pt_dwq_1, pt_dwk_1 = _run_step(
+            pt_core, q1, k1, v1, h1, g1, mask_type=AttnMaskType.causal
+        )
+
+        # Double identical rows along the batch dimension.
+        q2 = q1.repeat(1, 2, 1, 1)
+        k2 = k1.repeat(1, 2, 1, 1)
+        v2 = v1.repeat(1, 2, 1, 1)
+        h2 = h1.repeat(1, 2, 1)
+        g2 = g1.repeat(1, 2, 1)
+        pt_loss_2, pt_raw_2, pt_dwq_2, pt_dwk_2 = _run_step(
+            pt_core, q2, k2, v2, h2, g2, mask_type=AttnMaskType.causal
+        )
+
+        assert pt_loss_1.item() > 0.0
+        torch.testing.assert_close(pt_loss_1, mean_loss, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(pt_raw_1, mean_raw, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(pt_loss_2, pt_loss_1, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(pt_raw_2, pt_raw_1, rtol=1e-5, atol=1e-6)
+
+        torch.testing.assert_close(pt_dwq_1, mean_dwq * seq_len, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(pt_dwk_1, mean_dwk * seq_len, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(pt_dwq_2, pt_dwq_1 * 2, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(pt_dwk_2, pt_dwk_1 * 2, rtol=2e-2, atol=2e-2)
+
+        # 2. Packed THD with padding: CP=1 reference for CP=2 check below.
+        seq_lengths = [100, 50]
+        padded_lengths = [128, 64]
+        valid_tokens = sum(seq_lengths)
+        total_padded = sum(padded_lengths)
+        torch.manual_seed(85)
+        qp_full = torch.randn(total_padded, HEADS, HEAD_DIM, device=device, dtype=torch.bfloat16)
+        kp_full = torch.randn(total_padded, 1, HEAD_DIM, device=device, dtype=torch.bfloat16)
+        vp_full = torch.randn(total_padded, 1, HEAD_DIM, device=device, dtype=torch.bfloat16)
+        hp_full = torch.randn(total_padded, 1, hidden, device=device, dtype=torch.bfloat16)
+        gp_full = torch.randn(total_padded, HEADS * HEAD_DIM, device=device, dtype=torch.bfloat16)
+        packed_params = _packed_thd_params(seq_lengths, device, padded_lengths=padded_lengths)
+
+        mean_thd_loss, mean_thd_raw, mean_thd_dwq, mean_thd_dwk = _run_step(
+            mean_core,
+            qp_full,
+            kp_full,
+            vp_full,
+            hp_full,
+            gp_full,
+            mask_type=AttnMaskType.padding_causal,
+            packed_params=packed_params,
+        )
+        pt_thd_loss, pt_thd_raw, pt_thd_dwq, pt_thd_dwk = _run_step(
+            pt_core,
+            qp_full,
+            kp_full,
+            vp_full,
+            hp_full,
+            gp_full,
+            mask_type=AttnMaskType.padding_causal,
+            packed_params=packed_params,
+        )
+        torch.testing.assert_close(pt_thd_loss, mean_thd_loss, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(pt_thd_raw, mean_thd_raw, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(pt_thd_dwq, mean_thd_dwq * valid_tokens, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(pt_thd_dwk, mean_thd_dwk * valid_tokens, rtol=2e-2, atol=2e-2)
+    finally:
+        Utils.destroy_model_parallel()
+
+    if Utils.world_size < 2:
+        return
+
+    # 3. Packed THD with padding under CP=2 + calculate_per_token_loss=True:
+    # schedules.py leaves loss_scale=1.0 (no CP factor) and DDP sums grads without 1/dp_cp.
+    Utils.initialize_model_parallel(context_parallel_size=2)
+    try:
+        device = torch.device("cuda")
+        cp_group = parallel_state.get_context_parallel_group()
+        cp_rank = torch.distributed.get_rank(cp_group)
+        packed_params_cp = _packed_thd_params(seq_lengths, device, padded_lengths=padded_lengths)
+        local_idx = _cp_local_indices(
+            "thd", total_padded, packed_params_cp.cu_seqlens_q_padded, 2, cp_rank, device
+        )
+
+        cp_core = _build_core_attention(
+            _bi_cp_config(
+                context_parallel_size=2,
+                dsa_fwd_use_dense_attn=dense_warmup,
+                dsa_indexer_use_sparse_loss=sparse_loss,
+                calculate_per_token_loss=True,
+            )
+        )
+        cp_core.load_state_dict(state)
+        _attach_dummy_dense_attn(cp_core)
+
+        DSAIndexerLossAutoScaler.set_loss_scale(torch.ones((), device=device))
+        cp_loss, cp_raw, cp_dwq, cp_dwk = _run_step(
+            cp_core,
+            qp_full.index_select(0, local_idx),
+            kp_full.index_select(0, local_idx),
+            vp_full.index_select(0, local_idx),
+            hp_full.index_select(0, local_idx),
+            gp_full.index_select(0, local_idx),
+            mask_type=AttnMaskType.padding_causal,
+            packed_params=packed_params_cp,
+        )
+        # Tracker weighted by cp_size via reduce_group; reduce_loss_in_tracker sums & divides by cp.
+        torch.distributed.all_reduce(cp_loss, group=cp_group)
+        cp_loss /= 2
+        torch.distributed.all_reduce(cp_raw, group=cp_group)
+        cp_raw /= 2
+        # DDP sums unaveraged per-token grads across CP ranks.
+        torch.distributed.all_reduce(cp_dwq, group=cp_group)
+        torch.distributed.all_reduce(cp_dwk, group=cp_group)
+
+        torch.testing.assert_close(cp_loss, pt_thd_loss, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(cp_raw, pt_thd_raw, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(cp_dwq, pt_thd_dwq, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(cp_dwk, pt_thd_dwk, rtol=2e-2, atol=2e-2)
+    finally:
+        Utils.destroy_model_parallel()
