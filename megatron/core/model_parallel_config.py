@@ -403,14 +403,19 @@ class ModelParallelConfig:
        Defaults to False.
     """
 
-    cross_entropy_fusion_impl: Literal['native', 'te', 'liger'] = 'native'
+    cross_entropy_fusion_impl: Literal['native', 'te', 'liger', 'cute_dsl'] = 'native'
     """If 'native', MCore based CE loss fusion is used; if 'te', parallel CE from
-       Transformer Engine is used; if 'liger', Liger's vocab-parallel CE is used.
+       Transformer Engine is used; if 'liger', Liger's vocab-parallel CE is used; if
+       'cute_dsl', 'native' runs on single-pass CuTe DSL kernels that read FP32 logits once
+       in the forward and once in the backward.
        Liger requires the optional ``liger_kernel.megatron.LigerMegatronCrossEntropy``
        export and always allocates an FP32 logits-sized buffer, so with FP32 logits it
        needs one more such buffer than 'native'. It gives tokens labelled -100 zero loss
-       instead of their log-sum-exp (the loss mask removes them either way). Ignored when
-       cross entropy loss fusion is disabled. Defaults to 'native'.
+       instead of their log-sum-exp (the loss mask removes them either way).
+       'cute_dsl' requires cross entropy loss fusion, FP32 logits, ``nvidia-cutlass-dsl``
+       and no batch_invariant_mode; on a GPU older than SM100, or for logits whose rows are
+       not 16-byte vectors, it falls back to 'native' with a warning. The other values are
+       ignored when cross entropy loss fusion is disabled. Defaults to 'native'.
     """
 
     tp_comm_overlap_disable_qkv: bool = False

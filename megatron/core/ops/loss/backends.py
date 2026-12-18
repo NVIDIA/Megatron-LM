@@ -37,10 +37,10 @@ def select_cross_entropy(
     Shared by every provider: the choice depends on the config, not on which backend supplies
     the rest of the model, which is how it behaved before this was a provider decision.
     """
-    if cross_entropy_fusion_impl not in ("native", "te", "liger"):
+    if cross_entropy_fusion_impl not in ("native", "te", "liger", "cute_dsl"):
         raise ValueError(
             f"unknown cross_entropy_fusion_impl={cross_entropy_fusion_impl!r}. "
-            "Valid choices: native, te, liger"
+            "Valid choices: native, te, liger, cute_dsl"
         )
     if not cross_entropy_loss_fusion:
         return unfused_cross_entropy
@@ -58,6 +58,16 @@ def select_cross_entropy(
         from megatron.core.ops.loss.liger_cross_entropy import liger_cross_entropy
 
         return liger_cross_entropy
+    if cross_entropy_fusion_impl == "cute_dsl":
+        # Capturable like native once its kernels have compiled (kernel warmup compiles them).
+        require(
+            "cutlass.experimental.primitives",
+            "barrier_cta_sync",
+            needed_by="CuTe DSL vocab-parallel cross entropy",
+        )
+        from megatron.core.ops.loss.cute_dsl_cross_entropy import cute_dsl_cross_entropy
+
+        return cute_dsl_cross_entropy
 
     # Full-iteration CUDA graphs capture the loss too, which TE only supports from 2.7.0.
     capturable = cuda_graph_impl == "full_iteration"
