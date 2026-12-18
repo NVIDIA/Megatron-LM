@@ -28,6 +28,8 @@ Differences from Megatron Bridge's collator:
 - Decoding video files or URLs is not ported; temporal video collation takes decoded frames.
 - ``nemotron_omni_vlm_collate_fn`` hands the model inputs to MLM's VLM step in
   ``visual_inputs``.
+- A ``sequence_length`` cut that would remove media placeholders raises ``ValueError``. Bridge
+  returns the batch with all its media, which the model's media merge then rejects.
 """
 
 from __future__ import annotations
@@ -807,6 +809,39 @@ def _build_media_token_validity_mask(
     return validity_mask
 
 
+def _reject_truncated_media_tokens(
+    batch: Mapping[str, Any], processor: Any, *, sequence_length: int | None
+) -> None:
+    """Reject a ``sequence_length`` cut that would drop media tokens but keep their media.
+
+    Truncation shortens only the token-aligned tensors. The image patches, video tubelets and
+    sound clips stay whole, so the model's media merge would find fewer placeholders than
+    projected features.
+    """
+    input_ids = batch["input_ids"]
+    # Only a valid sequence_length below the batch width truncates; the shared padding helper
+    # rejects invalid values.
+    if sequence_length is None or not 0 < sequence_length < input_ids.size(1):
+        return
+    # The model merges media at its image and sound placeholders where the validity mask is set.
+    media_token_ids = torch.tensor(
+        [
+            processor.tokenizer.convert_tokens_to_ids("<image>"),
+            processor.tokenizer.convert_tokens_to_ids("<so_embedding>"),
+        ],
+        dtype=input_ids.dtype,
+        device=input_ids.device,
+    )
+    media_tokens = torch.isin(input_ids, media_token_ids) & batch["media_token_validity_mask"]
+    rows = torch.nonzero(media_tokens[:, sequence_length:].any(dim=1)).flatten().tolist()
+    if rows:
+        raise ValueError(
+            f"Truncating to sequence_length={sequence_length} would cut Nemotron Omni media tokens "
+            f"in rows {rows} while keeping their media data. Increase sequence_length or filter "
+            "overlength samples."
+        )
+
+
 def _pack_dynamic_images(batch: dict[str, Any], *, patch_dim: int) -> None:
     pixel_values = batch.pop("pixel_values", None)
     if not pixel_values:
@@ -1017,6 +1052,7 @@ def nemotron_omni_collate_fn(
         # Exact per-row seq_aux_loss restoration requires the planned
         # MCore boundary-aware unflattening support.
     else:
+        _reject_truncated_media_tokens(batch, processor, sequence_length=sequence_length)
         prepare_sequence_batch(
             batch,
             sequence_length=sequence_length,

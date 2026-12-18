@@ -625,7 +625,7 @@ def test_nemotron_omni_expanded_collate_emits_one_placeholder_per_temporal_featu
 
 
 # ---------------------------------------------------------------------------
-# Megatron-LM: audio placeholders, VLM-step inputs, video files
+# Megatron-LM: audio placeholders, VLM-step inputs, video files, truncation
 # ---------------------------------------------------------------------------
 
 
@@ -763,6 +763,82 @@ def test_adjust_image_tokens_sets_each_image_span_and_right_pads_rows():
 
     assert adjusted["input_ids"].tolist() == [[1, 7, 5, 5, 5, 8, 2], [3, 7, 5, 8, 0, 0, 0]]
     assert adjusted["attention_mask"].tolist() == [[1, 1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 0, 0, 0]]
+
+
+# A text question and answer, then a question about an image whose placeholder is token 11.
+_TEXT_EXCHANGE_THEN_IMAGE_QUESTION = [
+    *(199, 10, 102, 103, 101, 21, 22, 102, 103),
+    *(199, NEMO_IMG_START_TOKEN_ID, NEMO_IMAGE_TOKEN_ID, NEMO_IMG_END_TOKEN_ID),
+    *(11, 102, 103, 101, 31, 32, 102, 103),
+]
+
+
+def _collate_text_exchange_then_image_question(sequence_length):
+    processor = _NemotronOmniProcessor(tokenized_rows=[_TEXT_EXCHANGE_THEN_IMAGE_QUESTION])
+    processor.tokenizer.added_tokens_decoder = {102: "<|im_end|>"}
+    examples = [
+        {
+            "conversation": [
+                {"role": "user", "content": "first question"},
+                {"role": "assistant", "content": "first answer"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "image": "receipt"},
+                        {"type": "text", "text": "second question"},
+                    ],
+                },
+                {"role": "assistant", "content": "second answer"},
+            ]
+        }
+    ]
+    return collate.nemotron_omni_collate_fn(examples, processor, sequence_length=sequence_length)
+
+
+@pytest.mark.parametrize("sequence_length", [10, 11])
+def test_nemotron_omni_collate_rejects_truncation_that_cuts_a_later_image(sequence_length):
+    # The first answer stays supervised, so only the media check rejects these cuts. 10 cuts the
+    # whole image span, 11 only its placeholder.
+    with pytest.raises(ValueError, match=r"would cut Nemotron Omni media tokens in rows \[0\]"):
+        _collate_text_exchange_then_image_question(sequence_length)
+
+
+def test_nemotron_omni_collate_truncates_text_after_all_media():
+    batch = _collate_text_exchange_then_image_question(13)
+
+    assert batch["input_ids"].tolist() == [_TEXT_EXCHANGE_THEN_IMAGE_QUESTION[:13]]
+    assert batch["labels"][0, 4:8].tolist() == [21, 22, 102, 103]
+    # The model's media merge finds the image's placeholder for its one projected feature.
+    merged = Nemotron35SuperVLModel._merge_projected_media(
+        torch.zeros(13, 1, 4),
+        batch["input_ids"],
+        torch.ones(int(batch["num_image_tiles"].sum()), 4),
+        NEMO_IMAGE_TOKEN_ID,
+        batch["media_token_validity_mask"],
+    )
+    assert merged[11, 0].tolist() == [1.0, 1.0, 1.0, 1.0]
+
+
+def test_nemotron_omni_collate_rejects_truncation_that_cuts_audio_placeholders(monkeypatch):
+    monkeypatch.setattr(
+        nemotron_omni_collate, "build_assistant_loss_mask", _zero_assistant_loss_mask
+    )
+    monkeypatch.setattr(
+        omni_utils,
+        "compute_mel_features_with_length",
+        lambda waveform, sampling_rate=16000, num_mel_bins=128: (torch.ones(9, num_mel_bins), 8),
+    )
+    examples = [
+        {
+            "conversation": [{"role": "user", "content": "<|audio_1|> What is spoken?"}],
+            "audio": ([0.0, 0.1, -0.1], 16000),
+        }
+    ]
+    processor = _NemotronOmniProcessor(tokenized_rows=[[5, NEMO_SO_TOKEN_ID, 6, 7]])
+
+    # The collated row is [5, <so_start>, <so_embedding>, <so_end>, 6, 7].
+    with pytest.raises(ValueError, match=r"would cut Nemotron Omni media tokens in rows \[0\]"):
+        collate.nemotron_omni_collate_fn(examples, processor, sequence_length=2)
 
 
 # ---------------------------------------------------------------------------
