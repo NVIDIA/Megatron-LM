@@ -31,7 +31,14 @@ class _ModelCollateSpec:
 
 
 # Model-owned registrations are added alongside their recipe/model ports.
-_MODEL_COLLATE_SPECS: dict[str, _ModelCollateSpec] = {}
+_MODEL_COLLATE_SPECS: dict[str, _ModelCollateSpec] = {
+    # Nemotron-3 Nano Omni checkpoints ship this processor as remote code.
+    "NemotronH_Nano_Omni_Reasoning_V3Processor": _ModelCollateSpec(
+        "megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_collate",
+        "nemotron_omni_vlm_collate_fn",
+        always_use_model_collate=True,
+    )
+}
 
 
 def always_use_model_collate(processor_type: str) -> bool:
