@@ -346,7 +346,7 @@ def projection_model():
     "mask_values,training,expected_rows",
     [
         ([0, 1, 0, 0.5], True, 2),
-        ([0] * 4, True, 4),
+        ([0] * 4, True, 1),
         ([1] * 4, True, 4),
         (None, True, 4),
         ([0, 1, 0, 1], False, 4),
@@ -377,6 +377,32 @@ def test_supervised_projection(projection_model, mask_values, training, expected
     assert rows == [4, expected_rows]
     for baseline, optimized in zip(*results):
         torch.testing.assert_close(baseline, optimized, rtol=1e-5, atol=1e-6)
+
+
+def test_supervised_projection_fully_masked_fused_ce(projection_model):
+    from megatron.core.ops.loss.fused_cross_entropy import fused_vocab_parallel_cross_entropy
+
+    model = projection_model.train()
+    model.config.project_only_supervised_tokens = True
+    hidden = torch.randn(4, 1, model.config.hidden_size, device="cuda", requires_grad=True)
+    labels = torch.full((1, 4), -100, device="cuda")
+    mask = hidden.new_zeros(labels.shape)
+
+    with patch.object(
+        model, "vocab_parallel_cross_entropy", wraps=fused_vocab_parallel_cross_entropy
+    ) as ce:
+        losses = model(None, None, None, decoder_input=hidden, labels=labels, loss_mask=mask)
+    ce.assert_called_once()
+    logits, target, _ = ce.call_args.args
+    assert logits.shape[:2] == target.shape == (1, 1)
+    assert target.item() == 0
+
+    # Check the raw loss and its gradients before the caller can mask the dummy row.
+    torch.testing.assert_close(losses, torch.zeros_like(mask), rtol=0, atol=0)
+    losses.sum().backward()
+    for tensor in (hidden, model.output_layer.weight):
+        assert tensor.grad is not None
+        assert torch.count_nonzero(tensor.grad) == 0
 
 
 def test_supervised_projection_with_student_logits_capture(projection_model, monkeypatch):

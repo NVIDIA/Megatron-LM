@@ -1204,11 +1204,15 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             and not self.output_layer._forward_hooks
         ):
             indices = loss_mask[0].nonzero(as_tuple=True)[0]
-            # Keep the normal backward hooks when the entire row is masked.
-            if 0 < indices.numel() < labels.numel():
+            if indices.numel() < labels.numel():
                 projection_indices = indices
-                hidden_states = hidden_states.index_select(0, indices)
-                labels = labels.index_select(1, indices)
+                if indices.numel() == 0:
+                    # Fused cross entropy needs a nonempty input and a valid target.
+                    hidden_states = hidden_states[:1]
+                    labels = torch.zeros_like(labels[:, :1])
+                else:
+                    hidden_states = hidden_states.index_select(0, indices)
+                    labels = labels.index_select(1, indices)
 
         logits = _project_logits(
             self, hidden_states, output_weight, runtime_gather_output, inference_context
@@ -1229,6 +1233,9 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
 
         loss = self.compute_language_model_loss(labels, logits)
         if projection_indices is not None:
+            if projection_indices.numel() == 0:
+                # Keep the head's backward hooks active with zero gradient from this shard.
+                return loss.expand_as(loss_mask).clone().zero_()
             loss = loss.new_zeros(loss_mask.shape).index_copy_(1, projection_indices, loss)
 
         return loss
