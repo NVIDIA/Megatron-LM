@@ -288,6 +288,39 @@ def build_qwen_vl_packed_batch(
     return packed_batch
 
 
+def _reject_truncated_visual_tokens(
+    input_ids: torch.Tensor, processor: Any, *, sequence_length: int | None
+) -> None:
+    """Raise if truncating rows to ``sequence_length`` would cut image or video placeholders.
+
+    Truncation shortens only the sequence-aligned tensors. The visual inputs would keep every
+    image's and video's patches and grid, which then no longer match the tokens left in the row.
+    """
+    if sequence_length is None or sequence_length < 1 or input_ids.size(1) <= sequence_length:
+        return
+    placeholder_ids = [
+        token_id
+        for token_id in (
+            getattr(processor, "image_token_id", None),
+            getattr(processor, "video_token_id", None),
+        )
+        if token_id is not None
+    ]
+    if not placeholder_ids:
+        return
+    cut_tokens = input_ids[:, sequence_length:]
+    cut_placeholders = torch.isin(
+        cut_tokens, torch.tensor(placeholder_ids, device=cut_tokens.device)
+    )
+    rows = torch.nonzero(cut_placeholders.any(dim=1), as_tuple=False).flatten().tolist()
+    if rows:
+        raise ValueError(
+            f"Truncating to sequence_length={sequence_length} would cut Qwen3.5-VL image/video "
+            f"tokens in rows {rows} while keeping their visual data. Increase sequence_length or "
+            "filter overlength samples."
+        )
+
+
 def qwen2_5_collate_fn(
     examples: list,
     processor,
@@ -491,6 +524,7 @@ def qwen2_5_collate_fn(
     for key in QWEN_VISUAL_KEYS:
         batch.pop(key, None)
     batch["visual_inputs"] = visual_inputs
+    _reject_truncated_visual_tokens(batch["input_ids"], processor, sequence_length=sequence_length)
     prepare_sequence_batch(
         batch,
         sequence_length=sequence_length,
