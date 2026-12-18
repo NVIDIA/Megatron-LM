@@ -124,6 +124,10 @@ def copy_gtp_attributes(destination, source):
         "group",
         "gtp_placement",
         "gtp_is_owner",
+        "gtp_single_grouped",
+        "gtp_total_num_experts",
+        "gtp_owned_experts",
+        "gtp_matrix_shape",
     ):
         if hasattr(source, attr):
             setattr(destination, attr, getattr(source, attr))

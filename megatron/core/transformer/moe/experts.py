@@ -445,17 +445,35 @@ class TEGroupedMLP(MegatronModule):
         # Imported lazily: a module-scope import can silently flip HAVE_GTP to False
         from megatron.core.tensor_parallel import gtp_api
 
-        # GTP wraps a grouped module's weight0..N as a set, so weight0 is representative -- the
-        # same assumption TE makes when it gates on weights[0].
-        fc1_weight0 = getattr(self.linear_fc1, "weight0", None)
+        # GTP wraps a grouped module's weight0..N as a set (or a single GroupedTensor when
+        # moe_single_grouped_weight=True), so weight0 / weight is representative -- the
+        # same assumption TE makes when it gates on weights[0] / weight.
+        fc1_weight0 = (
+            getattr(self.linear_fc1, "weight", None)
+            if self.config.moe_single_grouped_weight
+            else getattr(self.linear_fc1, "weight0", None)
+        )
         has_gtp_sharded_weights = gtp_api.HAVE_GTP and gtp_api.is_gtp_param(fc1_weight0)
-        # Two independent blockers keep a sharded layer off the grouped-tensor path:
+        # Two independent blockers keep a discrete sharded layer off the grouped-tensor path:
         #   1. Older TE mishandles sharded weights there. Probed rather than version-gated:
         #      fixed and unfixed builds currently share a version.
-        #   2. GTP's fp8 gather materializes row-wise data only, but that path needs column-wise
-        #      in forward for a trainable weight. Independent of the TE version.
+        #   2. For discrete per-expert weights, GTP's fp8 gather materializes row-wise data only,
+        #      but that path needs column-wise in forward for a trainable weight.
         blocked_by_te = not _te_grouped_tensor_supports_sharded_weights()
-        blocked_by_fp8_gather = getattr(fc1_weight0, "_gtp_native_fp8", False)
+        blocked_by_fp8_gather = (
+            not self.config.moe_single_grouped_weight
+            and getattr(fc1_weight0, "_gtp_native_fp8", False)
+        )
+        if (
+            self.config.moe_single_grouped_weight
+            and has_gtp_sharded_weights
+            and blocked_by_te
+        ):
+            raise RuntimeError(
+                "moe_single_grouped_weight=True with GTP weight sharding requires a "
+                "Transformer Engine GroupedLinear that supports DistributedWeight on the "
+                "GroupedTensor path."
+            )
         if (
             self._use_grouped_tensor
             and not self._with_fused_impl
