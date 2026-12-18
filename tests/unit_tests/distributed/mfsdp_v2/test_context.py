@@ -160,9 +160,10 @@ def test_recorded_execution_order(distributed_setup):
         # Check before FSDP's own hooks, so on-demand unsharding cannot satisfy the assertion.
         layer.register_forward_pre_hook(check_prefetched, prepend=True)
         layer.register_full_backward_pre_hook(check_prefetched, prepend=True)
-    # Discard the unfinished sum, then run a microbatch that includes the outer reduction.
+    # Finalization boundaries are part of the recorded replay signature.
     model.zero_grad(set_to_none=True)
-    model(inputs).sum().backward()
+    with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
+        model(inputs).sum().backward()
     context.finish_grad_sync()
 
     # Check values only now, so the CPU does not wait for the GPU between microbatches.
@@ -171,7 +172,62 @@ def test_recorded_execution_order(distributed_setup):
             inner_only_grad, torch.full_like(inner_only_grad, 8.0 * (outer_rank + 1))
         )
         grad = parameter.grad.to_local()
+        torch.testing.assert_close(grad, torch.full_like(grad, 8.0 * (outer_rank + 1)))
+
+    # Replay rejects a changed finalization boundary, so check the default outer boundary
+    # on a fresh recorded context (the first backward records and performs outer reduction).
+    outer_model = Model().to(device)
+    with fully_shard_context(
+        FsdpContext(
+            device=device, runtime_policy=RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
+        )
+    ) as outer_context:
+        for layer in outer_model.children():
+            fully_shard(layer, mesh, placements)
+        fully_shard(outer_model, mesh, placements)
+    outer_model(inputs).sum().backward()
+    outer_context.finish_grad_sync()
+    for parameter in outer_model.parameters():
+        grad = parameter.grad.to_local()
         torch.testing.assert_close(grad, torch.full_like(grad, 12.0))
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["default-off", "opt-in"])
+def test_prefetch_non_fused_partial_grads_policy(distributed_setup, enabled):
+    """Recorded lookahead prefetches non-fused inputs only when the policy opts in."""
+    if distributed_setup.world_size < 2:
+        pytest.skip("Requires an inner reduce-scatter.")
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    model = nn.Sequential(nn.Linear(16, 16, bias=False), nn.Linear(16, 16, bias=False)).to(device)
+    with fully_shard_context(
+        FsdpContext(
+            device=device, runtime_policy=RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
+        )
+    ) as context:
+        for layer in model:
+            fully_shard(
+                layer,
+                mesh=mesh,
+                placements=_default_placements(),
+                schedule_policy=SchedulePolicy(prefetch_non_fused_partial_grads=enabled),
+            )
+
+    inputs = torch.ones(2, 16, device=device)
+    model(inputs).sum().backward()
+
+    prefetched = []
+    # Runs after FSDP's pre-backward hook, which performs the lookahead.
+    model[1].register_full_backward_pre_hook(
+        lambda _module, _grad: prefetched.append(
+            model[0].parameter_groups[0].partial_grad is not None
+        )
+    )
+    model.zero_grad(set_to_none=True)
+    model(inputs).sum().backward()
+    context.finish_grad_sync()
+
+    assert prefetched == [enabled]
 
 
 @pytest.mark.parametrize("prefetch_order", [PrefetchOrder.REGISTRATION, PrefetchOrder.RECORDED])

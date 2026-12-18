@@ -42,6 +42,7 @@ from .parameter_group import (
 )
 from .phase import Phase
 from .placement import BlockAtomic, RowAtomic, ShardLayout
+from .rs_plan import GradientAction, GradientAllocation
 from .runtime_policy import PrefetchOrder
 from .schedule_policy import SchedulePolicy
 
@@ -54,8 +55,8 @@ class FsdpModule:
     _trainable_parameter_countdown: Countdown
     _num_trainable_parameters: int
     _schedule_policy: SchedulePolicy
-    # Recorded after preallocating and zeroing fused partial_grad buffers.
-    _partial_grad_preallocated: torch.cuda.Event
+    # Recorded after allocating partial-gradient buffers on the inner stream.
+    _partial_grad_allocated: torch.cuda.Event
     # ``phase`` is FORWARD between pre_forward() and post_forward(), BACKWARD
     # between pre_backward() and post_backward(), and RESTING otherwise. The only
     # exception is non-reentrant activation recomputation: it runs between pre_backward()
@@ -82,7 +83,7 @@ class FsdpModule:
                 See ``fully_shard``.
         """
         self._context = context
-        self._partial_grad_preallocated = torch.cuda.Event()
+        self._partial_grad_allocated = torch.cuda.Event()
         self._phase = Phase.RESTING
         self._schedule_policy = schedule_policy
         owned_parameters = _collect_owned_parameters(self)
@@ -378,23 +379,17 @@ class FsdpModule:
             module.unshard(phase, wait=False)
             prefetch_size -= module.num_parameter_elements
 
-    def _preallocate_partial_gradients(self) -> None:
-        """Prepare the destination for fused weight gradients before backward."""
+    def _ensure_partial_gradient(self, group: FsdpParameterGroup) -> None:
+        """Allocate a group's reduce-scatter input if it is not already present."""
+        if group.partial_grad is not None:
+            return
+        if not group.requires_inner_reduction:
+            group.partial_grad = group.main_grad
+            return
         inner_reduction_stream = self.context.inner_reduction_stream
-        for group in self._parameter_groups:
-            if not group.requires_grad:
-                continue
-            if not group.fuse_wgrad_accumulation:
-                continue
-            # The previous module may have already prepared this buffer during backward prefetch.
-            if group.partial_grad is not None:
-                continue
-            if not group.requires_inner_reduction:
-                group.partial_grad = group.main_grad
-                continue
-            with torch.cuda.stream(inner_reduction_stream):
-                group.allocate_partial_gradients()
-                inner_reduction_stream.record_event(self._partial_grad_preallocated)
+        with torch.cuda.stream(inner_reduction_stream):
+            group.allocate_partial_gradients()
+            inner_reduction_stream.record_event(self._partial_grad_allocated)
 
     def _bind_partial_gradients(self) -> None:
         for group in self._parameter_groups:
@@ -480,28 +475,54 @@ class FsdpModule:
         self.unshard(Phase.BACKWARD, wait=True)
         if not recording:
             self._prefetch_parameter_groups(order, self._schedule_policy.backward_prefetch_size)
+        recorded_replay = not recording and context.prefetch_order is PrefetchOrder.RECORDED
+        prefetch_non_fused = (
+            recorded_replay and self._schedule_policy.prefetch_non_fused_partial_grads
+        )
 
         # The previous module in backward order allocated this module's fused partial_grads;
         # the first module allocates its own. Wait even when the previous module is this one's
         # parent, whose reductions have not run yet.
-        self._preallocate_partial_gradients()
+        for group in self._parameter_groups:
+            if not group.requires_grad:
+                continue
+            if group.fuse_wgrad_accumulation or (
+                prefetch_non_fused and group.requires_inner_reduction
+            ):
+                self._ensure_partial_gradient(group)
+        for action in context.rs_actions() or ():
+            assert isinstance(action, GradientAllocation)
+            self._prepare_inner_gradients(action.group)
         self._bind_partial_gradients()
-        # With no fused reduce-scatter inputs, the event stays unrecorded and the wait is a no-op.
-        context.current_stream().wait_event(self._partial_grad_preallocated)
+        # Fused groups write their RS input during backward, so wait here (PRE_BACKWARD).
+        # Ordinary groups only consume theirs when packing, and wait in POST_ACCUMULATE_GRAD
+        # (see _reduce_inner_gradients), so backward compute does not wait on earlier reductions.
+        if self._has_fused_reduce_scatter_input():
+            context.current_stream().wait_event(self._partial_grad_allocated)
 
         if not recording:
-            # Allocate and zero the next module's fused buffer before queuing this module's
-            # reduce-scatter. Both run on the same stream, so allocating later would make
-            # the next backward wait for this reduce-scatter and lose the overlap.
+            # Allocate and prepare the next module's reduce-scatter inputs before queuing
+            # this module's reductions. Both run on the same stream, so allocating later
+            # would make the next backward wait for this reduce-scatter and lose overlap.
             # https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/distributed/fsdp/src/docs/runtime_schedule.md#fused-weight-gradients
-            # Keep using backward order here. A follow-up could use the next
-            # post_accumulate_grad event to choose which module's buffer to allocate early.
+            # Keep using backward order here: the next module's own pre-backward would
+            # allocate these inputs after this module queues its reductions.
             for next_event in order.successors():
-                phase = _weight_prefetch_phase(next_event.kind)
-                if phase is None:
+                if next_event.kind is ExecutionEvent.Kind.POST_ACCUMULATE_GRAD:
                     continue
-                if phase is Phase.BACKWARD:
-                    cast(FsdpModule, next_event.module)._preallocate_partial_gradients()
+                if next_event.kind is ExecutionEvent.Kind.PRE_BACKWARD:
+                    next_module = cast(FsdpModule, next_event.module)
+                    next_prefetch_non_fused = (
+                        recorded_replay
+                        and next_module._schedule_policy.prefetch_non_fused_partial_grads
+                    )
+                    for group in next_module._parameter_groups:
+                        if not group.requires_grad:
+                            continue
+                        if group.fuse_wgrad_accumulation or (
+                            next_prefetch_non_fused and group.requires_inner_reduction
+                        ):
+                            next_module._ensure_partial_gradient(group)
                 break
             order.advance()
 
@@ -520,15 +541,22 @@ class FsdpModule:
     def post_accumulate_grad(self) -> None:
         """Pack completed gradients and immediately launch their reductions."""
         context = self.context
-        event = ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.POST_ACCUMULATE_GRAD)
+        finalizes = (
+            context.gradient_finalization_mode is not GradientFinalizationMode.REDUCE_INNER_ONLY
+        )
+        event = ExecutionEvent(
+            cast(nn.Module, self), ExecutionEvent.Kind.POST_ACCUMULATE_GRAD, finalizes=finalizes
+        )
+        actions = None
         if context.is_recording_execution_order:
             context.execution_order.append(event)
         elif context.prefetch_order is PrefetchOrder.RECORDED:
             order = context.execution_order
             order.expect(event)
+            actions = context.rs_actions()
             order.advance()
         context.validate_grad_sync()
-        self._reduce_gradient_groups()
+        self._reduce_gradient_groups(actions)
         if self._has_delayed_weight_gradients:
             # For two microbatches A and B, backward(A), backward(B), backward_dw(A), backward_dw(B)
             # would make backward_dw(B) see the shard installed by backward_dw(A).
@@ -536,37 +564,55 @@ class FsdpModule:
             # delayed wgrads before the next backward for this module.
             self.bind_sharded_parameters()
 
-    def _reduce_gradient_groups(self) -> None:
+    def _reduce_gradient_groups(self, actions: tuple[GradientAction, ...] | None) -> None:
         """Pack gradients and launch their reductions.
+
+        ``actions is None`` runs the fixed all-groups path used while recording the
+        execution order and for window size 1. Otherwise the compiled actions for
+        the current slot drive the work.
 
         When overlap is enabled, the last-microbatch DP-outer reduction runs on its
         own stream so a group's DP-outer reduction overlaps the next group's DP-inner
         reduction; otherwise both share the reduce-scatter stream and stay serialized.
         """
         with self._nvtx_range("reduce_gradients"):
-            context = self.context
-            inner_reduction_stream = context.inner_reduction_stream
+            if actions is None:
+                for group in self._parameter_groups:
+                    if group.requires_grad:
+                        self._reduce_gradient_group(group)
+                return
 
-            for group in self._parameter_groups:
-                if not group.requires_grad:
-                    continue
-
-                if group.requires_inner_reduction:
-                    self._reduce_inner_gradients(group)
+            for action in actions:
+                if isinstance(action, GradientAllocation):
+                    self._prepare_inner_gradients(action.group)
                 else:
-                    self._accumulate_local_gradients(group)
+                    self._reduce_gradient_group(
+                        action.group, accumulate=action.accumulate, submit=action.submit
+                    )
 
-                if context.gradient_finalization_mode is GradientFinalizationMode.REDUCE_INNER_ONLY:
-                    continue
-                # Finalize the DP-outer reduction. When overlap is enabled its stream is
-                # distinct, so it overlaps the following group's DP-inner reduce; the
-                # persistent accumulator and its optimizer-layout view stay alive across
-                # the handoff. When disabled the stream aliases inner_reduction_stream and
-                # this stays serialized.
-                if context.outer_reduction_stream is not inner_reduction_stream:
-                    context.outer_reduction_stream.wait_stream(inner_reduction_stream)
-                with torch.cuda.stream(context.outer_reduction_stream):
-                    group.reduce_outer_gradients()
+    def _reduce_gradient_group(
+        self, group: FsdpParameterGroup, *, accumulate: bool = False, submit: bool | None = None
+    ) -> None:
+        """Run one group's gradient path, deferring outer reduction until submission."""
+        if group.requires_inner_reduction:
+            self._reduce_inner_gradients(group, accumulate=accumulate, submit=submit)
+            if submit is False:
+                return
+        else:
+            self._accumulate_local_gradients(group)
+
+        context = self.context
+        if context.gradient_finalization_mode is GradientFinalizationMode.REDUCE_INNER_ONLY:
+            return
+        # Finalize the DP-outer reduction. When overlap is enabled its stream is
+        # distinct, so it overlaps the following group's DP-inner reduce; the
+        # persistent accumulator and its optimizer-layout view stay alive across
+        # the handoff. When disabled the stream aliases inner_reduction_stream and
+        # this stays serialized.
+        if context.outer_reduction_stream is not context.inner_reduction_stream:
+            context.outer_reduction_stream.wait_stream(context.inner_reduction_stream)
+        with torch.cuda.stream(context.outer_reduction_stream):
+            group.reduce_outer_gradients()
 
     def _accumulate_local_gradients(self, group: FsdpParameterGroup) -> None:
         """Accumulate on compute without waiting for other groups' inner reductions."""
@@ -579,20 +625,35 @@ class FsdpModule:
         # finish_grad_sync(), without making compute wait for earlier collectives.
         self.context.inner_reduction_stream.wait_stream(self.context.current_stream())
 
-    def _reduce_inner_gradients(self, group: FsdpParameterGroup) -> None:
-        """Pack on compute and enqueue reduction on the inner reduction stream.
+    def _has_fused_reduce_scatter_input(self) -> bool:
+        """Return whether any group writes its reduce-scatter input during backward."""
+        return any(
+            group.requires_grad and group.fuse_wgrad_accumulation and group.requires_inner_reduction
+            for group in self._parameter_groups
+        )
 
-        Fused groups prepare the buffer before backward; unfused groups allocate it here to
-        avoid extending its lifetime through backward compute. On return, the inner stream
-        contains the queued reduction and accumulation into main_grad.
-        """
+    def _prepare_inner_gradients(self, group: FsdpParameterGroup) -> None:
+        """Wait for a prefetched input or allocate it on demand."""
         current_stream = self.context.current_stream()
         inner_reduction_stream = self.context.inner_reduction_stream
         if group.partial_grad is None:
             with torch.cuda.stream(inner_reduction_stream):
                 group.allocate_partial_gradients()
             current_stream.wait_stream(inner_reduction_stream)
-        group.copy_partial_gradients()
+        else:
+            current_stream.wait_event(self._partial_grad_allocated)
+
+    def _reduce_inner_gradients(
+        self, group: FsdpParameterGroup, *, accumulate: bool = False, submit: bool | None = None
+    ) -> None:
+        """Pack on compute, then enqueue reduction when the action closes the window."""
+        self._prepare_inner_gradients(group)
+        context = self.context
+        current_stream = context.current_stream()
+        inner_reduction_stream = context.inner_reduction_stream
+        group.pack_partial_gradients(accumulate=accumulate)
+        if submit is False:
+            return
         inner_reduction_stream.wait_stream(current_stream)
         with torch.cuda.stream(inner_reduction_stream):
             group.reduce_inner_gradients()
