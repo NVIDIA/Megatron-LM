@@ -297,7 +297,11 @@ class MLP(MegatronModule, LayerInterface):
         )
 
     def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
-        """Run the dense MLP without auxiliary inputs."""
+        """Run the dense MLP and return any deferred output bias in LayerAuxOutputs.
+
+        Dense execution ignores ``padding_mask`` and needs no per-token scaling.
+        SequentialMLP calls each expert directly with routing weights as ``per_token_scale``.
+        """
         output, bias = self(hidden_states)
         return output, LayerAuxOutputs(bias=bias)
 

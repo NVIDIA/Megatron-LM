@@ -159,7 +159,11 @@ def uses_chunkwise_cp(config: TransformerConfig) -> bool:
 
 
 def invoke_custom_layer(layer: MegatronModule, hidden_states: Tensor, inputs: AuxInputs) -> Tensor:
-    """Run a custom layer in its declared CP layout and restore the HybridStack layout."""
+    """Apply the custom-layer calling convention in eager and recomputed execution.
+
+    ``inputs.input_ids`` may be None, including in HybridModel's MTP stacks.
+    Custom layers must handle missing IDs. Token-dependent MTP execution is not supported.
+    """
     input_ids = inputs.input_ids
     padding_mask = inputs.padding_mask
     # Compatibility boundary for external layers that declare a whole-module layout.

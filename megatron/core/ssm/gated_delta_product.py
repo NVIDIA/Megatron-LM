@@ -623,7 +623,11 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         return _select_gdp_backend(self.config)
 
     def _call_with_aux_inputs(self, forward, hidden_states: torch.Tensor, aux_inputs: AuxInputs):
-        """Include chunkwise CP metadata so the mixer can track packed sequence boundaries."""
+        """Map AuxInputs to the full or split GDP forward call.
+
+        Both paths use the same packed sequence boundaries, including rank-local
+        boundaries for chunkwise CP. Only the full forward supports inference.
+        """
         return forward(
             hidden_states,
             inference_context=aux_inputs.inference_context,
