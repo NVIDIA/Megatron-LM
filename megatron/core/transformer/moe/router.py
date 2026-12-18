@@ -652,6 +652,11 @@ class TopKRouter(Router):
         else:
             return None
 
+    @property
+    def returns_compact_routes(self) -> bool:
+        """Whether this router returns aligned top-k probabilities and expert IDs."""
+        return self._compact_route_probs(self._dense_route_indices_dtype() is not None)
+
     def _compact_route_probs(self, dense_output: bool) -> bool:
         """Whether dense top-k indices come with compact [num_tokens, topk] probs.
 
@@ -1777,6 +1782,11 @@ class InferenceTopKRouter(TopKRouter):
         # Squeezing that singleton route dimension breaks inference dispatchers
         # and fused-MoE kernels, all of which index the top-k axis explicitly.
         return probs, top_indices
+
+    @property
+    def returns_compact_routes(self) -> bool:
+        """The inference fast path always emits compact routes."""
+        return InferenceMode.is_active() or super().returns_compact_routes
 
     def forward(
         self,

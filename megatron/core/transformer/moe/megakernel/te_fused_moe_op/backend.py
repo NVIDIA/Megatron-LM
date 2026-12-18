@@ -191,10 +191,12 @@ class TEFusedMoEOp(MegakernelBackend):
         mega_op.register_forward_pre_hook(experts._make_fused_impl_pre_forward_hook())
         return mega_op
 
-    def _routing_inputs(self, probs, routing_map, padding_mask):
-        """Accept compact router pairs, retaining the authoritative dense-map fallback."""
+    def _routing_inputs(self, probs, routing_map, padding_mask, *, compact_routes=False):
+        """A dense integer mask and compact IDs can be identical in shape and dtype."""
         topk = self.config.moe_router_topk
-        if routing_map.dtype in (torch.int32, torch.int64) and routing_map.shape[-1] == topk:
+        if compact_routes:
+            if routing_map.dtype not in (torch.int32, torch.int64) or routing_map.shape[-1] != topk:
+                raise ValueError("Compact routes must contain topk integer expert IDs per token")
             if probs.shape != routing_map.shape:
                 raise ValueError(
                     "Compact routing probabilities and indices must have the same shape"
@@ -211,6 +213,8 @@ class TEFusedMoEOp(MegakernelBackend):
                 indices = indices.masked_fill(mask, -1)
                 weights = weights.masked_fill(mask, 0)
             return weights, indices
+        if routing_map.shape[-1] != self.config.num_moe_experts or probs.shape != routing_map.shape:
+            raise ValueError("Dense routes require one probability and mask entry per expert")
         return routing_map_to_indices(
             probs.reshape(-1, self.config.num_moe_experts).contiguous(),
             routing_map.reshape(-1, self.config.num_moe_experts).contiguous(),
@@ -224,6 +228,8 @@ class TEFusedMoEOp(MegakernelBackend):
         probs: torch.Tensor,
         routing_map: torch.Tensor,
         padding_mask: torch.Tensor | None = None,
+        *,
+        compact_routes: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Prepare fixed-shape graph outputs without initializing EP or receiving tokens.
 
@@ -231,7 +237,9 @@ class TEFusedMoEOp(MegakernelBackend):
         The compact weights remain differentiable, including through padding masking.
         Receive counts, buffers, and TE operand preparation belong to ``forward``.
         """
-        weights, indices = self._routing_inputs(probs, routing_map, padding_mask)
+        weights, indices = self._routing_inputs(
+            probs, routing_map, padding_mask, compact_routes=compact_routes
+        )
         return hidden_states.contiguous(), weights, indices
 
     def forward(
@@ -241,6 +249,7 @@ class TEFusedMoEOp(MegakernelBackend):
         routing_map: torch.Tensor,
         padding_mask: torch.Tensor | None = None,
         *,
+        compact_routes: bool = False,
         routing_preprocessed: bool = False,
     ) -> torch.Tensor:
         """Run NCCL EP and grouped MLP, retaining per-forward routing state for backward."""
@@ -253,7 +262,7 @@ class TEFusedMoEOp(MegakernelBackend):
             weights, indices = probs, routing_map
         else:
             hidden_states, weights, indices = self.prepare_inputs(
-                hidden_states, probs, routing_map, padding_mask
+                hidden_states, probs, routing_map, padding_mask, compact_routes=compact_routes
             )
         shape = hidden_states.shape
         tokens = hidden_states.reshape(-1, shape[-1]).contiguous()

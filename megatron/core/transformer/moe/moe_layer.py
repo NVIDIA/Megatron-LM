@@ -831,6 +831,9 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                     packed_seq_params=packed_seq_params,
                     replay_topk_idx=replay_topk_idx,
                 )
+                kwargs = {}
+                if self.config.moe_megakernel_backend == "te":
+                    kwargs["compact_routes"] = getattr(self.router, "returns_compact_routes", False)
                 if (
                     self.config.moe_megakernel_backend == "te"
                     and self.config.cuda_graph_impl == "transformer_engine"
@@ -841,7 +844,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
 
                     if is_graph_capturing():
                         hidden_states, probs, routing_map = self.megakernel_experts.prepare_inputs(
-                            hidden_states, probs, routing_map, padding_mask
+                            hidden_states, probs, routing_map, padding_mask, **kwargs
                         )
                         raise TEMoECudaGraphPartialCaptureSignal(
                             self,
@@ -853,7 +856,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 # Like dropless HybridEP, the megakernel gives padding tokens no routes and skips
                 # them.
                 return apply_module(self.megakernel_experts)(
-                    hidden_states, probs, routing_map, padding_mask
+                    hidden_states, probs, routing_map, padding_mask, **kwargs
                 )
 
             try:

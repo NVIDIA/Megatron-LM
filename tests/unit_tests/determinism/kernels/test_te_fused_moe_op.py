@@ -52,7 +52,9 @@ def test_te_fused_moe_op_replay(compact_routes, routing_preprocessed):
             # Exercise the same tensor boundary consumed after partial graph replay.
             # Actual graph capture and eager equivalence are covered by the module tests.
             def prepare_inputs(module, args, kwargs):
-                return module.prepare_inputs(*args), dict(kwargs, routing_preprocessed=True)
+                return module.prepare_inputs(*args, compact_routes=kwargs["compact_routes"]), dict(
+                    kwargs, routing_preprocessed=True
+                )
 
             layer.megakernel_experts.register_forward_pre_hook(prepare_inputs, with_kwargs=True)
         seeded(1234 + Utils.rank)
