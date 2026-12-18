@@ -25,6 +25,7 @@ from megatron.core.utils import log_single_rank
 
 _MASTER_PARAM_KEY = "master_param"
 _NON_OFFLOADABLE_STATE_KEYS = frozenset({"step", "found_inf"})
+_SCALED_STATE_DTYPES = frozenset({torch.float16})
 
 logger = logging.getLogger(__name__)
 
@@ -231,6 +232,10 @@ class ChunkedOptimizerStateOffloader:
         self._master_weights_resident = True
         self._staging_pool = _StagingSlotPool()
         self._first_prefetch: _StatePrefetch | None = None
+        # Sidecar per-tensor scaling metadata (e.g. TE FusedAdam ``_scales``, 4 B/tensor) stays
+        # resident on CUDA during training so chunked steps avoid per-chunk scale transfers,
+        # moving to CPU only across checkpoint save/load boundaries where TE reads CPU state.
+        self._scales_on_cpu = False
 
     @staticmethod
     def _unique_optimizer_params(param_groups: Sequence[dict]) -> tuple[torch.Tensor, ...]:
@@ -406,14 +411,62 @@ class ChunkedOptimizerStateOffloader:
             self._cpu_master[param] = current
         return current
 
+    def _optimizer_scales(self) -> Dict[torch.Tensor, Dict[str, torch.Tensor]] | None:
+        scales = getattr(self.optimizer, "_scales", None)
+        return scales if isinstance(scales, dict) and scales else None
+
+    def _move_scales_to_cpu(self) -> None:
+        """Move tiny per-tensor sidecar scales for scaled CPU-offloaded states to CPU."""
+
+        scales_map = self._optimizer_scales()
+        if scales_map is None:
+            return
+        has_cpu_scales = False
+        for param in self._selected_params:
+            param_scales = scales_map.get(param)
+            if not isinstance(param_scales, dict):
+                continue
+            state = self.optimizer.state.get(param, {})
+            for key, scale_tensor in tuple(param_scales.items()):
+                state_val = state.get(key)
+                if (
+                    isinstance(scale_tensor, torch.Tensor)
+                    and self._is_offloadable_state(param, key, state_val)
+                    and state_val.device.type == "cpu"
+                    and state_val.dtype in _SCALED_STATE_DTYPES
+                ):
+                    if scale_tensor.is_cuda:
+                        param_scales[key] = scale_tensor.to(device="cpu")
+                    has_cpu_scales = True
+        if has_cpu_scales:
+            self._scales_on_cpu = True
+
+    def _restore_scales_to_cuda(self, force: bool = False) -> None:
+        """Restore checkpoint-offloaded sidecar scales back to their parameter CUDA devices."""
+
+        if not force and not self._scales_on_cpu:
+            return
+        scales_map = self._optimizer_scales()
+        if scales_map is not None:
+            for param in self._selected_params:
+                param_scales = scales_map.get(param)
+                if not isinstance(param_scales, dict):
+                    continue
+                device = self._param_devices[param]
+                for key, scale_tensor in tuple(param_scales.items()):
+                    if isinstance(scale_tensor, torch.Tensor) and not scale_tensor.is_cuda:
+                        param_scales[key] = scale_tensor.to(device=device)
+        self._scales_on_cpu = False
+
     @staticmethod
     def _is_offloadable_state(param: torch.Tensor, key: str, value: object) -> bool:
         """Return whether a tensor belongs to the supported chunked state schema."""
 
-        # Shape is sufficient only for the currently admitted fp32/bf16 Adam moments, the
-        # optimizer-owned fp32 master or its int16 remainder, and the exact Muon momentum schema.
-        # FP8 moments carry one-element scale metadata that can match a one-element DistOpt
-        # shard; supporting them requires explicit state-key classification.
+        # Shape is sufficient for the admitted fp32/bf16/fp16 Adam moments, the optimizer-owned
+        # fp32 master or its int16 remainder, and the exact Muon momentum schema. TE per-tensor
+        # FP16 moment scales in ``optimizer._scales`` stay resident on CUDA during training and
+        # move to CPU only across checkpoint boundaries. FP8 moments carry Float8Tensor quantizer
+        # metadata and remain outside this schema.
         return (
             key not in _NON_OFFLOADABLE_STATE_KEYS
             and isinstance(value, torch.Tensor)
@@ -485,6 +538,20 @@ class ChunkedOptimizerStateOffloader:
             if not tracked_state:
                 del self._cpu_state[param]
 
+        if not self._scales_on_cpu:
+            scales_map = self._optimizer_scales()
+            if scales_map is not None:
+                self._scales_on_cpu = any(
+                    isinstance(scale_val, torch.Tensor) and not scale_val.is_cuda
+                    for param in params
+                    if self.is_param_offloaded(param)
+                    for scale_val in (
+                        scales_map[param].values()
+                        if isinstance(scales_map.get(param), dict)
+                        else ()
+                    )
+                )
+
     def initialize_state_for_loading(self, init_state_fn: Callable | None, config: object) -> None:
         """Initialize checkpoint state without materializing all selected state on CUDA.
 
@@ -536,6 +603,7 @@ class ChunkedOptimizerStateOffloader:
             self._schedule_master_d2h()
             self._d2h_stream.synchronize()
             self.adopt_cpu_optimizer_state()
+            self._move_scales_to_cpu()
         finally:
             self.optimizer.param_groups = original_groups
 
@@ -608,10 +676,20 @@ class ChunkedOptimizerStateOffloader:
                             and param.dtype == torch.bfloat16
                         )
                         target_dtype = value.dtype if store_remainder else torch.float32
+                        # TE _apply_scale scales unscaled_state in-place for scaled dtypes (e.g.
+                        # fp16); force a copy when value already matches target device and dtype
+                        # so the caller's state_dict tensor is not mutated.
+                        needs_copy = (
+                            not store_remainder
+                            and state_dtype_map[state_name] in _SCALED_STATE_DTYPES
+                            and value.device == self._param_devices[param]
+                            and value.dtype == target_dtype
+                        )
                         scaled_value = value.to(
                             device=self._param_devices[param],
                             dtype=target_dtype,
                             non_blocking=value.device.type == "cpu" and value.is_pinned(),
+                            copy=needs_copy,
                         )
                         set_scaled_state(param, state_name, scaled_value)
                     else:
@@ -621,17 +699,33 @@ class ChunkedOptimizerStateOffloader:
                 if not self.is_param_offloaded(param):
                     restore_scaled_state(param, saved_state)
 
+            uses_scaled_state = any(dt in _SCALED_STATE_DTYPES for dt in state_dtype_map.values())
+            if uses_scaled_state:
+                self.adopt_cpu_optimizer_state()
+                self._restore_scales_to_cuda(force=True)
             self._schedule_master_h2d()
             self._wait_master_h2d()
-            for chunk in self._chunks:
-                for param in chunk.params:
-                    saved_state = mapped_states.get(param)
-                    if saved_state is not None:
-                        restore_scaled_state(param, saved_state)
-                # ``initialize_state_for_loading`` already installed CPU destinations. TE's
-                # setter scales on CUDA and copies into those existing tensors, so there is no
-                # CUDA optimizer state to schedule back through the D2H staging path here.
-            self._release_state_staging_slots()
+            try:
+                for chunk in self._chunks:
+                    if uses_scaled_state:
+                        # Scaled dtypes (fp16) require GPU state alongside CUDA _scales; bind
+                        # staging views (copying CPU state only for keys absent from saved_state),
+                        # then D2H the chunk back to pinned CPU. Unscaled fp32/bf16 writes
+                        # directly into the existing CPU destinations without staging.
+                        for param, key, cpu_tensor, gpu_tensor in self._state_staging_views(chunk):
+                            saved_param_state = mapped_states.get(param)
+                            if saved_param_state is None or saved_param_state.get(key) is None:
+                                gpu_tensor.copy_(cpu_tensor, non_blocking=cpu_tensor.is_pinned())
+                            self.optimizer.state[param][key] = gpu_tensor
+                    for param in chunk.params:
+                        saved_state = mapped_states.get(param)
+                        if saved_state is not None:
+                            restore_scaled_state(param, saved_state)
+                    if uses_scaled_state:
+                        self._schedule_state_d2h(chunk.params)
+                        self._d2h_stream.synchronize()
+            finally:
+                self._release_state_staging_slots()
             self._schedule_master_d2h()
             # The TE setter's CUDA-to-CPU copies run on the current stream. This explicit edge
             # also covers precision-aware optimizers without an MCore-owned master D2H transfer.
@@ -656,6 +750,7 @@ class ChunkedOptimizerStateOffloader:
                 restored_state[param] = value
             self.optimizer.__setstate__({"state": restored_state, "param_groups": restored_groups})
         self.adopt_cpu_optimizer_state()
+        self._move_scales_to_cpu()
 
     def _validate_master_storage(self) -> None:
         for param in self._selected_params:
@@ -897,6 +992,7 @@ class ChunkedOptimizerStateOffloader:
         self.offload_for_forward()
         self._d2h_stream.synchronize()
         self.adopt_cpu_optimizer_state()
+        self._move_scales_to_cpu()
 
     @classmethod
     def _clone_group_value(cls, value: object) -> object:
@@ -1022,6 +1118,9 @@ class ChunkedOptimizerStateOffloader:
         if not self._selected_params:
             self.optimizer.step()
             return
+
+        if self._scales_on_cpu:
+            self._restore_scales_to_cuda()
 
         self.prefetch_for_step()
         self._wait_master_h2d()
