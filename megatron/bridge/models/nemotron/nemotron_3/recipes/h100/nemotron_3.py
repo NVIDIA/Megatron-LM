@@ -396,11 +396,14 @@ def nemotron_3_nano_4b_sft_8gpu_h100_bf16_config() -> PretrainConfigContainer:
 def nemotron_3_nano_4b_sft_8gpu_h100_bf16_32k_config() -> PretrainConfigContainer:
     """Return the 32K packed full-SFT config for Nemotron 3 Nano 4B on eight H100 GPUs.
 
-    Recommended parallelism is TP=1, PP=1, CP=2, DP=4.
+    Parallelism is TP=2 with sequence parallelism, PP=1, CP=2, DP=2. Bridge's TP=1 layout runs out
+    of memory on 80 GB H100 GPUs, in both frameworks.
     """
     cfg = nemotron_3_nano_4b_sft_8gpu_h100_bf16_config()
     cfg.model.seq_length = 32768
     transformer = cfg.model.transformer
+    transformer.tensor_model_parallel_size = 2
+    transformer.sequence_parallel = True
     transformer.context_parallel_size = 2
     transformer.cp_comm_type = "a2a"
     # CP SFT needs per-token loss accounting: a CP rank can receive no supervised labels.
@@ -410,7 +413,7 @@ def nemotron_3_nano_4b_sft_8gpu_h100_bf16_32k_config() -> PretrainConfigContaine
     cfg.ddp.average_in_collective = False
     cfg.data.dataset.seq_length = 32768
     cfg.data.dataset.offline_packing_specs.packed_sequence_size = 32768
-    # Offline packs align each sequence to 2 * CP.
+    # Offline packs align each sequence to lcm(2 * CP, CP * TP) for context and sequence parallelism.
     cfg.data.dataset.offline_packing_specs.pad_seq_to_mult = 4
     cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
