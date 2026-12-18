@@ -59,6 +59,24 @@ def _boundary_tokens(owner):
     )
 
 
+def _reference_roll(tensor, params, dims=-1, fill_value=0):
+    """Shift within each full-sequence segment independently of the distributed roll."""
+    tensor = tensor.movedim(dims, 0)
+    if params is None:
+        starts, lengths = [0], [tensor.size(0)]
+    else:
+        physical = params.cu_seqlens_q_padded
+        if physical is None:
+            physical = params.cu_seqlens_q
+        starts = physical.tolist()
+        lengths = params.cu_seqlens_q.diff().tolist() + [tensor.size(0) - starts[-1]]
+    result = torch.full_like(tensor, fill_value)
+    for start, length in zip(starts, lengths):
+        if length > 1:
+            result[start : start + length - 1] = tensor[start + 1 : start + length]
+    return result.movedim(0, dims)
+
+
 @pytest.mark.parametrize(
     "cp_size,sp_size,dims",
     [(1, 1, 0), (1, 2, 1), (1, 4, -1), (2, 1, -1), (4, 1, 0), (2, 2, 1)],
