@@ -316,7 +316,13 @@ def _calculate_sharded_params_l2_norm(params, return_squared_tensor=False):
             mesh, placements = param.device_mesh, param.placements
             local_param = param.to_local()
         else:
-            buffer = get_containing_parameter_group(param).main_weight
+            parameter_group = get_containing_parameter_group(param)
+            if parameter_group is None:
+                raise TypeError(
+                    "[Megatron-FSDP] Expected a DTensor or a sharded parameter owned by "
+                    f"Megatron-FSDP, got a {type(param).__name__} of shape {tuple(param.shape)}."
+                )
+            buffer = parameter_group.main_weight
             mesh, placements = buffer.mesh, buffer.placements
             local_param = param
         params_by_sharding[(mesh, placements, local_param.dtype)].append(local_param)
