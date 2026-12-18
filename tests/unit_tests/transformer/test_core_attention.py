@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+import megatron.core.parallel_state as parallel_state
 import megatron.core.transformer.multi_latent_attention as mla_module
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -18,8 +19,6 @@ from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.multi_latent_attention import MLASelfAttention
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from tests.unit_tests.test_utilities import Utils
-
-pytestmark = pytest.mark.single_rank
 
 """ 
 
@@ -79,6 +78,7 @@ class TestCoreAttention:
 """
 
 
+@pytest.mark.single_rank
 class TestDotProductAttentionSoftcap:
     """The cap must reach the softmax at the configured magnitude.
 
@@ -164,6 +164,7 @@ class TestDotProductAttentionAsymmetricChannels:
             v_channels=v_channels,
         )
 
+    @pytest.mark.single_rank
     def test_channel_attributes_and_default_softmax_scale(self):
         config = TransformerConfig(
             num_layers=1, hidden_size=512, num_attention_heads=8, use_cpu_initialization=True
@@ -203,6 +204,7 @@ class TestDotProductAttentionAsymmetricChannels:
         assert positional_attn.softmax_scale == 0.25
         assert positional_attn.hidden_size_per_partition == 8 * 64
 
+    @pytest.mark.single_rank
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
     def test_asymmetric_channels_forward_matches_reference(self):
         Utils.initialize_model_parallel(1, 1)
@@ -229,9 +231,10 @@ class TestDotProductAttentionAsymmetricChannels:
             torch.manual_seed(7)
             sq, b, np = 8, 2, config.num_attention_heads
             q = torch.randn(sq, b, np, k_channels, device="cuda", requires_grad=True)
-            # Split along the last dim so key and value are non-contiguous views.
-            kv = torch.randn(sq, b, np, k_channels + v_channels, device="cuda", requires_grad=True)
-            k, v = torch.split(kv, [k_channels, v_channels], dim=-1)
+            # Transpose [sq, np, b, channels] -> [sq, b, np, channels] before splitting so
+            # merging batch and heads requires reshape() rather than view().
+            kv = torch.randn(sq, np, b, k_channels + v_channels, device="cuda", requires_grad=True)
+            k, v = torch.split(kv.transpose(1, 2), [k_channels, v_channels], dim=-1)
 
             out = attn(q, k, v, attention_mask=None)
             assert out.shape == (sq, b, np * v_channels)
@@ -257,6 +260,7 @@ class TestDotProductAttentionAsymmetricChannels:
         finally:
             Utils.destroy_model_parallel()
 
+    @pytest.mark.single_rank
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
     @pytest.mark.parametrize("q_lora_rank,qk_layernorm", [(64, False), (64, True), (None, False)])
     def test_mla_self_attention_local_spec(self, monkeypatch, q_lora_rank, qk_layernorm):
@@ -304,5 +308,126 @@ class TestDotProductAttentionAsymmetricChannels:
             assert torch.isfinite(output).all()
             output.sum().backward()
             assert hidden_states.grad is not None and torch.isfinite(hidden_states.grad).all()
+        finally:
+            Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize("qk_layernorm,sequence_parallel", [(True, False), (False, True)])
+    def test_mla_self_attention_local_spec_tp_matches_single_rank(
+        self, monkeypatch, qk_layernorm, sequence_parallel
+    ):
+        if not torch.cuda.is_available() or Utils.world_size < 2 or Utils.world_size % 2:
+            pytest.skip("Requires CUDA with an even world_size >= 2")
+
+        monkeypatch.setattr(mla_module, "QuantizedTensor", None)
+
+        def _build(tp_size, sp):
+            config = MLATransformerConfig(
+                num_layers=1,
+                hidden_size=64,
+                num_attention_heads=4,
+                q_lora_rank=64,
+                kv_lora_rank=32,
+                qk_head_dim=24,
+                qk_pos_emb_head_dim=8,
+                v_head_dim=20,
+                qk_layernorm=qk_layernorm,
+                attention_dropout=0.0,
+                hidden_dropout=0.0,
+                use_cpu_initialization=True,
+                tensor_model_parallel_size=tp_size,
+                sequence_parallel=sp,
+            )
+            submodules = get_gpt_layer_local_spec(
+                multi_latent_attention=True,
+                qk_layernorm=qk_layernorm,
+                normalization=config.normalization,
+            ).submodules.self_attention.submodules
+            return MLASelfAttention(
+                config,
+                submodules=submodules,
+                layer_number=1,
+                attn_mask_type=AttnMaskType.causal,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+            ).cuda()
+
+        try:
+            Utils.initialize_model_parallel(1, 1)
+            model_parallel_cuda_manual_seed(123)
+            torch.manual_seed(42)
+            ref_attn = _build(tp_size=1, sp=False)
+            ref_weights = {name: p.detach().clone() for name, p in ref_attn.named_parameters()}
+
+            torch.manual_seed(7)
+            full_hidden = torch.randn(8, 2, 64).cuda()
+            full_grad_out = torch.randn(8, 2, 64).cuda()
+
+            x_ref = full_hidden.clone().requires_grad_(True)
+            out_ref, bias_ref = ref_attn(x_ref, attention_mask=None)
+            ((out_ref + bias_ref) * full_grad_out).sum().backward()
+            ref_out = out_ref.detach().clone()
+            ref_x_grad = x_ref.grad.detach().clone()
+            ref_grads = {name: p.grad.detach().clone() for name, p in ref_attn.named_parameters()}
+            Utils.destroy_model_parallel()
+
+            Utils.initialize_model_parallel(2, 1)
+            model_parallel_cuda_manual_seed(123)
+            tp_group = parallel_state.get_tensor_model_parallel_group()
+            tp_rank = parallel_state.get_tensor_model_parallel_rank()
+            tp_attn = _build(tp_size=2, sp=sequence_parallel)
+
+            with torch.no_grad():
+                for name, p_tp in tp_attn.named_parameters():
+                    p_ref = ref_weights[name]
+                    if p_tp.shape == p_ref.shape:
+                        p_tp.copy_(p_ref)
+                    elif p_tp.shape[0] * 2 == p_ref.shape[0] and p_tp.shape[1:] == p_ref.shape[1:]:
+                        p_tp.copy_(p_ref.chunk(2, dim=0)[tp_rank])
+                    else:
+                        assert p_tp.ndim == 2 and p_tp.shape[1] * 2 == p_ref.shape[1]
+                        p_tp.copy_(p_ref.chunk(2, dim=1)[tp_rank])
+
+            if sequence_parallel:
+                x_tp = full_hidden.chunk(2, dim=0)[tp_rank].clone().requires_grad_(True)
+                grad_out_tp = full_grad_out.chunk(2, dim=0)[tp_rank]
+                expected_out = ref_out.chunk(2, dim=0)[tp_rank]
+                expected_x_grad = ref_x_grad.chunk(2, dim=0)[tp_rank]
+            else:
+                x_tp = full_hidden.clone().requires_grad_(True)
+                grad_out_tp = full_grad_out
+                expected_out = ref_out
+                expected_x_grad = ref_x_grad
+
+            out_tp, bias_tp = tp_attn(x_tp, attention_mask=None)
+            ((out_tp + bias_tp) * grad_out_tp).sum().backward()
+
+            torch.testing.assert_close(out_tp.detach(), expected_out, rtol=5e-3, atol=1e-4)
+            torch.testing.assert_close(x_tp.grad, expected_x_grad, rtol=5e-3, atol=1e-4)
+
+            for name, p_tp in tp_attn.named_parameters():
+                g_tp = p_tp.grad
+                g_ref = ref_grads[name]
+                if p_tp.shape == g_ref.shape:
+                    if sequence_parallel:
+                        g_tp = g_tp.clone()
+                        torch.distributed.all_reduce(g_tp, group=tp_group)
+                    expected_g = g_ref
+                elif p_tp.shape[0] * 2 == g_ref.shape[0] and p_tp.shape[1:] == g_ref.shape[1:]:
+                    expected_g = g_ref.chunk(2, dim=0)[tp_rank]
+                else:
+                    expected_g = g_ref.chunk(2, dim=1)[tp_rank]
+                torch.testing.assert_close(
+                    g_tp,
+                    expected_g,
+                    rtol=5e-3,
+                    atol=1e-4,
+                    msg=lambda m, param=name: f"{param}: {m}",
+                )
+
+            # Specifically guard the rotary rows of linear_kv_down_proj (owned by tp_rank == 1).
+            if tp_rank == 1:
+                rotary_dim = tp_attn.config.qk_pos_emb_head_dim
+                rotary_grad = tp_attn.linear_kv_down_proj.weight.grad[-rotary_dim:]
+                expected_rotary_grad = ref_grads["linear_kv_down_proj.weight"][-rotary_dim:]
+                torch.testing.assert_close(rotary_grad, expected_rotary_grad, rtol=1e-2, atol=1e-5)
         finally:
             Utils.destroy_model_parallel()

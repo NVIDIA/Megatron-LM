@@ -39,6 +39,7 @@ from megatron.core.process_groups_config import (
 )
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear
 from megatron.core.tensor_parallel.mappings import (
+    copy_to_tensor_model_parallel_region,
     gather_from_sequence_parallel_region,
     gather_from_tensor_model_parallel_region,
     scatter_to_sequence_parallel_region,
@@ -1268,6 +1269,10 @@ class MLASelfAttention(MultiLatentAttention):
             kv_compressed, k_pos_emb = torch.split(
                 kv_combined, [self.config.kv_lora_rank, self.config.qk_pos_emb_head_dim], dim=-1
             )
+            # Each TP rank attends over k_pos_emb with its own head shard, while the gather
+            # backward only splits along the last dim. Reduce k_pos_emb gradients across TP
+            # before the split backward so rotary rows receive all heads' gradients.
+            k_pos_emb = copy_to_tensor_model_parallel_region(k_pos_emb, group=self.tp_group)
             if sequence_parallel and not self.cache_mla_latents:
                 # kv_compressed:[s / TP, b, kv_lora_rank]
                 kv_compressed = scatter_to_sequence_parallel_region(
