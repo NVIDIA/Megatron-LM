@@ -55,6 +55,7 @@ from megatron.core.ssm.utils import _split_tensor_factory, _validate_dynamic_cp_
 from megatron.core.tensor_parallel import get_cuda_rng_tracker
 from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
 from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.attention import _GatherRows
 from megatron.core.transformer.module import MegatronModule, TwoStageAttentionLayer
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.utils import (
@@ -2072,15 +2073,18 @@ def _shared_prefix_scan(
     ).squeeze(0)
     step = F.softplus(dt.to(dt_bias.dtype) + dt_bias)
     decay = step * A
+    # The head rows of `x` and `B`, fork after fork. Heads of several lengths on one independent
+    # segment hold the same rows, and `_GatherRows` adds the gradients of such a row in fp32.
+    lengths = [fork.head_len for fork in forks.by_head]
+    x_heads = _GatherRows.apply(x, forks.head_rows).to(step.dtype).split(lengths)
+    B_heads = _GatherRows.apply(B, forks.head_rows).to(step.dtype).split(lengths)
     inherited = []
-    for fork in forks.by_head:
+    for fork, x_head, B_head in zip(forks.by_head, x_heads, B_heads):
         head = slice(fork.head_start, fork.head_start + fork.head_len)
         # State at the head's end: each head token's input, decayed over the tokens after it.
         after = decay[head].flip(0).cumsum(0).flip(0) - decay[head]
-        inputs = x[head].to(step.dtype) * (step[head] * after.exp())[..., None]
-        state = torch.einsum(
-            "lgkp,lgn->gkpn", inputs.unflatten(1, (ngroups, -1)), B[head].to(step.dtype)
-        )
+        inputs = x_head * (step[head] * after.exp())[..., None]
+        state = torch.einsum("lgkp,lgn->gkpn", inputs.unflatten(1, (ngroups, -1)), B_head)
         # Each dependent token reads that state, decayed over the dependent's tokens up to it.
         # Only the stored rows are gathered: an entry past the end of a dependent would add a
         # duplicate of a row to every gather, and the backward of a gather accumulates

@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 """A shared-prefix pack against the flat pack of the same sequences, on a built model: the
-parity table, the refusal table and the regression test of the key-value gather."""
+parity table, the refusal table and the regression tests of the gathers that repeat rows."""
 
 from dataclasses import replace
 
@@ -11,7 +11,8 @@ import torch.nn.functional as F
 
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.models.hybrid.hybrid_layer_specs import gdp_stack_spec
-from megatron.core.shared_prefix import check_shared_prefix_support
+from megatron.core.shared_prefix import check_shared_prefix_support, get_shared_prefix_plan
+from megatron.core.ssm.gated_delta_product import _shared_prefix_states
 from megatron.core.transformer.attention import Attention, _GatherRows
 from megatron.core.transformer.moe.router import TopKRouter
 from tests.unit_tests.shared_prefix.shared_prefix_test_utils import (
@@ -21,6 +22,7 @@ from tests.unit_tests.shared_prefix.shared_prefix_test_utils import (
     assert_parity,
     build_batch,
     build_model,
+    build_pack,
     model_inputs,
     model_parallel,
     run_pack,
@@ -396,3 +398,45 @@ def test_gather_rows_adds_512_readers_in_fp32(deterministic):
     exact.index_add_(0, index, sent.double())
     error = float((value.grad.double() - exact).norm() / exact.norm())
     assert error < 4e-3, f"the value gradient differs from the fp64 sum by {error:.2e}"
+
+
+@pytest.mark.single_rank
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the CUDA index kernels are the subject")
+def test_shared_prefix_states_adds_512_forks_in_fp32():
+    """512 dependents continue heads of 1 to 512 rows of segment 0, so the scan of the heads of
+    the gated delta product reads row 0 of that segment 512 times. In bf16 the gradient of a row
+    must be the sum of what these reads send, rounded once.
+
+    Every read sends 1, so row 0 gets 512, which bf16 holds exactly. Added one by one in bf16
+    the sum stops at 256, as in the backward of plain indexing: its sorted index kernel adds in
+    the dtype of the tensor when a row has more than 32 elements, and these rows have 64 or 128.
+    """
+    forks = 512
+    pack = build_pack(
+        [forks + 1] + [1] * forks, None, [-1] + [0] * forks, list(range(forks + 1)), 1, on="cuda"
+    )
+    plan = get_shared_prefix_plan(pack)
+
+    def rows(per_token: int, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+        """A leaf with `per_token` rows of 64 elements per token."""
+        shape = (1, plan.num_rows * per_token, 64)
+        return torch.zeros(shape, dtype=dtype, device="cuda", requires_grad=True)
+
+    # Two householders: the keys, the values and beta hold 2 rows per token. `g` is fp32.
+    inputs = dict(query=rows(1), key=rows(2), value=rows(2), g=rows(1, torch.float32), beta=rows(2))
+
+    def kernel(q, k, v, g, beta, **_):
+        """One state per head: the sum of all that the scan of the heads reads."""
+        total = sum(part.float().sum() for part in (q, k, v, g, beta))
+        return None, total.expand(forks, 1)
+
+    states = _shared_prefix_states(kernel, **inputs, cu_seqlens=pack.cu_seqlens_q, forks=plan.forks)
+    # Segment 1 takes the state of its head, which sends 1 to every row that was read.
+    states[1].sum().backward()
+
+    # Row `o` of segment 0 lies in the heads of more than `o` rows: in 512 - o of them.
+    times = (forks - torch.arange(plan.num_rows, device="cuda")).clamp_min(0).float()
+    for name, tensor in inputs.items():
+        grad = tensor.grad[0].unflatten(0, (plan.num_rows, -1)).flatten(1)
+        expected = times.to(grad.dtype)[:, None].expand_as(grad)
+        assert torch.equal(grad, expected), f"row 0 of {name} got {float(grad[0, 0])}, not {forks}"
