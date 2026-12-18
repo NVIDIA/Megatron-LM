@@ -2026,6 +2026,7 @@ class TestRLUtils:
             num_attention_heads=4,
             num_moe_experts=2,
             moe_grouped_gemm=False,
+            moe_token_dispatcher_type="alltoall",
             add_bias_linear=False,
             hidden_dropout=0.0,
             use_cpu_initialization=True,
