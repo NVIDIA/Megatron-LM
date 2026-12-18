@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Llama H100 recipes build, serialize and finalize as native MLM configs."""
+"""Llama H100 pretraining and SFT recipes build, serialize and finalize as native MLM configs."""
 
 from copy import deepcopy
 
@@ -9,9 +9,11 @@ import torch
 import torch.nn.functional as F
 from transformers import LlamaConfig
 
+from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig
 from megatron.bridge.models.llama.recipes.h100 import llama
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.training.config import PretrainConfigContainer, container
+from megatron.training.datasets.utils import get_training_data_sequence_length
 from megatron.training.models.gpt import GPTModelConfig
 
 # Recipe name, launch size, sequence length, (TP, PP, VPP, CP), data-parallel size.
@@ -30,6 +32,16 @@ RECIPES = {
     "llama31_70b_pretrain_32gpu_h100_bf16_config": (32, 131072, (4, 4, 5, 2), 1),
     "llama31_405b_pretrain_256gpu_h100_bf16_config": (256, 131072, (8, 8, 2, 4), 1),
     "llama31_405b_pretrain_256gpu_h100_bf16_deterministic_config": (256, 131072, (8, 8, 2, 4), 1),
+}
+# SFT recipe name -> launch size, packed row width (the recipe's sequence length).
+SFT_RECIPES = {
+    "llama32_1b_sft_1gpu_h100_bf16_config": (1, 4096),
+    "llama32_3b_sft_1gpu_h100_bf16_config": (1, 4096),
+    "llama3_8b_sft_2gpu_h100_bf16_config": (2, 4096),
+    "llama31_8b_sft_2gpu_h100_bf16_config": (2, 4096),
+    "llama3_70b_sft_32gpu_h100_bf16_config": (32, 4096),
+    "llama31_70b_sft_32gpu_h100_bf16_config": (32, 4096),
+    "llama31_405b_sft_128gpu_h100_bf16_config": (128, 2048),
 }
 # Architecture prefix -> (layers, hidden, FFN, heads, RoPE scaling factor or None, tied embeddings).
 ARCHITECTURES = {
@@ -129,7 +141,7 @@ def launch_size(monkeypatch):
 
 
 def build(name, launch_size, finalize=True):
-    launch_size(RECIPES[name][0])
+    launch_size({**RECIPES, **SFT_RECIPES}[name][0])
     cfg = getattr(llama, name)()
     if finalize:
         cfg.finalize()
@@ -313,7 +325,7 @@ def test_fp8cs_recipe_sets_bridge_fp8_current_scaling(launch_size):
     assert (cfg.optimizer.lr, cfg.optimizer.min_lr) == (6e-4, 6e-6)
 
 
-@pytest.mark.parametrize("name", RECIPES)
+@pytest.mark.parametrize("name", [*RECIPES, *SFT_RECIPES])
 def test_runner_dry_run_with_text_step(name, monkeypatch, capsys):
     from examples.bridge.recipes import run_recipe
 
@@ -322,3 +334,35 @@ def test_runner_dry_run_with_text_step(name, monkeypatch, capsys):
         ["--recipe", f"megatron.bridge.models.llama.recipes.h100.llama:{name}", "--dry-run"]
     )
     assert "Recipe config (not finalized)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", SFT_RECIPES)
+def test_sft_recipe_validates_serializes_and_finalizes(name, launch_size, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    cfg = build(name, launch_size, finalize=False)
+    before = deepcopy(cfg.to_dict())
+    assert before["forward_step"] == "megatron.training.forward_steps.llm_step:forward_step"
+    cfg.validate()
+    assert cfg.to_dict() == before
+    assert getattr(llama, name)().to_dict() == before  # Every call builds fresh config sections.
+
+    restored = PretrainConfigContainer.from_dict(before)
+    restored.finalize()
+    width = SFT_RECIPES[name][1]
+    # Offline packing: fixed-width rows of the recipe's sequence length that carry sequence boundaries.
+    assert isinstance(restored.data.dataset, GPTSFTDatasetConfig) and restored.data.has_cu_seqlens()
+    assert get_training_data_sequence_length(restored) == width
+    assert restored.model.transformer.max_seq_length_per_sample == width
+    # The bf16_mixed preset resolves at finalize.
+    assert restored.model.transformer.bf16 and restored.optimizer.bf16
+    assert restored.model.transformer.params_dtype is torch.bfloat16
+    assert not (tmp_path / "megatron_experiments").exists()
+
+
+@pytest.mark.parametrize("name", SFT_RECIPES)
+def test_offline_packed_sft_recipe_feeds_one_pack_per_micro_batch(name, launch_size):
+    """Core joins a micro batch's packed rows as if each row's boundaries reached the full width,
+    so offline packs need micro_batch_size 1; Bridge rejects anything else at config time."""
+    cfg = build(name, launch_size)
+    assert cfg.data.dataset.enable_offline_packing
+    assert cfg.train.micro_batch_size == 1
