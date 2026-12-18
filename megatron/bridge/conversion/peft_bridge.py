@@ -24,6 +24,7 @@ import functools
 import itertools
 import re
 from collections import defaultdict
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from string import digits
 from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Tuple, TypeVar, Union
@@ -33,6 +34,7 @@ import torch
 from megatron.bridge.conversion.gtp import _gather_gtp_weight
 from megatron.bridge.conversion.param_mapping import (
     ColumnParallelMapping,
+    ConcatenatedQKVMapping,
     MambaInProjMapping,
     ReplicatedMapping,
     RowParallelMapping,
@@ -145,40 +147,11 @@ class MegatronPeftBridge:
     """Mixin providing adapter-aware utilities for Megatron model bridges."""
 
     def _adapter_target_modules(self, adapter_weight_names: Iterable[str]) -> list[str]:
-        """Return the ``target_modules`` written to an exported ``adapter_config.json``.
-
-        ``AutoBridge.save_hf_adapter`` calls this hook with the Hugging Face PEFT names of
-        the exported adapter weights (for example
-        ``base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight``). The default
-        keeps PEFT's usual leaf-name selectors (``q_proj``, ``gate_proj``, ...), inferred by
-        :func:`infer_target_modules_from_adapter_weights`.
-
-        Override it when a leaf name is shared by modules the adapter does not cover. PEFT
-        matches ``target_modules`` by suffix, so a bare leaf name attaches an untrained
-        adapter to every module with that name when the adapter is loaded.
-
-        Example: Beam has an attention output gate ``self_attn.gate_proj`` and an MLP
-        ``mlp.gate_proj``. For an adapter trained on attention only, the default returns
-        ``["gate_proj", "k_proj", "o_proj", "q_proj", "v_proj"]``, which also wraps every
-        ``mlp.gate_proj`` on load. ``BeamBridge`` returns full module paths instead::
-
-            def _adapter_target_modules(self, adapter_weight_names):
-                return sorted(
-                    {
-                        _split_hf_lora_weight_name(name)[0].removeprefix("base_model.model.")
-                        for name in adapter_weight_names
-                    }
-                )
-
-        which yields ``["model.layers.0.self_attn.gate_proj", "model.layers.0.self_attn.q_proj", ...]``.
-
-        Args:
-            adapter_weight_names: Hugging Face PEFT names of the exported LoRA weights.
-
-        Returns:
-            Sorted ``target_modules`` entries for the PEFT adapter config.
-        """
+        """Return the exact HF module paths represented in the exported adapter."""
         return infer_target_modules_from_adapter_weights(adapter_weight_names)
+
+    def prepare_hf_adapter(self, adapter_state: dict, adapter_config: dict) -> None:
+        """Adapt the serialized PEFT weights and config to the HF model layout, if needed."""
 
     def _get_lora_unwrapped_name(self, megatron_param: str) -> str:
         """Remove `.to_wrap` from LoRA parameter names."""
@@ -238,6 +211,10 @@ class MegatronPeftBridge:
         # don't include a trailing ".weight". Allow LoRA suffix to be appended directly.
         if base_suffix == ".weight":
             return hf_base_name + hf_suffix
+
+    def _is_active_adapter_target(self, hf_name: str) -> bool:
+        """Whether an HF projection participates in the native layer's forward pass."""
+        return True
 
     def _get_base_hf_param_names_for_adapter(
         self,
@@ -412,22 +389,6 @@ class MegatronPeftBridge:
 
         per_expert_linear_in: List[torch.Tensor] = []
         per_expert_linear_out: List[torch.Tensor] = []
-        if linear_in_tensor.ndim > 2 or linear_out_tensor.ndim > 2:
-            # Already carries local expert dim; concatenate across EP ranks if needed.
-            linear_in_all = (
-                torch.cat(expert_linear_in_gathered, dim=0)
-                if expert_linear_in_gathered is not None
-                else linear_in_tensor
-            )
-            linear_out_all = (
-                torch.cat(expert_linear_out_gathered, dim=0)
-                if expert_linear_out_gathered is not None
-                else linear_out_tensor
-            )
-            per_expert_linear_in = list(linear_in_all)
-            per_expert_linear_out = list(linear_out_all)
-            return per_expert_linear_in, per_expert_linear_out
-
         for expert_idx in range(num_moe_experts):
             per_expert_linear_in.append(
                 self._select_expert_adapter_weight(
@@ -722,6 +683,18 @@ class MegatronPeftBridge:
                 raise ValueError(
                     f"No HF mapping for adapter base {global_base_prefix}{base_suffix}"
                 )
+            if adapter_key is not None:
+                # A canonical adapter can target a dormant projection (Gemma shared K/V).
+                if not self._get_base_hf_param_names_for_adapter(
+                    mapping_registry, global_base_prefix, adapter_key, base_suffix
+                ):
+                    continue
+            if isinstance(base_mapping, ConcatenatedQKVMapping) and adapter_key is not None:
+                raise ValueError(
+                    f"Cannot export canonical Q/K/V adapters for {global_base_prefix} "
+                    f"as the single HF projection {base_mapping.hf_param}"
+                )
+
             hf_linear_in_name = self._resolve_hf_adapter_param_name(
                 base_mapping, ".linear_in.weight", base_suffix, adapter_key
             )
@@ -762,6 +735,13 @@ class MegatronPeftBridge:
             else:
                 linear_in_mapping_cls = ReplicatedMapping
                 linear_out_mapping_cls = ReplicatedMapping
+
+            if isinstance(base_mapping, ConcatenatedQKVMapping):
+                # LoRA B follows the same interleaved Q/K/V rows as the base weight.
+                linear_out_mapping_cls = ConcatenatedQKVMapping
+                if linear_out_module is not None and not base_linear_is_parallel:
+                    # A plain linear adapter has no attention config of its own.
+                    linear_out_module = config_module
 
             linear_in_task = WeightConversionTask(
                 param_name=local_linear_in_name,
@@ -966,7 +946,27 @@ class MegatronPeftBridge:
                 is_grouped_expert and linear_in_tensor.ndim != linear_out_tensor.ndim
             )
 
-            if is_shared_outer_lora:
+            base_suffixes = [".weight"]
+            if is_grouped_expert:
+                base_suffixes = [f".weight{expert_num}" for expert_num in range(num_moe_experts)]
+
+            # If the HF base names don't include experts.N, emit packed expert weights
+            # (stacked along dim 0) once per HF name instead of duplicating per expert.
+            packed_expert = False
+            base_hf_weight_names: List[str] = []
+            if is_grouped_expert:
+                base_hf_weight_names = self._get_base_hf_param_names_for_adapter(
+                    mapping_registry,
+                    adapter_task.global_base_prefix,
+                    adapter_task.adapter_key,
+                    base_suffixes[0],
+                )
+                if base_hf_weight_names and not any(
+                    self._infer_hf_expert_idx(name) is not None for name in base_hf_weight_names
+                ):
+                    packed_expert = True
+
+            if is_shared_outer_lora and (stack_3d_moe or not packed_expert):
                 yield from self._stream_shared_outer_adapter_weights(
                     megatron_model,
                     mapping_registry,
@@ -988,26 +988,6 @@ class MegatronPeftBridge:
                 expert_linear_in_gathered = self._gather_expert_adapter_weight(linear_in_tensor)
                 expert_linear_out_gathered = self._gather_expert_adapter_weight(linear_out_tensor)
 
-            base_suffixes = [".weight"]
-            if is_grouped_expert:
-                base_suffixes = [f".weight{expert_num}" for expert_num in range(num_moe_experts)]
-
-            # If the HF base names don't include experts.N, emit packed expert weights
-            # (stacked along dim 0) once per HF name instead of duplicating per expert.
-            packed_expert = False
-            base_hf_weight_names: List[str] = []
-            if is_grouped_expert:
-                base_hf_weight_names = self._get_base_hf_param_names_for_adapter(
-                    mapping_registry,
-                    adapter_task.global_base_prefix,
-                    adapter_task.adapter_key,
-                    base_suffixes[0],
-                )
-                if base_hf_weight_names and not any(
-                    self._infer_hf_expert_idx(name) is not None for name in base_hf_weight_names
-                ):
-                    packed_expert = True
-
             if packed_expert:
                 linear_in_hf_names, linear_out_hf_names = self._build_lora_hf_names(
                     base_hf_weight_names
@@ -1027,6 +1007,12 @@ class MegatronPeftBridge:
                         f"Expected to find per-expert adapter weights for grouped expert "
                         f"linear layer but none found, global_base_prefix={adapter_task.global_base_prefix}"
                     )
+                # Serving layouts keep the shared factor once. PEFT packs one slice per expert.
+                if is_shared_outer_lora and not expand_shared_outer:
+                    if linear_in_tensor.ndim == 2:
+                        per_expert_linear_in = per_expert_linear_in[:1]
+                    else:
+                        per_expert_linear_out = per_expert_linear_out[:1]
                 linear_in_stacked = torch.stack(per_expert_linear_in, dim=0)
                 if cpu:
                     linear_in_stacked = linear_in_stacked.cpu()
@@ -1098,6 +1084,7 @@ class MegatronPeftBridge:
                         yield emit_out(b_name, b.cpu() if cpu else b)
                     continue
 
+                self._require_single_adapter_target(base_hf_weight_names)
                 yield emit_in(linear_in_hf_names[0], current_linear_in_tensor)
                 yield emit_out(linear_out_hf_names[0], current_linear_out_tensor)
 
@@ -1373,6 +1360,13 @@ class MegatronPeftBridge:
 
         return None
 
+    @staticmethod
+    def _require_single_adapter_target(hf_weight_names: Collection[str]) -> None:
+        if len(hf_weight_names) != 1:
+            raise ValueError(
+                f"LoRA export has no projection split for these HF weights: {list(hf_weight_names)}"
+            )
+
     def _merge_lora_adapter_weights(
         self,
         megatron_model: List[MegatronModel],
@@ -1456,6 +1450,8 @@ class MegatronPeftBridge:
         is_fused_fc1 = self._is_fused_fc1_gate_up(
             weight_names, linear_out_weight_shape_view, base_weight_shape
         )
+        if not (is_expert or is_fused_fc1 or adapter_weight.output_projections is not None):
+            self._require_single_adapter_target(weight_names)
         fc1_gate_weight = fc1_up_weight = None
         if is_fused_fc1 and not is_expert:
             fc1_gate_weight, fc1_up_weight = self._split_fused_fc1_linear_out_weight(
@@ -1486,6 +1482,8 @@ class MegatronPeftBridge:
                 else:
                     raise ValueError(f"Unknown weight name: {hf_name}")
             elif adapter_weight.output_projections is not None:
+                if not self._is_active_adapter_target(hf_name):
+                    continue
                 current_linear_out_weight = adapter_weight.output_projections[hf_name]
 
             merged_weight = self._merge_single_adapter_weight(
@@ -1729,22 +1727,13 @@ def _classify_shared_outer_expert_export(
 
 
 def infer_target_modules_from_adapter_weights(adapter_weight_names: Iterable[str]) -> List[str]:
-    """Derive HF ``target_modules`` from the HF-format adapter weight names.
-
-    Given names like ``model.layers.0.self_attn.q_proj.lora_A.weight``, this
-    extracts the unique module identifiers (``q_proj``, ``gate_proj``, ...) that
-    the ``peft`` library expects in ``adapter_config.json``.
-    """
-
-    modules: set[str] = set()
-    for name in adapter_weight_names:
-        for suffix in _HF_LORA_SUFFIXES:
-            if name.endswith(suffix):
-                base = name[: -len(suffix)]
-                module_name = base.rsplit(".", 1)[-1]
-                modules.add(module_name)
-                break
-    return sorted(modules)
+    """Keep full module paths so loading preserves layer selections and exclusions."""
+    return sorted(
+        {
+            _split_hf_lora_weight_name(name)[0].removeprefix("base_model.model.")
+            for name in adapter_weight_names
+        }
+    )
 
 
 def _split_hf_lora_weight_name(name: str) -> tuple[str, str]:

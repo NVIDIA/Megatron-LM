@@ -1190,8 +1190,8 @@ class AutoBridge(Generic[MegatronModelT]):
             show_progress: Display progress bar during export
             exclude_adapter_base_prefixes: Megatron adapter base prefixes to
                 skip before resolving HuggingFace parameter mappings.
-            expand_shared_outer: Replicate the shared factor across experts under per-expert
-                names (vLLM 2D ``pack_moe``) instead of a shared ``[1, ...]`` tensor (SGLang).
+            expand_shared_outer: Replicate the shared factor across experts, using numbered
+                module names or a stacked tensor according to the HF base layout.
                 Default ``False``; no effect for non-shared-outer adapters.
             stack_3d_moe: Emit shared-outer routed-expert LoRA as the two stacked 3D
                 tensors vLLM's 3D-MoE consumer (``FusedMoE3DWithLoRA``) looks up
@@ -1213,6 +1213,8 @@ class AutoBridge(Generic[MegatronModelT]):
             first — :meth:`save_hf_adapter` already does.
         """
         bridge = self._model_bridge
+        # Some mappings select the expert layout from the source checkpoint keys.
+        bridge.hf_pretrained = self.hf_pretrained
         if with_megatron_names:
             _check_with_megatron_names_support(bridge.stream_adapter_weights_megatron_to_hf, bridge)
         return bridge.stream_adapter_weights_megatron_to_hf(
@@ -1254,9 +1256,9 @@ class AutoBridge(Generic[MegatronModelT]):
             show_progress: Display progress bar during export.
             exclude_adapter_base_prefixes: Megatron adapter base prefixes to
                 skip before resolving HuggingFace parameter mappings.
-            expand_shared_outer: Replicate the shared factor of a shared-outer MoE LoRA across
-                experts under per-expert names (vLLM 2D ``pack_moe``); this is the PEFT-loadable
-                form of such an adapter. Default ``False`` keeps the shared ``[1, ...]`` factor as
+            expand_shared_outer: Replicate the shared factor across experts for PEFT loading.
+                Packed HF parameters receive a stack with one slice per expert. Numbered HF
+                modules receive a factor under each expert's name. Default ``False`` keeps the shared ``[1, ...]`` factor as
                 exported, which then requires ``allow_serving_layout``.
             allow_serving_layout: Write shared-outer MoE LoRA pairs in the serving layout (the
                 shared factor once as ``[1, ...]`` under the expert-agnostic name, next to its
@@ -1362,7 +1364,8 @@ class AutoBridge(Generic[MegatronModelT]):
                         or getattr(self.hf_pretrained, "name_or_path", "")
                     )
 
-                target_modules = self._model_bridge._adapter_target_modules(module_adapter_keys)
+                model_bridge = self._model_bridge
+                target_modules = model_bridge._adapter_target_modules(module_adapter_keys)
                 adapter_config = build_adapter_config_dict(
                     peft_config,
                     target_modules=target_modules,
@@ -1370,6 +1373,9 @@ class AutoBridge(Generic[MegatronModelT]):
                     base_model_name_or_path=base_model_name_or_path,
                     rank_pattern=rank_pattern,
                 )
+
+                if not allow_serving_layout:
+                    model_bridge.prepare_hf_adapter(adapter_state, adapter_config)
 
                 config_path = save_dir / "adapter_config.json"
                 with open(config_path, "w") as f:
@@ -2267,6 +2273,7 @@ class AutoBridge(Generic[MegatronModelT]):
         """
         from megatron.bridge.conversion.checkpoint import (
             _model_state_dict,
+            _validate_adapter_checkpoint_keys,
             load_model_config,
             resolve_checkpoint_path,
             temporary_distributed_context,
@@ -2291,6 +2298,10 @@ class AutoBridge(Generic[MegatronModelT]):
             if peft.experts_shared_outer_loras
             else torch.float32
         )
+        # Layer-specific adapters may have been saved under separate per-layer keys.
+        config.transformer.hetereogenous_dist_checkpoint = (
+            saved_model.transformer.hetereogenous_dist_checkpoint
+        )
         config.transformer.params_dtype = dtype
         config.transformer.pipeline_dtype = dtype
         config.transformer.use_cpu_initialization = True
@@ -2307,6 +2318,7 @@ class AutoBridge(Generic[MegatronModelT]):
             template = apply_peft_adapter_filter_to_state_dict(
                 _model_state_dict(models, metadata), lambda key: ".adapter." in f".{key}"
             )
+            _validate_adapter_checkpoint_keys(checkpoint, template)
             loaded = dist_checkpointing.load(template, str(checkpoint))
             for index, chunk in enumerate(unwrap_model(models)):
                 chunk.load_state_dict(

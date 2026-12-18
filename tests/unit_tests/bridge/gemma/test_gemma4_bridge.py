@@ -1072,14 +1072,20 @@ class TestGemma4WeightRoundTrip:
             torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0, msg=name)
 
 
-@pytest.mark.parametrize(
-    "tied, shared, expected_keys",
-    [(False, 0, ("q", "k", "v")), (True, 0, ("q", "k")), (False, 1, ("q",))],
-)
-def test_gemma4_global_lora_export_and_merge(tied, shared, expected_keys):
+@pytest.mark.parametrize("layer_types", [["full_attention", "full_attention"], None])
+@pytest.mark.parametrize("layout", ["untied", "tied", "shared", "shared_with_dormant_kv"])
+def test_gemma4_global_lora_export_and_merge(layout, layer_types):
     from types import SimpleNamespace
 
-    # Global attention builds its QKV linear with one group and a two-row head.
+    tied = layout == "tied"
+    shared = layout.startswith("shared")
+    bridge = Gemma4Bridge()
+    bridge.hf_config = SimpleNamespace(
+        num_hidden_layers=2,
+        num_kv_shared_layers=int(shared),
+        layer_types=layer_types,
+        attention_k_eq_v=tied,
+    )
     config = SimpleNamespace(
         num_layers=1,
         num_attention_heads=2,
@@ -1088,33 +1094,27 @@ def test_gemma4_global_lora_export_and_merge(tied, shared, expected_keys):
         num_kv_shared_layers=shared,
         attention_k_eq_v=tied,
     )
-    bridge = Gemma4Bridge()
-    bridge.hf_config = SimpleNamespace(
-        num_hidden_layers=1,
-        num_kv_shared_layers=shared,
-        attention_k_eq_v=tied,
-        layer_types=["full_attention"],
-    )
-    names = {p: f"model.layers.0.self_attn.{p}_proj.weight" for p in "qkv"}
-    mapping = _Gemma4QKVMapping("decoder.layers.0.self_attention.linear_qkv.weight", **names)
+    names = {p: f"model.layers.1.self_attn.{p}_proj.weight" for p in "qkv"}
+    mapping = _Gemma4QKVMapping("decoder.layers.1.self_attention.linear_qkv.weight", **names)
     fused = torch.arange(16, dtype=torch.float32).reshape(8, 2)
     q, k, v = fused.split([4, 2, 2])
+    expected_keys = "q" if shared else "qk" if tied else "qkv"
     expected = {names[key]: value for key, value in zip("qkv", (q, k, v)) if key in expected_keys}
     slices = mapping.split_output_rows(fused, config, tp_size=1)
     registry = MegatronMappingRegistry(mapping)
     exported_names = bridge._get_base_hf_param_names_for_adapter(
-        registry, "decoder.layers.0.self_attention.linear_qkv", None, ".weight"
+        registry, "decoder.layers.1.self_attention.linear_qkv", None, ".weight"
     )
     assert set(exported_names) == set(expected)
     # Released checkpoints can store dormant K/V. Their actual HF keys take precedence.
     bridge.hf_pretrained = SimpleNamespace(state=dict.fromkeys(names.values()))
     assert set(
         bridge._get_base_hf_param_names_for_adapter(
-            registry, "decoder.layers.0.self_attention.linear_qkv", None, ".weight"
+            registry, "decoder.layers.1.self_attention.linear_qkv", None, ".weight"
         )
-    ) == set(names.values())
+    ) == set(expected)
     adapter = SimpleNamespace(
-        global_base_prefix="decoder.layers.0.self_attention.linear_qkv",
+        global_base_prefix="decoder.layers.1.self_attention.linear_qkv",
         adapter_key=None,
         alpha=2,
         dim=2,
@@ -1122,11 +1122,43 @@ def test_gemma4_global_lora_export_and_merge(tied, shared, expected_keys):
         linear_out_weight=SimpleNamespace(weight=fused),
         output_projections=slices,
     )
-    base = {name: torch.zeros_like(rows) for name, rows in slices.items()}
+    base = {name: torch.full_like(rows, 7) for name, rows in slices.items()}
+    source = {name: weight.clone() for name, weight in base.items()
+              if name in expected or layout == "shared_with_dormant_kv"}
     models = [SimpleNamespace(config=SimpleNamespace(num_moe_experts=None))]
-    merged = Gemma4Bridge()._merge_lora_adapter_weights(models, base, [adapter])
-    merged = bridge.maybe_modify_converted_hf_weight(None, merged, {})
-    assert merged.keys() == expected.keys()
-    for name, rows in expected.items():
-        torch.testing.assert_close(slices[name], rows)
-        torch.testing.assert_close(merged[name], rows)
+    merged = bridge._merge_lora_adapter_weights(models, base, [adapter])
+    merged = bridge.maybe_modify_converted_hf_weight(None, merged, source)
+    assert merged.keys() == source.keys()
+    for name in source:
+        torch.testing.assert_close(merged[name], source[name] + expected.get(name, 0))
+
+
+@pytest.mark.parametrize(
+    "shared_layers,active", [(0, {"adapter_q", "adapter_k"}), (1, {"adapter_q"})]
+)
+def test_gemma4_canonical_lora_tasks_only_include_active_projections(
+    monkeypatch, shared_layers, active
+):
+    from types import SimpleNamespace
+
+    from megatron.core import parallel_state
+
+    bridge = Gemma4Bridge()
+    bridge.hf_config = SimpleNamespace(
+        num_hidden_layers=2,
+        num_kv_shared_layers=shared_layers,
+        attention_k_eq_v=True,
+        layer_types=["sliding_attention", "full_attention"],
+    )
+    prefix = "decoder.layers.1.self_attention.linear_qkv"
+    # All three Megatron adapters exist even when HF shares or ties the projections.
+    discovered = [
+        (f"{prefix}.adapter.adapter_{role}", prefix, False, False, False, 2, 2, 0, 0)
+        for role in "qkv"
+    ]
+    monkeypatch.setattr(bridge, "_megatron_global_adapters_info_all_pp_ranks", lambda _: discovered)
+    monkeypatch.setattr(parallel_state, "get_pipeline_model_parallel_rank", lambda: 1)
+    # Both standalone export and merged export consume these tasks. A dormant base
+    # weight can therefore be kept on merged export without applying a canonical delta.
+    tasks = bridge.build_adapter_conversion_tasks([])
+    assert {task.adapter_key for task in tasks[prefix]} == active

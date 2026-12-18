@@ -36,7 +36,6 @@ from megatron.bridge.conversion import quantization_utils
 from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.conversion.model_bridge import MegatronModelBridge
 from megatron.bridge.conversion.param_mapping import AutoMapping, GatedMLPMapping
-from megatron.bridge.conversion.peft_bridge import _split_hf_lora_weight_name
 from megatron.bridge.models.beam.beam_config import BeamModelConfig
 from megatron.bridge.models.beam.beam_mappings import BeamQKVGateMapping
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
@@ -270,18 +269,6 @@ class BeamBridge(MegatronModelBridge):
     # Imports dequantize those weights and exports write plain ones, so saving skips the scales.
     DEQUANTIZED_SOURCE_KEY_SUFFIXES = (f".weight{FP8_WEIGHT_SCALE_SUFFIX}",)
 
-    def _adapter_target_modules(self, adapter_weight_names: Iterable[str]) -> list[str]:
-        """Use exact paths: Beam's attention and MLP both contain gate_proj.
-
-        This also matters for MLP-only adapters: a bare gate_proj would silently
-        attach an unexported adapter to every attention gate and other layers.
-        """
-        return sorted(
-            {
-                _split_hf_lora_weight_name(name)[0].removeprefix("base_model.model.")
-                for name in adapter_weight_names
-            }
-        )
 
     @staticmethod
     def get_hf_import_param_names(

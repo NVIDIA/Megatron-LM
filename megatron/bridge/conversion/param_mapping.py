@@ -3125,8 +3125,8 @@ class ConcatenatedQKVMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
             # Split biases
             q, k, v = split_qkv_biases(config, packed_qkv)
         else:
-            # Split weights
-            q, k, v = split_qkv_weights(config, packed_qkv)
+            # LoRA B uses the adapter rank as its trailing dimension.
+            q, k, v = split_qkv_weights(config, packed_qkv, feature_dim=packed_qkv.shape[-1])
 
         return {str(self.hf_param): torch.cat((q, k, v), dim=0)}
 

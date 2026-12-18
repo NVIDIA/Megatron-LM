@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -39,8 +40,44 @@ def test_adapter_weights_convert_to_peft_layout():
     assert config["use_dora"] is False
 
 
-@pytest.mark.parametrize("target", ["linear_proj", "linear_qkv"])
-def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config, target):
+def test_muse_glimmer_fused_lora_rejects_unsupported_projection_split(monkeypatch):
+    from megatron.bridge.models.muse.muse_glimmer.muse_glimmer_bridge import MuseGlimmerBridge
+
+    bridge = MuseGlimmerBridge()
+    models = [SimpleNamespace(config=SimpleNamespace(num_moe_experts=None))]
+    prefix = "decoder.layers.0.self_attention.linear_qkv"
+    adapter = SimpleNamespace(
+        global_base_prefix=prefix,
+        adapter_key=None,
+        output_projections=None,
+        alpha=2,
+        dim=2,
+        linear_in_weight=SimpleNamespace(param_name="linear_in", weight=torch.ones(2, 4)),
+        linear_out_weight=SimpleNamespace(param_name="linear_out", weight=torch.ones(12, 2)),
+    )
+    monkeypatch.setattr(
+        bridge, "build_adapter_conversion_tasks", lambda *a, **kw: {prefix: [adapter]}
+    )
+    monkeypatch.setattr(bridge, "materialize_adapter_weights", lambda tasks: tasks)
+    with pytest.raises(ValueError, match="no projection split.*gate_proj"):
+        next(bridge.stream_adapter_weights_megatron_to_hf(models, show_progress=False))
+
+    mapping = bridge.mapping_registry().megatron_to_hf_lookup(prefix + ".weight")
+    base = {
+        name: torch.zeros(rows, 4) for name, rows in zip(mapping.hf_param.values(), [4, 2, 2, 4])
+    }
+    with pytest.raises(ValueError, match="no projection split.*gate_proj"):
+        bridge._merge_lora_adapter_weights(models, base, [adapter])
+
+
+@pytest.mark.parametrize(
+    "target,layout",
+    [
+        ("linear_proj", "matching"), ("linear_qkv", "matching"),
+        ("linear_proj", "extra_saved_layer"), ("linear_proj", "missing_saved_layer"),
+    ],
+)
+def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config, target, layout):
     """The checkpoint export recovers both factors; merged export applies alpha/r * B @ A."""
     from safetensors.torch import load_file
     from transformers import LlamaConfig, LlamaForCausalLM
@@ -64,7 +101,7 @@ def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config, target):
                 hidden_size=32,
                 intermediate_size=64,
                 vocab_size=128,
-                num_hidden_layers=1,
+                num_hidden_layers=2,
                 num_attention_heads=4,
                 num_key_value_heads=2,
             )
@@ -72,7 +109,14 @@ def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config, target):
         base.save_pretrained(tmp_path / "base")
         bridge = AutoBridge.from_hf_pretrained(tmp_path / "base")
         config = bridge.get_model_config()
-        config.peft = LoRAConfig(dim=4, alpha=8, target_modules=[target])
+        config.transformer.hetereogenous_dist_checkpoint = True
+        # At PP=2 each stage can match its local layer zero, producing two global adapters.
+        local_target = f"decoder.layers.0.self_attention.{target}"
+        config.peft = LoRAConfig(
+            dim=4,
+            alpha=8,
+            target_modules=["linear_proj" if layout == "extra_saved_layer" else local_target],
+        )
         models = bridge.get_model(config, wrap_with_ddp=False)
         apply_lora(
             models, config.peft, pg_collection=ProcessGroupCollection.use_mpu_process_groups()
@@ -110,9 +154,25 @@ def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config, target):
             ),
             str(checkpoint),
         )
+        config.peft.target_modules = [
+            "linear_proj" if layout == "missing_saved_layer" else local_target
+        ]
         run_config.model = config
         run_config.to_yaml(str(checkpoint / "run_config.yaml"))
+        if layout != "matching":
+            error = (
+                "absent from the reconstructed model"
+                if layout == "extra_saved_layer"
+                else "Missing checkpoint weights"
+            )
+            with pytest.raises(ValueError, match=error + ".*layers.1"):
+                bridge.export_adapter_ckpt(checkpoint, tmp_path / "hf", show_progress=False)
+            assert not (tmp_path / "hf").exists()
+            return
         bridge.export_adapter_ckpt(checkpoint, tmp_path / "hf", show_progress=False)
+        assert json.loads((tmp_path / "hf" / "adapter_config.json").read_text())[
+            "target_modules"
+        ] == sorted(f"model.layers.0.self_attn.{name}" for name in expected)
         saved = load_file(tmp_path / "hf" / "adapter_model.safetensors")
         for name, rows in expected.items():
             prefix = f"base_model.model.model.layers.0.self_attn.{name}"
@@ -193,7 +253,11 @@ def test_grouped_expert_adapter_export(layout, tmp_path_dist_ckpt, request):
 
     bridge = AutoBridge.from_hf_config(
         DeepseekV3Config(
-            architectures=["DeepseekV3ForCausalLM"], num_hidden_layers=1, num_nextn_predict_layers=0
+            architectures=["DeepseekV3ForCausalLM"],
+            num_hidden_layers=1,
+            num_nextn_predict_layers=0,
+            n_routed_experts=4,
+            first_k_dense_replace=0,
         )
     )
     output = tmp_path_dist_ckpt / layout
@@ -226,7 +290,7 @@ def test_grouped_expert_adapter_export(layout, tmp_path_dist_ckpt, request):
             tensor.float(), base[target + ".base_layer.weight"].float() + b @ a
         )
 
-    if layout == "per_expert":
+    if layout in ("per_expert", "shared_outer"):
         # GPT-OSS packs all experts in one HF parameter. Each slice must get
         # its own update even when the task gathers base weights from both ranks.
         from transformers import GptOssConfig
@@ -234,11 +298,29 @@ def test_grouped_expert_adapter_export(layout, tmp_path_dist_ckpt, request):
         packed = AutoBridge.from_hf_config(GptOssConfig(architectures=["GptOssForCausalLM"]))
         base = dict(packed.export_hf_weights([model], cpu=True, merge_adapter_weights=False))
         merged = dict(packed.export_hf_weights([model], cpu=True, merge_adapter_weights=True))
+        packed_dir = output / "packed"
+        packed.save_hf_adapter(
+            [model], packed_dir, peft, expand_shared_outer=True, show_progress=False
+        )
+        state = load_file(packed_dir / "adapter_model.safetensors")
         assert len(merged) == 2
         for name, tensor in merged.items():
+            # PEFT nests gate/up inside down and packs B with the expert index last.
+            parent, _, projection = name.rpartition(".")
+            key = (
+                "base_model.model."
+                + parent
+                + (".base_layer" if projection == "gate_up_proj" else "")
+            )
+            a = state[key + ".lora_A.weight"].reshape(4, peft.dim, -1)
+            b = state[key + ".lora_B.weight"].reshape(-1, peft.dim, 4)
             for expert in range(4):
-                delta = peft.dim * (1 + expert) ** 2
+                delta = peft.dim * (1 + expert) ** (2 if layout == "per_expert" else 1)
                 torch.testing.assert_close(tensor[expert], base[name][expert] + delta)
+                saved_delta = (b[:, :, expert].float() @ a[expert].float()).T
+                torch.testing.assert_close(
+                    saved_delta, torch.full_like(tensor[expert].float(), delta)
+                )
 
     if layout == "shared":
         # Rank zero cannot replace this directory with a JSON file. Its peers

@@ -54,7 +54,6 @@ from megatron.bridge.conversion.utils import mcore_to_hf_window_size
 from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models.gemma.gemma4_builder import gemma4_moe_layer_spec
 from megatron.bridge.models.gemma.gemma4_config import Gemma4DenseModelConfig, Gemma4ModelConfig
-from megatron.bridge.models.gemma.modules import _is_local_attn_layer
 from megatron.bridge.utils import fusions
 from megatron.core.activations import fast_gelu
 from megatron.core.models.gpt.gpt_model import GPTModel
@@ -591,15 +590,12 @@ class Gemma4Bridge(MegatronModelBridge):
             return True
 
         layer_types = getattr(text_config, "layer_types", None)
-        if isinstance(layer_types, (tuple, list)):
-            is_global = (
-                layer_index < len(layer_types) and layer_types[layer_index] == "full_attention"
-            )
-        else:
-            is_global = not _is_local_attn_layer(
-                layer_index + 1, _GEMMA4_MOE_DEFAULTS["interleaved_attn_pattern"]
-            )
-        return weight == "v_proj" and getattr(text_config, "attention_k_eq_v", False) and is_global
+        if weight != "v_proj" or not getattr(text_config, "attention_k_eq_v", False):
+            return False
+        if layer_types is None:
+            # Gemma4TextConfig defaults to global attention every sixth layer and on the last.
+            return (layer_index + 1) % 6 == 0 or layer_index + 1 == num_hidden_layers
+        return layer_index < len(layer_types) and layer_types[layer_index] == "full_attention"
 
     def _hf_weight_exists(self, name, hf_state_dict):
         if hf_state_dict:
@@ -612,8 +608,10 @@ class Gemma4Bridge(MegatronModelBridge):
         names = super()._get_base_hf_param_names_for_adapter(
             mapping_registry, global_base_prefix, adapter_key, base_suffix
         )
-        source = getattr(getattr(self, "hf_pretrained", None), "state", None)
-        return [name for name in names if self._hf_weight_exists(name, source)]
+        return [name for name in names if self._is_active_adapter_target(name)]
+
+    def _is_active_adapter_target(self, hf_name):
+        return not self._is_synthesized_kv_weight(hf_name)
 
     def maybe_modify_converted_hf_weight(
         self,
