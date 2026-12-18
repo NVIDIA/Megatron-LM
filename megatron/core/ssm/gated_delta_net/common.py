@@ -500,7 +500,7 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
                 self.A_log.data.copy_(torch.log(A))
 
     def _call_with_aux_inputs(self, forward, hidden_states: torch.Tensor, aux_inputs: AuxInputs):
-        """Select the mixer inputs shared by full and split execution."""
+        """Pass inference state and sequence boundaries to the GDN variant."""
         return forward(
             hidden_states,
             inference_context=aux_inputs.inference_context,

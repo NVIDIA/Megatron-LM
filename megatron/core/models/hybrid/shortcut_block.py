@@ -586,7 +586,7 @@ class ShortcutMoEBlock(MegatronModule, LayerInterface):
             )
 
     def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
-        """Resolve both replay contexts and strip pair-wide settings from child inputs."""
+        """Select each layer's replay context from the shared HybridStack plan."""
         quant_context_factory = aux_inputs.quant_context_factory
         if quant_context_factory is None:
             raise ValueError("ShortcutMoEBlock requires a quantization context factory")
@@ -625,7 +625,7 @@ class ShortcutMoEBlock(MegatronModule, LayerInterface):
         moe_recompute_context: ResidualStreamRecomputeContext | None,
         quant_context_factory: Callable[[TransformerConfig, int], AbstractContextManager],
     ) -> LayerOutput:
-        """Schedule the paired layers, forwarding their shared inputs through each stage."""
+        """Route tokens before the paired layer runs so expert work can overlap with it."""
         select_token_dispatcher = getattr(self.moe_layer.mlp, "select_token_dispatcher", None)
         if select_token_dispatcher is not None:
             select_token_dispatcher()

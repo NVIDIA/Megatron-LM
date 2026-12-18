@@ -1934,7 +1934,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         return output, bias
 
     def _call_with_aux_inputs(self, forward, hidden_states: Tensor, aux_inputs: AuxInputs):
-        """Select the self-attention inputs shared by full and split execution."""
+        """Unpack rotary inputs for both training and cached inference."""
         return forward(
             hidden_states,
             attention_mask=aux_inputs.attention_mask,
@@ -2519,7 +2519,7 @@ class CrossAttention(Attention):
     """
 
     def _call_with_aux_inputs(self, forward, hidden_states: Tensor, aux_inputs: AuxInputs):
-        """Use the encoder context as keys and values for decoder cross-attention."""
+        """Use the context mask because keys and values come from the encoder."""
         return forward(
             hidden_states,
             attention_mask=aux_inputs.context_mask,

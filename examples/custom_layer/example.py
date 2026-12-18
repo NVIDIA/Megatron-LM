@@ -65,7 +65,7 @@ class GainLayer(MegatronModule, LayerInterface):
         return 3 * forward + reduction_adds
 
     def forward(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
-        """Scale each channel independently of the auxiliary inputs."""
+        """Accept AuxInputs for LayerInterface even though scaling only needs hidden states."""
         return hidden_states * self.gain, LayerAuxOutputs()
 
 

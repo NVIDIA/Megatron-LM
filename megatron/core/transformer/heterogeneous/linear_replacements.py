@@ -84,7 +84,7 @@ if HAVE_TE:
             )
 
         def forward_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
-            """Run the linear replacement through its normal module call."""
+            """Return the gathered projection with any bias already applied."""
             output, bias = self(hidden_states)
             return output, LayerAuxOutputs(bias=bias)
 
@@ -125,7 +125,7 @@ class ColumnParallelLinearGathered(ColumnParallelLinear, LayerInterface):
         )
 
     def forward_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
-        """Run the linear replacement through its normal module call."""
+        """Return the gathered projection with any bias already applied."""
         output, bias = self(hidden_states)
         return output, LayerAuxOutputs(bias=bias)
 

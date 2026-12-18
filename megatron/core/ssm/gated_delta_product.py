@@ -623,7 +623,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         return _select_gdp_backend(self.config)
 
     def _call_with_aux_inputs(self, forward, hidden_states: torch.Tensor, aux_inputs: AuxInputs):
-        """Select the mixer inputs shared by full and split execution."""
+        """Include chunkwise CP metadata so the mixer can track packed sequence boundaries."""
         return forward(
             hidden_states,
             inference_context=aux_inputs.inference_context,

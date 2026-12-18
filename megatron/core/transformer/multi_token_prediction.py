@@ -1548,7 +1548,7 @@ def process_mtp_loss(
 
 
 def _prepare_mtp_hidden_states(hidden_states: Tensor) -> Tensor:
-    """Keep MTP checkpointing differentiable even when the backbone is detached."""
+    """Enable gradients for MTP checkpointing even when the backbone is detached."""
     hidden_states = make_viewless_tensor(inp=hidden_states, requires_grad=True, keep_graph=True)
     # make_viewless_tensor returns non-views unchanged, including detached tensors.
     if not hidden_states.requires_grad:
@@ -1883,11 +1883,7 @@ class MultiTokenPredictionLayer(MegatronModule):
         padding_mask: Tensor | None = None,
         packed_seq_params: PackedSeqParams | None = None,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor | None, Tensor | None]:
-        """Shift conditioning inputs by one token and embed the shifted IDs.
-
-        Return the embedding, token IDs, position IDs, MTP input mask, and padding mask
-        in that order. The next prediction depth reuses the shifted IDs and masks.
-        """
+        """Shift IDs and masks by one token and embed the shifted IDs."""
         if input_ids is None or position_ids is None or embedding is None:
             raise ValueError("Token-based MTP requires input_ids, position_ids, and an embedding.")
         cp_group = resolve_cp_group(self.cp_group, packed_seq_params)
@@ -2061,11 +2057,7 @@ class MultiTokenPredictionLayer(MegatronModule):
     def _proj_and_transformer_layer(
         self, hidden_states: Tensor, decoder_input: Tensor, layer_inputs: AuxInputs
     ) -> torch.Tensor:
-        """Project the concatenated inputs and run the nested layer.
-
-        With mHC, the enclosing block contracts the streams and applies the final norm
-        so the next depth can still use the uncontracted streams.
-        """
+        """Project the inputs and run the nested layer, leaving mHC contraction to the block."""
         if self.config.sequence_parallel:
             rng_context = tensor_parallel.get_cuda_rng_tracker().fork()
         else:
@@ -2191,11 +2183,7 @@ class MultiTokenPredictionLayer(MegatronModule):
     def _checkpointed_forward(
         self, hidden_states: Tensor, decoder_input: Tensor, layer_inputs: AuxInputs
     ) -> Tensor:
-        """Checkpoint the projection and GPT layer for uniform recomputation.
-
-        Replay rebuilds AuxInputs from checkpointed tensors. Block recomputation falls
-        back to eager execution here. Hybrid MTP handles replay inside HybridStack.
-        """
+        """Checkpoint the GPT prediction depth and rebuild AuxInputs on replay."""
         assert (
             not self.is_hybrid_mtp
         ), "Hybrid MTP delegates full activation recomputation to its nested HybridStack."
@@ -2506,11 +2494,7 @@ class MultiTokenPredictionBlock(MegatronModule):
     ) -> tuple[
         Tensor, AuxInputs, dict[str, Tensor | None], dict[str, Tensor | PackedSeqParams | None]
     ]:
-        """Align activations, conditioning inputs, and loss targets to the MTP attention layout.
-
-        Return the hidden states, layer inputs, keyword arguments for the prediction
-        block, and keyword arguments for ``process_mtp_loss``, in that order.
-        """
+        """Align hidden states, layer inputs, and loss targets to the MTP attention layout."""
         packed_seq_params = layer_inputs.packed_seq_params
         source_layout = (
             cp_batch.boundary_layout
@@ -2693,10 +2677,8 @@ class MultiTokenPredictionBlock(MegatronModule):
     ) -> Tensor:
         """Append each prediction depth's hidden states along the sequence dimension.
 
-        Each depth shifts the precomputed embeddings in ``decoder_input`` when supplied.
-        Otherwise it requires ``input_ids``, ``position_ids``, and ``embedding`` to embed
-        the shifted tokens. The nested layer receives the corresponding padding mask
-        through ``layer_inputs``.
+        Each depth shifts either precomputed embeddings or token and position IDs,
+        along with the padding mask.
         """
         padding_mask = layer_inputs.padding_mask
         packed_seq_params = layer_inputs.packed_seq_params
