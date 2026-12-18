@@ -295,6 +295,40 @@ def muse_spark_open_pretrain_16gpu_gb200_bf16_proxy_config() -> PretrainConfigCo
     return cfg
 
 
+def _muse_spark_open_192gpu_4k_sft_common() -> PretrainConfigContainer:
+    """Build the shared text and image SFT decoder for the 4K, PP3 layout."""
+    cfg = _sft_common()
+    cfg.model = AutoBridge.from_hf_pretrained(_MODEL_ID).get_model_config()
+    cfg.model.seq_length = 4096
+    cfg.model.freeze_audio_model = True
+    # Each decoder block has two Hybrid positions. Keep the checkpoint's pattern and
+    # put 21 blocks on the first stage, 22 on the second and the remaining 19 on the last.
+    pattern = cfg.model.hybrid_layer_pattern
+    first_end = 2 * 21
+    second_end = first_end + 2 * 22
+    cfg.model.hybrid_layer_pattern = "|".join(
+        (pattern[:first_end], pattern[first_end:second_end], pattern[second_end:])
+    )
+    transformer = cfg.model.transformer
+    transformer.tensor_model_parallel_size = 4
+    transformer.pipeline_model_parallel_size = 3
+    transformer.expert_model_parallel_size = 64
+    transformer.cp_comm_type = "a2a"
+    transformer.sequence_parallel = True
+    transformer.cross_entropy_loss_fusion = True
+    transformer.bias_activation_fusion = True
+    transformer.gradient_accumulation_fusion = True
+    transformer.apply_rope_fusion = True
+    transformer.moe_router_fusion = True
+    transformer.deallocate_pipeline_outputs = True
+    # Each EP64 group spans one pipeline stage.
+    transformer.moe_token_dispatcher_type = "flex"
+    transformer.moe_flex_dispatcher_backend = "hybridep"
+    transformer.moe_flex_dispatcher_num_sms = 32
+    transformer.moe_permute_fusion_into_hybridep = True
+    return cfg
+
+
 def muse_spark_open_sft_192gpu_gb200_bf16_config() -> PretrainConfigContainer:
     """Return a one-epoch Muse Spark Open full SFT recipe on 100K packed Tulu 3 conversations for
     192 GB200 GPUs.
@@ -307,34 +341,12 @@ def muse_spark_open_sft_192gpu_gb200_bf16_config() -> PretrainConfigContainer:
     from megatron.bridge.data.sft_processing import ChatSFTPreprocessingConfig
     from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
 
-    cfg = _sft_common()
-    cfg.model = AutoBridge.from_hf_pretrained(_MODEL_ID).get_model_config()
-    cfg.model.seq_length = 4096
-    # Decoder blocks per stage; the first and last stages also hold the embedding with the
-    # perception towers and the output layer.
-    cfg.model.hybrid_layer_pattern = "|".join("*E" * blocks for blocks in (21, 22, 19))
+    cfg = _muse_spark_open_192gpu_4k_sft_common()
     # Text-only data never exercises the perception towers.
     cfg.model.freeze_vision_model = True
-    cfg.model.freeze_audio_model = True
     cfg.model.freeze_vision_projection = True
     transformer = cfg.model.transformer
-    transformer.tensor_model_parallel_size = 4
-    transformer.pipeline_model_parallel_size = 3
-    transformer.expert_model_parallel_size = 64
-    transformer.cp_comm_type = "a2a"
-    transformer.sequence_parallel = True
     transformer.attention_backend = "auto"
-    transformer.cross_entropy_loss_fusion = True
-    transformer.bias_activation_fusion = True
-    transformer.gradient_accumulation_fusion = True
-    transformer.apply_rope_fusion = True
-    transformer.moe_router_fusion = True
-    transformer.deallocate_pipeline_outputs = True
-    # HybridEP: each EP64 group is one pipeline stage's 64 contiguous ranks (16 nodes).
-    transformer.moe_token_dispatcher_type = "flex"
-    transformer.moe_flex_dispatcher_backend = "hybridep"
-    transformer.moe_flex_dispatcher_num_sms = 32
-    transformer.moe_permute_fusion_into_hybridep = True
     # Packed sequences give EP ranks different token counts; HybridEP needs equal ones, so pad to
     # the group's maximum.
     transformer.moe_hybridep_pad_uneven_dispatch_inputs = True
@@ -651,35 +663,13 @@ def muse_spark_open_sft_192gpu_gb200_bf16_multimodal_config() -> PretrainConfigC
     from megatron.bridge.data.builders.direct_hf_sft import DirectHFSFTDatasetConfig
     from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
 
-    cfg = _sft_common()
-    cfg.model = AutoBridge.from_hf_pretrained(_MODEL_ID).get_model_config()
-    cfg.model.seq_length = 4096
-    cfg.model.hybrid_layer_pattern = "|".join("*E" * blocks for blocks in (21, 22, 19))
-    cfg.model.freeze_audio_model = True
+    cfg = _muse_spark_open_192gpu_4k_sft_common()
     transformer = cfg.model.transformer
-    transformer.tensor_model_parallel_size = 4
-    transformer.pipeline_model_parallel_size = 3
-    transformer.expert_model_parallel_size = 64
-    transformer.cp_comm_type = "a2a"
-    transformer.sequence_parallel = True
-    transformer.cross_entropy_loss_fusion = True
-    # The model config leaves these Megatron Core fusions and pipeline-output deallocation off;
-    # they shorten the step and lower peak memory.
-    transformer.bias_activation_fusion = True
-    transformer.gradient_accumulation_fusion = True
-    transformer.apply_rope_fusion = True
-    transformer.moe_router_fusion = True
-    transformer.deallocate_pipeline_outputs = True
     # Recomputing only the MoE layers is about 5% faster but leaves the first stage much less
     # memory headroom.
     transformer.recompute_granularity = "full"
     transformer.recompute_method = "uniform"
     transformer.recompute_num_layers = 1
-    # HybridEP: each EP64 group is one pipeline stage's 64 contiguous ranks (16 nodes).
-    transformer.moe_token_dispatcher_type = "flex"
-    transformer.moe_flex_dispatcher_backend = "hybridep"
-    transformer.moe_flex_dispatcher_num_sms = 32
-    transformer.moe_permute_fusion_into_hybridep = True
     cfg.mixed_precision = "bf16_mixed"
     cfg.train.train_iters = 100
     cfg.train.global_batch_size = 64
