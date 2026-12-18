@@ -26,6 +26,8 @@ tested, and plain PyTorch elsewhere; asking for them by name also takes them on 
 Importing the module needs PyTorch only: Megatron Core's wrappers are loaded on first use.
 """
 
+import functools
+import inspect
 from collections.abc import Callable
 from typing import Any
 
@@ -49,6 +51,10 @@ TESTED_CAPABILITY = 10
 
 _BACKWARD_BLOCK = 128
 """Selected positions per block of cuDNN's sparse indexer backward."""
+
+_OUTPUT_ROTATION_ELEMENTS = 2**31
+"""Elements of an attention output from which Megatron Core's Triton kernels cannot remove the
+query rotation: they form row offsets in int32, which wrap (NVIDIA/Megatron-LM#10861)."""
 
 
 def unavailable_reason(config: Any, requested: bool = False) -> str | None:
@@ -108,7 +114,8 @@ def sparse_attention(
             ``[batch, sequence, rotary // 2]``. Given, they are removed from the last
             ``rotary`` channels of every output head, as :func:`.ops.rotate_tail` does with
             ``inverse=True``. Megatron Core's Triton kernel does it in the tensor that the
-            attention keeps for its backward pass, which saves a copy of the output.
+            attention keeps for its backward pass, which saves a copy of the output. An output
+            too large for that kernel is rotated by :func:`.ops.rotate_tail` itself.
 
     Returns:
         The ``[batch, sequence, heads, dim]`` output, and the FP32 ``[batch, sequence, heads]``
@@ -121,7 +128,8 @@ def sparse_attention(
 
     batch, seq_len, heads, dim = query.shape
     in_kernel = None
-    if unrotate is not None and output_rope.HAVE_TRITON:
+    fits_kernel = query.numel() < _OUTPUT_ROTATION_ELEMENTS
+    if unrotate is not None and output_rope.HAVE_TRITON and fits_kernel:
         rotations = unrotate.reshape(-1, unrotate.size(-1))
         position = torch.arange(batch * seq_len, dtype=torch.int32, device=query.device)
         in_kernel = output_rope.OutputRopeParams(
@@ -357,14 +365,32 @@ def indexer_scores(
     return scores.masked_fill_(~reachable, -torch.inf)
 
 
+@functools.cache
+def _stable_topk_options() -> dict[str, Any]:
+    """Options of cuDNN's top-k that keep the lowest positions among equal scores at the cut.
+
+    Empty for a cuDNN frontend whose top-k has no such options yet.
+    """
+    from cudnn import DSA
+
+    parameters = inspect.signature(DSA.indexer_top_k_wrapper).parameters
+    if "tie_break" in parameters and "deterministic" in parameters:
+        # As cuDNN documents them: 1 keeps the smaller positions among equal scores, and
+        # ``deterministic`` makes the selection at the cut repeatable.
+        return {"tie_break": 1, "deterministic": True}
+    return {}
+
+
 def select_topk_positions(
     scores: Tensor, visible_lengths: Tensor, topk: int, offset: int
 ) -> Tensor:
     """:func:`.ops.select_topk_positions` on cuDNN's radix top-k.
 
-    Among equal scores at the cut the kernel decides which positions are kept; :mod:`.ops`
-    keeps the lowest positions. The two select the same number of positions with the same
-    scores, but not always the same positions.
+    Among equal scores at the cut :mod:`.ops` keeps the lowest positions. The kernel does so
+    too where the installed cuDNN frontend can be told to (see :func:`_stable_topk_options`).
+    Older releases leave the choice to the kernel: it selects the same number of positions
+    with the same scores, but not always the same positions, and not always the positions
+    that another call on the same scores selects.
 
     Args:
         scores: ``[batch, sequence, positions]``, ``-inf`` where a query has no choice.
@@ -385,9 +411,9 @@ def select_topk_positions(
     flat = scores.reshape(batch * seq_len, positions).contiguous()
     lengths = visible_lengths.expand(batch, seq_len, 1).reshape(-1).clamp(max=positions)
     lengths = lengths.to(torch.int32).contiguous()
-    picked = DSA.indexer_top_k_wrapper(flat, lengths, top_k=slots, next_n=1, return_val=False)[
-        "indices"
-    ]
+    picked = DSA.indexer_top_k_wrapper(
+        flat, lengths, top_k=slots, next_n=1, return_val=False, **_stable_topk_options()
+    )["indices"]
     # Drops the slots past a query's reach and the positions that score -inf.
     picked, _ = packed_layout.sanitize_topk(picked, flat, lengths)
     picked = torch.where(picked >= 0, picked.long(), positions).sort(dim=-1).values

@@ -210,8 +210,9 @@ def test_attention_layer_replays_from_a_cuda_graph():
 def test_index_selection_matches_plain_pytorch(per_row):
     """cuDNN's indexer scores and top-k against :mod:`.ops`, on rows of different reach.
 
-    The top-k is compared on scores without ties: among equal scores the kernel does not keep
-    the lowest positions, as :mod:`.ops` does.
+    Among equal scores :mod:`.ops` keeps the lowest positions. The kernel is compared on such
+    scores where the installed cuDNN can be told to do the same, and on distinct scores
+    everywhere.
     """
     torch.manual_seed(0)
     batch, seq_len, heads, positions, topk, offset = 2, 37, 32, 150, 8, 37
@@ -241,17 +242,36 @@ def test_index_selection_matches_plain_pytorch(per_row):
     assert torch.equal(selected, ops.select_topk_positions(ranking, visible, topk, offset))
     assert bool((selected[..., 1:] > selected[..., :-1]).logical_or(selected[..., 1:] < 0).all())
 
+    if kernels._stable_topk_options():
+        # Four values only, so that many positions of a query tie at the cut.
+        tied = torch.where(ranking > -torch.inf, ranking.remainder(4), ranking)
+        selected = kernels.select_topk_positions(tied, visible, topk, offset)
+        assert torch.equal(selected, ops.select_topk_positions(tied, visible, topk, offset))
 
-@pytest.mark.parametrize("per_row", [False, True], ids=["rows-from-zero", "rows-from-anywhere"])
-def test_output_rotation_in_the_kernel_matches_rotate_tail(per_row):
+
+@pytest.mark.parametrize(
+    ("per_row", "fits_kernel"),
+    [(False, True), (True, True), (True, False)],
+    ids=["rows-from-zero", "rows-from-anywhere", "too-large-for-the-kernel"],
+)
+def test_output_rotation_matches_rotate_tail(monkeypatch, per_row, fits_kernel):
     """The fused attention removes the query's rotation as ``ops.rotate_tail`` does.
 
     With context parallelism or packed documents a row starts anywhere in its document, so
-    every row brings its own rotations.
+    every row brings its own rotations. Megatron Core's kernel rotates the output where it is;
+    an output of more elements than the kernel can address must not reach it.
     """
     torch.manual_seed(0)
     batch, seq, rows, slots, rotary, scale = 2, 9, 12, 6, 64, 0.05
     query = torch.randn(batch, seq, HEADS, kernels.HEAD_DIM, device="cuda").bfloat16()
+    if not fits_kernel:
+        from megatron.core.ops.attention.csa import output_rope
+
+        def refuse(*args, **kwargs):
+            raise AssertionError("The output is too large for the kernel.")
+
+        monkeypatch.setattr(kernels, "_OUTPUT_ROTATION_ELEMENTS", query.numel())
+        monkeypatch.setattr(output_rope, "OutputRopeParams", refuse)
     kv = torch.randn(batch, rows, kernels.HEAD_DIM, device="cuda").bfloat16()
     query.requires_grad_(), kv.requires_grad_()
     sink = torch.randn(HEADS, device="cuda")
