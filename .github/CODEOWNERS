@@ -76,6 +76,8 @@ megatron/core/transformer/cuda_graphs.py @NVIDIA/core-adlr @NVIDIA/core-nemo @NV
 
 megatron/training/ @NVIDIA/training
 megatron/training/distillation/ @NVIDIA/post-training
+megatron/training/models/distillation.py @NVIDIA/post-training
+megatron/training/models/transforms.py @NVIDIA/post-training
 
 megatron/bridge/ @NVIDIA/bridge
 # ModelOpt quantized export. Must follow megatron/bridge/ (last matching rule wins).
