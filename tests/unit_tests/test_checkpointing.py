@@ -140,6 +140,52 @@ def test_checkpoint_backend_uses_config(
         load_checkpoint([], None, None)
 
 
+def _fsdp_layer_chunk(layer_number):
+    """One pipeline chunk whose local ``layers.0`` has global ``layer_number``."""
+    layer = torch.nn.Module()
+    layer.layer_number = layer_number
+    layer.weight = torch.nn.Parameter(torch.ones(1))
+    chunk = torch.nn.Module()
+    chunk.decoder = torch.nn.Module()
+    chunk.decoder.layers = torch.nn.ModuleList([layer])
+    chunk.config = SimpleNamespace(num_moe_experts=None)
+    return chunk
+
+
+def test_preprocess_fsdp_dtensor_merges_chunk_names():
+    """A VPP rank's chunks are merged under the global names used across stages."""
+    chunks = [_fsdp_layer_chunk(1), _fsdp_layer_chunk(5)]
+    names = ["module.decoder.layers.0.weight", "module.decoder.layers.4.weight"]
+    weights = [chunk.decoder.layers[0].weight for chunk in chunks]
+    exp_avg = torch.ones(1)
+    state_dict = {
+        "model0": {"decoder.layers.0.weight": weights[0]},
+        "model1": {"decoder.layers.0.weight": weights[1]},
+        "optimizer": {
+            "state": {name: {"exp_avg": exp_avg} for name in names},
+            "param_to_group_meta": {name: {"lr": 1e-4, "step": 2} for name in names},
+        },
+    }
+
+    # SwiGLU config so the handler also reads the merged view's named_parameters().
+    config = SimpleNamespace(
+        num_moe_experts=None, gated_linear_unit=True, activation_func=torch.nn.functional.silu
+    )
+    processed = checkpointing.preprocess_fsdp_dtensor_state_dict(config, state_dict, chunks)
+
+    assert set(processed["model"]) == {"decoder.layers.0.weight", "decoder.layers.4.weight"}
+    assert processed["model"]["decoder.layers.0.weight"] is weights[0]
+    assert processed["model"]["decoder.layers.4.weight"] is weights[1]
+    assert set(processed["optimizer"]["state"]) == set(names)
+    assert set(processed["optimizer"]["param_to_group_meta"]) == set(names)
+    assert processed["optimizer"]["state"][names[0]]["exp_avg"] is exp_avg
+    assert "model0" in state_dict
+
+    chunks[1].decoder.layers[0].layer_number = 1
+    with pytest.raises(ValueError, match="Non-unique"):
+        checkpointing.preprocess_fsdp_dtensor_state_dict(config, state_dict, chunks)
+
+
 class MockModel(MegatronModule):
     """Dummy megatron model."""
 
