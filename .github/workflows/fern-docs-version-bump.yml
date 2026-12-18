@@ -155,4 +155,4 @@ jobs:
             Adds the released ${{ steps.version.outputs.version }} developer guide to Fern's Archives page.
             Nightly remains the default documentation version.
 
-            Verify the archive URL before merging, then publish with a docs/v* tag or manual dispatch.
+            Verify the archive URL before merging. Merging into main triggers publication automatically.
