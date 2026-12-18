@@ -86,13 +86,20 @@ def deserialize_tensor(tensor_data: Any) -> torch.Tensor:
 
 
 def serialize_ndarray(arr: np.ndarray) -> dict:
-    """Serialize numpy array to a JSON-compatible dict."""
-    return {"data": arr.tolist(), "dtype": str(arr.dtype)}
+    """Serialize numpy array to a JSON-compatible dict.
+
+    The shape travels with the data: `tolist()` of an empty array, e.g. `(0, layers, topk)`
+    routing, is `[]`, which alone reads back as shape `(0,)`.
+    """
+    return {"data": arr.tolist(), "dtype": str(arr.dtype), "shape": list(arr.shape)}
 
 
 def deserialize_ndarray(obj: dict) -> np.ndarray:
     """Deserialize numpy array from dict."""
-    return np.array(obj["data"], dtype=np.dtype(obj["dtype"]))
+    arr = np.array(obj["data"], dtype=np.dtype(obj["dtype"]))
+    if "shape" in obj:  # Absent from dicts serialized before the shape was recorded.
+        arr = arr.reshape(obj["shape"])
+    return arr
 
 
 _NUMPY_SCALAR_TYPES = (np.bool_, np.integer, np.floating)
@@ -646,14 +653,37 @@ def resolve_multimodal_data_for_engine(
         )
 
 
-def _merge_routing(parts: List[np.ndarray], total_rows: int) -> Optional[np.ndarray]:
-    """Combine the routing of a sequence's segments, each recorded from the sequence's first row."""
+def _routing_end(end: int, start: int) -> int:
+    """Clamp a routed range's end to its start.
+
+    A decode engine's routing starts at the prompt's end, so a request it holds with no
+    generated token (a zero budget, or a stop word stripped from the transferred token)
+    would otherwise get the negative range `[P, P - 1)`; it routes no token.
+    """
+    return max(end, start)
+
+
+def _merge_routing(
+    parts: List[np.ndarray], total_rows: int, start_row: int = 0
+) -> Optional[np.ndarray]:
+    """Combine the routing of a sequence's segments.
+
+    Each segment's routing starts at the same absolute row, `start_row`, and covers the
+    rows its segment ran forward, so a later segment extends an earlier one.
+
+    Args:
+        parts: Each segment's routing, `[rows, num_layers, topk]`, starting at `start_row`.
+        total_rows: End (exclusive) of the rows the merged routing must cover.
+        start_row: The absolute row every part starts at.
+    """
+    if parts and total_rows == start_row:
+        return parts[0][:0]  # An empty range, e.g. a decode import that routes no token.
     merged, covered = [], 0
     for part in parts:
         if len(part) > covered:
             merged.append(part[covered:])
             covered = len(part)
-    if not merged or covered != total_rows:
+    if not merged or covered != total_rows - start_row:
         return None
     if any(part.shape[1:] != merged[0].shape[1:] for part in merged[1:]):
         return None  # ensure sure we can't record segments with different topk
@@ -1042,6 +1072,10 @@ class DynamicInferenceRequest(InferenceRequest):
     latency: Optional[float] = None
     # routing_indices is reconstructed from per-block storage when a request finishes.
     routing_indices: Optional[np.ndarray] = None
+    # Absolute token position of routing_indices' first row. Zero unless this engine ran
+    # only part of the sequence forward: a disaggregated decode engine imports the prompt's
+    # KV without its routing, so it reports routing from the prompt's end.
+    routing_token_offset: int = 0
     finished_chunk_token_count: int = 0
     stop_word_ids: Optional[List[List[int]]] = None  # Tokenized stop words (populated internally)
     # Consecutive steps this request has been deferred by CG-aware admission gating.
@@ -1207,14 +1241,12 @@ class DynamicInferenceRequest(InferenceRequest):
         # views around super(), then restore the request's local state.
         prompt_len = len(self.prompt_tokens) if self.prompt_tokens is not None else None
 
-        # Sanity check routing_indices: ndarray [total_tokens - 1, num_layers, topk]
+        # Sanity check routing_indices: ndarray [end - start, num_layers, topk]
         if self.routing_indices is not None:
-            total_tokens = prompt_len + len(self.generated_tokens)
-            # the last generated token does not undergo a forward pass
-            # hence we expect routing indices for total_tokens - 1
-            assert self.routing_indices.shape[0] == total_tokens - 1, (
+            start, end = self.routing_token_range()
+            assert self.routing_indices.shape[0] == end - start, (
                 f"routing_indices first dimension {self.routing_indices.shape[0]} does not match "
-                f"total tokens {total_tokens-1}."
+                f"routed tokens [{start}, {end})."
             )
 
         # An offloaded reply never carries the prompt tensors: the stager already holds
@@ -1267,6 +1299,21 @@ class DynamicInferenceRequest(InferenceRequest):
     def _post_deserialize(self, obj):
         super()._post_deserialize(obj)
         self.events = [DynamicInferenceEvent.deserialize(e) for e in obj.get("events", [])]
+
+    def routing_token_range(self) -> Tuple[int, int]:
+        """The absolute token positions `[start, end)` a finished request's routing covers.
+
+        A token has routing once it runs forward. The last generated token never does, so a
+        request routes `prompt + generated - 1` tokens. A prefill handoff ends at the prompt:
+        it runs every prompt token forward and hands its sampled token to the decode engine,
+        which runs it. Routing starts at `routing_token_offset`.
+        """
+        prompt_len = len(self.prompt_tokens)
+        if self.sampling_params is not None and self.sampling_params.do_kv_handoff:
+            end = prompt_len
+        else:
+            end = prompt_len + len(self.generated_tokens) - 1
+        return self.routing_token_offset, _routing_end(end, self.routing_token_offset)
 
     @property
     def tracked_metadata(self) -> List[Any]:
@@ -1478,11 +1525,19 @@ class DynamicInferenceRequestRecord:
                     f"resumed generation has {name} boundaries outside the sequence it resumes"
                 )
         routing, total_tokens = resumed.routing_indices, prompt_length + len(tokens)
-        # The last token never ran forward: a sequence of T tokens routes T - 1 of them.
-        if routing is not None and routing.shape[0] != total_tokens - 1:
+        routing_offset = resumed.routing_token_offset
+        if routing_offset > prompt_length:
+            raise ValueError(
+                f"resumed generation has routing from token {routing_offset}, past its prompt "
+                f"of {prompt_length}"
+            )
+        # The last token never ran forward: a sequence of T tokens routes T - 1 of them,
+        # from the routing offset (a disaggregated decode engine routes from the prompt's end).
+        routed = _routing_end(total_tokens - 1, routing_offset) - routing_offset
+        if routing is not None and routing.shape[0] != routed:
             raise ValueError(
                 f"resumed generation has routing indices for {routing.shape[0]} tokens of a "
-                f"sequence of {total_tokens}"
+                f"sequence of {total_tokens} routed from token {routing_offset}"
             )
         first.sampling_params.num_tokens_to_generate = resumed.num_tokens_to_generate
         first.sampling_params.num_tokens_total = None
@@ -1495,6 +1550,7 @@ class DynamicInferenceRequestRecord:
         first.acceptance_step_lengths = list(resumed.acceptance_step_lengths)
         first.finish_reason = resumed.finish_reason
         first.routing_indices = routing
+        first.routing_token_offset = routing_offset
         first.policy_epoch = None if resumed.policy_epoch is None else list(resumed.policy_epoch)
         first.kv_cache_epoch = (
             None if resumed.kv_cache_epoch is None else list(resumed.kv_cache_epoch)
@@ -1579,6 +1635,7 @@ class DynamicInferenceRequestRecord:
             finish_reason=old_request.finish_reason,
             policy_epoch=policy_epoch,
             kv_cache_epoch=kv_cache_epoch,
+            routing_token_offset=old_request.routing_token_offset,
             stop_word_ids=copy.deepcopy(old_request.stop_word_ids),
             block_size_tokens=old_request.block_size_tokens,
             enable_prefix_caching=old_request.enable_prefix_caching,
@@ -1655,12 +1712,16 @@ class DynamicInferenceRequestRecord:
         generated_tokens = merge_lists("generated_tokens")
         # A resumed request (checkpointing) grabs routing indices from its history.
         # A recomputed request recomputes routing indices.
+        # Every segment's routing starts at the first segment's offset (see checkpoint()).
         routing_indices = None
+        routing_token_offset = first_request.routing_token_offset
         routing_parts = [r.routing_indices for r in self.requests if r.routing_indices is not None]
         if routing_parts:
-            routing_indices = _merge_routing(
-                routing_parts, len(prompt_tokens) + len(generated_tokens) - 1
-            )
+            routing_end = len(prompt_tokens) + len(generated_tokens) - 1
+            if getattr(first_request.sampling_params, "do_kv_handoff", False):
+                routing_end = len(prompt_tokens)  # See routing_token_range().
+            routing_end = _routing_end(routing_end, routing_token_offset)
+            routing_indices = _merge_routing(routing_parts, routing_end, routing_token_offset)
 
         # Detach the merged result's outer epoch lists under the engine's append-only
         # mutation pattern described in checkpoint().
@@ -1703,6 +1764,7 @@ class DynamicInferenceRequestRecord:
             latency=self.latency,
             events=merge_lists("events"),
             routing_indices=routing_indices,
+            routing_token_offset=routing_token_offset,
             block_size_tokens=self.requests[0].block_size_tokens,
             enable_prefix_caching=self.requests[0].enable_prefix_caching,
             block_hash_salt=self.requests[0].block_hash_salt,
@@ -1772,6 +1834,9 @@ class OffloadedRequestPayload:
     prompt_log_probs: Optional[list[float]]
     routing_indices: Optional[np.ndarray]
     media_tensors: Optional[Dict[str, torch.Tensor]] = None
+    # Absolute token position of routing_indices' first row; see
+    # DynamicInferenceRequest.routing_token_offset.
+    routing_token_offset: int = 0
     prompt_top_n_logprobs: Optional[List[Dict[str, float]]] = None
     generated_top_n_logprobs: Optional[List[Dict[str, float]]] = None
     acceptance_step_lengths: List[int] = field(default_factory=list)
@@ -1809,6 +1874,7 @@ class OffloadedRequestPayload:
             generated_log_probs=to_plain_list(request.generated_log_probs),
             prompt_log_probs=to_plain_list(request.prompt_log_probs),
             routing_indices=request.routing_indices,
+            routing_token_offset=request.routing_token_offset,
             media_tensors=(None if request.media_tensors is None else dict(request.media_tensors)),
             prompt_top_n_logprobs=to_plain_list(request.prompt_top_n_logprobs),
             generated_top_n_logprobs=to_plain_list(request.generated_top_n_logprobs),
@@ -1836,6 +1902,14 @@ class RequestPayloadStager(Protocol):
     * ``stage()`` must use only its arguments and the stager's own state. It must not
       touch engine state, the engine's ZMQ sockets, or anything else owned by the engine
       loop's thread.
+
+    With disaggregated inference, a prefill engine also calls ``stage()`` once per request
+    it hands off to a decode engine, with ``handoff=True``. The handoff is not a
+    completion: the payload covers only what the prefill engine ran, and its MoE routing
+    (``routing_indices``, from ``routing_token_offset``) is the prompt's only record, since
+    the handoff carries none. The engine does not wait for the call, and ignores its
+    result. The decode engine's completion is staged as usual, with routing from the
+    prompt's end, under the same ``uid``.
     """
 
     def stage(
@@ -1845,6 +1919,7 @@ class RequestPayloadStager(Protocol):
         *,
         finished_metadata: FinishedRequestRecord,
         offload_params: Optional[Dict[str, Any]] = None,
+        handoff: bool = False,
     ) -> Optional[RequestPayloadStageResult]:
         """Stage a payload, or return ``None`` to keep it on the normal reply path."""
         ...
@@ -1875,8 +1950,13 @@ class LiveRequestSnapshot:
         merged.media_tensors = None
         if routing_indices is not None:
             carried = [r.routing_indices for r in record.requests if r.routing_indices is not None]
-            total_rows = len(merged.prompt_tokens) + len(merged.generated_tokens) - 1
-            merged.routing_indices = _merge_routing([*carried, routing_indices], total_rows)
+            total_rows = _routing_end(
+                len(merged.prompt_tokens) + len(merged.generated_tokens) - 1,
+                merged.routing_token_offset,
+            )
+            merged.routing_indices = _merge_routing(
+                [*carried, routing_indices], total_rows, merged.routing_token_offset
+            )
         return cls(
             uid=merged.uid,
             request_id=merged.request_id,
@@ -1919,6 +1999,9 @@ class ResumedGeneration:
     generated_top_n_logprobs: Optional[List[Dict[str, float]]] = None
     acceptance_step_lengths: List[int] = field(default_factory=list)
     routing_indices: Optional[np.ndarray] = None
+    # Absolute token position of routing_indices' first row; see
+    # DynamicInferenceRequest.routing_token_offset.
+    routing_token_offset: int = 0
 
     def __post_init__(self):
         tokens, budget = self.token_ids, self.num_tokens_to_generate
@@ -1957,6 +2040,8 @@ class ResumedGeneration:
         routing = self.routing_indices
         if routing is not None and not (isinstance(routing, np.ndarray) and routing.ndim == 3):
             raise ValueError("resumed generation has malformed routing indices")
+        if type(self.routing_token_offset) is not int or self.routing_token_offset < 0:
+            raise ValueError("resumed generation has a malformed routing offset")
         for name, boundaries in (
             ("policy_epoch", self.policy_epoch),
             ("kv_cache_epoch", self.kv_cache_epoch),
@@ -1997,6 +2082,7 @@ class ResumedGeneration:
             generated_top_n_logprobs=as_list(payload.generated_top_n_logprobs),
             acceptance_step_lengths=list(payload.acceptance_step_lengths),
             routing_indices=payload.routing_indices,
+            routing_token_offset=payload.routing_token_offset,
         )
 
     def to_wire(self) -> Dict[str, Any]:
@@ -2028,6 +2114,7 @@ class ResumedGeneration:
             "routing_indices": (
                 None if self.routing_indices is None else serialize_ndarray(self.routing_indices)
             ),
+            "routing_token_offset": self.routing_token_offset,
         }
 
     @classmethod
@@ -2056,6 +2143,7 @@ class ResumedGeneration:
                     if obj["routing_indices"] is None
                     else deserialize_ndarray(obj["routing_indices"])
                 ),
+                routing_token_offset=obj["routing_token_offset"],
             )
         except (KeyError, TypeError) as unreadable:
             raise ValueError(

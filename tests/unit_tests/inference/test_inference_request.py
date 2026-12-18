@@ -1238,6 +1238,7 @@ _WIRE = ResumedGeneration([1], 2).to_wire()
             {**_WIRE, "routing_indices": serialize_ndarray(np.zeros((1, 1)))},
             "has malformed routing indices",
         ),
+        ({**_WIRE, "routing_token_offset": -1}, "has a malformed routing offset"),
         (
             {k: v for k, v in _WIRE.items() if k != "token_ids"},
             "wire is malformed: KeyError: 'token_ids'",
@@ -1264,6 +1265,7 @@ _WIRE = ResumedGeneration([1], 2).to_wire()
         "step-lengths-over-tokens",
         "unknown-finish-reason",
         "flat-routing",
+        "negative-routing-offset",
         "missing-field",
         "not-a-mapping",
         "unlistable-tokens",
@@ -1436,3 +1438,61 @@ def test_resumed_record_merge(new_epoch):
         == expected_telemetry
         == FinishedRequestRecord([(0, 6), (2, 7), *restamp], [(0, new_epoch)], 1, 10, "stop")
     )
+
+
+def test_routing_from_an_offset_survives_checkpoint_merge_and_the_wire():
+    """A disaggregated decode engine reports routing from the prompt's end (offset 4)."""
+    sp = SamplingParams(num_tokens_to_generate=8)
+    first = DynamicInferenceRequest(
+        request_id=5,
+        prompt_tokens=torch.tensor([1, 2, 3, 4]),
+        sampling_params=sp,
+        generated_tokens=[10, 11],
+        routing_token_offset=4,
+    )
+    assert first.routing_token_range() == (4, 5)
+    first.routing_indices = np.full((1, 2, 1), 4)  # Position 4: the first generated token.
+    record = DynamicInferenceRequestRecord.from_request(first)
+    record.checkpoint()
+    resumed = record[-1]
+    # The resumed segment's prompt holds the generated tokens, but routing stays absolute.
+    assert resumed.routing_token_offset == 4
+    resumed.generated_tokens = [12, 13]
+    resumed.routing_indices = np.arange(4, 7).reshape(3, 1, 1).repeat(2, axis=1)
+
+    merged = record.merge()
+    assert merged.routing_token_offset == 4
+    assert merged.routing_token_range() == (4, 7)
+    assert merged.routing_indices[:, 0, 0].tolist() == [4, 5, 6]
+    payload = OffloadedRequestPayload.from_request(merged)
+    assert payload.routing_token_offset == 4
+    wire = msgpack.unpackb(msgpack.packb(merged.serialize(), use_bin_type=True), raw=False)
+    assert wire["routing_token_offset"] == 4
+    assert deserialize_ndarray(wire["routing_indices"][1]).shape == (3, 2, 1)
+
+
+@pytest.mark.parametrize(
+    ("generated", "offset", "rows", "handoff"),
+    [
+        # A decode import the transferred token finishes routes no token on its engine.
+        pytest.param([10], 4, 0, False, id="decode_finished_on_import"),
+        # A prefill handoff routes every prompt token, whether or not it kept its token.
+        pytest.param([], 0, 4, True, id="prefill_handoff"),
+        pytest.param([10], 0, 4, True, id="prefill_handoff_with_token"),
+    ],
+)
+def test_routing_range_at_the_disaggregation_boundaries(generated, offset, rows, handoff):
+    request = DynamicInferenceRequest(
+        request_id=6,
+        prompt_tokens=torch.tensor([1, 2, 3, 4]),
+        sampling_params=SamplingParams(
+            num_tokens_to_generate=0 if handoff else 8, do_kv_handoff=handoff
+        ),
+        generated_tokens=list(generated),
+        routing_token_offset=offset,
+        routing_indices=np.zeros((rows, 2, 1), dtype=np.int32),
+    )
+    assert request.routing_token_range() == (offset, offset + rows)
+    merged = DynamicInferenceRequestRecord.from_request(request).merge()
+    assert merged.routing_indices.shape == (rows, 2, 1)
+    merged.serialize()  # The routing shape check accepts the range's rows.
