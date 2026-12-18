@@ -1,19 +1,25 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""The K-EXAONE 2.0 recipe builds, serializes and finalizes as a native MLM config, offline."""
+"""The K-EXAONE 2.0 recipes build, serialize and finalize as native MLM configs, offline."""
 
 from copy import deepcopy
 
 import pytest
+import torch
 from transformers import ExaoneMoeConfig
 
+from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig
 from megatron.bridge.models.exaone.exaone_moe.exaone_moe_config import ExaoneMoeModelConfig
 from megatron.bridge.models.exaone.exaone_moe.recipes.h100 import exaone_moe
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.training.config import PretrainConfigContainer, container
+from megatron.training.datasets.utils import get_training_data_sequence_length
 
 HF_ID = "LGAI-EXAONE/K-EXAONE-2.0-750B-A37B"
 RECIPE = "exaone_moe_2_0_750b_a37_pretrain_512gpu_h100_bf16_config"
+SFT_RECIPE = "exaone_moe_2_0_750b_a37_sft_512gpu_h100_bf16_config"
+RECIPES = [RECIPE, SFT_RECIPE]
+SFT_SEQUENCE_LENGTH = 2048
 WORLD_SIZE = 512
 TEXT_FORWARD_STEP = "megatron.training.forward_steps.llm_step:forward_step"
 NUM_LAYERS = 78
@@ -144,8 +150,9 @@ def test_finalized_recipe_keeps_the_per_layer_schedules(launch_size):
     assert set(transformer.swiglu_limits[62:]) == {7.0}
 
 
-def test_pipeline_layout_puts_mtp_and_loss_on_the_last_stage(launch_size):
-    cfg = exaone_moe.exaone_moe_2_0_750b_a37_pretrain_512gpu_h100_bf16_config()
+@pytest.mark.parametrize("name", RECIPES)
+def test_pipeline_layout_puts_mtp_and_loss_on_the_last_stage(name, launch_size):
+    cfg = getattr(exaone_moe, name)()
     cfg.finalize()
     # Bridge's balanced split of the 78 decoder layers and the 4 MTP steps over 16 stages.
     assert cfg.model.transformer.pipeline_model_parallel_layout.input_data == (
@@ -155,20 +162,67 @@ def test_pipeline_layout_puts_mtp_and_loss_on_the_last_stage(launch_size):
     )
 
 
+@pytest.mark.parametrize("name", RECIPES)
 @pytest.mark.parametrize("rank", [0, 1])
-def test_runner_dry_run_validates_recipe(rank, launch_size, monkeypatch, capsys):
+def test_runner_dry_run_validates_recipe(name, rank, launch_size, monkeypatch, capsys):
     from examples.bridge.recipes import run_recipe
 
     # Every rank validates the recipe and only rank 0 prints it; pin the rank the runner sees.
     monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: rank)
-    run_recipe.main(["--recipe", f"{exaone_moe.__name__}:{RECIPE}", "--dry-run"])
+    run_recipe.main(["--recipe", f"{exaone_moe.__name__}:{name}", "--dry-run"])
     printed = "Recipe config (not finalized)" in capsys.readouterr().out
     assert printed == (rank == 0)
 
 
-def test_runner_trains_with_the_text_step():
+@pytest.mark.parametrize("name", RECIPES)
+def test_runner_trains_with_the_text_step(name):
     from examples.bridge.recipes import run_recipe
     from megatron.training.forward_steps import llm_step
 
-    cfg = exaone_moe.exaone_moe_2_0_750b_a37_pretrain_512gpu_h100_bf16_config()
+    cfg = getattr(exaone_moe, name)()
     assert run_recipe._resolve_forward_step(cfg.forward_step) is llm_step.forward_step
+
+
+def test_sft_recipe_validates_serializes_and_finalizes(launch_size, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    cfg = exaone_moe.exaone_moe_2_0_750b_a37_sft_512gpu_h100_bf16_config()
+    assert type(cfg.model) is ExaoneMoeModelConfig
+    assert cfg.forward_step == TEXT_FORWARD_STEP
+    before = deepcopy(cfg.to_dict())
+    cfg.validate()
+    assert cfg.to_dict() == before
+    # Every call builds fresh config sections.
+    assert exaone_moe.exaone_moe_2_0_750b_a37_sft_512gpu_h100_bf16_config().to_dict() == before
+
+    restored = PretrainConfigContainer.from_dict(before)
+    restored.finalize()
+    assert restored.get_data_parallel_size() == 8
+    # Offline packing: fixed-width rows of the recipe's sequence length that carry sequence
+    # boundaries.
+    assert isinstance(restored.data.dataset, GPTSFTDatasetConfig) and restored.data.has_cu_seqlens()
+    assert get_training_data_sequence_length(restored) == SFT_SEQUENCE_LENGTH
+    assert restored.model.transformer.max_seq_length_per_sample == SFT_SEQUENCE_LENGTH
+    assert restored.model.seq_length == SFT_SEQUENCE_LENGTH
+    # The bf16_mixed preset resolves at finalize.
+    assert restored.model.transformer.bf16 and restored.optimizer.bf16
+    assert restored.model.transformer.params_dtype is torch.bfloat16
+    assert not (tmp_path / "megatron_experiments").exists()
+
+
+def test_sft_recipe_keeps_the_checkpoint_vocabulary(hf_config_reads):
+    cfg = exaone_moe.exaone_moe_2_0_750b_a37_sft_512gpu_h100_bf16_config()
+    assert hf_config_reads == [(HF_ID, False, None)]
+    assert cfg.tokenizer.tokenizer_type == "HuggingFaceTokenizer"
+    assert cfg.tokenizer.tokenizer_model == HF_ID
+    # Unlike from-scratch pretraining, fine-tuning keeps the embedding size of the checkpoint it
+    # loads.
+    assert cfg.model.vocab_size == _k_exaone_2_0_hf_config().vocab_size
+
+
+def test_offline_packed_sft_recipe_feeds_one_pack_per_micro_batch(launch_size):
+    """Core joins a micro batch's packed rows as if each row's boundaries reached the full width,
+    so offline packs need micro_batch_size 1; Bridge rejects anything else at config time."""
+    cfg = exaone_moe.exaone_moe_2_0_750b_a37_sft_512gpu_h100_bf16_config()
+    cfg.finalize()
+    assert cfg.data.dataset.enable_offline_packing
+    assert cfg.train.micro_batch_size == 1

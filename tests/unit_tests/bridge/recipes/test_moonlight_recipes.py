@@ -1,12 +1,13 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Moonlight-16B-A3B recipes build, serialize and finalize as native MLM configs."""
+"""Moonlight-16B-A3B pretraining and SFT recipes build, serialize and finalize as native MLM configs."""
 
 from copy import deepcopy
 
 import pytest
 import torch
 
+from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig
 from megatron.bridge.models.common.gpt.model_config import BridgeGPTMLAModelConfig
 from megatron.bridge.models.deepseek.deepseek_v3.modeling.attention import (
     MLASelfAttentionWithoutQueryNorm,
@@ -15,9 +16,11 @@ from megatron.bridge.models.deepseek.deepseek_v3.recipes.h100.moonlight import (
     moonlight_16b_pretrain_8gpu_h100_bf16_config,
     moonlight_16b_pretrain_16gpu_h100_bf16_config,
     moonlight_16b_pretrain_16gpu_h100_bf16_deterministic_config,
+    moonlight_16b_sft_8gpu_h100_bf16_tp1_config,
 )
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.training.config import PretrainConfigContainer
+from megatron.training.datasets.utils import get_training_data_sequence_length
 
 RECIPES = [
     pytest.param(moonlight_16b_pretrain_8gpu_h100_bf16_config, 8, id="8gpu"),
@@ -25,6 +28,12 @@ RECIPES = [
     pytest.param(
         moonlight_16b_pretrain_16gpu_h100_bf16_deterministic_config, 16, id="16gpu-deterministic"
     ),
+]
+# SFT recipe, packed row width, (TP, PP, CP, EP), packing pad multiple, model vocabulary rows.
+SFT_RECIPES = [
+    pytest.param(
+        moonlight_16b_sft_8gpu_h100_bf16_tp1_config, 8192, (1, 1, 1, 8), 1, 163842, id="sft-tp1"
+    )
 ]
 
 
@@ -181,6 +190,7 @@ def test_recipe_keeps_bridge_convergence_settings(
     [
         pytest.param(moonlight_16b_pretrain_8gpu_h100_bf16_config, 8, 500_000, id="8gpu"),
         pytest.param(moonlight_16b_pretrain_16gpu_h100_bf16_config, 16, 100, id="16gpu"),
+        pytest.param(moonlight_16b_sft_8gpu_h100_bf16_tp1_config, 8, 100, id="sft-tp1"),
     ],
 )
 def test_shorter_runs_keep_the_decay_horizon(recipe, world_size, decay, launch_size):
@@ -222,3 +232,112 @@ def test_deterministic_recipe_changes_only_determinism_settings():
         deterministic_mode=True, cross_entropy_loss_fusion=False, moe_router_aux_loss_fusion=False
     )
     assert cfg.to_dict() == expected
+
+
+@pytest.mark.parametrize("recipe,width,layout,pad,vocab", SFT_RECIPES)
+def test_sft_recipe_validates_serializes_and_finalizes(
+    recipe, width, layout, pad, vocab, launch_size, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    launch_size(8)
+    cfg = recipe()
+    assert type(cfg.model) is BridgeGPTMLAModelConfig
+    before = deepcopy(cfg.to_dict())
+    assert before["forward_step"] == "megatron.training.forward_steps.llm_step:forward_step"
+    cfg.validate()
+    assert cfg.to_dict() == before
+    assert recipe().to_dict() == before  # Every call builds fresh config sections.
+
+    restored = PretrainConfigContainer.from_dict(before)
+    restored.finalize()
+    model = restored.model.transformer
+    # Offline packing: fixed-width rows of the recipe's sequence length that carry sequence boundaries.
+    assert isinstance(restored.data.dataset, GPTSFTDatasetConfig) and restored.data.has_cu_seqlens()
+    assert get_training_data_sequence_length(restored) == model.max_seq_length_per_sample == width
+    assert restored.data.dataset.offline_packing_specs.pad_seq_to_mult == pad
+    assert (
+        model.tensor_model_parallel_size,
+        model.pipeline_model_parallel_size,
+        model.context_parallel_size,
+        model.expert_model_parallel_size,
+    ) == layout
+    assert model.sequence_parallel is (layout[0] > 1)
+    # Moonlight's tokenizer has 163842 rows; the model keeps them all, padded to a multiple of TP.
+    assert restored.model.vocab_size == vocab and not restored.model.should_pad_vocab
+    assert restored.tokenizer.tokenizer_model == "moonshotai/Moonlight-16B-A3B"
+    assert restored.tokenizer.trust_remote_code
+    assert model.rotary_base == 50000.0
+    assert model.bf16 and restored.optimizer.bf16 and model.params_dtype is torch.bfloat16
+    assert not (tmp_path / "megatron_experiments").exists()
+
+
+@pytest.mark.parametrize("recipe,width,layout,pad,vocab", SFT_RECIPES)
+def test_offline_packed_sft_recipe_feeds_one_pack_per_micro_batch(
+    recipe, width, layout, pad, vocab, launch_size
+):
+    """Core joins a micro batch's packed rows as if each row's boundaries reached the full width,
+    so offline packs need micro_batch_size 1; Bridge rejects anything else at config time."""
+    launch_size(8)
+    cfg = recipe()
+    cfg.finalize()
+    assert cfg.data.dataset.enable_offline_packing
+    assert cfg.train.micro_batch_size == 1
+
+
+def test_tp1_sft_recipe_keeps_bridge_convergence_settings(launch_size):
+    """Data, batch, optimizer, schedule, precision and loss match Bridge's recipe."""
+    launch_size(8)
+    cfg = moonlight_16b_sft_8gpu_h100_bf16_tp1_config()
+    cfg.finalize()
+    model = cfg.model.transformer
+    assert (cfg.train.train_iters, cfg.train.global_batch_size) == (100, 8)
+    assert (cfg.validation.eval_interval, cfg.validation.eval_iters) == (50, 10)
+    dataset = cfg.data.dataset
+    assert dataset.hf_dataset.dataset_name == "squad"
+    assert (dataset.seed, cfg.rng.seed) == (1234, 5678)
+
+    optimizer, scheduler = cfg.optimizer, cfg.scheduler
+    assert (optimizer.optimizer, optimizer.lr, optimizer.min_lr) == ("adam", 5e-6, 0.0)
+    assert (optimizer.adam_beta1, optimizer.adam_beta2, optimizer.adam_eps) == (0.9, 0.95, 1e-8)
+    assert optimizer.clip_grad == 1.0
+    # Bridge's scheduler holds weight decay at 0.033 although its optimizer field says 0.1.
+    assert scheduler.start_weight_decay == scheduler.end_weight_decay == 0.033
+    assert (scheduler.lr_decay_style, scheduler.lr_warmup_iters, scheduler.lr_decay_iters) == (
+        "cosine",
+        10,
+        100,
+    )
+    assert scheduler.lr_warmup_init == 0.0
+
+    assert optimizer.use_precision_aware_optimizer
+    assert optimizer.main_params_dtype is torch.float32
+    assert optimizer.main_grads_dtype is optimizer.exp_avg_dtype is torch.bfloat16
+    assert optimizer.exp_avg_sq_dtype is torch.bfloat16
+    assert not cfg.ddp.grad_reduce_in_fp32
+    assert model.fp8 is None
+
+    assert not model.calculate_per_token_loss
+    assert cfg.ddp.average_in_collective
+    assert model.moe_aux_loss_coeff == 0.001 and not model.moe_router_force_load_balancing
+
+
+def test_tp1_sft_recipe_uses_hybridep_with_expert_overlap(launch_size):
+    launch_size(8)
+    cfg = moonlight_16b_sft_8gpu_h100_bf16_tp1_config()
+    cfg.finalize()
+    model = cfg.model.transformer
+    assert model.recompute_granularity is None and model.moe_router_fusion
+    assert (model.moe_token_dispatcher_type, model.moe_flex_dispatcher_backend) == (
+        "flex",
+        "hybridep",
+    )
+    assert model.moe_flex_dispatcher_num_sms == 32
+    # Packed rows reach HybridEP eagerly, so dispatch pads uneven inputs, as in Bridge.
+    assert model.moe_hybridep_pad_uneven_dispatch_inputs
+    assert model.overlap_moe_expert_parallel_comm and model.delay_wgrad_compute
+    # DDP hooks the delayed weight gradients only when its own copy of the flag is set.
+    assert cfg.ddp.delay_wgrad_compute
+    assert model.high_priority_a2a_comm_stream and not model.moe_shared_expert_overlap
+    assert cfg.get_data_parallel_size() == 8
+    assert cfg.ddp.overlap_grad_reduce and cfg.ddp.overlap_param_gather
+    assert cfg.ddp.bucket_size == 128 * 1024 * 1024
