@@ -44,19 +44,23 @@
 <text x="994" y="206" class="m" fill="#15803d">• Finishes in 1.44 ms cleanly.</text>
 <rect x="106.0" y="124.0" width="745.7" height="10.1" fill="#2563eb" opacity="0.88"/>
 <text x="478.9" y="132.1" text-anchor="middle" class="w" style="font-size:9px">NCCL AG / RS / SendRecv (16 SMs)</text>
-<rect x="106.0" y="135.1" width="35.8" height="83.9" rx="1.5" fill="#d97706" opacity="0.84"/>
-<rect x="143.3" y="135.1" width="35.8" height="83.9" rx="1.5" fill="#d97706" opacity="0.84"/>
-<rect x="180.6" y="135.1" width="35.8" height="83.9" rx="1.5" fill="#d97706" opacity="0.84"/>
-<rect x="217.9" y="135.1" width="35.8" height="83.9" rx="1.5" fill="#d97706" opacity="0.84"/>
-<rect x="255.1" y="135.1" width="35.8" height="83.9" rx="1.5" fill="#d97706" opacity="0.84"/>
-<rect x="292.4" y="135.1" width="35.8" height="83.9" rx="1.5" fill="#d97706" opacity="0.84"/>
-<rect x="329.7" y="135.1" width="35.8" height="83.9" rx="1.5" fill="#d97706" opacity="0.84"/>
-<rect x="367.0" y="135.1" width="35.8" height="83.9" rx="1.5" fill="#d97706" opacity="0.84"/>
-<rect x="404.3" y="135.1" width="35.8" height="83.9" rx="1.5" fill="#d97706" opacity="0.84"/>
-<rect x="441.6" y="135.1" width="35.8" height="83.9" rx="1.5" fill="#d97706" opacity="0.84"/>
-<rect x="478.9" y="135.1" width="35.8" height="83.9" rx="1.5" fill="#d97706" opacity="0.84"/>
-<rect x="516.1" y="135.1" width="35.8" height="83.9" rx="1.5" fill="#d97706" opacity="0.84"/>
-<text x="329.7" y="181.1" text-anchor="middle" class="w">8× _bz non-persistent CTAs (136 free SMs → 1.44 ms)</text>
+<rect x="106.0" y="135.1" width="53.9" height="83.9" rx="2" fill="#d97706" opacity="0.86"/>
+<text x="133.0" y="150.1" text-anchor="middle" class="w" style="font-size:9.5px">E0</text>
+<rect x="161.9" y="135.1" width="53.9" height="83.9" rx="2" fill="#d97706" opacity="0.86"/>
+<text x="188.9" y="150.1" text-anchor="middle" class="w" style="font-size:9.5px">E1</text>
+<rect x="217.9" y="135.1" width="53.9" height="83.9" rx="2" fill="#d97706" opacity="0.86"/>
+<text x="244.8" y="150.1" text-anchor="middle" class="w" style="font-size:9.5px">E2</text>
+<rect x="273.8" y="135.1" width="53.9" height="83.9" rx="2" fill="#d97706" opacity="0.86"/>
+<text x="300.8" y="150.1" text-anchor="middle" class="w" style="font-size:9.5px">E3</text>
+<rect x="329.7" y="135.1" width="53.9" height="83.9" rx="2" fill="#d97706" opacity="0.86"/>
+<text x="356.7" y="150.1" text-anchor="middle" class="w" style="font-size:9.5px">E4</text>
+<rect x="385.6" y="135.1" width="53.9" height="83.9" rx="2" fill="#d97706" opacity="0.86"/>
+<text x="412.6" y="150.1" text-anchor="middle" class="w" style="font-size:9.5px">E5</text>
+<rect x="441.6" y="135.1" width="53.9" height="83.9" rx="2" fill="#d97706" opacity="0.86"/>
+<text x="468.5" y="150.1" text-anchor="middle" class="w" style="font-size:9.5px">E6</text>
+<rect x="497.5" y="135.1" width="53.9" height="83.9" rx="2" fill="#d97706" opacity="0.86"/>
+<text x="524.5" y="150.1" text-anchor="middle" class="w" style="font-size:9.5px">E7</text>
+<text x="329.7" y="189.1" text-anchor="middle" class="w">8× _bz non-persistent kernels (~24 micro-waves/expert on 136 free SMs → 1.44 ms)</text>
 <line x1="553.4" y1="124" x2="553.4" y2="220" stroke="#d97706" stroke-width="2" stroke-dasharray="4 2"/>
 <rect x="24" y="258" width="1232" height="152" rx="8" fill="#fafcfe" stroke="#cfd9e0"/>
 <text x="38" y="279" class="p">B. ptrGroup WITHOUT NVTE_EXT_MARGIN_SM (grid=152 = 100% of GB300 SMs — Current 256-GPU Run)</text>

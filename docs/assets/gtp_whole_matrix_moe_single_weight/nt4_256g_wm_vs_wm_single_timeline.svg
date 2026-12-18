@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="820" viewBox="0 0 1280 820">
-<style>text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #183044; }.t { font-size: 17px; font-weight: 700; }.s { font-size: 12px; fill: #526878; }.p { font-size: 13.5px; font-weight: 700; }.r { font-size: 11px; font-weight: 600; }.m { font-size: 10.5px; fill: #526878; }.b { font-size: 10.5px; font-weight: 700; }.k { font-size: 9.5px; font-weight: 600; }</style>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="820" viewBox="0 0 1280 820" fill="#183044">
+<style>text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }.t { font-size: 17px; font-weight: 700; }.s { font-size: 12px; fill: #526878; }.p { font-size: 13.5px; font-weight: 700; }.r { font-size: 11px; font-weight: 600; }.m { font-size: 10.5px; fill: #526878; }.b { font-size: 10.5px; font-weight: 700; }.k { font-size: 9.5px; font-weight: 600; }</style>
 <rect x="0" y="0" width="1280" height="820" fill="#ffffff"/>
 <text x="24" y="28" class="t">Figure 8. 256-GPU Nsight Kernel Timeline: discrete whole_matrix vs whole_matrix_single (Step 17, Job 6475151)</text>
 <text x="24" y="46" class="s">One complete forward+backward iteration (excl. Adam), same 0–2,080 ms scale. Root cause of +42.8 ms (+57–77 ms unprofiled): cuBLASLt ptrGroup MXFP8 grouped GEMM is +93.4 ms slower,</text>
@@ -1962,6 +1962,10 @@
 <rect x="583.3" y="612" width="8.4" height="30" rx="2" fill="#0ea5e9" stroke="#ffffff" stroke-width="0.7" opacity="0.92"/>
 <rect x="608.2" y="612" width="5.3" height="30" rx="2" fill="#0ea5e9" stroke="#ffffff" stroke-width="0.7" opacity="0.92"/>
 <rect x="617.5" y="704" width="1.5" height="30" rx="2" fill="#10b981" stroke="#ffffff" stroke-width="0.7" opacity="0.92"/>
+<rect x="172.2" y="570" width="92.0" height="22" rx="3" fill="#1e3a8a" fill-opacity="0.88" stroke="#ffffff" stroke-width="0.8"/>
+<text x="218.2" y="584" text-anchor="middle" class="k" fill="#ffffff">8× _bz 1.44ms</text>
+<rect x="339.8" y="570" width="96.4" height="22" rx="3" fill="#1e3a8a" fill-opacity="0.88" stroke="#ffffff" stroke-width="0.8"/>
+<text x="388.0" y="584" text-anchor="middle" class="k" fill="#ffffff">8× _bz 1.51ms</text>
 <rect x="646" y="530" width="610" height="245" rx="6" fill="#fafcfe" stroke="#cfd9e0"/>
 <text x="658" y="550" class="p" fill="#dc2626">whole_matrix_single (1× ptrGroup GEMM, 0 copies) [266.2–273.7 ms]</text>
 <line x1="761.0" y1="562" x2="761.0" y2="738" stroke="#e6ecf0"/>
