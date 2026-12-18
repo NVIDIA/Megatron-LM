@@ -7,14 +7,21 @@ from pathlib import Path
 
 import pytest
 import torch
-from transformers import AutoConfig
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import AutoConfig, PreTrainedTokenizerFast
 
 pytest.importorskip("transformers", minversion="5.23")
 
 from megatron.bridge.models.inkling.inkling2 import Inkling2ModelConfig
-from megatron.bridge.models.inkling.inkling2.inkling2_tokenizer import inkling2_tokenizer_metadata
+from megatron.bridge.models.inkling.inkling2.inkling2_tokenizer import (
+    INKLING2_BOS_TOKEN,
+    INKLING2_EOS_TOKEN,
+    Inkling2MegatronTokenizer,
+    inkling2_tokenizer_metadata,
+)
 from megatron.bridge.models.inkling.inkling2.recipes.gb200 import inkling2
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
+from megatron.core.tokenizers.utils.build_tokenizer import build_tokenizer
 from megatron.training.config import PretrainConfigContainer, container
 
 HF_ID = "thinkingmachines/Inkling-2-Small"
@@ -88,6 +95,20 @@ def test_recipe_reads_the_release_config_and_tokenizer(hf_config_reads):
     assert cfg.model.vision_config
     assert not cfg.model.hf_model_text_only
     assert not cfg.model.freeze_language_model
+
+
+def test_recipe_tokenizer_config_builds_the_inkling2_tokenizer(tmp_path):
+    specials = ["[UNK]", "hello", "world", INKLING2_EOS_TOKEN, INKLING2_BOS_TOKEN]
+    vocab = {token: index for index, token in enumerate(specials)}
+    backend = Tokenizer(models.WordLevel(vocab=vocab, unk_token="[UNK]"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]").save_pretrained(tmp_path)
+
+    cfg = inkling2.inkling2_small_pretrain_128gpu_gb200_bf16_config()
+    cfg.tokenizer.tokenizer_model = str(tmp_path)
+    tokenizer = build_tokenizer(cfg.tokenizer)
+    assert type(tokenizer) is Inkling2MegatronTokenizer
+    assert tokenizer.eod == vocab[INKLING2_EOS_TOKEN]
 
 
 def test_model_takes_the_tokenizer_vocabulary():
