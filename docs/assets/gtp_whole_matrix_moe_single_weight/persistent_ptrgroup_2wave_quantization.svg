@@ -98,8 +98,8 @@
 <text x="685.5" y="350.1" text-anchor="middle" class="m">(Uncontended 1-wave ptrGroup = 1.365 ms)</text>
 <line x1="876.6" y1="290" x2="876.6" y2="386" stroke="#dc2626" stroke-width="2" stroke-dasharray="4 2"/>
 <rect x="24" y="424" width="1232" height="152" rx="8" fill="#fafcfe" stroke="#cfd9e0"/>
-<text x="38" y="445" class="p">C. ptrGroup WITH NVTE_EXT_MARGIN_SM=24 (CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET = 128 — Proposed Fix)</text>
-<text x="1242" y="445" text-anchor="end" class="b" fill="#15803d">~1.45 ms projected  (1 single wave! ~−97 ms/step)</text>
+<text x="38" y="445" class="p">C. ptrGroup WITH NVTE_EXT_MARGIN_SM=24 (CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET = 128 — Verified Fix)</text>
+<text x="1242" y="445" text-anchor="end" class="b" fill="#15803d">VERIFIED 256-GPU (job 6503592): −55.7 ms (+2.84% faster!)</text>
 <rect x="106" y="456" width="870" height="96" fill="#f1f5f9" stroke="#cfd9e0"/>
 <line x1="106" y1="552.0" x2="976" y2="552.0" stroke="#e6ecf0" stroke-dasharray="2 2"/>
 <text x="100" y="555.5" text-anchor="end" class="m">0 SMs</text>
@@ -121,11 +121,11 @@
 <text x="727.4" y="566" text-anchor="middle" class="m">2.0 ms</text>
 <line x1="882.8" y1="456" x2="882.8" y2="552" stroke="#e6ecf0"/>
 <text x="882.8" y="566" text-anchor="middle" class="m">2.5 ms</text>
-<text x="994" y="470" class="b" fill="#15803d">Single-Wave Co-Residency!</text>
+<text x="994" y="470" class="b" fill="#15803d">Single-Wave Co-Residency (VERIFIED)!</text>
 <text x="994" y="487" class="m">• TE passes sm_count = 152 − 24 = 128.</text>
-<text x="994" y="504" class="m">• All 128 persistent CTAs fit cleanly</text>
-<text x="994" y="521" class="m">  below 24-SM NCCL headroom.</text>
-<text x="994" y="538" class="m" fill="#15803d">• Zero Wave-2 tail → ~1.45 ms!</text>
+<text x="994" y="504" class="m">• All 128 CTAs fit cleanly below</text>
+<text x="994" y="521" class="m">  24-SM NCCL headroom (1 wave).</text>
+<text x="994" y="538" class="m" fill="#15803d">• 256G: 1,960.3 vs 2,016.0 ms (+2.84%)!</text>
 <rect x="106.0" y="456.0" width="870" height="15.2" fill="#eff6ff" stroke="#2563eb" stroke-dasharray="3 2" stroke-width="0.8"/>
 <rect x="106.0" y="456.0" width="745.7" height="10.1" fill="#2563eb" opacity="0.88"/>
 <text x="478.9" y="464.1" text-anchor="middle" class="w" style="font-size:9px">NCCL AG / RS / SendRecv (16 SMs inside 24-SM margin)</text>
