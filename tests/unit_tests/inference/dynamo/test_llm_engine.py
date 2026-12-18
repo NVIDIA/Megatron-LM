@@ -1000,13 +1000,26 @@ async def test_health_probe_reaches_the_hook_and_an_override_can_defer_it():
     assert chunks[-1]["token_ids"] == [9]
 
 
+class _StagingEmbedding(MegatronLLMEngine):
+    """A backend that submits offload_params and reads the stager's metadata off the record."""
+
+    def _offload_params(self, request):
+        return {"call": request["call"]}
+
+    def _final_engine_data(self, final):
+        return {**super()._final_engine_data(final), **final["payload_stage_metadata"]}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("role", ["aggregated", "decode"])
-async def test_final_chunk_carries_policy_epoch_in_engine_data(role):
+@pytest.mark.parametrize("staged", [False, True], ids=["default", "staged_by_subclass"])
+async def test_final_chunk_carries_policy_epoch_in_engine_data(role, staged):
     # msgpack delivers the engine's (token_index, epoch) tuples as lists.
     final = {"generated_tokens": [7, 8], "policy_epoch": [[0, 3], [4, 4]]}
+    if staged:
+        final.update(payload_offloaded=True, payload_stage_metadata={"coords": {"row": 4}})
     stream = _stream({"partial": {"new_tokens": [7]}}, {"final": final})
-    engine = MegatronLLMEngine(_config(role))
+    engine = (_StagingEmbedding if staged else MegatronLLMEngine)(_config(role))
     engine._claim_remote_handoff = AsyncMock()
     engine._release_completed_handoff = AsyncMock()
     engine.client = SimpleNamespace(
@@ -1017,11 +1030,22 @@ async def test_final_chunk_carries_policy_epoch_in_engine_data(role):
         "megatron.inference.integrations.dynamo.llm_engine.require_prefill_result",
         return_value={"disaggregated_params": {"kv_meta": {}, "block_ids": [4]}},
     ):
-        chunks = [chunk async for chunk in engine.generate({"token_ids": [1, 2, 3]}, _Context())]
+        request = {"token_ids": [1, 2, 3], "call": 9}
+        chunks = [chunk async for chunk in engine.generate(request, _Context())]
 
+    submit = (
+        engine.client.add_request_with_kv_handoff_streaming
+        if role == "decode"
+        else engine.client.add_request_streaming
+    )
+    # The engine stages a request submitted with offload_params (default: none).
+    assert submit.call_args.kwargs["offload_params"] == ({"call": 9} if staged else None)
     assert "engine_data" not in chunks[0]  # Partial chunks stay token-only.
     engine_data = chunks[-1]["engine_data"]
-    assert engine_data == {"policy_epoch": [[0, 3], [4, 4]]}
+    assert engine_data == {
+        "policy_epoch": [[0, 3], [4, 4]],
+        **({"coords": {"row": 4}} if staged else {}),
+    }
     # Strict JSON: the frontend forwards engine_data as a JSON object.
     assert json.loads(json.dumps(engine_data)) == engine_data
 
@@ -1053,49 +1077,6 @@ async def test_final_chunk_has_no_engine_data_without_policy_epoch(policy_epoch)
     chunks = [chunk async for chunk in engine.generate({"token_ids": [1]}, _Context())]
 
     assert "engine_data" not in chunks[-1]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("role", ["aggregated", "decode"])
-async def test_subclass_stages_through_the_engine_with_its_offload_params(role):
-    """A subclass submits offload_params and reads the stager's metadata off the record."""
-    final = {
-        "generated_tokens": [7, 8],
-        "policy_epoch": [[0, 3]],
-        "payload_offloaded": True,
-        "payload_stage_metadata": {"coords": {"row": 4}},
-    }
-    stream = _stream({"final": final})
-
-    class _Embedding(MegatronLLMEngine):
-        def _offload_params(self, request):
-            return {"call": request["call"]}
-
-        def _final_engine_data(self, final):
-            return {**super()._final_engine_data(final), **final["payload_stage_metadata"]}
-
-    engine = _Embedding(_config(role))
-    engine._claim_remote_handoff = AsyncMock()
-    engine._release_completed_handoff = AsyncMock()
-    engine.client = SimpleNamespace(
-        add_request_streaming=MagicMock(return_value=stream),
-        add_request_with_kv_handoff_streaming=MagicMock(return_value=stream),
-    )
-    with patch(
-        "megatron.inference.integrations.dynamo.llm_engine.require_prefill_result",
-        return_value={"disaggregated_params": {"kv_meta": {}, "block_ids": [4]}},
-    ):
-        chunks = [
-            chunk async for chunk in engine.generate({"token_ids": [1, 2], "call": 9}, _Context())
-        ]
-
-    submit = (
-        engine.client.add_request_with_kv_handoff_streaming
-        if role == "decode"
-        else engine.client.add_request_streaming
-    )
-    assert submit.call_args.kwargs["offload_params"] == {"call": 9}
-    assert chunks[-1]["engine_data"] == {"policy_epoch": [[0, 3]], "coords": {"row": 4}}
 
 
 @pytest.mark.asyncio
