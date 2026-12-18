@@ -31,7 +31,11 @@ class _ModelCollateSpec:
 
 
 # Model-owned registrations are added alongside their recipe/model ports.
-_MODEL_COLLATE_SPECS: dict[str, _ModelCollateSpec] = {}
+_MODEL_COLLATE_SPECS: dict[str, _ModelCollateSpec] = {
+    "Gemma4Processor": _ModelCollateSpec(
+        "megatron.bridge.models.gemma.gemma_vl.gemma4_vl_collate", "gemma4_vl_collate_fn"
+    )
+}
 
 
 def always_use_model_collate(processor_type: str) -> bool:
