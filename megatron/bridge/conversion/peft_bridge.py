@@ -691,7 +691,10 @@ class MegatronPeftBridge:
                     mapping_registry, global_base_prefix, adapter_key, base_suffix
                 ):
                     continue
-            if isinstance(base_mapping, ConcatenatedQKVMapping) and adapter_key is not None:
+            if (
+                adapter_key in ("adapter_q", "adapter_k", "adapter_v")
+                and isinstance(base_mapping.hf_param, str)
+            ):
                 raise ValueError(
                     f"Cannot export canonical Q/K/V adapters for {global_base_prefix} "
                     f"as the single HF projection {base_mapping.hf_param}"
