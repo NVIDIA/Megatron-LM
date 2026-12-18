@@ -729,9 +729,10 @@ class _ParamAndGradBucketGroup:
                 or needs_comm_stream_scaling
             )
         )
-        if use_comm_stream:
+        scale_on_comm_stream = use_comm_stream and needs_comm_stream_scaling
+        if scale_on_comm_stream:
             # The communication stream needs to wait for the current stream to complete
-            # its gradient computation, copies, and NaN/norm checks before scaling or
+            # its gradient computation, copies, and NaN/norm checks before scaling and
             # launching the gradient reduction collective.
             self.communication_stream.wait_stream(torch.cuda.current_stream())
 
@@ -740,15 +741,21 @@ class _ParamAndGradBucketGroup:
         # This mutates gradient communication state and must not be tracked by autograd.
         scaling_stream_context = (
             torch.cuda.stream(self.communication_stream)
-            if (use_comm_stream and needs_comm_stream_scaling)
+            if scale_on_comm_stream
             else nullcontext()
         )
         with torch.no_grad(), scaling_stream_context:
             for bucket in self.buckets:
                 if bucket.gradient_scaling_factor != 1.0:
-                    if use_comm_stream and needs_comm_stream_scaling:
+                    if scale_on_comm_stream:
                         bucket.grad_data.record_stream(self.communication_stream)
                     bucket.grad_data *= bucket.gradient_scaling_factor
+
+        if use_comm_stream and not scale_on_comm_stream:
+            # Scaling ran on the compute stream (e.g. num_distributed_optimizer_instances > 1
+            # with overlap_grad_scaling=False); wait after scaling before launching collectives
+            # on communication_stream.
+            self.communication_stream.wait_stream(torch.cuda.current_stream())
 
         # Decide reduce_op.
         reduce_op = torch.distributed.ReduceOp.SUM

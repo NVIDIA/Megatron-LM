@@ -27,11 +27,12 @@ class DistributedDataParallelConfig:
     overlap_grad_reduce: bool = False
     """If true, overlap grad all-reduce / reduce-scatter with backward compute."""
 
-    overlap_grad_scaling: bool = False
+    overlap_grad_scaling: bool = field(default=False, kw_only=True)
     """If true and overlap_grad_reduce is enabled, execute per-bucket gradient prescaling
        (grad_data *= gradient_scaling_factor) on a dedicated communication stream right before
        launching the gradient collective, overlapping prescaling with subsequent backward
-       compute. Numerically bitwise-identical to scaling on the compute stream."""
+       compute. Numerically bitwise-identical to scaling on the compute stream. Keyword-only,
+       so that positional arguments of the fields after it keep their meaning."""
 
     overlap_param_gather: bool = False
     """If true, overlap param all-gather with forward compute."""
