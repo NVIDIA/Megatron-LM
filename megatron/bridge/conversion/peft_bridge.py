@@ -24,7 +24,7 @@ import functools
 import itertools
 import re
 from collections import defaultdict
-from collections.abc import Collection, Mapping
+from collections.abc import Collection
 from dataclasses import dataclass
 from string import digits
 from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Tuple, TypeVar, Union
@@ -239,8 +239,8 @@ class MegatronPeftBridge:
             if adapter_suffix:
                 filtered = [value for value in values if value.endswith(adapter_suffix)]
                 if filtered:
-                    return filtered
-        return values
+                    values = filtered
+        return [name for name in values if self._is_active_adapter_target(name)]
 
     def _make_lora_param_name(self, base_name: str, megatron_adapter_suffix: str) -> Optional[str]:
         """Translate a base HF weight name into its LoRA-specific counterpart."""

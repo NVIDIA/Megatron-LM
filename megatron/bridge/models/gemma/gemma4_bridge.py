@@ -602,14 +602,6 @@ class Gemma4Bridge(MegatronModelBridge):
             return name in hf_state_dict
         return not self._is_synthesized_kv_weight(name)
 
-    def _get_base_hf_param_names_for_adapter(
-        self, mapping_registry, global_base_prefix, adapter_key, base_suffix
-    ):
-        names = super()._get_base_hf_param_names_for_adapter(
-            mapping_registry, global_base_prefix, adapter_key, base_suffix
-        )
-        return [name for name in names if self._is_active_adapter_target(name)]
-
     def _is_active_adapter_target(self, hf_name):
         return not self._is_synthesized_kv_weight(hf_name)
 
