@@ -9,7 +9,10 @@ import pytest
 import torch
 
 from megatron.core.activation_policy.offload import fine_grained_activation_offload as offload
+from megatron.core.models.hybrid.hybrid_layer_allocation import parse_hybrid_pattern
+from megatron.core.models.hybrid.hybrid_model import _validate_gdn_offload
 from megatron.core.ssm.gated_delta_net.gdn import GatedDeltaNet
+from megatron.core.ssm.gdn_layer_config import GDNLayerConfig
 from megatron.core.transformer import TransformerConfig
 
 _SCOPES = ["gdn_qkv", "gdn_core_attn", "gdn_out_proj"]
@@ -67,6 +70,45 @@ def test_gdn_offload_scopes(variant):
 def test_gdn_offload_conflicts(scope, options, match):
     with pytest.raises(ValueError, match=match):
         _config([scope], **options)
+
+
+@pytest.mark.parametrize("freq", [1, [0, 0]])
+def test_gpt_offload_requires_a_gdn_layer(freq):
+    with pytest.raises(ValueError, match="Gated Delta Net layers"):
+        _config(["gdn_qkv"], num_layers=2, linear_attention_freq=freq)
+    _config(["gdn_qkv"], num_layers=2, linear_attention_freq=2)
+
+
+def test_hybrid_gdn_offload_with_dsa_root():
+    config = _config(
+        ["gdn_core_attn"],
+        num_layers=2,
+        experimental_attention_variant="dsa",
+        is_hybrid_model=True,
+        add_bias_linear=False,
+        dsa_kernel_backend="none",
+        linear_attention_freq=None,
+    )
+    _validate_gdn_offload(config, parse_hybrid_pattern("GD").main_pattern or "")
+    with pytest.raises(ValueError, match="hybrid model with GDN layers"):
+        _validate_gdn_offload(config, "DD")
+    with pytest.raises(ValueError, match="hybrid model with GDN layers"):
+        _validate_gdn_offload(config, (config,))
+
+
+@pytest.mark.parametrize(
+    "root,layer",
+    [(["gdn_core_attn"], []), ([], ["gdn_core_attn"]), (["gdn_qkv"], ["gdn_out_proj"])],
+)
+def test_hybrid_gdn_offload_scopes_must_match(root, layer):
+    config = _config(root, is_hybrid_model=True, fine_grained_activation_offloading=bool(root))
+    matching = GDNLayerConfig.from_config(config)
+    _validate_gdn_offload(config, (matching,))
+    other = GDNLayerConfig.from_config(
+        _config(layer, is_hybrid_model=True, fine_grained_activation_offloading=bool(layer))
+    )
+    with pytest.raises(ValueError, match="must match the root"):
+        _validate_gdn_offload(config, (matching, other))
 
 
 def test_gdn_core_offload_with_pre_fusion_and_norm_recompute():

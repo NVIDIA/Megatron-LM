@@ -2245,6 +2245,7 @@ class TransformerConfig(ModelParallelConfig):
         # downstream only has to handle the canonical names. Imported lazily because the
         # spec module imports this one.
         from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
+            get_linear_attention_pattern,
             is_gated_delta_net_variant,
             normalize_experimental_attention_variant,
         )
@@ -3811,8 +3812,10 @@ class TransformerConfig(ModelParallelConfig):
             )
             gdn_offload = self.gdn_offload_modules
             if gdn_offload:
-                if self.experimental_attention_variant != "gdn" and not (
-                    self.is_hybrid_model and self.experimental_attention_variant is None
+                # HybridModel validates the parsed layers. Mixed GD patterns use a DSA root.
+                if not self.is_hybrid_model and (
+                    self.experimental_attention_variant != "gdn"
+                    or 1 not in get_linear_attention_pattern(self)
                 ):
                     raise ValueError("GDN offloading requires Gated Delta Net layers.")
                 if (

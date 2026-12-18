@@ -732,6 +732,9 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
 
         # Prepare all kernel inputs (split, reshape, L2 norm, gates, contiguous)
         nvtx_range_push(suffix="prepare_input_for_gated_delta_rule")
+        # Offload packs small strided views. Compiled backward expects the forward strides.
+        if "gdn_qkv" in self.offload_modules and self.training and torch.is_grad_enabled():
+            beta, alpha = beta.contiguous(), alpha.contiguous()
         kernel_inputs = self._prepare_input_for_gated_delta_rule(
             qkv,
             gate,
@@ -901,13 +904,17 @@ def torch_chunk_gated_delta_rule(
     )
 
     # for each chunk
-    for i in range(0, total_sequence_length // chunk_size):
+    num_chunks = total_sequence_length // chunk_size
+    for i in range(num_chunks):
         q_i, k_i, v_i = query[:, :, i], key[:, :, i], value[:, :, i]
         attn = (q_i @ k_i.transpose(-1, -2) * decay_mask[:, :, i]).masked_fill_(mask, 0)
         v_prime = (k_cumdecay[:, :, i]) @ last_recurrent_state
         v_new = v_i - v_prime
         attn_inter = (q_i * g[:, :, i, :, None].exp()) @ last_recurrent_state
         core_attn_out[:, :, i] = attn_inter + attn @ v_new
+        # An unused state update saves tensors that backward never reloads from offload.
+        if i == num_chunks - 1 and not output_final_state:
+            break
         last_recurrent_state = (
             last_recurrent_state * g[:, :, i, -1, None, None].exp()
             + (k_i * (g[:, :, i, -1, None] - g[:, :, i]).exp()[..., None]).transpose(-1, -2) @ v_new

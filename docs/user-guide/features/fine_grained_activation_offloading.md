@@ -61,7 +61,10 @@ are offloaded to CPU during forward and reloaded before backward:
 For Gated Delta Net (GDN), select any combination of the three scopes with
 `--fine-grained-activation-offloading --offload-modules gdn_qkv gdn_core_attn gdn_out_proj`.
 These scopes apply to GDN layers during gradient-enabled training, including GDN layers in
-hybrid models. They do not support graph capture, full recomputation, or selective
+hybrid models. GPT requires at least one GDN layer in the resolved attention pattern.
+Hybrid models can mix GDN and DSA layers. When using `hybrid_layer_config_list`, enable
+the same GDN scopes on the root configuration and each GDN layer.
+These scopes do not support graph capture, full recomputation, or selective
 recomputation of the entire `gdn` module.
 
 When selective `residual_stream` replay is active, its shared checkpoint manager owns the
