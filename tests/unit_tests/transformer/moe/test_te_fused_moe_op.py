@@ -812,3 +812,78 @@ def test_te_local_cuda_graph_captures_moe():
         reset_cuda_graph_global_state()
         ep.ep_finalize()
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.launch_on_gb200
+def test_te_mega_op_refreshes_weight_quantizers():
+    """Exercise train/eval overrides and inherited MXFP8 recipes on the same BF16 weights."""
+    from tests.unit_tests.test_utilities import Utils
+
+    if not torch.cuda.is_available() or Utils.world_size < 2 or Utils.world_size % 2:
+        pytest.skip("requires an even number of CUDA ranks, at least two")
+    if torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("MXFP8 requires Blackwell or newer")
+    ep = pytest.importorskip("transformer_engine.pytorch.ep")
+    from transformer_engine.common.recipe import MXFP8BlockScaling
+    from transformer_engine.pytorch.fp8 import fp8_autocast
+
+    if not hasattr(MXFP8BlockScaling, "enable_2d_quantization"):
+        pytest.skip("requires TE with 2D MXFP8 weight quantization")
+
+    from megatron.core.enums import Fp8Recipe
+    from megatron.core.extensions.transformer_engine import (
+        TEQuantizationParams,
+        TEQuantizationRecipe,
+    )
+    from megatron.core.models.gpt.gpt_layer_specs import (
+        get_gpt_layer_with_transformer_engine_submodules,
+    )
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from megatron.core.transformer.moe.moe_layer import MoELayer
+    from megatron.core.transformer.spec_utils import get_submodules
+
+    config = te_config(fp8="e4m3", fp8_recipe="mxfp8", moe_use_grouped_tensor=True)
+    Utils.initialize_model_parallel(expert_model_parallel_size=2)
+    try:
+        model_parallel_cuda_manual_seed(1234)
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        submodules = get_submodules(
+            get_gpt_layer_with_transformer_engine_submodules(
+                num_experts=4, moe_grouped_gemm=True
+            ).mlp
+        )
+        layer = MoELayer(config, submodules, pg_collection=groups).cuda()
+        fc1, fc2 = layer.experts.linear_fc1, layer.experts.linear_fc2
+        training = TEQuantizationRecipe(fp8_quantization_recipe=Fp8Recipe.mxfp8)
+        evaluation = replace(training, recipe_attrs={"enable_2d_quantization": True})
+        fc1.te_quant_params = fc2.te_quant_params = TEQuantizationParams(training, evaluation)
+        hidden = torch.randn(32, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16)
+        outer = MXFP8BlockScaling()
+
+        def run(train, expected_2d):
+            layer.train(train)
+            with torch.set_grad_enabled(train), fp8_autocast(enabled=True, fp8_recipe=outer):
+                layer(hidden)
+            op = layer.megakernel_experts._mega_op[0]
+            for linear in (op[1], op[3]):
+                assert linear.get_quantizer("forward", 1).with_2d_quantization is expected_2d
+            return op
+
+        first = run(True, False)
+        assert run(True, False) is first
+        evaluation_op = run(False, True)
+        assert evaluation_op is not first
+        restored = run(True, False)
+        assert restored is not evaluation_op
+        # Inheriting the same effective recipe should reuse the graph across a mode change.
+        fc1.te_quant_params = None
+        with pytest.raises(ValueError, match="same precision override"):
+            run(False, True)
+        fc2.te_quant_params = None
+        assert run(False, False) is restored
+        outer.enable_2d_quantization = True
+        assert run(False, True) is not restored
+    finally:
+        ep.ep_finalize()
+        Utils.destroy_model_parallel()

@@ -13,8 +13,7 @@ from torch.distributed import ProcessGroup
 from megatron.core.activation_policy.recompute.checkpointing import precision_aware_checkpoint
 from megatron.core.extensions.transformer_engine import (
     TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT,
-    _get_fp8_autocast_for_quant_recipe,
-    _get_fp8_autocast_recipe_for_quant_params,
+    _get_fused_linears_quant_context,
 )
 from megatron.core.ops.moe.route_adapter import routing_map_to_indices
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
@@ -54,7 +53,7 @@ class TEFusedMoEOp(MegakernelBackend):
         )
         self._native_experts = (routed_experts, shared_experts)
         self._mega_op = None
-        self._mega_op_parameters = None
+        self._mega_op_key = None
         self._ep_config = None
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
@@ -65,7 +64,7 @@ class TEFusedMoEOp(MegakernelBackend):
         """Discard per-layer state before the runner releases the shared EP context."""
         self._ep_config = None
         self._mega_op = None
-        self._mega_op_parameters = None
+        self._mega_op_key = None
 
     def _get_megamoe_op(self, buffer):
         """Reuse the operation graph, with an independent EP buffer for every invocation.
@@ -75,6 +74,15 @@ class TEFusedMoEOp(MegakernelBackend):
         earlier microbatch whose backward has not run yet. Native expert pre-hooks
         still execute on every call, including parameter gathering and main_grad setup.
         """
+        from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
+
+        # TE can retain quantizers across same-class recipe changes. Snapshot the effective
+        # autocast recipe by value, as TE's fuser does, including MXFP8 1D vs 2D weights.
+        recipe_key = (
+            str(FP8GlobalStateManager.get_fp8_recipe())
+            if FP8GlobalStateManager.is_fp8_enabled()
+            else None
+        )
         experts, _ = self._native_experts
         parameters = tuple(
             (name, id(param), param.device, param.dtype, param.requires_grad)
@@ -83,9 +91,10 @@ class TEFusedMoEOp(MegakernelBackend):
         )
         # A checkpoint loaded with assign=True, or module conversion, can replace
         # parameters. Rebind the graph then; ordinary gathers update the same objects.
-        if self._mega_op is None or parameters != self._mega_op_parameters:
+        key = (recipe_key, parameters)
+        if key != self._mega_op_key:
             self._mega_op = (self._make_megamoe_op(buffer),)
-            self._mega_op_parameters = parameters
+            self._mega_op_key = key
         (mega_op,) = self._mega_op
         mega_op[0].buffer = mega_op[-1].buffer = buffer
         if mega_op.training != self.training:
@@ -266,18 +275,9 @@ class TEFusedMoEOp(MegakernelBackend):
             dispatch_fwd_quant_recipe=config.dispatch_fwd_quant_recipe,
             combine_bwd_quant_recipe=config.combine_bwd_quant_recipe,
         )
-        mega_op = self._get_megamoe_op(buffer)
         experts, shared_experts = self._native_experts
-        fc1_recipe = _get_fp8_autocast_recipe_for_quant_params(
-            experts.linear_fc1.te_quant_params, experts.linear_fc1.training
-        )
-        fc2_recipe = _get_fp8_autocast_recipe_for_quant_params(
-            experts.linear_fc2.te_quant_params, experts.linear_fc2.training
-        )
-        if fc1_recipe != fc2_recipe:
-            raise ValueError("The TE MoE backend requires matching FC1 and FC2 precision overrides")
-        context = (
-            nullcontext() if fc1_recipe is None else _get_fp8_autocast_for_quant_recipe(fc1_recipe)
+        context = _get_fused_linears_quant_context(
+            experts.linear_fc1, experts.linear_fc2, "The TE MoE backend"
         )
         if self.config.moe_paged_stash:
             from megatron.core.transformer.moe.paged_stash import (
@@ -301,6 +301,7 @@ class TEFusedMoEOp(MegakernelBackend):
         else:
             activation_context = nullcontext()
         with context, activation_context as offloaded_tokens:
+            mega_op = self._get_megamoe_op(buffer)
             if self.offload_fused_moe_op:
                 tokens = offloaded_tokens
             output = mega_op(tokens, indices, weights, indices).view(shape)
