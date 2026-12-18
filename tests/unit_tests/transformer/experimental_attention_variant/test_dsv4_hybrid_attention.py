@@ -39,6 +39,8 @@ except ImportError:
     HAVE_HADAMARD = False
     _hadamard_transform = None
 
+pytestmark = pytest.mark.single_rank
+
 _SEED = 42
 
 

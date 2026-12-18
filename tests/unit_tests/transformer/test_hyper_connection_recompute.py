@@ -32,6 +32,8 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_torch_min_version
 from tests.unit_tests.test_utilities import Utils
 
+pytestmark = pytest.mark.single_rank
+
 
 class TestHyperConnectionCheckpoint:
     """Test HyperConnectionModule checkpoint functionality."""

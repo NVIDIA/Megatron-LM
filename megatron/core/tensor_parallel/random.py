@@ -599,6 +599,40 @@ def _get_all_rng_states():
     return cpu_rng_state, cuda_rng_state, cuda_rng_state_tracker, kind
 
 
+def _get_recompute_rng_states():
+    """Get the rng states that an output-discarding checkpoint restores for its rebuild.
+
+    Returns the snapshot from ``_get_all_rng_states`` plus the contents of any live
+    generator state that the rebuild must rewind separately. ``_get_all_rng_states``
+    already snapshots graph-safe generator *contents* outside capture (its ``cloned``
+    kind), and ``_set_all_rng_states`` writes them back into the live generators, so no
+    extra contents are needed. During capture no contents are recorded either, since the
+    capture owns the generators' advancement.
+    """
+    return _get_all_rng_states(), ()
+
+
+@contextlib.contextmanager
+def _replay_rng_states(rng_states, generator_contents):
+    """Run a rebuild from the forward rng states, then leave every live state as it was.
+
+    Rewinding the live generator objects, instead of swapping in copies, keeps any aliasing
+    between them: inside ``tracker.fork()`` the default state is the forked tracker state.
+    """
+    with _fork_rng():
+        current_contents = [
+            (generator, generator.get_state()) for generator, _ in generator_contents
+        ]
+        for generator, contents in generator_contents:
+            generator.set_state(contents)
+        try:
+            _set_all_rng_states(*rng_states)
+            yield
+        finally:
+            for generator, contents in current_contents:
+                generator.set_state(contents)
+
+
 def _set_all_rng_states(cpu_rng_state, cuda_rng_state, cuda_rng_state_tracker, kind="live"):
     """Set all the rng states.
 

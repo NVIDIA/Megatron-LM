@@ -713,7 +713,9 @@ class TransformerConfig(ModelParallelConfig):
     gdn_kernel_backend: Literal["transformer_engine", "fla", "torch"] = "fla"
     """Kernel backend for Gated DeltaNet. The selected backend is required to be available;
     there is no automatic fallback. ``torch`` selects the PyTorch-native reference
-    implementation and is required when deterministic mode is enabled."""
+    implementation. Deterministic mode accepts the backends in
+    ``megatron.core.ssm.gdn_kernel_backend.DETERMINISTIC_GDN_BACKENDS`` (``torch`` and
+    ``transformer_engine``, whose cuDNN fused kernel replays bit-exactly) and rejects ``fla``."""
 
     linear_conv_kernel_dim: Optional[int] = 4
     """Conv kernel dimension for the gated delta net."""
@@ -1206,9 +1208,10 @@ class TransformerConfig(ModelParallelConfig):
     moe_megakernel_backend: Optional[str] = None
     """Optional backend that replaces MoE dispatch, expert computation, and combine.
     Supported values: None, "cutemok" (cuDNN frontend's CuTe MoK, an optimized version of MOK;
-    NVIDIA/cudnn-frontend#2767) and the deprecated "mok", which runs as "cutemok" when CuTe MoK is
-    available and otherwise through the standalone mok package, with a FutureWarning either way.
-    When set, the megakernel owns dispatch/combine; moe_token_dispatcher_type and
+    NVIDIA/cudnn-frontend#2767), "te", and the deprecated "mok", which runs as "cutemok" when CuTe
+    MoK is available and otherwise through the standalone mok package, with a FutureWarning either
+    way. The "te" backend composes NCCL EP dispatch, grouped MLP, and combine in one Transformer
+    Engine Sequential. When set, the backend owns dispatch/combine; moe_token_dispatcher_type and
     moe_flex_dispatcher_backend do not select its transport.
     """
 
@@ -1220,6 +1223,7 @@ class TransformerConfig(ModelParallelConfig):
     MCore. Activation selection is independent. Native shared experts retain the
     model's precision policy; MOK-fused shared experts use BF16.
     Remaining options, such as MOK's ``fwd_num_comm_sms``, are passed to the backend.
+    The TE backend accepts ``max_tokens_per_rank`` to bound inputs before its first forward.
     """
 
     moe_layer_freq: Union[int, List[int]] = 1
@@ -1333,6 +1337,21 @@ class TransformerConfig(ModelParallelConfig):
 
     moe_router_qb_num_bins: int = 1000
     """Number of persistent uniform histogram bins per expert for global-batch QB."""
+
+    moe_router_qb_bias_space: Literal["score", "logit"] = "score"
+    """Space in which global-batch QB selects experts and estimates its additive bias.
+
+    ``score`` uses sigmoid(logits) + bias (the existing behavior). ``logit`` uses
+    logits + bias; contribution weights still use the original, unbiased sigmoid scores.
+    Logit-space QB uses the unfused router or TE with logit-bias support. Distinct checkpoint
+    keys prevent interpreting a score-space bias as a logit-space bias.
+    """
+
+    moe_router_qb_logit_initial_bound: float = 16.0
+    """Initial logit-space QB histogram bounds are +/- this value. Subsequent bounds adapt
+    to the globally observed within-token logit range and updated bias, with 10% headroom.
+    Samples outside the current bounds are clamped into the edge bins, as in score-space QB.
+    """
 
     moe_router_force_load_balancing: bool = False
     """[Experimental] Force load balancing with random logits for MoE router, supports naive topk 
@@ -2262,7 +2281,7 @@ class TransformerConfig(ModelParallelConfig):
     offload_modules: Optional[list[str]] = field(default_factory=list)
     """The submodules to offload its input.
     choices: "attn_norm", "qkv_linear", "core_attn", "attn_proj",
-             "mlp_norm", "expert_fc1", "moe_act", "fused_group_mlp", "gdp_qkv",
+             "mlp_norm", "expert_fc1", "moe_act", "fused_group_mlp", "fused_moe_op", "gdp_qkv",
              "shortcut_post_norm".
     "attn_norm": offload the input of the normalization in the attention part.
     "qkv_linear": offload the input of the qkv linear part.
@@ -2278,6 +2297,9 @@ class TransformerConfig(ModelParallelConfig):
         path: a fused instance offloads the block input, an unfused instance offloads the fc1
         and activation inputs. So either spelling covers a model that mixes fused (quantized)
         and unfused (e.g. bf16 MTP) experts.
+    "fused_moe_op": offload eligible saved activations of the complete TE MoE operation,
+        including dispatch, expert computation, and combine, independently of TE fusion choices.
+        Requires moe_megakernel_backend="te"; excludes routing and shared experts.
     "gdp_qkv": offload the input of the causal conv and QKV preparation in the
                GatedDeltaProduct mixer.
     "shortcut_post_norm": offload the input of the shortcut output normalization.
@@ -2737,6 +2759,76 @@ class TransformerConfig(ModelParallelConfig):
                 "enable_attention_residuals is not yet supported with: " + "; ".join(unsupported)
             )
 
+    def _validate_te_fused_moe_op(self) -> None:
+        """Validate the NCCL EP plus TE grouped-MLP execution contract."""
+        if not self.num_moe_experts or not self.moe_grouped_gemm:
+            raise ValueError("The TE MoE backend requires grouped MoE experts")
+        if self.tensor_model_parallel_size != 1 or self.expert_tensor_parallel_size != 1:
+            raise ValueError("The TE MoE backend requires TP=1 and expert TP=1")
+        if self.expert_model_parallel_size < 2:
+            raise ValueError("The TE MoE backend requires EP>=2")
+        if not self.bf16 or self.fp16 or self.fp4 or self.fp4_param:
+            raise ValueError("The TE MoE backend supports BF16 and MXFP8 only")
+        if self.fp8 and self.fp8_recipe != Fp8Recipe.mxfp8:
+            raise ValueError("The TE MoE backend supports only the MXFP8 recipe")
+        if self.fp8_param and not self.fp8:
+            raise ValueError("The TE MoE backend requires MXFP8 compute with FP8 parameters")
+        if self.params_dtype != torch.bfloat16:
+            raise ValueError("The TE MoE backend requires params_dtype=torch.bfloat16")
+        if not self.gated_linear_unit or self.activation_func != F.silu:
+            raise ValueError("The TE MoE backend currently requires SwiGLU")
+        if self.glu_linear_offset != 0 or self.activation_func_tanh_clamp_scale is not None:
+            raise ValueError("The TE MoE backend does not support modified SwiGLU")
+        unsupported = (
+            "add_bias_linear",
+            "moe_apply_probs_on_input",
+            "delay_wgrad_compute",
+            "overlap_dispatch_backward_with_experts_wgrad",
+            "overlap_moe_expert_parallel_comm",
+            "moe_shared_expert_overlap",
+            "moe_ncclep_zero_copy",
+            "moe_pad_expert_input_to_capacity",
+            "moe_router_padding_for_quantization",
+            "moe_virtual_expert_load_balance",
+            "moe_shortcut_connection",
+            "cpu_offloading",
+        )
+        for name in unsupported:
+            if getattr(self, name):
+                raise ValueError(f"The TE MoE backend does not support {name}")
+        if self.moe_latent_size is not None:
+            raise ValueError("The TE MoE backend does not support latent MoE")
+        if self.gtp_weight_remat_size != 1 or self.expert_gtp_weight_remat_size != 1:
+            raise ValueError("The TE MoE backend does not support GTP weight rematerialization")
+        if self.transformer_impl != "transformer_engine":
+            raise ValueError("The TE MoE backend requires transformer_impl='transformer_engine'")
+        if self.moe_router_dtype == "fp64":
+            raise ValueError("The TE MoE backend requires FP32 router probabilities")
+        if self.cuda_graph_impl != "none" or self.enable_cuda_graph or self.external_cuda_graph:
+            if self.moe_expert_rank_capacity_factor is None:
+                raise ValueError(
+                    "The TE MoE backend requires fixed receive capacity for CUDA graphs; "
+                    "set moe_expert_rank_capacity_factor"
+                )
+        if self.moe_expert_rank_capacity_factor is not None and (
+            not math.isfinite(self.moe_expert_rank_capacity_factor)
+            or self.moe_expert_rank_capacity_factor <= 0
+        ):
+            raise ValueError("The TE MoE backend requires a positive finite rank capacity factor")
+        if self.moe_dispatch_fwd_dtype == "mxfp8" or self.moe_combine_bwd_dtype == "mxfp8":
+            if not self.fp8 or self.hidden_size % 512:
+                raise ValueError(
+                    "TE MXFP8 communication requires MXFP8 compute and hidden_size%512=0"
+                )
+        options = self.moe_megakernel_backend_config
+        if options is not None:
+            if not isinstance(options, dict) or options.keys() - {"max_tokens_per_rank"}:
+                raise ValueError("TE backend options support only max_tokens_per_rank")
+            if "max_tokens_per_rank" in options:
+                bound = options["max_tokens_per_rank"]
+                if not isinstance(bound, int) or isinstance(bound, bool) or bound <= 0:
+                    raise ValueError("TE max_tokens_per_rank must be a positive integer")
+
     @property
     def batch_invariant_tp_shards(self) -> Optional[int]:
         """Common reduction partition for this model and its batch-invariant peer."""
@@ -2758,6 +2850,7 @@ class TransformerConfig(ModelParallelConfig):
             is_gated_delta_net_variant,
             normalize_experimental_attention_variant,
         )
+        from megatron.core.ssm.gdn_kernel_backend import check_deterministic_gdn_backend
 
         if self.mtp_loss_type not in ("cross_entropy", "e2e_tv"):
             raise ValueError(
@@ -2877,6 +2970,15 @@ class TransformerConfig(ModelParallelConfig):
                 self.experimental_attention_variant
             )
 
+        # Likewise fold the deprecated moe_router_padding_for_fp8 alias into
+        # moe_router_padding_for_quantization before any check below reads it.
+        if self.moe_router_padding_for_fp8:
+            warnings.warn(
+                "--moe-router-padding-for-fp8 is deprecated. "
+                "Use --moe-router-padding-for-quantization instead."
+            )
+            self.moe_router_padding_for_quantization = True
+
         if self.dsa_kernel_backend is None:
             self.dsa_kernel_backend = (
                 "cudnn"
@@ -2885,7 +2987,9 @@ class TransformerConfig(ModelParallelConfig):
                 else "none"
             )
 
-        if self.use_transformer_engine_op_fuser and self.moe_grouped_gemm:
+        if (
+            self.use_transformer_engine_op_fuser or self.moe_megakernel_backend == "te"
+        ) and self.moe_grouped_gemm:
             self.moe_use_grouped_tensor = True
 
         if self.moe_use_grouped_tensor and not self.moe_grouped_gemm:
@@ -3037,15 +3141,8 @@ class TransformerConfig(ModelParallelConfig):
             )
 
         if is_gated_delta_net_variant(self.experimental_attention_variant):
-            if (
-                self.experimental_attention_variant != "kda"
-                and self.deterministic_mode
-                and self.gdn_kernel_backend != "torch"
-            ):
-                raise ValueError(
-                    "deterministic_mode=True requires gdn_kernel_backend='torch' for "
-                    "Gated DeltaNet."
-                )
+            if self.experimental_attention_variant != "kda":
+                check_deterministic_gdn_backend(self)
 
             # gdn2 may also be enabled for GDN layers built via the hybrid layer pattern
             # symbol 'G', where linear_attention_freq is unused; the GPT experimental
@@ -4048,7 +4145,7 @@ class TransformerConfig(ModelParallelConfig):
                 )
 
         if self.moe_dispatch_fwd_dtype != 'bf16' or self.moe_combine_bwd_dtype != 'bf16':
-            if (
+            if self.moe_megakernel_backend != "te" and (
                 self.moe_token_dispatcher_type != "flex"
                 or self.moe_flex_dispatcher_backend != "ncclep"
             ):
@@ -4056,7 +4153,10 @@ class TransformerConfig(ModelParallelConfig):
                     "moe_dispatch_fwd_dtype / moe_combine_bwd_dtype require the 'ncclep' flex "
                     "dispatcher backend."
                 )
-            if not (self.use_transformer_engine_op_fuser and self.moe_grouped_gemm):
+            if not (
+                (self.use_transformer_engine_op_fuser or self.moe_megakernel_backend == "te")
+                and self.moe_grouped_gemm
+            ):
                 raise ValueError(
                     "moe_dispatch_fwd_dtype / moe_combine_bwd_dtype = 'mxfp8' or 'nvfp4' require "
                     "BOTH use_transformer_engine_op_fuser and moe_grouped_gemm: only the fused "
@@ -4256,15 +4356,18 @@ class TransformerConfig(ModelParallelConfig):
             self.moe_router_load_balancing_type = "quantile_balancing"
             self.moe_aux_loss_coeff = self.moe_aux_loss_coeff[0]
 
-        if self.moe_megakernel_backend not in (None, "mok", "cutemok"):
+        if self.moe_megakernel_backend not in (None, "mok", "cutemok", "te"):
             raise ValueError(
-                "moe_megakernel_backend must be None, 'mok' or 'cutemok', got "
+                "moe_megakernel_backend must be None, 'mok', 'cutemok' or 'te', got "
                 f"{self.moe_megakernel_backend!r}"
             )
         if self.moe_megakernel_backend is None and self.moe_megakernel_backend_config:
             raise ValueError(
                 "moe_megakernel_backend_config requires moe_megakernel_backend to be set"
             )
+        if self.moe_megakernel_backend == "te":
+            self._validate_te_fused_moe_op()
+
         if self.moe_megakernel_backend in ("mok", "cutemok"):
             from megatron.core.transformer.moe.megakernel import megakernel_fuses_shared_expert
 
@@ -4364,6 +4467,16 @@ class TransformerConfig(ModelParallelConfig):
             and "quantile_balancing" in self.moe_router_load_balancing_type
         ):
             raise ValueError("quantile_balancing must be the sole moe_router_load_balancing_type.")
+        if self.moe_router_qb_bias_space not in ("score", "logit"):
+            raise ValueError("moe_router_qb_bias_space must be 'score' or 'logit'.")
+        if self.moe_router_qb_bias_space == "logit":
+            if (
+                self.moe_router_load_balancing_type != "quantile_balancing"
+                or self.moe_router_quantile_balancing_estimation_scope != "global_batch"
+            ):
+                raise ValueError("Logit-space QB requires global_batch quantile_balancing.")
+            if not 0.0 < self.moe_router_qb_logit_initial_bound < float("inf"):
+                raise ValueError("moe_router_qb_logit_initial_bound must be positive and finite.")
         if self.moe_router_load_balancing_type == "quantile_balancing":
             aux_coeffs = (
                 self.moe_aux_loss_coeff
@@ -4463,13 +4576,17 @@ class TransformerConfig(ModelParallelConfig):
                 )
 
         if self.moe_expert_rank_capacity_factor is not None:
-            if self.moe_flex_dispatcher_backend not in ("hybridep", "ncclep"):
+            if self.moe_megakernel_backend != "te" and self.moe_flex_dispatcher_backend not in (
+                "hybridep",
+                "ncclep",
+            ):
                 raise ValueError(
                     "moe_expert_rank_capacity_factor requires moe_flex_dispatcher_backend to be "
                     "'hybridep' or 'ncclep'."
                 )
             if (
-                self.moe_flex_dispatcher_backend == "hybridep"
+                self.moe_megakernel_backend != "te"
+                and self.moe_flex_dispatcher_backend == "hybridep"
                 and not self.use_transformer_engine_op_fuser
                 and not self.moe_use_grouped_tensor
             ):
@@ -4855,6 +4972,7 @@ class TransformerConfig(ModelParallelConfig):
                 "attn_proj",
                 "expert_fc1",
                 "fused_group_mlp",
+                "fused_moe_op",
                 "moe_act",
                 "attn_norm",
                 "mlp_norm",
@@ -4867,6 +4985,17 @@ class TransformerConfig(ModelParallelConfig):
                 f'Invalid choices for offload_modules: {invalid_modules}. '
                 f'Allowed modules are: {allowed_modules}'
             )
+            if "fused_moe_op" in self.offload_modules and self.moe_megakernel_backend != "te":
+                raise ValueError("fused_moe_op offloading requires moe_megakernel_backend='te'.")
+            if self.moe_megakernel_backend == "te":
+                expert_offload_modules = {"expert_fc1", "moe_act", "fused_group_mlp"} & set(
+                    self.offload_modules
+                )
+                if expert_offload_modules:
+                    raise ValueError(
+                        "The TE MoE backend requires offload_modules=['fused_moe_op'] "
+                        f"for expert activations instead of {sorted(expert_offload_modules)}."
+                    )
             if "attn_proj" in self.offload_modules and "core_attn" not in self.offload_modules:
                 raise ValueError(
                     "attn_proj cannot be set to offload_modules alone without core_attn "
@@ -4885,9 +5014,12 @@ class TransformerConfig(ModelParallelConfig):
                     "nothing for the gdp_qkv offload group to keep on the host."
                 )
             if self.recompute_granularity == "selective" and "moe" in self.recompute_modules:
-                offload_inside_moe = {"moe_act", "expert_fc1", "fused_group_mlp"} & set(
-                    self.offload_modules
-                )
+                offload_inside_moe = {
+                    "moe_act",
+                    "expert_fc1",
+                    "fused_group_mlp",
+                    "fused_moe_op",
+                } & set(self.offload_modules)
                 assert not offload_inside_moe, (
                     f"Cannot offload {offload_inside_moe} while recomputing the entire MoE layer. "
                     f"'moe' in recompute_modules wraps the full MoE forward in a checkpoint, "
@@ -4941,22 +5073,27 @@ class TransformerConfig(ModelParallelConfig):
             )
 
         if self.moe_paged_stash:
-            assert not self.cpu_offloading, "moe_paged_stash cannot be enabled with cpu_offloading."
-            assert self.moe_expert_rank_capacity_factor is not None, (
-                "moe_paged_stash requires moe_expert_rank_capacity_factor to be set; "
-                "there is no need to use paged stashing without it."
-            )
-            moe_offload_conflict = {"expert_fc1", "moe_act", "fused_group_mlp"} & set(
-                self.offload_modules
-            )
+            if self.cpu_offloading:
+                raise ValueError("moe_paged_stash cannot be enabled with cpu_offloading.")
+            if self.moe_expert_rank_capacity_factor is None:
+                raise ValueError(
+                    "moe_paged_stash requires moe_expert_rank_capacity_factor to be set; "
+                    "there is no need to use paged stashing without it."
+                )
+            moe_offload_conflict = {
+                "expert_fc1",
+                "moe_act",
+                "fused_group_mlp",
+                "fused_moe_op",
+            } & set(self.offload_modules)
             if moe_offload_conflict:
                 raise ValueError(
                     "When moe_paged_stash is enabled, offload_modules must not include "
-                    f"expert_fc1, moe_act, or fused_group_mlp "
+                    f"expert_fc1, moe_act, fused_group_mlp, or fused_moe_op "
                     f"(paged stash covers those activations). "
                     f"Remove: {moe_offload_conflict}"
                 )
-            if not self.use_transformer_engine_op_fuser:
+            if not self.use_transformer_engine_op_fuser and self.moe_megakernel_backend != "te":
                 if not self.moe_use_grouped_tensor:
                     raise ValueError(
                         "moe_paged_stash without use_transformer_engine_op_fuser requires "
@@ -5524,14 +5661,6 @@ class TransformerConfig(ModelParallelConfig):
                     f"but your version is {get_te_version()}."
                 )
 
-        if self.moe_router_padding_for_fp8:
-            # enable moe_router_padding_for_quantization
-            warnings.warn(
-                "--moe-router-padding-for-fp8 is going to be deprecated. "
-                "Use --moe-router-padding-for-quantization instead."
-            )
-            self.moe_router_padding_for_quantization = True
-
         if self.moe_router_padding_for_quantization:
             if self.fp8 is None and self.fp4 is None:
                 raise ValueError(
@@ -5693,6 +5822,71 @@ class TransformerConfig(ModelParallelConfig):
             )
             setattr(self, migration_attr, migration_value)
         self.cuda_graph_modules = normalized_scopes
+
+        uses_mhc_recompute = self.recompute_granularity == "selective" and "mhc" in (
+            self.recompute_modules or []
+        )
+        if self.mhc_recompute_attn_cuda_graph_split:
+            if not self.enable_mhc_connections:
+                raise ValueError(
+                    "mhc_recompute_attn_cuda_graph_split requires enable_mhc_connections=True."
+                )
+            if self.cuda_graph_impl != "transformer_engine":
+                raise ValueError(
+                    "mhc_recompute_attn_cuda_graph_split requires "
+                    "cuda_graph_impl='transformer_engine'."
+                )
+            if self.cuda_graph_modules != [CudaGraphModule.attn]:
+                raise ValueError(
+                    "mhc_recompute_attn_cuda_graph_split requires cuda_graph_modules=['attn']; "
+                    "the mHC MLP sublayers stay eager."
+                )
+            if not uses_mhc_recompute:
+                raise ValueError(
+                    "mhc_recompute_attn_cuda_graph_split requires selective recompute with "
+                    "'mhc' in recompute_modules."
+                )
+            if set(self.recompute_modules) - {"mhc", "mla_up_proj"}:
+                raise ValueError(
+                    "mhc_recompute_attn_cuda_graph_split supports recompute_modules "
+                    f"['mhc'] or ['mhc', 'mla_up_proj']; got {self.recompute_modules}."
+                )
+        if self.enable_mhc_connections and self.cuda_graph_impl in (
+            "transformer_engine",
+            "full_iteration",
+        ):
+            if uses_mhc_recompute and not self.mhc_recompute_attn_cuda_graph_split:
+                raise NotImplementedError(
+                    "mHC CUDA graphs capture the mHC aggregate and bias-dropout-add, which "
+                    "selective mHC recompute must run eagerly. For Transformer Engine graphs, "
+                    "set mhc_recompute_attn_cuda_graph_split=True to capture only the input "
+                    "layernorm and self-attention of each mHC attention sublayer."
+                )
+            if self.fine_grained_activation_offloading or self.cpu_offloading:
+                raise NotImplementedError(
+                    "mHC CUDA graphs do not yet support activation offloading."
+                )
+            if self.overlap_moe_expert_parallel_comm:
+                raise NotImplementedError("mHC CUDA graphs do not yet support EP A2A overlap.")
+            if (
+                self.cuda_graph_impl == "transformer_engine"
+                and self.sequence_packing_scheduler is not None
+                and not self.mhc_recompute_attn_cuda_graph_split
+            ):
+                raise NotImplementedError(
+                    "mHC TE graphs support scheduler-packed THD sequences only with "
+                    "mhc_recompute_attn_cuda_graph_split."
+                )
+            if self.cuda_graph_impl == "transformer_engine" and self.mtp_use_repeated_layer:
+                raise NotImplementedError(
+                    "mHC TE graphs require independent MTP layers; disable mtp_use_repeated_layer."
+                )
+            if self.cuda_graph_impl == "transformer_engine" and self.num_moe_experts:
+                if not self.cuda_graph_modules or CudaGraphModule.moe in self.cuda_graph_modules:
+                    raise NotImplementedError(
+                        "mHC TE graphs support partial MoE capture only. Select attn and/or "
+                        "moe_router (optionally moe_preprocess), not whole-layer or moe capture."
+                    )
         assert all(
             isinstance(scope, CudaGraphModule) for scope in self.cuda_graph_modules
         ), f"cuda_graph_modules must be a list of CudaGraphModule, got {self.cuda_graph_modules}."
@@ -5766,6 +5960,15 @@ class TransformerConfig(ModelParallelConfig):
                 "or dispatch. Use attention-only capture or unchunked MoE execution."
             )
         is_te_chunk_graph = self.cuda_graph_impl == "chunk_wise"
+
+        if self.moe_megakernel_backend == "te" and self.cuda_graph_impl != "none":
+            if {CudaGraphModule.moe_router, CudaGraphModule.moe_preprocess} & set(
+                self.cuda_graph_modules
+            ):
+                raise ValueError(
+                    "The TE MoE backend requires whole-MoE CUDA graph capture; "
+                    "moe_router/moe_preprocess scopes are not supported"
+                )
 
         if self.moe_megakernel_backend in ("mok", "cutemok"):
             if self.cuda_graph_impl in ("local", "transformer_engine"):
@@ -6426,7 +6629,7 @@ class TransformerConfig(ModelParallelConfig):
                             'virtual-expert load balancing supports the moe CUDA graph scope only; '
                             'moe_router and moe_preprocess are not supported.'
                         )
-                    elif (
+                    elif self.moe_megakernel_backend != "te" and (
                         self.moe_expert_capacity_factor is None
                         or not self.moe_pad_expert_input_to_capacity
                     ):
@@ -6438,7 +6641,7 @@ class TransformerConfig(ModelParallelConfig):
                             validate_moe_cuda_graph_support(self)
                         if self.moe_token_dispatcher_type == 'alltoall' and (
                             self.moe_expert_capacity_factor is not None
-                            or self.moe_router_padding_for_fp8
+                            or self.moe_router_padding_for_quantization
                         ):
                             assert CudaGraphModule.moe_preprocess not in self.cuda_graph_modules, (
                                 'moe_preprocess cuda graph is not supported when there are '
@@ -6556,12 +6759,17 @@ class TransformerConfig(ModelParallelConfig):
             if self.fine_grained_activation_offloading:
                 offload_modules = set(self.offload_modules or [])
                 if self.cuda_graph_impl == "local":
-                    local_supported_offload_modules = {"expert_fc1", "moe_act", "fused_group_mlp"}
+                    local_supported_offload_modules = {
+                        "expert_fc1",
+                        "moe_act",
+                        "fused_group_mlp",
+                        "fused_moe_op",
+                    }
                     unsupported_offload_modules = offload_modules - local_supported_offload_modules
                     assert not unsupported_offload_modules, (
                         "fine-grained activation offloading with cuda_graph_impl='local' "
-                        "only supports offload_modules 'expert_fc1', 'moe_act', and "
-                        "'fused_group_mlp'. "
+                        "only supports offload_modules 'expert_fc1', 'moe_act', "
+                        "'fused_group_mlp', and 'fused_moe_op'. "
                         f"Unsupported offload_modules: {sorted(unsupported_offload_modules)}."
                     )
                     assert self.cuda_graph_modules, (
@@ -6571,7 +6779,8 @@ class TransformerConfig(ModelParallelConfig):
                 local_partial_moe_offload = (
                     self.cuda_graph_impl == "local"
                     and bool(offload_modules)
-                    and offload_modules <= {"expert_fc1", "moe_act", "fused_group_mlp"}
+                    and offload_modules
+                    <= {"expert_fc1", "moe_act", "fused_group_mlp", "fused_moe_op"}
                     and CudaGraphModule.moe not in self.cuda_graph_modules
                 )
                 assert (
@@ -6582,7 +6791,7 @@ class TransformerConfig(ModelParallelConfig):
                     "transformer_engine, full_iteration or chunk_wise CUDA graph "
                     "implementation, or the local one with partial MoE offload. Local partial "
                     "CUDA graphs "
-                    "are supported only for expert_fc1, moe_act, or fused_group_mlp "
+                    "are supported only for expert_fc1, moe_act, fused_group_mlp, or fused_moe_op "
                     "offload when the full MoE module is not captured."
                 )
                 assert (
@@ -7180,6 +7389,31 @@ class TransformerConfig(ModelParallelConfig):
                 "Batch invariant mode does not support NVFP4: tensor-global "
                 "activation scaling depends on neighboring batch rows."
             )
+            # The triton backend replaces TE's dense GEMM with a kernel that takes no quantized
+            # operands. Inference-optimized layers run their own GEMMs in inference, and TE
+            # layers check per-module quant_recipe precisions when they resolve them.
+            if (
+                self.transformer_impl == "transformer_engine"
+                and self.batch_invariant_backend == "triton"
+            ):
+                # A global FP8/FP4 recipe quantizes some TE dense GEMM unless the first/last-layer
+                # BF16 policy covers every decoder layer, and no module outside that policy
+                # quantizes: the MTP layers and the MXFP8 LM head take the global context.
+                bf16_layers = (
+                    self.num_layers_at_start_in_bf16 + self.num_layers_at_end_in_bf16
+                    if self.first_last_layers_bf16
+                    else 0
+                )
+                quantizes_te_gemm = bool(self.fp8 or self.fp4) and (
+                    bf16_layers < self.num_layers
+                    or bool(self.mtp_num_layers)
+                    or self.fp8_output_proj
+                )
+                assert not quantizes_te_gemm, (
+                    "batch_invariant_backend='triton' runs TE's dense GEMMs on a BF16 "
+                    "batch-invariant kernel and does not support FP8/FP4; use "
+                    "batch_invariant_backend='te_native'."
+                )
             assert (
                 self.attention_backend == AttnBackend.flash
             ), "Batch invariant mode only supports FlashAttention (--attention-backend flash)"
