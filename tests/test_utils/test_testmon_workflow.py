@@ -200,20 +200,27 @@ def _render(template: str, **context) -> str:
     """Render the GitHub expressions of a workflow string, e.g. a job name.
 
     Args:
-        template: Text with ``${{ expression }}`` parts that use ``&&``, ``||`` and ``format``.
+        template: Text with ``${{ expression }}`` parts, possibly spanning lines, that use
+            ``&&``, ``||``, ``format``, ``fromJSON`` and ``startsWith``.
         **context: The expression contexts, e.g. ``matrix``.
 
     Returns:
         The rendered text.
     """
-    names = {"format": lambda pattern, *values: pattern.format(*values), **context}
+    names = {
+        "format": lambda pattern, *values: pattern.format(*values),
+        "fromJSON": json.loads,
+        "startsWith": lambda text, prefix: isinstance(text, str)
+        and text.lower().startswith(prefix.lower()),
+        **context,
+    }
 
     def evaluate(expression: str) -> str:
         """Evaluate one GitHub expression with Python's boolean operators."""
         expression = expression.replace("&&", " and ").replace("||", " or ")
-        return str(eval(expression, {"__builtins__": {}}, names))
+        return str(eval(f"({expression})", {"__builtins__": {}}, names))
 
-    return re.sub(r"\$\{\{(.*?)\}\}", lambda match: evaluate(match[1]), template)
+    return re.sub(r"\$\{\{(.*?)\}\}", lambda match: evaluate(match[1]), template, flags=re.DOTALL)
 
 
 def _matrix(entry: dict) -> SimpleNamespace:
@@ -1316,7 +1323,6 @@ def configure_environment(
         "PREFLIGHT_IS_MEMBER": "true",
         "IS_MAINTAINER": "true",
         "EPHEMERAL_RUNNER": "nvidia-ci-aws-gpu-x8-ephemeral",
-        "RUN_ATTEMPT": "1",
         "REGISTRY_AWS": "h100.example.test/team",
         "REGISTRY_GCP_H100": "gcp.example.test/team",
     }
@@ -1479,15 +1485,14 @@ def test_merge_queue_label_preserves_ephemeral_runner_boundaries(
     tmp_path: Path, configure_environment: dict[str, str], is_member: str, is_maintainer: str
 ) -> None:
     """Keep untrusted PRs on ephemeral runners despite selecting the queue profile."""
-    runner = "ephe-v2-example-a2"
+    runner = "ephe-v2-example"
     result, outputs = _run_configure(
         tmp_path,
         {
             **configure_environment,
             "PREFLIGHT_IS_MEMBER": is_member,
             "IS_MAINTAINER": is_maintainer,
-            "EPHEMERAL_RUNNER": "ephe-v2-example",
-            "RUN_ATTEMPT": "2",
+            "EPHEMERAL_RUNNER": runner,
             "H100_TRAFFIC_MODE": "gcp",
         },
         ["Run Merge-Queue jobs"],
@@ -1551,12 +1556,11 @@ def test_merge_queue_label_preserves_ephemeral_runner_boundaries(
                 "IS_MAINTAINER": "false",
                 "H100_TRAFFIC_MODE": "gcp",
                 "EPHEMERAL_RUNNER": "ephe-v2-example",
-                "RUN_ATTEMPT": "2",
             },
             None,
             "aws-h100",
-            "ephe-v2-example-a2",
-            "ephe-v2-example-a2",
+            "ephe-v2-example",
+            "ephe-v2-example",
             "h100.example.test/team",
             "false",
             id="external-pr-ephemeral-aws",
@@ -1611,6 +1615,105 @@ def test_h100_runner_traffic_routing(
     assert json.loads(outputs["h100_gpu_runs_on"]) == gpu_runner
     assert outputs["h100_registry"] == registry
     assert outputs["h100_use_gcp"] == use_gcp
+
+
+def _runs_on(workflow: str, job: str) -> str:
+    """Return the ``runs-on`` of a workflow job.
+
+    Args:
+        workflow: Workflow file name under ``.github/workflows``.
+        job: Job id.
+
+    Returns:
+        The job's ``runs-on`` text.
+    """
+    document = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())
+    return document["jobs"][job]["runs-on"]
+
+
+UNTRUSTED_PR = {"PREFLIGHT_IS_MEMBER": "false", "IS_MAINTAINER": "false"}
+
+
+@pytest.mark.parametrize(
+    ("overrides", "attempt", "build_runner", "gpu_runner"),
+    [
+        pytest.param(
+            {**UNTRUSTED_PR, "EPHEMERAL_RUNNER": "ephe-v2-example"},
+            "1",
+            "ephe-v2-example-a1",
+            "ephe-v2-example-a1",
+            id="ephemeral-v2-first-attempt",
+        ),
+        pytest.param(
+            {**UNTRUSTED_PR, "EPHEMERAL_RUNNER": "ephe-v2-example"},
+            "2",
+            "ephe-v2-example-a2",
+            "ephe-v2-example-a2",
+            id="ephemeral-v2-rerun-of-failed-jobs",
+        ),
+        pytest.param(
+            UNTRUSTED_PR,
+            "2",
+            "nvidia-ci-aws-gpu-x8-ephemeral",
+            "nvidia-ci-aws-gpu-x8-ephemeral",
+            id="legacy-ephemeral",
+        ),
+        pytest.param(
+            {},
+            "2",
+            "nvidia-ci-aws-cpu",
+            {"group": "nemo-ci-gpu-x8", "labels": "nvidia-ci-aws-gpu-x8"},
+            id="member-aws",
+        ),
+        pytest.param(
+            {"H100_TRAFFIC_MODE": "gcp"},
+            "2",
+            "nvidia-ci-gcp-cpu-h100",
+            {"group": "nemo-ci-gpu-x8", "labels": "nvidia-ci-gcp-h100-x8"},
+            id="member-gcp",
+        ),
+    ],
+)
+def test_h100_jobs_run_on_the_runners_of_their_own_attempt(
+    tmp_path: Path,
+    configure_environment: dict[str, str],
+    overrides: dict[str, str],
+    attempt: str,
+    build_runner: str,
+    gpu_runner: dict[str, str] | str,
+) -> None:
+    """Ephemeral v2 runners serve only their own run attempt's label.
+
+    Re-running failed jobs reuses configure's outputs from the earlier attempt, so configure
+    emits the label without the attempt and every H100 job appends its own.
+    """
+    environment = {**configure_environment, **overrides}
+    result, outputs = _run_configure(tmp_path, environment, [])
+    assert result.returncode == 0, result.stderr
+    github = SimpleNamespace(run_attempt=attempt)
+    build = _runs_on("_build_ci_container.yml", "build-container")
+    build_inputs = SimpleNamespace(is_maintainer=environment["IS_MAINTAINER"] == "true")
+    build_matrix = SimpleNamespace(cloud=outputs["h100_cloud"], runner=outputs["h100_build_runner"])
+    configure = SimpleNamespace(outputs=SimpleNamespace(**outputs))
+    assert (
+        _render(
+            build.replace("inputs.is-maintainer", "inputs.is_maintainer"),
+            inputs=build_inputs,
+            matrix=build_matrix,
+            github=github,
+        )
+        == build_runner
+    )
+    assert _render(
+        _runs_on("_unit-tests.yml", "run"),
+        inputs=SimpleNamespace(runner=outputs["h100_gpu_runs_on"]),
+        github=github,
+    ) == str(gpu_runner)
+    assert _render(
+        _runs_on("cicd-main.yml", "cicd-integration-tests-latest-h100"),
+        needs=SimpleNamespace(configure=configure),
+        github=github,
+    ) == str(gpu_runner)
 
 
 def test_nemo_cicd_validator_declares_every_needs_reference_directly() -> None:

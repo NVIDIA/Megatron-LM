@@ -1196,17 +1196,22 @@ class TransformerConfig(ModelParallelConfig):
     specified capacity, similar to GShard, Switch-Transformer, and DeepSpeed-MoE. Note that this is
     currently unsupported so should remain False."""
 
-    moe_token_dispatcher_type: Literal['allgather', 'alltoall', 'flex'] = "alltoall"
-    """The type of token dispatcher to use. The default is 'alltoall'.
-    Options are 'allgather','alltoall' and 'flex'."""
+    moe_token_dispatcher_type: Optional[Literal['allgather', 'alltoall', 'flex']] = None
+    """The type of token dispatcher to use. When unset, MoE models use 'flex' (with its default
+    'ncclep' backend) and dense models keep 'alltoall'. Options are 'allgather', 'alltoall' and
+    'flex'."""
 
     moe_enable_deepep: bool = False
     """[Experimental] Enable DeepEP for efficient token dispatching and combine in MoE models."""
 
-    moe_flex_dispatcher_backend: Literal['deepep', 'deepepv2', 'hybridep', 'ncclep'] = "deepep"
-    """[Experimental] The backend to use for flex token dispatcher. The default is "deepep".
-    Options are "deepep", "deepepv2", "hybridep", and "ncclep". Currently only "hybridep"
-    backend supports the MNNVL case. "ncclep" uses NVIDIA NCCL Expert Parallelism via
+    moe_flex_dispatcher_backend: Optional[Literal['deepep', 'deepepv2', 'hybridep', 'ncclep']] = (
+        None
+    )
+    """[Experimental] The backend to use for flex token dispatcher. Options are "deepep",
+    "deepepv2", "hybridep", and "ncclep". When unset, the flex dispatcher uses "ncclep" ("deepep"
+    with the deprecated moe_enable_deepep); other dispatchers leave it unset. "deepep" (DeepEP v1)
+    is deprecated: it still runs but warns, and "ncclep" replaces it. The "hybridep" and "ncclep"
+    backends support the MNNVL case. "ncclep" uses NVIDIA NCCL Expert Parallelism via
     TransformerEngine's transformer_engine.pytorch.ep API."""
 
     moe_virtual_expert_load_balance: bool = False
@@ -1721,17 +1726,20 @@ class TransformerConfig(ModelParallelConfig):
     inference_grouped_gemm_backend: Literal['flashinfer', 'torch', 'vllm'] = "vllm"
     """Specifies the backend to use for grouped GEMM operations during inference.
     Options:
-    - 'flashinfer': Uses FlashInfer cutlass_fused_moe for BF16 and tanh-clamped
-      squared-ReLU MXFP8, and TRT-LLM routed block-scale MoE for unclamped MXFP8.
-      The MXFP8 paths retain canonical expert weights
-      for refit and also store a derived execution copy, increasing
-      expert-weight memory relative to the torch backend.
+    - 'flashinfer': Uses FlashInfer cutlass_fused_moe for BF16 and TRT-LLM routed
+      block-scale MoE by default for MXFP8. See inference_flashinfer_backend.
     - 'torch': Uses torch.nn.functional.grouped_mm (mcore_fused_moe with Triton kernels).
       Supports both BF16 and MXFP8.
     - 'vllm': Uses vLLM's Triton fused MoE kernel for BF16. Avoids physical token
       permutation via indirect addressing. MXFP8 expert layers use MCore's scaled
       grouped-GEMM path, allowing per-layer mixed BF16/MXFP8 policies.
     """
+
+    inference_flashinfer_backend: Literal["trtllm", "cutlass", "auto"] = "trtllm"
+    """FlashInfer kernel for MXFP8 experts. TRT-LLM is the default. For tanh-clamped
+    squared ReLU, CUTLASS computes the same activation and can be faster at high concurrency.
+    For clamped MXFP8, `auto` selects TRT-LLM when the global expert count is divisible by
+    four and greater than the router top-k. Otherwise it selects CUTLASS."""
 
     moe_training_matches_inference: bool = False
     """Run the training MoE forward through generation's FlashInfer routed MXFP8 or
@@ -2714,6 +2722,32 @@ class TransformerConfig(ModelParallelConfig):
         if self.expert_model_parallel_size > 1 and self.num_moe_experts is None:
             raise ValueError("num_moe_experts must be non None to use expert-parallel.")
 
+        if self.moe_token_dispatcher_type is None:
+            # MoE models default to flex, whose backend defaults to 'ncclep' below. Dense models
+            # dispatch no tokens and keep the historical 'alltoall'.
+            self.moe_token_dispatcher_type = "flex" if self.num_moe_experts else "alltoall"
+
+        if self.inference_flashinfer_backend not in ("trtllm", "cutlass", "auto"):
+            raise ValueError(
+                f"Unknown inference_flashinfer_backend: {self.inference_flashinfer_backend}"
+            )
+        if (
+            self.num_moe_experts is not None
+            and self.inference_flashinfer_backend == "cutlass"
+            and not (
+                self.transformer_impl == "inference_optimized"
+                and InferenceGroupedGemmBackend.from_config(self.inference_grouped_gemm_backend)
+                == InferenceGroupedGemmBackend.FLASHINFER
+                and self.fp8
+                and self.fp8_recipe == Fp8Recipe.mxfp8
+                and self.activation_func_tanh_clamp_scale is not None
+            )
+        ):
+            raise ValueError(
+                "inference_flashinfer_backend='cutlass' requires inference-optimized FlashInfer "
+                "MXFP8 experts with tanh-clamped squared ReLU."
+            )
+
         if self.inference_moe_nvfp4_recipe is not None and (
             self.transformer_impl != "inference_optimized" or self.num_moe_experts is None
         ):
@@ -2822,6 +2856,14 @@ class TransformerConfig(ModelParallelConfig):
                 if not math.isfinite(self.activation_func_tanh_clamp_scale):
                     raise ValueError("FlashInfer ClampedRelu2 requires a finite clamp scale.")
                 if mxfp8_enabled:
+                    if self.num_moe_experts % 4 or self.num_moe_experts <= self.moe_router_topk:
+                        if self.inference_flashinfer_backend == "trtllm":
+                            raise ValueError(
+                                "FlashInfer TRT-LLM requires num_moe_experts divisible by 4 and "
+                                "greater than moe_router_topk. Use --inference-flashinfer-backend "
+                                "cutlass for this clamped MXFP8 configuration."
+                            )
+                        self.inference_flashinfer_backend = "cutlass"
                     expert_hidden = (
                         self.moe_latent_size
                         if self.moe_latent_size is not None
@@ -2834,21 +2876,19 @@ class TransformerConfig(ModelParallelConfig):
                     )
                     if expert_hidden % 128 or expert_ffn % 128:
                         raise ValueError(
-                            "FlashInfer CUTLASS MXFP8 requires expert hidden and FFN "
+                            "FlashInfer clamped MXFP8 requires expert hidden and FFN "
                             f"dimensions divisible by 128; got ({expert_hidden}, {expert_ffn})."
                         )
                 if self.add_bias_linear:
-                    raise ValueError(
-                        "FlashInfer CUTLASS ClampedRelu2 requires add_bias_linear=False."
-                    )
+                    raise ValueError("FlashInfer ClampedRelu2 requires add_bias_linear=False.")
                 if self.batch_invariant_mode:
                     raise ValueError(
-                        "FlashInfer CUTLASS ClampedRelu2 does not support batch_invariant_mode."
+                        "FlashInfer ClampedRelu2 does not support batch_invariant_mode."
                     )
                 if self.inference_flashinfer_mxfp8_token_capacity is not None:
                     raise ValueError(
                         "inference_flashinfer_mxfp8_token_capacity is supported only by the "
-                        "unclamped routed backend, not CUTLASS ClampedRelu2."
+                        "unclamped routed backend; bounded ClampedRelu2 is not supported."
                     )
 
             if mxfp8_enabled:
@@ -3068,15 +3108,23 @@ class TransformerConfig(ModelParallelConfig):
         if self.moe_enable_deepep:
             if self.moe_token_dispatcher_type != "flex":
                 raise ValueError("DeepEP backend is only supported with flex token dispatcher.")
-            if self.moe_flex_dispatcher_backend != "deepep":
+            if self.moe_flex_dispatcher_backend not in (None, "deepep"):
                 raise ValueError("Only one backend is supported for flex token dispatcher.")
             self.moe_flex_dispatcher_backend = "deepep"
             warnings.warn(
-                "moe_enable_deepep is deprecated."
+                "moe_enable_deepep is deprecated. "
                 "Please use --moe-flex-dispatcher-backend=deepep instead."
             )
 
         if self.moe_token_dispatcher_type == "flex":
+            if self.moe_flex_dispatcher_backend is None:
+                self.moe_flex_dispatcher_backend = "ncclep"
+            elif self.moe_flex_dispatcher_backend == "deepep":
+                warn_single_rank(
+                    "moe_flex_dispatcher_backend='deepep' (DeepEP v1) is deprecated and will be "
+                    "removed in a future release. Use 'ncclep', the default flex backend, instead.",
+                    FutureWarning,
+                )
             if self.moe_pad_expert_input_to_capacity and (
                 self.moe_enable_deepep or self.moe_flex_dispatcher_backend in ("deepep", "deepepv2")
             ):
