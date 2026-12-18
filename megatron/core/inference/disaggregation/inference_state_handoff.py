@@ -349,8 +349,9 @@ class InferenceStateHandoffMixin:
             )
         if self.context.moe_enable_routing_replay and get_pg_size(self.pg_collection.pp) > 1:
             # Each engine reports the routing it records (a prefill engine through its
-            # payload stager, with handoff=True); a handoff carries none. Routing is recorded per pipeline stage and reported from the
-            # first one, which would hold only that stage's layers.
+            # payload stager, with handoff=True); a handoff carries none. Routing is
+            # recorded per pipeline stage and reported from the first one, which would
+            # hold only that stage's layers.
             raise ValueError(
                 "Disaggregated KV transfer supports MoE routing replay only with "
                 "pipeline_model_parallel_size=1"
@@ -1518,9 +1519,9 @@ class InferenceStateHandoffMixin:
         """Report an imported request's routing from the end of its prompt.
 
         Side: decode engine. The prefill engine ran the prompt forward and reports its
-        routing itself (``payload_stager``, ``handoff=True``); the handoff carries none, so this engine's
-        prompt blocks hold no routing. Its routing starts at the first generated token,
-        which may sit in the middle of the prompt's last block.
+        routing itself (``payload_stager``, ``handoff=True``); the handoff carries none,
+        so this engine's prompt blocks hold no routing. Its routing starts at the first
+        generated token, which may sit in the middle of the prompt's last block.
 
         Args:
             request (DynamicInferenceRequest): The admitted import.
