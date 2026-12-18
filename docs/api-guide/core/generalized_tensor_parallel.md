@@ -178,6 +178,16 @@ NVFP4 GTP_remat keeps each shard as a native `NVFP4Tensor` and all-gathers it as
 - **`--fp4-param-gather` is mandatory.** Without it NVFP4 GTP falls back to a BF16 all-gather that trips TE's scaling-mode assert (`DELAYED` vs `NVFP4`); `validate_args` enforces it and raises early.
 - **Mixed-precision models (per-layer quant config).** A model may assign recipes per layer — e.g. NVFP4 default, MXFP8 for `mixer.out_proj`, BF16 for attention (`linear_qkv`/`linear_proj`) and latent MLPs. NVFP4 params gather natively as above. MXFP8-recipe layers whose params are stored in BF16 are all-gathered in **BF16** and quantized by the layer's **own MXFP8 recipe** inside TE (not the global recipe). BF16-recipe layers gather BF16 unchanged.
 
+#### Whole-matrix expert ownership
+
+![Shared GTP scheduling and transport contract, placement-specific ownership and packing, and orthogonal storage representation](../../images/generalized_tensor_parallel/gtp_placements.png)
+
+`--expert-gtp-storage-placement=whole_matrix` assigns complete EP-local expert matrices to owning EGTP ranks instead of splitting every expert by rows (`row_shard`, default), allowing Muon to update each owned matrix locally with no optimizer-time exchange.
+
+- **Shared lifecycle, placement-specific transport:** Both placements reuse the same GTP prefetch scheduler, completion events, scratch management, and DDP hooks through the `gather` / `reduce_scatter` contract in `gtp_placements.py`; only ownership and collective packing differ.
+- **Storage formats:** Supports **BF16** and **native MXFP8** (`--fp8-recipe mxfp8 --fp8-param-gather`). Initialization redistributes dense weights with one all-to-all (preserving RNG order); owners hold complete matrices and non-owners keep zero-row placeholders excluded from optimizer groups. Both formats share expert-ordered packed AG and RS (MXFP8 also transports block scales and rowwise/columnwise orientations).
+- **Checkpoints & scope:** Distributed checkpoints convert bidirectionally between `row_shard` and `whole_matrix` (model and optimizer state). Current scope: bias-free TE grouped experts, `TP=ETP=PP=CP=1`, eager execution, `num_moe_experts % (EP * EGTP) == 0` (plus 32-aligned dims for MXFP8); no NVFP4, virtual experts, Kitchen, BF16-layer overrides, or layer CPU offload (`EGTP=1` is a no-op).
+
 ### 1.4 Composability with TP / SP / EP / DDP
 
 - **TP** (intra-layer): orthogonal axis — GTP_remat shards `out_features` regardless of TP's parallel mode (column or row). 2D grid naturally formed via `tp_group × gtp_remat_group`.
