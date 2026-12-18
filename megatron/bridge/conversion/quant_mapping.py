@@ -313,6 +313,23 @@ def _has_skipped_qkv_path_segment(path: str) -> bool:
     return any(segment in _SKIPPED_QKV_PATH_SEGMENTS for segment in path.split("."))
 
 
+# MLA's key/value up-projection in Megatron (Megatron-Core's MLA, Kimi K3's attention) and HF names.
+_MLA_KV_UP_MEGATRON = (
+    ".self_attention.linear_kv_up_proj.weight",
+    ".self_attention.kv_b_proj.weight",
+)
+_MLA_KV_UP_HF = ".kv_b_proj.weight"
+
+
+def is_mla_kv_up_mapping(mapping: MegatronParamMapping) -> bool:
+    """Whether ``mapping`` is MLA's key/value up-projection, which owns the K/V-cache state."""
+    return (
+        isinstance(mapping.hf_param, str)
+        and mapping.megatron_param.endswith(_MLA_KV_UP_MEGATRON)
+        and mapping.hf_param.endswith(_MLA_KV_UP_HF)
+    )
+
+
 def _derive_qkv_megatron_parent(megatron_param: str) -> str | None:
     suffix = ".self_attention.linear_qkv.weight"
     if not megatron_param.endswith(suffix):
@@ -335,27 +352,38 @@ def _derive_qkv_hf_parent(hf_params: dict[str, str]) -> str | None:
     return parents[0]
 
 
-def derive_kv_bmm_amax_map(mappings: list[MegatronParamMapping]) -> list[MegatronParamMapping]:
-    """Derive attention BMM quantizer amax mappings from eligible fused-QKV mappings.
+def derive_kv_bmm_amax_map(
+    mappings: list[MegatronParamMapping], *, mla: bool = False
+) -> list[MegatronParamMapping]:
+    """Derive attention BMM quantizer amax mappings from fused-QKV projections.
 
     K comes first and V second; the Q mapping follows, since ModelOpt KV-cache recipes can also
     quantize the query (e.g. the FP8 query cast of FP8 attention).
+
+    With ``mla``, also from MLA's key/value up-projections, for the K/V-cache scales of a quantized
+    checkpoint only: vLLM fake-quantizes MLA's latent cache with its own quantizers (``kv_c`` /
+    ``k_pe``), which no Megatron quantizer corresponds to.
     """
     derived_mappings = []
 
     for mapping in mappings:
-        if not isinstance(mapping, (QKVGMapping, QKVMapping)):
-            continue
-        if mapping.allow_hf_name_mismatch:
-            # Shared/tied-KV bridges may intentionally omit an HF projection.
+        if isinstance(mapping, (QKVGMapping, QKVMapping)):
+            if mapping.allow_hf_name_mismatch:
+                # Shared/tied-KV bridges may intentionally omit an HF projection.
+                continue
+            hf_paths = list(mapping.hf_param.values())
+            megatron_parent = _derive_qkv_megatron_parent(mapping.megatron_param)
+            hf_parent = _derive_qkv_hf_parent(mapping.hf_param)
+        elif mla and is_mla_kv_up_mapping(mapping):
+            hf_paths = [mapping.hf_param]
+            megatron_parent = mapping.megatron_param.rsplit(".", 2)[0] + ".core_attention"
+            hf_parent = mapping.hf_param.removesuffix(_MLA_KV_UP_HF)
+        else:
             continue
         if _has_skipped_qkv_path_segment(mapping.megatron_param):
             continue
-        if any(_has_skipped_qkv_path_segment(path) for path in mapping.hf_param.values()):
+        if any(_has_skipped_qkv_path_segment(path) for path in hf_paths):
             continue
-
-        megatron_parent = _derive_qkv_megatron_parent(mapping.megatron_param)
-        hf_parent = _derive_qkv_hf_parent(mapping.hf_param)
         if megatron_parent is None or hf_parent is None:
             continue
 
