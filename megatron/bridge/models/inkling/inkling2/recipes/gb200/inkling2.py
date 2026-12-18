@@ -12,19 +12,39 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Adapted from NVIDIA-NeMo/Megatron-Bridge, Apache-2.0. Source:
+# Adapted from NVIDIA-NeMo/Megatron-Bridge, Apache-2.0. Sources:
 # https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/b690617f90af2419fcaf372dd31dda4a5712ce90/src/megatron/bridge/recipes/inkling/gb200/inkling2.py
+# (pretraining) and
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c935cf1354b6b5e953b5fddc2d031e6237374be6/src/megatron/bridge/recipes/inkling/gb200/inkling2.py
+# (SFT).
 
-"""Inkling 2 Small GB200 text pretraining using MLM config types and MLM's training loop.
+"""Inkling 2 Small GB200 text pretraining and SFT using MLM config types and MLM's training loop.
 
-The recipe follows the Megatron Bridge recipe of the same name at
+The pretraining recipe follows the Megatron Bridge recipe of the same name at
 b690617f90af2419fcaf372dd31dda4a5712ce90, adapted to native MLM config ownership. No separate
 Bridge package is required. It is a bounded 100-iteration text run on mock data, with the image
-encoder and its projection frozen: text batches never run them. Constructing the recipe reads the
+encoder and its projection frozen: text batches never run them. Constructing a recipe reads the
 Hugging Face config of thinkingmachines/Inkling-2-Small; no weights are downloaded. Training
 loads the release's tokenizer with <|endoftext|> as the end-of-document token, as in Bridge.
 
-Launch with MLM's examples/bridge/recipes/run_recipe.py. On each of the 32 nodes, for example:
+As in Bridge, the pretraining recipe's 3e-5 peak learning rate assumes the run continues the
+released model from its imported checkpoint (checkpoint.pretrained_checkpoint; the recipe leaves
+it unset). The recipe's model takes the tokenizer's vocabulary (200,064 rows), and an imported
+checkpoint has the release's 201,024 rows, so set cfg.model.vocab_size = 201024 to load one.
+Replace cfg.data to train on tokenized data.
+
+The ``*_sft_*`` recipes follow Bridge's Inkling 2 Small text SFT recipes of the same name at
+c935cf1354b6b5e953b5fddc2d031e6237374be6, adapted the same way: full fine-tuning on the first
+10,000 conversations of allenai/tulu-3-sft-mixture, rendered with the checkpoint's chat template
+and packed offline into fixed-width rows of the recipe's sequence length, with the image encoder
+and its projection frozen. Training reads the tokenizer and the dataset from the Hugging Face Hub
+(or their caches) and, as in Bridge, writes the packed rows under work/data/inkling2 in the launch
+directory. These models keep the release's 201,024-row vocabulary: set
+cfg.checkpoint.pretrained_checkpoint to a Megatron checkpoint imported from the release to
+fine-tune it. Without one, training starts from random weights.
+
+Launch with MLM's examples/bridge/recipes/run_recipe.py on the recipe's GPU count, four GPUs per
+node. On each of the 32 nodes of a 128-GPU recipe, for example:
 
     MODULE=megatron.bridge.models.inkling.inkling2.recipes.gb200.inkling2
     python -m torch.distributed.run --nnodes=32 --nproc-per-node=4 --node-rank=<rank> \\
@@ -32,13 +52,7 @@ Launch with MLM's examples/bridge/recipes/run_recipe.py. On each of the 32 nodes
         examples/bridge/recipes/run_recipe.py \\
         --recipe $MODULE:inkling2_small_pretrain_128gpu_gb200_bf16_config
 
-As in Bridge, the 3e-5 peak learning rate assumes the run continues the released model from its
-imported checkpoint (checkpoint.pretrained_checkpoint; the recipe leaves it unset). The recipe's
-model takes the tokenizer's vocabulary (200,064 rows), and an imported checkpoint has the
-release's 201,024 rows, so set cfg.model.vocab_size = 201024 to load one. Replace cfg.data to
-train on tokenized data.
-
-Native configs carry no process environment. Bridge launches this recipe with the variables
+Native configs carry no process environment. Bridge launches these recipes with the variables
 below; export them before launching.
 
     NCCL_GRAPH_REGISTER=0 NCCL_NVLS_ENABLE=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
@@ -49,11 +63,12 @@ below; export them before launching.
 import torch
 
 from megatron.bridge import AutoBridge
-from megatron.bridge.models.common.recipes.common import _pretrain_common
+from megatron.bridge.models.common.recipes.common import _pretrain_common, _sft_common
 from megatron.bridge.models.inkling.inkling2.inkling2_tokenizer import inkling2_tokenizer_metadata
 from megatron.training.config import PretrainConfigContainer
 
 _MODEL_ID = "thinkingmachines/Inkling-2-Small"
+_TULU3_REVISION = "b14afda60f1bbebe55d5d2fa1e4df5042f97f8be"  # pragma: allowlist secret
 
 
 def inkling2_small_pretrain_128gpu_gb200_bf16_config() -> PretrainConfigContainer:
@@ -111,6 +126,8 @@ def inkling2_small_pretrain_128gpu_gb200_bf16_config() -> PretrainConfigContaine
     cfg.data.dataloader.num_workers = 8
     cfg.tokenizer.tokenizer_model = _MODEL_ID
     cfg.tokenizer.metadata_path = inkling2_tokenizer_metadata()
+    # The metadata selects Inkling2MegatronTokenizer, a non-core class that build_tokenizer refuses otherwise.
+    cfg.tokenizer.trust_remote_class = True
     cfg.logger.log_interval = 1
     cfg.logger.log_throughput = True
     cfg.checkpoint.save_interval = 50
@@ -119,4 +136,251 @@ def inkling2_small_pretrain_128gpu_gb200_bf16_config() -> PretrainConfigContaine
     return cfg
 
 
-__all__ = ["inkling2_small_pretrain_128gpu_gb200_bf16_config"]
+def inkling2_small_sft_128gpu_gb200_bf16_config() -> PretrainConfigContainer:
+    """Return the Inkling 2 Small BF16 full SFT recipe for 128 GB200 GPUs (TP4, PP4, EP32).
+
+    A 100-step run on 8K packs of Tulu 3 conversations. Sequence parallelism over TP4 leaves eight
+    data-parallel replicas, one pack each per step (GBS 8). Each pipeline stage holds 12 decoder
+    blocks and one EP32 group of 32 contiguous ranks in one NVL72 domain, which dispatches the
+    experts with HybridEP. As in Bridge, no layer recomputes its activations. The last step saves
+    the model weights, without optimizer or RNG state.
+    """
+    # Optional dataset dependencies are needed only when building an SFT recipe.
+    from megatron.bridge.data.sft_processing import ChatSFTPreprocessingConfig
+    from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
+
+    cfg = _sft_common()
+    cfg.model = AutoBridge.from_hf_pretrained(_MODEL_ID).get_model_config()
+    cfg.model.seq_length = 8192
+    cfg.model.hybrid_layer_pattern = "|".join("*E" * blocks for blocks in (12, 12, 12, 12))
+    cfg.model.freeze_vision_model = True
+    cfg.model.freeze_vision_projection = True
+    transformer = cfg.model.transformer
+    transformer.pipeline_dtype = torch.bfloat16
+    transformer.tensor_model_parallel_size = 4
+    transformer.pipeline_model_parallel_size = 4
+    transformer.expert_model_parallel_size = 32
+    transformer.expert_tensor_parallel_size = 1
+    transformer.sequence_parallel = True
+    # Run the AttnRes mixtures, short convolutions, clips and SiTU activations as compiled, fused
+    # kernels.
+    transformer.inkling2_compile_ops = True
+    transformer.moe_token_dispatcher_type = "flex"
+    transformer.moe_flex_dispatcher_backend = "hybridep"
+    transformer.moe_flex_dispatcher_num_sms = 32
+    transformer.moe_permute_fusion_into_hybridep = True
+    # Packed rows can give EP ranks different token counts; HybridEP needs equal ones, so it pads
+    # to the group maximum.
+    transformer.moe_hybridep_pad_uneven_dispatch_inputs = True
+    cfg.mixed_precision = "bf16_mixed"
+    cfg.train.train_iters = 100
+    cfg.train.global_batch_size = 8
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
+    cfg.validation.eval_interval = 0
+    cfg.validation.eval_iters = 0
+    cfg.optimizer.adam_beta2 = 0.95
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+    cfg.optimizer.use_precision_aware_optimizer = False
+    cfg.optimizer.overlap_param_gather = False
+    cfg.scheduler.lr_warmup_iters = 10
+    cfg.scheduler.lr_decay_iters = 100
+    dataset = cfg.data.dataset
+    dataset.seq_length = 8192
+    dataset.hf_dataset = HFDatasetSourceConfig(
+        dataset_name="tulu3", split="train[:10000]", load_kwargs={"revision": _TULU3_REVISION}
+    )
+    dataset.hf_output_root = "work/data/inkling2/tulu3-10k-8k"
+    dataset.hf_validation_proportion = None
+    dataset.do_validation = False
+    dataset.seed = 1234
+    dataset.preprocessing = ChatSFTPreprocessingConfig()
+    dataset.offline_packing_specs.packed_sequence_size = 8192
+    # Sequence parallelism over TP4 aligns each packed sequence to a multiple of 4.
+    dataset.offline_packing_specs.pad_seq_to_mult = 4
+    dataset.offline_packing_specs.max_single_sequence_length = 8192 - 4
+    cfg.data.dataloader.num_workers = 2
+    cfg.tokenizer.tokenizer_model = _MODEL_ID
+    cfg.tokenizer.metadata_path = inkling2_tokenizer_metadata()
+    # The metadata selects Inkling2MegatronTokenizer, a non-core class that build_tokenizer refuses otherwise.
+    cfg.tokenizer.trust_remote_class = True
+    cfg.logger.log_throughput = True
+    cfg.checkpoint.save_interval = 100
+    cfg.checkpoint.load = None
+    cfg.checkpoint.save_optim = False
+    cfg.checkpoint.save_rng = False
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
+    return cfg
+
+
+def inkling2_small_sft_96gpu_gb200_bf16_config() -> PretrainConfigContainer:
+    """Return the Inkling 2 Small BF16 full SFT recipe for 96 GB200 GPUs (TP4, PP3, EP32).
+
+    Early, unoptimized recipe: it uses full activation recompute on most layers.
+
+    It trains the 128-GPU recipe's data, batch and schedule on three pipeline stages of 16 decoder
+    blocks, each with one EP32 group in one NVL72 domain. As in Bridge, the first 20 of each
+    stage's 32 layers recompute their activations. The last step saves the model weights, without
+    optimizer or RNG state.
+    """
+    # Optional dataset dependencies are needed only when building an SFT recipe.
+    from megatron.bridge.data.sft_processing import ChatSFTPreprocessingConfig
+    from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
+
+    cfg = _sft_common()
+    cfg.model = AutoBridge.from_hf_pretrained(_MODEL_ID).get_model_config()
+    cfg.model.seq_length = 8192
+    cfg.model.hybrid_layer_pattern = "|".join("*E" * blocks for blocks in (16, 16, 16))
+    cfg.model.freeze_vision_model = True
+    cfg.model.freeze_vision_projection = True
+    transformer = cfg.model.transformer
+    transformer.pipeline_dtype = torch.bfloat16
+    transformer.tensor_model_parallel_size = 4
+    transformer.pipeline_model_parallel_size = 3
+    transformer.expert_model_parallel_size = 32
+    transformer.expert_tensor_parallel_size = 1
+    transformer.sequence_parallel = True
+    # Run the AttnRes mixtures, short convolutions, clips and SiTU activations as compiled, fused
+    # kernels.
+    transformer.inkling2_compile_ops = True
+    transformer.recompute_granularity = "full"
+    transformer.recompute_method = "block"
+    transformer.recompute_num_layers = 20
+    transformer.moe_token_dispatcher_type = "flex"
+    transformer.moe_flex_dispatcher_backend = "hybridep"
+    transformer.moe_flex_dispatcher_num_sms = 32
+    transformer.moe_permute_fusion_into_hybridep = True
+    # Packed rows can give EP ranks different token counts; HybridEP needs equal ones, so it pads
+    # to the group maximum.
+    transformer.moe_hybridep_pad_uneven_dispatch_inputs = True
+    cfg.mixed_precision = "bf16_mixed"
+    cfg.train.train_iters = 100
+    cfg.train.global_batch_size = 8
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
+    cfg.validation.eval_interval = 0
+    cfg.validation.eval_iters = 0
+    cfg.optimizer.adam_beta2 = 0.95
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+    cfg.optimizer.use_precision_aware_optimizer = False
+    cfg.optimizer.overlap_param_gather = False
+    cfg.scheduler.lr_warmup_iters = 10
+    cfg.scheduler.lr_decay_iters = 100
+    dataset = cfg.data.dataset
+    dataset.seq_length = 8192
+    dataset.hf_dataset = HFDatasetSourceConfig(
+        dataset_name="tulu3", split="train[:10000]", load_kwargs={"revision": _TULU3_REVISION}
+    )
+    dataset.hf_output_root = "work/data/inkling2/tulu3-10k-8k"
+    dataset.hf_validation_proportion = None
+    dataset.do_validation = False
+    dataset.seed = 1234
+    dataset.preprocessing = ChatSFTPreprocessingConfig()
+    dataset.offline_packing_specs.packed_sequence_size = 8192
+    # Sequence parallelism over TP4 aligns each packed sequence to a multiple of 4.
+    dataset.offline_packing_specs.pad_seq_to_mult = 4
+    dataset.offline_packing_specs.max_single_sequence_length = 8192 - 4
+    cfg.data.dataloader.num_workers = 2
+    cfg.tokenizer.tokenizer_model = _MODEL_ID
+    cfg.tokenizer.metadata_path = inkling2_tokenizer_metadata()
+    # The metadata selects Inkling2MegatronTokenizer, a non-core class that build_tokenizer refuses otherwise.
+    cfg.tokenizer.trust_remote_class = True
+    cfg.logger.log_throughput = True
+    cfg.checkpoint.save_interval = 100
+    cfg.checkpoint.load = None
+    cfg.checkpoint.save_optim = False
+    cfg.checkpoint.save_rng = False
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
+    return cfg
+
+
+def inkling2_small_sft_128gpu_gb200_bf16_long_context_config() -> PretrainConfigContainer:
+    """Return the Inkling 2 Small BF16 32K full SFT recipe for 128 GB200 GPUs (TP4, PP4, CP4, EP32).
+
+    Early, unoptimized recipe: it uses full activation recompute on most layers.
+
+    A 20-step run on 32K packs of Tulu 3 conversations. Context parallelism leaves two
+    data-parallel replicas, so each runs four packs per step (GBS 8) and keeps the four pipeline
+    stages busy. As in Bridge, the first 20 of each stage's 24 layers recompute their activations.
+    """
+    # Optional dataset dependencies are needed only when building an SFT recipe.
+    from megatron.bridge.data.sft_processing import ChatSFTPreprocessingConfig
+    from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
+
+    cfg = _sft_common()
+    cfg.model = AutoBridge.from_hf_pretrained(_MODEL_ID).get_model_config()
+    cfg.model.seq_length = 32768
+    cfg.model.hybrid_layer_pattern = "|".join("*E" * blocks for blocks in (12, 12, 12, 12))
+    cfg.model.freeze_vision_model = True
+    cfg.model.freeze_vision_projection = True
+    transformer = cfg.model.transformer
+    transformer.pipeline_dtype = torch.bfloat16
+    transformer.tensor_model_parallel_size = 4
+    transformer.pipeline_model_parallel_size = 4
+    transformer.context_parallel_size = 4
+    transformer.expert_model_parallel_size = 32
+    transformer.expert_tensor_parallel_size = 1
+    transformer.sequence_parallel = True
+    # Context-parallel SFT weights the loss by token across ranks.
+    transformer.calculate_per_token_loss = True
+    # Run the AttnRes mixtures, short convolutions, clips and SiTU activations as compiled, fused
+    # kernels.
+    transformer.inkling2_compile_ops = True
+    transformer.recompute_granularity = "full"
+    transformer.recompute_method = "block"
+    transformer.recompute_num_layers = 20
+    transformer.moe_token_dispatcher_type = "flex"
+    transformer.moe_flex_dispatcher_backend = "hybridep"
+    transformer.moe_flex_dispatcher_num_sms = 32
+    transformer.moe_permute_fusion_into_hybridep = True
+    # Packed rows can give EP ranks different token counts; HybridEP needs equal ones, so it pads
+    # to the group maximum.
+    transformer.moe_hybridep_pad_uneven_dispatch_inputs = True
+    cfg.mixed_precision = "bf16_mixed"
+    cfg.train.train_iters = 20
+    cfg.train.global_batch_size = 8
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
+    cfg.validation.eval_interval = 0
+    cfg.validation.eval_iters = 0
+    cfg.optimizer.lr = 1e-6
+    cfg.optimizer.adam_beta2 = 0.95
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+    cfg.optimizer.use_precision_aware_optimizer = False
+    cfg.optimizer.overlap_param_gather = False
+    cfg.scheduler.lr_warmup_iters = 2
+    cfg.scheduler.lr_decay_iters = 20
+    cfg.ddp.average_in_collective = False
+    dataset = cfg.data.dataset
+    dataset.seq_length = 32768
+    dataset.hf_dataset = HFDatasetSourceConfig(
+        dataset_name="tulu3", split="train[:10000]", load_kwargs={"revision": _TULU3_REVISION}
+    )
+    dataset.hf_output_root = "work/data/inkling2/tulu3-10k-32k-pad16"
+    dataset.hf_validation_proportion = None
+    dataset.do_validation = False
+    dataset.seed = 1234
+    dataset.preprocessing = ChatSFTPreprocessingConfig()
+    dataset.offline_packing_specs.packed_sequence_size = 32768
+    # CP4 cuts each packed sequence into 8 chunks and sequence parallelism splits each CP rank's
+    # share over TP4, so each sequence is aligned to lcm(2 x 4, 4 x 4) = 16 tokens.
+    dataset.offline_packing_specs.pad_seq_to_mult = 16
+    dataset.offline_packing_specs.max_single_sequence_length = 32768 - 16
+    cfg.data.dataloader.num_workers = 2
+    cfg.tokenizer.tokenizer_model = _MODEL_ID
+    cfg.tokenizer.metadata_path = inkling2_tokenizer_metadata()
+    # The metadata selects Inkling2MegatronTokenizer, a non-core class that build_tokenizer refuses otherwise.
+    cfg.tokenizer.trust_remote_class = True
+    cfg.logger.log_throughput = True
+    cfg.checkpoint.save_interval = None
+    cfg.checkpoint.load = None
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
+    return cfg
+
+
+__all__ = [
+    "inkling2_small_pretrain_128gpu_gb200_bf16_config",
+    "inkling2_small_sft_128gpu_gb200_bf16_config",
+    "inkling2_small_sft_96gpu_gb200_bf16_config",
+    "inkling2_small_sft_128gpu_gb200_bf16_long_context_config",
+]

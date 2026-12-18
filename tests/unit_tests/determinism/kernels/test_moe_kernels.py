@@ -962,6 +962,7 @@ def _moe_config(**overrides):
         moe_aux_loss_coeff=0.01,
         moe_router_dtype="fp32",
         moe_grouped_gemm=True,
+        moe_token_dispatcher_type="alltoall",
         gated_linear_unit=True,
         activation_func=F.silu,
         bias_activation_fusion=True,
@@ -1315,11 +1316,11 @@ class TestMoEModules:
         not (HAVE_TE_ROUTER and moe_utils.fused_topk_with_score_function_supports_topk_indices),
         reason="TE dense fused router output is not available",
     )
-    @pytest.mark.parametrize("backend", ["deepep", "ncclep"])
+    @pytest.mark.parametrize("backend", ["ncclep"])
     @pytest.mark.parametrize("expert_bias", [False, True], ids=["no_bias", "bias"])
     @pytest.mark.single_rank
     def test_topk_router_dense_indices_replays(self, backend, expert_bias):
-        """With TE dense fused output, flex deepep/ncclep routers return dense int64
+        """With TE dense fused output, flex ncclep routers return dense int64
         [tokens, topk] indices next to compact [tokens, topk] probs gathered at the indices, and
         count expert loads from the indices."""
         self._init()
@@ -1357,7 +1358,7 @@ class TestMoEModules:
         ),
         reason="TE fused_topk_with_aux_loss_scores is not available",
     )
-    @pytest.mark.parametrize("backend", ["deepep", "ncclep"])
+    @pytest.mark.parametrize("backend", ["ncclep"])
     @pytest.mark.parametrize("router_dtype", ["fp32", None], ids=["fp32_logits", "bf16_logits"])
     def test_topk_router_fused_aux_scores_replays(self, backend, router_dtype):
         """moe_router_fused_aux_scores: one TE kernel for top-k, aux-loss scores and both
@@ -1598,6 +1599,7 @@ class TestMoEModules:
             moe_router_enable_expert_bias=True,
             moe_router_dtype="fp32",
             moe_grouped_gemm=True,
+            moe_token_dispatcher_type="alltoall",
             activation_func=F.silu if gated else squared_relu,
             gated_linear_unit=gated,
             add_bias_linear=False,
@@ -1644,6 +1646,7 @@ class TestMoEModules:
             moe_router_enable_expert_bias=True,
             moe_router_dtype="fp32",
             moe_grouped_gemm=True,
+            moe_token_dispatcher_type="alltoall",
             activation_func=squared_relu,
             add_bias_linear=False,
             bf16=True,
@@ -1815,6 +1818,7 @@ class TestMoEModules:
             num_attention_heads=4,
             num_moe_experts=4,
             moe_router_topk=2,
+            moe_token_dispatcher_type="alltoall",
             moe_shared_expert_intermediate_size=256,
             activation_func=F.silu,
             gated_linear_unit=True,
@@ -1946,10 +1950,10 @@ class TestMoEModules:
         not hasattr(torch, "float8_e8m0fnu") or torch.cuda.get_device_capability()[0] < 10,
         reason="MXFP8 parameter storage needs Blackwell",
     )
-    @pytest.mark.parametrize("backend", ["vllm", "flashinfer_cutlass", "flashinfer_routed"])
+    @pytest.mark.parametrize("backend", ["vllm", "cutlass", "trtllm"])
     @pytest.mark.single_rank
     def test_mxfp8_expert_weight_build_replays(self, backend):
-        """Canonical, CUTLASS and write-through routed expert stacks build bit-exactly."""
+        """Canonical and write-through routed expert stacks build bit-exactly."""
         from types import SimpleNamespace
 
         from megatron.core.inference.moe import InferenceGroupedGemmBackend
@@ -1960,9 +1964,9 @@ class TestMoEModules:
         from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
         from megatron.core.transformer.moe.experts import InferenceGroupedMLP
 
-        if backend == "flashinfer_cutlass" and not HAVE_FLASHINFER_CUTLASS_MXFP8:
+        if backend == "cutlass" and not HAVE_FLASHINFER_CUTLASS_MXFP8:
             pytest.skip("requires FlashInfer CUTLASS MXFP8")
-        if backend == "flashinfer_routed" and not HAVE_FLASHINFER_ROUTED_MXFP8:
+        if backend == "trtllm" and not HAVE_FLASHINFER_ROUTED_MXFP8:
             pytest.skip("requires FlashInfer routed MXFP8")
 
         class GroupedMLPStub:
@@ -1977,10 +1981,9 @@ class TestMoEModules:
             grouped = GroupedMLPStub()
             grouped.num_local_experts = 2
             grouped.inference_grouped_gemm_backend = InferenceGroupedGemmBackend.from_config(
-                backend.split("_")[0]
+                "vllm" if backend == "vllm" else "flashinfer"
             )
-            # A clamp selects FlashInfer CUTLASS; without one FlashInfer uses the routed kernel.
-            grouped._activation_clamp_scale = None if backend == "flashinfer_routed" else 16.0
+            grouped.config = SimpleNamespace(inference_flashinfer_backend=backend)
             grouped.linear_fc1 = SimpleNamespace()
             grouped.linear_fc2 = SimpleNamespace()
             for linear, offset in ((grouped.linear_fc1, 0), (grouped.linear_fc2, 2)):
@@ -1991,6 +1994,19 @@ class TestMoEModules:
                         MXFP8Tensor.from_bf16(bf16_weights[offset + expert], backend="triton"),
                     )
             InferenceGroupedMLP._build_concatenated_mxfp8_weights(grouped)
+            for linear_name, buf_name in InferenceGroupedMLP._EXPERT_WEIGHT_GROUPS:
+                stack = getattr(grouped, buf_name)
+                for i in range(grouped.num_local_experts):
+                    weight = getattr(getattr(grouped, linear_name), f"weight{i}")
+                    if backend == "trtllm":
+                        assert weight.writeback is not None
+                        assert weight.data.untyped_storage().nbytes() == weight.data.element_size()
+                        assert (
+                            weight.scale.untyped_storage().nbytes() == weight.scale.element_size()
+                        )
+                    else:
+                        assert weight.data.data_ptr() == stack.data[i].data_ptr()
+                        assert weight.scale.data_ptr() == stack.scale[i].data_ptr()
             return (
                 grouped._fc1_weight.data.view(torch.uint8),
                 grouped._fc1_weight.scale.view(torch.uint8),
@@ -2296,6 +2312,7 @@ class TestMoEModules:
                 marks=pytest.mark.single_rank,
             ),
             pytest.param("alltoall", 2, {"moe_permute_fusion": HAVE_TE_PERMUTE}, id="alltoall-ep2"),
+            # DeepEP v1 is deprecated but still runs; keep this replay until its code is removed.
             pytest.param(
                 "flex",
                 2,
