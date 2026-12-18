@@ -24,7 +24,15 @@ except ImportError:
     HAVE_TRITON = False
 
 
-@triton.jit
+# One channel per thread: each program covers BLOCK_C channels with num_warps * 32 threads.
+_NUM_WARPS = 4
+_BLOCK_C = 32 * _NUM_WARPS
+
+
+# seq_len is not specialized: a one-token launch then runs the same code as a multi-token
+# (speculative decode) launch, so both round and contract identically and an S-token launch equals
+# S one-token launches bit for bit.
+@triton.jit(do_not_specialize=["seq_len"])
 def causal_conv1d_update_kernel(
     x_ptr,
     x_b_stride,
@@ -49,12 +57,11 @@ def causal_conv1d_update_kernel(
     out_s_stride,
     out_c_stride,
     conv_state_indices_ptr,
-    batch,
     seq_len,
     dim,
-    state_len,
+    STATE_LEN: tl.constexpr,
     WIDTH: tl.constexpr,
-    BLOCK_DIM: tl.constexpr,
+    BLOCK_C: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     HAS_STATE_INDICES: tl.constexpr,
     HAS_INT_STATE: tl.constexpr,
@@ -62,185 +69,151 @@ def causal_conv1d_update_kernel(
     BATCH_INVARIANT: tl.constexpr,
     USE_PDL: tl.constexpr = False,
 ):
-    """Triton implementation of causal_conv1d_update (kernel)."""
+    """Triton implementation of causal_conv1d_update (kernel).
+
+    Each thread owns one channel. With STATE_LEN == WIDTH (every model's decode state) the
+    window lives in registers for the whole launch: the state is read once and written once
+    however many tokens are processed, and each token's snapshot is written from registers.
+
+    Numerics match one-token-at-a-time decode: a token enters the window rounded to the state
+    dtype (as if it had been stored to and re-read from ``conv_state``), and only the current
+    token's own tap uses the unrounded input.
+    """
     if USE_PDL:
         gdc_wait()
     batch_id = tl.program_id(0)
-    channel_block_id = tl.program_id(1)
+    channels = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = channels < dim
 
-    channel_offsets = channel_block_id * BLOCK_DIM + tl.arange(0, BLOCK_DIM)
-    mask = channel_offsets < dim
-
-    # State batch coordinate mapping
     # int64: slot * conv_state_b_stride can exceed 2^31 elements on large state pools.
     if HAS_STATE_INDICES:
-        state_batch_coord = tl.load(conv_state_indices_ptr + batch_id).to(tl.int64)
+        slot = tl.load(conv_state_indices_ptr + batch_id).to(tl.int64)
     else:
-        state_batch_coord = batch_id.to(tl.int64)
+        slot = batch_id.to(tl.int64)
+    out_ptrs = out_ptr + batch_id.to(tl.int64) * out_b_stride + channels * out_c_stride
 
-    # Base Pointers
-    conv_state_ptrs = (
-        conv_state_ptr
-        + state_batch_coord * conv_state_b_stride
-        + channel_offsets * conv_state_c_stride
-    )
-    weight_ptrs = weight_ptr + channel_offsets * weight_c_stride
-
-    # Skip padding tokens (block-level uniform condition)
-    if state_batch_coord < 0:
+    if slot < 0:
+        # Padding row: zero output, no state access.
         for s in range(seq_len):
-            out_ptrs = (
-                out_ptr
-                + batch_id * out_b_stride
-                + s * out_s_stride
-                + channel_offsets * out_c_stride
-            )
-            tl.store(out_ptrs, 0.0, mask=mask)
+            tl.store(out_ptrs + s * out_s_stride, 0.0, mask=mask)
         return
 
-    # Load Bias
-    if HAS_BIAS:
-        bias_val = tl.load(bias_ptr + channel_offsets * bias_stride, mask=mask).to(tl.float32)
-    else:
-        bias_val = tl.zeros([BLOCK_DIM], dtype=tl.float32)
+    state_dtype = conv_state_ptr.dtype.element_ty
+    state_ptrs = conv_state_ptr + slot * conv_state_b_stride + channels * conv_state_c_stride
+    if HAS_INT_STATE:
+        int_dtype = int_state_ptr.dtype.element_ty
+        int_ptrs = int_state_ptr + slot * int_state_b_stride + channels * int_state_c_stride
+    x_ptrs = x_ptr + batch_id.to(tl.int64) * x_b_stride + channels * x_c_stride
 
-    # Load Weights
+    if HAS_BIAS:
+        bias_val = tl.load(bias_ptr + channels * bias_stride, mask=mask).to(tl.float32)
+    else:
+        bias_val = tl.zeros([BLOCK_C], dtype=tl.float32)
+    weight_ptrs = weight_ptr + channels * weight_c_stride
     if WIDTH == 2:
-        w0 = tl.load(weight_ptrs + 0 * weight_width_stride, mask=mask).to(tl.float32)
+        w0 = tl.load(weight_ptrs, mask=mask).to(tl.float32)
         w1 = tl.load(weight_ptrs + 1 * weight_width_stride, mask=mask).to(tl.float32)
     elif WIDTH == 3:
-        w0 = tl.load(weight_ptrs + 0 * weight_width_stride, mask=mask).to(tl.float32)
+        w0 = tl.load(weight_ptrs, mask=mask).to(tl.float32)
         w1 = tl.load(weight_ptrs + 1 * weight_width_stride, mask=mask).to(tl.float32)
         w2 = tl.load(weight_ptrs + 2 * weight_width_stride, mask=mask).to(tl.float32)
     elif WIDTH == 4:
-        w0 = tl.load(weight_ptrs + 0 * weight_width_stride, mask=mask).to(tl.float32)
+        w0 = tl.load(weight_ptrs, mask=mask).to(tl.float32)
         w1 = tl.load(weight_ptrs + 1 * weight_width_stride, mask=mask).to(tl.float32)
         w2 = tl.load(weight_ptrs + 2 * weight_width_stride, mask=mask).to(tl.float32)
         w3 = tl.load(weight_ptrs + 3 * weight_width_stride, mask=mask).to(tl.float32)
 
-    # Initialize independent x_vals to match unrolled float array
-    x_val_0 = tl.zeros([BLOCK_DIM], dtype=tl.float32)
-    x_val_1 = tl.zeros([BLOCK_DIM], dtype=tl.float32)
-    x_val_2 = tl.zeros([BLOCK_DIM], dtype=tl.float32)
-    x_val_3 = tl.zeros([BLOCK_DIM], dtype=tl.float32)
-
-    # Loop over the sequence dimension (e.g., speculative tokens)
-    for s in range(seq_len):
-        x_ptrs = x_ptr + batch_id * x_b_stride + s * x_s_stride + channel_offsets * x_c_stride
-        out_ptrs = (
-            out_ptr + batch_id * out_b_stride + s * out_s_stride + channel_offsets * out_c_stride
+    # History taps h_k = window position (STATE_LEN - WIDTH + 1 + k) before the token.
+    h0 = tl.load(state_ptrs + (STATE_LEN - WIDTH + 1) * conv_state_l_stride, mask=mask).to(
+        tl.float32
+    )
+    if WIDTH >= 3:
+        h1 = tl.load(state_ptrs + (STATE_LEN - WIDTH + 2) * conv_state_l_stride, mask=mask).to(
+            tl.float32
         )
+    if WIDTH >= 4:
+        h2 = tl.load(state_ptrs + (STATE_LEN - WIDTH + 3) * conv_state_l_stride, mask=mask).to(
+            tl.float32
+        )
+    # Software-pipelined input: token s + 1 is loaded while token s is processed.
+    x_next = tl.load(x_ptrs, mask=mask & (seq_len > 0))
+    # Window position 0 after the last token (STATE_LEN == WIDTH): the tap the last token shifted
+    # out. Only stored when seq_len > 0, so its initial value is never written.
+    first = tl.zeros([BLOCK_C], dtype=tl.float32)
 
-        # Load the last (WIDTH - 1) elements to use them BEFORE they are overwritten
-        # by the shift
-        if WIDTH >= 2:
-            x_val_0 = tl.load(
-                conv_state_ptrs + (state_len - WIDTH + 1) * conv_state_l_stride, mask=mask
-            ).to(tl.float32)
-        if WIDTH >= 3:
-            x_val_1 = tl.load(
-                conv_state_ptrs + (state_len - WIDTH + 2) * conv_state_l_stride, mask=mask
-            ).to(tl.float32)
-        if WIDTH >= 4:
-            x_val_2 = tl.load(
-                conv_state_ptrs + (state_len - WIDTH + 3) * conv_state_l_stride, mask=mask
-            ).to(tl.float32)
+    for s in range(seq_len):
+        x_val = x_next
+        x_next = tl.load(x_ptrs + (s + 1) * x_s_stride, mask=mask & (s + 1 < seq_len))
+        x_f32 = x_val.to(tl.float32)
+        x_state = x_val.to(state_dtype).to(tl.float32)
 
-        # Process the single token for the current sequence step
-        x_val = tl.load(x_ptrs, mask=mask)
-
-        # Shift the linear state buffer left by 1. When state_len == WIDTH (the
-        # common case: conv_state dim == conv kernel width) the shifted values
-        # are already resident in the x_val_* registers from the loads above, so
-        # we can write them back without a second HBM read per position. For
-        # state_len > WIDTH the leading positions are untouched by compute; fall
-        # through to the explicit load+store shift.
-        if state_len == WIDTH:
-            out_dtype = conv_state_ptrs.dtype.element_ty
-            if WIDTH >= 2:
+        if STATE_LEN == WIDTH:
+            if HAS_INT_STATE:
+                # Snapshot = window after this token: the taps, then the raw input.
+                snap_ptrs = int_ptrs + s * int_state_s_stride
+                tl.store(snap_ptrs, h0.to(int_dtype), mask=mask)
+                if WIDTH >= 3:
+                    tl.store(snap_ptrs + 1 * int_state_l_stride, h1.to(int_dtype), mask=mask)
+                if WIDTH >= 4:
+                    tl.store(snap_ptrs + 2 * int_state_l_stride, h2.to(int_dtype), mask=mask)
                 tl.store(
-                    conv_state_ptrs + 0 * conv_state_l_stride, x_val_0.to(out_dtype), mask=mask
-                )
-            if WIDTH >= 3:
-                tl.store(
-                    conv_state_ptrs + 1 * conv_state_l_stride, x_val_1.to(out_dtype), mask=mask
-                )
-            if WIDTH >= 4:
-                tl.store(
-                    conv_state_ptrs + 2 * conv_state_l_stride, x_val_2.to(out_dtype), mask=mask
+                    snap_ptrs + (WIDTH - 1) * int_state_l_stride, x_val.to(int_dtype), mask=mask
                 )
         else:
-            i = 0
-            while i < state_len - 1:
-                val = tl.load(conv_state_ptrs + (i + 1) * conv_state_l_stride, mask=mask)
-                tl.store(conv_state_ptrs + i * conv_state_l_stride, val, mask=mask)
-                i += 1
-
-        # Store the new token at the end of the linear state buffer
-        tl.store(conv_state_ptrs + (state_len - 1) * conv_state_l_stride, x_val, mask=mask)
-
-        # Write out to the intermediate state buffer if requested. Reuse the
-        # register values from the shift above (and x_val for the new tail
-        # position) when state_len == WIDTH, instead of re-reading from HBM.
-        if HAS_INT_STATE:
-            if state_len == WIDTH:
-                int_base = (
-                    int_state_ptr
-                    + state_batch_coord * int_state_b_stride
-                    + s * int_state_s_stride
-                    + channel_offsets * int_state_c_stride
-                )
-                out_dtype = int_base.dtype.element_ty
-                if WIDTH >= 2:
-                    tl.store(int_base + 0 * int_state_l_stride, x_val_0.to(out_dtype), mask=mask)
-                if WIDTH >= 3:
-                    tl.store(int_base + 1 * int_state_l_stride, x_val_1.to(out_dtype), mask=mask)
-                if WIDTH >= 4:
-                    tl.store(int_base + 2 * int_state_l_stride, x_val_2.to(out_dtype), mask=mask)
-                tl.store(int_base + (state_len - 1) * int_state_l_stride, x_val, mask=mask)
-            else:
-                i = 0
-                while i < state_len:
-                    val = tl.load(conv_state_ptrs + i * conv_state_l_stride, mask=mask)
-                    int_ptr = (
-                        int_state_ptr
-                        + state_batch_coord * int_state_b_stride
-                        + s * int_state_s_stride
-                        + channel_offsets * int_state_c_stride
-                        + i * int_state_l_stride
+            # Longer (or shorter) state than the conv window: shift the state in memory.
+            for i in range(STATE_LEN - 1):
+                val = tl.load(state_ptrs + (i + 1) * conv_state_l_stride, mask=mask)
+                tl.store(state_ptrs + i * conv_state_l_stride, val, mask=mask)
+            tl.store(state_ptrs + (STATE_LEN - 1) * conv_state_l_stride, x_val, mask=mask)
+            if HAS_INT_STATE:
+                for i in range(STATE_LEN):
+                    val = tl.load(state_ptrs + i * conv_state_l_stride, mask=mask)
+                    tl.store(
+                        int_ptrs + s * int_state_s_stride + i * int_state_l_stride, val, mask=mask
                     )
-                    tl.store(int_ptr, val, mask=mask)
-                    i += 1
 
-        # Advance registers for calculation
-        x_val_f32 = x_val.to(tl.float32)
-        if WIDTH == 2:
-            x_val_1 = x_val_f32
-        elif WIDTH == 3:
-            x_val_2 = x_val_f32
-        elif WIDTH == 4:
-            x_val_3 = x_val_f32
-
-        # Compute output
         out_val = bias_val
         if WIDTH == 2:
-            out_val += w0 * x_val_0 + w1 * x_val_1
+            out_val += w0 * h0 + w1 * x_f32
         elif WIDTH == 3:
-            out_val += w0 * x_val_0 + w1 * x_val_1 + w2 * x_val_2
+            out_val += w0 * h0 + w1 * h1 + w2 * x_f32
         elif WIDTH == 4:
             if BATCH_INVARIANT:
                 # Match training and varlen prefill: include bias before the taps.
-                out_val += w0 * x_val_0
-                out_val += w1 * x_val_1
-                out_val += w2 * x_val_2
-                out_val += w3 * x_val_3
+                out_val += w0 * h0
+                out_val += w1 * h1
+                out_val += w2 * h2
+                out_val += w3 * x_f32
             else:
-                out_val += w0 * x_val_0 + w1 * x_val_1 + w2 * x_val_2 + w3 * x_val_3
-
+                out_val += w0 * h0 + w1 * h1 + w2 * h2 + w3 * x_f32
         if SILU_ACTIVATION:
             out_val = out_val * tl.sigmoid(out_val)
+        tl.store(out_ptrs + s * out_s_stride, out_val.to(out_ptr.dtype.element_ty), mask=mask)
 
-        tl.store(out_ptrs, out_val.to(out_ptrs.dtype.element_ty), mask=mask)
+        # The next token sees this one as stored in the state dtype.
+        first = h0
+        if WIDTH == 2:
+            h0 = x_state
+        elif WIDTH == 3:
+            h0 = h1
+            h1 = x_state
+        elif WIDTH == 4:
+            h0 = h1
+            h1 = h2
+            h2 = x_state
+
+    if STATE_LEN == WIDTH:
+        if seq_len > 0:
+            tl.store(state_ptrs, first.to(state_dtype), mask=mask)
+            if WIDTH == 2:
+                tl.store(state_ptrs + 1 * conv_state_l_stride, h0.to(state_dtype), mask=mask)
+            elif WIDTH == 3:
+                tl.store(state_ptrs + 1 * conv_state_l_stride, h0.to(state_dtype), mask=mask)
+                tl.store(state_ptrs + 2 * conv_state_l_stride, h1.to(state_dtype), mask=mask)
+            elif WIDTH == 4:
+                tl.store(state_ptrs + 1 * conv_state_l_stride, h0.to(state_dtype), mask=mask)
+                tl.store(state_ptrs + 2 * conv_state_l_stride, h1.to(state_dtype), mask=mask)
+                tl.store(state_ptrs + 3 * conv_state_l_stride, h2.to(state_dtype), mask=mask)
 
 
 def causal_conv1d_update(
@@ -299,8 +272,7 @@ def causal_conv1d_update(
         int_state_c_stride = 0
         int_state_l_stride = 0
 
-    BLOCK_DIM = 64
-    grid = (batch, triton.cdiv(dim, BLOCK_DIM))
+    grid = (batch, triton.cdiv(dim, _BLOCK_C))
 
     causal_conv1d_update_kernel[grid](
         x,
@@ -326,17 +298,17 @@ def causal_conv1d_update(
         out.stride(1),
         out.stride(2),
         conv_state_indices,
-        batch,
         seq_len,
         dim,
-        state_len,
+        STATE_LEN=state_len,
         WIDTH=width,
-        BLOCK_DIM=BLOCK_DIM,
+        BLOCK_C=_BLOCK_C,
         HAS_BIAS=has_bias,
         HAS_STATE_INDICES=has_state_indices,
         HAS_INT_STATE=has_int_state,
         SILU_ACTIVATION=silu_activation == "silu",
         BATCH_INVARIANT=batch_invariant,
+        num_warps=_NUM_WARPS,
         **pdl_kwargs(),
     )
 
