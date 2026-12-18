@@ -2237,8 +2237,12 @@ class TransformerConfig(ModelParallelConfig):
         prefix = "expert_gtp_storage_placement='whole_matrix' requires "
         if not self.moe_grouped_gemm or self.transformer_impl != "transformer_engine":
             raise ValueError(prefix + "Transformer Engine grouped experts.")
-        if self.moe_single_grouped_weight or self.add_bias_linear:
-            raise ValueError(prefix + "separate, bias-free expert matrices.")
+        if self.add_bias_linear or self.moe_single_grouped_bias:
+            raise ValueError(prefix + "bias-free expert matrices.")
+        if self.moe_single_grouped_weight and self.use_transformer_engine_op_fuser:
+            raise ValueError(
+                prefix + "use_transformer_engine_op_fuser=False when moe_single_grouped_weight=True."
+            )
         if self.moe_virtual_expert_load_balance:
             raise ValueError(prefix + "no virtual experts.")
         if self.tensor_model_parallel_size != 1 or self.expert_tensor_parallel_size != 1:
@@ -3091,10 +3095,13 @@ class TransformerConfig(ModelParallelConfig):
                     f"transformer-engine>=2.14.0, but your version is {get_te_version()}."
                 )
         if self.moe_single_grouped_weight:
-            if self.expert_gtp_weight_remat_size > 1:
+            if (
+                self.expert_gtp_weight_remat_size > 1
+                and self.expert_gtp_storage_placement != "whole_matrix"
+            ):
                 raise ValueError(
-                    "GTP weight sharding requires moe_single_grouped_weight=False; "
-                    "use discrete per-expert weights with grouped GEMM."
+                    "GTP weight sharding with moe_single_grouped_weight=True requires "
+                    "expert_gtp_storage_placement='whole_matrix'."
                 )
             # Single grouped weights are supported for high-precision primary weights
             # (BF16/FP16), MXFP8 primary weights, and NVFP4 primary weights.
