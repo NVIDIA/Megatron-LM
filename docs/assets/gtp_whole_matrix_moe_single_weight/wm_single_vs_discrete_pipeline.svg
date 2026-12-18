@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="560" viewBox="0 0 1400 560" role="img" aria-labelledby="title desc">
+<title id="title">End-to-End Architecture Comparison: row_shard+single vs discrete whole_matrix vs whole_matrix+single</title>
+<desc id="desc">Three-way architectural comparison showing why whole_matrix + moe_single_grouped_weight combines the best properties of both approaches.</desc>
+<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L8 4L0 8Z" fill="#526878"/></marker><marker id="arrow-red" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L8 4L0 8Z" fill="#b04432"/></marker><marker id="arrow-green" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L8 4L0 8Z" fill="#16734d"/></marker></defs>
+<rect width="1400" height="560" fill="#ffffff"/>
+<g font-family="DejaVu Sans, Arial, sans-serif" fill="#183044">
+<text x="700" y="40" font-size="22" fill="#183044" font-weight="700" text-anchor="middle">Why whole_matrix + moe_single_grouped_weight Wins Over Both Prior Approaches</text>
+<text x="700" y="66" font-size="14" fill="#526878" font-weight="400" text-anchor="middle">End-to-end comparison of parameter storage, collective data movement, MXFP8 support, and optimizer readiness</text>
+<rect x="40" y="90" width="420" height="440" rx="14" fill="#f7f9fb" stroke="#e4a499" stroke-width="1.6"/>
+<rect x="40" y="90" width="420" height="48" rx="14" fill="#fdf0ed" stroke="#e4a499" stroke-width="1.5"/>
+<text x="250" y="121" font-size="16" fill="#b04432" font-weight="700" text-anchor="middle">1. row_shard + single (#9776)</text>
+<rect x="56" y="160" width="388" height="38" rx="7" fill="#ffffff" stroke="#e4eaef" stroke-width="1"/>
+<text x="68" y="184" font-size="12" fill="#526878" font-weight="700" text-anchor="start">Params / proj:</text>
+<text x="178" y="184" font-size="12" fill="#526878" font-weight="400" text-anchor="start">1 tensor [E, M/G, N]</text>
+<rect x="56" y="204" width="388" height="38" rx="7" fill="#ffffff" stroke="#e4eaef" stroke-width="1"/>
+<text x="68" y="228" font-size="12" fill="#526878" font-weight="700" text-anchor="start">AG Path:</text>
+<text x="178" y="228" font-size="12" fill="#b04432" font-weight="700" text-anchor="start">AG -&gt; permute copy -&gt; GEMM</text>
+<rect x="56" y="248" width="388" height="38" rx="7" fill="#ffffff" stroke="#e4eaef" stroke-width="1"/>
+<text x="68" y="272" font-size="12" fill="#526878" font-weight="700" text-anchor="start">RS Path:</text>
+<text x="178" y="272" font-size="12" fill="#b04432" font-weight="700" text-anchor="start">GEMM -&gt; permute copy -&gt; RS</text>
+<rect x="56" y="292" width="388" height="38" rx="7" fill="#ffffff" stroke="#e4eaef" stroke-width="1"/>
+<text x="68" y="316" font-size="12" fill="#526878" font-weight="700" text-anchor="start">Native MXFP8:</text>
+<text x="178" y="316" font-size="12" fill="#b04432" font-weight="700" text-anchor="start">Not supported (scale split)</text>
+<rect x="56" y="336" width="388" height="38" rx="7" fill="#ffffff" stroke="#e4eaef" stroke-width="1"/>
+<text x="68" y="360" font-size="12" fill="#526878" font-weight="700" text-anchor="start">FP32-Accum RS:</text>
+<text x="178" y="360" font-size="12" fill="#b04432" font-weight="700" text-anchor="start">Not supported</text>
+<rect x="56" y="380" width="388" height="38" rx="7" fill="#ffffff" stroke="#e4eaef" stroke-width="1"/>
+<text x="68" y="404" font-size="12" fill="#526878" font-weight="700" text-anchor="start">Comm-free Muon:</text>
+<text x="178" y="404" font-size="12" fill="#b04432" font-weight="700" text-anchor="start">No (matrices split across G)</text>
+<rect x="56" y="424" width="388" height="38" rx="7" fill="#ffffff" stroke="#e4eaef" stroke-width="1"/>
+<text x="68" y="448" font-size="12" fill="#526878" font-weight="700" text-anchor="start">Checkpoint:</text>
+<text x="178" y="448" font-size="12" fill="#946013" font-weight="700" text-anchor="start">Custom single-tensor layout</text>
+<rect x="56" y="474" width="388" height="42" rx="8" fill="#fdf0ed" stroke="#e4a499" stroke-width="1.2"/>
+<text x="250" y="500" font-size="12" fill="#b04432" font-weight="700" text-anchor="middle">Verdict: Extra AG/RS shuffle overhead; hard to extend to MXFP8.</text>
+<rect x="490" y="90" width="420" height="440" rx="14" fill="#f7f9fb" stroke="#e8c882" stroke-width="1.6"/>
+<rect x="490" y="90" width="420" height="48" rx="14" fill="#fef7e8" stroke="#e8c882" stroke-width="1.5"/>
+<text x="700" y="121" font-size="16" fill="#946013" font-weight="700" text-anchor="middle">2. Discrete whole_matrix (#9904)</text>
+<rect x="506" y="160" width="388" height="38" rx="7" fill="#ffffff" stroke="#e4eaef" stroke-width="1"/>
+<text x="518" y="184" font-size="12" fill="#526878" font-weight="700" text-anchor="start">Params / proj:</text>
+<text x="628" y="184" font-size="12" fill="#946013" font-weight="700" text-anchor="start">E params (K owners + E-K empty)</text>
+<rect x="506" y="204" width="388" height="38" rx="7" fill="#ffffff" stroke="#e4eaef" stroke-width="1"/>
+<text x="518" y="228" font-size="12" fill="#526878" font-weight="700" text-anchor="start">AG Path:</text>
+<text x="628" y="228" font-size="12" fill="#946013" font-weight="700" text-anchor="start">cat(K) -&gt; AG -&gt; foreach_copy(E)</text>
+<rect x="506" y="248" width="388" height="38" rx="7" fill="#ffffff" stroke="#e4eaef" stroke-width="1"/>
+<text x="518" y="272" font-size="12" fill="#526878" font-weight="700" text-anchor="start">RS Path:</text>
+<text x="628" y="272" font-size="12" fill="#946013" font-weight="700" text-anchor="start">stack(E) -&gt; RS -&gt; foreach_copy(K)</text>
+<rect x="506" y="292" width="388" height="38" rx="7" fill="#ffffff" stroke="#e4eaef" stroke-width="1"/>
+<text x="518" y="316" font-size="12" fill="#526878" font-weight="700" text-anchor="start">Native MXFP8:</text>
+<text x="628" y="316" font-size="12" fill="#16734d" font-weight="700" text-anchor="start">Supported (per-expert MXFP8)</text>
+<rect x="506" y="336" width="388" height="38" rx="7" fill="#ffffff" stroke="#e4eaef" stroke-width="1"/>
+<text x="518" y="360" font-size="12" fill="#526878" font-weight="700" text-anchor="start">FP32-Accum RS:</text>
+<text x="628" y="360" font-size="12" fill="#16734d" font-weight="700" text-anchor="start">Supported (via stack + A2A)</text>
+<rect x="506" y="380" width="388" height="38" rx="7" fill="#ffffff" stroke="#e4eaef" stroke-width="1"/>
+<text x="518" y="404" font-size="12" fill="#526878" font-weight="700" text-anchor="start">Comm-free Muon:</text>
+<text x="628" y="404" font-size="12" fill="#16734d" font-weight="700" text-anchor="start">Supported (local per-expert NS)</text>
+<rect x="506" y="424" width="388" height="38" rx="7" fill="#ffffff" stroke="#e4eaef" stroke-width="1"/>
+<text x="518" y="448" font-size="12" fill="#526878" font-weight="700" text-anchor="start">Checkpoint:</text>
+<text x="628" y="448" font-size="12" fill="#16734d" font-weight="700" text-anchor="start">Canonical per-expert weight{e}</text>
+<rect x="506" y="474" width="388" height="42" rx="8" fill="#fef7e8" stroke="#e8c882" stroke-width="1.2"/>
+<text x="700" y="500" font-size="12" fill="#946013" font-weight="700" text-anchor="middle">Verdict: Clean MXFP8 &amp; Muon, but E objects + cat/stack/copy overhead.</text>
+<rect x="940" y="90" width="420" height="440" rx="14" fill="#f7f9fb" stroke="#89cca9" stroke-width="2.2"/>
+<rect x="940" y="90" width="420" height="48" rx="14" fill="#e9f6ef" stroke="#89cca9" stroke-width="1.5"/>
+<text x="1150" y="121" font-size="16" fill="#16734d" font-weight="700" text-anchor="middle">3. whole_matrix + single (This Work)</text>
+<rect x="956" y="160" width="388" height="38" rx="7" fill="#ffffff" stroke="#e4eaef" stroke-width="1"/>
+<text x="968" y="184" font-size="12" fill="#526878" font-weight="700" text-anchor="start">Params / proj:</text>
+<text x="1078" y="184" font-size="12" fill="#16734d" font-weight="700" text-anchor="start">1 GroupedTensor [K, M, N]</text>
+<rect x="956" y="204" width="388" height="38" rx="7" fill="#ffffff" stroke="#e4eaef" stroke-width="1"/>
+<text x="968" y="228" font-size="12" fill="#526878" font-weight="700" text-anchor="start">AG Path:</text>
+<text x="1078" y="228" font-size="12" fill="#16734d" font-weight="700" text-anchor="start">Direct AG into GroupedTensor (0 copy)</text>
+<rect x="956" y="248" width="388" height="38" rx="7" fill="#ffffff" stroke="#e4eaef" stroke-width="1"/>
+<text x="968" y="272" font-size="12" fill="#526878" font-weight="700" text-anchor="start">RS Path:</text>
+<text x="1078" y="272" font-size="12" fill="#16734d" font-weight="700" text-anchor="start">Direct RS from [E,M,N] wgrad (0 copy)</text>
+<rect x="956" y="292" width="388" height="38" rx="7" fill="#ffffff" stroke="#e4eaef" stroke-width="1"/>
+<text x="968" y="316" font-size="12" fill="#526878" font-weight="700" text-anchor="start">Native MXFP8:</text>
+<text x="1078" y="316" font-size="12" fill="#16734d" font-weight="700" text-anchor="start">Supported (contiguous data + scales)</text>
+<rect x="956" y="336" width="388" height="38" rx="7" fill="#ffffff" stroke="#e4eaef" stroke-width="1"/>
+<text x="968" y="360" font-size="12" fill="#526878" font-weight="700" text-anchor="start">FP32-Accum RS:</text>
+<text x="1078" y="360" font-size="12" fill="#16734d" font-weight="700" text-anchor="start">Supported (direct, 0 stack)</text>
+<rect x="956" y="380" width="388" height="38" rx="7" fill="#ffffff" stroke="#e4eaef" stroke-width="1"/>
+<text x="968" y="404" font-size="12" fill="#526878" font-weight="700" text-anchor="start">Comm-free Muon:</text>
+<text x="1078" y="404" font-size="12" fill="#16734d" font-weight="700" text-anchor="start">Layout-ready (future batched NS)</text>
+<rect x="956" y="424" width="388" height="38" rx="7" fill="#ffffff" stroke="#e4eaef" stroke-width="1"/>
+<text x="968" y="448" font-size="12" fill="#526878" font-weight="700" text-anchor="start">Checkpoint:</text>
+<text x="1078" y="448" font-size="12" fill="#16734d" font-weight="700" text-anchor="start">Canonical weight{e} (Factory)</text>
+<rect x="956" y="474" width="388" height="42" rx="8" fill="#e9f6ef" stroke="#89cca9" stroke-width="1.2"/>
+<text x="1150" y="500" font-size="12" fill="#16734d" font-weight="700" text-anchor="middle">Verdict: Best of both — 1 param, 0 shuffles, native MXFP8 + AdamW.</text>
+</g></svg>

@@ -33,6 +33,7 @@ from megatron.core.optimizer.layer_sharded_a2a import (
     route_to_ns_home,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.gtp_whole_matrix import is_whole_matrix
 from megatron.core.utils import (
     get_emerging_optimizers_version,
     get_pg_rank,
@@ -211,7 +212,8 @@ class ParamShardSpec:
                 silently corrupt the update.
         """
         tp_dim = tp_partition_dim(p) if tp_size > 1 else None
-        gtp_tagged = bool(is_gtp_param(p))
+        # A whole-matrix GTP param stores its complete matrix: no exchange is needed.
+        gtp_tagged = bool(is_gtp_param(p)) and not is_whole_matrix(p)
         if gtp_remat_size > 1 and tp_dim is not None and not gtp_tagged:
             raise ValueError(
                 f"LayerShardedMuon: param of shape {tuple(p.shape)} is TP-sharded "

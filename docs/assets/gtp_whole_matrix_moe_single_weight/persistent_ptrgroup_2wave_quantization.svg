@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="620" viewBox="0 0 1280 620" fill="#183044">
+<style>text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }.t { font-size: 17px; font-weight: 700; }.s { font-size: 12px; fill: #526878; }.p { font-size: 13px; font-weight: 700; }.r { font-size: 11px; font-weight: 600; }.m { font-size: 10.5px; fill: #526878; }.b { font-size: 11px; font-weight: 700; }.w { font-size: 10.5px; font-weight: 700; fill: #ffffff; }</style>
+<rect x="0" y="0" width="1280" height="620" fill="#ffffff"/>
+<text x="24" y="28" class="t">Persistent-Kernel 2-Wave Quantization on 152-SM GB300 (SM103) Under Concurrent NCCL Overlap</text>
+<text x="24" y="47" class="s">Why cuBLASLt ptrGroup is faster than discrete _bz in isolation (1.365 ms vs 1.44 ms), yet 1.81× slower (2.476 ms) when overlapping with 9–18 SM NCCL AG/RS at 256 GPUs.</text>
+<rect x="24" y="64" width="12" height="12" rx="2" fill="#2563eb"/>
+<text x="41" y="74" class="r">Concurrent NCCL AG / RS / SendRecv (9–18 SMs)</text>
+<rect x="344.5" y="64" width="12" height="12" rx="2" fill="#d97706"/>
+<text x="361.5" y="74" class="r">Discrete 8× _bz CTAs (non-persistent, grid=3,280)</text>
+<rect x="690.2" y="64" width="12" height="12" rx="2" fill="#15803d"/>
+<text x="707.2" y="74" class="r">ptrGroup Wave 1 persistent CTAs</text>
+<rect x="922.5" y="64" width="12" height="12" rx="2" fill="#dc2626"/>
+<text x="939.5" y="74" class="r">ptrGroup Wave 2 overflow CTAs (serialized!)</text>
+<rect x="1230.4" y="64" width="12" height="12" rx="2" fill="#f1f5f9" stroke="#cfd9e0"/>
+<text x="1247.4" y="74" class="r">Idle SMs waiting on Wave 2 tail</text>
+<rect x="24" y="92" width="1232" height="152" rx="8" fill="#fafcfe" stroke="#cfd9e0"/>
+<text x="38" y="113" class="p">A. Discrete 8× cublasLtMatmul (_bz, grid=3,280 non-persistent CTAs, 4 streams)</text>
+<text x="1242" y="113" text-anchor="end" class="b" fill="#d97706">1.44–1.50 ms  (smooth scaling, no 2-wave cliff)</text>
+<rect x="106" y="124" width="870" height="96" fill="#f1f5f9" stroke="#cfd9e0"/>
+<line x1="106" y1="220.0" x2="976" y2="220.0" stroke="#e6ecf0" stroke-dasharray="2 2"/>
+<text x="100" y="223.5" text-anchor="end" class="m">0 SMs</text>
+<line x1="106" y1="172.0" x2="976" y2="172.0" stroke="#e6ecf0" stroke-dasharray="2 2"/>
+<text x="100" y="175.5" text-anchor="end" class="m">76 SMs</text>
+<line x1="106" y1="139.2" x2="976" y2="139.2" stroke="#e6ecf0" stroke-dasharray="2 2"/>
+<text x="100" y="142.7" text-anchor="end" class="m">128 SMs</text>
+<line x1="106" y1="124.0" x2="976" y2="124.0" stroke="#e6ecf0" stroke-dasharray="2 2"/>
+<text x="100" y="127.5" text-anchor="end" class="m">152 SMs</text>
+<line x1="106.0" y1="124" x2="106.0" y2="220" stroke="#e6ecf0"/>
+<text x="106.0" y="234" text-anchor="middle" class="m">0.0 ms</text>
+<line x1="261.4" y1="124" x2="261.4" y2="220" stroke="#e6ecf0"/>
+<text x="261.4" y="234" text-anchor="middle" class="m">0.5 ms</text>
+<line x1="416.7" y1="124" x2="416.7" y2="220" stroke="#e6ecf0"/>
+<text x="416.7" y="234" text-anchor="middle" class="m">1.0 ms</text>
+<line x1="572.1" y1="124" x2="572.1" y2="220" stroke="#e6ecf0"/>
+<text x="572.1" y="234" text-anchor="middle" class="m">1.5 ms</text>
+<line x1="727.4" y1="124" x2="727.4" y2="220" stroke="#e6ecf0"/>
+<text x="727.4" y="234" text-anchor="middle" class="m">2.0 ms</text>
+<line x1="882.8" y1="124" x2="882.8" y2="220" stroke="#e6ecf0"/>
+<text x="882.8" y="234" text-anchor="middle" class="m">2.5 ms</text>
+<text x="994" y="138" class="b" fill="#d97706">No wave-quantization cliff</text>
+<text x="994" y="155" class="m">• 3,280 short CTAs dynamically fill</text>
+<text x="994" y="172" class="m">  all 136 free SMs (~10% slower than</text>
+<text x="994" y="189" class="m">  uncontended 152 SMs).</text>
+<text x="994" y="206" class="m" fill="#15803d">• Finishes in 1.44 ms cleanly.</text>
+<rect x="106.0" y="124.0" width="745.7" height="10.1" fill="#2563eb" opacity="0.88"/>
+<text x="478.9" y="132.1" text-anchor="middle" class="w" style="font-size:9px">NCCL AG / RS / SendRecv (16 SMs)</text>
+<rect x="106.0" y="135.1" width="53.9" height="83.9" rx="2" fill="#d97706" opacity="0.86"/>
+<text x="133.0" y="150.1" text-anchor="middle" class="w" style="font-size:9.5px">E0</text>
+<rect x="161.9" y="135.1" width="53.9" height="83.9" rx="2" fill="#d97706" opacity="0.86"/>
+<text x="188.9" y="150.1" text-anchor="middle" class="w" style="font-size:9.5px">E1</text>
+<rect x="217.9" y="135.1" width="53.9" height="83.9" rx="2" fill="#d97706" opacity="0.86"/>
+<text x="244.8" y="150.1" text-anchor="middle" class="w" style="font-size:9.5px">E2</text>
+<rect x="273.8" y="135.1" width="53.9" height="83.9" rx="2" fill="#d97706" opacity="0.86"/>
+<text x="300.8" y="150.1" text-anchor="middle" class="w" style="font-size:9.5px">E3</text>
+<rect x="329.7" y="135.1" width="53.9" height="83.9" rx="2" fill="#d97706" opacity="0.86"/>
+<text x="356.7" y="150.1" text-anchor="middle" class="w" style="font-size:9.5px">E4</text>
+<rect x="385.6" y="135.1" width="53.9" height="83.9" rx="2" fill="#d97706" opacity="0.86"/>
+<text x="412.6" y="150.1" text-anchor="middle" class="w" style="font-size:9.5px">E5</text>
+<rect x="441.6" y="135.1" width="53.9" height="83.9" rx="2" fill="#d97706" opacity="0.86"/>
+<text x="468.5" y="150.1" text-anchor="middle" class="w" style="font-size:9.5px">E6</text>
+<rect x="497.5" y="135.1" width="53.9" height="83.9" rx="2" fill="#d97706" opacity="0.86"/>
+<text x="524.5" y="150.1" text-anchor="middle" class="w" style="font-size:9.5px">E7</text>
+<text x="329.7" y="189.1" text-anchor="middle" class="w">8× _bz non-persistent kernels (~24 micro-waves/expert on 136 free SMs → 1.44 ms)</text>
+<line x1="553.4" y1="124" x2="553.4" y2="220" stroke="#d97706" stroke-width="2" stroke-dasharray="4 2"/>
+<rect x="24" y="258" width="1232" height="152" rx="8" fill="#fafcfe" stroke="#cfd9e0"/>
+<text x="38" y="279" class="p">B. ptrGroup WITHOUT NVTE_EXT_MARGIN_SM (grid=152 = 100% of GB300 SMs — Current 256-GPU Run)</text>
+<text x="1242" y="279" text-anchor="end" class="b" fill="#dc2626">2.48 ms median (1.81× slower! +97.4 ms/step)</text>
+<rect x="106" y="290" width="870" height="96" fill="#f1f5f9" stroke="#cfd9e0"/>
+<line x1="106" y1="386.0" x2="976" y2="386.0" stroke="#e6ecf0" stroke-dasharray="2 2"/>
+<text x="100" y="389.5" text-anchor="end" class="m">0 SMs</text>
+<line x1="106" y1="338.0" x2="976" y2="338.0" stroke="#e6ecf0" stroke-dasharray="2 2"/>
+<text x="100" y="341.5" text-anchor="end" class="m">76 SMs</text>
+<line x1="106" y1="305.2" x2="976" y2="305.2" stroke="#e6ecf0" stroke-dasharray="2 2"/>
+<text x="100" y="308.7" text-anchor="end" class="m">128 SMs</text>
+<line x1="106" y1="290.0" x2="976" y2="290.0" stroke="#e6ecf0" stroke-dasharray="2 2"/>
+<text x="100" y="293.5" text-anchor="end" class="m">152 SMs</text>
+<line x1="106.0" y1="290" x2="106.0" y2="386" stroke="#e6ecf0"/>
+<text x="106.0" y="400" text-anchor="middle" class="m">0.0 ms</text>
+<line x1="261.4" y1="290" x2="261.4" y2="386" stroke="#e6ecf0"/>
+<text x="261.4" y="400" text-anchor="middle" class="m">0.5 ms</text>
+<line x1="416.7" y1="290" x2="416.7" y2="386" stroke="#e6ecf0"/>
+<text x="416.7" y="400" text-anchor="middle" class="m">1.0 ms</text>
+<line x1="572.1" y1="290" x2="572.1" y2="386" stroke="#e6ecf0"/>
+<text x="572.1" y="400" text-anchor="middle" class="m">1.5 ms</text>
+<line x1="727.4" y1="290" x2="727.4" y2="386" stroke="#e6ecf0"/>
+<text x="727.4" y="400" text-anchor="middle" class="m">2.0 ms</text>
+<line x1="882.8" y1="290" x2="882.8" y2="386" stroke="#e6ecf0"/>
+<text x="882.8" y="400" text-anchor="middle" class="m">2.5 ms</text>
+<text x="994" y="304" class="b" fill="#dc2626">2-Wave Persistent Serialization!</text>
+<text x="994" y="321" class="m">• 152 CTAs = 100% of GPU SMs; even</text>
+<text x="994" y="338" class="m">  1 NCCL SM overflows into Wave 2!</text>
+<text x="994" y="355" class="m">• Wave 1: 136 CTAs run full loop (1.25 ms).</text>
+<text x="994" y="372" class="m" fill="#dc2626">• Wave 2: 16 CTAs wait + run 1.23 ms!</text>
+<rect x="106.0" y="290.0" width="807.9" height="10.1" fill="#2563eb" opacity="0.88"/>
+<text x="509.9" y="298.1" text-anchor="middle" class="w" style="font-size:9px">NCCL AG / RS / SendRecv (16 SMs)</text>
+<rect x="106.0" y="301.1" width="388.4" height="83.9" rx="2" fill="#15803d" opacity="0.88"/>
+<text x="300.2" y="340.1" text-anchor="middle" class="w">Wave 1: 136 persistent CTAs</text>
+<text x="300.2" y="354.1" text-anchor="middle" class="w" style="font-weight:500">(89% of tiles, ~1.25 ms)</text>
+<rect x="494.4" y="374.0" width="382.2" height="11.0" rx="2" fill="#dc2626"/>
+<text x="685.5" y="383.5" text-anchor="middle" class="w" style="font-size:9px">Wave 2: 16 overflow CTAs (+1.23 ms!)</text>
+<text x="685.5" y="335.1" text-anchor="middle" class="b" fill="#dc2626">120 SMs IDLE waiting for 16 tail CTAs</text>
+<text x="685.5" y="350.1" text-anchor="middle" class="m">(Uncontended 1-wave ptrGroup = 1.365 ms)</text>
+<line x1="876.6" y1="290" x2="876.6" y2="386" stroke="#dc2626" stroke-width="2" stroke-dasharray="4 2"/>
+<rect x="24" y="424" width="1232" height="152" rx="8" fill="#fafcfe" stroke="#cfd9e0"/>
+<text x="38" y="445" class="p">C. ptrGroup WITH NVTE_EXT_MARGIN_SM=24 (CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET = 128 — Verified Fix)</text>
+<text x="1242" y="445" text-anchor="end" class="b" fill="#15803d">VERIFIED 256-GPU (job 6503592): −55.7 ms (+2.84% faster!)</text>
+<rect x="106" y="456" width="870" height="96" fill="#f1f5f9" stroke="#cfd9e0"/>
+<line x1="106" y1="552.0" x2="976" y2="552.0" stroke="#e6ecf0" stroke-dasharray="2 2"/>
+<text x="100" y="555.5" text-anchor="end" class="m">0 SMs</text>
+<line x1="106" y1="504.0" x2="976" y2="504.0" stroke="#e6ecf0" stroke-dasharray="2 2"/>
+<text x="100" y="507.5" text-anchor="end" class="m">76 SMs</text>
+<line x1="106" y1="471.2" x2="976" y2="471.2" stroke="#e6ecf0" stroke-dasharray="2 2"/>
+<text x="100" y="474.7" text-anchor="end" class="m">128 SMs</text>
+<line x1="106" y1="456.0" x2="976" y2="456.0" stroke="#e6ecf0" stroke-dasharray="2 2"/>
+<text x="100" y="459.5" text-anchor="end" class="m">152 SMs</text>
+<line x1="106.0" y1="456" x2="106.0" y2="552" stroke="#e6ecf0"/>
+<text x="106.0" y="566" text-anchor="middle" class="m">0.0 ms</text>
+<line x1="261.4" y1="456" x2="261.4" y2="552" stroke="#e6ecf0"/>
+<text x="261.4" y="566" text-anchor="middle" class="m">0.5 ms</text>
+<line x1="416.7" y1="456" x2="416.7" y2="552" stroke="#e6ecf0"/>
+<text x="416.7" y="566" text-anchor="middle" class="m">1.0 ms</text>
+<line x1="572.1" y1="456" x2="572.1" y2="552" stroke="#e6ecf0"/>
+<text x="572.1" y="566" text-anchor="middle" class="m">1.5 ms</text>
+<line x1="727.4" y1="456" x2="727.4" y2="552" stroke="#e6ecf0"/>
+<text x="727.4" y="566" text-anchor="middle" class="m">2.0 ms</text>
+<line x1="882.8" y1="456" x2="882.8" y2="552" stroke="#e6ecf0"/>
+<text x="882.8" y="566" text-anchor="middle" class="m">2.5 ms</text>
+<text x="994" y="470" class="b" fill="#15803d">Single-Wave Co-Residency (VERIFIED)!</text>
+<text x="994" y="487" class="m">• TE passes sm_count = 152 − 24 = 128.</text>
+<text x="994" y="504" class="m">• All 128 CTAs fit cleanly below</text>
+<text x="994" y="521" class="m">  24-SM NCCL headroom (1 wave).</text>
+<text x="994" y="538" class="m" fill="#15803d">• 256G: 1,960.3 vs 2,016.0 ms (+2.84%)!</text>
+<rect x="106.0" y="456.0" width="870" height="15.2" fill="#eff6ff" stroke="#2563eb" stroke-dasharray="3 2" stroke-width="0.8"/>
+<rect x="106.0" y="456.0" width="745.7" height="10.1" fill="#2563eb" opacity="0.88"/>
+<text x="478.9" y="464.1" text-anchor="middle" class="w" style="font-size:9px">NCCL AG / RS / SendRecv (16 SMs inside 24-SM margin)</text>
+<rect x="106.0" y="472.2" width="450.5" height="78.8" rx="2" fill="#15803d" opacity="0.90"/>
+<text x="331.3" y="508.6" text-anchor="middle" class="w">Single Wave: 128 persistent CTAs (100% of tiles)</text>
+<text x="331.3" y="522.6" text-anchor="middle" class="w" style="font-weight:500">(No overflow wave → ~1.45 ms)</text>
+<line x1="556.5" y1="456" x2="556.5" y2="552" stroke="#15803d" stroke-width="2" stroke-dasharray="4 2"/>
+<text x="24" y="608" class="m">Evidence: 256-GPU Nsight SQLite (job 6475151, 264 ptrGroup ops): no-NCCL median = 1.365 ms (n=13), NCCL-overlapping median = 2.476 ms (n=251); 1-GPU isolated benchmark (job 6502580): single 11.08 ms vs discrete 11.18 ms.</text>
+</svg>

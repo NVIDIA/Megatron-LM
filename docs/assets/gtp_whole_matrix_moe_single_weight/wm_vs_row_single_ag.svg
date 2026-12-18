@@ -1,0 +1,170 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="760" viewBox="0 0 1400 760" role="img" aria-labelledby="title desc">
+<title id="title">Forward/Backward All-Gather: row_shard vs whole_matrix with moe_single_grouped_weight</title>
+<desc id="desc">Compares single-grouped-weight all-gather under row_shard (requires cross-expert permutation) versus whole_matrix (zero-copy direct all-gather into GroupedTensor).</desc>
+<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L8 4L0 8Z" fill="#526878"/></marker><marker id="arrow-red" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L8 4L0 8Z" fill="#b04432"/></marker><marker id="arrow-green" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L8 4L0 8Z" fill="#16734d"/></marker></defs>
+<rect width="1400" height="760" fill="#ffffff"/>
+<g font-family="DejaVu Sans, Arial, sans-serif" fill="#183044">
+<text x="700" y="42" font-size="22" fill="#183044" font-weight="700" text-anchor="middle">Forward / Backward All-Gather: row_shard vs whole_matrix (E = 4 experts, G = 2 EGTP ranks)</text>
+<text x="700" y="68" font-size="14" fill="#526878" font-weight="400" text-anchor="middle">Single grouped parameter per projection (FC1 or FC2). Native MXFP8 carries both FP8 data (d) and E8M0 block scales (s).</text>
+<rect x="40" y="90" width="640" height="635" rx="14" fill="#f7f9fb" stroke="#e4a499" stroke-width="2"/>
+<text x="64" y="126" font-size="19" fill="#b04432" font-weight="700" text-anchor="start">A. row_shard + moe_single_grouped_weight</text>
+<rect x="495" y="104" width="165" height="28" rx="14.0" fill="#fdf0ed" stroke="#e4a499" stroke-width="1.5"/>
+<text x="577.5" y="123.0" font-size="14" fill="#b04432" font-weight="700" text-anchor="middle">Extra Shuffle Copy</text>
+<text x="64" y="150" font-size="13" fill="#526878" font-weight="400" text-anchor="start">Each rank owns row slice [M/2, N] of ALL 4 experts  -&gt;  local [4, M/2, N]</text>
+<text x="76" y="184" font-size="13" fill="#183044" font-weight="700" text-anchor="start">Rank 0 persistent shard [4, M/2, N]</text>
+<text x="372" y="184" font-size="13" fill="#183044" font-weight="700" text-anchor="start">Rank 1 persistent shard [4, M/2, N]</text>
+<rect x="76.0" y="194" width="65.5" height="48" rx="7" fill="#cce5f6" stroke="#ffffff" stroke-width="1.5"/>
+<text x="108.75" y="217" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">A0</text>
+<text x="108.75" y="235" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">d+s</text>
+<rect x="145.5" y="194" width="65.5" height="48" rx="7" fill="#d4eadb" stroke="#ffffff" stroke-width="1.5"/>
+<text x="178.25" y="217" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">B0</text>
+<text x="178.25" y="235" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">d+s</text>
+<rect x="215.0" y="194" width="65.5" height="48" rx="7" fill="#f8dfba" stroke="#ffffff" stroke-width="1.5"/>
+<text x="247.75" y="217" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">C0</text>
+<text x="247.75" y="235" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">d+s</text>
+<rect x="284.5" y="194" width="65.5" height="48" rx="7" fill="#ecd9e3" stroke="#ffffff" stroke-width="1.5"/>
+<text x="317.25" y="217" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">D0</text>
+<text x="317.25" y="235" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">d+s</text>
+<rect x="366.0" y="194" width="65.5" height="48" rx="7" fill="#cce5f6" stroke="#ffffff" stroke-width="1.5"/>
+<text x="398.75" y="217" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">A1</text>
+<text x="398.75" y="235" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">d+s</text>
+<rect x="435.5" y="194" width="65.5" height="48" rx="7" fill="#d4eadb" stroke="#ffffff" stroke-width="1.5"/>
+<text x="468.25" y="217" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">B1</text>
+<text x="468.25" y="235" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">d+s</text>
+<rect x="505.0" y="194" width="65.5" height="48" rx="7" fill="#f8dfba" stroke="#ffffff" stroke-width="1.5"/>
+<text x="537.75" y="217" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">C1</text>
+<text x="537.75" y="235" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">d+s</text>
+<rect x="574.5" y="194" width="65.5" height="48" rx="7" fill="#ecd9e3" stroke="#ffffff" stroke-width="1.5"/>
+<text x="607.25" y="217" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">D1</text>
+<text x="607.25" y="235" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">d+s</text>
+<path d="M360 248 L360 286" stroke="#526878" stroke-width="2.2" fill="none" marker-end="url(#arrow)"/>
+<text x="374" y="272" font-size="13" fill="#526878" font-weight="400" text-anchor="start">NCCL all_gather_into_tensor (concatenates along rank axis G)</text>
+<text x="76" y="308" font-size="13" fill="#b04432" font-weight="700" text-anchor="start">Raw AG output [G=2, E=4, M/2, N]  (rank-major — NOT Grouped GEMM order!)</text>
+<rect x="76.0" y="318" width="65.5" height="48" rx="7" fill="#cce5f6" stroke="#ffffff" stroke-width="1.5"/>
+<text x="108.75" y="341" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">A0</text>
+<text x="108.75" y="359" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">d+s</text>
+<rect x="145.5" y="318" width="65.5" height="48" rx="7" fill="#d4eadb" stroke="#ffffff" stroke-width="1.5"/>
+<text x="178.25" y="341" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">B0</text>
+<text x="178.25" y="359" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">d+s</text>
+<rect x="215.0" y="318" width="65.5" height="48" rx="7" fill="#f8dfba" stroke="#ffffff" stroke-width="1.5"/>
+<text x="247.75" y="341" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">C0</text>
+<text x="247.75" y="359" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">d+s</text>
+<rect x="284.5" y="318" width="65.5" height="48" rx="7" fill="#ecd9e3" stroke="#ffffff" stroke-width="1.5"/>
+<text x="317.25" y="341" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">D0</text>
+<text x="317.25" y="359" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">d+s</text>
+<rect x="366.0" y="318" width="65.5" height="48" rx="7" fill="#cce5f6" stroke="#ffffff" stroke-width="1.5"/>
+<text x="398.75" y="341" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">A1</text>
+<text x="398.75" y="359" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">d+s</text>
+<rect x="435.5" y="318" width="65.5" height="48" rx="7" fill="#d4eadb" stroke="#ffffff" stroke-width="1.5"/>
+<text x="468.25" y="341" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">B1</text>
+<text x="468.25" y="359" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">d+s</text>
+<rect x="505.0" y="318" width="65.5" height="48" rx="7" fill="#f8dfba" stroke="#ffffff" stroke-width="1.5"/>
+<text x="537.75" y="341" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">C1</text>
+<text x="537.75" y="359" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">d+s</text>
+<rect x="574.5" y="318" width="65.5" height="48" rx="7" fill="#ecd9e3" stroke="#ffffff" stroke-width="1.5"/>
+<text x="607.25" y="341" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">D1</text>
+<text x="607.25" y="359" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">d+s</text>
+<rect x="76.0" y="474" width="67.0" height="48" rx="7" fill="#cce5f6" stroke="#ffffff" stroke-width="1.5"/>
+<text x="109.5" y="497" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">A0</text>
+<text x="109.5" y="515" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">d+s</text>
+<rect x="147.0" y="474" width="67.0" height="48" rx="7" fill="#cce5f6" stroke="#ffffff" stroke-width="1.5"/>
+<text x="180.5" y="497" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">A1</text>
+<text x="180.5" y="515" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">d+s</text>
+<rect x="218.0" y="474" width="67.0" height="48" rx="7" fill="#d4eadb" stroke="#ffffff" stroke-width="1.5"/>
+<text x="251.5" y="497" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">B0</text>
+<text x="251.5" y="515" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">d+s</text>
+<rect x="289.0" y="474" width="67.0" height="48" rx="7" fill="#d4eadb" stroke="#ffffff" stroke-width="1.5"/>
+<text x="322.5" y="497" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">B1</text>
+<text x="322.5" y="515" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">d+s</text>
+<rect x="360.0" y="474" width="67.0" height="48" rx="7" fill="#f8dfba" stroke="#ffffff" stroke-width="1.5"/>
+<text x="393.5" y="497" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">C0</text>
+<text x="393.5" y="515" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">d+s</text>
+<rect x="431.0" y="474" width="67.0" height="48" rx="7" fill="#f8dfba" stroke="#ffffff" stroke-width="1.5"/>
+<text x="464.5" y="497" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">C1</text>
+<text x="464.5" y="515" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">d+s</text>
+<rect x="502.0" y="474" width="67.0" height="48" rx="7" fill="#ecd9e3" stroke="#ffffff" stroke-width="1.5"/>
+<text x="535.5" y="497" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">D0</text>
+<text x="535.5" y="515" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">d+s</text>
+<rect x="573.0" y="474" width="67.0" height="48" rx="7" fill="#ecd9e3" stroke="#ffffff" stroke-width="1.5"/>
+<text x="606.5" y="497" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">D1</text>
+<text x="606.5" y="515" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">d+s</text>
+<path d="M108.75 368 C108.75 415, 109.5 425, 109.5 470" stroke="#b04432" stroke-width="1.8" fill="none" marker-end="url(#arrow-red)"/>
+<path d="M178.25 368 C178.25 415, 251.5 425, 251.5 470" stroke="#b04432" stroke-width="1.8" fill="none" marker-end="url(#arrow-red)"/>
+<path d="M247.75 368 C247.75 415, 393.5 425, 393.5 470" stroke="#b04432" stroke-width="1.8" fill="none" marker-end="url(#arrow-red)"/>
+<path d="M317.25 368 C317.25 415, 535.5 425, 535.5 470" stroke="#b04432" stroke-width="1.8" fill="none" marker-end="url(#arrow-red)"/>
+<path d="M398.75 368 C398.75 415, 180.5 425, 180.5 470" stroke="#b04432" stroke-width="1.8" fill="none" marker-end="url(#arrow-red)"/>
+<path d="M468.25 368 C468.25 415, 322.5 425, 322.5 470" stroke="#b04432" stroke-width="1.8" fill="none" marker-end="url(#arrow-red)"/>
+<path d="M537.75 368 C537.75 415, 464.5 425, 464.5 470" stroke="#b04432" stroke-width="1.8" fill="none" marker-end="url(#arrow-red)"/>
+<path d="M607.25 368 C607.25 415, 606.5 425, 606.5 470" stroke="#b04432" stroke-width="1.8" fill="none" marker-end="url(#arrow-red)"/>
+<rect x="155" y="398" width="410" height="44" rx="8" fill="#fdf0ed" stroke="#e4a499" stroke-width="1.5"/>
+<text x="360" y="418" font-size="13" fill="#b04432" font-weight="700" text-anchor="middle">EXTRA PHYSICAL PERMUTATION COPY</text>
+<text x="360" y="435" font-size="12" fill="#b04432" font-weight="400" text-anchor="middle">permute(1, 0, 2, 3).contiguous() + MXFP8 scale reassembly</text>
+<text x="76" y="545" font-size="13" fill="#183044" font-weight="700" text-anchor="start">Grouped GEMM input [E=4, M, N]  (expert-major)</text>
+<rect x="64" y="566" width="592" height="138" rx="10" fill="#ffffff" stroke="#e4a499" stroke-width="1.5"/>
+<text x="82" y="592" font-size="14" fill="#b04432" font-weight="700" text-anchor="start">Drawbacks of row_shard + single weight:</text>
+<text x="82" y="616" font-size="13" fill="#183044" font-weight="400" text-anchor="start">• Post-AG reorder kernel: ~114 ms/step measured in BF16 (#9776, 256 GB300s).</text>
+<text x="82" y="638" font-size="13" fill="#183044" font-weight="400" text-anchor="start">• Needs extra staging buffer for raw AG output before copying to GEMM buffer.</text>
+<text x="82" y="660" font-size="13" fill="#183044" font-weight="400" text-anchor="start">• MXFP8 complicates reassembly: both FP8 data &amp; E8M0 scales must be unpacked</text>
+<text x="92" y="678" font-size="13" fill="#183044" font-weight="400" text-anchor="start">and stitched per expert across rank boundaries (not implemented in #9776).</text>
+<rect x="720" y="90" width="640" height="635" rx="14" fill="#f7f9fb" stroke="#89cca9" stroke-width="2"/>
+<text x="744" y="126" font-size="19" fill="#16734d" font-weight="700" text-anchor="start">B. whole_matrix + moe_single_grouped_weight</text>
+<rect x="1190" y="104" width="150" height="28" rx="14.0" fill="#e9f6ef" stroke="#89cca9" stroke-width="1.5"/>
+<text x="1265.0" y="123.0" font-size="14" fill="#16734d" font-weight="700" text-anchor="middle">Zero-Shuffle AG</text>
+<text x="744" y="150" font-size="13" fill="#526878" font-weight="400" text-anchor="start">Each rank owns K = E/G = 2 COMPLETE experts  -&gt;  local [2, M, N]</text>
+<text x="756" y="184" font-size="13" fill="#183044" font-weight="700" text-anchor="start">Rank 0 persistent GroupedTensor [2, M, N]</text>
+<text x="1052" y="184" font-size="13" fill="#183044" font-weight="700" text-anchor="start">Rank 1 persistent GroupedTensor [2, M, N]</text>
+<rect x="756.0" y="194" width="135.0" height="48" rx="7" fill="#cce5f6" stroke="#ffffff" stroke-width="1.5"/>
+<text x="823.5" y="217" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">A</text>
+<text x="823.5" y="235" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">full d+s</text>
+<rect x="895.0" y="194" width="135.0" height="48" rx="7" fill="#d4eadb" stroke="#ffffff" stroke-width="1.5"/>
+<text x="962.5" y="217" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">B</text>
+<text x="962.5" y="235" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">full d+s</text>
+<rect x="1046.0" y="194" width="135.0" height="48" rx="7" fill="#f8dfba" stroke="#ffffff" stroke-width="1.5"/>
+<text x="1113.5" y="217" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">C</text>
+<text x="1113.5" y="235" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">full d+s</text>
+<rect x="1185.0" y="194" width="135.0" height="48" rx="7" fill="#ecd9e3" stroke="#ffffff" stroke-width="1.5"/>
+<text x="1252.5" y="217" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">D</text>
+<text x="1252.5" y="235" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">full d+s</text>
+<path d="M1040 248 L1040 342" stroke="#16734d" stroke-width="2.6" fill="none" marker-end="url(#arrow-green)"/>
+<rect x="810" y="266" width="460" height="56" rx="8" fill="#e9f6ef" stroke="#89cca9" stroke-width="1.5"/>
+<text x="1040" y="289" font-size="13" fill="#16734d" font-weight="700" text-anchor="middle">Coalesced direct NCCL all_gather_into_tensor</text>
+<text x="1040" y="309" font-size="12" fill="#16734d" font-weight="400" text-anchor="middle">data -&gt; out.rowwise_data   |   scales -&gt; out.scale_inv   (0 copies!)</text>
+<text x="756" y="366" font-size="13" fill="#16734d" font-weight="700" text-anchor="start">AG output IS the consumer GroupedTensor [G=2, K=2, M, N] == [E=4, M, N]</text>
+<rect x="756.0" y="378" width="138.0" height="48" rx="7" fill="#cce5f6" stroke="#ffffff" stroke-width="1.5"/>
+<text x="825.0" y="401" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">A</text>
+<text x="825.0" y="419" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">full d+s</text>
+<rect x="898.0" y="378" width="138.0" height="48" rx="7" fill="#d4eadb" stroke="#ffffff" stroke-width="1.5"/>
+<text x="967.0" y="401" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">B</text>
+<text x="967.0" y="419" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">full d+s</text>
+<rect x="1040.0" y="378" width="138.0" height="48" rx="7" fill="#f8dfba" stroke="#ffffff" stroke-width="1.5"/>
+<text x="1109.0" y="401" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">C</text>
+<text x="1109.0" y="419" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">full d+s</text>
+<rect x="1182.0" y="378" width="138.0" height="48" rx="7" fill="#ecd9e3" stroke="#ffffff" stroke-width="1.5"/>
+<text x="1251.0" y="401" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">D</text>
+<text x="1251.0" y="419" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">full d+s</text>
+<rect x="756.0" y="474" width="138.0" height="48" rx="7" fill="#cce5f6" stroke="#ffffff" stroke-width="1.5"/>
+<text x="825.0" y="497" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">A</text>
+<text x="825.0" y="515" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">full d+s</text>
+<rect x="898.0" y="474" width="138.0" height="48" rx="7" fill="#d4eadb" stroke="#ffffff" stroke-width="1.5"/>
+<text x="967.0" y="497" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">B</text>
+<text x="967.0" y="515" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">full d+s</text>
+<rect x="1040.0" y="474" width="138.0" height="48" rx="7" fill="#f8dfba" stroke="#ffffff" stroke-width="1.5"/>
+<text x="1109.0" y="497" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">C</text>
+<text x="1109.0" y="515" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">full d+s</text>
+<rect x="1182.0" y="474" width="138.0" height="48" rx="7" fill="#ecd9e3" stroke="#ffffff" stroke-width="1.5"/>
+<text x="1251.0" y="497" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">D</text>
+<text x="1251.0" y="515" font-size="11" fill="#526878" font-weight="400" text-anchor="middle">full d+s</text>
+<path d="M825.0 428 L825.0 470" stroke="#16734d" stroke-width="2.0" fill="none" marker-end="url(#arrow-green)"/>
+<path d="M967.0 428 L967.0 470" stroke="#16734d" stroke-width="2.0" fill="none" marker-end="url(#arrow-green)"/>
+<path d="M1109.0 428 L1109.0 470" stroke="#16734d" stroke-width="2.0" fill="none" marker-end="url(#arrow-green)"/>
+<path d="M1251.0 428 L1251.0 470" stroke="#16734d" stroke-width="2.0" fill="none" marker-end="url(#arrow-green)"/>
+<rect x="925" y="437" width="230" height="26" rx="13.0" fill="#e9f6ef" stroke="#89cca9" stroke-width="1.5"/>
+<text x="1040.0" y="455.0" font-size="14" fill="#16734d" font-weight="700" text-anchor="middle">Zero-cost view (no copy!)</text>
+<text x="756" y="545" font-size="13" fill="#16734d" font-weight="700" text-anchor="start">Grouped GEMM input [E=4, M, N]  (already expert-major!)</text>
+<rect x="744" y="566" width="592" height="138" rx="10" fill="#ffffff" stroke="#89cca9" stroke-width="1.5"/>
+<text x="762" y="592" font-size="14" fill="#16734d" font-weight="700" text-anchor="start">Benefits of whole_matrix + single weight:</text>
+<text x="762" y="616" font-size="13" fill="#183044" font-weight="400" text-anchor="start">• Zero post-AG permutation or staging copy — AG lands directly in GEMM buffer.</text>
+<text x="762" y="638" font-size="13" fill="#183044" font-weight="400" text-anchor="start">• Native MXFP8 works out-of-the-box: per-expert FP8 data and E8M0 scale</text>
+<text x="772" y="656" font-size="13" fill="#183044" font-weight="400" text-anchor="start">blocks never cross rank boundaries (fwd rowwise + bwd columnwise).</text>
+<text x="762" y="678" font-size="13" fill="#183044" font-weight="400" text-anchor="start">• Also removes discrete whole_matrix&#x27;s pre-AG torch.cat &amp; post-AG _foreach_copy_.</text>
+</g></svg>

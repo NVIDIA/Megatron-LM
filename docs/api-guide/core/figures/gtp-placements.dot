@@ -1,0 +1,64 @@
+// Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// Regenerate: dot -Tsvg gtp-placements.dot -o gtp-placements.svg
+digraph GTPPlacements {
+  graph [
+    rankdir=TB, newrank=true, bgcolor="white", pad=0.35, nodesep=0.45, ranksep=0.55,
+    fontname="DejaVu Sans", fontsize=24, labelloc=t, labeljust=l,
+    label="GTP: shared lifecycle, different ownership\n "
+  ];
+  node [
+    shape=box, style="rounded,filled", fontname="DejaVu Sans",
+    fontsize=12, margin="0.22,0.18", color="#B5C9DC", fillcolor="#EEF5FC",
+    fontcolor="#183A58", penwidth=1.5
+  ];
+  edge [color="#55758F", penwidth=1.5, arrowsize=0.7];
+
+  consumer [label="TE DistributedWeight consumer\nMaterialize full weights / publish full weight gradients"];
+  scheduler [
+    label="SHARED  |  GTP scheduling\n\nPrefetch chains + activation replay\nAG / RS streams + producer dependencies\nCache tickets + output allocation + gradient prescaling",
+    width=8.3
+  ];
+  api [
+    label="SHARED  |  Placement transport contract\n\ngather(weights, outputs, *, fwd, async_op)\nreduce_scatter(weights, grads, outputs, *, async_op, fp32_accumulation)\n\nGTPCollectiveResult(outputs, handle, scratch)",
+    fillcolor="#DDECFB", color="#3976AA", penwidth=2, width=8.3
+  ];
+  consumer -> scheduler -> api;
+
+  subgraph cluster_row {
+    label="PLACEMENT-SPECIFIC  |  row_shard";
+    fontname="DejaVu Sans"; fontsize=16; fontcolor="#865318";
+    color="#D9B17A"; style=rounded; margin=18;
+    row [
+      fillcolor="#FFF5E6", color="#D9B17A", fontcolor="#6E471A",
+      label="ROW_SHARD  |  Placement-specific\l\lOWNERSHIP  (2 experts, 2 ranks)\lRank 0: first rows of E0 + first rows of E1\lRank 1: last rows of E0 + last rows of E1\l\lAG: concatenate rank-local rows per matrix\lRS: reduce into rows of every expert\lFP32 accumulation: coalesced A2A + deferred sums\l",
+      width=5.7
+    ];
+  }
+  subgraph cluster_whole {
+    label="PLACEMENT-SPECIFIC  |  whole_matrix";
+    fontname="DejaVu Sans"; fontsize=16; fontcolor="#865318";
+    color="#D9B17A"; style=rounded; margin=18;
+    whole [
+      fillcolor="#FFF5E6", color="#D9B17A", fontcolor="#6E471A",
+      label="WHOLE_MATRIX  |  Placement-specific\l\lOWNERSHIP  (2 experts, 2 ranks)\lRank 0: complete E0 + empty E1 placeholder\lRank 1: empty E0 placeholder + complete E1\l\lAG: gather packed owner payloads in expert order\lRS: reduce the expert stack onto matrix owners\lMuon: each owned matrix updates locally\l",
+      width=5.7
+    ];
+  }
+  {rank=same; row; whole}
+  api -> row;
+  api -> whole;
+
+  completion [
+    label="SHARED  |  GTP completion + finalization\n\nWork.wait() when required, then completion events\nIssue-time events for stream-ordered operations\nScratch retirement + main_grad accumulation + DDP readiness",
+    width=8.3
+  ];
+  row -> completion;
+  whole -> completion;
+  representation [
+    label="ORTHOGONAL  |  Storage representation in both placements\n\nBF16: dense initializer + dense values, no quantization scales\nMXFP8: preserved dense initializer + native data / scales + GEMM orientations\n\nRepresentation-specific construction and payload handling; no second scheduler",
+    fillcolor="#EDF6EF", color="#8AB899", fontcolor="#285C3B", width=8.3
+  ];
+  completion -> representation [style=invis];
+  row -> representation [style=dashed, arrowhead=none, constraint=false, weight=0, color="#8AB899"];
+  whole -> representation [style=dashed, arrowhead=none, constraint=false, weight=0, color="#8AB899"];
+}

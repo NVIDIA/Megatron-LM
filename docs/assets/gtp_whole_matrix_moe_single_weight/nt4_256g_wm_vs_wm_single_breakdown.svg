@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="588" viewBox="0 0 1280 588" fill="#183044">
+<style>text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }.t { font-size: 17px; font-weight: 700; }.s { font-size: 12px; fill: #526878; }.p { font-size: 13.5px; font-weight: 700; }.r { font-size: 11px; font-weight: 600; }.m { font-size: 10.5px; fill: #526878; }.b { font-size: 10.5px; font-weight: 700; }</style>
+<rect x="0" y="0" width="1280" height="588" fill="#ffffff"/>
+<text x="24" y="28" class="t">Figure 7. Head-to-Head Breakdown: Discrete whole_matrix vs whole_matrix_single (256 GPUs, Step 17, Job 6475151)</text>
+<text x="24" y="46" class="s">Exact Step-17 Nsight SQLite comparison (1 complete Fwd+Bwd + AdamW). whole_matrix_single wins −55.9 ms across copies, AG, launch idle &amp; AdamW, but loses +97.4 ms in cuBLASLt ptrGroup MXFP8 GEMM.</text>
+<rect x="24" y="68" width="660" height="496" rx="8" fill="#fafcfe" stroke="#cfd9e0"/>
+<text x="40" y="92" class="p">Panel A — Head-to-Head Component Time (ms, Step 17)</text>
+<rect x="40" y="102" width="12" height="12" rx="2" fill="#d97706"/>
+<text x="57" y="112" class="r">Discrete whole_matrix</text>
+<rect x="202" y="102" width="12" height="12" rx="2" fill="#15803d"/>
+<text x="219" y="112" class="r">whole_matrix_single</text>
+<text x="356" y="112" class="m">(time &amp; Δ labels: red = slower, green = faster)</text>
+<line x1="202.0" y1="130" x2="202.0" y2="526" stroke="#e6ecf0"/>
+<text x="202.0" y="541" text-anchor="middle" class="m">0 ms</text>
+<line x1="284.5" y1="130" x2="284.5" y2="526" stroke="#e6ecf0"/>
+<text x="284.5" y="541" text-anchor="middle" class="m">250 ms</text>
+<line x1="367.0" y1="130" x2="367.0" y2="526" stroke="#e6ecf0"/>
+<text x="367.0" y="541" text-anchor="middle" class="m">500 ms</text>
+<line x1="449.5" y1="130" x2="449.5" y2="526" stroke="#e6ecf0"/>
+<text x="449.5" y="541" text-anchor="middle" class="m">750 ms</text>
+<line x1="532.0" y1="130" x2="532.0" y2="526" stroke="#e6ecf0"/>
+<text x="532.0" y="541" text-anchor="middle" class="m">1000 ms</text>
+<text x="192" y="146" text-anchor="end" class="r">MoE MXFP8 GEMMs</text>
+<text x="192" y="160" text-anchor="end" class="m">1,056× _bz vs 132× ptrGroup</text>
+<rect x="202" y="136" width="70.8" height="13" rx="2" fill="#d97706" opacity="0.88"/>
+<text x="276.8" y="146" class="m">214.5</text>
+<rect x="202" y="152" width="102.9" height="13" rx="2" fill="#15803d" opacity="0.92"/>
+<text x="308.9" y="162" class="b" fill="#dc2626">311.9</text>
+<text x="670" y="155" text-anchor="end" class="b" fill="#dc2626">+97.4 ms (+45%)</text>
+<rect x="32" y="174" width="644" height="42" rx="4" fill="#f1f5f9" opacity="0.55"/>
+<text x="192" y="190" text-anchor="end" class="r">Dense GEMMs</text>
+<text x="192" y="204" text-anchor="end" class="m">559 vs 779 kernels</text>
+<rect x="202" y="180" width="175.2" height="13" rx="2" fill="#d97706" opacity="0.88"/>
+<text x="381.2" y="190" class="m">530.8</text>
+<rect x="202" y="196" width="173.8" height="13" rx="2" fill="#15803d" opacity="0.92"/>
+<text x="379.8" y="206" class="b" fill="#15803d">526.7</text>
+<text x="670" y="199" text-anchor="end" class="b" fill="#15803d">−4.0 ms (−0.8%)</text>
+<text x="192" y="234" text-anchor="end" class="r">Other Compute (sum)</text>
+<text x="192" y="248" text-anchor="end" class="m">12,700 vs 10,236 kernels</text>
+<rect x="202" y="224" width="315.5" height="13" rx="2" fill="#d97706" opacity="0.88"/>
+<text x="521.5" y="234" class="m">955.9</text>
+<rect x="202" y="240" width="297.7" height="13" rx="2" fill="#15803d" opacity="0.92"/>
+<text x="503.7" y="250" class="b" fill="#15803d">902.1</text>
+<text x="670" y="243" text-anchor="end" class="b" fill="#15803d">−53.8 ms (−5.6%)</text>
+<rect x="32" y="262" width="644" height="42" rx="4" fill="#f1f5f9" opacity="0.55"/>
+<text x="192" y="278" text-anchor="end" class="r">Copies / Pack / Foreach</text>
+<text x="192" y="292" text-anchor="end" class="m">514 vs 382 copy kernels</text>
+<rect x="202" y="268" width="31.2" height="13" rx="2" fill="#d97706" opacity="0.88"/>
+<text x="237.2" y="278" class="m">94.7</text>
+<rect x="202" y="284" width="27.4" height="13" rx="2" fill="#15803d" opacity="0.92"/>
+<text x="233.4" y="294" class="b" fill="#15803d">82.9</text>
+<text x="670" y="287" text-anchor="end" class="b" fill="#15803d">−11.8 ms (−12.4%)</text>
+<text x="192" y="322" text-anchor="end" class="r">GPU Idle / Launch Gaps</text>
+<text x="192" y="336" text-anchor="end" class="m">15,607 vs 12,307 total kernels</text>
+<rect x="202" y="312" width="74.7" height="13" rx="2" fill="#d97706" opacity="0.88"/>
+<text x="280.7" y="322" class="m">226.4</text>
+<rect x="202" y="328" width="61.8" height="13" rx="2" fill="#15803d" opacity="0.92"/>
+<text x="267.8" y="338" class="b" fill="#15803d">187.2</text>
+<text x="670" y="331" text-anchor="end" class="b" fill="#15803d">−39.2 ms (−17.3%)</text>
+<rect x="32" y="350" width="644" height="42" rx="4" fill="#f1f5f9" opacity="0.55"/>
+<text x="192" y="366" text-anchor="end" class="r">Exposed NCCL All-Gather</text>
+<text x="192" y="380" text-anchor="end" class="m">No-compute AG union</text>
+<rect x="202" y="356" width="15.1" height="13" rx="2" fill="#d97706" opacity="0.88"/>
+<text x="221.1" y="366" class="m">45.9</text>
+<rect x="202" y="372" width="10.5" height="13" rx="2" fill="#15803d" opacity="0.92"/>
+<text x="216.5" y="382" class="b" fill="#15803d">31.8</text>
+<text x="670" y="375" text-anchor="end" class="b" fill="#15803d">−14.1 ms (−30.7%)</text>
+<text x="192" y="410" text-anchor="end" class="r">Exposed NCCL RS / A2A</text>
+<text x="192" y="424" text-anchor="end" class="m">No-compute RS+A2A union</text>
+<rect x="202" y="400" width="19.3" height="13" rx="2" fill="#d97706" opacity="0.88"/>
+<text x="225.3" y="410" class="m">58.4</text>
+<rect x="202" y="416" width="19.2" height="13" rx="2" fill="#15803d" opacity="0.92"/>
+<text x="225.2" y="426" class="b" fill="#15803d">58.3</text>
+<text x="670" y="419" text-anchor="end" class="b" fill="#526878">−0.1 ms (−0.2%)</text>
+<rect x="32" y="438" width="644" height="42" rx="4" fill="#f1f5f9" opacity="0.55"/>
+<text x="192" y="454" text-anchor="end" class="r">Exposed EP Comm</text>
+<text x="192" y="468" text-anchor="end" class="m">No-compute HybridEP union</text>
+<rect x="202" y="444" width="3.0" height="13" rx="2" fill="#d97706" opacity="0.88"/>
+<text x="209.0" y="454" class="m">9.1</text>
+<rect x="202" y="460" width="6.6" height="13" rx="2" fill="#15803d" opacity="0.92"/>
+<text x="212.6" y="470" class="b" fill="#dc2626">20.1</text>
+<text x="670" y="463" text-anchor="end" class="b" fill="#dc2626">+11.0 ms</text>
+<text x="192" y="498" text-anchor="end" class="r">AdamW Optimizer</text>
+<text x="192" y="512" text-anchor="end" class="m">Step 17 multi-tensor Adam</text>
+<rect x="202" y="488" width="5.9" height="13" rx="2" fill="#d97706" opacity="0.88"/>
+<text x="211.9" y="498" class="m">17.8</text>
+<rect x="202" y="504" width="5.4" height="13" rx="2" fill="#15803d" opacity="0.92"/>
+<text x="211.4" y="514" class="b" fill="#15803d">16.5</text>
+<text x="670" y="507" text-anchor="end" class="b" fill="#15803d">−1.3 ms (−7.3%)</text>
+<rect x="700" y="68" width="556" height="496" rx="8" fill="#fafcfe" stroke="#cfd9e0"/>
+<text x="716" y="92" class="p">Panel B — Exact Step-17 Net Delta Waterfall (ms)</text>
+<rect x="716" y="102" width="12" height="12" rx="2" fill="#dc2626"/>
+<text x="733" y="112" class="r">+ms (slower)</text>
+<rect x="824" y="102" width="12" height="12" rx="2" fill="#15803d"/>
+<text x="841" y="112" class="r">−ms (faster)</text>
+<text x="716" y="130" class="m">Discrete WM (2,038.4 ms) → WM_single (2,080.0 ms, +41.5 ms) | Projected w/o ptrGroup gap: 1,982.6 ms (−2.7%)</text>
+<line x1="900.9" y1="146" x2="900.9" y2="506" stroke="#e6ecf0" stroke-width="1"/>
+<text x="900.9" y="521" text-anchor="middle" class="m">-50</text>
+<line x1="977.3" y1="146" x2="977.3" y2="506" stroke="#94a3b8" stroke-width="1.4"/>
+<text x="977.3" y="521" text-anchor="middle" class="m">0 (WM)</text>
+<line x1="1053.7" y1="146" x2="1053.7" y2="506" stroke="#e6ecf0" stroke-width="1"/>
+<text x="1053.7" y="521" text-anchor="middle" class="m">+50</text>
+<line x1="1130.1" y1="146" x2="1130.1" y2="506" stroke="#e6ecf0" stroke-width="1"/>
+<text x="1130.1" y="521" text-anchor="middle" class="m">+100</text>
+<text x="868" y="167" text-anchor="end" class="r">MoE GEMM (ptrGroup)</text>
+<rect x="977.3" y="153" width="148.8" height="20" rx="3" fill="#dc2626" opacity="0.88"/>
+<line x1="1126.1" y1="173" x2="1126.1" y2="189" stroke="#cbd5e1" stroke-dasharray="3 2"/>
+<text x="1242" y="167" text-anchor="end" class="b" fill="#dc2626">+97.4 ms</text>
+<text x="868" y="203" text-anchor="end" class="r">Exposed EP Comm</text>
+<rect x="1126.1" y="189" width="16.9" height="20" rx="3" fill="#dc2626" opacity="0.88"/>
+<line x1="1143.0" y1="209" x2="1143.0" y2="225" stroke="#cbd5e1" stroke-dasharray="3 2"/>
+<text x="1242" y="203" text-anchor="end" class="b" fill="#dc2626">+11.0 ms</text>
+<text x="868" y="239" text-anchor="end" class="r">Exposed RS/AR + Overlap</text>
+<rect x="1143.0" y="225" width="2.0" height="20" rx="3" fill="#dc2626" opacity="0.88"/>
+<line x1="1143.6" y1="245" x2="1143.6" y2="261" stroke="#cbd5e1" stroke-dasharray="3 2"/>
+<text x="1242" y="239" text-anchor="end" class="b" fill="#dc2626">+0.4 ms</text>
+<text x="868" y="275" text-anchor="end" class="r">Dense/Other Comp Overlap</text>
+<rect x="1141.9" y="261" width="2.0" height="20" rx="3" fill="#15803d" opacity="0.88"/>
+<line x1="1141.9" y1="281" x2="1141.9" y2="297" stroke="#cbd5e1" stroke-dasharray="3 2"/>
+<text x="1242" y="275" text-anchor="end" class="b" fill="#15803d">-1.1 ms</text>
+<text x="868" y="311" text-anchor="end" class="r">AdamW Optimizer</text>
+<rect x="1139.9" y="297" width="2.0" height="20" rx="3" fill="#15803d" opacity="0.88"/>
+<line x1="1139.9" y1="317" x2="1139.9" y2="333" stroke="#cbd5e1" stroke-dasharray="3 2"/>
+<text x="1242" y="311" text-anchor="end" class="b" fill="#15803d">-1.3 ms</text>
+<text x="868" y="347" text-anchor="end" class="r">Copies / Pack / Foreach</text>
+<rect x="1122.2" y="333" width="17.8" height="20" rx="3" fill="#15803d" opacity="0.88"/>
+<line x1="1122.2" y1="353" x2="1122.2" y2="369" stroke="#cbd5e1" stroke-dasharray="3 2"/>
+<text x="1242" y="347" text-anchor="end" class="b" fill="#15803d">-11.6 ms</text>
+<text x="868" y="383" text-anchor="end" class="r">Exposed NCCL AG</text>
+<rect x="1100.7" y="369" width="21.5" height="20" rx="3" fill="#15803d" opacity="0.88"/>
+<line x1="1100.7" y1="389" x2="1100.7" y2="405" stroke="#cbd5e1" stroke-dasharray="3 2"/>
+<text x="1242" y="383" text-anchor="end" class="b" fill="#15803d">-14.1 ms</text>
+<text x="868" y="419" text-anchor="end" class="r">GPU Idle (−3,300 kernels)</text>
+<rect x="1040.8" y="405" width="59.9" height="20" rx="3" fill="#15803d" opacity="0.88"/>
+<line x1="1040.8" y1="425" x2="1040.8" y2="441" stroke="#cbd5e1" stroke-dasharray="3 2"/>
+<text x="1242" y="419" text-anchor="end" class="b" fill="#15803d">-39.2 ms</text>
+<line x1="712" y1="432" x2="1244" y2="432" stroke="#cfd9e0"/>
+<text x="868" y="455" text-anchor="end" class="b">Measured Net Δ (actual)</text>
+<rect x="977.3" y="441" width="63.5" height="20" rx="3" fill="#dc2626"/>
+<text x="1242" y="455" text-anchor="end" class="b" fill="#dc2626">+41.5 ms (+2.0%)</text>
+<text x="868" y="491" text-anchor="end" class="b" fill="#15803d">Projected Δ (GEMM parity)</text>
+<rect x="891.9" y="477" width="85.4" height="20" rx="3" fill="#15803d" fill-opacity="0.22" stroke="#15803d" stroke-width="1.6" stroke-dasharray="4 3"/>
+<text x="1242" y="491" text-anchor="end" class="b" fill="#15803d">-55.9 ms (−2.7%)</text>
+<text x="716" y="542" class="m">Note: Unprofiled steady-state delta (jobs 6471208 &amp; 6475151): +57 to +77 ms; memory saved: −1.83 GiB alloc / −1.57 GiB resv.</text>
+</svg>

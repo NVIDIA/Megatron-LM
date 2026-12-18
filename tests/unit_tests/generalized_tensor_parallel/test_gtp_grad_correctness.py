@@ -1053,7 +1053,7 @@ def _fp32accum_probe():
 
     Both counters guard against a vacuous pass -- a flag that never switched the collective, or
     a batched path that regressed to one launch per weight. Patching the module attribute works
-    because ``_reduce_scatter_fp32_accum`` imports the primitive at call time.
+    because the row-shard placement imports the primitive at call time.
     """
     import megatron.core.distributed.reduce_scatter_with_fp32_accumulation as rs_fp32_module
     import megatron.core.tensor_parallel.generalized_tensor_parallelism as gtp_module

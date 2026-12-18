@@ -178,6 +178,41 @@ NVFP4 GTP_remat keeps each shard as a native `NVFP4Tensor` and all-gathers it as
 - **`--fp4-param-gather` is mandatory.** Without it NVFP4 GTP falls back to a BF16 all-gather that trips TE's scaling-mode assert (`DELAYED` vs `NVFP4`); `validate_args` enforces it and raises early.
 - **Mixed-precision models (per-layer quant config).** A model may assign recipes per layer — e.g. NVFP4 default, MXFP8 for `mixer.out_proj`, BF16 for attention (`linear_qkv`/`linear_proj`) and latent MLPs. NVFP4 params gather natively as above. MXFP8-recipe layers whose params are stored in BF16 are all-gathered in **BF16** and quantized by the layer's **own MXFP8 recipe** inside TE (not the global recipe). BF16-recipe layers gather BF16 unchanged.
 
+#### Whole-matrix expert ownership
+
+![Shared GTP scheduling and transport contract, placement-specific ownership and packing, and orthogonal storage representation](figures/gtp-placements.svg)
+
+Both placements share the GTP scheduler and the `gather` / `reduce_scatter` transport
+contract in `gtp_placements.py`. Transport returns outputs, an optional completion handle,
+and pooled scratch. A missing handle means work, including unpacking, is ordered on the
+issuing stream; it does **not** mean the GPU has finished. GTP owns completion events,
+scratch retirement and DDP readiness for either placement. Ownership and collective
+packing differ; BF16 versus MXFP8 is a separate representation choice.
+
+Diagram source: [`figures/gtp-placements.dot`](figures/gtp-placements.dot).
+Regenerate with `dot -Tsvg figures/gtp-placements.dot -o figures/gtp-placements.svg`.
+
+`--expert-gtp-storage-placement=whole_matrix` distributes complete EP-local expert matrices
+among EGTP ranks instead of splitting every expert by rows. Muon can then update each owned
+matrix without exchanging matrices during the optimizer step. The default remains `row_shard`.
+
+- **Storage formats:** BF16 parameters, or native MXFP8 parameters with
+  `--fp8-recipe mxfp8 --fp8-param-gather`. FP4 and other FP8 recipes are not implemented.
+- **Shared across storage formats:** whole-matrix initialization redistributes the dense initializer
+  with one all-to-all, retaining initialization/RNG ordering. Owners register complete
+  matrices; nonowners retain zero-row placeholders excluded from optimizer groups.
+- **Representation-specific handling:** BF16 keeps dense values; MXFP8 quantizes owner
+  initializers and preserves their high-precision values for optimizer masters. Both
+  representations use the same expert-ordered packed all-gather; only MXFP8 includes scales
+  and chooses rowwise/columnwise storage. Gradient reduce-scatter is shared.
+- **Current integration limits:** separate, bias-free TE grouped experts; no virtual experts,
+  Kitchen, BF16-layer overrides or layer CPU offload; TP=ETP=PP=CP=1; eager execution.
+  EGTP1 is a no-op. The global expert count must be divisible by EP times EGTP.
+  Native MXFP8 additionally requires both matrix dimensions to be multiples of 32; BF16
+  has no MXFP8 alignment requirement.
+- **Checkpoints:** distributed checkpoints support both directions between `row_shard` and
+  `whole_matrix`, including owner-only model payloads and optimizer state.
+
 ### 1.4 Composability with TP / SP / EP / DDP
 
 - **TP** (intra-layer): orthogonal axis — GTP_remat shards `out_features` regardless of TP's parallel mode (column or row). 2D grid naturally formed via `tp_group × gtp_remat_group`.

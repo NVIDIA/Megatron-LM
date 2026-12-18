@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="720" viewBox="0 0 1400 720" role="img" aria-labelledby="title desc">
+<title id="title">Backward Wgrad Reduce-Scatter: row_shard vs whole_matrix with moe_single_grouped_weight</title>
+<desc id="desc">Compares backward wgrad reduce-scatter under row_shard (requires pre-RS reverse permutation) versus whole_matrix (direct destination-major reduce-scatter).</desc>
+<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L8 4L0 8Z" fill="#526878"/></marker><marker id="arrow-red" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L8 4L0 8Z" fill="#b04432"/></marker><marker id="arrow-green" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L8 4L0 8Z" fill="#16734d"/></marker></defs>
+<rect width="1400" height="720" fill="#ffffff"/>
+<g font-family="DejaVu Sans, Arial, sans-serif" fill="#183044">
+<text x="700" y="42" font-size="22" fill="#183044" font-weight="700" text-anchor="middle">Backward Wgrad Reduce-Scatter: row_shard vs whole_matrix (E = 4 experts, G = 2 EGTP ranks)</text>
+<text x="700" y="68" font-size="14" fill="#526878" font-weight="400" text-anchor="middle">Grouped GEMM backward produces expert-major wgrad [E, M, N]. Whole-matrix matches RS destination chunks directly.</text>
+<rect x="40" y="90" width="640" height="590" rx="14" fill="#f7f9fb" stroke="#e4a499" stroke-width="2"/>
+<text x="64" y="126" font-size="19" fill="#b04432" font-weight="700" text-anchor="start">A. row_shard + moe_single_grouped_weight</text>
+<rect x="495" y="104" width="165" height="28" rx="14.0" fill="#fdf0ed" stroke="#e4a499" stroke-width="1.5"/>
+<text x="577.5" y="123.0" font-size="14" fill="#b04432" font-weight="700" text-anchor="middle">Extra Reverse Copy</text>
+<text x="76" y="166" font-size="13" fill="#183044" font-weight="700" text-anchor="start">Local Grouped GEMM wgrad [E=4, M, N]  (expert-major)</text>
+<rect x="76.0" y="178" width="67.0" height="48" rx="7" fill="#cce5f6" stroke="#ffffff" stroke-width="1.5"/>
+<text x="109.5" y="208.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">gA0</text>
+<rect x="147.0" y="178" width="67.0" height="48" rx="7" fill="#cce5f6" stroke="#ffffff" stroke-width="1.5"/>
+<text x="180.5" y="208.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">gA1</text>
+<rect x="218.0" y="178" width="67.0" height="48" rx="7" fill="#d4eadb" stroke="#ffffff" stroke-width="1.5"/>
+<text x="251.5" y="208.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">gB0</text>
+<rect x="289.0" y="178" width="67.0" height="48" rx="7" fill="#d4eadb" stroke="#ffffff" stroke-width="1.5"/>
+<text x="322.5" y="208.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">gB1</text>
+<rect x="360.0" y="178" width="67.0" height="48" rx="7" fill="#f8dfba" stroke="#ffffff" stroke-width="1.5"/>
+<text x="393.5" y="208.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">gC0</text>
+<rect x="431.0" y="178" width="67.0" height="48" rx="7" fill="#f8dfba" stroke="#ffffff" stroke-width="1.5"/>
+<text x="464.5" y="208.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">gC1</text>
+<rect x="502.0" y="178" width="67.0" height="48" rx="7" fill="#ecd9e3" stroke="#ffffff" stroke-width="1.5"/>
+<text x="535.5" y="208.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">gD0</text>
+<rect x="573.0" y="178" width="67.0" height="48" rx="7" fill="#ecd9e3" stroke="#ffffff" stroke-width="1.5"/>
+<text x="606.5" y="208.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">gD1</text>
+<rect x="76.0" y="338" width="65.5" height="48" rx="7" fill="#cce5f6" stroke="#ffffff" stroke-width="1.5"/>
+<text x="108.75" y="368.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">gA0</text>
+<rect x="145.5" y="338" width="65.5" height="48" rx="7" fill="#d4eadb" stroke="#ffffff" stroke-width="1.5"/>
+<text x="178.25" y="368.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">gB0</text>
+<rect x="215.0" y="338" width="65.5" height="48" rx="7" fill="#f8dfba" stroke="#ffffff" stroke-width="1.5"/>
+<text x="247.75" y="368.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">gC0</text>
+<rect x="284.5" y="338" width="65.5" height="48" rx="7" fill="#ecd9e3" stroke="#ffffff" stroke-width="1.5"/>
+<text x="317.25" y="368.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">gD0</text>
+<rect x="366.0" y="338" width="65.5" height="48" rx="7" fill="#cce5f6" stroke="#ffffff" stroke-width="1.5"/>
+<text x="398.75" y="368.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">gA1</text>
+<rect x="435.5" y="338" width="65.5" height="48" rx="7" fill="#d4eadb" stroke="#ffffff" stroke-width="1.5"/>
+<text x="468.25" y="368.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">gB1</text>
+<rect x="505.0" y="338" width="65.5" height="48" rx="7" fill="#f8dfba" stroke="#ffffff" stroke-width="1.5"/>
+<text x="537.75" y="368.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">gC1</text>
+<rect x="574.5" y="338" width="65.5" height="48" rx="7" fill="#ecd9e3" stroke="#ffffff" stroke-width="1.5"/>
+<text x="607.25" y="368.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">gD1</text>
+<path d="M109.5 228 C109.5 275, 108.75 285, 108.75 334" stroke="#b04432" stroke-width="1.8" fill="none" marker-end="url(#arrow-red)"/>
+<path d="M180.5 228 C180.5 275, 398.75 285, 398.75 334" stroke="#b04432" stroke-width="1.8" fill="none" marker-end="url(#arrow-red)"/>
+<path d="M251.5 228 C251.5 275, 178.25 285, 178.25 334" stroke="#b04432" stroke-width="1.8" fill="none" marker-end="url(#arrow-red)"/>
+<path d="M322.5 228 C322.5 275, 468.25 285, 468.25 334" stroke="#b04432" stroke-width="1.8" fill="none" marker-end="url(#arrow-red)"/>
+<path d="M393.5 228 C393.5 275, 247.75 285, 247.75 334" stroke="#b04432" stroke-width="1.8" fill="none" marker-end="url(#arrow-red)"/>
+<path d="M464.5 228 C464.5 275, 537.75 285, 537.75 334" stroke="#b04432" stroke-width="1.8" fill="none" marker-end="url(#arrow-red)"/>
+<path d="M535.5 228 C535.5 275, 317.25 285, 317.25 334" stroke="#b04432" stroke-width="1.8" fill="none" marker-end="url(#arrow-red)"/>
+<path d="M606.5 228 C606.5 275, 607.25 285, 607.25 334" stroke="#b04432" stroke-width="1.8" fill="none" marker-end="url(#arrow-red)"/>
+<rect x="150" y="260" width="420" height="44" rx="8" fill="#fdf0ed" stroke="#e4a499" stroke-width="1.5"/>
+<text x="360" y="280" font-size="13" fill="#b04432" font-weight="700" text-anchor="middle">EXTRA PRE-RS REVERSE PERMUTATION COPY</text>
+<text x="360" y="297" font-size="12" fill="#b04432" font-weight="400" text-anchor="middle">view(E, G, M/G, N).permute(1, 0, 2, 3).contiguous()</text>
+<text x="76" y="408" font-size="13" fill="#b04432" font-weight="700" text-anchor="start">RS send buffer [G=2, E=4, M/2, N]  (destination-rank-major)</text>
+<path d="M360 418 L360 464" stroke="#526878" stroke-width="2.2" fill="none" marker-end="url(#arrow)"/>
+<text x="374" y="446" font-size="13" fill="#526878" font-weight="400" text-anchor="start">NCCL reduce_scatter_tensor</text>
+<text x="76" y="486" font-size="13" fill="#183044" font-weight="700" text-anchor="start">Rank 0 main_grad [4, M/2, N]</text>
+<text x="372" y="486" font-size="13" fill="#183044" font-weight="700" text-anchor="start">Rank 1 main_grad [4, M/2, N]</text>
+<rect x="76.0" y="496" width="65.5" height="48" rx="7" fill="#cce5f6" stroke="#ffffff" stroke-width="1.5"/>
+<text x="108.75" y="526.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">ΣgA0</text>
+<rect x="145.5" y="496" width="65.5" height="48" rx="7" fill="#d4eadb" stroke="#ffffff" stroke-width="1.5"/>
+<text x="178.25" y="526.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">ΣgB0</text>
+<rect x="215.0" y="496" width="65.5" height="48" rx="7" fill="#f8dfba" stroke="#ffffff" stroke-width="1.5"/>
+<text x="247.75" y="526.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">ΣgC0</text>
+<rect x="284.5" y="496" width="65.5" height="48" rx="7" fill="#ecd9e3" stroke="#ffffff" stroke-width="1.5"/>
+<text x="317.25" y="526.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">ΣgD0</text>
+<rect x="366.0" y="496" width="65.5" height="48" rx="7" fill="#cce5f6" stroke="#ffffff" stroke-width="1.5"/>
+<text x="398.75" y="526.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">ΣgA1</text>
+<rect x="435.5" y="496" width="65.5" height="48" rx="7" fill="#d4eadb" stroke="#ffffff" stroke-width="1.5"/>
+<text x="468.25" y="526.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">ΣgB1</text>
+<rect x="505.0" y="496" width="65.5" height="48" rx="7" fill="#f8dfba" stroke="#ffffff" stroke-width="1.5"/>
+<text x="537.75" y="526.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">ΣgC1</text>
+<rect x="574.5" y="496" width="65.5" height="48" rx="7" fill="#ecd9e3" stroke="#ffffff" stroke-width="1.5"/>
+<text x="607.25" y="526.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">ΣgD1</text>
+<rect x="64" y="566" width="592" height="96" rx="10" fill="#ffffff" stroke="#e4a499" stroke-width="1.5"/>
+<text x="82" y="592" font-size="14" fill="#b04432" font-weight="700" text-anchor="start">Cost under row_shard:</text>
+<text x="82" y="616" font-size="13" fill="#183044" font-weight="400" text-anchor="start">• ~25 ms/step of pre-RS layout-copy kernels measured in BF16 (#9776).</text>
+<text x="82" y="638" font-size="13" fill="#183044" font-weight="400" text-anchor="start">• Requires a full [E, M, N] temporary buffer for the transposed RS send payload.</text>
+<rect x="720" y="90" width="640" height="590" rx="14" fill="#f7f9fb" stroke="#89cca9" stroke-width="2"/>
+<text x="744" y="126" font-size="19" fill="#16734d" font-weight="700" text-anchor="start">B. whole_matrix + moe_single_grouped_weight</text>
+<rect x="1190" y="104" width="150" height="28" rx="14.0" fill="#e9f6ef" stroke="#89cca9" stroke-width="1.5"/>
+<text x="1265.0" y="123.0" font-size="14" fill="#16734d" font-weight="700" text-anchor="middle">Zero-Shuffle RS</text>
+<text x="756" y="166" font-size="13" fill="#16734d" font-weight="700" text-anchor="start">Local Grouped GEMM wgrad [E=4, M, N]  ==  [G=2, K=2, M, N]</text>
+<rect x="756.0" y="178" width="135.0" height="48" rx="7" fill="#cce5f6" stroke="#ffffff" stroke-width="1.5"/>
+<text x="823.5" y="208.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">gA</text>
+<rect x="895.0" y="178" width="135.0" height="48" rx="7" fill="#d4eadb" stroke="#ffffff" stroke-width="1.5"/>
+<text x="962.5" y="208.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">gB</text>
+<rect x="1046.0" y="178" width="135.0" height="48" rx="7" fill="#f8dfba" stroke="#ffffff" stroke-width="1.5"/>
+<text x="1113.5" y="208.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">gC</text>
+<rect x="1185.0" y="178" width="135.0" height="48" rx="7" fill="#ecd9e3" stroke="#ffffff" stroke-width="1.5"/>
+<text x="1252.5" y="208.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">gD</text>
+<path d="M823.5 228 L823.5 332" stroke="#16734d" stroke-width="2.2" fill="none" marker-end="url(#arrow-green)"/>
+<path d="M962.5 228 L962.5 332" stroke="#16734d" stroke-width="2.2" fill="none" marker-end="url(#arrow-green)"/>
+<path d="M1113.5 228 L1113.5 332" stroke="#16734d" stroke-width="2.2" fill="none" marker-end="url(#arrow-green)"/>
+<path d="M1252.5 228 L1252.5 332" stroke="#16734d" stroke-width="2.2" fill="none" marker-end="url(#arrow-green)"/>
+<rect x="805" y="250" width="470" height="58" rx="8" fill="#e9f6ef" stroke="#89cca9" stroke-width="1.5"/>
+<text x="1040" y="273" font-size="13" fill="#16734d" font-weight="700" text-anchor="middle">ALREADY DESTINATION-RANK-MAJOR (0 copies!)</text>
+<text x="1040" y="294" font-size="12" fill="#16734d" font-weight="400" text-anchor="middle">Chunk 0 -&gt; Rank 0 (experts A, B)   |   Chunk 1 -&gt; Rank 1 (experts C, D)</text>
+<rect x="795" y="344" width="490" height="68" rx="10" fill="#eef6fc" stroke="#9ec8e8" stroke-width="1.5"/>
+<text x="1040" y="370" font-size="13" fill="#183044" font-weight="700" text-anchor="middle">Direct Reduce-Scatter (Standard NCCL RS or One-Shot FP32-Accum RS)</text>
+<text x="1040" y="393" font-size="12" fill="#526878" font-weight="400" text-anchor="middle">reduce_scatter_tensor(out, wgrad)   or   reduce_scatter_with_fp32_accumulation(out, wgrad)</text>
+<path d="M898 416 L898 466" stroke="#16734d" stroke-width="2.2" fill="none" marker-end="url(#arrow-green)"/>
+<path d="M1182 416 L1182 466" stroke="#16734d" stroke-width="2.2" fill="none" marker-end="url(#arrow-green)"/>
+<text x="756" y="486" font-size="13" fill="#16734d" font-weight="700" text-anchor="start">Rank 0 main_grad [2, M, N]</text>
+<text x="1052" y="486" font-size="13" fill="#16734d" font-weight="700" text-anchor="start">Rank 1 main_grad [2, M, N]</text>
+<rect x="756.0" y="496" width="135.0" height="48" rx="7" fill="#cce5f6" stroke="#ffffff" stroke-width="1.5"/>
+<text x="823.5" y="526.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">ΣgA</text>
+<rect x="895.0" y="496" width="135.0" height="48" rx="7" fill="#d4eadb" stroke="#ffffff" stroke-width="1.5"/>
+<text x="962.5" y="526.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">ΣgB</text>
+<rect x="1046.0" y="496" width="135.0" height="48" rx="7" fill="#f8dfba" stroke="#ffffff" stroke-width="1.5"/>
+<text x="1113.5" y="526.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">ΣgC</text>
+<rect x="1185.0" y="496" width="135.0" height="48" rx="7" fill="#ecd9e3" stroke="#ffffff" stroke-width="1.5"/>
+<text x="1252.5" y="526.0" font-size="16" fill="#183044" font-weight="700" text-anchor="middle">ΣgD</text>
+<rect x="744" y="566" width="592" height="96" rx="10" fill="#ffffff" stroke="#89cca9" stroke-width="1.5"/>
+<text x="762" y="592" font-size="14" fill="#16734d" font-weight="700" text-anchor="start">Benefits under whole_matrix:</text>
+<text x="762" y="616" font-size="13" fill="#183044" font-weight="400" text-anchor="start">• Zero pre-RS transpose, zero torch.stack, and zero post-RS unbind/_foreach_copy_.</text>
+<text x="762" y="638" font-size="13" fill="#183044" font-weight="400" text-anchor="start">• Works identically for standard NCCL RS, stream-local UB RS, and FP32-accum RS.</text>
+</g></svg>
