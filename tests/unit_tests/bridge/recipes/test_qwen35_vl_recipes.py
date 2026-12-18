@@ -235,6 +235,26 @@ def test_fine_tuning_recipes_train_on_cord_v2_with_the_checkpoint_vocabulary(
     assert cfg.model.vocab_size == CHECKPOINT_VOCAB and not cfg.model.should_pad_vocab
 
 
+@pytest.mark.parametrize(
+    "name,size,micro_batch_size,accumulation_steps",
+    [
+        ("qwen35_vl_800m_sft_1gpu_h100_bf16_config", 1, 2, 16),
+        ("qwen35_vl_4b_sft_2gpu_h100_bf16_config", 2, 1, 32),
+    ],
+)
+def test_small_h100_sft_recipes_use_micro_batches_that_fit(
+    name, size, micro_batch_size, accumulation_steps, monkeypatch
+):
+    # Bridge's micro-batch 4 runs out of memory on these GPUs with full-width 4,096-token batches.
+    # Gradient accumulation keeps Bridge's global batch.
+    cfg = _finalized(h100_recipes, name, size, monkeypatch)
+    train = cfg.train
+    assert train.micro_batch_size == micro_batch_size
+    assert train.global_batch_size == 32
+    data_parallel_size = cfg.get_data_parallel_size()
+    assert train.global_batch_size // (micro_batch_size * data_parallel_size) == accumulation_steps
+
+
 @pytest.mark.parametrize("module,name,size,hf_id", PRETRAIN_PARAMS)
 def test_pretrain_recipes_train_on_fixed_width_mock_data(module, name, size, hf_id, monkeypatch):
     cfg = _finalized(module, name, size, monkeypatch)

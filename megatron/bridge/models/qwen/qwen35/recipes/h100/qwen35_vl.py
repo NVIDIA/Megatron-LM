@@ -41,6 +41,8 @@ Differences from Bridge's runs:
 - MLM's direct Hugging Face dataset pads every SFT batch to the full sequence length. Bridge
   pads to a multiple of 128 past the longest sample, and to the full length with pipeline or
   expert parallelism. Padding carries no loss.
+- Bridge's micro-batch 4 runs out of memory in the 800M and 4B SFT recipes at that width, so
+  they use micro-batches 2 and 1. Gradient accumulation keeps the global batch at 32.
 """
 
 import torch
@@ -269,7 +271,9 @@ def qwen35_vl_122b_a10b_pretrain_128gpu_h100_bf16_mock_config() -> PretrainConfi
 def qwen35_vl_800m_sft_1gpu_h100_bf16_config() -> PretrainConfigContainer:
     """Return full SFT of Qwen3.5-VL 800M on CORD-v2 for one H100 GPU.
 
-    TP1, MBS 4, GBS 32, sequence length 4096, LR 5e-6. With two KV heads, TP is at most 2.
+    TP1, MBS 2, GBS 32, sequence length 4096, LR 5e-6. With two KV heads, TP is at most 2.
+    Bridge's recipe uses MBS 4, which runs out of memory with full-width 4,096-token batches: the
+    FP32 logits alone take 15.2 GiB.
     """
     cfg = _sft_common()
     hf_path = "Qwen/Qwen3.5-0.8B"
@@ -280,7 +284,7 @@ def qwen35_vl_800m_sft_1gpu_h100_bf16_config() -> PretrainConfigContainer:
     transformer.offload_modules = None
     cfg.train.train_iters = 300000
     cfg.train.global_batch_size = 32
-    cfg.train.micro_batch_size = 4
+    cfg.train.micro_batch_size = 2
     cfg.train.manual_gc = True
     cfg.train.manual_gc_interval = 100
     cfg.validation.eval_interval = 500
@@ -353,7 +357,9 @@ def qwen35_vl_2b_sft_1gpu_h100_bf16_config() -> PretrainConfigContainer:
 def qwen35_vl_4b_sft_2gpu_h100_bf16_config() -> PretrainConfigContainer:
     """Return full SFT of Qwen3.5-VL 4B on CORD-v2 for two H100 GPUs.
 
-    TP2, MBS 4, GBS 32, sequence length 4096, LR 5e-6. With four KV heads, TP is at most 4.
+    TP2, MBS 1, GBS 32, sequence length 4096, LR 5e-6. With four KV heads, TP is at most 4.
+    Bridge's recipe uses MBS 4, which runs out of memory on two H100s even with Bridge's narrower
+    batches; with full-width 4,096-token batches MBS 2 does too.
     """
     cfg = _sft_common()
     hf_path = "Qwen/Qwen3.5-4B"
@@ -365,7 +371,7 @@ def qwen35_vl_4b_sft_2gpu_h100_bf16_config() -> PretrainConfigContainer:
     transformer.offload_modules = None
     cfg.train.train_iters = 300000
     cfg.train.global_batch_size = 32
-    cfg.train.micro_batch_size = 4
+    cfg.train.micro_batch_size = 1
     cfg.train.manual_gc = True
     cfg.train.manual_gc_interval = 100
     cfg.validation.eval_interval = 500
