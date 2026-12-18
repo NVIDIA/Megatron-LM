@@ -27,6 +27,7 @@ from megatron.core.utils import (
     _resolve_dynamic_cp_group_for_batch,
     flatten_batch_for_packed_sequences,
     get_batch_on_this_cp_rank,
+    get_batch_on_this_tp_rank,
 )
 from megatron.training import global_vars
 from megatron.training.argument_utils import (
@@ -46,6 +47,72 @@ def destroy_test_environment():
     yield
     destroy_global_vars()
     destroy_num_microbatches_calculator()
+
+
+@pytest.mark.parametrize(
+    "stage,cp_size,with_padding,dynamic_cp",
+    [
+        ("single", 1, True, False),
+        ("single", 2, True, False),
+        ("first", 1, True, False),
+        ("middle", 1, True, False),
+        ("last", 1, True, False),
+        ("mtp", 1, True, False),
+        ("single", 1, False, False),
+        ("single", 2, True, True),
+    ],
+)
+def test_tp_broadcast_preserves_packed_padding(stage, cp_size, with_padding, dynamic_cp):
+    """All TP ranks retain logical boundaries, physical boundaries, and padding masks."""
+    Utils.initialize_distributed()
+    group = torch.distributed.group.WORLD
+    rank = torch.distributed.get_rank(group)
+    if torch.distributed.get_world_size(group) < 2:
+        pytest.skip("Requires at least two ranks for TP sender/receiver coverage")
+    device = torch.cuda.current_device()
+    # Exercise each transport branch using one TP group; no CP or PP collectives are needed.
+    expected = {
+        "tokens": torch.arange(8, device=device).view(1, 8),
+        "labels": torch.arange(8, device=device).view(1, 8),
+        "position_ids": torch.arange(8, device=device).view(1, 8),
+        "loss_mask": torch.ones((1, 8), device=device),
+        "cu_seqlens": torch.tensor([[0, 3, 6]], dtype=torch.int32, device=device),
+        "cu_seqlens_padded": (
+            torch.tensor([[0, 4, 8]], dtype=torch.int32, device=device) if with_padding else None
+        ),
+        "padding_mask": (
+            torch.tensor([[False, False, False, True] * 2], device=device) if with_padding else None
+        ),
+        "max_seqlen": torch.tensor([4], dtype=torch.int32, device=device),
+        "local_cp_size": torch.tensor([cp_size], dtype=torch.int32, device=device),
+        "attention_mask": None,
+    }
+    source = expected.copy() if rank == 0 else {}
+    if stage == "first" and rank == 0:
+        # Legacy entrypoints pass the dataloader's CPU mask through to Core.
+        source["padding_mask"] = source["padding_mask"].cpu()
+    batch = get_batch_on_this_tp_rank(
+        source,
+        has_cu_seqlens=not dynamic_cp,
+        dynamic_cp=dynamic_cp,
+        create_attention_mask_in_dataloader=False,
+        broadcast_src_rank=0,
+        broadcast_group=group,
+        cp_size=cp_size,
+        tp_rank=rank,
+        micro_batch_size=1,
+        seq_length=32 if dynamic_cp else 8,
+        mtp_on_this_rank=stage == "mtp",
+        pipeline_model_parallel_size=1 if stage == "single" else 3,
+        is_pipeline_first_stage=stage == "first",
+        is_pipeline_last_stage=stage == "last",
+    )
+    for key in ("cu_seqlens", "cu_seqlens_padded", "max_seqlen", "padding_mask"):
+        if expected[key] is None:
+            assert batch.get(key) is None
+        else:
+            assert batch.get(key) is not None, f"TP rank {rank} lost {key}"
+            torch.testing.assert_close(batch[key], expected[key], rtol=0, atol=0)
 
 
 def initialize_test_environment(
@@ -960,25 +1027,33 @@ def test_metadata_only_cp_batch_skips_sharding():
     assert cp_batch.get_packed_seq_params("zigzag") is not None
 
 
-def test_size_one_cp_batch_without_group_skips_sharding():
+@pytest.mark.parametrize("layout", ["contiguous", "zigzag"])
+@pytest.mark.parametrize("padded", [False, True])
+def test_size_one_cp_batch_without_group_skips_sharding(layout, padded):
     tokens = torch.arange(8).view(1, 8)
     batch = {
         "tokens": tokens,
-        "cu_seqlens": torch.tensor([[0, 3, 8]], dtype=torch.int32),
-        "cu_seqlens_padded": None,
+        "cu_seqlens": torch.tensor([[0, 3, 5 if padded else 8]], dtype=torch.int32),
+        "cu_seqlens_padded": torch.tensor([[0, 4, 8]], dtype=torch.int32) if padded else None,
         "max_seqlen": torch.tensor([5], dtype=torch.int32),
     }
 
     with patch("megatron.core.utils.get_batch_on_this_cp_rank") as shard_batch:
         cp_batch = get_batches_on_this_cp_rank(
-            batch, boundary_layout="zigzag", dynamic_cp=False, cp_group=None, tokens_per_sample=8
+            batch, boundary_layout=layout, dynamic_cp=False, cp_group=None, tokens_per_sample=8
         )
 
     shard_batch.assert_not_called()
     assert cp_batch.get_batch()["tokens"] is tokens
     packed_seq_params = cp_batch.get_packed_seq_params()
     assert packed_seq_params is not None
+    assert packed_seq_params.cp_partition_mode == layout
     torch.testing.assert_close(packed_seq_params.cu_seqlens_q, batch["cu_seqlens"].squeeze(0))
+    torch.testing.assert_close(packed_seq_params.cu_seqlens_kv, batch["cu_seqlens"].squeeze(0))
+    expected_padded = batch["cu_seqlens_padded"].squeeze(0) if padded else None
+    torch.testing.assert_close(packed_seq_params.cu_seqlens_q_padded, expected_padded)
+    torch.testing.assert_close(packed_seq_params.cu_seqlens_kv_padded, expected_padded)
+    assert packed_seq_params.pad_between_seqs is padded
 
 
 def test_intermediate_stage_dynamic_cp_shards_padding_mask_without_token_tensors():
@@ -1066,13 +1141,7 @@ def test_get_batch_builds_required_cp_layouts():
     )
 
 
-@pytest.mark.parametrize(
-    ("linear_cp_layout", "cp_size", "use_actual_lengths"),
-    [("zigzag", 2, False), ("contiguous", 1, False), ("contiguous", 2, True)],
-)
-def test_packed_seq_params_expose_actual_thd_lengths_for_contiguous_cp(
-    linear_cp_layout, cp_size, use_actual_lengths
-):
+def test_packed_seq_params_expose_actual_thd_lengths():
     actual_cu_seqlens = torch.tensor([[0, 3, 5]], dtype=torch.int32)
     padded_cu_seqlens = torch.tensor([[0, 4, 8]], dtype=torch.int32)
     max_seqlen = torch.tensor([4], dtype=torch.int32)
@@ -1083,19 +1152,16 @@ def test_packed_seq_params_expose_actual_thd_lengths_for_contiguous_cp(
         "local_cp_size": None,
         "max_seqlen": max_seqlen,
     }
-    packed_seq_params = _build_packed_seq_params(
-        batch, linear_cp_layout, cp_size, tokens_per_sample=8
-    )
+    packed_seq_params = _build_packed_seq_params(batch, "contiguous", tokens_per_sample=8)
     assert packed_seq_params is not None
-    expected_cu_seqlens = actual_cu_seqlens[0] if use_actual_lengths else padded_cu_seqlens[0]
-    assert torch.equal(packed_seq_params.cu_seqlens_q, expected_cu_seqlens)
-    assert torch.equal(packed_seq_params.cu_seqlens_kv, expected_cu_seqlens)
+    assert torch.equal(packed_seq_params.cu_seqlens_q, actual_cu_seqlens[0])
+    assert torch.equal(packed_seq_params.cu_seqlens_kv, actual_cu_seqlens[0])
     assert torch.equal(packed_seq_params.cu_seqlens_q_padded, padded_cu_seqlens[0])
     assert packed_seq_params.total_tokens == 8
 
 
 @pytest.mark.parametrize("padding", ["absent", "equal", "actual"])
-def test_contiguous_packed_metadata_marks_actual_padding(padding):
+def test_packed_metadata_marks_actual_padding(padding):
     cu = torch.tensor([[0, 3, 8]], dtype=torch.int32)
     padded = None if padding == "absent" else cu.clone()
     if padding == "actual":
@@ -1103,7 +1169,6 @@ def test_contiguous_packed_metadata_marks_actual_padding(padding):
     params = _build_packed_seq_params(
         {"cu_seqlens": cu, "cu_seqlens_padded": padded, "max_seqlen": torch.tensor([8])},
         "contiguous",
-        2,
         tokens_per_sample=8,
     )
     assert params.pad_between_seqs is (padding == "actual")
