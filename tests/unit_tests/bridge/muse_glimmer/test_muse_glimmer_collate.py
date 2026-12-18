@@ -50,6 +50,69 @@ class _MuseGlimmerProcessor:
         }
 
 
+_USER, _ASSISTANT, _TURN_END, _MEDIA_START, _MEDIA_END, _PATCH, _VIDEO = range(1, 8)
+
+
+class _MuseMediaProcessor(_MuseGlimmerProcessor):
+    """Expands each image or video into two placeholders: a 1x2x4 THW grid merged 2x2."""
+
+    image_token_id = _PATCH
+    video_token_id = _VIDEO
+
+    def apply_chat_template(self, conversations, **kwargs):
+        assert kwargs["padding"] is True
+        rows, media = [], {"image": 0, "video": 0}
+        for conversation in conversations:
+            row = []
+            for turn in conversation:
+                row.append(_ASSISTANT if turn["role"] == "assistant" else _USER)
+                for item in turn["content"]:
+                    if item["type"] in media:
+                        media[item["type"]] += 1
+                        token = _PATCH if item["type"] == "image" else _VIDEO
+                        row += [_MEDIA_START, token, token, _MEDIA_END]
+                    else:
+                        row += [ord(char) for char in item["text"]]
+                row.append(_TURN_END)
+            rows.append(row)
+        width = max(len(row) for row in rows)
+        input_ids = torch.tensor([row + [0] * (width - len(row)) for row in rows])
+        batch = {"input_ids": input_ids, "attention_mask": (input_ids != 0).long()}
+        for kind, values_key, grid_key in (
+            ("image", "pixel_values", "image_grid_thw"),
+            ("video", "pixel_values_videos", "video_grid_thw"),
+        ):
+            if media[kind]:
+                batch[values_key] = torch.ones(8 * media[kind], 12)
+                batch[grid_key] = torch.tensor([[1, 2, 4]] * media[kind])
+        return batch
+
+
+def _assistant_loss_mask(_example, input_ids, *_args, **_kwargs):
+    # Supervise each answer's text and turn end, as Muse's assistant markers do.
+    mask = torch.zeros(input_ids.numel())
+    in_answer = False
+    for index, token in enumerate(input_ids.tolist()):
+        if in_answer:
+            mask[index] = 1.0
+        in_answer = token == _ASSISTANT or (in_answer and token != _TURN_END)
+    return mask
+
+
+def _media_examples(media):
+    def user(text):
+        return {"role": "user", "content": [{"type": media}, {"type": "text", "text": text}]}
+
+    def assistant(text):
+        return {"role": "assistant", "content": [{"type": "text", "text": text}]}
+
+    # Row 1 places its second media placeholders at positions 12 and 13 of 20 tokens.
+    return [
+        {"conversation": [user("a"), assistant("b")]},
+        {"conversation": [user("a"), assistant("b"), user("c"), assistant("d")]},
+    ]
+
+
 @pytest.mark.parametrize("processor_type", ["MuseGlimmerProcessor", "MuseSparkProcessor"])
 def test_muse_processors_resolve_the_family_collator(processor_type):
     assert resolve_model_collate(processor_type) is muse_glimmer_collate_fn
@@ -156,3 +219,33 @@ def test_muse_glimmer_collator_runs_under_the_energon_task_encoder(monkeypatch):
     assert torch.equal(
         batch["visual_inputs"].image_grid_thw, expected["visual_inputs"].image_grid_thw
     )
+
+
+@pytest.mark.parametrize("sequence_length", [12, 13])
+@pytest.mark.parametrize("media", ["image", "video"])
+def test_muse_glimmer_collator_rejects_truncation_that_cuts_later_media(
+    monkeypatch, media, sequence_length
+):
+    # The cut keeps row 1's first answer but drops all or part of its second image or video, while
+    # the batch would keep that media's pixels: the model's _scatter_features then finds fewer
+    # placeholder slots than vision features.
+    monkeypatch.setattr(_LOSS_MASK, _assistant_loss_mask)
+
+    with pytest.raises(ValueError, match=r"would cut Muse media tokens in rows \[1\]"):
+        muse_glimmer_collate_fn(
+            _media_examples(media), _MuseMediaProcessor(), sequence_length=sequence_length
+        )
+
+
+def test_muse_glimmer_collator_truncates_trailing_text_after_the_last_media(monkeypatch):
+    monkeypatch.setattr(_LOSS_MASK, _assistant_loss_mask)
+
+    batch = muse_glimmer_collate_fn(
+        _media_examples("image"), _MuseMediaProcessor(), sequence_length=16
+    )
+
+    assert batch["input_ids"].shape == (2, 16)
+    assert batch["input_ids"][1, -2:].tolist() == [_MEDIA_END, ord("c")]
+    # All three images keep their pixels and every placeholder slot.
+    image_features = int(batch["visual_inputs"].image_grid_thw.prod(dim=1).sum()) // 4
+    assert int((batch["input_ids"] == _PATCH).sum()) == image_features == 6
