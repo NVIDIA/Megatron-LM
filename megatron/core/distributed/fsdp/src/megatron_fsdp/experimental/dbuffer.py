@@ -659,7 +659,8 @@ class DBuffer:
     def get_owned_rows(self, index: int) -> Range:
         """Return the dim-0 rows of logical tensor ``index`` that this rank holds.
 
-        Every placement keeps a rank's share of a tensor to whole, contiguous dim-0 rows.
+        Every placement a DBuffer accepts is at least row-atomic, so a rank holds whole,
+        contiguous dim-0 rows of each tensor.
         Returns ``Range(0, 0)`` when this rank holds none of the tensor.
         """
         owned_range = self._get_owned_range(index)

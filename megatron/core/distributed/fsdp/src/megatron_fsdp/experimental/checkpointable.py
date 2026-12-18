@@ -64,6 +64,11 @@ def set_checkpoint_coordinates(
 
     An empty shard is described with no chunks, so it writes and reads nothing.
     """
+    if tensor.ndim != len(global_shape) or tensor.shape[1:] != tuple(global_shape[1:]):
+        raise ValueError(
+            f"[Megatron-FSDP] Expected a row shard of a {tuple(global_shape)} tensor, "
+            f"got shape {tuple(tensor.shape)}."
+        )
     tensor.global_shape = tuple(global_shape)
     if tensor.numel() == 0:
         tensor.global_offsets = ()
@@ -75,21 +80,17 @@ def set_checkpoint_coordinates(
     tensor.local_sizes = (tuple(tensor.shape),)
 
 
-def copy_checkpoint_coordinates(parameter: torch.Tensor, tensor: torch.Tensor) -> None:
-    """Give ``tensor``, laid out like ``parameter``'s shard, the parameter's coordinates.
-
-    This suits elementwise optimizer state such as Adam's ``exp_avg``. Factored state with a
-    different shape has no coordinates in the parameter's layout.
-    """
-    if tensor.shape != parameter.shape:
+def copy_checkpoint_coordinates(src: torch.Tensor, dst: torch.Tensor) -> None:
+    """Give ``dst``, laid out like the shard ``src``, the coordinates of ``src``."""
+    if dst.shape != src.shape:
         raise ValueError(
-            f"[Megatron-FSDP] Expected a tensor shaped like the parameter's local shard "
-            f"{tuple(parameter.shape)}, got {tuple(tensor.shape)}."
+            f"[Megatron-FSDP] Expected a tensor shaped like the shard {tuple(src.shape)}, "
+            f"got {tuple(dst.shape)}."
         )
-    tensor.global_shape = parameter.global_shape
-    tensor.global_offsets = parameter.global_offsets
-    tensor.local_offsets = parameter.local_offsets
-    tensor.local_sizes = parameter.local_sizes
+    dst.global_shape = src.global_shape
+    dst.global_offsets = src.global_offsets
+    dst.local_offsets = src.local_offsets
+    dst.local_sizes = src.local_sizes
 
 
 def split_checkpointable_tensor(
