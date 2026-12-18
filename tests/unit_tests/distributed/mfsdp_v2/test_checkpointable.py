@@ -55,6 +55,7 @@ def test_set_checkpoint_coordinates_rejects_invalid_shards(shape, global_shape, 
 
 def test_tensor_empty_on_every_rank_round_trips_through_dcp(tmp_path):
     """A tensor with no rows is still saved, so loading it does not report a missing key."""
+
     def empty_shard():
         shard = torch.zeros(0, 4)
         set_checkpoint_coordinates(shard, (0, 4), 0)
