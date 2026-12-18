@@ -504,10 +504,9 @@ class FsdpModule:
             # Keep using backward order here: the next module's own pre-backward would
             # allocate these inputs after this module queues its reductions.
             for next_event in order.successors():
-                phase = _weight_prefetch_phase(next_event.kind)
-                if phase is None:
+                if next_event.kind is ExecutionEvent.Kind.POST_ACCUMULATE_GRAD:
                     continue
-                if phase is Phase.BACKWARD:
+                if next_event.kind is ExecutionEvent.Kind.PRE_BACKWARD:
                     next_module = cast(FsdpModule, next_event.module)
                     next_prefetch_non_fused = (
                         recorded_replay
