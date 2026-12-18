@@ -391,6 +391,8 @@ def setup_model_and_optimizer(
         optimizer_state_offload_chunk_size_mb=optimizer_state_offload_chunk_size_mb,
         optimizer_state_offload_fraction=optimizer_state_offload_fraction,
         use_precision_aware_optimizer=use_precision_aware_optimizer,
+        # Must match the DDP setting (the distributed optimizer checks it).
+        reuse_grad_buf_for_mxfp8_param_ag=ddp_config.reuse_grad_buf_for_mxfp8_param_ag,
         **optimizer_config_kwargs,
     )
     if use_megatron_fsdp:

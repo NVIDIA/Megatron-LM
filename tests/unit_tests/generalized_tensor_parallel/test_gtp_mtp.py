@@ -741,32 +741,14 @@ def _worker_ddp_grad_ready_counts(rank, world_size, port, repeated_layer=False, 
     )
 
 
-# Value written into the shared dummy-wgrad buffer to make the leak observable. Any non-zero
-# value works; a large one keeps it far outside the range of a real gradient.
-DUMMY_POISON = 12345.0
+def _worker_fused_wgrad_returns_none(rank, world_size, port, repeated_layer=False):
+    """Shared GTP weights expose only main_grad and match an independent non-GTP reference.
 
-
-def _worker_dummy_wgrad_not_leaked(rank, world_size, port, repeated_layer=False):
-    """A GTP weight's gradient must not depend on the shared dummy-wgrad buffer's contents.
-
-    GTP returns a PLACEHOLDER from backward, not a gradient -- the real wgrad already went into
-    main_grad via reduce-scatter. But it becomes ``param.grad``, and DDP adds ``param.grad`` into
-    main_grad when ``zero_out_wgrad`` is set (``_make_backward_post_hook``), which MTP does to the
-    shared embedding weight. ``get_dummy_wgrad`` hands back ONE reused buffer, and the shared
-    weight gets N = (1 main pass + mtp_num_layers) x gradient-accumulation steps backward passes
-    per iteration, so::
-
-        want:  S1 + S2 + ... + SN            Si = call i's reduce-scattered gradient
-        got:   S1 + S2 + ... + SN  +  N*D    D  = whatever that shared buffer last held
-
-    D is near-zero while the buffer is fresh and real data once traffic has passed through it --
-    hence the original failure needing both MTP and gradient accumulation, and vanishing whenever
-    an extra allocation shifted the buffer. This test POISONS it with a known value instead, and
-    requires the gradients to come out bit-identical. It runs a single step, so N = 1 + 2 = 3 and
-    reverting the fix shifts the gradient by ~3x the poison.
+    All ranks use the same batch, so GTP's mean reduce-scatter needs no additional scaling.
+    The non-GTP path accumulates BF16 .grad, while GTP widens GEMM outputs into FP32 main_grad;
+    compare within the same 2e-2 relative-max-error bound as test_gtp_grad_correctness, rather
+    than claiming bitwise equality across these different accumulation paths.
     """
-    from transformer_engine.pytorch.module.base import get_dummy_wgrad
-
     from megatron.core import parallel_state as ps
     from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
         GTP_CONFIG,
@@ -775,63 +757,100 @@ def _worker_dummy_wgrad_not_leaked(rank, world_size, port, repeated_layer=False)
     from megatron.core.tensor_parallel.gtp_api import classify_gtp_remat_chains
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 
-    def _train_one_step_with_poison(poison):
-        """Build a fresh MTP model, poison the shared dummy, run fwd+bwd, return {name: grad}."""
-        reset_gtp_state()  # reset_gtp_globals is an autouse FIXTURE; this is what it defers to
-        ps.destroy_model_parallel()
-        ps.initialize_model_parallel(
-            tensor_model_parallel_size=1, pipeline_model_parallel_size=1, gtp_remat_size=world_size
-        )
-        model_parallel_cuda_manual_seed(42)
-        torch.manual_seed(42)
-
-        model = _build_mtp_gpt_model(repeated_layer, moe=False)
-        classify_gtp_remat_chains([model])
-        for p in model.parameters():
-            p.main_grad = torch.zeros(p.shape, dtype=torch.float32, device='cuda')
-
-        tagged = [n for n, p in model.named_parameters() if getattr(p, "zero_out_wgrad", False)]
-        # Fail loudly rather than pass vacuously: with nothing tagged, DDP never reads the
-        # placeholder and this test would be green no matter what GTP returns.
-        assert tagged, (
-            "no parameter has zero_out_wgrad set -- MTP should tag the shared embedding weight. "
-            "Without it this test cannot observe the placeholder at all."
-        )
-        # get_dummy_wgrad keys on main_grad's shape, so this dirties the exact buffer GTP will
-        # hand back from _handle_megatron_grad_accum.
-        for _, p in model.named_parameters():
-            if getattr(p, "zero_out_wgrad", False):
-                get_dummy_wgrad(list(p.main_grad.shape), p.dtype).fill_(poison)
-
-        _forward_backward(model)
-
-        # The model here is unwrapped, so replay DDP's accumulation rule explicitly -- see
-        # DistributedDataParallel._make_backward_post_hook. This is what makes the test able to
-        # observe the placeholder at all: drop it and the test passes even with the bug present.
-        for p in model.parameters():
-            if p.grad is not None and (
-                not getattr(p, "grad_added_to_main_grad", False)
-                or getattr(p, "zero_out_wgrad", False)
-            ):
-                p.main_grad.add_(p.grad.to(p.main_grad.dtype))
-
-        return _gathered_main_grads(model), tagged
-
     saved_pad = GTP_CONFIG.pad_for_alignment
+    saved_per_token_loss = GTP_CONFIG.calculate_per_token_loss
+    initial_weights = None
+    grads = {}
     try:
-        # Shards stay exactly 1/gtp of the weight so _gathered_main_grads reconstructs it.
         GTP_CONFIG.pad_for_alignment = 0
-        clean, tagged = _train_one_step_with_poison(0.0)
-        dirty, _ = _train_one_step_with_poison(DUMMY_POISON)
-    finally:
-        GTP_CONFIG.pad_for_alignment = saved_pad
+        GTP_CONFIG.calculate_per_token_loss = False
+        for gtp_remat_size in (1, world_size):
+            reset_gtp_state()
+            ps.destroy_model_parallel()
+            ps.initialize_model_parallel(
+                tensor_model_parallel_size=1,
+                pipeline_model_parallel_size=1,
+                gtp_remat_size=gtp_remat_size,
+            )
+            model_parallel_cuda_manual_seed(42)
+            torch.manual_seed(42)
+            model = _build_mtp_gpt_model(repeated_layer, moe=False)
+            if gtp_remat_size == 1:
+                assert not any(
+                    isinstance(parameter, GTPShardedParam) for parameter in model.parameters()
+                )
+                for parameter in model.parameters():
+                    dist.broadcast(parameter.data, src=0)
+                initial_weights = {
+                    name: parameter.detach().clone() for name, parameter in model.named_parameters()
+                }
+            else:
+                assert set(initial_weights) == dict(model.named_parameters()).keys()
+                gtp_rank = ps.get_gtp_weight_remat_group().rank()
+                for name, parameter in model.named_parameters():
+                    full_weight = initial_weights[name]
+                    if isinstance(parameter, GTPShardedParam):
+                        shard_size = parameter.shape[0]
+                        full_weight = full_weight[
+                            gtp_rank * shard_size : (gtp_rank + 1) * shard_size
+                        ]
+                    assert parameter.shape == full_weight.shape, name
+                    parameter.data.copy_(full_weight)
+                    assert torch.equal(parameter.detach(), full_weight), name
+                classify_gtp_remat_chains([model])
 
-    for name in clean:
-        delta = (dirty[name] - clean[name]).abs().max().item()
-        assert delta == 0.0, (
-            f"{name}: gradient changed by {delta} when the shared dummy-wgrad buffer was "
-            f"poisoned with {DUMMY_POISON}. GTP's placeholder grad leaked into the gradient; it "
-            f"must be zeroed whenever zero_out_wgrad is set (tagged here: {tagged})."
+            shared = [
+                (name, parameter)
+                for name, parameter in model.named_parameters()
+                if getattr(parameter, "zero_out_wgrad", False)
+            ]
+            assert shared, "MTP should tag the shared embedding weight"
+            _forward_backward(model)
+            if gtp_remat_size > 1:
+                for name, parameter in shared:
+                    assert isinstance(parameter, GTPShardedParam), name
+                    assert parameter.grad is None, f"{name}: fused wgrad materialized .grad"
+                    if hasattr(parameter, "grad_added_to_main_grad"):
+                        assert parameter.grad_added_to_main_grad
+
+            for parameter in model.parameters():
+                if parameter.grad is not None and (
+                    not getattr(parameter, "grad_added_to_main_grad", False)
+                    or getattr(parameter, "zero_out_wgrad", False)
+                ):
+                    parameter.main_grad.add_(parameter.grad.to(parameter.main_grad.dtype))
+            grads[gtp_remat_size] = _gathered_main_grads(model)
+            for name, _ in shared:
+                assert torch.isfinite(grads[gtp_remat_size][name]).all()
+                assert torch.count_nonzero(grads[gtp_remat_size][name]) > 0
+            del model
+    finally:
+        reset_gtp_state()
+        ps.destroy_model_parallel()
+        GTP_CONFIG.pad_for_alignment = saved_pad
+        GTP_CONFIG.calculate_per_token_loss = saved_per_token_loss
+
+    if rank != 0:
+        return
+    reference_grads, gtp_grads = grads[1], grads[world_size]
+    assert reference_grads.keys() == gtp_grads.keys(), "param sets differ between phases"
+    for name, reference_grad in reference_grads.items():
+        gtp_grad = gtp_grads[name]
+        assert reference_grad.shape == gtp_grad.shape, name
+        assert torch.isfinite(reference_grad).all(), name
+        assert torch.isfinite(gtp_grad).all(), name
+        relative_error = (gtp_grad - reference_grad).abs().max().item() / (
+            reference_grad.abs().max().item() + 1e-8
+        )
+        norm_ratio = (gtp_grad.norm() / (reference_grad.norm() + 1e-12)).item()
+        print(
+            f"[mtp-non-gtp] {name:55s} rel_max_err={relative_error:.3e} "
+            f"norm_ratio(gtp/reference)={norm_ratio:.4f}",
+            flush=True,
+        )
+        assert relative_error < 2e-2, (
+            f"{name}: GTP main_grad differs from the non-GTP reference "
+            f"(relative max error {relative_error:.3e}, norm ratio {norm_ratio:.4f})"
         )
 
 
@@ -938,13 +957,8 @@ class TestGTPMTP:
         _run_distributed(_worker_ddp_grad_ready_counts, 4, repeated_layer)
 
     @pytest.mark.parametrize("repeated_layer", [False, True])
-    def test_mtp_dummy_wgrad_does_not_leak_into_grad(self, repeated_layer):
-        """MTP sets zero_out_wgrad on the shared embedding, which makes DDP ADD param.grad.
-
-        GTP's placeholder grad must therefore be zeroed, or the shared dummy buffer's stale
-        contents land in main_grad -- silently at first, then as a NaN once enough backward
-        passes have dirtied it.
-        """
+    def test_mtp_fused_wgrad_returns_none(self, repeated_layer):
+        """Shared MTP weights expose only main_grad, matching an independent non-GTP run."""
         if torch.cuda.device_count() < 4:
             pytest.skip("Requires 4 CUDA devices")
-        _run_distributed(_worker_dummy_wgrad_not_leaked, 4, repeated_layer)
+        _run_distributed(_worker_fused_wgrad_returns_none, 4, repeated_layer)

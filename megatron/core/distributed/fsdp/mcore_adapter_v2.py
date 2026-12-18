@@ -519,7 +519,9 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
 
         MCore's schedules wrap every microbatch but the last in ``no_sync_func``.
         """
-        with self.module.context.finalize_gradients(mode=GradientFinalizationMode.SKIP_OUTER):
+        with self.module.context.finalize_gradients(
+            mode=GradientFinalizationMode.REDUCE_INNER_ONLY
+        ):
             yield
 
     @torch.no_grad()

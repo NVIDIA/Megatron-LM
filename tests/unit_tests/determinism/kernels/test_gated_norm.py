@@ -23,7 +23,10 @@ from tests.unit_tests.determinism.kernels.harness import (
     seeded,
 )
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
+pytestmark = [
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable"),
+    pytest.mark.single_rank,
+]
 
 # Module dispatcher and the gate activation its fused call must select.
 _VARIANTS = {"gdn": (GatedDeltaNet, "silu"), "kda": (KimiDeltaAttention, "sigmoid")}

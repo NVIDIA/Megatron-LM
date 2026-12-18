@@ -23,6 +23,7 @@ from torch import Tensor
 from torch.nn.parameter import Parameter
 from typing_extensions import override
 
+from megatron.core.activation_policy.recompute.checkpointing import activation_recompute_context
 from megatron.core.activations import situlu
 from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedStateDict
 from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
@@ -74,6 +75,7 @@ from megatron.core.transformer.mlp import MLP, MLPSubmodules
 from megatron.core.transformer.module import is_first_microbatch_tracked
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import (
+    check_te_flash_attention_4_window,
     ensure_metadata_has_dp_cp_group,
     is_layer_window_attention,
     make_sharded_tensors_for_checkpoint,
@@ -285,6 +287,16 @@ class TEQuantizationRecipe:
     """
     If cast the initialized parameters to fp4 precision and all-gather weights in FP4.
     """
+    param_storage_follows_model_init: bool = False
+    """
+    With ``fp8_param`` or ``fp4_param``: store the parameters in this recipe's format only when
+    the enclosing model-init context stores quantized parameters, and in high precision
+    otherwise. A global policy that keeps some layers' parameters in high precision (such as
+    ``first_last_layers_bf16``) then stays in control of whether a module stores quantized
+    parameters, while this recipe chooses their format. For example, the non-expert linears of
+    an FP4 model can store MXFP8 parameters without giving the BF16 first and last layers MXFP8
+    parameters.
+    """
 
     @classmethod
     def parse_from_config(
@@ -294,10 +306,12 @@ class TEQuantizationRecipe:
         Parse config from quantization dictionary.
         """
         if quant_config.get("inherit_model_init_context", False) and any(
-            field in quant_config for field in ("fp8_param", "fp4_param")
+            field in quant_config
+            for field in ("fp8_param", "fp4_param", "param_storage_follows_model_init")
         ):
             raise ValueError(
-                "inherit_model_init_context cannot be combined with fp8_param or fp4_param."
+                "inherit_model_init_context cannot be combined with fp8_param, fp4_param or "
+                "param_storage_follows_model_init."
             )
         kwargs = {}
         class_keys = cls.get_config_keys()
@@ -321,6 +335,8 @@ class TEQuantizationRecipe:
         instance = TEQuantizationRecipe(**kwargs)
         if not isinstance(instance.fp8_param, bool):
             raise ValueError("fp8_param must be a bool (true or false).")
+        if not isinstance(instance.param_storage_follows_model_init, bool):
+            raise ValueError("param_storage_follows_model_init must be a bool (true or false).")
         if instance.fp8_quantization_recipe == Fp8Recipe.delayed:
             raise ValueError("Delayed scaling not in scope of te per-module quantization config.")
         if (
@@ -452,6 +468,10 @@ def _get_fp8_model_init_for_quant_recipe(qrecipe: TEQuantizationRecipe):
         for key, val in qrecipe.recipe_attrs.items():
             setattr(quant_recipe, key, val)
 
+    if qrecipe.param_storage_follows_model_init and not FP8GlobalStateManager.with_fp8_parameters():
+        # Evaluated while the module is constructed, inside the enclosing model-init context.
+        enabled = False
+
     return fp8_model_init(
         enabled=enabled,
         recipe=quant_recipe,
@@ -545,6 +565,34 @@ def _get_fp8_autocast_recipe_for_quant_params(
     return recipe if recipe.override_nonquantized_autocast else None
 
 
+def _get_fused_linears_quant_recipe(linear_fc1, linear_fc2, what: str):
+    """Precision override recipe (or None) for a fused op sequence running linear_fc1 and
+    linear_fc2.
+
+    Op-fuser paths call the TE ops directly, so they must apply the linears' quant_recipe
+    override themselves. Resolve it from the linears' current train/eval mode; the whole sequence
+    runs under one recipe, so both linears must resolve to the same override.
+    """
+    fc1_recipe = _get_fp8_autocast_recipe_for_quant_params(
+        getattr(linear_fc1, "te_quant_params", None), linear_fc1.training
+    )
+    fc2_recipe = _get_fp8_autocast_recipe_for_quant_params(
+        getattr(linear_fc2, "te_quant_params", None), linear_fc2.training
+    )
+    if fc1_recipe != fc2_recipe:
+        raise ValueError(
+            f"{what} requires the same precision override for linear_fc1 and linear_fc2. "
+            "Apply the override to both linears."
+        )
+    return fc1_recipe
+
+
+def _get_fused_linears_quant_context(linear_fc1, linear_fc2, what: str):
+    """Context applying :func:`_get_fused_linears_quant_recipe` (nullcontext without one)."""
+    recipe = _get_fused_linears_quant_recipe(linear_fc1, linear_fc2, what)
+    return nullcontext() if recipe is None else _get_fp8_autocast_for_quant_recipe(recipe)
+
+
 def _get_fp8_autocast_for_quant_params(qparams: TEQuantizationParams | None, training: bool):
     recipe = _get_fp8_autocast_recipe_for_quant_params(qparams, training)
     return nullcontext() if recipe is None else _get_fp8_autocast_for_quant_recipe(recipe)
@@ -610,6 +658,30 @@ def _is_te_graph_capture_without_weight_cache_flag(config) -> bool:
     if get_flag is not None:
         return get_flag() is None
     return FP8GlobalStateManager.quantization_state.skip_fp8_weight_update_tensor is None
+
+
+def _check_batch_invariant_gemm_precision(module) -> None:
+    """Reject a dense TE module whose per-module precision is FP8 or FP4 under the triton
+    batch-invariant backend, which replaces TE's dense GEMM with a BF16 kernel.
+
+    TransformerConfig rejects a global FP8/FP4 recipe; a quant_recipe resolves per module.
+    """
+    config = module.config
+    if not (
+        config.batch_invariant_mode
+        and config.batch_invariant_backend == "triton"
+        and config.transformer_impl == "transformer_engine"
+    ):
+        return
+    if any(
+        _get_should_context_be_quantized_params(module.te_quant_params, training, False)
+        for training in (True, False)
+    ):
+        raise ValueError(
+            "batch_invariant_backend='triton' runs TE's dense GEMMs on a BF16 batch-invariant "
+            "kernel and does not support the FP8/FP4 precision quant_recipe gives this "
+            "module; use batch_invariant_backend='te_native'."
+        )
 
 
 def _resolve_is_first_microbatch(module) -> Optional[bool]:
@@ -1763,6 +1835,7 @@ class TELinear(te.pytorch.Linear):
             self.te_quant_params = TEQuantizationParams.parse_from_config(
                 quantization_config, model_config=self.config
             )
+        _check_batch_invariant_gemm_precision(self)
 
     def will_execute_quantized(self, is_context_quantized: bool) -> bool:
         """Returns whether the module is configured to execute quantized."""
@@ -2178,6 +2251,7 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
             self.te_quant_params = TEQuantizationParams.parse_from_config(
                 quantization_config, model_config=self.config
             )
+        _check_batch_invariant_gemm_precision(self)
 
     def will_execute_quantized(self, is_context_quantized: bool) -> bool:
         """Returns whether the module is configured to execute quantized."""
@@ -2456,12 +2530,6 @@ class TELMHeadColumnParallelLinear(TEColumnParallelLinear):
             pg_collection=pg_collection,
             stride=stride,
         )
-
-        # With MTP the main and MTP heads use this weight in one backward pass, so autograd adds
-        # the dummy weight gradients TE returns once it has accumulated into main_grad: a
-        # [vocab, hidden] add whose result is discarded. TE versions that read this attribute
-        # return a ZeroTensor dummy, which costs nothing to add; older versions ignore it.
-        self.weight.zero_tensor_dummy_wgrad = True
 
         self.input_size = input_size
         self.output_size = output_size
@@ -2789,6 +2857,10 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
                 "Transformer Engine is not installed. "
                 "Please install it with `pip install transformer-engine`."
             )
+        # Refuse, before building anything, a TE/FlashAttention-4 pairing that would zero this
+        # layer's causal attention. Checked here, where TE attention is built, and not from the
+        # config: the layer spec, not config.transformer_impl, decides whether TE attention runs.
+        check_te_flash_attention_4_window(config, attn_mask_type, layer_number)
 
         self.config = config
         self.te_forward_mask_type = False
@@ -4121,8 +4193,15 @@ if HAVE_TE and is_te_min_version("1.13.0"):
         def forward(self, hidden_states: torch.Tensor, **kwargs) -> Tuple[Tensor, Optional[Tensor]]:
             """Forward."""
 
+            # The fused ops bypass the linear wrappers' forward, which would apply a quant_recipe
+            # override; apply it here for the whole sequence (it must match for both linears).
+            quant_context = _get_fused_linears_quant_context(
+                self.linear_fc1, self.linear_fc2, f"{self.__class__.__name__}"
+            )
+
             # Apply fused impl
-            out = self._get_fused_impl()(hidden_states)
+            with quant_context:
+                out = self._get_fused_impl()(hidden_states)
 
             # Return bias tensor if requested
             bias = None
@@ -4363,6 +4442,19 @@ if HAVE_TE and is_te_min_version("1.13.0"):
             if get_tensor_model_parallel_world_size() > 1:
                 return super().forward(hidden_states, **kwargs)
 
+            # This path picks its own recipe below and bypasses the linear wrappers, so it
+            # cannot apply a quant_recipe precision override.
+            if (
+                _get_fused_linears_quant_recipe(
+                    self.linear_fc1, self.linear_fc2, self.__class__.__name__
+                )
+                is not None
+            ):
+                raise ValueError(
+                    f"{self.__class__.__name__} does not support a quant_recipe precision "
+                    "override on linear_fc1/linear_fc2; use TEFusedMLP or the unfused MLP."
+                )
+
             orig_shape = hidden_states.shape
             hidden_size = hidden_states.size(-1)
             hidden_states_2d = hidden_states.view(-1, hidden_size)
@@ -4549,7 +4641,8 @@ def te_checkpoint(
             initial_forward = False
             return forward_func(*forward_args, **forward_kwargs)
 
-        with suspend_tensor_observations():
+        # Preserve MCore's replay marker even if a nested checkpoint clears TE's phase flag.
+        with activation_recompute_context(), suspend_tensor_observations():
             return forward_func(*forward_args, **forward_kwargs)
 
     if is_te_min_version("1.5.0"):
