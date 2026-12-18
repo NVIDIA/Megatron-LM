@@ -28,6 +28,7 @@ from transformers import Gemma4TextConfig
 
 from megatron.bridge.models.gemma.gemma4_bridge import Gemma4Bridge
 from megatron.bridge.models.gemma.gemma4_builder import (
+    HAVE_TE,
     Gemma4DenseModelBuilder,
     Gemma4ModelBuilder,
     gemma4_moe_layer_spec,
@@ -41,6 +42,7 @@ from megatron.bridge.models.gemma.gemma4_config import (
 from megatron.bridge.models.gemma.gemma_vl.gemma4_vl_bridge import Gemma4VLBridge
 from megatron.bridge.models.gemma.modeling_gemma4.model import Gemma4OutputLayer
 from megatron.core.activations import fast_gelu
+from megatron.core.transformer.enums import AttnBackend
 from megatron.training.models.gpt import GPTModelBuilder
 
 pytestmark = pytest.mark.unit
@@ -235,6 +237,7 @@ class _FakeGPTModel(nn.Module):
         super().__init__()
         self.config = config
         self.vocab_size = vocab_size
+        self.cp_group = "model-cp-group"
         self.embedding = nn.Identity()
         self.output_layer = _IdentityOutputLayer(config)
         self.setup_embeddings_and_output_layer = MagicMock()
@@ -291,12 +294,12 @@ class TestGemma4DenseModelBuilder:
         assert gpt_kwargs["share_embeddings_and_output_weights"] is True
         assert gpt_kwargs["pre_process"] is True and gpt_kwargs["post_process"] is True
         assert gpt_kwargs["pg_collection"] == "pgs"
-        mocks.layer_spec.assert_called_once_with(transformer)
-        mocks.rope.assert_called_once_with(transformer)
+        mocks.layer_spec.assert_called_once_with(transformer, use_transformer_engine=HAVE_TE)
+        mocks.rope.assert_called_once_with(transformer, cp_group="model-cp-group")
         assert model.rotary_pos_emb == "dual-rope"
         mocks.attach_ple.assert_called_once_with(model, transformer, transformer)
         mocks.wire_kv.assert_called_once_with(model)
-        mocks.ple_forward.assert_called_once_with(model)
+        mocks.ple_forward.assert_called_once_with(model, reject_document_masks=HAVE_TE)
         mocks.aliases.assert_called_once_with(model)
         assert isinstance(model.output_layer, Gemma4OutputLayer)
 
@@ -314,15 +317,48 @@ class TestGemma4DenseModelBuilder:
 
         mocks.attach_ple.assert_not_called()
 
+    def test_rejects_pipeline_parallelism(self, model_config):
+        model_config.transformer.pipeline_model_parallel_size = 2
+
+        with pytest.raises(NotImplementedError, match="PP=1"):
+            Gemma4DenseModelBuilder(model_config).build_model(pg_collection="pgs")
+
+    def test_rejects_context_parallelism_without_te(self, model_config):
+        """CP > 1 needs TE attention: the local DotProductAttention asserts CP == 1."""
+        model_config.transformer.context_parallel_size = 2
+
+        with patch(f"{_BUILDER}.HAVE_TE", False):
+            with pytest.raises(NotImplementedError, match="Transformer Engine is not available"):
+                Gemma4DenseModelBuilder(model_config).build_model(pg_collection="pgs")
+
     @pytest.mark.parametrize(
-        ("field", "value", "match"),
-        [("pipeline_model_parallel_size", 2, "PP=1"), ("context_parallel_size", 2, "CP=1")],
+        ("field", "value"),
+        [("transformer_impl", "local"), ("attention_backend", AttnBackend.local)],
     )
-    def test_rejects_unsupported_parallelism(self, model_config, field, value, match):
+    def test_rejects_context_parallelism_when_config_asks_for_local(
+        self, model_config, field, value
+    ):
+        """A config that asks for the local implementation keeps the local attention, even with TE."""
+        model_config.transformer.context_parallel_size = 2
         setattr(model_config.transformer, field, value)
 
-        with pytest.raises(NotImplementedError, match=match):
-            Gemma4DenseModelBuilder(model_config).build_model(pg_collection="pgs")
+        with patch(f"{_BUILDER}.HAVE_TE", True):
+            with pytest.raises(NotImplementedError, match=f"{field} is local"):
+                Gemma4DenseModelBuilder(model_config).build_model(pg_collection="pgs")
+
+    def test_builds_context_parallel_model_with_te_attention(self, model_config):
+        model_config.transformer.context_parallel_size = 2
+
+        with patch(f"{_BUILDER}.HAVE_TE", True):
+            _, _, mocks = self._build(model_config)
+
+        mocks.layer_spec.assert_called_once_with(
+            model_config.transformer, use_transformer_engine=True
+        )
+        # TE causal attention ignores attention_mask, so the forward refuses masks that need it.
+        assert mocks.ple_forward.call_args.kwargs == {"reject_document_masks": True}
+        # RoPE splits positions over the model's CP group, which may not be the global grid's.
+        assert mocks.rope.call_args.kwargs == {"cp_group": "model-cp-group"}
 
     def test_rejects_virtual_pipeline_stage(self, model_config):
         with pytest.raises(NotImplementedError, match="PP=1"):
@@ -350,7 +386,7 @@ class TestGemma4ModelBuilder:
                 GPTModelBuilder, "build_model", autospec=True, side_effect=fake_build_model
             ),
             patch(
-                f"{_BUILDER}.Gemma3LanguageModelEmbedding", return_value=scaled_embedding
+                f"{_BUILDER}.Gemma4LanguageModelEmbedding", return_value=scaled_embedding
             ) as embedding,
             patch(f"{_BUILDER}.Gemma4RotaryEmbedding", return_value="dual-rope") as rope,
             patch(f"{_BUILDER}._install_tied_kv") as tied_kv,
@@ -490,7 +526,7 @@ class TestGemma4MoELayerSpec:
                 "megatron.training.models.gpt.GPTModel",
                 side_effect=lambda **kw: _FakeGPTModel(kw["config"]),
             ),
-            patch(f"{_BUILDER}.Gemma3LanguageModelEmbedding", return_value=nn.Identity()),
+            patch(f"{_BUILDER}.Gemma4LanguageModelEmbedding", return_value=nn.Identity()),
             patch(f"{_BUILDER}.Gemma4RotaryEmbedding", return_value="dual-rope"),
             patch(f"{_BUILDER}._install_tied_kv"),
         ):
