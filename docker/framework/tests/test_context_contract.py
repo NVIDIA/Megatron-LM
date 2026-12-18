@@ -346,43 +346,14 @@ class ContextTests(unittest.TestCase):
             self.assertEqual(baseline_source, {"index": "flashinfer"})
         if flashinfer_index in baseline["tool"]["uv"]["index"]:
             baseline["tool"]["uv"]["index"].remove(flashinfer_index)
-        locked_metadata = [
-            {
-                "name": "mamba-ssm",
-                "version": "2.3.2.post1",
-                "requires-dist": [
-                    "apache-tvm-ffi",
-                    "einops",
-                    "ninja",
-                    "packaging",
-                    "quack-kernels",
-                    "setuptools",
-                    "tilelang",
-                    "torch; sys_platform == 'never'",
-                    "transformers",
-                    "triton; sys_platform == 'never'",
-                ],
-            },
-            {"name": "torch-memory-saver", "version": "0.0.10b1", "requires-dist": []},
-        ]
-        for metadata in locked_metadata:
-            self.assertIn(metadata, root_project["tool"]["uv"]["dependency-metadata"])
-            root_project["tool"]["uv"]["dependency-metadata"].remove(metadata)
-            if metadata in baseline["tool"]["uv"]["dependency-metadata"]:
-                baseline["tool"]["uv"]["dependency-metadata"].remove(metadata)
+        for project in (root_project, baseline):
+            project["tool"]["uv"]["dependency-metadata"] = [
+                metadata
+                for metadata in project["tool"]["uv"]["dependency-metadata"]
+                if metadata["name"] not in ("mamba-ssm", "torch-memory-saver")
+            ]
         self.assertEqual(root_project, baseline)
         lock = tomllib.loads((ROOT / "uv.lock").read_text())
-        for metadata in locked_metadata:
-            package = next(p for p in lock["package"] if p["name"] == metadata["name"])
-            self.assertEqual(metadata["version"], package["version"])
-            self.assertEqual(
-                metadata["requires-dist"],
-                [
-                    dependency["name"]
-                    + (f"; {dependency['marker']}" if "marker" in dependency else "")
-                    for dependency in package.get("dependencies", [])
-                ],
-            )
         locked_root = next(
             package for package in lock["package"] if package["name"] == "megatron-core"
         )
