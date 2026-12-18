@@ -19,7 +19,6 @@ from megatron.bridge.models.qwen.qwen35.recipes.gb200.qwen35 import (
     qwen35_text_9b_pretrain_8gpu_gb200_bf16_config,
     qwen35_text_9b_pretrain_8gpu_gb200_bf16_deterministic_config,
     qwen35_text_35b_a3b_pretrain_8gpu_gb200_bf16_config,
-    qwen35_text_35b_a3b_sft_8gpu_gb200_bf16_dynamic_cp_config,
     qwen35_text_35b_a3b_sft_long_context_16gpu_gb200_bf16_config,
     qwen35_text_35b_a3b_sft_long_context_16gpu_gb200_fp8mx_config,
     qwen35_text_35b_a3b_sft_long_context_16gpu_gb200_fp8mx_dynamic_cp_config,
@@ -94,8 +93,6 @@ _TEXT_CONFIGS = {
     ("Qwen/Qwen3.5-35B-A3B-Base", "0f0813072d2358973511097385626f21fcb6d422"): (
         _qwen35_35b_a3b_text_config
     ),
-    # The 8-GPU SFT recipe reads the base config without a revision, as Bridge's does.
-    ("Qwen/Qwen3.5-35B-A3B-Base", None): _qwen35_35b_a3b_text_config,
     # The instruct checkpoint the long-context SFT recipes start from has the same config.json.
     ("Qwen/Qwen3.5-35B-A3B", "59d61f3ce65a6d9863b86d2e96597125219dc754"): (
         _qwen35_35b_a3b_text_config
@@ -186,14 +183,11 @@ SFT_RECIPES = [
         16,
         id="sft-long-context-fp8mx-dynamic-cp",
     ),
-    pytest.param(
-        qwen35_text_35b_a3b_sft_8gpu_gb200_bf16_dynamic_cp_config, 8, id="sft-8gpu-dynamic-cp"
-    ),
 ]
 STATIC_LONG_CONTEXT_SFT_RECIPES = SFT_RECIPES[:2]
 DYNAMIC_CP_SFT_RECIPES = SFT_RECIPES[2:]
 
-_SFT_SHARED = {
+_SFT_LONG_CONTEXT = {
     "model.hybrid_layer_pattern": "GEGEGE*E" * 10 + "/*E",
     # SFT keeps the checkpoint's vocabulary, as Bridge does.
     "model.vocab_size": 248320,
@@ -224,9 +218,6 @@ _SFT_SHARED = {
     "data.dataset.hf_dataset.dataset_name": "coderforge",
     "data.dataset.do_test": False,
     "tokenizer.tokenizer_type": "HuggingFaceTokenizer",
-}
-_SFT_LONG_CONTEXT = {
-    **_SFT_SHARED,
     "model.seq_length": 131072,
     "model.transformer.context_parallel_size": 8,
     "model.transformer.expert_model_parallel_size": 16,
@@ -298,38 +289,6 @@ SFT_CONVERGENCE = {
         "validation.eval_iters": 2,
         "data.dataset.global_batch_packing_pad_to_multiple_of": 32,
     },
-    "sft-8gpu-dynamic-cp": {
-        **_SFT_SHARED,
-        **_SFT_DYNAMIC_CP,
-        "model.seq_length": 32768,
-        "model.transformer.context_parallel_size": 4,
-        "model.transformer.expert_model_parallel_size": 8,
-        "model.transformer.max_seqlen_per_dp_cp_rank": 8192,
-        "model.transformer.recompute_granularity": "full",
-        "model.transformer.recompute_method": "uniform",
-        "model.transformer.recompute_num_layers": 1,
-        "model.transformer.moe_token_dispatcher_type": "alltoall",
-        "model.transformer.fp8": None,
-        "optimizer.lr": 5e-6,
-        "optimizer.min_lr": 0.0,
-        "optimizer.adam_beta2": 0.98,
-        "optimizer.use_precision_aware_optimizer": True,
-        "optimizer.exp_avg_dtype": torch.bfloat16,
-        "optimizer.exp_avg_sq_dtype": torch.bfloat16,
-        "scheduler.lr_warmup_iters": 50,
-        "scheduler.lr_decay_iters": 1000,
-        "train.train_iters": 1000,
-        "train.global_batch_size": 64,
-        "validation.eval_iters": 0,
-        "rng.seed": 5678,
-        "data.dataset.seq_length": 32768,
-        "data.dataset.hf_dataset.load_kwargs": None,
-        "data.dataset.do_validation": False,
-        "data.dataset.seed": 5678,
-        "data.dataset.enable_offline_packing": False,
-        "data.dataset.global_batch_packing_pad_to_multiple_of": 16,
-        "tokenizer.tokenizer_model": "Qwen/Qwen3.5-35B-A3B-Base",
-    },
 }
 
 
@@ -337,7 +296,7 @@ SFT_CONVERGENCE = {
 def offline_hf_configs(monkeypatch):
     """Serve the pinned text configs at the recipes' Hugging Face loading boundary."""
 
-    def from_pretrained(repo, revision=None, **kwargs):
+    def from_pretrained(repo, revision, **kwargs):
         return SimpleNamespace(
             text_config=_TEXT_CONFIGS[(repo, revision)](), tie_word_embeddings=False
         )
