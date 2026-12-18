@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Model parameter initialization constraints."""
+"""Model-side initialization for MuonH and MuonHT."""
 
 import math
 from collections.abc import Iterable
@@ -8,12 +8,18 @@ from collections.abc import Iterable
 import torch
 
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.tensor_parallel.utils import tp_partition_dim
+from megatron.core.tensor_parallel.utils import (
+    get_parameter_shard_groups,
+    is_expert_parameter,
+    logical_frobenius_norm,
+    logical_matrix_rows,
+    tp_partition_dim,
+)
 from megatron.core.utils import get_pg_rank, get_pg_size
 
 
-def validate_hyperball_config(eps: float, radius: float | None) -> None:
-    """Validate Hyperball configuration; None selects the sampled initial radius."""
+def validate_muon_h_radius(eps: float, radius: float | None) -> None:
+    """Validate the shared radius and tolerance before initialization or an optimizer step."""
     if not math.isfinite(eps) or eps <= 0.0:
         raise ValueError(f"hyperball_eps must be finite and positive, got {eps}")
     if radius is None:
@@ -34,45 +40,6 @@ def is_muon_parameter(param: torch.Tensor) -> bool:
     )
 
 
-def _is_expert_parameter(param: torch.Tensor) -> bool:
-    return bool(getattr(param, "expert_tp", False) or not getattr(param, "allreduce", True))
-
-
-def _parameter_shard_groups(
-    param: torch.Tensor, pg_collection: ProcessGroupCollection
-) -> tuple[torch.distributed.ProcessGroup, ...]:
-    """Return process groups spanning every unique shard of a parameter."""
-    is_expert = _is_expert_parameter(param)
-    groups = []
-    if tp_partition_dim(param) is not None:
-        tp_group = pg_collection.expt_tp if is_expert else pg_collection.tp
-        if tp_group is None:
-            raise RuntimeError("Muon Hyperball is missing the parameter's TP group")
-        if get_pg_size(tp_group) > 1:
-            groups.append(tp_group)
-
-    if getattr(param, "is_gtp_weight_remat", False):
-        gtp_group = pg_collection.expt_gtp_remat if is_expert else pg_collection.gtp_remat
-        if gtp_group is None:
-            raise RuntimeError("Muon Hyperball is missing the parameter's GTP-remat group")
-        if get_pg_size(gtp_group) > 1 and all(gtp_group is not group for group in groups):
-            groups.append(gtp_group)
-
-    return tuple(groups)
-
-
-def logical_matrix_rows(param: torch.Tensor, pg_collection: ProcessGroupCollection) -> int:
-    """Return the number of non-padding rows in this rank's matrix shard."""
-    if not getattr(param, "is_gtp_weight_remat", False):
-        return param.shape[0]
-    group = pg_collection.expt_gtp_remat if _is_expert_parameter(param) else pg_collection.gtp_remat
-    if group is None:
-        raise RuntimeError("Muon Hyperball is missing the parameter's GTP-remat group")
-    rows = param.shape[0]
-    logical_rows = rows * get_pg_size(group) - getattr(param, "pad_length", 0)
-    return max(0, min(rows, logical_rows - get_pg_rank(group) * rows))
-
-
 def _initialize_fan_in_normal(param: torch.Tensor, pg_collection: ProcessGroupCollection) -> None:
     """Sample a logical matrix with variance 1/fan_in using Megatron's RNG streams."""
     from megatron.core.tensor_parallel.layers import _initialize_affine_weight_cpu
@@ -83,15 +50,11 @@ def _initialize_fan_in_normal(param: torch.Tensor, pg_collection: ProcessGroupCo
         get_gtp_remat_rng_tracker_name,
     )
 
-    is_expert = _is_expert_parameter(param)
-    tp_group = pg_collection.expt_tp if is_expert else pg_collection.tp
+    tp_group, gtp_group = get_parameter_shard_groups(param, pg_collection)
     partition_dim = tp_partition_dim(param)
-    tp_size = get_pg_size(tp_group) if partition_dim is not None else 1
+    tp_size = get_pg_size(tp_group)
     fan_in = param.shape[1] * (tp_size if partition_dim == 1 else 1)
     std = fan_in**-0.5
-    gtp_group = None
-    if getattr(param, "is_gtp_weight_remat", False):
-        gtp_group = pg_collection.expt_gtp_remat if is_expert else pg_collection.gtp_remat
     gtp_size = get_pg_size(gtp_group)
 
     if param.device.type == "cpu":
@@ -120,6 +83,7 @@ def _initialize_fan_in_normal(param: torch.Tensor, pg_collection: ProcessGroupCo
         param.zero_()
         param[:rows].copy_(tp_weight[row_start : row_start + rows])
     else:
+        is_expert = is_expert_parameter(param)
         if gtp_size > 1:
             rng_name = get_gtp_remat_rng_tracker_name(is_expert=is_expert)
         elif is_expert:
@@ -134,37 +98,6 @@ def _initialize_fan_in_normal(param: torch.Tensor, pg_collection: ProcessGroupCo
             torch.nn.init.normal_(param, mean=0.0, std=std)
 
     param[logical_matrix_rows(param, pg_collection) :].zero_()
-
-
-def logical_frobenius_norm(
-    tensor: torch.Tensor, param: torch.Tensor, pg_collection: ProcessGroupCollection
-) -> torch.Tensor:
-    """Compute an FP32 Frobenius norm over all unique shards of a parameter."""
-    if pg_collection is None:
-        raise ValueError("Muon Hyperball requires an explicit ProcessGroupCollection")
-    squared_norm = logical_frobenius_inner_product(tensor, tensor, param, pg_collection)
-    return squared_norm.sqrt()
-
-
-def logical_frobenius_inner_product(
-    lhs: torch.Tensor, rhs: torch.Tensor, param: torch.Tensor, pg_collection: ProcessGroupCollection
-) -> torch.Tensor:
-    """Compute an FP32 Frobenius inner product over all unique shards of a parameter."""
-    if pg_collection is None:
-        raise ValueError("Muon Hyperball requires an explicit ProcessGroupCollection")
-    rows = logical_matrix_rows(param, pg_collection)
-    inner_product = (lhs[:rows].float() * rhs[:rows].float()).sum()
-    for group in _parameter_shard_groups(param, pg_collection):
-        reduction_input = inner_product
-        if inner_product.device.type == "cpu" and torch.distributed.get_backend(group) == "nccl":
-            reduction_input = inner_product.to(
-                device=torch.device("cuda", torch.cuda.current_device())
-            )
-        torch.distributed.all_reduce(
-            reduction_input, op=torch.distributed.ReduceOp.SUM, group=group
-        )
-        inner_product = reduction_input.to(device=lhs.device)
-    return inner_product
 
 
 @torch.no_grad()  # type: ignore[misc]
@@ -183,7 +116,7 @@ def initialize_muon_h_parameters(
     """
     if pg_collection is None:
         raise ValueError("Muon Hyperball requires an explicit ProcessGroupCollection")
-    validate_hyperball_config(eps, radius)
+    validate_muon_h_radius(eps, radius)
 
     params_and_norms = []
     seen_params = set()
@@ -192,8 +125,6 @@ def initialize_muon_h_parameters(
             if id(param) in seen_params or not is_muon_parameter(param):
                 continue
             seen_params.add(id(param))
-            # Validate topology before drawing random numbers or reducing any shard.
-            _parameter_shard_groups(param, pg_collection)
             if radius is None:
                 _initialize_fan_in_normal(param, pg_collection)
             norm = logical_frobenius_norm(param, param, pg_collection)

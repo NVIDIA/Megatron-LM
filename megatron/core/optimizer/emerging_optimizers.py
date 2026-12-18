@@ -16,14 +16,13 @@ from typing import Any, Callable, Dict, Literal, Optional, get_args
 import torch
 from torch.optim.optimizer import ParamsT
 
-from megatron.core.model_initialization import (
-    is_muon_parameter,
+from megatron.core.muon_h_initialization import is_muon_parameter, validate_muon_h_radius
+from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
+from megatron.core.tensor_parallel.utils import (
     logical_frobenius_inner_product,
     logical_frobenius_norm,
     logical_matrix_rows,
-    validate_hyperball_config,
 )
-from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
 from megatron.core.utils import (
     get_emerging_optimizers_version,
     get_pg_rank,
@@ -764,7 +763,7 @@ class TensorParallelMuonH(TensorParallelMuon):
         hyperball_eps: float = 1e-15,
         **kwargs: Any,
     ) -> None:
-        validate_hyperball_config(hyperball_eps, hyperball_radius)
+        validate_muon_h_radius(hyperball_eps, hyperball_radius)
         if pg_collection is None:
             raise ValueError("TensorParallelMuonH requires an explicit ProcessGroupCollection")
 
@@ -779,10 +778,6 @@ class TensorParallelMuonH(TensorParallelMuon):
                     "TensorParallelMuonH replaces weight decay with Hyperball norm control; "
                     "set weight_decay=0.0"
                 )
-
-    def _global_frobenius_norm(self, tensor: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
-        """Compute the FP32 Frobenius norm over all unique shards of ``p``."""
-        return logical_frobenius_norm(tensor, p, self.pg_collection)
 
     def reset_parameter_cache(self) -> None:
         """Discard derived radii after restoring model weights or optimizer state."""
@@ -799,14 +794,14 @@ class TensorParallelMuonH(TensorParallelMuon):
         if self.hyperball_radius is not None:
             return p.new_tensor(self.hyperball_radius, dtype=torch.float32)
         if p not in self._hyperball_radii:
-            self._hyperball_radii[p] = self._global_frobenius_norm(p, p)
+            self._hyperball_radii[p] = logical_frobenius_norm(p, p, self.pg_collection)
         return self._hyperball_radii[p]
 
     def pre_weight_update_fn_inplace(self, p: torch.Tensor, update: torch.Tensor) -> None:
         """Scale the logical update norm to the parameter's fixed radius."""
         radius = self._radius_for_parameter(p)
         update[logical_matrix_rows(p, self.pg_collection) :].zero_()
-        update_norm = self._global_frobenius_norm(update, p)
+        update_norm = logical_frobenius_norm(update, p, self.pg_collection)
         is_numerical_zero = update_norm < self.hyperball_eps
         scale = torch.where(
             is_numerical_zero,
@@ -821,7 +816,7 @@ class TensorParallelMuonH(TensorParallelMuon):
             raise RuntimeError("Muon Hyperball post-update requires a preceding pre-update call")
         radius = self._radius_for_parameter(p)
         p[logical_matrix_rows(p, self.pg_collection) :].zero_()
-        p_norm = self._global_frobenius_norm(p, p)
+        p_norm = logical_frobenius_norm(p, p, self.pg_collection)
         is_numerical_zero = p_norm < self.hyperball_eps
         scale = torch.where(
             is_numerical_zero,

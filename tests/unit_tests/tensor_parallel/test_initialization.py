@@ -6,7 +6,7 @@ import torch.nn as nn
 
 import megatron.core.parallel_state as ps
 from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TERowParallelLinear
-from megatron.core.model_initialization import initialize_muon_h_parameters
+from megatron.core.muon_h_initialization import initialize_muon_h_parameters
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.layers import (
     ColumnParallelLinear,
@@ -100,6 +100,15 @@ class Test:
         torch.testing.assert_close(torch.randn(3), next_draw, rtol=0, atol=0)
         for param in (model.excluded, model.embedding, model.frozen):
             torch.testing.assert_close(param, torch.ones_like(param), rtol=0, atol=0)
+
+    @pytest.mark.parametrize("eps,radius", [(0.0, None), (1e-3, 1e-4), (1e-3, float("nan"))])
+    def test_invalid_hyperball_settings_leave_weights_unchanged(self, eps, radius):
+        """Reject invalid settings before sampling or scaling any matrix."""
+        model = nn.Linear(4, 3, bias=False, device="cpu")
+        before = model.weight.detach().clone()
+        with pytest.raises(ValueError, match="hyperball_(eps|radius)"):
+            initialize_muon_h_parameters([model], radius, eps, ProcessGroupCollection())
+        torch.testing.assert_close(model.weight, before, rtol=0, atol=0)
 
     @pytest.mark.parametrize("explicit_replica", [False, True])
     def test_hyperball_ignores_partition_dim_on_replicated_weights(self, explicit_replica):

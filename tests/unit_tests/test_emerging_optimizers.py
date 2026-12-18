@@ -11,11 +11,7 @@ from packaging.version import Version
 
 from megatron.core import parallel_state
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
-from megatron.core.model_initialization import (
-    initialize_muon_h_parameters,
-    logical_frobenius_norm,
-    logical_matrix_rows,
-)
+from megatron.core.muon_h_initialization import initialize_muon_h_parameters
 from megatron.core.optimizer import OptimizerConfig
 from megatron.core.optimizer import emerging_optimizers as eo_mod
 from megatron.core.optimizer import get_megatron_optimizer
@@ -37,6 +33,7 @@ from megatron.core.optimizer.layer_wise_optimizer import GraphedGradCopyFloat16O
 from megatron.core.optimizer.muon import get_megatron_muon_optimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.tensor_parallel.utils import logical_frobenius_norm, logical_matrix_rows
 from megatron.core.transformer import TransformerConfig
 from megatron.training.models.dist_utils import (
     prepare_existing_model_chunks_for_distributed_training,

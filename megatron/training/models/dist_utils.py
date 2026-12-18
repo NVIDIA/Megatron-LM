@@ -14,7 +14,7 @@ from megatron.core.distributed import (
 )
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallelV2
 from megatron.core.full_cuda_graph import get_shared_capture_stream
-from megatron.core.model_initialization import initialize_muon_h_parameters
+from megatron.core.muon_h_initialization import initialize_muon_h_parameters
 from megatron.core.optimizer.layer_wise_optimizer import configure_ddp_for_layer_wise_optimizer
 
 try:
