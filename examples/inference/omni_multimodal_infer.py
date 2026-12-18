@@ -6,9 +6,9 @@ This is intentionally a debugging example rather than a benchmark. It loads the
 Megatron-Bridge Nemotron Omni model, creates mock media in memory, and submits
 one multimodal request through the high-level dynamic-inference API.
 
-Launch on two GPUs with tensor and expert parallelism:
+Launch with any number of GPUs. Each GPU hosts one complete data-parallel model replica:
 
-    torchrun --standalone --nproc-per-node=2 \
+    torchrun --standalone --nproc-per-node=<num-gpus> \
       examples/inference/omni_multimodal_infer.py \
       --hf-model nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16 \
       --graph-mode decode
@@ -16,7 +16,8 @@ Launch on two GPUs with tensor and expert parallelism:
 Use ``--graph-mode off`` as the eager baseline and ``--graph-mode all`` to
 include multimodal prefill steps in CUDA-graph selection.
 
-Use the in-tree Megatron Bridge and GPUs with enough memory for the model and KV cache.
+Requires pip installation of Megatron-Bridge for the model provider, and
+at least 2 GPUs with around 40GB of memory or higher!
 """
 
 import argparse
@@ -34,7 +35,6 @@ import torch.distributed as dist
 from PIL import Image, ImageDraw
 
 from megatron.bridge import AutoBridge
-from megatron.core import parallel_state
 from megatron.core.inference.apis import MegatronAsyncLLM, MegatronLLM
 from megatron.core.inference.apis.serve_config import ServeConfig
 from megatron.core.inference.config import (
@@ -106,12 +106,7 @@ def parse_args() -> argparse.Namespace:
         "--prompt",
         default="Describe the visual content, including colors, shapes, text, and any motion.",
     )
-    args = parser.parse_args()
-    if args.graph_mode == "off":
-        args.cuda_graph_scope = "none"
-    elif args.cuda_graph_scope == "none":
-        parser.error("CUDA graphs require --cuda-graph-scope layer or block.")
-    return args
+    return parser.parse_args()
 
 
 def make_mock_png() -> bytes:
@@ -162,7 +157,7 @@ def make_mock_mp4(num_frames: int) -> bytes:
 
 
 def model_overrides(args: argparse.Namespace) -> dict:
-    """Use the same parallelism and graph settings for HF and Megatron checkpoints."""
+    """Return parallelism and graph settings for both checkpoint formats."""
     return {
         "tensor_model_parallel_size": 2,
         "pipeline_model_parallel_size": 1,
@@ -172,23 +167,26 @@ def model_overrides(args: argparse.Namespace) -> dict:
         "pipeline_dtype": torch.bfloat16,
         "moe_pad_experts_for_cuda_graph_inference": args.graph_mode != "off",
         "cuda_graph_impl": "none" if args.graph_mode == "off" else "local",
-        "inference_cuda_graph_scope": args.cuda_graph_scope,
+        "inference_cuda_graph_scope": (
+            "none" if args.graph_mode == "off" else args.cuda_graph_scope
+        ),
     }
 
 
 def load_model(args: argparse.Namespace):
-    """Load the Megatron model from HF weights or a converted checkpoint."""
+    """Load/convert and return the canonical Bridge NemotronOmniModel."""
     bridge = AutoBridge.from_hf_pretrained(args.hf_model, trust_remote_code=False)
-    # Select the inference RNG tracker before Bridge initializes model parallelism.
     initialize_rng_tracker(inference_rng_tracker=True)
-    overrides = model_overrides(args)
+
     if args.megatron_checkpoint:
         distributed_models = bridge.load_megatron_model(
-            args.megatron_checkpoint, mp_overrides=overrides, wrap_with_ddp=False
+            args.megatron_checkpoint,
+            mp_overrides=model_overrides(args),
+            wrap_with_ddp=False,
         )
     else:
         config = bridge.get_model_config()
-        for name, value in overrides.items():
+        for name, value in model_overrides(args).items():
             setattr(config, name, value)
         distributed_models = bridge.get_model(config, wrap_with_ddp=False)
 
@@ -424,7 +422,7 @@ def main() -> None:
 
     if dist.get_rank() == 0:
         print(
-            f"world_size={dist.get_world_size()}, api={args.api}, media={args.media}, "
+            f"dp_replicas={dist.get_world_size()}, api={args.api}, media={args.media}, "
             f"graph_mode={args.graph_mode}, "
             f"graph_scope={args.cuda_graph_scope}, prompt_tokens={len(prompt_tokens)}"
         )
@@ -440,10 +438,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    finally:
-        if parallel_state.is_initialized():
-            parallel_state.destroy_model_parallel()
-        if dist.is_initialized():
-            dist.destroy_process_group()
+    main()
