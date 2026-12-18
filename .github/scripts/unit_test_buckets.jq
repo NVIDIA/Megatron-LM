@@ -17,3 +17,19 @@ def unit_test_entries:
           range(1; $count + 1) | {bucket: $bucket, shard: "\(.)/\($count)"}
         end
     end;
+
+# Keep the normal matrix (including recipe opt-outs) unless one directory owns the diff.
+# Include child buckets because find_test_cases.py excludes them from the parent.
+def unit_test_matrix:
+  [.products[] | select(.testmon != false) | unit_test_entries]
+  + [.products[] | select(.testmon == false) | unit_test_entries + {mode: "testmon-disabled"}]
+  | (env.UNIT_TEST_DIR // "") as $dir
+  | if $dir == "" then .
+    else
+      ($dir + "/**/*.py") as $bucket
+      | map(select(.bucket | startswith($dir + "/")))
+      | if any(.bucket == $bucket) then .
+        # Platforms without a dedicated bucket use their normal catch-all launch settings.
+        else [{bucket: $bucket, recipe_bucket: "tests/unit_tests/**/*.py"}] + .
+        end
+    end;
