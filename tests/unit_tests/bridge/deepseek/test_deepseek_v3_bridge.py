@@ -640,8 +640,11 @@ def test_peft_reload_preserves_sparse_routed_and_dense_targets(tmp_path_dist_ckp
 
     bridge = AutoBridge.from_hf_config(hf)
     monkeypatch.setattr(bridge, "export_adapter_weights", lambda *args, **kwargs: iter(weights))
+    Utils.initialize_distributed()
     path = tmp_path_dist_ckpt / "deepseek-selected-adapters"
     bridge.save_hf_adapter([], path, LoRAConfig(dim=4, alpha=4), show_progress=False)
+    if Utils.rank != 0:
+        return
     model = peft.PeftModel.from_pretrained(DeepseekV3ForCausalLM(hf), path)
     layers = model.get_base_model().model.layers
     # PEFT normally rewrites old projection names to target every routed layer.
