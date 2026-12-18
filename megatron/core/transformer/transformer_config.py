@@ -1291,6 +1291,17 @@ class TransformerConfig(ModelParallelConfig):
     """Apply normalization before the latent-to-hidden MoE projection. Requires
     ``moe_latent_size`` to be set."""
 
+    moe_num_heads: Optional[int] = None
+    """Number of independently routed MoE heads. When set, routed tokens of width
+    ``moe_latent_size or hidden_size`` are split into ``moe_num_heads`` heads, and each head
+    routes ``moe_router_topk`` of its ``num_moe_experts // moe_num_heads`` experts through the
+    native ``MoELayer`` dispatcher and experts. ``None`` keeps single-head MoE."""
+
+    moe_head_parallel_size: int = 1
+    """Ulysses head-parallel degree subdividing ``expert_model_parallel_size`` into
+    ``(moe_head_parallel_size, expert_model_parallel_size // moe_head_parallel_size)`` for
+    Multi-Head MoE (requires ``moe_num_heads`` to be set)."""
+
     gtp_remat_opt_in_modules: list[str] = field(default_factory=list)
     """Extra modules to apply GTP_remat weight sharding to, beyond the default set (attention,
     Mamba, MLP, expert linears, embeddings). Allowed values:
@@ -3192,6 +3203,59 @@ class TransformerConfig(ModelParallelConfig):
         if self.moe_use_norm_before_up_proj and self.moe_latent_size is None:
             raise ValueError("moe_use_norm_before_up_proj requires moe_latent_size to be set.")
 
+        if type(self.moe_head_parallel_size) is not int or self.moe_head_parallel_size < 1:
+            raise ValueError(
+                f"moe_head_parallel_size must be a positive integer, got "
+                f"{self.moe_head_parallel_size!r}."
+            )
+        if self.moe_head_parallel_size > 1 and self.moe_num_heads is None:
+            raise ValueError("moe_head_parallel_size > 1 requires moe_num_heads to be set.")
+        if self.moe_num_heads is not None:
+            if type(self.moe_num_heads) is not int or self.moe_num_heads < 1:
+                raise ValueError(
+                    f"moe_num_heads must be a positive integer, got {self.moe_num_heads!r}."
+                )
+            if self.num_moe_experts is None or self.num_moe_experts < 1:
+                raise ValueError("moe_num_heads requires num_moe_experts >= 1.")
+            if self.num_moe_experts % self.moe_num_heads != 0:
+                raise ValueError(
+                    f"num_moe_experts ({self.num_moe_experts}) must be divisible by "
+                    f"moe_num_heads ({self.moe_num_heads})."
+                )
+            experts_per_head = self.num_moe_experts // self.moe_num_heads
+            if not 1 <= self.moe_router_topk <= experts_per_head:
+                raise ValueError(
+                    f"moe_router_topk ({self.moe_router_topk}) must be in "
+                    f"[1, num_moe_experts // moe_num_heads ({experts_per_head})]."
+                )
+            routed_width = (
+                self.moe_latent_size if self.moe_latent_size is not None else self.hidden_size
+            )
+            if routed_width % self.moe_num_heads != 0:
+                raise ValueError(
+                    f"MoE routed width ({routed_width}) must be divisible by "
+                    f"moe_num_heads ({self.moe_num_heads})."
+                )
+            if self.moe_num_heads % self.moe_head_parallel_size != 0:
+                raise ValueError(
+                    f"moe_num_heads ({self.moe_num_heads}) must be divisible by "
+                    f"moe_head_parallel_size ({self.moe_head_parallel_size})."
+                )
+            if self.expert_model_parallel_size % self.moe_head_parallel_size != 0:
+                raise ValueError(
+                    f"expert_model_parallel_size ({self.expert_model_parallel_size}) must be "
+                    f"divisible by moe_head_parallel_size ({self.moe_head_parallel_size})."
+                )
+            if self.num_moe_experts % self.expert_model_parallel_size != 0:
+                raise ValueError(
+                    f"num_moe_experts ({self.num_moe_experts}) must be divisible by "
+                    f"expert_model_parallel_size ({self.expert_model_parallel_size})."
+                )
+            if self.expert_tensor_parallel_size != 1:
+                raise ValueError("Multi-Head MoE requires expert_tensor_parallel_size == 1.")
+            if self.moe_megakernel_backend is not None:
+                raise ValueError("Multi-Head MoE does not support moe_megakernel_backend.")
+
         # moe_deepep_num_sms / moe_hybridep_num_sms are deprecated and unified into
         # moe_flex_dispatcher_num_sms. If either is set, route it (an explicit
         # moe_flex_dispatcher_num_sms takes precedence) and warn.
@@ -3349,10 +3413,11 @@ class TransformerConfig(ModelParallelConfig):
                     f"num_shared_experts * ffn_size_of_each_shared_expert, "
                     f"but got {self.moe_shared_expert_intermediate_size}"
                 )
-            if self.moe_shared_expert_overlap and self.moe_token_dispatcher_type not in [
-                "alltoall",
-                "flex",
-            ]:
+            if (
+                self.moe_shared_expert_overlap
+                and self.moe_num_heads is None
+                and self.moe_token_dispatcher_type not in ["alltoall", "flex"]
+            ):
                 raise ValueError(
                     f"moe_shared_expert_overlap only works with alltoall or flex token dispatcher."
                 )
@@ -4861,6 +4926,15 @@ class TransformerConfig(ModelParallelConfig):
         assert not (
             self.cuda_graph_impl == "full_iteration" and self.cuda_graph_modules
         ), 'cuda_graph_modules must be empty when cuda_graph_impl="full_iteration".'
+
+        if self.moe_num_heads is not None and self.cuda_graph_impl != "none":
+            if {CudaGraphModule.moe_router, CudaGraphModule.moe_preprocess} & set(
+                self.cuda_graph_modules
+            ):
+                raise ValueError(
+                    "Multi-Head MoE runs latent projection and HP all-to-all before routing; "
+                    "moe_router/moe_preprocess partial CUDA graph scopes are not supported."
+                )
 
         if self.moe_megakernel_backend == "te" and self.cuda_graph_impl != "none":
             if {CudaGraphModule.moe_router, CudaGraphModule.moe_preprocess} & set(

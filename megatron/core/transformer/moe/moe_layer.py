@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional, Protocol
 
 import torch
@@ -318,14 +318,48 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         )
 
         self.tp_group = pg_collection.tp
+        self.is_multi_head_moe = self.config.moe_num_heads is not None
+        self.hp_group = None
+        self.inner_ep_group = self.ep_group
+        self._mhl_head_dim: Optional[int] = None
 
-        # Initialize router.
-        self.router = self.submodules.router(
-            config=self.config,
-            pg_collection=pg_collection,
-            is_mtp_layer=is_mtp_layer,
-            hash_moe_layer_threshold=hash_moe_layer_threshold,
-        )
+        dispatcher_pg_collection = pg_collection
+        dispatcher_local_expert_indices = self.local_expert_indices
+        dispatcher_config = self.config
+        expert_config = self.config
+
+        if self.is_multi_head_moe:
+            from megatron.core.transformer.moe.multi_head_latent_moe import (
+                MultiHeadTopKRouter,
+                setup_multi_head_moe_configs,
+            )
+
+            mhl_bundle = setup_multi_head_moe_configs(
+                self.config, pg_collection, self.num_local_experts
+            )
+            self.hp_group = mhl_bundle.hp_group
+            self.inner_ep_group = mhl_bundle.inner_ep_group
+            self._mhl_head_dim = mhl_bundle.head_dim
+            dispatcher_pg_collection = mhl_bundle.inner_pg_collection
+            dispatcher_local_expert_indices = mhl_bundle.inner_local_expert_indices
+            dispatcher_config = mhl_bundle.dispatcher_config
+            expert_config = mhl_bundle.expert_config
+            self.router = MultiHeadTopKRouter(
+                config=self.config,
+                pg_collection=pg_collection,
+                is_mtp_layer=is_mtp_layer,
+                hash_moe_layer_threshold=hash_moe_layer_threshold,
+                hp_group=self.hp_group,
+                dispatcher_config=dispatcher_config,
+            )
+        else:
+            # Initialize router.
+            self.router = self.submodules.router(
+                config=self.config,
+                pg_collection=pg_collection,
+                is_mtp_layer=is_mtp_layer,
+                hash_moe_layer_threshold=hash_moe_layer_threshold,
+            )
         if layer_number is not None:
             self.router.set_layer_number(layer_number)
         self.tp_group = pg_collection.tp
@@ -391,36 +425,37 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         # Megakernel backends replace native dispatch, expert compute, and combine,
         # so only construct a token dispatcher for the native MoE path.
         if config.moe_megakernel_backend is None:
-            if config.moe_token_dispatcher_type == "allgather":
+            if dispatcher_config.moe_token_dispatcher_type == "allgather":
                 self.token_dispatcher = MoEAllGatherTokenDispatcher(
                     self.num_local_experts,
-                    self.local_expert_indices,
-                    config=self.config,
-                    pg_collection=pg_collection,
+                    dispatcher_local_expert_indices,
+                    config=dispatcher_config,
+                    pg_collection=dispatcher_pg_collection,
                 )
-            elif config.moe_token_dispatcher_type == "alltoall":
+            elif dispatcher_config.moe_token_dispatcher_type == "alltoall":
                 self.token_dispatcher = MoEAlltoAllTokenDispatcher(
                     self.num_local_experts,
-                    self.local_expert_indices,
-                    config=self.config,
-                    pg_collection=pg_collection,
+                    dispatcher_local_expert_indices,
+                    config=dispatcher_config,
+                    pg_collection=dispatcher_pg_collection,
                 )
-            elif config.moe_token_dispatcher_type == "flex":
+            elif dispatcher_config.moe_token_dispatcher_type == "flex":
                 self.token_dispatcher = MoEFlexTokenDispatcher(
                     self.num_local_experts,
-                    self.local_expert_indices,
-                    config=self.config,
-                    pg_collection=pg_collection,
+                    dispatcher_local_expert_indices,
+                    config=dispatcher_config,
+                    pg_collection=dispatcher_pg_collection,
                 )
             else:
                 raise ValueError(
-                    f"Unsupported token dispatcher type: {config.moe_token_dispatcher_type}"
+                    "Unsupported token dispatcher type: "
+                    f"{dispatcher_config.moe_token_dispatcher_type}"
                 )
 
         # Initialize experts
         self.experts = self.submodules.experts(
             self.num_local_experts,
-            self.config,
+            expert_config,
             pg_collection=pg_collection,
             name=(name + ".experts") if name is not None else None,
         )
@@ -435,8 +470,13 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 self.submodules.shared_experts is not None
             ), "Shared experts builder is not provided in the module spec."
             if self.config.moe_megakernel_backend is None:
+                shared_cfg = (
+                    replace(self.config, moe_shared_expert_overlap=False)
+                    if self.is_multi_head_moe and self.shared_expert_overlap
+                    else self.config
+                )
                 self.shared_experts = self.submodules.shared_experts(
-                    config=self.config,
+                    config=shared_cfg,
                     pg_collection=pg_collection,
                     gate=self.config.moe_shared_expert_gate,
                     name=(name + ".shared_experts") if name is not None else None,
@@ -452,7 +492,10 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                     )
             if self.shared_expert_overlap:
                 assert self.token_dispatcher is not None
-                self.token_dispatcher.set_shared_experts(self.shared_experts)
+                if self.is_multi_head_moe:
+                    self.token_dispatcher.use_nccl_stream = True
+                else:
+                    self.token_dispatcher.set_shared_experts(self.shared_experts)
 
         # Native expert modules remain the authoritative parameter, optimizer,
         # DDP, and checkpoint owners for every megakernel backend.
@@ -776,6 +819,103 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         hidden_states, probs, residual = self.preprocess(hidden_states, probs, routing_map)
         return hidden_states, probs, residual
 
+    def _compute_shared_experts_direct(self, layer_input: torch.Tensor) -> torch.Tensor:
+        """Run ``self.shared_experts`` directly on full-width ``layer_input``."""
+        if self.shared_experts_recompute and self.training:
+            return precision_aware_checkpoint(
+                apply_module(self.shared_experts), self.config, self.tp_group, layer_input
+            )
+        return apply_module(self.shared_experts)(layer_input)
+
+    def _multi_head_forward(
+        self,
+        hidden_states: torch.Tensor,
+        padding_mask: Optional[torch.Tensor] = None,
+        input_ids: Optional[torch.Tensor] = None,
+        packed_seq_params: Optional[PackedSeqParams] = None,
+        replay_topk_idx: Optional[torch.Tensor] = None,
+        hp_splits: Optional[list[int]] = None,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Execute Multi-Head MoE via Ulysses HP A2As wrapping the native dispatcher & experts."""
+        from megatron.core.transformer.moe.multi_head_latent_moe import (
+            hp_combine_tokens,
+            hp_dispatch_tokens,
+            join_multi_head_shared_experts,
+            launch_multi_head_shared_experts,
+        )
+
+        assert self.token_dispatcher is not None and self._mhl_head_dim is not None
+        layer_input = hidden_states
+        can_overlap_shared = (
+            self.use_shared_expert
+            and self.shared_expert_overlap
+            and layer_input.is_cuda
+            and utils.get_pg_size(self.ep_group) > 1
+        )
+        side_stream: Optional[torch.cuda.Stream] = None
+        shared_expert_output: Optional[torch.Tensor] = None
+        if can_overlap_shared:
+            assert self.shared_experts is not None
+            shared_expert_output, side_stream = launch_multi_head_shared_experts(
+                layer_input, self.shared_experts, self._compute_shared_experts_direct
+            )
+        elif self.use_shared_expert:
+            shared_expert_output = self._compute_shared_experts_direct(layer_input)
+
+        routed_states = layer_input
+        if self.config.moe_latent_size:
+            routed_states, _ = self.fc1_latent_proj(routed_states)
+
+        head_tokens, head_padding_mask, hp_ctx = hp_dispatch_tokens(
+            routed_states,
+            moe_num_heads=not_none(self.config.moe_num_heads),
+            head_dim=self._mhl_head_dim,
+            hp_group=self.hp_group,
+            padding_mask=padding_mask,
+            hp_splits=hp_splits,
+            variable_seq_lengths=self.config.variable_seq_lengths,
+            use_nccl_stream=can_overlap_shared,
+        )
+
+        probs, routing_map = self.route(
+            head_tokens,
+            head_padding_mask,
+            input_ids,
+            packed_seq_params=packed_seq_params,
+            replay_topk_idx=replay_topk_idx,
+        )
+        if isinstance(self.token_dispatcher, MoEFlexTokenDispatcher):
+            dispatched_states, dispatched_probs = self.token_dispatcher.dispatch_preprocess(
+                head_tokens,
+                routing_map,
+                probs,
+                padding_mask=head_padding_mask,
+                packed_seq_params=packed_seq_params,
+            )
+        else:
+            dispatched_states, dispatched_probs = self.token_dispatcher.dispatch_preprocess(
+                head_tokens, routing_map, probs
+            )
+
+        expert_out, mlp_bias = self.routed_experts_compute(
+            *self.dispatch(dispatched_states, dispatched_probs)
+        )
+        assert mlp_bias is None, f"mlp_bias is not supported for {type(self.token_dispatcher)}"
+        combined_head_tokens = self.token_dispatcher.combine_postprocess(self.combine(expert_out))
+
+        output = hp_combine_tokens(combined_head_tokens, hp_ctx, use_nccl_stream=can_overlap_shared)
+        if self.config.moe_latent_size:
+            if self.config.moe_use_norm_before_up_proj:
+                output = apply_module(self.fc2_norm)(output)
+            output, _ = self.fc2_latent_proj(output)
+
+        if side_stream is not None and shared_expert_output is not None:
+            output = join_multi_head_shared_experts(output, shared_expert_output, side_stream)
+        elif shared_expert_output is not None:
+            output = output + shared_expert_output
+
+        return self.token_dispatcher.finalize_layer_output(output), mlp_bias
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -784,6 +924,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         input_ids: Optional[torch.Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
         replay_topk_idx: Optional[torch.Tensor] = None,
+        hp_splits: Optional[list[int]] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Forward pass for the MoE layer.
 
@@ -813,6 +954,29 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 "are enabled without also enabling sequence parallelism."
             )
         self.select_token_dispatcher()
+
+        if self.is_multi_head_moe:
+            if intermediate_tensors is not None:
+                raise RuntimeError(
+                    "Multi-Head MoE does not support partial MoE CUDA-graph capture; "
+                    "remove moe_router/moe_preprocess from cuda_graph_modules."
+                )
+
+            def mhl_forward(hs, mask):
+                return self._multi_head_forward(
+                    hs,
+                    padding_mask=mask,
+                    input_ids=input_ids,
+                    packed_seq_params=packed_seq_params,
+                    replay_topk_idx=replay_topk_idx,
+                    hp_splits=hp_splits,
+                )
+
+            if self.moe_layer_recompute and self.training:
+                return precision_aware_checkpoint(
+                    mhl_forward, self.config, self.tp_group, hidden_states, padding_mask
+                )
+            return mhl_forward(hidden_states, padding_mask)
 
         if self.config.moe_megakernel_backend is not None:
             if intermediate_tensors is not None:
