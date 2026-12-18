@@ -22,6 +22,7 @@ from .optimizer import fully_shard_optimizer, init_optimizer_state
 from .placement import ShardLayout
 from .runtime_policy import PrefetchOrder, RuntimePolicy
 from .schedule_policy import SchedulePolicy
+from .uneven_dtensor import uneven_dtensor_to_full_tensor
 
 __all__ = [
     "DBuffer",
@@ -38,4 +39,5 @@ __all__ = [
     "init_optimizer_state",
     "load_checkpoint",
     "save_checkpoint",
+    "uneven_dtensor_to_full_tensor",
 ]

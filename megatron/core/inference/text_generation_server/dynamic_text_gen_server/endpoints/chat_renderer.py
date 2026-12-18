@@ -31,9 +31,11 @@ from typing import Any, Optional, Sequence
 
 from megatron.core.inference.config import MultimodalPromptConfig
 from megatron.core.inference.inference_request import PREFIX_EXPANDED_TOKEN_COUNT_FIELD
-from megatron.core.inference.utils import detokenize_tokens, model_eos_token_ids
+from megatron.core.inference.media_preprocessing import get_media_token_ids, resolve_media_token_id
+from megatron.core.inference.utils import model_eos_token_ids
 from megatron.core.tokenizers.text.parsers import PARSER_MAPPING
 
+from ..incremental_detokenizer import detokenize_generated_tokens
 from ..openai_streaming import json_safe_logprobs, json_safe_top_n_logprobs
 from .common import (
     add_moe_routing_to_choice,
@@ -324,9 +326,7 @@ def _extract_media_url_bytes(url: str, *, max_fetch_bytes: int | None = None) ->
     raise ValueError(f"Unsupported media URL scheme: {url[:40]!r}")
 
 
-def _extract_multimodal_from_messages(
-    messages, prompt_config: MultimodalPromptConfig, max_fetch_bytes: int | None = None
-):
+def _extract_multimodal_from_messages(messages, max_fetch_bytes: int | None = None):
     """Extract media bytes and replace structured blocks with internal slots.
 
     Remote image fetching is blocking, so callers must run this function off
@@ -396,15 +396,6 @@ def _extract_multimodal_from_messages(
                 new_chunks.append(chunk)
 
         if found_modalities:
-            input_markers = {
-                prompt_config.get_spec(modality).input_marker for modality in found_modalities
-            } - {None}
-            for index, chunk in enumerate(new_chunks):
-                if isinstance(chunk, dict) and chunk.get("type") == "text":
-                    chunk = dict(chunk)
-                    for marker in input_markers:
-                        chunk["text"] = str(chunk.get("text", "")).replace(marker, "")
-                    new_chunks[index] = chunk
             msg_copy = dict(message)
             msg_copy["content"] = new_chunks
             rewritten.append(msg_copy)
@@ -416,21 +407,32 @@ def _extract_multimodal_from_messages(
     return rewritten, image_bytes_list, video_bytes_list, media_slots
 
 
-def _sanitize_messages_for_template(messages, media_slots=(), prompt_config=None):
-    """Prepare messages so tokenizer chat templates can safely consume them.
+def _sanitize_messages_for_template(
+    messages, media_slots=(), multimodal_prompt_config: Optional[MultimodalPromptConfig] = None
+):
+    """Normalize message content and tool calls for HF/Jinja chat templates.
 
-    This lowers structured media content according to the model prompt contract
-    and normalizes tool-call argument payloads inside each message:
-    - messages[*].tool_calls[*].function.arguments is coerced to a dict.
+    Content-part lists are flattened, unsupported parts are dropped, and registered
+    media slot markers are retained and joined with the configured separator::
 
-    Example transformation:
-    Input:
-      [{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "{\"x\": 1}"}}]}]
-    Output:
-      [{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": {"x": 1}}}]}]
+        [{"role": "user", "content": [
+          {"type": "text", "text": "Compare"},
+          {"type": "text", "text": "__MCORE_MEDIA_SLOT_0__"},
+          {"type": "text", "text": "with"},
+          {"type": "text", "text": "__MCORE_MEDIA_SLOT_1__"}]}]
+        -> [{"role": "user",
+             "content": "Compare\\n__MCORE_MEDIA_SLOT_0__\\nwith\\n__MCORE_MEDIA_SLOT_1__"}]
 
-    Another example:
-    - arguments: "[1,2,3]" -> arguments: {}
+    Tool-call JSON-object strings are decoded to mappings::
+
+        [{"role": "assistant", "tool_calls": [
+          {"function": {"name": "f", "arguments": "{\"x\": 1}"}}]}]
+        -> [{"role": "assistant", "tool_calls": [
+             {"function": {"name": "f", "arguments": {"x": 1}}}]}]
+
+    Dictionary content uses its ``text`` field; ``null`` becomes ``""``; other
+    scalar content is stringified. Invalid tool arguments become ``{}``. Non-dict
+    entries are preserved, and non-list ``messages`` is returned unchanged.
     """
     if not isinstance(messages, list):
         return messages
@@ -459,7 +461,10 @@ def _sanitize_messages_for_template(messages, media_slots=(), prompt_config=None
                         text_chunks.append(str(chunk.get("text", "")))
                 elif isinstance(chunk, str):
                     text_chunks.append(chunk)
-            if prompt_config is not None and prompt_config.content_part_order == "media_first":
+            if (
+                multimodal_prompt_config is not None
+                and multimodal_prompt_config.content_part_order == "media_first"
+            ):
                 media_sentinels = media_sentinels_by_message.get(message_index, set())
                 media_chunks = [chunk for chunk in text_chunks if chunk in media_sentinels]
                 non_media_chunks = [chunk for chunk in text_chunks if chunk not in media_sentinels]
@@ -467,10 +472,12 @@ def _sanitize_messages_for_template(messages, media_slots=(), prompt_config=None
             separator = ""
             message_modalities = media_modalities_by_message.get(message_index, set())
             if message_modalities:
-                if prompt_config is None:
-                    raise ValueError("Media content normalization requires a prompt config.")
+                if multimodal_prompt_config is None:
+                    raise ValueError(
+                        "Media content normalization requires a multimodal prompt config."
+                    )
                 separators = {
-                    prompt_config.get_spec(modality).content_part_separator
+                    multimodal_prompt_config.get_spec(modality).content_part_separator
                     for modality in message_modalities
                 }
                 if len(separators) != 1:
@@ -605,14 +612,20 @@ def _coerce_to_token_id_list(result):
     return list(result)
 
 
-def _tokenize_with_media_slots(media_message_str: str, media_slots, chat_tok, prompt_config):
+def _tokenize_with_media_slots(
+    media_message_str: str, media_slots, chat_tok, multimodal_prompt_config: MultimodalPromptConfig
+):
     """Tokenize and convert media text placeholders into model media token IDs."""
+    # Identify the positions of all media slot markers in the rendered content message.
     positioned_slots = []
     for sentinel, modality, _message_index in media_slots:
         if media_message_str.count(sentinel) != 1:
             raise ValueError(f"Chat template did not preserve media slot {sentinel}.")
         positioned_slots.append((media_message_str.index(sentinel), sentinel, modality))
 
+    # Trace through the rendered prompt string and replace media slot markers with
+    # media token ID's defined by the model. Track positions for prefix block hashing.
+    # "__MCORE_MEDIA_SLOT_<INDEX>__" -> f"{spec.model_token}"
     prompt_tokens = []
     cursor = 0
     for position, sentinel, modality in sorted(positioned_slots):
@@ -621,23 +634,22 @@ def _tokenize_with_media_slots(media_message_str: str, media_slots, chat_tok, pr
                 chat_tok(media_message_str[cursor:position], add_special_tokens=False)
             )
         )
-        spec = prompt_config.get_spec(modality)
-        resolved_id = (
-            chat_tok.convert_tokens_to_ids(spec.model_token)
-            if hasattr(chat_tok, "convert_tokens_to_ids")
-            else None
-        )
-        if resolved_id == getattr(chat_tok, "unk_token_id", None):
-            resolved_id = None
+        # Get the model media token ID.
+        spec = multimodal_prompt_config.get_spec(modality)
+        resolved_id = resolve_media_token_id(chat_tok, spec.model_token)
         if resolved_id is None:
             raise ValueError(f"Tokenizer does not define media token {spec.model_token!r}.")
+        # Add the media prefix, e.g. <img>.
         prompt_tokens.extend(
             _coerce_to_token_id_list(chat_tok(spec.prefix, add_special_tokens=False))
         )
+        # Add the media token ID, e.g. <image>.
         prompt_tokens.append(int(resolved_id))
+        # Add the media suffix, e.g. </img>.
         prompt_tokens.extend(
             _coerce_to_token_id_list(chat_tok(spec.suffix, add_special_tokens=False))
         )
+        # Increment past the media slot marker in the rendered prompt.
         cursor = position + len(sentinel)
 
     prompt_tokens.extend(
@@ -650,7 +662,7 @@ def _tokenize_chat_template_sync(
     chat_tok,
     messages,
     media_slots,
-    prompt_config,
+    multimodal_prompt_config: MultimodalPromptConfig,
     tools,
     chat_template_kwargs,
     add_generation_prompt=True,
@@ -683,7 +695,9 @@ def _tokenize_chat_template_sync(
     if media_slots:
         if not isinstance(rendered, str):
             raise TypeError("Multimodal chat template rendering must return a string.")
-        prompt_tokens = _tokenize_with_media_slots(rendered, media_slots, chat_tok, prompt_config)
+        prompt_tokens = _tokenize_with_media_slots(
+            rendered, media_slots, chat_tok, multimodal_prompt_config
+        )
     else:
         # Standardize to list[int].
         prompt_tokens = _coerce_to_token_id_list(rendered)
@@ -868,7 +882,9 @@ def _chat_logprobs_content(result, tokenizer):
     return content
 
 
-def format_chat_response(batch_results, sampling_params, tokenizer, options, *, parsers, verbose):
+def format_chat_response(
+    batch_results, prompt_tokens, sampling_params, tokenizer, options, *, parsers, verbose
+):
     """Build the OpenAI chat-completion body from the finished replies.
 
     `finish_reason` follows vLLM: "length" at the token limit,
@@ -881,10 +897,11 @@ def format_chat_response(batch_results, sampling_params, tokenizer, options, *, 
     prompt_tokens_counts = []
     cached_tokens_counts = []
     for request_idx, result in enumerate(results):
-        text_output = detokenize_tokens(
+        text_output = detokenize_generated_tokens(
             tokenizer,
+            prompt_tokens,
             result["generated_tokens"],
-            remove_EOD=not sampling_params.detokenize_stop_sequence,
+            remove_eos=not sampling_params.detokenize_stop_sequence,
         )
         prompt_len = reply_prompt_length(result)
         prompt_tokens_counts.append(prompt_len)
@@ -961,7 +978,9 @@ def format_chat_response(batch_results, sampling_params, tokenizer, options, *, 
             )
         total_completion_tokens += len(result["generated_tokens"])
 
-    usage = build_usage(prompt_tokens_counts, total_completion_tokens, cached_tokens_counts)
+    usage = build_usage(
+        prompt_tokens_counts, total_completion_tokens, cached_tokens_counts, shared_prompt=True
+    )
     return build_response(response_uid, "chat.completion", choices, usage, response_metadata)
 
 
@@ -1008,7 +1027,8 @@ class RenderedChat:
     """`(sentinel, modality, message_index)` per media block, in request order."""
 
     multi_modal_data: Optional[dict]
-    """`{"image": [bytes, ...]}` or `{"video": [bytes, ...]}`; `None` for text-only requests."""
+    """`{"image": [bytes, ...]}` or `{"video": [bytes, ...]}` plus `expandable_token_ids`, the
+    model media token ids the engine expands; `None` for text-only requests."""
 
 
 @dataclass
@@ -1087,7 +1107,7 @@ class ChatRenderer:
     ) -> None:
         self.tokenizer = tokenizer
         self.parsers = parsers
-        self.prompt_config = (
+        self.multimodal_prompt_config = (
             multimodal_prompt_config
             if multimodal_prompt_config is not None
             else MultimodalPromptConfig()
@@ -1118,15 +1138,18 @@ class ChatRenderer:
             `(messages, multi_modal_data, media_slots)`, see `RenderedChat`.
         """
         messages, image_bytes_list, video_bytes_list, media_slots = (
-            _extract_multimodal_from_messages(
-                messages, self.prompt_config, self.max_media_fetch_bytes
-            )
+            _extract_multimodal_from_messages(messages, self.max_media_fetch_bytes)
         )
         multi_modal_data = None
         if image_bytes_list:
             multi_modal_data = {"image": image_bytes_list}
         elif video_bytes_list:
             multi_modal_data = {"video": video_bytes_list}
+        if multi_modal_data is not None:
+            # The model media token ids the engine expands to one token per embedding.
+            multi_modal_data["expandable_token_ids"] = get_media_token_ids(
+                _chat_tokenizer(self.tokenizer), self.multimodal_prompt_config
+            )
         return messages, multi_modal_data, media_slots
 
     def sanitize(self, messages: list, media_slots: list, tools: Any) -> tuple:
@@ -1136,7 +1159,7 @@ class ChatRenderer:
             `(template_messages, template_tools)`.
         """
         template_messages = _sanitize_messages_for_template(
-            messages, media_slots, self.prompt_config
+            messages, media_slots, self.multimodal_prompt_config
         )
         return template_messages, _sanitize_tools_for_template(tools)
 
@@ -1153,7 +1176,7 @@ class ChatRenderer:
             self.render_tokenizer,
             messages,
             media_slots,
-            self.prompt_config,
+            self.multimodal_prompt_config,
             tools=tools,
             chat_template_kwargs=chat_template_kwargs if chat_template_kwargs is not None else {},
             add_generation_prompt=add_generation_prompt,
@@ -1283,6 +1306,7 @@ class ChatRenderer:
     def build_response(
         self,
         results: Sequence,
+        prompt_token_ids: list,
         sampling_params: Any,
         options: ChatRequestOptions,
         *,
@@ -1293,6 +1317,9 @@ class ChatRenderer:
         Args:
             results: One entry per choice: `ChatGeneration`s or the engine's serialized
                 request dicts.
+            prompt_token_ids: The prompt the choices were generated from (e.g.
+                `RenderedChat.prompt_token_ids` after any splice and BOS policy); generated
+                text is decoded in its context, as streaming does.
             sampling_params: Read for `detokenize_stop_sequence` and `return_log_probs`
                 (a `SamplingParams`).
             options: The request options from `parse_options` / `RenderedChat.options`.
@@ -1304,6 +1331,7 @@ class ChatRenderer:
         ]
         return format_chat_response(
             batch_results,
+            prompt_token_ids,
             sampling_params,
             self.tokenizer,
             options,

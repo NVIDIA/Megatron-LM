@@ -15,7 +15,8 @@
 """Distributed tensor buffers for Megatron-FSDP."""
 
 import dataclasses
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -26,8 +27,14 @@ from torch.distributed.tensor.placement_types import Placement
 
 from . import layout_builder
 from .layout import GlobalLayout, Shape, non_leading_numel
+from .mesh_utils import barrier_channel
 from .placement import BlockAtomic, ShardLayout, TensorAtomic
 from .range import Range, intersect_ranges
+from .uneven_all_gather import symmetric_all_gather
+from .uneven_reduce_scatter import symmetric_reduce_scatter
+
+if TYPE_CHECKING:
+    from .quantized_dbuffer import QuantizedDBuffer
 
 
 @dataclasses.dataclass(frozen=True)
@@ -37,7 +44,7 @@ class _OwnedRange:
     buffer_relative_offset: int
 
 
-def _validate_placements(placements: Iterable[Placement]) -> None:
+def _validate_placements(placements: Sequence[Placement]) -> None:
     """Validate DBuffer placements form a supported contiguous local layout."""
     seen_shard = False
     for placement in placements:
@@ -217,13 +224,28 @@ class DBuffer:
         Peers are the ranks of this rank's ``mesh_axis`` process group, in group-rank order.
         """
         placements = tuple(placements)
-        chunks = []
-        for peer in dist.get_process_group_ranks(self.mesh.get_group(mesh_axis)):
-            peer_range = self.layout.get_rank_range(self.mesh, placements, peer)
-            chunks.append(
-                buffer.local_buffer.narrow(0, peer_range.start - buffer.offset, peer_range.numel)
-            )
-        return chunks
+        ranges = [
+            self.layout.get_rank_range(self.mesh, placements, peer)
+            for peer in dist.get_process_group_ranks(self.mesh.get_group(mesh_axis))
+        ]
+        local_buffer = buffer.local_buffer
+        start = buffer.offset
+        end = start + local_buffer.numel()
+
+        def _is_ranges_contiguous(parts: list[Range]) -> bool:
+            """Whether ``parts``, in order, cover ``[start, end)`` back to back."""
+            offset = start
+            for part in parts:
+                if part.start != offset:
+                    return False
+                offset += part.numel
+            return offset == end
+
+        # Peer ranges tile the buffer in process-group order, so one split replaces per-peer
+        # narrow calls. Behavior-preserving; see https://github.com/NVIDIA/Megatron-LM/pull/10146.
+        if _is_ranges_contiguous(ranges):
+            return list(local_buffer.split([part.numel for part in ranges]))
+        return [local_buffer.narrow(0, part.start - start, part.numel) for part in ranges]
 
     def _get_owned_range(self, tensor_index: int) -> _OwnedRange | None:
         """Return this buffer's owned range for logical tensor ``tensor_index``."""
@@ -325,9 +347,12 @@ class DBuffer:
             self.layout,
         )
 
-    def is_alias_of(self, other: "DBuffer") -> bool:
-        """Whether the local buffers share backing storage, including distinct views."""
-        return self.local_buffer.untyped_storage() is other.local_buffer.untyped_storage()
+    def is_alias_of(self, other: "DBuffer | QuantizedDBuffer") -> bool:
+        """Whether local buffers share storage; different representations never alias."""
+        return (
+            isinstance(other, DBuffer)
+            and self.local_buffer.untyped_storage() is other.local_buffer.untyped_storage()
+        )
 
     @classmethod
     def distribute_tensors(
@@ -511,7 +536,7 @@ class DBuffer:
                 raise ValueError(f"allgather() requires a Shard placement on axis {axis}.")
             placements[axis] = Replicate()
         out = self._create_or_validate_out(out, placements=placements)
-        local_buffer = self.local_buffer
+        inp: DBuffer = self
         placements = list(self.placements)
         # DBuffer requires sharded axes to form a suffix (see _validate_placements).
         # GlobalLayout.get_local_range() partitions the global buffer from the last
@@ -536,22 +561,26 @@ class DBuffer:
             group = self.mesh.get_group(axis)
             if self.layout.has_equal_shard_sizes:
                 # Symmetric-memory registration is scoped to the collective's process
-                # group, so rendezvous the output on the same mesh axis as the all-gather.
+                # group, so rendezvous both buffers on the all-gather's mesh axis.
                 if out.is_symmetric_memory:
                     out.rendezvous(axis)
+                if inp.is_symmetric_memory:
+                    inp.rendezvous(axis)
                 dist.all_gather_into_tensor(
-                    output_tensor=view.local_buffer, input_tensor=local_buffer, group=group
+                    output_tensor=view.local_buffer, input_tensor=inp.local_buffer, group=group
+                )
+            elif out.is_symmetric_memory:
+                symmetric_all_gather(
+                    inp.local_buffer,
+                    out.local_buffer,
+                    inp.offset - out.offset,
+                    group,
+                    barrier_channel(self.mesh, axis),
                 )
             else:
-                # Uneven all_gather uses grouped NCCL broadcasts, which cannot use
-                # symmetric-memory kernels: https://github.com/pytorch/pytorch/issues/198344.
-                if out.is_symmetric_memory:
-                    raise NotImplementedError(
-                        "Symmetric-memory allgather() requires equal shard sizes."
-                    )
                 chunks = self._peer_chunks(view, input_placements, axis)
-                dist.all_gather(chunks, local_buffer, group=group)
-            local_buffer = view.local_buffer
+                dist.all_gather(chunks, inp.local_buffer, group=group)
+            inp = view
         return out
 
     def allreduce(self, mesh_axis: int, *, out: "DBuffer | None" = None) -> "DBuffer":
@@ -585,31 +614,36 @@ class DBuffer:
         placements[axis] = new_placement
         _validate_placements(placements)
         out = self._create_or_validate_out(out, placements=placements)
-        reduce_op = _get_reduce_op(partial_placement)
         group = self.mesh.get_group(axis)
-        if self.is_symmetric_memory:
-            # Uneven reduce_scatter uses grouped NCCL reduces, which cannot use
-            # symmetric-memory kernels: https://github.com/pytorch/pytorch/issues/198344.
-            if not self.layout.has_equal_shard_sizes:
-                raise NotImplementedError(
-                    "Symmetric-memory reduce_scatter() requires equal shard sizes."
-                )
-            self.rendezvous(axis)
-            # NCCL symmetric-memory reduce-scatter selects its symmetric kernel
-            # for SUM. Preserve the placement's AVG semantics by scaling the
-            # SUM result after the collective.
-            if reduce_op == dist.ReduceOp.AVG:
-                reduce_op = dist.ReduceOp.SUM
+        symmetric = self.is_symmetric_memory
+        reduce_op = _get_reduce_op(partial_placement)
+        # Symmetric-memory reduce-scatters sum: NCCL selects its symmetric kernel
+        # for SUM, and the uneven transport only sums. Run AVG as SUM and scale
+        # the result afterwards.
+        scale_after = symmetric and reduce_op == dist.ReduceOp.AVG
+        if scale_after:
+            reduce_op = dist.ReduceOp.SUM
 
         if self.layout.has_equal_shard_sizes:
+            if symmetric:
+                self.rendezvous(axis)
             dist.reduce_scatter_tensor(
                 output=out.local_buffer, input=self.local_buffer, op=reduce_op, group=group
             )
         else:
-            chunks = self._peer_chunks(self, placements, axis)
-            dist.reduce_scatter(out.local_buffer, chunks, op=reduce_op, group=group)
+            if symmetric:
+                symmetric_reduce_scatter(
+                    self.local_buffer,
+                    out.local_buffer,
+                    out.offset - self.offset,
+                    group,
+                    barrier_channel(self.mesh, axis),
+                )
+            else:
+                chunks = self._peer_chunks(self, placements, axis)
+                dist.reduce_scatter(out.local_buffer, chunks, op=reduce_op, group=group)
 
-        if self.is_symmetric_memory and partial_placement.reduce_op == "avg":
+        if scale_after:
             out.local_buffer.div_(self.mesh.size(axis))
         return out
 

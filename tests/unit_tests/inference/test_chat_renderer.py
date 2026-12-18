@@ -233,7 +233,10 @@ async def test_render_lowers_media_blocks_like_the_endpoint():
     assert client.prompt_tokens == [rendered.prompt_token_ids]
     image_token_id = tokenizer.hf.convert_tokens_to_ids("<image>")
     assert rendered.prompt_token_ids.count(image_token_id) == 1
-    assert rendered.multi_modal_data == {"image": [b"img"]}
+    assert rendered.multi_modal_data == {
+        "image": [b"img"],
+        "expandable_token_ids": {image_token_id},
+    }
     assert [slot[1:] for slot in rendered.media_slots] == [("image", 0)]
 
 
@@ -342,6 +345,7 @@ async def test_build_response_from_generations_matches_the_endpoint_body(body, t
                 uid="chat-0",
             )
         ],
+        client.prompt_tokens[0],
         client.sampling_params[0],
         renderer.parse_options(request_body),
     )
@@ -362,6 +366,7 @@ def test_build_response_reports_length_and_usage_without_an_engine():
             ChatGeneration(tokenizer.tokenize("ab"), "length", prompt_length=5, uid="r0"),
             ChatGeneration(tokenizer.tokenize("c") + [tokenizer.eod], prompt_length=5),
         ],
+        renderer.render({"messages": [_user("hi")]}).prompt_token_ids,
         sampling_params,
         options,
     )

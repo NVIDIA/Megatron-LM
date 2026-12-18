@@ -13,18 +13,22 @@ from torch.testing import assert_close
 import megatron.core.parallel_state as mpu
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.distributed.finalize_model_grads import finalize_model_grads
+from megatron.core.distributed.fsdp.mcore_adapter_v1 import FullyShardedDataParallelV1
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
 from megatron.core.distributed.fsdp.src.megatron_fsdp.mixed_precision import HAVE_TE_MXFP8TENSOR
+from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import find_megatron_fsdp
 from megatron.core.fp8_utils import HAVE_TE
 from megatron.core.full_cuda_graph import FullCudaGraphWrapper, StaticBufferLoader
 from megatron.core.hyper_comm_grid import HyperCommGrid
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.moe.experts import TEGroupedMLP
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.utils import is_te_min_version, is_torch_min_version
 from tests.unit_tests.distributed.mfsdp_v1.utils import (
@@ -33,7 +37,19 @@ from tests.unit_tests.distributed.mfsdp_v1.utils import (
     pretrain_forward_backward,
     set_manual_seed,
 )
+from tests.unit_tests.grouped_mlp_test_utils import (  # noqa: F401
+    assert_canonical_fused,
+    canonical_config,
+    canonical_experts,
+    canonical_recipe,
+    requires_canonical_glu_hardware,
+    traced_canonical_glu,
+)
 from tests.unit_tests.test_utilities import Utils
+
+if HAVE_TE:
+    import transformer_engine.pytorch as te
+    from transformer_engine.pytorch.optimizers import FusedAdam
 
 
 # Test model for testing FSDP
@@ -116,6 +132,155 @@ class TestFullyShardedDataParallel:
             fsdp_unit_modules=[torch.nn.Linear],
         )
         return fsdp_model
+
+    def test_embedding_min_norm_rejected_without_marked_weights(self):
+        if not is_torch_min_version("2.4.0"):
+            pytest.skip("Megatron FSDP requires torch >= 2.4.0")
+
+        fsdp_model = self._build_fsdp_model()
+        config = OptimizerConfig(lr=1e-3, use_distributed_optimizer=True, embedding_min_norm=1.0)
+        with pytest.raises(
+            ValueError, match="embedding_min_norm is not supported with Megatron FSDP"
+        ):
+            get_megatron_optimizer(config, [fsdp_model])
+
+    def test_embedding_min_norm_rejected_by_fsdp_v2_wrapper(self):
+        """MFSDP v2 also drops the word-embedding marker, so its wrapper rejects the floor."""
+        config = OptimizerConfig(lr=1e-3, embedding_min_norm=1.0)
+        with pytest.raises(
+            ValueError, match="embedding_min_norm is not supported with Megatron FSDP"
+        ):
+            FullyShardedOptimizer(None, config, None, None, model_chunks=[torch.nn.Linear(2, 2)])
+
+    @requires_canonical_glu_hardware
+    @pytest.mark.launch_on_gb200
+    @pytest.mark.parametrize("precision", ["bf16", "mxfp8", "nvfp4"])
+    def test_canonical_grouped_experts_reshard_and_update(
+        self, distributed_setup, monkeypatch, precision, traced_canonical_glu
+    ):
+        """V1 canonical cuDNN experts retain gradients and updates across real reshard cycles.
+
+        All recipes use ordinary BF16 per-expert parameters. The unsharded reference
+        uses the same fused arithmetic to isolate FSDP communication and buffer lifetime.
+        Native low-precision parameter storage is outside this integration contract.
+        """
+        if distributed_setup.world_size < 2:
+            pytest.skip("V1 canonical experts require at least two ranks for parameter sharding.")
+        monkeypatch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
+        calls = traced_canonical_glu
+        recipe = canonical_recipe(precision)
+        config = canonical_config(
+            precision,
+            num_attention_heads=4,
+            moe_use_grouped_tensor=True,
+            # These manually supplied expert counts need local quantization padding.
+            moe_router_padding_for_quantization=False,
+            gradient_accumulation_fusion=False,
+        )
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        torch.manual_seed(125)
+        reference = canonical_experts(config, pg).cuda()
+        module = canonical_experts(config, pg).cuda()
+        module.load_state_dict(reference.state_dict())
+        reference_weights = dict(reference.named_parameters())
+        masters = {
+            name: torch.nn.Parameter(parameter.detach().float().clone())
+            for name, parameter in reference_weights.items()
+        }
+        reference_optimizer = FusedAdam(list(masters.values()), lr=1.0e-3, weight_decay=0.0)
+        model = FullyShardedDataParallel(
+            config=config,
+            ddp_config=DistributedDataParallelConfig(
+                use_megatron_fsdp=True,
+                megatron_fsdp_version=1,
+                data_parallel_sharding_strategy="optim_grads_params",
+                use_distributed_optimizer=True,
+                megatron_fsdp_main_params_dtype=torch.float32,
+                megatron_fsdp_main_grads_dtype=torch.float32,
+                megatron_fsdp_grad_comm_dtype=torch.float32,
+            ),
+            module=module,
+            fsdp_unit_modules=[TEGroupedMLP],
+            pg_collection=pg,
+        )
+        assert isinstance(model, FullyShardedDataParallelV1)
+        optimizer = get_megatron_optimizer(
+            OptimizerConfig(
+                lr=1.0e-3,
+                weight_decay=0.0,
+                bf16=True,
+                params_dtype=torch.bfloat16,
+                use_distributed_optimizer=True,
+                clip_grad=0.0,
+            ),
+            [model],
+            use_gloo_process_groups=False,
+        )
+        assert isinstance(optimizer, DistributedOptimizer)
+        pgb = model.param_and_grad_buffer
+        assert all(group.has_sharded_model_weights() for group in pgb.parameter_groups)
+        try:
+            for step, sizes in enumerate(((256, 0, 512), (128, 256, 384))):
+                optimizer.zero_grad()
+                model.zero_grad_buffer()
+                reference.zero_grad(set_to_none=True)
+                reference_optimizer.zero_grad(set_to_none=True)
+                torch.manual_seed(780 + step + 10 * distributed_setup.rank)
+                source = torch.randn(sum(sizes), 256, device="cuda", dtype=torch.bfloat16)
+                probabilities = torch.rand(sum(sizes), device="cuda", dtype=torch.float32)
+                upstream = torch.randn_like(source) / 128
+                counts = torch.tensor(sizes, device="cuda", dtype=torch.int64)
+                results = []
+                for current in (reference, model):
+                    x = source.clone().requires_grad_()
+                    probs = probabilities.clone().requires_grad_()
+                    with te.autocast(enabled=recipe is not None, recipe=recipe):
+                        output, bias = current(x, counts, probs)
+                    assert bias is None
+                    output.backward(upstream)
+                    results.append((output.detach(), x.grad, probs.grad))
+                    experts = reference if current is reference else module
+                    assert_canonical_fused(experts, precision)
+                model.finish_grad_sync()
+                assert model.module.is_param_fsdp_distributed
+                for index, (expected, actual) in enumerate(zip(*results)):
+                    tolerance = dict(rtol=2e-5, atol=2e-7) if index == 2 else dict(rtol=0, atol=0)
+                    torch.testing.assert_close(actual, expected, **tolerance)
+                for group in pgb.parameter_groups:
+                    buffer = group.main_grad_buffer
+                    assert buffer.is_data_distributed
+                    for index, parameter in enumerate(group.params):
+                        name = pgb.param_to_name[parameter]
+                        expected = reference_weights[name].grad.float()
+                        torch.distributed.all_reduce(expected, op=torch.distributed.ReduceOp.AVG)
+                        masters[name].grad = expected
+                        start, end = buffer.locate_item_in_global_item(index)
+                        torch.testing.assert_close(
+                            buffer.get_item(index),
+                            expected.flatten()[start:end],
+                            rtol=2e-5,
+                            atol=2e-7,
+                        )
+                success, _, _ = optimizer.step()
+                assert success
+                reference_optimizer.step()
+                for group in pgb.parameter_groups:
+                    buffer = group.main_weight_buffer
+                    for index, parameter in enumerate(group.params):
+                        name = pgb.param_to_name[parameter]
+                        start, end = buffer.locate_item_in_global_item(index)
+                        torch.testing.assert_close(
+                            buffer.get_item(index),
+                            masters[name].flatten()[start:end],
+                            rtol=1e-5,
+                            atol=2e-7,
+                        )
+                        with torch.no_grad():
+                            reference_weights[name].copy_(masters[name])
+            assert {direction for direction, _, _ in calls} == {"fwd", "bwd"}
+            assert all(layout == "gate_then_up" and discrete for _, layout, discrete in calls)
+        finally:
+            model.stop_communication()
 
     def test_fsdp_mp_policy_with_default_args(self):
         """Test that FullyShardedDataParallel with default dtype args produces the expected policy."""
@@ -326,7 +491,11 @@ class TestFullyShardedDataParallel:
 
         # MoE model: expt_device_mesh should be built when num_moe_experts is set
         moe_config = TransformerConfig(
-            num_attention_heads=1, num_layers=1, context_parallel_size=1, num_moe_experts=4
+            num_attention_heads=1,
+            num_layers=1,
+            context_parallel_size=1,
+            num_moe_experts=4,
+            moe_token_dispatcher_type="alltoall",
         )
         moe_model = TestModel(input_dim=input_dim, output_dim=output_dim).cuda()
         fsdp_moe = FullyShardedDataParallel(
@@ -1754,6 +1923,7 @@ class TestMegatronFsdpMetaDeviceInitRouterBuffers:
                 bf16=True,
                 params_dtype=torch.bfloat16,
                 num_moe_experts=num_experts,
+                moe_token_dispatcher_type="alltoall",
                 moe_router_topk=2,
                 moe_router_score_function="sigmoid",
                 moe_router_enable_expert_bias=True,
@@ -1978,11 +2148,11 @@ class TestMegatronFsdpOverlapSchedule:
     @pytest.mark.parametrize("outer_dp_sharding_strategy", ["no_shard", "optim"])
     def test_dp_outer_reduces_once_per_step(self, outer_dp_sharding_strategy):
         """
-        HSDP reduces each bucket over DP-Outer once per optimization step.
+        HSDP counts each gradient once in its DP-Outer reduction.
 
         The 1F1B overlap schedule runs the model and the MTP layer in separate backward
-        passes, so it reduces the embedding bucket twice in the last microbatch. The in-place
-        DP-Outer reduction must still run only once.
+        passes, so it reduces the embedding bucket twice in the last microbatch. The second
+        DP-Outer reduction must not reduce the first one's result again.
         """
         self._check_matches_standard_schedule(
             num_optimizer_instances=2, outer_dp_sharding_strategy=outer_dp_sharding_strategy
@@ -1995,3 +2165,137 @@ class TestMegatronFsdpOverlapSchedule:
     def test_gradient_bucket_freed_on_communication_stream(self):
         """A gradient bucket freed on the communication stream is not reused before reduction."""
         self._check_matches_standard_schedule()
+
+
+class TestMegatronFsdpRepeatedDpOuterReduce:
+    """HSDP when the last microbatch reduces a bucket over DP-Outer more than once.
+
+    Every microbatch runs several backward passes, as the 1F1B overlap schedule does for the MTP
+    layer that shares the word embedding. Inputs are integers in [-1, 1] and the loss is the sum
+    of the outputs, so the weight gradient is a sum of inputs, exact in bfloat16.
+    """
+
+    NUM_OPTIMIZER_INSTANCES = 2
+    NUM_MICROBATCHES = 2
+    NUM_PASSES = 3
+    HIDDEN_SIZE = 4
+
+    @classmethod
+    def setup_class(cls):
+        # Gradients are only sharded over DP-Shard when it has more than one rank.
+        if Utils.world_size % (2 * cls.NUM_OPTIMIZER_INSTANCES) != 0:
+            pytest.skip(f"Requires a world size divisible by {2 * cls.NUM_OPTIMIZER_INSTANCES}.")
+        Utils.initialize_model_parallel(
+            num_distributed_optimizer_instances=cls.NUM_OPTIMIZER_INSTANCES
+        )
+
+    @classmethod
+    def teardown_class(cls):
+        Utils.destroy_model_parallel()
+
+    @classmethod
+    def _fsdp_model(cls, **ddp_kwargs):
+        ddp_config = dict(
+            data_parallel_sharding_strategy="optim_grads",
+            overlap_grad_reduce=True,
+            overlap_param_gather=True,
+            use_megatron_fsdp=True,
+            num_distributed_optimizer_instances=cls.NUM_OPTIMIZER_INSTANCES,
+        )
+        ddp_config.update(ddp_kwargs)
+        return FullyShardedDataParallel(
+            config=TransformerConfig(num_attention_heads=1, num_layers=1, context_parallel_size=1),
+            ddp_config=DistributedDataParallelConfig(**ddp_config),
+            module=torch.nn.Linear(cls.HIDDEN_SIZE, cls.HIDDEN_SIZE, bias=False).cuda(),
+            fsdp_unit_modules=[torch.nn.Linear],
+        )
+
+    @classmethod
+    def _inputs(cls, seed):
+        """Inputs of every pass, indexed by [rank, microbatch, pass], alike on every rank."""
+        generator = torch.Generator().manual_seed(seed)
+        shape = (Utils.world_size, cls.NUM_MICROBATCHES, cls.NUM_PASSES, 1, cls.HIDDEN_SIZE)
+        return torch.randint(-1, 2, shape, generator=generator).float().cuda()
+
+    @classmethod
+    def _run_backward_passes(cls, fsdp_model, inputs):
+        """Run this rank's passes, reducing over DP-Outer in the last microbatch."""
+        megatron_fsdp = find_megatron_fsdp(fsdp_model)
+        for microbatch_id, microbatch in enumerate(inputs[torch.distributed.get_rank()]):
+            megatron_fsdp.is_last_microbatch = microbatch_id == cls.NUM_MICROBATCHES - 1
+            for x in microbatch:
+                fsdp_model(x).sum().backward()
+
+    @staticmethod
+    def _main_grad(fsdp_model):
+        """Assemble the weight's main gradient from the shards held across DP."""
+        main_grad_buffer = fsdp_model.param_and_grad_buffer.parameter_groups[0].main_grad_buffer
+        grad = torch.zeros(main_grad_buffer.item_index_map[0].size, device="cuda")
+        start, end = main_grad_buffer.locate_item_shard_in_global_item(0)
+        grad[start:end] = main_grad_buffer.get_item(0, only_shard=True)
+        torch.distributed.all_reduce(grad, group=main_grad_buffer.data_parallel_group)
+        return grad
+
+    @pytest.mark.skipif(
+        not is_torch_min_version("2.4.0"), reason="Megatron-FSDP requires torch >= 2.4.0"
+    )
+    @pytest.mark.parametrize(
+        "ddp_kwargs",
+        [
+            pytest.param({}, id="default"),
+            pytest.param(dict(megatron_fsdp_grad_comm_dtype=torch.bfloat16), id="bf16_comm"),
+        ],
+    )
+    @pytest.mark.parametrize("outer_dp_sharding_strategy", ["no_shard", "optim"])
+    def test_every_pass_counted_once(self, outer_dp_sharding_strategy, ddp_kwargs):
+        """Every pass adds its gradient once, also after the gradients are zeroed again."""
+        fsdp_model = self._fsdp_model(
+            outer_dp_sharding_strategy=outer_dp_sharding_strategy, **ddp_kwargs
+        )
+        for step in range(2):
+            inputs = self._inputs(seed=step)
+            fsdp_model.zero_grad_buffer()
+            self._run_backward_passes(fsdp_model, inputs)
+            fsdp_model.finish_grad_sync()
+            # d(sum(W x))/dW[i, j] = x[j], averaged over DP.
+            expected = inputs.sum(dim=(0, 1, 2, 3)).repeat(self.HIDDEN_SIZE) / Utils.world_size
+            assert_close(self._main_grad(fsdp_model), expected, rtol=0, atol=0)
+
+    @pytest.mark.skipif(
+        not is_torch_min_version("2.4.0"), reason="Megatron-FSDP requires torch >= 2.4.0"
+    )
+    @pytest.mark.parametrize("outer_dp_sharding_strategy", ["no_shard", "optim"])
+    def test_dp_outer_reductions_overlap_backward(self, monkeypatch, outer_dp_sharding_strategy):
+        """Every DP-Outer reduction is issued in backward, not deferred to finish_grad_sync()."""
+        fsdp_model = self._fsdp_model(outer_dp_sharding_strategy=outer_dp_sharding_strategy)
+        outer_fsdp_group = fsdp_model.megatron_fsdp_dist_index.get_outer_fsdp_group()
+        phase = "backward"
+        phases = []
+
+        def record_phase(collective):
+            def wrapper(*args, **kwargs):
+                if kwargs.get("group") is outer_fsdp_group:
+                    phases.append(phase)
+                return collective(*args, **kwargs)
+
+            return wrapper
+
+        for name in ("all_reduce", "reduce_scatter_tensor"):
+            collective = getattr(torch.distributed, name)
+            monkeypatch.setattr(torch.distributed, name, record_phase(collective))
+        self._run_backward_passes(fsdp_model, self._inputs(seed=0))
+        phase = "finish_grad_sync"
+        fsdp_model.finish_grad_sync()
+        monkeypatch.undo()
+        assert phases and set(phases) == {"backward"}, phases
+
+    @pytest.mark.skipif(
+        not is_torch_min_version("2.4.0"), reason="Megatron-FSDP requires torch >= 2.4.0"
+    )
+    @pytest.mark.parametrize("sharding_strategy", ["no_shard", "optim"])
+    def test_repeated_reduction_of_unsharded_gradients_raises(self, sharding_strategy):
+        """An unsharded DP-Shard gradient buffer would be reduced twice, so it is rejected."""
+        fsdp_model = self._fsdp_model(data_parallel_sharding_strategy=sharding_strategy)
+        with pytest.raises(NotImplementedError, match="reduced more than once"):
+            self._run_backward_passes(fsdp_model, self._inputs(seed=0))
+        torch.cuda.synchronize()

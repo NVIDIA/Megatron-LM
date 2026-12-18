@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
 
+from megatron.core.inference.config import MultimodalPromptConfig
 from megatron.core.inference.inference_request import (
     PREFIX_EOS_TOKEN_ID_FIELD,
     PREFIX_EXPANDED_TOKEN_COUNT_FIELD,
@@ -15,6 +16,7 @@ from megatron.core.inference.inference_request import (
     PREFIX_TEMPLATE_TOKEN_IDS_FIELD,
     prepare_multimodal_data,
 )
+from megatron.core.inference.media_preprocessing import get_media_token_ids
 from megatron.core.tokenizers.text.parsers import PARSER_MAPPING
 
 from ..incremental_detokenizer import HuggingFaceFastIncrementalDetokenizer
@@ -36,6 +38,7 @@ from .common import (
     run_inference,
     sampling_params_for_choice,
     submit_requests,
+    submit_streaming_requests,
     validate_offload_params,
 )
 
@@ -149,17 +152,14 @@ def _suffix_tokens_after_prefix(eos_token_ids, template_prefix_token_ids, curren
     )
 
 
-def _contains_model_media_token(token_ids, tokenizer, prompt_config):
+def _contains_model_media_token(
+    token_ids, tokenizer, multimodal_prompt_config: MultimodalPromptConfig
+):
     """Whether exact prior model tokens still reference image/video embeddings."""
-    if not isinstance(token_ids, list) or not hasattr(tokenizer, "convert_tokens_to_ids"):
+    if not isinstance(token_ids, list):
         return False
 
-    media_token_ids = set()
-    for modality in ("image", "video"):
-        spec = prompt_config.get_spec(modality)
-        token_id = tokenizer.convert_tokens_to_ids(spec.model_token)
-        if token_id is not None and token_id != getattr(tokenizer, "unk_token_id", None):
-            media_token_ids.add(int(token_id))
+    media_token_ids = get_media_token_ids(tokenizer, multimodal_prompt_config)
     return any(type(token_id) is int and token_id in media_token_ids for token_id in token_ids)
 
 
@@ -221,7 +221,9 @@ async def _stitch_previous_turn(
         prefix_source.mode is _PrefixMode.EXACT
         and not previous_media_slots
         and _contains_model_media_token(
-            last_message["prompt_token_ids"], renderer.render_tokenizer, renderer.prompt_config
+            last_message["prompt_token_ids"],
+            renderer.render_tokenizer,
+            renderer.multimodal_prompt_config,
         )
     ):
         raise ValueError(
@@ -252,10 +254,15 @@ async def _stitch_previous_turn(
         )
         if previous_media_slots:
             # Post-expansion stitching needs the media count to know how many subsequent
-            # media tokens to expand.
+            # media tokens to expand. Note that for the offloaded stitching case, the
+            # prompt preparer is responsible for replacing / splicing the prefix with a
+            # media-expanded prompt, i.e. one media token per embedding. The engine will
+            # only pre-process and expand the newly added suffix tokens from this turn.
             offload_params[PREFIX_MEDIA_COUNT_FIELD] = len(previous_media_slots)
         return prompt_tokens, offload_params
 
+    # Stitch previously-tokenized (media-expanded) prefix with newly-tokenized suffix
+    # based on the EOS boundaries of the re-tokenized prefix.
     previous_turn_token_ids = (
         last_message["prompt_token_ids"] + last_message["generation_token_ids"]
     )
@@ -358,23 +365,33 @@ try:
         multi_modal_data,
         offload_params,
     ):
-        """SSE response streaming `n` choices of one prompt; 400 when cannot stream."""
+        """SSE response streaming `n` choices of one prompt; 400 when cannot stream, 500 when a
+        submission fails."""
         # Streaming currently supports only Hugging Face fast tokenizers.
         try:
             incremental_detokenizers = [
-                HuggingFaceFastIncrementalDetokenizer(tokenizer, prompt_tokens) for _ in range(n)
+                HuggingFaceFastIncrementalDetokenizer(
+                    tokenizer,
+                    prompt_tokens,
+                    remove_eos=not sampling_params.detokenize_stop_sequence,
+                )
+                for _ in range(n)
             ]
         except ValueError as error:
             return Response(str(error), status=400)
-        streams = [
-            client.add_request_streaming(
-                prompt_tokens,
-                sampling_params_for_choice(sampling_params, index),
+        try:
+            streams = submit_streaming_requests(
+                client,
+                (
+                    (prompt_tokens, sampling_params_for_choice(sampling_params, index))
+                    for index in range(n)
+                ),
                 multi_modal_data=multi_modal_data,
                 offload_params=offload_params,
             )
-            for index in range(n)
-        ]
+        except Exception as error:
+            logger.error(f"Error submitting request: {error}")
+            return Response(f"Error submitting request: {error}", status=500)
         response = Response(
             openai_stream(
                 streams,
@@ -397,6 +414,11 @@ try:
         client = current_app.config['client']
         tokenizer = current_app.config['tokenizer']
         parsers = current_app.config['parsers']
+        # TODO(@cspades): Right now, the server multimodal prompt config is
+        # completely decoupled from the same field in InferenceConfig, with
+        # the source-of-truth being the model inference wrapper def. We need
+        # to unify them, this is not clean and requires the user to correctly
+        # pass the same config to both engine and server init.
         # Capability checks read the shared tokenizer; rendering runs on the executor's private
         # copy, since HF tokenizers are not thread-safe. Callers that build the app config directly
         # register no copy, so the shared tokenizer is the fallback.
@@ -413,6 +435,8 @@ try:
         )
 
         req = await request.get_json()
+        if not isinstance(req, dict):
+            return Response("Invalid or missing JSON body", status=400)
         offload_params = req.get("offload_params")
         offload_params_error = validate_offload_params(offload_params)
         if offload_params_error is not None:
@@ -475,6 +499,8 @@ try:
                 return_prompt_tokens=options.return_tokenized_data or options.return_raw_text,
             )
             n = extras["n"]  # Number of choices to generate
+            if n < 1:
+                return Response("'n' must be at least 1", status=400)
             prompt_tokens = renderer.apply_bos_policy(
                 prompt_tokens, sampling_params.add_BOS, offload_params
             )
@@ -532,7 +558,11 @@ try:
 
         # --- 5. Format OpenAI Response ---
         response = renderer.build_response(
-            batch_results, sampling_params, options, verbose=current_app.config['verbose']
+            batch_results,
+            prompt_tokens,
+            sampling_params,
+            options,
+            verbose=current_app.config['verbose'],
         )
 
         if HAVE_ORJSON:
