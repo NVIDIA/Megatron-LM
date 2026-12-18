@@ -2,6 +2,7 @@
 
 """The Qwen3.5-VL collator and its registration for the Qwen3-VL processor."""
 
+import pytest
 import torch
 
 import megatron.bridge.models.qwen.qwen35.qwen35_vl_collate as qwen_vl_collate
@@ -106,3 +107,149 @@ def test_collate_pads_rows_to_the_sequence_length(monkeypatch):
     )
     assert batch["input_ids"].shape == batch["labels"].shape == batch["loss_mask"].shape == (1, 8)
     assert batch["loss_mask"][:, 3:].sum() == 0
+
+
+IMAGE_TOKEN_ID = 7
+VIDEO_TOKEN_ID = 8
+# Media spans: <|vision_start|>, 196 placeholders (a 1 x 28 x 28 patch grid after the 2 x 2
+# merge), <|vision_end|>.
+MEDIA_GRID = [1, 28, 28]
+MEDIA_TOKENS = 196
+USER, ASSISTANT, TURN_END = [199], [102], [103, 104]
+
+
+def _rendered(*pieces):
+    """Join (token ids, supervised) pieces into rendered ids and their assistant mask."""
+    ids, mask = [], []
+    for tokens, supervised in pieces:
+        ids += tokens
+        mask += [int(supervised)] * len(tokens)
+    return ids, mask
+
+
+def _media(placeholder_id):
+    return [9] + [placeholder_id] * MEDIA_TOKENS + [10]
+
+
+def _multi_turn(placeholder_id):
+    """An answer, then a user turn whose media fills tokens 48-243, then a second answer."""
+    return _rendered(
+        (USER + [1] * 20 + TURN_END, False),
+        (ASSISTANT, False),
+        ([5] * 10, True),
+        (TURN_END, False),
+        (USER + [1] * 10 + _media(placeholder_id) + [1] * 5 + TURN_END, False),
+        (ASSISTANT, False),
+        ([6] * 10, True),
+        (TURN_END, False),
+    )
+
+
+# Text only, answered before token 128 and followed by a long question: 216 tokens.
+TEXT_ONLY = _rendered(
+    (USER + [1] * 20 + TURN_END, False),
+    (ASSISTANT, False),
+    ([5] * 10, True),
+    (TURN_END, False),
+    (USER + [1] * 150 + TURN_END, False),
+    (ASSISTANT, False),
+    ([6] * 25, True),
+    (TURN_END, False),
+)
+
+
+class TemplatedQwen3VLProcessor(Qwen3VLProcessor):
+    """Stand-in that renders each conversation to fixed token ids.
+
+    ``rendered`` maps a conversation's first text to its ids and the assistant mask that the chat
+    template's generation blocks return. Every image or video gets ``MEDIA_GRID``.
+    """
+
+    image_token_id = IMAGE_TOKEN_ID
+    video_token_id = VIDEO_TOKEN_ID
+
+    def __init__(self, rendered):
+        super().__init__()
+        self.rendered = rendered
+
+    def apply_chat_template(self, conversation, tokenize=False, **kwargs):
+        key = conversation[0]["content"][0]["text"]
+        if tokenize and kwargs.get("return_assistant_tokens_mask"):
+            ids, mask = self.rendered[key]
+            return {"input_ids": ids, "assistant_masks": mask}
+        return key
+
+    def __call__(
+        self, text=None, images=None, videos=None, padding=True, return_tensors="pt", **kwargs
+    ):
+        self.processor_kwargs.append(kwargs)
+        rows = [self.rendered[key][0] for key in text]
+        width = max(len(row) for row in rows)
+        out = {"input_ids": torch.tensor([row + [0] * (width - len(row)) for row in rows])}
+        for media, grid_key in ((images, "image_grid_thw"), (videos, "video_grid_thw")):
+            if media is not None:
+                out[grid_key] = torch.tensor([MEDIA_GRID] * sum(map(len, media)))
+        return out
+
+
+def _fake_process_vision_info(conversation, return_video_metadata=False, **kwargs):
+    """qwen_vl_utils stand-in: one image per image part, a 2-frame clip per video part."""
+    parts = [part for turn in conversation for part in turn["content"]]
+    images = [object() for part in parts if part["type"] == "image"]
+    clip = torch.zeros(2, 3, 32, 32)
+    metadata = {"fps": 2.0, "frames_indices": [0, 1], "total_num_frames": 2}
+    videos = [
+        (clip, metadata) if return_video_metadata else clip
+        for part in parts
+        if part["type"] == "video"
+    ]
+    return images or None, videos or None
+
+
+def _conversation(key, media_type=None):
+    media = [{"type": media_type, media_type: f"receipt.{media_type}"}] if media_type else []
+    return {
+        "conversation": [
+            {"role": "user", "content": [{"type": "text", "text": key}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "an answer"}]},
+            {"role": "user", "content": [*media, {"type": "text", "text": "what is this?"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "a receipt"}]},
+        ]
+    }
+
+
+@pytest.mark.parametrize(
+    "media_type,placeholder_id", [("image", IMAGE_TOKEN_ID), ("video", VIDEO_TOKEN_ID)]
+)
+def test_collate_rejects_truncation_that_cuts_a_later_image_or_video(
+    media_type, placeholder_id, monkeypatch
+):
+    monkeypatch.setattr(qwen_vl_collate, "HAVE_QWEN_VL_UTILS", True)
+    monkeypatch.setattr(
+        qwen_vl_collate, "process_vision_info", _fake_process_vision_info, raising=False
+    )
+    processor = TemplatedQwen3VLProcessor(
+        {"text only": TEXT_ONLY, "multi-turn": _multi_turn(placeholder_id)}
+    )
+    examples = [_conversation("text only"), _conversation("multi-turn", media_type)]
+    # The earlier answer survives a cut at 128 tokens, so every row keeps supervised tokens, but
+    # the cut leaves 80 of the 196 placeholders that the media's grid needs.
+    with pytest.raises(ValueError, match=r"image/video tokens in rows \[1\] while keeping"):
+        qwen_vl_collate.qwen2_5_collate_fn(examples, processor, sequence_length=128)
+
+
+def test_collate_truncates_text_after_the_last_image_as_before(monkeypatch):
+    monkeypatch.setattr(qwen_vl_collate, "HAVE_QWEN_VL_UTILS", True)
+    monkeypatch.setattr(
+        qwen_vl_collate, "process_vision_info", _fake_process_vision_info, raising=False
+    )
+    processor = TemplatedQwen3VLProcessor({"multi-turn": _multi_turn(IMAGE_TOKEN_ID)})
+    examples = [_conversation("multi-turn", "image")]
+    full = qwen_vl_collate.qwen2_5_collate_fn(examples, processor)
+    # 265 tokens; a cut at 256 drops only the second answer's tail.
+    batch = qwen_vl_collate.qwen2_5_collate_fn(examples, processor, sequence_length=256)
+    assert full["input_ids"].shape == (1, 265) and batch["input_ids"].shape == (1, 256)
+    for key in ("input_ids", "labels", "loss_mask", "position_ids"):
+        assert torch.equal(batch[key], full[key][:, :256]), key
+    assert (batch["input_ids"] == IMAGE_TOKEN_ID).sum() == MEDIA_TOKENS
+    assert batch["visual_inputs"].image_grid_thw.tolist() == [MEDIA_GRID]
