@@ -14,6 +14,8 @@
 
 """The EXAONE 4.5 collator and its registration for the EXAONE 4.5 processor."""
 
+import json
+
 import numpy as np
 import pytest
 import torch
@@ -389,3 +391,33 @@ def test_mock_vlm_dataset_collates_with_exaone45_processor(processor, monkeypatc
         assert _supervised_ids(batch, row) == _ids(processor, f"{response}<|endofturn|>\n")
         assert int((batch["input_ids"][row] == processor.image_token_id).sum()) == 4
     assert batch["visual_inputs"].image_grid_thw.tolist() == [[1, 4, 4], [1, 4, 4]]
+
+
+def test_energon_hf_task_encoder_collates_exaone45_image_conversations(processor):
+    pytest.importorskip("megatron.energon")
+    from megatron.bridge.data.energon.hf_task_encoder import HFTaskEncoder
+    from megatron.bridge.data.energon.metadata import sample_metadata_kwargs
+    from megatron.bridge.data.energon.task_encoder_utils import ChatMLSample
+
+    # The encoder resolves the registered collator and passes its default visual_keys,
+    # ("pixel_values",), which must not drop the THW grids the model reads.
+    encoder = HFTaskEncoder(processor=processor, seq_length=128)
+    sample = ChatMLSample(
+        **sample_metadata_kwargs(key="cat", restore_key=(), subflavors={}),
+        imgs=[torch.zeros(3, 56, 56)],
+        conversation=json.dumps(
+            [
+                {"role": "user", "content": "<image>Describe this image."},
+                {"role": "assistant", "content": "A cat."},
+            ]
+        ),
+    )
+
+    batch = encoder.batch([encoder.encode_sample(sample)])
+
+    assert batch.labels[0][batch.loss_mask[0].bool()].tolist() == _ids(
+        processor, "A cat.<|endofturn|>\n"
+    )
+    assert int((batch.input_ids[0] == processor.image_token_id).sum()) == 4
+    assert batch.visual_inputs.image_grid_thw.tolist() == [[1, 4, 4]]
+    assert batch.visual_inputs.pixel_values.shape == (16, 1176)

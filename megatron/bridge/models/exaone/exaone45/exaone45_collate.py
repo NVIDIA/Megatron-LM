@@ -152,6 +152,7 @@ def exaone45_collate_fn(
     examples: list[dict[str, Any]],
     processor: Any,
     *,
+    visual_keys: object = None,
     min_pixels: int = EXAONE45_MIN_PIXELS,
     max_pixels: int = EXAONE45_MAX_PIXELS,
     sequence_length: int | None = None,
@@ -166,6 +167,8 @@ def exaone45_collate_fn(
         examples: Rows with a ``conversation`` in the Hugging Face multimodal chat format. Image
             and video parts hold their source under ``image``/``video``, ``url``, or ``path``.
         processor: The EXAONE 4.5 Hugging Face processor.
+        visual_keys: Ignored; accepted because Energon's ``HFTaskEncoder`` always passes it. The
+            batch always carries the image and video tensors and THW grids the model reads.
         min_pixels: Minimum image resolution in pixels.
         max_pixels: Maximum image resolution in pixels. Videos keep the processor's configured
             resolution.
@@ -181,6 +184,7 @@ def exaone45_collate_fn(
         ``loss_mask`` that cover only assistant turns, and ``visual_inputs`` holding the processor's
         visual tensors.
     """
+    del visual_keys
     examples = [_normalize_exaone45_example(example) for example in examples]
     skipped_tokens = extract_skipped_token_ids(processor)
     boundary_config = _exaone45_assistant_mask_boundary_config(processor)
