@@ -184,6 +184,10 @@ runs:
         # Merge groups targeting main record artifacts only; publication happens after merge.
         if [[ "$SOURCE_EVENT" == "merge_group" ]]; then
           [[ "$SOURCE_REF" == refs/heads/gh-readonly-queue/main/* ]]
+        elif [[ "$SOURCE_REF" =~ ^refs/heads/pull-request/[0-9]+$ ]]; then
+          # Batch PRs also record artifacts only, for the merge commit they test.
+          [[ "$SOURCE_EVENT" == "push" ]]
+          SOURCE_SHA=$REQUESTED_SHA
         else
           [[ "$SOURCE_REF" == "refs/heads/main" ]]
           [[ "$SOURCE_EVENT" == "schedule" || "$SOURCE_EVENT" == "workflow_dispatch" || "$SOURCE_EVENT" == "push" ]]
@@ -481,7 +485,7 @@ runs:
       shell: bash -e -u -o pipefail {0}
       env:
         CACHE_DIR: assets_dir/testmon
-        SOURCE_SHA: ${{ github.sha }}
+        SOURCE_SHA: ${{ inputs.sha }}
         GENERATION: ${{ github.run_id }}-${{ github.run_attempt }}
       run: |
         sudo chown -R "$(id -u):$(id -g)" "$CACHE_DIR"
@@ -497,8 +501,9 @@ runs:
         key: ${{ steps.unit-testmon-identity.outputs.cache_prefix }}${{ github.run_id }}-${{ github.run_attempt }}
 
     # Merge groups cannot publish main caches; keep the baseline for the post-merge publisher.
+    # Batch PRs keep theirs as artifacts too.
     - name: Upload unit Testmon baseline
-      if: inputs.is_unit_test == 'true' && steps.unit-testmon.outputs.mode == 'baseline' && steps.prepare-unit-testmon-cache.outcome == 'success' && github.event_name == 'merge_group'
+      if: inputs.is_unit_test == 'true' && steps.unit-testmon.outputs.mode == 'baseline' && steps.prepare-unit-testmon-cache.outcome == 'success' && github.ref != 'refs/heads/main'
       uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
       continue-on-error: true
       with:
@@ -509,7 +514,7 @@ runs:
     # cache/save warns on upload failures, so verify publication explicitly.
     - name: Verify unit Testmon cache publication
       id: verify-unit-testmon-cache
-      if: inputs.is_unit_test == 'true' && steps.unit-testmon.outputs.mode == 'baseline' && steps.prepare-unit-testmon-cache.outcome == 'success' && github.event_name != 'merge_group'
+      if: inputs.is_unit_test == 'true' && steps.unit-testmon.outputs.mode == 'baseline' && steps.prepare-unit-testmon-cache.outcome == 'success' && github.ref == 'refs/heads/main'
       uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
       with:
         path: assets_dir/testmon
@@ -519,7 +524,7 @@ runs:
 
     - name: Confirm unit Testmon cache generation
       id: confirm-unit-testmon-cache
-      if: inputs.is_unit_test == 'true' && steps.unit-testmon.outputs.mode == 'baseline' && steps.prepare-unit-testmon-cache.outcome == 'success' && github.event_name != 'merge_group'
+      if: inputs.is_unit_test == 'true' && steps.unit-testmon.outputs.mode == 'baseline' && steps.prepare-unit-testmon-cache.outcome == 'success' && github.ref == 'refs/heads/main'
       shell: bash -e -u -o pipefail {0}
       env:
         EXPECTED_KEY: ${{ steps.unit-testmon-identity.outputs.cache_prefix }}${{ github.run_id }}-${{ github.run_attempt }}
@@ -550,7 +555,7 @@ runs:
         IS_UNIT_TEST: ${{ inputs.is_unit_test == 'true' }}
         TESTMON_MODE: ${{ steps.unit-testmon.outputs.mode }}
         CACHE_PUBLICATION: ${{ steps.confirm-unit-testmon-cache.outcome }}
-        IS_MERGE_GROUP: ${{ github.event_name == 'merge_group' }}
+        IS_MERGE_GROUP: ${{ github.ref != 'refs/heads/main' }}
         MAIN_CONCLUSION: ${{ steps.run-main-script.conclusion }}
         MAIN_EXIT_CODE: ${{ steps.run-main-script.outputs.exit_code }}
         BUCKET_SHARD: ${{ inputs.unit_test_shard }}
