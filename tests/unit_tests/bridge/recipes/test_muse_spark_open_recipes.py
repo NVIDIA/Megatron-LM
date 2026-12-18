@@ -737,3 +737,10 @@ def test_runner_applies_the_base_override_before_validating(peft_recipe, monkeyp
     assert "Recipe config (not finalized)" in capsys.readouterr().out
     cfg = peft_recipe.build()
     assert run_recipe._resolve_forward_step(cfg.forward_step) is vlm_step.forward_step
+
+
+def test_tulu3_100k_sft_recipe_outlasts_the_first_packing_run():
+    # On the first run rank 0 packs the 100K rows (about 12.5 minutes on 8 H100s) while the other
+    # ranks wait at a collective, so the 10-minute default would abort it.
+    cfg = muse_spark_open.muse_spark_open_sft_192gpu_gb200_bf16_config()
+    assert cfg.dist.distributed_timeout_minutes == 60

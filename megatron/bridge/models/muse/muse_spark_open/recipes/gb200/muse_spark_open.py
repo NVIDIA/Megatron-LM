@@ -365,6 +365,9 @@ def muse_spark_open_sft_192gpu_gb200_bf16_config() -> PretrainConfigContainer:
         dataset_name="tulu3", split="train[:100000]", load_kwargs={"revision": _TULU3_REVISION}
     )
     cfg.data.dataset.hf_output_root = "work/data/muse-spark-open/tulu3-100k-full-sft-gb200-4k"
+    # On the first run, rank 0 packs the 100K rows while the other ranks wait: about 12.5 minutes on
+    # an 8-H100 node, past the 10-minute default.
+    cfg.dist.distributed_timeout_minutes = 60
     cfg.data.dataset.hf_validation_proportion = None
     cfg.data.dataset.seed = 1234
     cfg.data.dataset.preprocessing = ChatSFTPreprocessingConfig()
