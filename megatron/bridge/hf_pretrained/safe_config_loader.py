@@ -34,8 +34,6 @@ from huggingface_hub import constants as hf_constants
 from transformers import AutoConfig
 from transformers.configuration_utils import PretrainedConfig
 
-import megatron.bridge.conversion.transformers_compat  # noqa: F401  # patches removed HF utils
-
 
 def safe_load_config_with_retry(
     path: Union[str, Path],
@@ -89,6 +87,10 @@ def safe_load_config_with_retry(
         >>> os.environ["MEGATRON_CONFIG_LOCK_DIR"] = "/shared/locks"
         >>> config = safe_load_config_with_retry("meta-llama/Meta-Llama-3-8B")
     """
+    # Apply remote-config compatibility patches when loading, not while the HF
+    # wrapper modules are still being initialized by conversion registration.
+    import megatron.bridge.conversion.transformers_compat  # noqa: F401
+
     last_exception = None
 
     for attempt in range(max_retries + 1):
