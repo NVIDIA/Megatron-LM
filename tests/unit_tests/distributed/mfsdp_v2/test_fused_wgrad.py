@@ -225,13 +225,16 @@ def test_fused_wgrad_with_delayed_weight_gradient(distributed_setup, placements)
         delay_wgrad_compute=True,
         fuse_wgrad_accumulation=True,
     )
-    with fully_shard_context(FsdpContext(device=device)) as context:
+    runtime_policy = RuntimePolicy(autograd_completes_execution=False)
+    with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)) as context:
         fully_shard(layer, mesh=mesh, placements=placements, grad_scale=0.5)
-    # backward_dw() runs after autograd's end-of-backward callback, so the caller finishes
-    # gradient sync. A reduction that ran before backward_dw() would change the gradient.
+    # backward_dw() runs after autograd's end-of-backward callback, so the caller completes
+    # execution and finishes gradient sync. A reduction that ran before backward_dw() would
+    # change the gradient.
     with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER):
         layer(x).sum().backward()
         layer.backward_dw()
+    context.post_backward()
     context.finish_grad_sync()
 
     # Summing the outputs gives each weight a gradient of rank + 1.
@@ -326,6 +329,9 @@ def test_fused_wgrad_buffer_is_allocated_one_module_ahead(
             assert live_layers == expected_layers
 
         return pre_hook
+
+    # The first step records the execution order; lookahead runs from the second.
+    model(torch.randn(4, 16, device=device)).sum().backward()
 
     # Backward runs 2 -> 1 -> 0. Each layer prepares the next layer's buffer.
     model[2].register_full_backward_pre_hook(check_buffers({2, 1}))
