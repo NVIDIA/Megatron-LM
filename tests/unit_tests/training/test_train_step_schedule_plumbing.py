@@ -127,8 +127,16 @@ def test_train_step_defaults_to_none():
     assert captured["p2p_communicator"] is None and captured["pg_collection"] is None
 
 
-def test_train_step_drives_chunked_optimizer_state_offload_lifecycle():
-    """MXFP8 staging must offload state first, then masters, through one API."""
+@pytest.mark.parametrize("cli_args", [True, False], ids=["cli_args", "config_only"])
+def test_train_step_drives_chunked_optimizer_state_offload_lifecycle(cli_args, run_config):
+    """MXFP8 staging must offload state first, then masters, through one API.
+
+    Config-only training runs with get_args() returning None, so the delayed master offload
+    must follow the optimizer DDP configs rather than CLI arguments.
+    """
+    if not cli_args:
+        # Config-only runs take the data width from the run config.
+        run_config.model.transformer.max_seq_length_per_sample = 8
     events = []
 
     class FakeOptimizer:
@@ -186,7 +194,7 @@ def test_train_step_drives_chunked_optimizer_state_offload_lifecycle():
         return []
 
     with (
-        mock.patch.object(training_mod, "get_args", return_value=args),
+        mock.patch.object(training_mod, "get_args", return_value=args if cli_args else None),
         mock.patch.object(training_mod, "get_timers", return_value=mock.MagicMock()),
         mock.patch.object(training_mod, "get_rerun_state_machine", return_value=_Rerun()),
         mock.patch.object(training_mod, "get_num_microbatches", return_value=1),
@@ -591,7 +599,6 @@ def test_config_container_forwards_layer_wise_optimizer_to_model_builder(
         fp16=False,
         ckpt_convert_format=None,
         dsa_indexer_loss_coeff=dsa_indexer_loss_coeff,
-        dump_param_to_param_group_map=None,
     )
     builder = mock.Mock()
     wrapped_model = mock.Mock()
@@ -621,6 +628,8 @@ def test_config_container_forwards_layer_wise_optimizer_to_model_builder(
             use_megatron_fsdp=False, use_torch_fsdp2=False, use_gloo_process_groups=True
         ),
         rng=SimpleNamespace(data_parallel_random_init=False),
+        # The optimizer build reads the param-group map dump path from the logger section (#9625).
+        logger=SimpleNamespace(dump_param_to_param_group_map=None),
         rl=SimpleNamespace(perform_rl_step=False),
         validation=SimpleNamespace(skip_train=not wrap_with_ddp),
         # The model-builder path reads the all-layer freeze from the train section (#9635).
@@ -936,3 +945,14 @@ def test_train_step_scopes_forward_tensor_observation_around_schedule():
         )
 
     assert events == ["observe-enter", "forward-backward", "observe-exit", "commit", "optimizer"]
+
+
+@pytest.mark.parametrize(
+    "suppress, scheduler, expected",
+    [(False, None, False), (True, None, True), (False, "dp_balanced", True)],
+)
+def test_batch_size_transition_checkpoint_skip_reads_model_config(suppress, scheduler, expected):
+    """Batch-size transitions read the packing scheduler from the model config, not CLI args."""
+    config = SimpleNamespace(sequence_packing_scheduler=scheduler)
+    with mock.patch.object(training_mod, "get_args", return_value=None):
+        assert training_mod._skips_batch_size_transition_checkpoint(config, suppress) is expected

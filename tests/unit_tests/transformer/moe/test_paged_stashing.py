@@ -1476,6 +1476,10 @@ class TestPagedStashingOverBudget:
     reason=_TE_GROUPED_MLP_OP_FUSER_SKIP_REASON,
 )
 @pytest.mark.skipif(not is_nccl_ep_available(), reason="NCCL EP is not available")
+# TE before 2.21 registers its CuTe DSL grouped-MLP fusion only when NVTE_CUTEDSL_FUSED_GROUPED_MLP
+# is set at import. Without that fusion the op fuser saves unmarked tensors and paged stashing
+# never engages, so register it for this class the same way other op-fuser tests do.
+@pytest.mark.usefixtures("grouped_mlp_fusions")
 class TestNcclEpPagedStashing:
     """Paged stashing with the NCCL EP flex backend in its static-shape path.
 
@@ -1742,6 +1746,8 @@ class TestNcclEpPagedStashing:
             pytest.skip("NCCL EP zero-copy TE API is not available")
         if zero_copy and megakernel_backend == "te":
             pytest.skip("The TE fused MoE op backend does not support zero-copy")
+        if megakernel_backend == "te" and not is_te_min_version("2.21.0"):
+            pytest.skip("moe_megakernel_backend='te' requires Transformer Engine 2.21.0 or newer")
         if (
             megakernel_backend is None
             and wire_dtype == "mxfp8"

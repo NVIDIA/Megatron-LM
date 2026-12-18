@@ -5855,19 +5855,44 @@ class TransformerConfig(ModelParallelConfig):
             "transformer_engine",
             "full_iteration",
         ):
-            if uses_mhc_recompute and not self.mhc_recompute_attn_cuda_graph_split:
+            # Full-iteration graphs capture the mHC recompute and the EP A2A overlap
+            # schedule together with the rest of the iteration, so only TE graphs need
+            # the recompute, EP A2A overlap and MoE scope guards here; full-iteration mHC
+            # recompute is gated on dropout below. These guards cover the hybrid mHC
+            # layer's TE graphs. GPT TransformerLayer mHC TE graphs keep dev's contract:
+            # the gate below warns for the whole attention range, any other scope runs as
+            # before the split existed, and the generic EP overlap gate rejects whole-layer
+            # and MoE capture.
+            hybrid_mhc_te_graph = self.cuda_graph_impl == "transformer_engine" and bool(
+                self.is_hybrid_model
+            )
+            if (
+                hybrid_mhc_te_graph
+                and uses_mhc_recompute
+                and not self.mhc_recompute_attn_cuda_graph_split
+            ):
                 raise NotImplementedError(
                     "mHC CUDA graphs capture the mHC aggregate and bias-dropout-add, which "
                     "selective mHC recompute must run eagerly. For Transformer Engine graphs, "
                     "set mhc_recompute_attn_cuda_graph_split=True to capture only the input "
                     "layernorm and self-attention of each mHC attention sublayer."
                 )
-            if self.fine_grained_activation_offloading or self.cpu_offloading:
+            # Dev's offload rules below own attention-scope and partial-MoE TE graphs
+            # (offload_module_in_cuda_graph) and full-iteration graphs. A TE graph that
+            # captures the whole mHC layer has no offload support.
+            if (
+                self.cuda_graph_impl == "transformer_engine"
+                and not self.cuda_graph_modules
+                and (self.fine_grained_activation_offloading or self.cpu_offloading)
+            ):
                 raise NotImplementedError(
-                    "mHC CUDA graphs do not yet support activation offloading."
+                    "mHC Transformer Engine CUDA graphs that capture the whole layer do not "
+                    "yet support activation offloading."
                 )
-            if self.overlap_moe_expert_parallel_comm:
-                raise NotImplementedError("mHC CUDA graphs do not yet support EP A2A overlap.")
+            if hybrid_mhc_te_graph and self.overlap_moe_expert_parallel_comm:
+                raise NotImplementedError(
+                    "mHC Transformer Engine CUDA graphs do not yet support EP A2A overlap."
+                )
             if (
                 self.cuda_graph_impl == "transformer_engine"
                 and self.sequence_packing_scheduler is not None
@@ -5881,7 +5906,7 @@ class TransformerConfig(ModelParallelConfig):
                 raise NotImplementedError(
                     "mHC TE graphs require independent MTP layers; disable mtp_use_repeated_layer."
                 )
-            if self.cuda_graph_impl == "transformer_engine" and self.num_moe_experts:
+            if hybrid_mhc_te_graph and self.num_moe_experts:
                 if not self.cuda_graph_modules or CudaGraphModule.moe in self.cuda_graph_modules:
                     raise NotImplementedError(
                         "mHC TE graphs support partial MoE capture only. Select attn and/or "

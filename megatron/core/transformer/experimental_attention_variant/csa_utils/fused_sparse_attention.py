@@ -3863,6 +3863,20 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
         cuda_graph: bool = False,
     ) -> Tuple[Tensor, Tensor]:
         """Run fused sparse attention using caller-supplied top-k indices."""
+        # The dense cuDNN indexer backward has no deterministic kernel. Reject it only
+        # when positive loss consumes indexer gradients (q/k/weights or the deferred
+        # local K edge); sparse loss keeps its deterministic replacement gradients.
+        if (
+            deterministic
+            and loss_coeff > 0
+            and not sparse_loss
+            and (any(ctx.needs_input_grad[4:7]) or any(ctx.needs_input_grad[19:20]))
+        ):
+            raise RuntimeError(
+                "deterministic packed CSA indexer backward requires "
+                "dsa_indexer_use_sparse_loss=True; the dense cuDNN indexer backward is "
+                "not supported in deterministic mode."
+            )
         _ensure_dsa_namespace()
 
         total_q, np_ = query.shape[:2]
@@ -3950,7 +3964,9 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
                 bwd_idx = predict.view(1, total_q, indexer_topk)
                 bwd_topk = indexer_topk_idxs_for_loss.view(1, total_q, indexer_topk)
                 det_w = det_k = None
-                if deterministic and any(ctx.needs_input_grad[index] for index in (4, 5, 6)):
+                # Input 19 is the deferred local-K edge: under CP it carries the
+                # compressor's indexer-K gradient even when q/k/weights need none.
+                if deterministic and any(ctx.needs_input_grad[index] for index in (4, 5, 6, 19)):
                     # See FusedCSAIndexerSparseAttnFunc: atomic-free dK/dW before the cuDNN call.
                     det_w, det_k = _deterministic_sparse_indexer_grads_wk(
                         bwd_q,

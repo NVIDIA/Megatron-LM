@@ -49,6 +49,8 @@ class TestModelOptExportExample:
     def test_kv_cache_quantized_model_routes_to_bridge_unless_unclamped(
         self, tmp_path, clamp_kv_scales
     ):
+        if not export_example.MODELOPT_SUPPORTS_BRIDGE_EXPORT:
+            pytest.skip("Megatron-Bridge's quantized export needs ModelOpt 0.49 or newer")
         LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
         attention = torch.nn.Module()
         attention.k_bmm_quantizer = TensorQuantizer()

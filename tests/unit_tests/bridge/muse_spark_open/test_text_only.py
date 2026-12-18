@@ -15,6 +15,8 @@ import torch
 from safetensors.torch import save_file
 from transformers import PretrainedConfig
 
+pytest.importorskip("transformers.models.muse_spark")
+
 from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
 from megatron.bridge.models.muse_spark_open.text_only import (

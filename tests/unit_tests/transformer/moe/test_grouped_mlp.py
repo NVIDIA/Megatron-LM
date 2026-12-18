@@ -442,6 +442,7 @@ def test_fused_forward_deterministic_mode_applies_probs_on_fc2_output():
             moe_flex_dispatcher_backend=None,
             moe_use_grouped_tensor=True,
             moe_paged_stash=False,
+            moe_combine_bwd_dtype="bf16",
             delay_offload_until_cuda_graph=False,
             deterministic_mode=True,
         )
@@ -792,14 +793,18 @@ def test_deterministic_fused_forward_probability_gradients(global_mode, use_bias
             output = output + bias * scale.unsqueeze(-1)
         return output
 
+    # Dev moves the probabilities after FC2 only for the MXFP8 / NVFP4 recipes that TE fuses
+    # into its CuTe grouped MLP, and only without an FC2 bias.
     module = _fused_forward_shell(
         SimpleNamespace(
             deterministic_mode=True,
-            fp8=False,
+            fp8=True,
+            fp8_recipe=Fp8Recipe.mxfp8,
             fp4=False,
             moe_router_padding_for_quantization=True,
             moe_paged_stash=False,
             moe_combine_bwd_dtype="mxfp8" if unsupported == "mxfp8_combine_bwd" else "bf16",
+            delay_offload_until_cuda_graph=False,
         ),
         fused_ops,
         use_bias=use_bias,
@@ -807,6 +812,13 @@ def test_deterministic_fused_forward_probability_gradients(global_mode, use_bias
     hidden = torch.arange(8, dtype=torch.float32).reshape(2, 4).requires_grad_()
     probabilities = torch.tensor([0.25, 0.75], requires_grad=True)
     kwargs = {"output_buffer": torch.empty_like(hidden)} if unsupported == "output_buffer" else {}
+    if use_bias:
+        with pytest.raises(RuntimeError, match="FC2 without bias"):
+            TEGroupedMLP._fused_forward(
+                module, hidden, torch.tensor([1, 1]), probabilities, **kwargs
+            )
+        assert not seen
+        return
     prior = torch.are_deterministic_algorithms_enabled()
     prior_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
     results = []
@@ -872,6 +884,7 @@ def test_torch_flag_alone_preserves_fused_forward(use_bias, zero_copy):
             fp4=False,
             moe_router_padding_for_quantization=True,
             moe_paged_stash=False,
+            delay_offload_until_cuda_graph=False,
         ),
         fused_ops,
         use_bias=use_bias,

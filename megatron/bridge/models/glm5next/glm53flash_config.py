@@ -94,8 +94,11 @@ class GLM53FlashModelConfig(BridgeHybridModelConfig):
                 "GLM-5.3-Flash splits tokens over the static context-parallel group; "
                 "dynamic context parallelism is not supported."
             )
+        # An unset linear_cp_layout (None) resolves to zigzag in the deferred
+        # TransformerConfig.__post_init__ that finalize() runs below.
         if transformer.context_parallel_size > 1 and (
-            transformer.linear_cp_layout != "zigzag" or transformer.attention_cp_layout != "zigzag"
+            transformer.linear_cp_layout not in (None, "zigzag")
+            or transformer.attention_cp_layout != "zigzag"
         ):
             raise ValueError(
                 "GLM-5.3-Flash splits tokens for context parallelism in the zigzag layout; set "

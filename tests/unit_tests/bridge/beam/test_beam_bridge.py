@@ -52,9 +52,8 @@ from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
 
 @pytest.fixture
 def native_hf_beam():
-    from transformers.models import beam
-
-    return beam
+    # Native Beam support ships in a newer Transformers release than the one this branch pins.
+    return pytest.importorskip("transformers.models.beam")
 
 
 def _cfg(num_heads=8, num_query_groups=2, head_size=4, hidden=16):
