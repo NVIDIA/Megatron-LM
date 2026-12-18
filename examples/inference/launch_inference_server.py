@@ -28,7 +28,6 @@ from megatron.core.inference.shards_spec import spec_declares_disaggregation
 from megatron.core.utils import configure_nvtx_profiling
 from megatron.inference.utils import (
     add_inference_args,
-    exit_distributed_server,
     get_inference_config_from_model_and_args,
     get_model_for_inference,
     inference_config_from_args,
@@ -156,11 +155,13 @@ def main():
     tokenizer = get_tokenizer()
     model, inference_config = _build_model_and_inference_config(args)
 
-    with exit_distributed_server():
-        try:
-            asyncio.run(_serve(args, model, tokenizer, inference_config))
-        except KeyboardInterrupt:
-            print("Server process interrupted by user.")
+    try:
+        asyncio.run(_serve(args, model, tokenizer, inference_config))
+    except KeyboardInterrupt:
+        print("Server process interrupted by user.")
+    finally:
+        if torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
 
 
 if __name__ == "__main__":
