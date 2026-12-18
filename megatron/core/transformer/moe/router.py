@@ -617,7 +617,7 @@ class TopKRouter(Router):
         return False
 
     def _dense_route_indices_dtype(self) -> Optional[torch.dtype]:
-        """Return the route-index dtype for Flex backends that consume dense top-k indices."""
+        """Return the top-k index dtype for TE megakernel, MoonEP, or a supported Flex backend."""
         config = self.config
         # TE consumes compact top-k pairs directly. Other megakernels still
         # adapt the authoritative boolean routing map themselves.
@@ -660,7 +660,7 @@ class TopKRouter(Router):
     def _compact_route_probs(self, dense_output: bool) -> bool:
         """Whether dense top-k indices come with compact [num_tokens, topk] probs.
 
-        MoonEP and the 'deepep' / 'ncclep' flex backends (COMPACT_ROUTE_PROBS_FLEX_BACKENDS)
+        The TE megakernel, MoonEP, and the 'deepep' / 'ncclep' Flex backends
         take per-route probs aligned with the dense indices; HybridEP keeps the full-width
         [num_tokens, num_experts] probs. The layout follows from the config alone.
         """
@@ -1312,11 +1312,11 @@ class TopKRouter(Router):
 
         Returns:
             probs (torch.Tensor): Routing probabilities shaped [num_tokens, topk], aligned with
-                the dense top-k indices, for MoonEP and the 'deepep' / 'ncclep' flex backends
+                top-k indices for the TE megakernel, MoonEP, and 'deepep' / 'ncclep' Flex
                 (see _compact_route_probs), or [num_tokens, num_experts] otherwise.
             routing_map (torch.Tensor): The mapping of token to experts assignment,
                 with shape [num_tokens, num_experts], or dense top-k indices with shape
-                [num_tokens, topk] for supported Flex backends.
+                [num_tokens, topk] for the TE megakernel, MoonEP and supported Flex backends.
         """
         seq_length, bsz = logits.shape[:2]
         observe_router_diagnostics = is_observing_tensor("router_diagnostics")
