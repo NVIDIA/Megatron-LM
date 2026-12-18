@@ -110,6 +110,33 @@ R = "tests/unit_tests/context_parallel/runtime/"
 
 KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
+        name="xiaomi_mimo_asymmetric_sink_attention",
+        sources=("megatron/bridge/models/xiaomi_mimo/modeling/attention.py",),
+        tests=(K + "test_xiaomi_mimo_attention.py",),
+        kind="dispatch",
+        notes="TE fused attention with asymmetric Q/K and V, GQA, sliding windows, and frozen learnable sinks.",
+    ),
+    KernelEntry(
+        name="peft_grouped_and_fused",
+        sources=(
+            "megatron/core/transformer/peft/adapters.py",
+            "megatron/core/transformer/peft/expert_adapters.py",
+            "megatron/core/transformer/peft/fused_lora.py",
+            "megatron/core/transformer/peft/lora.py",
+            "megatron/core/transformer/peft/utils.py",
+        ),
+        tests=(K + "test_peft_backends.py",),
+        kind="dispatch",
+        notes="TE FP8, grouped GEMM, fused LoRA, TP2 input regather and row A2A forward/backward.",
+    ),
+    KernelEntry(
+        name="peft_shared_outer",
+        sources=("megatron/core/transformer/peft/shared_outer.py",),
+        tests=(K + "test_peft_shared_outer.py",),
+        kind="dispatch",
+        notes="Packed per-expert LoRA grouped GEMM, including an empty expert and backward.",
+    ),
+    KernelEntry(
         name="mtp_kl_loss",
         sources=("megatron/core/ops/mtp_kl_loss.py",),
         tests=(K + "test_mtp_kl_loss.py",),
@@ -526,7 +553,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "unfused: a vision model's sliding layers open image blocks with the window composed in, "
         "and a caller's padding reaches global layers the same way. DiffusionGemma's "
         "per-layer-type masks (one complete mask per layer type, applied as given) also run "
-        "unfused.",
+        "unfused. Dense layers built with TE "
+        "(get_gemma4_layer_spec) run Megatron Core's TEDotProductAttention in the same two modes, "
+        "the global layer at head_dim 512, replayed per backend in test_dense_te_attention_replays.",
     ),
     # ---------------------------------------------------------------- MoE
     KernelEntry(
@@ -1386,16 +1415,6 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "test_exchange_plan_cache_bitwise_and_reused) and the e2e parity module against "
         "TensorParallelMuon duplicated mode. The CI container's emerging-optimizers runs the "
         "GEMM path; the SYRK paths are exercised only where the stack supports them.",
-    ),
-    KernelEntry(
-        name="mfsdp_muon_dispatch",
-        sources=("megatron/core/distributed/fsdp/src/megatron_fsdp/experimental/muon.py",),
-        tests=("tests/unit_tests/distributed/mfsdp_v2/test_muon.py",),
-        kind="dispatch",
-        notes="FsdpMuon calls Emerging Optimizers Muon on matrices gathered to their owners. "
-        "test_muon_matches_reference checks weights, momentum, and forward outputs bitwise "
-        "against unsharded Muon across multiple steps, including an optimizer-state reload. "
-        "Tests exercise the default GEMM path with FP32 and BF16 model weights.",
     ),
     KernelEntry(
         name="csa_deterministic_attention_and_indexer",

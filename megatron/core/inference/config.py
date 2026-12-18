@@ -973,7 +973,7 @@ class InferenceConfig:
         if model_config.fp8 and model_config.activation_func_tanh_clamp_scale is None:
             raise ValueError(
                 "MXFP8 shortcut overlap requires activation_func_tanh_clamp_scale "
-                "for FlashInfer CUTLASS; the routed path is not yet validated."
+                "for FlashInfer experts; unclamped MXFP8 overlap is not yet validated."
             )
         if model_config.context_parallel_size != 1:
             raise ValueError("inference_shortcut_moe_overlap requires CP=1")
