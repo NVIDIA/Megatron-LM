@@ -4904,11 +4904,11 @@ class TransformerConfig(ModelParallelConfig):
                     "The TE MoE backend supports moe_router/moe_preprocess partial capture "
                     "only with cuda_graph_impl='transformer_engine'"
                 )
-            # Scope and legacy flags are normalized above. Mixer/dense-MLP graphs and TE
-            # router/preprocess graphs leave the expert backend eager. Only graphs including
-            # the expert dispatch/compute/combine need a fixed receive shape.
+            # A local manager can capture the whole GPT layer even for an attn or mlp
+            # scope. Block inference also captures MoE. Only partial TE graphs can leave
+            # dynamic receive sizing (which synchronizes with the host) outside capture.
             captures_moe = (
-                self.cuda_graph_impl == "full_iteration"
+                self.cuda_graph_impl in ("local", "full_iteration")
                 or not self.cuda_graph_modules
                 or CudaGraphModule.moe in self.cuda_graph_modules
             )

@@ -113,7 +113,6 @@ def test_te_backend_rejects_unsupported_config(overrides, match):
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"cuda_graph_impl": "local", "cuda_graph_modules": ["attn"]},
         {"cuda_graph_impl": "transformer_engine", "cuda_graph_modules": ["attn"]},
         {"cuda_graph_impl": "transformer_engine", "cuda_graph_modules": ["mamba"]},
         {"cuda_graph_impl": "transformer_engine", "cuda_graph_modules": ["attn", "mamba"]},
@@ -122,7 +121,6 @@ def test_te_backend_rejects_unsupported_config(overrides, match):
             "cuda_graph_impl": "transformer_engine",
             "cuda_graph_modules": ["moe_router", "moe_preprocess"],
         },
-        {"enable_cuda_graph": True, "cuda_graph_modules": ["attn"]},
         {"external_cuda_graph": True, "cuda_graph_modules": ["attn"]},
         {"cuda_graph_impl": "transformer_engine", "cuda_graph_scope": "attn"},
         {
@@ -138,27 +136,32 @@ def test_te_cuda_graph_leaves_moe_eager(overrides):
 
 
 @pytest.mark.parametrize(
-    "cuda_graph_impl,modules",
+    "overrides",
     [
-        ("local", []),
-        ("local", ["moe"]),
-        ("transformer_engine", []),
-        ("transformer_engine", ["moe"]),
-        ("full_iteration", []),
+        {"cuda_graph_impl": "local", "cuda_graph_modules": []},
+        {"cuda_graph_impl": "local", "cuda_graph_modules": ["moe"]},
+        {"cuda_graph_impl": "local", "cuda_graph_modules": ["attn"]},
+        {
+            "cuda_graph_impl": "local",
+            "cuda_graph_modules": ["mlp"],
+            "num_layers": 2,
+            "moe_layer_freq": [0, 1],
+        },
+        {
+            "cuda_graph_impl": "local",
+            "cuda_graph_modules": ["attn"],
+            "inference_cuda_graph_scope": "block",
+        },
+        {"enable_cuda_graph": True, "cuda_graph_modules": ["attn"]},
+        {"cuda_graph_impl": "transformer_engine", "cuda_graph_modules": []},
+        {"cuda_graph_impl": "transformer_engine", "cuda_graph_modules": ["moe"]},
+        {"cuda_graph_impl": "full_iteration", "cuda_graph_modules": []},
     ],
 )
-@pytest.mark.parametrize("capacity_factor", [None, 16.0])
-def test_te_cuda_graph_requires_capacity_for_moe(cuda_graph_impl, modules, capacity_factor):
-    options = dict(
-        cuda_graph_impl=cuda_graph_impl,
-        cuda_graph_modules=modules,
-        moe_expert_rank_capacity_factor=capacity_factor,
-    )
-    if capacity_factor is None:
-        with pytest.raises(ValueError, match="fixed receive capacity"):
-            te_config(**options)
-    else:
-        te_config(**options)
+def test_te_cuda_graph_requires_capacity_for_moe(overrides):
+    with pytest.raises(ValueError, match="fixed receive capacity"):
+        te_config(moe_expert_rank_capacity_factor=None, **overrides)
+    te_config(moe_expert_rank_capacity_factor=16.0, **overrides)
 
 
 @pytest.mark.parametrize("scope", ["moe_router", "moe_preprocess"])
@@ -744,4 +747,68 @@ def test_te_shared_expert_recomputation(precision):
             assert parameter.grad is not None, name
             _assert_relative_error(parameter.grad, reference_parameters[name].grad, 0.02, name)
     finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.launch_on_gb200
+def test_te_local_cuda_graph_captures_moe():
+    """The local attn scope captures the standard GPT layer, including NCCL EP."""
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from megatron.core.transformer.cuda_graphs import create_cudagraphs
+    from megatron.core.transformer.spec_utils import build_module
+    from tests.unit_tests.test_utilities import Utils, reset_cuda_graph_global_state
+
+    if not torch.cuda.is_available() or Utils.world_size < 2 or Utils.world_size % 2:
+        pytest.skip("requires an even number of CUDA ranks, at least two")
+    ep = pytest.importorskip("transformer_engine.pytorch.ep")
+    ops = pytest.importorskip("transformer_engine.pytorch.ops")
+    if not all(hasattr(ops, name) for name in ("MoeDispatch", "MoeCombine")):
+        pytest.skip("requires TE with NCCL EP dispatch/combine operations")
+
+    config = te_config(
+        cuda_graph_impl="local",
+        cuda_graph_modules=["attn"],
+        cuda_graph_warmup_steps=1,
+        use_te_rng_tracker=True,
+        moe_expert_rank_capacity_factor=16.0,
+    )
+    Utils.initialize_model_parallel(expert_model_parallel_size=2)
+    try:
+        model_parallel_cuda_manual_seed(1234, te_rng_tracker=True, force_reset_rng=True)
+        spec = get_gpt_layer_with_transformer_engine_spec(num_experts=4, moe_grouped_gemm=True)
+        layer = build_module(spec, config=config, layer_number=1).cuda()
+        # Local graph backward accumulates into DDP-style buffers.
+        for parameter in layer.parameters():
+            parameter.main_grad = torch.zeros_like(parameter)
+
+        expert_calls = []
+        layer.mlp.megakernel_experts.register_forward_hook(
+            lambda *_: expert_calls.append(torch.cuda.is_current_stream_capturing())
+        )
+
+        def run(hidden, upstream):
+            x = hidden.clone().requires_grad_()
+            output, _ = layer(x, attention_mask=None)
+            value = output.detach().clone()
+            output.backward(upstream)
+            return value, x.grad.detach().clone()
+
+        # Before capture, the manager runs eagerly while recording the execution order.
+        batches = [
+            torch.randn(2, 32, 1, 512, device="cuda", dtype=torch.bfloat16) for _ in range(2)
+        ]
+        expected = [run(*batch) for batch in batches]
+        layer.zero_grad(set_to_none=True)
+        create_cudagraphs()
+        assert any(expert_calls)
+        expert_calls.clear()
+        for batch, (output, dinput) in zip(batches, expected):
+            replay_output, replay_dinput = run(*batch)
+            _assert_relative_error(replay_output, output, 0.02, "output")
+            _assert_relative_error(replay_dinput, dinput, 0.02, "dinput")
+        assert not expert_calls
+    finally:
+        reset_cuda_graph_global_state()
+        ep.ep_finalize()
         Utils.destroy_model_parallel()
