@@ -13,6 +13,11 @@ from megatron.core import parallel_state
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.optimizer.cpu_offloading.hybrid_optimizer import HybridDeviceOptimizer
+from megatron.core.optimizer.optimizer import (
+    ChainedOptimizer,
+    Float16OptimizerWithFloat16Params,
+    FP32Optimizer,
+)
 from megatron.core.transformer import TransformerConfig
 
 
@@ -159,7 +164,6 @@ def _build_setup(
     use_precision_aware_optimizer: bool = False,
     optimizer_cpu_offload: bool = False,
     optimizer_offload_fraction: float = 0.5,
-    use_torch_optimizer_for_cpu_offload: bool = False,
     store_param_remainders: bool = False,
     exp_avg_dtype: torch.dtype = torch.float32,
     exp_avg_sq_dtype: torch.dtype = torch.float32,
@@ -183,7 +187,6 @@ def _build_setup(
         optimizer_cpu_offload=optimizer_cpu_offload,
         optimizer_offload_fraction=optimizer_offload_fraction,
         overlap_cpu_optimizer_d2h_h2d=optimizer_cpu_offload,
-        use_torch_optimizer_for_cpu_offload=use_torch_optimizer_for_cpu_offload,
         store_param_remainders=store_param_remainders,
         exp_avg_dtype=exp_avg_dtype,
         exp_avg_sq_dtype=exp_avg_sq_dtype,
@@ -203,6 +206,26 @@ def _run_step(model, ddp, optimizer, gen, in_dtype):
     assert ok
     torch.cuda.synchronize()
     return loss.item()
+
+
+def _gpu_adamw_step_devices(optimizer):
+    """Check the native HDO child and record step devices without retaining GPU tensors."""
+    steps = []
+    for sub in _unwrap_optimizers(optimizer):
+        if sub.optimizer is None or sub.optimizer.gpu_optimizer is None:
+            continue
+        child = sub.optimizer.gpu_optimizer
+        assert isinstance(child, torch.optim.AdamW)
+        for group in child.param_groups:
+            for p in group["params"]:
+                step = child.state[p]["step"]
+                assert torch.is_tensor(step) and step.ndim == 0 and step.item() == 1
+                steps.append((child, p, step.device))
+    # A rank may own only CPU parameters. Require real GPU coverage across the DP group.
+    count = torch.tensor(len(steps), device="cuda")
+    dist.all_reduce(count, group=parallel_state.get_data_parallel_group())
+    assert count.item() > 0
+    return steps
 
 
 @pytest.mark.parametrize(
@@ -259,7 +282,6 @@ def _run_step(model, ddp, optimizer, gen, in_dtype):
                 use_precision_aware_optimizer=True,
                 optimizer_cpu_offload=True,
                 optimizer_offload_fraction=0.4,
-                use_torch_optimizer_for_cpu_offload=True,
             ),
             True,
             True,
@@ -279,10 +301,15 @@ def _run_step(model, ddp, optimizer, gen, in_dtype):
     ],
 )
 def test_distributed_optimizer_offload_restore_parity(
-    initialized_mp, case_name, cfg, expect_mem_freed, expect_outer_aliases_model
+    initialized_mp, monkeypatch, case_name, cfg, expect_mem_freed, expect_outer_aliases_model
 ):
     """Offload/restore preserves DDP views, device ownership, and 3-step numerical parity."""
     in_dtype = torch.bfloat16 if cfg.get("bf16", True) else torch.float32
+    use_torch_adamw = case_name == "hdo_partial_torch_adamw"
+    if use_torch_adamw:
+        # The factory reselects Adam after checking use_torch_optimizer_for_cpu_offload.
+        # Force both the baseline and the offload run to use the native GPU child.
+        monkeypatch.setattr("megatron.core.optimizer.Adam", torch.optim.AdamW)
 
     # Uninterrupted baseline
     base_model, base_ddp, base_opt = _build_setup(**cfg)
@@ -299,6 +326,8 @@ def test_distributed_optimizer_offload_restore_parity(
     gen = torch.Generator(device="cuda").manual_seed(99)
     losses = [_run_step(model, ddp, opt, gen, in_dtype)]
     weights_after_step1 = {k: v.detach().cpu().clone() for k, v in model.named_parameters()}
+
+    adamw_steps = _gpu_adamw_step_devices(opt) if use_torch_adamw else []
 
     rank_has_gpu_state = any(
         (
@@ -319,6 +348,10 @@ def test_distributed_optimizer_offload_restore_parity(
         opt.offload_to_cpu()
     torch.cuda.synchronize()
     mem_after_offload = torch.cuda.memory_allocated()
+
+    for child, p, _ in adamw_steps:
+        step = child.state[p]["step"]
+        assert step.device.type == "cpu" and step.item() == 1
 
     if expect_mem_freed and rank_has_gpu_state:
         assert mem_after_offload < mem_before, f"{case_name}: expected GPU memory drop on offload"
@@ -367,6 +400,9 @@ def test_distributed_optimizer_offload_restore_parity(
         opt.restore_from_cpu()
     torch.cuda.synchronize()
     mem_after_restore = torch.cuda.memory_allocated()
+    for child, p, device in adamw_steps:
+        step = child.state[p]["step"]
+        assert step.device == device and step.item() == 1
     assert (
         mem_after_restore <= mem_before
     ), f"{case_name}: GPU memory grew after restore ({mem_before} -> {mem_after_restore})"
@@ -384,6 +420,9 @@ def test_distributed_optimizer_offload_restore_parity(
                     ), f"{case_name}: outer param_group tensor lost DDP param_data view alias"
 
     losses.append(_run_step(model, ddp, opt, gen, in_dtype))
+    for child, p, device in adamw_steps:
+        step = child.state[p]["step"]
+        assert step.device == device and step.item() == 2
     weights_after_step2 = {k: v.detach().cpu().clone() for k, v in model.named_parameters()}
     # Confirm every model weight actually moved on step 2 (not frozen).
     for k in weights_after_step1:
@@ -546,6 +585,83 @@ def test_offload_restore_idempotency_and_before_first_step(initialized_mp, cfg):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+def test_reject_adamw_load_while_offloaded(initialized_mp):
+    """A checkpoint load must not replace live AdamW moments while masters are on CPU."""
+    param = torch.nn.Parameter(torch.ones(8, device="cuda", dtype=torch.bfloat16))
+    adam = torch.optim.AdamW([param])
+    opt = Float16OptimizerWithFloat16Params(adam, OptimizerConfig(bf16=True), None, None)
+    master = opt.get_parameters()[0]
+    master.grad = torch.ones_like(master)
+    adam.step()
+    checkpoint = copy.deepcopy(opt.state_dict())
+    moments = adam.state[master]
+    opt.offload_to_cpu()
+    opt.offload_to_cpu()
+    with pytest.raises(RuntimeError, match="restore_from_cpu"):
+        opt.load_state_dict(checkpoint)
+    with pytest.raises(RuntimeError, match="restore_from_cpu"):
+        adam.load_state_dict(checkpoint["optimizer"])
+    with pytest.raises(RuntimeError, match="restore_from_cpu"):
+        opt.sharded_state_dict({}, is_loading=True)
+    assert adam.state[master] is moments and not moments["exp_avg"].is_cuda
+    opt.restore_from_cpu()
+    assert moments["exp_avg"].is_cuda
+    opt.load_state_dict(checkpoint)
+    adam.step()
+    assert adam.state[master]["step"].item() == 2
+
+
+def test_chain_preflights_offload_before_loading(initialized_mp):
+    """A later offloaded child must not allow writes to an earlier child, even on empty ranks."""
+    cfg = OptimizerConfig()
+
+    def new_optimizer():
+        p = torch.nn.Parameter(torch.ones(8, device="cuda"))
+        return FP32Optimizer(torch.optim.AdamW([p], lr=0.01), cfg, None)
+
+    first, last = new_optimizer(), new_optimizer()
+    chain = ChainedOptimizer([first, ChainedOptimizer([last])])
+    # The first step materializes state only on rank zero.
+    if dist.get_rank() == 0:
+        p = last.get_parameters()[0]
+        p.grad = torch.ones_like(p)
+        last.optimizer.step()
+    checkpoint = copy.deepcopy(chain.state_dict())
+    checkpoint[0]["param_groups"][0]["lr"] = 0.02
+    last.offload_to_cpu()
+    with pytest.raises(RuntimeError, match="restore_from_cpu"):
+        chain.load_state_dict(checkpoint)
+    assert first.param_groups[0]["lr"] == 0.01
+    with pytest.raises(RuntimeError, match="restore_from_cpu"):
+        chain.sharded_state_dict({}, is_loading=True)
+    with pytest.raises(RuntimeError, match="restore_from_cpu"):
+        chain.load_parameter_state("unused")
+    last.restore_from_cpu()
+    chain.load_state_dict(checkpoint)
+    assert first.param_groups[0]["lr"] == 0.02
+
+
+def test_distributed_load_rejected_before_state_initialization(initialized_mp):
+    """Even with no GPU tensors to move, reject loads before I/O or collectives."""
+    _, _, opt = _build_setup(use_distributed_optimizer=True, use_precision_aware_optimizer=True)
+    sub = _unwrap_optimizers(opt)[0]
+    opt.offload_to_cpu()
+    for load in (
+        sub.load_state_dict,
+        sub.load_parameter_state,
+        sub.load_parameter_state_from_dp_zero,
+        sub.load_parameter_state_from_dp_zero_legacy,
+        sub.load_parameter_state_from_dp_reshardable,
+        sub.load_parameter_state_from_fully_reshardable,
+        sub.load_parameter_state_from_fs_model_space,
+    ):
+        with pytest.raises(RuntimeError, match="restore_from_cpu"):
+            load(None)
+    with pytest.raises(RuntimeError, match="restore_from_cpu"):
+        sub.sharded_state_dict({}, is_loading=True)
+    opt.restore_from_cpu()
+
+
 def test_hdo_repeated_offload_restore_and_state_dict_resume(initialized_mp):
     """Repeated offload/restore followed by state_dict save/resume preserves exact next update."""
     cfg = dict(
@@ -581,7 +697,12 @@ def test_hdo_repeated_offload_restore_and_state_dict_resume(initialized_mp):
 
     resumed_model, resumed_ddp, resumed_opt = _build_setup(**cfg)
     resumed_model.load_state_dict(saved_model)
-    resumed_opt.chained_optimizers[0].optimizer.load_state_dict(saved_hdo_state)
+    hdo = resumed_opt.chained_optimizers[0].optimizer
+    resumed_opt.offload_to_cpu()
+    with pytest.raises(RuntimeError, match="restore_from_cpu"):
+        hdo.load_state_dict(saved_hdo_state)
+    resumed_opt.restore_from_cpu()
+    hdo.load_state_dict(saved_hdo_state)
 
     losses.append(_run_step(resumed_model, resumed_ddp, resumed_opt, gen, torch.bfloat16))
     resumed_weights = {k: v.detach().cpu().clone() for k, v in resumed_model.named_parameters()}

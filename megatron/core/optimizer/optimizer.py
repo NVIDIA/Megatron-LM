@@ -313,6 +313,22 @@ def copy_optimizer_param_metadata(destination: torch.Tensor, source: torch.Tenso
         destination.is_word_embedding_parameter = source.is_word_embedding_parameter
 
 
+def _reject_offloaded_load(*_args) -> None:
+    """Reject a load before it invalidates the references tracked for restore."""
+    raise RuntimeError(
+        "Cannot load optimizer state while offloaded. Call restore_from_cpu() first."
+    )
+
+
+def _check_optimizer_not_offloaded(optimizer: "MegatronOptimizer") -> None:
+    """Preflight the whole chain before a load can replace any tracked state dictionaries."""
+    if getattr(optimizer, '_offload_active', False) is True:
+        _reject_offloaded_load()
+    if isinstance(optimizer, ChainedOptimizer):
+        for child in optimizer.chained_optimizers:
+            _check_optimizer_not_offloaded(child)
+
+
 class MegatronOptimizer(ABC):
     """
     Base class for all Megatron optimizers.
@@ -342,6 +358,8 @@ class MegatronOptimizer(ABC):
         self.config = config
         self.init_state_fn = init_state_fn
         self._last_dsa_split_grad_norms = None
+        self._offload_active = False
+        self._load_guard_handle = None
         self._offloaded_main_params: List[Tuple[torch.Tensor, torch.device]] = []
         self._offloaded_state_tensors: List[Tuple[dict, Any, torch.device]] = []
 
@@ -821,10 +839,24 @@ class MegatronOptimizer(ABC):
                 yield state_dict, k
 
     def offload_to_cpu(self):
-        """Move optimizer-owned parameters and state to CPU without touching gradients."""
+        """Move optimizer-owned parameters and state to CPU without touching gradients.
+
+        Call restore_from_cpu() before loading an optimizer checkpoint.
+        """
+        # Track the call, not the number of moved tensors: stub ranks and empty shards
+        # must also reject checkpoint loads before other ranks enter collectives.
+        self._offload_active = True
         if getattr(self, 'optimizer', None) is not None and not getattr(
             self, 'is_stub_optimizer', False
         ):
+            # Direct inner loads bypass the wrapper. Run before HDO's own pre-load hook,
+            # which rewrites the parameter groups in place.
+            if self._load_guard_handle is None and isinstance(
+                self.optimizer, torch.optim.Optimizer
+            ):
+                self._load_guard_handle = self.optimizer.register_load_state_dict_pre_hook(
+                    _reject_offloaded_load, prepend=True
+                )
             log_single_rank(logger, logging.INFO, '[OFFLOAD] moving optimizer state to CPU')
             # Move only optimizer-owned main params (not live model params or DDP views).
             for p in self._iter_offloadable_params():
@@ -858,6 +890,10 @@ class MegatronOptimizer(ABC):
                 if isinstance(v, torch.Tensor) and not v.is_cuda:
                     state_dict[k] = v.to(device)
             self._offloaded_state_tensors.clear()
+            if self._load_guard_handle is not None:
+                self._load_guard_handle.remove()
+                self._load_guard_handle = None
+        self._offload_active = False
 
     @staticmethod
     def _filter_and_reorder_param_groups(
@@ -1492,6 +1528,7 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
 
     def state_dict(self, is_loading: bool = False):
         if is_loading:
+            _check_optimizer_not_offloaded(self)
             self.init_state_fn(self.optimizer, self.config)
 
         state_dict = {}
@@ -1508,10 +1545,7 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         metadata: Optional[dict] = None,
     ):
 
-        if is_loading:
-            self.init_state_fn(self.optimizer, self.config)
-
-        state_dict = self.state_dict()
+        state_dict = self.state_dict(is_loading=is_loading)
 
         # Optimizer state ids enumerate the inner optimizer params: the fp32 main
         # copies of float16 params, native fp32 params, and any frozen params,
@@ -1587,6 +1621,7 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         return state_dict
 
     def load_state_dict(self, state_dict):
+        _check_optimizer_not_offloaded(self)
         # Optimizer.
         optimizer_key = 'optimizer'
         if optimizer_key not in state_dict:
@@ -1803,6 +1838,7 @@ class FP32Optimizer(MegatronOptimizer):
         return self.optimizer.state_dict()
 
     def load_state_dict(self, state_dict):
+        _check_optimizer_not_offloaded(self)
         if 'common_step' in state_dict['state']:
             common_step = state_dict['state'].pop('common_step')
             self._restore_common_per_param_step(state_dict, common_step)
@@ -1820,6 +1856,7 @@ class FP32Optimizer(MegatronOptimizer):
         metadata: Optional[dict] = None,
     ):
         if is_loading:
+            _check_optimizer_not_offloaded(self)
             self.init_state_fn(self.optimizer, self.config)
 
         state_dict = self.state_dict()
@@ -1907,6 +1944,7 @@ class ChainedOptimizer(MegatronOptimizer):
         else:
             self.is_stub_optimizer = True
         self.chained_optimizers = chained_optimizers
+        self._offload_active = False
         self._last_dsa_split_grad_norms = None
 
     @property
@@ -2050,6 +2088,8 @@ class ChainedOptimizer(MegatronOptimizer):
     def sharded_state_dict(
         self, model_sharded_state_dict: ShardedStateDict, is_loading: bool = False, **kwargs
     ):
+        if is_loading:
+            _check_optimizer_not_offloaded(self)
         metadata = kwargs.get('metadata') or {}
         # ChainedOptimizer should add its prefix to the tensor state keys only if
         # DistributedOptimizer is used (non-empty 'distrib_optim_sharding_type') and uses
@@ -2080,6 +2120,7 @@ class ChainedOptimizer(MegatronOptimizer):
             return sharded_state_dict
 
     def load_state_dict(self, state_dict):
+        _check_optimizer_not_offloaded(self)
         # If there is only one optimizer, we read the state dict as a single optimizer.
         if len(self.chained_optimizers) == 1:
             self.chained_optimizers[0].load_state_dict(state_dict)
@@ -2547,6 +2588,7 @@ class ChainedOptimizer(MegatronOptimizer):
         Args:
             filename (str): path to load parameter state from.
         """
+        _check_optimizer_not_offloaded(self)
         if len(self.chained_optimizers) == 1:
             self.chained_optimizers[0].load_parameter_state(
                 filename, update_legacy_format=update_legacy_format
@@ -2596,6 +2638,7 @@ class ChainedOptimizer(MegatronOptimizer):
 
     def offload_to_cpu(self):
         """Move optimizer state to CPU to free GPU memory during inference."""
+        self._offload_active = True
         for optimizer in self.chained_optimizers:
             optimizer.offload_to_cpu()
 
@@ -2603,3 +2646,4 @@ class ChainedOptimizer(MegatronOptimizer):
         """Restore optimizer state from CPU back to GPU for training."""
         for optimizer in self.chained_optimizers:
             optimizer.restore_from_cpu()
+        self._offload_active = False

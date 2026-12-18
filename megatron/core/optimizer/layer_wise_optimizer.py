@@ -32,6 +32,7 @@ from .optimizer import (
     Float16OptimizerWithFloat16Params,
     FP32Optimizer,
     MegatronOptimizer,
+    _check_optimizer_not_offloaded,
     _get_param_grad_norm_group,
     _validate_grad_norm_group,
 )
@@ -1423,6 +1424,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
     # this breaks dist checkpointing assumption since extract_sharded_base drop list structure
     # for now, we convert it to dict with index as key and convert back in load_state_dict
     def load_state_dict(self, state_dict):
+        _check_optimizer_not_offloaded(self)
         if len(self.chained_optimizers) == 1:
             wrapped_state_dict = {1: state_dict}
         else:
