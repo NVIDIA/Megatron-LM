@@ -17,8 +17,15 @@
 A sharded parameter is a plain local tensor: this rank's rows of the logical parameter, viewed
 from a packed :class:`~.dbuffer.DBuffer`. Packing makes the shards uneven -- a rank may own
 several rows of one parameter and none of the next -- so DCP cannot infer where a shard sits.
-The protocol lets a regular tensor say so itself: ``global_shape`` and one ``global_offsets``
-entry place it in the logical tensor. DCP then saves and loads the tensor in place.
+The protocol lets a regular tensor say so itself, through four attributes:
+
+- ``global_shape``: the shape of the logical tensor.
+- ``global_offsets``: where each chunk starts in the logical tensor.
+- ``local_offsets``: where each chunk starts in this tensor.
+- ``local_sizes``: each chunk's shape.
+
+A shard here is one chunk, the whole local tensor, or no chunks when it is empty. DCP then saves
+and loads the tensor in place.
 
 A parameter's coordinates never change, so the parameter group sets them once when it creates
 the sharded parameter. Elementwise optimizer state is laid out like its parameter and takes the
