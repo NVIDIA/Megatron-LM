@@ -558,18 +558,17 @@ class TEGroupedMLP(MegatronModule):
         ):
             return None
         capturing = torch.cuda.is_current_stream_capturing()
-        if not is_torch_grouped_mm_supported(hidden_states, allow_probe=not capturing):
+        if not is_torch_grouped_mm_supported(
+            hidden_states, self.num_local_experts, allow_probe=not capturing
+        ):
             return None
         device = hidden_states.device
         if self.config.moe_pad_expert_input_to_capacity:
-            # Every expert holds the same capacity; build offsets on device (graph-safe).
+            # Every expert holds the same capacity (including 0 on empty batches); build on device.
             capacity = hidden_states.shape[0] // self.num_local_experts
-            return torch.arange(
-                capacity,
-                capacity * (self.num_local_experts + 1),
-                capacity,
-                device=device,
-                dtype=torch.int32,
+            return (
+                torch.arange(1, self.num_local_experts + 1, device=device, dtype=torch.int32)
+                * capacity
             )
         if capturing and not (
             isinstance(tokens_per_expert, torch.Tensor) and tokens_per_expert.device == device
@@ -584,9 +583,12 @@ class TEGroupedMLP(MegatronModule):
         all-gathers. It does not support hooks that modify the input tensor.
         """
         for submodule in chain(self.linear_fc1.modules(), self.linear_fc2.modules()):
-            for hook in submodule._forward_pre_hooks.values():
+            for hook_id, hook in list(submodule._forward_pre_hooks.items()):
                 # Assume that hook does not interact with input
-                ret = hook(submodule, None)
+                if hook_id in submodule._forward_pre_hooks_with_kwargs:
+                    ret = hook(submodule, (), {})
+                else:
+                    ret = hook(submodule, ())
                 if ret is not None:
                     raise RuntimeError(
                         f"Bypassing linear_fc1/linear_fc2 forward in {self.__class__.__name__}, "

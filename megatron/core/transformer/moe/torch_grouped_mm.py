@@ -30,25 +30,31 @@ def is_torch_grouped_mm_available() -> bool:
     return _get_grouped_mm_fn() is not None
 
 
-_NATIVE_SUPPORT_CACHE: dict[tuple[int, torch.dtype], bool] = {}
+_NATIVE_SUPPORT_CACHE: dict[tuple[int, torch.dtype, int], bool] = {}
 
 
-def _grouped_mm_runs_without_host_sync(device_index: int, dtype: torch.dtype) -> bool:
-    """Probe whether ``torch._grouped_mm`` has a native kernel for ``dtype`` on this GPU.
+def _grouped_mm_runs_without_host_sync(
+    device_index: int, dtype: torch.dtype, num_groups: int
+) -> bool:
+    """Probe whether ``torch._grouped_mm`` has a native kernel for this GPU, dtype, and group count.
 
-    Builds without a native kernel for the GPU/dtype pair fall back to copying the
-    offsets to the host and looping over experts. That fallback is detected here with
-    ``torch.cuda.set_sync_debug_mode("error")`` instead of a PyTorch/CUDA/arch table.
+    Builds without a native kernel for the GPU/dtype/group-count combination either raise or fall
+    back to copying the offsets to the host and looping over experts. That fallback is detected
+    here with ``torch.cuda.set_sync_debug_mode("error")`` instead of a PyTorch/CUDA/arch table.
     """
     gmm = _get_grouped_mm_fn()
-    if gmm is None:
+    if gmm is None or num_groups <= 0:
         return False
     device = torch.device("cuda", device_index)
-    e, m, k, n = 2, 2 * _GROUPED_MM_ALIGNMENT_ELEMS, 2 * _GROUPED_MM_ALIGNMENT_ELEMS, 16
+    m = 2 * _GROUPED_MM_ALIGNMENT_ELEMS
+    k = 2 * _GROUPED_MM_ALIGNMENT_ELEMS
+    n = 2 * _GROUPED_MM_ALIGNMENT_ELEMS
     x = torch.zeros(m, k, device=device, dtype=dtype)
-    w = torch.zeros(e, k, n, device=device, dtype=dtype)
+    w = torch.zeros(num_groups, k, n, device=device, dtype=dtype)
     dy = torch.zeros(m, n, device=device, dtype=dtype)
-    offs = torch.tensor([m // 2, m], device=device, dtype=torch.int32)
+    offs = torch.full((num_groups,), m, device=device, dtype=torch.int32)
+    if num_groups > 1:
+        offs[0] = m // 2
     previous = torch.cuda.get_sync_debug_mode()
     try:
         with warnings.catch_warnings():
@@ -66,15 +72,17 @@ def _grouped_mm_runs_without_host_sync(device_index: int, dtype: torch.dtype) ->
             torch.cuda.set_sync_debug_mode(previous)
 
 
-def is_torch_grouped_mm_supported(x: torch.Tensor, allow_probe: bool = True) -> bool:
-    """True if ``torch._grouped_mm`` runs ``x``'s dtype natively (no host sync) on its GPU.
+def is_torch_grouped_mm_supported(
+    x: torch.Tensor, num_groups: int, allow_probe: bool = True
+) -> bool:
+    """True if ``torch._grouped_mm`` runs ``x``'s dtype natively for ``num_groups`` on its GPU.
 
-    The result is probed once per (device, dtype) and cached. With ``allow_probe=False``
-    (e.g. during CUDA graph capture) an unprobed pair reports False instead of probing.
+    The result is probed once per (device, dtype, num_groups) and cached. With ``allow_probe=False``
+    (e.g. during CUDA graph capture) an unprobed tuple reports False instead of probing.
     """
-    if not x.is_cuda or x.dtype != torch.bfloat16:
+    if not x.is_cuda or x.dtype != torch.bfloat16 or num_groups <= 0:
         return False
-    key = (x.device.index, x.dtype)
+    key = (x.device.index, x.dtype, num_groups)
     if key not in _NATIVE_SUPPORT_CACHE:
         if not allow_probe:
             return False
@@ -130,16 +138,35 @@ class _TorchGroupedLinearFn(torch.autograd.Function):
     def backward(ctx, grad_output: torch.Tensor):
         """Compute dgrad and per-expert wgrad with one grouped GEMM each."""
         x, offs, *weights = ctx.saved_tensors
+        needs_x_grad = ctx.needs_input_grad[0]
+        needs_w_grads = ctx.needs_input_grad[2:]
+        any_w_grad = any(needs_w_grads)
+
         if x.shape[0] == 0:
-            dx = x.new_empty((0, ctx.k_in))
-            return (dx, None, *(torch.zeros_like(w) for w in weights))
+            dx = x.new_empty((0, ctx.k_in)) if needs_x_grad else None
+            dws = tuple(
+                torch.zeros_like(w) if needs_grad else None
+                for w, needs_grad in zip(weights, needs_w_grads)
+            )
+            return (dx, None, *dws)
 
         gmm = _get_grouped_mm_fn()
         dy = grad_output.contiguous()
-        w_stack = torch.stack(weights, dim=0).to(dy.dtype)  # [E, N, K]
-        dx = gmm(dy, w_stack, offs=offs)
+        dx = None
+        if needs_x_grad:
+            w_stack = torch.stack(weights, dim=0).to(dy.dtype)  # [E, N, K]
+            dx = gmm(dy, w_stack, offs=offs)
+            # Release the stacked weights before allocating the weight-gradient stack.
+            del w_stack
+
+        if not any_w_grad:
+            return (dx, None, *(None for _ in weights))
+
         dw_stack = gmm(dy.transpose(0, 1), x, offs=offs)  # [E, N, K]
-        dws = tuple(dw.to(w.dtype) for w, dw in zip(weights, dw_stack.unbind(0)))
+        dws = tuple(
+            dw.to(w.dtype) if needs_grad else None
+            for w, dw, needs_grad in zip(weights, dw_stack.unbind(0), needs_w_grads)
+        )
         return (dx, None, *dws)
 
 
