@@ -33,7 +33,7 @@ class _ModelCollateSpec:
 # Model-owned registrations are added alongside their recipe/model ports.
 _MODEL_COLLATE_SPECS: dict[str, _ModelCollateSpec] = {
     # Inkling2's processor renders the reference framing token by token instead of a chat template.
-    "Inkling2Processor": _ModelCollateSpec(
+    "Inkling2SFTProcessor": _ModelCollateSpec(
         "megatron.bridge.models.inkling.inkling2.inkling2_collate",
         "inkling2_collate_fn",
         always_use_model_collate=True,

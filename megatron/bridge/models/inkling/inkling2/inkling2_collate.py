@@ -28,7 +28,7 @@ from megatron.bridge.data.collators.sequence import prepare_sequence_batch
 from megatron.bridge.data.conversation_processing import chat_template_kwargs_from_example
 from megatron.bridge.data.datasets.utils import IGNORE_INDEX
 from megatron.bridge.data.visual_inputs import GenericVisualInputs
-from megatron.bridge.models.inkling.inkling2.inkling2_processor import Inkling2Processor
+from megatron.bridge.models.inkling.inkling2.inkling2_processor import Inkling2SFTProcessor
 
 
 @dataclass
@@ -46,7 +46,7 @@ class Inkling2VisualInputs(GenericVisualInputs):
 
 def inkling2_collate_fn(
     examples: list[dict[str, Any]],
-    processor: Inkling2Processor,
+    processor: Inkling2SFTProcessor,
     *,
     visual_keys: object = None,
     min_pixels: int | None = None,
@@ -62,7 +62,7 @@ def inkling2_collate_fn(
     Args:
         examples: Rows with a ``conversation`` message list, and optionally the ``tools`` and
             ``chat_template_kwargs`` (``reasoning_effort``) it is rendered with.
-        processor: The checkpoint's :class:`Inkling2Processor`.
+        processor: The checkpoint's :class:`Inkling2SFTProcessor`.
         sequence_length: Longest sample, and the padded width with ``pad_to_max_length``.
         pad_to_max_length: Pad every batch to ``sequence_length``, which keeps one compiled attention shape.
         pad_to_multiple_of: Width multiple when not padding to ``sequence_length``.
@@ -74,15 +74,14 @@ def inkling2_collate_fn(
         turns, and ``visual_inputs``.
 
     Raises:
-        TypeError: If ``processor`` is another class, such as Transformers' processor of the same name.
+        TypeError: If ``processor`` is another class, such as Transformers' Inkling2Processor.
         ValueError: If in-batch packing is requested, a row sets template arguments the chat template does
             not read, or cutting a row to ``sequence_length`` leaves it no assistant token to predict.
     """
     del visual_keys, min_pixels, max_pixels
-    if not isinstance(processor, Inkling2Processor):
-        # The collator registry matches processors by class name, and Transformers 5.23 has its own Inkling2Processor.
+    if not isinstance(processor, Inkling2SFTProcessor):
         raise TypeError(
-            f"inkling2_collate_fn needs {Inkling2Processor.__module__}.Inkling2Processor, got "
+            f"inkling2_collate_fn needs {Inkling2SFTProcessor.__module__}.Inkling2SFTProcessor, got "
             f"{type(processor).__module__}.{type(processor).__qualname__}; set the dataset's hf_processor_class to it."
         )
     if enable_in_batch_packing:

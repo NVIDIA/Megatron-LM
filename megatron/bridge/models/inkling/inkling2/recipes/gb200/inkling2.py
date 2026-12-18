@@ -45,7 +45,7 @@ fine-tune it. Without one, training starts from random weights.
 
 The image-text recipe, inkling2_small_sft_128gpu_gb200_bf16_multimodal_config, follows Bridge's
 recipe of the same name at the same commit: full fine-tuning on the CORD-v2 receipts, image
-encoder and projection included. Rows go through the Inkling2Processor ported with it
+encoder and projection included. Rows go through the Inkling2SFTProcessor ported with it
 (megatron.bridge.models.inkling.inkling2.inkling2_processor), which renders each conversation
 with the release's message framing and gives each image one token per 40x40-pixel patch, and
 every row is padded to the 4,096-token sequence length.
@@ -436,11 +436,8 @@ def inkling2_small_sft_128gpu_gb200_bf16_multimodal_config() -> PretrainConfigCo
     cfg.scheduler.lr_decay_iters = 100
     cfg.ddp.average_in_collective = True
     cfg.ddp.data_parallel_sharding_strategy = "optim_grads_params"
-    # The checkpoint holds the tokenizer and processor_config.json. Name the Inkling2Processor
-    # ported with this recipe, which marks the assistant turns for the loss and applies the image
-    # budget: from Transformers 5.23, AutoProcessor resolves Transformers' own processor of the
-    # same name. CORD-v2 phone photos run to 7,676 image tokens at native size; larger receipts are
-    # encoded at the largest same-aspect size within 3,072 tokens, which leaves room for the answer.
+    # The SFT processor marks assistant turns and caps images at 3,072 tokens to leave room
+    # for the answer. Native-resolution CORD-v2 receipts can use up to 7,676 image tokens.
     cfg.data.dataset = DirectHFSFTDatasetConfig(
         seq_length=4096,
         source=HFDatasetSourceConfig(
@@ -448,7 +445,7 @@ def inkling2_small_sft_128gpu_gb200_bf16_multimodal_config() -> PretrainConfigCo
         ),
         hf_processor_path=_MODEL_ID,
         hf_processor_class=(
-            "megatron.bridge.models.inkling.inkling2.inkling2_processor.Inkling2Processor"
+            "megatron.bridge.models.inkling.inkling2.inkling2_processor.Inkling2SFTProcessor"
         ),
         hf_processor_kwargs={"max_image_tokens": 3072},
         do_validation=False,

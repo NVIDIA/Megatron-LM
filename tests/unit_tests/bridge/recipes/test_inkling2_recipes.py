@@ -40,7 +40,7 @@ WORLD_SIZE = 128
 TEXT_FORWARD_STEP = "megatron.training.forward_steps.llm_step:forward_step"
 MULTIMODAL_RECIPE = "inkling2_small_sft_128gpu_gb200_bf16_multimodal_config"
 VLM_FORWARD_STEP = "megatron.training.forward_steps.vlm_step:forward_step"
-PORTED_PROCESSOR = "megatron.bridge.models.inkling.inkling2.inkling2_processor.Inkling2Processor"
+PORTED_PROCESSOR = "megatron.bridge.models.inkling.inkling2.inkling2_processor.Inkling2SFTProcessor"
 # config.json of the release, thinkingmachines/Inkling-2-Small at revision 78cb6c0e.
 RELEASE_CONFIG = (
     Path(__file__).parents[1] / "inkling" / "fixtures" / "inkling2_small_78cb6c0e_config.json"
