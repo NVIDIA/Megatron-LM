@@ -168,6 +168,24 @@ def test_recipe_validates_serializes_and_finalizes(
     assert not (tmp_path / "megatron_experiments").exists()
 
 
+@pytest.mark.parametrize("module,name,size,hf_id", RECIPE_PARAMS)
+def test_recipes_follow_35b_fusions(module, name, size, hf_id, monkeypatch):
+    transformer = _finalized(module, name, size, monkeypatch).model.transformer
+    assert transformer.gdn_pre_gated_delta_rule_fusion
+    assert transformer.cross_entropy_loss_fusion
+    assert transformer.cross_entropy_fusion_impl == "te"
+    if transformer.num_moe_experts:
+        assert transformer.moe_grouped_gemm
+        assert transformer.moe_token_dispatcher_type == "flex"
+        if module is h100_recipes:
+            assert transformer.moe_flex_dispatcher_backend == "hybridep"
+            assert transformer.moe_permute_fusion_into_hybridep
+            assert transformer.moe_router_fusion == ("_sft_" in name)
+        else:
+            assert transformer.moe_flex_dispatcher_backend == "ncclep"
+            assert transformer.moe_router_fusion
+
+
 @pytest.mark.parametrize("module,name,size,hf_id", SFT_PARAMS)
 def test_sft_recipes_fine_tune_on_cord_v2_with_the_checkpoint_vocabulary(
     module, name, size, hf_id, monkeypatch

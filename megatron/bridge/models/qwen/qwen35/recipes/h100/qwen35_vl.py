@@ -29,7 +29,16 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True, TORCH_NCCL_AVOID_RECORD_STREAM
 TORCH_NCCL_HIGH_PRIORITY=1; export them before launching. Recipes that need more name them in
 their docstrings.
 
+For H100 MoE recipes, set NUM_OF_TOKENS_PER_CHUNK_DISPATCH_API=64,
+NUM_OF_TOKENS_PER_CHUNK_COMBINE_API=64 and NUM_OF_TOKENS_PER_CHUNK_PREPROCESSING_API=64 for
+HybridEP fused permutation. On eight-GPU H100 NVLink nodes, use NVLINK_DOMAIN_SIZE=8 and
+USE_MNNVL=0. Set NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN to the number of dispatcher group
+ranks in each domain.
+
 Differences from Bridge's runs:
+
+- Each size uses the 35B H100 fusion settings for its training task, including Transformer
+  Engine cross entropy and, for MoE models, the HybridEP dispatcher.
 
 - Bridge trains these recipes with its Qwen3-VL step, MLM with its VLM step. Both hand the
   model full sequences with no position IDs, attention mask or packing, and the model builds
@@ -48,10 +57,26 @@ from megatron.bridge.data.builders.direct_hf_sft import DirectHFSFTDatasetConfig
 from megatron.bridge.data.builders.mock_vlm_sft import MockVLMSFTDatasetConfig
 from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
 from megatron.bridge.models.common.recipes.common import _pretrain_common, _sft_common
+from megatron.bridge.models.qwen.qwen35.qwen35_vl_config import Qwen35VLTransformerConfig
 from megatron.training.config import PretrainConfigContainer
 from megatron.training.config.mixed_precision import bf16_mixed
 
 _VLM_STEP = "megatron.training.forward_steps.vlm_step:forward_step"
+
+
+def _apply_h100_fusions(
+    transformer: Qwen35VLTransformerConfig, *, fuse_moe_router: bool = False
+) -> None:
+    """Use the 35B H100 kernels. Its SFT recipe also fuses MoE routing."""
+    transformer.gdn_pre_gated_delta_rule_fusion = True
+    transformer.cross_entropy_fusion_impl = "te"
+    if transformer.num_moe_experts:
+        transformer.moe_token_dispatcher_type = "flex"
+        transformer.moe_flex_dispatcher_backend = "hybridep"
+        transformer.moe_flex_dispatcher_num_sms = 16
+        transformer.moe_hybridep_num_sms_preprocessing = 16
+        transformer.moe_permute_fusion_into_hybridep = True
+        transformer.moe_router_fusion = fuse_moe_router
 
 
 # =============================================================================
@@ -74,7 +99,7 @@ def qwen35_vl_9b_pretrain_4gpu_h100_bf16_mock_config() -> PretrainConfigContaine
     cfg.model.freeze_vision_model = True
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 4
-    transformer.gdn_pre_gated_delta_rule_fusion = True
+    _apply_h100_fusions(transformer)
     cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
     cfg.optimizer.overlap_param_gather = False
     cfg.scheduler.lr_decay_iters = 300000
@@ -106,7 +131,7 @@ def qwen35_vl_27b_pretrain_16gpu_h100_bf16_mock_config() -> PretrainConfigContai
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 4
     transformer.pipeline_model_parallel_size = 4
-    transformer.gdn_pre_gated_delta_rule_fusion = True
+    _apply_h100_fusions(transformer)
     cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
     cfg.optimizer.overlap_param_gather = False
     cfg.scheduler.lr_decay_iters = 300000
@@ -143,9 +168,7 @@ def qwen35_vl_35b_a3b_pretrain_8gpu_h100_bf16_mock_config() -> PretrainConfigCon
     transformer.pipeline_model_parallel_size = 2
     transformer.sequence_parallel = True
     transformer.expert_model_parallel_size = 4
-    transformer.gdn_pre_gated_delta_rule_fusion = True
-    transformer.moe_token_dispatcher_type = "flex"
-    transformer.moe_flex_dispatcher_backend = "ncclep"
+    _apply_h100_fusions(transformer)
     cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
     cfg.optimizer.overlap_param_gather = False
     cfg.scheduler.lr_decay_iters = 300000
@@ -186,19 +209,13 @@ def qwen35_vl_35b_a3b_pretrain_config() -> PretrainConfigContainer:
     transformer.num_layers_in_first_pipeline_stage = 32
     transformer.num_layers_in_last_pipeline_stage = 48
     transformer.expert_model_parallel_size = 8
-    transformer.gdn_pre_gated_delta_rule_fusion = True
+    _apply_h100_fusions(transformer)
     transformer.recompute_granularity = "selective"
     transformer.recompute_modules = ["core_attn", "gdn_norm_out", "moe_act"]
-    transformer.moe_token_dispatcher_type = "flex"
-    transformer.moe_flex_dispatcher_backend = "hybridep"
-    transformer.moe_flex_dispatcher_num_sms = 16
-    transformer.moe_hybridep_num_sms_preprocessing = 16
-    transformer.moe_permute_fusion_into_hybridep = True
     transformer.overlap_dispatch_backward_with_experts_wgrad = True
     transformer.batch_p2p_sync = False
     transformer.cuda_graph_impl = "transformer_engine"
     transformer.cuda_graph_modules = ["attn", "moe_router", "moe_preprocess"]
-    transformer.cross_entropy_fusion_impl = "te"
     cfg.train.global_batch_size = 512
     cfg.train.micro_batch_size = 1
     cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
@@ -242,9 +259,7 @@ def qwen35_vl_122b_a10b_pretrain_128gpu_h100_bf16_mock_config() -> PretrainConfi
     transformer.context_parallel_size = 2
     transformer.sequence_parallel = True
     transformer.expert_model_parallel_size = 8
-    transformer.gdn_pre_gated_delta_rule_fusion = True
-    transformer.moe_token_dispatcher_type = "flex"
-    transformer.moe_flex_dispatcher_backend = "ncclep"
+    _apply_h100_fusions(transformer)
     cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
     cfg.optimizer.overlap_param_gather = False
     cfg.scheduler.lr_decay_iters = 300000
@@ -279,7 +294,7 @@ def qwen35_vl_800m_sft_1gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
     cfg.model.seq_length = 4096
     transformer = cfg.model.transformer
-    transformer.gdn_pre_gated_delta_rule_fusion = True
+    _apply_h100_fusions(transformer)
     transformer.offload_modules = None
     cfg.train.train_iters = 300000
     cfg.train.global_batch_size = 32
@@ -321,7 +336,7 @@ def qwen35_vl_2b_sft_1gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
     cfg.model.seq_length = 4096
     transformer = cfg.model.transformer
-    transformer.gdn_pre_gated_delta_rule_fusion = True
+    _apply_h100_fusions(transformer)
     transformer.offload_modules = None
     cfg.train.train_iters = 300000
     cfg.train.global_batch_size = 32
@@ -366,7 +381,7 @@ def qwen35_vl_4b_sft_2gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.model.seq_length = 4096
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 2
-    transformer.gdn_pre_gated_delta_rule_fusion = True
+    _apply_h100_fusions(transformer)
     transformer.offload_modules = None
     cfg.train.train_iters = 300000
     cfg.train.global_batch_size = 32
@@ -409,7 +424,7 @@ def qwen35_vl_9b_sft_4gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.model.seq_length = 4096
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 4
-    transformer.gdn_pre_gated_delta_rule_fusion = True
+    _apply_h100_fusions(transformer)
     transformer.offload_modules = None
     cfg.train.train_iters = 300000
     cfg.train.global_batch_size = 32
@@ -459,7 +474,7 @@ def qwen35_vl_27b_sft_16gpu_h100_bf16_config() -> PretrainConfigContainer:
     transformer.tensor_model_parallel_size = 4
     transformer.pipeline_model_parallel_size = 4
     transformer.sequence_parallel = True
-    transformer.gdn_pre_gated_delta_rule_fusion = True
+    _apply_h100_fusions(transformer)
     # At MBS 4 the first pipeline stage runs out of 80 GB in the first iteration without
     # recomputing the dense MLP too (Bridge measured about 72.6 of 79.1 GiB with it).
     transformer.recompute_granularity = "selective"
@@ -528,14 +543,7 @@ def qwen35_vl_35b_a3b_sft_16gpu_h100_bf16_config() -> PretrainConfigContainer:
     transformer.num_layers_in_first_pipeline_stage = 34
     transformer.num_layers_in_last_pipeline_stage = 46
     transformer.expert_model_parallel_size = 8
-    transformer.gdn_pre_gated_delta_rule_fusion = True
-    transformer.cross_entropy_fusion_impl = "te"
-    transformer.moe_token_dispatcher_type = "flex"
-    transformer.moe_flex_dispatcher_backend = "hybridep"
-    transformer.moe_flex_dispatcher_num_sms = 16
-    transformer.moe_hybridep_num_sms_preprocessing = 16
-    transformer.moe_router_fusion = True
-    transformer.moe_permute_fusion_into_hybridep = True
+    _apply_h100_fusions(transformer, fuse_moe_router=True)
     transformer.overlap_dispatch_backward_with_experts_wgrad = True
     transformer.batch_p2p_sync = False
     transformer.recompute_granularity = "full"
@@ -592,11 +600,7 @@ def qwen35_vl_122b_a10b_sft_48gpu_h100_bf16_config() -> PretrainConfigContainer:
     transformer.pipeline_model_parallel_size = 6
     transformer.expert_model_parallel_size = 8
     transformer.sequence_parallel = True
-    transformer.gdn_pre_gated_delta_rule_fusion = True
-    transformer.moe_token_dispatcher_type = "flex"
-    transformer.moe_flex_dispatcher_backend = "ncclep"
-    transformer.moe_flex_dispatcher_num_sms = 16
-    transformer.moe_router_fusion = True
+    _apply_h100_fusions(transformer, fuse_moe_router=True)
     transformer.recompute_granularity = "full"
     transformer.recompute_method = "uniform"
     transformer.recompute_num_layers = 1
@@ -648,11 +652,7 @@ def qwen35_vl_397b_a17b_sft_128gpu_h100_bf16_config() -> PretrainConfigContainer
     transformer.pipeline_model_parallel_size = 4
     transformer.expert_model_parallel_size = 32
     transformer.sequence_parallel = True
-    transformer.gdn_pre_gated_delta_rule_fusion = True
-    transformer.moe_token_dispatcher_type = "flex"
-    transformer.moe_flex_dispatcher_backend = "ncclep"
-    transformer.moe_flex_dispatcher_num_sms = 16
-    transformer.moe_router_fusion = True
+    _apply_h100_fusions(transformer, fuse_moe_router=True)
     transformer.recompute_granularity = "full"
     transformer.recompute_method = "uniform"
     transformer.recompute_num_layers = 1
