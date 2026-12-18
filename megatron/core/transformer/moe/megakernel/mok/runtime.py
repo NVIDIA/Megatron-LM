@@ -61,18 +61,19 @@ _CUTEMOK_PLANS: dict = {}
 _RETIRED_CUTEMOK_PLANS: list = []
 
 
-def _cutemok_plan(module: "MoKMegakernel", api, x: torch.Tensor):
+def _cutemok_plan(module: "MoKMegakernel", api, x: torch.Tensor, num_local_experts: int):
     """Return the CuTe MoK plan of ``module``'s configuration for ``x.shape[0]`` tokens per rank."""
     main_grad = getattr(module.routed_fc1_parameters[0], "main_grad", None)
     variant = dict(
         hidden_size=module.hidden_size,
         intermediate_size=module.intermediate_size,
-        num_local_experts=module.num_local_experts,
+        num_local_experts=num_local_experts,
         topk=module.topk,
         swiglu_clamped=module.swiglu_limit is not None,
         situ=module.situ_beta is not None,
         has_shared=module.shared_fc1_weight is not None,
-        split_routed_weights=not module.native_single_grouped_weights,
+        split_routed_weights=module.virtual_layout is not None
+        or not module.native_single_grouped_weights,
         shared_output_gate=module.shared_output_gate_weight is not None,
         backward=main_grad is not None,
         main_grad_dtype=None if main_grad is None else main_grad.dtype,
@@ -237,10 +238,10 @@ class _MoKAutograd(torch.autograd.Function):
             )
         else:
             # The plan takes the workspace's role; the forward also builds the schedule.
-            workspace = _cutemok_plan(module, api, x)
+            workspace = _cutemok_plan(module, api, x, num_local_experts)
             output, schedule, forward_context = api.cutemok_forward(
                 x,
-                top_experts,
+                physical_experts,
                 router_weights,
                 *weight_args,
                 plan=workspace,

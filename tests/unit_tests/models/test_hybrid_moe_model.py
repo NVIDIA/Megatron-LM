@@ -291,7 +291,6 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "moe_permute_fusion": False,
     "moe_permute_fusion_into_hybridep": False,
     "moe_router_aux_loss_fusion": False,
-    "moe_router_bias_bf16_counts": False,
     "moe_router_fused_aux_scores": False,
     "moe_router_bias_update_rate": 0.001,
     "moe_router_dtype": "fp64",

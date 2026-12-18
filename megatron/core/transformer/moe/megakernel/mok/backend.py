@@ -34,6 +34,7 @@ from megatron.core.transformer.moe.megakernel.mok.runtime import (
 )
 from megatron.core.transformer.moe.megakernel.mok.virtual_layout import MoKVirtualLayout
 from megatron.core.transformer.moe.megakernel.mok.weights import (
+    _address_table,
     _native_single_grouped_weight_view,
     _native_split_weight_view,
 )
@@ -73,13 +74,6 @@ class _MainGradArguments:
         return self.data_ptrs == tuple(map(torch.Tensor.data_ptr, self.main_grads))
 
 
-def _address_table(tensors) -> torch.Tensor:
-    """CuTe MoK's main-grad storage table: per-expert base addresses, int64 [E_local] on device."""
-    return torch.tensor(
-        [t.data_ptr() for t in tensors], dtype=torch.int64, device=tensors[0].device
-    )
-
-
 class MoKMegakernel(MegakernelBackend):
     """Execute MOK using trainable parameters owned by native MCore modules."""
 
@@ -103,12 +97,14 @@ class MoKMegakernel(MegakernelBackend):
         backend = getattr(config, "moe_megakernel_backend", None)
         _, backend_options = split_megakernel_backend_config(config)
         virtual_experts = getattr(config, "moe_virtual_expert_load_balance", False)
-        # MoonEP uses the standalone package's symmetric transport and split-weight tables.
-        # Its patched workspace also implements the max_local_tokens capacity contract.
-        requires_standalone = virtual_experts or backend_options.get("max_local_tokens") is not None
-        if requires_standalone and backend == "cutemok":
-            raise ValueError("MoK virtual experts and max_local_tokens require the 'mok' backend")
-        self._use_cutemok = not requires_standalone and resolve_mok_backend(backend) == "cutemok"
+        fixed_capacity = backend_options.get("max_local_tokens") is not None
+        if backend == "cutemok" and fixed_capacity:
+            raise ValueError("max_local_tokens requires the standalone 'mok' backend")
+        # Preserve the native implementation for an existing "mok" + MoonEP recipe.
+        # Requesting "cutemok" explicitly opts in to its physical-slot descriptors.
+        self._use_cutemok = backend == "cutemok" or (
+            not virtual_experts and not fixed_capacity and resolve_mok_backend(backend) == "cutemok"
+        )
         if self._use_cutemok:
             backend_options.pop("max_local_tokens", None)
         try:
@@ -233,7 +229,9 @@ class MoKMegakernel(MegakernelBackend):
         )
         self._routed_weight_view_cache = None
         self.virtual_layout = (
-            MoKVirtualLayout(config, ep_group, num_local_experts) if virtual_experts else None
+            MoKVirtualLayout(config, ep_group, num_local_experts, cutemok=self.cutemok)
+            if virtual_experts
+            else None
         )
         # Host-side state resolved once instead of on every call, which matters with
         # 2 * num_local_experts split routed parameters. _reset_derived_state clears

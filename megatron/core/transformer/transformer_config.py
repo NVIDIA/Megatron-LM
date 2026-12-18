@@ -1311,12 +1311,6 @@ class TransformerConfig(ModelParallelConfig):
     The routing decision is based on the sum of the routing scores and the expert bias.
     See https://arxiv.org/abs/2408.15664 for details."""
 
-    moe_router_bias_bf16_counts: bool = False
-    """Use BF16 token-count accumulation, global reduction and update-scale arithmetic for
-    compatibility with checkpoints trained using BF16 expert-bias counters. This can change
-    ties near the average expert load and makes the update sensitive to token and rank layout.
-    The default uses exact integer counts. Applies only to the count-based expert bias."""
-
     moe_router_bias_update_rate: float = 1e-3
     """The expert bias is updated based on the number of assigned tokens to each expert
     in a global batch, where the bias is increased for the experts with less assigned tokens
@@ -4152,11 +4146,7 @@ class TransformerConfig(ModelParallelConfig):
             ), "moe_shortcut_parallel requires MoE to be enabled (num_moe_experts > 0)"
 
         if self.moe_virtual_expert_load_balance:
-            if self.moe_megakernel_backend == "cutemok":
-                raise ValueError(
-                    "CuteMoK does not support MoonEP (moe_virtual_expert_load_balance)"
-                )
-            mok = self.moe_megakernel_backend == "mok"
+            mok = self.moe_megakernel_backend in ("mok", "cutemok")
             MAX_VIRTUAL_EXPERT_EP_SIZE = 64
 
             def require(condition: bool, message: str) -> None:
@@ -4187,6 +4177,9 @@ class TransformerConfig(ModelParallelConfig):
                 # The planner runs after the logical router. MoK owns dispatch,
                 # materializes no TE expert slots, and consumes logical router bias normally.
                 required_values["cuda_graph_impl"] = "none"
+                if self.moe_megakernel_backend == "cutemok":
+                    # The CuTe replica descriptors below use BF16 views in both directions.
+                    required_values["fp8"] = None
             else:
                 required_values.update(
                     {
@@ -4395,12 +4388,6 @@ class TransformerConfig(ModelParallelConfig):
             and "quantile_balancing" in self.moe_router_load_balancing_type
         ):
             raise ValueError("quantile_balancing must be the sole moe_router_load_balancing_type.")
-        if self.moe_router_bias_bf16_counts and (
-            not self.bf16 or not self.moe_router_enable_expert_bias
-        ):
-            raise ValueError(
-                "moe_router_bias_bf16_counts requires BF16 and count-based expert bias."
-            )
         if self.moe_router_load_balancing_type == "quantile_balancing":
             aux_coeffs = (
                 self.moe_aux_loss_coeff

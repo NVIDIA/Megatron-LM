@@ -4,6 +4,7 @@
 import torch
 
 from megatron.core.transformer.moe.megakernel.mok.weights import (
+    _address_table,
     _parameter_storage_attr,
     _storage_view,
 )
@@ -35,19 +36,28 @@ def _owner_members(params, native):
 class MoKVirtualLayout:
     """Exchange replicas through MoonEP while leaving MoK and the optimizer on their native APIs."""
 
-    def __init__(self, config, group, num_local_experts) -> None:
+    def __init__(self, config, group, num_local_experts, *, cutemok=None) -> None:
         from megatron.core.transformer.moe.mok_virtual_experts import MoKVirtualExperts
 
-        try:
-            from mok.functional import make_split_routed_weight, split_grouped_routed_weight
-        except ImportError as exc:
-            raise ImportError(
-                "MoK virtual experts require mok.functional.make_split_routed_weight and "
-                "split_grouped_routed_weight. Install the standalone MoK revision documented in "
-                "megatron/core/transformer/moe/README.md."
-            ) from exc
-        self._make_split_routed_weight = make_split_routed_weight
-        self._split_grouped_routed_weight = split_grouped_routed_weight
+        if cutemok is None:
+            try:
+                from mok import ops
+                from mok.functional import make_split_routed_weight, split_grouped_routed_weight
+            except ImportError as exc:
+                raise ImportError(
+                    "MoK virtual experts require mok.functional.make_split_routed_weight and "
+                    "split_grouped_routed_weight. Install the standalone MoK version in "
+                    "megatron/core/transformer/moe/README.md."
+                ) from exc
+            self._make_split_routed_weight = make_split_routed_weight
+            self._split_grouped_routed_weight = split_grouped_routed_weight
+            self._make_grad_table = ops.make_routed_d_weight_storage_table
+        else:
+            # Config validation restricts this path to BF16. Both grouped owners and the
+            # replica arena are [E, rows, cols]; unbind produces zero-copy per-slot views.
+            self._split_grouped_routed_weight = torch.Tensor.unbind
+            self._make_split_routed_weight = cutemok.CuteMoKSplitWeight.from_experts
+            self._make_grad_table = _address_table
         self.transport = MoKVirtualExperts(config, group, num_local_experts)
         self.clear()
 
@@ -91,8 +101,6 @@ class MoKVirtualLayout:
 
     def main_grad_arguments(self, module):
         """Use optimizer gradients for native slots and clearable arena gradients for replicas."""
-        from mok import ops
-
         owners = tuple(
             tuple(main_grad_buffer(p) for p in params)
             for params in (module.routed_fc1_parameters, module.routed_fc2_parameters)
@@ -105,9 +113,7 @@ class MoKVirtualLayout:
         )
         fingerprint = tuple((g.data_ptr(), g.dtype, g.shape) for group in physical for g in group)
         if fingerprint != self.grad_fingerprint:
-            self.grad_tables = tuple(
-                ops.make_routed_d_weight_storage_table(list(group)) for group in physical
-            )
+            self.grad_tables = tuple(self._make_grad_table(list(group)) for group in physical)
             self.grad_fingerprint = fingerprint
         shared_fc1 = module.shared_fc1_weight
         shared_fc2 = module.shared_fc2_weight

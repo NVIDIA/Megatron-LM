@@ -33,7 +33,7 @@ class _RoutedMoK(torch.nn.Module):
         return self.megakernel_experts(x, gates, mask)
 
 
-def _module(groups, replicas):
+def _module(groups, backend, replicas):
     config = TransformerConfig(
         num_layers=1,
         hidden_size=256,
@@ -50,7 +50,7 @@ def _module(groups, replicas):
         moe_single_grouped_weight=False,
         moe_token_dispatcher_type="flex",
         moe_flex_dispatcher_backend="hybridep",
-        moe_megakernel_backend="mok",
+        moe_megakernel_backend=backend,
         moe_virtual_expert_load_balance=replicas,
         moe_megakernel_backend_config=dict(
             fwd_num_comm_sms=12,
@@ -93,7 +93,8 @@ def _compare(actual, expected):
 
 
 @pytest.mark.launch_on_gb200
-def test_mok_replicas_reduce_bf16_gradients_on_their_logical_owners(monkeypatch):
+@pytest.mark.parametrize("backend", ["mok", "cutemok"])
+def test_mok_replicas_reduce_bf16_gradients_on_their_logical_owners(monkeypatch, backend):
     """Exercise actual replica routing and weight publication during checkpoint replay."""
     if (
         not torch.cuda.is_available()
@@ -101,12 +102,15 @@ def test_mok_replicas_reduce_bf16_gradients_on_their_logical_owners(monkeypatch)
         or int(os.environ.get("WORLD_SIZE", 1)) != 4
     ):
         pytest.skip("requires four SM100/SM103 GPUs in one NVLink domain")
-    functional = pytest.importorskip("mok.functional")
     from megatron.core.transformer.moe.megakernel.mok import package
     from megatron.core.transformer.moe.mok_virtual_experts import MoKVirtualExperts
 
-    # Keep the owner-only control on the same standalone MoK kernels as the replica run.
-    monkeypatch.setattr(package, "cutemok_available", lambda: False)
+    if backend == "mok":
+        pytest.importorskip("mok.functional")
+        # Use the same implementation on both sides even when cuDNN is installed.
+        monkeypatch.setattr(package, "cutemok_available", lambda: False)
+    else:
+        pytest.importorskip("cudnn.moe_ep.cutemok")
 
     counts = []
     plan = MoKVirtualExperts.plan
@@ -122,7 +126,7 @@ def test_mok_replicas_reduce_bf16_gradients_on_their_logical_owners(monkeypatch)
     try:
         model_parallel_cuda_manual_seed(19)
         groups = ProcessGroupCollection.use_mpu_process_groups()
-        owner, replica = _module(groups, False), _module(groups, True)
+        owner, replica = _module(groups, backend, False), _module(groups, backend, True)
         generator = torch.Generator(device="cuda").manual_seed(181 + groups.ep.rank())
         x = torch.randn(1024, 256, generator=generator, device="cuda", dtype=torch.bfloat16)
         upstream = torch.randn(x.shape, generator=generator, device="cuda", dtype=x.dtype) / 8
@@ -150,5 +154,5 @@ def test_mok_replicas_reduce_bf16_gradients_on_their_logical_owners(monkeypatch)
         torch.distributed.all_reduce(physical, group=groups.ep)
         assert (physical > 0).all()
     finally:
-        functional.clear_workspace_cache()
+        package.clear_mok_caches()
         Utils.destroy_model_parallel()

@@ -642,8 +642,8 @@ The equivalent backend-specific CLI value is a JSON object:
 `cutemok` runs cuDNN frontend's CuTe MoK (see [CuTe MoK](#cute-mok) below). The previous
 `moe_megakernel_backend: mok` is deprecated: it runs as `cutemok` when CuTe MoK is available and
 otherwise through the standalone MOK package, with a `FutureWarning` either way.
-MoonEP or an explicit `max_local_tokens` capacity selects standalone MOK directly.
-These options are incompatible with an explicit `cutemok` backend.
+With `mok`, MoonEP or an explicit `max_local_tokens` capacity selects standalone MOK directly.
+An explicit `cutemok` backend also supports BF16 MoonEP in eager mode, without `max_local_tokens`.
 
 The standalone MOK package is an optional dependency, imported only when it runs. The ARM64
 development image already installs the supported
@@ -704,12 +704,14 @@ torchrun --standalone --nproc-per-node=4 -m pytest -q \
 ```
 
 Set `moe_megakernel_backend="mok"` and `moe_virtual_expert_load_balance=True`
-to use the standalone MoK replica transport. Install the [standalone MoK descriptor API](https://github.com/jingqiny-99/mixture-of-kittens/tree/codex/routed-weights-workspace-bf16),
+to use the standalone MoK replica transport. Install the [standalone MoK descriptor API](https://github.com/QiZhangNV/mixture-of-kittens/pull/11),
 which provides `mok.functional.split_grouped_routed_weight` and
 `mok.functional.make_split_routed_weight` for constructing physical expert tables.
-Set `moe_virtual_expert_load_balance=False` for owner-only execution with the existing
-supported packages. See the [Megatron-Bridge training example](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7000)
-for the optional workspace backport, model configuration, and launch instructions.
+For BF16 replicas with `moe_megakernel_backend="cutemok"`, install
+[CuTe MoK](#cute-mok) and omit `max_local_tokens`. The adapter supplies physical
+weight and gradient addresses to cuDNN. Both backends use the same placement
+and gradient reduction code. Set `moe_virtual_expert_load_balance=False` for
+owner-only execution.
 
 Wgrad GEMMs accumulate in FP32. The destination `main_grad` dtype selects the reduction-store
 precision: FP32 retains FP32 contributions, while BF16 rounds each contribution before adding it

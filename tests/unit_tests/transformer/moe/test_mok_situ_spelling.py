@@ -104,7 +104,7 @@ def _backend(monkeypatch, *, backend_options=None, descriptors=False, **override
         functional.make_split_routed_weight = Mock()
         functional.split_grouped_routed_weight = Mock()
     package.functional = functional
-    package.ops = SimpleNamespace()
+    package.ops = SimpleNamespace(make_routed_d_weight_storage_table=Mock())
     monkeypatch.setitem(sys.modules, "mok", package)
     monkeypatch.setitem(sys.modules, "mok.functional", functional)
     experts = torch.nn.Module()
@@ -168,6 +168,7 @@ def test_backend_passes_situ_beta_for_either_spelling(monkeypatch, activation, s
         ("mok", True, {}, False),
         ("mok", False, {"max_local_tokens": 1024}, False),
         ("cutemok", False, {}, True),
+        ("cutemok", True, {}, True),
     ],
 )
 def test_mok_selects_backend_for_requested_options(
@@ -176,12 +177,15 @@ def test_mok_selects_backend_for_requested_options(
     from megatron.core.transformer.moe.megakernel.mok import package
 
     monkeypatch.setattr(package, "cutemok_available", lambda: True)
-    api = SimpleNamespace(CuteMoKConfig=lambda: SimpleNamespace())
+    api = SimpleNamespace(
+        CuteMoKConfig=lambda: SimpleNamespace(),
+        CuteMoKSplitWeight=SimpleNamespace(from_experts=Mock()),
+    )
     monkeypatch.setattr(mok_backend, "cutemok_api", lambda: api)
     module = _backend(
         monkeypatch,
         backend_options=options,
-        descriptors=virtual_experts,
+        descriptors=virtual_experts and backend == "mok",
         activation_func=F.silu,
         moe_megakernel_backend=backend,
         moe_virtual_expert_load_balance=virtual_experts,
@@ -204,12 +208,12 @@ def test_mok_virtual_experts_require_package_descriptors(monkeypatch):
         )
 
 
-@pytest.mark.parametrize("virtual, capacity", [(True, None), (False, 1024)])
-def test_explicit_cutemok_rejects_standalone_options(monkeypatch, virtual, capacity):
-    with pytest.raises(ValueError, match="require the 'mok' backend"):
+@pytest.mark.parametrize("virtual", [False, True])
+def test_explicit_cutemok_rejects_standalone_capacity(monkeypatch, virtual):
+    with pytest.raises(ValueError, match="max_local_tokens requires the standalone 'mok' backend"):
         _backend(
             monkeypatch,
-            backend_options={"max_local_tokens": capacity},
+            backend_options={"max_local_tokens": 1024},
             activation_func=F.silu,
             moe_megakernel_backend="cutemok",
             moe_virtual_expert_load_balance=virtual,
