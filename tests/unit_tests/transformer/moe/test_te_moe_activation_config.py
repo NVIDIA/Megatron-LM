@@ -57,6 +57,36 @@ def test_te_moe_legacy_recompute_flags():
     )
 
 
+@pytest.mark.parametrize("preprocess", [False, True])
+def test_te_moe_recompute_partial_router_graph(preprocess):
+    modules = ["attn", "moe_router"]
+    if preprocess:
+        modules.append("moe_preprocess")
+    graph = dict(cuda_graph_impl="transformer_engine", cuda_graph_modules=modules)
+    te_config(**graph, **_MOE_RECOMPUTE)
+    te_config(**graph, moe_layer_recompute=True)
+    with pytest.raises(AssertionError, match="moe recompute is not supported"):
+        te_config(
+            **graph, **_MOE_RECOMPUTE, moe_megakernel_backend=None, moe_single_grouped_weight=False
+        )
+
+
+@pytest.mark.parametrize(
+    "routing",
+    [
+        dict(moe_input_jitter_eps=0.1),
+        dict(moe_router_force_load_balancing=True),
+        dict(moe_router_force_biased=0.0),
+        dict(moe_enable_routing_replay=True),
+    ],
+)
+def test_te_moe_recompute_requires_reproducible_routes(routing):
+    graph = dict(cuda_graph_impl="transformer_engine", cuda_graph_modules=["moe_router"])
+    te_config(**graph, **routing)
+    with pytest.raises(ValueError, match="moe_router CUDA graph requires deterministic routing"):
+        te_config(**graph, **routing, **_MOE_RECOMPUTE)
+
+
 def test_te_moe_stash_needs_schedule_before_capture():
     with pytest.raises(ValueError, match="moe_paged_stash.*cuda_graph_warmup_steps"):
         te_config(**_FULL_GRAPH, moe_paged_stash=True, cuda_graph_warmup_steps=0)

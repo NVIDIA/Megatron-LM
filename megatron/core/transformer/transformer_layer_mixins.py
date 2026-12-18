@@ -690,7 +690,10 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
             # The residual state follows the router/preprocess outputs.
             residual, mlp_state = self._unpack_mlp_cuda_graph_state(cuda_graph_output)
             mlp_output_with_bias = self.mlp._te_cuda_graph_resume(
-                cuda_graph_output, padding_mask, packed_seq_params=packed_seq_params
+                cuda_graph_output,
+                padding_mask,
+                packed_seq_params=packed_seq_params,
+                input_ids=input_ids,
             )
             if self.config.overlap_moe_expert_parallel_comm:
                 return (residual, *mlp_output_with_bias)

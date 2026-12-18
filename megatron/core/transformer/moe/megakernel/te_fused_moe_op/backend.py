@@ -206,25 +206,31 @@ class TEFusedMoEOp(MegakernelBackend):
             from megatron.core.transformer.cuda_graphs import is_graph_capturing
 
             if is_graph_capturing():
-                try:
-                    probs, routing_map = layer.route(
-                        hidden_states,
-                        padding_mask,
-                        input_ids,
-                        packed_seq_params=packed_seq_params,
-                        replay_topk_idx=replay_topk_idx,
+                # The continuation checkpoints the experts and replays routing from this
+                # differentiable boundary. Do not retain an extra autograd path through
+                # the graph's router or duplicate its auxiliary statistics.
+                if layer.moe_layer_recompute:
+                    hidden_states = hidden_states.contiguous()
+                with torch.no_grad() if layer.moe_layer_recompute else nullcontext():
+                    try:
+                        probs, routing_map = layer.route(
+                            hidden_states,
+                            padding_mask,
+                            input_ids,
+                            packed_seq_params=packed_seq_params,
+                            replay_topk_idx=replay_topk_idx,
+                        )
+                    except TEMoECudaGraphPartialCaptureSignal as signal:
+                        return signal.get_early_return_outputs(hidden_states, None)
+                    return list(
+                        self.prepare_inputs(
+                            hidden_states,
+                            probs,
+                            routing_map,
+                            padding_mask,
+                            compact_routes=getattr(layer.router, "returns_compact_routes", False),
+                        )
                     )
-                except TEMoECudaGraphPartialCaptureSignal as signal:
-                    return signal.get_early_return_outputs(hidden_states, None)
-                return list(
-                    self.prepare_inputs(
-                        hidden_states,
-                        probs,
-                        routing_map,
-                        padding_mask,
-                        compact_routes=getattr(layer.router, "returns_compact_routes", False),
-                    )
-                )
         return super().forward_moe(
             layer, hidden_states, padding_mask, input_ids, packed_seq_params, replay_topk_idx
         )
