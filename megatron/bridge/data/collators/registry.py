@@ -31,7 +31,15 @@ class _ModelCollateSpec:
 
 
 # Model-owned registrations are added alongside their recipe/model ports.
-_MODEL_COLLATE_SPECS: dict[str, _ModelCollateSpec] = {}
+_MODEL_COLLATE_SPECS: dict[str, _ModelCollateSpec] = {
+    "MuseGlimmerProcessor": _ModelCollateSpec(
+        "megatron.bridge.models.muse.muse_glimmer.muse_glimmer_collate", "muse_glimmer_collate_fn"
+    ),
+    # Muse Spark Open shares Muse Glimmer's chat markers and THW-grid image inputs.
+    "MuseSparkProcessor": _ModelCollateSpec(
+        "megatron.bridge.models.muse.muse_glimmer.muse_glimmer_collate", "muse_glimmer_collate_fn"
+    ),
+}
 
 
 def always_use_model_collate(processor_type: str) -> bool:
