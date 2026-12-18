@@ -1213,6 +1213,8 @@ class AutoBridge(Generic[MegatronModelT]):
             first — :meth:`save_hf_adapter` already does.
         """
         bridge = self._model_bridge
+        # Some mappings select the expert layout from the source checkpoint keys.
+        bridge.hf_pretrained = self.hf_pretrained
         if with_megatron_names:
             _check_with_megatron_names_support(bridge.stream_adapter_weights_megatron_to_hf, bridge)
         return bridge.stream_adapter_weights_megatron_to_hf(
