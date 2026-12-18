@@ -149,11 +149,18 @@ We have provided some pre-defined config to train the popular MoE models in the 
 
 ### Default backends and SequentialMLP deprecation
 
-The default training token dispatcher is `alltoall`, and `moe_grouped_gemm=True` selects grouped
-experts on the Transformer Engine backend. Existing
-`--moe-grouped-gemm` launch arguments remain valid. To explicitly use the previous choices,
-pass `--moe-token-dispatcher-type allgather` and `--no-moe-grouped-gemm` (also spelled
-`--disable-moe-grouped-gemm`). Python callers can set `moe_grouped_gemm=False`.
+The default training token dispatcher is `flex` with the NCCL-EP backend (`ncclep`), and
+`moe_grouped_gemm=True` selects grouped experts on the Transformer Engine backend. Existing
+`--moe-grouped-gemm` launch arguments remain valid. The two defaults are independent, so each
+can be changed on its own. Other choices include:
+
+- `--moe-token-dispatcher-type alltoall` or `allgather`, with or without grouped experts.
+- `--no-moe-grouped-gemm` (also spelled `--disable-moe-grouped-gemm`), which selects
+  `SequentialMLP`. Python callers can set `moe_grouped_gemm=False`.
+
+For non-packed inputs, NCCL-EP sizes its buffers from the first microbatch's tokens per rank,
+so a later, larger microbatch (for example a larger `--eval-micro-batch-size`) raises an error;
+use `--moe-token-dispatcher-type alltoall` for such jobs.
 
 `SequentialMLP` is deprecated. Constructing it emits a `FutureWarning` once on the primary rank.
 It remains available for local-backend, checkpoint, and per-expert post-training workflows.
@@ -163,18 +170,24 @@ the Transformer Engine backend to use `TEGroupedMLP`. Grouped experts require `a
 
 With `--use-checkpoint-args`, an explicitly saved `moe_grouped_gemm` setting is still restored;
 changing the default does not convert a SequentialMLP checkpoint's weight or optimizer layout.
-The dispatcher remains a runtime choice: pass `--moe-token-dispatcher-type allgather` explicitly
+The dispatcher remains a runtime choice: pass `--moe-token-dispatcher-type alltoall` explicitly
 to retain it when resuming. Inference-specific dispatchers and optional GroupedTensor, fused MLP,
 and single-grouped-weight settings retain their existing defaults.
+
+`--moe-token-dispatcher-type flex` without `--moe-flex-dispatcher-backend` uses the NCCL-EP
+backend (`ncclep`), which needs a Transformer Engine build with NCCL EP. The DeepEP v1 backend
+(`deepep`, also selected by the deprecated `--moe-enable-deepep`) is deprecated: it still runs,
+emits a `FutureWarning` once on the primary rank, and will be removed in a future release.
+Pass `--moe-flex-dispatcher-backend deepep` to keep using it until then.
 
 ### General Performance Tips
 #### Training arguments
 The following flags are general performance flags that can help to achieve higher performance on almost all workloads. Check if you have enabled all of them in your training script.
 
 ```bash
-## Enable DeepEP token dispatcher
+## Enable the flex token dispatcher (NCCL-EP is its default backend)
 --moe-token-dispatcher-type flex
---moe-flex-dispatcher-backend deepep
+--moe-flex-dispatcher-backend ncclep
 ## Enable GroupedGEMM
 --moe-grouped-gemm
 ## Enable fusion kernels
@@ -367,7 +380,8 @@ After routing, tokens are **dispatched** to the GPU hosting the assigned expert.
 | Dispatcher | Description | Best For | Config |
 |------------|-------------|----------|--------|
 | **alltoall** | NCCL-based All-to-All communication for token exchange | Standard EP > 1 setups | `--moe-token-dispatcher-type alltoall` |
-| **FlexDispatcher with [DeepEP](https://github.com/deepseek-ai/DeepEP) backend** | Removes redundant tokens during cross-node communication, fuses intra/inter-node communication into single kernel | Cross-node EP, fine-grained MoE (DeepSeek-V3) | `--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend deepep` |
+| **FlexDispatcher with NCCL-EP backend** (default) | NCCL Expert Parallelism through Transformer Engine's `transformer_engine.pytorch.ep`; dispatch permutes tokens into an expert-major receive buffer and exchanges them in one step; supports MNNVL | Dropless EP training with TP x EP > 1 | `--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend ncclep` |
+| **FlexDispatcher with [DeepEP](https://github.com/deepseek-ai/DeepEP) backend** (deprecated) | Removes redundant tokens during cross-node communication, fuses intra/inter-node communication into single kernel. Deprecated in favor of NCCL-EP | Existing DeepEP v1 setups | `--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend deepep` |
 | **FlexDispatcher with [DeepEP v2](https://github.com/deepseek-ai/DeepEP) backend** | Uses the NCCL Gin-based `ElasticBuffer` dispatch/combine API | Expert parallelism with a DeepEP v2 container | `--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend deepepv2` |
 | **FlexDispatcher with [HybridEP](https://github.com/deepseek-ai/DeepEP/tree/hybrid-ep) backend** | NVIDIA's optimized dispatcher using TMA and IBGDA, fewer SMs, native MNNVL support | GB200 NVL72, Multi-Node NVLink | `--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend hybridep` |
 | **HybridEP with virtual-expert load balancing** | Balances overloaded experts with runtime virtual-expert slots and asynchronously transfers only selected weights/gradients | Fixed-shape NVLink HybridEP training | `--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend hybridep --moe-virtual-expert-load-balance` |
@@ -837,13 +851,45 @@ layouts.
 
 ### GLU Checkpoint Layout
 
+For cuDNN grouped GEMM with canonical `[all gate | all up]` weights, enable
+`--moe-grouped-gemm --use-te-op-fuser` and leave both GLU interleave sizes unset.
+This requires matching Transformer Engine and cuDNN frontend versions that expose
+the `gate_then_up` grouped-GLU capability. BF16, MXFP8, and NVFP4 compute are
+supported. NVFP4 scale formats follow the selected recipe; UE5M3 requires
+support from the installed backend and GPU.
+The frontend maps the canonical weight layout inside the kernel, so
+model parameters, FP32 master weights, and optimizer moments need no GLU permutation.
+The existing expert-token alignment requirements still apply.
+
+GTP and Megatron FSDP use **separate per-expert parameters**: leave
+`moe_single_grouped_weight=False` and `moe_single_grouped_bias=False`. Packed single
+grouped weights are a separate TE/cuDNN capability and are not supported by these
+MCore sharding paths. Routed experts, grouped shared experts, and dense grouped
+MLPs default to canonical layout and retain an explicit interleave32 option.
+Dense grouped MLPs use `--mlp-glu-interleave-size`; their TP>1 path retains its
+existing implementation. Both singleton grouped paths resolve the logical weight
+dimensions after TP and before GTP weight sharding.
+
+Grouped shared and dense adapters honor the configured BF16, MXFP8, or NVFP4
+compute recipe and matching FC1/FC2 per-module precision overrides. They reuse
+the existing model parameters; choosing a compute recipe does not change parameter
+storage precision.
+
+Canonical layout retains the existing precision restrictions of each distributed
+backend; Megatron FSDP V2 does not support FP4. Canonical checkpoints use the
+ordinary model/optimizer sharding mechanisms. These changes do not add general
+checkpoint-topology conversion or automatic conversion of existing interleaved
+optimizer checkpoints, or infer the layout of older dense checkpoints written
+with an implicit interleave32 layout.
+
 `--moe-mlp-glu-interleave-size 32` makes routed expert activations interpret FC1
 channels as alternating blocks of 32 gate and 32 up channels. Native Megatron-LM
 converts contiguous checkpoint FC1 weights and biases into that runtime layout
 before loading the model and initializing FP32 master weights. Both indexed
 per-expert weights and single grouped weights are supported. Shared experts use
 their separate `--moe-shared-expert-glu-interleave-size` setting when
-`--use-grouped-gemm-for-shared-expert` is enabled.
+`--use-grouped-gemm-for-shared-expert` is enabled. Dense grouped MLPs at TP=1
+use `--mlp-glu-interleave-size 32` to select the same runtime layout.
 
 GLU interleaving is unsupported with FP32 model parameters and is rejected during
 configuration validation. BF16 and FP16 model parameters remain supported,
@@ -851,7 +897,7 @@ including when the optimizer uses FP32 master weights.
 
 GLU interleaving also requires GTP weight sharding to be disabled for the affected
 FC1: routed experts require `expert_gtp_weight_remat_size=1`, and grouped shared
-experts require `gtp_weight_remat_size=1`. Configuration validation rejects these
+experts and dense MLPs require `gtp_weight_remat_size=1`. Configuration validation rejects these
 combinations even when optimizer state is not loaded. GTP on other modules and
 ordinary TP/ETP remain allowed.
 
@@ -924,7 +970,7 @@ For MoE models, certain configurations may prevent CUDA Graph capture of MoE lay
 ### Token Dispatching
 | Argument | Description | Default |
 |----------|-------------|---------|
-| --moe-token-dispatcher-type | Dispatcher: allgather, alltoall, flex | alltoall |
+| --moe-token-dispatcher-type | Dispatcher: allgather, alltoall, flex | flex (ncclep backend) |
 | --moe-enable-deepep | Enable DeepEP (with flex) | False |
 | --moe-expert-capacity-factor | Capacity factor | None |
 | --moe-pad-expert-input-to-capacity | Pad to capacity | False |
