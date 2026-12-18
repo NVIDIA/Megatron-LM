@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Runs the ERNIE 5.5 single-process test modules in a single-process pytest when this process cannot run them.
 
@@ -59,6 +59,7 @@ def test_single_process_modules_in_their_own_process(request):
         "pytest",
         "-q",
         "-rfE",
+        "--tb=short",
         "-p",
         "no:cacheprovider",
         "-o",
@@ -75,9 +76,10 @@ def test_single_process_modules_in_their_own_process(request):
         pytest.skip("the marker selection leaves no single-process test")
     stdout = result.stdout.splitlines()
     failures = [line for line in stdout if line.startswith(("FAILED ", "ERROR "))]
-    # The failing tests and the final counts first; the output's end for a crash without a summary.
+    # Include each distinct assertion so the last traceback cannot hide earlier failures.
+    errors = list(dict.fromkeys(line[:400] for line in stdout if line.startswith("E ")))
     tail = (result.stdout + result.stderr).splitlines()[-40:]
-    report = "\n".join([*failures, *stdout[-1:], "--- end of output ---", *tail])
+    report = "\n".join([*failures, *errors[:40], *stdout[-1:], "--- end of output ---", *tail])
     assert (
         result.returncode == pytest.ExitCode.OK
     ), f"single-process modules in their own process:\n{report}"

@@ -70,7 +70,10 @@ def test_multimax_replay():
 
 
 @pytest.mark.parametrize("inverse", [False, True], ids=("rotate", "inverse"))
-def test_thd_cp_local_rope_replay(inverse):
+@pytest.mark.parametrize("zigzag", [False, True], ids=("contiguous", "zigzag"))
+def test_thd_cp_local_rope_replay(inverse, zigzag):
+    from megatron.bridge.models.ernie.modeling_ernie55 import fused_dispatch
+
     seeded()
     # A context-parallel rank's contiguous rows of a 4-rank THD pack with documents across rank boundaries.
     cp_size, global_start = 4, CONTENTION_TOKENS
@@ -81,9 +84,27 @@ def test_thd_cp_local_rope_replay(inverse):
     )
     x = torch.randn(CONTENTION_TOKENS, HEADS, HEAD_DIM, device="cuda").to(torch.bfloat16)
     x.requires_grad_()
+    positions = None
+    implementation = fused_thd_cp_local_rope
+    if zigzag:
+        # Rank zero holds the first and last eighth of a single document.
+        cu_seqlens = torch.tensor([0, total], device="cuda", dtype=torch.int32)
+        half = CONTENTION_TOKENS // 2
+        positions = torch.cat(
+            (torch.arange(half, device="cuda"), torch.arange(total - half, total, device="cuda"))
+        )
+        global_start = None
+        implementation = fused_dispatch.fused_thd_cp_local_rope
     _, grads = assert_replays_bit_exact(
-        lambda x: fused_thd_cp_local_rope(
-            x, freqs, HEAD_DIM - ROPE_DIM, ROPE_DIM, cu_seqlens, global_start, inverse=inverse
+        lambda x: implementation(
+            x,
+            freqs,
+            HEAD_DIM - ROPE_DIM,
+            ROPE_DIM,
+            cu_seqlens,
+            global_start,
+            inverse=inverse,
+            position_ids=positions,
         ),
         (x,),
         grad_outputs={"out": torch.randn_like(x)},

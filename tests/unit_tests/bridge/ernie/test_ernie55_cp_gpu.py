@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,6 +14,8 @@
 # limitations under the License.
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/cce825743d2c6f0ae46ea9cf3dce1811d90e4d6d/tests/unit_tests/models/ernie/test_ernie55_cp_gpu.py
+# Source license: Apache-2.0.
+# Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/tests/unit_tests/models/ernie/test_ernie55_cp_gpu.py
 # Source license: Apache-2.0.
 
 """GPU tests of ERNIE 5.5 context parallelism on one node: CP = 4 against CP = 1, fused kernels.
@@ -50,11 +53,22 @@ deterministic backward) is gated at 3 times its noise instead.
 * ``test_d_layer_cp4_full_recompute``: the D layer at CP = 4 through Megatron-Core's full recompute
   (``tensor_parallel.checkpoint``) on the padded 8K pack. The no-grad forward (the plain top-k hook,
   as in every D-layer forward of a run with full recompute) and the replay (the loss hook) must both
-  get the packed arguments and run the ``PACKED_THD_GENERAL`` executor, select identical top-k sets,
-  and give the forward's output again; output and gradients match CP = 1 within the gates.
+  get the packed arguments and select identical top-k sets. The packed scorer runs twice with the
+  default settings and once with checkpoint top-k reuse. The replay then uses the original selection
+  in the same slot order. Both variants compare the output, KL and gradients against CP = 1.
 * ``test_d_layer_cp4_packed_scoring_speedup``: forward plus backward of the D layer at CP = 4 on the
   32K pack with ``PACKED_THD_GENERAL`` against the same layer forced onto ``UNFUSED_BOUNDS``;
   logs both times and requires a speedup.
+* ``test_d_layer_cp4_key_gather_backward``: ``ernie_cp_key_gather_inverse_grad`` on the D layer's two
+  key gathers (``gather_cp_rows``, latent key and indexer key) at CP = 4 on the 32K single-document
+  pack and the padded 8K pack. On the gradient each gather receives in the layer's backward with the
+  flag on, the inverse-permutation gather equals autograd's ``index_select`` backward (``index_add_``
+  into zeros) with ``torch.equal``, and their bits differ only where the gradient is ``-0.0``; the
+  gather's input gradient is the NCCL reduce-scatter of that gather bit for bit. The whole layer then
+  runs four times per setting in counterbalanced pairs. Deterministic results must match exactly.
+  For noisy tensors each paired gap must be within three times the within-setting RMS noise.
+  The eight runs sit in one ``cudaProfilerStart``/``Stop`` range with
+  NVTX ranges per run, for nsys.
 * ``test_h_layer_cp4_matches_cp1``: the H layer (Megatron-Core's contiguous DSv4 CP with the ERNIE
   gate, VHA and plain RoPE) on an 8K pack whose rank boundaries cut compression blocks: output and
   gradients within the gates. ``[eager]`` rotates the context-parallel rows with Megatron-Core's
@@ -62,6 +76,12 @@ deterministic backward) is gated at 3 times its noise instead.
   config, as building an ``Ernie55HybridModel`` does, so the q, kv and inverse-output RoPE at CP = 4
   must run the ERNIE 5.5 Triton kernel (at least two forward launches and one inverse launch); the
   CP = 1 reference never calls the context-parallel RoPE. Needs Triton.
+* ``test_h_layer_cp4_zigzag_matches_contiguous_and_cp1``: the same H layer in Megatron-Core's opt-in zigzag
+  partition (``cp_partition_mode="zigzag"``, ``dsv4_cp_zigzag=True``: rank ``r`` holds chunks ``r`` and ``7 - r`` of
+  one 8K document, two boundary halos) against CP = 1 within the same gates, and against the contiguous partition of
+  the same weights and document: the outputs gathered to global order within relative L2 5e-3 (the fraction of
+  bitwise-equal rows is logged; only the kv projection's row count differs). ``[fused]`` must hand the explicit
+  zigzag positions to the ERNIE 5.5 Triton RoPE. Needs Megatron-Core's ``dsv4_cp_zigzag``.
 """
 
 from __future__ import annotations
@@ -72,7 +92,9 @@ import importlib
 import inspect
 import itertools
 import logging
+import math
 import os
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -155,6 +177,9 @@ _D_LAYOUTS = {
 # Rank boundaries 2048 and 6144 cut compression blocks (document offsets 1048 and 48, not multiples of 128);
 # 4096 is a document start.
 _H_LAYOUT = [1000, 3096, 2000, 2096]
+# The H layers' zigzag partition (dsv4_cp_zigzag) takes one document per pack: 8 chunks of 1024 rows (8 blocks).
+_H_ZIGZAG_DOCUMENT = 8192
+_ZIGZAG_FORWARD_MAX_REL_ERR = 5e-3
 
 _FORWARD_MIN_COSINE = 0.9999
 _FORWARD_MAX_REL_ERR = 1e-2
@@ -391,14 +416,16 @@ def _broadcast_parameters_(module, groups: _Groups) -> None:
             dist.broadcast(param.data, src=source, group=groups.cp.cp)
 
 
-def _twins(slot: str, groups: _Groups, *, seed: int, **build_kwargs):
+def _twins(
+    slot: str, groups: _Groups, *, seed: int, config_overrides: dict | None = None, **build_kwargs
+):
     """The same attention (``dsa_layer`` = D, ``csa_qk_layernorm_layer`` = H) on the CP = 4 and the CP = 1 groups."""
     from megatron.bridge.models.ernie.modeling_ernie55 import ernie55_hybrid_stack_spec
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
     from megatron.core.transformer.spec_utils import build_module
 
     spec = getattr(ernie55_hybrid_stack_spec().submodules, slot).submodules.self_attention
-    config = _config()
+    config = _config(**(config_overrides or {}))
     modules = []
     for pg_collection in (groups.cp, groups.cp1):
         torch.manual_seed(seed)
@@ -425,7 +452,7 @@ def _twins(slot: str, groups: _Groups, *, seed: int, **build_kwargs):
     return cp_module, cp1_module
 
 
-def _packed_seq_params(doc_lens, *, padded_lens=None, prebuild_group=None):
+def _packed_seq_params(doc_lens, *, padded_lens=None, prebuild_group=None, mode="contiguous"):
     """Packed metadata: one tensor in all four fields, or unpadded and padded boundaries for ``padded_lens``."""
     from megatron.bridge.models.ernie.modeling_ernie55 import context_parallel
     from megatron.core.packed_seq_params import PackedSeqParams
@@ -446,7 +473,7 @@ def _packed_seq_params(doc_lens, *, padded_lens=None, prebuild_group=None):
         cu_seqlens_kv_padded=cu_seqlens_padded,
         max_seqlen_q=max(padded),
         max_seqlen_kv=max(padded),
-        cp_partition_mode="contiguous",
+        cp_partition_mode=mode,
     )
     if prebuild_group is not None:
         context_parallel.require_cp_layout_api("tests").prebuild_thd_cp_partition_routes(
@@ -531,9 +558,18 @@ def _run(
     module.zero_grad(set_to_none=True)
     try:
         hidden = hidden.detach().clone().requires_grad_(True)
-        output = (
-            tensor_parallel.checkpoint(forward, False, hidden) if recompute else forward(hidden)
-        )
+        if recompute:
+            if getattr(module.config, "ernie_reuse_checkpoint_topk", False):
+                from megatron.bridge.models.ernie.modeling_ernie55.checkpoint_topk import (
+                    prepare_checkpoint_topk,
+                )
+
+                kwargs = {"packed_seq_params": params}
+                prepare_checkpoint_topk(kwargs)
+                params = kwargs["packed_seq_params"]
+            output = tensor_parallel.checkpoint(forward, False, hidden)
+        else:
+            output = forward(hidden)
         output.backward(grad_output * scale)
     finally:
         if capture_d:
@@ -568,6 +604,18 @@ def _run(
 def _rank_rows(total: int, rank: int) -> torch.Tensor:
     local = total // CP
     return torch.arange(rank * local, (rank + 1) * local, device=_device())
+
+
+def _zigzag_rank_rows(total: int, rank: int) -> torch.Tensor:
+    """Rows of ``rank`` in the zigzag partition of one ``total``-row document: chunks ``r`` and ``2 * CP - 1 - r``."""
+    chunk = total // (2 * CP)
+    second = 2 * CP - 1 - rank
+    return torch.cat(
+        (
+            torch.arange(rank * chunk, (rank + 1) * chunk, device=_device()),
+            torch.arange(second * chunk, (second + 1) * chunk, device=_device()),
+        )
+    )
 
 
 def _cosine(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -895,18 +943,38 @@ def test_d_layer_cp4_matches_cp1(cp4, monkeypatch, layout):
     _assert_all_ranks(failures, f"D layer CP4 vs CP1 ({layout})")
 
 
-def test_d_layer_cp4_full_recompute(cp4, monkeypatch):
-    """Full recompute at CP = 4: both passes request and run PACKED_THD_GENERAL and select the same keys.
+@pytest.mark.parametrize(
+    ("reuse_topk", "overlap_with_backward_owners"),
+    [(False, False), (True, False), (True, True)],
+    ids=["rescore", "reuse", "reuse-overlap-contiguous-backward"],
+)
+def test_d_layer_cp4_full_recompute(cp4, monkeypatch, reuse_topk, overlap_with_backward_owners):
+    """Full recompute at CP = 4: replay either scores again or consumes the cached selection.
 
     With Megatron-Core's full recompute every D-layer forward runs without autograd, so without the
     indexer loss (the plain top-k hook), and the backward replays it with the loss hook. If the two
     passes selected different keys, the gradient would belong to another function than the output.
     """
-    from megatron.bridge.models.ernie.modeling_ernie55 import INDEXER_SCORING_PACKED_THD_GENERAL
+    from megatron.bridge.models.ernie.modeling_ernie55 import (
+        INDEXER_SCORING_PACKED_THD_GENERAL,
+        context_parallel,
+    )
 
     doc_lens, padded_lens = _D_LAYOUTS["padded-multi-document-8k"]
     total = sum(padded_lens)
-    cp_module, cp1_module = _twins("dsa_layer", cp4, seed=2024)
+    cp_module, cp1_module = _twins(
+        "dsa_layer",
+        cp4,
+        seed=2024,
+        config_overrides=dict(
+            recompute_granularity="full",
+            recompute_method="uniform",
+            recompute_num_layers=1,
+            ernie_reuse_checkpoint_topk=reuse_topk,
+            ernie_overlap_latent_kv_gather=overlap_with_backward_owners,
+            ernie_dsa_contiguous_backward=overlap_with_backward_owners,
+        ),
+    )
     hidden, grad_output = _inputs(cp_module.config.hidden_size, total, seed=17)
     rows = _rank_rows(total, cp4.rank)
     cp1_params = _packed_seq_params(doc_lens, padded_lens=padded_lens)
@@ -916,23 +984,48 @@ def test_d_layer_cp4_full_recompute(cp4, monkeypatch):
     counts = _spy_scoring_executors(monkeypatch)
     hooks = _spy_topk_hooks(monkeypatch)
     cp_params = _packed_seq_params(doc_lens, padded_lens=padded_lens, prebuild_group=cp4.cp.cp)
-    cp_run = _run(
-        cp_module,
-        hidden[rows],
-        grad_output[rows],
-        cp_params,
-        scale=float(CP),
-        capture_d=True,
-        recompute=True,
-    )
+    with (
+        patch.object(
+            context_parallel, "DeferredLatentKV", wraps=context_parallel.DeferredLatentKV
+        ) as deferred,
+        patch.object(
+            context_parallel, "gather_cp_rows", wraps=context_parallel.gather_cp_rows
+        ) as gather,
+    ):
+        cp_run = _run(
+            cp_module,
+            hidden[rows],
+            grad_output[rows],
+            cp_params,
+            scale=float(CP),
+            capture_d=True,
+            recompute=True,
+        )
 
     failures = _compare(cp_run, cp1_run, rows, cp4, "D full recompute (padded 8K)", noise)
+    if overlap_with_backward_owners:
+        # Only the no-grad forward can defer the latent gather. The replay must route dKV to contiguous owners.
+        owner_gathers = sum(
+            call.kwargs.get("backward_owners") is not None for call in gather.call_args_list
+        )
+        if (deferred.call_count, owner_gathers) != (1, 1):
+            failures.append(
+                f"expected one deferred gather and one contiguous-owner gather, got {deferred.call_count} and {owner_gathers}"
+            )
     # The plain hook in the no-grad forward, then the loss hook in the replay.
     failures += _hook_failures(
         hooks, ["run_fused_qk_topk", "run_fused_qk_topk_with_loss"], cp_params
     )
-    if counts != {"packed_thd_general": 2, "packed_single_segments": 0}:
-        failures.append(f"scoring executors {counts}, expected PACKED_THD_GENERAL once per pass")
+    expected_scans = 1 if reuse_topk else 2
+    if counts != {"packed_thd_general": expected_scans, "packed_single_segments": 0}:
+        failures.append(f"scoring executors {counts}, expected {expected_scans} packed dense scans")
+    if len(hooks) == 2:
+        recorded = hooks[0][1].get("return_selected_scores", False)
+        reused = hooks[1][1].get("cached_topk") is not None
+        if (recorded, reused) != (reuse_topk, reuse_topk):
+            failures.append(
+                f"top-k cache record={recorded}, reuse={reused}, expected both {reuse_topk}"
+            )
     if cp_run.plan != INDEXER_SCORING_PACKED_THD_GENERAL:
         failures.append(f"requested scoring plan {cp_run.plan}")
     if cp_params.cp_partition_mode != "contiguous":
@@ -952,6 +1045,8 @@ def test_d_layer_cp4_full_recompute(cp4, monkeypatch):
             failures.append(
                 f"{mismatched_rows} rows select different keys in the no-grad forward and the replay"
             )
+        if reuse_topk and not torch.equal(forward_topk, replay_topk):
+            failures.append("checkpoint replay changed the order of the saved attention slots")
         forward_output, replay_output = (output.float() for output in cp_run.passes)
         replay_cosine, replay_rel_err = _cosine(replay_output, forward_output), _rel_err(
             replay_output, forward_output
@@ -1029,6 +1124,195 @@ def test_d_layer_cp4_packed_scoring_speedup(cp4, monkeypatch):
     _assert_all_ranks(failures, "D layer CP4 scoring speedup")
 
 
+_BIT_VIEWS = {torch.bfloat16: torch.int16, torch.float16: torch.int16, torch.float32: torch.int32}
+
+
+def _bits(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.detach().contiguous().view(_BIT_VIEWS[tensor.dtype])
+
+
+@pytest.mark.parametrize("layout", ["single-document-32k", "padded-multi-document-8k"])
+def test_d_layer_cp4_key_gather_backward(cp4, monkeypatch, layout):
+    """``ernie_cp_key_gather_inverse_grad`` gives ``index_select``'s gradient values, in a real CP = 4 D layer.
+
+    Part 1 turns the flag on and records, in one forward and backward of the layer, the gradient each
+    key gather receives and the gradient of its input, and checks on those real gradients that the
+    inverse-permutation gather equals ``index_add_`` into zeros (``torch.equal``; bits differ only at
+    ``-0.0``) and that the input gradient is the reduce-scatter of that gather bit for bit. Part 2 runs
+    four counterbalanced pairs with independent fused backwards. A single pair of identical runs
+    can substantially underestimate the variability of atomic dKV accumulation. Measure the
+    RMS of all six within-setting differences per setting and check every paired difference
+    against the same three-times-noise gate. Part 2 is one
+    ``cudaProfilerStart``/``Stop`` range with an NVTX range per run
+    (``cpgather/<layout>/<inverse_permutation|index_select>/<repeat>``) for nsys.
+    """
+    import torch.distributed as dist
+
+    from megatron.bridge.models.ernie.modeling_ernie55 import context_parallel
+
+    doc_lens, padded_lens = _D_LAYOUTS[layout]
+    total = sum(padded_lens or doc_lens)
+    cp_module, _ = _twins("dsa_layer", cp4, seed=4242)
+    core = cp_module.core_attention
+    hidden, grad_output = _inputs(cp_module.config.hidden_size, total, seed=43)
+    rows = _rank_rows(total, cp4.rank)
+    original_gather = context_parallel.gather_cp_rows
+    original_backward = context_parallel._PermuteRows.__dict__["backward"].__func__
+    records, backward_rows = [], []
+
+    def store(record: dict, key: str):
+        def hook(grad: torch.Tensor) -> None:
+            record[key] = grad.detach().clone()
+
+        return hook
+
+    def recording_gather(local, *, geometry, cp_group, inverse_grad=False, backward_owners=None):
+        # This test compares the two zigzag gradient paths, with contiguous owners disabled.
+        assert backward_owners is None
+        output = original_gather(
+            local,
+            geometry=geometry,
+            cp_group=cp_group,
+            inverse_grad=inverse_grad,
+            backward_owners=backward_owners,
+        )
+        record = {"geometry": geometry, "group": cp_group, "inverse_grad": inverse_grad}
+        if local.requires_grad and output.requires_grad:
+            local.register_hook(store(record, "input_grad"))
+            output.register_hook(store(record, "output_grad"))
+        records.append(record)
+        return output
+
+    def counting_backward(ctx, grad):
+        backward_rows.append(grad.size(0))
+        return original_backward(ctx, grad)
+
+    # The default config leaves the flag off; the core reads it into this attribute.
+    failures = (
+        [] if core.cp_key_gather_inverse_grad is False else ["the default config turns the flag on"]
+    )
+    monkeypatch.setattr(core, "cp_key_gather_inverse_grad", True)
+    monkeypatch.setattr(context_parallel._PermuteRows, "backward", staticmethod(counting_backward))
+    monkeypatch.setattr(context_parallel, "gather_cp_rows", recording_gather)
+    params = _packed_seq_params(doc_lens, padded_lens=padded_lens, prebuild_group=cp4.cp.cp)
+    _run(cp_module, hidden[rows], grad_output[rows], params, scale=float(CP))
+    monkeypatch.setattr(context_parallel, "gather_cp_rows", original_gather)
+
+    # Part 1: the two gathers on the gradients of the real backward.
+    complete = len(records) == 2 and all(
+        "output_grad" in r and "input_grad" in r and r["inverse_grad"] for r in records
+    )
+    if not complete or backward_rows != [total, total]:
+        failures.append(
+            f"{len(records)} key gathers ({sum('output_grad' in r for r in records)} with gradients, "
+            f"{sum(bool(r['inverse_grad']) for r in records)} with inverse_grad) and inverse-permutation backward "
+            f"calls on {backward_rows} rows; expected 2 and [{total}, {total}]"
+        )
+    every_rank_complete = torch.tensor([int(complete)], device=_device())
+    dist.all_reduce(every_rank_complete, op=dist.ReduceOp.MIN, group=cp4.cp.cp)
+    negative_zeros = []
+    for index, record in enumerate(records if every_rank_complete.item() else []):
+        geometry, grad = record["geometry"], record["output_grad"]
+        inverse_gather = grad.index_select(0, geometry.key_reorder_inverse)
+        index_add = torch.zeros_like(grad).index_add_(0, geometry.key_reorder, grad)
+        negative_zero = (inverse_gather == 0) & torch.signbit(inverse_gather)
+        negative_zeros.append(int(negative_zero.sum()))
+        if not torch.equal(inverse_gather, index_add):
+            mismatched = int((inverse_gather != index_add).sum())
+            failures.append(
+                f"gather {index} ({tuple(grad.shape)}): {mismatched} values differ from index_add_"
+            )
+        elif not torch.equal(_bits(inverse_gather) != _bits(index_add), negative_zero):
+            failures.append(f"gather {index}: bits differ from index_add_ elsewhere than at -0.0")
+        reduced = torch.empty_like(record["input_grad"])
+        dist.reduce_scatter_tensor(reduced, inverse_gather.contiguous(), group=record["group"])
+        if not torch.equal(_bits(reduced), _bits(record["input_grad"])):
+            failures.append(
+                f"gather {index}: the input gradient is not the reduce-scatter of the inverse-permutation gather "
+                f"(relative L2 {_rel_err(record['input_grad'].float(), reduced.float()):.3e}; NCCL reduce-scatter "
+                "is deterministic for identical calls)"
+            )
+
+        # Drive the unmodified index_select autograd path with the exact same real
+        # cotangent. This isolates gather arithmetic from a second cuDNN backward.
+        local = torch.zeros_like(record["input_grad"], requires_grad=True)
+        baseline = original_gather(
+            local, geometry=geometry, cp_group=record["group"], inverse_grad=False
+        )
+        (reference_input_grad,) = torch.autograd.grad(baseline, local, grad)
+        if not torch.equal(reference_input_grad, record["input_grad"]):
+            failures.append(f"gather {index}: different gradients on the same cotangent")
+
+    # Part 2: alternate which arm goes first (AB, BA, BA, AB) in one profiler range.
+    settings = {"inverse_permutation": True, "index_select": False}
+    repeats = 4
+    runs = {name: [] for name in settings}
+    backward_rows.clear()
+    torch.cuda.synchronize()
+    torch.cuda.profiler.start()
+    try:
+        for repeat in range(repeats):
+            order = settings if repeat in (0, 3) else reversed(settings)
+            for name in order:
+                flag = settings[name]
+                monkeypatch.setattr(core, "cp_key_gather_inverse_grad", flag)
+                run_params = _packed_seq_params(
+                    doc_lens, padded_lens=padded_lens, prebuild_group=cp4.cp.cp
+                )
+                torch.cuda.nvtx.range_push(f"cpgather/{layout}/{name}/{repeat}")
+                runs[name].append(
+                    _run(cp_module, hidden[rows], grad_output[rows], run_params, scale=float(CP))
+                )
+                torch.cuda.synchronize()
+                torch.cuda.nvtx.range_pop()
+    finally:
+        torch.cuda.profiler.stop()
+    if backward_rows != [total, total] * repeats:
+        failures.append(f"part 2 ran the inverse-permutation backward on {backward_rows} rows")
+
+    def tensors(run):
+        return {"output": run.output, **run.grads}
+
+    def repeat_noise(samples):
+        # Only identical executions contribute to the noise estimate. A systematic
+        # difference between the two algorithms cannot increase its own tolerance.
+        errors = [_rel_err(x, y) for x, y in itertools.combinations(samples, 2)]
+        return math.hypot(*errors) / math.sqrt(len(errors))
+
+    arms = [[tensors(run) for run in samples] for samples in runs.values()]
+    names = arms[0][0].keys()
+    if any(run.keys() != names for samples in arms for run in samples):
+        failures.append("parameter gradients differ in presence between runs")
+    margins, bitwise = [], 0
+    for name in names:
+        if any(name not in run for samples in arms for run in samples):
+            continue
+        new, old = ([run[name] for run in samples] for samples in arms)
+        if not all(value.isfinite().all() for value in new + old):
+            failures.append(f"{name}: nonfinite result")
+            continue
+        if all(torch.equal(values[0], x) for values in (new, old) for x in values[1:]):
+            bitwise += 1
+            if not torch.equal(new[0], old[0]):
+                failures.append(f"{name}: deterministic, but the gathers differ")
+            continue
+        noise = max(repeat_noise(new), repeat_noise(old))
+        gaps = [_rel_err(x, y) for x, y in zip(new, old, strict=True)]
+        if not math.isfinite(noise) or any(
+            not math.isfinite(gap) or gap > 3.0 * noise for gap in gaps
+        ):
+            failures.append(f"{name}: paired gaps {gaps}, within-setting RMS {noise:.3e}")
+        margins.append(f"{name} gather_gap={max(gaps):.3e} repeat_noise={noise:.3e}")
+    _report(
+        f"D {layout} key gather backward",
+        gathers_checked=len(negative_zeros),
+        negative_zero_gradient_elements=str(negative_zeros),
+        deterministic_tensors=f"{bitwise}/{len(names)}",
+    )
+    _report(f"D {layout} key gather backward margins", margins="; ".join(margins))
+    _assert_all_ranks(failures, f"D layer CP4 key gather backward ({layout})")
+
+
 # ---------------------------------------------------------------------------------------------
 # H layer
 # ---------------------------------------------------------------------------------------------
@@ -1089,3 +1373,171 @@ def test_h_layer_cp4_matches_cp1(cp4, monkeypatch, rope):
         failures.append(f"Triton kernels launched without ernie_fused_ops installed: {launches}")
     _report(f"H 8K ({rope} RoPE)", triton_launches=str(launches))
     _assert_all_ranks(failures, f"H layer CP4 vs CP1 ({rope} RoPE)")
+
+
+@pytest.mark.parametrize("rope", ["eager", "fused"])
+def test_h_layer_cp4_zigzag_matches_contiguous_and_cp1(cp4, monkeypatch, rope):
+    import torch.distributed as dist
+
+    from megatron.bridge.models.ernie.modeling_ernie55 import install_ernie55_fused_ops
+    from megatron.bridge.models.ernie.modeling_ernie55.fused_dispatch import triton_available
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    from tests.unit_tests.bridge.ernie.ernie55_test_utils import isolate_fused_dispatch
+
+    if not hasattr(TransformerConfig, "dsv4_cp_zigzag"):
+        _skip("Megatron-Core without dsv4_cp_zigzag (the H layers' zigzag CP partition)")
+    dispatch = isolate_fused_dispatch(monkeypatch)
+    if rope == "fused" and not triton_available():
+        _skip("the ERNIE 5.5 Triton RoPE needs Triton")
+    total = _H_ZIGZAG_DOCUMENT
+    zigzag = dict(cp_partition_mode="zigzag", dsv4_cp_zigzag=True)
+    zigzag_module, cp1_module = _twins(
+        "csa_qk_layernorm_layer", cp4, seed=4322, compress_ratio=128, config_overrides=zigzag
+    )
+    contiguous_module, _ = _twins("csa_qk_layernorm_layer", cp4, seed=4322, compress_ratio=128)
+    contiguous_module.load_state_dict(zigzag_module.state_dict())
+    failures = []
+    hidden, grad_output = _inputs(zigzag_module.config.hidden_size, total, seed=12)
+    cp1_params = _packed_seq_params([total])
+    cp1_run = _run(cp1_module, hidden, grad_output, cp1_params)
+    noise = _cp1_noise(cp1_run, _run(cp1_module, hidden, grad_output, cp1_params))
+    if rope == "fused":
+        install_ernie55_fused_ops(zigzag_module.config)
+
+    zigzag_rows = _zigzag_rank_rows(total, cp4.rank)
+    zigzag_params = _packed_seq_params([total], prebuild_group=cp4.cp.cp, mode="zigzag")
+    zigzag_run = _run(
+        zigzag_module, hidden[zigzag_rows], grad_output[zigzag_rows], zigzag_params, scale=float(CP)
+    )
+    if zigzag_params.cp_partition_mode != "zigzag":
+        failures.append(f"cp_partition_mode left at {zigzag_params.cp_partition_mode!r}")
+    failures += _compare(zigzag_run, cp1_run, zigzag_rows, cp4, f"H zigzag 8K ({rope} RoPE)", noise)
+    launches = dict(dispatch.FUSED_OP_CALLS)
+    contiguous_rows = _rank_rows(total, cp4.rank)
+    contiguous_params = _packed_seq_params([total], prebuild_group=cp4.cp.cp)
+    contiguous_run = _run(
+        contiguous_module,
+        hidden[contiguous_rows],
+        grad_output[contiguous_rows],
+        contiguous_params,
+        scale=float(CP),
+    )
+    failures += _compare(
+        contiguous_run, cp1_run, contiguous_rows, cp4, f"H contiguous 8K ({rope} RoPE)", noise
+    )
+
+    # Zigzag against contiguous, in global row order on every rank.
+    def global_rows(output, rows):
+        gathered_output = torch.empty(
+            (CP,) + tuple(output.shape), dtype=output.dtype, device=output.device
+        )
+        gathered_rows = torch.empty((CP,) + tuple(rows.shape), dtype=rows.dtype, device=rows.device)
+        dist.all_gather_into_tensor(gathered_output, output.contiguous(), group=cp4.cp.cp)
+        dist.all_gather_into_tensor(gathered_rows, rows.contiguous(), group=cp4.cp.cp)
+        result = torch.empty(
+            (total,) + tuple(output.shape[1:]), dtype=output.dtype, device=output.device
+        )
+        result[gathered_rows.flatten()] = gathered_output.flatten(0, 1)
+        return result
+
+    zigzag_global = global_rows(zigzag_run.output, zigzag_rows)
+    contiguous_global = global_rows(contiguous_run.output, contiguous_rows)
+    rel_err = _rel_err(zigzag_global, contiguous_global)
+    bitwise_rows = (zigzag_global == contiguous_global).flatten(1).all(dim=1).float().mean().item()
+    if (
+        rel_err > _ZIGZAG_FORWARD_MAX_REL_ERR
+        or _cosine(zigzag_global, contiguous_global) < _FORWARD_MIN_COSINE
+    ):
+        failures.append(f"zigzag vs contiguous output relative L2 {rel_err:.3e}")
+    if rope == "fused":
+        forward, inverse = launches.get("thd_cp_local_rope@forward", 0), launches.get(
+            "thd_cp_local_rope@inverse", 0
+        )
+        if forward < 2 or inverse < 1:
+            failures.append(
+                f"Triton RoPE launches {launches} in the zigzag run, expected >= 2 forward and >= 1 inverse"
+            )
+    elif launches:
+        failures.append(f"Triton kernels launched without ernie_fused_ops installed: {launches}")
+    _report(
+        f"H zigzag vs contiguous 8K ({rope} RoPE)",
+        output_rel_err=rel_err,
+        bitwise_equal_row_fraction=bitwise_rows,
+        triton_launches=str(launches),
+    )
+    _assert_all_ranks(failures, f"H layer CP4 zigzag vs contiguous and CP1 ({rope} RoPE)")
+
+
+@pytest.mark.parametrize(("doc_lens", "padded_lens"), [((512,), (512,)), ((113, 381), (120, 392))])
+def test_d_contiguous_backward_owners(cp4, doc_lens, padded_lens):
+    """Compare real BF16 dQ/dKV/dSink with direct contiguous ownership on single and packed rows."""
+    from megatron.bridge.models.ernie.modeling_ernie55 import context_parallel, latent_mqa_core
+    from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
+
+    group = cp4.cp.cp
+    params = _packed_seq_params(
+        doc_lens, padded_lens=padded_lens, prebuild_group=group, mode="zigzag"
+    )
+    config = _config()
+    owners = context_parallel.ContiguousBackwardOwners.for_pack(params, group, config)
+    rows = sum(padded_lens)
+    local_rows = rows // group.size()
+    geometry = context_parallel.zigzag_cp_geometry(
+        params, cp_group=group, local_rows=local_rows, device=_device(), what="test"
+    )
+    contiguous = torch.arange(cp4.rank * local_rows, (cp4.rank + 1) * local_rows, device=_device())
+    zigzag = geometry.query_positions
+    assert torch.equal(owners.to_contiguous(zigzag), contiguous)
+    assert torch.equal(owners.to_zigzag(contiguous), zigzag)
+    rng = torch.Generator(device=_device()).manual_seed(187)
+    q = torch.randn(rows, 64, 576, device=_device(), generator=rng).to(torch.bfloat16)
+    kv = torch.randn(rows, 576, device=_device(), generator=rng).to(torch.bfloat16)
+    grad = torch.randn(rows, 64, 512, device=_device(), generator=rng).to(torch.bfloat16)
+    sink = torch.randn(64, device=_device(), generator=rng)
+    logical = torch.arange(rows, device=_device())
+    start = torch.empty_like(logical)
+    valid = torch.zeros(rows, device=_device(), dtype=torch.bool)
+    for begin, logical_length, padded in zip(
+        itertools.accumulate((0, *padded_lens)), doc_lens, padded_lens
+    ):
+        start[begin : begin + padded] = begin
+        valid[begin : begin + logical_length] = True
+    grad[~valid] = 0
+    ids = logical[:, None] - torch.arange(64, device=_device())
+    ids = torch.where((ids >= start[:, None]) & valid[ids.clamp_min(0)], ids, -1).int()
+
+    def vjp(pos, physical_owners):
+        query = q[pos].detach().requires_grad_(True)
+        key = kv[pos].detach().requires_grad_(True)
+        head_sink = sink.detach().requires_grad_(True)
+        global_key = (
+            gather_from_sequence_parallel_region(key, group=group)
+            if physical_owners is None
+            else context_parallel.gather_cp_rows(
+                key, geometry=geometry, cp_group=group, backward_owners=physical_owners
+            )
+        )
+        assert torch.equal(global_key, kv)
+        topk_length = torch.full((local_rows,), 64, device=_device(), dtype=torch.int32)
+        out = latent_mqa_core._FlashMLASinkGradFallback.apply(
+            query,
+            global_key,
+            head_sink,
+            ids[pos],
+            topk_length,
+            576**-0.5,
+            512,
+            False,
+            False,
+            physical_owners,
+        )
+        return (out.detach(), *torch.autograd.grad(out, (query, key, head_sink), grad[pos]))
+
+    ref_out, ref_q, ref_k, ref_sink = vjp(contiguous, None)
+    out, dq, dk, dsink = vjp(zigzag, owners)
+    assert torch.equal(owners.to_contiguous(out), ref_out)
+    assert torch.equal(owners.to_contiguous(dq), ref_q)
+    assert torch.equal(dsink, ref_sink)
+    # cuDNN accumulates the local key gradient with FP32 atomics before emitting its BF16 partial.
+    root_key = owners.to_contiguous(dk).float()
+    assert (root_key - ref_k.float()).norm() / ref_k.float().norm() < 5e-4

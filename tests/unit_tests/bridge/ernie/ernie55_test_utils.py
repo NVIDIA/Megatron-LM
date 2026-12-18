@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,6 +14,8 @@
 # limitations under the License.
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/cce825743d2c6f0ae46ea9cf3dce1811d90e4d6d/tests/unit_tests/models/ernie/ernie55_test_utils.py
+# Source license: Apache-2.0.
+# Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/tests/unit_tests/models/ernie/ernie55_test_utils.py
 # Source license: Apache-2.0.
 
 """Helpers shared by the ERNIE 5.5 CPU unit tests."""
@@ -33,13 +36,20 @@ _REAL_CURRENT_DEVICE = torch.cuda.current_device
 # Test modules written for a single process: they build ERNIE 5.5 layers on CPU in a single-process gloo world, or
 # check the files that an HF checkpoint save writes.
 SINGLE_PROCESS_MODULES = (
+    "test_ernie55_batched_muon.py",
     "test_ernie55_builder.py",
+    "test_ernie55_cuda_graph.py",
+    "test_ernie55_d_cuda_graph.py",
+    "test_ernie55_expert_load.py",
+    "test_ernie55_force_balance.py",
+    "test_ernie55_fused_situ_prob.py",
     "test_ernie55_hca.py",
     "test_ernie55_latent_mqa.py",
     "test_ernie55_mappings.py",
     "test_ernie55_mhc_mtp.py",
     "test_ernie55_moe.py",
     "test_ernie55_multimax.py",
+    "test_ernie55_step.py",
 )
 # Set by test_ernie55_single_process.py for the single-process pytest it runs those modules in.
 SINGLE_PROCESS_ENV = "ERNIE55_SINGLE_PROCESS"
@@ -137,6 +147,20 @@ def fp8_reference(
 
 # Callers that must see the real device: torch itself and the Triton runtime it drives.
 _DEVICE_AWARE_PACKAGES = ("torch", "triton")
+
+
+class CPURotaryTorch:
+    """Adapt the RoPE cache's explicit CUDA device constructor to this CPU fixture."""
+
+    def __getattr__(self, name):
+        return getattr(torch, name)
+
+    @staticmethod
+    def device(*args, **kwargs):
+        # The fixture returns "cpu" for direct allocations as well as the current-device index.
+        if args == ("cuda", "cpu") and not kwargs:
+            return torch.device("cpu")
+        return torch.device(*args, **kwargs)
 
 
 def cpu_current_device() -> int | str:
@@ -252,6 +276,58 @@ def mtp_tracked_losses() -> torch.Tensor | None:
     return tracker.get("loss_sums", tracker.get("loss_values"))
 
 
+# Rows of the routed SiTU-GLU x probability (fused_situ_prob) whose products are fp32 subnormals: they tell PyTorch's
+# IEEE multiply from libdevice's flush-to-zero mul_rn. (gate, up, probability, output gradient; None = a spread of
+# O(1) values.) a = round(situ(gate, up)) at beta 4 (beta 1 in brackets), with any linear beta:
+SITU_PROB_SUBNORMAL_ROWS: tuple[tuple[float, float, float, float | None], ...] = (
+    # a ~ -1.8e-37 (-4.5e-38), normal; a * p ~ -9e-39 (-2e-39), subnormal: the forward product.
+    (-86.0, 1.0, 0.05, None),
+    # a ~ -1.1e-38 (-2.7e-39), a bf16 subnormal; a * p ~ -2.7e-38 (-6.7e-39): a subnormal factor.
+    (-86.0, 0.06, 2.5, None),
+    # dy * p = 2^-126 - 2^-135, subnormal, whose bf16 rounding is the normal 2^-126: the activation gradient. It
+    # reaches the input gradient at beta 4.
+    (2.0, 4.0, (1 - 2**-9) * 2**-6, 2.0**-120),
+    # The same activation gradient, negative, at a gate and up whose input gradient stays normal at every beta and
+    # linear beta.
+    (0.25, 8.0, (1 - 2**-9) * 2**-6, -(2.0**-120)),
+)
+
+
+def situ_prob_subnormal_rows(
+    width: int, *, dtype: torch.dtype = torch.bfloat16, device: str | torch.device = "cpu"
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The rows of :data:`SITU_PROB_SUBNORMAL_ROWS` as inputs of the routed activation.
+
+    Args:
+        width: Columns of the activation (half the fc1 output).
+        dtype: Dtype of the fc1 output and the output gradient.
+        device: Device of the tensors.
+
+    Returns:
+        ``x`` ``[rows, 2 * width]`` (gate half, then up half), fp32 ``probs`` ``[rows, 1]`` and the output gradient
+        ``[rows, width]``. Rows without a gradient value get ``linspace(-0.5, 2, width)``: small values give subnormal
+        probability-gradient products, and the asymmetric spread keeps their sum from cancelling.
+    """
+    gate = (
+        torch.tensor([row[0] for row in SITU_PROB_SUBNORMAL_ROWS]).unsqueeze(-1).expand(-1, width)
+    )
+    up = torch.tensor([row[1] for row in SITU_PROB_SUBNORMAL_ROWS]).unsqueeze(-1).expand(-1, width)
+    probs = torch.tensor([[row[2]] for row in SITU_PROB_SUBNORMAL_ROWS], dtype=torch.float32)
+    spread = torch.linspace(-0.5, 2.0, width)
+    out_grad = torch.stack(
+        [
+            spread if row[3] is None else torch.full((width,), row[3])
+            for row in SITU_PROB_SUBNORMAL_ROWS
+        ]
+    )
+    x = torch.cat([gate, up], dim=-1)
+    return (
+        x.to(device=device, dtype=dtype),
+        probs.to(device),
+        out_grad.to(device=device, dtype=dtype),
+    )
+
+
 class CallRecorder:
     """Stand-in for a kernel entry point: records every call and returns ``result(*args, **kwargs)``."""
 
@@ -294,3 +370,133 @@ def isolate_fused_dispatch(monkeypatch) -> types.ModuleType:
     monkeypatch.setattr(fused_dispatch, "_STATE", fused_dispatch._DispatchState())
     monkeypatch.setattr(fused_dispatch, "FUSED_OP_CALLS", collections.Counter())
     return fused_dispatch
+
+
+def record_batched_vha_mixes(monkeypatch) -> list[tuple[int, ...]]:
+    """Record every call of the batched VHA head mix; returns the list of the mixed rows' ``[tokens, H, D]`` shapes.
+
+    ``ernie_vha_batched_mix`` reaches ``ops._TokenBatchedHeadMix`` only through ``vha_postmix(..., batched_mix=True)``,
+    so a D or H core that took the flag from its config records one call per forward, and none with the flag off;
+    the outputs alone cannot tell, since ``torch.matmul`` computes the same mix. The recorder wraps the Function's
+    ``apply`` in Python, so it also sees the forwards run while a CUDA graph is captured (not its replays).
+
+    Args:
+        monkeypatch: The test's ``monkeypatch`` fixture, which restores ``apply`` afterwards.
+
+    Returns:
+        The list the recorder appends to; clear it to count a later phase on its own.
+    """
+    from megatron.bridge.models.ernie.modeling_ernie55 import ops
+
+    calls: list[tuple[int, ...]] = []
+    apply = ops._TokenBatchedHeadMix.apply
+
+    def recording_apply(mix, rows):
+        calls.append(tuple(rows.shape))
+        return apply(mix, rows)
+
+    monkeypatch.setattr(ops._TokenBatchedHeadMix, "apply", recording_apply)
+    return calls
+
+
+def assert_lazy_triton_import(module_path: str) -> None:
+    """Isolate the kernel module's Triton imports from PyTorch's own import-time probes."""
+    import subprocess
+    import sys
+    import textwrap
+
+    code = textwrap.dedent("""
+        import importlib.abc
+        import importlib.util
+        import sys
+
+        # Torch may probe or import Triton during its own initialization. Test the ERNIE
+        # module's lazy dependency separately from Torch's optional-dependency handling.
+        import torch
+
+        for name in tuple(sys.modules):
+            if name == "triton" or name.startswith("triton."):
+                del sys.modules[name]
+
+
+        class BlockTriton(importlib.abc.MetaPathFinder):
+            def find_spec(self, name, path=None, target=None):
+                if name == "triton" or name.startswith("triton."):
+                    raise ImportError(f"{name} is blocked")
+                return None
+
+
+        sys.meta_path.insert(0, BlockTriton())
+        spec = importlib.util.spec_from_file_location("ernie55_kernel_without_triton", sys.argv[1])
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        loaded = sorted(name for name in sys.modules if name == "triton" or name.startswith("triton."))
+        assert not loaded, loaded
+        assert module.triton is None and not module._KERNELS_LOADED
+        try:
+            module._load_kernels()
+        except ImportError:
+            pass
+        else:
+            raise AssertionError("defining the kernels must import Triton")
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", code, module_path], capture_output=True, text=True, timeout=600
+    )
+    assert result.returncode == 0, result.stderr[-4000:]
+
+
+def compare_mhc_gate_samples(
+    candidate, reference, *, run_candidate, run_reference, cp_group, label, report
+):
+    """Measure local mHC scalar means and the actual CP sum of each paired backward.
+
+    The sparse backward uses atomic reductions on Hopper. A nearly cancelled
+    one-element gradient can cross the relative gate even for two eager runs.
+    Use a fixed, balanced sample count on both paths. Other gradients, outputs
+    and the deterministic MTP comparisons keep their original one-shot checks.
+    """
+    names = (
+        "hyper_connection.alpha_pre",
+        "hyper_connection.alpha_post",
+        "hyper_connection.alpha_res",
+    )
+
+    def gates(tensors):
+        return torch.stack([tensors[name].detach().reshape(()) for name in names])
+
+    pairs = [torch.stack((gates(candidate), gates(reference)))]
+    for index in range(1, 8):
+        if index % 2:
+            y = gates(run_reference())
+            x = gates(run_candidate())
+        else:
+            x = gates(run_candidate())
+            y = gates(run_reference())
+        pairs.append(torch.stack((x, y)))
+
+    samples = torch.stack(pairs)
+    summed = samples.clone()
+    torch.distributed.all_reduce(summed, group=cp_group)
+    failures = []
+    for column, name in enumerate(names):
+        x, y = samples[:, :, column].double().unbind(1)
+        gx, gy = summed[:, :, column].double().unbind(1)
+        report(
+            f"{label} {name}",
+            samples=x.tolist(),
+            eager=y.tolist(),
+            local_delta=(x.mean() - y.mean()).abs().item(),
+            cp_delta=(gx - gy).abs().max().item(),
+        )
+        if (
+            not torch.isfinite(samples[:, :, column]).all()
+            or not torch.isfinite(summed[:, :, column]).all()
+        ):
+            failures.append(f"{name} has a nonfinite mHC gate gradient")
+        # Every CP-reduced sample must agree. A bad replay cannot be hidden by averaging.
+        if ((gx - gy).abs() > 1e-2 * gy.abs()).any():
+            failures.append(f"{name} CP sums differ: {gx.tolist()} vs {gy.tolist()}")
+        if (x.mean() - y.mean()).abs() > 1e-2 * y.mean().abs():
+            failures.append(f"{name} local means differ: {x.mean().item()} vs {y.mean().item()}")
+    return failures, names

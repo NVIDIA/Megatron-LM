@@ -18,6 +18,7 @@ include = [
 ]
 
 [tool.setuptools.package-data]
+"megatron.bridge.models.ernie" = ["ernie55_chat_template.jinja", "modeling_ernie55/*.cu"]
 "megatron.core.allocator" = ["csrc/*.cpp"]
 
 [tool.setuptools.dynamic]

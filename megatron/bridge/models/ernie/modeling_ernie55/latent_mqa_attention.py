@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,6 +14,8 @@
 # limitations under the License.
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/cce825743d2c6f0ae46ea9cf3dce1811d90e4d6d/src/megatron/bridge/models/ernie/modeling_ernie55/latent_mqa_attention.py
+# Source license: Apache-2.0.
+# Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/src/megatron/bridge/models/ernie/modeling_ernie55/latent_mqa_attention.py
 # Source license: Apache-2.0.
 
 """ERNIE 5.5 D-layer self attention: Megatron-Core ``AbsorbedMLASelfAttention`` on a D-layer config.
@@ -31,7 +34,11 @@ The D layer reuses AbsorbedMLA's forward unchanged (projections, K absorption, R
 * runs context parallelism (CP > 1) in the zigzag partition inside a contiguous stack: the
   forward converts its input rows to zigzag with Megatron-Core dev's module-local converter, runs
   AbsorbedMLA's forward unchanged and converts the output back (see :meth:`forward` and
-  :mod:`~megatron.bridge.models.ernie.modeling_ernie55.context_parallel`).
+  :mod:`~megatron.bridge.models.ernie.modeling_ernie55.context_parallel`); in a zigzag stack (a D-only stack, or
+  H layers with Megatron-Core's ``dsv4_cp_zigzag``) it converts nothing, and
+* runs eagerly unless its CUDA graphs are switched on (``ernie_graph_d_layers``, ``ernie_graph_mtp_layers``): then
+  its graph wrapper captures it with the host plan of one fixed composition
+  (:mod:`~megatron.bridge.models.ernie.modeling_ernie55.cuda_graph`); any other capture makes the forward raise.
 
 Because the rewrite lives in the attention module, it also reaches the nested MTP stack,
 which reuses the decoder's ``dsa_layer`` spec.
@@ -43,7 +50,11 @@ import copy
 
 import torch
 
-from megatron.bridge.models.ernie.modeling_ernie55 import context_parallel
+from megatron.bridge.models.ernie.modeling_ernie55 import context_parallel, ops
+from megatron.bridge.models.ernie.modeling_ernie55.cuda_graph import (
+    check_ernie55_d_layer_capture,
+    validate_ernie55_cuda_graph_config,
+)
 from megatron.bridge.models.ernie.modeling_ernie55.latent_mqa_core import (
     Ernie55LatentMQACoreAttention,
     indexer_loss_layer_number,
@@ -149,8 +160,14 @@ def validate_ernie55_config(config: TransformerConfig) -> None:
       prebuilt partition routes (checked in :meth:`Ernie55LatentMQASelfAttention.forward`).
     * BF16 only: ``bf16=True``, no FP16 (Megatron-Core's DSA indexer rotation needs bf16
       activations), no FP8/FP4, no ``quant_recipe`` and no Kitchen quantization.
-    * No CUDA graphs, no delayed weight-gradient computation, and no selective recompute of
-      ``core_attn`` or ``mla_up_proj`` (full recompute is fine).
+    * CUDA graphs only in the ERNIE 5.5 envelope
+      (:func:`~megatron.bridge.models.ernie.modeling_ernie55.cuda_graph.validate_ernie55_cuda_graph_config`:
+      Transformer Engine graphs of the H attention layers, and of the D layers with ``ernie_graph_d_layers`` and
+      ``ernie_graph_mtp_layers``). Without their switch, D layers run eagerly: their CP conversion plans its routes
+      on the host, and :meth:`Ernie55LatentMQASelfAttention.forward` raises inside a CUDA graph capture; with it,
+      only their graph wrapper's captures, which pin the host plan, are accepted.
+    * No delayed weight-gradient computation, and no selective recompute of ``core_attn`` or
+      ``mla_up_proj`` (full recompute is fine).
     * Per-token top-k every layer and the ERNIE indexer settings.
     * ``dsa_kernel_backend`` ``"cudnn"`` (with a fused ``attention_backend``; an unfused
       backend would silently run the PyTorch reference) or ``"none"``.
@@ -189,11 +206,7 @@ def validate_ernie55_config(config: TransformerConfig) -> None:
         config.quant_recipe is None and not config.use_kitchen and not config.use_kitchen_attention,
         "quant_recipe and Kitchen quantization are not supported.",
     )
-    require(
-        getattr(config, "cuda_graph_impl", "none") in (None, "none")
-        and not getattr(config, "enable_cuda_graph", False),
-        "CUDA graphs are not supported.",
-    )
+    validate_ernie55_cuda_graph_config(config, layer="D")
     require(not config.delay_wgrad_compute, "delay_wgrad_compute is not supported.")
     if config.recompute_granularity == "selective":
         modules = (
@@ -383,16 +396,31 @@ class Ernie55LatentMQASelfAttention(AbsorbedMLASelfAttention):
            partition again.
 
         The conversions are differentiable all-to-alls; their backward runs the reverse exchange.
-        A zigzag stack (``cp_partition_mode="zigzag"``, a D-only ``"dsa"`` stack) needs no conversion.
+        A zigzag stack (``cp_partition_mode="zigzag"``: a D-only ``"dsa"`` stack, or a DSv4 hybrid stack whose H layers
+        run Megatron-Core's opt-in ``dsv4_cp_zigzag``) needs no conversion: the converter returns its input.
+
+        With CUDA graphs configured (``cuda_graph_impl`` other than ``"none"``), the forward first checks whether
+        the current stream is capturing a graph, and raises unless the capture is the D layer's graph wrapper's
+        (its switch on and the host plan on ``packed_seq_params``,
+        :func:`~megatron.bridge.models.ernie.modeling_ernie55.cuda_graph.check_ernie55_d_layer_capture`): any
+        other captured D layer would replay the host routes and split sizes of the capture micro-batch.
 
         Returns:
             ``(output, bias)`` like AbsorbedMLA; ``output`` is in the stack partition.
 
         Raises:
             NotImplementedError: For SBHD input at CP > 1.
-            RuntimeError: At CP > 1 without Megatron-Core's CP partition converter.
+            RuntimeError: At CP > 1 without Megatron-Core's CP partition converter, or inside a CUDA graph capture
+                that is not the D layer's graph wrapper's.
             ValueError: If the micro-batch's packed metadata violates the CP requirements.
         """
+        if (
+            getattr(self.config, "cuda_graph_impl", "none") not in (None, "none")
+            and ops.stream_is_capturing()
+        ):
+            check_ernie55_d_layer_capture(
+                self.config, packed_seq_params, is_mtp_layer=bool(self.is_mtp_layer)
+            )
         forward_kwargs = dict(
             key_value_states=key_value_states,
             inference_context=inference_context,

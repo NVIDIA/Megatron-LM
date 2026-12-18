@@ -60,6 +60,14 @@ def _module_value(name: str):
     return CudaGraphScope[name]
 
 
+def cuda_graph_module_names(config: Any) -> list[str]:
+    """Return the distinct per-layer scopes from the current or legacy graph config."""
+    modules = _member_name_list(getattr(config, "cuda_graph_modules", None))
+    scopes = _member_name_list(getattr(config, "cuda_graph_scope", None))
+    full = {"full", "full_iteration", "full_iteration_inference"}
+    return [name for name in dict.fromkeys(modules + scopes) if name not in full]
+
+
 def set_cuda_graph_modules(config: Any, modules: Any) -> None:
     """Set per-layer CUDA graph modules using the current MCore API when available."""
 
