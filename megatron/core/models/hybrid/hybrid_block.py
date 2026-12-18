@@ -856,7 +856,7 @@ class HybridStack(MegatronModule, LayerInterface):
             else ()
         )
 
-        # Rebuild the bundle from named arguments until HybridStack.forward can attach
+        # Rebuild AuxInputs from named arguments until HybridStack.forward can attach
         # its local CP and recompute state directly to the incoming AuxInputs.
         inputs = AuxInputs(
             attention_mask=attention_mask,

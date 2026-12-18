@@ -855,7 +855,8 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
         if mtp_in_postprocess and not (in_inference_mode or is_spec_decode):
             # Transitional glue for GPTModel's flat decoder inputs. HybridModel already
             # has a bundle to pass to MTP, but GPTModel must build one here.
-            # MTP predicts from shifted tokens without the decoder's KV cache.
+            # MTP predicts from shifted tokens without the decoder's KV cache,
+            # so we can omit the decoder's inference parameters.
             layer_inputs = AuxInputs(
                 attention_mask=attention_mask,
                 rotary=RotaryInputs(pos_emb=rotary_pos_emb, cos=rotary_pos_cos, sin=rotary_pos_sin),

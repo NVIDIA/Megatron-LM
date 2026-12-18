@@ -783,7 +783,12 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer, LayerInterface):
         return hidden_states, probs, residual
 
     def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
-        """Preserve the full list of intermediates needed to replay a partial MoE graph."""
+        """Run MoE with the routing inputs from AuxInputs.
+
+        For a full forward, return the output tensor and put any deferred bias in
+        LayerAuxOutputs. Partial CUDA graph capture stops before the layer finishes,
+        so return the intermediate tensors in replay order and leave the bias unset.
+        """
         result = self(
             hidden_states,
             padding_mask=aux_inputs.padding_mask,

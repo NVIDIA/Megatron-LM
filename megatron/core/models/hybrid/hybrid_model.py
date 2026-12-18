@@ -1062,8 +1062,8 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 if self.hybrid_layer_config_list is not None and self._mtp_uses_mla
                 else rotary_pos_emb
             )
-            # Routing IDs and per-layout masks belong to the decoder. MTP advances
-            # the conditioning tokens and their padding mask at each depth.
+            # MTP shifts its inputs and padding mask at each depth, so the decoder's
+            # routing IDs and per-layout padding masks would be misaligned.
             layer_inputs = replace(
                 decoder_aux_inputs,
                 input_ids=None,
