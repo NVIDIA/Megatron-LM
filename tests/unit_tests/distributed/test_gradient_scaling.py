@@ -116,3 +116,32 @@ def test_scale_gradients_on_padded_default_layout(grad_reduce_in_fp32):
         assert torch.count_nonzero(buffer.grad_data[~in_a_view]) == 0
     finally:
         Utils.destroy_model_parallel()
+
+
+def test_mixed_dtype_all_reduce_without_bucketing():
+    """Each gradient dtype receives the exact DP sum even when DDP forces bucket grouping."""
+    Utils.initialize_model_parallel()
+    try:
+        module = torch.nn.Module()
+        module.weight = torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16, device="cuda"))
+        module.bias = torch.nn.Parameter(torch.zeros(4, dtype=torch.float32, device="cuda"))
+        model = DistributedDataParallel(
+            TransformerConfig(num_attention_heads=1, num_layers=1, calculate_per_token_loss=True),
+            DistributedDataParallelConfig(grad_reduce_in_fp32=False),
+            module,
+            disable_bucketing=True,
+        )
+        rank = model.dp_cp_group.rank()
+        size = model.dp_cp_group.size()
+        offsets = torch.arange(4, device="cuda")
+        expected = size * offsets + size * (size + 1) // 2
+        for _ in range(2):
+            model.zero_grad_buffer()
+            local = offsets + rank + 1
+            module.weight.main_grad.copy_(local)
+            module.bias.main_grad.copy_(-local)
+            model.finish_grad_sync()
+            torch.testing.assert_close(module.weight.main_grad, expected.bfloat16(), rtol=0, atol=0)
+            torch.testing.assert_close(module.bias.main_grad, -expected.float(), rtol=0, atol=0)
+    finally:
+        Utils.destroy_model_parallel()
