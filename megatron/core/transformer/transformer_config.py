@@ -1830,9 +1830,11 @@ class TransformerConfig(ModelParallelConfig):
     mlp_chunks_for_prefill: int = 1
     """The number of chunks along the sequence dimension to use for MLP computation
     during prefill, including no-grad evaluation without an inference context for dense and
-    dropless MoE layers. Without a context, empty dense inputs and MoE layers with expert
-    capacity, expert-rank capacity, virtual-expert load balancing or quantile balancing
-    keep a single MLP call."""
+    dropless MoE layers. Empty dense inputs without a context keep a single MLP call.
+    Prefill chunking is disabled for MoE with expert capacity, expert-rank capacity,
+    virtual-expert or quantile balancing, fused grouped shared experts, or NCCL EP.
+    Context-backed MoE also keeps one call when expert parallelism is greater than one,
+    since eager EP ranks can disagree on prefill versus decode."""
     mlp_chunks_for_training: int = 1
     """The number of chunks along the sequence dimension to use for MLP computation
     during training."""

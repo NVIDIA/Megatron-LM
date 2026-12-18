@@ -1550,18 +1550,27 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                     and not torch.is_grad_enabled()
                     # Dense layers cap the chunk count at the local sequence length.
                     and (self.is_moe_layer or pre_mlp_layernorm_output.size(0) > 0)
-                    # Per-chunk capacity would change which real tokens the router drops.
-                    and (
-                        not self.is_moe_layer
-                        or (
-                            self.config.moe_expert_capacity_factor is None
-                            and self.config.moe_expert_rank_capacity_factor is None
-                            # MoonEP binds its runtime to the whole-call token count.
-                            and not self.config.moe_virtual_expert_load_balance
-                            # Quantile routing cannot mask padding on short ranks.
-                            # Choose one call on every EP rank regardless of local length.
-                            and self.config.moe_router_load_balancing_type != "quantile_balancing"
-                        )
+                )
+            )
+            and (
+                not self.is_moe_layer
+                or (
+                    # Eager EP ranks can disagree on prefill versus decode. Keep both
+                    # on one dispatch rather than selecting a rank-local chunk count.
+                    (inference_context is None or self.config.expert_model_parallel_size == 1)
+                    # Per-chunk capacity changes which real tokens the router drops.
+                    and self.config.moe_expert_capacity_factor is None
+                    and self.config.moe_expert_rank_capacity_factor is None
+                    # MoonEP binds its runtime to the whole-call token count.
+                    and not self.config.moe_virtual_expert_load_balance
+                    # Quantile routing cannot mask padding on short ranks.
+                    and self.config.moe_router_load_balancing_type != "quantile_balancing"
+                    # Fused shared experts require TP-prepared token counts aligned to 256.
+                    and not self.config.use_grouped_gemm_for_shared_expert
+                    # NCCL EP sizes persistent buffers from its first dispatch.
+                    and not (
+                        self.config.moe_token_dispatcher_type == "flex"
+                        and self.config.moe_flex_dispatcher_backend == "ncclep"
                     )
                 )
             )
