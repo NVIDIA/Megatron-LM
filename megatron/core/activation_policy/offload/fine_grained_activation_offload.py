@@ -4,6 +4,8 @@ import logging
 import math
 from collections import defaultdict, deque
 from contextlib import nullcontext
+from contextvars import ContextVar
+from functools import wraps
 from typing import Any, Dict, Optional, Tuple
 
 import torch
@@ -1625,11 +1627,28 @@ def fine_grained_offloading_group_start(tensor, name=None):
     return FineGrainedOffloadingGroupStartFunction.apply(tensor, cur_forward_chunk, name)
 
 
+_OFFLOAD_SUSPENDED = ContextVar("fine_grained_offload_suspended", default=False)
+
+
+def without_activation_offloading(forward):
+    """Suppress offload groups only while this checkpointed function executes."""
+
+    @wraps(forward)
+    def wrapped(*args, **kwargs):
+        token = _OFFLOAD_SUSPENDED.set(True)
+        try:
+            return forward(*args, **kwargs)
+        finally:
+            _OFFLOAD_SUSPENDED.reset(token)
+
+    return wrapped
+
+
 class FineGrainedActivationOffloadingInterface:
     """Interface for fine-grained activation offloading."""
 
     def __init__(self, offload: bool, tensor: torch.Tensor, name: str):
-        self.offload = offload
+        self.offload = offload and not _OFFLOAD_SUSPENDED.get()
         self.tensor = tensor
         self.name = name
 

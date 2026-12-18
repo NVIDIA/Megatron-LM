@@ -3957,11 +3957,12 @@ class TransformerConfig(ModelParallelConfig):
                         "The TE MoE backend requires offload_modules=['fused_moe_op'] "
                         f"for expert activations instead of {sorted(expert_offload_modules)}."
                     )
-                if self.recompute_granularity == "full" and "fused_moe_op" in self.offload_modules:
-                    # Replaying the checkpoint can register the offload group against a
-                    # different microbatch's forward chunk in a pipeline.
+                if self.recompute_granularity == "full" and self.recompute_method == "uniform":
+                    # Checkpointed layers skip offloading both during forward and replay.
+                    # Only block recompute can leave layers available for offloading.
                     raise ValueError(
-                        "Full recompute cannot be combined with fused_moe_op offloading."
+                        "Uniform full recompute leaves no layers for fine-grained activation "
+                        "offloading. Use block recompute or disable offloading."
                     )
             if "attn_proj" in self.offload_modules and "core_attn" not in self.offload_modules:
                 raise ValueError(
