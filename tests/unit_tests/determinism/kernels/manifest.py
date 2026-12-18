@@ -322,7 +322,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/fusions/fused_bias_geglu.py",
             "megatron/core/fusions/fused_bias_swiglu.py",
         ),
-        tests=(K + "test_fused_activations.py",),
+        tests=(
+            K + "test_fused_activations.py",
+            "tests/unit_tests/distributed/test_dense_owner_reduce_coalescing.py",
+        ),
         kind="torch.compile",
         notes="Replays the FP32 main_grad reduction and write under side-stream contention. "
         "Dropout replays restore the CUDA RNG state.",
@@ -530,6 +533,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/fusions/fused_bias_grad.py",
         ),
         tests=(
+            "tests/unit_tests/distributed/test_dense_owner_reduce_coalescing.py",
             K + "test_tensor_parallel_kernels.py",
             "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
         ),
@@ -994,9 +998,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="ddp_grad_buffer_reductions",
         sources=(
             "megatron/core/distributed/param_and_grad_buffer.py",
+            "megatron/core/distributed/dense_owner_grad.py",
             "megatron/core/distributed/param_gather.py",
         ),
         tests=(
+            "tests/unit_tests/distributed/test_dense_owner_reduce_coalescing.py",
             C + "test_gpt_model.py",
             "tests/unit_tests/distributed/test_param_storage_copyback.py",
             "tests/unit_tests/distributed/test_gradient_scaling.py",

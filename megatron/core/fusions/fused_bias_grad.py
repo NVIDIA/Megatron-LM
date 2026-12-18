@@ -32,11 +32,20 @@ def accumulate_bias_grad(grad_output: Tensor, main_grad: Tensor, overwrite: bool
         main_grad.add_(reduced)
 
 
+def has_transient_bias_grad(bias: Tensor) -> bool:
+    """Whether a wrapper supplies a writable bias gradient only during backward."""
+    return hasattr(bias, "__fsdp_param__") or hasattr(bias, "_dense_owner_grad")
+
+
 def try_accumulate_bias_grad(bias: Tensor, grad_output: Tensor, main_grad: Tensor | None) -> bool:
     """Write one bias contribution through the owning wrapper's FP32 buffer."""
     fsdp_bias = hasattr(bias, "__fsdp_param__")
     if fsdp_bias:
         main_grad = bias.get_main_grad()
+    elif hasattr(bias, "_dense_owner_grad"):
+        # Forward sees only metadata. The owner reducer retires the full-size
+        # workspace after each microbatch, so resolve it on every backward.
+        main_grad = bias.main_grad
     if main_grad is None or main_grad.dtype != torch.float32:
         return False
 
@@ -93,7 +102,7 @@ def bias_with_main_grad(
         return bias
 
     main_grad = None
-    if not hasattr(bias, "__fsdp_param__"):
+    if not has_transient_bias_grad(bias):
         main_grad = getattr(bias, "main_grad", None)
         if main_grad is None or main_grad.dtype != torch.float32:
             return bias
