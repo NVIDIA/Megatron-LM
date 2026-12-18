@@ -21,6 +21,7 @@ def _make_glu_interleave_config(**overrides):
         num_moe_experts=2,
         moe_router_topk=1,
         moe_router_pre_softmax=True,
+        moe_token_dispatcher_type="alltoall",
         gated_linear_unit=True,
     )
     kwargs.update(overrides)
@@ -515,6 +516,7 @@ def test_shortcut_rejects_incompatible_configurations(overrides, error, message)
             num_attention_heads=4,
             moe_router_topk=1,
             moe_router_pre_softmax=True,
+            moe_token_dispatcher_type="alltoall",
             **overrides,
         )
 
@@ -527,6 +529,7 @@ def test_shortcut_accepts_local_block_cuda_graphs():
         num_moe_experts=2,
         moe_router_topk=1,
         moe_router_pre_softmax=True,
+        moe_token_dispatcher_type="alltoall",
         moe_shortcut_connection=True,
         cuda_graph_impl="local",
         inference_cuda_graph_scope="block",
@@ -543,6 +546,7 @@ def _make_shortcut_memory_config(**overrides):
         num_moe_experts=2,
         moe_router_topk=1,
         moe_router_pre_softmax=True,
+        moe_token_dispatcher_type="alltoall",
         moe_shortcut_connection=True,
         moe_shortcut_post_norm=True,
         recompute_modules=[],
@@ -647,6 +651,7 @@ def test_squared_relu_tanh_clamp_allows_te_op_fuser():
         num_attention_heads=4,
         num_moe_experts=4,
         moe_grouped_gemm=True,
+        moe_token_dispatcher_type="alltoall",
         activation_func=squared_relu,
         use_fused_weighted_squared_relu=True,
         activation_func_tanh_clamp_scale=16.0,
@@ -948,6 +953,7 @@ def test_offload_modules_fused_group_mlp_excludes_unfused_expert_knobs():
         num_attention_heads=2,
         num_moe_experts=2,
         moe_grouped_gemm=True,
+        moe_token_dispatcher_type="alltoall",
         use_transformer_engine_op_fuser=True,
         fine_grained_activation_offloading=True,
     )

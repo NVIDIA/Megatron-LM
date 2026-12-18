@@ -17,6 +17,7 @@ def _build_hash_router(tp_size, vocab_size):
         hidden_size=16,
         num_attention_heads=8,
         num_moe_experts=4,
+        moe_token_dispatcher_type="alltoall",
         moe_router_topk=2,
         moe_router_load_balancing_type='none',
         moe_num_hash_layers=1,
