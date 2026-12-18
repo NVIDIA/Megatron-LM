@@ -31,7 +31,11 @@ class _ModelCollateSpec:
 
 
 # Model-owned registrations are added alongside their recipe/model ports.
-_MODEL_COLLATE_SPECS: dict[str, _ModelCollateSpec] = {}
+_MODEL_COLLATE_SPECS: dict[str, _ModelCollateSpec] = {
+    "Exaone4_5_Processor": _ModelCollateSpec(
+        "megatron.bridge.models.exaone.exaone45.exaone45_collate", "exaone45_collate_fn"
+    )
+}
 
 
 def always_use_model_collate(processor_type: str) -> bool:
