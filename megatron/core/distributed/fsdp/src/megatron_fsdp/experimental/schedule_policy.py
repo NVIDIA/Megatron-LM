@@ -35,12 +35,18 @@ class SchedulePolicy:
             re-entering this module's forward hooks, e.g. a checkpointed submodule.
             Otherwise, backward unshards gather only columnwise planes, and the
             recomputation fails in Transformer Engine.
+        prefetch_non_fused_partial_grads: Whether recorded-order backward lookahead
+            also allocates reduce-scatter inputs for non-fused gradient groups. The
+            default allocates only fused weight-gradient inputs before backward,
+            matching the behavior without prefetch. Enable to prefetch ordinary
+            groups (for example, dense layers and embeddings) one module ahead.
     """
 
     forward_prefetch_size: int | None = None
     backward_prefetch_size: int | None = None
     register_hooks: bool = True
     unshard_all_planes_in_backward: bool = False
+    prefetch_non_fused_partial_grads: bool = False
 
     def __post_init__(self) -> None:
         """Validate non-negative prefetch budgets."""
