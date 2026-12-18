@@ -683,6 +683,8 @@ class MegatronPeftBridge:
                 raise ValueError(
                     f"No HF mapping for adapter base {global_base_prefix}{base_suffix}"
                 )
+            if base_mapping.adapter_export_error:
+                raise ValueError(f"Cannot export LoRA for {global_base_prefix}: {base_mapping.adapter_export_error}")
             if adapter_key is not None:
                 # A canonical adapter can target a dormant projection (Gemma shared K/V).
                 if not self._get_base_hf_param_names_for_adapter(
