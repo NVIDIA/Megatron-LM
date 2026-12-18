@@ -8,6 +8,85 @@ import numpy
 from megatron.core.datasets.helpers_cpp import *
 from megatron.core.datasets.helpers_cpp import build_sample_idx_int32, build_sample_idx_int64
 
+try:
+    from megatron.core.datasets.helpers_cpp import (
+        build_document_idx as _build_document_idx_cpp,
+        build_shuffle_idx_int64 as _build_shuffle_idx_int64_cpp,
+        build_shuffle_idx_uint32 as _build_shuffle_idx_uint32_cpp,
+    )
+except ImportError:
+    _build_document_idx_cpp = None
+    _build_shuffle_idx_uint32_cpp = None
+    _build_shuffle_idx_int64_cpp = None
+
+
+def build_document_idx(
+    documents: numpy.ndarray,
+    num_epochs: int,
+    numpy_random_state: numpy.random.RandomState,
+    separate_final_epoch: bool,
+) -> numpy.ndarray:
+    """Build and shuffle the 1-D int32 document index using C++ MT19937 (bitwise-identical to NumPy)."""
+    if _build_document_idx_cpp is not None:
+        state_name, mt_key, pos, has_gauss, cached_gaussian = numpy_random_state.get_state()
+        if state_name == "MT19937":
+            mt_key_copy = numpy.array(mt_key, dtype=numpy.uint32, copy=True)
+            doc_idx, new_pos = _build_document_idx_cpp(
+                numpy.ascontiguousarray(documents, dtype=numpy.int32),
+                int(num_epochs),
+                bool(separate_final_epoch),
+                mt_key_copy,
+                int(pos),
+            )
+            numpy_random_state.set_state(
+                (state_name, mt_key_copy, int(new_pos), has_gauss, cached_gaussian)
+            )
+            return doc_idx
+
+    docs_i32 = numpy.asarray(documents, dtype=numpy.int32)
+    if not separate_final_epoch or num_epochs == 1:
+        document_index = numpy.tile(docs_i32, num_epochs)
+        numpy_random_state.shuffle(document_index)
+        return document_index
+    doc_idx_first = numpy.tile(docs_i32, num_epochs - 1)
+    numpy_random_state.shuffle(doc_idx_first)
+    doc_idx_last = docs_i32.copy()
+    numpy_random_state.shuffle(doc_idx_last)
+    return numpy.concatenate((doc_idx_first, doc_idx_last))
+
+
+def build_shuffle_idx(
+    num_samples: int,
+    total_size: int,
+    numpy_random_state: numpy.random.RandomState,
+) -> numpy.ndarray:
+    """Build and shuffle the 1-D sample shuffle index using C++ MT19937 (bitwise-identical to NumPy)."""
+    use_int64 = total_size >= (numpy.iinfo(numpy.uint32).max - 1)
+    cpp_fn = _build_shuffle_idx_int64_cpp if use_int64 else _build_shuffle_idx_uint32_cpp
+    if cpp_fn is not None:
+        state_name, mt_key, pos, has_gauss, cached_gaussian = numpy_random_state.get_state()
+        if state_name == "MT19937":
+            mt_key_copy = numpy.array(mt_key, dtype=numpy.uint32, copy=True)
+            shuffle_idx, new_pos = cpp_fn(
+                int(num_samples),
+                int(total_size),
+                mt_key_copy,
+                int(pos),
+            )
+            numpy_random_state.set_state(
+                (state_name, mt_key_copy, int(new_pos), has_gauss, cached_gaussian)
+            )
+            return shuffle_idx
+
+    dtype_ = numpy.int64 if use_int64 else numpy.uint32
+    shuffle_idx_first = numpy.arange(start=0, stop=num_samples, step=1, dtype=dtype_)
+    numpy_random_state.shuffle(shuffle_idx_first)
+    if num_samples == total_size:
+        return shuffle_idx_first
+    shuffle_idx_last = numpy.arange(start=num_samples, stop=total_size, step=1, dtype=dtype_)
+    numpy_random_state.shuffle(shuffle_idx_last)
+    return numpy.concatenate((shuffle_idx_first, shuffle_idx_last))
+
 
 def build_sample_idx(
     sizes: numpy.ndarray,

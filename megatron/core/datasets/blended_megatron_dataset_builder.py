@@ -13,7 +13,7 @@ from megatron.core.datasets.blended_dataset import BlendedDataset
 from megatron.core.datasets.blended_megatron_dataset_config import BlendedMegatronDatasetConfig
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig
 from megatron.core.datasets.megatron_dataset import LowLevelDataset, MegatronDataset
-from megatron.core.datasets.utils import Split, normalize
+from megatron.core.datasets.utils import Split, is_cache_builder_rank, normalize
 from megatron.core.utils import log_single_rank
 
 logger = logging.getLogger(__name__)
@@ -398,9 +398,9 @@ class BlendedMegatronDatasetBuilder(object):
         if torch.distributed.is_initialized() and not (
             isinstance(self.config, GPTDatasetConfig) and self.config.fast_cache_load
         ):
-            rank = torch.distributed.get_rank()
-            # First, build on rank 0
-            if rank == 0:
+            is_builder = is_cache_builder_rank(self.config.node_local_cache)
+            # First, build on cache-builder rank (global rank 0, or local rank 0 when node_local_cache=True)
+            if is_builder:
                 num_workers = num_dataset_builder_threads
                 if num_workers > 1:
                     # since only rank 0 is running, scale up the thread count
@@ -415,7 +415,7 @@ class BlendedMegatronDatasetBuilder(object):
             torch.distributed.barrier()
 
             # Then, build on other ranks; guaranteed to be data_cache hit
-            if rank != 0:
+            if not is_builder:
                 _threading_helper(
                     megatron_datasets,
                     num_dataset_builder_threads,
@@ -538,12 +538,13 @@ class BlendedMegatronDatasetBuilder(object):
                 Iterable instantiation, or None
         """
         if torch.distributed.is_initialized():
-            rank = torch.distributed.get_rank()
+            node_local_cache = any(getattr(a, "node_local_cache", False) for a in args)
+            is_builder = is_cache_builder_rank(node_local_cache)
 
             dataset = None
 
-            # First, build on rank 0
-            if rank == 0 and is_built_on_rank():
+            # First, build on cache-builder rank (global rank 0, or local rank 0 for node_local_cache)
+            if is_builder and is_built_on_rank():
                 try:
                     dataset = cls(*args)
                 except OSError as err:
@@ -559,7 +560,7 @@ class BlendedMegatronDatasetBuilder(object):
                 torch.distributed.barrier()
 
             # After, build on other ranks
-            if rank != 0 and is_built_on_rank():
+            if not is_builder and is_built_on_rank():
                 dataset = cls(*args)
 
             return dataset
