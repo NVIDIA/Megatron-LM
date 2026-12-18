@@ -144,6 +144,8 @@ def qwen35_vl_35b_a3b_pretrain_8gpu_h100_bf16_mock_config() -> PretrainConfigCon
     transformer.sequence_parallel = True
     transformer.expert_model_parallel_size = 4
     transformer.gdn_pre_gated_delta_rule_fusion = True
+    transformer.moe_token_dispatcher_type = "flex"
+    transformer.moe_flex_dispatcher_backend = "ncclep"
     cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
     cfg.optimizer.overlap_param_gather = False
     cfg.scheduler.lr_decay_iters = 300000
@@ -241,6 +243,8 @@ def qwen35_vl_122b_a10b_pretrain_128gpu_h100_bf16_mock_config() -> PretrainConfi
     transformer.sequence_parallel = True
     transformer.expert_model_parallel_size = 8
     transformer.gdn_pre_gated_delta_rule_fusion = True
+    transformer.moe_token_dispatcher_type = "flex"
+    transformer.moe_flex_dispatcher_backend = "ncclep"
     cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
     cfg.optimizer.overlap_param_gather = False
     cfg.scheduler.lr_decay_iters = 300000
@@ -589,7 +593,8 @@ def qwen35_vl_122b_a10b_sft_48gpu_h100_bf16_config() -> PretrainConfigContainer:
     transformer.expert_model_parallel_size = 8
     transformer.sequence_parallel = True
     transformer.gdn_pre_gated_delta_rule_fusion = True
-    transformer.moe_flex_dispatcher_backend = None
+    transformer.moe_token_dispatcher_type = "flex"
+    transformer.moe_flex_dispatcher_backend = "ncclep"
     transformer.moe_flex_dispatcher_num_sms = 16
     transformer.moe_router_fusion = True
     transformer.recompute_granularity = "full"
@@ -644,7 +649,8 @@ def qwen35_vl_397b_a17b_sft_128gpu_h100_bf16_config() -> PretrainConfigContainer
     transformer.expert_model_parallel_size = 32
     transformer.sequence_parallel = True
     transformer.gdn_pre_gated_delta_rule_fusion = True
-    transformer.moe_flex_dispatcher_backend = None
+    transformer.moe_token_dispatcher_type = "flex"
+    transformer.moe_flex_dispatcher_backend = "ncclep"
     transformer.moe_flex_dispatcher_num_sms = 16
     transformer.moe_router_fusion = True
     transformer.recompute_granularity = "full"
