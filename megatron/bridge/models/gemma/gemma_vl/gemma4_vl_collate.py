@@ -103,7 +103,12 @@ def ministral3_collate_fn(
     in_batch_packing_pad_to_multiple_of: int = 1,
     assistant_mask_boundary_config: AssistantMaskBoundaryConfig | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Collate function for Ministral 3 VL model."""
+    """Collate function for Ministral 3 VL model.
+
+    The loss covers only the role-aware assistant mask, which includes each assistant turn's end
+    marker. The final token is not forced in: after truncation or a final user turn it is user
+    text.
+    """
     del visual_keys, min_pixels, max_pixels
 
     skipped_tokens = extract_skipped_token_ids(processor)
@@ -172,8 +177,6 @@ def ministral3_collate_fn(
                 loss_mask = build_assistant_loss_mask(
                     example, input_ids, processor, skipped_tokens, boundary_config=boundary_config
                 ).to(device=input_ids.device, dtype=torch.float32)
-                if loss_mask.numel() > 0:
-                    loss_mask[-1] = 1.0
                 labels = torch.cat([input_ids[1:], input_ids.new_full((1,), IGNORE_INDEX)])
                 if skipped_tokens.numel() > 0:
                     labels = labels.masked_fill(
@@ -284,20 +287,6 @@ def ministral3_collate_fn(
             for example, input_ids in zip(examples, batch["input_ids"])
         ]
     ).to(device=batch["input_ids"].device, dtype=torch.float32)
-    if loss_mask.numel() > 0:
-        attention_mask = batch.get("attention_mask")
-        if isinstance(attention_mask, torch.Tensor) and attention_mask.dim() == 2:
-            last_token_indices = attention_mask.to(dtype=torch.long).sum(dim=1) - 1
-        else:
-            last_token_indices = torch.full(
-                (batch["input_ids"].size(0),),
-                batch["input_ids"].size(1) - 1,
-                dtype=torch.long,
-                device=batch["input_ids"].device,
-            )
-        loss_mask[torch.arange(loss_mask.size(0), device=loss_mask.device), last_token_indices] = (
-            1.0
-        )
     labels = batch["input_ids"].clone()[:, 1:].contiguous()
     labels = torch.cat([labels, IGNORE_INDEX * torch.ones_like(labels[:, :1])], dim=1)
     if skipped_tokens.numel() > 0:
