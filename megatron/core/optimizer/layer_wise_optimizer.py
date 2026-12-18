@@ -1502,9 +1502,15 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         )
         pin = force_sync and requires_pre_forward_sync is not None and requires_pre_forward_sync()
         for model_chunk in self.model_chunks:
-            for bucket_group in (
-                model_chunk.bucket_groups + model_chunk.expert_parallel_bucket_groups
-            ):
+            # The same dispatch order as DistributedDataParallel.start_param_sync.
+            dispatch_order = getattr(model_chunk, "param_gather_bucket_groups", None)
+            if dispatch_order is not None:
+                bucket_groups = dispatch_order()
+            else:
+                bucket_groups = (
+                    model_chunk.bucket_groups + model_chunk.expert_parallel_bucket_groups
+                )
+            for bucket_group in bucket_groups:
                 if bucket_group.buckets and _bucket_is_managed_by_layer_wise_optimizer(
                     bucket_group.buckets[0]
                 ):

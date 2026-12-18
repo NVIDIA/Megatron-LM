@@ -468,6 +468,31 @@ async def test_streaming_generation_forwards_selected_log_probs():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stop_conditions,final_extra,expected",
+    [
+        # Cut off by the context window: no max_tokens, the engine records "length".
+        ({}, {"finish_reason": "length"}, "length"),
+        # EOS sampled exactly at max_tokens: the engine records "stop".
+        ({"max_tokens": 2}, {"finish_reason": "stop"}, "stop"),
+        # No recorded reason: fall back to the max_tokens comparison.
+        ({}, {}, "stop"),
+        ({"max_tokens": 2}, {}, "length"),
+    ],
+)
+async def test_final_chunk_reports_engine_finish_reason(stop_conditions, final_extra, expected):
+    stream = _stream({"final": {"generated_tokens": [7, 8], **final_extra}})
+    engine = MegatronLLMEngine(_config())
+    engine.client = SimpleNamespace(add_request_streaming=MagicMock(return_value=stream))
+    request = {"token_ids": [1], "sampling_options": {}, "stop_conditions": stop_conditions}
+
+    chunks = [chunk async for chunk in engine.generate(request, _Context())]
+
+    assert chunks[-1]["finish_reason"] == expected
+    assert chunks[-1]["completion_usage"]["completion_tokens"] == 2
+
+
+@pytest.mark.asyncio
 async def test_streaming_generation_rejects_misaligned_log_probs():
     stream = _stream({"partial": {"new_tokens": [7], "new_log_probs": []}})
     engine = MegatronLLMEngine(_config())
@@ -495,18 +520,21 @@ async def test_abort_uses_megatron_request_id_recorded_for_context():
 
 
 @pytest.mark.asyncio
-async def test_release_reregisters_after_coordinator_replacement():
+async def test_release_reregisters_after_coordinator_replacement(tmp_path):
     context = zmq.asyncio.Context()
     engines = [MegatronLLMEngine(_config("decode")) for _ in range(2)]
-    address = None
+    # The replacement binds the same address. A released TCP port can be taken
+    # by another process before the rebind; an IPC path cannot.
+    address = f"ipc://{tmp_path / 'coordinator'}"
     try:
         for instance_id in ("original", "replacement"):
             router = context.socket(zmq.ROUTER)
-            if address is None:
-                port = router.bind_to_random_port("tcp://127.0.0.1")
-                address = f"tcp://127.0.0.1:{port}"
-            else:
+            try:
                 router.bind(address)
+            except zmq.ZMQError:
+                # An unclosed socket would block context.term() below forever.
+                router.close(linger=0)
+                raise
             coordinator = SimpleNamespace(
                 instance_id=instance_id,
                 known_clients=set(),

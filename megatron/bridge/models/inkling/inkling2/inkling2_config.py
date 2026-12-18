@@ -130,12 +130,18 @@ class Inkling2ModelConfig(BridgeHybridModelConfig):
                 "Inkling2 attention and short convolutions use the static CP group; "
                 "dynamic context parallelism is not supported."
             )
-        if config.context_parallel_size > 1 and (
-            config.attention_cp_layout != "zigzag" or config.linear_cp_layout != "zigzag"
+        config._validate_cp_layouts()
+        if config.context_parallel_size > 1 and any(
+            layout != "zigzag"
+            for layout in (
+                config.global_cp_layout,
+                config.linear_attention_cp_layout,
+                config.attention_cp_layout,
+            )
         ):
             raise ValueError(
-                "Inkling2 context parallelism indexes tokens in the zigzag split; set attention_cp_layout "
-                "and linear_cp_layout to 'zigzag'."
+                "Inkling2 context parallelism indexes tokens in the zigzag split; set "
+                "global_cp_layout, linear_attention_cp_layout and attention_cp_layout to 'zigzag'."
             )
         if config.virtual_pipeline_model_parallel_size is not None:
             raise ValueError("Inkling2 does not support virtual pipeline parallelism yet.")

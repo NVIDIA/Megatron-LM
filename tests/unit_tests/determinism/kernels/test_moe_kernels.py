@@ -69,7 +69,11 @@ from tests.unit_tests.determinism.kernels.harness import (
     run_once,
     seeded,
 )
-from tests.unit_tests.test_utilities import Utils, te_reads_legacy_grouped_env
+from tests.unit_tests.test_utilities import (
+    Utils,
+    require_canonical_grouped_glu,
+    te_reads_legacy_grouped_env,
+)
 from tests.unit_tests.transformer.moe.megakernel_test_utils import drop_padding_routes
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -1768,13 +1772,16 @@ class TestMoEModules:
     @pytest.mark.launch_on_gb200
     @pytest.mark.skipif(not HAVE_TE, reason="the fused shared expert needs Transformer Engine")
     @pytest.mark.parametrize("fused", [False, True], ids=["unfused", "fused"])
-    def test_fused_shared_expert_replays(self, monkeypatch, fused):
+    @pytest.mark.parametrize("interleave_size", [None, 32], ids=["canonical", "interleave32"])
+    def test_fused_shared_expert_replays(
+        self, monkeypatch, grouped_mlp_fusions, fused, interleave_size
+    ):
         """Replay FusedSharedExpertMLP's grouped TE ops on either route TE's op fuser takes.
 
         Unfused, TE runs GroupedLinear, the scaled GLU (with one unit scale per row) and
         GroupedLinear in turn; fused, its fused grouped MLP, which ignores the scales. Output,
         input gradient and weight gradients must replay bit-exactly, and the route must be the
-        one asked for. The ops run only under an MXFP8 or NVFP4 recipe, so on Blackwell.
+        one asked for. Both canonical and interleave32 weights run under MXFP8 on Blackwell.
         """
         from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
         from transformer_engine.pytorch.ops.fused.grouped_mlp import GroupedMLP_CuTeGEMMGLU
@@ -1788,6 +1795,8 @@ class TestMoEModules:
         available, reason = FP8GlobalStateManager.is_mxfp8_available()
         if not available:
             pytest.skip(reason)
+        if fused and interleave_size is None:
+            require_canonical_grouped_glu("mxfp8")
         if fused and not GroupedMLP_CuTeGEMMGLU.is_supported():
             pytest.skip(
                 "TE's fused grouped MLP is not available: TE registers it at import, when "
@@ -1816,7 +1825,7 @@ class TestMoEModules:
             fp8="e4m3",
             fp8_recipe="mxfp8",
             use_grouped_gemm_for_shared_expert=True,
-            moe_shared_expert_glu_interleave_size=32,
+            moe_shared_expert_glu_interleave_size=interleave_size,
         )
         submodules = MLPSubmodules(
             linear_fc1=TEColumnParallelLinear, linear_fc2=TERowParallelLinear
@@ -1838,15 +1847,20 @@ class TestMoEModules:
             grad_output=torch.randn_like(hidden_states),
             replays=3,
             contention=True,
-            what=f"FusedSharedExpertMLP[{'fused' if fused else 'unfused'}]",
+            what=f"FusedSharedExpertMLP[fused={fused}, interleave={interleave_size}]",
         )
         (sequential,) = shared_expert._fused_grouped_swiglu_ops
-        ran_fused = any(
-            isinstance(op, GroupedMLP_CuTeGEMMGLU)
+        fused_ops = [
+            op
             for fuser in sequential._module_groups
             for op, _ in fuser._forward_ops
-        )
-        assert ran_fused is fused
+            if isinstance(op, GroupedMLP_CuTeGEMMGLU)
+        ]
+        assert bool(fused_ops) is fused
+        if fused:
+            assert all(
+                getattr(op, "_gate_then_up", False) == (interleave_size is None) for op in fused_ops
+            )
 
     @pytest.mark.launch_on_gb200
     @pytest.mark.skipif(not HAVE_TE, reason="TE grouped MLP needs Transformer Engine")
@@ -1932,10 +1946,10 @@ class TestMoEModules:
         not hasattr(torch, "float8_e8m0fnu") or torch.cuda.get_device_capability()[0] < 10,
         reason="MXFP8 parameter storage needs Blackwell",
     )
-    @pytest.mark.parametrize("backend", ["vllm", "flashinfer_cutlass", "flashinfer_routed"])
+    @pytest.mark.parametrize("backend", ["vllm", "cutlass", "trtllm"])
     @pytest.mark.single_rank
     def test_mxfp8_expert_weight_build_replays(self, backend):
-        """Canonical, CUTLASS and write-through routed expert stacks build bit-exactly."""
+        """Canonical and write-through routed expert stacks build bit-exactly."""
         from types import SimpleNamespace
 
         from megatron.core.inference.moe import InferenceGroupedGemmBackend
@@ -1946,9 +1960,9 @@ class TestMoEModules:
         from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
         from megatron.core.transformer.moe.experts import InferenceGroupedMLP
 
-        if backend == "flashinfer_cutlass" and not HAVE_FLASHINFER_CUTLASS_MXFP8:
+        if backend == "cutlass" and not HAVE_FLASHINFER_CUTLASS_MXFP8:
             pytest.skip("requires FlashInfer CUTLASS MXFP8")
-        if backend == "flashinfer_routed" and not HAVE_FLASHINFER_ROUTED_MXFP8:
+        if backend == "trtllm" and not HAVE_FLASHINFER_ROUTED_MXFP8:
             pytest.skip("requires FlashInfer routed MXFP8")
 
         class GroupedMLPStub:
@@ -1963,10 +1977,9 @@ class TestMoEModules:
             grouped = GroupedMLPStub()
             grouped.num_local_experts = 2
             grouped.inference_grouped_gemm_backend = InferenceGroupedGemmBackend.from_config(
-                backend.split("_")[0]
+                "vllm" if backend == "vllm" else "flashinfer"
             )
-            # A clamp selects FlashInfer CUTLASS; without one FlashInfer uses the routed kernel.
-            grouped._activation_clamp_scale = None if backend == "flashinfer_routed" else 16.0
+            grouped.config = SimpleNamespace(inference_flashinfer_backend=backend)
             grouped.linear_fc1 = SimpleNamespace()
             grouped.linear_fc2 = SimpleNamespace()
             for linear, offset in ((grouped.linear_fc1, 0), (grouped.linear_fc2, 2)):
@@ -1977,6 +1990,19 @@ class TestMoEModules:
                         MXFP8Tensor.from_bf16(bf16_weights[offset + expert], backend="triton"),
                     )
             InferenceGroupedMLP._build_concatenated_mxfp8_weights(grouped)
+            for linear_name, buf_name in InferenceGroupedMLP._EXPERT_WEIGHT_GROUPS:
+                stack = getattr(grouped, buf_name)
+                for i in range(grouped.num_local_experts):
+                    weight = getattr(getattr(grouped, linear_name), f"weight{i}")
+                    if backend == "trtllm":
+                        assert weight.writeback is not None
+                        assert weight.data.untyped_storage().nbytes() == weight.data.element_size()
+                        assert (
+                            weight.scale.untyped_storage().nbytes() == weight.scale.element_size()
+                        )
+                    else:
+                        assert weight.data.data_ptr() == stack.data[i].data_ptr()
+                        assert weight.scale.data_ptr() == stack.scale[i].data_ptr()
             return (
                 grouped._fc1_weight.data.view(torch.uint8),
                 grouped._fc1_weight.scale.view(torch.uint8),
@@ -2000,13 +2026,13 @@ class TestMoEModules:
         nondeterministic dequantize or quantize would move the logprobs between two
         identical forwards.
         """
-        import transformer_engine_torch as tex
+        import transformer_engine.pytorch as te
         from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
 
         from megatron.core.transformer.moe.training_matches_inference import mxfp8_training_stack
 
         seeded()
-        quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=False)
+        quantizer = MXFP8Quantizer(te.DType.kFloat8E4M3, rowwise=True, columnwise=False)
         num_experts = 4
         module = torch.nn.Module()
         module.num_local_experts = num_experts
