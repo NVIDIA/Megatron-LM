@@ -14,8 +14,8 @@ from megatron.core.distributed import (
 )
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallelV2
 from megatron.core.full_cuda_graph import get_shared_capture_stream
-from megatron.core.muon_h_initialization import initialize_muon_h_parameters
 from megatron.core.optimizer.layer_wise_optimizer import configure_ddp_for_layer_wise_optimizer
+from megatron.training.models.base import ModelInitializer
 
 try:
     from megatron.core.distributed import TorchFullyShardedDataParallel
@@ -61,6 +61,7 @@ def unimodal_build_distributed_models(
     use_layer_wise_distributed_optimizer: bool = False,
     layer_wise_param_layout: str = "padded",
     device: torch.device | str | None = None,
+    model_initializer: ModelInitializer | None = None,
 ) -> list[MegatronModule]:
     """Build model stages and wrap for distributed training.
 
@@ -93,6 +94,7 @@ def unimodal_build_distributed_models(
         use_layer_wise_distributed_optimizer: Whether the layerwise wiring runs.
         layer_wise_param_layout: See
             ``OptimizerConfig.layer_wise_param_layout``.
+        model_initializer: Initialize materialized chunks before distributed wrapping.
 
     Returns:
         List of model stages, wrapped and ready for distributed training.
@@ -135,6 +137,7 @@ def unimodal_build_distributed_models(
         use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
         layer_wise_param_layout=layer_wise_param_layout,
         device=device,
+        model_initializer=model_initializer,
     )
 
 
@@ -152,6 +155,7 @@ def prepare_existing_model_chunks_for_distributed_training(
     use_layer_wise_distributed_optimizer: bool = False,
     layer_wise_param_layout: str = "padded",
     device: torch.device | str | None = None,
+    model_initializer: ModelInitializer | None = None,
 ) -> list[MegatronModule]:
     """Apply the shared post-build distributed lifecycle to already-built model chunks.
 
@@ -174,6 +178,9 @@ def prepare_existing_model_chunks_for_distributed_training(
         use_layer_wise_distributed_optimizer: Whether the layerwise wiring runs.
         layer_wise_param_layout: See
             ``OptimizerConfig.layer_wise_param_layout``.
+        model_initializer: Initialize chunks in place after placement and before mixed
+            precision wrapping, or just after materialization for meta-device builds.
+            Skipped when ``perform_initialization`` is false.
 
     Returns:
         List of model chunks, wrapped and ready for distributed training.
@@ -182,15 +189,13 @@ def prepare_existing_model_chunks_for_distributed_training(
         raise ValueError("ddp_config is required when wrap_with_ddp is True")
 
     init_model_with_meta_device = transformer_config.init_model_with_meta_device
-    muon_h_radius = transformer_config.muon_h_radius
-    initialize_hyperball = transformer_config.perform_initialization and (
-        transformer_config.muon_h_init or muon_h_radius is not None
-    )
-    if initialize_hyperball and init_model_with_meta_device and (
+    if model_initializer is not None and not transformer_config.perform_initialization:
+        model_initializer = None
+    if model_initializer is not None and init_model_with_meta_device and (
         use_torch_fsdp2 or use_megatron_fsdp
     ):
         raise ValueError(
-            "Muon Hyperball initialization requires materialized parameters before FSDP "
+            "The model initializer requires materialized parameters before FSDP "
             "wrapping; disable init_model_with_meta_device or perform_initialization"
         )
 
@@ -219,13 +224,8 @@ def prepare_existing_model_chunks_for_distributed_training(
                 else:
                     model_module.to(target_device)
 
-    if not init_model_with_meta_device and initialize_hyperball:
-        initialize_muon_h_parameters(
-            model_list,
-            radius=muon_h_radius,
-            eps=transformer_config.muon_h_eps,
-            pg_collection=pg_collection,
-        )
+    if not init_model_with_meta_device and model_initializer is not None:
+        model_initializer(model_list, pg_collection)
 
     model_list = _wrap_with_mp_wrapper(model_list, transformer_config, mixed_precision_wrapper)
 
@@ -235,13 +235,8 @@ def prepare_existing_model_chunks_for_distributed_training(
             to_empty_if_meta_device(model_module, device=target_device)
             for model_module in model_list
         ]
-        if initialize_hyperball:
-            initialize_muon_h_parameters(
-                model_list,
-                radius=muon_h_radius,
-                eps=transformer_config.muon_h_eps,
-                pg_collection=pg_collection,
-            )
+        if model_initializer is not None:
+            model_initializer(model_list, pg_collection)
 
     if correct_amax_history_if_needed is not None:
         correct_amax_history_if_needed(model_list)

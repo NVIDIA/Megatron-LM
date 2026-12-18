@@ -166,13 +166,18 @@ def test_supplied_ddp_config_wins_over_global_args(mocker):
         overlap_grad_reduce=True, overlap_param_gather=True, bucket_size=1234
     )
 
-    wrap_active_modules_with_ddp(args, mimo_model, topology, ddp_config=supplied_ddp_config)
+    initializer = mocker.Mock()
+    wrap_active_modules_with_ddp(
+        args, mimo_model, topology, ddp_config=supplied_ddp_config, model_initializer=initializer
+    )
 
     role_ddp_config = prepare.call_args.kwargs["ddp_config"]
     assert role_ddp_config is not supplied_ddp_config
     assert role_ddp_config.overlap_grad_reduce
     assert role_ddp_config.overlap_param_gather
     assert role_ddp_config.bucket_size == 1234
+    assert prepare.call_args.kwargs["model_initializer"] is initializer
+    assert prepare.call_args.args[2] is topology.module_pgs[ENCODER]
     assert mimo_model.modality_submodules[ENCODER] is wrapped_encoder
 
 
@@ -186,20 +191,24 @@ def test_freezing_language_model_keeps_language_projection_trainable(mocker):
         modality_submodules={},
     )
     topology = SimpleNamespace(module_pgs={MIMO_LANGUAGE_MODULE_KEY: mocker.Mock()})
-    mocker.patch(
+    prepare = mocker.patch(
         "examples.mimo.training.runtime.prepare_existing_model_chunks_for_distributed_training",
         return_value=[language_model],
     )
     mocker.patch("examples.mimo.training.runtime._module_config", return_value=mocker.Mock())
     mocker.patch("examples.mimo.training.runtime.print_rank_0")
 
+    initializer = mocker.Mock()
     wrap_active_modules_with_ddp(
         _args(freeze_lm=True, freeze_projection=False),
         mimo_model,
         topology,
         DistributedDataParallelConfig(),
+        model_initializer=initializer,
     )
 
+    assert prepare.call_args.kwargs["model_initializer"] is initializer
+    assert prepare.call_args.args[2] is topology.module_pgs[MIMO_LANGUAGE_MODULE_KEY]
     assert not language_model.weight.requires_grad
     assert not language_model.bias.requires_grad
     assert all(parameter.requires_grad for parameter in projection.parameters())
@@ -240,6 +249,7 @@ def test_builder_seeds_per_role_meta_builds_and_sets_contract(mocker):
     seed = mocker.patch("examples.mimo.training.builder.configure_module_rng")
 
     ddp_config = DistributedDataParallelConfig()
+    initializer = mocker.Mock()
     assert builder.build_distributed_models(
         mocker.Mock(),
         ddp_config=ddp_config,
@@ -247,6 +257,7 @@ def test_builder_seeds_per_role_meta_builds_and_sets_contract(mocker):
         use_layer_wise_distributed_optimizer=True,
         layer_wise_param_layout="compact",
         checkpoint=mocker.Mock(),
+        model_initializer=initializer,
     ) == [model]
 
     torch_device.assert_called_once_with("meta")
@@ -259,6 +270,7 @@ def test_builder_seeds_per_role_meta_builds_and_sets_contract(mocker):
         data_parallel_random_init=True,
         use_layer_wise_distributed_optimizer=True,
         layer_wise_param_layout="compact",
+        model_initializer=initializer,
     )
     grad_sync.assert_called_once_with(args, model, topology)
     # Load-bearing contract for Increments 2/4: own module PGC and role prefix on the model.

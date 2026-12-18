@@ -1,5 +1,7 @@
 # Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
 
+from functools import partial
+
 import pytest
 import torch
 import torch.nn as nn
@@ -56,7 +58,6 @@ class Test:
             hidden_size=12,
             num_attention_heads=4,
             use_cpu_initialization=True,
-            muon_h_init=enabled,
             perform_initialization=perform_initialization,
         )
         model = nn.Linear(12, 8, bias=True)
@@ -65,12 +66,14 @@ class Test:
         torch.manual_seed(123)
         expected = torch.empty_like(model.weight).normal_(std=12**-0.5)
         torch.manual_seed(123)
+        initializer = partial(initialize_muon_h_parameters, radius=None, eps=1e-15)
         result = prepare_existing_model_chunks_for_distributed_training(
             [model],
             config,
             _model_process_groups(),
             wrap_with_ddp=False,
             mixed_precision_wrapper=None,
+            model_initializer=initializer if enabled else None,
         )
         torch.testing.assert_close(
             result[0].weight,
@@ -95,7 +98,7 @@ class Test:
         expected = torch.empty(8, 16).normal_(std=16**-0.5)
         next_draw = torch.randn(3)
         torch.manual_seed(111)
-        initialize_muon_h_parameters([model, model], None, 1e-15, groups)
+        initialize_muon_h_parameters([model, model], groups, radius=None, eps=1e-15)
         torch.testing.assert_close(model.weight, expected, rtol=0, atol=0)
         torch.testing.assert_close(torch.randn(3), next_draw, rtol=0, atol=0)
         for param in (model.excluded, model.embedding, model.frozen):
@@ -107,7 +110,7 @@ class Test:
         model = nn.Linear(4, 3, bias=False, device="cpu")
         before = model.weight.detach().clone()
         with pytest.raises(ValueError, match="hyperball_(eps|radius)"):
-            initialize_muon_h_parameters([model], radius, eps, ProcessGroupCollection())
+            initialize_muon_h_parameters([model], ProcessGroupCollection(), radius=radius, eps=eps)
         torch.testing.assert_close(model.weight, before, rtol=0, atol=0)
 
     @pytest.mark.parametrize("explicit_replica", [False, True])
@@ -121,7 +124,7 @@ class Test:
         torch.manual_seed(123)
         expected = torch.empty_like(model.weight).normal_(std=8**-0.5)
         torch.manual_seed(123)
-        initialize_muon_h_parameters([model], None, 1e-15, groups)
+        initialize_muon_h_parameters([model], groups, radius=None, eps=1e-15)
         torch.testing.assert_close(model.weight, expected, rtol=0, atol=0)
 
     @pytest.mark.parametrize("radius", [None, 2.5])
@@ -131,7 +134,7 @@ class Test:
         model.weight._high_precision_init_val = snapshot
         groups = ProcessGroupCollection(tp=None, expt_tp=None, gtp_remat=None, expt_gtp_remat=None)
 
-        initialize_muon_h_parameters([model], radius, 1e-15, groups)
+        initialize_muon_h_parameters([model], groups, radius=radius, eps=1e-15)
 
         torch.testing.assert_close(snapshot, model.weight, rtol=0, atol=0)
 
@@ -139,11 +142,7 @@ class Test:
     def test_hyperball_meta_fsdp_init_is_rejected_instead_of_silently_skipped(self, fsdp_flag):
         """A deferred FSDP materializer cannot bypass the model initialization contract."""
         config = TransformerConfig(
-            num_layers=1,
-            hidden_size=12,
-            num_attention_heads=4,
-            muon_h_init=True,
-            init_model_with_meta_device=True,
+            num_layers=1, hidden_size=12, num_attention_heads=4, init_model_with_meta_device=True
         )
         groups = ProcessGroupCollection(tp=None, expt_tp=None, gtp_remat=None, expt_gtp_remat=None)
         with pytest.raises(ValueError, match="materialized parameters before FSDP"):
@@ -152,6 +151,7 @@ class Test:
                 config,
                 groups,
                 wrap_with_ddp=False,
+                model_initializer=partial(initialize_muon_h_parameters, radius=None, eps=1e-15),
                 **{fsdp_flag: True},
             )
 
@@ -159,9 +159,7 @@ class Test:
     def test_muon_h_init_runs_before_distributed_wrapping(self):
         """The model initialization lifecycle should enforce a configured Hyperball radius."""
         Utils.initialize_model_parallel(1, 1)
-        config = TransformerConfig(
-            num_layers=1, hidden_size=12, num_attention_heads=4, muon_h_radius=2.5
-        )
+        config = TransformerConfig(num_layers=1, hidden_size=12, num_attention_heads=4)
         model = nn.Linear(12, 12, bias=True, device="cuda")
 
         result = prepare_existing_model_chunks_for_distributed_training(
@@ -170,6 +168,7 @@ class Test:
             _model_process_groups(),
             wrap_with_ddp=False,
             mixed_precision_wrapper=None,
+            model_initializer=partial(initialize_muon_h_parameters, radius=2.5, eps=1e-15),
         )
 
         torch.testing.assert_close(result[0].weight.norm(), torch.tensor(2.5, device="cuda"))
@@ -179,11 +178,7 @@ class Test:
         """Checkpoint-oriented model construction should not modify uninitialized parameters."""
         Utils.initialize_model_parallel(1, 1)
         config = TransformerConfig(
-            num_layers=1,
-            hidden_size=12,
-            num_attention_heads=4,
-            muon_h_radius=2.5,
-            perform_initialization=False,
+            num_layers=1, hidden_size=12, num_attention_heads=4, perform_initialization=False
         )
         model = nn.Linear(12, 12, bias=False, device="cuda")
         weight_before = model.weight.detach().clone()
@@ -194,6 +189,7 @@ class Test:
             _model_process_groups(),
             wrap_with_ddp=False,
             mixed_precision_wrapper=None,
+            model_initializer=partial(initialize_muon_h_parameters, radius=2.5, eps=1e-15),
         )
 
         torch.testing.assert_close(result[0].weight, weight_before, rtol=0.0, atol=0.0)

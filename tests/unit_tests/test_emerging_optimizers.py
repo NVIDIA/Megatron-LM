@@ -2,6 +2,7 @@
 
 import inspect
 import os
+from functools import partial
 
 import pytest
 import torch
@@ -1229,7 +1230,7 @@ def test_sampled_radius_uses_logical_tp_gtp_matrix_excluding_padding(is_expert, 
         valid_rows = logical_matrix_rows(parameter, groups)
         start = gtp.rank() * local_rows
         torch.manual_seed(314)
-        initialize_muon_h_parameters([model], None, 1e-15, groups)
+        initialize_muon_h_parameters([model], groups, radius=None, eps=1e-15)
         torch.testing.assert_close(
             parameter[:valid_rows], expected_tp[start : start + valid_rows], rtol=0, atol=0
         )
@@ -1891,15 +1892,16 @@ class TestMuonOptimizerMultiRankTP:
         model.weight.tensor_model_parallel = True
         model.weight.partition_dim = 0
         config = TransformerConfig(
-            num_layers=1,
-            hidden_size=4,
-            num_attention_heads=1,
-            use_cpu_initialization=True,
-            muon_h_radius=2.5,
+            num_layers=1, hidden_size=4, num_attention_heads=1, use_cpu_initialization=True
         )
 
         result = prepare_existing_model_chunks_for_distributed_training(
-            [model], config, pg_collection, wrap_with_ddp=False, mixed_precision_wrapper=None
+            [model],
+            config,
+            pg_collection,
+            wrap_with_ddp=False,
+            mixed_precision_wrapper=None,
+            model_initializer=partial(initialize_muon_h_parameters, radius=2.5, eps=1e-15),
         )
 
         assert result[0].weight.device.type == "cpu"

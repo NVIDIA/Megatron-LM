@@ -459,12 +459,13 @@ class OptimizerConfig:
     One of 'adam' or 'lion'. Defaults to 'adam'."""
 
     muon_h_eps: float = 1e-15
-    """Minimum norm used for numerical stability by TensorParallelMuonH and MuonHT."""
+    """Minimum norm for both model initialization and updates with MuonH and MuonHT."""
 
     muon_h_radius: float | None = None
-    """Optional common Frobenius radius for TensorParallelMuonH and MuonHT. None preserves
-    each matrix's initial logical norm after Megatron's fan-in initialization. Derived
-    radii are not checkpoint state; they are reconstructed from restored weights."""
+    """With MuonH or MuonHT, rescale managed matrices to this Frobenius radius at
+    initialization and preserve it during updates. None selects fan-in Gaussian
+    initialization and preserves each matrix's sampled logical norm. Derived radii
+    are reconstructed from restored weights, not stored in checkpoints."""
 
     # Lion.
     lion_beta1: float = 0.95

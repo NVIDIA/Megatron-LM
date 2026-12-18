@@ -103,9 +103,10 @@ def _initialize_fan_in_normal(param: torch.Tensor, pg_collection: ProcessGroupCo
 @torch.no_grad()  # type: ignore[misc]
 def initialize_muon_h_parameters(
     model_chunks: Iterable[torch.nn.Module],
+    pg_collection: ProcessGroupCollection,
+    *,
     radius: float | None,
     eps: float,
-    pg_collection: ProcessGroupCollection,
 ) -> None:
     """Initialize managed matrices with fan-in Gaussian draws or an explicit radius.
 

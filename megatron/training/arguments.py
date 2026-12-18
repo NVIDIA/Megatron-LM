@@ -15,6 +15,7 @@ from megatron.core.config import set_experimental_flag
 from megatron.core.model_parallel_config import normalize_gtp_nccl_ub
 from megatron.core.optimizer.optimizer_config import (
     LAYER_WISE_PARAM_LAYOUTS,
+    OptimizerConfig,
     resolve_layer_wise_distributed_optimizer,
 )
 from megatron.core.transformer import TransformerConfig
@@ -2321,9 +2322,6 @@ def _add_network_size_args(parser):
         "init_method",
         "output_layer_init_method",
         "embedding_init_method",
-        # optimizer-specific model initialization; declared in regularization args
-        "muon_h_radius",
-        "muon_h_eps",
         "activation_func",
         "experimental_attention_variant_loss_scale_func",
         # types affect docstring
@@ -2793,13 +2791,13 @@ def _add_regularization_args(parser):
     group.add_argument(
         "--muon-h-eps",
         type=float,
-        default=1e-15,
+        default=OptimizerConfig.muon_h_eps,
         help="Minimum norm used for numerical stability by muon_h and muon_ht",
     )
     group.add_argument(
         "--muon-h-radius",
         type=float,
-        default=None,
+        default=OptimizerConfig.muon_h_radius,
         help="Optional common Frobenius radius for muon_h/muon_ht; by default use fan-in "
         "Gaussian initialization and preserve each matrix's sampled norm",
     )

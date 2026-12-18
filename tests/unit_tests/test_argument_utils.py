@@ -181,20 +181,8 @@ def test_moe_backend_arguments():
     assert parser.parse_args(["--no-moe-grouped-gemm"]).moe_grouped_gemm is False
 
 
-@pytest.mark.parametrize("optimizer", ["muon_h", "muon_ht", "muon", "adam"])
-def test_hyperball_optimizer_enables_model_initialization_without_radius(optimizer):
-    """Only constrained Muon selects fan-in initialization when no radius is supplied."""
-    parser = ArgumentParser()
-    add_megatron_arguments(parser)
-    args = parser.parse_args(["--optimizer", optimizer])
-    args.params_dtype = torch.float32
-    config = core_transformer_config_from_args(args, config_class=CapturingTransformerConfig)
-    assert config.muon_h_init is (optimizer in ("muon_h", "muon_ht"))
-    assert args.muon_h_radius is None
-
-
 @pytest.mark.parametrize("optimizer", ["muon_h", "muon_ht"])
-def test_hyperball_cli_overrides_reach_model_and_optimizer(monkeypatch, optimizer):
+def test_hyperball_cli_overrides_only_configure_optimizer(monkeypatch, optimizer):
     args = _minimal_training_args(
         monkeypatch,
         flags=(
@@ -211,10 +199,9 @@ def test_hyperball_cli_overrides_reach_model_and_optimizer(monkeypatch, optimize
     validate_args(args)
     cfg = pretrain_cfg_container_from_args(args)
     assert cfg.optimizer.optimizer == optimizer
-    assert cfg.model.transformer.muon_h_init
-    for section in (cfg.optimizer, cfg.model.transformer):
-        assert section.muon_h_radius == 2.5
-        assert section.muon_h_eps == 1e-12
+    assert cfg.optimizer.muon_h_radius == 2.5
+    assert cfg.optimizer.muon_h_eps == 1e-12
+    assert not any(name.startswith("muon_h_") for name in vars(cfg.model.transformer))
 
 
 def test_no_megatron_fsdp_padded_shards_flag_reaches_ddp_config():
