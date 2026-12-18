@@ -42,8 +42,8 @@ class RuntimePolicy:
     overlap_outer_communication: bool = False
     """Run DP-outer reduction on a separate stream, independently of all-gather overlap."""
 
-    prefetch_order: PrefetchOrder = PrefetchOrder.REGISTRATION
-    """Use registration order, or record execution until context.post_backward().
+    prefetch_order: PrefetchOrder = PrefetchOrder.RECORDED
+    """Record execution until context.post_backward() and replay it, or use registration order.
 
     Schedules call post_backward() once after all microbatch backwards. Subsequent
     schedules must repeat the trace consistently across data-parallel ranks.

@@ -462,6 +462,12 @@ class FsdpModule:
                 "around backward and backward_dw(), then finish_grad_sync() before "
                 "the optimizer step. Use REDUCE_INNER_ONLY for earlier accumulation calls."
             )
+        if self.context.autograd_completes_execution and self._has_delayed_weight_gradients:
+            raise RuntimeError(
+                "Delayed weight gradients require "
+                "RuntimePolicy(autograd_completes_execution=False) and context.post_backward() "
+                "after backward_dw(): backward_dw() produces gradients after autograd completes."
+            )
         context = self.context
         event = ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.PRE_BACKWARD)
         order = context.execution_order

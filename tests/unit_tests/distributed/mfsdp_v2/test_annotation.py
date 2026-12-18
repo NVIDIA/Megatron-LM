@@ -113,9 +113,7 @@ def test_training_operation_ranges(distributed_setup, monkeypatch):
         NvtxEvent("push", "<root>", "forward"),
         NvtxEvent("push", "<root>", "unshard"),
         NvtxEvent("pop", "<root>", "unshard"),
-        # The next execution event is this module's backward, so forward prefetches its weights.
-        NvtxEvent("push", "<root>", "unshard"),
-        NvtxEvent("pop", "<root>", "unshard"),
+        # The first step records the execution order, so forward prefetches nothing.
         NvtxEvent("push", "<root>", "reshard"),
         NvtxEvent("push", "<root>", "release_unsharded_storage"),
         NvtxEvent("pop", "<root>", "release_unsharded_storage"),
