@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -92,7 +93,7 @@ def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config):
                 hidden_size=32,
                 intermediate_size=64,
                 vocab_size=128,
-                num_hidden_layers=1,
+                num_hidden_layers=2,
                 num_attention_heads=4,
                 num_key_value_heads=2,
             )
@@ -100,7 +101,9 @@ def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config):
         base.save_pretrained(tmp_path / "base")
         bridge = AutoBridge.from_hf_pretrained(tmp_path / "base")
         config = bridge.get_model_config()
-        config.peft = LoRAConfig(dim=4, alpha=8, target_modules=["linear_proj"])
+        config.peft = LoRAConfig(
+            dim=4, alpha=8, target_modules=["decoder.layers.0.self_attention.linear_proj"]
+        )
         models = bridge.get_model(config, wrap_with_ddp=False)
         apply_lora(
             models, config.peft, pg_collection=ProcessGroupCollection.use_mpu_process_groups()
@@ -127,6 +130,9 @@ def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config):
         run_config.model = config
         run_config.to_yaml(str(checkpoint / "run_config.yaml"))
         bridge.export_adapter_ckpt(checkpoint, tmp_path / "hf", show_progress=False)
+        assert json.loads((tmp_path / "hf" / "adapter_config.json").read_text())[
+            "target_modules"
+        ] == [hf_name]
         saved = load_file(tmp_path / "hf" / "adapter_model.safetensors")
         torch.testing.assert_close(saved[f"base_model.model.{hf_name}.lora_A.weight"].float(), a)
         torch.testing.assert_close(saved[f"base_model.model.{hf_name}.lora_B.weight"].float(), b)

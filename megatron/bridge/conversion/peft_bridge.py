@@ -163,39 +163,7 @@ class MegatronPeftBridge:
     """Mixin providing adapter-aware utilities for Megatron model bridges."""
 
     def _adapter_target_modules(self, adapter_weight_names: Iterable[str]) -> list[str]:
-        """Return the ``target_modules`` written to an exported ``adapter_config.json``.
-
-        ``AutoBridge.save_hf_adapter`` calls this hook with the Hugging Face PEFT names of
-        the exported adapter weights (for example
-        ``base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight``). The default
-        keeps PEFT's usual leaf-name selectors (``q_proj``, ``gate_proj``, ...), inferred by
-        :func:`infer_target_modules_from_adapter_weights`.
-
-        Override it when a leaf name is shared by modules the adapter does not cover. PEFT
-        matches ``target_modules`` by suffix, so a bare leaf name attaches an untrained
-        adapter to every module with that name when the adapter is loaded.
-
-        Example: Beam has an attention output gate ``self_attn.gate_proj`` and an MLP
-        ``mlp.gate_proj``. For an adapter trained on attention only, the default returns
-        ``["gate_proj", "k_proj", "o_proj", "q_proj", "v_proj"]``, which also wraps every
-        ``mlp.gate_proj`` on load. ``BeamBridge`` returns full module paths instead::
-
-            def _adapter_target_modules(self, adapter_weight_names):
-                return sorted(
-                    {
-                        _split_hf_lora_weight_name(name)[0].removeprefix("base_model.model.")
-                        for name in adapter_weight_names
-                    }
-                )
-
-        which yields ``["model.layers.0.self_attn.gate_proj", "model.layers.0.self_attn.q_proj", ...]``.
-
-        Args:
-            adapter_weight_names: Hugging Face PEFT names of the exported LoRA weights.
-
-        Returns:
-            Sorted ``target_modules`` entries for the PEFT adapter config.
-        """
+        """Return the exact HF module paths represented in the exported adapter."""
         return infer_target_modules_from_adapter_weights(adapter_weight_names)
 
     def _get_lora_unwrapped_name(self, megatron_param: str) -> str:
@@ -1809,22 +1777,13 @@ def _classify_shared_outer_expert_export(
 
 
 def infer_target_modules_from_adapter_weights(adapter_weight_names: Iterable[str]) -> List[str]:
-    """Derive HF ``target_modules`` from the HF-format adapter weight names.
-
-    Given names like ``model.layers.0.self_attn.q_proj.lora_A.weight``, this
-    extracts the unique module identifiers (``q_proj``, ``gate_proj``, ...) that
-    the ``peft`` library expects in ``adapter_config.json``.
-    """
-
-    modules: set[str] = set()
-    for name in adapter_weight_names:
-        for suffix in _HF_LORA_SUFFIXES:
-            if name.endswith(suffix):
-                base = name[: -len(suffix)]
-                module_name = base.rsplit(".", 1)[-1]
-                modules.add(module_name)
-                break
-    return sorted(modules)
+    """Keep full module paths so loading preserves layer selections and exclusions."""
+    return sorted(
+        {
+            _split_hf_lora_weight_name(name)[0].removeprefix("base_model.model.")
+            for name in adapter_weight_names
+        }
+    )
 
 
 def _split_hf_lora_weight_name(name: str) -> tuple[str, str]:
