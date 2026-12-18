@@ -5,6 +5,7 @@ import concurrent
 import copy
 import functools
 import logging
+import math
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, OrderedDict, Tuple, Union
@@ -29,6 +30,7 @@ from megatron.core.inference.model_inference_wrappers.abstract_model_inference_w
     AbstractModelInferenceWrapper,
 )
 from megatron.core.inference.sampling_params import SamplingParams
+from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.inference.text_generation_controllers.mtp_controller_mixin import (
     MTPControllerMixin,
 )
@@ -228,6 +230,11 @@ class DynamicBatchControllerStepResult:
     decode_only: DecodeOnly
     output: Optional[Dict] = None
     primer_only: bool = False
+
+    @property
+    def no_op(self) -> bool:
+        """Whether the step ran no forward: it produced no output and launched no primer."""
+        return self.output is None and not self.primer_only
 
 
 @dataclass
@@ -433,6 +440,14 @@ class TextGenerationController(MTPControllerMixin):
             context.logits_output_buffer = self._all_logits_cuda
         else:
             self._all_logits_cuda = None
+        tp_group = self.inference_wrapped_model.tp_group
+        if context.config.symm_mem_decoupled_barriers and get_pg_size(tp_group) > 1:
+            # The logits all-gather uses the symmetric "tp" buffer and cannot fall back to
+            # NCCL. Size the buffer for the largest step now, before graph capture.
+            nbytes = max_logits * self.vocab_size * logits_dtype.itemsize
+            SymmetricMemoryManager.get_buffer(
+                "tp", process_group=tp_group, size_mb=math.ceil(nbytes / (1 << 20))
+            )
         self._async_sched_forward = AsyncScheduleForwardState()
         # This buffer has a stable address across legacy, no-overlap, overlap,
         # and MTP routing. Sampling producers must copy into it rather than rebind it.
@@ -3660,6 +3675,36 @@ class TextGenerationController(MTPControllerMixin):
 
         Returns:
             DynamicBatchControllerStepResult: One controller-step result.
+        """
+        result = await self._run_dynamic_batch_step(
+            skip_bookkeeping,
+            run_async_overlap=run_async_overlap,
+            schedule_waiting_requests=schedule_waiting_requests,
+            finalize_requests=finalize_requests,
+        )
+        # The step ran no forward: this rank has no active request and admitted none,
+        # either because it has no work or because, e.g., pending KV handoffs hold every
+        # recurrent-state slot. The engine steps whenever an EP peer has work, and that
+        # peer's forward waits on this rank's MoE collectives: join it.
+        if result.no_op and self._moe_dispatch_spans_ranks():
+            nvtx_range_push("EP-dummy-forward")
+            self.dummy_forward()
+            # Wait for the dummy forward, as the engine loop did before stepping idle ranks.
+            torch.cuda.current_stream().synchronize()
+            nvtx_range_pop("EP-dummy-forward")
+        return result
+
+    async def _run_dynamic_batch_step(
+        self,
+        skip_bookkeeping: Optional[bool] = False,
+        *,
+        run_async_overlap: bool = True,
+        schedule_waiting_requests: Optional[Callable[[], None]] = None,
+        finalize_requests: Optional[Callable[..., None]] = None,
+    ) -> DynamicBatchControllerStepResult:
+        """Dispatch one step to the legacy or async-scheduling path.
+
+        See `async_generate_output_tokens_dynamic_batch` for the arguments.
         """
         context = self.inference_wrapped_model.inference_context
         mode = context.config.async_sched_mode

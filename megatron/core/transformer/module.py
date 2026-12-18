@@ -131,6 +131,14 @@ class MegatronModule(torch.nn.Module):
             f"{type(self).__name__} must implement estimate_flops for layer FLOP accounting."
         )
 
+    def derived_inference_state(self) -> tuple:
+        """Return the objects that hold inference tensors derived from this module's weights.
+
+        `refresh_cache` refreshes these tensors in place. A copy of the module that shares
+        them stays current when the original is refit.
+        """
+        return ()
+
     def refresh_cache(self) -> None:
         """Refresh state derived from parameters after an in-place weight refit.
 

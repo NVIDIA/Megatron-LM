@@ -23,6 +23,8 @@ import torch
 
 from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.extensions.transformer_engine import TENorm
+from megatron.core.inference.coresident.green_context import sibling_stream
+from megatron.core.inference.thread_state import ThreadScopedMeta
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols as LayerSymbols
 from megatron.core.ssm.gdn_layer_config import GDNLayerConfig
@@ -137,14 +139,34 @@ def group_layers_into_shortcut_blocks(
     return grouped_layers
 
 
-class ShortcutMoEBlock(MegatronModule):
+class ShortcutMoEBlock(MegatronModule, metaclass=ThreadScopedMeta):
     """Own and execute one attention-layer/shortcut-MoE pair."""
 
+    # Each thread state (see `megatron.core.inference.thread_state`) gets its own stream, so
+    # threads never queue work behind each other.
     _parallel_stream: torch.cuda.Stream | None = None
+    # Maps a calling stream to a side stream on the same green context. The value is None
+    # when the caller is on the primary context.
+    _green_side_streams: dict = {}
+    _thread_scoped = ("_parallel_stream", "_green_side_streams")
 
     @classmethod
     def _get_a2a_overlap_stream(cls) -> torch.cuda.Stream:
-        """Return the process-wide high-priority shortcut stream."""
+        """Return the side stream that shortcut MoE work runs on for the calling stream.
+
+        A caller on the primary context gets a shared high-priority stream. A caller on a
+        green context gets a side stream of that same green context instead. This keeps the
+        forked work on the caller's SMs, because a CUDA graph runs each kernel on the SMs of
+        the stream it was captured on. That side stream has default priority, the only one
+        PyTorch offers for green contexts.
+        """
+        current = torch.cuda.current_stream()
+        streams = cls._green_side_streams
+        if current.cuda_stream not in streams:
+            streams[current.cuda_stream] = sibling_stream(current)
+        side = streams[current.cuda_stream]
+        if side is not None:
+            return side
         if cls._parallel_stream is None:
             cls._parallel_stream = torch.cuda.Stream(priority=-1)
         return cls._parallel_stream

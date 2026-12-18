@@ -425,8 +425,11 @@ def test_inference_runs_paired_layer_atomically(monkeypatch):
 
 def test_parallel_stream_is_initialized_once(monkeypatch):
     streams = []
+    real_stream = torch.cuda.Stream
 
-    def make_stream(*, priority):
+    def make_stream(*, priority=0, **existing):
+        if existing:  # torch.cuda.current_stream() calls this to wrap an existing stream
+            return real_stream(priority=priority, **existing)
         stream = SimpleNamespace(priority=priority)
         streams.append(stream)
         return stream

@@ -502,6 +502,33 @@ class MultimodalPromptConfig:
 
 
 @dataclass
+class CoresidentConfig:
+    """Settings for co-resident prefill, where prefill and decode share every GPU.
+
+    The engine keeps decoding on every SM while a prefill thread computes prompts in place
+    in the engine's KV and recurrent-state memory. Each prefill round is limited to a CUDA
+    green context that covers some of the GPU's SMs. Prefill uses the model's weights and
+    parallelism, but may use a smaller expert-parallel size. The inference user guide
+    lists the requirements.
+
+    The engine's CUDA graphs follow the config's graph settings and serve decode only. With
+    CUDA graphs on, prefill captures its own set instead: 16 evenly spaced graphs per SM
+    level. Either RNG tracker works, since the prefill thread never forks the RNG state.
+    """
+
+    prefill_sms: Optional[Sequence[int]] = None
+    """Optional SM counts a prefill round may be limited to while decode requests run.
+    A round gets the whole GPU when none run. None, or an empty list, derives the counts
+    from the GPU."""
+
+    prefill_expert_parallel_size: Optional[int] = None
+    """Expert-parallel size for prefill. It must divide the model's (decode's)
+    expert-parallel size. With a smaller size, each GPU's prefill computes a superset of
+    that GPU's decode experts. Decode's expert weights are views into prefill's, so they
+    are stored once. None uses the model's expert-parallel size."""
+
+
+@dataclass
 class InferenceConfig:
     """
     Config for inference.
@@ -817,6 +844,10 @@ class InferenceConfig:
     kv_transport_backend: Literal["nixl", "nccl"] = "nixl"
     """Backend for disaggregated KV and recurrent-state transfers."""
 
+    coresident: Optional[CoresidentConfig] = None
+    """Enables co-resident prefill on every GPU (see `CoresidentConfig`). None runs
+    prefill and decode in the engine's own steps."""
+
     disaggregation_role: Optional[Literal["prefill", "decode"]] = None
     """This engine's side of a prefill/decode split, or None when not disaggregated.
 
@@ -863,6 +894,13 @@ class InferenceConfig:
     sampling_backend: Literal['torch', 'flashinfer'] = 'torch'
     """Which sampling kernels to use during inference. Falls back to "torch" with a warning if
     "flashinfer" is requested but the package is not installed."""
+
+    symm_mem_decoupled_barriers: bool = False
+    """Run the cross-GPU barriers of symmetric-memory collectives as separate one-block
+    kernels instead of inside every block, so a waiting collective holds at most one SM.
+    Co-resident serving turns this on by itself, so you rarely set it. With in-kernel
+    barriers, the spinning blocks of the prefill or decode thread could hold the SMs that
+    the other thread needs while both wait on peer GPUs."""
 
     offset_sampling_seed_by_dp_rank: bool = True
     """

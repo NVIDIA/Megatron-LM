@@ -534,7 +534,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         )
 
         # Wire shared-expert overlap into the inference dispatcher (NVLS only).
-        # The dispatcher launches the shared-expert forward on SharedExpertMLP.stream
+        # The dispatcher launches the shared-expert forward on the side stream
         # concurrently with AGV+experts+RSV and adds it back in combine_postprocess.
         if (
             dispatcher_type == 'nvls'
@@ -550,7 +550,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
             if self.config.moe_latent_size:
                 self._inference_token_dispatcher._external_shared_expert_launch = True
         # Inference only: side-stream shared-expert output for latent-MoE + NVLS overlap
-        # (preprocess launches on SharedExpertMLP.stream; postprocess joins+adds).
+        # (preprocess launches on the side stream and postprocess joins it).
         self._latent_shared_expert_output: Optional[torch.Tensor] = None
 
     def select_token_dispatcher(self) -> None:
@@ -630,7 +630,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
             and self.shared_expert_overlap
             and isinstance(self.token_dispatcher, NVLSAllGatherVDispatcher)
         ):
-            stream = SharedExpertMLP.stream
+            stream = SharedExpertMLP.inference_stream()
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
                 self._latent_shared_expert_output = apply_module(self.shared_experts)(hidden_states)
@@ -764,7 +764,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         ):
             # This codepath is for inference-only shared-expert overlap of latent MoEs.
             # Must happen post-fc2_latent_proj so dimensions match.
-            torch.cuda.current_stream().wait_stream(SharedExpertMLP.stream)
+            torch.cuda.current_stream().wait_stream(SharedExpertMLP.inference_stream())
             output = output + self._latent_shared_expert_output
             self._latent_shared_expert_output = None
         return self.token_dispatcher.finalize_layer_output(output)

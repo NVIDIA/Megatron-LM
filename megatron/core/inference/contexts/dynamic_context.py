@@ -5,7 +5,7 @@ import math
 import operator
 import warnings
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch  # type: ignore
@@ -55,7 +55,7 @@ from .base_context import BaseInferenceContext
 from .gpu_view import ContextGPUView
 from .kv_block_allocator import MAX_CACHED_PROMPT_TOP_N_LOGPROBS, KVBlockAllocator
 from .mamba_replay_metadata import MambaReplayMetadata
-from .mamba_slot_allocator import MambaSlotAllocator
+from .mamba_slot_allocator import MambaSlotAllocator, _zero_slot_runs
 from .mtp_context_mixin import MTPContextMixin
 from .prefix_cache_block_state import PrefixCacheBlockState
 from .prefix_cache_registry import PrefixCacheRegistry
@@ -275,6 +275,42 @@ class PrefixMatch:
 
 
 @dataclass
+class PlannedPrefill:
+    """The KV pages, prefix match and recurrent-state slot chosen for one prompt chunk.
+
+    `add_request` plans and places a chunk in one call. Co-resident prefill splits these
+    steps. The decode engine owns the page pool and the prefix cache, so it plans the chunk.
+    The prefill executor then places it in its own context, which uses the same memory.
+
+    Args:
+        match (PrefixMatch): The prefix-cache match for the chunk, including how many
+            blocks to take from the pool.
+        new_block_ids (Optional[Tensor]): Blocks taken from the pool, in block-table order.
+        mtp_replaced_declined_block (bool): Whether MTP replaced a declined matched block.
+        mamba_idx (Optional[int]): Live recurrent-state slot chosen by the planner.
+        restore_slot (Optional[int]): Mamba prefix-cache slot to restore into `mamba_idx`.
+            None means the slot is zeroed. Only used when `mamba_idx` is set.
+        chunk_length (int): Number of prompt tokens in this chunk.
+        prior_block_ids (list): Blocks of the request's earlier chunks, in block-table order.
+    """
+
+    match: PrefixMatch
+    new_block_ids: Optional[Tensor]
+    mtp_replaced_declined_block: bool = False
+    mamba_idx: Optional[int] = None
+    restore_slot: Optional[int] = None
+    chunk_length: int = 0
+    prior_block_ids: list = field(default_factory=list)
+
+    def chunk_block_ids(self) -> List[int]:
+        """Return only the blocks acquired by this chunk, in block-table order."""
+        blocks = list(self.match.matched_block_ids)
+        if self.new_block_ids is not None:
+            blocks.extend(self.new_block_ids.tolist())
+        return blocks
+
+
+@dataclass
 class PromptLogprobsWrite:
     """Where one request's prompt log-prob rows from one step will be cached.
 
@@ -395,7 +431,14 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             "Only pass `model_config` and `inference_config`"
         ),
     )
-    def __init__(self, model_config: TransformerConfig, inference_config: InferenceConfig):
+    def __init__(
+        self,
+        model_config: TransformerConfig,
+        inference_config: InferenceConfig,
+        *,
+        shared_cache: Optional[Dict[str, Tensor]] = None,
+    ):
+        self._shared_cache = shared_cache
         super().__init__(inference_config=inference_config)
 
         # Dynamic inference owns a replicated paged KV cache and feeds complete
@@ -692,6 +735,21 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             buffer_width = model_config.hidden_size * max(
                 local_shards, 2 if model_config.mtp_num_layers else 1
             )
+            if (
+                inference_config.symm_mem_decoupled_barriers
+                and not model_config.multi_latent_attention
+                and model_config.num_query_groups < tp_size
+            ):
+                # When TP splits the query groups, threads that must not use NCCL also
+                # all-gather the full QKV projection in this buffer (see
+                # `SelfAttention.get_query_key_value_tensors`), so size it for that too.
+                query_heads = model_config.num_attention_heads * (
+                    2 if model_config.attention_output_gate else 1
+                )
+                buffer_width = max(
+                    buffer_width,
+                    model_config.kv_channels * (query_heads + 2 * model_config.num_query_groups),
+                )
             nbytes = self.max_tokens * buffer_width * model_config.params_dtype.itemsize
             SymmetricMemoryManager.get_buffer(
                 "tp",
@@ -1112,6 +1170,11 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             inference_config.use_cuda_graphs_for_non_decode_steps
             and not (force_disable_non_decode_cuda_graphs)
         )
+        # The set of captured CUDA graphs that steps replay. None is the default set.
+        # Graphs captured while a set is selected belong to that set. Several sets can
+        # exist, for example one per SM partition, because a graph runs on the SMs of the
+        # stream it was captured on.
+        self.cuda_graph_set = None
 
         # CUDA graph token budget for prefill/mixed graphs. Decode graphs are always
         # capped at max_requests * (num_speculative_tokens + 1) inside the helper. By
@@ -1333,10 +1396,41 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         if inference_config._verbose and torch.distributed.get_rank() == 0:
             logging.info("\n".join(log_lines))
 
+    def inference_state_tensors(self) -> Dict[str, Tensor]:
+        """Return this context's KV and recurrent-state tensors, keyed by name.
+
+        The keys match what another context's `shared_cache` argument expects. A
+        co-resident prefill context is given these tensors.
+        """
+        tensors = {
+            name: getattr(self, name, None)
+            for name in (
+                "memory_buffer",
+                "dsa_memory_buffer",
+                "mamba_conv_states",
+                "mamba_ssm_states",
+            )
+        }
+        if self.mamba_slot_allocator is not None:
+            tensors["mamba_cache_conv_states"] = self.mamba_slot_allocator.conv_states
+            tensors["mamba_cache_ssm_states"] = self.mamba_slot_allocator.ssm_states
+        # Skip tensors this model does not use.
+        return {name: tensor for name, tensor in tensors.items() if tensor is not None}
+
+    def _cache_tensor(self, name, shape, *, dtype, device):
+        """Return the shared cache tensor `name`, or a new uninitialized one if not sharing."""
+        if self._shared_cache is None:
+            return torch.empty(shape, dtype=dtype, device=device)
+        tensor = self._shared_cache[name]
+        if tensor.shape != shape or tensor.dtype != dtype or tensor.device != torch.device(device):
+            raise ValueError(f"Incompatible shared inference cache tensor {name}")
+        return tensor
+
     def _allocate_memory_buffer(self):
         """Allocate the KV cache memory buffer."""
         if self.cache_mla_latent:
-            self.memory_buffer = torch.empty(
+            self.memory_buffer = self._cache_tensor(
+                "memory_buffer",
                 (
                     self.num_kv_cache_planes,
                     self.kv_block_allocator.pool_size,
@@ -1350,7 +1444,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             # FA3 paged attention can load the physical tail of the final KV page even when
             # seqused_k excludes it. Keep every unwritten cache location finite so those loads
             # cannot contaminate valid query rows before a page is fully populated.
-            self.memory_buffer = torch.zeros(
+            self.memory_buffer = self._cache_tensor(
+                "memory_buffer",
                 (
                     2,  # key and value
                     self.num_kv_cache_planes,
@@ -1362,8 +1457,12 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 dtype=self.params_dtype,
                 device=torch.cuda.current_device(),
             )
+            if self._shared_cache is None:
+                # A shared cache was already zeroed by the context that allocated it.
+                self.memory_buffer.zero_()
         if self.cache_dsa_indexer_keys:
-            self.dsa_memory_buffer = torch.empty(
+            self.dsa_memory_buffer = self._cache_tensor(
+                "dsa_memory_buffer",
                 (
                     self.num_kv_cache_planes,
                     self.kv_block_allocator.pool_size,
@@ -1489,12 +1588,14 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             self.mamba_metadata.bind_cpu_buffers(_mamba_cpu_bufs)
             self.mamba_metadata.bind_gpu_buffers(self.gpu_view)
             state_slot_count = self.max_requests + int(self.reserve_recurrent_state_dummy_slot)
-            self.mamba_conv_states = torch.empty(
+            self.mamba_conv_states = self._cache_tensor(
+                "mamba_conv_states",
                 (self.num_mamba_layers, state_slot_count) + self.mamba_conv_states_shape,
                 dtype=self.mamba_conv_states_dtype,
                 device=torch.cuda.current_device(),
             )
-            self.mamba_ssm_states = torch.empty(
+            self.mamba_ssm_states = self._cache_tensor(
+                "mamba_ssm_states",
                 (self.num_mamba_layers, state_slot_count) + self.mamba_ssm_states_shape,
                 dtype=self.mamba_ssm_states_dtype,
                 device=torch.cuda.current_device(),
@@ -2028,6 +2129,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         # update_requests() (CPU phase), executed by transfer_bookkeeping_to_gpu().
         self._pending_mamba_zeros: list = []
         self._pending_mamba_restores: list = []
+        # (prefix-cache slot, live slot) pairs chosen by a planning context (see plan_prefill).
+        self._pending_mamba_slot_restores: list = []
 
         # Deferred KV page initialization: (block ids, their allocator generations).
         # Populated wherever KV blocks are acquired (CPU phase), executed by
@@ -2598,6 +2701,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             conv_states_dtype=self.mamba_conv_states_dtype,
             ssm_states_dtype=self.mamba_ssm_states_dtype,
         )
+        shared = self._shared_cache
         self.mamba_slot_allocator = MambaSlotAllocator(
             context=self,
             max_slots=max_slots,
@@ -2607,6 +2711,11 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             conv_states_dtype=self.mamba_conv_states_dtype,
             ssm_states_dtype=self.mamba_ssm_states_dtype,
             prefix_cache_registry=self.prefix_cache_registry,
+            shared_states=(
+                None
+                if shared is None
+                else (shared["mamba_cache_conv_states"], shared["mamba_cache_ssm_states"])
+            ),
         )
 
         logging.info(
@@ -3439,7 +3548,11 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         This runs at the start of initialize_attention_state() so that all GPU
         Mamba state is correct before the forward pass.
         """
-        if not (self._pending_mamba_restores or self._pending_mamba_zeros):
+        if not (
+            self._pending_mamba_restores
+            or self._pending_mamba_slot_restores
+            or self._pending_mamba_zeros
+        ):
             return
 
         # ReplaySSM: any slot that is (re)initialized — zeroed for a new request or
@@ -3447,8 +3560,15 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         # restored/zeroed state is the checkpoint; cursors must reset with it.
         if self.mamba_replay is not None:
             self.mamba_replay.reset_slots(
-                [m for _, _, m in self._pending_mamba_restores] + list(self._pending_mamba_zeros)
+                [m for _, _, m in self._pending_mamba_restores]
+                + [m for _, m in self._pending_mamba_slot_restores]
+                + list(self._pending_mamba_zeros)
             )
+
+        if self._pending_mamba_slot_restores:
+            cache_slots, live_slots = zip(*self._pending_mamba_slot_restores)
+            self.mamba_slot_allocator.restore_slots_to_live(list(cache_slots), list(live_slots))
+            self._pending_mamba_slot_restores.clear()
 
         # Restore cached Mamba state to live buffers.  On failure, fall back to zeroing.
         for request_idx, block_id, mamba_idx in self._pending_mamba_restores:
@@ -3459,10 +3579,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         # Batch-zero newly allocated Mamba slots.
         if self._pending_mamba_zeros:
-            device = self.mamba_conv_states.device
-            indices = torch.tensor(self._pending_mamba_zeros, dtype=torch.long, device=device)
-            self.mamba_conv_states[:, indices] = 0.0
-            self.mamba_ssm_states[:, indices] = 0.0
+            # Slices of consecutive slots: no index tensor or gather to allocate per step.
+            _zero_slot_runs(self.mamba_conv_states, self._pending_mamba_zeros)
+            _zero_slot_runs(self.mamba_ssm_states, self._pending_mamba_zeros)
             self._pending_mamba_zeros.clear()
 
     def transfer_bookkeeping_to_gpu(
@@ -3984,7 +4103,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         # A continuation chunk holding the MTP boundary carry must start at `finished`, where
         # the carry is consumable, so it inherits its matched blocks without skipping them.
-        if self.enable_mtp_kv_cache and self.mtp_metadata.chunk_boundary_req_id == req.request_id:
+        if self.enable_mtp_kv_cache and self._mtp_has_chunk_boundary(req):
             prefix_skip_tokens = 0
 
         # A one-token chunk is fine: `initialize_attention_state` keeps max_seqlen_q >= 2
@@ -4012,7 +4131,11 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         )
 
     def check_availability(
-        self, req: DynamicInferenceRequest, prefill_chunk_length: Optional[int] = None
+        self,
+        req: DynamicInferenceRequest,
+        prefill_chunk_length: Optional[int] = None,
+        *,
+        reserved_blocks: int = 0,
     ) -> Tuple[bool, bool, bool]:
         """
         Check if the request can be added to the context.
@@ -4021,6 +4144,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             req (DynamicInferenceRequest): Request to check.
             prefill_chunk_length (Optional[int]): Prompt tokens in the chunk to admit.
                 Defaults to the whole remaining prompt.
+            reserved_blocks: KV pages to leave available for decode after pinning prefix hits.
         """
         request_can_be_added = (
             self.total_request_count < self.max_requests and self.paused_request_count == 0
@@ -4068,7 +4192,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 (self.kv_block_allocator.pc_state.block_ref_counts[matched_tensor] == 0).sum()
             )
         kv_cache_available = self.kv_block_allocator.is_memory_available(
-            num_blocks_from_pool, potential_matched_count=potential_matched_count
+            num_blocks_from_pool + reserved_blocks, potential_matched_count=potential_matched_count
         )
         return request_can_be_added, request_tokens_can_be_added, kv_cache_available
 
@@ -4107,54 +4231,18 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         hashes = req.precomputed_block_hashes[start_block:end_block]
         return self.prefix_cache_registry.match_kv_prefix(hashes)
 
-    def add_request(
-        self, req: DynamicInferenceRequest, prefill_chunk_length: Optional[int] = None
-    ) -> None:
-        """Add request to context. At this stage, we assume that the request is valid and can be added, as the checks are done in the schedule function.
-
-        Args:
-            req (DynamicInferenceRequest): Request to add.
-            prefill_chunk_length (Optional[int]): Length of prefill chunk to add. If None, the request will be fully added.
-
-        Return:
-            None
-        """
-        # If tensor state is deallocated, do not add request.
-        if not self.is_tensor_state_allocated:
-            raise TensorStateDeallocatedError(req.request_id)
-
-        # Prefill chunk length.
-        if prefill_chunk_length is None:
-            prefill_chunk_length = req.remaining_prompt_length
-
-        assert prefill_chunk_length > 0, "Chunk length is 0"
-        assert (
-            prefill_chunk_length <= req.remaining_prompt_length
-        ), "Prefill chunk length is greater than remaining prompt length"
-
-        if prefill_chunk_length < req.remaining_prompt_length:
-            self.chunked_prefill_next_prompt_token.copy_(
-                req.remaining_prompt_tokens[prefill_chunk_length]
-            )
-            self.chunked_prefill_next_prompt_token_id = int(
-                req.remaining_prompt_tokens[prefill_chunk_length]
-            )
-
-        # =========================================================================
-        # Block allocation + prefix matching + prefill skipping
-        # =========================================================================
+    def _acquire_prefill_blocks(
+        self, req: DynamicInferenceRequest, prefill_chunk_length: int
+    ) -> PlannedPrefill:
+        """Match a chunk against the prefix cache, pin the matched blocks and allocate the rest."""
+        if self._shared_cache is not None:
+            raise ValueError("Only the cache owner can allocate prefill blocks")
         match = self._compute_prefix_match(req, prefill_chunk_length, record_mamba_match=True)
         matched_block_ids = match.matched_block_ids
         num_blocks_from_pool = match.num_blocks_from_pool
         already_allocated_blocks = match.already_allocated_blocks
-        overall_required_blocks = match.overall_required_blocks
         prefix_skip_tokens = match.prefix_skip_tokens
-        effective_prefill_chunk_length = match.effective_prefill_chunk_length
         num_matched_blocks = len(matched_block_ids)
-        effective_kv_offset = req.finished_chunk_token_count + prefix_skip_tokens
-
-        # Slice tokens to skip matched prefix
-        this_round_tokens = req.remaining_prompt_tokens[prefix_skip_tokens:prefill_chunk_length]
 
         # Pin matched (shared) blocks BEFORE allocation. allocate_memory_blocks()
         # may trigger LRU eviction, and a matched block still at ref_count == 0
@@ -4181,7 +4269,6 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 if matched_tensor is not None:
                     self.kv_block_allocator.pc_state.block_ref_counts[matched_tensor] -= 1
                 raise BlockOverflowError(req.request_id)
-            self._queue_kv_page_zeroing(new_block_ids)
 
         # Track prefix cache hits only after allocation succeeds. Matched blocks
         # measure KV reuse, while num_cached_tokens accumulates the prefill tokens
@@ -4208,6 +4295,279 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 )
             )
 
+        return PlannedPrefill(
+            match=match,
+            new_block_ids=new_block_ids,
+            mtp_replaced_declined_block=mtp_replaced_declined_block,
+        )
+
+    def _register_prompt_block_hashes(
+        self,
+        req: DynamicInferenceRequest,
+        prefill_chunk_length: int,
+        match: PrefixMatch,
+        row_block_ids: Tensor,
+        mtp_replaced_declined_block: bool,
+    ) -> None:
+        """Register the prefix-cache hashes of the blocks a prompt chunk completes.
+
+        Args:
+            row_block_ids (Tensor): The request's block-table row after this chunk.
+        """
+        already_allocated_blocks = match.already_allocated_blocks
+        num_matched_blocks = len(match.matched_block_ids)
+        # Register hashes for completely filled blocks (skip matched blocks).
+        # Two disjoint ranges may need registration:
+        #   Range 1: [previously_complete, min(already_allocated_blocks, num_complete_blocks))
+        #       — the partial block from a prior chunk that this chunk's tokens completed
+        #   Range 2: [already_allocated_blocks + num_matched_blocks, num_complete_blocks)
+        #       — newly allocated blocks that are now complete
+        if self.enable_prefix_caching and req.precomputed_block_hashes:
+            total_tokens_after = req.finished_chunk_token_count + prefill_chunk_length
+            num_complete_blocks = total_tokens_after // self.block_size_tokens
+            previously_complete = req.finished_chunk_token_count // self.block_size_tokens
+            if (
+                match.backed_off_blocks
+                and not mtp_replaced_declined_block
+                and req.mtp_private_suffix_start is None
+            ):
+                req.mtp_private_suffix_start = already_allocated_blocks + num_matched_blocks
+
+            def _register_range(start: int, end: int):
+                # Declined blocks belong to the producer's chain. Registering a descendant
+                # would leave it dependent on an ancestor this request does not retain. Keep
+                # the entire suffix private, including partial blocks completed by later chunks.
+                if req.mtp_private_suffix_start is not None:
+                    end = min(end, req.mtp_private_suffix_start)
+                if start >= end:
+                    return
+                block_ids_to_hash = row_block_ids[start:end].tolist()
+                block_hashes_slice = req.precomputed_block_hashes[start:end]
+                # Parent hash of block k is the hash of block k-1 in the chain;
+                # block 0 is a root (parent hash 0). Enables LRU eviction to keep
+                # parents cached until their children are gone.
+                parent_hashes_slice = [
+                    req.precomputed_block_hashes[k - 1] if k > 0 else 0 for k in range(start, end)
+                ]
+                registered_block_ids = self.kv_block_allocator.register_kv_block_hashes(
+                    block_ids_to_hash, block_hashes_slice, parent_hashes_slice
+                )
+                if self.enable_mtp_kv_cache:
+                    # Record the token each block's final draft slot is paired with, so a later
+                    # request can tell whether that slot is reusable. Only tokens this chunk
+                    # actually computed count: a block completed exactly at a chunk boundary has
+                    # its successor in the NEXT chunk and its slot is still unwritten, so it
+                    # records -1 here and is upgraded below once that chunk arrives.
+                    # A prior chunk's partial block may already be shared. Preserve its
+                    # producer's metadata when registration skips it.
+                    newly_registered = set(registered_block_ids)
+                    for offset, block_id in enumerate(block_ids_to_hash):
+                        if block_id not in newly_registered:
+                            continue
+                        next_token_idx = (start + offset + 1) * self.block_size_tokens
+                        self.kv_block_allocator.pc_state.block_mtp_next_token[block_id] = (
+                            int(req.prompt_tokens[next_token_idx])
+                            if next_token_idx < total_tokens_after
+                            else -1
+                        )
+                if self.dynamo_helper.has_kv_event_listeners:
+                    token_start = start * self.block_size_tokens
+                    token_end = end * self.block_size_tokens
+                    token_ids = req.prompt_tokens[token_start:token_end].tolist()
+                    self.dynamo_helper.queue_kv_stored_event(
+                        {
+                            "block_hashes": list(block_hashes_slice),
+                            "token_ids": token_ids,
+                            "num_block_tokens": [self.block_size_tokens] * (end - start),
+                            "parent_hash": (
+                                int(req.precomputed_block_hashes[start - 1]) if start > 0 else None
+                            ),
+                        }
+                    )
+
+            if (
+                self.enable_mtp_kv_cache
+                and previously_complete > 0
+                and req.finished_chunk_token_count % self.block_size_tokens == 0
+            ):
+                # The block ending exactly at `finished` has its successor token in THIS chunk,
+                # where the boundary carry pairs it into that block's final draft slot. The slot
+                # becomes real during this step's commit pass, which runs before any draft read,
+                # so recording it here is the earliest point a later request may inherit it.
+                prev_block = int(row_block_ids[previously_complete - 1].item())
+                self.kv_block_allocator.pc_state.block_mtp_next_token[prev_block] = int(
+                    req.prompt_tokens[req.finished_chunk_token_count]
+                )
+
+            # Range 1: prior-chunk partial block that this chunk just completed
+            _register_range(previously_complete, min(already_allocated_blocks, num_complete_blocks))
+            # Range 2: newly allocated complete blocks. Both ranges honor the persistent MTP
+            # exclusion above so no registered descendant can outlive an unowned ancestor.
+            _register_range(already_allocated_blocks + num_matched_blocks, num_complete_blocks)
+
+    def plan_prefill(
+        self,
+        req: DynamicInferenceRequest,
+        prefill_chunk_length: Optional[int] = None,
+        *,
+        prior_block_ids: Sequence[int] = (),
+        mamba_idx: Optional[int] = None,
+    ) -> PlannedPrefill:
+        """Choose KV pages and a recurrent-state slot for a prompt chunk without placing it.
+
+        Runs the same prefix matching, pinning and allocation as `add_request`. Another
+        context that shares this context's memory then places the chunk with
+        `add_request(req, plan=plan)`. The chunk's blocks join the prefix cache only when
+        `register_prefill_plan` is called after the prefill has written them. If a plan is
+        never placed, release it with `release_prefill_plan`.
+
+        Args:
+            req: The request. `finished_chunk_token_count` marks where this chunk starts.
+            prefill_chunk_length: Number of prompt tokens in this chunk. None means the
+                rest of the prompt.
+            prior_block_ids: Blocks planned for the request's earlier chunks.
+            mamba_idx: Recurrent-state slot from the request's first chunk. Only used for
+                later chunks.
+        """
+        if not self.is_tensor_state_allocated:
+            raise TensorStateDeallocatedError(req.request_id)
+        if prefill_chunk_length is None:
+            prefill_chunk_length = req.remaining_prompt_length
+        if not 0 < prefill_chunk_length <= req.remaining_prompt_length:
+            raise ValueError("Invalid prefill chunk length")
+        first_chunk = req.finished_chunk_token_count == 0
+        # The new pages are not queued for zeroing here. The placing context zeroes them
+        # before its forward (see add_request). Zeroing them at this context's next step
+        # could wipe data the placing context has already written.
+        plan = self._acquire_prefill_blocks(req, prefill_chunk_length)
+        plan.chunk_length = prefill_chunk_length
+        plan.prior_block_ids = list(prior_block_ids)
+        match = plan.match
+        if plan.new_block_ids is not None:
+            plan.new_block_ids = plan.new_block_ids.clone()
+        # Carry the request's run of matched blocks to its next chunk, as add_request does.
+        num_matched = len(match.matched_block_ids)
+        if num_matched and req.num_matched_prefix_blocks >= match.already_allocated_blocks:
+            req.num_matched_prefix_blocks = match.already_allocated_blocks + num_matched
+        if self.is_hybrid_model and not first_chunk:
+            plan.mamba_idx = mamba_idx
+        elif self.is_hybrid_model:
+            plan.mamba_idx = self.mamba_metadata.allocate_slot()
+            if plan.mamba_idx is None:
+                self.release_prefill_plan(plan)
+                raise ContextOverflowError(req.request_id, "No Mamba slots available")
+            restore_block_count = match.prefix_skip_tokens // self.block_size_tokens
+            if restore_block_count > 0 and self.mamba_slot_allocator is not None:
+                restore_block_id = match.matched_block_ids[restore_block_count - 1]
+                slot = int(self.mamba_slot_allocator.block_to_slot[restore_block_id])
+                plan.restore_slot = slot if slot >= 0 else None
+        return plan
+
+    def register_prefill_plan(
+        self, req: DynamicInferenceRequest, plan: PlannedPrefill
+    ) -> List[int]:
+        """Publish completed blocks and return the full block row for the next chunk or decode.
+
+        Call after the worker has written the chunk's KV and before advancing the request.
+        """
+        blocks = plan.prior_block_ids + plan.chunk_block_ids()
+        if self.enable_prefix_caching and req.precomputed_block_hashes:
+            self._register_prompt_block_hashes(
+                req,
+                plan.chunk_length,
+                plan.match,
+                torch.tensor(blocks, dtype=self.request_to_kv_block_ids.dtype),
+                plan.mtp_replaced_declined_block,
+            )
+        return blocks
+
+    def release_prefill_plan(self, plan: PlannedPrefill) -> None:
+        """Cancel one chunk. Earlier chunks retain ownership of their pages and slot."""
+        self.release_prefill_resources(
+            plan.chunk_block_ids(), None if plan.prior_block_ids else plan.mamba_idx
+        )
+
+    def release_prefill_resources(self, blocks: List[int], mamba_idx: Optional[int]) -> None:
+        """Return the supplied pages and recurrent-state slot to their pools."""
+        if blocks:
+            self.kv_block_allocator.release_memory_blocks(
+                torch.tensor(blocks, dtype=torch.int32, device="cpu")
+            )
+        if mamba_idx is not None:
+            self.mamba_metadata.free_slot(mamba_idx)
+
+    def add_request(
+        self,
+        req: DynamicInferenceRequest,
+        prefill_chunk_length: Optional[int] = None,
+        *,
+        plan: Optional[PlannedPrefill] = None,
+    ) -> None:
+        """Add request to context. At this stage, we assume that the request is valid and can be added, as the checks are done in the schedule function.
+
+        Args:
+            req (DynamicInferenceRequest): Request to add.
+            prefill_chunk_length (Optional[int]): Length of prefill chunk to add. If None, the request will be fully added.
+            plan (Optional[PlannedPrefill]): Pages and slots that another context already
+                chose for this chunk (see `plan_prefill`). If given, the chunk is placed
+                without prefix matching, allocation or hash registration.
+
+        Return:
+            None
+        """
+        # If tensor state is deallocated, do not add request.
+        if not self.is_tensor_state_allocated:
+            raise TensorStateDeallocatedError(req.request_id)
+
+        # An external plan owns both the page reservation and the chunk length.
+        register_locally = plan is None
+        if plan is not None:
+            if prefill_chunk_length is not None and prefill_chunk_length != plan.chunk_length:
+                raise ValueError("Chunk length does not match prefill plan")
+            prefill_chunk_length = plan.chunk_length
+        elif prefill_chunk_length is None:
+            prefill_chunk_length = req.remaining_prompt_length
+
+        assert prefill_chunk_length > 0, "Chunk length is 0"
+        assert (
+            prefill_chunk_length <= req.remaining_prompt_length
+        ), "Prefill chunk length is greater than remaining prompt length"
+
+        if prefill_chunk_length < req.remaining_prompt_length:
+            self.chunked_prefill_next_prompt_token.copy_(
+                req.remaining_prompt_tokens[prefill_chunk_length]
+            )
+            self.chunked_prefill_next_prompt_token_id = int(
+                req.remaining_prompt_tokens[prefill_chunk_length]
+            )
+
+        # =========================================================================
+        # Block allocation + prefix matching + prefill skipping
+        # =========================================================================
+        if plan is None:
+            plan = self._acquire_prefill_blocks(req, prefill_chunk_length)
+        if plan.new_block_ids is not None:
+            # The context that places the chunk zeroes its new pages, before its forward.
+            self._queue_kv_page_zeroing(plan.new_block_ids)
+        match = plan.match
+        matched_block_ids = match.matched_block_ids
+        already_allocated_blocks = match.already_allocated_blocks
+        overall_required_blocks = match.overall_required_blocks
+        prefix_skip_tokens = match.prefix_skip_tokens
+        effective_prefill_chunk_length = match.effective_prefill_chunk_length
+        num_matched_blocks = len(matched_block_ids)
+        effective_kv_offset = req.finished_chunk_token_count + prefix_skip_tokens
+        new_block_ids = plan.new_block_ids
+        mtp_replaced_declined_block = plan.mtp_replaced_declined_block
+        matched_tensor = (
+            torch.tensor(matched_block_ids, dtype=torch.int32, device='cpu')
+            if num_matched_blocks > 0
+            else None
+        )
+
+        # Slice tokens to skip matched prefix
+        this_round_tokens = req.remaining_prompt_tokens[prefix_skip_tokens:prefill_chunk_length]
+
         # Note that we decremented the total_request_count for the chunked prefill request
         # in update_requests, so setting current_id to the total_request_count will again
         # make the last request the continuing chunked prefill request if one exists.
@@ -4215,6 +4575,14 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         if current_id >= self.max_requests:
             raise RequestOverflowError(req.request_id)
+
+        if plan.prior_block_ids:
+            # A later chunk of a planned request: restore the block-table row that its
+            # earlier chunks filled.
+            prior = torch.tensor(plan.prior_block_ids, dtype=self.request_to_kv_block_ids.dtype)
+            self.request_to_kv_block_ids[current_id, : prior.numel()] = prior
+            if self.is_hybrid_model:
+                self.mamba_metadata.request_to_mamba_state_idx[current_id] = plan.mamba_idx
 
         if self.active_token_count + effective_prefill_chunk_length > self.max_tokens:
             raise TokenOverflowError(req.request_id)
@@ -4355,107 +4723,32 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             self.active_token_count : self.active_token_count + effective_prefill_chunk_length
         ] = (token_offset_range % self.block_size_tokens)
 
-        # Register hashes for completely filled blocks (skip matched blocks).
-        # Two disjoint ranges may need registration:
-        #   Range 1: [previously_complete, min(already_allocated_blocks, num_complete_blocks))
-        #       — the partial block from a prior chunk that this chunk's tokens completed
-        #   Range 2: [already_allocated_blocks + num_matched_blocks, num_complete_blocks)
-        #       — newly allocated blocks that are now complete
-        if self.enable_prefix_caching and req.precomputed_block_hashes:
-            total_tokens_after = req.finished_chunk_token_count + prefill_chunk_length
-            num_complete_blocks = total_tokens_after // self.block_size_tokens
-            previously_complete = req.finished_chunk_token_count // self.block_size_tokens
-            if (
-                match.backed_off_blocks
-                and not mtp_replaced_declined_block
-                and req.mtp_private_suffix_start is None
-            ):
-                req.mtp_private_suffix_start = already_allocated_blocks + num_matched_blocks
-
-            def _register_range(start: int, end: int):
-                # Declined blocks belong to the producer's chain. Registering a descendant
-                # would leave it dependent on an ancestor this request does not retain. Keep
-                # the entire suffix private, including partial blocks completed by later chunks.
-                if req.mtp_private_suffix_start is not None:
-                    end = min(end, req.mtp_private_suffix_start)
-                if start >= end:
-                    return
-                block_ids_to_hash = self.request_to_kv_block_ids[current_id][start:end].tolist()
-                block_hashes_slice = req.precomputed_block_hashes[start:end]
-                # Parent hash of block k is the hash of block k-1 in the chain;
-                # block 0 is a root (parent hash 0). Enables LRU eviction to keep
-                # parents cached until their children are gone.
-                parent_hashes_slice = [
-                    req.precomputed_block_hashes[k - 1] if k > 0 else 0 for k in range(start, end)
-                ]
-                registered_block_ids = self.kv_block_allocator.register_kv_block_hashes(
-                    block_ids_to_hash, block_hashes_slice, parent_hashes_slice
-                )
-                if self.enable_mtp_kv_cache:
-                    # Record the token each block's final draft slot is paired with, so a later
-                    # request can tell whether that slot is reusable. Only tokens this chunk
-                    # actually computed count: a block completed exactly at a chunk boundary has
-                    # its successor in the NEXT chunk and its slot is still unwritten, so it
-                    # records -1 here and is upgraded below once that chunk arrives.
-                    # A prior chunk's partial block may already be shared. Preserve its
-                    # producer's metadata when registration skips it.
-                    newly_registered = set(registered_block_ids)
-                    for offset, block_id in enumerate(block_ids_to_hash):
-                        if block_id not in newly_registered:
-                            continue
-                        next_token_idx = (start + offset + 1) * self.block_size_tokens
-                        self.kv_block_allocator.pc_state.block_mtp_next_token[block_id] = (
-                            int(req.prompt_tokens[next_token_idx])
-                            if next_token_idx < total_tokens_after
-                            else -1
-                        )
-                if self.dynamo_helper.has_kv_event_listeners:
-                    token_start = start * self.block_size_tokens
-                    token_end = end * self.block_size_tokens
-                    token_ids = req.prompt_tokens[token_start:token_end].tolist()
-                    self.dynamo_helper.queue_kv_stored_event(
-                        {
-                            "block_hashes": list(block_hashes_slice),
-                            "token_ids": token_ids,
-                            "num_block_tokens": [self.block_size_tokens] * (end - start),
-                            "parent_hash": (
-                                int(req.precomputed_block_hashes[start - 1]) if start > 0 else None
-                            ),
-                        }
-                    )
-
-            if (
-                self.enable_mtp_kv_cache
-                and previously_complete > 0
-                and req.finished_chunk_token_count % self.block_size_tokens == 0
-            ):
-                # The block ending exactly at `finished` has its successor token in THIS chunk,
-                # where the boundary carry pairs it into that block's final draft slot. The slot
-                # becomes real during this step's commit pass, which runs before any draft read,
-                # so recording it here is the earliest point a later request may inherit it.
-                prev_block = int(
-                    self.request_to_kv_block_ids[current_id][previously_complete - 1].item()
-                )
-                self.kv_block_allocator.pc_state.block_mtp_next_token[prev_block] = int(
-                    req.prompt_tokens[req.finished_chunk_token_count]
-                )
-
-            # Range 1: prior-chunk partial block that this chunk just completed
-            _register_range(previously_complete, min(already_allocated_blocks, num_complete_blocks))
-            # Range 2: newly allocated complete blocks. Both ranges honor the persistent MTP
-            # exclusion above so no registered descendant can outlive an unowned ancestor.
-            _register_range(already_allocated_blocks + num_matched_blocks, num_complete_blocks)
+        if register_locally:
+            self._register_prompt_block_hashes(
+                req,
+                prefill_chunk_length,
+                match,
+                self.request_to_kv_block_ids[current_id],
+                mtp_replaced_declined_block,
+            )
 
         if self.is_hybrid_model and req.finished_chunk_token_count == 0:
             # Allocate a slot for Mamba states
-            mamba_idx = self.mamba_metadata.allocate_slot()
+            planned_slot = plan.mamba_idx is not None
+            mamba_idx = plan.mamba_idx if planned_slot else self.mamba_metadata.allocate_slot()
             if mamba_idx is None:
                 raise ContextOverflowError(req.request_id, "No Mamba slots available")
             self.mamba_metadata.request_to_mamba_state_idx[self.total_request_count] = mamba_idx
 
             # Restore Mamba state from the block corresponding to prefix_skip_tokens
             restore_block_count = prefix_skip_tokens // self.block_size_tokens
-            if restore_block_count > 0 and self.mamba_slot_allocator is not None:
+            if planned_slot:
+                # The planner already resolved the prefix-cache slot to restore from.
+                if plan.restore_slot is not None:
+                    self._pending_mamba_slot_restores.append((plan.restore_slot, mamba_idx))
+                else:
+                    self._pending_mamba_zeros.append(mamba_idx)
+            elif restore_block_count > 0 and self.mamba_slot_allocator is not None:
                 restore_block_id = matched_block_ids[restore_block_count - 1]
                 self._pending_mamba_restores.append(
                     (self.total_request_count, restore_block_id, mamba_idx)

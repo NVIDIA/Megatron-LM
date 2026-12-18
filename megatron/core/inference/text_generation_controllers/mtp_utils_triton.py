@@ -163,7 +163,9 @@ def rewind_kv_cache(
 # ---------------------------------------------------------------------------
 # Kernel 2: Verify speculative tokens
 # ---------------------------------------------------------------------------
-@triton.jit
+# The live batch may differ from graph warmup. Loading another specialization
+# during co-resident serving can wait on a peer's in-flight collectives.
+@triton.jit(do_not_specialize=['num_decode_requests', 'decode_len'])
 def _verify_speculative_tokens_kernel(
     INPUT_TOKENS_PTR,
     OUTPUT_TOKENS_PTR,
@@ -256,7 +258,7 @@ def verify_speculative_tokens(
 # ---------------------------------------------------------------------------
 # Kernel 3: Prepare speculative tokens for next forward pass
 # ---------------------------------------------------------------------------
-@triton.jit
+@triton.jit(do_not_specialize=['num_decode_requests'])
 def _prepare_next_forward_pass_kernel(
     OUTPUT_TOKENS_PTR,
     REQUIRED_LOGIT_INDICES_PTR,
@@ -466,7 +468,7 @@ def mamba_state_selective_copy(
 # ---------------------------------------------------------------------------
 # Kernel 5: Per-depth attention metadata for the MTP draft loop
 # ---------------------------------------------------------------------------
-@triton.jit
+@triton.jit(do_not_specialize=['active_request_count', 'padded_count'])
 def _mtp_draft_step_metadata_kernel(
     # Draft-loop state (read-only)
     OFFSETS_PTR,
@@ -681,7 +683,7 @@ def mtp_draft_step_metadata(
 # ---------------------------------------------------------------------------
 # Kernel 6: Attention metadata for the CUDA-graphed MTP commit pass
 # ---------------------------------------------------------------------------
-@triton.jit
+@triton.jit(do_not_specialize=['active_request_count', 'padded_count'])
 def _mtp_commit_step_metadata_kernel(
     # Per-request input (read-only)
     ACCEPTED_COUNTS_PTR,

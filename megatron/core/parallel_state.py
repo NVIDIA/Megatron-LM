@@ -41,6 +41,7 @@ import numpy as np
 import torch
 
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
+from megatron.core.inference.thread_state import ThreadScopedMeta, get_thread_state
 
 from .tensor_parallel.gtp_parallel_layout import GTPParallelLayout
 from .utils import GlobalMemoryBuffer, is_torch_min_version
@@ -195,6 +196,18 @@ _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP = None
 
 # Memory buffers to avoid dynamic memory allocation
 _GLOBAL_MEMORY_BUFFER = None
+
+
+class _ThreadStateMemoryBuffer(metaclass=ThreadScopedMeta):
+    """The memory buffer of a thread with a state (see `thread_state`).
+
+    Threads with different states can run forwards at the same time, so they cannot share
+    one buffer. `reset_thread_state` drops the state's buffer. `destroy_model_parallel`
+    does not, so a state that is never reset keeps its buffer.
+    """
+
+    buffer = None
+    _thread_scoped = ("buffer",)
 
 
 # Member groups recorded by create_group, in creation order, for timeout updates
@@ -3123,9 +3136,13 @@ def _set_global_memory_buffer():
 
 
 def get_global_memory_buffer():
-    """Return the global GlobalMemoryBuffer object"""
+    """Return the global GlobalMemoryBuffer, or the calling thread state's own buffer."""
     assert _GLOBAL_MEMORY_BUFFER is not None, "global memory buffer is not initialized"
-    return _GLOBAL_MEMORY_BUFFER
+    if get_thread_state() is None:
+        return _GLOBAL_MEMORY_BUFFER
+    if _ThreadStateMemoryBuffer.buffer is None:
+        _ThreadStateMemoryBuffer.buffer = GlobalMemoryBuffer()
+    return _ThreadStateMemoryBuffer.buffer
 
 
 def destroy_global_memory_buffer():

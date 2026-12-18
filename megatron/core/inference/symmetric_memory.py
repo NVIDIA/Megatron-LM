@@ -16,6 +16,8 @@ from typing import Optional
 
 import torch
 
+from megatron.core.inference.thread_state import ThreadScopedMeta
+
 try:
     import torch.distributed._symmetric_memory as symm_mem
 
@@ -65,6 +67,7 @@ class SymmetricMemoryBuffer:
     def __init__(self, size_in_mb, process_group):
         self.size_mb = size_in_mb
         self.init_failure_reason: Optional[str] = None
+        self._multicast_missing = False
         if not HAVE_TORCH_SYMM_MEM:
             self.init_failure_reason = "torch.distributed._symmetric_memory not importable"
             self.symm_buffer = None
@@ -84,6 +87,31 @@ class SymmetricMemoryBuffer:
                 self.init_failure_reason = f"{type(e).__name__}: {e}"
                 self.symm_buffer = None
                 self.symm_mem_hdl = None
+            else:
+                # PyTorch maps the buffer without multicast when the fabric cannot provide
+                # it ("Gracefully skipping multicast initialization"), e.g. when the multicast
+                # objects, which every job on an NVLink domain shares, are exhausted.
+                # Peer-to-peer kernels can still use the buffer; multimem kernels cannot.
+                if process_group.size() > 1 and not self.has_multicast:
+                    self._multicast_missing = True
+                    self.init_failure_reason = (
+                        "no NVLS multicast mapping: PyTorch skipped multicast initialization, "
+                        "most likely because the NVLink domain's multicast objects, which "
+                        "every job on it shares, are exhausted"
+                    )
+
+    @property
+    def has_multicast(self) -> bool:
+        """Whether the buffer has the NVLS multicast mapping the multimem collectives use."""
+        return self.symm_mem_hdl is not None and bool(self.symm_mem_hdl.multicast_ptr)
+
+    def _check_multicast(self, multicast: bool) -> None:
+        """Multimem kernels would address the missing mapping's null pointer: fail here."""
+        if multicast and self._multicast_missing:
+            raise RuntimeError(
+                f"Symmetric memory buffer has {self.init_failure_reason}; the NVLS "
+                "collectives need it"
+            )
 
     def _can_allocate(self, numel, dtype) -> bool:
         """
@@ -102,7 +130,7 @@ class SymmetricMemoryBuffer:
         required_bytes = numel * torch.tensor([], dtype=dtype).element_size()
         return self.symm_buffer[0:required_bytes].view(dtype).view(numel)
 
-    def maybe_get_tensors(self, tensor_specs, alignment=16):
+    def maybe_get_tensors(self, tensor_specs, alignment=16, multicast=True):
         """
         Pack multiple tensors contiguously in the symmetric buffer with alignment.
 
@@ -112,6 +140,9 @@ class SymmetricMemoryBuffer:
         Args:
             tensor_specs: list of (numel, dtype) tuples.
             alignment: byte alignment for each tensor's start offset (default 16).
+            multicast: whether the caller runs multimem kernels, which need the NVLS
+                multicast mapping (raises if PyTorch created the buffer without one);
+                peer-to-peer kernels pass False.
 
         Returns:
             {"handle": None, "tensors": None} if unavailable or insufficient space.
@@ -121,6 +152,7 @@ class SymmetricMemoryBuffer:
         _NONE_RESULT = {"handle": None, "tensors": None}
         if self.symm_mem_hdl is None:
             return _NONE_RESULT
+        self._check_multicast(multicast)
 
         # Compute aligned byte sizes and running offsets
         slices = []
@@ -140,13 +172,15 @@ class SymmetricMemoryBuffer:
 
         return {"handle": self.symm_mem_hdl, "tensors": tensors}
 
-    def maybe_get_tensor(self, tensor_shape, dtype):
+    def maybe_get_tensor(self, tensor_shape, dtype, multicast=True):
         """
         Returns (potentially) a sub-tensor from the self.symm_buffer for the given shape.
-        If enough symmetric memory is not available, returns None.
+        If enough symmetric memory is not available, returns None. Raises if the caller
+        runs multimem kernels (`multicast`) and the buffer has no NVLS multicast mapping.
         """
         if self.symm_mem_hdl is None:
             return {"tensor": None, "handle": None}
+        self._check_multicast(multicast)
         numel = reduce(operator.mul, tensor_shape, 1)
         if not self._can_allocate(numel, dtype):
             return {"tensor": None, "handle": None}
@@ -156,8 +190,25 @@ class SymmetricMemoryBuffer:
         }
 
 
-class SymmetricMemoryManager:
+def _default_group_timeout_ms() -> int:
+    """Return the default process group's timeout in milliseconds, or 0 if there is none.
+
+    PyTorch has no public way to read a group's timeout, so this reads the CUDA backend's
+    options. A world without a CUDA backend (for example gloo only) gives 0.
+    """
+    if not torch.distributed.is_initialized():
+        return 0
+    try:
+        backend = torch.distributed.group.WORLD._get_backend(torch.device("cuda"))
+    except RuntimeError:
+        return 0
+    return int(backend.options._timeout.total_seconds() * 1000)
+
+
+class SymmetricMemoryManager(metaclass=ThreadScopedMeta):
     """Registry of lazily-initialized symmetric memory buffers.
+
+    Each thread state has its own registry (see `megatron.core.inference.thread_state`).
 
     Usage::
 
@@ -167,6 +218,9 @@ class SymmetricMemoryManager:
 
     _buffers: dict[str, SymmetricMemoryBuffer] = {}
     _retired_buffers: dict[str, list[SymmetricMemoryBuffer]] = {}
+    _decoupled_barriers: bool = False
+    _barrier_timeout_ms: int = 0
+    _thread_scoped = ("_buffers", "_retired_buffers", "_decoupled_barriers", "_barrier_timeout_ms")
     _default_size_mb: int = 512
 
     @classmethod
@@ -192,9 +246,10 @@ class SymmetricMemoryManager:
             assert (
                 process_group is not None
             ), f"SymmetricMemoryManager: process_group is required to allocate key='{key}'"
-            cls._buffers[key] = SymmetricMemoryBuffer(
+            new = SymmetricMemoryBuffer(
                 size_in_mb=size_mb or cls._default_size_mb, process_group=process_group
             )
+            cls._buffers[key] = new
             if buffer is not None:
                 cls._retired_buffers.setdefault(key, []).append(buffer)
         return cls._buffers[key]
@@ -212,6 +267,33 @@ class SymmetricMemoryManager:
         else:
             cls._buffers.clear()
             cls._retired_buffers.clear()
+
+    @classmethod
+    def set_decoupled_barriers(cls, enabled: bool) -> None:
+        """Set whether collectives over these buffers sync in one-block barrier kernels.
+
+        See `torch_symm_triton.barrier.symm_mem_sync_if`. It is set from
+        `InferenceConfig.symm_mem_decoupled_barriers` when an engine is built, and it holds
+        for the calling thread's state. The barriers wait for peers as long as an NCCL
+        collective would, which is the default process group's timeout (see
+        `barrier_timeout_ms`).
+        """
+        cls._decoupled_barriers = enabled
+        cls._barrier_timeout_ms = _default_group_timeout_ms() if enabled else 0
+
+    @classmethod
+    def decoupled_barriers(cls) -> bool:
+        """Return the value set by `set_decoupled_barriers` (default False)."""
+        return cls._decoupled_barriers
+
+    @classmethod
+    def barrier_timeout_ms(cls) -> int:
+        """Return how long, in ms, a decoupled barrier waits for a peer before failing.
+
+        0 means it waits forever. When decoupled barriers are on, this is the default
+        process group's timeout.
+        """
+        return cls._barrier_timeout_ms
 
     @classmethod
     def is_initialized(cls, key: str) -> bool:

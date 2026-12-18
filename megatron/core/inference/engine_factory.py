@@ -5,6 +5,7 @@
 import logging
 from typing import Any
 
+import torch
 import torch.distributed as dist
 
 from megatron.core.inference.config import InferenceConfig, layer_types_from_model
@@ -21,6 +22,7 @@ from megatron.core.inference.model_inference_wrappers.gpt.gpt_inference_wrapper 
     GPTInferenceWrapper,
 )
 from megatron.core.inference.shards_spec import resolve_inference_shard
+from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.inference.text_generation_controllers.text_generation_controller import (
     TextGenerationController,
 )
@@ -35,13 +37,16 @@ def build_dynamic_inference_engine(
     inference_config: InferenceConfig | None = None,
     inference_wrapper_cls: type[AbstractModelInferenceWrapper] = GPTInferenceWrapper,
     engine_cls: type[DynamicInferenceEngine] | None = None,
+    shared_cache: dict[str, torch.Tensor] | None = None,
 ) -> DynamicInferenceEngine:
     """Build and configure a dynamic inference engine.
 
     This is the shared construction path for the high-level inference API and
     framework integrations. When ``disaggregation_shards`` is configured, it
     selects the disaggregated engine, reserves any recurrent-state dummy slot,
-    and applies the prefill/decode coordinator configuration.
+    and applies the prefill/decode coordinator configuration. When ``coresident``
+    is configured, it selects the co-resident engine, which runs prefill on the same
+    GPUs as decode.
 
     Args:
         model: Distributed Megatron model to serve.
@@ -50,7 +55,11 @@ def build_dynamic_inference_engine(
             :class:`InferenceConfig`.
         inference_wrapper_cls: Model inference wrapper implementation.
         engine_cls: Optional engine implementation override. A disaggregated
-            config requires a subclass of :class:`DisaggDynamicInferenceEngine`.
+            config requires a subclass of :class:`DisaggDynamicInferenceEngine`, and a
+            co-resident config a subclass of :class:`CoresidentDynamicInferenceEngine`.
+        shared_cache: KV and recurrent-state tensors of another context on this device,
+            for the new context to reuse. Used to build a co-resident prefill worker's
+            context.
 
     Returns:
         A fully configured dynamic inference engine.
@@ -62,9 +71,36 @@ def build_dynamic_inference_engine(
     if inference_config is None:
         inference_config = InferenceConfig()
 
+    from megatron.core.inference.coresident.engine import serving_engine
+
+    if serving_engine() is not None:
+        raise ValueError(
+            "A co-resident engine holds this thread state. Build other engines while it is "
+            "suspended, or on a thread with its own thread state (`set_thread_state`)."
+        )
     disaggregated = inference_config.disaggregation_shards is not None
     if disaggregated and not inference_config.enable_prefix_caching:
         raise ValueError("disaggregated inference requires prefix caching")
+    engine_kwargs = {}
+    if inference_config.coresident is not None:
+        if disaggregated:
+            raise ValueError("coresident and disaggregation_shards are mutually exclusive")
+        from megatron.core.inference.coresident.engine import CoresidentDynamicInferenceEngine
+        from megatron.core.inference.coresident.prefill_worker import (
+            PrefillWorker,
+            coresident_configs,
+        )
+
+        if engine_cls is None:
+            engine_cls = CoresidentDynamicInferenceEngine
+        elif not issubclass(engine_cls, CoresidentDynamicInferenceEngine):
+            raise ValueError("coresident requires a CoresidentDynamicInferenceEngine subclass")
+        inference_config, prefill_config = coresident_configs(inference_config)
+        coresident = inference_config.coresident
+    else:
+        # Set on the calling thread's state (see `thread_state`). A co-resident engine sets
+        # it itself while it holds the state.
+        SymmetricMemoryManager.set_decoupled_barriers(inference_config.symm_mem_decoupled_barriers)
     if engine_cls is None:
         engine_cls = DisaggDynamicInferenceEngine if disaggregated else DynamicInferenceEngine
     elif disaggregated and not issubclass(engine_cls, DisaggDynamicInferenceEngine):
@@ -99,12 +135,23 @@ def build_dynamic_inference_engine(
         # The role sizes role-specific buffers (decode holds no Mamba prefix
         # cache), so the context must know it before it allocates them.
         inference_config.disaggregation_role = assignment.spec.role
-    context = DynamicInferenceContext(model.config, inference_config)
+    cache_kwargs = {"shared_cache": shared_cache} if shared_cache is not None else {}
+    context = DynamicInferenceContext(model.config, inference_config, **cache_kwargs)
     inference_wrapped_model = inference_wrapper_cls(model, context)
     controller = TextGenerationController(
         inference_wrapped_model=inference_wrapped_model, tokenizer=tokenizer
     )
-    engine = engine_cls(controller=controller, context=context)
+    # Construct the worker last. A failure while building the context, wrapper
+    # or controller must not strand green contexts or process groups.
+    if inference_config.coresident is not None:
+        engine_kwargs["prefill_worker"] = PrefillWorker(
+            model,
+            tokenizer,
+            prefill_config,
+            coresident.prefill_sms,
+            expert_parallel_size=coresident.prefill_expert_parallel_size,
+        )
+    engine = engine_cls(controller=controller, context=context, **engine_kwargs)
     if disaggregated:
         configure_prebuilt_disagg_engine(engine)
     return engine

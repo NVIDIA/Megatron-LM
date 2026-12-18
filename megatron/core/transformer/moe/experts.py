@@ -1797,6 +1797,14 @@ class InferenceGroupedMLP(TEGroupedMLP):
         self.register_buffer('_fc2_weight', _fc2_weight, persistent=False)
         self._uses_mxfp8_weights = False
 
+    def derived_inference_state(self) -> tuple:
+        """Return the expert weight stacks, building them first if needed.
+
+        This includes quantized stacks that live outside the module's parameters and buffers.
+        """
+        self.build_inference_weights()
+        return (self._fc1_weight, self._fc2_weight, self._nvfp4_weights)
+
     def build_inference_weights(self) -> None:
         """Build expert stacks once, preserving source storage until copies finish."""
         if not InferenceMode.is_active():

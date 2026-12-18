@@ -2981,7 +2981,7 @@ def test_recompute_suspend_resume_readds_prefix_cached_request_with_fresh_hashes
     engine._vision_embedding_cache_bytes = 0
     engine._add_request = mock.Mock()
     engine._notify_cond_for_new_request = mock.Mock(return_value=None)
-    engine._loop = types.SimpleNamespace(call_soon_threadsafe=mock.Mock())
+    engine._loop = types.SimpleNamespace(is_running=lambda: True, call_soon_threadsafe=mock.Mock())
 
     with (
         mock.patch.object(DynamicInferenceEngine, "suspend_resume_ctx", return_value=nullcontext()),
@@ -3005,6 +3005,7 @@ def test_recompute_suspend_resume_readds_prefix_cached_request_with_fresh_hashes
     assert engine.context.reinitialize_inference_state_buffers.call_count == 1
     engine.controller._async_sched_forward.clear.assert_called_once_with()
     assert engine.state == EngineState.RUNNING
+    engine._loop.call_soon_threadsafe.assert_called_once()
     replayed = [call.args[0].request_id for call in engine._add_request.call_args_list]
     assert replayed == [23, 24, 26, 25]
 
@@ -3042,7 +3043,7 @@ def test_resume_resalts_requests_admitted_before_the_weight_epoch_bump():
     engine.vision_embedding_cache_max_bytes = 0
     engine._vision_embedding_cache = OrderedDict()
     engine._vision_embedding_cache_bytes = 0
-    engine._loop = types.SimpleNamespace(call_soon_threadsafe=mock.Mock())
+    engine._loop = types.SimpleNamespace(is_running=lambda: True, call_soon_threadsafe=mock.Mock())
     engine._notify_cond_for_new_request = mock.Mock(return_value=None)
 
     def register(request, *, is_resume=False):
@@ -3183,7 +3184,7 @@ def test_first_resume_reencodes_media_queued_before_the_weights():
     engine._vision_embedding_cache_bytes = 0
     engine._add_request = mock.Mock()
     engine._notify_cond_for_new_request = mock.Mock(return_value=None)
-    engine._loop = types.SimpleNamespace(call_soon_threadsafe=mock.Mock())
+    engine._loop = types.SimpleNamespace(is_running=lambda: True, call_soon_threadsafe=mock.Mock())
 
     with (
         mock.patch.object(DynamicInferenceEngine, "suspend_resume_ctx", return_value=nullcontext()),
@@ -5556,6 +5557,20 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
             assert e.is_transient == False
         else:
             raise Exception("should have raised TokenOverflowError(is_transient=False).")
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    def test_shutdown_without_coordinator(self) -> None:
+        """An engine that never started a coordinator has no ZMQ context; shutdown() still
+        completes."""
+        engine = self._build_test_env(DynamicEngineTestConfig()).engine
+        assert not hasattr(engine, "zmq_context")
+
+        asyncio.run(engine.shutdown())
+
+        assert engine.state == EngineState.STOPPED
 
     @pytest.mark.internal
     @pytest.mark.skipif(

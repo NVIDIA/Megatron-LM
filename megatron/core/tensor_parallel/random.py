@@ -13,6 +13,7 @@ from torch import _C
 from torch.cuda import _lazy_call, _lazy_init
 from torch.cuda import device as device_ctx_manager
 
+from megatron.core.inference.thread_state import ThreadScopedMeta, get_thread_state
 from megatron.core.parallel_state import (
     get_expert_gtp_weight_remat_rank,
     get_expert_gtp_weight_remat_world_size,
@@ -328,28 +329,51 @@ def initialize_rng_tracker(
         }
 
     if inference_rng_tracker:
-
-        class InferenceCudaRNGStatesTracker(base_tracker):  # type: ignore[valid-type, misc]
-            """RNG tracker for inference."""
-
-            def add(self, name, seed):
-                """Mirrors the interface from the training RNG tracker."""
-                pass
-
-            def set_states(self, states):
-                """Mirrors the interface from the training RNG tracker."""
-                pass
-
-            def fork(self, name=_MODEL_PARALLEL_RNG_TRACKER_NAME):
-                """Mirrors the interface from the training RNG tracker."""
-                return contextlib.nullcontext()
-
-        tracker_class = InferenceCudaRNGStatesTracker
+        tracker_class = _inference_tracker_class(base_tracker)
     else:
         tracker_class = base_tracker
 
     _CUDA_RNG_STATE_TRACKER = tracker_class(**tracker_kwargs)
     _CUDA_RNG_STATE_TRACKER_INITIALIZED = True
+
+
+def _inference_tracker_class(base_tracker):
+    """Return a subclass of `base_tracker` whose fork leaves the RNG state alone."""
+
+    class InferenceCudaRNGStatesTracker(base_tracker):  # type: ignore[valid-type, misc]
+        """RNG tracker for inference."""
+
+        def add(self, name, seed):
+            """Mirrors the interface from the training RNG tracker."""
+            pass
+
+        def set_states(self, states):
+            """Mirrors the interface from the training RNG tracker."""
+            pass
+
+        def fork(self, name=_MODEL_PARALLEL_RNG_TRACKER_NAME):
+            """Mirrors the interface from the training RNG tracker."""
+            return contextlib.nullcontext()
+
+    return InferenceCudaRNGStatesTracker
+
+
+class _ThreadStateRNGTracker(metaclass=ThreadScopedMeta):
+    """The RNG tracker of a thread with a state (see `thread_state`).
+
+    Such a thread runs inference beside the thread that owns the process's tracker, for
+    example a co-resident prefill thread beside decode. Forking swaps the GPU's one random
+    generator, so two threads that fork at the same time would swap it under each other.
+    The thread's tracker therefore never forks, as at inference, where nothing draws random
+    numbers inside a fork.
+
+    `get_all_rng_states` still returns the process tracker's states, so graphs captured in
+    such a thread register the process's generators. That is harmless while the capture
+    runs with the other thread's forwards stopped and the graphs draw no random numbers.
+    """
+
+    tracker = None
+    _thread_scoped = ("tracker",)
 
 
 def get_cuda_rng_tracker(
@@ -359,7 +383,12 @@ def get_cuda_rng_tracker(
 ):
     """Get cuda rng tracker."""
     initialize_rng_tracker(use_te_rng_tracker, inference_rng_tracker, use_cudagraphable_rng)
-    return _CUDA_RNG_STATE_TRACKER
+    if get_thread_state() is None:
+        return _CUDA_RNG_STATE_TRACKER
+    if _ThreadStateRNGTracker.tracker is None:
+        tracker_class = _inference_tracker_class(CudaRNGStatesTracker)
+        _ThreadStateRNGTracker.tracker = tracker_class(is_inference_rng_tracker=True)
+    return _ThreadStateRNGTracker.tracker
 
 
 def get_all_rng_states():

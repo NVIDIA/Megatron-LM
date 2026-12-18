@@ -24,6 +24,7 @@ from torch.utils._pytree import tree_flatten as tree_flatten_pyt
 from torch.utils._pytree import tree_map as tree_map_pyt
 
 from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
+from megatron.core.inference.thread_state import ThreadScopedMeta, get_thread_state
 from megatron.core.num_microbatches_calculator import get_num_microbatches
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
@@ -637,10 +638,14 @@ def _preserve_parameter_grads_during_backward_capture(runner):
                 param.grad_added_to_main_grad = grad_added_to_main_grad
 
 
-class _CudagraphGlobalRecord:
+class _CudagraphGlobalRecord(metaclass=ThreadScopedMeta):
     """A global datastructure that records of the ordering of all _CudaGraphRunner's
     first fwd or bwd passes. 'create_cudagraphs' will use this to create
-    cudagraphs in execution order, which is required for cudagraphs sharing a mempool."""
+    cudagraphs in execution order, which is required for cudagraphs sharing a mempool.
+
+    Each thread state (see `megatron.core.inference.thread_state`) keeps its own
+    inference record and captured runners, just as it keeps its own `CudaGraphManager`
+    memory pool."""
 
     """A global flag that if true, all cudagraph runners
     fwd and bwd passes will be performed using their cudagraphed versions."""
@@ -666,6 +671,7 @@ class _CudagraphGlobalRecord:
     # Without a graph owner these references cannot be released safely before process exit.
     unowned_capture_constants: dict[int, torch.Tensor] = {}
     captured_runners: WeakSet["_CudaGraphRunner"] = WeakSet()
+    _thread_scoped = ("cudagraph_inference_record", "captured_runners")
 
     @classmethod
     def _enable_saved_tensors_observer(cls):
@@ -949,18 +955,36 @@ def release_capture_constants(owner_graph: torch.cuda.CUDAGraph) -> None:
     _CudagraphGlobalRecord.capture_constants.pop(owner_graph, None)
 
 
-def delete_cuda_graphs():
-    """Delete all CUDA graphs."""
+def forget_cuda_graphs(model: torch.nn.Module) -> None:
+    """Drop the graph runners held by the CUDA graph managers in `model`.
 
-    _CudagraphGlobalRecord._disable_saved_tensors_observer()
+    Runners are tied to the inference context they were captured for. Dropping them lets
+    the next engine built on the model capture its own graphs.
+    """
+    for module in model.modules():
+        if isinstance(module, CudaGraphManager):
+            module.cudagraph_runners.clear()
+            module.custom_cudagraphs_lookup_table.clear()
+
+
+def delete_cuda_graphs():
+    """Delete all CUDA graphs.
+
+    A thread with a state (see `megatron.core.inference.thread_state`) deletes only that
+    state's inference graphs. The training graphs and the other process-wide records belong
+    to the thread without a state.
+    """
+    thread_state_only = get_thread_state() is not None
+    if not thread_state_only:
+        _CudagraphGlobalRecord._disable_saved_tensors_observer()
 
     # Reset runners.
     runners = set(_CudagraphGlobalRecord.captured_runners)
-    for record in [
-        *_CudagraphGlobalRecord.cudagraph_record,
-        *_CudagraphGlobalRecord.cudagraph_val_record,
-        *_CudagraphGlobalRecord.cudagraph_inference_record,
-    ]:
+    records = list(_CudagraphGlobalRecord.cudagraph_inference_record)
+    if not thread_state_only:
+        records += _CudagraphGlobalRecord.cudagraph_record
+        records += _CudagraphGlobalRecord.cudagraph_val_record
+    for record in records:
         runners.add(record[0])
     if runners:
         # Replay can still be using external constants when graph destruction is requested.
@@ -987,12 +1011,13 @@ def delete_cuda_graphs():
         runner._gtp_fwd_params_to_ensure_ready = ()
 
     # Reset global tracking state
-    _CudagraphGlobalRecord.cudagraph_created = False
-    _CudagraphGlobalRecord.cudagraph_record = []
-    _CudagraphGlobalRecord.cudagraph_val_record = []
+    if not thread_state_only:
+        _CudagraphGlobalRecord.cudagraph_created = False
+        _CudagraphGlobalRecord.cudagraph_record = []
+        _CudagraphGlobalRecord.cudagraph_val_record = []
+        _GTP_RUNNER_STREAMS.clear()
     _CudagraphGlobalRecord.cudagraph_inference_record = []
     _CudagraphGlobalRecord.captured_runners.clear()
-    _GTP_RUNNER_STREAMS.clear()
 
     if runners:
         # Free the memory the reset graphs and their capture inputs held. With no graphs
@@ -2160,7 +2185,7 @@ class _CudaGraphRunner(torch.nn.Module):
         return [x] if torch.is_tensor(x) else list(x)
 
 
-class CudaGraphManager(torch.nn.Module):
+class CudaGraphManager(torch.nn.Module, metaclass=ThreadScopedMeta):
     """Creates and runs cudagraphs for a megatron module"""
 
     """A global mempool for when 'cuda_graph_use_single_mempool' is used."""
@@ -2168,6 +2193,10 @@ class CudaGraphManager(torch.nn.Module):
 
     """The stream local CUDA graphs warm up and capture on."""
     global_capture_stream = None
+
+    # Graphs that share a pool must replay one at a time. So each thread state (see
+    # `megatron.core.inference.thread_state`) captures into its own pool on its own stream.
+    _thread_scoped = ("global_mempool", "global_capture_stream")
 
     def __init__(
         self,
@@ -2204,17 +2233,8 @@ class CudaGraphManager(torch.nn.Module):
 
         if function_name is not None:
             func = getattr(base_module, function_name)
-
-            def wrapped_func(*args, eager=False, cache_key=None, **kwargs):
-                if eager:
-                    return func(*args, **kwargs)
-                out = self(base_module, args, kwargs, cache_key=cache_key)
-                # Unwrap single-element tuple to match the original function's return type.
-                if isinstance(out, tuple) and len(out) == 1:
-                    return out[0]
-                return out
-
-            setattr(base_module, function_name, wrapped_func)
+            # A bound method, not a closure: deepcopy rebinds it to the copied manager.
+            setattr(base_module, function_name, self._call_function)
         else:
             func = None
         self.func = func
@@ -2376,6 +2396,16 @@ class CudaGraphManager(torch.nn.Module):
             runner.fp8_param_cache_updated = self.fp8_param_cache_updated
         return runner
 
+    def _call_function(self, *args, eager=False, cache_key=None, **kwargs):
+        """Run the wrapped function, through its CUDA graph unless `eager`."""
+        if eager:
+            return self.func(*args, **kwargs)
+        out = self(self.func.__self__, args, kwargs, cache_key=cache_key)
+        # Unwrap single-element tuple to match the original function's return type.
+        if isinstance(out, tuple) and len(out) == 1:
+            return out[0]
+        return out
+
     def __call__(self, megatron_module, args, kwargs, cache_key=None):
         """Calls the forward pass of the cudagraphed module.
 
@@ -2398,6 +2428,9 @@ class CudaGraphManager(torch.nn.Module):
                 cache_key = (batch_size, inference_context.is_decode_only())
             else:
                 cache_key = inference_context.padded_batch_dimensions
+                graph_set = inference_context.cuda_graph_set
+                if graph_set is not None:
+                    cache_key = (cache_key, graph_set)
         is_in_checkpoint_fwd = is_checkpointing()
         if HAVE_TE_GRAPHS:
             is_in_checkpoint_fwd = is_in_checkpoint_fwd or is_fp8_activation_recompute_enabled()

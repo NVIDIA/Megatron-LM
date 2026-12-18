@@ -14,7 +14,7 @@ from torch import Tensor
 from megatron.core import tensor_parallel
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.inference.contexts import BaseInferenceContext
-from megatron.core.inference.utils import InferenceMode
+from megatron.core.inference.utils import InferenceMode, symmetric_collectives_required
 from megatron.core.jit import jit_fuser
 from megatron.core.models.common.embeddings.rope_utils import (
     apply_rotary_pos_emb,
@@ -28,6 +28,9 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
 from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     warn_global_process_group_fallback,
+)
+from megatron.core.tensor_parallel.inference_layers import (
+    inference_all_gather_from_tensor_model_parallel_region,
 )
 from megatron.core.tensor_parallel.mappings import all_gather_last_dim_from_tensor_parallel_region
 from megatron.core.transformer.identity_op import IdentityOp
@@ -2257,9 +2260,16 @@ class SelfAttention(Attention):
             # 4. Further index into query to get only the q_heads that this rank is
             #    responsible for (e.g., q1).
             # The block of code below performs steps 1 and 2.
-            mixed_qkv = all_gather_last_dim_from_tensor_parallel_region(
-                mixed_qkv, group=self.pg_collection.tp
-            )
+            if symmetric_collectives_required():
+                # Peers may still be reading linear_qkv's input all-gather from the shared
+                # buffer, so wait for them before overwriting it.
+                mixed_qkv = inference_all_gather_from_tensor_model_parallel_region(
+                    mixed_qkv, self.pg_collection.tp, self.config, barrier_before=True
+                )
+            else:
+                mixed_qkv = all_gather_last_dim_from_tensor_parallel_region(
+                    mixed_qkv, group=self.pg_collection.tp
+                )
             idx = get_pg_rank(self.pg_collection.tp) // (
                 self.world_size // self.config.num_query_groups
             )

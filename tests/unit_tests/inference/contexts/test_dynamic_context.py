@@ -1,6 +1,7 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
 
 import contextlib
+import gc
 import importlib.util
 import math
 import sys
@@ -190,6 +191,10 @@ def test_dynamic_context_rejects_context_parallelism_before_allocating_cache():
         context_parallel_size=2,
     )
 
+    # Collect earlier tests' garbage now, so a collection inside the constructor does not
+    # shift the memory baseline.
+    gc.collect()
+    torch.cuda.synchronize()
     allocated = torch.cuda.memory_allocated()
     with pytest.raises(ValueError, match="does not support context parallelism"):
         DynamicInferenceContext(model_config, InferenceConfig(buffer_size_gb=0.01))
@@ -3471,6 +3476,51 @@ class TestDynamicContext:
         assert dynamic_context.num_attention_heads_per_partition == 1
 
         self._restore_model_parallel()
+
+    @pytest.mark.internal
+    @pytest.mark.parametrize("decoupled_barriers", [False, True])
+    def test_tp_buffer_holds_split_attention_groups(self, decoupled_barriers):
+        """Checks the size of the symmetric "tp" buffer when tensor parallelism splits the
+        attention groups.
+
+        With decoupled barriers the thread may not use NCCL, so the buffer must also hold the
+        gathered query-key-value projection. Otherwise NCCL does that gather."""
+        tp_size = 2
+        if Utils.world_size < tp_size:
+            pytest.skip(f"requires {tp_size} ranks, got {Utils.world_size}")
+        self._setup_model_parallel_group(tensor_parallel_size=tp_size, pipeline_parallel_size=1)
+        try:
+            model_config = TransformerConfig(
+                params_dtype=torch.bfloat16,
+                num_layers=2,
+                hidden_size=128,
+                kv_channels=32,
+                num_attention_heads=4,
+                num_query_groups=1,
+                tensor_model_parallel_size=tp_size,
+                sequence_parallel=True,
+                transformer_impl="inference_optimized",
+                normalization="RMSNorm",
+                add_bias_linear=False,
+            )
+            inference_config = InferenceConfig(
+                max_sequence_length=512,
+                buffer_size_gb=0.1,
+                block_size_tokens=128,
+                max_tokens=4096,
+                max_requests=8,
+                symm_mem_decoupled_barriers=decoupled_barriers,
+            )
+            with mock.patch.object(SymmetricMemoryManager, "get_buffer") as get_symm_buffer:
+                DynamicInferenceContext(
+                    model_config=model_config, inference_config=inference_config
+                )
+            (tp_buffer,) = [c for c in get_symm_buffer.call_args_list if c.args[0] == "tp"]
+            # Hidden width 128; query-key-value width 32 * (4 + 2 * 1) = 192.
+            width = 192 if decoupled_barriers else 128
+            assert tp_buffer.kwargs["size_mb"] == math.ceil(4096 * width * 2 / (1 << 20))
+        finally:
+            self._restore_model_parallel()
 
     @pytest.mark.internal
     @pytest.mark.parametrize("num_moe_experts", [None, 4])

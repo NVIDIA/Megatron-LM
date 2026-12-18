@@ -681,7 +681,8 @@ class EngineLoopMixin:
             self.expert_parallel_zmq_communicator.close()
         if hasattr(self, "world_zmq_communicator"):
             self.world_zmq_communicator.close()
-        if not self.zmq_context.closed:
+        # Only an engine started with a coordinator has a ZMQ context.
+        if hasattr(self, "zmq_context") and not self.zmq_context.closed:
             self.zmq_context.term()
 
         # Closing the pipe tells the coordinator to exit.
@@ -793,19 +794,10 @@ class EngineLoopMixin:
                         self.state = EngineState.PAUSED
                         self._state_events[EngineState.PAUSED].set()
                     elif global_work > 0:
-                        # At least one EP peer has work: all must participate.
-                        if local_schedulable > 0:
-                            await self.async_step()
-                        else:
-                            # Dummy forward to participate in the EP collective.
-                            self.step_start_event.record()
-                            nvtx_range_push("EP-dummy-forward")
-                            self.controller.dummy_forward()
-                            self.step_end_event.record()
-                            self.step_end_event.synchronize()
-                            nvtx_range_pop("EP-dummy-forward")
-                            self.context.step_count += 1
-                            self.context.prefix_cache_lru_clock += 1
+                        # At least one EP peer has work: all must participate. A step
+                        # that runs no forward, because this rank has no work or admits
+                        # none, joins the peers' collectives with a dummy forward.
+                        await self.async_step()
                     else:
                         # No work, but not all pausing means the engine has drained.
                         self._collect_gc_while_idle()

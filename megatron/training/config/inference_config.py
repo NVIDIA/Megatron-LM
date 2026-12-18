@@ -187,6 +187,22 @@ class InferenceSetupConfig:
     inference_cuda_graph_max_tokens: int = 512
     """Token ceiling for the largest captured prefill/mixed CUDA graph (default: 512)."""
 
+    # ---------------- Co-resident prefill ----------------
+
+    inference_coresident_prefill: bool = False
+    """Run prompt prefill co-resident with decode on every GPU (see `CoresidentConfig`).
+    A prefill thread in each engine process computes prompts in place in the engine's KV
+    memory, on CUDA green contexts, while the engine decodes on every SM."""
+
+    inference_coresident_prefill_sms: list[int] | None = None
+    """SM counts a co-resident prefill round may be limited to while decode requests run.
+    None derives them from the GPU."""
+
+    inference_coresident_prefill_ep: int | None = None
+    """Expert-parallel size of co-resident prefill. It must divide the model's
+    expert-parallel size. None uses the model's (see
+    `CoresidentConfig.prefill_expert_parallel_size`)."""
+
     # ---------------- Chunked prefill / speculation ----------------
 
     enable_chunked_prefill: bool = False
@@ -397,6 +413,7 @@ class InferenceSetupConfig:
         """
         from megatron.core.inference.config import (
             AsyncScheduleMode,
+            CoresidentConfig,
             CudaGraphSizingDistribution,
             InferenceConfig,
             KVCacheManagementMode,
@@ -466,6 +483,14 @@ class InferenceSetupConfig:
             ),
             use_cuda_graphs_for_non_decode_steps=not self.decode_only_cuda_graphs,
             cuda_graph_all_prefills=self.inference_cuda_graph_all_prefills,
+            coresident=(
+                CoresidentConfig(
+                    prefill_sms=self.inference_coresident_prefill_sms,
+                    prefill_expert_parallel_size=self.inference_coresident_prefill_ep,
+                )
+                if self.inference_coresident_prefill
+                else None
+            ),
             cuda_graph_max_tokens=self.inference_cuda_graph_max_tokens,
             static_kv_memory_pointers=self.static_kv_memory_pointers,
             max_sequence_length=max_sequence_length,

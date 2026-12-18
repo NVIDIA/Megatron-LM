@@ -14,7 +14,7 @@ import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 from typing_extensions import override
 
-from megatron.core.inference.utils import InferenceMode
+from megatron.core.inference.utils import InferenceMode, symmetric_collectives_required
 from megatron.core.model_parallel_config import ModelParallelConfig
 from megatron.core.ops.collectives.ordered_reduce import use_ordered_tp_reduce
 from megatron.core.parallel_state import (
@@ -520,12 +520,21 @@ class VocabParallelEmbedding(torch.nn.Module):
                     ordered=use_ordered_tp_reduce(self.tp_group, output_parallel.dtype),
                 )
         elif self.tp_group.size() > 1:
-            # Reduce across all the model parallel GPUs.
-            output = reduce_from_tensor_model_parallel_region(
-                output_parallel,
-                group=self.tp_group,
-                ordered=use_ordered_tp_reduce(self.tp_group, output_parallel.dtype),
-            )
+            if symmetric_collectives_required():
+                # Deferred to avoid circular import: inference_layers → TE → layers.
+                from .inference_layers import symmetric_all_reduce
+
+                # Transpose to [s, b, h]: the symmetric-memory collectives split the first dim.
+                output = symmetric_all_reduce(
+                    output_parallel.transpose(0, 1), self.tp_group, self.config
+                ).transpose(0, 1)
+            else:
+                # Reduce across all the model parallel GPUs.
+                output = reduce_from_tensor_model_parallel_region(
+                    output_parallel,
+                    group=self.tp_group,
+                    ordered=use_ordered_tp_reduce(self.tp_group, output_parallel.dtype),
+                )
         else:
             output = output_parallel
         return output

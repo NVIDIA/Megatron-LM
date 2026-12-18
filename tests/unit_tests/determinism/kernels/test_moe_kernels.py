@@ -1269,6 +1269,46 @@ class TestMoEModules:
         torch.cuda.synchronize()
         moe_utils.get_moe_metrics_tracker().clear()
 
+    @pytest.mark.single_rank
+    def test_concurrent_router_gating(self, request):
+        """A decode GEMM must not overwrite a prefill GEMM's split-K workspace."""
+        from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
+        from megatron.core.inference.thread_state import reset_thread_state, thread_state_scope
+
+        self._init()
+        seeded()
+        router = InferenceTopKRouter(
+            _moe_config(hidden_size=8192, num_moe_experts=512),
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        ).cuda()
+        state = object()
+        request.addfinalizer(lambda: reset_thread_state(state))
+        with thread_state_scope(state), InferenceMode.active(), torch.inference_mode():
+            SymmetricMemoryManager.set_decoupled_barriers(True)
+            # Small integers keep the fp32 reference exact across GEMM algorithms.
+            router.weight.random_(0, 3).sub_(1)
+            runs = []
+            for rows in (32, 1):
+                x = torch.randint(-2, 3, (rows, 1, 8192), device="cuda", dtype=torch.bfloat16)
+                expected = F.linear(x.float(), router.weight.float())
+                stream = torch.cuda.Stream()
+                stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(stream):
+                    assert torch.equal(router.gating(x), expected)
+                    failed = torch.zeros((), device="cuda", dtype=torch.bool)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    for _ in range(8):
+                        failed.logical_or_((router.gating(x) != expected).any())
+                runs.append((stream, graph, failed, x, expected))
+            for _ in range(64):
+                for stream, graph, *_ in runs:
+                    with torch.cuda.stream(stream):
+                        graph.replay()
+            for stream, _, failed, *_ in runs:
+                stream.synchronize()
+                assert not failed.item()
+
     @pytest.mark.parametrize(
         "num_experts,topk,scaling_factor",
         [(128, 6, 2.5), (512, 22, 5.0)],

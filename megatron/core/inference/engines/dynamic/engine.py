@@ -374,6 +374,17 @@ class DynamicInferenceEngine(
         """Hook overridden by the KV-handoff engine composition."""
         return []
 
+    def _prefill_round_done(self) -> bool:
+        """Return whether the co-resident prefill worker has sent back its current round.
+
+        Called on every rank at each drain. The co-resident engine overrides it. The
+        model-parallel coordinator broadcasts its answer so all ranks act in the same step.
+        """
+        return False
+
+    def _on_prefill_round_done(self) -> None:
+        """Handle a finished co-resident prefill round. The co-resident engine overrides it."""
+
     def _record_handoff_completion_notification(
         self, request_id: int, failed: bool, source_safe: bool
     ) -> None:
@@ -650,9 +661,24 @@ class DynamicInferenceEngine(
             with torch.inference_mode():
                 controller._dynamic_step_forward_logits(input_ids, position_ids)
 
-                if controller._sampling_backend == "flashinfer":
+                # Load the verifier before co-resident workers can have outstanding
+                # peer collectives. Triton's first module load can synchronize the GPU.
+                if controller._sampling_backend == "flashinfer" or (
+                    mtp_warmup_enabled and context.config.symm_mem_decoupled_barriers
+                ):
                     if controller.num_speculative_tokens > 0:
-                        controller._dynamic_step_sample_logits_and_verify_tokens(input_ids)
+                        # Async decode indexes pending rows with int64, whereas
+                        # prefill/legacy verification indexes current rows with int32.
+                        if (
+                            context.config.coresident
+                            and context.config.async_sched_mode == AsyncScheduleMode.ASYNC
+                        ):
+                            controller._dynamic_step_sample_logits_and_verify_tokens(
+                                input_ids,
+                                token_row_indices=controller._async_sched_mtp_token_row_indices,
+                            )
+                        else:
+                            controller._dynamic_step_sample_logits_and_verify_tokens(input_ids)
                     else:
                         controller._dynamic_step_sample_logits()
 
@@ -1062,10 +1088,13 @@ class DynamicInferenceEngine(
         # If we are not using the inference coordinator, we need to manually handle state.
         if not self.use_coordinator:
             self.state = EngineState.RUNNING
-            # Notify the condition variable that run_engine() waits on.
-            self._loop.call_soon_threadsafe(
-                asyncio.create_task, self._notify_cond_for_new_request()
-            )
+            # Synchronous callers may never run the loop. A queued coroutine would
+            # retain the engine and its pinned buffers until interpreter teardown.
+            # A later run_engine() checks the condition before waiting.
+            if self._loop.is_running():
+                self._loop.call_soon_threadsafe(
+                    asyncio.create_task, self._notify_cond_for_new_request()
+                )
 
     def _resalt_unprefilled_requests(self) -> None:
         """Re-salt requests that hold no KV yet under the current weight epoch.

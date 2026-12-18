@@ -481,3 +481,23 @@ def test_windowed_config_with_fusion_uses_torch_path_replays(with_caller_mask):
         replays=3,
         what=f"FusedScaleMaskSoftmax[torch, swa-fusion{'+padding' if with_caller_mask else ''}]",
     )
+
+
+@torch.no_grad()
+def test_symmetric_vocab_embedding_replays(symmetric_inference_tp):
+    """All-reduce both vocabulary shards without mixing the batch and sequence axes."""
+    group = symmetric_inference_tp
+    module = VocabParallelEmbedding(
+        128,
+        1024,
+        init_method=init_method_normal(0.02),
+        config=_config(perform_initialization=False),
+        tp_group=group,
+    ).cuda()
+    ids = torch.arange(512, device="cuda").view(2, 256) % 127
+    rows = torch.arange(module.vocab_start_index, module.vocab_end_index, device="cuda")
+    module.weight.copy_(rows[:, None])
+    for tokens in (ids, ids.flip(1), ids):
+        actual = module(tokens)
+        expected = tokens[..., None].expand_as(actual).to(actual.dtype)
+        assert torch.equal(actual, expected)

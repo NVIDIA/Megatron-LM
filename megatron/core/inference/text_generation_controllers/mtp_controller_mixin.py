@@ -25,10 +25,11 @@ from torch import Tensor
 
 from megatron.core.inference.communication_utils import broadcast_from_last_pipeline_stage
 from megatron.core.inference.text_generation_controllers.mtp_utils_triton import HAVE_TRITON
-from megatron.core.tensor_parallel.mappings import (
-    gather_from_sequence_parallel_region,
-    scatter_to_sequence_parallel_region,
+from megatron.core.inference.utils import symmetric_collectives_required
+from megatron.core.tensor_parallel.inference_layers import (
+    inference_gather_from_sequence_parallel_region,
 )
+from megatron.core.tensor_parallel.mappings import scatter_to_sequence_parallel_region
 from megatron.core.transformer.enums import InferenceCudaGraphScope
 from megatron.core.transformer.moe.token_dispatcher_inference import NVLSAllGatherVDispatcher
 from megatron.core.utils import (
@@ -745,10 +746,17 @@ class MTPControllerMixin:
             .to(context.gpu_view.mha_block_table.dtype)
         )
 
-        padded_total = total
-        if self._sp_enabled:
-            padded_total = round_up_to_nearest_multiple(total, self._tp_size)
+        padded_total = (
+            round_up_to_nearest_multiple(total, self._tp_size) if self._sp_enabled else total
+        )
+        if symmetric_collectives_required() and context.using_cuda_graph_this_step():
+            # Reuse the base graph's warmed MoE shapes. A new eager specialization
+            # can synchronize the device while the other worker waits on peers.
+            padded_total = context.padded_active_token_count
+            assert padded_total >= total, (padded_total, total)
+        if padded_total > total:
             packed_hidden = F.pad(packed_hidden, (0, 0, 0, 0, 0, padded_total - total))
+        if self._sp_enabled:
             packed_hidden = scatter_to_sequence_parallel_region(
                 packed_hidden, group=self.inference_wrapped_model.tp_group
             )
@@ -897,8 +905,8 @@ class MTPControllerMixin:
             # [S/TP, B, H], but _last_accepted_seq_indices are indices into
             # the full (gathered) sequence.
             if self._sp_enabled:
-                hidden_states = gather_from_sequence_parallel_region(
-                    hidden_states, group=self.inference_wrapped_model.tp_group
+                hidden_states = inference_gather_from_sequence_parallel_region(
+                    hidden_states, tp_group=self.inference_wrapped_model.tp_group
                 )
             last_accepted_hidden = hidden_states[self._last_accepted_seq_indices, :, :]
             # Shape: [active_request_count, 1, hidden_size]

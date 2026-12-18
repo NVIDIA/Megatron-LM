@@ -703,6 +703,16 @@ def test_mixer_inference_param_caches_match_per_call_casts():
             for got, want in zip((weight, bias, mixer._inference_cache.A_neg_exp), per_call()):
                 assert torch.equal(got, want)
 
+            # A prefill graph holds these tensors across an in-place decode refit.
+            (cache,) = mixer.derived_inference_state()
+            shared = (cache.conv_weight, cache.conv_bias, cache.A_neg_exp)
+            mixer.conv1d_weight.add_(0.25)
+            mixer.conv1d_bias.sub_(0.25)
+            mixer.A_log.add_(0.5)
+            mixer.refresh_cache()
+            for got, want in zip(shared, per_call()):
+                assert torch.equal(got, want)
+
             batch, dim, width = 64, weight.shape[0], weight.shape[1]
             x = torch.randn(batch, dim, device="cuda", dtype=torch.float32)
             conv_state = torch.randn(batch, dim, width - 1, device="cuda", dtype=torch.float32)

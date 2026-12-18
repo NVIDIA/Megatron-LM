@@ -43,7 +43,6 @@ row's reduction order does not change with the batch.
 
 from __future__ import annotations
 
-import functools
 from dataclasses import dataclass
 
 import torch
@@ -67,6 +66,7 @@ from megatron.core.inference.contexts.attention_context.dsa_flashinfer_plan impo
 )
 
 # pylint: enable=unused-import
+from megatron.core.inference.thread_state import ThreadScopedMeta
 from megatron.core.tuning import use_deterministic_mode
 
 # FA4's SM100 head-dim-256 forward takes the union core's mask_mod from this release on.
@@ -194,23 +194,41 @@ if HAVE_FLASHINFER_DSA:
     _union_mask_mod.__vec_size__ = 128
 
 
-@functools.cache
+class _Workspaces(metaclass=ThreadScopedMeta):
+    """Scratch buffers reused by serial steps within each inference thread state.
+
+    The prefill worker and decode engine can run FlashInfer on overlapping streams.
+    Both use gvr_2 scratch, and draft steps can also use the split-KV counters.
+    """
+
+    _thread_scoped = ("persistent", "arrivals")
+    persistent = {}
+    arrivals = {}
+
+
 def _arrivals(device_index: int, tiles: int) -> torch.Tensor:
     """indexer_threshold_select's arrival counts for up to ``tiles`` query tiles (zeroed once,
     left zeroed by every call), for plans beyond the default count."""
-    return torch.zeros(tiles, dtype=torch.int32, device=torch.device("cuda", device_index))
+    buffers = _Workspaces.arrivals
+    key = (device_index, tiles)
+    if key not in buffers:
+        buffers[key] = torch.zeros(
+            tiles, dtype=torch.int32, device=torch.device("cuda", device_index)
+        )
+    return buffers[key]
 
 
-@functools.cache
 def _persistent(device_index: int, heads: int, max_tiles_hint: int):
     """Per device: trtllm-gen workspace and split-KV counters (left zeroed by every call),
     gvr_2's workspace, indexer_threshold_select's arrival counts (zeroed once, left zeroed), and
     the fixed random sample offsets.
 
-    One set serves every layer and step on the device, as in ``dsa_gqa_inference``: this
-    assumes one active inference context per device, whose steps run in order on one stream.
-    Callers take every buffer from one call (``flashinfer_sparse_attention``), so the cache holds
-    one entry per device and head count."""
+    Each engine reuses a single set across its layers and steps on the device."""
+    buffers = _Workspaces.persistent
+    key = (device_index, heads, max_tiles_hint)
+    if key in buffers:
+        return buffers[key]
+
     device = torch.device("cuda", device_index)
     sms = torch.cuda.get_device_properties(device).multi_processor_count
     core = torch.zeros(CORE_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
@@ -229,7 +247,8 @@ def _persistent(device_index: int, heads: int, max_tiles_hint: int):
         dtype=torch.uint8,
         device=device,
     )
-    return core, counters, topk, arrivals, offsets
+    buffers[key] = (core, counters, topk, arrivals, offsets)
+    return buffers[key]
 
 
 def _invariant_core_rows(device: torch.device) -> int:
@@ -715,7 +734,7 @@ def flashinfer_sparse_attention(
     )
     index_query = index_query.contiguous()
     query = query.contiguous()
-    # The only lookup of the per-device buffers, so that one cache entry serves every call.
+    # Reuse one set of buffers for both parts of a mixed step.
     core_ws, counters, topk_ws, arrivals, offsets = _persistent(device.index, heads, 4096)
     out = None
 

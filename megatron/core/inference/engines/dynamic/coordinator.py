@@ -762,6 +762,7 @@ class CoordinatorMixin:
 
         nvtx_range_push("drain_zmq_socket")
         all_messages = []
+        prefill_round_done = self._prefill_round_done()
         if self.is_mp_coordinator:
             # Locally-generated notifications are single-frame messages, so they
             # are wrapped to match the frame-list shape of socket traffic.
@@ -774,6 +775,10 @@ class CoordinatorMixin:
                 ]
                 for request_id, failed, source_safe in self._drain_handoff_completion_notifications()
             )
+            if prefill_round_done:
+                all_messages.append(
+                    [msgpack.packb([Headers.PREFILL_ROUND_DONE.value], use_bin_type=True)]
+                )
             while True:
                 try:
                     # Receive messages in a non-blocking way.
@@ -961,6 +966,8 @@ class CoordinatorMixin:
                 self._record_handoff_completion_notification(
                     int(data[1]), bool(data[2]), source_safe
                 )
+            elif header == Headers.PREFILL_ROUND_DONE:
+                self._on_prefill_round_done()
             elif header == Headers.ABORT_REQUEST:
                 request_id = int(data[1])
                 if self.abort_kv_handoff(request_id):

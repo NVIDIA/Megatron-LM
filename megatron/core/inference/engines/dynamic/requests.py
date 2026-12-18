@@ -443,9 +443,14 @@ class RequestIntakeMixin:
                 eod = -1
             request.sampling_params.termination_id = eod
 
-        if len(request.prompt_tokens) > self.context.max_tokens and not self.enable_chunked_prefill:
+        if len(request.prompt_tokens) > self.max_prompt_tokens and not self.enable_chunked_prefill:
             request.status = Status.FAILED
             request.add_event_error_nontransient(TokenOverflowError(request_id))
+
+        unsupported = self._unsupported_request_error(request)
+        if unsupported is not None:
+            request.status = Status.FAILED
+            request.add_event_error_nontransient(unsupported)
 
         # Check that the shared KV pool has enough blocks for this request's stored tokens:
         # the prompt, all generated tokens but the last, and the final decode step's drafts.
@@ -638,7 +643,9 @@ class RequestIntakeMixin:
                 # generation its sender hashed under.
                 block_hash_salt=_weight_scoped_salt(self._weight_epoch, None),
             )
-            if not tokens.is_cuda:
+            # Co-resident prefill stages just the current chunk through CPU bookkeeping.
+            # Keep host prompts here so MTP prefix checks never read a CUDA scalar per block.
+            if not tokens.is_cuda and self.context.config.coresident is None:
                 # Copy the prompt to the GPU without blocking. A plain copy, or hashing the
                 # tokens on the GPU, would wait for the step that is running.
                 request.prompt_tokens = request.remaining_prompt_tokens = tokens.pin_memory().to(
@@ -707,6 +714,15 @@ class RequestIntakeMixin:
         if computed_tokens <= 0:
             return 0
         return computed_tokens
+
+    def _unsupported_request_error(self, request) -> Optional[Exception]:
+        """Return an error if this engine cannot serve `request`, otherwise None."""
+        return None
+
+    @property
+    def max_prompt_tokens(self) -> int:
+        """The longest prompt, in tokens, that one prefill step can compute."""
+        return self.context.max_tokens
 
     def schedule_waiting_requests(self) -> None:
         """Try to schedule requests from the waiting pool."""

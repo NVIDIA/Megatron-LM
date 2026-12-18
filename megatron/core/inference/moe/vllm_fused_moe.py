@@ -42,6 +42,7 @@ from megatron.core.inference.moe.permute import (
     compute_local_tokens_per_expert,
 )
 from megatron.core.inference.moe.vllm_fused_moe_configs import TUNED_CONFIGS
+from megatron.core.inference.thread_state import ThreadScopedMeta
 from megatron.core.transformer.moe.ep_invariant_combine import (
     EPInvariantCombineArgs,
     expert_tp_fold,
@@ -284,7 +285,7 @@ def _align_expert_bins(num_local_experts: int) -> int:
     return max(16, 1 << (num_local_experts - 1).bit_length())
 
 
-class VllmFusedMoeBuffers:
+class VllmFusedMoeBuffers(metaclass=ThreadScopedMeta):
     """Class-level persistent intermediate buffers for the vLLM fused-MoE kernels.
 
     Allocated once at engine init (from DynamicInferenceContext) so the hot
@@ -297,6 +298,7 @@ class VllmFusedMoeBuffers:
     Sharing one set across all layers/graphs is safe because graph replays are
     serialized on one stream and each buffer is fully rewritten (gated by the
     indirection tables) before it is read within a single vllm_fused_moe call.
+    Each thread state gets its own set (see `megatron.core.inference.thread_state`).
 
     Like the dispatcher symmetric-memory buffers, these persist for the process
     lifetime, including across engine suspend/resume: suspend deletes the CUDA
@@ -307,6 +309,7 @@ class VllmFusedMoeBuffers:
 
     # name -> flat 1D tensor; requests are served as sliced views.
     _buffers: Optional[dict] = None
+    _thread_scoped = ("_buffers",)
 
     @classmethod
     def allocate_buffers(

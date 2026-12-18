@@ -19,6 +19,10 @@ and to hold _valid_tokens_tensor — the shared interface that mcore_fused_moe r
 gate kernel work to the valid token prefix. Each dispatcher defines its own
 update_metadata method, invoked from the first instance's token_dispatch so the
 per-step metadata kernel is captured inside the CUDA graph.
+
+Each thread state keeps its own class-level buffers and step metadata (see
+`megatron.core.inference.thread_state`), so co-resident models in one process do not
+share them.
 """
 
 import operator
@@ -35,6 +39,7 @@ from megatron.core.inference.communication.torch_symm_triton import (
 from megatron.core.inference.moe import InferenceGroupedGemmBackend, batch_invariant
 from megatron.core.inference.moe.metadata import fused_metadata_update
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
+from megatron.core.inference.thread_state import ThreadScopedMeta
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import (
     gather_from_sequence_parallel_region,
@@ -51,7 +56,7 @@ from megatron.core.typed_torch import apply_module
 from megatron.core.utils import get_pg_rank, get_pg_size
 
 
-class InferenceAllGatherDispatcherBase(MoEAllGatherTokenDispatcher):
+class InferenceAllGatherDispatcherBase(MoEAllGatherTokenDispatcher, metaclass=ThreadScopedMeta):
     """Minimal base for inference AllGather token dispatchers.
 
     Exists for isinstance checks and to expose _valid_tokens_tensor — the single
@@ -71,6 +76,8 @@ class InferenceAllGatherDispatcherBase(MoEAllGatherTokenDispatcher):
     # would break CUDA graph capture).  This may differ from _valid_tokens_tensor
     # when ranks have unequal token counts.
     _host_valid_tokens_estimate: Optional[int] = None
+
+    _thread_scoped = ("_valid_tokens_tensor", "_host_valid_tokens_estimate")
 
     def __init__(self, *args, runs_metadata_sync: bool = True, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -334,8 +341,21 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
     _symm_agv_routing: Optional[dict] = None
     _symm_agv_probs: Optional[dict] = None
     _symm_rsv: Optional[dict] = None
+    _symm_metadata: Optional[dict] = None
     # moe_ep_invariant_combine: the RSV combine finishes the EP-invariant combine tree.
     _ep_invariant_combine: bool = False
+
+    _thread_scoped = (
+        "_step_metadata",
+        "_per_rank_worst_case_token_count",
+        "_real_token_count_tensor",
+        "_symm_agv_hidden",
+        "_symm_agv_routing",
+        "_symm_agv_probs",
+        "_symm_rsv",
+        "_symm_metadata",
+        "_ep_invariant_combine",
+    )
 
     @classmethod
     def _get_rsv_tensor(cls) -> Optional[torch.Tensor]:
@@ -524,7 +544,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         # Set in dispatch_preprocess; consumed by token_dispatch and token_combine.
         self._local_tokens: int = 0
         # When shared_expert_overlap is enabled, the shared expert forward is launched
-        # on SharedExpertMLP.stream in dispatch_preprocess and joined in combine_postprocess.
+        # on the side stream in dispatch_preprocess and joined in combine_postprocess.
         self._shared_expert_output: Optional[torch.Tensor] = None
         # When True, the layer (not the dispatcher) is responsible for launching the
         # shared expert and adding its output. Used for the latent-MoE inference path
@@ -541,7 +561,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
 
         If shared_expert_overlap is enabled (set_shared_experts has been called)
         AND _external_shared_expert_launch is False, launch the entire shared-
-        expert forward on SharedExpertMLP.stream so it runs concurrently with
+        expert forward on the side stream so it runs concurrently with
         AGV dispatch, expert GEMMs, and RSV combine.
 
         When _external_shared_expert_launch is True (latent-MoE inference path),
@@ -550,7 +570,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         """
         self.hidden_shape = hidden_states.shape
         if self.shared_experts is not None and not self._external_shared_expert_launch:
-            stream = SharedExpertMLP.stream
+            stream = SharedExpertMLP.inference_stream()
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
                 self._shared_expert_output = apply_module(self.shared_experts)(hidden_states)
@@ -610,7 +630,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         agv_r = self.__class__._symm_agv_routing
         agv_p = self.__class__._symm_agv_probs
 
-        per_rank_max = self._per_rank_worst_case_token_count
+        per_rank_max = type(self)._per_rank_worst_case_token_count
         global_max = per_rank_max * self.tp_size * self.ep_size
         rank_token_offset = self._rank_token_offset()
         ep_max_tokens = self._ep_max_tokens()
@@ -628,6 +648,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
             rank_token_offset=rank_token_offset,
             ep_max_tokens=ep_max_tokens,
             per_rank_max_tokens=per_rank_max,
+            decoupled_barriers=SymmetricMemoryManager.decoupled_barriers(),
         )
 
         topk = probs.shape[1]
@@ -686,25 +707,30 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         # bitwise-equal to an fp64 reference), deterministic and
         # batch-invariant; "ordered" (default) uses the explicit fixed
         # rank-order fp32 kernel, deterministic by construction anywhere.
-        reduce_scatter_v = (
-            batch_invariant.ordered_reduce_scatter_v if use_ordered else multimem_reduce_scatter_v
-        )
-        reduce_scatter_v(
-            output,
-            rsv["tensor"],
-            rsv["handle"],
+        args = dict(
             rank_token_offset=self._rank_token_offset(),
             ep_max_tokens=self._ep_max_tokens(),
-            per_rank_max_tokens=self._per_rank_worst_case_token_count,
-            pairwise_tree=ep_invariant,
+            per_rank_max_tokens=type(self)._per_rank_worst_case_token_count,
         )
+        if use_ordered:
+            batch_invariant.ordered_reduce_scatter_v(
+                output, rsv["tensor"], rsv["handle"], pairwise_tree=ep_invariant, **args
+            )
+        else:
+            multimem_reduce_scatter_v(
+                output,
+                rsv["tensor"],
+                rsv["handle"],
+                decoupled_barriers=SymmetricMemoryManager.decoupled_barriers(),
+                **args,
+            )
         return output.to(torch.bfloat16)
 
     def combine_postprocess(self, hidden_states):
         """Restore original input shape (e.g. [S/TP, B, H] from [S*B/TP, H]).
 
         If shared_expert_overlap is enabled AND _external_shared_expert_launch
-        is False, join SharedExpertMLP.stream and add the shared-expert output
+        is False, join the side stream and add the shared-expert output
         produced concurrently during dispatch+combine.
 
         When _external_shared_expert_launch is True (latent-MoE inference path),
@@ -713,7 +739,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         """
         output = hidden_states.view(self.hidden_shape)
         if self._shared_expert_output is not None:
-            torch.cuda.current_stream().wait_stream(SharedExpertMLP.stream)
+            torch.cuda.current_stream().wait_stream(SharedExpertMLP.inference_stream())
             output = output + self._shared_expert_output
             self._shared_expert_output = None
         return output

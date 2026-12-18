@@ -1369,6 +1369,9 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
 
         return y
 
+    def derived_inference_state(self) -> tuple:
+        return (self._inference_cache,)
+
     @torch.no_grad()
     def refresh_cache(self) -> None:
         """Refresh the inference caches in place from the current parameters."""

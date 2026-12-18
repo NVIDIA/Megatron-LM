@@ -1584,6 +1584,50 @@ class TestVllmVsMcoreFusedMoe:
         torch.testing.assert_close(vllm_out, mcore_out, atol=5e-2, rtol=5e-2)
 
 
+@pytest.mark.internal
+@requires_torch_grouped_mm
+class TestMcoreFusedMoeMemory:
+
+    def test_memory_pool_holds_two_expert_buffers(self):
+        """mcore_fused_moe needs memory for only two of its worst-case expert buffers.
+
+        A CUDA graph's memory pool keeps the step's peak for the life of the graph. The
+        buffers have one row per (token, local expert) pair in the worst case.
+        """
+        from megatron.core.inference.moe.fused_moe import ActivationType, mcore_fused_moe
+
+        # FFN narrower than hidden, as in real models, so the buffers differ in size.
+        max_tokens, hidden_size, ffn_hidden, topk, num_experts = 8192, 1024, 704, 4, 4
+        hidden, probs, routing_map, fc1_weight, fc2_weight = _make_moe_inputs(
+            max_tokens, hidden_size, ffn_hidden, topk, num_experts
+        )
+        out = torch.empty(max_tokens, hidden_size, device="cuda", dtype=torch.float32)
+        args = (
+            hidden,
+            probs,
+            fc1_weight,
+            fc2_weight,
+            ActivationType.SQUARED_RELU,
+            num_experts,
+            0,
+            _vt(max_tokens),
+            routing_map,
+        )
+        # Warm up first, so one-time allocations such as GEMM workspaces stay out of the pool.
+        mcore_fused_moe(*args, out=out)
+        torch.cuda.synchronize()
+        pool = torch.cuda.MemPool()
+        with torch.cuda.use_mem_pool(pool):
+            mcore_fused_moe(*args, out=out)
+        torch.cuda.synchronize()
+        reserved = sum(segment["total_size"] for segment in pool.snapshot())
+        rows = max_tokens * min(topk, num_experts)
+        # The permuted input and the FC1 output. FC2's output reuses the permuted input's
+        # memory, and the activation overwrites FC1's output.
+        two_buffers = rows * (hidden_size + ffn_hidden) * 2
+        assert reserved < 1.2 * two_buffers, f"{reserved / two_buffers:.2f} x two buffers"
+
+
 CLAMP_SCALE = 16.0
 
 

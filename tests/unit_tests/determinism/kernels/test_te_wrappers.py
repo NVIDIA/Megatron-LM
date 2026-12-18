@@ -2094,3 +2094,32 @@ def test_te_row_parallel_linear_batch_invariant_replays(tp, shards, sequence_par
                     )
     finally:
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.single_rank
+@pytest.mark.skipif(not HAVE_TE, reason="requires Transformer Engine")
+@torch.inference_mode()
+def test_coresident_gemm_preserves_output_buffer():
+    """The FP32 LM head supplies its own output view, unlike router gating."""
+    from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
+    from megatron.core.inference.thread_state import reset_thread_state, thread_state_scope
+    from megatron.core.inference.utils import InferenceMode
+
+    state = object()
+    try:
+        with thread_state_scope(state), InferenceMode.active():
+            SymmetricMemoryManager.set_decoupled_barriers(True)
+            x = torch.randint(-2, 3, (8, 1024), device="cuda", dtype=torch.bfloat16)
+            weight = torch.randint(-2, 3, (256, 1024), device="cuda", dtype=x.dtype)
+            bias = torch.arange(256, device="cuda", dtype=torch.float32)
+            storage = torch.empty(2, 4, 256, device="cuda", dtype=torch.float32)
+            expected = x.float() @ weight.float().t() + bias
+            for _ in range(3):
+                storage.fill_(float("nan"))
+                result = te_ext.te_general_gemm(
+                    weight, x, out_dtype=torch.float32, out=storage.view(8, 256), bias=bias
+                )[0]
+                assert result.data_ptr() == storage.data_ptr()
+                assert torch.equal(result, expected)
+    finally:
+        reset_thread_state(state)

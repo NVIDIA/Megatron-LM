@@ -70,6 +70,7 @@ class Transport(IntEnum):
 
     TP_BROADCAST = 80
     KV_HANDOFF_COMPLETE = 81  # Internal MP-wide decode admission decision.
+    PREFILL_ROUND_DONE = 82  # Internal MP-wide decision: the co-resident prefill round is done.
 
 
 # All header categories. To add a new class of headers, define a new IntEnum in
