@@ -111,6 +111,8 @@ def inkling2_small_pretrain_128gpu_gb200_bf16_config() -> PretrainConfigContaine
     cfg.data.dataloader.num_workers = 8
     cfg.tokenizer.tokenizer_model = _MODEL_ID
     cfg.tokenizer.metadata_path = inkling2_tokenizer_metadata()
+    # The metadata selects Inkling2MegatronTokenizer, a non-core class that build_tokenizer refuses otherwise.
+    cfg.tokenizer.trust_remote_class = True
     cfg.logger.log_interval = 1
     cfg.logger.log_throughput = True
     cfg.checkpoint.save_interval = 50

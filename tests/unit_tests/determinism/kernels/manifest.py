@@ -110,6 +110,13 @@ R = "tests/unit_tests/context_parallel/runtime/"
 
 KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
+        name="xiaomi_mimo_asymmetric_sink_attention",
+        sources=("megatron/bridge/models/xiaomi_mimo/modeling/attention.py",),
+        tests=(K + "test_xiaomi_mimo_attention.py",),
+        kind="dispatch",
+        notes="TE fused attention with asymmetric Q/K and V, GQA, sliding windows, and frozen learnable sinks.",
+    ),
+    KernelEntry(
         name="peft_grouped_and_fused",
         sources=(
             "megatron/core/transformer/peft/adapters.py",
@@ -546,7 +553,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "unfused: a vision model's sliding layers open image blocks with the window composed in, "
         "and a caller's padding reaches global layers the same way. DiffusionGemma's "
         "per-layer-type masks (one complete mask per layer type, applied as given) also run "
-        "unfused.",
+        "unfused. Dense layers built with TE "
+        "(get_gemma4_layer_spec) run Megatron Core's TEDotProductAttention in the same two modes, "
+        "the global layer at head_dim 512, replayed per backend in test_dense_te_attention_replays.",
     ),
     # ---------------------------------------------------------------- MoE
     KernelEntry(
