@@ -141,6 +141,44 @@ def test_initialize_model_parallel_with_cp_and_gtp_remat():
     Utils.destroy_model_parallel()
 
 
+@pytest.mark.parametrize('order', ['tp-cp-ep-dp-pp', 'tp-cp-ep-pp-dp'])
+def test_multi_instance_optimizer_layout_accepts_builtin_orders(order):
+    """Dense and expert optimizer instances align for the built-in rank orders."""
+    if world_size != 8:
+        pytest.skip("Test requires eight ranks")
+
+    try:
+        Utils.initialize_model_parallel(
+            pipeline_model_parallel_size=2,
+            context_parallel_size=2,
+            expert_model_parallel_size=2,
+            num_distributed_optimizer_instances=2,
+            order=order,
+        )
+        assert ps.get_inter_distributed_optimizer_instance_group().size() == 2
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def test_multi_instance_optimizer_layout_rejects_custom_order():
+    """Divisible dense and expert replica sizes can still give different peers."""
+    if world_size != 8:
+        pytest.skip("Test requires eight ranks")
+
+    try:
+        with pytest.raises(ValueError, match="optimizer-instance layouts disagree"):
+            Utils.initialize_model_parallel(
+                context_parallel_size=2,
+                expert_model_parallel_size=2,
+                gtp_remat_size=1,
+                expert_gtp_remat_size=1,
+                num_distributed_optimizer_instances=2,
+                order='tp-cp-dp-ep-pp',
+            )
+    finally:
+        Utils.destroy_model_parallel()
+
+
 @pytest.mark.parametrize('order', test_parallel_order)
 @pytest.mark.flaky
 @pytest.mark.flaky_in_dev
@@ -753,3 +791,31 @@ def test_process_group_collection_defaults():
     assert pg_collection.dp_cp is not None
 
     Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("dense_instances,expert_instances,tp,ep", [(2, 1, 2, 2), (2, 4, 1, 1)])
+def test_multi_instance_optimizer_layout_allows_independent_domain_counts(
+    dense_instances, expert_instances, tp, ep
+):
+    """MFSDP v2's independent domains must not be checked as a shared layout."""
+    if world_size != 8:
+        pytest.skip("Test requires eight ranks")
+    try:
+        Utils.initialize_model_parallel(
+            tensor_model_parallel_size=tp,
+            expert_model_parallel_size=ep,
+            num_distributed_optimizer_instances=dense_instances,
+            expert_num_distributed_optimizer_instances=expert_instances,
+        )
+        dense_group = ps.get_inter_distributed_optimizer_instance_group()
+        assert torch.distributed.get_world_size(dense_group) == dense_instances
+        expert_group = ps.get_inter_distributed_optimizer_instance_group(
+            check_initialized=False, expert=True
+        )
+        if expert_instances == 1:
+            assert expert_group is None
+        else:
+            assert torch.distributed.get_world_size(expert_group) == expert_instances
+            assert expert_group is not dense_group
+    finally:
+        Utils.destroy_model_parallel()
