@@ -21,8 +21,9 @@ from megatron.core.inference.quantization.utils import (
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.utils import get_pg_size, log_single_rank, unwrap_model
-from megatron.training import get_args, get_experiment_writer, get_run_config
+from megatron.training import get_args, get_experiment_writer
 from megatron.training import get_model as _get_model
+from megatron.training import get_run_config
 from megatron.training.argument_utils import (
     gpt_config_from_args,
     hybrid_config_from_args,

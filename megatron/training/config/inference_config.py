@@ -396,6 +396,7 @@ class InferenceSetupConfig:
         Returns:
             A fully-populated runtime ``InferenceConfig``.
         """
+        from megatron.core.inference.bind_address import resolve_bind_host
         from megatron.core.inference.config import (
             AsyncScheduleMode,
             CudaGraphSizingDistribution,
@@ -408,7 +409,6 @@ class InferenceSetupConfig:
             layer_types_from_model,
             mtp_layer_types_from_model,
         )
-        from megatron.core.inference.bind_address import resolve_bind_host
         from megatron.core.inference.shards_spec import spec_declares_disaggregation
         from megatron.core.transformer.enums import InferenceCudaGraphScope
         from megatron.core.utils import get_attr_wrapped_model

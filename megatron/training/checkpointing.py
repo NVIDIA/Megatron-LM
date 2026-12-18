@@ -1212,7 +1212,9 @@ def save_checkpoint(
             )
             if ckpt_type == CheckpointType.LOCAL:
                 # Local checkpoints have no YAML sidecar; persist the full run config here.
-                state_dict['run_config'] = get_run_config().to_dict(provenance=True, checkpoint=save_policy)
+                state_dict['run_config'] = get_run_config().to_dict(
+                    provenance=True, checkpoint=save_policy
+                )
                 try:
                     from megatron.core.dist_checkpointing.tensor_aware_state_dict import (
                         MCoreTensorAwareStateDict,
@@ -1449,7 +1451,9 @@ def save_checkpoint(
     experiment_writer = get_experiment_writer()
     experiment_finalize_fn = None
     if experiment_writer is not None and not skip_weight_ckpt and not non_persistent_ckpt:
-        checkpoint_dir = get_checkpoint_name(save_dir, iteration, release=release, return_base_dir=True)
+        checkpoint_dir = get_checkpoint_name(
+            save_dir, iteration, release=release, return_base_dir=True
+        )
 
         def experiment_finalize_fn():
             experiment_writer.checkpoint_saved(checkpoint_dir, iteration)

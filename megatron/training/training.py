@@ -3790,19 +3790,21 @@ def training_log(
             'optimizer',
         ])
     if cfg.logger.timing_log_level >= 2:
-        timers_to_log.extend([
-            'forward-compute',
-            'backward-compute',
-            'forward-recv',
-            'forward-send',
-            'backward-recv',
-            'backward-send',
-            'forward-send-forward-recv',
-            'forward-send-backward-recv',
-            'backward-send-forward-recv',
-            'backward-send-backward-recv',
-            'forward-backward-send-forward-backward-recv',
-        ])
+        timers_to_log.extend(
+            [
+                'forward-compute',
+                'backward-compute',
+                'forward-recv',
+                'forward-send',
+                'backward-recv',
+                'backward-send',
+                'forward-send-forward-recv',
+                'forward-send-backward-recv',
+                'backward-send-forward-recv',
+                'backward-send-backward-recv',
+                'forward-backward-send-forward-backward-recv',
+            ]
+        )
     # Count independent sequences; weight-sharding ranks may share a sequence through CP.
     batch_size = (
         cfg.train.micro_batch_size
@@ -3825,47 +3827,67 @@ def training_log(
     if learning_rate is None and cfg.train.freeze_all_layers:
         learning_rate = 0.0
     # Scalar backends do not require TensorBoard to be enabled.
-    if (tensorboard_writer or experiment_writer) and (iteration % cfg.logger.tensorboard_log_interval == 0):
+    if (tensorboard_writer or experiment_writer) and (
+        iteration % cfg.logger.tensorboard_log_interval == 0
+    ):
         if experiment_writer:
-            experiment_writer.log({'samples vs steps': train_state.consumed_train_samples}, iteration)
+            experiment_writer.log(
+                {'samples vs steps': train_state.consumed_train_samples}, iteration
+            )
         if learning_rate is not None:
             if tensorboard_writer:
                 tensorboard_writer.add_scalar('learning-rate', learning_rate, iteration)
-                tensorboard_writer.add_scalar('learning-rate vs samples', learning_rate, train_state.consumed_train_samples)
+                tensorboard_writer.add_scalar(
+                    'learning-rate vs samples', learning_rate, train_state.consumed_train_samples
+                )
             if experiment_writer:
                 experiment_writer.log({'learning-rate': learning_rate}, iteration)
         if train_state.skipped_train_samples > 0:
             if tensorboard_writer:
                 tensorboard_writer.add_scalar('skipped-train-samples', train_state.skipped_train_samples, iteration)
             if experiment_writer:
-                experiment_writer.log({'skipped-train-samples': train_state.skipped_train_samples}, iteration)
+                experiment_writer.log(
+                    {'skipped-train-samples': train_state.skipped_train_samples}, iteration
+                )
         if tensorboard_writer:
             tensorboard_writer.add_scalar('batch-size', batch_size, iteration)
-            tensorboard_writer.add_scalar('batch-size vs samples', batch_size, train_state.consumed_train_samples)
+            tensorboard_writer.add_scalar(
+                'batch-size vs samples', batch_size, train_state.consumed_train_samples
+            )
         if experiment_writer:
             experiment_writer.log({'batch-size': batch_size}, iteration)
         for key in loss_dict:
             if tensorboard_writer:
                 tensorboard_writer.add_scalar(key, loss_dict[key], iteration)
-                tensorboard_writer.add_scalar(key + ' vs samples', loss_dict[key], train_state.consumed_train_samples)
+                tensorboard_writer.add_scalar(
+                    key + ' vs samples', loss_dict[key], train_state.consumed_train_samples
+                )
             if experiment_writer:
                 experiment_writer.log({key: loss_dict[key]}, iteration)
         if cfg.logger.log_loss_scale_to_tensorboard:
             if tensorboard_writer:
                 tensorboard_writer.add_scalar('loss-scale', loss_scale, iteration)
-                tensorboard_writer.add_scalar('loss-scale vs samples', loss_scale, train_state.consumed_train_samples)
+                tensorboard_writer.add_scalar(
+                    'loss-scale vs samples', loss_scale, train_state.consumed_train_samples
+                )
             if experiment_writer:
                 experiment_writer.log({'loss-scale': loss_scale}, iteration)
         if cfg.logger.log_world_size_to_tensorboard:
             if tensorboard_writer:
                 tensorboard_writer.add_scalar('world-size', safe_get_world_size(), iteration)
-                tensorboard_writer.add_scalar('world-size vs samples', safe_get_world_size(), train_state.consumed_train_samples)
+                tensorboard_writer.add_scalar(
+                    'world-size vs samples',
+                    safe_get_world_size(),
+                    train_state.consumed_train_samples,
+                )
             if experiment_writer:
                 experiment_writer.log({'world-size': safe_get_world_size()}, iteration)
         if grad_norm is not None:
             if tensorboard_writer:
                 tensorboard_writer.add_scalar('grad-norm', grad_norm, iteration)
-                tensorboard_writer.add_scalar('grad-norm vs samples', grad_norm, train_state.consumed_train_samples)
+                tensorboard_writer.add_scalar(
+                    'grad-norm vs samples', grad_norm, train_state.consumed_train_samples
+                )
             if experiment_writer:
                 experiment_writer.log({'grad-norm': grad_norm}, iteration)
         if num_zeros_in_grad is not None:
@@ -3879,7 +3901,9 @@ def training_log(
         if params_norm is not None:
             if tensorboard_writer:
                 tensorboard_writer.add_scalar('params-norm', params_norm, iteration)
-                tensorboard_writer.add_scalar('params-norm vs samples', params_norm, train_state.consumed_train_samples)
+                tensorboard_writer.add_scalar(
+                    'params-norm vs samples', params_norm, train_state.consumed_train_samples
+                )
             if experiment_writer:
                 experiment_writer.log({'params-norm': params_norm}, iteration)
         if tensorboard_writer and cfg.logger.log_memory_to_tensorboard:
@@ -3949,7 +3973,9 @@ def training_log(
                 raise ValueError(f"Invalid moe_layer_freq: {cfg.model.transformer.moe_layer_freq}")
             main_moe_layers = sum(moe_layer_pattern)
             # Other stacks select hash routing by transformer-layer number.
-            num_hash_layers = sum(moe_layer_pattern[: max(cfg.model.transformer.moe_num_hash_layers, 0)])
+            num_hash_layers = sum(
+                moe_layer_pattern[: max(cfg.model.transformer.moe_num_hash_layers, 0)]
+            )
             mtp_moe_layers = 0
             if cfg.model.transformer.mtp_num_layers and moe_layer_pattern[-1]:
                 mtp_moe_layers = 1 if cfg.model.transformer.mtp_use_repeated_layer else cfg.model.transformer.mtp_num_layers
@@ -5657,7 +5683,10 @@ def train(
         # ncclCommDeregister on handles created by ncclCommWindowRegister,
         # causing "NCCL WARN Deregister: Could not find handle" and a crash.
         torch.distributed.barrier()
-        if cfg.model.transformer.gtp_remat_nccl_ub or cfg.model.transformer.gtp_expert_remat_nccl_ub:
+        if (
+            cfg.model.transformer.gtp_remat_nccl_ub
+            or cfg.model.transformer.gtp_expert_remat_nccl_ub
+        ):
             from megatron.core.tensor_parallel.gtp_api import deregister_and_clear_gtp_symm_pools
 
             # Deregister the GTP symmetric-memory pools: windows left registered when the
@@ -6024,7 +6053,9 @@ def evaluate_and_print_results(
             ppl = math.exp(min(20, total_loss_dict[key].item()))
             string += '{} PPL: {:.6E} | '.format(key, ppl)
             if tensorboard_writer:
-                tensorboard_writer.add_scalar('{} validation{}'.format(key, suffix), total_loss_dict[key].item(), iteration)
+                tensorboard_writer.add_scalar(
+                    '{} validation{}'.format(key, suffix), total_loss_dict[key].item(), iteration
+                )
                 tensorboard_writer.add_scalar(
                     '{} validation{} vs samples'.format(key, suffix),
                     total_loss_dict[key].item(),
@@ -6033,7 +6064,9 @@ def evaluate_and_print_results(
                 if cfg.logger.log_validation_ppl_to_tensorboard:
                     tensorboard_writer.add_scalar('{} validation{} ppl'.format(key, suffix), ppl, iteration)
                     tensorboard_writer.add_scalar(
-                        '{} validation{} ppl vs samples'.format(key, suffix), ppl, train_state.consumed_train_samples
+                        '{} validation{} ppl vs samples'.format(key, suffix),
+                        ppl,
+                        train_state.consumed_train_samples,
                     )
             if experiment_writer and is_last_rank():
                 standalone = cfg.validation.skip_train or not train_state.do_train

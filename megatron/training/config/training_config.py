@@ -635,7 +635,9 @@ class LoggerConfig:
         if self.log_memory_interval is not None:
             assert self.log_memory_interval % self.log_interval == 0
         if settings.wandb_resume not in (None, "allow", "must", "never", "auto"):
-            raise ValueError("logger.wandb_resume / WANDB_RESUME must be allow, must, never, or auto.")
+            raise ValueError(
+                "logger.wandb_resume / WANDB_RESUME must be allow, must, never, or auto."
+            )
         if self.wandb_project and not self.wandb_exp_name:
             raise ValueError("Set logger.wandb_exp_name when enabling W&B logging.")
         if mlflow_enabled and not settings.mlflow_run_name:
@@ -648,7 +650,10 @@ class LoggerConfig:
             )
         if self.mlflow_tags is not None and (
             not isinstance(self.mlflow_tags, dict)
-            or any(not isinstance(k, str) or not isinstance(v, str) for k, v in self.mlflow_tags.items())
+            or any(
+                not isinstance(k, str) or not isinstance(v, str)
+                for k, v in self.mlflow_tags.items()
+            )
         ):
             raise ValueError("logger.mlflow_tags must be a mapping of strings to strings.")
 

@@ -9,9 +9,13 @@ from dataclasses import fields as dataclass_fields
 from dataclasses import is_dataclass, replace
 from typing import Any, Mapping, Type, TypeVar
 
-from megatron.training.config.comm_overlap import CommOverlapConfig
-from megatron.training.config.mixed_precision import MixedPrecisionConfig, get_mixed_precision_config
 import torch
+
+from megatron.training.config.comm_overlap import CommOverlapConfig
+from megatron.training.config.mixed_precision import (
+    MixedPrecisionConfig,
+    get_mixed_precision_config,
+)
 
 try:
     import yaml
@@ -307,8 +311,7 @@ class ConfigContainerBase:
         """
         if not HAVE_YAML:
             raise ImportError(
-                "PyYAML is required to save a config to YAML. "
-                "Install via `pip install pyyaml`."
+                "PyYAML is required to save a config to YAML. " "Install via `pip install pyyaml`."
             )
 
         config_dict = self.to_dict(provenance=provenance, **section_overrides)

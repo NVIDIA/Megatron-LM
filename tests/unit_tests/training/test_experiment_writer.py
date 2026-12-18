@@ -267,8 +267,7 @@ def test_system_metrics_follow_the_logger_setting(run_config, tracking_sdks, mon
 
 
 @pytest.mark.parametrize(
-    "scenario, expected_resume",
-    [("resume", True), ("attach", True), ("monitored", None)],
+    "scenario, expected_resume", [("resume", True), ("attach", True), ("monitored", None)]
 )
 def test_mlflow_system_sampler_follows_run_state(
     run_config, tracking_sdks, monkeypatch, scenario, expected_resume
@@ -1091,11 +1090,11 @@ def test_inference_wandb_steps_survive_engine_resets(experiment_writer):
     """--inference-repeat-n restarts the engine's step count; W&B must not see steps go back."""
     run = experiment_writer.wandb.init.return_value
     for step in (1, 2, 1, 2):  # Two consecutive trials, each counting from one.
-        experiment_writer.log_inference({"inference/inference_step": step, "inference/latency": 1.0})
+        experiment_writer.log_inference(
+            {"inference/inference_step": step, "inference/latency": 1.0}
+        )
 
-    run.define_metric.assert_called_once_with(
-        "inference/*", step_metric="inference/inference_step"
-    )
+    run.define_metric.assert_called_once_with("inference/*", step_metric="inference/inference_step")
     assert run.log.call_count == 4
     assert all("step" not in call.kwargs for call in run.log.call_args_list)
 

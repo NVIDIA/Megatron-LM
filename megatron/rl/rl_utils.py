@@ -1770,23 +1770,22 @@ def _bounded_artifact_key(key, limit=100):
 
 
 def prep_experiment_metrics(
-        experiment_writer: ExperimentWriter | None,
-        traj_lens: List[List[int]],
-        turn_lens: List[List[int]],
-        rewards: List[List[float]],
-        num_turns: List[List[int]],
-        advantages: List[float],
-        policy_epoch_segments: GroupedEpochSegments,
-        kv_cache_epoch_segments: GroupedEpochSegments,
-        completed_epochs: List[List[int]],
-        num_evictions: List[List[int]],
-        current_iteration: int,
-        rollout_statuses: List[List[str]] | None = None,
-        failure_reasons: List[List[str | None]] | None = None,
-        example_group: list[TokenRollout | Rollout] | None = None,
-        tokenizer: MegatronTokenizer | None = None,
-    ):
-
+    experiment_writer: ExperimentWriter | None,
+    traj_lens: List[List[int]],
+    turn_lens: List[List[int]],
+    rewards: List[List[float]],
+    num_turns: List[List[int]],
+    advantages: List[float],
+    policy_epoch_segments: GroupedEpochSegments,
+    kv_cache_epoch_segments: GroupedEpochSegments,
+    completed_epochs: List[List[int]],
+    num_evictions: List[List[int]],
+    current_iteration: int,
+    rollout_statuses: List[List[str]] | None = None,
+    failure_reasons: List[List[str | None]] | None = None,
+    example_group: list[TokenRollout | Rollout] | None = None,
+    tokenizer: MegatronTokenizer | None = None,
+):
     """Prepare scalar metrics and optional tables and plots for experiment logging.
 
     Zero-turn rollouts are empty-trajectory placeholders for failed episodes.
@@ -1839,13 +1838,17 @@ def prep_experiment_metrics(
             count / total_rollouts if total_rollouts else 0.0
         )
     reason_counts = Counter(r for g in failure_reasons for r in g if r)
-    rollout_metrics['failure_reason_table'] = (media_writer.table(
-        columns=['failure_reason', 'count', 'rate'],
-        data=[
-            [reason, count, count / total_rollouts if total_rollouts else 0.0]
-            for reason, count in sorted(reason_counts.items())
-        ],
-    ) if media_writer is not None else None)
+    rollout_metrics['failure_reason_table'] = (
+        media_writer.table(
+            columns=['failure_reason', 'count', 'rate'],
+            data=[
+                [reason, count, count / total_rollouts if total_rollouts else 0.0]
+                for reason, count in sorted(reason_counts.items())
+            ],
+        )
+        if media_writer is not None
+        else None
+    )
 
     # All-empty wave: every episode failed and was dropped (nothing to aggregate),
     # or every surviving rollout is a zero-turn placeholder (rewards exist but the
@@ -1877,10 +1880,14 @@ def prep_experiment_metrics(
     num_turns_real = _real(num_turns)
 
     # Mirror calculate_grpo_advantages: group means/stds over real rollouts only.
-    group_table = (media_writer.table(
-        columns=['group_means', 'group_stds'],
-        data=[[np.mean(g) if g else 0.0, np.std(g) if g else 0.0] for g in rewards_real],
-    ) if media_writer is not None else None)
+    group_table = (
+        media_writer.table(
+            columns=['group_means', 'group_stds'],
+            data=[[np.mean(g) if g else 0.0, np.std(g) if g else 0.0] for g in rewards_real],
+        )
+        if media_writer is not None
+        else None
+    )
 
     flat_rewards = [r for g in rewards for r in g]
     flat_traj_lens = [l for g in traj_lens for l in g]
@@ -1949,77 +1956,102 @@ def prep_experiment_metrics(
     ]
 
     metrics = {
-            'group_means_hist': (media_writer.histogram(
-                group_table, 'group_means', 'Group Means'
-            ) if media_writer is not None else None),
-            'group_stds_hist': (media_writer.histogram(
-                group_table, 'group_stds', 'Group STDs'
-            ) if media_writer is not None else None),
-            'rewards_hist': (media_writer.histogram(
-                media_writer.table(
-                    columns=['reward'], data=[[r] for g in rewards for r in g]
-                ),
-                'reward', 'All Rewards'
-            ) if media_writer is not None else None),
-            'advantages_hist': (media_writer.histogram(
-                media_writer.table(
-                    columns=['advantages'], data=[[x] for x in advantages]
-                ),
-                'advantages', 'Advantages'
-            ) if media_writer is not None else None),
-            # Group-level length/turn stats skip groups with all failed rollouts.
-            'mean_turn_length': np.mean([np.mean(g) for g in turn_lens if g]),
-            'mean_turn_length_std': np.mean([np.std(g) for g in turn_lens if g]),
-            'max_turn_length': max(max(g) for g in turn_lens if g),
-            'min_turn_length': min(min(g) for g in turn_lens if g),
-            'mean_traj_length': np.mean([np.mean(g) for g in traj_lens_real if g]),
-            'mean_traj_length_std': np.mean([np.std(g) for g in traj_lens_real if g]),
-            'max_traj_length': max(max(g) for g in traj_lens_real if g),
-            'min_traj_length': min(min(g) for g in traj_lens_real if g),
-            'mean_num_turns': np.mean([np.mean(g) for g in num_turns_real if g]),
-            'max_num_turns': max(max(g) for g in num_turns_real if g),
-            'min_num_turns': min(min(g) for g in num_turns_real if g),
-            'mean_reward': np.mean([np.mean(g) for g in rewards]),
-            'valid_mean_reward': np.mean(table_rewards) if table_rewards else 0.0,
-            'mean_advantage': np.mean(advantages),
-            'nonzero_groups_ratio': np.count_nonzero(advantages)
-            / len(advantages),
-            **rollout_metrics,
+        'group_means_hist': (
+            media_writer.histogram(group_table, 'group_means', 'Group Means')
+            if media_writer is not None
+            else None
+        ),
+        'group_stds_hist': (
+            media_writer.histogram(group_table, 'group_stds', 'Group STDs')
+            if media_writer is not None
+            else None
+        ),
+        'rewards_hist': (
+            media_writer.histogram(
+                media_writer.table(columns=['reward'], data=[[r] for g in rewards for r in g]),
+                'reward',
+                'All Rewards',
+            )
+            if media_writer is not None
+            else None
+        ),
+        'advantages_hist': (
+            media_writer.histogram(
+                media_writer.table(columns=['advantages'], data=[[x] for x in advantages]),
+                'advantages',
+                'Advantages',
+            )
+            if media_writer is not None
+            else None
+        ),
+        # Group-level length/turn stats skip groups with all failed rollouts.
+        'mean_turn_length': np.mean([np.mean(g) for g in turn_lens if g]),
+        'mean_turn_length_std': np.mean([np.std(g) for g in turn_lens if g]),
+        'max_turn_length': max(max(g) for g in turn_lens if g),
+        'min_turn_length': min(min(g) for g in turn_lens if g),
+        'mean_traj_length': np.mean([np.mean(g) for g in traj_lens_real if g]),
+        'mean_traj_length_std': np.mean([np.std(g) for g in traj_lens_real if g]),
+        'max_traj_length': max(max(g) for g in traj_lens_real if g),
+        'min_traj_length': min(min(g) for g in traj_lens_real if g),
+        'mean_num_turns': np.mean([np.mean(g) for g in num_turns_real if g]),
+        'max_num_turns': max(max(g) for g in num_turns_real if g),
+        'min_num_turns': min(min(g) for g in num_turns_real if g),
+        'mean_reward': np.mean([np.mean(g) for g in rewards]),
+        'valid_mean_reward': np.mean(table_rewards) if table_rewards else 0.0,
+        'mean_advantage': np.mean(advantages),
+        'nonzero_groups_ratio': np.count_nonzero(advantages) / len(advantages),
+        **rollout_metrics,
     }
 
     # Staleness/eviction telemetry: joined rollouts only; skip when nothing joined.
     if joined:
         metrics |= {
-            'rollout_table': (media_writer.table(
-                columns=[
-                    'reward', 'traj_length', 'num_evictions',
-                    'policy_staleness', 'kv_staleness',
-                    'policy_last_token_staleness', 'kv_last_token_staleness',
-                    'policy_avg_staleness', 'kv_avg_staleness',
-                    'policy_staleness_std', 'kv_staleness_std',
-                    'rollout_status',
-                ],
-                data=list(zip(
-                    joined_rewards,
-                    joined_traj_lens,
-                    joined_num_evictions,
-                    rollout_policy_staleness,
-                    rollout_kv_staleness,
-                    rollout_policy_last_token_staleness,
-                    rollout_kv_last_token_staleness,
-                    rollout_policy_avg_staleness,
-                    rollout_kv_avg_staleness,
-                    rollout_policy_staleness_std,
-                    rollout_kv_staleness_std,
-                    joined_statuses,
-                )),
-            ) if media_writer is not None else None),
+            'rollout_table': (
+                media_writer.table(
+                    columns=[
+                        'reward',
+                        'traj_length',
+                        'num_evictions',
+                        'policy_staleness',
+                        'kv_staleness',
+                        'policy_last_token_staleness',
+                        'kv_last_token_staleness',
+                        'policy_avg_staleness',
+                        'kv_avg_staleness',
+                        'policy_staleness_std',
+                        'kv_staleness_std',
+                        'rollout_status',
+                    ],
+                    data=list(
+                        zip(
+                            joined_rewards,
+                            joined_traj_lens,
+                            joined_num_evictions,
+                            rollout_policy_staleness,
+                            rollout_kv_staleness,
+                            rollout_policy_last_token_staleness,
+                            rollout_kv_last_token_staleness,
+                            rollout_policy_avg_staleness,
+                            rollout_kv_avg_staleness,
+                            rollout_policy_staleness_std,
+                            rollout_kv_staleness_std,
+                            joined_statuses,
+                        )
+                    ),
+                )
+                if media_writer is not None
+                else None
+            ),
             # NOTE: rows are not individual tokens, but instead compressed data.
             # The same information is contained, but it takes less space.
-            'per_token_table': (media_writer.table(
-                columns=['rollout', 'policy_staleness', 'kv_staleness', 'token_count'],
-                data=per_token_staleness_rows,
-            ) if media_writer is not None else None),
+            'per_token_table': (
+                media_writer.table(
+                    columns=['rollout', 'policy_staleness', 'kv_staleness', 'token_count'],
+                    data=per_token_staleness_rows,
+                )
+                if media_writer is not None
+                else None
+            ),
             'mean_policy_staleness': np.mean(rollout_policy_staleness),
             'max_policy_staleness': max(rollout_policy_staleness),
             'min_policy_staleness': min(rollout_policy_staleness),
@@ -2034,41 +2066,58 @@ def prep_experiment_metrics(
             'min_kv_cache_last_token_staleness': min(rollout_kv_last_token_staleness),
             'total_eviction_count': sum(joined_num_evictions),
             'max_num_evictions': max(joined_num_evictions),
-            'mean_completion_gap': np.mean([current_iteration - s for g in completed_epochs for s in g]),
-            'rollout_avg_policy_staleness_hist': (media_writer.histogram(
-                media_writer.table(
-                    columns=['staleness'], data=[[s] for s in rollout_policy_avg_staleness]
-                ),
-                'staleness', 'Per-Rollout Token-Weighted Avg Policy Staleness'
-            ) if media_writer is not None else None),
-            'rollout_avg_kv_staleness_hist': (media_writer.histogram(
-                media_writer.table(
-                    columns=['staleness'], data=[[s] for s in rollout_kv_avg_staleness]
-                ),
-                'staleness', 'Per-Rollout Token-Weighted Avg KV Cache Staleness'
-            ) if media_writer is not None else None),
+            'mean_completion_gap': np.mean(
+                [current_iteration - s for g in completed_epochs for s in g]
+            ),
+            'rollout_avg_policy_staleness_hist': (
+                media_writer.histogram(
+                    media_writer.table(
+                        columns=['staleness'], data=[[s] for s in rollout_policy_avg_staleness]
+                    ),
+                    'staleness',
+                    'Per-Rollout Token-Weighted Avg Policy Staleness',
+                )
+                if media_writer is not None
+                else None
+            ),
+            'rollout_avg_kv_staleness_hist': (
+                media_writer.histogram(
+                    media_writer.table(
+                        columns=['staleness'], data=[[s] for s in rollout_kv_avg_staleness]
+                    ),
+                    'staleness',
+                    'Per-Rollout Token-Weighted Avg KV Cache Staleness',
+                )
+                if media_writer is not None
+                else None
+            ),
         }
-
-
 
     if example_group and media_writer is not None:
         if tokenizer is None:
             raise ValueError("If you provide an example group to log, you need to provide a tokenizer too.")
         # Each turn in a trajectory is a cumulative sequence (prompt + all turns so far), so
         # one row per rollout: the final turn already contains the whole conversation.
-        metrics['rollouts'] = (media_writer.table(
-            columns=['Trajectories', 'Tokens', 'Rewards'],
-            data=[
-                [
-                    tokenizer.detokenize(r.trajectory[-1])
-                    if isinstance(r, TokenRollout)
-                    else r.trajectory[-1],
-                    r.trajectory,
-                    r.reward,
-                ]
-                for r in example_group if r.trajectory
-            ],
-        ) if media_writer is not None else None)
+        metrics['rollouts'] = (
+            media_writer.table(
+                columns=['Trajectories', 'Tokens', 'Rewards'],
+                data=[
+                    [
+                        (
+                            tokenizer.detokenize(r.trajectory[-1])
+                            if isinstance(r, TokenRollout)
+                            else r.trajectory[-1]
+                        ),
+                        r.trajectory,
+                        r.reward,
+                    ]
+                    for r in example_group
+                    if r.trajectory
+                ],
+            )
+            if media_writer is not None
+            else None
+        )
     return {name: value for name, value in metrics.items() if value is not None}
 
 
@@ -2239,12 +2288,21 @@ def maybe_log_training_metrics(
     rollout_statuses = group_stats.rollout_statuses
     failure_reasons = group_stats.failure_reasons
 
-    metrics = metrics | prep_experiment_metrics(experiment_writer=experiment_writer,
-        traj_lens=traj_lens, turn_lens=turn_lens, rewards=rewards, num_turns=num_turns, advantages=advantages,
+    metrics = metrics | prep_experiment_metrics(
+        experiment_writer=experiment_writer,
+        traj_lens=traj_lens,
+        turn_lens=turn_lens,
+        rewards=rewards,
+        num_turns=num_turns,
+        advantages=advantages,
         policy_epoch_segments=policy_epoch_segments,
-        kv_cache_epoch_segments=kv_cache_epoch_segments, completed_epochs=completed_epochs,
-        num_evictions=num_evictions, current_iteration=current_iteration,
-        rollout_statuses=rollout_statuses, failure_reasons=failure_reasons)
+        kv_cache_epoch_segments=kv_cache_epoch_segments,
+        completed_epochs=completed_epochs,
+        num_evictions=num_evictions,
+        current_iteration=current_iteration,
+        rollout_statuses=rollout_statuses,
+        failure_reasons=failure_reasons,
+    )
 
 
     env_stats = lambda cont, idx: [cont[i] for i in idx]
@@ -2261,7 +2319,9 @@ def maybe_log_training_metrics(
             end = st + group_rollout_counts[i]
             env_advantages.extend(advantages[st:end])
 
-        env_metrics = prep_experiment_metrics(experiment_writer=experiment_writer, traj_lens=env_stats(traj_lens, env_idx),
+        env_metrics = prep_experiment_metrics(
+            experiment_writer=experiment_writer,
+            traj_lens=env_stats(traj_lens, env_idx),
             turn_lens=env_stats(turn_lens, env_idx),
             rewards=env_stats(rewards, env_idx),
             num_turns=env_stats(num_turns, env_idx),
@@ -2298,7 +2358,9 @@ def maybe_log_training_metrics(
     metrics.update(pipeline_metrics)
 
     # The shared writer dispatches scalars and optional media to supported backends.
-    scalar_metrics = {k: v for k, v in metrics.items() if isinstance(v, (int, float, bool, np.number))}
+    scalar_metrics = {
+        k: v for k, v in metrics.items() if isinstance(v, (int, float, bool, np.number))
+    }
     experiment_writer.log(scalar_metrics, step=current_iteration)
     media_metrics = {k: v for k, v in metrics.items() if k not in scalar_metrics}
     experiment_writer.log_media(media_metrics, step=current_iteration)
@@ -3094,7 +3156,9 @@ def evaluate_and_print_results_rl(
                         tb_writer.add_scalar(k, v, iteration)
             experiment_writer = get_experiment_writer()
             if experiment_writer:
-                experiment_writer.log_evaluation(eval_metrics, iteration, standalone=not train_state.do_train)
+                experiment_writer.log_evaluation(
+                    eval_metrics, iteration, standalone=not train_state.do_train
+                )
             logger.info(
                 "Evaluation results:"
                 + "".join([f"\n\t{k}: {v:0.4f}" for k, v in eval_metrics.items()])

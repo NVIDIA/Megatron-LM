@@ -248,9 +248,7 @@ class ExperimentWriter:
     def backends(self) -> list[str]:
         """Names of the enabled backends, e.g. ``['wandb', 'comet']``; empty if none."""
         return [
-            name
-            for name in ("wandb", "mlflow", "comet")
-            if getattr(self, name, None) is not None
+            name for name in ("wandb", "mlflow", "comet") if getattr(self, name, None) is not None
         ]
 
     def log(self, metrics: dict[str, Any], step: int) -> None:
@@ -399,10 +397,7 @@ class ExperimentWriter:
             return
         step = int(metrics["inference/inference_step"])
         self._log_scalars(
-            metrics,
-            step,
-            independent_step=True,
-            wandb_run=self._inference_wandb_run(),
+            metrics, step, independent_step=True, wandb_run=self._inference_wandb_run()
         )
 
     def log_evaluation(self, metrics: dict[str, Any], iteration: int, standalone=False) -> None:
@@ -541,8 +536,7 @@ class ExperimentWriter:
             )
         if self.comet is not None:
             _guarded(
-                "record Comet run status",
-                lambda: self.comet.log_other("training_status", status),
+                "record Comet run status", lambda: self.comet.log_other("training_status", status)
             )
             _guarded("finish Comet experiment", self.comet.end)
 
