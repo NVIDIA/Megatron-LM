@@ -7,6 +7,7 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
@@ -233,6 +234,23 @@ def test_explicit_local_group_before_global_group():
         ps.destroy_model_parallel()
         if owns_world:
             dist.destroy_process_group()
+
+
+def test_numpy_integer_strides(monkeypatch):
+    """The pipeline stride of 256 must not wrap to zero in an int8 shape."""
+    monkeypatch.setenv("WORLD_SIZE", "512")
+    shape = [np.int8(16), np.int8(16), np.int8(2)]
+    dims = ["tp", "dp", "pp"]
+    grid = HyperCommGrid([256, 2], ["inner", "pp"])
+    grid.register_view("split", shape, dims)
+    expected = grid.get_rank_enum("pp", view="split")[0]
+    assert expected == [0, 256]
+    assert grid._gen_local_rank_list_for(shape, dims, ["pp"], 0) == expected
+    grid.register_view("shared", shape, dims, shared_dims=["pp"])
+
+    tp, dp, pp = shape
+    gen = ps.RankGenerator(tp=tp, ep=1, dp=dp, pp=pp, cp=1, order="tp-dp-pp")
+    assert gen.get_local_ranks("pp", 0) == gen.get_ranks("pp")[0] == expected
 
 
 def test_local_ranks_with_offset():

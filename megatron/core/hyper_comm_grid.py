@@ -128,18 +128,18 @@ class HyperCommGrid:
                 "torch.distributed is not initialized. Please either set WORLD_SIZE or "
                 "initialize torch.distributed before creating HyperCommGrid."
             )
-        self.rank_offset = rank_offset
-        self.size = int(np.prod(shape))
-        if rank_offset < 0:
+        # Keep products and strides in Python integers even for NumPy shapes.
+        self.shape = [int(s) for s in shape]
+        self.rank_offset = int(rank_offset)
+        self.size = prod(self.shape)
+        if self.rank_offset < 0:
             raise ValueError(f"rank_offset must be non-negative, got {rank_offset}")
-        if self.size > world_size - rank_offset:
+        if self.size > world_size - self.rank_offset:
             raise RuntimeError(
                 f"Grid shape {shape} is over sized with world size {world_size} and rank "
                 f"offset {self.rank_offset}"
             )
 
-        # [:] insures a copy
-        self.shape = shape[:]
         self.dim_names = dim_names[:]
         self.backend = backend
         self.use_local_synchronization = bool(use_local_synchronization)
@@ -172,9 +172,11 @@ class HyperCommGrid:
             raise ValueError(f"View {name!r} has duplicate dim_names: {dim_names}")
         if any(not isinstance(s, numbers.Integral) or s <= 0 for s in shape):
             raise ValueError(f"View {name!r} shape must be positive ints, got {shape}")
-        if int(np.prod(shape)) != self.size:
+        shape = [int(s) for s in shape]
+        view_size = prod(shape)
+        if view_size != self.size:
             raise ValueError(
-                f"View {name!r} shape {shape} has size {int(np.prod(shape))}, but the grid "
+                f"View {name!r} shape {shape} has size {view_size}, but the grid "
                 f"size is {self.size}"
             )
 
@@ -203,7 +205,7 @@ class HyperCommGrid:
             ):
                 raise ValueError(f"Shared dim {dim!r} has different membership across views")
 
-        self._views[name] = _RankViewSpec(name, shape[:], dim_names[:], shared_dims[:])
+        self._views[name] = _RankViewSpec(name, shape, dim_names[:], shared_dims[:])
 
     def create_pg(
         self, dims: Union[str, list[str]], *, view: Optional[str] = None, **kwargs: Any
@@ -412,11 +414,11 @@ class HyperCommGrid:
         self, shape: list[int], dim_names: list[str], dims: list[str], rank: int
     ) -> list[int]:
         """Compute the single rank list containing ``rank`` in O(group_size)."""
-        local_idx = rank - self.rank_offset
-        if local_idx < 0 or local_idx >= int(np.prod(shape)):
+        local_idx = int(rank) - self.rank_offset
+        shape_rev = [int(s) for s in reversed(shape)]
+        if local_idx < 0 or local_idx >= prod(shape_rev):
             return []
         dim_names_reverse = dim_names[::-1]
-        shape_rev = shape[::-1]
         strides_rev = [1] * len(shape_rev)
         for i in range(len(shape_rev) - 2, -1, -1):
             strides_rev[i] = strides_rev[i + 1] * shape_rev[i + 1]

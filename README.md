@@ -124,6 +124,15 @@ Contributions are welcome. Ways to contribute:
 
 ### Check rank-local process group initialization
 
+For a CPU check of NumPy integer strides, run the following from the repository
+root in a Megatron test environment (Python 3.12, PyTorch 2.15 CPU, NumPy 2,
+pytest, einops and Triton). On a `[16, 16, 2]` grid with `int8` sizes, rank
+zero's pipeline group must be `[0, 256]`. This check needs no distributed launch.
+
+```bash
+python -m pytest -q tests/unit_tests/test_parallel_state_local_pg_init.py::test_numpy_integer_strides
+```
+
 Run from the repository root in a Megatron development environment with eight GPUs.
 The check uses Python 3.12, PyTorch 2.14.1 with CUDA 13.0, NCCL 2.30.7,
 Transformer Engine 3.0 (development build), pytest, einops and eight B300 GPUs.

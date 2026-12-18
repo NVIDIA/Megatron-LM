@@ -32,6 +32,7 @@
 
 import enum
 import logging
+import math
 import os
 import warnings
 from datetime import timedelta
@@ -432,6 +433,7 @@ def generate_masked_orthogonal_rank_groups(
         ), "idx {} with shape {} mismatch the return idx {}".format(index, shape, idx)
         return idx
 
+    parallel_size = [int(s) for s in parallel_size]
     masked_shape = [s for s, m in zip(parallel_size, mask) if m]
     unmasked_shape = [s for s, m in zip(parallel_size, mask) if not m]
 
@@ -460,6 +462,7 @@ def generate_masked_orthogonal_rank_groups(
 
 def _rank_group_at_index(parallel_size: List[int], mask: List[bool], group_index: int) -> List[int]:
     """Compute the single orthogonal rank group at ``group_index`` in O(group_size)."""
+    parallel_size = [int(s) for s in parallel_size]
     global_stride: List[int] = [1]
     unmasked_stride: List[int] = []
     masked_stride: List[int] = []
@@ -468,7 +471,7 @@ def _rank_group_at_index(parallel_size: List[int], mask: List[bool], group_index
         global_stride.append(global_stride[-1] * s)
     masked_shape = [s for s, m in zip(parallel_size, mask) if m]
     unmasked_shape = [s for s, m in zip(parallel_size, mask) if not m]
-    base, rem = 0, group_index
+    base, rem = 0, int(group_index)
     for s, gs in zip(unmasked_shape, unmasked_stride):
         base += (rem % s) * gs
         rem //= s
@@ -481,7 +484,9 @@ def _rank_group_at_index(parallel_size: List[int], mask: List[bool], group_index
 def _local_rank_group_index(parallel_size: List[int], mask: List[bool], local_rank: int) -> int:
     """Return ``group_index`` in ``generate_masked_orthogonal_rank_groups`` for ``local_rank``."""
     stride, unmasked_stride, group_index = 1, 1, 0
+    local_rank = int(local_rank)
     for size, is_masked in zip(parallel_size, mask):
+        size = int(size)
         if not is_masked:
             group_index += ((local_rank // stride) % size) * unmasked_stride
             unmasked_stride *= size
@@ -691,14 +696,13 @@ class RankGenerator(object):
         assert ep == 1 or cp == 1, "Both EP and CP > 1 are not allowed in one rank generator. \
             CP is only included in default RankGenerator, and EP only in expert RankGenerator."
 
-        self.tp = tp
-        self.ep = ep
-        self.dp = dp
-        self.pp = pp
-        self.cp = cp
-        self.gtp_remat = gtp_remat
-        self.rank_offset = rank_offset
-        self.world_size = tp * dp * pp * cp * ep * gtp_remat
+        self.tp = int(tp)
+        self.ep = int(ep)
+        self.dp = int(dp)
+        self.pp = int(pp)
+        self.cp = int(cp)
+        self.gtp_remat = int(gtp_remat)
+        self.rank_offset = int(rank_offset)
 
         self.name_to_size = {
             "tp": self.tp,
@@ -708,6 +712,7 @@ class RankGenerator(object):
             "cp": self.cp,
             "gtp_remat": self.gtp_remat,
         }
+        self.world_size = math.prod(self.name_to_size.values())
         self.order = order
         order = order.lower()
 
@@ -761,7 +766,7 @@ class RankGenerator(object):
 
     def get_local_ranks(self, token: str, rank: int) -> List[int]:
         """Return the single rank group containing ``rank`` in O(group_size)."""
-        local_rank = rank - self.rank_offset
+        local_rank = int(rank) - self.rank_offset
         if local_rank < 0 or local_rank >= self.world_size:
             return []
         mask = self.get_mask(self.order, token)
