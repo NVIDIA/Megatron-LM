@@ -80,10 +80,11 @@ megatron/training/models/distillation.py @NVIDIA/post-training
 megatron/training/models/transforms.py @NVIDIA/post-training
 
 megatron/bridge/ @NVIDIA/bridge
-# ModelOpt quantized export. Must follow megatron/bridge/ (last matching rule wins).
+# Quantization (ModelOpt export, HF FP8 / MXFP4 checkpoints). Must follow megatron/bridge/ (last matching rule wins).
 megatron/bridge/conversion/_modelopt_kv.py @NVIDIA/post-training
 megatron/bridge/conversion/modelopt_utils.py @NVIDIA/post-training
 megatron/bridge/conversion/quant_mapping.py @NVIDIA/post-training
+megatron/bridge/conversion/quantization_utils.py @NVIDIA/post-training
 
 .gitlab/ @NVIDIA/ci
 .github/ @NVIDIA/ci
