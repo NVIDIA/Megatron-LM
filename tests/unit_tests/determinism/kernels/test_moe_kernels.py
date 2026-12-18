@@ -2763,3 +2763,23 @@ def test_ep_invariant_tree_replays(weighted):
     assert_replays_bit_exact(
         fn, inputs, replays=3, contention=True, what=f"EP-invariant tree, weighted={weighted}"
     )
+
+
+@pytest.mark.internal
+@pytest.mark.parametrize("ep_size", [2])
+def test_bf16_count_bias_replays_rounded_ties(virtual_expert_planner_group, ep_size):
+    """Compare to the rounded BF16 mean and scale the update before the FP32 bias add."""
+    group = virtual_expert_planner_group
+    # In row two, the rounded mean is 1032, but multiplying 1032 by three
+    # rounds to 3104 instead of the rounded total 3088. The last expert ties.
+    counts = torch.tensor(
+        [[1024, 1023, 1027], [1004, 1056, 1032]], device="cuda", dtype=torch.bfloat16
+    )
+    bias = torch.tensor([[3.0, 2.0, 1.0], [1.0, 2.0, 3.0]], device="cuda")
+    rate = 0.0001
+    bf16_rate = torch.tensor(rate, dtype=torch.bfloat16).item()
+    expected = bias + bias.new_tensor([[0.0, 0.0, 0.0], [bf16_rate, -bf16_rate, 0.0]])
+    with deterministic_algorithms(True):
+        for _ in range(3):
+            updated = moe_utils.get_updated_expert_bias(counts.clone(), bias, rate, group)
+            assert bytes_equal(updated, expected)
