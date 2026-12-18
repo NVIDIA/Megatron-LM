@@ -1826,8 +1826,9 @@ def validate_args(args, defaults={}):
                 "optimizer state offload is enabled with chunk size 0, so all "
                 "selected optimizer tensor state is temporarily restored together. Set "
                 "--optimizer-state-offload-chunk-size-mb to a positive value to bound the "
-                "tensor-state GPU window. Selected master weights always use one full "
-                "restore window regardless of chunk size."
+                "tensor-state GPU window (including optimizer-owned master weights). "
+                "MCore-owned master weights always use one full restore window regardless "
+                "of chunk size."
             )
         assert (
             not args.use_megatron_fsdp
@@ -2967,8 +2968,10 @@ def _add_training_args(parser):
                        'Two buffers can be live for overlap (roughly 2x this value per active '
                        'offload manager). Zero temporarily restores all selected tensor state for '
                        'one full GPU update. A single atomic parameter state may exceed this soft '
-                       'target and is reported at runtime. This value does not bound the selected '
-                       'master-weight window, which is always restored in full.')
+                       'target and is reported at runtime. Optimizer-owned master weights (such as '
+                       'precision-aware FusedAdam state["master_param"]) are staged with their '
+                       'chunk and bounded by this value; MCore-owned master weights are always '
+                       'restored in one full window.')
     group.add_argument('--optimizer-state-offload-fraction', type=float, default=1.0,
                        help='Fraction of optimizer parameter bundles to offload. Selected bundles '
                        'always include both tensor state and any separate master weight. This is '

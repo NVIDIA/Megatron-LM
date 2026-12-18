@@ -553,8 +553,10 @@ class OptimizerConfig:
     optimizer_state_offload_chunk_size_mb: int = 0
     """Target GPU staging-window size for optimizer tensor state, in MiB.
 
-    Zero restores all selected tensor state together. Master weights are restored in one full
-    window and are not bounded by this value.
+    Zero restores all selected tensor state together. Optimizer-owned master weights (such as
+    precision-aware FusedAdam's ``state['master_param']``) are staged with their chunk and
+    bounded by this value; MCore-owned master weights are restored in one full window and are
+    not bounded by this value.
     """
 
     optimizer_state_offload_fraction: float = 1.0
