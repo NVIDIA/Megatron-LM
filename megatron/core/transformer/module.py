@@ -90,6 +90,7 @@ def is_first_microbatch_tracked(config) -> bool:
     return (
         config.fp8 is not None
         or config.fp4 is not None
+        or getattr(config, 'custom_recipe', None) is not None
         or getattr(config, 'use_kitchen', False)
         or getattr(config, 'quant_recipe', None) is not None
     )
@@ -201,8 +202,8 @@ class MegatronModule(torch.nn.Module):
         return sharded_state_dict
 
     def set_is_first_microbatch(self):
-        """Sets the is_first_microbatch flag if it exists and config.fp8==True.
-        When this flag is set, TE modules will update their fp8 parameter cache.
+        """Set the is_first_microbatch flag when Transformer Engine quantization is active.
+        When this flag is set, TE modules update their quantized parameter cache.
         If kitchen is being used, kitchen controls quantization level.
         A quant_recipe (e.g. from --te-precision-config-file) also enables the flag.
         """

@@ -444,11 +444,15 @@ source = [
     "/home/runner/work/Megatron-LM/Megatron-LM/",
 ]
 
+[tool.ruff]
+# `megatron` has no __init__.py; resolve relative imports for banned-api checks.
+namespace-packages = ["megatron"]
+
 [tool.ruff.lint]
 # Enable all `pydocstyle` rules, limiting to those that adhere to the
 # Google convention via `convention = "google"`, below.
 # select = ["D", "F"]
-select = ["S506"]
+select = ["S506", "TID251"]
 
 # - On top of the Google convention, disable `D417`, which requires
 #   documentation for every function parameter.
@@ -459,10 +463,29 @@ ignore = ["D417", "D10", "F841"]
 [tool.ruff.lint.pydocstyle]
 convention = "google"
 
+# Quantization goes through one resolver so FP8, FP4 and custom recipes stay consistent.
+# Format-specific helpers silently skip custom recipes when called directly.
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"megatron.core.fp8_utils.get_fp8_context".msg = "Use megatron.core.quantization.context.get_quantization_context, which also resolves FP4 and custom recipes."
+"megatron.core.fp4_utils.get_fp4_context".msg = "Use megatron.core.quantization.context.get_quantization_context, which also resolves FP8 and custom recipes."
+"megatron.core.fp8_utils.get_fp8_recipe".msg = "Use megatron.core.extensions.te_quantization.get_te_quantization_recipe, which also resolves FP4 and custom recipes."
+"megatron.core.fp4_utils.get_fp4_recipe".msg = "Use megatron.core.extensions.te_quantization.get_te_quantization_recipe, which also resolves FP8 and custom recipes."
+
 # Section to exclude errors for different file types
 [tool.ruff.per-file-ignores]
-# Ignore all directories named `tests`.
-"tests/**" = ["D"]
+# Ignore all directories named `tests`. Tests exercise the FP8/FP4 helpers directly.
+"tests/**" = ["D", "TID251"]
+# The quantization resolver and the format modules implement the banned FP8/FP4 helpers.
+"megatron/core/fp8_utils.py" = ["TID251"]
+"megatron/core/fp4_utils.py" = ["TID251"]
+"megatron/core/extensions/te_quantization.py" = ["TID251"]
+"megatron/core/quantization/context.py" = ["TID251"]
+# FP8/FP4-only paths: delayed-scaling outer context, and CUDA graphs, which
+# TransformerConfig rejects with custom recipes.
+"megatron/core/pipeline_parallel/combined_1f1b.py" = ["TID251"]
+"megatron/core/transformer/cuda_graphs.py" = ["TID251"]
+# Bridge models are not yet audited for custom recipes; remove once they use the resolver.
+"megatron/bridge/**" = ["TID251"]
 # Ignore all files that end in `_test.py`.
 "*_test.py" = ["D"]
 # Ignore F401 (import but unused) in __init__.py
