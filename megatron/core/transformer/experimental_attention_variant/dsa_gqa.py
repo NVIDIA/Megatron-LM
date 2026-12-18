@@ -555,6 +555,19 @@ def _simplified_qk_topk_naive(
     return scores, scores.topk(min(topk, scores.size(-1)), dim=-1).indices
 
 
+def dsa_inference_attention(backend: str):
+    """The ``dynamic_sparse_attention`` of DSA inference backend ``backend``
+    (``InferenceConfig.dsa_backend``): Megatron's Triton/Gluon kernels (``dsa_gqa_inference``,
+    "triton") or FlashInfer's DSA kernels (``dsa_gqa_flashinfer``, "flashinfer")."""
+    if backend == "triton":
+        from .dsa_gqa_inference import dynamic_sparse_attention
+    elif backend == "flashinfer":
+        from .dsa_gqa_flashinfer import dynamic_sparse_attention
+    else:
+        raise ValueError(f"Unknown DSA inference backend {backend!r}.")
+    return dynamic_sparse_attention
+
+
 class DSGQACoreAttention(MegatronModule):
     """Token-level DSA core attention for grouped-query attention."""
 
@@ -788,9 +801,8 @@ class DSGQACoreAttention(MegatronModule):
         use_indexer_rope: bool = False,
         indexer_input_norm: Optional[_DSAIndexerInputNormSpec] = None,
     ) -> torch.Tensor:
-        """Run paged Triton prefill and Gluon/Triton decode."""
-        from .dsa_gqa_inference import dynamic_sparse_attention
-
+        """Run sparse attention over the paged caches through the kernels of
+        ``inference_context.dsa_backend`` (``dsa_inference_attention``)."""
         assert not self.training, "Dynamic DSA-GQA inference only supports eval mode."
         if self.config.dsa_fwd_use_dense_attn:
             raise NotImplementedError("Dynamic DSA-GQA requires sparse indexer routing.")
@@ -815,6 +827,7 @@ class DSGQACoreAttention(MegatronModule):
         inference_context.append_dsa_key_cache(provider_layer_number, current_index_key)
         index_key_cache, _ = inference_context.dsa_key_cache(provider_layer_number)
 
+        dynamic_sparse_attention = dsa_inference_attention(inference_context.dsa_backend)
         return dynamic_sparse_attention(
             query=query,
             key_cache=key_cache,

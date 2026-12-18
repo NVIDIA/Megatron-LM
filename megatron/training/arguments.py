@@ -44,6 +44,7 @@ from megatron.training.argument_utils import (  # noqa: F401 # pylint: disable=u
 )
 from megatron.training.utils import (
     get_device_arch_version,
+    is_hybrid_model,
     print_rank_0,
     setup_multi_storage_client,
     update_use_dist_ckpt,
@@ -157,7 +158,10 @@ def parse_args(extra_args_provider=None, ignore_unknown_args=False):
                 'Triton autotune CLI arguments cannot be combined with --yaml-cfg; '
                 'set triton_autotune in the YAML configuration instead.'
             )
-        if _wide_residual_config_from_args(args) is not None:
+        if (
+            _wide_residual_config_from_args(args) is not None
+            or args.moe_shortcut_wide_residual_norm_fusion
+        ):
             raise ValueError(
                 'Wide-residual CLI arguments cannot be combined with --yaml-cfg because '
                 'YAML model configuration replaces argparse model arguments.'
@@ -482,7 +486,7 @@ def validate_args(args, defaults={}):
         * args.context_parallel_size
     )
 
-    from megatron.training.config import InferenceSetupConfig, RLConfig
+    from megatron.training.config import InferenceSetupConfig, LoggerConfig, RLConfig
 
     rl_cfg = _default_config_from_args(RLConfig, args)
     _default_config_from_args(InferenceSetupConfig, args).validate()
@@ -829,6 +833,12 @@ def validate_args(args, defaults={}):
             args.virtual_pipeline_model_parallel_size = None
     elif args.num_layers_per_virtual_pipeline_stage is not None or args.num_virtual_stages_per_pipeline_rank is not None:
         if args.num_virtual_stages_per_pipeline_rank is None:
+            if is_hybrid_model(args):
+                raise ValueError(
+                    "Python-defined HybridModel config lists must configure VPP explicitly with "
+                    "--num-virtual-stages-per-pipeline-rank; "
+                    "--num-layers-per-virtual-pipeline-stage would infer VPP from a layer count."
+                )
             assert args.decoder_first_pipeline_num_layers is None and args.decoder_last_pipeline_num_layers is None, \
                 'please use --num-virtual-stages-per-pipeline-rank to specify virtual pipeline parallel degree when enable uneven pipeline parallelism'
             if args.num_layers is not None:
@@ -855,14 +865,13 @@ def validate_args(args, defaults={}):
         if args.virtual_pipeline_model_parallel_size == 1:
             args.virtual_pipeline_model_parallel_size = None
     else:
-        # Only set VPP to None if it wasn't already derived from --hybrid-layer-pattern
-        if args.hybrid_layer_pattern is None:
+        # CLI patterns and Python configs may already provide the VPP topology.
+        if not is_hybrid_model(args) or not hasattr(args, 'virtual_pipeline_model_parallel_size'):
             args.virtual_pipeline_model_parallel_size = None
 
         if args.decoder_first_pipeline_num_layers is None and args.decoder_last_pipeline_num_layers is None:
-            # Divisibility check not applicable for T5 models which specify encoder_num_layers
-            # and decoder_num_layers, or for hybrid models using --hybrid-layer-pattern.
-            if args.num_layers is not None and args.hybrid_layer_pattern is None:
+            # HybridModel validates its pipeline splits when it builds the architecture.
+            if args.num_layers is not None and not is_hybrid_model(args):
                 num_layers = args.num_layers
 
                 if args.account_for_embedding_in_pipeline_split:
@@ -910,6 +919,8 @@ def validate_args(args, defaults={}):
         "per-layer FSDP parameter all-gather hooks, leaving the paired attention and MoE layer "
         "parameters sharded. Use DDP or --use-distributed-optimizer instead."
     )
+    if args.moe_shortcut_wide_residual_norm_fusion:
+        _default_config_from_args(LoggerConfig, args).validate_shortcut_fusion_metrics()
 
     if args.use_torch_fsdp2:
         assert is_torch_min_version("2.4.0"), \
@@ -1659,6 +1670,15 @@ def validate_args(args, defaults={}):
         else:
             assert args.ckpt_format in ["torch", "torch_dist"], "Emerging optimizer supports torch and torch_dist checkpoint format."
 
+        if getattr(args, 'muon_expert_tp_mode', None) is not None:
+            # An explicit expert mode gives the routed MoE expert weights their own optimizer;
+            # a model without experts has no expert bucket to route.
+            assert args.num_experts is not None and args.num_experts > 0, (
+                "--muon-expert-tp-mode sets the mode of the routed MoE expert weights, but this "
+                "model has no experts (--num-experts). Drop the flag for "
+                "dense-only models (expert weights follow --muon-tp-mode)."
+            )
+
     # Make sure all functionality that requires Gloo process groups is disabled.
     if not args.use_gloo_process_groups:
         _, use_layer_wise = resolve_layer_wise_distributed_optimizer(
@@ -1738,6 +1758,12 @@ def validate_args(args, defaults={}):
                 '--freeze-all-layers incompatible with overlap_param_gather. Disabling overlap_param_gather.'
             )
             args.overlap_param_gather = False
+
+    if args.param_gather_in_forward_order and not args.overlap_param_gather:
+        warn_rank_0(
+            '--param-gather-in-forward-order has no effect without --overlap-param-gather: '
+            'every param all-gather finishes before the forward pass.'
+        )
 
     # Inference args
     if args.inference_batch_times_seqlen_threshold > -1:
@@ -2132,9 +2158,10 @@ def _add_inference_args(parser):
                        type=float, default=300.0,
                        dest='inference_dynamic_batching_prefix_cache_ttl_seconds',
                        help='How long the coordinator assumes an engine still holds a '
-                       'block it routed there. The coordinator never observes evictions, '
-                       'so entries untouched for this long are dropped rather than kept '
-                       'forever. Default: 300.0.')
+                       'routed prefix block or media item. The coordinator never observes '
+                       'evictions, so stale prefix entries are pruned on prefix updates and '
+                       'stale media assignments on media updates. '
+                       'Default: 300.0.')
     group.add_argument('--inference-dynamic-batching-media-cache-coordinator-policy',
                        type=str, default='affinity',
                        choices=['affinity', 'load_balanced'],
@@ -2191,6 +2218,13 @@ def _add_inference_args(parser):
                        help='Which sampling kernels to use during inference. '
                             'Falls back to "torch" with a warning if "flashinfer" '
                             'is requested but the package is not installed.')
+    group.add_argument('--inference-dynamic-batching-dsa-backend',
+                       type=str, default='triton',
+                       choices=['triton', 'flashinfer'],
+                       help='Kernels for DSA-over-GQA attention with the simplified indexer in '
+                            'dynamic batching: "triton" (Megatron\'s Triton kernels; KV blocks '
+                            'a multiple of 128 tokens) or "flashinfer" (FlashInfer\'s DSA '
+                            'kernels and FA4).')
     group.add_argument('--use-same-sampling-seed-across-dp-ranks',
                        action='store_false', dest='offset_sampling_seed_by_dp_rank',
                        default=True,
@@ -2239,6 +2273,22 @@ def _add_inference_args(parser):
     group.add_argument('--mamba-inference-ssm-states-dtype', type=str,
                        choices=['bf16', 'fp16', 'fp32'], default='bf16',
                        help='Dtype for the Mamba inference SSM states tensor')
+    group.add_argument('--host', type=str, default=None,
+                       help='Address that the HTTP frontend binds to. Defaults to 127.0.0.1 '
+                            '(loopback), which only accepts connections from the same machine. '
+                            'Use 0.0.0.0 to accept clients from other machines, only on an '
+                            'isolated or secure network: the server has no authentication. '
+                            'Does not affect the coordinator or engine sockets, see '
+                            '--coordinator-host.')
+    group.add_argument('--coordinator-host', type=str, default=None,
+                       help='Address that the inference coordinator and the engine ranks\' own '
+                            'ZMQ sockets bind to. Defaults to 127.0.0.1 (loopback), which only '
+                            'accepts connections from the same machine. Multi-node inference or '
+                            'RL must set this to a wider address, typically 0.0.0.0 (every '
+                            'interface); peers are then given this machine\'s hostname. The '
+                            'sockets have no authentication or encryption, so only use 0.0.0.0 '
+                            'on an isolated or secure network. Does not affect the HTTP '
+                            'frontend, see --host.')
     group.add_argument('--inference-use-synchronous-zmq-collectives', action=argparse.BooleanOptionalAction,
                        required=False, default=False, help='Use synchronous ZMQ collectives for inference. Helps in reducing performance variability for MoEs.')
     group.add_argument('--inference-shards', type=str, default=None, metavar='SPEC',
@@ -2697,6 +2747,24 @@ def _add_regularization_args(parser):
                        'with all_to_all (same math as duplicated, no redundant NS); '
                        'requires --use-distributed-optimizer and --muon-no-split-qkv. See '
                        'OptimizerConfig.muon_tp_mode.')
+    group.add_argument('--muon-expert-tp-mode', type=str, default=None,
+                       choices=['blockwise', 'duplicated', 'distributed', 'layer_sharded'],
+                       help='NS mode for the routed MoE expert weights (including EP=1 '
+                       'experts). Default (unset): '
+                       'expert weights follow --muon-tp-mode. Set to give the expert '
+                       'domain its own mode — e.g. --muon-tp-mode auto '
+                       '--muon-expert-tp-mode layer_sharded runs the per-weight '
+                       'cost model on dense weights while layer-sharding the MoE '
+                       'expert weights. When the modes differ (auto with duplicated '
+                       'counts as equal: auto already runs expert weights '
+                       'duplicated), the optimizer builder '
+                       'keeps dense/expert buckets separate and constructs one base '
+                       'optimizer per bucket. Requires --num-experts when set; only '
+                       '--optimizer muon implements it. auto is not offered: its cost '
+                       'model covers dense weights only. Changing this flag on resume '
+                       'changes the optimizer param-group layout, so resuming a '
+                       'checkpoint across the switch is not supported. See '
+                       'OptimizerConfig.muon_expert_tp_mode.')
     group.add_argument('--muon-ns-batch-size', type=int, default=1,
                        help='Max number of same-shape matrices fused into one batched '
                        'Newton-Schulz on an NS home under --muon-tp-mode layer_sharded. '
@@ -2841,6 +2909,10 @@ def _add_training_args(parser):
                        help='Offload optimizer state to CPU')
     group.add_argument('--optimizer-cuda-graph', action='store_true',
                        help='Enable CUDA graph for optimizer step')
+    group.add_argument('--fused-main-grad-copy', action='store_true',
+                       help='Distributed optimizer: convert the BF16/FP16 gradient shards to the '
+                       'FP32 main grads with one vectorized kernel per run of adjacent shards '
+                       'instead of one cast per parameter (same values).')
     group.add_argument('--optimizer-offload-fraction', type=float, default=1.0,
                           help='Ratio of optimizer state to offload to CPU')
     group.add_argument('--use-torch-optimizer-for-cpu-offload', action='store_true',
@@ -2851,6 +2923,15 @@ def _add_training_args(parser):
                        help='Disable pinning of CPU memory for gradients.')
     group.add_argument('--no-pin-cpu-params', action='store_false', dest='pin_cpu_params',
                        help='Disable pinning of CPU memory for parameters.')
+    group.add_argument('--main-params-rounding', type=str, default='nearest',
+                       choices=['nearest', 'stochastic'],
+                       help='Rounding used when copying FP32 main params back to BF16 model '
+                       'params after each optimizer step. "stochastic" keeps BF16 weights equal '
+                       'to the main params in expectation so small updates are not lost; it '
+                       'changes training numerics and requires --bf16 and '
+                       '--use-distributed-optimizer.')
+    group.add_argument('--main-params-rounding-seed', type=int, default=0,
+                       help='Seed for --main-params-rounding stochastic.')
     group.add_argument('--no-persist-layer-norm', action='store_true',
                        help='Disable using persistent fused layer norm kernel. '
                        'This kernel supports only a set of hidden sizes. Please '
@@ -3054,8 +3135,19 @@ def _add_distributed_args(parser):
                        help='If not set, all PP stages will launch param all-gathers simultaneously. '
                        'Otherwise, each PP stage will independently launch as needed.',
                        dest='align_param_gather')
+    group.add_argument('--param-gather-in-forward-order', action='store_true', default=False,
+                       help='If set, the param all-gathers of all bucket groups are dispatched in '
+                       'forward order (first layers first) instead of bucket order (last layers '
+                       'first), both by DDP start_param_sync and by the distributed optimizer. '
+                       'Same collectives and results. Changes the timing only with '
+                       '--overlap-param-gather. Use the same value on all ranks.')
     group.add_argument('--use-distributed-optimizer', action='store_true',
                        help='Use distributed optimizer.')
+    group.add_argument('--shard-embedding-grad-allreduce', action='store_true',
+                       default=False,
+                       help='With the distributed optimizer, all-reduce the tied embedding gradient '
+                       'across pipeline stages only over the distributed-optimizer shards that '
+                       'are read afterwards, instead of the whole gradient.')
     group.add_argument('--megatron-fsdp-version', type=int, default=1, choices=[1, 2],
                        help='Megatron-FSDP implementation version. Defaults to 1.')
     group.add_argument('--overlap-outer-communication', action='store_true',
@@ -3541,7 +3633,9 @@ def _add_experimental_args(parser):
                        help='Specify a hybrid layer pattern using M (mamba), G (gdn), '
                        '* (attention), D (dsa), - (mlp), E (moe). Use | to define pipeline '
                        'stage boundaries for flexible virtual pipeline parallel (fVPP). '
-                       'Use / to separate MTP patterns. '
+                       'Use / to separate MTP patterns. Use [...] to group layers into one '
+                       'logical layer, e.g. "[M*E][M*E]" (see the "Bracketed layer groups" '
+                       'section of docs/user-guide/hybrid-model-migration.md). '
                        'Example: "M-M-|M-M*-|M-M-|M-M*-" or "M-M-|M-M*-/MM/MM". '
                        'When this flag is used, it is the sole indicator that a hybrid model '
                        'is being run.')

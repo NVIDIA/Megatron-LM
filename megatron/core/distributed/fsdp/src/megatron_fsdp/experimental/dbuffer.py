@@ -15,7 +15,8 @@
 """Distributed tensor buffers for Megatron-FSDP."""
 
 import dataclasses
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -26,8 +27,13 @@ from torch.distributed.tensor.placement_types import Placement
 
 from . import layout_builder
 from .layout import GlobalLayout, Shape, non_leading_numel
+from .mesh_utils import barrier_channel
 from .placement import BlockAtomic, ShardLayout, TensorAtomic
 from .range import Range, intersect_ranges
+from .uneven_all_gather import symmetric_all_gather
+
+if TYPE_CHECKING:
+    from .quantized_dbuffer import QuantizedDBuffer
 
 
 @dataclasses.dataclass(frozen=True)
@@ -37,7 +43,7 @@ class _OwnedRange:
     buffer_relative_offset: int
 
 
-def _validate_placements(placements: Iterable[Placement]) -> None:
+def _validate_placements(placements: Sequence[Placement]) -> None:
     """Validate DBuffer placements form a supported contiguous local layout."""
     seen_shard = False
     for placement in placements:
@@ -340,9 +346,12 @@ class DBuffer:
             self.layout,
         )
 
-    def is_alias_of(self, other: "DBuffer") -> bool:
-        """Whether the local buffers share backing storage, including distinct views."""
-        return self.local_buffer.untyped_storage() is other.local_buffer.untyped_storage()
+    def is_alias_of(self, other: "DBuffer | QuantizedDBuffer") -> bool:
+        """Whether local buffers share storage; different representations never alias."""
+        return (
+            isinstance(other, DBuffer)
+            and self.local_buffer.untyped_storage() is other.local_buffer.untyped_storage()
+        )
 
     @classmethod
     def distribute_tensors(
@@ -559,13 +568,15 @@ class DBuffer:
                 dist.all_gather_into_tensor(
                     output_tensor=view.local_buffer, input_tensor=inp.local_buffer, group=group
                 )
+            elif out.is_symmetric_memory:
+                symmetric_all_gather(
+                    inp.local_buffer,
+                    out.local_buffer,
+                    inp.offset - out.offset,
+                    group,
+                    barrier_channel(self.mesh, axis),
+                )
             else:
-                # Uneven all_gather uses grouped NCCL broadcasts, which cannot use
-                # symmetric-memory kernels: https://github.com/pytorch/pytorch/issues/198344.
-                if out.is_symmetric_memory:
-                    raise NotImplementedError(
-                        "Symmetric-memory allgather() requires equal shard sizes."
-                    )
                 chunks = self._peer_chunks(view, input_placements, axis)
                 dist.all_gather(chunks, inp.local_buffer, group=group)
             inp = view

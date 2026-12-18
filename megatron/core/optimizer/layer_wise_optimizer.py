@@ -869,8 +869,13 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             if not isinstance(inner, LayerShardedMuon):
                 continue
 
-            # Domain per param group (group['is_expert_parallel'] is the param-group-level
-            # expert marker), pooling the params of groups that share a domain.
+            # Domain per param group, pooling the params of groups that share a domain. The
+            # axes follow the communication flag group['is_expert_parallel'] (the topology the
+            # layer reduces gradients over), not the semantic group['is_expert'] marker that
+            # selects the Muon mode: a routed expert has allreduce=True only when EP=1 and the
+            # expert TP/GTP sizes match the dense ones, where the expert-named groups it is
+            # sharded over hold the same ranks as the dense ones. _check_gtp_group_matches
+            # verifies the gtp axis against the group the GTP layer recorded on the param.
             group_axes: Dict[int, Tuple] = {}
             domains: Dict[Tuple, List] = {}
             for group_index, group in enumerate(inner.param_groups):
@@ -1397,9 +1402,15 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         post-all-gather processing (and MXFP8 copy) still runs.
         """
         for model_chunk in self.model_chunks:
-            for bucket_group in (
-                model_chunk.bucket_groups + model_chunk.expert_parallel_bucket_groups
-            ):
+            # The same dispatch order as DistributedDataParallel.start_param_sync.
+            dispatch_order = getattr(model_chunk, "param_gather_bucket_groups", None)
+            if dispatch_order is not None:
+                bucket_groups = dispatch_order()
+            else:
+                bucket_groups = (
+                    model_chunk.bucket_groups + model_chunk.expert_parallel_bucket_groups
+                )
+            for bucket_group in bucket_groups:
                 if bucket_group.buckets and _bucket_is_managed_by_layer_wise_optimizer(
                     bucket_group.buckets[0]
                 ):

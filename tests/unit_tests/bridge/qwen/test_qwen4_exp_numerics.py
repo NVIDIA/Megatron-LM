@@ -23,15 +23,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from megatron.bridge.models.qwen.modeling_qwen4_exp.gated_residual import (
+from megatron.bridge.models.qwen.qwen4_exp.modeling.gated_residual import (
     GatedResidualHyperConnection,
 )
-from megatron.bridge.models.qwen.modeling_qwen4_exp.gated_residual_math import (
+from megatron.bridge.models.qwen.qwen4_exp.modeling.gated_residual_math import (
     activate_residual_gate,
     mix_residual_streams,
 )
-from megatron.bridge.models.qwen.modeling_qwen4_exp.norms import grouped_rmsnorm
-from megatron.bridge.models.qwen.modeling_qwen4_exp.qsa_selection import select_document_blocks
+from megatron.bridge.models.qwen.qwen4_exp.modeling.norms import grouped_rmsnorm
+from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa_selection import select_document_blocks
 from megatron.core.transformer.hyper_connection import (
     HyperConnectionExecutionContext,
     HyperConnectionResidualConnection,

@@ -466,16 +466,17 @@ def test_multiple_backward_calls_match_baseline(distributed_setup):
         context = module.context if sharded else None
         if sharded:
             fully_shard_optimizer(optimizer)
-        losses, gradients, weights = [], [], []
+        losses, gradients = [], []
+        weights: list[torch.Tensor] = []
         for microbatches in steps:
             optimizer.zero_grad()
             for mode, inputs in zip(modes, microbatches):
-                with context.finalize_gradients(mode) if sharded else nullcontext():
+                with context.finalize_gradients(mode) if context is not None else nullcontext():
                     for node, node_inputs in zip(nodes, inputs):
                         losses.append(_forward_backward(module, node_inputs, node, sharded=sharded))
                     if sharded:
                         complete_fsdp_unit_backward(module)
-            if sharded:
+            if context is not None:
                 context.finish_grad_sync()
             for parameter in module.parameters():
                 if sharded:
@@ -495,6 +496,41 @@ def test_multiple_backward_calls_match_baseline(distributed_setup):
     torch.testing.assert_close(sharded_losses, baseline_losses)
     torch.testing.assert_close(sharded_gradients, baseline_gradients)
     torch.testing.assert_close(sharded_weights, baseline_weights)
+
+
+@pytest.mark.parametrize("sharding", ["hsdp", "hfsdp"])
+def test_grad_keeps_optimizer_layout_through_outer_reduction(distributed_setup, sharding):
+    """.grad has its parameter's layout from the first backward and survives the outer reduction."""
+    setup = distributed_setup
+    if setup.world_size < 2:
+        pytest.skip("Requires a DP-outer axis of at least two ranks.")
+    mesh = init_device_mesh(setup.device.type, (setup.world_size, 1))
+    model = nn.Linear(4, 4 * setup.world_size, bias=False, device=setup.device)
+    context = FsdpContext(device=setup.device)
+    with fully_shard_context(context):
+        fully_shard(
+            model,
+            mesh,
+            Placements(
+                [0, 1],
+                [Replicate(), Shard(0)],
+                [Partial("avg"), Shard(0)],
+                [Shard(0) if sharding == "hfsdp" else Replicate(), Shard(0)],
+            ),
+        )
+
+    with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
+        model(torch.ones(1, 4, device=setup.device)).sum().backward()
+    # The accumulator is (Partial("avg"), Shard(0)). Under HFSDP its local shard is also
+    # world_size times larger than the parameter's.
+    weight = model.weight
+    grad = weight.grad
+    assert grad.placements == weight.placements
+    assert grad.to_local().shape == weight.to_local().shape
+
+    # The outer reduction writes into the attached view instead of replacing it.
+    model(torch.ones(1, 4, device=setup.device)).sum().backward()
+    assert weight.grad is grad
 
 
 @pytest.mark.parametrize("set_to_none", [False, True])

@@ -2,6 +2,7 @@
 
 """Dense MCore adapter and optimizer integration tests for MFSDP v2."""
 
+from collections.abc import Callable
 from dataclasses import replace
 
 import pytest
@@ -13,10 +14,12 @@ from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Tensor
 
 import megatron.core.distributed.fsdp.mcore_adapter_v2 as mcore_adapter_v2
 from megatron.core.distributed import DistributedDataParallelConfig
+from megatron.core.distributed.finalize_model_grads import finalize_model_grads
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
     GradientFinalizationMode,
+    RuntimePolicy,
     fully_shard_context,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import FsdpModule
@@ -39,6 +42,9 @@ from megatron.core.transformer.transformer_block import TransformerBlock
 from megatron.core.transformer.transformer_config import TransformerConfig, WideResidualConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.transformer.wide_residual_transformer_layer import WideResidualTransformerLayer
+from megatron.training.models.dist_utils import (
+    prepare_existing_model_chunks_for_distributed_training,
+)
 from tests.unit_tests.distributed.mfsdp_v2.mcore_training_utils import (
     run_forward_backward_on_microbatches,
 )
@@ -385,6 +391,7 @@ def test_init_model_with_meta_device_initializes_fsdp_v2_parameters(process_grou
     assert (
         wrapped.module.context.gradient_finalization_mode is GradientFinalizationMode.REDUCE_OUTER
     )
+    assert not wrapped.module.context.autograd_completes_execution
     assert isinstance(wrapped.module, FsdpModule)
 
     parameters = dict(wrapped.module.named_parameters())
@@ -531,11 +538,46 @@ def test_unpadded_shards_pack_parameter_groups_without_padding(process_group_col
         )
 
 
+def test_prepare_distributed_model_matches_unsharded_losses(
+    process_group_collection, distributed_setup
+):
+    """ModelBuilder constructs an MFSDP context completed by the training schedule."""
+    device = distributed_setup.device
+    config = TransformerConfig(num_layers=1, hidden_size=16, num_attention_heads=4)
+    torch.manual_seed(1234)
+    baseline = torch.nn.Linear(16, 16).to(device)
+    layer = torch.nn.Linear(16, 16).to(device)
+    layer.load_state_dict(baseline.state_dict())
+    layer.config = config
+    ddp_config = DistributedDataParallelConfig(
+        use_megatron_fsdp=True,
+        megatron_fsdp_version=2,
+        data_parallel_sharding_strategy="optim_grads_params",
+    )
+    inputs = torch.randn(4, 16, device=device)
+    expected = run_forward_backward_on_microbatches(
+        baseline, lambda: baseline(inputs).square().mean(), num_microbatches=2
+    )
+    [model] = prepare_existing_model_chunks_for_distributed_training(
+        [layer], config, process_group_collection, ddp_config=ddp_config, use_megatron_fsdp=True
+    )
+    actual = run_forward_backward_on_microbatches(
+        model, lambda: model(inputs).square().mean(), num_microbatches=2
+    )
+    finalize_model_grads([model], pg_collection=process_group_collection)
+    torch.testing.assert_close(actual, expected)
+
+
 def test_joins_shared_context(process_group_collection, distributed_setup):
-    """The adapter joins a context without construction-time gradient-sync settings."""
+    """The adapter joins a context whose execution is completed by the schedule."""
     config = TransformerConfig(num_layers=1, hidden_size=16, num_attention_heads=4)
     layer = torch.nn.Linear(16, 16, device=distributed_setup.device)
-    with fully_shard_context(FsdpContext(device=distributed_setup.device)) as context:
+    with fully_shard_context(
+        FsdpContext(
+            device=distributed_setup.device,
+            runtime_policy=RuntimePolicy(autograd_completes_execution=False),
+        )
+    ) as context:
         model = FullyShardedDataParallel(
             config=config,
             ddp_config=DistributedDataParallelConfig(
@@ -661,18 +703,24 @@ def test_delayed_wgrad_matches_immediate(
         for _ in range(5)
     ]
 
-    def train(layer, delayed_wgrad_compute=None):
-        model = FullyShardedDataParallel(
+    ddp_config = DistributedDataParallelConfig(
+        use_megatron_fsdp=True,
+        megatron_fsdp_version=2,
+        use_distributed_optimizer=False,
+        data_parallel_sharding_strategy="optim_grads_params",
+    )
+    immediate_model, delayed_model = (
+        FullyShardedDataParallel(
             config=config,
-            ddp_config=DistributedDataParallelConfig(
-                use_megatron_fsdp=True,
-                megatron_fsdp_version=2,
-                use_distributed_optimizer=False,
-                data_parallel_sharding_strategy="optim_grads_params",
-            ),
+            ddp_config=ddp_config,
             module=layer,
             pg_collection=process_group_collection,
         )
+        for layer in (immediate_layer, delayed_layer)
+    )
+    sharded_weight = delayed_layer.weight
+
+    def train(model, delayed_wgrad_compute: Callable[[], None] | None = None):
         optimizer = get_megatron_optimizer(
             OptimizerConfig(
                 optimizer="adam",
@@ -686,7 +734,7 @@ def test_delayed_wgrad_matches_immediate(
             ),
             [model],
         )
-        optimizer.reload_model_params()
+
         losses = []
         for microbatches in batches:
             microbatch_iterator = iter(microbatches)
@@ -714,9 +762,11 @@ def test_delayed_wgrad_matches_immediate(
         # Delayed wgrad needs the full parameter binding, but not its weight storage.
         assert delayed_layer.weight.untyped_storage().nbytes() == 0
         delayed_layer.backward_dw()
+        # Check the binding before finish_grad_sync() can restore it.
+        assert delayed_layer.weight is sharded_weight
 
-    immediate_losses = train(immediate_layer)
-    delayed_losses = train(delayed_layer, backward_dw)
+    immediate_losses = train(immediate_model)
+    delayed_losses = train(delayed_model, backward_dw)
     torch.testing.assert_close(delayed_losses, immediate_losses, rtol=0, atol=0)
 
 

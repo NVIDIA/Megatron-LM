@@ -17,10 +17,10 @@ import megatron.core.resharding.planner as planner
 from megatron.core.resharding.planner import (
     _build_descriptors_for_param,
     _build_execution_batch_ids,
-    _build_tensor_reshard_specs,
     _finalize_dp_transfers,
     _plan_tp,
     build_plan_from_rosters,
+    build_tensor_reshard_specs,
     index_metadata_rosters,
 )
 from megatron.core.resharding.shard_planner import plan_sharded_transfer
@@ -1034,8 +1034,8 @@ class TestTensorReshardSpecs:
             for rank in dst_mesh
         }
 
-        src_specs, error = _build_tensor_reshard_specs(dst, src, my_global_rank=2)
-        dst_specs, dst_error = _build_tensor_reshard_specs(dst, src, my_global_rank=5)
+        src_specs, error = build_tensor_reshard_specs(dst, src, my_global_rank=2)
+        dst_specs, dst_error = build_tensor_reshard_specs(dst, src, my_global_rank=5)
 
         assert error is None
         assert dst_error is None
@@ -1082,7 +1082,7 @@ class TestTensorReshardSpecs:
                     dp_ranks=[rank],
                 )
 
-        specs, error = _build_tensor_reshard_specs(dst, src, my_global_rank=0)
+        specs, error = build_tensor_reshard_specs(dst, src, my_global_rank=0)
 
         assert error is None
         assert [(spec.src_ranks, spec.dst_ranks) for spec in specs] == [
@@ -1115,7 +1115,7 @@ class TestTensorReshardSpecs:
             dst = {m.owner_rank: {"weight": m} for m in src["weight"]}
             src = {"weight": [dst_metadata]}
 
-        specs, error = _build_tensor_reshard_specs(dst, src, my_global_rank=2)
+        specs, error = build_tensor_reshard_specs(dst, src, my_global_rank=2)
 
         assert error is None
         assert [spec.global_shape for spec in specs] == [(8, 4), (8, 4)]
@@ -1164,7 +1164,7 @@ class TestTensorReshardSpecs:
         ]
         sources, destinations = (plain, strided) if reverse else (strided, plain)
 
-        specs, error = _build_tensor_reshard_specs(
+        specs, error = build_tensor_reshard_specs(
             {m.owner_rank: {"weight": m} for m in destinations},
             {"weight": sources},
             my_global_rank=0,
@@ -1205,7 +1205,7 @@ class TestTensorReshardSpecs:
             for rank in dst_mesh
         }
 
-        specs, error = _build_tensor_reshard_specs(dst, src, my_global_rank=3)
+        specs, error = build_tensor_reshard_specs(dst, src, my_global_rank=3)
 
         assert error is None
         assert [spec.global_shape for spec in specs] == [(8, 8), (8, 8)]
@@ -1231,7 +1231,7 @@ class TestTensorReshardSpecs:
         }
         dst_metadata = _meta(shape=(8, 6), owner_rank=2, tp_ranks=[2], dp_ranks=[2])
 
-        specs, error = _build_tensor_reshard_specs(
+        specs, error = build_tensor_reshard_specs(
             {2: {"weight": dst_metadata}}, src, my_global_rank=0
         )
 
@@ -1255,7 +1255,7 @@ class TestTensorReshardSpecs:
         }
         dst = {2: {"weight": _meta(shape=(8, 3), owner_rank=2, tp_ranks=[2], dp_ranks=[2])}}
 
-        specs, error = _build_tensor_reshard_specs(dst, src, my_global_rank=0)
+        specs, error = build_tensor_reshard_specs(dst, src, my_global_rank=0)
 
         assert specs is None
         assert error == "weight: GTP shards are unsupported by native resharding"
@@ -1278,7 +1278,7 @@ class TestTensorReshardSpecs:
         }
         dst_metadata = _meta(shape=(8, 8), owner_rank=2, tp_ranks=[2], dp_ranks=[2])
 
-        specs, error = _build_tensor_reshard_specs(
+        specs, error = build_tensor_reshard_specs(
             {2: {"weight": dst_metadata}}, src, my_global_rank=2
         )
 
@@ -1305,7 +1305,7 @@ class TestTensorReshardSpecs:
             3: {"weight": _meta(owner_rank=3, tp_ranks=[3], dp_ranks=[3])},
         }
 
-        specs, error = _build_tensor_reshard_specs(dst, src, my_global_rank=0)
+        specs, error = build_tensor_reshard_specs(dst, src, my_global_rank=0)
 
         assert error is None
         assert [(spec.src_ranks, spec.dst_ranks) for spec in specs] == [((0,), (2,)), ((1,), (3,))]

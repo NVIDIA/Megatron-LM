@@ -15,6 +15,7 @@ replays live in ``context_parallel/runtime/test_te_replay.py`` and
 
 import os
 from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -44,6 +45,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa import (
     _DSAWeightsProjection,
 )
 from megatron.core.transformer.mlp import MLPSubmodules
+from megatron.core.transformer.moe.experts import TEGroupedMLP
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import init_method_normal, is_te_min_version
 from tests.unit_tests.determinism.kernels.harness import (
@@ -55,13 +57,25 @@ from tests.unit_tests.determinism.kernels.harness import (
 from tests.unit_tests.determinism.kernels.softmax_offset import (
     assert_softmax_offset_clipping_replays,
 )
-from tests.unit_tests.test_utilities import Utils, clear_nvte_env_vars
+from tests.unit_tests.grouped_mlp_test_utils import (
+    assert_canonical_fused,
+    canonical_config,
+    canonical_experts,
+    canonical_recipe,
+)
+from tests.unit_tests.test_utilities import (
+    Utils,
+    clear_nvte_env_vars,
+    require_canonical_grouped_glu,
+)
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and HAVE_TE), reason="needs a GPU and Transformer Engine"
 )
 
 if HAVE_TE:
+    import transformer_engine.pytorch as te
+
     from megatron.core.extensions.transformer_engine import (
         TEColumnParallelGroupedLinear,
         TEColumnParallelLinear,
@@ -77,6 +91,22 @@ if HAVE_TE:
 
 HIDDEN, FFN, TOKENS = 2048, 8192, 8192
 _IS_BLACKWELL = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_fused_dense_mlp_lora_replays(grouped):
+    from tests.unit_tests.training.test_peft_backends import make_fused_lora_mlp
+
+    Utils.initialize_model_parallel()
+    try:
+        seeded()
+        model_parallel_cuda_manual_seed(123)
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        module = make_fused_lora_mlp(groups, grouped=grouped)
+        x = torch.randn(256, 1, 64, device="cuda", requires_grad=True)
+        assert_module_replays_bit_exact(module, (x,), contention=True, what="dense MLP LoRA")
+    finally:
+        Utils.destroy_model_parallel()
 
 
 @pytest.mark.parametrize("layout", ["TN", "NN", "NT"])
@@ -351,6 +381,57 @@ class TestTEWrappers:
 
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
+
+    @pytest.mark.internal
+    @pytest.mark.launch_on_gb200
+    @pytest.mark.skipif(not _IS_BLACKWELL, reason="canonical grouped GLU requires Blackwell")
+    @pytest.mark.parametrize("precision", ["bf16", "mxfp8", "nvfp4"])
+    def test_canonical_grouped_mlp_replays(self, monkeypatch, grouped_mlp_fusions, precision):
+        """Canonical dispatch replays without packing weights or silently losing fusion.
+
+        The quantized dGLU uses cuDNN's deterministic probability-gradient reduction.
+        BF16 has no such reduction: its forward is exact and its backward must reject
+        the determinism request explicitly, rather than claim atomic dprob is exact.
+        """
+        require_canonical_grouped_glu(precision)
+
+        monkeypatch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
+        monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "0")
+        seeded()
+        config = replace(canonical_config(precision), moe_ffn_hidden_size=1024)
+        experts = canonical_experts(config, ProcessGroupCollection.use_mpu_process_groups())
+        assert isinstance(experts, TEGroupedMLP)
+        for param in experts.parameters():
+            param.main_grad = torch.zeros_like(param, dtype=torch.float32)
+            param.grad_added_to_main_grad = False
+        recipe = canonical_recipe(precision)
+        splits = torch.tensor([256, 0, 1536], device="cuda", dtype=torch.int64)
+
+        class Block(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.experts = experts
+
+            def forward(self, inputs, probs):
+                with te.autocast(enabled=recipe is not None, recipe=recipe):
+                    output, _ = self.experts(inputs, splits, probs)
+                assert_canonical_fused(self.experts, precision)
+                return output
+
+        module = Block()
+        inputs = torch.randn(1792, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        probs = torch.rand(1792, device="cuda", requires_grad=True)
+        assert_module_replays_bit_exact(
+            module,
+            (inputs, probs),
+            replays=3,
+            backward=precision != "bf16",
+            contention=True,
+            what=f"canonical cuDNN grouped MLP[{precision}]",
+        )
+        if precision == "bf16":
+            with pytest.raises(RuntimeError, match="BF16 fused grouped MLP.*nondeterministic"):
+                module(inputs, probs).sum().backward()
 
     def test_mark_grouped_tensor_is_numerically_transparent(self):
         """The paged-stash marker must not change activation values or gradients."""
@@ -857,6 +938,42 @@ class TestTEWrappers:
             module, (x,), replays=3, contention=True, what=f"TEFusedMLP[hash={hash_threshold}]"
         )
 
+    @pytest.mark.skipif(TEFusedMLP is None, reason="TE operation-based MLP is unavailable")
+    @pytest.mark.parametrize(
+        "activation_func", [torch.nn.functional.silu, torch.nn.functional.gelu]
+    )
+    def test_te_fused_mlp_with_te_activation_op_replays(self, activation_func):
+        """TEFusedMLP built with the spec's TE activation op (use_te_activation_func)."""
+        seeded()
+        module = TEFusedMLP.as_mlp_submodule(
+            submodules=MLPSubmodules(
+                linear_fc1=TELayerNormColumnParallelLinear,
+                linear_fc2=TERowParallelLinear,
+                activation_func=te_ext.TEActivationOp,
+            ),
+            config=_config(
+                normalization="RMSNorm",
+                gradient_accumulation_fusion=False,
+                activation_func=activation_func,
+                gated_linear_unit=True,
+                add_bias_linear=False,
+                bias_activation_fusion=False,
+                use_te_activation_func=True,
+            ),
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(required_pgs=["tp"]),
+            is_mtp_layer=False,
+        ).cuda()
+        x = torch.randn(
+            TOKENS // 2, 2, HIDDEN, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        assert_module_replays_bit_exact(
+            module,
+            (x,),
+            replays=3,
+            contention=True,
+            what=f"TEFusedMLP[te_activation={activation_func.__name__}]",
+        )
+
     def test_te_grouped_linear_replays_on_uneven_splits(self):
         seeded()
         module = TEGroupedLinear(
@@ -1130,7 +1247,14 @@ class TestTEWrappers:
 
         cp_group = parallel_state.get_context_parallel_group()
         assert cp_group.size() == 1
-        runtime_cp1 = PackedSeqParams(qkv_format="sbhd", cp_group=cp_group, local_cp_size=1)
+        runtime_cp1 = PackedSeqParams(
+            qkv_format="sbhd",
+            cp_group=cp_group,
+            local_cp_size=1,
+            cp_partition_mode="contiguous",
+            cp_layout_views=None,
+        )
+        runtime_cp1._gdp_packed_plan = object()
         assert module.cp_group is None
         reference = None
 

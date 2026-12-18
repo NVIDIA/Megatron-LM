@@ -20,6 +20,6 @@
 from megatron.bridge.models.exaone.exaone45.exaone45_bridge import Exaone45Bridge
 from megatron.bridge.models.exaone.exaone45.exaone45_builder import Exaone45ModelBuilder
 from megatron.bridge.models.exaone.exaone45.exaone45_config import Exaone45ModelConfig
-from megatron.bridge.models.exaone.exaone45.modeling_exaone45.model import Exaone45Model
+from megatron.bridge.models.exaone.exaone45.modeling.model import Exaone45Model
 
 __all__ = ["Exaone45Bridge", "Exaone45Model", "Exaone45ModelBuilder", "Exaone45ModelConfig"]
