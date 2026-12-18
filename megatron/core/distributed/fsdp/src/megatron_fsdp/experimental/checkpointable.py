@@ -24,8 +24,9 @@ The protocol lets a regular tensor say so itself, through four attributes:
 - ``local_offsets``: where each chunk starts in this tensor.
 - ``local_sizes``: each chunk's shape.
 
-A shard here is one chunk, the whole local tensor, or no chunks when it is empty. DCP then saves
-and loads the tensor in place.
+A shard here is always one chunk, the whole local tensor, even when it is empty. DCP records a
+tensor only through its chunks, so a tensor that is empty on every rank would otherwise be missing
+from the checkpoint and fail to load. DCP then saves and loads the tensor in place.
 
 A parameter's coordinates never change, so the parameter group sets them once when it creates
 the sharded parameter. Elementwise optimizer state is laid out like its parameter and takes the
@@ -62,19 +63,19 @@ def set_checkpoint_coordinates(
 ) -> None:
     """Place ``tensor`` at dim-0 row ``row_offset`` of a logical tensor of ``global_shape``.
 
-    An empty shard is described with no chunks, so it writes and reads nothing.
+    An empty shard is still one chunk, of zero rows, so it writes and reads nothing.
     """
     if tensor.ndim != len(global_shape) or tensor.shape[1:] != tuple(global_shape[1:]):
         raise ValueError(
             f"[Megatron-FSDP] Expected a row shard of a {tuple(global_shape)} tensor, "
             f"got shape {tuple(tensor.shape)}."
         )
+    if row_offset < 0 or row_offset + tensor.size(0) > global_shape[0]:
+        raise ValueError(
+            f"[Megatron-FSDP] Rows [{row_offset}, {row_offset + tensor.size(0)}) are outside "
+            f"the {global_shape[0]} rows of a {tuple(global_shape)} tensor."
+        )
     tensor.global_shape = tuple(global_shape)
-    if tensor.numel() == 0:
-        tensor.global_offsets = ()
-        tensor.local_offsets = ()
-        tensor.local_sizes = ()
-        return
     tensor.global_offsets = ((row_offset, *(0,) * (len(global_shape) - 1)),)
     tensor.local_offsets = ((0,) * tensor.ndim,)
     tensor.local_sizes = (tuple(tensor.shape),)
@@ -133,15 +134,19 @@ def split_checkpointable_tensor(
     if sum(split_sizes) != shape[0]:
         raise ValueError(f"Split sizes {split_sizes} do not cover the {shape[0]} rows of {shape}.")
 
-    shard_start = tensor.global_offsets[0][0] if tensor.global_offsets else 0
+    shard_start = tensor.global_offsets[0][0]
     shard_end = shard_start + tensor.size(0)
     sections = []
     section_start = 0
     for size in split_sizes:
+        section_end = section_start + size
         start = max(shard_start, section_start)
-        stop = max(start, min(shard_end, section_start + size))
+        stop = max(start, min(shard_end, section_end))
         view = tensor[start - shard_start : stop - shard_start]
-        set_checkpoint_coordinates(view, (size, *shape[1:]), start - section_start)
+        # A shard past this section leaves an empty view; keep its offset inside the section.
+        set_checkpoint_coordinates(
+            view, (size, *shape[1:]), min(start, section_end) - section_start
+        )
         sections.append(view)
-        section_start += size
+        section_start = section_end
     return sections
