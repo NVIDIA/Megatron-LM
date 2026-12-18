@@ -68,19 +68,19 @@ megatron/inference/ @NVIDIA/core-adlr @NVIDIA/core-nemo @NVIDIA/inference-interf
 
 megatron/core/parallel_state.py @NVIDIA/core-adlr @NVIDIA/core-nemo
 
-megatron/core/post_training/ @NVIDIA/post-training
-
-megatron/post_training/ @NVIDIA/post-training
-
 megatron/core/transformer/cuda_graphs.py @NVIDIA/core-adlr @NVIDIA/core-nemo @NVIDIA/cuda-graphs
 
 megatron/training/ @NVIDIA/training
+
+megatron/bridge/ @NVIDIA/bridge
+
+# Post-training (ModelOpt quantization, distillation, pruning, speculative decoding).
+# Keep after megatron/core/, megatron/training/ and megatron/bridge/ (last matching rule wins).
+megatron/post_training/ @NVIDIA/post-training
+megatron/core/post_training/ @NVIDIA/post-training
 megatron/training/distillation/ @NVIDIA/post-training
 megatron/training/models/distillation.py @NVIDIA/post-training
 megatron/training/models/transforms.py @NVIDIA/post-training
-
-megatron/bridge/ @NVIDIA/bridge
-# Quantization (ModelOpt export, HF FP8 / MXFP4 checkpoints). Must follow megatron/bridge/ (last matching rule wins).
 megatron/bridge/conversion/_modelopt_kv.py @NVIDIA/post-training
 megatron/bridge/conversion/modelopt_utils.py @NVIDIA/post-training
 megatron/bridge/conversion/quant_mapping.py @NVIDIA/post-training
