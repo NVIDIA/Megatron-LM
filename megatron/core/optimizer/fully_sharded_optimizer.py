@@ -40,16 +40,17 @@ def count_replication(parameter: torch.nn.Parameter) -> int:
     summed over the grad-stats group has to divide by this. The layout comes from the
     buffer that owns the finalized gradient.
     """
-    buffer = get_containing_parameter_group(parameter).pre_optimizer_main_grad
+    parameter_group = get_containing_parameter_group(parameter)
+    if not parameter_group.has_finalized_gradients():
+        raise RuntimeError(
+            "MFSDP v2 gradient is not finalized when gradient statistics are taken; "
+            "its outer reduction must run first."
+        )
+    buffer = parameter_group.pre_optimizer_main_grad
     replication = 1
     for axis, placement in enumerate(buffer.placements):
         if placement.is_replicate():
             replication *= buffer.mesh.size(axis)
-        elif placement.is_partial():
-            raise RuntimeError(
-                "MFSDP v2 gradient is still Partial when gradient statistics are taken; "
-                "the reduction must be finalized first."
-            )
     return replication
 
 

@@ -557,9 +557,9 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         grads = []
         for parameter in self.parameters():
             if parameter.grad is not None:
-                buffer = get_containing_parameter_group(parameter).pre_optimizer_main_grad
-                assert not any(
-                    placement.is_partial() for placement in buffer.placements
+                parameter_group = get_containing_parameter_group(parameter)
+                assert (
+                    parameter_group.has_finalized_gradients()
                 ), "MFSDP v2 gradient scaling requires finalized gradients."
                 grads.append(parameter.grad.to_local())
         if grads:
