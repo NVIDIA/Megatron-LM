@@ -454,9 +454,8 @@ class LoggerConfig:
     wandb_run_id: str | None = None
     """The wandb run id, which is what a relaunch resumes. Falls back to WANDB_RUN_ID,
     then the experiment name with any character wandb rejects in a run id replaced by '-'.
-    Set it explicitly
-    when two runs would otherwise derive the same id, or to resume a run whose
-    experiment name has since changed."""
+    Set it explicitly when two runs would otherwise derive the same id, or to resume a
+    run whose experiment name has since changed."""
 
     wandb_resume: Literal["allow", "must", "never", "auto"] | None = None
     """W&B resume policy. Falls back to WANDB_RESUME, then allow."""
