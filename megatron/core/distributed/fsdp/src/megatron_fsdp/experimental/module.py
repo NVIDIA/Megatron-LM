@@ -505,34 +505,26 @@ class FsdpModule:
             # this module's reductions. Both run on the same stream, so allocating later
             # would make the next backward wait for this reduce-scatter and lose overlap.
             # https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/distributed/fsdp/src/docs/runtime_schedule.md#fused-weight-gradients
-            # Recorded traces include POST_ACCUMULATE_GRAD slots; use the next module's
-            # post-accumulate as the lookahead target. Registration order only contains
-            # static PRE_BACKWARD slots.
-            next_event = None
-            if recorded_replay:
-                for candidate in order.successors():
-                    if candidate.kind is ExecutionEvent.Kind.POST_ACCUMULATE_GRAD:
-                        if candidate.module is not self:
-                            next_event = candidate
-                            break
-            else:
-                for candidate in order.successors():
-                    if candidate.kind is ExecutionEvent.Kind.PRE_BACKWARD:
-                        next_event = candidate
-                        break
-            if next_event is not None:
-                next_module = cast(FsdpModule, next_event.module)
-                next_prefetch_non_fused = (
-                    recorded_replay
-                    and next_module._schedule_policy.prefetch_non_fused_partial_grads
-                )
-                for group in next_module._parameter_groups:
-                    if not group.requires_grad:
-                        continue
-                    if group.fuse_wgrad_accumulation or (
-                        next_prefetch_non_fused and group.requires_inner_reduction
-                    ):
-                        next_module._ensure_partial_gradient(group)
+            # Keep using backward order here: the next module's own pre-backward would
+            # allocate these inputs after this module queues its reductions.
+            for next_event in order.successors():
+                phase = _weight_prefetch_phase(next_event.kind)
+                if phase is None:
+                    continue
+                if phase is Phase.BACKWARD:
+                    next_module = cast(FsdpModule, next_event.module)
+                    next_prefetch_non_fused = (
+                        recorded_replay
+                        and next_module._schedule_policy.prefetch_non_fused_partial_grads
+                    )
+                    for group in next_module._parameter_groups:
+                        if not group.requires_grad:
+                            continue
+                        if group.fuse_wgrad_accumulation or (
+                            next_prefetch_non_fused and group.requires_inner_reduction
+                        ):
+                            next_module._ensure_partial_gradient(group)
+                break
             order.advance()
 
     def post_backward(self) -> None:
