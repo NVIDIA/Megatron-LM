@@ -133,6 +133,17 @@ class InferenceMode:
         return cls._use_bounded_mxfp8_rows
 
     @classmethod
+    @contextlib.contextmanager
+    def bounded_mxfp8_rows(cls, enabled: bool):
+        """Select bounded rows for the forwards in the `with` block, then restore the setting."""
+        previous = cls._use_bounded_mxfp8_rows
+        cls._use_bounded_mxfp8_rows = enabled
+        try:
+            yield
+        finally:
+            cls._use_bounded_mxfp8_rows = previous
+
+    @classmethod
     def unset_active(cls) -> None:
         """Mark the inference engine as inactive. Idempotent."""
         cls._is_active = False
@@ -202,6 +213,50 @@ class DeferredFullGC:
         cls._replaced_threshold = None
         # Reference cycles that outlived the young generations have waited for this collection.
         return gc.collect()
+
+
+def mtp_cuda_graph_key(prefix: str, *dims) -> tuple:
+    """Return the CUDA graph key of an MTP forward.
+
+    A captured graph fixes whether its FlashInfer MoE kernels process only the bounded rows, so
+    the key ends with the setting in effect (InferenceMode). Draft forwards always run with
+    DynamicInferenceContext.mtp_draft_moe_rows_bounded; the commit pass keeps the bound of the
+    base forward it commits.
+
+    Args:
+        prefix (str): "mtp" for the cache-free draft graphs, "mtp_kv" for the KV-aware ones,
+            "mtp_commit" for the commit pass.
+        *dims: The padded request count, then, for a draft, the MTP depth (None for a repeated
+            MTP layer).
+    """
+    return (prefix, *dims, InferenceMode.use_bounded_mxfp8_rows())
+
+
+def get_moe_dp_replica_count(tp_size: int, tp_ep_size: int) -> int:
+    """Return how many data-parallel replicas share the inference MoE token collectives.
+
+    The inference MoE dispatchers gather and scatter tokens over the expert tensor-and-model
+    parallel (tp_ep) group of expert_tensor_parallel_size * expert_model_parallel_size ranks.
+    The ranks of one attention TP group serve the same requests, in lockstep. TP is the
+    innermost dimension of both the attention and the expert rank layouts, so a tp_ep group
+    whose size divides TP lies inside one attention TP group (one replica), and one whose size
+    TP divides is made of tp_ep_size / tp_size whole TP groups. Otherwise a tp_ep group can hold
+    parts of two TP groups, and the count is at least two.
+
+    With more than one replica the tp_ep ranks serve different requests: an idle rank must
+    issue every MoE collective its peers issue, and a decode-only step gathers the decode
+    tokens of up to this many replicas.
+
+    Args:
+        tp_size (int): Tensor-parallel size of the attention layers.
+        tp_ep_size (int): Size of the tp_ep group.
+
+    Returns:
+        int: The number of replicas, at least 1.
+    """
+    if tp_size % tp_ep_size == 0:
+        return 1
+    return max(2, (tp_ep_size + tp_size - 1) // tp_size)
 
 
 def device_memory_summary() -> str:
