@@ -165,6 +165,25 @@ class NemotronOmniBridge(_SuperVLMappingBase):
     def _hf_language_config(hf_config):
         return getattr(hf_config, "text_config", None) or getattr(hf_config, "llm_config", None)
 
+    @staticmethod
+    def _native_video_patch_size(config) -> int | None:
+        """Use native Omni video metadata only when the legacy flag is absent."""
+        if getattr(config, "model_type", None) != "nemotron_h_omni":
+            return None
+        vision = getattr(config, "vision_config", None)
+        if hasattr(vision, "separate_video_embedder") or (
+            isinstance(vision, dict) and "separate_video_embedder" in vision
+        ):
+            return None
+        return getattr(config, "video_temporal_patch_size", None)
+
+    @classmethod
+    def _hf_requires_video_embedder(cls, config) -> bool:
+        size = cls._native_video_patch_size(config)
+        if size is not None:
+            return size > 1
+        return super()._hf_requires_video_embedder(config)
+
     def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
         """Convert a Hugging Face Omni config to builder config kwargs.
 
@@ -176,6 +195,13 @@ class NemotronOmniBridge(_SuperVLMappingBase):
         media_config = copy.copy(hf_config)
         media_config.sound_config = None
         config_kwargs = super().hf_config_to_model_config_kwargs(media_config)
+
+        size = self._native_video_patch_size(hf_config)
+        if size is not None and size > 1:
+            # Native RADIO has a trained video projection. Never initialize it from image weights.
+            config_kwargs["separate_video_embedder"] = True
+            config_kwargs["temporal_patch_dim"] = size
+            config_kwargs["temporal_ckpt_compat"] = False
 
         if getattr(hf_config, "image_token_id", None) is not None:
             config_kwargs["image_token_index"] = hf_config.image_token_id

@@ -205,6 +205,31 @@ def test_omni_loads_release_metadata_without_checkpoint_code(tmp_path):
     assert AutoBridge.from_hf_config(native).get_model_config().sound_config == config.sound_config
 
 
+@pytest.mark.parametrize("legacy_flag", [None, False, True])
+def test_native_omni_video_projection(tmp_path, legacy_flag):
+    from transformers import AutoConfig
+
+    data = _release_config()
+    if legacy_flag is None:
+        del data["vision_config"]["separate_video_embedder"]
+    else:
+        data["vision_config"]["separate_video_embedder"] = legacy_flag
+    (tmp_path / "config.json").write_text(json.dumps(data))
+    native = load_omni_config(tmp_path)
+    native.save_pretrained(tmp_path)
+    config = AutoConfig.from_pretrained(tmp_path, trust_remote_code=False)
+    assert config.model_type == "nemotron_h_omni"
+    assert getattr(config.vision_config, "separate_video_embedder", None) is legacy_flag
+
+    bridge = AutoBridge.from_hf_config(config)
+    model_config = bridge.get_model_config()
+    expected_video = legacy_flag is not False
+    assert model_config.separate_video_embedder is expected_video
+    assert model_config.temporal_patch_dim == (2 if expected_video else 1)
+    assert model_config.temporal_ckpt_compat is (legacy_flag is True)
+    assert bridge._model_bridge._hf_requires_video_embedder(config) is expected_video
+
+
 def test_native_omni_defaults_do_not_turn_dense_v2_into_moe(tmp_path):
     data = _release_config("NemotronH_Nano_VL_V2")
     del data["llm_config"]["n_routed_experts"]
@@ -387,6 +412,31 @@ class TestNemotronOmniWeightRoundTrip:
         assert type(bridge._model_bridge) is NemotronOmniBridge
         assert model_config.has_sound is True
         _assert_exported_exactly(exported, expected)
+
+    def test_native_video_projection_import_and_export(self, tmp_path_dist_ckpt):
+        Utils.initialize_model_parallel(1, 1)
+        model_parallel_cuda_manual_seed(123)
+        key = "vision_model.radio_model.model.patch_generator.video_embedder.weight"
+        with TempNamedDir(tmp_path_dist_ckpt / "native_video") as hf_path:
+            _, expected = _write_toy_checkpoint(hf_path, release_dtypes=True)
+            if torch.distributed.get_rank() == 0:
+                native = load_omni_config(hf_path)
+                del native.vision_config.separate_video_embedder
+                native.save_pretrained(hf_path)
+            torch.distributed.barrier()
+            bridge = AutoBridge.from_hf_pretrained(hf_path, trust_remote_code=False)
+            models = bridge.get_model(
+                bridge.get_model_config(), wrap_with_ddp=False, mixed_precision_wrapper=None
+            )
+            weight = models[0].vision_model.video_embedder.weight
+            assert torch.equal(weight.detach().cpu(), expected[key])
+            # A fallback to the original checkpoint would silently lose this update.
+            with torch.no_grad():
+                weight.neg_()
+            exported = dict(bridge.export_hf_weights(models, cpu=True, show_progress=False))
+            torch.distributed.barrier()
+
+        assert torch.equal(exported[key], -expected[key])
 
     @pytest.mark.parametrize(
         ("label", "bridge_class"),
