@@ -41,9 +41,26 @@ def _checked_loss(
 ) -> LossResult:
     """Apply the run's rerun checks to the selected algorithm's loss."""
     loss, num_tokens, report = loss_func(loss_mask, output_tensor, model=model)
+    validate_local_loss(
+        loss,
+        check_for_nan_in_loss=checks.check_for_nan_in_loss,
+        check_for_spiky_loss=checks.check_for_spiky_loss,
+        spiky_loss_factor=checks.spiky_loss_factor,
+    )
+    return loss, num_tokens, report
+
+
+def validate_local_loss(
+    loss: torch.Tensor,
+    *,
+    check_for_nan_in_loss: bool,
+    check_for_spiky_loss: bool,
+    spiky_loss_factor: float,
+) -> None:
+    """Validate a local loss before DP reduction, including custom normalization schemes."""
     # Check individual rank losses are not NaN prior to DP all-reduce.
     rerun_state_machine = get_rerun_state_machine()
-    if checks.check_for_nan_in_loss:
+    if check_for_nan_in_loss:
         rerun_state_machine.validate_result(
             result=loss,
             rejection_func=torch.isnan,
@@ -59,20 +76,18 @@ def _checked_loss(
             fatal=True,
         )
     # Check for spiky loss
-    if checks.check_for_spiky_loss:
+    if check_for_spiky_loss:
         rerun_state_machine.validate_result(
             result=loss,
             rejection_func=partial(
                 rerun_state_machine.is_unexpectedly_large,
-                threshold=checks.spiky_loss_factor,
+                threshold=spiky_loss_factor,
                 context="loss",
             ),
             message="Spiky loss",
             tolerance=0.0,  # forward pass calculations are deterministic
             fatal=False,
         )
-
-    return loss, num_tokens, report
 
 
 def build_loss_func(cfg: "PretrainConfigContainer") -> LossFunction:
