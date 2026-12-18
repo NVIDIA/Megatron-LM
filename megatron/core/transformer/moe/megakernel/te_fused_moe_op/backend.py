@@ -19,7 +19,10 @@ from megatron.core.ops.moe.route_adapter import routing_map_to_indices
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
+from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.moe.megakernel.backend import MegakernelBackend
+from megatron.core.transformer.moe.moe_layer_mixins import TEMoECudaGraphPartialCaptureSignal
+from megatron.core.typed_torch import apply_module
 from megatron.core.utils import is_te_min_version
 
 if TYPE_CHECKING:
@@ -190,6 +193,50 @@ class TEFusedMoEOp(MegakernelBackend):
         mega_op = ops.Sequential(dispatch, fc1, activation, fc2, combine)
         mega_op.register_forward_pre_hook(experts._make_fused_impl_pre_forward_hook())
         return mega_op
+
+    def forward_moe(
+        self, layer, hidden_states, padding_mask, input_ids, packed_seq_params, replay_topk_idx
+    ):
+        """Partial TE graphs stop at fixed-shape routes before any EP work."""
+        if (
+            self.config.cuda_graph_impl == "transformer_engine"
+            and CudaGraphModule.moe_router in self.config.cuda_graph_modules
+            and layer.training
+        ):
+            from megatron.core.transformer.cuda_graphs import is_graph_capturing
+
+            if is_graph_capturing():
+                try:
+                    probs, routing_map = layer.route(
+                        hidden_states,
+                        padding_mask,
+                        input_ids,
+                        packed_seq_params=packed_seq_params,
+                        replay_topk_idx=replay_topk_idx,
+                    )
+                except TEMoECudaGraphPartialCaptureSignal as signal:
+                    return signal.get_early_return_outputs(hidden_states, None)
+                return list(
+                    self.prepare_inputs(
+                        hidden_states,
+                        probs,
+                        routing_map,
+                        padding_mask,
+                        compact_routes=getattr(layer.router, "returns_compact_routes", False),
+                    )
+                )
+        return super().forward_moe(
+            layer, hidden_states, padding_mask, input_ids, packed_seq_params, replay_topk_idx
+        )
+
+    def _forward_routed(self, layer, hidden_states, probs, routing_map, padding_mask):
+        return apply_module(self)(
+            hidden_states,
+            probs,
+            routing_map,
+            padding_mask,
+            compact_routes=getattr(layer.router, "returns_compact_routes", False),
+        )
 
     def _routing_inputs(self, probs, routing_map, padding_mask, *, compact_routes=False):
         """A dense integer mask and compact IDs can be identical in shape and dtype."""

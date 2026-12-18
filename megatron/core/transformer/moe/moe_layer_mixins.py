@@ -150,7 +150,6 @@ class TEMoECudaGraphPartialCaptureSignal(Exception):
         - routed experts path outputs
           - hidden states, probs, and routing map for capturing router
           - hidden states and probs for capturing router and preprocess
-          - hidden states, compact probs, and expert indices for TE backend preprocessing
         - intermediate attributes of the token dispatcher (if capturing the preprocess step)
         - shared expert path output (if exists)
         """
@@ -158,9 +157,6 @@ class TEMoECudaGraphPartialCaptureSignal(Exception):
             # Capturing the router step returns three intermediate tensors:
             # hidden states, routing probabilities, and routing map.
             outputs = [hidden_states, self.kwargs['probs'], self.kwargs['routing_map']]
-        elif self.return_step == "te_preprocess":
-            # TE consumes fixed-width compact routes directly, without dispatcher attributes.
-            outputs = [self.kwargs[name] for name in ("hidden_states", "probs", "routing_map")]
         elif self.return_step == "preprocess":
             # Capturing the preprocess step returns two intermediate tensors:
             # hidden states and routing probabilities.
