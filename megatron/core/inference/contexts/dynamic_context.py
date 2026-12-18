@@ -1074,6 +1074,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             and model_config.inference_moe_token_dispatcher_type == 'nccl'
         )
 
+        self._megamoe = model_config.inference_megamoe
+
         # Are MoE layers using the NVLS dispatcher? It gathers over the tp_ep group,
         # so it is active when that group has more than one rank (EP > 1, or EP == 1
         # with ETP > 1). Optimized MoE layers also need the flag at a single rank, so
@@ -1105,7 +1107,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         # We only allow non-decode cuda graphs for the nvls dispatcher
         force_disable_non_decode_cuda_graphs = (
-            self._nccl_ep_dispatcher or self._training_ep_dispatcher
+            self._nccl_ep_dispatcher or self._training_ep_dispatcher or self._megamoe
         )
 
         self.use_cuda_graphs_for_non_decode_steps = (
@@ -3153,7 +3155,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             self.cuda_graph_batch_dimensions_list,
             strict=self.is_hybrid_model,
             ep_group=self.expert_model_parallel_group,
-            match_ep_token_counts=self._nccl_ep_dispatcher or self._training_ep_dispatcher,
+            match_ep_token_counts=(
+                self._nccl_ep_dispatcher or self._training_ep_dispatcher or self._megamoe
+            ),
             ep_zmq_communicator=self._ep_zmq_communicator,
             num_speculative_tokens=self.num_speculative_tokens,
         )
