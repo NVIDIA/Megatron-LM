@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="500" viewBox="0 0 1200 500">
+<rect width="1200" height="500" fill="#ffffff"/>
+<g font-family="DejaVu Sans, Arial, sans-serif" fill="#183044">
+<text x="600.0" y="36" font-size="20" font-weight="700" text-anchor="middle">NT4 Ultra 256-GPU Throughput Curve (MXFP8 + AdamW, EP64 EGTP4 GTP64)</text>
+<text x="600.0" y="58" font-size="13" fill="#526878" text-anchor="middle">55 layers, 512 experts, seq 8192, GBS=256, MBS=1, steady-state steps 5-40 (median over steps 16-40)</text>
+<rect x="90" y="95" width="1070" height="335" fill="#fafcfe" stroke="#cfd9e0" stroke-width="1.2"/>
+<line x1="90" y1="430.0" x2="1160" y2="430.0" stroke="#e6ecf0" stroke-width="1"/>
+<text x="80" y="434.0" font-size="12" fill="#526878" text-anchor="end">1030.1</text>
+<line x1="90" y1="363.0" x2="1160" y2="363.0" stroke="#e6ecf0" stroke-width="1"/>
+<text x="80" y="367.0" font-size="12" fill="#526878" text-anchor="end">1054.8</text>
+<line x1="90" y1="296.0" x2="1160" y2="296.0" stroke="#e6ecf0" stroke-width="1"/>
+<text x="80" y="300.0" font-size="12" fill="#526878" text-anchor="end">1079.5</text>
+<line x1="90" y1="229.0" x2="1160" y2="229.0" stroke="#e6ecf0" stroke-width="1"/>
+<text x="80" y="233.0" font-size="12" fill="#526878" text-anchor="end">1104.3</text>
+<line x1="90" y1="162.0" x2="1160" y2="162.0" stroke="#e6ecf0" stroke-width="1"/>
+<text x="80" y="166.0" font-size="12" fill="#526878" text-anchor="end">1129.0</text>
+<line x1="90" y1="95.0" x2="1160" y2="95.0" stroke="#e6ecf0" stroke-width="1"/>
+<text x="80" y="99.0" font-size="12" fill="#526878" text-anchor="end">1153.7</text>
+<line x1="90.0" y1="95" x2="90.0" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="90.0" y="452" font-size="12" fill="#526878" text-anchor="middle">5</text>
+<line x1="212.3" y1="95" x2="212.3" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="212.3" y="452" font-size="12" fill="#526878" text-anchor="middle">9</text>
+<line x1="334.6" y1="95" x2="334.6" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="334.6" y="452" font-size="12" fill="#526878" text-anchor="middle">13</text>
+<line x1="456.9" y1="95" x2="456.9" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="456.9" y="452" font-size="12" fill="#526878" text-anchor="middle">17</text>
+<line x1="579.1" y1="95" x2="579.1" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="579.1" y="452" font-size="12" fill="#526878" text-anchor="middle">21</text>
+<line x1="701.4" y1="95" x2="701.4" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="701.4" y="452" font-size="12" fill="#526878" text-anchor="middle">25</text>
+<line x1="823.7" y1="95" x2="823.7" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="823.7" y="452" font-size="12" fill="#526878" text-anchor="middle">29</text>
+<line x1="946.0" y1="95" x2="946.0" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="946.0" y="452" font-size="12" fill="#526878" text-anchor="middle">33</text>
+<line x1="1068.3" y1="95" x2="1068.3" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="1068.3" y="452" font-size="12" fill="#526878" text-anchor="middle">37</text>
+<text x="625.0" y="484" font-size="14" font-weight="700" text-anchor="middle">Training Iteration</text>
+<text x="24" y="262.5" font-size="14" font-weight="700" text-anchor="middle" transform="rotate(-90 24 262.5)">Throughput (TFLOP/s/GPU)</text>
+<path d="M90.0 197.7 L120.6 207.4 L151.1 130.4 L181.7 129.9 L212.3 127.4 L242.9 139.1 L273.4 155.6 L304.0 154.5 L334.6 183.6 L365.1 160.0 L395.7 142.9 L426.3 167.3 L456.9 163.5 L487.4 164.6 L518.0 189.5 L548.6 180.6 L579.1 175.7 L609.7 172.2 L640.3 170.5 L670.9 170.0 L701.4 169.2 L732.0 173.0 L762.6 174.6 L793.1 184.1 L823.7 168.1 L854.3 166.2 L884.9 176.5 L915.4 167.3 L946.0 171.4 L976.6 174.1 L1007.1 172.7 L1037.7 173.0 L1068.3 165.4 L1098.9 170.0 L1129.4 172.2 L1160.0 174.3" fill="none" stroke="#c0392b" stroke-width="2.6"/>
+<path d="M90.0 183.8 L120.6 161.6 L151.1 132.6 L181.7 134.2 L212.3 132.6 L242.9 135.3 L273.4 155.6 L304.0 150.2 L334.6 161.3 L365.1 172.7 L395.7 151.3 L426.3 205.3 L456.9 184.1 L487.4 165.7 L518.0 160.2 L548.6 159.7 L579.1 164.3 L609.7 286.6 L640.3 176.2 L670.9 175.2 L701.4 169.7 L732.0 173.3 L762.6 178.1 L793.1 178.1 L823.7 174.3 L854.3 182.8 L884.9 171.6 L915.4 171.9 L946.0 171.6 L976.6 174.6 L1007.1 180.3 L1037.7 176.5 L1068.3 170.3 L1098.9 172.7 L1129.4 172.2 L1160.0 166.5" fill="none" stroke="#d68910" stroke-width="2.6" stroke-dasharray="6 4"/>
+<path d="M90.0 397.6 L120.6 377.2 L151.1 343.1 L181.7 329.2 L212.3 306.2 L242.9 291.3 L273.4 269.3 L304.0 275.5 L334.6 315.4 L365.1 306.2 L395.7 278.0 L426.3 302.4 L456.9 286.6 L487.4 283.7 L518.0 285.0 L548.6 295.9 L579.1 283.9 L609.7 284.5 L640.3 280.7 L670.9 287.2 L701.4 282.6 L732.0 286.9 L762.6 287.5 L793.1 291.5 L823.7 286.1 L854.3 285.6 L884.9 298.3 L915.4 295.0 L946.0 296.1 L976.6 291.8 L1007.1 286.4 L1037.7 284.5 L1068.3 289.9 L1098.9 280.9 L1129.4 278.5 L1160.0 284.2" fill="none" stroke="#16734d" stroke-width="2.6"/>
+<line x1="106" y1="79" x2="132" y2="79" stroke="#c0392b" stroke-width="3"/>
+<text x="140" y="83" font-size="12" font-weight="700" fill="#183044">row_shard (separate) (med 1125.2 TF/s)</text>
+<line x1="437.6" y1="79" x2="463.6" y2="79" stroke="#d68910" stroke-width="3" stroke-dasharray="6 4"/>
+<text x="471.6" y="83" font-size="12" font-weight="700" fill="#183044">whole_matrix (separate) (med 1124.8 TF/s)</text>
+<line x1="790.8" y1="79" x2="816.8" y2="79" stroke="#16734d" stroke-width="3"/>
+<text x="824.8" y="83" font-size="12" font-weight="700" fill="#183044">whole_matrix + single_weight (med 1083.1 TF/s)</text>
+</g></svg>

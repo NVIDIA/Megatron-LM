@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="500" viewBox="0 0 1200 500">
+<rect width="1200" height="500" fill="#ffffff"/>
+<g font-family="DejaVu Sans, Arial, sans-serif" fill="#183044">
+<text x="600.0" y="36" font-size="20" font-weight="700" text-anchor="middle">NT4 Ultra 16-GPU Deterministic Mode LM Loss (Early Steps 1-16 Zoom)</text>
+<text x="600.0" y="58" font-size="13" fill="#526878" text-anchor="middle">--deterministic-mode (mock data), steps 1-4 bit-exact (0.000000 diff); steps 1-11 max rel diff &lt;= 0.028% across all 3 arms</text>
+<rect x="90" y="95" width="1070" height="335" fill="#fafcfe" stroke="#cfd9e0" stroke-width="1.2"/>
+<line x1="90" y1="430.0" x2="1160" y2="430.0" stroke="#e6ecf0" stroke-width="1"/>
+<text x="80" y="434.0" font-size="12" fill="#526878" text-anchor="end">5.82</text>
+<line x1="90" y1="363.0" x2="1160" y2="363.0" stroke="#e6ecf0" stroke-width="1"/>
+<text x="80" y="367.0" font-size="12" fill="#526878" text-anchor="end">7.41</text>
+<line x1="90" y1="296.0" x2="1160" y2="296.0" stroke="#e6ecf0" stroke-width="1"/>
+<text x="80" y="300.0" font-size="12" fill="#526878" text-anchor="end">9.00</text>
+<line x1="90" y1="229.0" x2="1160" y2="229.0" stroke="#e6ecf0" stroke-width="1"/>
+<text x="80" y="233.0" font-size="12" fill="#526878" text-anchor="end">10.59</text>
+<line x1="90" y1="162.0" x2="1160" y2="162.0" stroke="#e6ecf0" stroke-width="1"/>
+<text x="80" y="166.0" font-size="12" fill="#526878" text-anchor="end">12.18</text>
+<line x1="90" y1="95.0" x2="1160" y2="95.0" stroke="#e6ecf0" stroke-width="1"/>
+<text x="80" y="99.0" font-size="12" fill="#526878" text-anchor="end">13.77</text>
+<line x1="90.0" y1="95" x2="90.0" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="90.0" y="452" font-size="12" fill="#526878" text-anchor="middle">1</text>
+<line x1="161.3" y1="95" x2="161.3" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="161.3" y="452" font-size="12" fill="#526878" text-anchor="middle">2</text>
+<line x1="232.7" y1="95" x2="232.7" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="232.7" y="452" font-size="12" fill="#526878" text-anchor="middle">3</text>
+<line x1="304.0" y1="95" x2="304.0" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="304.0" y="452" font-size="12" fill="#526878" text-anchor="middle">4</text>
+<line x1="375.3" y1="95" x2="375.3" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="375.3" y="452" font-size="12" fill="#526878" text-anchor="middle">5</text>
+<line x1="446.7" y1="95" x2="446.7" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="446.7" y="452" font-size="12" fill="#526878" text-anchor="middle">6</text>
+<line x1="518.0" y1="95" x2="518.0" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="518.0" y="452" font-size="12" fill="#526878" text-anchor="middle">7</text>
+<line x1="589.3" y1="95" x2="589.3" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="589.3" y="452" font-size="12" fill="#526878" text-anchor="middle">8</text>
+<line x1="660.7" y1="95" x2="660.7" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="660.7" y="452" font-size="12" fill="#526878" text-anchor="middle">9</text>
+<line x1="732.0" y1="95" x2="732.0" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="732.0" y="452" font-size="12" fill="#526878" text-anchor="middle">10</text>
+<line x1="803.3" y1="95" x2="803.3" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="803.3" y="452" font-size="12" fill="#526878" text-anchor="middle">11</text>
+<line x1="874.7" y1="95" x2="874.7" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="874.7" y="452" font-size="12" fill="#526878" text-anchor="middle">12</text>
+<line x1="946.0" y1="95" x2="946.0" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="946.0" y="452" font-size="12" fill="#526878" text-anchor="middle">13</text>
+<line x1="1017.3" y1="95" x2="1017.3" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="1017.3" y="452" font-size="12" fill="#526878" text-anchor="middle">14</text>
+<line x1="1088.7" y1="95" x2="1088.7" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="1088.7" y="452" font-size="12" fill="#526878" text-anchor="middle">15</text>
+<line x1="1160.0" y1="95" x2="1160.0" y2="430" stroke="#e6ecf0" stroke-width="1"/>
+<text x="1160.0" y="452" font-size="12" fill="#526878" text-anchor="middle">16</text>
+<text x="625.0" y="484" font-size="14" font-weight="700" text-anchor="middle">Training Iteration</text>
+<text x="24" y="262.5" font-size="14" font-weight="700" text-anchor="middle" transform="rotate(-90 24 262.5)">LM Loss</text>
+<path d="M90.0 127.6 L161.3 127.4 L232.7 244.5 L304.0 347.9 L375.3 297.2 L446.7 317.7 L518.0 203.9 L589.3 328.1 L660.7 273.4 L732.0 325.4 L803.3 321.3 L874.7 343.4 L946.0 352.0 L1017.3 225.3 L1088.7 369.8 L1160.0 395.4" fill="none" stroke="#c0392b" stroke-width="2.6"/>
+<path d="M90.0 127.6 L161.3 127.4 L232.7 244.5 L304.0 347.9 L375.3 297.2 L446.7 317.7 L518.0 203.9 L589.3 328.1 L660.7 273.4 L732.0 325.4 L803.3 321.4 L874.7 337.8 L946.0 351.7 L1017.3 225.0 L1088.7 370.2 L1160.0 397.6" fill="none" stroke="#d68910" stroke-width="2.6" stroke-dasharray="6 4"/>
+<path d="M90.0 127.6 L161.3 127.4 L232.7 244.5 L304.0 347.9 L375.3 297.2 L446.7 317.7 L518.0 203.9 L589.3 328.1 L660.7 273.4 L732.0 325.3 L803.3 321.3 L874.7 345.6 L946.0 352.6 L1017.3 226.7 L1088.7 369.0 L1160.0 393.7" fill="none" stroke="#16734d" stroke-width="2.6"/>
+<line x1="106" y1="79" x2="132" y2="79" stroke="#c0392b" stroke-width="3"/>
+<text x="140" y="83" font-size="12" font-weight="700" fill="#183044">row_shard (separate) (step4 7.7674)</text>
+<line x1="416.0" y1="79" x2="442.0" y2="79" stroke="#d68910" stroke-width="3" stroke-dasharray="6 4"/>
+<text x="450.0" y="83" font-size="12" font-weight="700" fill="#183044">whole_matrix (separate) (step4 7.7674)</text>
+<line x1="747.6" y1="79" x2="773.6" y2="79" stroke="#16734d" stroke-width="3"/>
+<text x="781.6" y="83" font-size="12" font-weight="700" fill="#183044">whole_matrix + single_weight (step4 7.7674)</text>
+</g></svg>

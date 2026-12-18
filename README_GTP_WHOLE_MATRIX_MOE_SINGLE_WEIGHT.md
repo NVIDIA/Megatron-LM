@@ -15,6 +15,24 @@ This branch builds `moe_single_grouped_weight` on top of **`whole_matrix` storag
 - **AdamW + Canonical Checkpointing:** Single `[K, M, N]` parameter plugs directly into `ParamAndGradBuffer` / `DistributedOptimizer` (AdamW), while `ShardedTensorFactory` maps owned slices and optimizer states to canonical per-expert `experts.linear_fc{1,2}.weight{e}` checkpoint keys.
 - **Core files changed (7 files):** `megatron/core/tensor_parallel/{gtp_whole_matrix.py,generalized_tensor_parallelism.py,layers.py}`, `megatron/core/extensions/transformer_engine.py`, `megatron/core/transformer/moe/experts.py`, `megatron/core/transformer/transformer_config.py`, and `tests/unit_tests/generalized_tensor_parallel/test_gtp_whole_matrix_single_grouped.py`.
 
+<a id="figure-1"></a>
+
+![Figure 1: Forward and backward all-gather comparison (row_shard vs whole_matrix)](docs/assets/gtp_whole_matrix_moe_single_weight/wm_vs_row_single_ag.svg)
+
+**Figure 1. Forward / backward All-Gather (`row_shard` vs `whole_matrix` with `moe_single_grouped_weight`).** Under `whole_matrix`, `[G, K, M, N] == [E, M, N]` lands directly in the consumer `GroupedTensor` (`data` + E8M0 `scale_inv`) with zero shuffle.
+
+<a id="figure-2"></a>
+
+![Figure 2: Backward wgrad reduce-scatter comparison (row_shard vs whole_matrix)](docs/assets/gtp_whole_matrix_moe_single_weight/wm_vs_row_single_rs.svg)
+
+**Figure 2. Backward wgrad Reduce-Scatter (`row_shard` vs `whole_matrix`).** Contiguous `[E, M, N]` wgrad is already destination-rank-major (`[G, K, M, N]`) and feeds directly into `reduce_scatter_tensor` or `reduce_scatter_with_fp32_accumulation`.
+
+<a id="figure-3"></a>
+
+![Figure 3: Three-way architectural comparison](docs/assets/gtp_whole_matrix_moe_single_weight/wm_single_vs_discrete_pipeline.svg)
+
+**Figure 3. Three-way architectural comparison (`row_shard + single` vs discrete `whole_matrix` vs `whole_matrix + single`).** Eliminates both `row_shard`'s cross-expert transpose/copy and discrete `whole_matrix`'s per-expert packing/stacking and `_foreach_copy_` overhead.
+
 ---
 
 ## 2. Progress & Validation Results
@@ -25,6 +43,12 @@ This branch builds `moe_single_grouped_weight` on top of **`whole_matrix` storag
   - **MXFP8** (standard RS & FP32-accum RS): **`0.00%` at step 0**, **`≤ 0.13%` max rel diff** across 3 steps.
 - **16-GPU Deterministic-Mode LM Loss (NT4-Ultra proxy, 55L, 32E, MXFP8 + AdamW, `--deterministic-mode`):**
   - **Bit-exact (`+0.000000`)** across `row_shard`, discrete `whole_matrix`, and `whole_matrix_single` on steps 1–4 (`lm_loss`, `grad_norm`, `params_norm`, `num_zeros`), and **`≤ 0.028%`** through step 11 (prior to `--mock-data` collapse past step 17).
+
+<a id="figure-4"></a>
+
+![Figure 4: 16-GPU deterministic-mode LM loss parity (steps 1-16)](docs/assets/gtp_whole_matrix_moe_single_weight/nt4_16g_det_lm_loss_early.svg)
+
+**Figure 4. 16-GPU deterministic-mode LM loss parity (steps 1–16, NT4-Ultra proxy, MXFP8 + AdamW).** Steps 1–4 are bit-exact (`+0.000000`) across all three arms; steps 1–11 stay within `≤ 0.028%`.
 
 ### 2.2 Performance & Memory on NT4-Ultra Proxy (GB300, MXFP8 + AdamW + FP32-Accum RS)
 
@@ -39,9 +63,31 @@ Model: 55-layer NT4-Ultra hybrid (`hidden=10240`, `moe_ffn=10240`, `latent=3072`
 | 256 GPUs | `whole_matrix` | 1,998.4 | 1,124.8 | 64.8 | **142.92** | 152.19 | −0.04% |
 | 256 GPUs | **`whole_matrix_single`** | 2,075.4 | 1,083.1 | **63.8** (−18.2%) | 142.96 (**−1.83**) | 150.62 (−1.57 vs WM) | −3.74% (see below) |
 
-**Nsight Systems Root-Cause Breakdown at 256 GPUs (Step 17, `whole_matrix_single` vs discrete `whole_matrix`):**
-- **`whole_matrix + single_weight` storage/collectives save `−55.9 ms` (`−2.7%`) and `−1.57 to −1.83 GiB` memory:** exposed NCCL AG **`−14.1 ms`** (`−25.6 ms` total), packing/foreach copies **`−11.8 ms`**, elementwise/other compute **`−53.8 ms`**, GPU idle/launch gaps **`−39.2 ms`** (`−3,300` fewer kernel launches/step), AdamW **`−1.3 ms`**.
-- **Sole primary regression (`+97.4 ms` / `+45%`):** With `NVTE_USE_CUTLASS_GROUPED_GEMM=0`, `--moe-use-grouped-tensor` dispatches 132 cuBLASLt `nvjet_sm103_qqtst_*_ptrGroup` persistent `grid=152` MXFP8 grouped GEMMs (`312.0 ms`) instead of 1,056 discrete per-expert `nvjet_sm103_qqtst_*_bz` kernels across 4 streams (`214.5 ms`), plus a minor `+11.0 ms` exposed EP overlap shift from stream-7 sequential execution.
+<a id="figure-5"></a>
+
+![Figure 5: NT4-Ultra 16-GPU throughput curve](docs/assets/gtp_whole_matrix_moe_single_weight/nt4_16g_throughput_curve.svg)
+
+**Figure 5. NT4-Ultra 16-GPU throughput curve (EP4 / EGTP4 / GTP16, 32 experts).** `whole_matrix_single` is simultaneously the fastest arm (`1,137.1 TFLOP/s/GPU`, `+0.74%` vs `row_shard`, `+0.98%` vs `whole_matrix`) and lowest peak reserved memory (`−1.34 GiB`).
+
+<a id="figure-6"></a>
+
+![Figure 6: NT4-Ultra 256-GPU throughput curve](docs/assets/gtp_whole_matrix_moe_single_weight/nt4_256g_throughput_curve.svg)
+
+**Figure 6. NT4-Ultra 256-GPU throughput curve (EP64 / EGTP4 / GTP64, 512 experts).** Memory (`−1.83 GiB` alloc vs `row_shard`, `−1.57 GiB` resv vs `whole_matrix`) and optimizer (`63.8 ms`, `−18.2%`) wins hold; step time is `+77 ms` slower due to cuBLASLt's SM103 `ptrGroup` GEMM kernel (broken down in Figures 7–8).
+
+<a id="figure-7"></a>
+
+![Figure 7: 256-GPU Step-17 head-to-head breakdown and net delta waterfall](docs/assets/gtp_whole_matrix_moe_single_weight/nt4_256g_wm_vs_wm_single_breakdown.svg)
+
+**Figure 7. 256-GPU Step-17 head-to-head breakdown & net delta waterfall (`discrete whole_matrix` vs `whole_matrix_single`).**
+- **Zero regression from `whole_matrix + single_weight` storage/collectives:** saves **`−55.9 ms` (`−2.7%`)** across exposed NCCL AG (`−14.1 ms`), packing/foreach copies (`−11.8 ms`), elementwise/other compute (`−53.8 ms`), GPU idle/launch gaps (`−39.2 ms`, `−3,300` fewer kernel launches/step), and AdamW (`−1.3 ms`).
+- **Sole primary regression (`+97.4 ms` / `+45%`):** With `NVTE_USE_CUTLASS_GROUPED_GEMM=0`, `--moe-use-grouped-tensor` dispatches 132 cuBLASLt `nvjet_sm103_qqtst_*_ptrGroup` persistent `grid=152` MXFP8 grouped GEMMs (`312.0 ms`) vs 1,056 discrete per-expert `nvjet_sm103_qqtst_*_bz` kernels across 4 streams (`214.5 ms`), plus a minor `+11.0 ms` exposed EP overlap shift.
+
+<a id="figure-8"></a>
+
+![Figure 8: 256-GPU Step-17 Nsight kernel timeline and MoE layer zoom](docs/assets/gtp_whole_matrix_moe_single_weight/nt4_256g_wm_vs_wm_single_timeline.svg)
+
+**Figure 8. 256-GPU Step-17 Nsight kernel timeline with 7.5 ms MoE-layer zoom.** Panel C shows one MoE layer forward where cuBLASLt `ptrGroup` takes `2.50 ms` (`fc1`) + `~2.40 ms` (`fc2`) vs `1.44 ms` + `1.50 ms` for 8× discrete `_bz` GEMMs.
 
 ---
 
