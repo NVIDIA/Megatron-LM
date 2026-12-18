@@ -866,7 +866,11 @@ class TestWideResidualLayerIntegration:
             add_layer_offset=False,
             pg_collection=_process_groups(),
         )
-        base = torch.randn(2, 3, config.hidden_size, requires_grad=True)
+        # A local generator: the global RNG state depends on the tests that ran before this one
+        # in the process, and some inputs put an element of 12 * base + 4 near zero, where the
+        # default allclose tolerance (atol=1e-8) is below the rounding error.
+        generator = torch.Generator().manual_seed(0)
+        base = torch.randn(2, 3, config.hidden_size, generator=generator).requires_grad_()
         residual_stream = expand_wide_residual_stream(base, 3)
 
         output, context = layer(residual_stream, attention_mask=None)
