@@ -89,7 +89,7 @@ def safe_load_config_with_retry(
     """
     # Apply remote-config compatibility patches when loading, not while the HF
     # wrapper modules are still being initialized by conversion registration.
-    import megatron.bridge.conversion.transformers_compat  # noqa: F401
+    from megatron.bridge.conversion.transformers_compat import ensure_remote_model_compat
 
     last_exception = None
 
@@ -110,9 +110,12 @@ def safe_load_config_with_retry(
             lock_file.parent.mkdir(parents=True, exist_ok=True)
 
             with filelock.FileLock(str(lock_file) + ".lock", timeout=60):
-                return AutoConfig.from_pretrained(
+                config = AutoConfig.from_pretrained(
                     path, trust_remote_code=trust_remote_code, **kwargs
                 )
+                if trust_remote_code:
+                    ensure_remote_model_compat(config)
+                return config
 
         except Exception as e:
             last_exception = e

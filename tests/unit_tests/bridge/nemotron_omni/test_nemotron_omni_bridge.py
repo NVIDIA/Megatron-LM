@@ -162,6 +162,61 @@ def _model_config(**overrides) -> NemotronOmniModelConfig:
     return model_config
 
 
+@pytest.mark.parametrize(
+    "model_type, trust_remote_code, needs_alias",
+    [
+        ("NemotronH_Nano_Omni_Reasoning_V3", True, True),
+        ("NemotronH_Nano_Omni_Reasoning_V3", False, False),
+        ("llama", True, False),
+    ],
+)
+def test_omni_remote_kernel_decorator(tmp_path, model_type, trust_remote_code, needs_alias):
+    config = SimpleNamespace(model_type=model_type)
+    integrations = SimpleNamespace(use_kernel_forward_from_hub=Mock())
+    with (
+        patch("transformers.AutoConfig.from_pretrained", return_value=config),
+        patch("transformers.integrations", integrations),
+    ):
+        model = PreTrainedCausalLM.from_pretrained(tmp_path, trust_remote_code=trust_remote_code)
+        assert model.config is config
+        if needs_alias:
+            assert integrations.use_kernel_func_from_hub is integrations.use_kernel_forward_from_hub
+        else:
+            assert not hasattr(integrations, "use_kernel_func_from_hub")
+
+
+@pytest.mark.parametrize("supply_config", [False, True])
+def test_omni_model_before_config(tmp_path, supply_config):
+    integrations = SimpleNamespace(use_kernel_forward_from_hub=Mock())
+    config = SimpleNamespace(model_type="NemotronH_Nano_Omni_Reasoning_V3")
+    kwargs = {"config": config} if supply_config else {}
+
+    def load_model(path, **model_kwargs):
+        assert integrations.use_kernel_func_from_hub is integrations.use_kernel_forward_from_hub
+        assert model_kwargs == {"trust_remote_code": True, **kwargs}
+        return Mock()
+
+    model = PreTrainedCausalLM.from_pretrained(tmp_path, trust_remote_code=True, **kwargs)
+    with (
+        patch("transformers.integrations", integrations),
+        patch("transformers.AutoModelForCausalLM.from_pretrained", side_effect=load_model),
+    ):
+        assert model.model is not None
+
+
+def test_omni_preserves_existing_kernel_decorator(tmp_path):
+    config = SimpleNamespace(model_type="NemotronH_Nano_Omni_Reasoning_V3")
+    original = Mock()
+    integrations = SimpleNamespace(use_kernel_func_from_hub=original)
+    with (
+        patch("transformers.AutoConfig.from_pretrained", return_value=config),
+        patch("transformers.integrations", integrations),
+    ):
+        model = PreTrainedCausalLM.from_pretrained(tmp_path, trust_remote_code=True)
+        assert model.config is config
+        assert integrations.use_kernel_func_from_hub is original
+
+
 def test_public_nemotron_omni_architectures_are_registered():
     hf_config = _mock_omni_hf_config()
 
@@ -734,6 +789,27 @@ def test_export_preserves_optional_reasoning_parser(tmp_path, has_parser):
     assert (target / parser_name).exists() is has_parser
     if has_parser:
         assert (target / parser_name).read_bytes() == parser_source
+
+
+def test_nano_omni_export_updates_deprecated_kernel_import(tmp_path):
+    (tmp_path / "modeling.py").write_text("# Model entrypoint\n")
+    language_path = tmp_path / "modeling_nemotron_h.py"
+    source = (
+        "from transformers.integrations import (\n"
+        "    use_kernel_forward_from_hub,\n"
+        "    use_kernel_func_from_hub,\n"
+        ")\n"
+    )
+    language_path.write_text(source)
+    NemotronSuperOmniBridge().postprocess_hf_export_artifacts(tmp_path)
+    assert language_path.read_text() == source
+
+    bridge = NemotronOmniBridge()
+    bridge.postprocess_hf_export_artifacts(tmp_path)
+    bridge.postprocess_hf_export_artifacts(tmp_path)
+    updated = language_path.read_text()
+    assert updated.count("use_kernel_forward_from_hub as use_kernel_func_from_hub") == 1
+    assert "\n    use_kernel_func_from_hub," not in updated
 
 
 def test_nemotron_omni_export_exposes_transitive_dynamic_modules(tmp_path):

@@ -101,6 +101,18 @@ class NemotronOmniBridge(_SuperVLMappingBase):
                 modeling_source.rstrip() + self._HF_DYNAMIC_MODULE_IMPORTS + "\n"
             )
 
+        # A standalone HF reload cannot rely on Bridge's process-local compatibility
+        # handling. Update only the deprecated import in the exported Nano module.
+        language_path = path / "modeling_nemotron_h.py"
+        if self.MODEL_TYPE == "NemotronH_Nano_Omni_Reasoning_V3" and language_path.is_file():
+            source = language_path.read_text()
+            updated = source.replace(
+                "\n    use_kernel_func_from_hub,\n",
+                "\n    use_kernel_forward_from_hub as use_kernel_func_from_hub,\n",
+            )
+            if updated != source:
+                language_path.write_text(updated)
+
     # ------------------------------------------------------------------
     # Model config translation
     # ------------------------------------------------------------------

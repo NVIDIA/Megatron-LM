@@ -26,6 +26,24 @@ if not hasattr(_hf_import_utils, "is_torch_fx_available"):
     _hf_import_utils.is_torch_fx_available = lambda: True
 
 
+def ensure_remote_model_compat(config: object | None) -> None:
+    """Restore imports used by trusted checkpoint code before lazy model loading."""
+    # On a model-first load, HF resolves the config and imports the remote module
+    # in one call. Do not pre-load the config or change how HF consumes kwargs.
+    if (
+        config is not None
+        and getattr(config, "model_type", None) != "NemotronH_Nano_Omni_Reasoning_V3"
+    ):
+        return
+
+    from transformers import integrations
+
+    # Transformers 5.25 removed this deprecated alias. Keep it available for lazy
+    # imports until the checkpoint's modeling_nemotron_h.py uses the new name.
+    if not hasattr(integrations, "use_kernel_func_from_hub"):
+        integrations.use_kernel_func_from_hub = integrations.use_kernel_forward_from_hub
+
+
 def rope_theta_from_hf(config) -> float:
     """Extract rope_theta from a HuggingFace config.
 
