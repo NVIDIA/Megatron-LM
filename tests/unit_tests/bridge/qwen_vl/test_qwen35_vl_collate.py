@@ -76,7 +76,7 @@ def test_qwen3_vl_processor_selects_the_qwen_collator():
 def test_collate_handles_text_only_rows(monkeypatch):
     monkeypatch.setattr(qwen_vl_collate, "HAVE_QWEN_VL_UTILS", True)
     monkeypatch.setattr(
-        qwen_vl_collate, "process_vision_info", lambda conv: (None, None), raising=False
+        qwen_vl_collate, "process_vision_info", lambda conv, **kwargs: (None, None), raising=False
     )
     batch = qwen_vl_collate.qwen2_5_collate_fn(EXAMPLES * 2, Qwen3VLProcessor())
     assert {"input_ids", "labels", "loss_mask"} <= set(batch)
@@ -86,12 +86,17 @@ def test_collate_handles_text_only_rows(monkeypatch):
 def test_collate_passes_qwen_pixel_bounds_to_the_processor(monkeypatch):
     monkeypatch.setattr(qwen_vl_collate, "HAVE_QWEN_VL_UTILS", True)
     monkeypatch.setattr(
-        qwen_vl_collate, "process_vision_info", lambda conv: ([object()], None), raising=False
+        qwen_vl_collate,
+        "process_vision_info",
+        lambda conv, **kwargs: ([object()], None),
+        raising=False,
     )
     processor = Qwen3VLProcessor()
     batch = qwen_vl_collate.qwen2_5_collate_fn(EXAMPLES, processor)
     assert processor.processor_kwargs[-1]["min_pixels"] == qwen_vl_collate.QWEN_VL_MIN_PIXELS
     assert processor.processor_kwargs[-1]["max_pixels"] == qwen_vl_collate.QWEN_VL_MAX_PIXELS
+    # Image-only batches get no video arguments.
+    assert not {"video_metadata", "do_sample_frames"} & set(processor.processor_kwargs[-1])
     # The image's 1 x 2 x 2 patch grid reaches the model through visual_inputs.
     assert batch["visual_inputs"].image_grid_thw.reshape(-1, 3).tolist() == [[1, 2, 2]]
     assert "image_grid_thw" not in batch and "pixel_values" not in batch
@@ -100,7 +105,7 @@ def test_collate_passes_qwen_pixel_bounds_to_the_processor(monkeypatch):
 def test_collate_pads_rows_to_the_sequence_length(monkeypatch):
     monkeypatch.setattr(qwen_vl_collate, "HAVE_QWEN_VL_UTILS", True)
     monkeypatch.setattr(
-        qwen_vl_collate, "process_vision_info", lambda conv: (None, None), raising=False
+        qwen_vl_collate, "process_vision_info", lambda conv, **kwargs: (None, None), raising=False
     )
     batch = qwen_vl_collate.qwen2_5_collate_fn(
         EXAMPLES, Qwen3VLProcessor(), sequence_length=8, pad_to_max_length=True
@@ -253,3 +258,56 @@ def test_collate_truncates_text_after_the_last_image_as_before(monkeypatch):
         assert torch.equal(batch[key], full[key][:, :256]), key
     assert (batch["input_ids"] == IMAGE_TOKEN_ID).sum() == MEDIA_TOKENS
     assert batch["visual_inputs"].image_grid_thw.tolist() == [MEDIA_GRID]
+
+
+@pytest.mark.parametrize("enable_in_batch_packing", [False, True])
+def test_collate_keeps_the_frames_and_timestamps_of_a_pre_sampled_video(
+    enable_in_batch_packing, monkeypatch
+):
+    pytest.importorskip("torchvision")
+    from transformers import Qwen3VLVideoProcessor
+
+    # qwen_vl_utils hands over 16 frames it sampled at 2 fps, with their source frame indices.
+    frames = torch.randint(0, 256, (16, 3, 64, 64)).float()
+    source = {"fps": 2.0, "frames_indices": list(range(16)), "total_num_frames": 16}
+
+    def process_vision_info(conversation, return_video_metadata=False, **kwargs):
+        return None, [(frames, source) if return_video_metadata else frames]
+
+    class VideoQwen3VLProcessor(Qwen3VLProcessor):
+        """Stand-in that preprocesses videos with the real Qwen3-VL video processor."""
+
+        video_processor = Qwen3VLVideoProcessor()
+
+        def __call__(
+            self, text=None, images=None, videos=None, padding=True, return_tensors="pt", **kwargs
+        ):
+            video_kwargs = {
+                key: kwargs.pop(key)
+                for key in ("video_metadata", "do_sample_frames")
+                if key in kwargs
+            }
+            self.processor_kwargs.append(kwargs)
+            out = self.video_processor(
+                videos=videos, return_metadata=True, return_tensors="pt", **video_kwargs
+            )
+            # The processor stamps each video's frames from this metadata.
+            self.video_metadata = out.pop("video_metadata")
+            return {"input_ids": torch.tensor([[1, 2, 3]]), **out}
+
+    monkeypatch.setattr(qwen_vl_collate, "HAVE_QWEN_VL_UTILS", True)
+    monkeypatch.setattr(qwen_vl_collate, "process_vision_info", process_vision_info, raising=False)
+    processor = VideoQwen3VLProcessor()
+    batch = qwen_vl_collate.qwen2_5_collate_fn(
+        [_conversation("a video", "video")],
+        processor,
+        sequence_length=8,
+        enable_in_batch_packing=enable_in_batch_packing,
+    )
+    # All 16 frames reach the model: 8 temporal patches of 2 frames.
+    assert batch["visual_inputs"].video_grid_thw[:, 0].tolist() == [8]
+    [metadata] = processor.video_metadata
+    assert metadata.fps == 2.0 and list(metadata.frames_indices) == list(range(16))
+    # The last temporal patch (frames 14 and 15) is stamped 7.25 seconds.
+    assert metadata.timestamps[-2:] == [7.0, 7.5]
+    assert sum(metadata.timestamps[-2:]) / 2 == 7.25

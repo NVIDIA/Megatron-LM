@@ -18,8 +18,9 @@
 
 ``qwen2_5_collate_fn`` keeps Megatron Bridge's name: Bridge registers it for its Qwen2.5-VL and
 Qwen3-VL processors. The direct Hugging Face and mock VLM SFT datasets select it through
-``megatron.bridge.data.collators.registry`` by processor type. Image preprocessing uses
-``qwen_vl_utils.process_vision_info`` (the ``qwen-vl-utils`` package).
+``megatron.bridge.data.collators.registry`` by processor type. Image and video preprocessing uses
+``qwen_vl_utils.process_vision_info`` (the ``qwen-vl-utils`` package, 0.0.14 or later). Videos keep
+the frames it samples: their metadata goes to the processor, which then doesn't sample again.
 """
 
 from collections.abc import Mapping
@@ -127,6 +128,26 @@ def _normalize_qwen_video_paths(example: dict[str, Any]) -> dict[str, Any]:
     return normalized_example
 
 
+def _qwen_vision_inputs(
+    conversation: list[dict[str, Any]],
+) -> tuple[list[Any], list[Any], list[dict[str, Any]]]:
+    """Return a conversation's images, its videos and each video's frame metadata.
+
+    ``qwen_vl_utils`` samples every video's frames itself. Their metadata (source fps and frame
+    indices) lets the processor keep those frames and stamp them with their source times.
+    """
+    images, videos = process_vision_info(conversation, return_video_metadata=True)
+    if images is None:
+        images = []
+    elif not isinstance(images, list):
+        images = [images]
+    if videos is None:
+        videos = []
+    elif not isinstance(videos, list):
+        videos = [videos]
+    return images, [video for video, _ in videos], [metadata for _, metadata in videos]
+
+
 def _prepare_qwen_vl_sequence(
     example: dict[str, Any],
     processor: Any,
@@ -134,6 +155,7 @@ def _prepare_qwen_vl_sequence(
     text: str,
     images: list[Any],
     videos: list[Any],
+    video_metadata: list[dict[str, Any]],
     skipped_tokens: torch.Tensor,
     boundary_config: Any,
     min_pixels: int | None,
@@ -150,6 +172,8 @@ def _prepare_qwen_vl_sequence(
         processor_kwargs["images"] = images
     if videos:
         processor_kwargs["videos"] = videos
+        processor_kwargs["video_metadata"] = video_metadata
+        processor_kwargs["do_sample_frames"] = False
 
     with use_processor_right_padding(processor):
         sample_batch = {
@@ -233,15 +257,7 @@ def prepare_qwen_vl_sequence(
         tokenize=False,
         **resolve_chat_template_kwargs(processor, chat_template_kwargs_from_example(example)),
     )
-    images, videos = process_vision_info(example["conversation"])
-    if images is None:
-        images = []
-    elif not isinstance(images, list):
-        images = [images]
-    if videos is None:
-        videos = []
-    elif not isinstance(videos, list):
-        videos = [videos]
+    images, videos, video_metadata = _qwen_vision_inputs(example["conversation"])
 
     return _prepare_qwen_vl_sequence(
         example,
@@ -249,6 +265,7 @@ def prepare_qwen_vl_sequence(
         text=text,
         images=images,
         videos=videos,
+        video_metadata=video_metadata,
         skipped_tokens=skipped_tokens,
         boundary_config=boundary_config,
         min_pixels=min_pixels,
@@ -363,26 +380,25 @@ def qwen2_5_collate_fn(
     # kwargs for text-only rows.
     per_example_images = []
     per_example_videos = []
+    per_example_video_metadata = []
     has_media = []
 
     for example in examples:
-        imgs, videos = process_vision_info(example["conversation"])
-        if imgs is None:
-            imgs = []
-        elif not isinstance(imgs, list):
-            imgs = [imgs]
-        if videos is None:
-            videos = []
-        elif not isinstance(videos, list):
-            videos = [videos]
+        imgs, videos, video_metadata = _qwen_vision_inputs(example["conversation"])
         per_example_images.append(imgs)
         per_example_videos.append(videos)
+        per_example_video_metadata.append(video_metadata)
         has_media.append(len(imgs) > 0 or len(videos) > 0)
 
     if enable_in_batch_packing:
         prepared_sequences = []
-        for example, text, images, videos in zip(
-            examples, texts, per_example_images, per_example_videos, strict=True
+        for example, text, images, videos, video_metadata in zip(
+            examples,
+            texts,
+            per_example_images,
+            per_example_videos,
+            per_example_video_metadata,
+            strict=True,
         ):
             prepared = _prepare_qwen_vl_sequence(
                 example,
@@ -390,6 +406,7 @@ def qwen2_5_collate_fn(
                 text=text,
                 images=images,
                 videos=videos,
+                video_metadata=video_metadata,
                 skipped_tokens=skipped_tokens,
                 boundary_config=boundary_config,
                 min_pixels=min_pixels,
@@ -425,6 +442,11 @@ def qwen2_5_collate_fn(
                 processor_kwargs["images"] = images_with
             if any(videos_with):
                 processor_kwargs["videos"] = videos_with
+                # One entry per video, in the order the processor flattens the nested videos.
+                processor_kwargs["video_metadata"] = [
+                    metadata for i in idx_with for metadata in per_example_video_metadata[i]
+                ]
+                processor_kwargs["do_sample_frames"] = False
             batch_with = {
                 key: value.contiguous() if isinstance(value, torch.Tensor) else value
                 for key, value in processor(**processor_kwargs).items()
