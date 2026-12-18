@@ -399,8 +399,8 @@ def test_temporal_vision_cp_matches_unsharded_preprocessing(device, vision_cp_gr
             return embeddings, sizes, None
 
     monkeypatch.setattr(llava_model, "RADIOViTModel", TemporalIdentityEncoder)
-    gatherer = mock.Mock(wraps=llava_model.gather_from_context_parallel_ranks_dynamic_res)
-    monkeypatch.setattr(llava_model, "gather_from_context_parallel_ranks_dynamic_res", gatherer)
+    gatherer = mock.Mock(wraps=llava_model.gather_dynamic_res_vision_tensors)
+    monkeypatch.setattr(llava_model, "gather_dynamic_res_vision_tensors", gatherer)
     images = torch.arange(72, dtype=torch.float32, device=device).reshape(1, 6, 12)
     input_ids = torch.tensor([[11, -200, 12, -200, 13]], device=device)
     outputs = []
@@ -434,10 +434,9 @@ def test_temporal_vision_cp_matches_unsharded_preprocessing(device, vision_cp_gr
 
     torch.testing.assert_close(outputs[1], outputs[0], rtol=0, atol=0)
     torch.testing.assert_close(masks[1], masks[0], rtol=0, atol=0)
-    assert gatherer.call_count == 3
-    for call in gatherer.call_args_list:
-        assert call.kwargs["cp_group"] is vision_cp_group
-        assert call.kwargs["num_padded_imgs"] == 0
+    gatherer.assert_called_once()
+    assert gatherer.call_args.kwargs["cp_group"] is vision_cp_group
+    assert gatherer.call_args.kwargs["num_padded_imgs"] == 0
 
 
 @pytest.mark.parametrize("profile_enabled", [False, True])
