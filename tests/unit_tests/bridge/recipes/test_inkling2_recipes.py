@@ -14,6 +14,7 @@ pytest.importorskip("transformers", minversion="5.23")
 
 from megatron.bridge.data.builders.direct_hf_sft import DirectHFSFTDatasetConfig
 from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig
+from megatron.bridge.data.datasets.utils import _chat_preprocess
 from megatron.bridge.models.inkling.inkling2 import Inkling2ModelConfig
 from megatron.bridge.models.inkling.inkling2.inkling2_tokenizer import (
     INKLING2_BOS_TOKEN,
@@ -54,6 +55,18 @@ PORTED_PROCESSOR = "megatron.bridge.models.inkling.inkling2.inkling2_processor.I
 RELEASE_CONFIG = (
     Path(__file__).parents[1] / "inkling" / "fixtures" / "inkling2_small_78cb6c0e_config.json"
 )
+# chat_template of the same release, and the structural tokens it renders.
+RELEASE_CHAT_TEMPLATE = RELEASE_CONFIG.with_name("inkling2_small_78cb6c0e_chat_template.jinja")
+CHAT_MARKERS = [
+    "<|message_system|>",
+    "<|message_user|>",
+    "<|message_model|>",
+    "<|message_tool|>",
+    "<|content_text|>",
+    "<|content_thinking|>",
+    "<|end_message|>",
+    "<|content_model_end_sampling|>",
+]
 
 
 @pytest.fixture(autouse=True)
@@ -138,6 +151,32 @@ def test_recipe_tokenizer_config_builds_the_inkling2_tokenizer(name, tmp_path):
     tokenizer = build_tokenizer(cfg.tokenizer)
     assert type(tokenizer) is Inkling2MegatronTokenizer
     assert tokenizer.eod == vocab[INKLING2_EOS_TOKEN]
+
+
+@pytest.mark.parametrize("name", list(SFT_RECIPES))
+def test_sft_recipe_tokenizer_masks_the_assistant_turn(name, tmp_path):
+    words = ["[UNK]", "hello", "world", INKLING2_EOS_TOKEN, INKLING2_BOS_TOKEN, *CHAT_MARKERS]
+    vocab = {token: index for index, token in enumerate(words)}
+    backend = Tokenizer(models.WordLevel(vocab=vocab, unk_token="[UNK]"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    hf_tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, unk_token="[UNK]", additional_special_tokens=CHAT_MARKERS
+    )
+    hf_tokenizer.chat_template = RELEASE_CHAT_TEMPLATE.read_text()
+    hf_tokenizer.save_pretrained(tmp_path)
+
+    cfg = getattr(inkling2, name)()
+    cfg.tokenizer.tokenizer_model = str(tmp_path)
+    tokenizer = build_tokenizer(cfg.tokenizer)
+    # The template has no {% generation %} block, so the recipes' assistant-only preprocessing
+    # takes the turn boundaries from the tokenizer.
+    conversation = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "world"}]
+    row = _chat_preprocess({"messages": conversation}, tokenizer)
+    supervised = row["input_ids"][row["loss_mask"]].tolist()
+    # The loss covers the assistant turn, from its header through the end-of-sampling token.
+    assert supervised[0] == vocab["<|message_model|>"]
+    assert supervised[-1] == vocab["<|content_model_end_sampling|>"]
+    assert vocab["world"] in supervised and vocab["hello"] not in supervised
 
 
 def test_model_takes_the_tokenizer_vocabulary():
