@@ -259,8 +259,29 @@ def test_te_mega_op_matches_native_moe_with_sequence_parallelism(monkeypatch):
     )
 
 
+@pytest.mark.launch_on_gb200
+def test_te_mega_op_default_glu_layout(monkeypatch):
+    """Compare MXFP8 experts with the default contiguous gate and up blocks."""
+    _check_te_mega_op_matches_native_moe(
+        precision="mxfp8_wire",
+        static_capacity=False,
+        accumulate_main_grad=True,
+        compact_routes=True,
+        monkeypatch=monkeypatch,
+        tp=1,
+        interleave_size=None,
+    )
+
+
 def _check_te_mega_op_matches_native_moe(
-    precision, static_capacity, accumulate_main_grad, compact_routes, monkeypatch, tp
+    precision,
+    static_capacity,
+    accumulate_main_grad,
+    compact_routes,
+    monkeypatch,
+    tp,
+    *,
+    interleave_size=32,
 ):
     """Compare two in-flight microbatches against separately computed native gradients."""
     from tests.unit_tests.test_utilities import Utils
@@ -289,9 +310,10 @@ def _check_te_mega_op_matches_native_moe(
         "expert_tensor_parallel_size": 1,
         "sequence_parallel": tp > 1,
         "gradient_accumulation_fusion": accumulate_main_grad,
-        "moe_mlp_glu_interleave_size": 32,
         "moe_use_grouped_tensor": True,
     }
+    if interleave_size is not None:
+        options["moe_mlp_glu_interleave_size"] = interleave_size
     if precision != "bf16":
         options.update(fp8="e4m3", fp8_recipe="mxfp8")
     if precision in ("mxfp8_params", "mxfp8_params_wire"):
