@@ -607,6 +607,11 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
     # have no Megatron owner; mapped weights and their scale companions use mappings.
     HF_PASSTHROUGH_KEY: ClassVar[Callable[[str], bool] | None] = None
 
+    # Opt in for auto-built export tasks whose resolved hf_param names are also their
+    # destination names (the final packed key for grouped experts). Subclasses may
+    # change output names, so the scheduler matches exact mapping types.
+    HF_SHARD_ORDERED_MAPPINGS: ClassVar[tuple[type[MegatronParamMapping], ...]] = ()
+
     # Leave unset unless HF export must copy nonstandard files in addition to the usual artifacts,
     # for example ``["*reasoning_parser.py"]``.
     ADDITIONAL_FILE_PATTERNS = None
@@ -1969,6 +1974,46 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
             return False
         return not current_pp_stage_only or _get_pp_rank(megatron_model) == 0
 
+    def _order_tasks_by_hf_shard(
+        self,
+        tasks: list[WeightConversionTask],
+        filenames: Mapping[str, str],
+        tied_registry: MegatronMappingRegistry | None,
+    ) -> list[WeightConversionTask]:
+        """Schedule whole conversion tasks from shared checkpoint metadata, without tensor reads."""
+        # Without placement information, release small tensors before packed experts.
+        if not filenames:
+            return sorted(
+                tasks, key=lambda task: bool(getattr(task.mapping, "is_grouped_export", False))
+            )
+
+        def destination(task):
+            mapping = task.mapping
+            grouped = bool(getattr(mapping, "is_grouped_export", False))
+            # Keep unknown destinations stable at the end. Import companions and
+            # rank-local tensors cannot tell us which files an export will write.
+            unknown = (True, "", False, False, ())
+            if type(mapping) not in self.HF_SHARD_ORDERED_MAPPINGS or task.export_hook is not None:
+                return unknown
+            names = (
+                (mapping.hf_param,)
+                if isinstance(mapping.hf_param, str)
+                else tuple(mapping.hf_param.values())
+            )
+            if not names or any(name not in filenames for name in names):
+                return unknown
+            files = {filenames[name] for name in names}
+            if tied_registry is not None:
+                alias = self._get_tied_output_hf_name(task, tied_registry)
+                if alias in filenames:
+                    files.add(filenames[alias])
+            # Complete single-file work first. A task spanning files runs once, at
+            # the end of its earliest file. Group contributors share a sort key,
+            # preserving their order and completing one packed tensor at a time.
+            return (False, min(files), len(files) > 1, grouped, names if grouped else ())
+
+        return sorted(tasks, key=destination)
+
     @torch.no_grad()
     def _stream_weight_events_megatron_to_hf(
         self,
@@ -1989,9 +2034,9 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
         By default all ranks receive the full tensors; pipeline-stage-local mode instead
         yields only tensors owned by the current pipeline stage.
 
-        The export order is determined automatically:
-        - First tries safetensors order (if key_to_filename_map is available)
-        - Falls back to HuggingFace state dict order
+        Caller-supplied tasks, including prepared ModelOpt plans, run in their given order.
+        Automatically built tasks run in global Megatron parameter order unless the model
+        opts into HF shard scheduling. Without a shard map that policy runs grouped experts last.
 
         Args:
             megatron_model (Union[MegatronModel, List[MegatronModel]]): Megatron model instance
@@ -2049,7 +2094,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
         self.hf_pretrained = hf_pretrained
         self.hf_config = hf_pretrained.config if hasattr(hf_pretrained, "config") else hf_pretrained
 
-        # Use provided conversion tasks or build them
+        schedule_by_shard = conversion_tasks is None and bool(self.HF_SHARD_ORDERED_MAPPINGS)
         if conversion_tasks is None:
             conversion_tasks = self.build_conversion_tasks(
                 hf_pretrained, unwrapped_model_list, weight_dtype=weight_dtype
@@ -2061,6 +2106,17 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                 "weight_dtype is not supported with "
                 "caller-supplied conversion_tasks; omit conversion_tasks so the dtype "
                 "policy can be recorded at task-build time."
+            )
+
+        unwrapped_model = unwrapped_model_list[0]
+        model_config = unwrapped_model.config
+        embeddings_are_tied = self._share_embeddings_and_output_weights(unwrapped_model)
+        tied_mapping_registry = self.mapping_registry() if embeddings_are_tied else None
+
+        if schedule_by_shard:
+            source = getattr(getattr(hf_pretrained, "state", None), "source", None)
+            conversion_tasks = self._order_tasks_by_hf_shard(
+                conversion_tasks, getattr(source, "key_to_filename_map", {}), tied_mapping_registry
             )
 
         if current_pp_stage_only:
@@ -2089,11 +2145,6 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
             ]
 
         megatron_to_hf_tasks = conversion_tasks
-        unwrapped_model = unwrapped_model_list[0]
-        model_config = unwrapped_model.config
-        embeddings_are_tied = self._share_embeddings_and_output_weights(unwrapped_model)
-        tied_mapping_registry = self.mapping_registry() if embeddings_are_tied else None
-
         hf_state_dict: Mapping[str, torch.Tensor] = (
             hf_pretrained.state if hasattr(hf_pretrained, "state") else {}
         )

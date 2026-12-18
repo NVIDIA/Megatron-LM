@@ -6,9 +6,11 @@
 """Weight-independent checks for Hybrid schedules and the missing operations."""
 
 import copy
+import json
 import math
+from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 import pytest
 import torch
@@ -16,12 +18,18 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
-from megatron.bridge.conversion.model_bridge import HFWeightTuple, MegatronModelBridge
+from megatron.bridge.conversion.auto_bridge import AutoBridge
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
+from megatron.bridge.conversion.modelopt_utils import ModelOptExportPlan
+from megatron.bridge.conversion.param_mapping import FusedExpertMapping, ReplicatedMapping
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource, StateDict
+from megatron.bridge.models.muse.muse_glimmer.muse_glimmer_bridge import MuseGlimmerQKVGMapping
 from megatron.bridge.models.muse.muse_spark_open import (
     MuseSparkBridge,
     MuseSparkModel,
     MuseSparkModelBuilder,
     MuseSparkModelConfig,
+    MuseSparkTextBridge,
 )
 from megatron.bridge.models.muse.muse_spark_open.modeling.blocks import (
     InputScaledRMSNorm,
@@ -274,47 +282,165 @@ def test_mappings_separate_attention_and_moe_positions(hf_config):
     assert registry.megatron_to_hf_lookup("decoder.layers.2.mlp.router.weight") is None
 
 
-def test_export_stream_runs_grouped_expert_tasks_last_through_the_base_stream():
-    # Only the base stream's task execution is replaced, so the override's call into
-    # MegatronModelBridge.stream_weights_megatron_to_hf runs with the base signature.
-    tasks = [
-        SimpleNamespace(name="experts.0", mapping=SimpleNamespace(is_grouped_export=True)),
-        SimpleNamespace(name="norm.0", mapping=SimpleNamespace()),
-        SimpleNamespace(name="experts.1", mapping=SimpleNamespace(is_grouped_export=True)),
-        SimpleNamespace(name="router.0", mapping=SimpleNamespace(is_grouped_export=False)),
-    ]
-    calls = []
-
-    def task_events(self, megatron_model, hf_pretrained, **kwargs):
-        calls.append((megatron_model, kwargs))
-        for task in kwargs["conversion_tasks"]:
-            yield HFWeightTuple(task.name, torch.zeros(1))
-            yield None
-
-    bridge = MuseSparkBridge()
-    model = object()
-    with patch.object(MegatronModelBridge, "_stream_weight_events_megatron_to_hf", task_events):
-        exported = bridge.stream_weights_megatron_to_hf(
-            model, None, conversion_tasks=tasks, with_megatron_names=True
-        )
-        names = [weight.param_name for weight in exported]
-        assert names == ["norm.0", "router.0", "experts.0", "experts.1"]
-        assert calls[-1][0] == [model]
-        assert calls[-1][1]["with_megatron_names"] is True
-
-        # The export dtype is recorded on the tasks the override builds, not passed on with them.
-        with patch.object(MuseSparkBridge, "build_conversion_tasks", return_value=tasks) as build:
-            stream = bridge.stream_weights_megatron_to_hf(model, None, weight_dtype=torch.bfloat16)
-            assert len(list(stream)) == 4
-        build.assert_called_once_with(None, [model], weight_dtype=torch.bfloat16)
-        assert calls[-1][1]["weight_dtype"] == "source"
-
-        with pytest.raises(ValueError, match="weight_dtype"):
-            next(
-                bridge.stream_weights_megatron_to_hf(
-                    model, None, conversion_tasks=tasks, weight_dtype=torch.bfloat16
+@pytest.mark.parametrize("bridge_type", [MuseSparkBridge, MuseSparkTextBridge])
+def test_export_completes_interleaved_hf_shards(bridge_type, tmp_path):
+    bridge = bridge_type()
+    assert (
+        bridge_type.stream_weights_megatron_to_hf
+        is MegatronModelBridge.stream_weights_megatron_to_hf
+    )
+    model = nn.Module()
+    model.config = SimpleNamespace(num_moe_experts=2)
+    tasks = []
+    filenames = {}
+    for expert in range(2):
+        for shard in ("b", "a"):
+            name = f"{shard}.local_experts.{expert}.weight"
+            key = f"{shard}.packed"
+            mapping = FusedExpertMapping(name, key)
+            # Each input is already a complete local expert in this two-expert fixture.
+            mapping._mapping = ReplicatedMapping(name, key)
+            tasks.append(
+                WeightConversionTask(
+                    name,
+                    name,
+                    mapping,
+                    megatron_module=model,
+                    param_weight=torch.full((32,), float(len(tasks))),
                 )
             )
+            filenames[key] = shard + ".safetensors"
+    for shard in ("a", "b"):
+        key = f"{shard}.norm"
+        tasks.append(
+            WeightConversionTask(
+                key,
+                key,
+                ReplicatedMapping(key, key),
+                megatron_module=model,
+                param_weight=torch.arange(16.0),
+                required_hf_param_names=("import.only",),
+            )
+        )
+        filenames[key] = shard + ".safetensors"
+    # Only the index exists. Reading a source tensor during scheduling would fail.
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": filenames}))
+    state = StateDict(SafeTensorsStateSource(tmp_path))
+    hf = SimpleNamespace(state=state)
+
+    def export(ordered_tasks):
+        return list(
+            bridge.stream_weights_megatron_to_hf(
+                model,
+                hf,
+                conversion_tasks=ordered_tasks,
+                show_progress=False,
+                with_megatron_names=True,
+            )
+        )
+
+    def peak_buffered(outputs):
+        # The writer frees a shard as soon as its last expected key arrives.
+        pending = dict.fromkeys(filenames.values(), 0)
+        seen = set()
+        peak = 0
+        for output in outputs:
+            key = output.param_name
+            assert key not in seen
+            seen.add(key)
+            shard = filenames[key]
+            pending[shard] += output.weight.nbytes
+            peak = max(peak, sum(pending.values()))
+            if all(k in seen for k, file in filenames.items() if file == shard):
+                pending[shard] = 0
+        assert seen == filenames.keys()
+        return peak
+
+    parameter_order = export(tasks)
+    grouped_last = sorted(
+        tasks, key=lambda task: bool(getattr(task.mapping, "is_grouped_export", False))
+    )
+    heuristic = export(grouped_last)
+    with patch.object(bridge, "build_conversion_tasks", return_value=tasks):
+        scheduled = export(None)
+        groups = list(bridge._stream_weight_groups_megatron_to_hf(model, hf, show_progress=False))
+    assert [out.param_name for out in scheduled] == ["a.norm", "a.packed", "b.norm", "b.packed"]
+    assert [out.param_name for out in parameter_order] == [
+        "b.packed",
+        "a.packed",
+        "a.norm",
+        "b.norm",
+    ]
+    assert [len(group) for group in groups] == [1, 0, 1, 1, 0, 1]
+    flat_grouped = [item for group in groups for item in group]
+    reference = {item.param_name: item for item in parameter_order}
+    for item, group_item in zip(scheduled, flat_grouped, strict=True):
+        expected = reference[item.param_name]
+        assert item.megatron_param_names == expected.megatron_param_names
+        assert group_item.param_name == item.param_name
+        torch.testing.assert_close(item.weight, expected.weight)
+        torch.testing.assert_close(group_item.weight, expected.weight)
+    assert [peak_buffered(outputs) for outputs in (parameter_order, heuristic, scheduled)] == [
+        576,
+        384,
+        320,
+    ]
+    # Public grouped ModelOpt consumes a prepared plan in its supplied order.
+    auto = object.__new__(AutoBridge)
+    auto.hf_pretrained = hf
+    plan = ModelOptExportPlan(tasks, {}, frozenset(), {})
+    with patch.object(AutoBridge, "_model_bridge", new_callable=PropertyMock, return_value=bridge):
+        planned = list(
+            auto.export_hf_weight_groups_modelopt(
+                model, export_plan=plan, cpu=True, show_progress=False
+            )
+        )
+    assert [len(group) for group in planned] == [0, 0, 1, 1, 1, 1]
+    for actual, expected in zip(
+        (w for group in planned for w in group), parameter_order, strict=True
+    ):
+        assert actual.param_name == expected.param_name
+        torch.testing.assert_close(actual.weight, expected.weight)
+    # An unindexed, metadata-only source retains Muse's grouped-last fallback.
+    assert bridge._order_tasks_by_hf_shard(tasks, {}, None) == grouped_last
+
+
+def test_shard_scheduler_cross_file_unknown_and_tied_outputs():
+    bridge = MuseSparkBridge()
+
+    def task(name):
+        return WeightConversionTask(name, name, ReplicatedMapping(name, name))
+
+    split = WeightConversionTask(
+        "qkvg", "qkvg", MuseGlimmerQKVGMapping("qkvg", q="q", k="k", v="v", gate="gate")
+    )
+    embed = task("embedding.word_embeddings.weight")
+    registry = Mock()
+    registry.megatron_to_hf_lookup.return_value = ReplicatedMapping("output_layer.weight", "head")
+    # A first-file key and a later alias make the tied embedding another cross-file task.
+    filenames = {
+        "q": "a",
+        "k": "a",
+        "v": "b",
+        "gate": "b",
+        "a": "a",
+        "b": "b",
+        embed.global_param_name: "a",
+        "head": "b",
+    }
+    hooked = replace(task("a"), export_hook=lambda n, w: ())
+    tasks = [task("b"), split, task("unknown"), embed, hooked, task("a")]
+    ordered = bridge._order_tasks_by_hf_shard(tasks, filenames, registry)
+    assert [id(t) for t in ordered] == [id(tasks[i]) for i in (5, 1, 3, 0, 2, 4)]
+    assert ordered[-1] is hooked
+    # Metadata and ordering are the same for a rank with no local parameter owners.
+    remote = [replace(t, param_name="remote", param_weight=None) for t in tasks]
+    assert [
+        t.global_param_name for t in bridge._order_tasks_by_hf_shard(remote, filenames, registry)
+    ] == [t.global_param_name for t in ordered]
+    # An incomplete index must not assign a partially known projection to one file.
+    del filenames["gate"]
+    assert bridge._order_tasks_by_hf_shard([split, task("b")], filenames, None)[1] is split
 
 
 def test_input_scaling_is_inside_normalization():

@@ -25,6 +25,7 @@ from megatron.bridge.conversion.model_bridge import (
 from megatron.bridge.conversion.modelopt_utils import ModelOptExportPlan
 from megatron.bridge.conversion.param_mapping import ReplicatedMapping
 from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource, StateDict
+from megatron.bridge.models.kimi.kimi_k3.kimi_k3_bridge import KimiK3Bridge
 from megatron.bridge.models.nemotron.nemotron_3_5_super_vl.super_vl_bridge import (
     Nemotron35SuperVLBridge,
 )
@@ -269,15 +270,18 @@ def test_suppress_hf_passthrough_restores_context_on_error():
 
 @pytest.mark.parametrize("grouped", [False, True], ids=["flat", "grouped"])
 @pytest.mark.parametrize("suppressed", [False, True], ids=["writer", "nonwriter"])
-def test_declared_source_only_keys_follow_mapped_weights(tmp_path, grouped, suppressed):
-    class TestBridge(MegatronModelBridge):
-        HF_PASSTHROUGH_KEY = staticmethod(lambda name: name.startswith("aux."))
-
+def test_kimi_source_only_keys_follow_mapped_weights(tmp_path, grouped, suppressed):
     tensors, _ = _write_sharded_safetensors(
         tmp_path,
         {
-            "first.safetensors": {"aux.z": torch.tensor([3]), "unselected": torch.tensor([9])},
-            "second.safetensors": {"aux.a": torch.tensor([2]), "mapped": torch.tensor([0.0])},
+            "first.safetensors": {
+                "vision_tower.weight": torch.tensor([3]),
+                "unselected": torch.tensor([9]),
+            },
+            "second.safetensors": {
+                "mm_projector.weight": torch.tensor([2]),
+                "mapped": torch.tensor([0.0]),
+            },
         },
     )
     source = SafeTensorsStateSource(tmp_path)
@@ -294,7 +298,7 @@ def test_declared_source_only_keys_follow_mapped_weights(tmp_path, grouped, supp
         megatron_module=model,
         param_weight=model.weight,
     )
-    bridge = TestBridge()
+    bridge = KimiK3Bridge()
     with (
         patch.object(AutoBridge, "_model_bridge", new_callable=PropertyMock, return_value=bridge),
         patch.object(source, "load_tensors", wraps=source.load_tensors) as reads,
@@ -318,7 +322,7 @@ def test_declared_source_only_keys_follow_mapped_weights(tmp_path, grouped, supp
             assert weights[0].megatron_param_names == ("weight",)
             assert all(w.megatron_param_names == () for w in weights[1:])
 
-    keys = [] if suppressed else ["aux.a", "aux.z"]
+    keys = [] if suppressed else ["mm_projector.weight", "vision_tower.weight"]
     assert [w.param_name for w in weights] == ["mapped", *keys]
     torch.testing.assert_close(weights[0].weight, model.weight)
     for weight in weights[1:]:
