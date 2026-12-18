@@ -16,9 +16,9 @@
 # https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/b690617f90af2419fcaf372dd31dda4a5712ce90/src/megatron/bridge/recipes/beam/h200/beam.py
 # (pretraining) and
 # https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c935cf1354b6b5e953b5fddc2d031e6237374be6/src/megatron/bridge/recipes/beam/h200/beam.py
-# (SFT and PEFT).
+# (PEFT).
 
-"""Beam 1.0 501B-A23B H200 pretraining, SFT and LoRA with MLM config types and training loop.
+"""Beam 1.0 501B-A23B H200 pretraining and LoRA with MLM config types and training loop.
 
 The pretraining recipe follows Bridge's beam_pretrain_128gpu_h200_bf16_config at
 b690617f90af2419fcaf372dd31dda4a5712ce90, adapted to native MLM config ownership. No
@@ -31,27 +31,20 @@ not BF16. Beam keeps its router weights in FP32, and on Megatron-LM main the pre
 optimizer's gradient norm fails on mixed BF16/FP32 gradients (Megatron Core bug, fix in
 #10375). Reducing in FP32 keeps every gradient FP32.
 
-The SFT recipe follows Bridge's beam_sft_128gpu_h200_bf16_config at
-c935cf1354b6b5e953b5fddc2d031e6237374be6, adapted the same way. It fine-tunes every
-parameter on the first 10,000 rows of allenai/tulu-3-sft-mixture at the revision Bridge pins,
-rendered with the tokenizer's chat template, with the loss on the assistant turns. The rows
-are packed offline into 8192-token sequences, each conversation padded to a multiple of 8, and
-training runs 100 steps of eight packed sequences. It uses 16 H200 nodes: TP8 with sequence
-parallelism, PP2, EP64 with the all-to-all dispatcher and full recompute of every layer, with
-FP32 gradients, master weights and Adam moments. Set cfg.checkpoint.pretrained_checkpoint to a
-Megatron checkpoint of Beam to fine-tune it; without one, training starts from random weights.
-
 The LoRA recipes follow Bridge's beam_peft_16gpu_h200_bf16_config and
 beam_peft_32gpu_h200_bf16_config at c935cf1354b6b5e953b5fddc2d031e6237374be6; the base model
 stays frozen. Native LoRA loads it from cfg.checkpoint.pretrained_checkpoint, which must name a
 torch_dist Megatron checkpoint of Beam; the recipes leave it unset, as Bridge's 16-GPU recipe
 does (Bridge's 32-GPU recipe takes a local Hugging Face checkpoint instead).
 
-The 16-GPU recipe keeps the SFT recipe's data, schedule and precision with a learning rate of
-1e-4, and trains rank-8 adapters (alpha 16, no dropout) on the attention projections
-linear_qkv, whose output also carries Beam's attention output gate, and linear_proj. It uses 2
-H200 nodes: TP2 with sequence parallelism, so each conversation is padded to a multiple of 2,
-and EP16 with the all-to-all dispatcher and full recompute of every layer.
+The 16-GPU recipe trains on the first 10,000 rows of allenai/tulu-3-sft-mixture at the revision
+Bridge pins, rendered with the tokenizer's chat template, with the loss on the assistant turns.
+The rows are packed offline into 8192-token sequences, and training runs 100 steps of eight
+packed sequences at a 1e-4 learning rate with FP32 gradients, master weights and Adam moments.
+It trains rank-8 adapters (alpha 16, no dropout) on the attention projections linear_qkv, whose
+output also carries Beam's attention output gate, and linear_proj. It uses 2 H200 nodes: TP2
+with sequence parallelism, so each conversation is padded to a multiple of 2, and EP16 with the
+all-to-all dispatcher and full recompute of every layer.
 
 The 32-GPU recipe is the BF16 control arm of Bridge's NVFP4 expert comparison. It trains rank-128
 adapters (alpha 256, no dropout) on the attention projections, the dense MLPs and the routed
@@ -66,14 +59,13 @@ native LoRA has no Hugging Face adapter export, so this recipe saves Megatron ch
 Constructing a recipe reads only the Hugging Face config of reflection/Beam-1.0-501B-A23B
 at the revision Bridge pins (or its cached copy); no weights are downloaded. Training loads
 that repository's tokenizer; MLM's tokenizer config has no revision field, so it is read from
-the repository's default branch. SFT and LoRA training also read the Tulu 3 rows from the Hugging
-Face Hub (or their cache).
+the repository's default branch. LoRA training also reads the Tulu 3 rows from the Hugging Face
+Hub (or their cache).
 
 Run a recipe with MLM's examples/bridge/recipes/run_recipe.py, launched with
 torch.distributed.run on the GPU count in its name:
 
     --recipe megatron.bridge.models.beam.recipes.h200.beam:beam_pretrain_128gpu_h200_bf16_config
-    --recipe megatron.bridge.models.beam.recipes.h200.beam:beam_sft_128gpu_h200_bf16_config
     --recipe megatron.bridge.models.beam.recipes.h200.beam:beam_peft_16gpu_h200_bf16_config
         checkpoint.pretrained_checkpoint=<torch_dist checkpoint of Beam>
     --recipe megatron.bridge.models.beam.recipes.h200.beam:beam_peft_32gpu_h200_bf16_config
@@ -139,59 +131,6 @@ def beam_pretrain_128gpu_h200_bf16_config() -> PretrainConfigContainer:
     # FP32 keeps every gradient FP32.
     cfg.ddp.grad_reduce_in_fp32 = True
     cfg.data.dataloader.num_workers = 8
-    cfg.tokenizer.tokenizer_model = BEAM_HF_MODEL_ID
-    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
-    return cfg
-
-
-def beam_sft_128gpu_h200_bf16_config() -> PretrainConfigContainer:
-    """Return the Beam BF16 full SFT recipe for 128 H200 GPUs (TP8, PP2, EP64).
-
-    Early, unoptimized recipe: it uses full activation recompute on every layer.
-    """
-    # Optional dataset dependencies are needed only when building an SFT recipe.
-    from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig
-    from megatron.bridge.data.packing.config import PackedSequenceSpecs
-    from megatron.bridge.data.sft_processing import ChatSFTPreprocessingConfig
-    from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
-
-    cfg = _sft_common()
-    cfg.model = AutoBridge.from_hf_pretrained(
-        BEAM_HF_MODEL_ID, revision=BEAM_HF_MODEL_REVISION
-    ).get_model_config()
-    cfg.model.seq_length = 8192
-    transformer = cfg.model.transformer
-    transformer.tensor_model_parallel_size = 8
-    transformer.pipeline_model_parallel_size = 2
-    transformer.expert_model_parallel_size = 64
-    transformer.sequence_parallel = True
-    # Beam's sliding-window and NoPE layers need all-to-all context parallelism when CP > 1.
-    transformer.cp_comm_type = "a2a"
-    transformer.recompute_granularity = "full"
-    transformer.recompute_method = "uniform"
-    transformer.recompute_num_layers = 1
-    cfg.mixed_precision = "bf16_mixed"
-    cfg.train.train_iters = 100
-    cfg.train.global_batch_size = 8
-    cfg.validation.eval_interval = 0
-    cfg.validation.eval_iters = 0
-    cfg.scheduler.lr_warmup_iters = 10
-    cfg.optimizer.adam_beta2 = 0.95
-    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
-    cfg.ddp.average_in_collective = True
-    cfg.checkpoint.load = None
-    cfg.data.dataset = GPTSFTDatasetConfig(
-        seq_length=8192,
-        hf_dataset=HFDatasetSourceConfig(
-            dataset_name="tulu3", split="train[:10000]", load_kwargs={"revision": TULU3_REVISION}
-        ),
-        do_validation=False,
-        do_test=False,
-        preprocessing=ChatSFTPreprocessingConfig(),
-        enable_offline_packing=True,
-        offline_packing_specs=PackedSequenceSpecs(packed_sequence_size=8192, pad_seq_to_mult=8),
-    )
-    cfg.data.dataloader.num_workers = 2
     cfg.tokenizer.tokenizer_model = BEAM_HF_MODEL_ID
     cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
@@ -317,7 +256,6 @@ def beam_peft_32gpu_h200_bf16_config() -> PretrainConfigContainer:
 
 __all__ = [
     "beam_pretrain_128gpu_h200_bf16_config",
-    "beam_sft_128gpu_h200_bf16_config",
     "beam_peft_16gpu_h200_bf16_config",
     "beam_peft_32gpu_h200_bf16_config",
 ]

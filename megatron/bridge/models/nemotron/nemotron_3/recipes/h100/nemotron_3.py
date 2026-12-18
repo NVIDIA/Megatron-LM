@@ -19,7 +19,6 @@
 # (pretraining) and
 # https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c935cf1354b6b5e953b5fddc2d031e6237374be6/src/megatron/bridge/recipes/nemotronh/h100/nemotron_3_nano_4b.py
 # https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c935cf1354b6b5e953b5fddc2d031e6237374be6/src/megatron/bridge/recipes/nemotronh/h100/nemotron_3_nano.py
-# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c935cf1354b6b5e953b5fddc2d031e6237374be6/src/megatron/bridge/recipes/nemotronh/h100/nemotron_3_super.py
 # https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c935cf1354b6b5e953b5fddc2d031e6237374be6/src/megatron/bridge/recipes/nemotronh/h100/nemotron_3_ultra.py
 # (SFT and PEFT).
 
@@ -536,96 +535,6 @@ def nemotron_3_5_lightning_sft_openmathinstruct2_packed_config() -> PretrainConf
     cfg.checkpoint.save_optim = False
     cfg.checkpoint.save_rng = False
     cfg.dist.distributed_timeout_minutes = 120
-    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
-    return cfg
-
-
-def nemotron_3_super_sft_16gpu_h100_bf16_config() -> PretrainConfigContainer:
-    """Return a full SFT config for Nemotron 3 Super (120B-A12B LatentMoE).
-
-    Default parallelism: TP=8, PP=1, EP=16, SP=True.
-
-    Besides the module's launch environment, Bridge also exports
-    NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN=8, NVLINK_DOMAIN_SIZE=8 and USE_MNNVL=0.
-    """
-    cfg = _sft_common()
-    cfg.model = AutoBridge.from_hf_pretrained(_NEMOTRON_3_SUPER_HF_MODEL_ID).get_model_config()
-    cfg.model.seq_length = 2048
-    transformer = cfg.model.transformer
-    transformer.tensor_model_parallel_size = 8
-    transformer.sequence_parallel = True
-    transformer.pipeline_dtype = torch.bfloat16
-    transformer.expert_tensor_parallel_size = 1
-    transformer.expert_model_parallel_size = 16
-    transformer.moe_flex_dispatcher_backend = "hybridep"
-    transformer.moe_shared_expert_overlap = False
-    transformer.use_fused_weighted_squared_relu = True
-    transformer.init_method_std = 0.014
-    transformer.apply_rope_fusion = False
-    transformer.attention_backend = AttnBackend.fused
-    transformer.calculate_per_token_loss = True
-    # Packed SFT masks are incompatible with Mamba CUDA graph capture.
-    transformer.cuda_graph_impl = "none"
-    transformer.cuda_graph_modules = []
-    # The Hugging Face config has one shared MTP block; it runs for two prediction depths.
-    transformer.mtp_num_layers = 2
-    # The preset applies at finalize and owns the DDP gradient-reduction dtype.
-    cfg.mixed_precision = bf16_mixed()
-    cfg.mixed_precision.grad_reduce_in_fp32 = False
-    cfg.train.train_iters = 100
-    cfg.train.global_batch_size = 32
-    cfg.optimizer.adam_beta2 = 0.95
-    cfg.optimizer.weight_decay = 0.1
-    cfg.optimizer.use_precision_aware_optimizer = True
-    cfg.optimizer.main_params_dtype = torch.float16
-    cfg.optimizer.exp_avg_dtype = torch.bfloat16
-    cfg.optimizer.exp_avg_sq_dtype = torch.bfloat16
-    # Bridge's default Super tokenizer: the shared Nemotron 3 tokenizer of the Nano repository.
-    cfg.tokenizer.tokenizer_model = _NEMOTRON_3_NANO_HF_MODEL_ID
-    cfg.rng.seed = 1234
-    cfg.rng.te_rng_tracker = True
-    cfg.logger.log_interval = 10
-    cfg.checkpoint.save_interval = 200
-    cfg.checkpoint.async_save = True
-    # Asynchronous saves need the persistent checkpoint worker.
-    cfg.checkpoint.use_persistent_ckpt_worker = True
-    cfg.checkpoint.ckpt_assume_constant_structure = True
-    cfg.checkpoint.dist_ckpt_strictness = "log_all"
-    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
-    return cfg
-
-
-def nemotron_3_super_sft_16gpu_h100_bf16_32k_config() -> PretrainConfigContainer:
-    """Return the 32K full-SFT config for Nemotron 3 Super on 16 H100 GPUs.
-
-    Long-context SFT uses a PP8/CP2 layout: TP=1, PP=8, CP=2, EP=2. As in Bridge, the
-    32K sequence length applies to the model, while SQuAD is packed into the base
-    recipe's 2048-token rows.
-
-    Besides the module's launch environment, Bridge also exports
-    CUDA_DEVICE_MAX_CONNECTIONS=1, NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN=8,
-    NVLINK_DOMAIN_SIZE=8 and USE_MNNVL=0.
-    """
-    cfg = nemotron_3_super_sft_16gpu_h100_bf16_config()
-    cfg.model.seq_length = 32768
-    transformer = cfg.model.transformer
-    transformer.tensor_model_parallel_size = 1
-    transformer.sequence_parallel = False
-    transformer.pipeline_model_parallel_size = 8
-    # The last stage also owns the output projection and loss: it keeps four decoder
-    # layers, and each earlier stage takes 12.
-    transformer.num_layers_in_last_pipeline_stage = 4
-    transformer.context_parallel_size = 2
-    transformer.cp_comm_type = "a2a"
-    transformer.expert_model_parallel_size = 2
-    # CP SFT needs per-token loss accounting: a CP rank can receive no supervised labels.
-    transformer.cross_entropy_loss_fusion = False
-    cfg.train.global_batch_size = 2
-    cfg.comm_overlap = CommOverlapConfig(tp_comm_overlap=False, batch_p2p_comm=False)
-    cfg.ddp.average_in_collective = False
-    # The first step compiles and autotunes Triton kernels stage by stage through the
-    # eight-stage pipeline, so stage 0 can wait past the 10-minute default timeout.
-    cfg.dist.distributed_timeout_minutes = 30
     cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 

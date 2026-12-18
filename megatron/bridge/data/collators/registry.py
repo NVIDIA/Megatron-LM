@@ -51,12 +51,6 @@ _MODEL_COLLATE_SPECS: dict[str, _ModelCollateSpec] = {
     "MuseSparkProcessor": _ModelCollateSpec(
         "megatron.bridge.models.muse.muse_glimmer.muse_glimmer_collate", "muse_glimmer_collate_fn"
     ),
-    # Nemotron-3 Nano Omni checkpoints ship this processor as remote code.
-    "NemotronH_Nano_Omni_Reasoning_V3Processor": _ModelCollateSpec(
-        "megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_collate",
-        "nemotron_omni_vlm_collate_fn",
-        always_use_model_collate=True,
-    ),
     # Qwen3.5-VL checkpoints ship the Qwen3-VL processor.
     "Qwen3VLProcessor": _ModelCollateSpec(
         "megatron.bridge.models.qwen.qwen35.qwen35_vl_collate", "qwen2_5_collate_fn"

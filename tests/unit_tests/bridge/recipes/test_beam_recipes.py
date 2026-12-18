@@ -39,8 +39,7 @@ GB200 = (gb200_beam, "beam_pretrain_64gpu_gb200_bf16_config", 64)
 H200 = (h200_beam, "beam_pretrain_128gpu_h200_bf16_config", 128)
 RECIPES = [pytest.param(*GB200, id="gb200"), pytest.param(*H200, id="h200")]
 GB200_SFT = (gb200_beam, "beam_sft_64gpu_gb200_bf16_config", 64)
-H200_SFT = (h200_beam, "beam_sft_128gpu_h200_bf16_config", 128)
-SFT_RECIPES = [pytest.param(*GB200_SFT, id="gb200-sft"), pytest.param(*H200_SFT, id="h200-sft")]
+SFT_RECIPES = [pytest.param(*GB200_SFT, id="gb200-sft")]
 ALL_RECIPES = [*RECIPES, *SFT_RECIPES]
 GB200_PEFT = (gb200_beam, "beam_peft_32gpu_gb200_bf16_config", 32)
 H200_PEFT = (h200_beam, "beam_peft_16gpu_h200_bf16_config", 16)
@@ -312,7 +311,6 @@ def test_lora_adapts_the_projections_bridge_adapts(module, name, world_size, ada
         pytest.param(*GB200, None, id="gb200"),
         pytest.param(*H200, None, id="h200"),
         pytest.param(*GB200_SFT, 151936, id="gb200-sft"),
-        pytest.param(*H200_SFT, 151936, id="h200-sft"),
         pytest.param(*GB200_PEFT, 151936, id="gb200-peft"),
         pytest.param(*H200_PEFT, 151936, id="h200-peft"),
         pytest.param(*H200_EXPERT_PEFT, 151936, id="h200-expert-peft"),
@@ -333,7 +331,6 @@ def test_recipe_reads_the_pinned_hub_config(module, name, world_size, vocab_size
         pytest.param(*GB200, 152064, id="gb200"),
         pytest.param(*H200, 151808, id="h200"),
         pytest.param(*GB200_SFT, 151936, id="gb200-sft"),
-        pytest.param(*H200_SFT, 151936, id="h200-sft"),
         pytest.param(*GB200_PEFT, 151936, id="gb200-peft"),
         pytest.param(*H200_PEFT, 151936, id="h200-peft"),
         pytest.param(*H200_EXPERT_PEFT, 151936, id="h200-expert-peft"),
@@ -364,7 +361,6 @@ def test_vocabulary_is_the_tokenizers_as_in_bridge(
         pytest.param(*GB200, False, id="gb200"),
         pytest.param(*H200, True, id="h200"),
         pytest.param(*GB200_SFT, False, id="gb200-sft"),
-        pytest.param(*H200_SFT, False, id="h200-sft"),
         pytest.param(*GB200_PEFT, False, id="gb200-peft"),
         pytest.param(*H200_PEFT, False, id="h200-peft"),
         pytest.param(*H200_EXPERT_PEFT, False, id="h200-expert-peft"),

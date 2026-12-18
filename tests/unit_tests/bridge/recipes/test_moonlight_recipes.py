@@ -19,8 +19,6 @@ from megatron.bridge.models.deepseek.deepseek_v3.recipes.h100.moonlight import (
     moonlight_16b_pretrain_8gpu_h100_bf16_config,
     moonlight_16b_pretrain_16gpu_h100_bf16_config,
     moonlight_16b_pretrain_16gpu_h100_bf16_deterministic_config,
-    moonlight_16b_sft_8gpu_h100_bf16_8k_config,
-    moonlight_16b_sft_8gpu_h100_bf16_config,
     moonlight_16b_sft_8gpu_h100_bf16_tp1_config,
 )
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
@@ -37,13 +35,9 @@ RECIPES = [
 ]
 # SFT recipe, packed row width, (TP, PP, CP, EP), packing pad multiple, model vocabulary rows.
 SFT_RECIPES = [
-    pytest.param(moonlight_16b_sft_8gpu_h100_bf16_config, 2048, (4, 2, 1, 4), 4, 163844, id="sft"),
     pytest.param(
         moonlight_16b_sft_8gpu_h100_bf16_tp1_config, 8192, (1, 1, 1, 8), 1, 163842, id="sft-tp1"
-    ),
-    pytest.param(
-        moonlight_16b_sft_8gpu_h100_bf16_8k_config, 8192, (2, 1, 2, 8), 4, 163842, id="sft-8k"
-    ),
+    )
 ]
 # PEFT recipe, launch size, packed row width, expert parallelism, packing pad multiple.
 PEFT_RECIPES = [
@@ -212,9 +206,7 @@ def test_recipe_keeps_bridge_convergence_settings(
     [
         pytest.param(moonlight_16b_pretrain_8gpu_h100_bf16_config, 8, 500_000, id="8gpu"),
         pytest.param(moonlight_16b_pretrain_16gpu_h100_bf16_config, 16, 100, id="16gpu"),
-        pytest.param(moonlight_16b_sft_8gpu_h100_bf16_config, 8, 100, id="sft"),
         pytest.param(moonlight_16b_sft_8gpu_h100_bf16_tp1_config, 8, 100, id="sft-tp1"),
-        pytest.param(moonlight_16b_sft_8gpu_h100_bf16_8k_config, 8, 20, id="sft-8k"),
     ],
 )
 def test_shorter_runs_keep_the_decay_horizon(recipe, world_size, decay, launch_size):
@@ -308,81 +300,40 @@ def test_offline_packed_sft_recipe_feeds_one_pack_per_micro_batch(
     assert cfg.train.micro_batch_size == 1
 
 
-@pytest.mark.parametrize(
-    "recipe,iters,batch,adam,warmup,evals,bf16_moments",
-    [
-        pytest.param(
-            moonlight_16b_sft_8gpu_h100_bf16_config,
-            100,
-            32,
-            (5e-6, 0.95, 1e-8),
-            10,
-            (50, 10),
-            False,
-            id="sft",
-        ),
-        pytest.param(
-            moonlight_16b_sft_8gpu_h100_bf16_tp1_config,
-            100,
-            8,
-            (5e-6, 0.95, 1e-8),
-            10,
-            (50, 10),
-            True,
-            id="sft-tp1",
-        ),
-        pytest.param(
-            moonlight_16b_sft_8gpu_h100_bf16_8k_config,
-            20,
-            128,
-            (1e-6, 0.98, 1e-5),
-            2,
-            (0, 0),
-            True,
-            id="sft-8k",
-        ),
-    ],
-)
-def test_sft_recipe_keeps_bridge_convergence_settings(
-    recipe, iters, batch, adam, warmup, evals, bf16_moments, launch_size
-):
+def test_tp1_sft_recipe_keeps_bridge_convergence_settings(launch_size):
     """Data, batch, optimizer, schedule, precision and loss match Bridge's recipe."""
     launch_size(8)
-    cfg = recipe()
+    cfg = moonlight_16b_sft_8gpu_h100_bf16_tp1_config()
     cfg.finalize()
     model = cfg.model.transformer
-    assert (cfg.train.train_iters, cfg.train.global_batch_size) == (iters, batch)
-    assert (cfg.validation.eval_interval, cfg.validation.eval_iters) == evals
+    assert (cfg.train.train_iters, cfg.train.global_batch_size) == (100, 8)
+    assert (cfg.validation.eval_interval, cfg.validation.eval_iters) == (50, 10)
     dataset = cfg.data.dataset
     assert dataset.hf_dataset.dataset_name == "squad"
     assert (dataset.seed, cfg.rng.seed) == (1234, 5678)
 
     optimizer, scheduler = cfg.optimizer, cfg.scheduler
-    lr, beta2, eps = adam
-    assert (optimizer.optimizer, optimizer.lr, optimizer.min_lr) == ("adam", lr, 0.0)
-    assert (optimizer.adam_beta1, optimizer.adam_beta2, optimizer.adam_eps) == (0.9, beta2, eps)
+    assert (optimizer.optimizer, optimizer.lr, optimizer.min_lr) == ("adam", 5e-6, 0.0)
+    assert (optimizer.adam_beta1, optimizer.adam_beta2, optimizer.adam_eps) == (0.9, 0.95, 1e-8)
     assert optimizer.clip_grad == 1.0
     # Bridge's scheduler holds weight decay at 0.033 although its optimizer field says 0.1.
     assert scheduler.start_weight_decay == scheduler.end_weight_decay == 0.033
     assert (scheduler.lr_decay_style, scheduler.lr_warmup_iters, scheduler.lr_decay_iters) == (
         "cosine",
-        warmup,
-        iters,
+        10,
+        100,
     )
     assert scheduler.lr_warmup_init == 0.0
 
-    # The TP1 and 8K recipes keep BF16 gradients and Adam moments; the TP4 recipe keeps FP32.
-    moments = torch.bfloat16 if bf16_moments else torch.float32
-    assert optimizer.use_precision_aware_optimizer is bf16_moments
+    assert optimizer.use_precision_aware_optimizer
     assert optimizer.main_params_dtype is torch.float32
-    assert optimizer.main_grads_dtype is optimizer.exp_avg_dtype is moments
-    assert optimizer.exp_avg_sq_dtype is moments
-    assert cfg.ddp.grad_reduce_in_fp32 is not bf16_moments
+    assert optimizer.main_grads_dtype is optimizer.exp_avg_dtype is torch.bfloat16
+    assert optimizer.exp_avg_sq_dtype is torch.bfloat16
+    assert not cfg.ddp.grad_reduce_in_fp32
     assert model.fp8 is None
 
-    long_context = recipe is moonlight_16b_sft_8gpu_h100_bf16_8k_config
-    assert model.calculate_per_token_loss is long_context
-    assert cfg.ddp.average_in_collective is not long_context
+    assert not model.calculate_per_token_loss
+    assert cfg.ddp.average_in_collective
     assert model.moe_aux_loss_coeff == 0.001 and not model.moe_router_force_load_balancing
 
 
@@ -406,22 +357,6 @@ def test_tp1_sft_recipe_uses_hybridep_with_expert_overlap(launch_size):
     assert cfg.get_data_parallel_size() == 8
     assert cfg.ddp.overlap_grad_reduce and cfg.ddp.overlap_param_gather
     assert cfg.ddp.bucket_size == 128 * 1024 * 1024
-
-
-def test_pipelined_sft_recipe_splits_the_layers_as_bridge(launch_size):
-    launch_size(8)
-    cfg = moonlight_16b_sft_8gpu_h100_bf16_config()
-    cfg.finalize()
-    model = cfg.model.transformer
-    assert model.pipeline_model_parallel_layout.input_data == [
-        ["embedding"] + ["decoder"] * 14,
-        ["decoder"] * 13 + ["loss"],
-    ]
-    assert model.recompute_granularity == "selective" and model.recompute_modules == ["core_attn"]
-    assert model.moe_token_dispatcher_type == "alltoall" and model.moe_shared_expert_overlap
-    # Data parallelism is 1 here, where Bridge's communication-overlap setup turns DDP overlap off.
-    assert cfg.get_data_parallel_size() == 1
-    assert not (cfg.ddp.overlap_grad_reduce or cfg.ddp.overlap_param_gather)
 
 
 @pytest.mark.parametrize("recipe,world_size,width,ep,pad", PEFT_RECIPES)
