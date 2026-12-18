@@ -75,8 +75,8 @@ def inkling2_collate_fn(
 
     Raises:
         TypeError: If ``processor`` is another class, such as Transformers' processor of the same name.
-        ValueError: If in-batch packing is requested, or a row sets template arguments the chat template does
-            not read.
+        ValueError: If in-batch packing is requested, a row sets template arguments the chat template does
+            not read, or cutting a row to ``sequence_length`` leaves it no assistant token to predict.
     """
     del visual_keys, min_pixels, max_pixels
     if not isinstance(processor, Inkling2Processor):
@@ -92,6 +92,8 @@ def inkling2_collate_fn(
         [example["conversation"] for example in examples],
         max_length=sequence_length,
         chat_template_kwargs=[chat_template_kwargs_from_example(example) for example in examples],
+        # A cut that leaves no assistant token would make a training row with no targets.
+        require_assistant_tokens=True,
     )
     input_ids = rendered["input_ids"]
     batch_size, width = input_ids.shape
