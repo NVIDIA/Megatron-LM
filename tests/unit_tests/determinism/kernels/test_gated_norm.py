@@ -3,7 +3,7 @@
 """Output-gating replay coverage adapted from Layali Rashid's PR #7368.
 
 ``fused_gated_norm`` specialises one Triton forward/backward pair on ``GATE_ACTIVATION``:
-SiLU behind ``GatedDeltaNet._apply_gated_norm`` and, since PR #7609, sigmoid behind
+SiLU or sigmoid behind ``GatedDeltaNet._apply_gated_norm`` and, since PR #7609, sigmoid behind
 ``KimiDeltaAttention._apply_gated_norm``. Both module dispatchers and both kernel
 specialisations are replayed here.
 """
@@ -29,16 +29,19 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is u
 _VARIANTS = {"gdn": (GatedDeltaNet, "silu"), "kda": (KimiDeltaAttention, "sigmoid")}
 
 
-@pytest.mark.parametrize("variant", ["gdn", "kda"])
+@pytest.mark.parametrize("variant,override", [("gdn", None), ("gdn", "sigmoid"), ("kda", None)])
 @pytest.mark.parametrize("zero_centered", [False, True])
 @pytest.mark.parametrize("strided_gate", [False, True])
 @pytest.mark.parametrize(
     "batch,length,heads,dim,cp", [(1, 1027, 16, 128, 1), (2, 37, 8, 64, 2), (3, 13, 4, 256, 4)]
 )
-def test_output_norm_replays(variant, zero_centered, strided_gate, batch, length, heads, dim, cp):
+def test_output_norm_replays(
+    variant, override, zero_centered, strided_gate, batch, length, heads, dim, cp
+):
     """Replay each module's fused dispatch with ``gdn_gated_output_norm_fusion`` enabled."""
     te = pytest.importorskip("transformer_engine.pytorch")
-    module_cls, gate_activation = _VARIANTS[variant]
+    module_cls, default_gate = _VARIANTS[variant]
+    gate_activation = override or default_gate
     seeded()
     norm = te.RMSNorm(
         dim, eps=1e-6, params_dtype=torch.bfloat16, zero_centered_gamma=zero_centered, device="cuda"
@@ -48,7 +51,9 @@ def test_output_norm_replays(variant, zero_centered, strided_gate, batch, length
         def __init__(self):
             super().__init__()
             self.config = SimpleNamespace(
-                deterministic_mode=False, gdn_gated_output_norm_fusion=True
+                deterministic_mode=False,
+                gdn_gated_output_norm_fusion=True,
+                gdn_output_gate_activation=override,
             )
             self.cp_size = cp
             self.activation = "silu"
@@ -85,7 +90,6 @@ def test_output_norm_replays(variant, zero_centered, strided_gate, batch, length
             what=f"{variant.upper()} output RMSNorm/{gate_activation}",
         )
         assert fused.call_count >= 3
-        # GDN relies on the SiLU default; KDA must ask for the sigmoid specialisation.
         assert all(
             call.kwargs.get("gate_activation", "silu") == gate_activation
             for call in fused.call_args_list

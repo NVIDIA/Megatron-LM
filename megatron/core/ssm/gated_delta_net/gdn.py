@@ -216,9 +216,15 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         if self.config.gdn_gated_output_norm_fusion:
             from megatron.core.fusions.fused_gated_norm import fused_gated_norm, validate_gated_norm
 
-            validate_gated_norm(self, x, gate)
+            gate_activation = self.config.gdn_output_gate_activation or "silu"
+            validate_gated_norm(self, x, gate, gate_activation=gate_activation)
             return fused_gated_norm(
-                x, gate, self.out_norm.weight, self.out_norm.eps, self.out_norm.zero_centered_gamma
+                x,
+                gate,
+                self.out_norm.weight,
+                self.out_norm.eps,
+                self.out_norm.zero_centered_gamma,
+                gate_activation=gate_activation,
             )
         return self._apply_gated_norm_unfused(x, gate)
 
@@ -233,7 +239,10 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         # Output gate. In the fused pre-GDR path, gate is a strided view of
         # qkvzba's Z channels. Keep it 4-D so this pointwise operation reads Z
         # through its strides instead of reshape() materializing a copy.
-        y = y * self.act_fn(gate.float())
+        gate_fn = (
+            torch.sigmoid if self.config.gdn_output_gate_activation == "sigmoid" else self.act_fn
+        )
+        y = y * gate_fn(gate.float())
         y = y.to(x_dtype)
         return y
 
