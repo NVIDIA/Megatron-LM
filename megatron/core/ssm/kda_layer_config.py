@@ -30,6 +30,11 @@ class KDALayerConfig(GDNLayerConfig):
     kda_two_stage_gates: bool = False
     """Use low-rank f_b(f_a(x)) and g_b(g_a(x)) gates with a QKV-only input projection."""
 
+    kda_bucket_cu_seqlens_pow2: bool = False
+    """Pad packed variable-length cu_seqlens with trailing zero-length sentinels [T, T, ...]
+    to the next power-of-2 document count (bit-exact 0.000e+00 diff) to bound CuTe-DSL JIT
+    recompilations on real variable-document-count pretraining blends."""
+
     def __post_init__(self) -> None:
         # Validate the KDA contract before the shared TransformerConfig checks, which also
         # cover GDN-family fields with generic assertions, so invalid KDA settings raise the
