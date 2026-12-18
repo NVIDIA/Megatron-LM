@@ -2389,6 +2389,24 @@ def _get_checkpoint_format(checkpoint_name, *, use_megatron_fsdp=False):
     return ckpt_format
 
 
+def _allow_qkv_layout_in_torch_checkpoints():
+    """Let ``weights_only`` torch loads read the ``qkv_layout`` weight attribute.
+
+    Attention layers attach a ``QKVLayout`` (a frozen dataclass of ints, int tuples and
+    a bool) to their packed projection weights. The fp16 optimizer copies it to its fp32
+    main params, and ``torch.save`` pickles those params with their attributes.
+    ``torch.load`` defaults to ``weights_only=True`` and rejects any class that is not
+    registered as safe. Both QKVLayout classes are registered, so torch checkpoints
+    saved by either attention path load.
+    """
+    if not hasattr(torch.serialization, "add_safe_globals"):
+        return
+    from megatron.core.transformer.attention import QKVLayout as AttentionQKVLayout
+    from megatron.core.transformer.qkv_layout import QKVLayout
+
+    torch.serialization.add_safe_globals([AttentionQKVLayout, QKVLayout])
+
+
 def _load_base_checkpoint(
     load_dir,
     args=None,
@@ -2525,6 +2543,7 @@ def _load_base_checkpoint(
             checkpoint_name = get_checkpoint_name(
                 load_dir, iteration, release, return_base_dir=False
             )
+        _allow_qkv_layout_in_torch_checkpoints()
         try:
             state_dict = torch.load(checkpoint_name, map_location='cpu')
         except ModuleNotFoundError:
