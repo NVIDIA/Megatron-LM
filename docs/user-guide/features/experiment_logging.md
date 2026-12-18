@@ -79,7 +79,10 @@ or `auto`. `WANDB_RUN_ID` identifies one run, **not** an MLflow-style experiment
 Environment defaults are applied to a copy of the logger config when it is validated
 and when the writers start. They are never written back into `cfg.logger`, so a stray
 variable cannot be pinned into a saved or reused config. The values that were used are
-included in the config logged to each backend. With no explicit project or
+included in the config logged to each backend, and checkpoints record them under a
+top-level `provenance.logger` key in `run_config.yaml` (and in the embedded run config of
+local checkpoints), so you can tell where a run was logged even if the launcher set only
+environment variables. `provenance` is informational: loading ignores it. With no explicit project or
 experiment selection in config, the backend stays disabled. SDK-managed credentials
 and connection settings, including `WANDB_API_KEY`, `WANDB_BASE_URL`, `WANDB_MODE`,
 and `MLFLOW_TRACKING_URI`, retain their SDK behavior; an explicit

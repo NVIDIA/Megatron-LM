@@ -1212,7 +1212,7 @@ def save_checkpoint(
             )
             if ckpt_type == CheckpointType.LOCAL:
                 # Local checkpoints have no YAML sidecar; persist the full run config here.
-                state_dict['run_config'] = get_run_config().to_dict(checkpoint=save_policy)
+                state_dict['run_config'] = get_run_config().to_dict(provenance=True, checkpoint=save_policy)
                 try:
                     from megatron.core.dist_checkpointing.tensor_aware_state_dict import (
                         MCoreTensorAwareStateDict,
@@ -1363,7 +1363,7 @@ def save_checkpoint(
                         raise
                     warn_rank_0(f'WARNING: {e} Skipping save of run_config.yaml to checkpoint.')
                 else:
-                    run_config.to_yaml(run_config_filename, checkpoint=save_policy)
+                    run_config.to_yaml(run_config_filename, provenance=True, checkpoint=save_policy)
 
                 train_state_local_filename = get_checkpoint_train_state_filename(checkpoint_name)
                 train_state_global_filename = get_checkpoint_train_state_filename(save_dir, prefix=_TRACKER_PREFIX)

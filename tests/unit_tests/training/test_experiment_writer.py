@@ -196,6 +196,20 @@ def test_logger_validation_reads_environment_without_changing_the_recipe(monkeyp
     assert logger_config.mlflow_run_name is None
 
 
+def test_saved_config_records_environment_values_without_pinning_them(monkeypatch, run_config):
+    run_config.logger = logger_config(wandb_entity=None, wandb_run_id=None)
+    monkeypatch.setenv("WANDB_ENTITY", "post-training")
+    monkeypatch.delenv("WANDB_RUN_ID", raising=False)
+
+    saved = run_config.to_dict(provenance=True)
+
+    assert saved["provenance"]["logger"]["wandb_entity"] == "post-training"
+    assert "wandb_run_id" not in saved["provenance"]["logger"]
+    # The recipe's own section is untouched, and logging still sees no provenance key.
+    assert saved["logger"]["wandb_entity"] is None
+    assert "provenance" not in run_config.to_dict()
+
+
 def test_wandb_environment_fills_only_secondary_settings(
     monkeypatch, initialize_logging, run_config, tmp_path
 ):
