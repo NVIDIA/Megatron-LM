@@ -28,6 +28,11 @@ A shard here is always one chunk, the whole local tensor, even when it is empty.
 tensor only through its chunks, so a tensor that is empty on every rank would otherwise be missing
 from the checkpoint and fail to load. DCP then saves and loads the tensor in place.
 
+An empty chunk sits at the end of the logical tensor, as DTensor places its empty shards. DCP
+treats chunks of one tensor at the same offset as copies and keeps one of them, so an empty chunk
+at a row where another rank's data starts could replace that data. At the end it can only meet
+other empty chunks.
+
 A parameter's coordinates never change, so the parameter group sets them once when it creates
 the sharded parameter. Elementwise optimizer state is laid out like its parameter and takes the
 parameter's coordinates at checkpoint time.
@@ -75,6 +80,10 @@ def set_checkpoint_coordinates(
             f"[Megatron-FSDP] Rows [{row_offset}, {row_offset + tensor.size(0)}) are outside "
             f"the {global_shape[0]} rows of a {tuple(global_shape)} tensor."
         )
+    if tensor.numel() == 0:
+        # When chunks share an offset, DCP keeps an arbitrary one, which may be an empty chunk
+        # instead of the data. Put an empty chunk past every chunk with data, as DTensor does.
+        row_offset = global_shape[0]
     tensor.global_shape = tuple(global_shape)
     tensor.global_offsets = ((row_offset, *(0,) * (len(global_shape) - 1)),)
     tensor.local_offsets = ((0,) * tensor.ndim,)
