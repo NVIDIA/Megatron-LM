@@ -236,3 +236,99 @@ def test_fused_low_rank_kda_parallel_correctness(tmp_path_dist_ckpt, linear_cp_m
         micro_batch_size=2,
         sequence_packing=True,
     )
+
+
+def test_kda_memory_efficient_requires_fusion():
+    """The memory policy must not silently select an unfused implementation."""
+    with pytest.raises(ValueError, match="kda_pre_gdr_memory_efficient"):
+        replace(_make_config(), kda_pre_gdr_memory_efficient=True)
+
+
+@pytest.mark.internal
+@pytest.mark.skipif(not HAVE_FLA_KDA or not HAVE_FUSED_PRE_KDA, reason="requires fused KDA")
+@pytest.mark.parametrize(
+    "cp_size,rank,recompute",
+    [(1, None, None), (1, 16, "gdn_norm_out"), (1, 16, "gdn"), (2, 16, None)],
+)
+def test_memory_efficient_pre_kda(cp_size, rank, recompute, monkeypatch):
+    """Check output and all gradients, alias lifetime, replay count and halo reuse."""
+    if Utils.world_size % cp_size:
+        pytest.skip("requires a multiple of the CP size")
+    Utils.initialize_model_parallel(1, 1, context_parallel_size=cp_size)
+    try:
+        model_parallel_cuda_manual_seed(42)
+        config = replace(
+            _make_config(f_lora_rank=rank),
+            context_parallel_size=cp_size,
+            linear_cp_mode="chunkwise",
+            linear_cp_layout="contiguous",
+            cp_partition_mode="contiguous",
+            sequence_packing_scheduler="dp_balanced",
+            max_seqlen_per_dp_cp_rank=256 // cp_size,
+            gdn_pre_gated_delta_rule_fusion=True,
+        )
+        base = build_kda(config)
+        efficient = build_kda(
+            replace(
+                config,
+                kda_pre_gdr_memory_efficient=True,
+                recompute_granularity="selective" if recompute else None,
+                recompute_modules=[recompute] if recompute else [],
+            )
+        )
+        efficient.load_state_dict(base.state_dict())
+        # A document straddles the rank boundary with only two tokens on the left.
+        cu = torch.tensor([0, 126, 256], device="cuda", dtype=torch.int32)
+        packed = PackedSeqParams(
+            qkv_format="thd",
+            cu_seqlens_q=cu,
+            cu_seqlens_kv=cu,
+            max_seqlen_q=130,
+            max_seqlen_kv=130,
+            cp_partition_mode="contiguous",
+            total_tokens=256,
+        )
+        states = torch.randn(
+            256 // cp_size, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16
+        )
+        x = states.detach().requires_grad_()
+        expected, _ = base(x, None, packed_seq_params=packed)
+        grad = torch.randn_like(expected)
+        expected.backward(grad)
+
+        calls, buffers, exchanges = [], [], []
+        original = fused_pre_kda_module._triton_pre_kda_forward
+        exchange = fused_pre_kda_module._start_left_boundary_exchange
+
+        def record(*args, **kwargs):
+            outputs = original(*args, **kwargs)
+            calls.append(kwargs["save_silu"])
+            if len(calls) == 1:
+                buffers.extend(t.untyped_storage() for t in outputs[:6])
+            return outputs
+
+        def count_exchange(*args, **kwargs):
+            exchanges.append(1)
+            return exchange(*args, **kwargs)
+
+        monkeypatch.setattr(fused_pre_kda_module, "_triton_pre_kda_forward", record)
+        monkeypatch.setattr(fused_pre_kda_module, "_start_left_boundary_exchange", count_exchange)
+        y = states.detach().requires_grad_()
+        actual, _ = efficient(y, None, packed_seq_params=packed)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        if recompute != "gdn":
+            assert all(storage.nbytes() == 0 for storage in buffers)
+        actual.backward(grad)
+        assert calls == [False, True]
+        assert len(exchanges) == (1 if cp_size > 1 else 0)
+        torch.testing.assert_close(y.grad, x.grad, atol=1e-3, rtol=1e-3)
+        for name, param in efficient.named_parameters():
+            torch.testing.assert_close(
+                param.grad,
+                base.get_parameter(name).grad,
+                atol=1e-3,
+                rtol=1e-3,
+                msg=lambda msg, key=name: f"{key}: {msg}",
+            )
+    finally:
+        Utils.destroy_model_parallel()

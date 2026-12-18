@@ -51,7 +51,7 @@ except ImportError:  # pragma: no cover
     HAVE_FLA_KDA = False
 
 try:
-    from megatron.core.fusions.fused_pre_kda import fused_streamed_pre_kda
+    from megatron.core.fusions.fused_pre_kda import KDAConvBoundary, fused_streamed_pre_kda
 except ImportError:
     fused_streamed_pre_kda = None
 
@@ -814,7 +814,17 @@ class KimiDeltaAttention(_GDNBase):
         )
         nvtx_range_pop(suffix="in_proj")
 
+        pre_kda_checkpoint = None
         if self.gdn_pre_gated_delta_rule_fusion:
+            if (
+                self.config.kda_pre_gdr_memory_efficient
+                and self.training
+                and torch.is_grad_enabled()
+                and not self.recompute_gdn
+                and self.config.recompute_granularity != "full"
+            ):
+                # All projection GEMMs are outside this region, even under FP8 training.
+                pre_kda_checkpoint = tensor_parallel.CheckpointWithoutOutput(fp8=None)
             nvtx_range_push(suffix="fused_streamed_pre_kda")
             seq_idx = (
                 packed_seq_params.seq_idx
@@ -833,6 +843,7 @@ class KimiDeltaAttention(_GDNBase):
                 beta,
                 cu_seqlens_q=fused_cu_seqlens_q,
                 seq_idx=seq_idx,
+                checkpoint=pre_kda_checkpoint,
                 cp_group=cp_group_chunkwise if cp_size_chunkwise > 1 else None,
                 cp_group_headwise=cp_group_headwise,
                 cp_size_headwise=cp_size_headwise,
@@ -916,6 +927,11 @@ class KimiDeltaAttention(_GDNBase):
         out, out_bias = self._proj(self.out_proj, norm_out)
         nvtx_range_pop(suffix="out_proj")
 
+        if pre_kda_checkpoint is not None:
+            # The gate is also consumed by output norm. Restore it before the norm
+            # checkpoint's hook, then let recurrence backward read the restored Q/K/V.
+            hook = out if self.recompute_norm_out and self.training else norm_out
+            pre_kda_checkpoint.discard_output_and_register_recompute(hook)
         if self.recompute_norm_out and self.training:
             self.norm_out_checkpoint.discard_output_and_register_recompute(out)
 
@@ -1127,6 +1143,7 @@ class KimiDeltaAttention(_GDNBase):
         raw_g=None,
         gate=None,
         strict_runtime_validation=True,
+        checkpoint=None,
     ):
         """Call the streamed KDA fusion with legacy or standalone projection tensors."""
 
@@ -1164,21 +1181,25 @@ class KimiDeltaAttention(_GDNBase):
         )
         A_log = get_parameter_local_cp(self.A_log, dim=0, cp_group=cp_group_headwise)
         dt_bias = get_parameter_local_cp(self.dt_bias, dim=0, cp_group=cp_group_headwise)
-        outputs = fused_streamed_pre_kda(
-            qkv,
-            raw_g,
-            gate,
-            beta,
-            conv1d_weight,
-            conv1d_bias,
+        run_pre_kda = partial(
+            fused_streamed_pre_kda,
             num_heads=A_log.numel(),
             head_dim=self.key_head_dim,
             use_qk_l2norm=self.use_qk_l2norm,
-            cu_seqlens=cu_seqlens_q,
-            seq_idx=seq_idx,
             cp_group=cp_group,
             strict_runtime_validation=strict_runtime_validation,
         )
+
+        def preprocess(qkv, raw_g, gate, beta, weight, bias, cu, indices):
+            return run_pre_kda(qkv, raw_g, gate, beta, weight, bias, cu_seqlens=cu, seq_idx=indices)
+
+        args = (qkv, raw_g, gate, beta, conv1d_weight, conv1d_bias, cu_seqlens_q, seq_idx)
+        if checkpoint is None:
+            outputs = preprocess(*args)
+        else:
+            # One cache per forward, including when multiple microbatches are live.
+            run_pre_kda = partial(run_pre_kda, boundary_cache=KDAConvBoundary())
+            outputs = checkpoint.checkpoint(preprocess, *args)
         return (*outputs, A_log, dt_bias)
 
     @staticmethod

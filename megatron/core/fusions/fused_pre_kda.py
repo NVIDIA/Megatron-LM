@@ -8,6 +8,7 @@ decay feature, output gate, and beta as explicit inputs because those tensors
 may come from independent full-rank or low-rank projections.
 """
 
+from dataclasses import dataclass
 from typing import Optional, Tuple
 
 import torch
@@ -568,6 +569,14 @@ def _triton_finalize_kda_backward(
     return d_weight
 
 
+@dataclass
+class KDAConvBoundary:
+    """Per-checkpoint receive buffer. Rank zero must also skip its send on replay."""
+
+    received: bool = False
+    left: Optional[Tensor] = None
+
+
 def _triton_pre_kda_forward(
     qkv: Tensor,
     raw_g: Tensor,
@@ -581,6 +590,7 @@ def _triton_pre_kda_forward(
     cu_seqlens: Optional[Tensor] = None,
     cp_group=None,
     cp_size: int = 1,
+    boundary_cache: Optional[KDAConvBoundary] = None,
 ) -> Tuple[
     Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Optional[Tensor], Optional[Tensor], int, int
 ]:
@@ -608,11 +618,21 @@ def _triton_pre_kda_forward(
     global_token_offset = 0
     global_seq_len = seq_len
     if cp_active:
-        left_boundary, left_boundary_recv_ops, left_boundary_send_ops, left_boundary_send_buf = (
-            _start_left_boundary_exchange(
+        if boundary_cache is not None and boundary_cache.received:
+            left_boundary = boundary_cache.left
+        else:
+            (
+                left_boundary,
+                left_boundary_recv_ops,
+                left_boundary_send_ops,
+                left_boundary_send_buf,
+            ) = _start_left_boundary_exchange(
                 qkv, conv_dim=conv_dim, boundary=boundary, cp_group=cp_group
             )
-        )
+            if boundary_cache is not None:
+                # Keep only the received halo. The send buffer may alias the whole projection.
+                boundary_cache.left = left_boundary
+                boundary_cache.received = True
         if is_packed_thd:
             global_token_offset = cp_rank * seq_len
             global_seq_len = seq_len * cp_size
@@ -881,6 +901,7 @@ class FusedPreKDAFunction(torch.autograd.Function):
         cp_size,
         num_heads,
         head_dim,
+        boundary_cache,
     ):
         """Run fused KDA preprocessing and save the minimum backward state."""
 
@@ -929,6 +950,7 @@ class FusedPreKDAFunction(torch.autograd.Function):
             num_heads=num_heads,
             head_dim=head_dim,
             save_silu=True,
+            boundary_cache=boundary_cache,
             cu_seqlens=cu_seqlens,
             cp_group=cp_group,
             cp_size=cp_size,
@@ -1000,7 +1022,7 @@ class FusedPreKDAFunction(torch.autograd.Function):
             global_seq_len=ctx.global_seq_len,
             cp_group=ctx.cp_group if ctx.cp_active else None,
         )
-        return (d_qkv, d_raw_g, d_gate, d_beta, d_weight, None, None, None, None, None, None)
+        return (d_qkv, d_raw_g, d_gate, d_beta, d_weight, None, None, None, None, None, None, None)
 
 
 def _validate_fused_streamed_pre_kda_inputs(
@@ -1110,6 +1132,7 @@ def fused_streamed_pre_kda(
     seq_idx: Optional[Tensor] = None,
     cp_group=None,
     strict_runtime_validation: bool = True,
+    boundary_cache: Optional[KDAConvBoundary] = None,
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Run streamed fused preprocessing for explicit KDA projection tensors.
 
@@ -1155,6 +1178,7 @@ def fused_streamed_pre_kda(
             num_heads=num_heads,
             head_dim=head_dim,
             save_silu=False,
+            boundary_cache=boundary_cache,
             cu_seqlens=cu_seqlens,
             cp_group=cp_group,
             cp_size=cp_size,
@@ -1173,4 +1197,5 @@ def fused_streamed_pre_kda(
         cp_size,
         num_heads,
         head_dim,
+        boundary_cache,
     )

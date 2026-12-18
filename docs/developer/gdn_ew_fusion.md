@@ -37,6 +37,26 @@ forward computes `RMSNorm(x) * sigmoid(gate)`; backward uses
 the layout-aware kernel and select their gate formula at compile time. Existing
 KDA head-count and head-dimension constraints still apply.
 
+## Memory-efficient KDA preprocessing
+
+For training with fused KDA preprocessing, enable
+`kda_pre_gdr_memory_efficient=True` (`--kda-pre-gdr-memory-efficient`).
+The default is off. This option requires the KDA variant and
+`gdn_pre_gated_delta_rule_fusion=True`.
+
+The checkpoint keeps projection outputs, convolution parameters, sequence
+metadata and the received convolution boundary for chunkwise context parallelism.
+It skips saving the convolution activations and releases the storage of all six
+preprocessing outputs after their forward consumers finish. Before backward
+reads those tensors, it restores their storage by replaying the local fusion.
+This trades extra convolution and elementwise work for lower activation memory
+across layers. It does not repeat the projection GEMMs, the recurrence or the
+context-parallel boundary exchange.
+
+With selective `gdn_norm_out` recomputation, preprocessing is restored before
+the output norm. Selective `gdn` or full layer recomputation takes precedence
+and disables this extra checkpoint. Evaluation and no-grad execution are unchanged.
+
 ## Post-GDR requirements
 
 The post-GDR fusion checks its requirements on **every forward**, including
