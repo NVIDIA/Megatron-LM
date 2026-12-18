@@ -1123,8 +1123,11 @@ def test_gemma4_global_lora_export_and_merge(layout, layer_types):
         output_projections=slices,
     )
     base = {name: torch.full_like(rows, 7) for name, rows in slices.items()}
-    source = {name: weight.clone() for name, weight in base.items()
-              if name in expected or layout == "shared_with_dormant_kv"}
+    source = {
+        name: weight.clone()
+        for name, weight in base.items()
+        if name in expected or layout == "shared_with_dormant_kv"
+    }
     models = [SimpleNamespace(config=SimpleNamespace(num_moe_experts=None))]
     merged = bridge._merge_lora_adapter_weights(models, base, [adapter])
     merged = bridge.maybe_modify_converted_hf_weight(None, merged, source)
@@ -1161,7 +1164,8 @@ def test_gemma4_canonical_lora_tasks_only_include_active_projections(
     monkeypatch.setattr(parallel_state, "get_pipeline_model_parallel_rank", lambda: 1)
     # Simulate the geometry broadcast from the owning pipeline rank.
     monkeypatch.setattr(
-        QKVMapping, "broadcast_layer_config",
+        QKVMapping,
+        "broadcast_layer_config",
         lambda self, module, key: SimpleNamespace(attention_output_gate=False),
     )
     # Both standalone export and merged export consume these tasks. A dormant base

@@ -73,8 +73,10 @@ def test_muse_glimmer_fused_lora_rejects_unsupported_projection_split(monkeypatc
 @pytest.mark.parametrize(
     "target,layout",
     [
-        ("linear_proj", "matching"), ("linear_qkv", "matching"),
-        ("linear_proj", "extra_saved_layer"), ("linear_proj", "missing_saved_layer"),
+        ("linear_proj", "matching"),
+        ("linear_qkv", "matching"),
+        ("linear_proj", "extra_saved_layer"),
+        ("linear_proj", "missing_saved_layer"),
     ],
 )
 def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config, target, layout):
