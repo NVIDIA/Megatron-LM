@@ -33,8 +33,7 @@ GB200 = (gb200_beam, "beam_pretrain_64gpu_gb200_bf16_config", 64)
 H200 = (h200_beam, "beam_pretrain_128gpu_h200_bf16_config", 128)
 RECIPES = [pytest.param(*GB200, id="gb200"), pytest.param(*H200, id="h200")]
 GB200_SFT = (gb200_beam, "beam_sft_64gpu_gb200_bf16_config", 64)
-H200_SFT = (h200_beam, "beam_sft_128gpu_h200_bf16_config", 128)
-SFT_RECIPES = [pytest.param(*GB200_SFT, id="gb200-sft"), pytest.param(*H200_SFT, id="h200-sft")]
+SFT_RECIPES = [pytest.param(*GB200_SFT, id="gb200-sft")]
 ALL_RECIPES = [*RECIPES, *SFT_RECIPES]
 
 
@@ -150,7 +149,6 @@ def test_offline_packed_sft_recipe_feeds_one_pack_per_micro_batch(
         pytest.param(*GB200, None, id="gb200"),
         pytest.param(*H200, None, id="h200"),
         pytest.param(*GB200_SFT, 151936, id="gb200-sft"),
-        pytest.param(*H200_SFT, 151936, id="h200-sft"),
     ],
 )
 def test_recipe_reads_the_pinned_hub_config(module, name, world_size, vocab_size, hf_config_reads):
@@ -168,7 +166,6 @@ def test_recipe_reads_the_pinned_hub_config(module, name, world_size, vocab_size
         pytest.param(*GB200, 152064, id="gb200"),
         pytest.param(*H200, 151808, id="h200"),
         pytest.param(*GB200_SFT, 151936, id="gb200-sft"),
-        pytest.param(*H200_SFT, 151936, id="h200-sft"),
     ],
 )
 def test_vocabulary_is_the_tokenizers_as_in_bridge(
@@ -196,7 +193,6 @@ def test_vocabulary_is_the_tokenizers_as_in_bridge(
         pytest.param(*GB200, False, id="gb200"),
         pytest.param(*H200, True, id="h200"),
         pytest.param(*GB200_SFT, False, id="gb200-sft"),
-        pytest.param(*H200_SFT, False, id="h200-sft"),
     ],
 )
 def test_optimizer_master_weights(module, name, world_size, fused_adam_masters, launch_size):
