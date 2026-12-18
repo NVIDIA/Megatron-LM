@@ -33,7 +33,7 @@ RECIPES = [
 SFT_RECIPES = [
     pytest.param(
         moonlight_16b_sft_8gpu_h100_bf16_tp1_config, 8192, (1, 1, 1, 8), 1, 163842, id="sft-tp1"
-    ),
+    )
 ]
 
 
