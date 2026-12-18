@@ -1076,3 +1076,12 @@ def test_runner_dry_run_validates_recipe(name, world_size, rank, launch_size, mo
     run_recipe.main(["--recipe", f"{recipe_function(name).__module__}:{name}", "--dry-run"])
     printed = "Recipe config (not finalized)" in capsys.readouterr().out
     assert printed == (rank == 0)
+
+
+def test_nano_4b_32k_sft_recipe_splits_sequences_over_tp2(launch_size):
+    # TP1 runs out of memory on 80 GB H100s in both frameworks; TP2 with sequence parallelism fits.
+    cfg = build_sft("nemotron_3_nano_4b_sft_8gpu_h100_bf16_32k_config", launch_size)
+    transformer = cfg.model.transformer
+    assert (transformer.tensor_model_parallel_size, transformer.context_parallel_size) == (2, 2)
+    assert transformer.sequence_parallel
+    assert cfg.data.dataset.offline_packing_specs.pad_seq_to_mult == 4
