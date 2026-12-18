@@ -141,6 +141,23 @@ def _text_row(answer: str) -> dict:
     }
 
 
+def _two_turn_row(second_media: dict) -> dict:
+    return {
+        "conversation": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": _image(56)},
+                    {"type": "text", "text": "Describe"},
+                ],
+            },
+            {"role": "assistant", "content": "A cat."},
+            {"role": "user", "content": [second_media, {"type": "text", "text": "Describe"}]},
+            {"role": "assistant", "content": "It is a cat."},
+        ]
+    }
+
+
 def _ids(processor, text: str) -> list[int]:
     return processor.tokenizer.encode(text, add_special_tokens=False)
 
@@ -210,6 +227,48 @@ def test_exaone45_collate_caps_image_resolution_but_not_video_resolution(process
     assert int((batch["input_ids"][1] == processor.video_token_id).sum()) == 16
     assert _supervised_ids(batch, 0) == _ids(processor, "A cat.<|endofturn|>\n")
     assert _supervised_ids(batch, 1) == _ids(processor, "A cat.<|endofturn|>\n")
+
+
+@pytest.mark.parametrize(
+    "second_media",
+    [
+        {"type": "image", "image": _image(112)},
+        {"type": "video", "video": np.zeros((2, 112, 112, 3), dtype=np.uint8)},
+    ],
+    ids=["image", "video"],
+)
+def test_exaone45_collate_rejects_truncation_through_a_media_span(processor, second_media):
+    examples = [_text_row("It is a cat."), _two_turn_row(second_media)]
+    full = exaone45_collate_fn(examples, processor)
+    media_tokens = (full["input_ids"][1] == processor.image_token_id) | (
+        full["input_ids"][1] == processor.video_token_id
+    )
+    # Keep every placeholder of the second media item but its last one. The first answer stays
+    # supervised, so only the media check can reject the cut.
+    cut = int(torch.nonzero(media_tokens).flatten()[-1])
+
+    with pytest.raises(
+        ValueError,
+        match=rf"sequence_length={cut} would cut EXAONE 4\.5 image/video tokens in rows \[1\]",
+    ):
+        exaone45_collate_fn(examples, processor, sequence_length=cut)
+
+
+def test_exaone45_collate_truncates_text_after_the_last_media_span(processor):
+    examples = [_text_row("It is a cat."), _two_turn_row({"type": "image", "image": _image(112)})]
+    full = exaone45_collate_fn(examples, processor)
+    cut = full["input_ids"].shape[1] - 2
+
+    truncated = exaone45_collate_fn(examples, processor, sequence_length=cut)
+
+    for key in ("input_ids", "labels", "loss_mask", "attention_mask"):
+        assert torch.equal(truncated[key], full[key][:, :cut])
+    assert _supervised_ids(truncated, 1) == _ids(
+        processor, "A cat.<|endofturn|>\nIt is a cat.<|endofturn|>"
+    )
+    assert truncated["visual_inputs"].image_grid_thw.tolist() == [[1, 4, 4], [1, 8, 8]]
+    assert torch.equal(truncated["visual_inputs"].pixel_values, full["visual_inputs"].pixel_values)
+    assert int((truncated["input_ids"] == processor.image_token_id).sum()) == 4 + 16
 
 
 @pytest.mark.parametrize(

@@ -17,6 +17,8 @@
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+import torch
+
 from megatron.bridge.data.collators.sequence import prepare_sequence_batch
 from megatron.bridge.data.collators.sequence_padding import use_processor_right_padding
 from megatron.bridge.data.collators.visual import THW_GRID_VISUAL_KEYS
@@ -124,6 +126,28 @@ def _exaone45_assistant_mask_boundary_config(processor: Any) -> AssistantMaskBou
     )
 
 
+def _reject_truncation_through_media(
+    input_ids: torch.Tensor, sequence_length: int | None, media_token_ids: Sequence[int]
+) -> None:
+    """Raise if truncating rows to ``sequence_length`` would drop image or video placeholders.
+
+    Truncation keeps every image's and video's visual tensors, and the model fills each
+    placeholder with one visual feature, so a cut through a media span would leave more features
+    than placeholders. A cut that drops only text is allowed.
+    """
+    if sequence_length is None or sequence_length < 1 or input_ids.size(1) <= sequence_length:
+        return
+    media_ids = torch.tensor(media_token_ids, dtype=input_ids.dtype, device=input_ids.device)
+    cut_media = torch.isin(input_ids[:, sequence_length:], media_ids).any(dim=1)
+    rows = torch.nonzero(cut_media, as_tuple=False).flatten().tolist()
+    if rows:
+        raise ValueError(
+            f"Truncating to sequence_length={sequence_length} would cut EXAONE 4.5 image/video "
+            f"tokens in rows {rows} while keeping their visual data. Increase sequence_length or "
+            "filter overlength samples."
+        )
+
+
 def exaone45_collate_fn(
     examples: list[dict[str, Any]],
     processor: Any,
@@ -145,7 +169,8 @@ def exaone45_collate_fn(
         min_pixels: Minimum image resolution in pixels.
         max_pixels: Maximum image resolution in pixels. Videos keep the processor's configured
             resolution.
-        sequence_length: Optional maximum sequence length; longer rows are truncated.
+        sequence_length: Optional maximum sequence length; longer rows are truncated. A cut through
+            an image or video placeholder span raises ``ValueError``.
         pad_to_max_length: On non-packed batches, pad every row to ``sequence_length``.
         pad_to_multiple_of: Non-packed padding multiple.
         enable_in_batch_packing: Pack the microbatch into one MCore THD row.
@@ -196,6 +221,13 @@ def exaone45_collate_fn(
     )
     visual_inputs = pop_generic_visual_inputs(batch, THW_GRID_VISUAL_KEYS)
     pad_token_id = getattr(get_processor_tokenizer(processor), "pad_token_id", None)
+    if not enable_in_batch_packing:
+        # Packing already rejects rows longer than sequence_length.
+        _reject_truncation_through_media(
+            batch["input_ids"],
+            sequence_length,
+            (processor.image_token_id, processor.video_token_id),
+        )
     prepare_sequence_batch(
         batch,
         sequence_length=sequence_length,
