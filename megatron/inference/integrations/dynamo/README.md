@@ -261,9 +261,11 @@ python -m torch.distributed.run --standalone --nproc-per-node=1 -m pytest -q \
   Without an epoch, and on partial or cancelled chunks, there is no
   `engine_data`. A backend that embeds the adapter can extend it by overriding
   `MegatronLLMEngine._final_engine_data`, and can have the engine's payload
-  stager stage a request by overriding `MegatronLLMEngine._offload_params`: the
-  final record then carries the stager's `payload_stage_metadata` instead of its
-  routing and prompt log probabilities.
+  stager stage a request by overriding `MegatronLLMEngine._offload_params`: once
+  the stage succeeds, the final record carries the stager's
+  `payload_stage_metadata` instead of its routing and prompt log probabilities.
+  The hook runs before a decode worker claims its handoff, so raising from it
+  rejects the request without holding the prefill allocation.
 - With MoE routing replay, no handoff carries routing. The prefill engine hands
   the prompt's routing to its payload stager (`stage(..., handoff=True)`), and
   the decode engine's stager receives routing from the prompt's end

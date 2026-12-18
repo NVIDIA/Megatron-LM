@@ -1050,6 +1050,30 @@ async def test_final_chunk_carries_policy_epoch_in_engine_data(role, staged):
     assert json.loads(json.dumps(engine_data)) == engine_data
 
 
+class _RejectingEmbedding(MegatronLLMEngine):
+    """A backend whose submission hook rejects the request's admission."""
+
+    def _offload_params(self, request):
+        raise ValueError("capture admission rejected")
+
+
+@pytest.mark.asyncio
+async def test_rejecting_submission_hook_never_claims_the_handoff():
+    # A claimed source allocation never expires, so a rejection must fail before the claim.
+    engine = _RejectingEmbedding(_config("decode"))
+    engine._claim_remote_handoff = AsyncMock()
+    engine.client = SimpleNamespace(add_request_with_kv_handoff_streaming=MagicMock())
+    with patch(
+        "megatron.inference.integrations.dynamo.llm_engine.require_prefill_result",
+        return_value={"disaggregated_params": {"kv_meta": {}, "block_ids": [4]}},
+    ):
+        with pytest.raises(ValueError, match="capture admission rejected"):
+            [chunk async for chunk in engine.generate({"token_ids": [1, 2, 3]}, _Context())]
+
+    engine._claim_remote_handoff.assert_not_called()
+    engine.client.add_request_with_kv_handoff_streaming.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_policy_epoch_tuples_become_json_lists():
     final = {"generated_tokens": [7], "policy_epoch": [(0, 3)]}

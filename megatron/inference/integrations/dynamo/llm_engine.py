@@ -374,6 +374,9 @@ class MegatronLLMEngine(LLMEngine):
                 self._request_ids.pop(context_id, None)
             return
 
+        # Run the submission hook before claiming a handoff: a claimed source allocation
+        # never expires, so a hook that raises (e.g. a rejected admission) must not hold one.
+        offload_params = self._offload_params(request)
         release: dict[str, Any] = {}
         if self.config.role == "decode" and not probe:
             prefill = require_prefill_result(request, DisaggregationMode.DECODE)
@@ -398,11 +401,11 @@ class MegatronLLMEngine(LLMEngine):
                 params,
                 disagg.get("kv_meta") or {},
                 list(disagg.get("block_ids") or []),
-                offload_params=self._offload_params(request),
+                offload_params=offload_params,
             )
         else:
             stream = self.client.add_request_streaming(
-                token_ids, params, offload_params=self._offload_params(request)
+                token_ids, params, offload_params=offload_params
             )
         self._request_ids[context_id] = stream.request_id
 

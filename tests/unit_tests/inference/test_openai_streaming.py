@@ -762,6 +762,47 @@ def test_json_safe_helpers_clamp_only_non_finite():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("include_usage", [False, True])
+async def test_stream_returns_stager_metadata_on_last_record(include_usage):
+    # Two staged streams of one response: their final replies carry the stager's handle in
+    # place of their payload, and the client reads it off the record before [DONE].
+    streams = []
+    for request_id, row in ((1, 4), (2, 5)):
+        stream = AsyncStream(request_id=request_id, cancel=lambda: None)
+        stream.put(
+            {
+                "final": {
+                    "prompt_tokens": [9],
+                    "generated_tokens": [1],
+                    "payload_offloaded": True,
+                    "payload_stage_metadata": {"store": "s3://bucket", f"row_{request_id}": row},
+                    "sampling_params": {"num_tokens_to_generate": 1},
+                }
+            }
+        )
+        stream.finish()
+        streams.append(stream)
+    records = [
+        record
+        async for record in openai_stream(
+            streams,
+            _Tokenizer(),
+            [_IncrementalDetokenizer(), _IncrementalDetokenizer()],
+            chat=True,
+            include_usage=include_usage,
+        )
+    ]
+    assert records[-1] == "data: [DONE]\n\n"
+    payloads = [json.loads(record.removeprefix("data: ")) for record in records[:-1]]
+    assert {key: payloads[-1].get(key) for key in ("store", "row_1", "row_2")} == {
+        "store": "s3://bucket",
+        "row_1": 4,
+        "row_2": 5,
+    }
+    assert all("store" not in payload for payload in payloads[:-1])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reason", ["stop", "length"])
 async def test_stream_preserves_engine_finish_reason_at_budget(reason):
     stream = AsyncStream(request_id=1, cancel=lambda: None)

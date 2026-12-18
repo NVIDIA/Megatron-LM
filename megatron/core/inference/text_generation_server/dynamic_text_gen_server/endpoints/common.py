@@ -339,9 +339,8 @@ def failed_requests_response(batch_results, prompt_token_count):
     return f"Inference request(s) failed: {error_detail}", 400 if has_nontransient_error else 500
 
 
-def unwrap_batch(batch_results):
-    """Unwrap every reply; the response id is the first reply's uid, stager metadata is merged."""
-    results = [unwrap_serialized_tensors(record) for record in batch_results]
+def merge_payload_stage_metadata(results):
+    """Merge the stager's response metadata from every reply of one response."""
     response_metadata = {}
     for result in results:
         for key, value in (result.get("payload_stage_metadata") or {}).items():
@@ -350,8 +349,14 @@ def unwrap_batch(batch_results):
                     f"payload stager returned conflicting response metadata for {key!r}"
                 )
             response_metadata[key] = value
+    return response_metadata
+
+
+def unwrap_batch(batch_results):
+    """Unwrap every reply; the response id is the first reply's uid, stager metadata is merged."""
+    results = [unwrap_serialized_tensors(record) for record in batch_results]
     response_uid = results[0]["uid"] if results else None
-    return results, response_uid, response_metadata
+    return results, response_uid, merge_payload_stage_metadata(results)
 
 
 def reply_prompt_length(result):
@@ -394,12 +399,22 @@ def build_usage(
     }
 
 
-def build_response(response_uid, object_type, choices, usage, response_metadata):
-    """Assemble the OpenAI envelope and merge the stager's metadata at the top level.
+def add_response_metadata(response, response_metadata):
+    """Merge the stager's metadata into an OpenAI-shaped response at the top level.
 
-    The OpenAI-shaped fields are reserved; a stager key colliding with one is a bug rather than
+    The response's own fields are reserved; a stager key colliding with one is a bug rather than
     something to overwrite silently.
     """
+    overlap = set(response).intersection(response_metadata)
+    if overlap:
+        raise ValueError(
+            f"payload stager response metadata collides with reserved fields: {sorted(overlap)}"
+        )
+    response.update(response_metadata)
+
+
+def build_response(response_uid, object_type, choices, usage, response_metadata):
+    """Assemble the OpenAI envelope and merge the stager's metadata at the top level."""
     response = {
         "id": response_uid,
         "object": object_type,
@@ -408,10 +423,5 @@ def build_response(response_uid, object_type, choices, usage, response_metadata)
         "choices": choices,
         "usage": usage,
     }
-    overlap = set(response).intersection(response_metadata)
-    if overlap:
-        raise ValueError(
-            f"payload stager response metadata collides with reserved fields: {sorted(overlap)}"
-        )
-    response.update(response_metadata)
+    add_response_metadata(response, response_metadata)
     return response

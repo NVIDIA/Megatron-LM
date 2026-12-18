@@ -965,8 +965,9 @@ routing from the prompt's end: `routing_indices` holds `generated - 1` rows from
 position `routing_token_offset`, the prompt length. A consumer joins the two by
 request uid, which the handoff keeps. To stage the decode completion in the engine,
 submit it with `offload_params` (`InferenceClient.add_request_with_kv_handoff_streaming`):
-a streamed request is staged when it carries them, so its routing never reaches the
-client. Transfer setup rejects routing replay with
+a streamed request is staged when it carries them, and once its stage succeeds its reply
+carries the stager's response metadata instead of its routing. Without a payload stager,
+or when the stage fails or declines, the reply keeps its routing. Transfer setup rejects routing replay with
 pipeline parallelism, because routing is recorded per pipeline stage.
 
 Shard models require a distributed checkpoint format such as `torch_dist`; legacy `torch`
