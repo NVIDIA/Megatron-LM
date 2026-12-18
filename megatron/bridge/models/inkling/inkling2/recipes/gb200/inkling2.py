@@ -144,6 +144,32 @@ def inkling2_small_pretrain_128gpu_gb200_bf16_config() -> PretrainConfigContaine
     return cfg
 
 
+def _inkling2_small_128gpu_sft_common() -> PretrainConfigContainer:
+    """Build the text and image SFT decoder with TP4, PP4 and EP32 on GB200."""
+    cfg = _sft_common()
+    cfg.model = AutoBridge.from_hf_pretrained(_MODEL_ID).get_model_config()
+    transformer = cfg.model.transformer
+    transformer.tensor_model_parallel_size = 4
+    transformer.pipeline_model_parallel_size = 4
+    transformer.expert_model_parallel_size = 32
+    transformer.sequence_parallel = True
+    transformer.inkling2_compile_ops = True
+    transformer.moe_token_dispatcher_type = "flex"
+    transformer.moe_flex_dispatcher_backend = "hybridep"
+    transformer.moe_flex_dispatcher_num_sms = 32
+    transformer.moe_permute_fusion_into_hybridep = True
+    # Keep whole attention/MoE blocks together when splitting the checkpoint's decoder.
+    pattern = cfg.model.hybrid_layer_pattern
+    stages = transformer.pipeline_model_parallel_size
+    if not pattern or len(pattern) % (2 * stages):
+        raise ValueError("Inkling 2 Small SFT needs an equal number of decoder blocks per stage.")
+    width = len(pattern) // stages
+    cfg.model.hybrid_layer_pattern = "|".join(
+        pattern[i : i + width] for i in range(0, len(pattern), width)
+    )
+    return cfg
+
+
 def inkling2_small_sft_128gpu_gb200_bf16_config() -> PretrainConfigContainer:
     """Return the Inkling 2 Small BF16 full SFT recipe for 128 GB200 GPUs (TP4, PP4, EP32).
 
@@ -157,26 +183,13 @@ def inkling2_small_sft_128gpu_gb200_bf16_config() -> PretrainConfigContainer:
     from megatron.bridge.data.sft_processing import ChatSFTPreprocessingConfig
     from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
 
-    cfg = _sft_common()
-    cfg.model = AutoBridge.from_hf_pretrained(_MODEL_ID).get_model_config()
+    cfg = _inkling2_small_128gpu_sft_common()
     cfg.model.seq_length = 8192
-    cfg.model.hybrid_layer_pattern = "|".join("*E" * blocks for blocks in (12, 12, 12, 12))
     cfg.model.freeze_vision_model = True
     cfg.model.freeze_vision_projection = True
     transformer = cfg.model.transformer
     transformer.pipeline_dtype = torch.bfloat16
-    transformer.tensor_model_parallel_size = 4
-    transformer.pipeline_model_parallel_size = 4
-    transformer.expert_model_parallel_size = 32
     transformer.expert_tensor_parallel_size = 1
-    transformer.sequence_parallel = True
-    # Run the AttnRes mixtures, short convolutions, clips and SiTU activations as compiled, fused
-    # kernels.
-    transformer.inkling2_compile_ops = True
-    transformer.moe_token_dispatcher_type = "flex"
-    transformer.moe_flex_dispatcher_backend = "hybridep"
-    transformer.moe_flex_dispatcher_num_sms = 32
-    transformer.moe_permute_fusion_into_hybridep = True
     # Packed rows can give EP ranks different token counts; HybridEP needs equal ones, so it pads
     # to the group maximum.
     transformer.moe_hybridep_pad_uneven_dispatch_inputs = True
@@ -315,32 +328,19 @@ def inkling2_small_sft_128gpu_gb200_bf16_long_context_config() -> PretrainConfig
     from megatron.bridge.data.sft_processing import ChatSFTPreprocessingConfig
     from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
 
-    cfg = _sft_common()
-    cfg.model = AutoBridge.from_hf_pretrained(_MODEL_ID).get_model_config()
+    cfg = _inkling2_small_128gpu_sft_common()
     cfg.model.seq_length = 32768
-    cfg.model.hybrid_layer_pattern = "|".join("*E" * blocks for blocks in (12, 12, 12, 12))
     cfg.model.freeze_vision_model = True
     cfg.model.freeze_vision_projection = True
     transformer = cfg.model.transformer
     transformer.pipeline_dtype = torch.bfloat16
-    transformer.tensor_model_parallel_size = 4
-    transformer.pipeline_model_parallel_size = 4
     transformer.context_parallel_size = 4
-    transformer.expert_model_parallel_size = 32
     transformer.expert_tensor_parallel_size = 1
-    transformer.sequence_parallel = True
     # Context-parallel SFT weights the loss by token across ranks.
     transformer.calculate_per_token_loss = True
-    # Run the AttnRes mixtures, short convolutions, clips and SiTU activations as compiled, fused
-    # kernels.
-    transformer.inkling2_compile_ops = True
     transformer.recompute_granularity = "full"
     transformer.recompute_method = "block"
     transformer.recompute_num_layers = 20
-    transformer.moe_token_dispatcher_type = "flex"
-    transformer.moe_flex_dispatcher_backend = "hybridep"
-    transformer.moe_flex_dispatcher_num_sms = 32
-    transformer.moe_permute_fusion_into_hybridep = True
     # Packed rows can give EP ranks different token counts; HybridEP needs equal ones, so it pads
     # to the group maximum.
     transformer.moe_hybridep_pad_uneven_dispatch_inputs = True
@@ -404,24 +404,11 @@ def inkling2_small_sft_128gpu_gb200_bf16_multimodal_config() -> PretrainConfigCo
     from megatron.bridge.data.builders.direct_hf_sft import DirectHFSFTDatasetConfig
     from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
 
-    cfg = _sft_common()
-    cfg.model = AutoBridge.from_hf_pretrained(_MODEL_ID).get_model_config()
-    cfg.model.hybrid_layer_pattern = "|".join("*E" * blocks for blocks in (12, 12, 12, 12))
+    cfg = _inkling2_small_128gpu_sft_common()
     transformer = cfg.model.transformer
-    transformer.tensor_model_parallel_size = 4
-    transformer.pipeline_model_parallel_size = 4
-    transformer.expert_model_parallel_size = 32
-    transformer.sequence_parallel = True
-    # Run the AttnRes mixtures, short convolutions, clips and SiTU activations as compiled, fused
-    # kernels.
-    transformer.inkling2_compile_ops = True
     transformer.recompute_granularity = "full"
     transformer.recompute_method = "uniform"
     transformer.recompute_num_layers = 1
-    transformer.moe_token_dispatcher_type = "flex"
-    transformer.moe_flex_dispatcher_backend = "hybridep"
-    transformer.moe_flex_dispatcher_num_sms = 32
-    transformer.moe_permute_fusion_into_hybridep = True
     cfg.mixed_precision = "bf16_mixed"
     cfg.train.train_iters = 100
     cfg.train.global_batch_size = 64
