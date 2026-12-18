@@ -11,7 +11,7 @@ from megatron.bridge.models.common.gpt.model_config import BridgeGPTMLAModelConf
 from megatron.bridge.models.deepseek.deepseek_v3.modeling.attention import (
     get_deepseek_decoder_block_spec,
 )
-from megatron.bridge.models.deepseek.recipes.h100.deepseek_v3 import (
+from megatron.bridge.models.deepseek.deepseek_v3.recipes.h100.deepseek_v3 import (
     deepseek_v3_pretrain_256gpu_h100_bf16_32nodes_config,
     deepseek_v3_pretrain_1024gpu_h100_bf16_config,
 )
