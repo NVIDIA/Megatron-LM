@@ -1,4 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Source https://github.com/inclusionAI/megatron-lm/commit/ff74d2a351b1ba02b7144eea28ce92e48d26d5fb
+# BSD-3-Clause, see LICENSE.
 
 """Registry of the GPU kernels Megatron-LM dispatches and the determinism tests that cover them.
 
@@ -1228,6 +1230,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/absorbed_mla.py",
         ),
         tests=(
+            K + "test_optimized_dsa.py",
             K + "test_fused_triton_kernels.py",
             K + "test_te_wrappers.py",
             R + 'test_mla_replay.py',
@@ -1247,9 +1250,56 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "out. The TE FusedMLAQUpProj GEMM path and mxfp8_quantize_only are not replayed.",
     ),
     KernelEntry(
+        name="dsa_packed_rope",
+        sources=("megatron/core/transformer/experimental_attention_variant/optimized_dsa/rope.py",),
+        tests=(K + "test_optimized_dsa.py",),
+        kind="triton",
+        notes="Packed RoPE-first and RoPE-last forward and backward replay.",
+    ),
+    KernelEntry(
+        name="dsa_kpool_native_selection",
+        sources=(
+            "megatron/core/transformer/experimental_attention_variant/optimized_dsa/ops/kpool_select.py",
+            "megatron/core/transformer/experimental_attention_variant/optimized_dsa/ops/kpool_select.cu",
+        ),
+        tests=(K + "test_optimized_dsa.py",),
+        kind="cuda-ext",
+        notes="Exact sampled-pivot top-k membership, stable ordering and token expansion.",
+    ),
+    KernelEntry(
+        name="dsa_packed_key_compression",
+        sources=(
+            "megatron/core/transformer/experimental_attention_variant/optimized_dsa/ops/kpool_compress.py",
+        ),
+        tests=(K + "test_optimized_dsa.py",),
+        kind="triton",
+        notes="Packed HF BF16 key compression, token offsets and visibility replay under contention.",
+    ),
+    KernelEntry(
+        name="dsa_hf_kpool_scores",
+        sources=(
+            "megatron/core/transformer/experimental_attention_variant/optimized_dsa/kpool.py",
+            "megatron/core/transformer/experimental_attention_variant/optimized_dsa/ops/kpool_scores.py",
+        ),
+        tests=(K + "test_optimized_dsa.py",),
+        kind="triton",
+        notes="The tiled SM100 scorer preserves the HF head-reduction order. Replay covers "
+        "projected head weights, ordered pool selection and causal token expansion under side-stream contention.",
+    ),
+    KernelEntry(
+        name="dsa_kpool_attention_indices",
+        sources=(
+            "megatron/core/transformer/experimental_attention_variant/optimized_dsa/ops/kpool_indices.py",
+        ),
+        tests=(K + "test_optimized_dsa.py",),
+        kind="triton",
+        notes="Canonical pool indices and row lengths match the cuDNN reference and replay "
+        "under side-stream contention.",
+    ),
+    KernelEntry(
         name="dsa_indexer_weights_projection",
         sources=("megatron/core/transformer/experimental_attention_variant/dsa.py",),
-        tests=(K + "test_te_wrappers.py",),
+        tests=(K + "test_optimized_dsa.py", K + "test_te_wrappers.py"),
         kind="dispatch",
         notes="Dispatches the non-quantized FP32 indexer projection to TE general_gemm when "
         "supported or FP32 torch.mm otherwise; the replay covers both forward routes and the "
@@ -1459,7 +1509,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="dsa_dispatch",
         sources=("megatron/core/transformer/experimental_attention_variant/dsa.py",),
-        tests=(K + "test_fused_triton_kernels.py", R + 'test_indexer_replay.py'),
+        tests=(
+            K + "test_optimized_dsa.py",
+            K + "test_fused_triton_kernels.py",
+            R + 'test_indexer_replay.py',
+        ),
         kind="dispatch",
         notes="DSA weights projection dispatches Transformer Engine general_gemm when available; "
         "replay covers the selected GEMM, deterministic torch fallback, and chunked KPool top-k.",
