@@ -30,7 +30,6 @@ def test_chunked_copy_tiles_large_metadata_batches(chunks):
     sizes = cp.where(indices % 3 == 0, 7, 37).astype(cp.uint64)
     src_addrs = offsets + cp.uint64(src.data.ptr)
     dst_addrs = offsets + cp.uint64(dst.data.ptr)
-    kernel((75,), (1024,), (src_addrs, dst_addrs, sizes, np.int32(chunks)))
 
     cols = cp.arange(row_width, dtype=cp.uint64)[None, :]
     first = (indices % 2)[:, None]
@@ -38,4 +37,7 @@ def test_chunked_copy_tiles_large_metadata_batches(chunks):
     expected[:chunks] = cp.where(
         (cols >= first) & (cols < first + sizes[:, None]), src[:chunks], 255
     )
-    cp.testing.assert_array_equal(dst, expected)
+    for _ in range(3):
+        dst.fill(255)
+        kernel((75,), (1024,), (src_addrs, dst_addrs, sizes, np.int32(chunks)))
+        cp.testing.assert_array_equal(dst, expected)

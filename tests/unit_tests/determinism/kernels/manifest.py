@@ -1157,7 +1157,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         sources=("megatron/core/resharding/nvshmem_copy_service/kernels/chunked_kernel.cu",),
         kind="cuda-ext",
         training_path=False,
-        exempt_reason="Byte copy for refit; needs NVSHMEM and a multi-GPU RL environment.",
+        tests=("tests/unit_tests/resharding/test_nvshmem_chunked_kernel.py",),
+        notes="Bit-exact copies replay on one device without NVSHMEM transport.",
     ),
     KernelEntry(
         name="nccl_m2n_expert_refit",
