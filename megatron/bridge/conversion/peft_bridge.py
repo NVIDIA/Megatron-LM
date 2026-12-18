@@ -36,10 +36,9 @@ from megatron.bridge.conversion.param_mapping import (
     ColumnParallelMapping,
     ConcatenatedQKVMapping,
     MambaInProjMapping,
+    QKVMapping,
     ReplicatedMapping,
     RowParallelMapping,
-    _split_gdn_grouped_to_separate,
-    split_gdn_linear_weights,
 )
 from megatron.bridge.conversion.utils import (
     extract_sort_key,
@@ -86,9 +85,6 @@ MEGATRON_TO_HF_LORA_SUFFIX = {
     ".linear_in.weight": ".lora_A.weight",
     ".linear_out.weight": ".lora_B.weight",
 }
-
-GDN_IN_PROJ_KEYS = ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")
-
 
 @dataclass(frozen=True)
 class AdapterWeightConversionTask:
@@ -255,16 +251,6 @@ class MegatronPeftBridge:
         # Some HF base names (e.g., Qwen3.5 MoE expert gate_up_proj) omit ".weight".
         return base_name + hf_suffix
 
-    def _is_gdn_in_proj_split(self, hf_weight_names: Iterable[str]) -> bool:
-        """Check whether the provided HF names correspond to split GDN in_proj weights."""
-
-        names = list(hf_weight_names)
-        if len(names) != 4:
-            return False
-        required = set(GDN_IN_PROJ_KEYS)
-        discovered = {token for name in names for token in required if token in name}
-        return discovered == required and all("linear_attn" in name for name in names)
-
     def _is_fused_fc1_gate_up(
         self,
         base_hf_weight_names: Iterable[str],
@@ -294,14 +280,6 @@ class MegatronPeftBridge:
             return False
 
         return True
-
-    def _infer_gdn_in_proj_projection_from_name(self, hf_name: str) -> Optional[str]:
-        """Return in_proj_qkv/z/b/a identifier based on the HF name."""
-
-        for projection_key in GDN_IN_PROJ_KEYS:
-            if projection_key in hf_name:
-                return projection_key
-        return None
 
     def _is_fused_fc1_gate_proj(self, hf_name: str) -> bool:
         """Return whether the HF name maps to the gate half of fused FC1."""
@@ -345,24 +323,6 @@ class MegatronPeftBridge:
         if experts_idx + 1 < len(parts) and parts[experts_idx + 1].isdigit():
             del parts[experts_idx + 1]
         return ".".join(parts)
-
-    def _split_gdn_in_proj_linear_out_weight(
-        self,
-        megatron_model: Union[MegatronModel, List[MegatronModel]],
-        linear_out_weight: torch.Tensor,
-    ) -> Dict[str, torch.Tensor]:
-        """Split a fused LoRA linear_out tensor for GDN in_proj adapters."""
-
-        model = megatron_model[0] if isinstance(megatron_model, list) else megatron_model
-        tp_size = parallel_state.get_tensor_model_parallel_world_size()
-        feature_dim = linear_out_weight.shape[1]
-        qkvz, ba = split_gdn_linear_weights(
-            model.config, linear_out_weight, tp_size=tp_size, feature_dim=feature_dim
-        )
-        qkv, z, b, a = _split_gdn_grouped_to_separate(
-            model.config, qkvz, ba, feature_dim=feature_dim
-        )
-        return {"in_proj_qkv": qkv, "in_proj_z": z, "in_proj_b": b, "in_proj_a": a}
 
     def _build_lora_hf_names(self, base_hf_weight_names: List[str]) -> tuple[List[str], List[str]]:
         """Build LoRA A/B names for a list of HF base parameter names."""
@@ -779,6 +739,12 @@ class MegatronPeftBridge:
                 split_output_rows = functools.partial(
                     base_mapping.split_output_rows, config=config, tp_size=tp_size
                 )
+            elif adapter_key == "adapter_q" and isinstance(base_mapping, QKVMapping):
+                config = base_mapping.broadcast_layer_config(config_module, "adapter_output_config")
+                if getattr(config, "attention_output_gate", False):
+                    split_output_rows = functools.partial(
+                        base_mapping.gated_query_lora_rows, num_heads=config.num_attention_heads
+                    )
 
             tasks_by_base[global_base_prefix].append(
                 AdapterWeightConversionTask(
@@ -1329,24 +1295,7 @@ class MegatronPeftBridge:
         linear_out_tensor: torch.Tensor,
         is_expert: bool = False,
     ) -> Optional[Dict[str, torch.Tensor]]:
-        """Return per-base-name linear_out slices for fused adapters, else None.
-
-        This supports fused GDN input projections and fused FC1 adapters
-        (split into gate/up along dim=0). The returned dict is keyed by the HF
-        base weight name (e.g. `...q_proj.weight` or `...gate_proj.weight`).
-        """
-
-        if self._is_gdn_in_proj_split(base_hf_weight_names):
-            gdn_linear_out_weights = self._split_gdn_in_proj_linear_out_weight(
-                megatron_model, linear_out_tensor
-            )
-            per_base = {}
-            for base_name in base_hf_weight_names:
-                projection_key = self._infer_gdn_in_proj_projection_from_name(base_name)
-                if projection_key is None:
-                    raise ValueError(f"Unknown GDN in_proj base weight name: {base_name}")
-                per_base[base_name] = gdn_linear_out_weights[projection_key]
-            return per_base
+        """Split the FC1 output factor into HF gate and up projections, when applicable."""
 
         is_fused_fc1 = self._is_fused_fc1_gate_up(base_hf_weight_names, linear_out_tensor)
         if is_fused_fc1:
@@ -1409,46 +1358,6 @@ class MegatronPeftBridge:
         base_weight = next(iter(converted_weights_dict.values()))
         base_weight_shape = base_weight.shape
         weight_names = converted_weights_dict.keys()
-        if self._is_gdn_in_proj_split(weight_names):
-            # GDN in_proj LoRA is defined on the fused Megatron tensor; split it into
-            # the four HF tensors (qkv/z/b/a) before merging.
-            config = unwrap_model(megatron_model)[0].config
-            hidden_size = config.hidden_size
-            qk_dim = config.linear_key_head_dim * config.linear_num_key_heads
-            v_dim = config.linear_value_head_dim * config.linear_num_value_heads
-            num_v_heads = config.linear_num_value_heads
-            fused_dim0 = 2 * qk_dim + 2 * v_dim + 2 * num_v_heads
-
-            base_device = base_weight.device
-            linear_out_on_base = (
-                linear_out_weight
-                if linear_out_weight.device == base_device
-                else linear_out_weight.to(base_device)
-            )
-            linear_in_on_base = (
-                linear_in_weight
-                if linear_in_weight.device == base_device
-                else linear_in_weight.to(base_device)
-            )
-            dummy_base = torch.zeros(
-                (fused_dim0, hidden_size), device=base_device, dtype=base_weight.dtype
-            )
-            lora_weight = LoRAMerge().merge(
-                dummy_base, linear_out_on_base, linear_in_on_base, alpha, dim, tp_group=None
-            )
-
-            tp_size = parallel_state.get_tensor_model_parallel_world_size()
-            qkvz, ba = split_gdn_linear_weights(config, lora_weight, tp_size=tp_size)
-            qkv, z, b, a = _split_gdn_grouped_to_separate(config, qkvz, ba)
-            gdn_slices = {"in_proj_qkv": qkv, "in_proj_z": z, "in_proj_b": b, "in_proj_a": a}
-
-            for hf_name, base_tensor in list(converted_weights_dict.items()):
-                projection_key = self._infer_gdn_in_proj_projection_from_name(hf_name)
-                if projection_key is None:
-                    raise ValueError(f"Unknown GDN in_proj weight name: {hf_name}")
-                converted_weights_dict[hf_name] = base_tensor + gdn_slices[projection_key]
-
-            return converted_weights_dict
         linear_out_weight_shape_view = (
             linear_out_weight[0] if linear_out_weight.ndim > 2 else linear_out_weight
         )
@@ -1593,7 +1502,11 @@ class MegatronPeftBridge:
                 continue
 
             linear_in_weight = target_adapter.linear_in_weight.weight
-            linear_out_weight = target_adapter.linear_out_weight.weight
+            linear_out_weight = (
+                target_adapter.output_projections[hf_name]
+                if target_adapter.output_projections is not None
+                else target_adapter.linear_out_weight.weight
+            )
             if is_grouped_expert:
                 expert_idx = self._infer_hf_expert_idx(hf_name)
                 if expert_idx is not None:
