@@ -31,7 +31,12 @@ class _ModelCollateSpec:
 
 
 # Model-owned registrations are added alongside their recipe/model ports.
-_MODEL_COLLATE_SPECS: dict[str, _ModelCollateSpec] = {}
+_MODEL_COLLATE_SPECS: dict[str, _ModelCollateSpec] = {
+    # Qwen3.5-VL checkpoints ship the Qwen3-VL processor.
+    "Qwen3VLProcessor": _ModelCollateSpec(
+        "megatron.bridge.models.qwen.qwen35.qwen35_vl_collate", "qwen2_5_collate_fn"
+    )
+}
 
 
 def always_use_model_collate(processor_type: str) -> bool:
