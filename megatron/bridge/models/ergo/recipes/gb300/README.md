@@ -6,7 +6,8 @@ samples or packs, one per replica. Megatron FSDP v2 shards parameters, gradients
 and optimizer state. The recipes disable prefetch and recompute one complete
 Ergo block at a time to limit peak memory.
 
-Use a Transformer Engine build with NCCL EP, GroupedTensor GEMMs, the grouped
+Use Transformers 5.25.0 or later for the native `ErgoConfig`. Use a
+Transformer Engine build with NCCL EP, GroupedTensor GEMMs, the grouped
 MLP op fuser with `ScaledSReLU`, fused routing and fused cross-entropy. The op
 fuser uses unit scales because Ergo applies routing weights after the expert
 output normalization. That final operation uses a Triton kernel.
@@ -74,6 +75,9 @@ model.transformer.context_parallel_size=32 train.global_batch_size=4
 Both configurations use all-gather for context parallelism. Ergo has eight
 key/value heads, so pure Ulysses all-to-all supports at most CP=8. Ring
 attention is unavailable for the sliding-window layers in this setup.
+On an eight-block 128K proxy at CP=16 and EP=32, using ring attention only
+on the global layers sustained 466.84 model TFLOP/s/GPU. All-gather on every
+layer sustained 475.51 under the same conditions.
 
 ## Train on your data
 
@@ -104,8 +108,11 @@ or `checkpoint.load=/checkpoints/run`, respectively.
 
 ## Use the FP32 all-to-all path and check a replay
 
-For the original CP=32, EP=32 configuration, append these overrides after the final
-`bash`. Resetting the unused flex backend clears the NCCL EP requirement.
+The reference path uses all-to-all for expert dispatch so weighted expert
+outputs stay in FP32 through token reduction. Context parallelism still uses
+all-gather. For the original CP=32, EP=32 configuration, append these overrides
+after the final `bash`. Resetting the unused flex backend clears the NCCL EP
+requirement.
 
 ```bash
 model.transformer.context_parallel_size=32 train.global_batch_size=4 \

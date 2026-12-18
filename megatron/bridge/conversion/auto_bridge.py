@@ -322,10 +322,6 @@ def _resolve_pretrained_wrapper_cls(
     supported architectures use :class:`PreTrainedCausalLM`.
     """
     architectures = getattr(config, "architectures", None) or []
-    if "ErgoForCausalLM" in architectures:
-        from megatron.bridge.models.ergo.ergo_bridge import ErgoPretrained
-
-        return ErgoPretrained
     if "NemotronH_Omni_Reasoning_V3" in architectures:
         from megatron.bridge.models.nemotron.nemotron_3_5_super_vl.super_vl_hf_pretrained import (
             Nemotron35VLPretrained,
@@ -2110,8 +2106,8 @@ class AutoBridge(Generic[MegatronModelT]):
         Args:
             model_config: Optional config with user overrides already applied.
                 When omitted, :meth:`get_model_config` supplies the defaults.
-            load_weights: Load Hugging Face weights during construction. Model families
-                with a sharded importer can load directly into MFSDPv2 parameter shards.
+            load_weights: Load Hugging Face weights before wrapping, or after MFSDP v2
+                has materialized a model constructed on the meta device.
             hf_path: Optional Hugging Face checkpoint path to load instead of
                 the bridge's original source.
             pg_collection: Existing process groups. Standalone single-process
@@ -2149,16 +2145,16 @@ class AutoBridge(Generic[MegatronModelT]):
             )
 
         original_perform_initialization = transformer_config.perform_initialization
-        ddp = kwargs.get("ddp_config")
         checkpoint_hooks = model_config.pre_wrap_hooks
         if (
             load_weights
-            and getattr(ddp, "use_megatron_fsdp", False)
-            and ddp.megatron_fsdp_version == 2
+            and transformer_config.init_model_with_meta_device
             and kwargs.get("wrap_with_ddp", True)
-            and getattr(type(self._model_bridge), "LOAD_AFTER_MFSDP_V2_WRAP", False)
+            and kwargs.get("use_megatron_fsdp", False)
+            and getattr(kwargs.get("ddp_config"), "megatron_fsdp_version", None) == 2
         ):
-            # A meta-initialized model has no storage until MFSDP builds its uneven shards.
+            # The builder selects the wrapper from its argument, independently of the
+            # similarly named DDP config field. Only the wrapper materializes these shards.
             checkpoint_hooks = model_config.post_wrap_hooks
         original_checkpoint_hooks = list(checkpoint_hooks)
         original_extra_metadata = model_config.extra_checkpoint_metadata

@@ -35,7 +35,6 @@ model:
   hf_id: Amazon-FMR/Ergo
   hf_revision: 6c3135eb42c8ef2ae46eb693e1a503f57432ff26  # pragma: allowlist secret
   architecture: ErgoForCausalLM
-  # Native Transformers support. Bridge also has a metadata-only config for older versions.
   min_transformers_version: "5.25.0"
 # Target environment for pending verification with the in-tree Megatron Bridge.
 verification_environment:

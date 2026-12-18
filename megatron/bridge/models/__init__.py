@@ -18,7 +18,6 @@ from megatron.bridge.models.bailing.bailing_moe_v2.bailing_moe2_bridge import Ba
 from megatron.bridge.models.beam.beam_bridge import BeamBridge
 from megatron.bridge.models.deepseek.deepseek_v3.deepseek_v3_bridge import DeepSeekV3Bridge
 from megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_bridge import DeepSeekV4Bridge
-from megatron.bridge.models.ergo.ergo_bridge import ErgoBridge
 from megatron.bridge.models.exaone.exaone45.exaone45_bridge import Exaone45Bridge
 from megatron.bridge.models.exaone.exaone_moe.exaone_moe_bridge import ExaoneMoeBridge
 from megatron.bridge.models.gemma.diffusion_gemma.diffusion_gemma_bridge import DiffusionGemmaBridge
@@ -57,3 +56,7 @@ from transformers import __version__ as _transformers_version
 # Inkling 2's configuration classes ship with Transformers 5.23.
 if _Version(_transformers_version) >= _Version("5.23"):
     from megatron.bridge.models.inkling.inkling2.inkling2_bridge import Inkling2Bridge
+
+# Ergo's native configuration ships with Transformers 5.25.
+if _Version(_transformers_version) >= _Version("5.25"):
+    from megatron.bridge.models.ergo.ergo_bridge import ErgoBridge
