@@ -12,6 +12,7 @@ import torch
 import torch.distributed as dist
 
 from megatron.core import msc_utils
+from megatron.core.context_parallel import get_batches_on_this_cp_rank
 from megatron.training.distillation import reader as replay
 from megatron.training.distillation import saver as v3_saver
 from megatron.training.distillation import storage as v3_storage
@@ -469,6 +470,103 @@ def test_cp_saver_reassembles_canonical_token_targets(runtime_environment, monke
     assert torch.equal(values, full_values[rows])
     assert torch.equal(indices, full_ids[rows])
     assert torch.equal(tail, full_tail[rows])
+
+
+def test_packed_saver_binds_real_producer_and_gathers_only_targets(
+    runtime_environment, monkeypatch
+):
+    args = runtime_environment
+    args.micro_batch_size = args.global_batch_size = 2
+    monkeypatch.setattr(v3_saver, "get_num_microbatches", lambda: 1)
+    cp_group = types.SimpleNamespace(size=lambda: 2, rank=lambda: 0)
+    groups = types.SimpleNamespace(cp=cp_group)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: group.size())
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: group.rank())
+    tokens = torch.arange(1, 21).reshape(2, 10)
+    raw = {
+        "tokens": tokens,
+        "labels": tokens + 1,
+        "position_ids": torch.arange(10).expand(2, 10).clone(),
+        "loss_mask": torch.ones(2, 10),
+        "cu_seqlens": torch.tensor([[0, 3, 10], [0, 5, 10]], dtype=torch.int32),
+    }
+    saver = v3_saver.PairedLogitsSaver.__new__(v3_saver.PairedLogitsSaver)
+    saver.tp_rank = saver.cp_rank = saver.dp_rank = 0
+    saver.cp_size, saver.dp_size = 2, 1
+    saver.cp_group, saver._cp_dst_rank_global = cp_group, 9
+    saver.metadata_dict = {"contract": {"attention_mode": "isolated_segments"}}
+    saver._real_vocab_size = 128
+    saver._captured = []
+    saver._attempt_microbatch = saver._curr_mtp_passes = saver._mtp_outputs = 0
+    saver.capture(raw)
+    captured, mapping = saver._pending_input
+    assert mapping is None  # Raw capture must not infer the packed CP partition.
+    raw["tokens"].fill_(999)
+    raw["labels"].fill_(999)
+    raw["loss_mask"].zero_()
+    raw["cu_seqlens"].fill_(999)
+    torch.testing.assert_close(captured["tokens"], torch.arange(1, 21, dtype=torch.int32))
+    torch.testing.assert_close(captured["labels"], torch.arange(2, 22, dtype=torch.int32))
+    assert captured["loss_mask"].all()
+    torch.testing.assert_close(
+        captured["cu_seqlens"][0], torch.tensor([0, 3, 10], dtype=torch.int32)
+    )
+
+    # Uneven IDM documents require both CP rounding and extra TP alignment:
+    # Core produces 32 output slots for these 20 source tokens.
+    boundaries = torch.tensor([[0, 3, 10, 15, 20]], dtype=torch.int32)
+    producer = get_batches_on_this_cp_rank(
+        {
+            "tokens": captured["tokens"].reshape(1, -1),
+            "cu_seqlens": boundaries,
+            "cu_seqlens_padded": boundaries.clone(),
+            "max_seqlen": torch.tensor([7], dtype=torch.int32),
+        },
+        boundary_layout="zigzag",
+        dynamic_cp=False,
+        cp_group=cp_group,
+        sequence_parallel=True,
+        tp_group=types.SimpleNamespace(size=lambda: 4),
+        tokens_per_sample=10,
+    )
+    source_indices = producer.source_token_indices["zigzag"]
+    assert source_indices.shape == (2, 16)
+    assert (source_indices < 0).any()
+    full_ids = captured["tokens"].long().reshape(-1, 1)
+    full_values = -(full_ids.float() + 100) / 100
+    full_tail = format_contract.tail_logprob(full_values)
+    mapped = [
+        replay.map_targets(full_values, full_ids, full_tail, row.reshape(-1, 1))
+        for row in source_indices
+    ]
+    saver._process_single_microbatch = lambda _: mapped[0]
+    with pytest.raises(RuntimeError, match="requires its current producer token mapping"):
+        saver._forward_hook(types.SimpleNamespace(training=True), (), torch.empty(16, 1, 1))
+    saver._attempt_microbatch = 0
+    saver.bind_producer_layout(producer, pg_collection=groups)
+    bound = saver._pending_input[1]
+    assert bound.source_indices is source_indices
+    assert bound.local_cpu_indices is None  # Teacher binding adds no per-rank CPU mapping copy.
+    calls = []
+
+    def gather(tensor, buffers, dst, group):
+        assert dst == 9 and group is cp_group
+        field = len(calls)
+        torch.testing.assert_close(tensor, mapped[0][field])
+        for rank, output in enumerate(buffers):
+            output.copy_(mapped[rank][field])
+        calls.append(tensor)
+
+    monkeypatch.setattr(dist, "gather", gather)
+    saver._forward_hook(types.SimpleNamespace(training=True), (), torch.empty(16, 1, 1))
+    assert len(calls) == 3  # Values, vocabulary IDs and tails; never the producer's index table.
+    batch = saver._iteration_records["batch"]
+    restored, _ = arrow.decode_block(batch.select(list(arrow.INPUT_COLUMNS)))
+    values, indices, tail = batch_targets(batch)
+    torch.testing.assert_close(restored["tokens"].long(), full_ids.squeeze(-1))
+    torch.testing.assert_close(values, full_values)
+    torch.testing.assert_close(indices.long(), full_ids)
+    torch.testing.assert_close(arrow._tensor(tail), full_tail)
 
 
 def test_v3_async_write_failure_sets_shared_event(runtime_environment, monkeypatch, tmp_path):

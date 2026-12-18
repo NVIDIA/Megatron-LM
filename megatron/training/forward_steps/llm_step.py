@@ -260,8 +260,14 @@ def forward_step(
         cp_batch = get_batch(
             data_iterator, pg_collection=pg_collection, vp_stage=vp_stage, **batch_options
         )
-        if not any(paired_phases(cfg)):
-            prepare_cached_logits_batch(cp_batch, pg_collection=pg_collection)
+        if paired_phases(cfg)[0]:
+            from megatron.training.distillation.runtime import bind_dump_layout
+
+            bind_dump_layout(cp_batch, pg_collection=pg_collection, vp_stage=vp_stage)
+        elif not paired_phases(cfg)[1]:
+            prepare_cached_logits_batch(
+                cp_batch, pg_collection=pg_collection, training=model.training
+            )
         batch = cp_batch.get_batch()
         # The scheduler already supplies global totals. Otherwise each physical rank
         # counts a logical microbatch only once, not once per virtual model chunk.

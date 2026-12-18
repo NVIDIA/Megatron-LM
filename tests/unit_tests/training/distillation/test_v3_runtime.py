@@ -32,6 +32,27 @@ def runtime_environment(monkeypatch):
         yield args
 
 
+def test_dump_layout_binding_obeys_explicit_virtual_stage_and_tp_owner(monkeypatch):
+    monkeypatch.setattr(
+        mpu, "is_pipeline_last_stage", lambda **kw: kw["vp_stage"] == 2 and not kw["ignore_virtual"]
+    )
+    owner = [0]
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_rank", lambda: owner[0])
+    calls = []
+    saver = types.SimpleNamespace(
+        bind_producer_layout=lambda batch, **kwargs: calls.append((batch, kwargs))
+    )
+    monkeypatch.setattr(logits_saver, "get_logits_saver", lambda: saver)
+    batch, groups = object(), object()
+    v3_runtime.bind_dump_layout(batch, pg_collection=groups, vp_stage=0)
+    owner[0] = 1
+    v3_runtime.bind_dump_layout(batch, pg_collection=groups, vp_stage=2)
+    assert not calls
+    owner[0] = 0
+    v3_runtime.bind_dump_layout(batch, pg_collection=groups, vp_stage=2)
+    assert calls == [(batch, {"pg_collection": groups})]
+
+
 @pytest.mark.parametrize(
     "mode,change,message",
     [

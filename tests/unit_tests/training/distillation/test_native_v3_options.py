@@ -143,7 +143,6 @@ def test_native_replay_uses_execution_width_and_saved_attention(
         "seq_length": 64,
         "has_cu_seqlens": packed,
         "create_attention_mask_in_dataloader": explicit_mask,
-        "use_per_sequence_balancing": False,
     }
 
 

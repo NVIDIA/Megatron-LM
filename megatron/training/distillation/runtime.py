@@ -952,6 +952,19 @@ def capture_dump_batch(batch: dict, *, hybrid: bool = False, vp_stage: int | Non
         saver.capture(batch, hybrid=hybrid)
 
 
+def bind_dump_layout(cp_batch, *, pg_collection, vp_stage: int | None = None) -> None:
+    """Pair the raw teacher input with Core's actual output-boundary token indices."""
+    from megatron.core import parallel_state as mpu
+
+    from .saver import get_logits_saver
+
+    if not _is_pipeline_last_stage(mpu, vp_stage) or mpu.get_tensor_model_parallel_rank() != 0:
+        return
+    saver = get_logits_saver()
+    if saver is not None and hasattr(saver, "bind_producer_layout"):
+        saver.bind_producer_layout(cp_batch, pg_collection=pg_collection)
+
+
 def replay_batch_options() -> dict:
     """Native student batching derives its attention layout from the saved contract.
 
@@ -967,7 +980,6 @@ def replay_batch_options() -> dict:
         "seq_length": args.seq_length,
         "has_cu_seqlens": args.sft or args.dataloader_inter_document_masking,
         "create_attention_mask_in_dataloader": args.create_attention_mask_in_dataloader,
-        "use_per_sequence_balancing": args.dataloader_inter_document_masking and not args.sft,
     }
 
 

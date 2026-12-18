@@ -88,7 +88,6 @@ def test_tp0_interception_precedes_transfer_and_broadcast(run_config, monkeypatc
             "micro_batch_size": 3,
             "has_cu_seqlens": True,
             "create_attention_mask_in_dataloader": False,
-            "use_per_sequence_balancing": True,
         },
     )
     assert events == (["transform", "transfer", "broadcast"] if tp_rank == 0 else ["broadcast"])
@@ -149,8 +148,11 @@ def test_native_step_pairs_inputs_targets_boundaries_and_loss(
         None,
     )
     saver = MagicMock()
-    saver.set_current_cu_seqlens.side_effect = lambda value: events.append(("boundaries", value))
     monkeypatch.setattr(logits_saver, "get_logits_saver", lambda: saver)
+    binding = MagicMock(
+        side_effect=lambda batch, **kwargs: events.append(("producer-layout", batch))
+    )
+    monkeypatch.setattr(v3_runtime, "bind_dump_layout", binding)
     monkeypatch.setattr(
         v3_runtime,
         "on_tp0_batch",
@@ -188,14 +190,16 @@ def test_native_step_pairs_inputs_targets_boundaries_and_loss(
             (["inputs"] if paired else [])
             + (["targets"] if paired and loading else [])
             + (["legacy-layout"] if not paired else [])
-            + (["boundaries"] if not loading else [])
+            + (["producer-layout"] if not loading else [])
             + ["model"]
         )
         if not loading:
-            assert events[-2][1] is padded_boundaries
+            assert events[-2][1] is cp_batch
+            binding.assert_called_with(cp_batch, pg_collection=model.pg_collection, vp_stage=2)
         if paired:
             assert events[0][1] == {"hybrid": hybrid, "vp_stage": 2}
         assert ("cp_batch" in events[-1][1]) == hybrid
+        saver.set_current_cu_seqlens.assert_not_called()
     factory.assert_called_once_with(cfg)
 
 
@@ -223,7 +227,6 @@ def test_replay_validation_uses_validation_layout_without_staging_targets(run_co
         "micro_batch_size": 2,
         "has_cu_seqlens": False,
         "create_attention_mask_in_dataloader": False,
-        "use_per_sequence_balancing": False,
     }
     assert "_tp0_batch_transform" not in shared.call_args.kwargs
     assert shared.call_args.kwargs["_before_forward"].keywords == {"replay": False}

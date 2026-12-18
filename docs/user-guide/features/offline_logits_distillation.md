@@ -226,9 +226,19 @@ The student run's parallelism does not need to match the teacher run's:
 - **Micro-batch size** and **global batch size** may each differ from the teacher run,
   provided the new value is an integer multiple (in either direction) of the saved
   value.
-- **Context parallelism** is CP-agnostic: shards store the full sequence, and each rank
-  slices out its own CP zigzag chunk locally, so CP size can change freely as long as
-  sequence length stays divisible by `2 * context_parallel_size`.
+- **Context parallelism:** shards store complete sample rows. Dense sequences use the
+  configured global boundary layout. Static packed SFT and ordinary inter-document
+  masking use the current Core producer's token indices at loss time, including any
+  padding Core adds for CP/SP; document partitioning is not reconstructed by the reader.
+  Legacy SFT caches retain their original physical padding: changing the student CP
+  size remains subject to the saved-padding compatibility checks, and packed rows
+  cannot be shortened. Ordinary IDM normalization still applies at CP size one.
+
+Packed loading buffers complete targets until the current microbatch's producer map
+is available. At CP size `C`, those retained buffers can be about `C` times larger than
+pre-sliced buffers. Selection copies only the current CP rank's rows into pinned CPU
+staging when the source is pinned; it does not transpose/copy the entire target buffer.
+The on-disk V1/V2 encodings and sample identities are unchanged.
 
 A `LogprobsReshardPlan` (`megatron/training/distillation/legacy/utils.py`) computes, for each
 load-side microbatch, which saved DP-rank shard(s) and row ranges to read.

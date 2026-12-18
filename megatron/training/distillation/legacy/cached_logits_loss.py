@@ -112,6 +112,7 @@ from megatron.training.distillation.legacy.utils import (
     storage_glob_with_caching,
     unflatten_logit_samples,
     uses_logical_idm_cache,
+    uses_static_packed_cache,
     v2_iter_logprobs_tar_entries,
     v2_sorted_batched_tars,
 )
@@ -137,6 +138,48 @@ logger = logging.getLogger(__name__)
 # Per-(d_save) cache entry: (i_save, values_monolith, indices_monolith,
 # cu_seqlens_padded_monolith).
 _StreamCacheEntry = Tuple[int, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]
+
+
+def _validate_packed_cp(meta, cp_size, cp_layout):
+    """Preserve old SFT physical-padding constraints even when IO loads full rows."""
+    if (
+        cp_size > 1
+        and is_packed_sequence_run()
+        and not uses_logical_idm_cache()
+        and cp_layout == "zigzag"
+    ):
+        cp_size_save = meta.get("saver", {}).get("cp_size_save")
+        if cp_size_save is not None and cp_size_save % cp_size != 0:
+            raise ValueError(
+                f"Cached-logits CP resharding from saved context-parallel "
+                f"size {cp_size_save} to current context-parallel size "
+                f"{cp_size} is not supported for packed (--sft) "
+                "sequences. SFTDataset pads each document to a multiple "
+                f"of 2*context_parallel_size of the run that built it, so "
+                f"documents saved at CP={cp_size_save} are only "
+                "guaranteed compatible with load CP sizes that evenly "
+                f"divide {cp_size_save} (this load's CP={cp_size} "
+                f"does not: {cp_size_save} % {cp_size} != 0). "
+                "Regenerate the teacher cache at a CP size that is a "
+                f"multiple of {cp_size}, or load at a CP size that "
+                f"evenly divides {cp_size_save}."
+            )
+        if cp_size_save is not None and cp_size_save > cp_size and safe_get_rank() == 0:
+            warnings.warn(
+                "Cached-logits CP resharding from a larger saved "
+                f"context-parallel size ({cp_size_save}) down to this "
+                f"run's context-parallel size ({cp_size}) for "
+                "packed (--sft) sequences: this is mechanically safe "
+                "(no reshard error), but SFTDataset's per-document "
+                "truncation point also depends on context_parallel_size "
+                "-- the higher-CP teacher run may have truncated more "
+                "content per document than this run's own data pipeline "
+                "would, leaving some of this run's trailing tokens "
+                "without corresponding teacher logits. This mismatch is "
+                "not detected or corrected here; match CP sizes between "
+                "save and load if exact content alignment matters.",
+                UserWarning,
+            )
 
 
 class TeacherTarDataset(torch.utils.data.IterableDataset):
@@ -196,6 +239,7 @@ class TeacherTarDataset(torch.utils.data.IterableDataset):
         ignore_hash: bool = False,
         meta: Optional[Dict[str, Any]] = None,
         cp_layout: str = "zigzag",
+        execution_cp_size: Optional[int] = None,
     ):
         self.logprobs_dir = logprobs_dir
         self.cp_layout = cp_layout
@@ -206,6 +250,7 @@ class TeacherTarDataset(torch.utils.data.IterableDataset):
             )
         self.cp_rank = cp_rank
         self.cp_size = cp_size
+        self._execution_cp_size = cp_size if execution_cp_size is None else execution_cp_size
         self.dp_rank = dp_rank
         self.dp_size = dp_size
         self.start_iteration = start_iteration
@@ -239,7 +284,11 @@ class TeacherTarDataset(torch.utils.data.IterableDataset):
         # with cp_size > 1. When True, a decoded payload missing
         # cu_seqlens_padded means it was written before the CP+packing fix
         # and can't be correctly resharded; see _decode_entry.
-        self._requires_cu_seqlens = self.cp_size > 1 and is_packed_sequence_run()
+        self._requires_cu_seqlens = (
+            self._execution_cp_size > 1
+            and is_packed_sequence_run()
+            and not uses_logical_idm_cache()
+        )
 
         # Packed (--sft) documents are padded per-document to a multiple of
         # 2 * context_parallel_size of whichever run built the SFTDataset
@@ -252,39 +301,7 @@ class TeacherTarDataset(torch.utils.data.IterableDataset):
         # 2*cp_size_load, surfacing later as an opaque per-document
         # ValueError deep in slice_tensor_for_cp_rank. Check it once, up
         # front, with an explanation instead.
-        if self._requires_cu_seqlens and self.cp_layout == "zigzag":
-            cp_size_save = meta.get("saver", {}).get("cp_size_save")
-            if cp_size_save is not None and cp_size_save % self.cp_size != 0:
-                raise ValueError(
-                    f"Cached-logits CP resharding from saved context-parallel "
-                    f"size {cp_size_save} to current context-parallel size "
-                    f"{self.cp_size} is not supported for packed (--sft) "
-                    "sequences. SFTDataset pads each document to a multiple "
-                    f"of 2*context_parallel_size of the run that built it, so "
-                    f"documents saved at CP={cp_size_save} are only "
-                    "guaranteed compatible with load CP sizes that evenly "
-                    f"divide {cp_size_save} (this load's CP={self.cp_size} "
-                    f"does not: {cp_size_save} % {self.cp_size} != 0). "
-                    "Regenerate the teacher cache at a CP size that is a "
-                    f"multiple of {self.cp_size}, or load at a CP size that "
-                    f"evenly divides {cp_size_save}."
-                )
-            if cp_size_save is not None and cp_size_save > self.cp_size and safe_get_rank() == 0:
-                warnings.warn(
-                    "Cached-logits CP resharding from a larger saved "
-                    f"context-parallel size ({cp_size_save}) down to this "
-                    f"run's context-parallel size ({self.cp_size}) for "
-                    "packed (--sft) sequences: this is mechanically safe "
-                    "(no reshard error), but SFTDataset's per-document "
-                    "truncation point also depends on context_parallel_size "
-                    "-- the higher-CP teacher run may have truncated more "
-                    "content per document than this run's own data pipeline "
-                    "would, leaving some of this run's trailing tokens "
-                    "without corresponding teacher logits. This mismatch is "
-                    "not detected or corrected here; match CP sizes between "
-                    "save and load if exact content alignment matters.",
-                    UserWarning,
-                )
+        _validate_packed_cp(meta, self._execution_cp_size, self.cp_layout)
 
         if decode_lookahead is None:
             # When each load step consumes >1 saved iters, scale the lookahead
@@ -408,14 +425,16 @@ class TeacherTarDataset(torch.utils.data.IterableDataset):
                 "regenerate the teacher cache."
             )
         i_save = entry.start_sample // self._plan.gbs_save
-        if uses_logical_idm_cache():
-            # Older IDM writers could persist one flattened column per microbatch.
-            # Recover logical sample columns before the existing DP/MBS resharder.
+        if uses_static_packed_cache() and self.cp_size == 1:
+            # Older packed writers could persist one flattened column per microbatch.
+            # Recover sample columns using the original physical dataset width.
             from megatron.training.datasets.utils import get_dataset_input_length
 
             length = get_dataset_input_length(get_run_config().data.dataset)
-            values = unflatten_logit_samples(values, length)
-            indices = unflatten_logit_samples(indices, length)
+            expected_rows = self._plan.samples_per_save_shard
+            if values.size(1) != expected_rows:
+                values = unflatten_logit_samples(values, length)
+                indices = unflatten_logit_samples(indices, length)
             # Source token positions now come from the live producer, including old
             # v1 caches without boundaries. Sample identity/range checks remain active.
             cu_seqlens_padded = None
@@ -757,6 +776,7 @@ class LegacyTeacherTarDataset(TeacherTarDataset):
         ignore_hash: bool = False,
         meta: Optional[Dict[str, Any]] = None,
         cp_layout: str = "zigzag",
+        execution_cp_size: Optional[int] = None,
     ):
         # NOTE: intentionally bypass the v2 base ``__init__`` because it
         # demands v2 metadata fields and constructs a LogprobsReshardPlan
@@ -765,6 +785,7 @@ class LegacyTeacherTarDataset(TeacherTarDataset):
         self.cp_layout = cp_layout
         self.cp_rank = cp_rank
         self.cp_size = cp_size
+        self._execution_cp_size = cp_size if execution_cp_size is None else execution_cp_size
         self.dp_rank = dp_rank
         self.dp_size = dp_size
         self.start_iteration = start_iteration
@@ -798,6 +819,7 @@ class LegacyTeacherTarDataset(TeacherTarDataset):
         # v1-era saves did), reject mismatches up-front rather than producing
         # silently-wrong KD losses.
         train = get_run_config().train
+        _validate_packed_cp(meta or {}, self._execution_cp_size, self.cp_layout)
         saver_meta = (meta or {}).get("saver", {})
         saved_mbs = saver_meta.get("mbs_save")
         saved_gbs = saver_meta.get("gbs_save")
@@ -893,12 +915,17 @@ class LegacyTeacherTarDataset(TeacherTarDataset):
         # tars this dataset handles, it returns lists and no cu_seqlens
         # (v1 never carries it -- see the class docstring).
         values_list, indices_list, _ = decode_logprobs_payload(entry.data)
-        if uses_logical_idm_cache():
+        if uses_static_packed_cache() and self.cp_size == 1:
             from megatron.training.datasets.utils import get_dataset_input_length
 
             length = get_dataset_input_length(get_run_config().data.dataset)
-            values_list = [unflatten_logit_samples(v, length) for v in values_list]
-            indices_list = [unflatten_logit_samples(v, length) for v in indices_list]
+            mbs = get_run_config().train.micro_batch_size
+            values_list = [
+                unflatten_logit_samples(v, length) if v.size(1) != mbs else v for v in values_list
+            ]
+            indices_list = [
+                unflatten_logit_samples(v, length) if v.size(1) != mbs else v for v in indices_list
+            ]
         return entry.iteration, values_list, indices_list
 
     def _discover_shards(self, already_processed: set, dp_save: int) -> List[str]:
@@ -1034,6 +1061,7 @@ def make_teacher_tar_dataset(
     msc_prefetch_depth: int = 2,
     ignore_hash: bool = False,
     cp_layout: str = "zigzag",
+    execution_cp_size: Optional[int] = None,
 ) -> TeacherTarDataset:
     """Build the right :class:`TeacherTarDataset` for the on-disk format.
 
@@ -1059,6 +1087,7 @@ def make_teacher_tar_dataset(
         ignore_hash=ignore_hash,
         meta=meta,
         cp_layout=cp_layout,
+        execution_cp_size=execution_cp_size,
     )
 
 
@@ -1142,6 +1171,7 @@ class CachedLogitsKDLoss:
         # "drop the trailing tokens" operation for packed data. See __call__.
         self._is_packed = is_packed_sequence_run()
         self._logical_idm_cache = uses_logical_idm_cache()
+        self._producer_packed = uses_static_packed_cache()
 
         # ---- DataLoader (lazy-initialised on first call) ----
         self._dataloader_iter: Optional[Iterator] = None
@@ -1177,8 +1207,8 @@ class CachedLogitsKDLoss:
         # v2 (monolith + resharding) or v1 (legacy list-of-microbatches) reader.
         dataset = make_teacher_tar_dataset(
             self.logprobs_dir,
-            0 if self._logical_idm_cache else self.cp_rank,
-            1 if self._logical_idm_cache else self.cp_size,
+            0 if getattr(self, "_producer_packed", self._logical_idm_cache) else self.cp_rank,
+            1 if getattr(self, "_producer_packed", self._logical_idm_cache) else self.cp_size,
             self.dp_rank,
             self.dp_size,
             start_iteration=start_iteration,
@@ -1186,6 +1216,7 @@ class CachedLogitsKDLoss:
             msc_prefetch_depth=self._msc_prefetch_depth,
             ignore_hash=self._ignore_hash,
             cp_layout=self.cp_layout,
+            execution_cp_size=self.cp_size,
         )
         # Remote shard discovery uses a per-PP-stage collective, so keep the
         # iterable in the main training process (all last-PP ranks participate).
@@ -1291,10 +1322,14 @@ class CachedLogitsKDLoss:
         # ---- move teacher data to GPU (non-blocking: tensors are pinned) ----
         teacher_values = self._current_values[microbatch_idx]
         teacher_indices = self._current_indices[microbatch_idx]
-        if self._logical_idm_cache:
+        if self._logical_idm_cache or getattr(self, "_producer_packed", False):
             if packed_layout is None:
-                raise ValueError("Cached IDM loss requires the current producer's source mapping")
-            teacher_values = packed_layout.select(teacher_values)
+                raise ValueError(
+                    "Cached packed loss requires the current producer's source mapping"
+                )
+            teacher_values = packed_layout.select(
+                teacher_values, fill_value=CACHED_LOGITS_LOGPROB_SENTINEL
+            )
             teacher_indices = packed_layout.select(teacher_indices)
         teacher_values = teacher_values.to(student_logits.device, non_blocking=True)
         teacher_indices = teacher_indices.to(student_logits.device, non_blocking=True)

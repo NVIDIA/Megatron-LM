@@ -5,7 +5,6 @@
 from functools import partial
 
 from megatron.training.datasets.utils import get_dataset_input_length
-from megatron.training.distillation.config import paired_phases
 from megatron.training.forward_steps import llm_step
 from megatron.training.global_vars import get_run_config
 from megatron.training.losses import build_loss_func
@@ -13,24 +12,11 @@ from megatron.training.models.hybrid import HybridModelConfig
 
 
 def _before_forward(cp_batch, vp_stage, *, replay: bool) -> None:
-    """Stage paired targets and preserve V2/V3 savers' packed-document boundaries."""
+    """Stage paired targets after the shared step prepares the producer's layout."""
     if replay:
         from megatron.training.distillation.runtime import stage_targets
 
         stage_targets(vp_stage=vp_stage)
-    # Legacy readers bind their producer layout in llm_step. Rebinding only the
-    # boundaries here would erase that layout before the output hook consumes it.
-    if not paired_phases(get_run_config())[0]:
-        return
-    from megatron.training.distillation.saver import get_logits_saver
-
-    saver = get_logits_saver()
-    if saver is not None:
-        batch = cp_batch.get_batch()
-        boundaries = batch.get("cu_seqlens_padded")
-        if boundaries is None:
-            boundaries = batch.get("cu_seqlens")
-        saver.set_current_cu_seqlens(boundaries)
 
 
 def build_forward_step(config):
@@ -70,7 +56,6 @@ def forward_step(data_iterator, model, return_schedule_plan=False, *, loss_func)
             "micro_batch_size": cfg.validation.eval_micro_batch_size or cfg.train.micro_batch_size,
             "has_cu_seqlens": cfg.data.has_cu_seqlens(),
             "create_attention_mask_in_dataloader": cfg.data.creates_attention_mask(),
-            "use_per_sequence_balancing": cfg.data.use_per_sequence_balancing(),
         }
     return llm_step.forward_step(
         data_iterator,

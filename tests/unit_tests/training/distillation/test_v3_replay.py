@@ -12,7 +12,8 @@ import torch
 import torch.distributed as dist
 
 import megatron.core.parallel_state as mpu
-from megatron.core.context_parallel.layout import _build_thd_zigzag_metadata
+from megatron.core.context_parallel import get_batches_on_this_cp_rank
+from megatron.core.context_parallel.layout import build_packed_cp_source_indices
 from megatron.core.context_parallel.utils import _get_batch_on_this_cp_rank_contiguous
 from megatron.core.utils import (
     _get_batch_on_this_cp_rank_per_sequence_balancing,
@@ -579,11 +580,13 @@ def test_cp_token_maps_cover_every_token_and_match_targets(packed, layout):
         assert torch.equal(local_indices.squeeze(-1), captured["tokens"][mapping].long())
 
 
-def test_packed_cp_padding_validation():
+def test_packed_cp_inserts_alignment_padding():
     captured = v3_saver.capture_batch(inputs([0], length=8, packed=True))
-    captured["cu_seqlens"] = [torch.tensor([0, 2, 8])]
-    with pytest.raises(ValueError, match="padding"):
-        replay.token_map(captured, 0, 2)
+    captured["cu_seqlens"] = [torch.tensor([0, 2, 8], dtype=torch.int32)]
+    mappings = torch.cat([replay.token_map(captured, rank, 2).flatten() for rank in range(2)])
+    assert mappings.numel() == 12
+    assert (mappings < 0).sum().item() == 4
+    assert sorted(mappings[mappings >= 0].tolist()) == list(range(8))
 
 
 @pytest.mark.parametrize(
@@ -594,6 +597,8 @@ def test_token_maps_match_megatron_cpu_partitioning(packed, layout, monkeypatch)
     """Compare against the actual entrypoint flattening and CP helpers."""
     source = inputs([0, 1, 2], length=16, packed=packed)
     source["tokens"] = torch.arange(48).reshape(3, 16)
+    if packed:
+        source["max_seqlen"] = torch.tensor([8, 8, 8], dtype=torch.int32)
     captured = v3_saver.capture_batch(source)
     full = flatten_batch_for_packed_sequences(dict(source))
     helper = (
@@ -604,23 +609,36 @@ def test_token_maps_match_megatron_cpu_partitioning(packed, layout, monkeypatch)
     monkeypatch.setattr(dist, "get_world_size", lambda group=None: 4)
     for rank in range(4):
         monkeypatch.setattr(dist, "get_rank", lambda group=None: rank)
-        actual = helper(dict(full), None)["tokens"].T.contiguous()
-        mapping = replay.token_map(captured, rank, 4, layout=layout, per_sequence=True)
+        group = types.SimpleNamespace(size=lambda: 4, rank=lambda: rank)
+        if packed:
+            producer = get_batches_on_this_cp_rank(
+                dict(full),
+                boundary_layout=layout,
+                dynamic_cp=False,
+                cp_group=group,
+                tokens_per_sample=16,
+            )
+            actual = producer.get_batch()["tokens"].T.contiguous()
+        else:
+            actual = helper(dict(full), group)["tokens"].T.contiguous()
+        mapping = replay.token_map(captured, rank, 4, layout=layout)
         assert torch.equal(mapping, actual)
+        if packed:
+            torch.testing.assert_close(
+                mapping.flatten(), producer.source_token_indices[layout][rank]
+            )
 
 
-def test_hybrid_padded_cp_mapping_uses_core_metadata_and_masks_inserted_padding():
+def test_packed_cp_mapping_uses_core_metadata_and_masks_inserted_padding():
     captured = v3_saver.capture_batch(inputs([0, 1], length=8, packed=True))
     captured["cu_seqlens"] = [torch.tensor([0, 3, 8], dtype=torch.int32)] * 2
     boundaries = torch.tensor([0, 3, 8, 11, 16], dtype=torch.int32)
-    meta = _build_thd_zigzag_metadata(boundaries, boundaries, 2, 4)
+    producer_indices = build_packed_cp_source_indices(boundaries, boundaries, cp_size=2, tp_size=4)
     full = torch.arange(16).reshape(-1, 1)
     seen = []
     for rank in range(2):
-        mapping = replay.token_map(captured, rank, 2, hybrid_padded_zigzag=True, tp_alignment=4)
-        assert torch.equal(
-            mapping.squeeze(-1), meta.rank_order_indices.reshape(2, -1)[rank].to(torch.int64)
-        )
+        mapping = replay.token_map(captured, rank, 2, tp_alignment=4)
+        assert torch.equal(mapping.squeeze(-1), producer_indices[rank].to(torch.int64))
         values, indices, tail = replay.map_targets(
             full.float(), full, -full.float().squeeze(-1), mapping
         )

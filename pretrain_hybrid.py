@@ -296,20 +296,19 @@ def forward_step(
         padding_mask = batch.get("padding_mask")
         from megatron.training.distillation.legacy.utils import prepare_cached_logits_batch
 
-        if any(paired_phases(cfg)):
-            from megatron.training.distillation.saver import get_logits_saver
+        if paired_phases(cfg)[0]:
+            from megatron.training.distillation.runtime import bind_dump_layout
 
-            saver = get_logits_saver()
-            if saver is not None:
-                boundaries = None
-                if packed_seq_params is not None:
-                    boundaries = packed_seq_params.cu_seqlens_q_padded
-                    if boundaries is None:
-                        boundaries = packed_seq_params.cu_seqlens_q
-                saver.set_current_cu_seqlens(boundaries)
-        else:
+            bind_dump_layout(
+                cp_batch,
+                pg_collection=get_attr_wrapped_model(model, "pg_collection"),
+                vp_stage=vp_stage,
+            )
+        elif not paired_phases(cfg)[1]:
             prepare_cached_logits_batch(
-                cp_batch, pg_collection=get_attr_wrapped_model(model, "pg_collection")
+                cp_batch,
+                pg_collection=get_attr_wrapped_model(model, "pg_collection"),
+                training=model.training,
             )
 
     timers('batch-generator').stop()

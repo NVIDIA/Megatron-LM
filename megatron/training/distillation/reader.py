@@ -113,47 +113,45 @@ def merged_boundaries(rows: list[torch.Tensor], sample_lengths: list[int]) -> to
     return torch.cat(pieces)
 
 
-def token_map(
-    inputs: dict[str, Any],
-    cp_rank: int,
-    cp_size: int,
-    *,
-    layout: str = "zigzag",
-    per_sequence: bool = False,
-    hybrid_padded_zigzag: bool = False,
-    tp_alignment: int = 1,
-) -> torch.Tensor:
-    """Return [local_sequence, model_batch] canonical token indices.
+def token_maps(
+    inputs: dict[str, Any], cp_size: int, *, layout: str = "zigzag", tp_alignment: int = 1
+) -> list[torch.Tensor]:
+    """Prepare all CP target views once using Core's packed source-index builder.
 
-    The same map gathers teacher outputs and slices student targets. Prefix
-    shortening has already happened before this mapping is constructed.
+    Packed layout policy and CP/SP padding are owned by the canonical producer.
     """
     offsets = inputs["sample_offsets"]
     lengths = (offsets[1:] - offsets[:-1]).tolist()
     if len(set(lengths)) != 1:
         raise ValueError("Variable-length v3 replay is reserved for a future packing adapter")
-    packed = inputs.get("cu_seqlens") is not None
-    length = lengths[0]
-    if packed:
+    if inputs.get("cu_seqlens") is not None:
         from megatron.core.context_parallel import build_packed_cp_source_indices
 
         boundaries = merged_boundaries(inputs["cu_seqlens"], lengths)
-        mapping = build_packed_cp_source_indices(
+        indices = build_packed_cp_source_indices(
             boundaries, cp_size=cp_size, tp_size=tp_alignment, layout=layout
         )
-        return mapping[cp_rank].reshape(-1, 1)
+        return [row.reshape(-1, 1) for row in indices]
     indices = torch.arange(int(offsets[-1]), dtype=torch.int64)
-    full = indices.reshape(len(lengths), length).T.contiguous()
+    full = indices.reshape(len(lengths), lengths[0]).T.contiguous()
     if cp_size == 1:
-        return full
+        return [full]
     if full.shape[0] % (2 * cp_size):
         raise ValueError("Offline KD sequence length must be divisible by 2 * student CP")
     if layout == "contiguous":
-        return full.chunk(cp_size, dim=0)[cp_rank].contiguous()
+        return [row.contiguous() for row in full.chunk(cp_size, dim=0)]
     if layout != "zigzag":
         raise ValueError(f"Unsupported offline KD CP layout: {layout}")
     chunks = full.chunk(2 * cp_size, dim=0)
-    return torch.cat((chunks[cp_rank], chunks[2 * cp_size - cp_rank - 1]), dim=0).contiguous()
+    return [
+        torch.cat((chunks[rank], chunks[2 * cp_size - rank - 1]), dim=0).contiguous()
+        for rank in range(cp_size)
+    ]
+
+
+def token_map(inputs: dict[str, Any], cp_rank: int, cp_size: int, **options) -> torch.Tensor:
+    """Return one CP rank's [local_sequence, model_batch] canonical token indices."""
+    return token_maps(inputs, cp_size, **options)[cp_rank]
 
 
 def map_targets(
@@ -845,8 +843,8 @@ def collate_samples(
         }
         flat = (torch.cat(values), torch.cat(indices), torch.cat(tails))
         shards = [
-            map_targets(*flat, token_map(mapping_inputs, rank, cp_size, **(layout or {})))
-            for rank in range(cp_size)
+            map_targets(*flat, mapping)
+            for mapping in token_maps(mapping_inputs, cp_size, **(layout or {}))
         ]
         result["_kd_values"] = [shard[0] for shard in shards]
         result["_kd_indices"] = [shard[1] for shard in shards]

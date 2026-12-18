@@ -102,6 +102,36 @@ def test_cpu_source_indices_match_packed_producer(monkeypatch, cp_size, layout):
     torch.testing.assert_close(actual, source.clamp_min(0))
 
 
+@pytest.mark.parametrize("cp_size", [1, 2])
+def test_producer_retains_source_physical_boundaries_before_cp_sp_padding(monkeypatch, cp_size):
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: group.size())
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group: group.rank())
+    logical = torch.tensor([[0, 3, 8]], dtype=torch.int32)
+    physical = torch.tensor([[0, 4, 12]], dtype=torch.int32)
+    batch = get_batches_on_this_cp_rank(
+        {
+            "tokens": torch.arange(12).reshape(1, 12),
+            "cu_seqlens": logical,
+            "cu_seqlens_padded": physical,
+            "max_seqlen": torch.tensor([8], dtype=torch.int32),
+        },
+        boundary_layout="zigzag",
+        dynamic_cp=False,
+        cp_group=_group(cp_size),
+        sequence_parallel=True,
+        tp_group=_group(4),
+    )
+    torch.testing.assert_close(batch.source_cu_seqlens, physical[0])
+    assert batch.source_cu_seqlens.data_ptr() == physical.data_ptr()
+    assert batch.source_token_count == 12
+    if cp_size == 2:
+        params = batch.get_packed_seq_params()
+        torch.testing.assert_close(params.cu_seqlens_q, logical[0])
+        torch.testing.assert_close(
+            params.cu_seqlens_q_padded, torch.tensor([0, 4, 16], dtype=torch.int32)
+        )
+
+
 def _batch(monkeypatch):
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: group.size())
     monkeypatch.setattr(torch.distributed, "get_rank", lambda group: group.rank())

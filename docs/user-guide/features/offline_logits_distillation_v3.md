@@ -1041,8 +1041,9 @@ boundaries.
 
 The top-level modules in `megatron/training/distillation/` isolate configuration
 (`config.py`), storage and remote whole-file lookahead (`storage.py`), shared-memory
-staging (`shm_buffer.py`), teacher capture and async savers (`saver.py`), replay and
-corpus readers (`reader.py`), paired KD loss and student logits capture (`loss.py`),
+staging (`shm_buffer.py`), producer-owned packed token selection/restoration (`packed.py`),
+teacher capture and async savers (`saver.py`), replay and corpus readers (`reader.py`),
+paired KD loss and student logits capture (`loss.py`),
 and runtime/corpus lifecycle hooks (`runtime.py`, `corpus_runtime.py`). Legacy V1/V2
 tar-based savers, readers, and resharding utilities live under `legacy/`. The
 producer-neutral parts (target encodings, tokenizer fingerprint, metadata validation,
@@ -1056,3 +1057,13 @@ the live run configuration and sample counters through `TrainState`; V3-specific
 remain in the CLI namespace. `build_validation_datasets` in `runtime.py` uses the shared
 GPT dataset provider for validation-only student data; its read-only split view suppresses
 training without changing validation boundaries or mutating the run-owned dataset config.
+
+Packed teacher inputs are captured before TP transfer and then bound to the actual
+Core `ContextParallelBatch.source_token_indices` after CP batching. Original physical
+source boundaries remain distinct from CP/SP output padding. The saver gathers targets
+and tails, reusing the producer's complete index table rather than communicating another
+copy of that table. Student replay and corpus loading retain CP0 reading, background
+collation, and target scattering; their CPU prefetch uses Core's same packed source-index
+builder once per microbatch for all CP ranks. The selected boundary is `global_cp_layout`,
+independent of the layouts used inside attention and mixer modules. These indices are
+runtime metadata and are not added to the Arrow format.

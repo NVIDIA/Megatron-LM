@@ -25,6 +25,7 @@ from .config import get_args
 from .format.arrow import TOKEN_COLUMNS, samples_batch, share_schemas
 from .format.contract import LOGPROB_SENTINEL, MAX_VOCAB_SIZE, tail_logprob
 from .format.corpus import CHUNK_VERSION, publish_chunk
+from .packed import PackedLogitsLayout
 from .reader import layout_options, token_map
 from .storage import CHUNK, INDEX, REPLAY, Storage, flush_dir, part_name
 
@@ -554,8 +555,29 @@ class PairedLogitsSaver(TopKLogitsHooks):
         if self.tp_rank != 0:
             return
         inputs = capture_batch(batch)
-        mapping = token_map(inputs, self.cp_rank, self.cp_size, **self._layout_options(hybrid))
+        # Packed output positions are supplied by the live producer after CP batching.
+        # Dense inputs have no source-index metadata and retain their SBHD mapping.
+        mapping = (
+            None
+            if inputs["cu_seqlens"] is not None
+            else token_map(inputs, self.cp_rank, self.cp_size, **self._layout_options(hybrid))
+        )
         self._pending_input = (inputs, mapping)
+
+    def bind_producer_layout(self, cp_batch, *, pg_collection) -> None:
+        """Bind packed inputs to producer indices, without another layout calculation."""
+        if self.tp_rank != 0 or self._pending_input is None:
+            return
+        inputs, mapping = self._pending_input
+        if inputs["cu_seqlens"] is None:
+            return  # Dense SBHD mapping was captured with the raw input.
+        layout = PackedLogitsLayout.from_batch(
+            cp_batch, pg_collection, batch_size=len(inputs["sample_offsets"]) - 1, for_student=False
+        )
+        expected = int(inputs["sample_offsets"][-1])
+        if layout.sample_length * layout.batch_size != expected:
+            raise ValueError("Teacher producer layout does not match its captured sample rows")
+        self._pending_input = (inputs, layout)
 
     def _process_single_microbatch(self, logits: torch.Tensor) -> tuple | None:
         """Also return each row's fp32 tail log probability, taken before downcasting."""
@@ -600,6 +622,8 @@ class PairedLogitsSaver(TopKLogitsHooks):
         if self._pending_input is None:
             raise RuntimeError("Teacher v3 output was not paired with a captured input batch")
         captured, mapping = self._pending_input
+        if mapping is None:
+            raise RuntimeError("Packed teacher output requires its current producer token mapping")
         self._pending_input = None
         self._captured.append((captured, mapping, *result))
         if len(self._captured) == get_num_microbatches():
@@ -608,13 +632,22 @@ class PairedLogitsSaver(TopKLogitsHooks):
     def _serialize_attempt(self) -> None:
         batches, all_values, all_indices, all_tails = [], [], [], []
         for captured, mapping, values, indices, tail in self._captured:
-            if tuple(mapping.shape) != tuple(values.shape[:2]):
+            packed_layout = mapping if isinstance(mapping, PackedLogitsLayout) else None
+            if packed_layout is not None:
+                local_mapping = packed_layout.source_indices[self.cp_rank].reshape(-1, 1)
+            else:
+                local_mapping = mapping
+            if tuple(local_mapping.shape) != tuple(values.shape[:2]):
                 raise ValueError(
                     "Teacher output shape does not match its captured CP token mapping"
                 )
-            mapping = mapping.to(values.device)
             gathered = []
-            for tensor in (mapping, values, indices, tail):
+            # Packed producer metadata already holds every CP rank's source indices.
+            # Only values, vocabulary IDs and tails need to cross the CP group.
+            tensors = (values, indices, tail)
+            if packed_layout is None:
+                tensors = (local_mapping.to(values.device), *tensors)
+            for tensor in tensors:
                 parts = (
                     [torch.empty_like(tensor) for _ in range(self.cp_size)]
                     if self.cp_rank == 0
@@ -627,6 +660,8 @@ class PairedLogitsSaver(TopKLogitsHooks):
                 gathered.append(parts)
             if self.cp_rank != 0:
                 continue
+            if packed_layout is not None:
+                gathered.insert(0, [row.reshape(-1, 1) for row in packed_layout.source_indices])
             k = values.shape[-1]
             full_values = torch.full(
                 (captured["tokens"].numel(), k), LOGPROB_SENTINEL, dtype=values.dtype
