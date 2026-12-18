@@ -7,6 +7,7 @@ import contextlib
 import importlib
 import importlib.util
 import logging
+import os
 import warnings
 from collections import namedtuple
 from collections.abc import Callable
@@ -205,6 +206,24 @@ def get_compute_units():
     return NUM_SMS
 
 
+_cudnn_gemm: Optional[Callable] = None
+
+
+def get_batch_invariant_cudnn_gemm(
+    a: torch.Tensor, b: torch.Tensor, k: int, n: int
+) -> Optional[Callable]:
+    """Return the active TE GEMM for dense BF16 operands with supported feature sizes."""
+    if (
+        _cudnn_gemm is not None
+        and a.is_cuda
+        and a.dtype == b.dtype == torch.bfloat16
+        and k % 8 == 0
+        and n % 8 == 0
+    ):
+        return _cudnn_gemm
+    return None
+
+
 def matmul_persistent(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -216,22 +235,24 @@ def matmul_persistent(
     With ``out`` (a 2-D [M, N] tensor of ``a``'s dtype, any strides), the result is written
     there, e.g. straight into a symmetric-memory buffer; the bits do not depend on it.
     """
-    # Check constraints.
     assert a.shape[1] == b.shape[0], "Incompatible dimensions"
     assert a.dtype == b.dtype, "Incompatible dtypes"
     assert (
         bias is None or bias.dim() == 1
     ), "Currently assuming bias is 1D, let Horace know if you run into this"
 
-    NUM_SMS = get_compute_units()
     M, K = a.shape
     K, N = b.shape
     dtype = a.dtype
-    if out is None:
-        c = torch.empty((M, N), device=a.device, dtype=dtype)
-    else:
+    if out is not None:
         assert out.shape == (M, N) and out.dtype == dtype, "out must be [M, N] of a's dtype"
-        c = out
+    gemm = get_batch_invariant_cudnn_gemm(a, b, K, N)
+    if gemm is not None and (bias is None or bias.dtype == dtype):
+        result = gemm(b.T, a, bias=bias, batch_invariant=True)[0]
+        return result if out is None else out.copy_(result)
+
+    NUM_SMS = get_compute_units()
+    c = torch.empty((M, N), device=a.device, dtype=dtype) if out is None else out
 
     # 1D launch kernel where each block gets its own program.
     def grid(META):
@@ -634,7 +655,9 @@ def _te_patch_for_batch_invariant(skip_gemm: bool = False, skip_rmsnorm: bool = 
     import transformer_engine.pytorch.cpp_extensions as te_cpp
 
     if not skip_gemm:
-        # Patch general_gemm once
+        # Capture the native signature before installing the override.
+        import megatron.core.extensions.transformer_engine as meg_te
+
         if _TE_GENERAL_GEMM_ORIG is None and hasattr(te_cpp, "general_gemm"):
             _TE_GENERAL_GEMM_ORIG = te_cpp.general_gemm
             te_cpp.general_gemm = _te_general_gemm_patched
@@ -657,9 +680,6 @@ def _te_patch_for_batch_invariant(skip_gemm: bool = False, skip_rmsnorm: bool = 
                     te_layernorm_linear_mod.general_gemm
                 )
                 te_layernorm_linear_mod.general_gemm = _te_general_gemm_patched
-
-        # Also patch the symbol imported into Megatron's TE wrapper module
-        import megatron.core.extensions.transformer_engine as meg_te
 
         if _MEG_TE_GENERAL_GEMM_ORIG is None and hasattr(meg_te, "general_gemm"):
             _MEG_TE_GENERAL_GEMM_ORIG = meg_te.general_gemm
@@ -871,10 +891,7 @@ class BatchInvariantTEGemmFn(torch.autograd.Function):
         B_2d = B.reshape(-1, B.shape[-1]) if B.dim() > 2 else B
 
         opA = A_2d.transpose(0, 1) if transa else A_2d  # [K, O] or [I, O]
-        # Triton's persistent GEMM consumes the operand strides directly. A
-        # contiguous copy here materializes large TE projection weights on
-        # every forward, including each CUDA-graph replay. Non-transposed
-        # layouts retain their existing behavior.
+        # Both dense kernels accept the transposed weight view.
         if not transa:
             opA = opA.contiguous()
         opB_2d = B_2d.transpose(0, 1).contiguous() if transb else B_2d.contiguous()  # [N, K]
@@ -1033,6 +1050,10 @@ def _te_general_gemm_patched(*args, **kwargs) -> List[torch.Tensor]:
     # If original not captured, do nothing
     if _TE_GENERAL_GEMM_ORIG is None:
         raise RuntimeError("TE general_gemm original not captured; patching order issue")
+
+    if kwargs.get("batch_invariant", False):
+        # An explicit cuDNN request already selected TE. Avoid re-entering this override.
+        return _TE_GENERAL_GEMM_ORIG(*args, **kwargs)
 
     A, B, out_dtype, layout, out, bias, grad = _extract_te_gemm_args(args, kwargs)
     extra_output = kwargs.get("extra_output", None)
@@ -1236,8 +1257,6 @@ def _enable_aten_gemm_workspace_starvation():
     Not covered: fp32 and fp64 matrix-vector and dot products (torch.mv, a matmul
     with a 1-D operand), which PyTorch always runs on cuBLAS.
     """
-    import logging
-    import os
 
     global _ATEN_GEMM_CUBLASLT_WORKSPACE_ORIG, _ATEN_GEMM_BLAS_ORIG, _ATEN_GEMM_FALLBACK_FILTER
     logger = logging.getLogger(__name__)
@@ -1401,17 +1420,23 @@ def enable_batch_invariant_mode(backend: str = "te_native", collective: str = "o
             run on cuBLASLt with a starved workspace.
     """
     global _batch_invariant_MODE, _batch_invariant_LIB, _BATCH_INVARIANT_BACKEND
-    global _BATCH_INVARIANT_COLLECTIVE
+    global _BATCH_INVARIANT_COLLECTIVE, _cudnn_gemm
     if _batch_invariant_MODE:
         return
     assert collective in ("ordered", "multimem"), f"Unknown collective {collective!r}"
-    _BATCH_INVARIANT_COLLECTIVE = collective
     backend = _resolve_backend(backend)
     if backend not in _BATCH_INVARIANT_BACKENDS:
         raise ValueError(
             f"Unknown batch-invariant backend {backend!r}; "
             f"expected one of {_BATCH_INVARIANT_BACKENDS}."
         )
+    if backend == "triton" and os.environ.get("MCORE_BI_CUDNN_GEMM") == "1":
+        from megatron.core.extensions.transformer_engine import te_general_gemm
+
+        if te_general_gemm is None:
+            raise RuntimeError("The cuDNN BF16 GEMM requires Transformer Engine")
+        _cudnn_gemm = te_general_gemm
+    _BATCH_INVARIANT_COLLECTIVE = collective
     _BATCH_INVARIANT_BACKEND = backend
     dispatch_key = getattr(torch.accelerator.current_accelerator(), "type", "cpu").upper()
     _batch_invariant_MODE = True
@@ -1451,7 +1476,8 @@ def enable_batch_invariant_mode(backend: str = "te_native", collective: str = "o
 
 def disable_batch_invariant_mode():
     """Disable global batch-invariant mode and restore original kernels."""
-    global _batch_invariant_MODE, _batch_invariant_LIB
+    global _batch_invariant_MODE, _batch_invariant_LIB, _cudnn_gemm
+    _cudnn_gemm = None
     if _batch_invariant_LIB is not None:
         _batch_invariant_LIB._destroy()
     _batch_invariant_MODE = False
