@@ -524,11 +524,14 @@ def apply_swiglu_sharded_factory(
     source_param = getattr(original_sh_ten.data, "_gtp_dequant_src", original_sh_ten.data)
     gtp_size = getattr(source_param, "gtp_remat_size", 1)
     if gtp_size > 1 and not is_dp_sharded:
-        from megatron.core.tensor_parallel.gtp_ckpt_util import make_gtp_swiglu_sharded_factory
+        from megatron.core.tensor_parallel.gtp_whole_matrix import is_whole_matrix
 
-        return make_gtp_swiglu_sharded_factory(
-            original_sh_ten, sharded_offsets, singleton_local_shards, gtp_size
-        )
+        if not is_whole_matrix(source_param):
+            from megatron.core.tensor_parallel.gtp_ckpt_util import make_gtp_swiglu_sharded_factory
+
+            return make_gtp_swiglu_sharded_factory(
+                original_sh_ten, sharded_offsets, singleton_local_shards, gtp_size
+            )
 
     @torch.no_grad()
     def sh_ten_build_fn(

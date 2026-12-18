@@ -61,6 +61,7 @@ from megatron.core.tensor_parallel.gtp_symmetric_memory import (
     uses_gtp_symm_pool,
 )
 from megatron.core.tensor_parallel.gtp_wgrad_accumulation import WgradAccumulationWindow
+from megatron.core.tensor_parallel.gtp_whole_matrix import is_whole_matrix
 from megatron.core.utils import (
     ensure_params_ready,
     is_te_min_version,
@@ -915,8 +916,10 @@ def _gtp_attach_attrs(
         gtp_shard.chain_id = GTPChain.UNGRAPHED.value
     gtp_shard.group = gtp_remat_group
     gtp_shard.gtp_remat_size = gtp_remat_group.size()
-    # Flag to indicate that this GTP parameter needs symmetric ub backing for GTP all-gather
-    gtp_shard.needs_nccl_mem = uses_gtp_symm_pool(gtp_remat_group, collective="ag")
+    # Whole-matrix AG packs separate buffers; asymmetric owner storage must not be registered.
+    gtp_shard.needs_nccl_mem = (
+        uses_gtp_symm_pool(gtp_remat_group, collective="ag") and not is_whole_matrix(gtp_shard)
+    )
     if replica_group is not None:
         gtp_shard.gtp_replica_group = replica_group
     global _GTP_PARAMS
@@ -1007,7 +1010,13 @@ def _move_weight_to_symm_pool(param, gtp_remat_group):
 
 
 def attach_gtp_to_presharded_module(
-    module, gtp_remat_group, pad_length, is_grouped=False, replica_group=None
+    module,
+    gtp_remat_group,
+    pad_length,
+    is_grouped=False,
+    replica_group=None,
+    *,
+    storage_placement="row_shard",
 ):
     """Turn each pre-sharded weight into a GTP param (FP8/BF16) and attach GTP wiring.
 
@@ -1036,7 +1045,10 @@ def attach_gtp_to_presharded_module(
             # Quantized parameters are pooled now, before an outside owner can
             # take part of its storage. Plain BF16 parameters are placed after
             # wrapping via move_gtp_weights_to_symm_pool.
-            _move_weight_to_symm_pool(param, gtp_remat_group)
+            # Whole-matrix conversion discards these row shards; pooling them can make
+            # collective segment registration depend on rank-local garbage collection.
+            if storage_placement != "whole_matrix":
+                _move_weight_to_symm_pool(param, gtp_remat_group)
             gtp_param = _gtp_reclass_native_fp8_shard(param)
         else:
             gtp_param = _gtp_wrap_bf16_shard(module, name, param)
@@ -1633,6 +1645,8 @@ class GTPShardedParam(torch.nn.Parameter):
     @property
     def _unsharded_shape_padded(self):
         """Full unsharded shape *including* the pad rows on the last rank."""
+        if is_whole_matrix(self):
+            return self.gtp_matrix_shape
         out_shape = list(self.size())
         out_shape[0] = out_shape[0] * self.group.size()
         return tuple(out_shape)
@@ -2373,8 +2387,10 @@ class GTPShardedParam(torch.nn.Parameter):
         copy-into-registered-memory path. Deliberately symm-only so behavior off the
         --gtp*-remat-nccl-ub flags is unchanged; ring slots keep the copy fallback in
         _prepare_wgrad_reduce_scatter_inputs."""
-        return self.main_grad.dtype == wgrad_dtype and uses_gtp_symm_pool(
-            self.group, collective="rs"
+        return (
+            self.main_grad.dtype == wgrad_dtype
+            and not is_whole_matrix(self)
+            and uses_gtp_symm_pool(self.group, collective="rs")
         )
 
     def get_wgrad_tensor(self, *, persistent: bool = False):
@@ -2404,7 +2420,7 @@ class GTPShardedParam(torch.nn.Parameter):
             return ring_slot.tensor[: self._unsharded_shape[0]]
 
         # TODO: Merge the ring wgrad slot and symmetric wgrad slot into a single slot.
-        if uses_gtp_symm_pool(self.group, collective="rs"):
+        if not is_whole_matrix(self) and uses_gtp_symm_pool(self.group, collective="rs"):
             # Lifecycle invariant: get_wgrad_tensor -> GEMM -> _prepare consumes the slot -> RS.
             if self._wgrad_symm_slot is not None:
                 raise RuntimeError(
@@ -2684,8 +2700,12 @@ class GTPShardedParam(torch.nn.Parameter):
             if slot is None:
 
                 # With symmetric memory registration, send the padded parent tensor of the
-                # logical view that get_wgrad_tensor handed the GEMM.
-                if uses_gtp_symm_pool(weight.group, collective="rs"):
+                # logical view that get_wgrad_tensor handed the GEMM. whole_matrix stacks all
+                # expert wgrads into its own registered RS send buffer, so per-expert wgrads
+                # stay in the plain wgrad pool.
+                if not is_whole_matrix(weight) and uses_gtp_symm_pool(
+                    weight.group, collective="rs"
+                ):
                     symm_slot = weight._wgrad_symm_slot
                     weight._wgrad_symm_slot = None
                     if symm_slot is None:

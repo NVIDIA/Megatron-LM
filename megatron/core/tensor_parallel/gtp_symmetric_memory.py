@@ -297,12 +297,15 @@ def deregister_and_clear_gtp_symm_pools() -> None:
     are not freed here. Model-parallel teardown calls this before destroying groups.
     Pools whose group no longer exists are dropped without deregistration.
     """
+    from megatron.core.tensor_parallel.gtp_whole_matrix import clear_whole_matrix_buffers
+
     if (
         not _pools
         and not _registered
         and not _registered_ext_pools
         and not symmetric_wgrad_pool._free
     ):
+        clear_whole_matrix_buffers()
         return
     # Wait for all GPU work to finish first: a kernel or collective still reading
     # pool memory would fault once the windows go away.
@@ -328,6 +331,7 @@ def deregister_and_clear_gtp_symm_pools() -> None:
     # Only now drop the buffers and the pools; the windows are gone, so the memory
     # is safe to release.
     symmetric_wgrad_pool.clear()
+    clear_whole_matrix_buffers()
     _registered_ext_pools.clear()
     _registered.clear()
     _pools.clear()

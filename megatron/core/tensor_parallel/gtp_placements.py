@@ -22,6 +22,11 @@ except (ImportError, ModuleNotFoundError):
     reduce_scatter_along_first_dim = MagicMock()
     NVFP4TensorStorage = MagicMock()
 
+from megatron.core.tensor_parallel.gtp_whole_matrix import (
+    gather_whole_matrices,
+    reduce_whole_matrices,
+)
+
 
 @dataclass
 class GTPCollectiveResult:
@@ -194,6 +199,26 @@ def grouped_gather_along_first_dim(
             wh.wait()
 
     return weights_all
+
+
+class WholeMatrixPlacement(GTPPlacement):
+    """Assemble expert matrices from owners; reduce complete gradients onto those owners."""
+
+    name = "whole_matrix"
+
+    def all_gather(self, weights, outputs, *, fwd) -> GTPCollectiveResult:
+        """Materialize full matrices by gathering complete experts from their owners."""
+        # Packing, collective and unpacking are ordered on the caller's GTP stream.
+        return GTPCollectiveResult(gather_whole_matrices(weights, outputs, fwd=fwd))
+
+    def reduce_scatter(
+        self, weights, grads, outputs, *, fp32_accumulation, alloc_scratch=None
+    ) -> GTPCollectiveResult:
+        """Reduce the expert stack into complete gradients on the matrix owners."""
+        del alloc_scratch
+        return GTPCollectiveResult(
+            reduce_whole_matrices(weights, grads, outputs, fp32_accumulation=fp32_accumulation)
+        )
 
 
 class GTPCompositeWorkHandle:
