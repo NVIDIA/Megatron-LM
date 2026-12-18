@@ -223,6 +223,22 @@ def _conversation(key, media_type=None):
     }
 
 
+def test_image_rows_do_not_need_video_metadata_support(monkeypatch):
+    # qwen-vl-utils releases before 0.0.14 have no return_video_metadata; image-only rows must
+    # still collate with them.
+    def process_vision_info(conversation, **kwargs):
+        if kwargs:
+            raise TypeError(f"unexpected keyword arguments {sorted(kwargs)}")
+        return _fake_process_vision_info(conversation)
+
+    monkeypatch.setattr(qwen_vl_collate, "HAVE_QWEN_VL_UTILS", True)
+    monkeypatch.setattr(qwen_vl_collate, "process_vision_info", process_vision_info, raising=False)
+    images, videos, metadata = qwen_vl_collate._qwen_vision_inputs(
+        _conversation("q", "image")["conversation"]
+    )
+    assert len(images) == 1 and videos == [] and metadata == []
+
+
 @pytest.mark.parametrize(
     "media_type,placeholder_id", [("image", IMAGE_TOKEN_ID), ("video", VIDEO_TOKEN_ID)]
 )
