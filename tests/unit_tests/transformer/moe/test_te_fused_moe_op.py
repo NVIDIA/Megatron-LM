@@ -55,6 +55,23 @@ def test_te_backend_precision_config(precision):
     assert not config.use_transformer_engine_op_fuser
 
 
+def test_te_backend_parallel_folding():
+    """Attention TP may shard tokens across ranks, but each expert must stay intact."""
+    config = te_config(
+        tensor_model_parallel_size=2,
+        expert_tensor_parallel_size=1,
+        sequence_parallel=True,
+        moe_single_grouped_weight=False,
+    )
+    with pytest.raises(ValueError, match="sequence parallelism"):
+        replace(config, sequence_parallel=False)
+    with pytest.raises(ValueError, match="expert TP=1"):
+        replace(config, expert_tensor_parallel_size=2)
+    # When omitted, expert TP inherits attention TP.
+    with pytest.raises(ValueError, match="expert TP=1"):
+        replace(config, expert_tensor_parallel_size=None)
+
+
 @pytest.mark.parametrize(
     "overrides,match",
     [
@@ -197,6 +214,14 @@ def test_authoritative_routes_and_probability_gradients():
     )
 
 
+def _require_mxfp8():
+    """Use TE's device support check for MXFP8, including Rubin."""
+    te = pytest.importorskip("transformer_engine.pytorch")
+    available, reason = te.is_mxfp8_available(return_reason=True)
+    if not available:
+        pytest.skip(reason)
+
+
 def _assert_relative_error(actual, expected, tolerance, name):
     actual, expected = actual.detach().float(), expected.detach().float()
     assert actual.shape == expected.shape, name
@@ -216,13 +241,34 @@ def _assert_relative_error(actual, expected, tolerance, name):
 def test_te_mega_op_matches_native_moe(
     precision, static_capacity, accumulate_main_grad, compact_routes, monkeypatch
 ):
+    _check_te_mega_op_matches_native_moe(
+        precision, static_capacity, accumulate_main_grad, compact_routes, monkeypatch, tp=1
+    )
+
+
+@pytest.mark.launch_on_gb200
+def test_te_mega_op_matches_native_moe_with_sequence_parallelism(monkeypatch):
+    """Compare EP dispatch of distinct token shards with the native all-to-all dispatcher."""
+    _check_te_mega_op_matches_native_moe(
+        precision="bf16",
+        static_capacity=False,
+        accumulate_main_grad=True,
+        compact_routes=True,
+        monkeypatch=monkeypatch,
+        tp=2,
+    )
+
+
+def _check_te_mega_op_matches_native_moe(
+    precision, static_capacity, accumulate_main_grad, compact_routes, monkeypatch, tp
+):
     """Compare two in-flight microbatches against separately computed native gradients."""
     from tests.unit_tests.test_utilities import Utils
 
     if not torch.cuda.is_available() or Utils.world_size < 2 or Utils.world_size % 2:
         pytest.skip("requires an even number of CUDA ranks, at least two")
-    if precision != "bf16" and torch.cuda.get_device_capability()[0] < 10:
-        pytest.skip("MXFP8 requires Blackwell or newer")
+    if precision != "bf16":
+        _require_mxfp8()
     pytest.importorskip("transformer_engine.pytorch.ep")
     from transformer_engine.pytorch import ep, ops
 
@@ -239,6 +285,9 @@ def test_te_mega_op_matches_native_moe(
     from megatron.core.transformer.spec_utils import get_submodules
 
     options = {
+        "tensor_model_parallel_size": tp,
+        "expert_tensor_parallel_size": 1,
+        "sequence_parallel": tp > 1,
         "gradient_accumulation_fusion": accumulate_main_grad,
         "moe_mlp_glu_interleave_size": 32,
         "moe_use_grouped_tensor": True,
@@ -263,7 +312,9 @@ def test_te_mega_op_matches_native_moe(
         moe_token_dispatcher_type="alltoall",
         gradient_accumulation_fusion=False,
     )
-    Utils.initialize_model_parallel(expert_model_parallel_size=2)
+    Utils.initialize_model_parallel(
+        tensor_model_parallel_size=tp, expert_tensor_parallel_size=1, expert_model_parallel_size=2
+    )
     try:
         model_parallel_cuda_manual_seed(1234)
         groups = ProcessGroupCollection.use_mpu_process_groups()
@@ -400,11 +451,11 @@ def test_te_mega_op_matches_native_moe(
 
 @pytest.mark.launch_on_gb200
 @pytest.mark.parametrize(
-    "preprocess,compact_routes",
-    [(False, True), (True, True), (True, False)],
-    ids=["router", "router-preprocess", "dense-preprocess"],
+    "preprocess,compact_routes,tp",
+    [(False, True, 1), (True, True, 1), (True, False, 1), (True, True, 2)],
+    ids=["router", "router-preprocess", "dense-preprocess", "router-preprocess-tp2"],
 )
-def test_te_partial_cuda_graph_matches_eager(preprocess, compact_routes, monkeypatch):
+def test_te_partial_cuda_graph_matches_eager(preprocess, compact_routes, tp, monkeypatch):
     """Replay changing routes with native MXFP8 experts, two slots and real main_grad buffers.
 
     PP2 gives the first stage two outstanding microbatches and the second stage an
@@ -437,16 +488,28 @@ def test_te_partial_cuda_graph_matches_eager(preprocess, compact_routes, monkeyp
 
     if not torch.cuda.is_available() or Utils.world_size < 4 or Utils.world_size % 4:
         pytest.skip("requires a multiple of four CUDA ranks for PP2/EP2")
-    if torch.cuda.get_device_capability()[0] != 10:
-        pytest.skip("requires Blackwell MXFP8 EP kernels")
+    _require_mxfp8()
     pytest.importorskip("transformer_engine.pytorch.ep")
     from transformer_engine.pytorch import ep, ops
 
     if not all(hasattr(ops, name) for name in ("MoeDispatch", "MoeCombine")):
         pytest.skip("requires TE with NCCL EP dispatch/combine operations")
 
+    overlap = None
+    if tp > 1:
+        monkeypatch.setenv("NVTE_MOE_OVERLAP", "1")
+        overlap = pytest.importorskip("transformer_engine.pytorch.ops.fused.moe_overlap")
+        if not overlap.FusedMoE.is_supported():
+            pytest.skip("requires TE EP overlap kernels")
+    # Each sequence-parallel rank supplies 32 local tokens and a matching local mask.
+    seq_length = 32 * tp
     initialize_rng_tracker(use_te_rng_tracker=True, force_reset=True)
-    Utils.initialize_model_parallel(pipeline_model_parallel_size=2, expert_model_parallel_size=2)
+    Utils.initialize_model_parallel(
+        tensor_model_parallel_size=tp,
+        expert_tensor_parallel_size=1,
+        pipeline_model_parallel_size=2,
+        expert_model_parallel_size=2,
+    )
     helper = None
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -464,6 +527,9 @@ def test_te_partial_cuda_graph_matches_eager(preprocess, compact_routes, monkeyp
             modules = ["moe_router"] + (["moe_preprocess"] if preprocess else [])
             config = te_config(
                 num_layers=2,
+                tensor_model_parallel_size=tp,
+                expert_tensor_parallel_size=1,
+                sequence_parallel=tp > 1,
                 pipeline_model_parallel_size=2,
                 pipeline_dtype=torch.bfloat16,
                 cuda_graph_impl="transformer_engine",
@@ -493,7 +559,7 @@ def test_te_partial_cuda_graph_matches_eager(preprocess, compact_routes, monkeyp
                             num_experts=4, moe_grouped_gemm=True
                         ),
                         vocab_size=128,
-                        max_sequence_length=32,
+                        max_sequence_length=seq_length,
                         pre_process=False,
                         post_process=False,
                         pg_collection=groups,
@@ -547,7 +613,7 @@ def test_te_partial_cuda_graph_matches_eager(preprocess, compact_routes, monkeyp
 
                 layer.mlp.shared_experts.register_forward_pre_hook(shared_hook)
 
-            helper = TECudaGraphHelper([candidate], config, 32, 1, pg_collection=groups)
+            helper = TECudaGraphHelper([candidate], config, seq_length, 1, pg_collection=groups)
             _, _, warmup, _ = get_pp_rank_microbatches(
                 2,
                 1,
@@ -637,6 +703,12 @@ def test_te_partial_cuda_graph_matches_eager(preprocess, compact_routes, monkeyp
                 if preprocess:
                     assert len(shared_calls) == shared_before_capture + 2
                     shared_before_capture = len(shared_calls)
+            if overlap is not None:
+                assert any(
+                    isinstance(op, overlap.FusedMoE)
+                    for group in backend._mega_op[0]._module_groups
+                    for op, _ in group._forward_ops
+                ), "Expected fused EP overlap for sequence-parallel inputs"
     finally:
         if helper is not None and helper.graphs_created():
             helper.delete_cuda_graphs()
@@ -692,8 +764,8 @@ def test_te_shared_expert_recomputation(precision):
 
     if not torch.cuda.is_available() or Utils.world_size < 2 or Utils.world_size % 2:
         pytest.skip("requires an even number of CUDA ranks, at least two")
-    if precision == "mxfp8" and torch.cuda.get_device_capability()[0] < 10:
-        pytest.skip("MXFP8 requires Blackwell or newer")
+    if precision == "mxfp8":
+        _require_mxfp8()
     ops = pytest.importorskip("transformer_engine.pytorch.ops")
     if not all(hasattr(ops, name) for name in ("MoeDispatch", "MoeCombine")):
         pytest.skip("requires TE with NCCL EP dispatch/combine operations")

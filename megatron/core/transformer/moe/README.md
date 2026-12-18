@@ -635,7 +635,7 @@ FP8 training provides benefits across all three performance walls:
 |--------|---------------------|--------|----------|----------|
 | **Per-tensor** | Whole tensor | E4M3/E5M2 hybrid | Hopper, Blackwell | Conservative, initial experimentation |
 | **Blockwise** | 1×128 (activations), 128×128 (weights) | E4M3 | Hopper | **Production-proven** (DeepSeek-V3, Minimax-M2) |
-| **MXFP8** | 1×32 | E4M3 + E8M0 scaling | Blackwell | Native hardware support on GB200 |
+| **MXFP8** | 1×32 | E4M3 + E8M0 scaling | Blackwell, Rubin | Requires MXFP8 support in Transformer Engine |
 
 > **Recommendation**: Use **blockwise FP8** on Hopper for production training. It has been validated at scale on DeepSeek-V3 class models.
 
@@ -656,7 +656,7 @@ FP8 training provides benefits across all three performance walls:
 --fp8-param-gather
 --moe-router-padding-for-fp8
 
-# MXFP8 on Blackwell
+# MXFP8 on Blackwell and Rubin
 --fp8-format e4m3
 --fp8-recipe mxfp8
 --moe-router-padding-for-fp8
@@ -679,12 +679,12 @@ Token counts and dispatched routing probabilities stay inside the MegaMoE op thr
 This path uses NCCL EP communication and TE grouped MLP operations; it does not require
 cuDNN MegaMoE or selection of a whole-MoE fused kernel.
 
-The intended evolution is for TE to implement MegaMoE internally as fused operations,
-covering dispatch, expert computation, and combine, using the NCCL EP `EpBuffer`.
-Routing remains in MCore through `MoELayer.route` in the shared `megakernel_forward` path;
-it is not part of the planned TE fusion. `_make_megamoe_op` constructs the post-router
-TE operation today. Future TE fusion can replace this composition while preserving
-MCore's routing and parameter ownership.
+Set `NVTE_MOE_OVERLAP=1` to request overlap of NCCL EP communication with the expert GEMMs.
+TE can fuse standard SwiGLU experts on Blackwell (SM100/SM103) and Rubin (SM107) with
+BF16 or MXFP8 when the installed TE build provides the corresponding EP GEMM kernels.
+Use `--moe-single-grouped-weight` and, for MXFP8 compute, enable MXFP8 communication in
+both directions shown below. TE checks fusion eligibility and can fall back to separate
+operations. Routing stays in MCore.
 
 ```bash
 --moe-megakernel-backend te \
@@ -697,7 +697,9 @@ MCore's routing and parameter ownership.
 Use Transformer Engine 2.21.0 or newer, providing `EpConfig`, `EpBuffer`, `MoeDispatch`, `MoeCombine`, and
 operation-fuser channels, built with NCCL EP support. `use_transformer_engine_op_fuser`
 is not required; `moe_token_dispatcher_type` and `moe_flex_dispatcher_backend` do not
-choose this backend's transport. TP and expert TP must both be one, and EP must be at least two.
+choose this backend's transport. Expert TP must be one and EP must be at least two.
+For attention TP greater than one, enable `--sequence-parallel` and explicitly set
+`--expert-tensor-parallel-size 1` because expert TP defaults to attention TP.
 BF16 and MXFP8 compute are supported. For MXFP8 add `--fp8-format e4m3 --fp8-recipe mxfp8`;
 native MXFP8 parameters are optional through `--fp8-param-gather`. MXFP8 communication additionally
 uses `--moe-dispatch-fwd-dtype mxfp8 --moe-combine-bwd-dtype mxfp8`, with hidden size
