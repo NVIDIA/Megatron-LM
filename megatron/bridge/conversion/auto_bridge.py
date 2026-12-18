@@ -1270,6 +1270,7 @@ class AutoBridge(Generic[MegatronModelT]):
         show_progress: bool = True,
         source_path: Optional[Union[str, Path]] = None,
         max_shard_size: int = 5 * 1024**3,
+        clamp_kv_cache_scales: bool = True,
     ) -> None:
         """Save a ModelOpt-quantized Megatron model as a quantized HuggingFace checkpoint.
 
@@ -1288,6 +1289,8 @@ class AutoBridge(Generic[MegatronModelT]):
             source_path: Directory with custom modeling files to preserve, as in
                 :meth:`save_hf_pretrained`.
             max_shard_size: Maximum size in bytes of each safetensors shard.
+            clamp_kv_cache_scales: Raise FP8 KV-cache scales to at least 1.0, as ModelOpt's
+                exporters do by default. Disable to keep scales learned in QAT.
 
         Raises:
             NotImplementedError: If the bridge post-processes exported weights.
@@ -1320,7 +1323,7 @@ class AutoBridge(Generic[MegatronModelT]):
         check_exportable_quantizers(model)
         if export_plan is None:
             export_plan = self.build_hf_modelopt_export_plan(model)
-        export_plan = _checkpoint_export_plan(export_plan)
+        export_plan = _checkpoint_export_plan(export_plan, clamp_kv_cache_scales)
         rank = dist.get_rank() if dist.is_initialized() else 0
         output_path = Path(path).resolve()
         # Rank 0 saves the artifacts; fail the other ranks too before the export collectives.
