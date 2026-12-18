@@ -704,7 +704,7 @@ choose this backend's transport. Expert TP must be one and EP must be at least t
 For attention TP greater than one, enable `--sequence-parallel` and explicitly set
 `--expert-tensor-parallel-size 1` because expert TP defaults to attention TP.
 BF16 and MXFP8 compute are supported. For MXFP8 add `--fp8-format e4m3 --fp8-recipe mxfp8`;
-native MXFP8 parameters are optional through `--fp8-param-gather`. MXFP8 communication additionally
+for native MXFP8 parameters, use `--use-distributed-optimizer --fp8-param-gather`. MXFP8 communication additionally
 uses `--moe-dispatch-fwd-dtype mxfp8 --moe-combine-bwd-dtype mxfp8`, with hidden size
 divisible by 512. Dispatch backward and combine forward retain BF16 communication.
 
@@ -713,7 +713,7 @@ Without a rank capacity factor, NCCL EP sizes receive tensors from actual token 
 grouped-MLP token alignment. It must include expert padding and the worst expected routing
 imbalance: overflow fails instead of silently dropping tokens. Zero-copy
 communication, delayed wgrad, native communication overlap, latent MoE,
-GTP weight rematerialization, and layer-level `--cpu-offloading` are not supported
+GTP weight rematerialization, and layer-level `--cpu-offloading-num-layers` are not supported
 by this adapter.
 Optional shared experts execute through their native MCore module and are added after combine.
 The token bound defaults to the first forward's maximum token count across EP ranks,
@@ -733,18 +733,28 @@ For example, `--cuda-graph-impl transformer_engine --cuda-graph-modules attn moe
 captures attention, routing and fixed-shape route preparation. The graph returns hidden
 states, probabilities and expert IDs to the eager expert backend.
 
+Use `--recompute-granularity selective --recompute-modules moe` to checkpoint the
+whole MoE in eager training or with a partial TE graph. In the latter case, backward
+replays routing from the saved MoE input and recomputes dispatch, experts and combine
+without rerunning attention. The graphed router must use reproducible routing. Disable
+input jitter, forced routing and routing replay for this combination. Local graphs do
+not support this checkpoint. The TE backend manages its SwiGLU intermediates internally
+and rejects `moe_act` recomputation.
+
 With fixed receive capacity, `--moe-paged-stash` packs marked expert activations into
 the existing paged CUDA pool. Set `--moe-paged-stash-buffer-size-factor-cpu` above
 zero to spill to pinned host memory when CUDA pages are exhausted; reloading uses
 the existing paged-stash pipeline schedule. This host-spill path is separate from
-`--cpu-offloading` and fine-grained expert activation offloading, which must not
+layer-level CPU offloading and fine-grained expert activation offloading, which must not
 claim the same tensors. NCCL EP supplies the active row count after dispatch, and
 stashing uses the existing activation markers from TE's fused grouped MLP.
+For `full_iteration`, use a positive `--cuda-graph-warmup-steps` to sample the stash schedule before capture.
 On stash exhaustion, the runner retries without stashing and rebuilds the EP context.
 The TE backend retains its fixed receive budget during that retry; receive-capacity
 overflow still fails rather than silently dropping tokens.
 
-For host activation offloading, use `--fine-grained-activation-offloading`
+For host activation offloading, set `NVTE_CPU_OFFLOAD_V1=1` before importing TE
+and use `--fine-grained-activation-offloading`
 with `--offload-modules fused_moe_op`. The TE MegaMoE backend wraps its complete
 dispatch/expert-compute/combine operation in the existing fine-grained offload manager,
 which copies eligible saved activations to pinned host storage and reloads them for backward.
@@ -753,8 +763,10 @@ This request is independent of TE's internal fusion choices.
 paths and are not accepted for TE MegaMoE expert offloading.
 `--use-transformer-engine-op-fuser` is not required for this backend.
 Routing and optional shared experts remain outside this offload group. Do not combine
-expert activation offloading with `--moe-paged-stash`; both would own the same saved
-activations. MOK and native token-dispatcher offloading behavior are unchanged.
+expert activation offloading with `--moe-paged-stash` or selective MoE recomputation.
+With full block recomputation, only layers outside the checkpointed region offload
+activations. Uniform full recomputation leaves no layers to offload. When using per-layer
+graphs, keep the offloaded experts outside the graph.
 
 The distributed numerical suite compares the MegaMoE op with native all-to-all plus TE grouped
 MLP, including two outstanding forwards before backward, masked routes, empty experts,
