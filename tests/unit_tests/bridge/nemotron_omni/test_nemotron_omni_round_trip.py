@@ -37,6 +37,7 @@ from megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_bridge import (
     NemotronOmniBridge,
     NemotronSuperOmniBridge,
     _LegacyNemotronOmniBridge,
+    load_omni_config,
 )
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import AttnBackend
@@ -167,7 +168,13 @@ def _release_config(label: str = "NemotronH_Nano_Omni_Reasoning_V3") -> dict:
 
 
 def test_omni_loads_release_metadata_without_checkpoint_code(tmp_path):
+    from transformers import AutoConfig
+    from transformers.models.nemotron_h_omni.configuration_nemotron_h_omni import (
+        NemotronH_Omni_Reasoning_V3_Config,
+    )
+
     data = _release_config()
+    data["img_context_token_id"] = 42
     data["trust_remote_code"] = True
     data["attribute_map"] = {"trust_remote_code": "use_thumbnail"}
     data["use_thumbnail"] = True
@@ -181,16 +188,30 @@ def test_omni_loads_release_metadata_without_checkpoint_code(tmp_path):
     assert config.hybrid_layer_pattern == "M*EM"
     assert config.params_dtype == torch.bfloat16
     assert config.separate_video_embedder and config.temporal_patch_dim == 2
+    assert config.image_token_index == 42
+    assert config.sound_context_token_id == _SOUND_TOKEN_ID
     assert config.sound_config["model_type"] == "parakeet"
     assert not bridge._model_bridge.ADDITIONAL_FILE_PATTERNS
     hf_config = bridge.hf_pretrained.config
+    assert isinstance(hf_config, NemotronH_Omni_Reasoning_V3_Config)
+    assert hf_config.audio_config.model_type == "parakeet_encoder"
     assert not AutoBridge.from_hf_config(hf_config).trust_remote_code
     exported = tmp_path / "export"
     hf_config.save_pretrained(exported)
     bridge._model_bridge.postprocess_hf_export_artifacts(exported)
-    reloaded = AutoBridge.from_hf_pretrained(exported)
-    assert reloaded.hf_pretrained.config.llm_config.model_type == "nemotron_h"
-    assert reloaded.get_model_config().sound_config == config.sound_config
+    native = AutoConfig.from_pretrained(exported, trust_remote_code=False)
+    assert native.model_type == "nemotron_h_omni"
+    assert native.text_config.model_type == "nemotron_h"
+    assert AutoBridge.from_hf_config(native).get_model_config().sound_config == config.sound_config
+
+
+def test_native_omni_defaults_do_not_turn_dense_v2_into_moe(tmp_path):
+    data = _release_config("NemotronH_Nano_VL_V2")
+    del data["llm_config"]["n_routed_experts"]
+    (tmp_path / "config.json").write_text(json.dumps(data))
+
+    with pytest.raises(ValueError, match="Dense Nemotron Nano v2 VL"):
+        load_omni_config(tmp_path)
 
 
 def test_omni_import_disables_tokenizer_code(tmp_path):

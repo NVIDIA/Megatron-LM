@@ -51,55 +51,47 @@ from megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_config import (
 )
 
 
-class _OmniConfig(PretrainedConfig):
-    """Read the released Omni fields as data for Megatron conversion.
-
-    Transformers' native nemotron_h_omni has different model and field names.
-    In 5.25.1 it also rejects the release's nested parakeet model type.
-    Keep the release schema for both conversion and serialization, without
-    registering any config classes in Transformers.
-    """
-
-    def __init__(self, **kwargs: Any) -> None:
-        # Only the caller can grant permission, including on config-only reload.
-        # Prevent checkpoint-defined aliases from redirecting that attribute.
-        for key in ("trust_remote_code", "attribute_map", "__dict__", "_auto_class"):
-            kwargs.pop(key, None)
-        for key in ("llm_config", "vision_config", "sound_config"):
-            if isinstance(kwargs.get(key), dict):
-                kwargs[key] = _OmniConfig(**kwargs[key])
-        super().__init__(**kwargs)
-
-    def to_dict(self) -> dict[str, Any]:
-        # PretrainedConfig writes the class-level model type, but each release
-        # and subconfig has its own type in config.json.
-        result = super().to_dict()
-        result["model_type"] = self.model_type
-        return result
-
-
 def load_omni_config(path: str | Path, **kwargs: Any) -> PretrainedConfig | None:
-    """Try the published Omni schemas after AutoConfig rejects a checkpoint."""
+    """Translate released Omni metadata to the native Transformers config."""
     data, unused = PretrainedConfig.get_config_dict(path, **kwargs)
     model_type = data.get("model_type")
     architectures = data.get("architectures")
     if architectures == ["NemotronH_Nano_VL_V2"]:
         if model_type not in ("NemotronH_Nano_VL_V2", "nemotron_vl"):
             return None
+        # Native Nemotron-H defaults to eight experts even if the release is dense.
+        if not data.get("llm_config", {}).get("n_routed_experts"):
+            raise ValueError("Dense Nemotron Nano v2 VL checkpoints are not supported.")
     elif model_type not in (
         "NemotronH_Nano_Omni_Reasoning_V3",
         "NemotronH_Super_Omni_Reasoning_V3",
     ) or architectures != [model_type]:
         return None
+
+    from transformers.models.nemotron_h_omni.configuration_nemotron_h_omni import (
+        NemotronH_Omni_Reasoning_V3_Config,
+    )
+
+    # Native Omni translates the legacy field names. Let it select Nemotron-H,
+    # RADIO and ParakeetEncoder since 5.25.1 cannot resolve the label "parakeet".
+    vision = data.setdefault("vision_config", {})
+    vision.setdefault("video_temporal_patch_size", 2)
+    for section in (data, data.get("llm_config"), vision, data.get("sound_config")):
+        if isinstance(section, dict):
+            section.pop("model_type", None)
+            section.pop("auto_map", None)
+            # The checkpoint cannot grant trust or redirect config attributes.
+            for key in ("trust_remote_code", "attribute_map", "__dict__", "_auto_class"):
+                section.pop(key, None)
     unused["name_or_path"] = str(path)
-    return _OmniConfig.from_dict(data, **unused)
+    return NemotronH_Omni_Reasoning_V3_Config.from_dict(data, **unused)
 
 
 def _is_legacy_v2_omni_config(hf_config) -> bool:
     """Identify Nano Omni checkpoints serialized with the historical V2 label."""
 
     architectures = getattr(hf_config, "architectures", None) or []
-    llm_config = getattr(hf_config, "llm_config", None)
+    llm_config = NemotronOmniBridge._hf_language_config(hf_config)
     return (
         "NemotronH_Nano_VL_V2" in architectures
         and llm_config is not None
@@ -169,12 +161,15 @@ class NemotronOmniBridge(_SuperVLMappingBase):
     # Model config translation
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _hf_language_config(hf_config):
+        return getattr(hf_config, "text_config", None) or getattr(hf_config, "llm_config", None)
+
     def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
         """Convert a Hugging Face Omni config to builder config kwargs.
 
         The language and vision fields are mapped as for Nemotron 3.5 Super VL. The
-        presence of ``sound_config`` is the Hugging Face checkpoint's sound
-        capability.
+        native config calls the optional sound encoder ``audio_config``.
         """
         # The shared Super VL mapping rejects audio, so map everything else from a
         # sound-free view of the config, then add the sound encoder settings.
@@ -182,14 +177,19 @@ class NemotronOmniBridge(_SuperVLMappingBase):
         media_config.sound_config = None
         config_kwargs = super().hf_config_to_model_config_kwargs(media_config)
 
-        sc = getattr(hf_config, "sound_config", None)
+        if getattr(hf_config, "image_token_id", None) is not None:
+            config_kwargs["image_token_index"] = hf_config.image_token_id
+        sc = getattr(hf_config, "audio_config", None) or getattr(hf_config, "sound_config", None)
         config_kwargs["has_sound"] = sc is not None
         if sc is not None:
-            config_kwargs["sound_model_type"] = getattr(sc, "model_type", "parakeet")
+            config_kwargs["sound_model_type"] = "parakeet"
             config_kwargs["sound_hidden_size"] = sc.hidden_size
             config_kwargs["sound_projection_hidden_size"] = sc.projection_hidden_size
-            config_kwargs["sound_context_token_id"] = hf_config.sound_context_token_id
+            config_kwargs["sound_context_token_id"] = getattr(
+                hf_config, "audio_token_id", getattr(hf_config, "sound_context_token_id", None)
+            )
             config_kwargs["sound_config"] = sc.to_dict() if hasattr(sc, "to_dict") else dict(sc)
+            config_kwargs["sound_config"]["model_type"] = "parakeet"
         return config_kwargs
 
     @classmethod
@@ -199,6 +199,13 @@ class NemotronOmniBridge(_SuperVLMappingBase):
         if model_config.has_sound:
             hf_config["sound_config"] = model_config.sound_config
             hf_config["sound_context_token_id"] = model_config.sound_context_token_id
+        # Config synthesis retains only the keys in the reference schema.
+        hf_config["audio_config"] = (
+            {**model_config.sound_config, "model_type": "parakeet_encoder"}
+            if model_config.has_sound
+            else None
+        )
+        hf_config["audio_token_id"] = hf_config["sound_context_token_id"]
         return hf_config
 
     # ------------------------------------------------------------------

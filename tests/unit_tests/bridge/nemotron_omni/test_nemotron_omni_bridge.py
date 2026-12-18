@@ -916,8 +916,9 @@ def test_config_only_super_omni_export_keeps_the_super_omni_identity(tmp_path):
     # Config-only export writes the synthesized config: it must name one model throughout.
     exported = bridge.hf_pretrained.to_dict()
     assert exported["architectures"] == [label]
-    assert exported["model_type"] == label
-    assert exported["auto_map"] == auto_map
+    assert exported["model_type"] == "nemotron_h_omni"
+    assert "auto_map" not in exported
+    assert exported["audio_config"]["model_type"] == "parakeet_encoder"
     assert type(bridge._model_bridge) is NemotronSuperOmniBridge
 
 
