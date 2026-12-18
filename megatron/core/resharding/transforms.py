@@ -155,12 +155,10 @@ class MXFP8ReshardTransform(ReshardTransform):
     Args:
         convertible_params: set of fully-qualified parameter names that
             should use this transform.
-        persistent_buffers: dict mapping parameter names (without
-            *buffer_key_prefix*) to ``MXFP8Tensor`` objects that hold the
-            receiver's persistent data/scale storage.  Empty on the sender
-            when using ``convert_on_send=True``.
-        buffer_key_prefix: prefix to strip from ``param_name`` when looking
-            up entries in *persistent_buffers* (e.g. ``"decoder."``).
+        persistent_buffers: dict mapping the same fully-qualified parameter
+            names to ``MXFP8Tensor`` objects that hold the receiver's
+            persistent data/scale storage.  Empty on the sender when using
+            ``convert_on_send=True``.
         convert_on_send: if True, convert BF16 → MXFP8 on the sender and
             transmit two tensors (data + scale).  If False (default),
             transmit BF16 and convert on the receiver in ``finalize_recv``.
@@ -173,13 +171,11 @@ class MXFP8ReshardTransform(ReshardTransform):
         self,
         convertible_params: set[str],
         persistent_buffers: dict,
-        buffer_key_prefix: str = "",
         convert_on_send: bool = False,
         backend: MXFP8Backend | None = None,
     ):
         self.convertible_params = convertible_params
         self.persistent_buffers = persistent_buffers
-        self.buffer_key_prefix = buffer_key_prefix
         self.convert_on_send = convert_on_send
         self.backend = backend
         if self.backend is None and self.persistent_buffers:
@@ -195,7 +191,7 @@ class MXFP8ReshardTransform(ReshardTransform):
         # Accumulation buffers for 1D-scale params that arrive in partial slices.
         # A 1D swizzled scale can't be updated partially; we collect
         # all BF16 slices here and quantize the full weight once it's assembled.
-        # Maps buf_key -> (full-size BF16 accumulation tensor, elements written so far).
+        # Maps param_name -> (full-size BF16 accumulation tensor, elements written so far).
         self._pending_1d: dict = {}
 
     def should_transform(self, param_name: str) -> bool:
@@ -216,8 +212,7 @@ class MXFP8ReshardTransform(ReshardTransform):
     # -- recv ----------------------------------------------------------------
 
     def prepare_recv(self, param_name, dst_slice):
-        buf_key = param_name.removeprefix(self.buffer_key_prefix)
-        buf = self.persistent_buffers[buf_key]
+        buf = self.persistent_buffers[param_name]
 
         if self.convert_on_send:
             # Receive MXFP8 data + scale (2 buffers).
@@ -239,7 +234,7 @@ class MXFP8ReshardTransform(ReshardTransform):
             # finalize_recv needs anyway, avoiding a second full-param BF16
             # allocation.  This halves the BF16 overhead for 1D-scale params.
             if buf.scale.ndim == 1:
-                if buf_key not in self._pending_1d:
+                if param_name not in self._pending_1d:
                     is_full_slice = len(dst_slice) == buf.data.ndim and all(
                         isinstance(dim, slice)
                         and dim.start is None
@@ -251,11 +246,11 @@ class MXFP8ReshardTransform(ReshardTransform):
                     # redundant full-weight zero fill. Partial accumulation
                     # remains zero-initialized for deterministic missing slices.
                     allocate = torch.empty if is_full_slice else torch.zeros
-                    self._pending_1d[buf_key] = [
+                    self._pending_1d[param_name] = [
                         allocate(buf.data.shape, dtype=torch.bfloat16, device=buf.data.device),
                         0,
                     ]
-                accum_view = self._pending_1d[buf_key][0][dst_slice]
+                accum_view = self._pending_1d[param_name][0][dst_slice]
                 if accum_view.is_contiguous():
                     return [accum_view]
                 # Non-contiguous slice — fall through to separate buffer.
@@ -264,8 +259,7 @@ class MXFP8ReshardTransform(ReshardTransform):
             return [torch.empty(shape, dtype=torch.bfloat16, device=buf.data.device)]
 
     def finalize_recv(self, param_name, dst_slice, recv_buffers):
-        buf_key = param_name.removeprefix(self.buffer_key_prefix)
-        buf = self.persistent_buffers[buf_key]
+        buf = self.persistent_buffers[param_name]
 
         if self.convert_on_send:
             # Already MXFP8 on the wire — copy data and 2D scale slices directly.
@@ -279,14 +273,14 @@ class MXFP8ReshardTransform(ReshardTransform):
             # A 1D swizzled scale encodes scale values across the
             # full weight tensor; partial updates would corrupt the swizzle layout.
             # Accumulate BF16 slices and quantize once all slices are assembled.
-            if buf_key not in self._pending_1d:
+            if param_name not in self._pending_1d:
                 # Fallback: accumulation buffer wasn't pre-allocated in prepare_recv.
                 # Use zeros so that any un-filled slice produces zeros rather than garbage.
-                self._pending_1d[buf_key] = [
+                self._pending_1d[param_name] = [
                     torch.zeros(buf.data.shape, dtype=torch.bfloat16, device=buf.data.device),
                     0,  # elements written so far
                 ]
-            accum, written = self._pending_1d[buf_key]
+            accum, written = self._pending_1d[param_name]
             # Skip copy when the recv buffer is already a view into the
             # accumulation buffer (direct-recv path from prepare_recv).
             if recv_buffers[0].data_ptr() != accum[dst_slice].data_ptr():
@@ -299,9 +293,9 @@ class MXFP8ReshardTransform(ReshardTransform):
                         f"expected {buf.data.numel()} (duplicate or missing slices?)"
                     )
                 buf.copy_(accum)
-                del self._pending_1d[buf_key]
+                del self._pending_1d[param_name]
             else:
-                self._pending_1d[buf_key][1] = written
+                self._pending_1d[param_name][1] = written
         else:
             # 2D scale: each scale row covers exactly one data row, so partial
             # row-wise updates are independent and can be applied immediately.
