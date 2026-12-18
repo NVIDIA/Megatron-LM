@@ -10,7 +10,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import msgpack
-import numpy as np
 import pytest
 import zmq
 import zmq.asyncio
@@ -31,10 +30,9 @@ from megatron.core.inference.disaggregation.handoff_ownership import (
 from megatron.core.inference.engine_endpoint import InferenceEngineEndpoint
 from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_client import InferenceRequestAborted, InferenceRequestError
-from megatron.core.inference.inference_request import serialize_ndarray
 from megatron.core.inference.sampling_params import SamplingParams
 from megatron.inference.integrations.dynamo.args import Config
-from megatron.inference.integrations.dynamo.llm_engine import MegatronLLMEngine, final_routing
+from megatron.inference.integrations.dynamo.llm_engine import MegatronLLMEngine
 
 
 def _config(role="aggregated"):
@@ -853,7 +851,9 @@ async def test_source_release_failure_does_not_block_or_fail_decode(caplog):
     stream.finish()
     engine = MegatronLLMEngine(_config("decode"))
     engine._claim_remote_handoff = AsyncMock()
-    engine.client = SimpleNamespace(add_request_with_kv_handoff_streaming=lambda *args: stream)
+    engine.client = SimpleNamespace(
+        add_request_with_kv_handoff_streaming=lambda *args, **kwargs: stream
+    )
     release_started = asyncio.Event()
     release_failed = asyncio.Event()
 
@@ -1056,35 +1056,46 @@ async def test_final_chunk_has_no_engine_data_without_policy_epoch(policy_epoch)
 
 
 @pytest.mark.asyncio
-async def test_subclass_reads_decode_routing_in_its_final_engine_data():
-    # A decode engine's record routes from the prompt's end (see routing_token_offset).
-    routing = np.arange(2 * 3 * 2, dtype=np.int32).reshape(2, 3, 2)
+@pytest.mark.parametrize("role", ["aggregated", "decode"])
+async def test_subclass_stages_through_the_engine_with_its_offload_params(role):
+    """A subclass submits offload_params and reads the stager's metadata off the record."""
     final = {
-        "generated_tokens": [7, 8, 9],
+        "generated_tokens": [7, 8],
         "policy_epoch": [[0, 3]],
-        "routing_indices": ("ndarray", serialize_ndarray(routing)),
-        "routing_token_offset": 4,
+        "payload_offloaded": True,
+        "payload_stage_metadata": {"coords": {"row": 4}},
     }
-    seen = []
+    stream = _stream({"final": final})
 
     class _Embedding(MegatronLLMEngine):
+        def _offload_params(self, request):
+            return {"call": request["call"]}
+
         def _final_engine_data(self, final):
-            seen.append(final_routing(final))
-            return super()._final_engine_data(final)
+            return {**super()._final_engine_data(final), **final["payload_stage_metadata"]}
 
-    engine = _Embedding(_config())
+    engine = _Embedding(_config(role))
+    engine._claim_remote_handoff = AsyncMock()
+    engine._release_completed_handoff = AsyncMock()
     engine.client = SimpleNamespace(
-        add_request_streaming=MagicMock(return_value=_stream({"final": final}))
+        add_request_streaming=MagicMock(return_value=stream),
+        add_request_with_kv_handoff_streaming=MagicMock(return_value=stream),
     )
+    with patch(
+        "megatron.inference.integrations.dynamo.llm_engine.require_prefill_result",
+        return_value={"disaggregated_params": {"kv_meta": {}, "block_ids": [4]}},
+    ):
+        chunks = [
+            chunk async for chunk in engine.generate({"token_ids": [1, 2], "call": 9}, _Context())
+        ]
 
-    chunks = [chunk async for chunk in engine.generate({"token_ids": [1, 2, 3, 4]}, _Context())]
-
-    # The routes stay in the process; the chunk the frontend receives carries none.
-    assert chunks[-1]["engine_data"] == {"policy_epoch": [[0, 3]]}
-    [(offset, rows)] = seen
-    assert offset == 4
-    np.testing.assert_array_equal(rows, routing)
-    assert final_routing({"generated_tokens": [7]}) is None
+    submit = (
+        engine.client.add_request_with_kv_handoff_streaming
+        if role == "decode"
+        else engine.client.add_request_streaming
+    )
+    assert submit.call_args.kwargs["offload_params"] == {"call": 9}
+    assert chunks[-1]["engine_data"] == {"policy_epoch": [[0, 3]], "coords": {"row": 4}}
 
 
 @pytest.mark.asyncio

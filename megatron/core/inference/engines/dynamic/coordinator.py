@@ -482,8 +482,11 @@ class CoordinatorMixin:
                 request.uid not in self.local_metadata_ledger
             ), f"finished-request ledger: duplicate uid {request.uid!r}"
             self.local_metadata_ledger[request.uid] = finished_metadata
-        if self.payload_stager is not None and not getattr(
-            request.sampling_params, "streaming", False
+        # A stream is staged only when its client asked for it with offload_params
+        # (e.g. a Dynamo decode leg carrying a capture admission): other streams
+        # already sent their payload in partials.
+        if self.payload_stager is not None and (
+            not getattr(request.sampling_params, "streaming", False) or request.offload_params
         ):
             # Copy the payload to host here, during bookkeeping, so the staging task
             # (which keeps the request alive until its write returns) holds no device memory.
@@ -605,6 +608,13 @@ class CoordinatorMixin:
                 stage_result.response_metadata if stage_result is not None else None
             ),
         )
+        if stage_result is not None and getattr(request.sampling_params, "streaming", False):
+            # A stream's final reply sends the log probs of tokens no partial sent
+            # (e.g. held back for a stop word); its routing stays offloaded.
+            log_probs = request.generated_log_probs
+            if isinstance(log_probs, torch.Tensor):
+                log_probs = log_probs.cpu().tolist()
+            serialized["generated_log_probs"] = None if log_probs is None else list(log_probs)
         if isinstance(request, DynamicVLMInferenceRequest):
             # Active VLM requests retain these inputs for refresh/cache bookkeeping,
             # but completion replies must not echo large input-only tensors.

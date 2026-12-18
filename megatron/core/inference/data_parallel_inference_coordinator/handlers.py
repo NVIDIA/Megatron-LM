@@ -316,10 +316,12 @@ def handle_submit_request_with_kv(coordinator, sender_identity, metadata, bodies
         where ``kv_meta`` is the peer's NIXL agent/layout export. It is bounded
         by TP size and num_speculative_tokens, not by prompt length, so it stays
         in the metadata frame.
-    ``bodies``: ``[prompt, src_block_ids]``. ``src_block_ids`` names one remote
-        block per block_size_tokens of prompt, so it grows with the prompt and
-        travels as its own frame. Both bodies are forwarded to the engine
-        untouched, so the coordinator decodes nothing sequence-dependent.
+    ``bodies``: ``[prompt, src_block_ids, offload_params]``. ``src_block_ids`` names
+        one remote block per block_size_tokens of prompt, so it grows with the prompt
+        and travels as its own frame; ``offload_params`` is the client's opaque frame
+        for the decode engine's payload stager (absent from older clients). All bodies
+        are forwarded to the engine untouched, so the coordinator decodes nothing
+        sequence-dependent.
     """
 
     if sender_identity not in coordinator.known_clients:
@@ -327,7 +329,7 @@ def handle_submit_request_with_kv(coordinator, sender_identity, metadata, bodies
             "Received SUBMIT_REQUEST_WITH_KV from unknown client %s; ignoring.", sender_identity
         )
         return
-    if len(metadata) != 4 or len(bodies) != 2:
+    if len(metadata) != 4 or len(bodies) not in (2, 3):
         logging.error(
             "Coordinator: malformed SUBMIT_REQUEST_WITH_KV with %d metadata fields, %d bodies",
             len(metadata) - 1,

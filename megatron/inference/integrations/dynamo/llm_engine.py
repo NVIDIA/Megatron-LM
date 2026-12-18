@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any, Optional
 
 import msgpack
-import numpy as np
 import zmq
 import zmq.asyncio
 from dynamo._core import Context
@@ -47,7 +46,7 @@ from megatron.core.inference.inference_client import (
     InferenceRequestAborted,
     InferenceRequestError,
 )
-from megatron.core.inference.inference_request import deserialize_ndarray, unwrap_serialized_tensors
+from megatron.core.inference.inference_request import unwrap_serialized_tensors
 from megatron.core.inference.sampling_params import SamplingParams
 from megatron.inference.integrations.dynamo.args import Config, parse_args
 from megatron.inference.integrations.dynamo.handoff_channel import HandoffChannel
@@ -57,29 +56,6 @@ from megatron.inference.integrations.dynamo.telemetry import EngineEventReceiver
 logger = logging.getLogger(__name__)
 _HEALTH_CHECK_TIMEOUT = 5.0
 _RELEASE_TIMEOUT = 5.0
-
-
-def final_routing(final: dict[str, Any]) -> tuple[int, np.ndarray] | None:
-    """Return the MoE routing a finished record carries, with its first token's position.
-
-    An aggregated engine routes every token but the last, from position 0. A decode engine
-    behind a prefill handoff routes from the prompt's end; the prefill engine reports the
-    prompt's routing to its ``payload_stager`` (``handoff=True``).
-
-    Args:
-        final (dict[str, Any]): The finished request as the engine serialized it (and
-            :func:`unwrap_serialized_tensors` unwrapped it).
-
-    Returns:
-        tuple[int, np.ndarray] | None: ``(routing_token_offset, routing_indices)``, the
-            routing shaped ``[tokens, layers, topk]``; None when routing replay is off.
-    """
-    value = final.get("routing_indices")
-    if value is None:
-        return None
-    if isinstance(value, (list, tuple)) and len(value) == 2 and value[0] == "ndarray":
-        value = deserialize_ndarray(value[1])
-    return int(final.get("routing_token_offset") or 0), np.asarray(value)
 
 
 class InferenceRequestRejected(InferenceRequestError, ValueError):
@@ -418,10 +394,16 @@ class MegatronLLMEngine(LLMEngine):
             finally:
                 self._request_waiters.pop(context_id, None)
             stream = self.client.add_request_with_kv_handoff_streaming(
-                token_ids, params, disagg.get("kv_meta") or {}, list(disagg.get("block_ids") or [])
+                token_ids,
+                params,
+                disagg.get("kv_meta") or {},
+                list(disagg.get("block_ids") or []),
+                offload_params=self._offload_params(request),
             )
         else:
-            stream = self.client.add_request_streaming(token_ids, params)
+            stream = self.client.add_request_streaming(
+                token_ids, params, offload_params=self._offload_params(request)
+            )
         self._request_ids[context_id] = stream.request_id
 
         released = False
@@ -577,12 +559,29 @@ class MegatronLLMEngine(LLMEngine):
                 f"{len(token_ids)} generated tokens"
             )
 
+    def _offload_params(self, request: dict[str, Any]) -> dict[str, Any] | None:
+        """Return the ``offload_params`` to submit a generating request with.
+
+        This is the submission hook for backends that embed the adapter: the engine
+        passes them to its payload stager when the request finishes, which then stages
+        it (even though Dynamo streams it) and replies with the stager's
+        ``payload_stage_metadata`` instead of its payload. The default submits none.
+
+        Args:
+            request (dict[str, Any]): The request Dynamo routed to this worker.
+
+        Returns:
+            dict[str, Any] | None: Opaque metadata for the engine's payload stager.
+        """
+        return None
+
     def _final_engine_data(self, final: dict[str, Any]) -> dict[str, Any] | None:
         """Build the final chunk's ``engine_data`` from the engine's finished record.
 
         This is the result hook for backends that embed the adapter: a subclass can
-        extend what reaches its own code, e.g. with :func:`final_routing`, and strip it
-        again before a chunk leaves the process. The default publishes only the request's
+        extend what reaches its own code, e.g. a staged request's
+        ``payload_stage_metadata`` (see :meth:`_offload_params`), and strip it again
+        before a chunk leaves the process. The default publishes only the request's
         ``policy_epoch`` boundaries.
 
         Args:
