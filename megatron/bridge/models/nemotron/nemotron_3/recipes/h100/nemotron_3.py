@@ -30,7 +30,9 @@ Bridge's Megatron FSDP recipe ``nemotron_3_ultra_pretrain_256gpu_h100_bf16_fsdp_
 and its ``nemotron_3_ultra_pretrain_24gpu_h100_bf16_config`` are not ported. Megatron FSDP
 needs fsdp_dtensor checkpoints, which MLM's config-only pretrain() does not accept
 yet, and the 24-GPU layout puts about 21.5B routed-expert parameters on each rank,
-more than an 80-GB H100 holds.
+more than an 80-GB H100 holds. Bridge's ``nemotron_3_nano_pretrain_8gpu_h100_bf16_config``
+is not a recipe here either: it runs out of memory on eight GPUs, and its settings are
+kept only as the private base of the Lightning recipe.
 
 As in Bridge, each model comes from its Hugging Face config through
 ``AutoBridge.get_model_config()``: constructing a recipe reads that config, not
@@ -123,22 +125,16 @@ def nemotron_3_nano_4b_pretrain_8gpu_h100_bf16_config() -> PretrainConfigContain
     return cfg
 
 
-def nemotron_3_nano_pretrain_8gpu_h100_bf16_config() -> PretrainConfigContainer:
-    """Return a pre-training config for Nemotron 3 Nano (30B-A3B MoE).
+def _nemotron_3_nano_h100_config() -> PretrainConfigContainer:
+    """Build the Nemotron 3 Nano (30B-A3B MoE) H100 settings that Nemotron 3.5 Lightning extends.
 
     This is a MoE (Mixture of Experts) model with the following default parallelism:
     - TP=1, PP=1, ETP=1, EP=8, SP=False
     - HybridEP enabled for MoE token dispatch
 
-    Run it on 16 H100 GPUs (expert data parallelism 2), as Bridge verifies it. On
-    eight GPUs each expert's FP32 optimizer state sits on a single rank, and the
-    first optimizer step runs out of memory.
-
-    Besides the module's launch environment, Bridge also exports
-    CUDA_DEVICE_MAX_CONNECTIONS=32, NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN=8,
-    NUM_OF_TOKENS_PER_CHUNK_COMBINE_API=128, NVLINK_DOMAIN_SIZE=8, USE_MNNVL=0,
-    NVTE_FWD_LAYERNORM_SM_MARGIN=20, NVTE_BWD_LAYERNORM_SM_MARGIN=20,
-    NVTE_NORM_FWD_USE_CUDNN=1 and NVTE_NORM_BWD_USE_CUDNN=1.
+    It is not a recipe of its own. Bridge names these settings an eight-GPU recipe, but on
+    eight GPUs each expert's FP32 optimizer state sits on a single rank, and the first
+    optimizer step runs out of memory.
 
     Returns:
         PretrainConfigContainer: Pre-training configuration for Nemotron 3 Nano.
@@ -189,10 +185,18 @@ def nemotron_3_5_lightning_pretrain_config() -> PretrainConfigContainer:
 
     Nemotron 3.5 Lightning is Nemotron 3 Nano with two multi-token prediction
     depths that share one attention + MoE layer. Parallelism: TP=1, CP=2, EP=8.
-    Like the Nano recipe, it needs 16 H100 GPUs, and the launch environment is
-    the Nano recipe's.
+
+    Run it on 16 H100 GPUs (expert data parallelism 2), as Bridge verifies it. On
+    eight GPUs each expert's FP32 optimizer state sits on a single rank, and the
+    first optimizer step runs out of memory.
+
+    Besides the module's launch environment, Bridge also exports
+    CUDA_DEVICE_MAX_CONNECTIONS=32, NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN=8,
+    NUM_OF_TOKENS_PER_CHUNK_COMBINE_API=128, NVLINK_DOMAIN_SIZE=8, USE_MNNVL=0,
+    NVTE_FWD_LAYERNORM_SM_MARGIN=20, NVTE_BWD_LAYERNORM_SM_MARGIN=20,
+    NVTE_NORM_FWD_USE_CUDNN=1 and NVTE_NORM_BWD_USE_CUDNN=1.
     """
-    cfg = nemotron_3_nano_pretrain_8gpu_h100_bf16_config()
+    cfg = _nemotron_3_nano_h100_config()
     transformer = cfg.model.transformer
     # Split the 8K sequence across two ranks so each MTP head materializes only half of its
     # vocabulary-loss workspace on an 80-GiB H100. P2P keeps the fused-attention path for this
