@@ -1,7 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import contextlib
-from functools import partial
+from functools import partial, wraps
 from itertools import chain
 from typing import Callable, Dict, Iterator, List, Optional, Union
 
@@ -764,6 +764,38 @@ def _reset_activation_offload(
     off_interface.reset(process_group=pg_collection.tp_dp_cp)
 
 
+def _force_all_reduce_in_ddp(schedule):
+    """Propagate ``force_all_reduce`` to DDP chunks for the duration of a schedule call.
+
+    With ``overlap_grad_reduce=True``, DDP's backward hooks and ``config.grad_sync_func``
+    start gradient collectives before ``finalize_model_grads`` sees ``force_all_reduce``.
+    Temporarily set ``chunk.force_all_reduce = True`` during non-forward-only calls and
+    restore each chunk's previous value afterwards.
+    """
+
+    @wraps(schedule)
+    def wrapper(*args, **kwargs):
+        if not kwargs.get("force_all_reduce") or kwargs.get("forward_only"):
+            return schedule(*args, **kwargs)
+        model = kwargs.get("model")
+        chunks = [
+            chunk
+            for chunk in (model if isinstance(model, list) else [model])
+            if hasattr(chunk, "force_all_reduce")
+        ]
+        previous = [chunk.force_all_reduce for chunk in chunks]
+        for chunk in chunks:
+            chunk.force_all_reduce = True
+        try:
+            return schedule(*args, **kwargs)
+        finally:
+            for chunk, value in zip(chunks, previous):
+                chunk.force_all_reduce = value
+
+    return wrapper
+
+
+@_force_all_reduce_in_ddp
 def forward_backward_no_pipelining(
     *,
     forward_step_func,
@@ -1054,6 +1086,7 @@ def get_schedule_table(num_microbatches, num_model_chunks, microbatch_group_size
     return schedule_table
 
 
+@_force_all_reduce_in_ddp
 def forward_backward_pipelining_with_interleaving(
     *,
     forward_step_func,
@@ -2217,6 +2250,7 @@ def _prepare_forward_data_iterator(data_iterator, p2p_communicator, *, is_multim
     return chain((batch,), data_iterator)
 
 
+@_force_all_reduce_in_ddp
 def forward_backward_pipelining_without_interleaving(
     *,
     forward_step_func,
