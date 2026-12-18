@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from megatron.core.fusions.fused_row_copy import cat_last_dim, contiguous_rows
+from megatron.core.fusions.fused_row_copy import HAVE_TRITON, cat_last_dim, contiguous_rows
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
@@ -62,9 +62,10 @@ def test_cat_last_dim_matches_torch_cat(dtype, widths, needs_grad):
     grads = torch.autograd.grad(y, inputs, grad)
     grads_ref = torch.autograd.grad(y_ref, inputs_ref, grad)
     for g, g_ref in zip(grads, grads_ref):
-        assert g.is_contiguous()
-        assert not g_ref.is_contiguous()  # torch.cat gives strided views: the test can see it
         assert torch.equal(g, g_ref)
+        if HAVE_TRITON:  # without Triton, cat_last_dim is torch.cat and gives strided views
+            assert g.is_contiguous()
+            assert not g_ref.is_contiguous()  # torch.cat gives strided views: the test can see it
 
 
 def test_cat_last_dim_without_grad_is_torch_cat():
@@ -115,4 +116,21 @@ def test_mixed_and_complex_dtypes_match_torch_cat(rows):
     )
     for g, g_ref in zip(grads, grads_ref):
         assert g.dtype == g_ref.dtype
+        assert torch.equal(g, g_ref)
+
+
+def test_cat_last_dim_compiles_with_fullgraph():
+    """Dynamo traces the forward and the backward without graph breaks; same values as torch.cat."""
+    a = torch.randn(64, 2, 96, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    b = torch.randn(64, 2, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    a_ref, b_ref = (x.detach().clone().requires_grad_(True) for x in (a, b))
+    grad = torch.randn(64, 2, 128, device="cuda", dtype=torch.bfloat16)
+    torch._dynamo.reset()
+    compiled = torch.compile(cat_last_dim, backend="aot_eager", fullgraph=True)
+    y = compiled(a, b)
+    y_ref = torch.cat((a_ref, b_ref), -1)
+    assert torch.equal(y, y_ref)
+    grads = torch.autograd.grad(y, (a, b), grad)
+    grads_ref = torch.autograd.grad(y_ref, (a_ref, b_ref), grad)
+    for g, g_ref in zip(grads, grads_ref):
         assert torch.equal(g, g_ref)

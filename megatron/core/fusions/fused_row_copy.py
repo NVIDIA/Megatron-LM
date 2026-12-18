@@ -91,6 +91,10 @@ def contiguous_rows(x: torch.Tensor) -> torch.Tensor:
     """
     if x.is_contiguous():
         return x
+    # Dynamo cannot trace the view-bit checks below (is_neg, is_conj); under torch.compile the
+    # compiler generates the copy itself.
+    if torch.compiler.is_compiling():
+        return x.contiguous()
     # The kernel reads the stored values, so lazy negative and conjugate views (whose values
     # PyTorch resolves at read time) and complex tensors use Tensor.contiguous.
     if not HAVE_TRITON or not x.is_cuda or x.is_neg() or x.is_conj() or x.is_complex():
