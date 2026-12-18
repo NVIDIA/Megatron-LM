@@ -62,10 +62,16 @@ class Storage:
         """Resolve a cache-relative filename."""
         return os.path.join(self.root, name)
 
-    def open(self, name: str, mode: str = "rb") -> Any:
-        """Open a cache object."""
+    def open(self, name: str, mode: str = "rb", prefetch_file: bool = True) -> Any:
+        """Open a cache object.
+
+        ``prefetch_file`` is always passed to MSC so the job's MSC cache configuration
+        cannot change how these reads fetch objects.
+        """
         path = self.path(name)
-        return self.backend.open(path, mode) if self.remote else open(path, mode)
+        if self.remote:
+            return self.backend.open(path, mode, prefetch_file=prefetch_file)
+        return open(path, mode)
 
     def exists(self, name: str) -> bool:
         """Check whether a cache object exists."""

@@ -588,9 +588,14 @@ class V2LogprobsTarEntry(NamedTuple):
 
 
 def open_logit_file(path: str, mode: str = "rb", **kwargs):
-    """Open a local or MSC file, filtering MSC-only kwargs for builtin open."""
+    """Open a local or MSC file, filtering MSC-only kwargs for builtin open.
+
+    MSC reads prefetch the whole file unless the caller passes ``prefetch_file=False``,
+    regardless of the job's MSC cache configuration.
+    """
     msc = _msc_if_needed(path)
     if msc is not None:
+        kwargs.setdefault("prefetch_file", True)
         return msc.open(path, mode, **kwargs)
 
     msc_open_kwargs = {
@@ -654,7 +659,7 @@ def iter_logprobs_tar_entries(
     """
     metadata_seen = False
 
-    with open_logit_file(tar_path, "rb", prefetch_file=True) as stream:
+    with open_logit_file(tar_path, "rb") as stream:
         with tarfile.open(fileobj=stream, mode="r|*") as tar:
             for member in tar:
                 if not member.isreg():
@@ -717,7 +722,7 @@ def v2_iter_logprobs_tar_entries(
     """
     metadata_seen = False
 
-    with open_logit_file(tar_path, "rb", prefetch_file=True) as stream:
+    with open_logit_file(tar_path, "rb") as stream:
         with tarfile.open(fileobj=stream, mode="r|*") as tar:
             for member in tar:
                 if not member.isreg():
@@ -772,15 +777,13 @@ def peek_logprobs_metadata(tar_path: str) -> Optional[Dict[str, Any]]:
     (e.g. a malformed archive).  Useful for interactive inspection; the
     loader factory uses :func:`peek_first_logprobs_metadata` instead.
 
-    Deliberately does **not** pass ``prefetch_file=True`` to
-    :func:`open_logit_file`: the metadata member is at the head of the
-    tar (written as the first member by the saver), and the streaming
-    tarfile reader only needs enough bytes to reach it.  On MSC backends
-    that support byte-range reads this turns a full-object download
-    (potentially hundreds of MB) into a small header fetch, avoiding a
-    multi-second stall on the loader's first ``__call__``.
+    Passes ``prefetch_file=False``: the saver writes the metadata member
+    first, so the streaming tarfile reader only needs the head of the tar.
+    On MSC this turns a full-object download (potentially hundreds of MB)
+    into a small ranged read, avoiding a multi-second stall on the
+    loader's first ``__call__``.
     """
-    with open_logit_file(tar_path, "rb") as stream:
+    with open_logit_file(tar_path, "rb", prefetch_file=False) as stream:
         with tarfile.open(fileobj=stream, mode="r|*") as tar:
             for member in tar:
                 if not member.isreg():
@@ -1072,7 +1075,7 @@ class TarShardPrefetcher:
         # Whole-object caching avoids tar-member range bookkeeping while still
         # keeping the object download ahead of the sequential tar reader.
         start = time.monotonic()
-        with open_logit_file(url, "rb", prefetch_file=True) as stream:
+        with open_logit_file(url, "rb") as stream:
             stream.read()
         return time.monotonic() - start
 

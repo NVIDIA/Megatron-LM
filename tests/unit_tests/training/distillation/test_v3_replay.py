@@ -60,7 +60,9 @@ def runtime_environment(monkeypatch):
 def shared_replay_cache(tmp_path_factory):
     """Create a 4-iteration replay cache once for read-only/resume replay tests."""
     root = tmp_path_factory.mktemp("shared_replay")
-    contract = {"tokenizer": {"sha256": format_contract.tokenizer_fingerprint(TEST_VOCAB, len(TEST_VOCAB))}}
+    contract = {
+        "tokenizer": {"sha256": format_contract.tokenizer_fingerprint(TEST_VOCAB, len(TEST_VOCAB))}
+    }
     storage, metadata = write_cache(root, iterations=4, contract=contract)
     return root, storage, metadata
 

@@ -711,10 +711,7 @@ def test_arrow_inputs_only_and_schema_validation_are_key_driven(tmp_path):
     target_start = base.schema.get_field_index("values")
     fields = (
         list(base.schema)[:target_start]
-        + [
-            pa.field("image_grid_thw", extra_grid.type),
-            pa.field("media_ref", extra_blob.type),
-        ]
+        + [pa.field("image_grid_thw", extra_grid.type), pa.field("media_ref", extra_blob.type)]
         + list(base.schema)[target_start:]
     )
     arrays = (
@@ -727,11 +724,7 @@ def test_arrow_inputs_only_and_schema_validation_are_key_driven(tmp_path):
     # Exercise both write_file and IncrementalFileWriter.
     data, part = arrow.write_file([extended], settings())
     schema = arrow.load_schema(part["schema"])
-    assert arrow.input_column_names(schema) == [
-        *arrow.INPUT_COLUMNS,
-        "image_grid_thw",
-        "media_ref",
-    ]
+    assert arrow.input_column_names(schema) == [*arrow.INPUT_COLUMNS, "image_grid_thw", "media_ref"]
     block = part["blocks"][0]
     offset, size = arrow.block_range(block, inputs_only=True)
     inputs_only_batch = arrow.read_block_bytes(

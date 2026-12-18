@@ -40,7 +40,10 @@ def _remote(storage: Storage, cache: Path):
             return
         local = cache / Path(path).relative_to(root).as_posix().replace("/", "_")
         shutil.copyfile(path, local)
-        yield types.SimpleNamespace(resolve_filesystem_path=lambda: str(local))
+        with open(local, mode) as stream:
+            yield types.SimpleNamespace(
+                read=stream.read, resolve_filesystem_path=lambda: str(local)
+            )
 
     def read_ranged(name, offset, size):
         ranged.append(name)
