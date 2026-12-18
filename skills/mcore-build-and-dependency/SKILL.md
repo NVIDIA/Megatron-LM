@@ -206,9 +206,10 @@ end-to-end; there is no `uv sync`-only equivalent because the LTS deps no
 longer live in `pyproject.toml`. The LTS top-level pin set is in
 `docker/lts/requirements.txt`; bump versions there and rebuild the image.
 
-Several dependencies are sourced directly from git (TransformerEngine, nemo-run,
-FlashMLA, Emerging-Optimizers, nvidia-resiliency-ext). The locked `uv.lock` file
-pins exact revisions; update it with `uv lock` when changing `pyproject.toml`.
+Several dependencies are sourced directly from git (TransformerEngine, FlashMLA,
+Emerging-Optimizers, nvidia-resiliency-ext). NeMo Run is pinned to `nemo-run==0.11.1`
+from PyPI. The locked `uv.lock` file pins exact versions and Git revisions; update it
+with `uv lock` when changing `pyproject.toml`.
 
 ### Adding a New Dependency
 
