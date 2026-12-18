@@ -1491,7 +1491,9 @@ class TopKRouter(Router):
                         .bool()
                     )
                 # An observation sees a shared-prefix row once for every segment that reads it.
-                shared = token_weights is not None
+                # When every row weighs 0, the call is that of a flat pack whose mask is true on
+                # every row: the diagnostics need a sequence of at least one row.
+                shared = token_weights is not None and bool(token_weights.any())
                 rows = torch.repeat_interleave(token_weights) if shared else slice(None)
                 diagnostics = build_router_diagnostics(
                     scores_for_aux_loss[rows],
