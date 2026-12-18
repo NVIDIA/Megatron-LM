@@ -1353,6 +1353,7 @@ def test_gate_autograd_accumulation_and_ddp_hooks(
     ddp = SimpleNamespace(
         use_forward_hook=True,
         param_to_bucket_group={gate: bucket} if gated else {},
+        module_to_bucket_groups={module: [bucket]} if gated else {},
         _finish_param_sync_for_bucket_group=lambda group: waited.append(group),
         ddp_config=SimpleNamespace(overlap_grad_reduce=True),
         force_all_reduce=False,
