@@ -785,7 +785,7 @@ class TransformerConfig(ModelParallelConfig):
     )
     """If set, enables the use of FP8 precision through Transformer Engine. There are 5 predefined
     choices (1) 'tensorwise' uses per tensor current scaling recipe, (2) 'delayed'
-    uses delayed scaling recipe, 3) 'mxfp8' for Blackwell architecture only,
+    uses delayed scaling recipe, 3) 'mxfp8' uses MXFP8 block scaling on supported devices,
     4) 'blockwise' for blockwise scaling recipe, 5) 'custom' for custom quantization recipe."""
 
     fp8_param: bool = False
@@ -2159,8 +2159,12 @@ class TransformerConfig(ModelParallelConfig):
         """Validate the NCCL EP plus TE grouped-MLP execution contract."""
         if not self.num_moe_experts or not self.moe_grouped_gemm:
             raise ValueError("The TE MoE backend requires grouped MoE experts")
-        if self.tensor_model_parallel_size != 1 or self.expert_tensor_parallel_size != 1:
-            raise ValueError("The TE MoE backend requires TP=1 and expert TP=1")
+        # Sequence parallelism gives each attention TP rank distinct tokens with the
+        # full hidden dimension. The EP backend still needs complete local experts.
+        if self.expert_tensor_parallel_size != 1:
+            raise ValueError("The TE MoE backend requires expert TP=1")
+        if self.tensor_model_parallel_size > 1 and not self.sequence_parallel:
+            raise ValueError("The TE MoE backend requires sequence parallelism when TP > 1")
         if self.expert_model_parallel_size < 2:
             raise ValueError("The TE MoE backend requires EP>=2")
         if not self.bf16 or self.fp16 or self.fp4 or self.fp4_param:
