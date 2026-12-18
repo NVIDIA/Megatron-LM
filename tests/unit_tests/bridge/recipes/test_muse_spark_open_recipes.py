@@ -467,3 +467,10 @@ def test_sft_with_context_parallelism_reduces_the_loss_per_token(sft_recipe):
     if cfg.model.transformer.context_parallel_size > 1:
         assert cfg.model.transformer.calculate_per_token_loss
         assert not cfg.ddp.average_in_collective
+
+
+def test_tulu3_100k_sft_recipe_outlasts_the_first_packing_run():
+    # On the first run rank 0 packs the 100K rows (about 12.5 minutes on 8 H100s) while the other
+    # ranks wait at a collective, so the 10-minute default would abort it.
+    cfg = muse_spark_open.muse_spark_open_sft_192gpu_gb200_bf16_config()
+    assert cfg.dist.distributed_timeout_minutes == 60
