@@ -446,8 +446,6 @@ SFT_RECIPES = {
     "nemotron_3_nano_sft_8gpu_h100_bf16_config": (8, NANO_ID, NANO[0], 0),
     "nemotron_3_5_lightning_sft_config": (8, NANO_ID, NANO[0], 2),
     "nemotron_3_5_lightning_sft_openmathinstruct2_packed_config": (8, NANO_ID, NANO[0], 2),
-    "nemotron_3_super_sft_16gpu_h100_bf16_config": (16, SUPER_ID, SUPER[0], 2),
-    "nemotron_3_super_sft_16gpu_h100_bf16_32k_config": (16, SUPER_ID, SUPER[0], 2),
     "nemotron_3_ultra_sft_384gpu_h100_bf16_openmathinstruct2_packed_config": (
         384,
         ULTRA_ID,
@@ -603,34 +601,6 @@ SFT_CONVERGENCE = {
         False,
         (5678, 1234),
     ),
-    # TP8 with sequence parallelism: #9966 raises the padding multiple to 8; Bridge keeps 1.
-    "nemotron_3_super_sft_16gpu_h100_bf16_config": (
-        (32, 100),
-        "squad",
-        2048,
-        8,
-        (5e-6, 0.0),
-        (50, 100),
-        0.1,
-        0.95,
-        False,
-        True,
-        (5678, 1234),
-    ),
-    # CP2: #9966 raises the padding multiple to 4; Bridge keeps 1.
-    "nemotron_3_super_sft_16gpu_h100_bf16_32k_config": (
-        (2, 100),
-        "squad",
-        2048,
-        4,
-        (5e-6, 0.0),
-        (50, 100),
-        0.1,
-        0.95,
-        False,
-        True,
-        (5678, 1234),
-    ),
     # TP2 with sequence parallelism: #9966 raises the padding multiple to 2; Bridge keeps 1.
     "nemotron_3_ultra_sft_384gpu_h100_bf16_openmathinstruct2_packed_config": (
         (128, 1000),
@@ -762,21 +732,6 @@ def test_ultra_sft_recipe_splits_bridge_pipeline_stages(launch_size):
     assert [len(stage) for stage in stages] == [9] * 8 + [10, 10, 11, 5]
     assert "".join(stages) == ULTRA[0]
     assert cfg.model.transformer.pipeline_model_parallel_size == len(stages)
-
-
-def test_super_32k_sft_recipe_keeps_bridge_2k_packs(launch_size):
-    """Bridge's 32K Super recipe raises the model's sequence length and keeps _sft_common()'s 2048-token packs."""
-    cfg = build_sft("nemotron_3_super_sft_16gpu_h100_bf16_32k_config", launch_size)
-    model = cfg.model.transformer
-    assert cfg.model.seq_length == 32768
-    assert (
-        cfg.data.dataset.seq_length
-        == cfg.data.dataset.offline_packing_specs.packed_sequence_size
-        == 2048
-    )
-    assert (model.pipeline_model_parallel_size, model.num_layers_in_last_pipeline_stage) == (8, 4)
-    assert (model.context_parallel_size, model.expert_model_parallel_size) == (2, 2)
-    assert model.calculate_per_token_loss and not cfg.ddp.average_in_collective
 
 
 @pytest.mark.parametrize(
