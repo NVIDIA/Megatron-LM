@@ -459,6 +459,8 @@ def inkling2_small_peft_32gpu_gb200_bf16_config() -> PretrainConfigContainer:
     cfg.data.dataloader.num_workers = 2
     cfg.tokenizer.tokenizer_model = _MODEL_ID
     cfg.tokenizer.metadata_path = inkling2_tokenizer_metadata()
+    # The metadata selects Inkling2MegatronTokenizer, a non-core class that build_tokenizer refuses otherwise.
+    cfg.tokenizer.trust_remote_class = True
     cfg.logger.log_throughput = True
     cfg.checkpoint.load = None
     cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
@@ -542,6 +544,8 @@ def inkling2_small_peft_16gpu_gb200_bf16_config() -> PretrainConfigContainer:
     cfg.data.dataloader.num_workers = 2
     cfg.tokenizer.tokenizer_model = _MODEL_ID
     cfg.tokenizer.metadata_path = inkling2_tokenizer_metadata()
+    # The metadata selects Inkling2MegatronTokenizer, a non-core class that build_tokenizer refuses otherwise.
+    cfg.tokenizer.trust_remote_class = True
     cfg.logger.log_throughput = True
     cfg.checkpoint.load = None
     cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"

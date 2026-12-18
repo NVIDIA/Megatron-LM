@@ -125,7 +125,7 @@ def test_recipe_reads_the_release_config_and_tokenizer(name, hf_config_reads):
     assert not cfg.model.freeze_language_model
 
 
-@pytest.mark.parametrize("name", [RECIPE, *SFT_RECIPES])
+@pytest.mark.parametrize("name", [RECIPE, *SFT_RECIPES, *TEXT_PEFT_RECIPES])
 def test_recipe_tokenizer_config_builds_the_inkling2_tokenizer(name, tmp_path):
     specials = ["[UNK]", "hello", "world", INKLING2_EOS_TOKEN, INKLING2_BOS_TOKEN]
     vocab = {token: index for index, token in enumerate(specials)}
