@@ -247,6 +247,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "moe_ffn_hidden_size": 1856,
     "moe_flex_dispatcher_backend": "deepep",
     "moe_flex_dispatcher_num_sms": None,
+    "moe_fuse_input_grad": False,
     "moe_grad_scale_func": None,
     "moe_grouped_gemm": True,
     "moe_use_grouped_tensor": False,
