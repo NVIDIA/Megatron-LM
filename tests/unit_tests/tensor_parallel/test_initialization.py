@@ -101,6 +101,20 @@ class Test:
         for param in (model.excluded, model.embedding, model.frozen):
             torch.testing.assert_close(param, torch.ones_like(param), rtol=0, atol=0)
 
+    @pytest.mark.parametrize("explicit_replica", [False, True])
+    def test_hyperball_ignores_partition_dim_on_replicated_weights(self, explicit_replica):
+        """A stray partition dimension must not trigger TP slicing or a norm reduction."""
+        model = nn.Linear(8, 4, bias=False, device="cpu")
+        model.weight.partition_dim = 0
+        if explicit_replica:
+            model.weight.tensor_model_parallel = False
+        groups = ProcessGroupCollection(tp=None, expt_tp=None, gtp_remat=None, expt_gtp_remat=None)
+        torch.manual_seed(123)
+        expected = torch.empty_like(model.weight).normal_(std=8**-0.5)
+        torch.manual_seed(123)
+        initialize_muon_h_parameters([model], None, 1e-15, groups)
+        torch.testing.assert_close(model.weight, expected, rtol=0, atol=0)
+
     @pytest.mark.parametrize("radius", [None, 2.5])
     def test_hyperball_initialization_refreshes_master_weight_snapshot(self, radius):
         model = nn.Linear(8, 4, bias=False, device="cpu")

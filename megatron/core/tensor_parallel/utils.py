@@ -19,6 +19,18 @@ except Exception:
     dist_all_gather_func = torch.distributed._all_gather_base
 
 
+def tp_partition_dim(p: torch.Tensor) -> int | None:
+    """Return the dimension split across TP ranks, or None for a replicated parameter.
+
+    Transformer Engine can set ``partition_dim=0`` on replicated weights, so the
+    dimension is meaningful only when ``tensor_model_parallel`` is set.
+    """
+    if not getattr(p, "tensor_model_parallel", False):
+        return None
+    dim = getattr(p, "partition_dim", None)
+    return int(dim) if dim is not None and dim >= 0 else None
+
+
 def split_tensor_along_last_dim(
     tensor: torch.Tensor, num_partitions: int, contiguous_split_chunks: bool = False
 ) -> List[torch.Tensor]:

@@ -8,6 +8,7 @@ from collections.abc import Iterable
 import torch
 
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.utils import tp_partition_dim
 from megatron.core.utils import get_pg_rank, get_pg_size
 
 
@@ -33,13 +34,6 @@ def is_muon_parameter(param: torch.Tensor) -> bool:
     )
 
 
-def _is_tensor_parallel_shard(param: torch.Tensor) -> bool:
-    is_parallel = getattr(param, "tensor_model_parallel", None)
-    if is_parallel is not None:
-        return bool(is_parallel)
-    return getattr(param, "partition_dim", None) not in (None, -1)
-
-
 def _is_expert_parameter(param: torch.Tensor) -> bool:
     return bool(getattr(param, "expert_tp", False) or not getattr(param, "allreduce", True))
 
@@ -50,7 +44,7 @@ def _parameter_shard_groups(
     """Return process groups spanning every unique shard of a parameter."""
     is_expert = _is_expert_parameter(param)
     groups = []
-    if _is_tensor_parallel_shard(param):
+    if tp_partition_dim(param) is not None:
         tp_group = pg_collection.expt_tp if is_expert else pg_collection.tp
         if tp_group is None:
             raise RuntimeError("Muon Hyperball is missing the parameter's TP group")
@@ -91,8 +85,8 @@ def _initialize_fan_in_normal(param: torch.Tensor, pg_collection: ProcessGroupCo
 
     is_expert = _is_expert_parameter(param)
     tp_group = pg_collection.expt_tp if is_expert else pg_collection.tp
-    tp_size = get_pg_size(tp_group) if _is_tensor_parallel_shard(param) else 1
-    partition_dim = getattr(param, "partition_dim", -1)
+    partition_dim = tp_partition_dim(param)
+    tp_size = get_pg_size(tp_group) if partition_dim is not None else 1
     fan_in = param.shape[1] * (tp_size if partition_dim == 1 else 1)
     std = fan_in**-0.5
     gtp_group = None
@@ -130,7 +124,7 @@ def _initialize_fan_in_normal(param: torch.Tensor, pg_collection: ProcessGroupCo
             rng_name = get_gtp_remat_rng_tracker_name(is_expert=is_expert)
         elif is_expert:
             rng_name = get_expert_parallel_rng_tracker_name()
-        elif _is_tensor_parallel_shard(param):
+        elif partition_dim is not None:
             rng_name = None
         else:
             rng_name = get_data_parallel_rng_tracker_name()

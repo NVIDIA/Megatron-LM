@@ -1017,6 +1017,9 @@ def test_param_shard_spec_reads_model_attributes_once():
     s = spec(dup, gtp_remat_size=2, tp_size=2)
     assert s.sharding is ParamSharding.REPLICATED and s.tp_dim is None
     assert s.full_shape == (6, 4)
+    # A dimension alone does not opt a parameter into TP, even before defaults are set.
+    del dup.tensor_model_parallel
+    assert spec(dup, 2, 2).sharding is ParamSharding.REPLICATED
 
     col = _mark_tp(_gtp_param(torch.randn(6, 4)), 0)
     col.pad_length = 2

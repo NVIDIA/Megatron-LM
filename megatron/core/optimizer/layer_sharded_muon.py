@@ -33,6 +33,7 @@ from megatron.core.optimizer.layer_sharded_a2a import (
     route_to_ns_home,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.utils import tp_partition_dim
 from megatron.core.utils import (
     get_emerging_optimizers_version,
     get_pg_rank,
@@ -156,22 +157,6 @@ class ParamSharding(enum.Enum):
     GTP_REMAT_AND_TP = "gtp_remat_and_tp"
     """gtp_remat shards of a TP shard: stage 1 assembles the TP-local matrix on the home
     column, stage 2 assembles the full matrix on the ``(g_home, t_home)`` rank."""
-
-
-def tp_partition_dim(p: torch.Tensor) -> int | None:
-    """The dim TP splits ``p`` along, or None when ``p`` is replicated across TP.
-
-    ``tensor_model_parallel`` is the sharded/replicated flag and ``partition_dim`` is only
-    meaningful when it is set, the same convention ``param_is_not_tensor_parallel_duplicate``
-    uses. Megatron marks duplicated-mode TE weights ``tensor_model_parallel=False`` while TE
-    still stamps ``partition_dim=0`` on them, so ``partition_dim`` alone misclassifies them.
-    """
-    if not getattr(p, "tensor_model_parallel", False):
-        return None
-    pd = getattr(p, "partition_dim", None)
-    if pd is not None and pd >= 0:
-        return int(pd)
-    return None
 
 
 @dataclasses.dataclass(frozen=True)
