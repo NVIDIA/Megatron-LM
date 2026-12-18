@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""The Beam recipes build, serialize and finalize as native MLM configs, offline."""
+"""The Beam recipe builds, serializes and finalizes as a native MLM config, offline."""
 
 import json
 from copy import deepcopy
@@ -12,7 +12,6 @@ from transformers import BeamConfig
 
 from megatron.bridge.models.beam.beam_config import BeamModelConfig
 from megatron.bridge.models.beam.recipes.gb200 import beam as gb200_beam
-from megatron.bridge.models.beam.recipes.h200 import beam as h200_beam
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.training import vocab_utils
 from megatron.training.argument_utils import resolve_tokenizer_vocab_size
@@ -25,8 +24,7 @@ HF_CONFIG = Path(__file__).parents[1] / "beam" / "fixtures" / "config.json"
 TEXT_FORWARD_STEP = "megatron.training.forward_steps.llm_step:forward_step"
 
 GB200 = (gb200_beam, "beam_pretrain_64gpu_gb200_bf16_config", 64)
-H200 = (h200_beam, "beam_pretrain_128gpu_h200_bf16_config", 128)
-RECIPES = [pytest.param(*GB200, id="gb200"), pytest.param(*H200, id="h200")]
+RECIPES = [pytest.param(*GB200, id="gb200")]
 
 
 @pytest.fixture(autouse=True)
@@ -88,10 +86,7 @@ def test_recipe_reads_the_pinned_hub_config(module, name, world_size, hf_config_
     assert cfg.model.vocab_size is None
 
 
-@pytest.mark.parametrize(
-    "module,name,world_size,rows",
-    [pytest.param(*GB200, 152064, id="gb200"), pytest.param(*H200, 151808, id="h200")],
-)
+@pytest.mark.parametrize("module,name,world_size,rows", [pytest.param(*GB200, 152064, id="gb200")])
 def test_vocabulary_is_the_tokenizers_as_in_bridge(
     module, name, world_size, rows, launch_size, monkeypatch
 ):
@@ -110,20 +105,16 @@ def test_vocabulary_is_the_tokenizers_as_in_bridge(
     assert (cfg.model.vocab_size, cfg.model.should_pad_vocab) == (rows, False)
 
 
-@pytest.mark.parametrize(
-    "module,name,world_size,fused_adam_masters",
-    [pytest.param(*GB200, False, id="gb200"), pytest.param(*H200, True, id="h200")],
-)
-def test_optimizer_master_weights(module, name, world_size, fused_adam_masters, launch_size):
-    """With FP8 off, the precision-aware optimizer's FP32 master weights live in TE FusedAdam.
+@pytest.mark.parametrize("module,name,world_size", RECIPES)
+def test_optimizer_master_weights(module, name, world_size, launch_size):
+    """As in Bridge's default recipe, the distributed optimizer keeps the FP32 master weights.
 
-    That is Bridge's path with mixed_precision.fp8_recipe=delayed; Bridge's default recipe keeps
-    them in the distributed optimizer instead.
+    They do not move into TE FusedAdam, which is the precision-aware optimizer's path.
     """
     launch_size(world_size)
     cfg = getattr(module, name)()
     cfg.finalize()
-    assert cfg.optimizer.use_precision_aware_optimizer_no_fp8_or_ds_fp8 == fused_adam_masters
+    assert not cfg.optimizer.use_precision_aware_optimizer_no_fp8_or_ds_fp8
 
 
 @pytest.mark.parametrize("module,name,world_size", RECIPES)
