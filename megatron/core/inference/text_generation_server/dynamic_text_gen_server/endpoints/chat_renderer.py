@@ -1079,8 +1079,10 @@ class ChatRenderer:
     its own renderer or tokenizer copy).
 
     Args:
-        tokenizer: The Megatron (or Hugging Face) tokenizer used for capability checks,
-            detokenization, EOS/BOS ids and the no-template fallback.
+        tokenizer: The Megatron tokenizer (`MegatronTokenizer`) used for capability checks,
+            detokenization, EOS/BOS ids and the no-template fallback. A raw Hugging Face
+            tokenizer is not supported here (it lacks `detokenize`, `bos` and `eos_id`); pass
+            one as `render_tokenizer` instead.
         parsers: Names into `PARSER_MAPPING` applied to generated text, in order.
         multimodal_prompt_config: How image/video blocks lower to prompt tokens; defaults to
             `MultimodalPromptConfig()`.
