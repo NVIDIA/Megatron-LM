@@ -1552,6 +1552,37 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "compared bitwise with the eager composition; the full eager-parity grid lives in "
         "tests/unit_tests/fusions/test_fused_attention_output_gate.py.",
     ),
+    # ---------------------------------------------------------------- ERNIE 5.5 (megatron.bridge)
+    KernelEntry(
+        name="ernie55_fused_ops",
+        sources=("megatron/bridge/models/ernie/modeling_ernie55/fused_ops.py",),
+        tests=(K + "test_ernie55_kernels.py",),
+        kind="triton",
+        notes="The ERNIE 5.5 reference implementation's SiTU-GLU, multimax head and THD-CP local RoPE "
+        "kernels. SiTU-GLU and RoPE are elementwise in forward and backward; the multimax backward "
+        "writes one partial sum per block for the range and scale gradients, which the host sums in "
+        "a fixed order. test_ernie55_kernels.py replays every forward and input gradient.",
+    ),
+    KernelEntry(
+        name="ernie55_fused_dispatch",
+        sources=("megatron/bridge/models/ernie/modeling_ernie55/fused_dispatch.py",),
+        tests=(K + "test_ernie55_kernels.py",),
+        kind="dispatch",
+        notes="With ernie_fused_ops, routes Megatron Core's situ_glu (MLP, grouped experts, shared "
+        "expert) and cp_utils.apply_thd_cp_local_rope_unfused, and the ERNIE multimax head, to the "
+        "kernels in fused_ops.py for CUDA tensors in the layouts they take; everything else keeps "
+        "the eager path. The kernels' replays are in test_ernie55_kernels.py.",
+    ),
+    KernelEntry(
+        name="ernie55_router_scale",
+        sources=("megatron/bridge/models/ernie/modeling_ernie55/moe.py",),
+        tests=(K + "test_ernie55_kernels.py",),
+        kind="torch-op",
+        notes="ernie55_topk_routing reads the learned per-expert scale as rho[top_indices], so its "
+        "backward is an accumulating index_put_ over every token that picked an expert. "
+        "test_ernie55_kernels.py replays the routing with each expert picked by hundreds of tokens "
+        "and non-uniform upstream gradients, and compares the scale gradient bitwise.",
+    ),
 )
 
 
