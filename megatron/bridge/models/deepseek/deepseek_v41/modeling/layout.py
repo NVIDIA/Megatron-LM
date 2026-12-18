@@ -38,27 +38,39 @@ class ContextParallelLink:
 
     PyTorch keeps the memory of a tensor that a collective has touched until the collective's
     stream is known to be done with it; while a CUDA graph is captured, that is the end of the
-    capture. A message is therefore copied through a buffer that lives as long as the link,
-    one per shape, so that no activation is held through a slice of it. Keep one link for all
-    forward passes.
+    capture. A message is therefore copied through a buffer of the link, so that no activation
+    is held through a slice of it.
 
     Args:
         group: ``torch.distributed`` process group whose ranks are ordered along the sequence.
+        keep_buffers: Keep one buffer per message shape for as long as the link lives, and use
+            one link for all forward passes. A step that is captured in a CUDA graph needs
+            this: its messages have fixed shapes, and a buffer that it allocated would be held
+            until the end of the capture. A kept buffer is never released, so leave this off
+            where the shapes follow the data, as with packed documents; every message then
+            gets a buffer of its own.
     """
 
-    def __init__(self, group: Any) -> None:
+    def __init__(self, group: Any, keep_buffers: bool = False) -> None:
         self.group = group
         self.size = group.size()
         self.rank = group.rank()
+        self.keep_buffers = keep_buffers
         self._buffers: dict[tuple, Tensor] = {}
 
     def _buffer(self, role: str, like: Tensor, shape: tuple[int, ...] | None = None) -> Tensor:
-        """The link's own contiguous tensor for ``role``, typed like ``like``, of its or ``shape``."""
+        """A contiguous tensor for ``role``, typed like ``like``, of its or ``shape``."""
         shape = tuple(like.shape if shape is None else shape)
+        if not self.keep_buffers:
+            return like.new_empty(shape)
         key = (role, shape, like.dtype, like.device)
         if key not in self._buffers:
             self._buffers[key] = like.new_empty(shape)
         return self._buffers[key]
+
+    def _result(self, buffer: Tensor) -> Tensor:
+        """What a caller may keep of a message: a copy when the next message reuses ``buffer``."""
+        return buffer.clone() if self.keep_buffers else buffer
 
     def shift(self, payload: Tensor, towards_end: bool) -> Tensor:
         """Pass ``payload`` one rank along the sequence and return what the other neighbor passed.
@@ -89,7 +101,7 @@ class ContextParallelLink:
         if operations:
             for request in dist.batch_isend_irecv(operations):
                 request.wait()
-        return payload.new_zeros(payload.shape) if received is None else received.clone()
+        return payload.new_zeros(payload.shape) if received is None else self._result(received)
 
     def sum(self, tensor: Tensor) -> Tensor:
         """Elementwise sum of every rank's ``tensor``."""
@@ -97,7 +109,7 @@ class ContextParallelLink:
 
         total = self._buffer("sum", tensor).copy_(tensor)
         dist.all_reduce(total, group=self.group)
-        return total.clone()
+        return self._result(total)
 
     def gather(self, tensor: Tensor) -> Tensor:
         """``[size, ...]``: every rank's ``tensor``, in rank order."""
@@ -106,7 +118,7 @@ class ContextParallelLink:
         mine = self._buffer("gathered from", tensor).copy_(tensor)
         everyone = self._buffer("gathered", tensor, (self.size, *tensor.shape))
         dist.all_gather_into_tensor(everyone, mine, group=self.group)
-        return everyone.clone()
+        return self._result(everyone)
 
     def sum_of_own(self, tensor: Tensor) -> Tensor:
         """The sum over the ranks of the entry of their ``[size, ...]`` tensors for this rank."""
@@ -115,7 +127,7 @@ class ContextParallelLink:
         everyone = self._buffer("summed from", tensor).copy_(tensor)
         mine = self._buffer("summed", tensor, tensor.shape[1:])
         dist.reduce_scatter_tensor(mine, everyone, group=self.group)
-        return mine.clone()
+        return self._result(mine)
 
 
 class _WithHalo(torch.autograd.Function):

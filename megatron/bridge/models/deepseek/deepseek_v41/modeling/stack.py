@@ -74,10 +74,14 @@ class DeepSeekV41Stack(HybridStack):
                     "DeepSeek-V4.1 context parallelism is static; a microbatch cannot change "
                     "the context-parallel size."
                 )
-            # One link for every forward pass: it owns the buffers its messages travel through.
+            # One link for every forward pass: a step captured in a CUDA graph sends its
+            # messages through buffers that the link keeps.
             link = getattr(self, "_context_parallel_link", None)
             if link is None or link.group is not group:
-                link = self._context_parallel_link = ContextParallelLink(group)
+                captured = getattr(config, "cuda_graph_impl", "none") == "full_iteration"
+                link = self._context_parallel_link = ContextParallelLink(
+                    group, keep_buffers=captured
+                )
         ngram = config.engram_max_ngram_size if config.engram_layers else 1
         return DocumentLayout(
             hidden_states,

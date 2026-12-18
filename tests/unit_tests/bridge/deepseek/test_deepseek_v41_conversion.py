@@ -910,12 +910,17 @@ class TestDeepSeekV41ToyConversion:
             for name, parameter in model.named_parameters():
                 assert (parameter.grad is not None) == parameter.requires_grad, name
 
-    def test_context_parallel_link_passes_tensors_between_real_ranks(self):
-        """The CPU tests replace these collectives with threads; this runs the real ones."""
+    @pytest.mark.parametrize("keep_buffers", [False, True], ids=["released", "kept"])
+    def test_context_parallel_link_passes_tensors_between_real_ranks(self, keep_buffers):
+        """The CPU tests replace these collectives with threads; this runs the real ones.
+
+        Only a link that is told to keeps the buffers of its messages: with packed documents
+        nearly every microbatch brings messages of new shapes.
+        """
         world_size, rank = torch.distributed.get_world_size(), torch.distributed.get_rank()
         if world_size < 2:
             pytest.skip("needs at least two ranks")
-        link = ContextParallelLink(torch.distributed.group.WORLD)
+        link = ContextParallelLink(torch.distributed.group.WORLD, keep_buffers=keep_buffers)
         # A transposed view, as token IDs are: its memory order is not its index order.
         base = torch.arange(12, device="cuda").view(3, 4).t()
         for payload in (base + 100 * rank, (base + 100 * rank).float()):
@@ -928,7 +933,13 @@ class TestDeepSeekV41ToyConversion:
                 )
                 assert torch.equal(link.shift(payload, towards_end), expected)
         total = base * world_size + 100 * sum(range(world_size))
-        assert torch.equal(link.sum((base + 100 * rank).float()), total.float())
+        for rows in (4, 3):
+            mine = (base[:rows] + 100 * rank).float()
+            assert torch.equal(link.sum(mine), total[:rows].float())
+            everyone = torch.stack([(base[:rows] + 100 * r).float() for r in range(world_size)])
+            assert torch.equal(link.gather(mine), everyone)
+            assert torch.equal(link.sum_of_own(everyone), world_size * mine)
+        assert bool(link._buffers) == keep_buffers
 
     @pytest.mark.parametrize(
         ("packed", "recompute"),
