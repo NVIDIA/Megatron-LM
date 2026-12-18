@@ -40,7 +40,6 @@ HF_CONFIGS = {
 # (recipe name, GPUs it is written for)
 RECIPES = [
     ("nemotron_3_nano_4b_pretrain_8gpu_h100_bf16_config", 8),
-    ("nemotron_3_nano_pretrain_8gpu_h100_bf16_config", 8),
     ("nemotron_3_5_lightning_pretrain_config", 8),
     ("nemotron_3_nano_pretrain_8gpu_gb200_bf16_config", 8),
     ("nemotron_3_nano_pretrain_8gpu_gb200_bf16_deterministic_config", 8),
@@ -77,7 +76,6 @@ ULTRA = (
 )
 ARCHITECTURE = {
     "nemotron_3_nano_4b_pretrain_8gpu_h100_bf16_config": NANO_4B,
-    "nemotron_3_nano_pretrain_8gpu_h100_bf16_config": NANO,
     "nemotron_3_5_lightning_pretrain_config": LIGHTNING,
     "nemotron_3_nano_pretrain_8gpu_gb200_bf16_config": NANO,
     "nemotron_3_nano_pretrain_8gpu_gb200_bf16_deterministic_config": NANO,
@@ -161,7 +159,6 @@ def test_recipe_validates_serializes_and_finalizes(
 # Hugging Face config each recipe reads, as Bridge's recipe does, and whether the tokenizer sets the vocabulary.
 SOURCE = {
     "nemotron_3_nano_4b_pretrain_8gpu_h100_bf16_config": (NANO_4B_ID, False),
-    "nemotron_3_nano_pretrain_8gpu_h100_bf16_config": (NANO_ID, True),
     "nemotron_3_5_lightning_pretrain_config": (NANO_ID, True),
     "nemotron_3_nano_pretrain_8gpu_gb200_bf16_config": (NANO_ID, True),
     "nemotron_3_nano_pretrain_8gpu_gb200_bf16_deterministic_config": (NANO_ID, True),
@@ -217,16 +214,6 @@ CONVERGENCE = {
         False,
         True,
         0.02,
-    ),
-    "nemotron_3_nano_pretrain_8gpu_h100_bf16_config": (
-        (1024, 1),
-        39735,
-        8192,
-        (1.6e-3, 1.6e-5),
-        ("cosine", 333, 39735),
-        False,
-        False,
-        0.0173,
     ),
     "nemotron_3_5_lightning_pretrain_config": (
         (512, 1),

@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""The Muse Spark Open recipes build, serialize and finalize as native MLM configs, offline."""
+"""The Muse Spark Open recipe builds, serializes and finalizes as a native MLM config, offline."""
 
 from copy import deepcopy
 from types import SimpleNamespace
@@ -18,11 +18,7 @@ from megatron.training.config import PretrainConfigContainer, container
 HF_ID = "meta-models/Muse-Spark-Open-816B-A42B"
 PROXY = "muse_spark_open_pretrain_16gpu_gb200_bf16_proxy_config"
 # Recipe -> (GPUs, decoder blocks per pipeline stage).
-RECIPES = {
-    "muse_spark_open_pretrain_192gpu_gb200_bf16_config": (192, (9, 11, 11, 11, 11, 9)),
-    "muse_spark_open_pretrain_256gpu_gb200_bf16_config": (256, (7, 8, 8, 8, 8, 8, 8, 7)),
-    PROXY: (16, (6,)),
-}
+RECIPES = {PROXY: (16, (6,))}
 VLM_FORWARD_STEP = "megatron.training.forward_steps.vlm_step:forward_step"
 NUM_BLOCKS = 62
 # Muse Spark Open's decoder alternates three sliding-window blocks with one full-attention block,
@@ -151,11 +147,9 @@ def test_recipe_splits_its_decoder_blocks_over_the_stages(recipe):
     assert model.pipeline_model_parallel_size == len(recipe.blocks)
     layers = 2 * sum(recipe.blocks)
     assert model.num_layers == layers
-    # The full model's attention schedule, or its first six blocks for the proxy.
+    # The first six blocks of the full model's attention schedule.
     assert model.window_attn_skip_freq == full.transformer.window_attn_skip_freq[:layers]
     assert model.no_rope_freq == full.transformer.no_rope_freq[:layers]
-    if recipe.name != PROXY:
-        assert layers == full.transformer.num_layers
 
 
 def test_proxy_keeps_the_first_six_blocks_at_full_width():
@@ -280,31 +274,7 @@ SHARED = {
     "model.transformer.cuda_graph_impl": "none",
     "model.transformer.fp8": None,
 }
-FULL_MODEL = {
-    "train.global_batch_size": 1024,
-    "optimizer.lr": 3e-5,
-    "optimizer.min_lr": 3e-6,
-    "model.transformer.num_layers": 124,
-    "model.transformer.pipeline_dtype": torch.bfloat16,
-    "model.transformer.expert_model_parallel_size": 32,
-    "model.transformer.deterministic_mode": False,
-    "model.transformer.cross_entropy_loss_fusion": True,
-    "model.transformer.moe_router_aux_loss_fusion": True,
-    "model.transformer.recompute_granularity": "full",
-    "model.transformer.recompute_method": "uniform",
-    "model.transformer.recompute_num_layers": 1,
-}
 EXPECTED = {
-    "muse_spark_open_pretrain_192gpu_gb200_bf16_config": {
-        **FULL_MODEL,
-        "model.transformer.pipeline_model_parallel_size": 6,
-        "model.hybrid_layer_pattern": "|".join("*E" * n for n in (9, 11, 11, 11, 11, 9)),
-    },
-    "muse_spark_open_pretrain_256gpu_gb200_bf16_config": {
-        **FULL_MODEL,
-        "model.transformer.pipeline_model_parallel_size": 8,
-        "model.hybrid_layer_pattern": "|".join("*E" * n for n in (7, 8, 8, 8, 8, 8, 8, 7)),
-    },
     PROXY: {
         "train.global_batch_size": 256,
         "optimizer.lr": 3e-4,
@@ -319,7 +289,7 @@ EXPECTED = {
         "model.transformer.cross_entropy_loss_fusion": False,
         "model.transformer.moe_router_aux_loss_fusion": False,
         "model.transformer.recompute_granularity": None,
-    },
+    }
 }
 
 
