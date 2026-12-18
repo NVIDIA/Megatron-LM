@@ -27,6 +27,7 @@ import sys
 import traceback
 from collections.abc import Callable, Iterator
 from copy import deepcopy
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import NamedTuple
 
@@ -39,11 +40,13 @@ pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="Collectives run over the NCCL test world."
 )
 
-from safetensors.torch import load_file
+from safetensors.torch import load_file, save_file
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import (
     DeepseekV3Config,
+    DeepseekV4Config,
+    GlmMoeDsaConfig,
     LlamaConfig,
     NemotronHConfig,
     PretrainedConfig,
@@ -62,8 +65,9 @@ _NVFP4 = {
     "block_sizes": {-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
     "axis": None,
 }
-# Deployments keep these in BF16: routers and MoE gates, embeddings, LM heads, convolutions, and
-# GatedDeltaNet's beta / alpha projections (Megatron fuses them into in_proj, exported in BF16).
+# Deployments keep these unquantized: routers and MoE gates, embeddings, LM heads, convolutions,
+# DSA indexers, hyper-connections, vision towers, and GatedDeltaNet's beta / alpha projections
+# (Megatron fuses them into in_proj, exported in BF16).
 _UNQUANTIZED = (
     "*router*",
     "*output_layer*",
@@ -75,6 +79,10 @@ _UNQUANTIZED = (
     "*shared_expert_gate*",
     "*in_proj_a*",
     "*in_proj_b*",
+    "*indexer*",
+    "*hyper_connection*",
+    "*vision*",
+    "*visual*",
 )
 _FP8 = {"num_bits": (4, 3), "axis": None}
 
@@ -119,16 +127,29 @@ _READS = {
             "v_proj",
             "q_a_proj",
             "kv_a_proj_with_mqa",
+            "linear_kv_proj",
+            "kv_proj",
+            # Mamba, GatedDeltaNet and KDA mixers.
+            "in_proj",
+            "in_proj_qkv",
+            "in_proj_z",
+            "beta_proj",
+            "b_proj",
+            "f_a_proj",
+            "g_a_proj",
         ),
         1,
     ),
     **dict.fromkeys(("linear_q_up_proj", "q_b_proj"), 2),
     **dict.fromkeys(("linear_kv_up_proj", "kv_b_proj"), 3),
-    **dict.fromkeys(("linear_proj", "o_proj"), 4),
-    **dict.fromkeys(("in_proj", "in_proj_qkv", "in_proj_z"), 5),
-    "out_proj": 6,
+    # DeepSeek-V4's linear_proj is its o_b_proj, after a grouped o_a_proj neither side quantizes;
+    # GLM-5.3-Flash's KDA out_proj is its o_proj.
+    **dict.fromkeys(("linear_proj", "o_proj", "o_b_proj", "out_proj"), 4),
     **dict.fromkeys(("linear_fc1", "gate_proj", "up_proj", "gate_up_proj"), 7),
     **dict.fromkeys(("linear_fc2", "down_proj"), 8),
+    # KDA's low-rank forget and output gates.
+    "f_b_proj": 9,
+    "g_b_proj": 10,
 }
 _ACTIVATION_QUANTIZER = re.compile(r"(?:^|\.)(\w+?)[._]input_quantizer$|([kv])_bmm_quantizer$")
 
@@ -139,6 +160,9 @@ def activation_amax(hf_layer: int, quantizer_name: str) -> float:
     if cache is not None:
         # FP8 KV-cache scales are amax / 448, raised to at least one.
         return 448.0 * (2.0 + hf_layer + (cache == "v"))
+    if ".compressor." in quantizer_name:
+        # DeepSeek-V4's KV compressor reads the hidden states.
+        projection = "kv_proj"
     if "shared_expert" in quantizer_name:
         mlp = 1
     elif ".experts." in quantizer_name:
@@ -260,10 +284,145 @@ def _qwen3_5_moe() -> PretrainedConfig:
     )
 
 
+def _glm5() -> PretrainedConfig:
+    # MLA with DSA's indexer: a dense layer, then one with routed and shared experts.
+    return GlmMoeDsaConfig(
+        **_SMALL,
+        **_MOE,
+        architectures=["GlmMoeDsaForCausalLM"],
+        intermediate_size=128,
+        num_hidden_layers=2,
+        first_k_dense_replace=1,
+        n_routed_experts=4,
+        n_shared_experts=1,
+        n_group=1,
+        topk_group=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        q_lora_rank=32,
+        kv_lora_rank=32,
+        qk_nope_head_dim=16,
+        qk_rope_head_dim=16,
+        v_head_dim=16,
+        index_head_dim=32,
+        index_n_heads=4,
+        index_topk=32,
+        num_nextn_predict_layers=0,
+        tie_word_embeddings=False,
+    )
+
+
+def _deepseek_v4() -> PretrainedConfig:
+    # Window, compressed sparse (CSA) and heavily compressed (HCA) attention, with hash routing in
+    # the first MoE layer.
+    return DeepseekV4Config(
+        **_SMALL,
+        **_MOE,
+        architectures=["DeepseekV4ForCausalLM"],
+        num_hidden_layers=3,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=32,
+        qk_rope_head_dim=16,
+        q_lora_rank=32,
+        o_lora_rank=32,
+        o_groups=2,
+        compress_ratios=[0, 4, 128],
+        num_hash_layers=1,
+        sliding_window=64,
+        index_n_heads=4,
+        index_head_dim=32,
+        index_topk=32,
+        n_routed_experts=4,
+        n_shared_experts=1,
+        num_nextn_predict_layers=0,
+        tie_word_embeddings=False,
+        # The bridge reads YaRN's parameters.
+        rope_scaling={
+            "type": "yarn",
+            "factor": 4,
+            "original_max_position_embeddings": 64,
+            "beta_fast": 32,
+            "beta_slow": 1,
+        },
+    )
+
+
+def _deepseek_v4_released_names(name: str) -> tuple[str, ...]:
+    # Transformers saves a "model." prefix and a few names of its own; the bridge reads the released
+    # checkpoint's names.
+    name = re.sub(r"^model\.embed_tokens\b", "embed", name).removeprefix("model.")
+    name = re.sub(r"\.attn\.norm\b", ".attn.kv_norm", name)
+    return (re.sub(r"^hc_head\.hc_", "hc_head_", name),)
+
+
+def _glm5_3_flash_checkpoint_names(name: str) -> tuple[str, ...]:
+    # ModelOpt 0.49.0rc0's HF-side export keeps Transformers' names for KDA's forget gate, the
+    # hyper-connections and KDA's q / k / v convolutions, which Transformers concatenates into one;
+    # later versions write the checkpoint's names, which this leaves as they are.
+    name = name.replace(".self_attn.forget_gate.", ".self_attn.")
+    name = re.sub(r"\.(attn|ffn)_hc\.(fn|base|scale)$", r".hc_\1_\2", name)
+    if match := re.fullmatch(r"(.*\.self_attn\.)conv1d(\.weight)?", name):
+        return tuple(f"{match[1]}{part}_conv1d{match[2] or ''}" for part in "qkv")
+    return (name,)
+
+
+def _glm5_3_flash() -> PretrainedConfig:
+    from transformers.models.glm5_next.configuration_glm5_next import Glm5NextConfig
+
+    # A KDA linear-attention layer with a dense MLP, then MLA with a k-pool indexer and experts.
+    text_config = dict(
+        **_SMALL,
+        **_MOE,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        layer_types=["linear_attention", "indexed_attention"],
+        mlp_layer_types=["dense", "sparse"],
+        indexer_types=["full", "full"],
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        q_lora_rank=32,
+        kv_lora_rank=32,
+        qk_nope_head_dim=16,
+        qk_head_dim=16,
+        qk_rope_head_dim=0,
+        v_head_dim=16,
+        index_head_dim=32,
+        index_n_heads=4,
+        index_topk=32,
+        index_kpool=4,
+        linear_num_heads=4,
+        linear_head_dim=16,
+        n_routed_experts=4,
+        n_shared_experts=1,
+        pad_token_id=0,
+        tie_word_embeddings=False,
+    )
+    vision_config = dict(
+        depth=1,
+        hidden_size=64,
+        intermediate_size=128,
+        num_heads=2,
+        out_hidden_size=64,
+        projection_intermediate_size=128,
+    )
+    return Glm5NextConfig(
+        architectures=["Glm5NextForConditionalGeneration"],
+        text_config=text_config,
+        vision_config=vision_config,
+        tie_word_embeddings=False,
+    )
+
+
 class Family(NamedTuple):
     config: Callable[[], PretrainedConfig]
     # The HF layer of a (global, zero-based) Megatron layer.
     hf_layer: Callable[[int], int] = lambda layer: layer
+    # Tensors Megatron's export keeps in float32, loaded from the BF16 checkpoint.
+    float32: tuple[str, ...] = ()
+    # The checkpoint names, which the bridge reads and writes, of a tensor or module Transformers
+    # or ModelOpt's HF-side export names; a tensor of several names splits along its first dim.
+    checkpoint_names: Callable[[str], tuple[str, ...]] = lambda name: (name,)
 
 
 FAMILIES = {
@@ -273,7 +432,28 @@ FAMILIES = {
     "nemotron_h": Family(_nemotron_h),
     # Megatron splits each HF layer into its mixer and its MoE layer.
     "qwen3_5_moe": Family(_qwen3_5_moe, lambda layer: layer // 2),
+    "glm5": Family(_glm5, lambda layer: layer // 2),
+    "glm5_3_flash": Family(
+        _glm5_3_flash,
+        lambda layer: layer // 2,
+        float32=("hc_attn_fn", "hc_ffn_fn", "index_kpool_compress_ape"),
+        checkpoint_names=_glm5_3_flash_checkpoint_names,
+    ),
+    "deepseek_v4": Family(
+        _deepseek_v4, lambda layer: layer // 2, checkpoint_names=_deepseek_v4_released_names
+    ),
 }
+
+
+def _checkpoint_tensors(
+    tensors: dict[str, torch.Tensor], checkpoint_names: Callable[[str], tuple[str, ...]]
+) -> dict[str, torch.Tensor]:
+    renamed = {}
+    for name, tensor in tensors.items():
+        names = checkpoint_names(name)
+        parts = tensor.chunk(len(names)) if len(names) > 1 else (tensor,)
+        renamed.update((part_name, part.contiguous()) for part_name, part in zip(names, parts))
+    return renamed
 
 
 def save_toy_checkpoint(family: str, path: Path) -> None:
@@ -281,7 +461,7 @@ def save_toy_checkpoint(family: str, path: Path) -> None:
     import transformers
 
     config = FAMILIES[family].config()
-    config.dtype = torch.bfloat16
+    config.dtype = config.get_text_config().dtype = torch.bfloat16
     model = getattr(transformers, config.architectures[0])(config)
     generator = torch.Generator().manual_seed(1234)
     with torch.no_grad():
@@ -292,7 +472,12 @@ def save_toy_checkpoint(family: str, path: Path) -> None:
             else:
                 param.copy_(torch.randn(param.shape, generator=generator) * 0.05)
     model.to(torch.bfloat16).save_pretrained(path)
-    vocab = {f"token{i}": i for i in range(config.vocab_size)}
+    for shard in path.glob("*.safetensors"):
+        tensors = load_file(shard)
+        renamed = _checkpoint_tensors(tensors, FAMILIES[family].checkpoint_names)
+        if renamed.keys() != tensors.keys():
+            save_file(renamed, shard)
+    vocab = {f"token{i}": i for i in range(config.get_text_config().vocab_size)}
     PreTrainedTokenizerFast(
         tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="token0")), unk_token="token0"
     ).save_pretrained(path)
@@ -377,8 +562,15 @@ def _load(path: Path) -> tuple[dict[str, torch.Tensor], dict]:
 
 
 # ModelOpt's HF-side exporter attaches KV-cache scales to k_proj / v_proj, Megatron's export to the
-# attention; vLLM reads both names.
+# attention, unless the bridge's deployment reads only ModelOpt's names (DeepSeek-V3's MLA).
 _KV_SCALE = re.compile(r"\.([kv])_proj\.\1_scale$")
+
+
+def _kv_scale_name(name: str, on_kv_projections: bool) -> str:
+    match = _KV_SCALE.search(name)
+    if match is None or on_kv_projections:
+        return name
+    return f"{name[: match.start()]}.{match.group(1)}_scale"
 
 
 def _bits(tensor: torch.Tensor) -> torch.Tensor:
@@ -399,12 +591,18 @@ def _difference(
     if name.endswith((".k_scale", ".v_scale")) and expected.shape == (1,):
         # ModelOpt's HF-side exporter stores KV-cache scales with shape (1,).
         expected = expected.reshape(tensor.shape)
-    if (tensor.dtype, expected.dtype) == (torch.bfloat16, torch.float32) and any(
+    if {tensor.dtype, expected.dtype} == {torch.bfloat16, torch.float32} and any(
         module in name for module in float32_modules
     ):
         # Newer transformers keep e.g. MoE router weights in float32, loaded from the BF16
         # checkpoint, and ModelOpt's HF-side exporter saves them so; Megatron saves the BF16 values.
-        tensor = tensor.float()
+        # Megatron keeps others in float32, e.g. GLM-5.3-Flash's hyper-connection mappings.
+        tensor, expected = tensor.float(), expected.float()
+    # DeepSeek-V4's released checkpoint, which its bridge writes, stores hash routing's
+    # token-to-expert table in int32; Transformers keeps it in int64.
+    hash_table = (tensor.dtype, expected.dtype) == (torch.int32, torch.int64)
+    if hash_table and name.endswith(".gate.tid2eid"):
+        tensor = tensor.long()
     if (tensor.dtype, tensor.shape) != (expected.dtype, expected.shape):
         layouts = [(t.dtype, tuple(t.shape)) for t in (tensor, expected)]
         return f"{name}: {layouts[0]} != {layouts[1]}"
@@ -448,11 +646,32 @@ def _by_experts_module(names: list[str], projections: dict[str, set[str]]) -> di
     }
 
 
+def _renamed(quantization_config: dict, checkpoint_names: Callable[[str], tuple[str, ...]]) -> dict:
+    """``quantization_config`` with its module names renamed to checkpoint names."""
+    config = deepcopy(quantization_config)
+    config["ignore"] = [new for old in config.get("ignore", []) for new in checkpoint_names(old)]
+    for group in config.get("config_groups", {}).values():
+        group["targets"] = [new for old in group["targets"] for new in checkpoint_names(old)]
+    if "quantized_layers" in config:
+        config["quantized_layers"] = {
+            new: layer
+            for old, layer in config["quantized_layers"].items()
+            for new in checkpoint_names(old)
+        }
+    return config
+
+
+def _ignored_modules(quantization_config: dict, weights: dict[str, torch.Tensor]) -> set[str]:
+    """The weight-holding modules ``quantization_config`` ignores, whether listed or by pattern."""
+    modules = {name.removesuffix(".weight") for name in weights if name.endswith(".weight")}
+    patterns = quantization_config.get("ignore", [])
+    return {module for module in modules if any(fnmatchcase(module, p) for p in patterns)}
+
+
 def _normalized(quantization_config: dict, projections: dict[str, set[str]]) -> dict:
     config = deepcopy(quantization_config)
-    # The order of the ignored modules is not significant. ModelOpt's HF exporter orders them by
-    # module name before renaming them to checkpoint names (e.g. Nemotron-H's model -> backbone).
-    config["ignore"] = sorted(config.get("ignore", []))
+    # The ignored modules are compared by _ignored_modules.
+    config.pop("ignore", None)
     # A mixed-precision config names routed experts by their fused HF module (``mlp.experts``) in
     # ModelOpt's HF export, and by the projections under it (``mlp.experts.gate_proj``) in
     # Megatron's; both cover the same per-expert weights, so compare them by the module. Only
@@ -505,6 +724,17 @@ def test_normalization_keeps_experts_missing_a_projection():
         assert _normalized(partial, held) != hf_side, missing
 
 
+def test_difference_widens_only_the_hash_routing_table():
+    """Only DeepSeek-V4's int32 hash table compares by value with Transformers' int64 one."""
+    table = torch.tensor([[0, 3], [2, 1]])
+    assert _difference("layers.0.ffn.gate.tid2eid", table.int(), table) is None
+    assert _difference("layers.0.ffn.gate.tid2eid", table.int() + 1, table) is not None
+    packed = torch.tensor([0, 127, 255], dtype=torch.uint8)
+    for name in ("layers.0.ffn.gate.tid2eid", "layers.1.attn.wq_a.weight"):
+        # Wrongly stored packed weights, equal to the expected ones modulo 256.
+        assert _difference(name, packed.int() + 256, packed) is not None, name
+
+
 class Parallelism(NamedTuple):
     tp: int = 1
     pp: int = 1
@@ -521,21 +751,36 @@ class Parallelism(NamedTuple):
 # By design, the exporters compute these tensors differently; they are compared by
 # _check_fused_fp8_scales where an invariant holds, and otherwise not at all.
 _GDN_IN_PROJ = r"\.linear_attn\.in_proj_(qkv|z)\.weight(_scale(_2)?)?$"
+_MLA_DOWN = r"\.self_attn\.(q_a_proj|kv_a_proj_with_mqa)\.weight(_scale)?$"
 EXCLUDED = {
     # ModelOpt's HF exporter gives every projection reading one input a shared weight_scale_2, here
     # q_proj and kv_a_proj_with_mqa; Megatron shares MLA's down-projection scales only with q-LoRA.
     ("deepseek_v3_no_q_lora", "nvfp4"): r"\.kv_a_proj_with_mqa\.weight(_scale(_2)?)?$",
+    # As above, DeepSeek-V4's KV compressor shares wq_a and wkv's weight_scale_2 in ModelOpt's HF
+    # export; in Megatron's, only wq_a and wkv share it.
+    ("deepseek_v4", "nvfp4"): r"\.attn\.compressor\.(wkv|wgate)\.weight(_scale(_2)?)?$",
+    # As above, KDA's b_proj, f_a_proj and g_a_proj share q / k / v's weight_scale_2 in ModelOpt's
+    # HF export; in Megatron's, only q / k / v (its fused in_proj) share it.
+    ("glm5_3_flash", "nvfp4"): r"\.self_attn\.(b_proj|f_a_proj|g_a_proj)\.weight(_scale(_2)?)?$",
     # Megatron scales in_proj_qkv / in_proj_z by the range of its fused GatedDeltaNet in_proj,
     # which includes the in_proj_b / in_proj_a rows exported in BF16.
     ("qwen3_5_moe", "nvfp4"): _GDN_IN_PROJ,
     # As above; and projections fused into one Megatron GEMM (q/k/v, in_proj_qkv / in_proj_z) share
     # its FP8 weight scale, while ModelOpt's HF exporter gives FP8 projections their own.
     ("qwen3_5_moe", "mixed_kv"): rf"\.self_attn\.[qkv]_proj\.weight(_scale)?$|{_GDN_IN_PROJ}",
+    # Megatron gives MLA's down-projections, which deployments fuse, one FP8 weight scale.
+    **dict.fromkeys((("deepseek_v3", "mixed_kv"), ("glm5", "mixed_kv")), _MLA_DOWN),
+    # And KDA's q / k / v, which it fuses into in_proj.
+    ("glm5_3_flash", "mixed_kv"): rf"\.self_attn\.[qkv]_proj\.weight(_scale)?$|{_MLA_DOWN}",
 }
+# Tensors only ModelOpt's HF-side export writes: KV-cache scales for GLM-5.3-Flash's KDA layer,
+# which has no KV cache.
+HF_ONLY = {("glm5_3_flash", "mixed_kv"): r"\.layers\.0\.self_attn\.([kv])_proj\.\1_scale$"}
 # FP8 projections sharing one Megatron weight scale: their projections, and whether the fused range
 # also covers rows exported unquantized (GatedDeltaNet's in_proj_b / in_proj_a).
 _FUSED_FP8 = (
     (re.compile(r"(.*\.self_attn)\.[qkv]_proj\.weight_scale$"), False),
+    (re.compile(r"(.*\.self_attn)\.(q_a_proj|kv_a_proj_with_mqa)\.weight_scale$"), False),
     (re.compile(r"(.*\.linear_attn)\.in_proj_(qkv|z)\.weight_scale$"), True),
 )
 
@@ -568,18 +813,47 @@ def _check_fused_fp8_scales(
                 yield f"{module}: fused FP8 weight scale {scale}, largest projection's {largest}"
 
 
-def _compare(export: Path, baseline: Path, excluded: str | None) -> list[str]:
+def _compare(
+    export: Path,
+    baseline: Path,
+    excluded: str | None,
+    family: Family,
+    kv_scales_on_kv_projections: bool,
+    hf_only: str | None = None,
+) -> list[str]:
     """Differences of ``export`` from ``baseline``, apart from the ``excluded`` tensors."""
     weights, config = _load(export)
     expected, expected_config = _load(baseline)
-    float32_modules = _kept_in_float32(expected_config)
-    quantization = _normalized(config["quantization_config"], _expert_projections(weights))
-    expected_quantization = _normalized(
-        expected_config["quantization_config"], _expert_projections(expected)
+    expected = _checkpoint_tensors(expected, family.checkpoint_names)
+    if hf_only is not None:
+        only = [name for name in expected if re.search(hf_only, name)]
+        if not only:
+            return [f"No tensor of ModelOpt's HF-side export matches {hf_only!r}"]
+        expected = {name: expected[name] for name in expected.keys() - only}
+    float32_modules = _kept_in_float32(expected_config) + family.float32
+    quantization = config["quantization_config"]
+    expected_quantization = _renamed(
+        expected_config["quantization_config"], family.checkpoint_names
     )
+    ignored = _ignored_modules(quantization, weights)
+    expected_ignored = _ignored_modules(expected_quantization, expected)
+    # Megatron also ignores unquantized linears ModelOpt's HF exporter doesn't wrap (DeepSeek-V4's
+    # grouped wo_a), so an extra entry is fine for a weight the HF-side export leaves unquantized.
+    if expected_ignored - ignored or any(
+        f"{module}.weight_scale" in expected for module in ignored - expected_ignored
+    ):
+        return [
+            f"Ignored only by Megatron's export: {sorted(ignored - expected_ignored)}",
+            f"Ignored only by ModelOpt's HF-side export: {sorted(expected_ignored - ignored)}",
+        ]
+    quantization = _normalized(quantization, _expert_projections(weights))
+    expected_quantization = _normalized(expected_quantization, _expert_projections(expected))
     if quantization != expected_quantization:
         return list(_config_differences(quantization, expected_quantization))
-    expected = {_KV_SCALE.sub(r".\1_scale", name): tensor for name, tensor in expected.items()}
+    expected = {
+        _kv_scale_name(name, kv_scales_on_kv_projections): tensor
+        for name, tensor in expected.items()
+    }
     if weights.keys() != expected.keys():
         return [
             f"Only in Megatron's export: {sorted(weights.keys() - expected.keys())}",
@@ -621,6 +895,7 @@ class Case(NamedTuple):
 _TP2 = Parallelism(tp=2)
 _TP2_EP2 = Parallelism(tp=2, ep=2, etp=1)
 _PP2 = Parallelism(pp=2)
+_EP2 = Parallelism(ep=2)
 CASES = [
     Case("llama", "nvfp4", _TP2),
     # The MLA path without a query LoRA (linear_q_proj).
@@ -631,11 +906,23 @@ CASES = [
     Case("nemotron_h", "nvfp4", _TP2_EP2),
     # FP8 gated attention and GatedDeltaNet with an FP8 KV cache, and NVFP4 MLPs.
     Case("qwen3_5_moe", "mixed_kv", _TP2_EP2),
+    # FP8 MLA with an FP8 KV cache, with and without a query LoRA.
+    Case("deepseek_v3", "mixed_kv", _TP2_EP2),
+    Case("deepseek_v3_no_q_lora", "mixed_kv", _TP2),
     Case("deepseek_v3", "nvfp4", _PP2),
     Case("nemotron_h", "nvfp4", _PP2),
     Case("qwen3_5_moe", "nvfp4", _PP2),
+    # MLA with DSA (GLM-5), and with KDA, a k-pool indexer and hyper-connections (GLM-5.3-Flash).
+    Case("glm5", "nvfp4", _TP2_EP2),
+    Case("glm5", "mixed_kv", _TP2_EP2),
+    Case("glm5", "nvfp4", _PP2),
+    Case("glm5_3_flash", "nvfp4", _TP2_EP2),
+    Case("glm5_3_flash", "mixed_kv", _TP2_EP2),
+    Case("glm5_3_flash", "nvfp4", _PP2),
+    # DeepSeek-V4's attention supports no TP, and its hash-routed layers need an explicit PP layout.
+    Case("deepseek_v4", "nvfp4", _EP2),
 ]
-_NAMES = {_TP2: "tp2", _TP2_EP2: "tp2_ep2", _PP2: "pp2"}
+_NAMES = {_TP2: "tp2", _TP2_EP2: "tp2_ep2", _PP2: "pp2", _EP2: "ep2"}
 
 
 @pytest.fixture(scope="module")
@@ -696,6 +983,9 @@ def test_export_matches_modelopt_hf_export(hf_side_exports, model_parallel, tmp_
                 tmp_path / "megatron",
                 hf_side_exports / family / recipe,
                 EXCLUDED.get((family, recipe)),
+                FAMILIES[family],
+                bridge._model_bridge.KV_SCALES_ON_KV_PROJECTIONS,
+                HF_ONLY.get((family, recipe)),
             )
         except Exception:  # The other ranks wait for the outcome.
             differences[0] = [traceback.format_exc()]

@@ -48,6 +48,7 @@ from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_bridge import (
 from megatron.bridge.models.qwen.qwen35.qwen35_bridge import Qwen35Bridge, Qwen35MoEBridge
 from megatron.bridge.models.qwen.qwen35.qwen35_vl_bridge import Qwen35VLBridge, Qwen35VLMoEBridge
 from megatron.bridge.models.sarvam import SarvamMLABridge, SarvamMoEBridge
+from megatron.bridge.models.xiaomi_mimo.xiaomi_mimo_bridge import XiaomiMiMoBridge
 
 # isort: split
 from packaging.version import Version as _Version
