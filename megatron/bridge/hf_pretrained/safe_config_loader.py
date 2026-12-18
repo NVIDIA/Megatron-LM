@@ -110,9 +110,20 @@ def safe_load_config_with_retry(
             lock_file.parent.mkdir(parents=True, exist_ok=True)
 
             with filelock.FileLock(str(lock_file) + ".lock", timeout=60):
-                config = AutoConfig.from_pretrained(
-                    path, trust_remote_code=trust_remote_code, **kwargs
-                )
+                try:
+                    config = AutoConfig.from_pretrained(
+                        path, trust_remote_code=trust_remote_code, **kwargs
+                    )
+                except ValueError:
+                    if trust_remote_code:
+                        raise
+                    from megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_bridge import (
+                        load_omni_config,
+                    )
+
+                    config = load_omni_config(path, **kwargs)
+                    if config is None:
+                        raise
                 if trust_remote_code:
                     ensure_remote_model_compat(config)
                 return config

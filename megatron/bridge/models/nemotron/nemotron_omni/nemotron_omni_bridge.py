@@ -51,6 +51,50 @@ from megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_config import (
 )
 
 
+class _OmniConfig(PretrainedConfig):
+    """Read the released Omni fields as data for Megatron conversion.
+
+    Transformers' native nemotron_h_omni has different model and field names.
+    In 5.25.1 it also rejects the release's nested parakeet model type.
+    Keep the release schema for both conversion and serialization, without
+    registering any config classes in Transformers.
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        # Only the caller can grant permission, including on config-only reload.
+        # Prevent checkpoint-defined aliases from redirecting that attribute.
+        for key in ("trust_remote_code", "attribute_map", "__dict__", "_auto_class"):
+            kwargs.pop(key, None)
+        for key in ("llm_config", "vision_config", "sound_config"):
+            if isinstance(kwargs.get(key), dict):
+                kwargs[key] = _OmniConfig(**kwargs[key])
+        super().__init__(**kwargs)
+
+    def to_dict(self) -> dict[str, Any]:
+        # PretrainedConfig writes the class-level model type, but each release
+        # and subconfig has its own type in config.json.
+        result = super().to_dict()
+        result["model_type"] = self.model_type
+        return result
+
+
+def load_omni_config(path: str | Path, **kwargs: Any) -> PretrainedConfig | None:
+    """Try the published Omni schemas after AutoConfig rejects a checkpoint."""
+    data, unused = PretrainedConfig.get_config_dict(path, **kwargs)
+    model_type = data.get("model_type")
+    architectures = data.get("architectures")
+    if architectures == ["NemotronH_Nano_VL_V2"]:
+        if model_type not in ("NemotronH_Nano_VL_V2", "nemotron_vl"):
+            return None
+    elif model_type not in (
+        "NemotronH_Nano_Omni_Reasoning_V3",
+        "NemotronH_Super_Omni_Reasoning_V3",
+    ) or architectures != [model_type]:
+        return None
+    unused["name_or_path"] = str(path)
+    return _OmniConfig.from_dict(data, **unused)
+
+
 def _is_legacy_v2_omni_config(hf_config) -> bool:
     """Identify Nano Omni checkpoints serialized with the historical V2 label."""
 
@@ -82,6 +126,11 @@ class NemotronOmniBridge(_SuperVLMappingBase):
         *_SuperVLMappingBase._HF_PASSTHROUGH_KEYS,
     )
 
+    @property
+    def ADDITIONAL_FILE_PATTERNS(self) -> list[str]:
+        """Only include checkpoint Python in explicitly trusted exports."""
+        return super().ADDITIONAL_FILE_PATTERNS if self.trust_remote_code else []
+
     def postprocess_hf_export_artifacts(self, path: Path) -> None:
         """Make transitive Omni configuration modules discoverable on local reload.
 
@@ -89,6 +138,9 @@ class NemotronOmniBridge(_SuperVLMappingBase):
         as their ``auto_map`` entrypoint. Fail explicitly if that required export
         artifact is absent so an incomplete checkpoint is never reported as saved.
         """
+        if not self.trust_remote_code:
+            return
+
         modeling_path = path / "modeling.py"
         if not modeling_path.is_file():
             raise FileNotFoundError(

@@ -14,17 +14,17 @@
 
 """Toy Nemotron-3 Nano Omni checkpoints in the release's layout: exact round trips and logits on GPU.
 
-The checkpoint's ``config.json`` names a remote-code config class. Here an equivalent local class
-reads it, so the tests run without remote code and without the Hugging Face Hub.
+The release names a remote-code config class. Exercise Bridge directly without registering
+fixture configs in Transformers or contacting the Hugging Face Hub.
 """
 
 import json
+from unittest.mock import patch
 
 import pytest
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
-from transformers import AutoConfig, PretrainedConfig
 
 from megatron.bridge.models import AutoBridge
 from megatron.bridge.models.nemotron.nemotron_3_5_super_vl import (
@@ -112,51 +112,6 @@ _DROPPED_SUBSTRINGS = (".layer_scale1.", ".layer_scale2.", "radio_model.summary_
 _MEGATRON_FP32_SUFFIXES = ("mixer.A_log", "mixer.D")
 
 
-class _NanoOmniConfig(PretrainedConfig):
-    """Reads the release's ``config.json`` like its remote-code ``configuration.py``."""
-
-    model_type = "NemotronH_Nano_Omni_Reasoning_V3"
-
-    def __init__(self, llm_config=None, vision_config=None, sound_config=None, **kwargs) -> None:
-        super().__init__(**kwargs)
-        self.llm_config = PretrainedConfig(**(llm_config or {}))
-        self.vision_config = PretrainedConfig(**(vision_config or {}))
-        self.sound_config = PretrainedConfig(**sound_config) if sound_config is not None else None
-
-
-class _SuperOmniConfig(_NanoOmniConfig):
-    model_type = "NemotronH_Super_Omni_Reasoning_V3"
-
-    # Transformers turns a config subclass without its own __init__ into a dataclass whose
-    # generated __init__ skips the parent's, leaving the sub-configs as dicts.
-    def __init__(self, **kwargs) -> None:
-        super().__init__(**kwargs)
-
-
-class _NanoVLV2Config(_NanoOmniConfig):
-    """Nano Omni checkpoints exported before the V3 label carry the V2 label."""
-
-    model_type = "NemotronH_Nano_VL_V2"
-
-    def __init__(self, **kwargs) -> None:  # See _SuperOmniConfig.
-        super().__init__(**kwargs)
-
-
-_CONFIG_CLASSES = (_NanoOmniConfig, _SuperOmniConfig, _NanoVLV2Config)
-
-
-@pytest.fixture
-def nano_omni_config_class():
-    """Register the release's config class names for the duration of a test."""
-    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
-
-    for config_class in _CONFIG_CLASSES:
-        AutoConfig.register(config_class.model_type, config_class, exist_ok=True)
-    yield
-    for config_class in _CONFIG_CLASSES:
-        CONFIG_MAPPING._extra_content.pop(config_class.model_type, None)
-
-
 @pytest.fixture
 def tiny_radio(monkeypatch):
     """Size the Megatron RADIO tower like the toy's (the builder builds RADIO ViT-H)."""
@@ -182,6 +137,10 @@ def _release_config(label: str = "NemotronH_Nano_Omni_Reasoning_V3") -> dict:
     return {
         "architectures": [label],
         "model_type": label,
+        "auto_map": {
+            "AutoConfig": f"configuration.{label}_Config",
+            "AutoModelForCausalLM": f"modeling.{label}",
+        },
         "llm_config": {
             **_TEXT,
             "architectures": ["NemotronHForCausalLM"],
@@ -205,6 +164,45 @@ def _release_config(label: str = "NemotronH_Nano_Omni_Reasoning_V3") -> dict:
         "video_pruning_rate": 0.0,
         "torch_dtype": "bfloat16",
     }
+
+
+def test_omni_loads_release_metadata_without_checkpoint_code(tmp_path):
+    data = _release_config()
+    data["trust_remote_code"] = True
+    data["attribute_map"] = {"trust_remote_code": "use_thumbnail"}
+    data["use_thumbnail"] = True
+    data["vision_config"]["auto_map"] = {"AutoConfig": "configuration.RadioConfig"}
+    (tmp_path / "config.json").write_text(json.dumps(data))
+    (tmp_path / "configuration.py").write_text("raise AssertionError('checkpoint import')")
+
+    assert AutoBridge.can_handle(tmp_path)
+    bridge = AutoBridge.from_hf_pretrained(tmp_path, trust_remote_code=False)
+    config = bridge.get_model_config()
+    assert config.hybrid_layer_pattern == "M*EM"
+    assert config.params_dtype == torch.bfloat16
+    assert config.separate_video_embedder and config.temporal_patch_dim == 2
+    assert config.sound_config["model_type"] == "parakeet"
+    assert not bridge._model_bridge.ADDITIONAL_FILE_PATTERNS
+    hf_config = bridge.hf_pretrained.config
+    assert not AutoBridge.from_hf_config(hf_config).trust_remote_code
+    exported = tmp_path / "export"
+    hf_config.save_pretrained(exported)
+    bridge._model_bridge.postprocess_hf_export_artifacts(exported)
+    reloaded = AutoBridge.from_hf_pretrained(exported)
+    assert reloaded.hf_pretrained.config.llm_config.model_type == "nemotron_h"
+    assert reloaded.get_model_config().sound_config == config.sound_config
+
+
+def test_omni_import_disables_tokenizer_code(tmp_path):
+    """An omitted trust flag can cause AutoTokenizer to prompt during conversion."""
+    (tmp_path / "config.json").write_text(json.dumps(_release_config()))
+    with (
+        patch("megatron.bridge.conversion.checkpoint.temporary_distributed_context"),
+        patch.object(AutoBridge, "get_model"),
+        patch("megatron.bridge.conversion.checkpoint.save_megatron_model") as save,
+    ):
+        AutoBridge.import_ckpt(tmp_path, tmp_path / "megatron", trust_remote_code=False)
+    assert save.call_args.kwargs["hf_tokenizer_kwargs"]["trust_remote_code"] is False
 
 
 def _hf_model():
@@ -319,7 +317,7 @@ def _assert_exported_exactly(exported: dict, expected: dict) -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Builds a Megatron model on GPU.")
-@pytest.mark.usefixtures("nano_omni_config_class", "tiny_radio")
+@pytest.mark.usefixtures("tiny_radio")
 class TestNemotronOmniWeightRoundTrip:
     """A toy checkpoint with the release's tensor names and dtypes converts there and back exactly.
 
@@ -449,7 +447,7 @@ def _audio_inputs():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Builds a Megatron model on GPU.")
-@pytest.mark.usefixtures("nano_omni_config_class", "tiny_radio")
+@pytest.mark.usefixtures("tiny_radio")
 class TestNemotronOmniForwardMatchesTransformers:
     """FP32 logits of a toy checkpoint match Transformers' Nemotron Omni for every modality.
 
