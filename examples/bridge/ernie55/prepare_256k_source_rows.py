@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/examples/models/ernie55/prepare_256k_source_rows.py
 # Source license: Apache-2.0.
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
