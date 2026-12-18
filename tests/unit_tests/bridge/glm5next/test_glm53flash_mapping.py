@@ -100,9 +100,7 @@ def test_lora_export_rejects_only_targeted_mtp_projection_halves(monkeypatch, mt
         "_megatron_global_adapters_info_all_pp_ranks",
         lambda _: [(path + ".adapter", path, True, True, False, 1, 1, 1, 0) for path in targets],
     )
-    monkeypatch.setattr(
-        "megatron.core.parallel_state.get_pipeline_model_parallel_rank", lambda: 0
-    )
+    monkeypatch.setattr("megatron.core.parallel_state.get_pipeline_model_parallel_rank", lambda: 0)
     if mtp_targets:
         with pytest.raises(ValueError, match=rf"{mtp_targets[0]}.*one HF eh_proj"):
             bridge.build_adapter_conversion_tasks([torch.nn.Module()])
