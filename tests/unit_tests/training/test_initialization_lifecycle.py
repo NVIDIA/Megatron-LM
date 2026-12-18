@@ -1187,6 +1187,7 @@ def test_callback_upcycling_uses_temporary_dense_config(monkeypatch, run_config)
             num_attention_heads=4,
             ffn_hidden_size=64,
             num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
         ),
         seq_length=16,
         vocab_size=128,

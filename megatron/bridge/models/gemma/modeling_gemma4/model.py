@@ -53,13 +53,13 @@ from megatron.core.extensions.transformer_engine import (
 )
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.inference.contexts import BaseInferenceContext
-from megatron.core.models.backends import LocalSpecProvider
+from megatron.core.models.backends import LocalSpecProvider, get_backend
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.attention import SelfAttention, SelfAttentionSubmodules
 from megatron.core.transformer.dot_product_attention import DotProductAttention
-from megatron.core.transformer.enums import AttnMaskType
+from megatron.core.transformer.enums import AttnBackend, AttnMaskType
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
 from megatron.core.transformer.moe.moe_layer import MoELayer
@@ -198,6 +198,83 @@ def _is_gemma4_sliding_layer(config: TransformerConfig, layer_number: int) -> bo
         return bool(layer_type)
 
     return is_layer_window_attention(config.window_size, skip_freq, layer_number)
+
+
+def gemma4_dense_te_attention_unavailable_reason(
+    config: TransformerConfig | None, use_transformer_engine: bool
+) -> str | None:
+    """Say why the dense layer spec cannot use Transformer Engine attention.
+
+    Context parallelism needs TE attention: the local DotProductAttention does not implement it.
+    As in Megatron Core's GPT builder, the local attention is kept when ``transformer_impl`` is not
+    ``transformer_engine`` or when ``attention_backend`` is ``local``, which turns TE attention off.
+    Vision-language configs stay on the local ``Gemma4DotProductAttention``, which applies the
+    attention masks their model passes (image blocks, padding, document boundaries). TE causal
+    attention would ignore those masks.
+
+    Args:
+        config: The dense transformer config, or None for the default spec.
+        use_transformer_engine: Whether the caller asked for Transformer Engine.
+
+    Returns:
+        The reason TE attention is not used, or None when it is.
+    """
+    if not use_transformer_engine:
+        return "Transformer Engine is not available"
+    transformer_impl = getattr(config, "transformer_impl", "transformer_engine")
+    if transformer_impl != "transformer_engine":
+        return f"transformer_impl is {transformer_impl}"
+    if getattr(config, "attention_backend", None) in (AttnBackend.local, "local"):
+        return "attention_backend is local"
+    if hasattr(config, "text_config"):
+        return "vision-language models need the local attention for their attention masks"
+    return None
+
+
+def reject_gemma4_dense_document_masks(
+    attention_mask: Tensor | None,
+    packed_seq_params: PackedSeqParams | None,
+    cp_group: torch.distributed.ProcessGroup | None = None,
+) -> None:
+    """Reject a mask that hides earlier tokens, which TE causal attention would ignore.
+
+    Dense models on TE attention never read ``attention_mask``. That loses nothing for a causal
+    mask or for padding at the end, but a mask that hides the first token from a later one, as
+    ``reset_attention_mask`` and left padding produce, would have no effect. Packed sequences in
+    THD format keep documents apart through their ``cu_seqlens`` instead; other formats do not.
+    Context-parallel ranks hold different query rows, so they agree on the verdict over
+    ``cp_group``.
+
+    Args:
+        attention_mask: Megatron Core mask. In its query-by-key form, ``[b, 1, s_q, s_k]``, True
+            hides a key; a ``[b, s]`` padding mask is not checked.
+        packed_seq_params: Sequence metadata of the batch, or None.
+        cp_group: Context-parallel group, whose ranks hold different query rows.
+
+    Raises:
+        ValueError: If the mask hides the first token from a later one and the batch is not
+            packed in THD format. During CUDA graph capture, which cannot read the result on the
+            host, the check is a device-side assert instead.
+    """
+    thd = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
+    if attention_mask is None or thd or attention_mask.dim() < 3:
+        return
+    hides_first_token = attention_mask[..., 0].any()
+    if cp_group is not None and cp_group.size() > 1:
+        hides_first_token = hides_first_token.to(torch.int32)
+        torch.distributed.all_reduce(
+            hides_first_token, op=torch.distributed.ReduceOp.MAX, group=cp_group
+        )
+    message = (
+        "Gemma 4 dense models on Transformer Engine attention ignore attention_mask, so this "
+        "mask, which hides earlier tokens as reset_attention_mask or left padding does, would "
+        "have no effect. Set reset_attention_mask=False."
+    )
+    if attention_mask.is_cuda and torch.cuda.is_current_stream_capturing():
+        # A CUDA graph cannot read the flag on the host, so check it on the device.
+        torch._assert_async(hides_first_token == 0, message)
+    elif hides_first_token:
+        raise ValueError(message)
 
 
 # ---------------------------------------------------------------------------
@@ -866,9 +943,26 @@ def install_gemma4_dense_load_state_aliases(model: torch.nn.Module) -> None:
 # ---------------------------------------------------------------------------
 
 
-def get_gemma4_layer_spec(config: Optional[TransformerConfig] = None) -> ModuleSpec:
-    """Return a ModuleSpec for a Gemma-4 Dense transformer layer (local/non-TE)."""
-    backend = LocalSpecProvider()
+def get_gemma4_layer_spec(
+    config: Optional[TransformerConfig] = None, use_transformer_engine: bool = False
+) -> ModuleSpec:
+    """Return a ModuleSpec for a Gemma-4 Dense transformer layer.
+
+    Args:
+        config: The dense transformer config, or None for the default spec.
+        use_transformer_engine: Build the layer from Transformer Engine, which allows context
+            parallelism, unless ``gemma4_dense_te_attention_unavailable_reason`` gives a reason
+            to keep the local backend.
+
+    Returns:
+        The layer spec.
+    """
+    if gemma4_dense_te_attention_unavailable_reason(config, use_transformer_engine) is None:
+        backend = get_backend("transformer_engine")
+        core_attention = backend.core_attention()
+    else:
+        backend = LocalSpecProvider()
+        core_attention = Gemma4DotProductAttention
 
     submodules = Gemma4DenseTransformerLayerSubmodules(
         input_layernorm=RMSNorm,
@@ -877,7 +971,7 @@ def get_gemma4_layer_spec(config: Optional[TransformerConfig] = None) -> ModuleS
             params={"attn_mask_type": AttnMaskType.causal},
             submodules=SelfAttentionSubmodules(
                 linear_qkv=backend.column_parallel_linear(),
-                core_attention=Gemma4DotProductAttention,
+                core_attention=core_attention,
                 linear_proj=backend.row_parallel_linear(),
                 q_layernorm=RMSNorm,
                 k_layernorm=RMSNorm,
@@ -1404,8 +1498,12 @@ def _patch_ple_block_threading(decoder: "torch.nn.Module") -> None:
     decoder._gemma4_ple_threading_patched = True
 
 
-def _install_ple_forward(model: "torch.nn.Module") -> None:
-    """Patch model.forward() to compute PLE and inject as per_layer_inputs."""
+def _install_ple_forward(model: "torch.nn.Module", reject_document_masks: bool = False) -> None:
+    """Patch model.forward() to compute PLE and inject as per_layer_inputs.
+
+    With ``reject_document_masks``, each forward first calls
+    ``reject_gemma4_dense_document_masks``.
+    """
     _patch_ple_block_threading(model.decoder)
     _orig_class_forward = type(model).forward
 
@@ -1422,6 +1520,8 @@ def _install_ple_forward(model: "torch.nn.Module") -> None:
         runtime_gather_output=None,
         **kwargs,
     ):
+        if reject_document_masks:
+            reject_gemma4_dense_document_masks(attention_mask, packed_seq_params, self.cp_group)
         if decoder_input is None and getattr(self, "pre_process", True):
             decoder_input = self.embedding(input_ids=input_ids, position_ids=position_ids)
             if getattr(self.config, "scale_embeddings_by_hidden_size", False):
