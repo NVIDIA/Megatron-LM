@@ -2056,3 +2056,135 @@ def test_offload_resident_groups_preserve_forward_chunks(monkeypatch, fraction):
         torch.cuda.synchronize()
         off_interface.reset_instance()
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.launch_on_gb200
+def test_te_block_recompute_preserves_offload_chunks(monkeypatch):
+    """Run PP2/EP2 1F1B with two microbatches, including F0 F1 B0 B1 on stage zero."""
+    from tests.unit_tests.transformer.moe.test_te_fused_moe_op import (
+        _assert_relative_error,
+        te_config,
+    )
+
+    if not torch.cuda.is_available() or Utils.world_size < 4 or Utils.world_size % 4:
+        pytest.skip("requires a multiple of four CUDA ranks for PP2/EP2")
+    monkeypatch.setenv("NVTE_MOE_OVERLAP", "1")
+    ep = pytest.importorskip("transformer_engine.pytorch.ep")
+    overlap = pytest.importorskip("transformer_engine.pytorch.ops.fused.moe_overlap")
+    if not overlap.FusedMoE.is_supported():
+        pytest.skip("requires TE EP overlap kernels")
+
+    Utils.initialize_model_parallel(pipeline_model_parallel_size=2, expert_model_parallel_size=2)
+    off_interface.reset_instance()
+    try:
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        model_parallel_cuda_manual_seed(1234)
+        copied = set()
+        bulk_offload = ChunkOffloadHandler.bulk_offload_group
+
+        def record_copies(handler, group):
+            bulk_offload(handler, group)
+            if any(
+                isinstance(state, tuple) and state[1].is_pinned()
+                for state in group._tensors.values()
+            ):
+                copied.add(handler.is_warmup)
+
+        monkeypatch.setattr(ChunkOffloadHandler, "bulk_offload_group", record_copies)
+
+        def build_model(enabled):
+            config = te_config(
+                num_layers=6,
+                pipeline_model_parallel_size=2,
+                pipeline_dtype=torch.bfloat16,
+                moe_use_grouped_tensor=True,
+                moe_mlp_glu_interleave_size=32,
+                recompute_granularity="full",
+                recompute_method="block",
+                recompute_num_layers=1,
+                fine_grained_activation_offloading=enabled,
+                offload_modules=["fused_moe_op"] if enabled else [],
+                min_offloaded_tensor_size=1024,
+            )
+            # Learned position embeddings default to FP32. Cast them along with the
+            # model so the residual stream matches the BF16 pipeline receive buffer.
+            return GPTModel(
+                config=config,
+                transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(
+                    num_experts=4, moe_grouped_gemm=True
+                ),
+                vocab_size=256,
+                max_sequence_length=128,
+                pre_process=groups.pp.rank() == 0,
+                post_process=groups.pp.rank() == 1,
+                pg_collection=groups,
+            ).to(device="cuda", dtype=config.params_dtype)
+
+        def forward_step(batches, model):
+            tokens = next(batches)
+            positions = torch.arange(128, device="cuda").unsqueeze(0)
+            output = model(
+                tokens[:, :-1].contiguous(), positions, None, labels=tokens[:, 1:].contiguous()
+            )
+
+            if not model.post_process:
+                assert output.dtype == model.config.pipeline_dtype
+
+            def loss_func(token_losses):
+                loss = token_losses.float().mean()
+                return loss, {"loss": loss.detach()}
+
+            return output, loss_func
+
+        def run(model, batches):
+            model.zero_grad(set_to_none=True)
+            losses = get_forward_backward_func()(
+                forward_step_func=forward_step,
+                data_iterator=iter(batches),
+                model=model,
+                num_microbatches=2,
+                seq_length=128,
+                micro_batch_size=1,
+                forward_only=False,
+            )
+            result = {
+                name: p.grad.detach() for name, p in model.named_parameters() if p.grad is not None
+            }
+            assert any("experts" in name for name in result)
+            result.update({f"loss_{i}": item["loss"] for i, item in enumerate(losses)})
+            return result
+
+        reference, candidate = build_model(False), build_model(True)
+        candidate.load_state_dict(reference.state_dict())
+        for iteration in range(2):
+            batches = [torch.randint(0, 256, (1, 129), device="cuda") for _ in range(2)]
+            expected = run(reference, batches)
+            actual = run(candidate, batches)
+            assert actual.keys() == expected.keys()
+            # Report both runs even if the first parameter fails on both sides.
+            invalid = {}
+            for run_name, results in (("reference", expected), ("offload", actual)):
+                finite = torch.stack([torch.isfinite(x).all() for x in results.values()])
+                invalid[run_name] = [k for k, ok in zip(results, finite.tolist()) if not ok]
+            assert not any(invalid.values()), (iteration, invalid)
+            for name in actual:
+                _assert_relative_error(actual[name], expected[name], 0.02, name)
+            chunks = PipelineOffloadManager.get_instance()._cached_chunks_forward
+            assert len(chunks) == 2
+            for chunk in chunks:
+                assert [g._name for g in chunk.offload_groups] == ["fused_moe_op"] * 2
+                assert all(g.total_offload_bytes > 0 for g in chunk.offload_groups)
+
+        assert copied == {True, False}  # Both warmup and steady state moved activations.
+        for layer in candidate.decoder.layers:
+            op = layer.mlp.megakernel_experts._mega_op[0]
+            assert any(
+                isinstance(fused, overlap.FusedMoE)
+                for group in op._module_groups
+                for fused, _ in group._forward_ops
+            )
+    finally:
+        torch.cuda.synchronize()
+        ep.ep_finalize()
+        off_interface.reset_instance()
+        Utils.destroy_model_parallel()
