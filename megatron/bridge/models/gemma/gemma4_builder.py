@@ -56,11 +56,19 @@ _DENSE_DUAL_ROPE_FIELDS = (
 
 
 def gemma4_moe_layer_spec(
-    config: MCoreGPTModelConfig | TransformerConfig, vp_stage: int | None = None
+    config: MCoreGPTModelConfig | TransformerConfig,
+    vp_stage: int | None = None,
+    pp_rank: int | None = None,
 ) -> ModuleSpec:
-    """Return the Gemma 4 MoE block spec for a builder config or its transformer config."""
+    """Return the Gemma 4 MoE block spec for a builder config or its transformer config.
+
+    pp_rank is the rank in the model's pipeline-parallel group. The block keeps only the layers
+    of that pipeline stage; if None, the global pipeline rank is used.
+    """
     transformer_config = config.transformer if isinstance(config, MCoreGPTModelConfig) else config
-    return gemma4_block_spec(transformer_config, use_transformer_engine=HAVE_TE, vp_stage=vp_stage)
+    return gemma4_block_spec(
+        transformer_config, use_transformer_engine=HAVE_TE, vp_stage=vp_stage, pp_rank=pp_rank
+    )
 
 
 def _install_softcapped_output_layer(model: GPTModel, config: TransformerConfig) -> None:
