@@ -18,6 +18,7 @@
 """Unit tests for the Nemotron Omni bridges: config mapping, weight mappings and export."""
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -185,11 +186,19 @@ def test_omni_remote_kernel_decorator(tmp_path, model_type, trust_remote_code, n
             assert not hasattr(integrations, "use_kernel_func_from_hub")
 
 
-@pytest.mark.parametrize("supply_config", [False, True])
-def test_omni_model_before_config(tmp_path, supply_config):
+@pytest.mark.parametrize(
+    "config",
+    [
+        None,
+        SimpleNamespace(model_type="NemotronH_Nano_Omni_Reasoning_V3"),
+        "config",
+        Path("config"),
+    ],
+    ids=["omitted", "resolved", "string", "path"],
+)
+def test_omni_model_before_config(tmp_path, config):
     integrations = SimpleNamespace(use_kernel_forward_from_hub=Mock())
-    config = SimpleNamespace(model_type="NemotronH_Nano_Omni_Reasoning_V3")
-    kwargs = {"config": config} if supply_config else {}
+    kwargs = {"config": config} if config is not None else {}
 
     def load_model(path, **model_kwargs):
         assert integrations.use_kernel_func_from_hub is integrations.use_kernel_forward_from_hub

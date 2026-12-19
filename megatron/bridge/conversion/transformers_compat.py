@@ -17,6 +17,8 @@
 
 """Compatibility utilities for HuggingFace transformers 5.0+ configs."""
 
+from os import PathLike
+
 import transformers.utils.import_utils as _hf_import_utils
 
 # Shim for is_torch_fx_available, removed in transformers 5.x but still
@@ -28,10 +30,11 @@ if not hasattr(_hf_import_utils, "is_torch_fx_available"):
 
 def ensure_remote_model_compat(config: object | None) -> None:
     """Restore imports used by trusted checkpoint code before lazy model loading."""
-    # On a model-first load, HF resolves the config and imports the remote module
-    # in one call. Do not pre-load the config or change how HF consumes kwargs.
+    # HF resolves an omitted config or a config path in the same call that imports
+    # the remote module. Leave those arguments intact for from_pretrained.
     if (
         config is not None
+        and not isinstance(config, (str, PathLike))
         and getattr(config, "model_type", None) != "NemotronH_Nano_Omni_Reasoning_V3"
     ):
         return
