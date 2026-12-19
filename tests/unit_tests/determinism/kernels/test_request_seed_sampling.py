@@ -135,3 +135,59 @@ def test_seeded_top_k_top_p_rows_replay_and_ignore_batch_layout():
             logits[row : row + 1], 1, context([row]), no_top_k=False, no_top_p=False
         )
         assert torch.equal(alone, reference["out"][row : row + 1])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_seeded_temperature_top_p_buckets_replay_and_ignore_batch_permutation(dtype):
+    """Seeded rows across two temperature/top-p buckets replay bit-exact in FP32 for all dtypes
+    and produce identical per-request tokens under batch permutation without drawing the shared RNG.
+    """
+    vocab_size = 4099
+    count = 6
+    seeds = torch.tensor([11, 12, (1 << 63) - 1, 0, 42, 99], dtype=torch.int64)
+    temperatures = torch.tensor([0.1, 0.1, 0.1, 0.7, 0.7, 0.7])
+    top_ps = torch.tensor([0.9, 0.9, 0.9, 0.85, 0.85, 0.85])
+    seq_lens = torch.tensor([3, 5, 8, 13, 21, 34])
+
+    def make_context(order):
+        idx = list(order)
+        return SimpleNamespace(
+            total_request_count=len(idx),
+            paused_request_count=0,
+            config=SimpleNamespace(num_speculative_tokens=0),
+            active_request_metadata={
+                "seed": seeds[idx],
+                "temperature": temperatures[idx],
+                "top_k": torch.zeros(len(idx), dtype=torch.int32),
+                "top_p": top_ps[idx],
+                "is_greedy": torch.zeros(len(idx), dtype=torch.bool),
+            },
+            get_active_sequence_lengths=lambda: seq_lens[idx],
+        )
+
+    sampling = TorchSampling(torch.Generator(device="cuda").manual_seed(3), vocab_size)
+    generator = torch.Generator(device="cuda").manual_seed(1)
+    logits = (4 * torch.randn(count, vocab_size, device="cuda", generator=generator)).to(dtype)
+    rng_before = sampling._rng.get_state().clone()
+
+    def sample(batch_logits):
+        return sampling.sample_kernel(
+            batch_logits, count, make_context(range(count)), no_top_k=True, no_top_p=False
+        )
+
+    reference, _ = assert_replays_bit_exact(
+        sample,
+        (logits,),
+        backward=False,
+        contention=True,
+        what=f"seeded_temperature_top_p_{dtype}",
+    )
+    assert torch.equal(rng_before, sampling._rng.get_state())
+
+    perm = [4, 1, 5, 0, 3, 2]
+    permuted = sampling.sample_kernel(
+        logits[perm], count, make_context(perm), no_top_k=True, no_top_p=False
+    )
+    assert torch.equal(permuted, reference["out"][perm])
+    assert torch.equal(rng_before, sampling._rng.get_state())
