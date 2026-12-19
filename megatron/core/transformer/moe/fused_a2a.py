@@ -4,6 +4,7 @@
 # Licensed under the MIT License - https://github.com/deepseek-ai/DeepEP/blob/main/LICENSE
 
 import inspect
+import os
 from typing import Callable, Optional
 
 from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
@@ -586,10 +587,15 @@ def init_hybrid_ep_buffer(
         kwargs['num_blocks_unpermute'] = num_blocks_unpermute
     if num_sms_preprocessing_api is not None:
         kwargs['num_sms_preprocessing_api'] = num_sms_preprocessing_api
+    init_params = inspect.signature(HybridEPBuffer.__init__).parameters
     # HybridEP's custom allgather gives up after ~20 s if a rank is late and continues with that
     # rank's routing rows from the previous dispatch, silently corrupting it. Use NCCL instead.
-    if 'enable_custom_allgather' in inspect.signature(HybridEPBuffer.__init__).parameters:
-        kwargs['enable_custom_allgather'] = False
+    if "enable_custom_allgather" in init_params:
+        kwargs["enable_custom_allgather"] = False
+    if "load_cached_kernels" in init_params:
+        kwargs["load_cached_kernels"] = os.environ.get(
+            "HYBRID_EP_LOAD_CACHED_KERNELS", "1"
+        ).strip().lower() not in ("0", "false", "no", "off")
     _hybrid_ep_buffer = HybridEPBuffer(
         group=group,
         hidden_dim=hidden_dim,
