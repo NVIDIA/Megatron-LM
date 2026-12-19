@@ -5,7 +5,7 @@ import json
 import sys
 import threading
 from collections.abc import Callable, Iterable
-from contextlib import AbstractContextManager, ExitStack
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import PropertyMock, patch
@@ -19,9 +19,13 @@ from megatron.bridge.conversion.auto_bridge import AutoBridge
 from megatron.bridge.conversion.model_bridge import (
     HFWeightTuple,
     MegatronModelBridge,
+    WeightConversionTask,
     suppress_hf_passthrough,
 )
+from megatron.bridge.conversion.modelopt_utils import ModelOptExportPlan
+from megatron.bridge.conversion.param_mapping import ReplicatedMapping
 from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource, StateDict
+from megatron.bridge.models.kimi.kimi_k3.kimi_k3_bridge import KimiK3Bridge
 from megatron.bridge.models.nemotron.nemotron_3_5_super_vl.super_vl_bridge import (
     Nemotron35SuperVLBridge,
 )
@@ -262,6 +266,68 @@ def test_suppress_hf_passthrough_restores_context_on_error():
             raise RuntimeError("boom")
 
     assert bridge._should_emit_hf_passthrough([], current_pp_stage_only=False) is True
+
+
+@pytest.mark.parametrize("grouped", [False, True], ids=["flat", "grouped"])
+@pytest.mark.parametrize("suppressed", [False, True], ids=["writer", "nonwriter"])
+def test_kimi_source_only_keys_follow_mapped_weights(tmp_path, grouped, suppressed):
+    tensors, _ = _write_sharded_safetensors(
+        tmp_path,
+        {
+            "first.safetensors": {
+                "vision_tower.weight": torch.tensor([3]),
+                "unselected": torch.tensor([9]),
+            },
+            "second.safetensors": {
+                "mm_projector.weight": torch.tensor([2]),
+                "mapped": torch.tensor([0.0]),
+            },
+        },
+    )
+    source = SafeTensorsStateSource(tmp_path)
+    auto = object.__new__(AutoBridge)
+    auto.hf_pretrained = SimpleNamespace(state=StateDict(source))
+    auto.export_weight_dtype = None
+    model = torch.nn.Module()
+    model.config = SimpleNamespace()
+    model.weight = torch.nn.Parameter(torch.tensor([7.0]))
+    task = WeightConversionTask(
+        "weight",
+        "weight",
+        ReplicatedMapping("weight", "mapped"),
+        megatron_module=model,
+        param_weight=model.weight,
+    )
+    bridge = KimiK3Bridge()
+    with (
+        patch.object(AutoBridge, "_model_bridge", new_callable=PropertyMock, return_value=bridge),
+        patch.object(source, "load_tensors", wraps=source.load_tensors) as reads,
+        suppress_hf_passthrough() if suppressed else nullcontext(),
+    ):
+        if grouped:
+            plan = ModelOptExportPlan([task], {}, frozenset(), {})
+            groups = list(
+                auto.export_hf_weight_groups_modelopt(
+                    model, export_plan=plan, cpu=True, show_progress=False
+                )
+            )
+            assert [len(group) for group in groups] == ([1, 0, 0] if suppressed else [1, 1, 1])
+            weights = [weight for group in groups for weight in group]
+        else:
+            weights = list(
+                auto.export_hf_weights(
+                    model, conversion_tasks=[task], with_megatron_names=True, show_progress=False
+                )
+            )
+            assert weights[0].megatron_param_names == ("weight",)
+            assert all(w.megatron_param_names == () for w in weights[1:])
+
+    keys = [] if suppressed else ["mm_projector.weight", "vision_tower.weight"]
+    assert [w.param_name for w in weights] == ["mapped", *keys]
+    torch.testing.assert_close(weights[0].weight, model.weight)
+    for weight in weights[1:]:
+        torch.testing.assert_close(weight.weight, tensors[weight.param_name])
+    assert [call.args[0] for call in reads.call_args_list] == [[key] for key in keys]
 
 
 @pytest.mark.parametrize("rank", [0, 1])
