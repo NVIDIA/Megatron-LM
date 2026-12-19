@@ -2584,3 +2584,42 @@ def test_moe_router_aux_loss_fusion_defaults_to_router_fusion():
     parent = TransformerConfig(moe_router_fusion=False, **kwargs)
     child = dataclasses.replace(parent, moe_router_fusion=True)
     assert child.moe_router_aux_loss_fusion is False
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_micro_batch_qb_frozen_expert_bias_skips_accumulation():
+    """Frozen micro-batch QB routers must skip qb_beta accumulation in forward."""
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=16,
+            num_attention_heads=4,
+            num_moe_experts=4,
+            use_cpu_initialization=True,
+            moe_router_load_balancing_type="quantile_balancing",
+            moe_router_quantile_balancing_estimation_scope="micro_batch",
+            moe_router_score_function="sigmoid",
+            moe_router_topk=2,
+            moe_aux_loss_coeff=0.0,
+            moe_router_fusion=False,
+            add_bias_linear=False,
+        )
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        router = TopKRouter(config=config, pg_collection=pg).cuda().train()
+        router.qb_beta.copy_(torch.tensor([0.3, -0.2, 0.1, -0.2], device="cuda"))
+        hidden = torch.randn((16, 2, config.hidden_size), device="cuda", requires_grad=True)
+
+        router.frozen_expert_bias = True
+        probs_frozen, map_frozen = router(hidden)
+        assert router.qb_beta_count.item() == 0
+        torch.testing.assert_close(router.qb_beta_accum, torch.zeros_like(router.qb_beta_accum))
+
+        router.frozen_expert_bias = False
+        probs_unfrozen, map_unfrozen = router(hidden)
+        assert router.qb_beta_count.item() == 1
+        assert router.qb_beta_accum.abs().sum().item() > 0
+        torch.testing.assert_close(probs_frozen, probs_unfrozen, rtol=0, atol=0)
+        assert torch.equal(map_frozen, map_unfrozen)
+    finally:
+        Utils.destroy_model_parallel()
