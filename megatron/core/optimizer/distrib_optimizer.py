@@ -1075,9 +1075,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         # Extract 'step', for non-Apex/TE support.
         if not HAVE_APEX_OR_TE:
-            steps = list(set([s["step"].item() for s in inner_state_dict["state"].values()]))
-            assert len(steps) == 1
-            step = steps[0]
+            steps = list(
+                set([s["step"].item() for s in inner_state_dict["state"].values() if "step" in s])
+            )
+            assert len(steps) <= 1, f"steps: {steps}"
+            step = steps[0] if steps else None
         elif isinstance(self.optimizer, HybridDeviceOptimizer):
             step = None
             for optimizer in self.optimizer.sub_optimizers:
@@ -1102,8 +1104,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         for param_group in state_dict["optimizer"]["param_groups"]:
             del param_group["params"]
             if not HAVE_APEX_OR_TE:
-                # Native PyTorch param group requires step (i.e., iteration).
-                param_group["step"] = step
+                if step is not None:
+                    # Native PyTorch param group requires step (i.e., iteration).
+                    param_group["step"] = step
             elif (
                 USING_TE_OPTIMIZER
                 or USING_APEX_OPTIMIZER
@@ -1251,13 +1254,16 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         # Extract 'step', for non-Apex/TE support.
         if not HAVE_APEX_OR_TE:
-            steps = list(set([g["step"] for g in state_dict["optimizer"]["param_groups"]]))
-            assert len(steps) == 1
-            step = torch.tensor(steps[0], dtype=torch.float)
+            steps = list(
+                set([g["step"] for g in state_dict["optimizer"]["param_groups"] if "step" in g])
+            )
+            if len(steps) != 0:
+                assert len(steps) == 1, f"steps: {steps}"
+                step = torch.tensor(steps[0], dtype=torch.float)
 
-            for s in state_dict_state.values():
-                # Native PyTorch state dict requires step (i.e., iteration).
-                s["step"] = step.detach().clone()
+                for s in state_dict_state.values():
+                    # Native PyTorch state dict requires step (i.e., iteration).
+                    s["step"] = step.detach().clone()
         elif isinstance(self.optimizer, HybridDeviceOptimizer):
             # Handle Torch AdamW special case, which, unlike FusedAdam, Torch AdamW
             # has an extra optimizer state "step".
