@@ -765,6 +765,26 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
             0,
         )
 
+        bias_key = f"{prefix}in_proj.bias"
+        if bias_key in sharded_state_dict:
+            if metadata.get('gdn_in_proj_bias_split', True):
+                sharded_state_dict[bias_key] = _split_tensor_factory(
+                    sharded_state_dict[bias_key],
+                    list(self.in_proj_split_sections),
+                    self.in_proj_split_names,
+                    0,
+                )
+            else:
+                saved_tp = metadata.get('gdn_legacy_in_proj_bias_tp_size')
+                if type(saved_tp) is not int or saved_tp < 1:
+                    raise ValueError('gdn_legacy_in_proj_bias_tp_size must be a positive integer')
+                if saved_tp != get_pg_size(tp_group):
+                    raise ValueError(
+                        'Legacy GDN in_proj.bias checkpoints must first be loaded at '
+                        f'their saved TP size ({saved_tp}), then saved with semantic bias '
+                        'sections before changing TP size.'
+                    )
+
         conv_layer_name_list = ["conv1d.weight"]
         assert (
             sharded_state_dict[f"{prefix}conv1d.weight"].data.size(0) == self.conv_dim_local_tp

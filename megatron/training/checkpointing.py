@@ -763,11 +763,30 @@ def _build_sharded_state_dict_metadata(
 
     metadata['singleton_local_shards'] = False
     metadata['chained_optim_avoid_prefix'] = True
+    metadata['gdn_in_proj_bias_split'] = True
     # Add dp_cp_group to metadata. If not provided, fallback to global parallel state.
     if dp_cp_group is None:
         dp_cp_group = mpu.get_data_parallel_group(with_context_parallel=True)
     metadata['dp_cp_group'] = dp_cp_group
     return metadata
+
+
+def _load_gdn_bias_checkpoint_metadata(state_dict: dict, checkpoint_model=None) -> dict:
+    """Select the saved GDN bias layout for global and local checkpoint requests."""
+    saved_metadata = dist_checkpointing.load_content_metadata(preloaded_state_dict=state_dict) or {}
+    if saved_metadata.get('gdn_in_proj_bias_split', False):
+        return {'gdn_in_proj_bias_split': True}
+    # Unknown source TP must not inherit the general loader's default of 1:
+    # the legacy bias layout depends on the actual save-time TP degree.
+    source_tp = _checkpoint_model_arg(checkpoint_model, 'tensor_model_parallel_size')
+    if source_tp is _MISSING_CONFIG_VALUE:
+        source_tp = getattr(state_dict.get('args'), 'tensor_model_parallel_size', None)
+    return {
+        'gdn_in_proj_bias_split': False,
+        'gdn_legacy_in_proj_bias_tp_size': saved_metadata.get(
+            'gdn_legacy_in_proj_bias_tp_size', source_tp
+        ),
+    }
 
 
 def save_grads(save_dir, state_dict, iteration, grad_label):
@@ -1238,6 +1257,9 @@ def save_checkpoint(
                     and 'local_checkpoint_cache' in checkpointing_context
                 ):
                     cached_metadata = checkpointing_context['local_checkpoint_cache']
+                state_dict['content_metadata'] = _clean_metadata_for_serialization(
+                    sharded_sd_metadata
+                )
                 state_dict_for_save, cacheable_metadata = MCoreTensorAwareStateDict.from_state_dict(
                     state_dict,
                     algo=algo,
@@ -3464,6 +3486,7 @@ def load_checkpoint(
         if sharded_sd_metadata is None:
             sharded_sd_metadata = {}
         sharded_sd_metadata['dp_cp_group'] = dp_cp_group
+        sharded_sd_metadata.update(_load_gdn_bias_checkpoint_metadata(state_dict, checkpoint_model))
         # Optimizer load templates use the content version to select checkpoint-era FQNs.
         sharded_sd_metadata['checkpoint_version'] = state_dict.get('checkpoint_version', 0)
         if gen_sd_optim is not None and (sharded_sd_metadata['checkpoint_version'] or 0) < 3.1:

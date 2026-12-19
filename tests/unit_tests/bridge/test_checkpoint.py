@@ -14,7 +14,14 @@ from megatron.bridge.conversion.checkpoint import (
 )
 from megatron.bridge.models.common.hybrid.model_config import BridgeHybridModelConfig
 from megatron.bridge.models.common.transformer_config import TransformerConfig
+from megatron.core import dist_checkpointing
 from megatron.core.dist_checkpointing.mapping import ShardedTensor
+from megatron.training.config import (
+    CheckpointConfig,
+    InferenceConfigContainer,
+    InferenceSetupConfig,
+)
+from megatron.training.utils.checkpoint_utils import get_checkpoint_run_config_filename
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
 
@@ -54,6 +61,7 @@ class SmallModel(torch.nn.Module):
         self.weight = torch.nn.Parameter(torch.zeros(4, 4, device="cuda"))
 
     def sharded_state_dict(self, metadata=None):
+        self.checkpoint_metadata = metadata
         return {
             "weight": ShardedTensor.from_rank_offsets(
                 "weight", self.weight, replica_id=(0, 0, torch.distributed.get_rank())
@@ -95,6 +103,7 @@ def test_native_weights_and_model_config_round_trip_without_training_args(
         with TempNamedDir(tmp_path_dist_ckpt / "bridge-roundtrip") as directory:
             save_megatron_model([model], directory)
             checkpoint = resolve_checkpoint_path(directory)
+            assert model.checkpoint_metadata["gdn_in_proj_bias_split"] is True
             restored_config, _ = load_model_config(checkpoint)
             assert type(restored_config) is type(config)
             assert restored_config.vocab_size == 128
@@ -105,6 +114,7 @@ def test_native_weights_and_model_config_round_trip_without_training_args(
                 overrides["hybrid_layer_pattern"] = "*|*"
                 overrides["pipeline_model_parallel_layout"] = config.pipeline_model_parallel_layout
             [restored] = load_megatron_model(SmallBuilder(), directory, mp_overrides=overrides)
+            assert restored.checkpoint_metadata["gdn_in_proj_bias_split"] is True
             assert torch.equal(restored.weight, model.weight)
             if load_pp == 1:
                 assert restored.model_config.pipeline_model_parallel_layout is None
@@ -115,5 +125,33 @@ def test_native_weights_and_model_config_round_trip_without_training_args(
             # Publishing into an existing iteration must not replace a prior export.
             with pytest.raises(RuntimeError, match="FileExistsError"):
                 save_megatron_model([model], directory)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def test_legacy_bias_uses_saved_tp_before_override(tmp_path_dist_ckpt):
+    """An unmarked checkpoint must request the original bias layout at its saved TP."""
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        config = BridgeHybridModelConfig(
+            transformer=TransformerConfig(
+                num_layers=1, hidden_size=16, num_attention_heads=2, tensor_model_parallel_size=2
+            ),
+            hybrid_layer_pattern="*",
+        )
+        with TempNamedDir(tmp_path_dist_ckpt / "bridge-legacy") as directory:
+            dist_checkpointing.save(
+                {"model": SmallModel(config).sharded_state_dict()}, str(directory)
+            )
+            if torch.distributed.get_rank() == 0:
+                InferenceConfigContainer(
+                    model=config, checkpoint=CheckpointConfig(), inference=InferenceSetupConfig()
+                ).to_yaml(get_checkpoint_run_config_filename(str(directory)))
+            torch.distributed.barrier()
+            [model] = load_megatron_model(
+                SmallBuilder(), directory, mp_overrides={"tensor_model_parallel_size": 1}
+            )
+            assert model.checkpoint_metadata["gdn_in_proj_bias_split"] is False
+            assert model.checkpoint_metadata["gdn_legacy_in_proj_bias_tp_size"] == 2
     finally:
         Utils.destroy_model_parallel()

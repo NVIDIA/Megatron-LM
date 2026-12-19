@@ -1972,6 +1972,19 @@ def _describe_metadata_run(
     )
 
 
+def test_gdn_bias_metadata():
+    """Respect the saved layout and never guess the source TP for an unsplit bias."""
+    select = checkpointing._load_gdn_bias_checkpoint_metadata
+    split = 'gdn_in_proj_bias_split'
+    tp = 'gdn_legacy_in_proj_bias_tp_size'
+    model = {'transformer': {'tensor_model_parallel_size': 2}}
+    args = {'args': SimpleNamespace(tensor_model_parallel_size=1)}
+    assert select({}) == {split: False, tp: None}
+    assert select(args, model) == {split: False, tp: 2}
+    assert select({'content_metadata': {tp: 4}}, model) == {split: False, tp: 4}
+    assert select({'content_metadata': {split: True, tp: 2}}) == {split: True}
+
+
 class TestBuildShardedStateDictMetadata:
     """``_build_sharded_state_dict_metadata`` must set ``distrib_optim_sharding_type``
     whenever a real :class:`DistributedOptimizer` instance will be used at save
@@ -1995,6 +2008,7 @@ class TestBuildShardedStateDictMetadata:
         metadata = _build_sharded_state_dict_metadata(dp_cp_group=self.DUMMY_GROUP)
 
         assert metadata == {
+            'gdn_in_proj_bias_split': True,
             'singleton_local_shards': False,
             'chained_optim_avoid_prefix': True,
             'dp_cp_group': self.DUMMY_GROUP,
