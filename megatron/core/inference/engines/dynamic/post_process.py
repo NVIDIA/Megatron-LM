@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import os
 from itertools import repeat
 from typing import Dict, List, Optional, Tuple
 
@@ -12,9 +13,16 @@ from megatron.core.inference.inference_request import (
     DynamicInferenceRequestRecord,
     Status,
 )
+from megatron.core.inference.utils import detokenize_tokens
 from megatron.core.utils import internal_api
 
 from .requests import RequestEntry
+
+# Decoding tokens that start mid-text can garble the first characters: the continuation
+# bytes of a split UTF-8 character decode to up to three replacement characters.
+_STOP_WORD_GARBLED_PREFIX_CHARS = 3
+# Each byte-level token holds at least one byte, and a character at most four.
+_STOP_WORD_MAX_TOKENS_PER_CHAR = 4
 
 
 @internal_api
@@ -92,39 +100,244 @@ class StepPostProcessingMixin:
                 return
 
     @staticmethod
-    def _find_step_stop_match(
-        generated_tokens: List[int],
-        step_tokens: List[int],
-        stop_word_ids: Optional[List[List[int]]],
-    ) -> Optional[Tuple[int, int]]:
-        """Find the earliest stop-sequence match ending in the current burst.
+    def _generated_token_suffix(
+        segments: List[DynamicInferenceRequest], count: int, skip: int = 0
+    ) -> List[int]:
+        """Return up to ``count`` generated tokens that precede the last ``skip`` tokens.
 
         Args:
-            generated_tokens: Tokens retained before the current burst.
-            step_tokens: Untrimmed tokens produced by the current step.
-            stop_word_ids: Configured tokenized stop sequences.
+            segments: The request's checkpoint segments, oldest first.
+            count: Number of tokens to return.
+            skip: Number of trailing generated tokens to leave out.
 
         Returns:
-            The zero-based position in ``step_tokens`` of the stop sequence's
-            final token and the matched sequence length, or ``None`` when no
-            stop sequence ends in this burst.
+            The tokens, oldest first, read across checkpoint segments.
         """
-        if not stop_word_ids or not step_tokens:
+        tokens: List[int] = []
+        wanted = count + skip
+        for segment in reversed(segments):
+            take = min(wanted - len(tokens), len(segment.generated_tokens))
+            if take > 0:
+                tokens[:0] = segment.generated_tokens[-take:]
+            if len(tokens) == wanted:
+                break
+        return tokens[: max(0, len(tokens) - skip)]
+
+    def _stop_word_text(self, tokens: List[int], first: bool = False) -> str:
+        """Decode generated tokens for stop-word matching, as their result text is decoded.
+
+        Args:
+            tokens: The tokens to decode.
+            first: Whether ``tokens`` begin at the first generated token. A response reads
+                its first text after the prompt, but some decoders read a text's first token
+                differently: Llama 2 style (Metaspace) drops the space it starts with, and
+                WordPiece puts no space before it. So such tokens are decoded after a copy
+                of the first one with text of its own (tokens before it, such as skipped
+                special tokens, have none), whose own text is then removed.
+
+        Returns:
+            The decoded text.
+        """
+        tokenizer = self.controller.tokenizer
+        for token in tokens if first else ():
+            lead = detokenize_tokens(tokenizer, [token], remove_EOD=False)
+            if lead:
+                text = detokenize_tokens(tokenizer, [token] + tokens, remove_EOD=False)
+                if text.startswith(lead):
+                    return text[len(lead) :]
+                break
+        return detokenize_tokens(tokenizer, tokens, remove_EOD=False)
+
+    def _stop_word_history(
+        self,
+        max_stop_length: int,
+        segments: List[DynamicInferenceRequest],
+        skip: int = 0,
+        bounded: bool = True,
+    ) -> Tuple[List[int], str, bool, bool]:
+        """Return the latest generated tokens whose text can hold a stop word, and that text.
+
+        Args:
+            max_stop_length: Length in characters of the longest stop word.
+            segments: The request's checkpoint segments, oldest first.
+            skip: Number of trailing generated tokens to leave out.
+            bounded: Read at most `_STOP_WORD_MAX_TOKENS_PER_CHAR` tokens per character
+                needed. That is enough unless tokens that decode to nothing, such as
+                skipped special tokens, fill them.
+
+        Returns:
+            The tokens, oldest first; their decoded text; whether they begin at the first
+            generated token; and whether they do or their text holds the characters a stop
+            word needs. Bounded, neither may hold when tokens that decode to nothing fill
+            the tokens read.
+        """
+        # Hold a stop word's first characters past any garbled leading ones.
+        needed_chars = max_stop_length - 1 + _STOP_WORD_GARBLED_PREFIX_CHARS
+        max_count = _STOP_WORD_MAX_TOKENS_PER_CHAR * needed_chars if bounded else None
+        available = sum(len(segment.generated_tokens) for segment in segments) - skip
+        count = needed_chars
+        while True:
+            tokens = self._generated_token_suffix(segments, count, skip)
+            first = len(tokens) == available
+            text = self._stop_word_text(tokens, first)
+            complete = first or len(text.rstrip("\ufffd")) >= needed_chars
+            if complete or count == max_count:
+                return tokens, text, first, complete
+            count = 2 * count if max_count is None else min(2 * count, max_count)
+
+    def _find_stop_word_match(
+        self,
+        stop_words: Optional[List[str]],
+        segments: List[DynamicInferenceRequest],
+        step_tokens: List[int],
+        num_appended: int = 0,
+        final: bool = False,
+    ) -> Optional[Tuple[int, int]]:
+        """Find the stop word that the current step completes earliest in the generated text.
+
+        Stop words match the text, not token ids: a stop word may begin or end inside a
+        token, and its tokens on its own may differ from the tokens that produce it in
+        context. Only the step's tokens and enough earlier ones to hold the longest stop
+        word are decoded, not the whole output.
+
+        Args:
+            stop_words: The request's stop strings. Empty strings never match.
+            segments: The request's checkpoint segments, oldest first.
+            step_tokens: Tokens the current step produced.
+            num_appended: How many of ``step_tokens`` already end the segments'
+                generated tokens.
+            final: Whether the output ends with ``step_tokens``, as when the request
+                finishes this step. No later token can then complete a split character.
+
+        Returns:
+            The zero-based position in ``step_tokens`` of the token that completes the stop
+            word, and the number of tokens from the one in which it begins through that one;
+            or ``None`` when no stop word ends in this step's text. At the same end, the
+            longer stop word wins.
+        """
+        stop_words = [word for word in stop_words or () if word]
+        if not stop_words or not step_tokens:
+            return None
+        max_stop_length = max(map(len, stop_words))
+        history, history_text, first, complete = self._stop_word_history(
+            max_stop_length, segments, num_appended
+        )
+        window = history + list(step_tokens)
+        text = self._stop_word_text(window, first)
+        if text == history_text and not final:
+            # The step adds no text (as skipped special tokens add none): no stop word ends in it.
+            return None
+        if not complete:
+            # Tokens that decode to nothing fill the bounded history, and a stop word may begin
+            # before them: read back to enough text.
+            history, history_text, first, _ = self._stop_word_history(
+                max_stop_length, segments, num_appended, bounded=False
+            )
+            window = history + list(step_tokens)
+            text = self._stop_word_text(window, first)
+        # A trailing replacement character may be a split character that a later token
+        # completes, so only the text before it is final, unless no token follows.
+        final_text = text if final else text.rstrip("\ufffd")
+        history_final_text = history_text.rstrip("\ufffd")
+        # The step can also rewrite the end of the earlier text, as when it completes a
+        # character, so a match must end after the text both decodes share.
+        if final_text.startswith(history_final_text):
+            shared = len(history_final_text)
+        else:
+            shared = len(os.path.commonprefix([history_final_text, final_text]))
+        best = None
+        for word in stop_words:
+            start = final_text.find(word, max(0, shared - len(word) + 1))
+            if start != -1 and (best is None or (start + len(word), start) < best):
+                best = (start + len(word), start)
+        if best is None:
             return None
 
-        max_stop_length = max((len(stop_tokens) for stop_tokens in stop_word_ids), default=0)
-        history_length = max(0, max_stop_length - 1)
-        history = generated_tokens[-history_length:] if history_length else []
-        previous_count = len(history)
-        candidate_tokens = history + step_tokens
-        for step_position in range(len(step_tokens)):
-            end = previous_count + step_position + 1
-            for stop_tokens in stop_word_ids:
-                stop_length = len(stop_tokens)
-                if stop_length > 0 and end >= stop_length:
-                    if candidate_tokens[end - stop_length : end] == stop_tokens:
-                        return step_position, stop_length
-        return None
+        # Map the match to tokens by decoding prefixes of the window. Its last token is the
+        # first one whose final text reaches the match's end; its first token holds the first
+        # byte of its first character.
+        end, start = best
+        first_step_index = len(history)
+        end_index = len(window) - 1
+        for index in range(first_step_index, len(window) - 1):
+            if len(self._stop_word_text(window[: index + 1], first).rstrip("\ufffd")) >= end:
+                end_index = index
+                break
+        start_index = end_index
+        while start_index > 0 and len(self._stop_word_text(window[:start_index], first)) > start:
+            start_index -= 1
+        # A decoder that drops an incomplete character (or trailing whitespace) hides the stop
+        # word's first bytes from the shorter prefix. Tokens before it that add no text there,
+        # such as those bytes and skipped special tokens, may hold them: the stop word begins
+        # at the first one without which its text changes.
+        tail = self._stop_word_text(window[: end_index + 1], first)[start:]
+        prefix_text = self._stop_word_text(window[:start_index], first)
+        hidden_start = start_index
+        while (
+            hidden_start > 0
+            and self._stop_word_text(window[: hidden_start - 1], first) == prefix_text
+        ):
+            hidden_start -= 1
+        for index in range(hidden_start, start_index):
+            if not self._stop_word_text(
+                window[:index] + window[index + 1 : end_index + 1], first
+            ).endswith(tail):
+                start_index = index
+                break
+        return end_index - first_step_index, end_index - start_index + 1
+
+    def _stop_word_holdback(self, segments: List[DynamicInferenceRequest]) -> int:
+        """Count the trailing generated tokens that a later stop word could still remove.
+
+        A stop word removed from the output takes the tokens from the one in which it
+        begins. One that later tokens complete can begin only where the generated text ends
+        in a proper prefix of a stop word, or in a split character, which a decoder shows as
+        a replacement character or not at all.
+
+        Args:
+            segments: The request's checkpoint segments, oldest first.
+
+        Returns:
+            The number of trailing generated tokens a stream must not send yet.
+        """
+        sampling_params = segments[-1].sampling_params
+        stop_words = [word for word in getattr(sampling_params, "stop_words", None) or () if word]
+        if not stop_words or getattr(sampling_params, "detokenize_stop_sequence", False):
+            return 0
+        window, text, first, complete = self._stop_word_history(max(map(len, stop_words)), segments)
+        if not complete:
+            # Tokens that decode to nothing fill the window, and a stop word may begin before
+            # them: send nothing until text follows them.
+            return sum(len(segment.generated_tokens) for segment in segments)
+        final_text = text.rstrip("\ufffd")
+        prefix_length = 0
+        for word in stop_words:
+            for length in range(min(len(word) - 1, len(final_text)), prefix_length, -1):
+                if final_text.endswith(word[:length]):
+                    prefix_length = length
+                    break
+        hold_from = len(final_text) - prefix_length
+        if hold_from == len(text):
+            # A decoder that drops an incomplete character (or trailing whitespace) shows no
+            # sign of it in the text: hold the trailing tokens that decode to nothing alone,
+            # if they add no text.
+            start_index = len(window)
+            while start_index > 0 and not detokenize_tokens(
+                self.controller.tokenizer, window[start_index - 1 : start_index], remove_EOD=False
+            ):
+                start_index -= 1
+            if (
+                start_index == len(window)
+                or self._stop_word_text(window[:start_index], first) != text
+            ):
+                return 0
+            return len(window) - start_index
+        start_index = len(window) - 1
+        while (
+            start_index > 0 and len(self._stop_word_text(window[:start_index], first)) > hold_from
+        ):
+            start_index -= 1
+        return len(window) - start_index
 
     @staticmethod
     def _get_usable_speculative_proposal_count(
@@ -291,18 +504,14 @@ class StepPostProcessingMixin:
                 )
                 if remaining <= len(tokens):
                     boundaries.append(max(-1, remaining - 1))
-                if request.stop_word_ids:
-                    # Only the longest stop's suffix is needed, including tokens
-                    # retained in older checkpoint segments.
-                    history_length = max(map(len, request.stop_word_ids)) - 1
-                    history = []
-                    for segment in reversed(self.requests[request_id].record.requests):
-                        take = min(history_length - len(history), len(segment.generated_tokens))
-                        if take > 0:
-                            history[:0] = segment.generated_tokens[-take:]
-                        if len(history) == history_length:
-                            break
-                    stop_match = self._find_step_stop_match(history, tokens, request.stop_word_ids)
+                if request.sampling_params.stop_words:
+                    # The text before this step includes tokens retained in older
+                    # checkpoint segments.
+                    stop_match = self._find_stop_word_match(
+                        request.sampling_params.stop_words,
+                        self.requests[request_id].record.requests,
+                        tokens,
+                    )
                     if stop_match is not None:
                         boundaries.append(stop_match[0])
                 semantic_terminal_position = min(boundaries) if boundaries else None
@@ -908,6 +1117,12 @@ class StepPostProcessingMixin:
         trimmed. When this happens, generated_tokens is truncated in-place and the
         number of trimmed tokens is returned so the caller can also trim log probs.
 
+        Stop words match the generated text (see `_find_stop_word_match`), and tokens
+        are trimmed whole: the output keeps the tokens through the one that completes
+        the stop word, or with the stop word removed, the tokens before the one in which
+        it begins. When the request's last token ends it, no later token can complete a
+        split character, so a trailing U+FFFD is matched as text.
+
         Args:
             request: The request to check.
             record: Full checkpoint history for the request. Supplying the record
@@ -926,7 +1141,7 @@ class StepPostProcessingMixin:
                     entries corresponding to stripped tokens from older
                     checkpoint segments.
         """
-        if request.stop_word_ids is None or len(request.stop_word_ids) == 0:
+        if not request.sampling_params.stop_words:
             return False, 0, 0
 
         segments = record.requests if record is not None else [request]
@@ -939,14 +1154,7 @@ class StepPostProcessingMixin:
         engine_call = num_new_tokens is not None
         endpoint_count = num_new_tokens if engine_call else self.num_speculative_tokens + 1
         pending_token_count = num_new_tokens if engine_call else len(request.generated_tokens)
-        generated_tokens = []
-        suffix_length = max(map(len, request.stop_word_ids)) + max(0, endpoint_count - 1)
-        for segment in reversed(segments):
-            take = min(suffix_length - len(generated_tokens), len(segment.generated_tokens))
-            if take > 0:
-                generated_tokens[:0] = segment.generated_tokens[-take:]
-            if len(generated_tokens) == suffix_length:
-                break
+        step_tokens = self._generated_token_suffix(segments, endpoint_count)
         tpot_is_token_aligned = {
             id(segment): len(segment.tpot) == len(segment.generated_tokens) for segment in segments
         }
@@ -990,28 +1198,29 @@ class StepPostProcessingMixin:
             if segment.generated_length is not None:
                 segment.generated_length = len(segment.generated_tokens)
 
-        matched_stop = None
-        for stop_word_ids in request.stop_word_ids:
-            stop_len = len(stop_word_ids)
-            if len(generated_tokens) < stop_len:
-                continue
-            # Search every endpoint produced in this step before mutating state.
-            # A larger trailing-token count means this stop completed earlier;
-            # at the same endpoint, prefer the longer stop sequence.
-            for trailing_token_count in range(endpoint_count):
-                end_idx = -trailing_token_count if trailing_token_count > 0 else None
-                if (
-                    list(generated_tokens[-stop_len - trailing_token_count : end_idx])
-                    == stop_word_ids
-                ):
-                    candidate = (trailing_token_count, stop_len)
-                    if matched_stop is None or candidate > matched_stop:
-                        matched_stop = candidate
+        # The request ends with its last token when that token reaches its token limit or
+        # ends generation (an EOS or a stop token id): the rules by which the controller, the
+        # speculative-step scan and a handoff admission end it.
+        tokens = request.generated_tokens
+        budget = request.sampling_params.num_tokens_to_generate
+        final = bool(tokens) and (
+            (budget is not None and len(tokens) >= budget)
+            or tokens[-1] in self._terminating_token_ids(request)
+        )
 
+        # Search every endpoint produced in this step before mutating state.
+        matched_stop = self._find_stop_word_match(
+            request.sampling_params.stop_words,
+            segments,
+            step_tokens,
+            num_appended=len(step_tokens),
+            final=final,
+        )
         if matched_stop is None:
             return False, 0, 0
 
-        trailing_token_count, stop_len = matched_stop
+        stop_position, stop_len = matched_stop
+        trailing_token_count = len(step_tokens) - 1 - stop_position
         total_trim = (
             trailing_token_count
             if request.sampling_params.detokenize_stop_sequence

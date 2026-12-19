@@ -22,6 +22,7 @@ from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.inference.text_generation_controllers.text_generation_controller import (
     TextGenerationController,
 )
+from megatron.core.tokenizers.text.libraries.bytelevel_tokenizer import ByteLevelTokenizer
 
 
 class MockDynamicInferenceRequest:
@@ -571,6 +572,7 @@ def _stop_metadata_engine():
     controller.extra_eos_token_id_set = controller._build_extra_eos_token_id_set(
         SimpleNamespace(eod=11, generation_config={"eos_token_id": [2, 11]})
     )
+    controller.tokenizer = SimpleNamespace(detokenize=lambda ids: " ".join(map(str, ids)))
     engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
     engine.controller = controller
     engine.stop_word_being_finished_ids = set()
@@ -682,7 +684,7 @@ def test_postprocess_completion_and_deferred_stop(tokens, budget, expected, kept
             chunked_prefill_request_id=-1,
         )
         request = _stop_metadata_request([], stop_ids=[7])
-        request.stop_word_ids = [[8]]
+        request.sampling_params.stop_words = ["8"]
         if expected is None:
             request.sampling_params.do_kv_handoff = True
             engine._prepare_handoff_metadata_batch = mock.Mock(return_value={})
@@ -746,5 +748,194 @@ def test_postprocess_completion_and_deferred_stop(tokens, budget, expected, kept
         assert actual.generated_log_probs == [-1.0] * len(kept)
         assert actual.generated_length == len(kept)
         assert not engine.requests
+
+    asyncio.run(run())
+
+
+# The text "a" and U+FFFD, as byte tokens.
+_A_REPLACEMENT_CHARACTER = tuple("a\ufffd".encode("utf-8"))
+# A token that holds all three UTF-8 bytes of U+FFFD, and one that decoding skips.
+_REPLACEMENT_CHARACTER_TOKEN = 300
+_SKIPPED_TOKEN = 512
+
+
+def _detokenize_bytes(ids):
+    """Decode byte tokens (0-255) and the token that holds U+FFFD; skip other tokens.
+
+    An incomplete character decodes to U+FFFD, as with Hugging Face's byte-level decoder.
+    """
+    token_bytes = {_REPLACEMENT_CHARACTER_TOKEN: "\ufffd".encode("utf-8")}
+    data = b"".join(bytes([i]) if i < 256 else token_bytes.get(i, b"") for i in ids)
+    return data.decode("utf-8", errors="replace")
+
+
+def _stop_word_postprocess_engine(detokenize):
+    """An engine that runs stop-word matching, with `detokenize`, as requests end."""
+    engine = _stop_metadata_engine()
+    engine.controller.tokenizer = SimpleNamespace(detokenize=detokenize)
+    engine.finished_request_count = 0
+    engine.evicted_request_count = 0
+    engine.track_generated_token_events = False
+    engine.num_speculative_tokens = 0
+    engine._spec_steps = 0
+    engine.stop_word_finished_request_ids = set()
+    engine.use_coordinator = False
+    engine.context = SimpleNamespace(
+        kv_block_allocator=object(),
+        remove_vlm_request_data=lambda _: None,
+        chunked_prefill_request_id=-1,
+        num_speculative_tokens=0,
+    )
+    return engine
+
+
+def _add_replacement_stop_request(
+    engine, keep_stop, num_tokens_to_generate, termination_id=11, stop_ids=None, log_probs=True
+):
+    """Add request 0, with the stop word U+FFFD, to `engine`; return its future."""
+    request = _stop_metadata_request([], termination_id, stop_ids)
+    request.sampling_params.stop_words = ["\ufffd"]
+    request.sampling_params.detokenize_stop_sequence = keep_stop
+    request.sampling_params.num_tokens_to_generate = num_tokens_to_generate
+    request.sampling_params.return_log_probs = log_probs
+    request.sampling_params.skip_prompt_log_probs = False
+    request.status = Status.ACTIVE_AND_GENERATING_TOKENS
+    request.add_event_add_engine()
+    future = asyncio.get_running_loop().create_future()
+    engine.requests = {
+        0: RequestEntry(record=DynamicInferenceRequestRecord.from_request(request), future=future)
+    }
+    return future
+
+
+def _post_process_step(engine, tokens, finished, log_prob=-1.0):
+    """Process an engine step in which request 0 emits `tokens`.
+
+    The step's last token is the sampled one; any before it are accepted speculative tokens.
+    `finished` says whether the controller finished the request in the step.
+    """
+    return engine.post_process_requests(
+        request_ids=torch.tensor([0]),
+        finished_request_ids=torch.tensor([0] if finished else [], dtype=torch.int64),
+        evict_request_ids=None,
+        step_time=0.0,
+        sample=torch.tensor([tokens[-1]]),
+        accepted_tokens=torch.tensor([tokens[:-1]]) if len(tokens) > 1 else None,
+        log_probs=[[log_prob] * len(tokens)],
+        consumed_chunked_prefill_request_id=-1,
+    )
+
+
+@pytest.mark.parametrize("keep_stop", [False, True], ids=["strip", "keep"])
+@pytest.mark.parametrize(
+    "detokenize",
+    [lambda ids: bytes(ids).decode("utf-8", errors="replace"), ByteLevelTokenizer().ids_to_text],
+    ids=["split-bytes-replaced", "split-bytes-dropped"],
+)
+def test_stop_word_ending_in_replacement_character_matches_at_token_limit(detokenize, keep_stop):
+    """A stop word that ends in U+FFFD matches when the token limit ends the output after it.
+
+    During generation a trailing replacement character may be a split character that the next
+    token completes, so a match there waits for that token; at the token limit none follows.
+    The stop word is U+FFFD, whose three UTF-8 bytes are the last three of four tokens. A
+    decoder shows an incomplete character as U+FFFD (as Hugging Face's byte-level decoder
+    does) or drops it (as Megatron's byte-level tokenizer does).
+    """
+    tokens = list(_A_REPLACEMENT_CHARACTER)
+
+    async def run():
+        engine = _stop_word_postprocess_engine(detokenize)
+        future = _add_replacement_stop_request(engine, keep_stop, len(tokens))
+        for count, token in enumerate(tokens, start=1):
+            # The controller finishes the request at its token limit.
+            last = count == len(tokens)
+            active, completed = _post_process_step(engine, [token], finished=last)
+            assert active == ([] if last else [0])
+        kept = tokens if keep_stop else tokens[:1]
+        actual = future.result()
+        assert actual is completed[0]
+        assert (actual.finish_reason, actual.generated_tokens) == ("stop", kept)
+        assert actual.generated_log_probs == [-1.0] * len(kept)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("keep_stop", [False, True], ids=["strip", "keep"])
+@pytest.mark.parametrize(
+    "ending", ["eos", "stop-token-id", "token-limit-after-checkpoint", "mtp-token-limit", "mtp-eos"]
+)
+def test_stop_word_ending_in_replacement_character_matches_when_request_ends(ending, keep_stop):
+    """A stop word that ends in U+FFFD matches however the request ends after it.
+
+    The output is "a" and U+FFFD, in byte tokens, then:
+    - eos: an EOS (skipped in decoding), with which the controller finishes the request;
+    - stop-token-id: an explicit stop token id (skipped), which ends the request a step later;
+    - token-limit-after-checkpoint: the token limit, in a segment after an eviction checkpoint;
+    - mtp-token-limit: the token limit, inside one speculative (MTP) step;
+    - mtp-eos: an EOS inside one speculative step, which ends the request a step later.
+    """
+    output = list(_A_REPLACEMENT_CHARACTER)
+    if ending in ("eos", "stop-token-id", "mtp-eos"):
+        output.append(_SKIPPED_TOKEN)
+
+    async def run():
+        engine = _stop_word_postprocess_engine(_detokenize_bytes)
+        future = _add_replacement_stop_request(
+            engine,
+            keep_stop,
+            len(output) if "token-limit" in ending else 8,
+            termination_id=-1 if ending == "stop-token-id" else _SKIPPED_TOKEN,
+            stop_ids=[_SKIPPED_TOKEN] if ending == "stop-token-id" else None,
+            log_probs=ending != "token-limit-after-checkpoint",
+        )
+        if ending.startswith("mtp"):
+            # One step accepts the output, and samples a token after it that never ends up in it.
+            engine.num_speculative_tokens = len(output)
+            steps = [(output + [9], ending == "mtp-token-limit")]
+        else:
+            steps = [([token], False) for token in output]
+            steps[-1] = (steps[-1][0], ending != "stop-token-id")
+        for count, (tokens, finished) in enumerate(steps):
+            if ending == "token-limit-after-checkpoint" and count == 2:
+                # Eviction checkpoints the request; its new segment has the remaining budget.
+                engine.requests[0].record.checkpoint()
+            active, completed = _post_process_step(engine, tokens, finished)
+        if active:
+            assert engine._get_and_clear_stop_word_finished_ids(active) == {0}
+            engine.num_speculative_tokens = 0
+            active, completed = _post_process_step(engine, [9], finished=True, log_prob=-2.0)
+        assert not active
+        kept = output if keep_stop else output[:1]
+        actual = future.result()
+        assert actual is completed[0]
+        assert (actual.finish_reason, actual.generated_tokens) == ("stop", kept)
+        if ending != "token-limit-after-checkpoint":
+            assert actual.generated_log_probs == [-1.0] * len(kept)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("keep_stop", [False, True], ids=["strip", "keep"])
+@pytest.mark.parametrize(
+    "token", [_REPLACEMENT_CHARACTER_TOKEN, 0xEF], ids=["replacement-character", "cut-character"]
+)
+def test_handoff_stop_word_ending_in_replacement_character_matches_at_token_limit(token, keep_stop):
+    """A stop word matches the prefilled token that ends a handed-off request at its limit.
+
+    A KV-handoff decode engine accepts the token the prefill engine sampled, and completes the
+    request without a decode step when that token reaches its one-token limit. The token holds
+    U+FFFD, or is the first byte of a character cut there, which a response reads as U+FFFD
+    too.
+    """
+
+    async def run():
+        engine = _stop_word_postprocess_engine(_detokenize_bytes)
+        future = _add_replacement_stop_request(engine, keep_stop, 1)
+        assert _detokenize_bytes([token]) == "\ufffd"
+        assert engine._accept_prefilled_token(engine.get_request(0), token)
+        engine._complete_without_forward(0)
+        actual = future.result()
+        kept = [token] if keep_stop else []
+        assert (actual.finish_reason, actual.generated_tokens) == ("stop", kept)
 
     asyncio.run(run())

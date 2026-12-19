@@ -63,7 +63,13 @@ class TestRequestLifecycleStopSequences(RequestLifecyclePairwiseBase):
         prompt = torch.zeros(255, device="cuda", dtype=torch.int64)
         prompt[-1] = 10
         request = _make_manual_request(
-            context, request_id, prompt, 8, full_logprobs=True, stop_words=["12 13"], keep_stop=True
+            context,
+            request_id,
+            prompt,
+            8,
+            full_logprobs=True,
+            stop_words=["<12><13>"],
+            keep_stop=True,
         )
         filler = _allocate_leaving(allocator, 1) if treatment else None
         future = engine._add_request(request)
@@ -138,7 +144,7 @@ class TestRequestLifecycleStopSequences(RequestLifecyclePairwiseBase):
             prompt,
             300,
             full_logprobs=False,
-            stop_words=["267 268"],
+            stop_words=["<267><268>"],
             keep_stop=False,
         )
         first_filler = _allocate_leaving(allocator, 1) if treatment else None
