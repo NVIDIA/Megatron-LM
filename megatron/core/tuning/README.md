@@ -85,11 +85,15 @@ The static fallback is reproducible for identical candidates and inputs. Its
 cost estimate is not a throughput model and cannot predict every compile-time
 resource failure. Invalid selections raise; they never retry with timing.
 
-By default the adapter covers `mamba_ssm`, `transformer_engine`, and
-`megatron.core`, including submodules, so every in-tree Triton autotuner (SSM
+By default the adapter covers `mamba_ssm`, `transformer_engine`, `megatron.core`,
+`cudnn`, and `fla`, including submodules, so every in-tree Triton autotuner (SSM
 ops and fusions such as the MLA RoPE and mHC kernels) is covered, including those
 imported before model configuration. Override `modules` to include another
-package; this replaces the default list.
+package. This replaces the default list.
+
+FLA kernels, including KDA forward and backward, use the same pinned
+selection policy. Cached configurations populated by FLA's
+`CachedAutotuner` do not override the pinned selection.
 
 Some covered kernels produce the same values whatever configuration they run.
 `config_invariant` lists them by qualified name (`module.function`); they keep
