@@ -2,41 +2,30 @@
 from __future__ import annotations
 
 import logging
-import os
 import time
 from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
 
+from megatron.core.nixl_transfers import (
+    NixlTransfers,
+    validate_ucx_tls_for_cuda,
+    validate_ucx_version_for_progress_thread,
+)
+
 from .base import CopyService, RecvOp, SendOp, match_local_ops_by_task_id
 
 logger = logging.getLogger(__name__)
 
-# Transports that let UCX read/write CUDA memory. Without one of these UCX sees
-# a GPU pointer as host memory and segfaults mid-transfer.
-_CUDA_UCX_TRANSPORTS = ("cuda_copy", "cuda_ipc")
+# Upper bound on one refit's WRITEs, from the first submission until every WRITE has
+# settled. Generous for large weight volumes over RDMA; it only has to turn a wedged
+# transfer into an error instead of a hang.
+_WRITE_TIMEOUT_S = 600.0
 
 # (addr, len_bytes, device_id) for a registered region. Exchanged between ranks
 # so a sender can WRITE straight into a receiver's destination buffer.
 _MemDesc = Tuple[int, int, int]
-
-
-def _ensure_cuda_ucx_transports() -> None:
-    """Add cuda transports to UCX_TLS if it's pinned to a host-only allowlist.
-
-    UCX reads UCX_TLS once at agent init. Deployments often set it to e.g. "tcp",
-    which can't touch GPU memory. Only augment a plain inclusion list; leave an
-    unset value (defaults to "all") or an exclusion list ("^...") alone.
-    """
-    tls = os.environ.get("UCX_TLS")
-    if not tls:
-        return
-    tokens = [t.strip() for t in tls.split(",") if t.strip()]
-    if not tokens or tokens[0].startswith("^") or any("cuda" in t for t in tokens):
-        return
-    os.environ["UCX_TLS"] = tls + "," + ",".join(_CUDA_UCX_TRANSPORTS)
-    logger.warning("UCX_TLS=%r has no cuda transport; using %r", tls, os.environ["UCX_TLS"])
 
 
 class NixlCopyService(CopyService):
@@ -62,11 +51,23 @@ class NixlCopyService(CopyService):
     supports_multiple_runs_per_plan = False
     supports_multiple_destination_pools = False
 
-    def __init__(self, group=None, agent_name: Optional[str] = None):
+    def __init__(
+        self,
+        group=None,
+        agent_name: Optional[str] = None,
+        write_timeout_s: float = _WRITE_TIMEOUT_S,
+    ):
         super().__init__(group=group)
+        self.write_timeout_s = write_timeout_s
         # Object collectives (the one-time handshake) run on this group to support
         # cross-world PGs.
         self.group = group
+
+        # Refit moves model weights, which live in CUDA memory whenever CUDA is available.
+        # UCX_TLS is process-wide and read once, so a host-only pin is an error rather
+        # than something to rewrite behind the other NIXL users' backs.
+        if torch.cuda.is_available():
+            validate_ucx_tls_for_cuda("NIXL refit")
 
         try:
             from nixl._api import nixl_agent, nixl_agent_config
@@ -76,14 +77,14 @@ class NixlCopyService(CopyService):
                 "another refit backend (nccl/gloo/nvshmem)."
             ) from e
 
-        _ensure_cuda_ucx_transports()
-
         # Name by group rank, which is unique across the (possibly cross-world)
         # group. dist.get_rank() would collide: separate worlds each have a rank 0.
         self.agent_name = agent_name or f"refit-nixl-rank-{self.rank}"
         # This backend is intentionally UCX-only: refit moves CPU/CUDA tensors
         # directly between ranks and does not use NIXL's storage-oriented plugins.
         self.agent = nixl_agent(self.agent_name, nixl_agent_config(backends=["UCX"]))
+        # nixl_agent_config enables NIXL's progress thread by default.
+        validate_ucx_version_for_progress_thread("NIXL refit")
 
         self.send_ops: List[SendOp] = []
         self.recv_ops: List[RecvOp] = []
@@ -233,31 +234,37 @@ class NixlCopyService(CopyService):
             torch.cuda.current_stream().synchronize()
 
         data = self._notif("D", seq)
-        handles = []
-        for dst_rank, (local_tensors, remote_descs) in self._plan_writes(remote_sends).items():
-            # local and remote are the same memory class (GPU->GPU for refit); the
-            # remote tuples carry no type, so take it from the send tensor.
-            mem_type = "cuda" if local_tensors[0].is_cuda else "cpu"
-            local_xfer = self.agent.get_xfer_descs(local_tensors)
-            remote_xfer = self.agent.get_xfer_descs(remote_descs, mem_type=mem_type)
-            handle = self.agent.initialize_xfer(
-                "WRITE", local_xfer, remote_xfer, self._remote_agent_names[dst_rank], notif_msg=data
-            )
-            if self.agent.transfer(handle) == "ERR":
-                raise RuntimeError(f"NixlCopyService: WRITE to dst {dst_rank} failed to start")
-            handles.append((dst_rank, handle))
-
-        # NIXL's asynchronous Python API exposes transfer completion through
-        # check_xfer_state(); the official examples poll it until DONE. Transfers
-        # progress in the backend, so yield the Python thread between checks.
-        for dst_rank, handle in handles:
-            state = self.agent.check_xfer_state(handle)
-            while state not in ("DONE", "ERR"):
-                time.sleep(0)
-                state = self.agent.check_xfer_state(handle)
-            if state == "ERR":
-                raise RuntimeError(f"NixlCopyService: WRITE to dst {dst_rank} errored")
-            self.agent.release_xfer_handle(handle)
+        writes = NixlTransfers(
+            agent=self.agent,
+            xfers=[],
+            contexts=[],
+            submitted_at=time.perf_counter(),
+            timeout_s=self.write_timeout_s,
+        )
+        try:
+            for dst_rank, (local_tensors, remote_descs) in self._plan_writes(remote_sends).items():
+                # local and remote are the same memory class (GPU->GPU for refit); the
+                # remote tuples carry no type, so take it from the send tensor.
+                mem_type = "cuda" if local_tensors[0].is_cuda else "cpu"
+                local_xfer = self.agent.get_xfer_descs(local_tensors)
+                remote_xfer = self.agent.get_xfer_descs(remote_descs, mem_type=mem_type)
+                handle = self.agent.initialize_xfer(
+                    "WRITE",
+                    local_xfer,
+                    remote_xfer,
+                    self._remote_agent_names[dst_rank],
+                    notif_msg=data,
+                )
+                writes.submit(handle, f"NixlCopyService WRITE to dst {dst_rank}")
+        except Exception:
+            # Settle and release the WRITEs already posted before surfacing the error.
+            try:
+                writes.wait(poll_interval_s=0)
+            except Exception:  # noqa: BLE001 - the submission error is the one to raise
+                logger.exception("NixlCopyService: settling posted WRITEs failed")
+            raise
+        # Transfers progress in the backend; yield the Python thread between checks.
+        writes.wait(poll_interval_s=0)
         self._await_notifs("D", len({op.src_rank for op in remote_recvs}), seq)
 
         torch.cuda.current_stream().wait_stream(self._copy_stream)
