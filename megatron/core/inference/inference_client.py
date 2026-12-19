@@ -601,9 +601,12 @@ class InferenceClient:
                 header = Headers(data[0])
                 if header == Headers.ENGINE_REPLY:
                     request_id = data[1]
-                    self._mark_source_safe(request_id)
+                    source_safe = bool(data[2]) if len(data) > 2 else True
+                    if source_safe:
+                        self._mark_source_safe(request_id)
                     if request_id in self.aborted_request_ids:
-                        self.aborted_request_ids.discard(request_id)
+                        if source_safe:
+                            self.aborted_request_ids.discard(request_id)
                         continue
                     reply = msgpack.unpackb(frames[1], raw=False)
                     submitted = self.request_submission_times.pop(request_id, None)
