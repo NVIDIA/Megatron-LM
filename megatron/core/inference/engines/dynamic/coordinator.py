@@ -876,6 +876,7 @@ class CoordinatorMixin:
                             "media_tokens_preexpanded": bool(
                                 media_meta.get("media_tokens_preexpanded", False)
                             ),
+                            "media_spans": media_meta.get("media_spans"),
                         }
                     elif multi_modal_data is None:
                         # Skip the config-attribute lookup for text-only
