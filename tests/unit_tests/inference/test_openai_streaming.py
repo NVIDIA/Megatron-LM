@@ -10,8 +10,12 @@ from transformers import PreTrainedTokenizerFast
 
 from megatron.core.inference.async_stream import AsyncStream
 from megatron.core.inference.text_generation_server.dynamic_text_gen_server.endpoints.chat_completions import (
+    _chat_logprobs_content,
     _sanitize_chat_template_kwargs,
     _sanitize_messages_for_template,
+)
+from megatron.core.inference.text_generation_server.dynamic_text_gen_server.endpoints.completions import (
+    _completions_logprobs,
 )
 from megatron.core.inference.text_generation_server.dynamic_text_gen_server.incremental_detokenizer import (
     HuggingFaceFastIncrementalDetokenizer,
@@ -24,6 +28,9 @@ from megatron.core.inference.text_generation_server.dynamic_text_gen_server.open
     json_safe_logprobs,
     json_safe_top_n_logprobs,
     openai_stream,
+)
+from megatron.core.tokenizers.text.parsers.deepseek_r1_reasoning_parser import (
+    DeepSeekR1ReasoningParser,
 )
 from megatron.core.tokenizers.text.parsers.qwen3_coder_tool_parser import Qwen3CoderToolParser
 
@@ -336,6 +343,119 @@ async def test_openai_stream_preserves_chat_top_logprobs_with_parser():
     ]
     assert finished["choices"][0]["finish_reason"] == "stop"
     assert records[-1] == "data: [DONE]\n\n"
+
+
+def _chunked_stream(prompt_token_ids, token_ids, interval):
+    """An engine stream sending `token_ids` `interval` at a time, and its final reply."""
+    log_probs = [-1.0 - i for i in range(len(token_ids))]
+    prompt_log_probs = [-0.5] * max(len(prompt_token_ids) - 1, 0)
+    stream = AsyncStream(request_id=1, cancel=lambda: None)
+    for start in range(0, len(token_ids), interval):
+        partial = {
+            "request_id": 1,
+            "new_tokens": token_ids[start : start + interval],
+            "new_log_probs": log_probs[start : start + interval],
+            "prompt_log_probs": prompt_log_probs,
+        }
+        stream.put({"partial": partial})
+    result = {
+        "prompt_tokens": prompt_token_ids,
+        "generated_tokens": token_ids,
+        "generated_log_probs": log_probs,
+        "prompt_log_probs": prompt_log_probs,
+        "sampling_params": {"num_tokens_to_generate": len(token_ids)},
+    }
+    stream.put({"final": result})
+    stream.finish()
+    return stream, result
+
+
+def _streamed_logprobs(records):
+    """The `logprobs` blocks the stream's chunks carry, in order."""
+    choices = [json.loads(record.removeprefix("data: "))["choices"][0] for record in records[:-1]]
+    return [choice["logprobs"] for choice in choices if choice["logprobs"] is not None]
+
+
+# The detokenizer holds back the first byte token of "é" until the second completes it, and an
+# echoed prompt's token strings need not be as long as its text.
+@pytest.mark.parametrize("echo", [False, True], ids=("generated", "echo"))
+@pytest.mark.parametrize("interval", [1, 2])
+@pytest.mark.asyncio
+async def test_streamed_text_offsets_match_non_streamed(interval, echo):
+    tokenizer = _make_byte_level_fast_tokenizer()
+    huggingface_tokenizer = tokenizer._tokenizer.tokenizer
+    tokenizer.detokenize = huggingface_tokenizer.decode
+    prompt_token_ids = huggingface_tokenizer.encode("café", add_special_tokens=False)
+    token_ids = huggingface_tokenizer.encode(" é ok", add_special_tokens=False)
+    stream, result = _chunked_stream(prompt_token_ids, token_ids, interval)
+
+    records = [
+        record
+        async for record in openai_stream(
+            [stream],
+            tokenizer,
+            [HuggingFaceFastIncrementalDetokenizer(tokenizer, prompt_token_ids)],
+            chat=False,
+            return_log_probs=True,
+            echo_prompts=["café"] if echo else None,
+            prompt_token_ids=[prompt_token_ids] if echo else None,
+        )
+    ]
+
+    non_streamed = _completions_logprobs(result, tokenizer, echo)
+    keys = ("tokens", "token_logprobs", "text_offset")
+    blocks = _streamed_logprobs(records)
+    streamed = {key: [value for block in blocks for value in block[key]] for key in keys}
+    assert streamed == {key: non_streamed[key] for key in keys}
+
+
+_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "f",
+            "parameters": {"type": "object", "properties": {"a": {"type": "string"}}},
+        },
+    }
+]
+
+
+# The parser holds back reasoning markers (no delta) and a tool call's text (tool_calls deltas).
+@pytest.mark.parametrize(
+    "text,parse,markers",
+    [
+        ("<think>x</think>y", DeepSeekR1ReasoningParser.parse, ()),
+        (
+            "ok<tool_call><function=f><parameter=a>\n1\n</parameter></function></tool_call>",
+            lambda text, finished=False: Qwen3CoderToolParser.parse(
+                text, tools=_TOOLS, finished=finished
+            ),
+            Qwen3CoderToolParser.streaming_markers,
+        ),
+    ],
+    ids=("reasoning", "tool-call"),
+)
+@pytest.mark.asyncio
+async def test_streamed_chat_logprobs_cover_parser_held_tokens(text, parse, markers):
+    tokenizer, huggingface_tokenizer = _with_chat_markers()
+    tokenizer.detokenize = huggingface_tokenizer.decode
+    token_ids = huggingface_tokenizer.encode(text, add_special_tokens=False)
+    stream, result = _chunked_stream([], token_ids, interval=1)
+
+    records = [
+        record
+        async for record in openai_stream(
+            [stream],
+            tokenizer,
+            [HuggingFaceFastIncrementalDetokenizer(tokenizer, [])],
+            chat=True,
+            return_log_probs=True,
+            chat_parsers=[StreamingChatParser(parse, marker_prefixes=markers)],
+        )
+    ]
+
+    streamed = [entry for block in _streamed_logprobs(records) for entry in block["content"]]
+    assert streamed == _chat_logprobs_content(result, tokenizer)
 
 
 def test_streaming_chat_parser_emits_structured_stable_tool_call_deltas():
