@@ -391,7 +391,7 @@ class MaskedWordPieceDataset(MegatronDataset):
                     continue
 
                 p = nprobs[:n_ngrams] / nprobs[:n_ngrams].sum(keepdims=True)
-                n = numpy.random.choice(ngram_nvals[:n_ngrams], p=p)
+                n = numpy_random_state.choice(ngram_nvals[:n_ngrams], p=p)
 
                 while True:
                     ngram_indices = sum(candidate_ngrams[candidate_idx][n - 1], [])
