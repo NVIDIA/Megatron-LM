@@ -617,13 +617,15 @@ class TopKRouter(Router):
         return False
 
     def _dense_route_indices_dtype(self) -> Optional[torch.dtype]:
-        """Return the route-index dtype for Flex backends that consume dense top-k indices."""
+        """Return the top-k index dtype for TE megakernel, MoonEP, or a supported Flex backend."""
         config = self.config
-        # Megakernels adapt the boolean routing map independently of native dispatchers.
-        if config.moe_megakernel_backend is not None:
+        # TE consumes compact top-k pairs directly. Other megakernels still
+        # adapt the authoritative boolean routing map themselves.
+        te_megakernel = config.moe_megakernel_backend == "te"
+        if config.moe_megakernel_backend is not None and not te_megakernel:
             return None
         fused_dense_routing = (
-            config.moe_token_dispatcher_type == "flex"
+            (config.moe_token_dispatcher_type == "flex" or te_megakernel)
             and config.moe_expert_capacity_factor is None
             and config.moe_router_fusion
             and fused_topk_with_score_function_supports_topk_indices
@@ -635,7 +637,9 @@ class TopKRouter(Router):
         if config.moe_virtual_expert_load_balance:
             # The MoonEP planner consumes int64 IDs for every routing mode.
             return torch.int64
-        elif fused_dense_routing and backend in COMPACT_ROUTE_PROBS_FLEX_BACKENDS:
+        elif fused_dense_routing and (
+            te_megakernel or backend in COMPACT_ROUTE_PROBS_FLEX_BACKENDS
+        ):
             return torch.int64
         elif (
             fused_dense_routing
@@ -648,15 +652,21 @@ class TopKRouter(Router):
         else:
             return None
 
+    @property
+    def returns_compact_routes(self) -> bool:
+        """Whether this router returns aligned top-k probabilities and expert IDs."""
+        return self._compact_route_probs(self._dense_route_indices_dtype() is not None)
+
     def _compact_route_probs(self, dense_output: bool) -> bool:
         """Whether dense top-k indices come with compact [num_tokens, topk] probs.
 
-        MoonEP and the 'deepep' / 'ncclep' flex backends (COMPACT_ROUTE_PROBS_FLEX_BACKENDS)
+        The TE megakernel, MoonEP, and the 'deepep' / 'ncclep' Flex backends
         take per-route probs aligned with the dense indices; HybridEP keeps the full-width
         [num_tokens, num_experts] probs. The layout follows from the config alone.
         """
         return dense_output and (
-            self.config.moe_virtual_expert_load_balance
+            self.config.moe_megakernel_backend == "te"
+            or self.config.moe_virtual_expert_load_balance
             or self.config.moe_flex_dispatcher_backend in COMPACT_ROUTE_PROBS_FLEX_BACKENDS
         )
 
@@ -1302,11 +1312,11 @@ class TopKRouter(Router):
 
         Returns:
             probs (torch.Tensor): Routing probabilities shaped [num_tokens, topk], aligned with
-                the dense top-k indices, for MoonEP and the 'deepep' / 'ncclep' flex backends
+                top-k indices for the TE megakernel, MoonEP, and 'deepep' / 'ncclep' Flex
                 (see _compact_route_probs), or [num_tokens, num_experts] otherwise.
             routing_map (torch.Tensor): The mapping of token to experts assignment,
                 with shape [num_tokens, num_experts], or dense top-k indices with shape
-                [num_tokens, topk] for supported Flex backends.
+                [num_tokens, topk] for the TE megakernel, MoonEP and supported Flex backends.
         """
         seq_length, bsz = logits.shape[:2]
         observe_router_diagnostics = is_observing_tensor("router_diagnostics")
@@ -1772,6 +1782,11 @@ class InferenceTopKRouter(TopKRouter):
         # Squeezing that singleton route dimension breaks inference dispatchers
         # and fused-MoE kernels, all of which index the top-k axis explicitly.
         return probs, top_indices
+
+    @property
+    def returns_compact_routes(self) -> bool:
+        """The inference fast path always emits compact routes."""
+        return InferenceMode.is_active() or super().returns_compact_routes
 
     def forward(
         self,

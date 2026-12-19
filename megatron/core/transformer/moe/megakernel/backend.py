@@ -9,9 +9,46 @@ from typing import Optional
 import torch
 from torch import nn
 
+from megatron.core.activation_policy.recompute.checkpointing import precision_aware_checkpoint
+from megatron.core.typed_torch import apply_module
+
 
 class MegakernelBackend(nn.Module, ABC):
     """Backend-neutral interface for replacing an MCore MoE layer."""
+
+    def forward_moe(
+        self, layer, hidden_states, padding_mask, input_ids, packed_seq_params, replay_topk_idx
+    ):
+        """Run the entire MoE, retaining routing metadata for checkpoint replay."""
+
+        def run(hidden_states, padding_mask):
+            return self.forward_with_routing(
+                layer, hidden_states, padding_mask, input_ids, packed_seq_params, replay_topk_idx
+            )
+
+        if layer.moe_layer_recompute and layer.training:
+            output = precision_aware_checkpoint(
+                run, layer.config, layer.tp_group, hidden_states, padding_mask
+            )
+        else:
+            output = run(hidden_states, padding_mask)
+        return output, None
+
+    def forward_with_routing(
+        self, layer, hidden_states, padding_mask, input_ids, packed_seq_params, replay_topk_idx
+    ):
+        """Route once and dispatch through the module so forward hooks still run."""
+        probs, routing_map = layer.route(
+            hidden_states,
+            padding_mask,
+            input_ids,
+            packed_seq_params=packed_seq_params,
+            replay_topk_idx=replay_topk_idx,
+        )
+        return self._forward_routed(layer, hidden_states, probs, routing_map, padding_mask)
+
+    def _forward_routed(self, layer, hidden_states, probs, routing_map, padding_mask):
+        return apply_module(self)(hidden_states, probs, routing_map, padding_mask)
 
     @abstractmethod
     def forward(
