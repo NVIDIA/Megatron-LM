@@ -5071,6 +5071,19 @@ def test_run_coroutine_sync_preserves_runtime_error(in_running_loop):
         assert error.value.__context__ is None
 
 
+@pytest.mark.asyncio
+async def test_run_coroutine_sync_sends_replies_it_staged():
+    async def finish(uid):
+        engine._send_requests_to_coordinator([_reply_request(uid, Status.COMPLETED, [-0.5, -0.25])])
+
+    engine = _reply_engine(_RecordingStager())
+    await finish("chatcmpl-caller-loop")  # Pending on this loop; the helper must leave it.
+    engine._run_coroutine_sync(finish("chatcmpl-helper"))
+    assert [wire["uid"] for wire in _sent_replies(engine)] == ["chatcmpl-helper"]
+    await engine._drain_staging_tasks()
+    assert len(_sent_replies(engine)) == 2
+
+
 # Fixed logits for the sampling tests: ids 0..9 carry 10 - 0.25 i (exact in bf16), all others -30.
 _SAMPLING_LOGITS = [10.0 - 0.25 * i for i in range(10)]
 
