@@ -156,6 +156,9 @@ def _create(
     model_class=SimpleModel,
     *,
     param_layout='padded',
+    optimizer_name='muon',
+    clip_grad=1.0,
+    loss_scale=None,
     use_layer_wise=True,
     overlap_param_gather=False,
     optimizer_overlap_param_gather=None,
@@ -192,6 +195,7 @@ def _create(
             ddp_config,
             use_layer_wise_distributed_optimizer=True,
             layer_wise_param_layout=param_layout,
+            optimizer_name=optimizer_name,
         )[0]
     else:
         model = DistributedDataParallel(transformer_config, ddp_config, model)
@@ -205,12 +209,13 @@ def _create(
     pg_collection = ProcessGroupCollection.use_mpu_process_groups()
     optimizer = get_megatron_optimizer(
         OptimizerConfig(
-            optimizer='muon',
+            optimizer=optimizer_name,
             lr=0.01,
             weight_decay=0.01,
             bf16=True,
             use_distributed_optimizer=False,
-            clip_grad=1.0,
+            clip_grad=clip_grad,
+            loss_scale=loss_scale,
             overlap_param_gather=optimizer_overlap_param_gather,
             embedding_min_norm=embedding_min_norm,
             muon_tp_mode="duplicated",
@@ -240,7 +245,7 @@ def _train_step(model, optimizer, step):
     generator = torch.Generator(device='cuda').manual_seed(100 * step + dp_rank)
     x = torch.randn(8, in_features, generator=generator, device='cuda', dtype=torch.bfloat16)
     model.zero_grad_buffer()
-    model(x).float().pow(2).mean().backward()
+    optimizer.scale_loss(model(x).float().pow(2).mean()).backward()
     model.finish_grad_sync()
     success, grad_norm, _ = optimizer.step()
     assert success
@@ -317,6 +322,80 @@ class TestLayerWiseOptimizer:
         _assert_replicas_equal(model)
 
     @pytest.mark.parametrize('param_layout', PARAM_LAYOUTS)
+    @pytest.mark.parametrize('optimizer_name', ['muon', 'lion', 'soap'])
+    def test_optimizer_specific_matrix_routing(self, param_layout, optimizer_name):
+        """Muon-only exclusions must not change Lion/SOAP ownership or updates."""
+        model, optimizer, _ = _create(
+            MuonExcludedMatrixModel,
+            param_layout=param_layout,
+            optimizer_name=optimizer_name,
+            clip_grad=0.0,
+            grad_reduce_in_fp32=True,
+        )
+        reference, reference_optimizer, _ = _create(
+            MuonExcludedMatrixModel,
+            use_layer_wise=False,
+            optimizer_name=optimizer_name,
+            clip_grad=0.0,
+            grad_reduce_in_fp32=True,
+            copy_from=model,
+        )
+        excluded_weight = model.module.scalar.weight
+        assert excluded_weight.is_managed_by_layer_wise_optimizer == (optimizer_name != 'muon')
+        initial_weight = excluded_weight.detach().clone()
+        for step in range(3):
+            # Exactly representable gradients and disabled clipping give SOAP identical
+            # inputs despite the different reduction order in the distributed path.
+            grad_norms = []
+            for ddp_model, opt in ((model, optimizer), (reference, reference_optimizer)):
+                ddp_model.zero_grad_buffer()
+                generator = torch.Generator(device='cuda').manual_seed(1234 + step)
+                for param in ddp_model.parameters():
+                    grad = torch.randint(
+                        -8, 9, param.shape, generator=generator, device='cuda'
+                    ).float()
+                    param.main_grad.copy_(grad / 8)
+                ddp_model.finish_grad_sync()
+                success, grad_norm, _ = opt.step()
+                assert success
+                grad_norms.append(float(grad_norm))
+            grad_norm, reference_grad_norm = grad_norms
+            assert grad_norm == pytest.approx(reference_grad_norm, rel=1e-4, abs=1e-5)
+            _assert_replicas_equal(model)
+            for (name, param), ref_param in zip(
+                model.module.named_parameters(), reference.module.parameters()
+            ):
+                torch.testing.assert_close(
+                    param,
+                    ref_param,
+                    rtol=8e-3,
+                    atol=1e-4,
+                    msg=lambda msg: f"{name}, step {step}: {msg}",
+                )
+        assert not torch.equal(excluded_weight, initial_weight)
+
+    @pytest.mark.parametrize('param_layout', PARAM_LAYOUTS)
+    def test_all_parameters_use_fallback(self, param_layout):
+        """An empty LayerWise child must still chain and train with its fallback."""
+
+        class OutputOnlyModel(TinyModel):
+            def __init__(self):
+                super().__init__()
+                self.fc1.weight.is_embedding_or_output_parameter = True
+
+        model, optimizer, _ = _create(OutputOnlyModel, param_layout=param_layout, loss_scale=8)
+        assert not _layer_wise(optimizer).chained_optimizers
+        # Summing the outputs for one all-ones input gives unit weight and bias gradients.
+        model.zero_grad_buffer()
+        x = torch.ones(1, model.module.fc1.in_features, device="cuda", dtype=torch.bfloat16)
+        optimizer.scale_loss(model(x).float().sum()).backward()
+        model.finish_grad_sync()
+        assert not optimizer.prepare_grads()
+        for param in optimizer.get_parameters():
+            torch.testing.assert_close(param.grad, torch.ones_like(param.grad), rtol=0, atol=0)
+        _assert_trains_like_reference(model, optimizer, steps=2)
+
+    @pytest.mark.parametrize('param_layout', PARAM_LAYOUTS)
     def test_frozen_stage_builds_an_optimizer(self, param_layout):
         """A pipeline stage whose params are all frozen has no routing tags; building the
         layer-wise optimizer must not mistake it for a model wrapped without a layout."""
@@ -354,6 +433,7 @@ class TestLayerWiseOptimizer:
             [ExpertModel().bfloat16().cuda()],
             TransformerConfig(num_attention_heads=1, num_layers=1),
             DistributedDataParallelConfig(),
+            optimizer_name="muon",
             use_layer_wise_distributed_optimizer=True,
         )[0]
         pg_collection = ProcessGroupCollection.use_mpu_process_groups()

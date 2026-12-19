@@ -878,6 +878,7 @@ class TestMuonOptimizerMultiRank:
             [model],
             TransformerConfig(num_attention_heads=1, num_layers=1),
             DistributedDataParallelConfig(),
+            optimizer_name="muon",
             use_layer_wise_distributed_optimizer=True,
         )[0]
 

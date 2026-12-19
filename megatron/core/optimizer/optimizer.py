@@ -1922,10 +1922,12 @@ class ChainedOptimizer(MegatronOptimizer):
             optimizer.zero_grad(set_to_none)
 
     def get_loss_scale(self):
-        if self.chained_optimizers:
-            return self.chained_optimizers[0].get_loss_scale()
-        else:
-            return torch.tensor([1.0], dtype=torch.float32, device=torch.cuda.current_device())
+        for optimizer in self.chained_optimizers:
+            # An empty LayerWise child owns no gradients. Its fallback supplies the scale.
+            if isinstance(optimizer, ChainedOptimizer) and not optimizer.chained_optimizers:
+                continue
+            return optimizer.get_loss_scale()
+        return torch.tensor([1.0], dtype=torch.float32, device=torch.cuda.current_device())
 
     def _split_state_dict(self, state_dict):
         """Split the state dict into sub-state dicts according to the chunks of each sub-optimizer

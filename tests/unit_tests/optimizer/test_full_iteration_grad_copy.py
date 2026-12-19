@@ -250,7 +250,11 @@ def _ddp_linear(cuda_graph_impl, use_distributed_optimizer=False, layer_wise=Fal
         from megatron.training.training import wrap_model_chunks_with_ddp
 
         return wrap_model_chunks_with_ddp(
-            [model], config, ddp_config, use_layer_wise_distributed_optimizer=True
+            [model],
+            config,
+            ddp_config,
+            optimizer_name="muon",
+            use_layer_wise_distributed_optimizer=True,
         )[0]
     return DistributedDataParallel(config, ddp_config, model)
 
