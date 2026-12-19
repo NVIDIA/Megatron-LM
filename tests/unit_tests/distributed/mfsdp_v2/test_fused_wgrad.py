@@ -230,18 +230,20 @@ def test_fused_wgrad_with_delayed_weight_gradient(distributed_setup, placements)
         fully_shard(layer, mesh=mesh, placements=placements, grad_scale=0.5)
     # backward_dw() runs after autograd's end-of-backward callback, so the caller completes
     # execution and finishes gradient sync. A reduction that ran before backward_dw() would
-    # change the gradient.
-    with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER):
-        layer(x).sum().backward()
-        layer.backward_dw()
-    context.post_backward()
-    context.finish_grad_sync()
+    # change the gradient. The first step records the execution order; the second replays it.
+    for _ in range(2):
+        layer.zero_grad(set_to_none=True)
+        with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER):
+            layer(x).sum().backward()
+            layer.backward_dw()
+        context.post_backward()
+        context.finish_grad_sync()
 
-    # Summing the outputs gives each weight a gradient of rank + 1.
-    # Averaging over ranks and applying grad_scale=0.5 gives (world_size + 1) / 4.
-    grad = layer.weight.grad.full_tensor()
-    expected = (distributed_setup.world_size + 1) / 4
-    torch.testing.assert_close(grad, torch.full_like(grad, expected))
+        # Summing the outputs gives each weight a gradient of rank + 1.
+        # Averaging over ranks and applying grad_scale=0.5 gives (world_size + 1) / 4.
+        grad = layer.weight.grad.full_tensor()
+        expected = (distributed_setup.world_size + 1) / 4
+        torch.testing.assert_close(grad, torch.full_like(grad, expected))
 
 
 def test_tied_embedding_and_fused_output_wgrad(distributed_setup):
