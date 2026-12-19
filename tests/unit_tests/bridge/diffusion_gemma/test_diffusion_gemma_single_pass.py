@@ -242,6 +242,30 @@ def test_clean_targets_do_not_change_the_noisy_canvas(model_parallel):
     torch.testing.assert_close(other.logits, output.logits, rtol=5e-3, atol=5e-3)
 
 
+def test_recipe_ddp_trains_an_image_step_then_a_text_only_step(model_parallel):
+    # A text-only microbatch leaves the trainable vision tower without gradients. With the
+    # recipe's DDP settings (no overlapped reduction, as in Megatron Bridge's recipe), the
+    # gradient sync still finishes after a step whose buckets all saw gradients.
+    from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+
+    module = _build(recompute=False).train()
+    assert any(p.requires_grad for p in module.vision_tower.parameters())
+    model = DistributedDataParallel(
+        module.config, ddp_config=DistributedDataParallelConfig(), module=module
+    )
+    image, text = _image_inputs(), _inputs()
+    for inputs in (image, text):
+        model.zero_grad_buffer()
+        output = model(**inputs)
+        loss = output.logits.float().logsumexp(-1).mean()
+        if output.encoder_loss is not None:
+            loss = loss + output.encoder_loss
+        loss.backward()
+        model.finish_grad_sync()
+    vision_grads = [p.main_grad for p in module.vision_tower.parameters() if p.requires_grad]
+    assert all(not grad.any() for grad in vision_grads)  # the text step's vision gradients
+
+
 def test_full_recompute_leaves_gradients_unchanged(model_parallel):
     grads = []
     reference_state = None
