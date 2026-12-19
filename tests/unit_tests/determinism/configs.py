@@ -60,7 +60,11 @@ _BASE_HYBRID = dict(
 # Overrides that turn a dense GPT preset into a MoE one. Applied automatically
 # by tests when the chosen parallelism dict sets EP > 1.
 _MOE_OVERRIDES = dict(
-    num_moe_experts=4, moe_router_topk=2, moe_grouped_gemm=True, add_bias_linear=False
+    num_moe_experts=4,
+    moe_router_topk=2,
+    moe_grouped_gemm=True,
+    add_bias_linear=False,
+    moe_token_dispatcher_type="alltoall",
 )
 
 
