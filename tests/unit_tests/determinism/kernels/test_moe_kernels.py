@@ -1149,6 +1149,9 @@ class TestMoEModules:
             pytest.param("none", "sigmoid", False, True, False, marks=pytest.mark.single_rank),
             pytest.param("none", "softmax", False, True, False, marks=pytest.mark.single_rank),
             pytest.param(
+                "quantile_balancing", "sigmoid", False, True, False, marks=pytest.mark.single_rank
+            ),
+            pytest.param(
                 "seq_aux_loss", "softmax", False, False, True, marks=pytest.mark.single_rank
             ),
         ],
@@ -1158,6 +1161,7 @@ class TestMoEModules:
             "sinkhorn",
             "hash+sigmoid",
             "hash+softmax",
+            "hash+quantile_balancing",
             "seq_aux_loss+per_token_loss",
         ],
     )
@@ -1173,7 +1177,7 @@ class TestMoEModules:
             moe_router_score_function=score,
             moe_router_enable_expert_bias=expert_bias,
             moe_router_pre_softmax=balancing == "sinkhorn",
-            moe_aux_loss_coeff=0.0 if balancing in ("sinkhorn", "none") else 0.01,
+            moe_aux_loss_coeff=0.0 if hash_routing or balancing == "sinkhorn" else 0.01,
             moe_num_hash_layers=int(hash_routing),
             hash_moe_vocab_size=128 if hash_routing else None,
             calculate_per_token_loss=per_token_loss,
@@ -1197,6 +1201,8 @@ class TestMoEModules:
         grad_output = None
         if hash_routing:
             assert router.is_hash_layer
+            if balancing == "quantile_balancing":
+                assert router.qb_beta is None and router.qb_histogram is None
             # Repeated token IDs exercise the fixed table with many tokens per expert.
             input_ids = torch.arange(8192, device="cuda").view(4, 2048) % config.hash_moe_vocab_size
             inputs = {"input": hidden, "input_ids": input_ids}
