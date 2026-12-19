@@ -16,7 +16,6 @@ from collections.abc import Iterable
 from datetime import datetime
 from enum import Enum
 from functools import lru_cache
-from itertools import accumulate
 from types import TracebackType
 from typing import List, Optional, Tuple, Type, Union
 
@@ -823,11 +822,12 @@ class IndexedDataset(torch.utils.data.Dataset):
             sequence_modes = (
                 self.index.sequence_modes[idx] if self.multimodal else None  # type: ignore[index]
             )
-            sequence_offsets = list(accumulate(sequence_lengths))
+            # Individual lengths fit in int32, but the cumulative token count may not.
+            sequence_offsets = numpy.cumsum(sequence_lengths, dtype=numpy.int64)
             sequences = numpy.split(
                 self.bin_reader.read(
                     dtype=self.index.dtype,
-                    count=sum(sequence_lengths),
+                    count=int(sequence_offsets[-1]) if sequence_offsets.size else 0,
                     offset=self.index.sequence_pointers[start],
                 ),
                 sequence_offsets[:-1],
