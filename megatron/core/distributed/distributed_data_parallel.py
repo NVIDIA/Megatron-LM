@@ -629,6 +629,10 @@ class DistributedDataParallel(_BaseDataParallel):
     def enable_forward_pre_hook(self):
         """
         Enable forward pre-hooks needed for param all-gather overlap with forward compute.
+
+        Hooks go only on modules that own bucketed params when this is called. Code that runs a
+        module with params it does not own (e.g., through ``torch.func.functional_call``) must
+        call ``megatron.core.utils.ensure_params_ready`` on those params first.
         """
         assert self.use_forward_hook
         assert len(self.remove_forward_pre_hook_handles) == 0

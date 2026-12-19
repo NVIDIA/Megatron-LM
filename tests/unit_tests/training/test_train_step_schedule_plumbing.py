@@ -240,7 +240,7 @@ def test_train_step_stages_mxfp8_params_when_only_a_later_chunk_has_hooks():
     """A chunk without bucketed params has no forward pre-hooks even while they are on."""
 
     class _DistributedOptimizer:
-        def __init__(self):
+        def __init__(self) -> None:
             self.ddp_config = SimpleNamespace(
                 reuse_grad_buf_for_mxfp8_param_ag=True, overlap_param_gather=True
             )

@@ -176,10 +176,14 @@ class TestDistributedDataParallel:
             if hasattr(p1, 'main_grad') and hasattr(p2, 'main_grad'):
                 testing.assert_close(p1.main_grad, p2.main_grad, rtol=0, atol=0)
 
-    def test_forward_pre_hooks_only_on_modules_with_bucketed_params(self, monkeypatch):
+    @pytest.mark.parametrize("bucket_size", [None, 1])
+    def test_forward_pre_hooks_only_on_modules_with_bucketed_params(self, monkeypatch, bucket_size):
         """Only modules with bucketed params get a hook, which finishes each bucket group once."""
         ddp_config = DistributedDataParallelConfig(
-            use_distributed_optimizer=True, overlap_grad_reduce=True, overlap_param_gather=True
+            use_distributed_optimizer=True,
+            overlap_grad_reduce=True,
+            overlap_param_gather=True,
+            bucket_size=bucket_size,
         )
         model = TestModel(input_dim=13, output_dim=17).cuda()
         ddp_model = DistributedDataParallel(
@@ -191,9 +195,13 @@ class TestDistributedDataParallel:
 
         waited = []
         monkeypatch.setattr(ddp_model, "_finish_param_sync_for_bucket_group", waited.append)
-        ddp_model(torch.zeros(2, 13, device='cuda'))
+        ddp_model(torch.zeros(2, 13, device="cuda"))
         ddp_model._make_forward_pre_hook()(model.activation)
-        assert waited == [ddp_model.bucket_groups[0]] * 2
+        if bucket_size is None:
+            assert waited == [ddp_model.bucket_groups[0]] * 2
+        else:
+            assert len(ddp_model.bucket_groups) == 4
+            assert waited == [ddp_model.param_to_bucket_group[p] for p in model.parameters()]
 
         ddp_model.disable_forward_pre_hook(param_sync=False)
         assert not ddp_model.remove_forward_pre_hook_handles
