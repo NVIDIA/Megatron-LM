@@ -45,6 +45,61 @@ def test_auto_config_uses_tracker_not_newer_unpublished_directory(tmp_path_dist_
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.parametrize(
+    "case, leaf",
+    [
+        ("text_tracker", "iter_0000010"),
+        ("train_state", "iter_0000020"),
+        ("train_state_only", "iter_0000020"),
+        ("step_zero", "iter_0000000"),
+        ("iteration_dir", "iter_0000005"),
+        ("release_dir", "release"),
+        ("named_dir", "export"),
+    ],
+)
+def test_conversion_resolves_checkpoints_as_training_does(tmp_path, monkeypatch, case, leaf):
+    """Conversion reads a torch_dist directory under any name as given, and resolves a root
+    through the training resolver (train-state tracker first, explicit steps). It reads the
+    trackers without collectives because it may run on one rank."""
+    from megatron.training.state import TrainState
+    from megatron.training.utils.checkpoint_utils import get_checkpoint_train_state_filename
+
+    root = tmp_path / "ckpt"
+    selected = root / leaf
+    selected.mkdir(parents=True)
+    (selected / "metadata.json").write_text('{"sharded_backend": "torch_dist"}')
+    if case != "train_state_only":
+        (root / "latest_checkpointed_iteration.txt").write_text("10")
+    if case.startswith("train_state"):
+        torch.save(
+            TrainState(iteration=20).state_dict(),
+            get_checkpoint_train_state_filename(str(root), prefix="latest"),
+        )
+
+    def no_collective(*args, **kwargs):
+        raise AssertionError("conversion must not enter a collective")
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "all_reduce", no_collective)
+    monkeypatch.setattr(torch.distributed, "broadcast_object_list", no_collective)
+    path = selected if case.endswith("_dir") else root
+    ckpt_step = 0 if case == "step_zero" else None
+    assert resolve_checkpoint_path(path, ckpt_step=ckpt_step) == selected
+
+
+def test_conversion_rejects_a_step_for_a_directory_without_an_iteration_name(tmp_path):
+    directory = tmp_path / "export"
+    directory.mkdir()
+    (directory / "metadata.json").write_text('{"sharded_backend": "torch_dist"}')
+    with pytest.raises(ValueError, match="iteration is unknown"):
+        resolve_checkpoint_path(directory, ckpt_step=5)
+
+
+def test_conversion_reports_a_missing_checkpoint(tmp_path):
+    with pytest.raises(ValueError, match="Not a torch_dist checkpoint directory"):
+        resolve_checkpoint_path(tmp_path)
+
+
 class SmallModel(torch.nn.Module):
     """Keep checkpoint testing independent of the model family's expensive kernels."""
 
