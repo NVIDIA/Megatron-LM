@@ -1044,6 +1044,282 @@ class TestCheckpointRecomputeUnderFullGraphCapture:
                 torch.testing.assert_close(got, want)
 
 
+def _fused_mhc_available() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    from megatron.core.fusions.fused_mhc_kernels import is_cutile_available, is_triton_available
+
+    return is_triton_available() or is_cutile_available()
+
+
+@pytest.mark.skipif(
+    not _fused_mhc_available(), reason="fused mHC kernels need CUDA + Triton/cuTile"
+)
+class TestFusedMHCStreamGradSink:
+    """The shared residual-stream dX buffer (MHCStreamGradSink) on real mHC layers.
+
+    Each layer's three X consumers (proj_rms/compute_h, aggregate, h_post_bda)
+    accumulate into one buffer instead of being summed by BroadcastTensorFused.
+    The gradients must match the summed path with and without ``mhc`` recompute,
+    including the block-last layer whose BDA is not checkpointed.
+    """
+
+    NUM_LAYERS = 3
+
+    def setup_method(self, method):
+        Utils.initialize_model_parallel(1, 1)
+        model_parallel_cuda_manual_seed(123)
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    def _modules(self, hidden_size: int, num_streams: int = 4):
+        config = TransformerConfig(
+            num_layers=self.NUM_LAYERS,
+            hidden_size=hidden_size,
+            num_attention_heads=4,
+            use_cpu_initialization=True,
+            enable_hyper_connections=True,
+            num_residual_streams=num_streams,
+            mhc_sinkhorn_iterations=5,
+            mhc_init_gating_factor=0.01,
+            use_fused_mhc=True,
+        )
+        torch.manual_seed(7)
+        return [
+            HyperConnectionModule(config=config, layer_number=i + 1).cuda()
+            for i in range(self.NUM_LAYERS)
+        ]
+
+    @staticmethod
+    def _run_block(modules, x, grad_out, *, use_sink, recompute, dropout=0.0, add_3_calls=None):
+        for module in modules:
+            module.zero_grad(set_to_none=True)
+            module._use_grad_sink = use_sink
+            if add_3_calls is not None:
+
+                def counting_add_3(a, b, c, _calls=add_3_calls):
+                    _calls.append(a.shape)
+                    return a + b + c
+
+                module._fused_add_3_op = counting_add_3
+        x = x.detach().clone().requires_grad_(True)
+        manager = MHCCheckpointManager() if recompute else None
+        hidden = x
+        torch.manual_seed(11)
+        for i, module in enumerate(modules):
+            is_block_last = i == len(modules) - 1
+            aggregated, h_res, h_post, residual = module(
+                hidden, mhc_recompute_manager=manager, return_residual=True
+            )
+            layer_output = torch.tanh(aggregated)
+            hidden = module.fused_h_res_h_post_bda(
+                h_res,
+                residual,
+                h_post,
+                (layer_output, None),
+                dropout_prob=dropout,
+                training=True,
+                fused=False,
+                manager=None if is_block_last else manager,
+            )
+        if manager is not None:
+            manager.discard_all_outputs_and_register_unified_recompute(hidden)
+        (hidden.float() * grad_out).sum().backward()
+        param_grads = [p.grad for m in modules for p in m.parameters() if p.grad is not None]
+        return x.grad, param_grads
+
+    @staticmethod
+    def _assert_grads_close(actual, expected, msg):
+        actual_x, actual_params = actual
+        expected_x, expected_params = expected
+        assert len(actual_params) == len(expected_params)
+        if actual_x.dtype == torch.bfloat16:
+            # The sink rounds each partial dX sum to bf16 (one extra rounding per
+            # accumulation), so dX agrees to about one bf16 ulp. The parameter grads
+            # downstream of that dX are not compared here: some (alpha_res, small bias
+            # entries) are sums that nearly cancel, and both bf16 paths differ from an
+            # fp32 run by more than their own magnitude. The fp32 variant checks them.
+            torch.testing.assert_close(actual_x, expected_x, atol=2e-2, rtol=2e-2, msg=msg)
+            return
+        # fp32 activations: the two paths differ only in summation order. A near-cancelling
+        # scalar such as alpha_res is judged against the largest gradient, not its own value.
+        expected_all = [expected_x] + expected_params
+        floor = 1e-3 * max(want.abs().max() for want in expected_all)
+        for got, want in zip([actual_x] + actual_params, expected_all):
+            scale = torch.maximum(want.abs().max(), floor)
+            assert (got - want).abs().max() <= 1e-2 * scale, msg
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+    @pytest.mark.parametrize("hidden_size", [256, 2048])
+    def test_dx_matches_summed_path_with_and_without_recompute(self, hidden_size, dtype):
+        """hidden 256 -> K=1024 (small-K proj_rms kernel), 2048 -> K=8192 (split kernel)."""
+        num_streams = 4
+        modules = self._modules(hidden_size, num_streams)
+        shape = (64, 2, num_streams * hidden_size)
+        x = torch.randn(*shape, device="cuda", dtype=dtype)
+        grad_out = torch.randn(*shape, device="cuda")
+
+        reference = self._run_block(modules, x, grad_out, use_sink=False, recompute=False)
+        for recompute in (False, True):
+            got = self._run_block(modules, x, grad_out, use_sink=True, recompute=recompute)
+            self._assert_grads_close(got, reference, f"sink, recompute={recompute}")
+        summed_recompute = self._run_block(modules, x, grad_out, use_sink=False, recompute=True)
+        self._assert_grads_close(summed_recompute, reference, "no sink, recompute")
+
+    def test_sink_removes_the_three_way_sum(self):
+        from megatron.core.fusions.fused_mhc_kernels import is_cutile_available
+
+        if not is_cutile_available():
+            pytest.skip("h_aggregate/proj_rms backward accumulate in-kernel only with cuTile")
+        modules = self._modules(256)
+        shape = (64, 2, 4 * 256)
+        x = torch.randn(*shape, device="cuda", dtype=torch.bfloat16)
+        grad_out = torch.randn(*shape, device="cuda")
+
+        calls = []
+        self._run_block(modules, x, grad_out, use_sink=True, recompute=True, add_3_calls=calls)
+        assert calls == []
+        self._run_block(modules, x, grad_out, use_sink=False, recompute=True, add_3_calls=calls)
+        assert len(calls) == self.NUM_LAYERS
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+    def test_dropout_bda_falls_back_to_autograd(self, dtype):
+        """The dropout BDA path cannot accumulate; its dX must still be summed in."""
+        modules = self._modules(256)
+        shape = (64, 2, 4 * 256)
+        x = torch.randn(*shape, device="cuda", dtype=dtype)
+        grad_out = torch.randn(*shape, device="cuda")
+
+        reference = self._run_block(
+            modules, x, grad_out, use_sink=False, recompute=False, dropout=0.1
+        )
+        got = self._run_block(modules, x, grad_out, use_sink=True, recompute=False, dropout=0.1)
+        self._assert_grads_close(got, reference, "dropout BDA with sink")
+
+    def test_residual_without_sink_attribute_returns_grad_through_autograd(self):
+        """A residual that lost the sink handle (detach/clone/graph buffer) stays correct."""
+        module = self._modules(256)[0]
+        module._use_grad_sink = True
+        shape = (64, 2, 4 * 256)
+        x = torch.randn(*shape, device="cuda", dtype=torch.bfloat16)
+        grad_out = torch.randn(*shape, device="cuda")
+
+        def run(clone_residual):
+            leaf = x.detach().clone().requires_grad_(True)
+            aggregated, h_res, h_post, residual = module(leaf, return_residual=True)
+            if clone_residual:
+                residual = residual.clone()
+            out = module.fused_h_res_h_post_bda(
+                h_res, residual, h_post, (torch.tanh(aggregated), None), 0.0, True, False
+            )
+            (out.float() * grad_out).sum().backward()
+            return leaf.grad
+
+        torch.testing.assert_close(run(True), run(False), atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(
+    not _fused_mhc_available(), reason="fused mHC kernels need CUDA + Triton/cuTile"
+)
+class TestFusedMHCStreamGradSinkUnderFullGraphCapture:
+    """Sink write/accumulate decisions are made at capture time and replay unchanged."""
+
+    def setup_method(self, method):
+        Utils.initialize_model_parallel(1, 1)
+        model_parallel_cuda_manual_seed(123, use_cudagraphable_rng=True, force_reset_rng=True)
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    def test_captured_forward_backward_matches_eager(self):
+        hidden_size, num_streams, seq_len, batch = 256, 4, 64, 2
+        config = TransformerConfig(
+            num_layers=2,
+            hidden_size=hidden_size,
+            num_attention_heads=4,
+            use_cpu_initialization=True,
+            enable_hyper_connections=True,
+            num_residual_streams=num_streams,
+            mhc_sinkhorn_iterations=5,
+            mhc_init_gating_factor=0.01,
+            use_fused_mhc=True,
+        )
+        module = HyperConnectionModule(config=config, layer_number=1).cuda()
+        assert module._use_grad_sink
+
+        static_x = torch.randn(
+            seq_len,
+            batch,
+            num_streams * hidden_size,
+            device="cuda",
+            dtype=torch.bfloat16,
+            requires_grad=True,
+        )
+
+        def run_step(x):
+            manager = MHCCheckpointManager()
+            aggregated, h_res, h_post, residual = module(
+                x, mhc_recompute_manager=manager, return_residual=True
+            )
+            # Block-last BDA (not checkpointed) doubles as the recompute hook tensor.
+            out = module.fused_h_res_h_post_bda(
+                h_res, residual, h_post, (torch.tanh(aggregated), None), 0.0, True, False
+            )
+            manager.discard_all_outputs_and_register_unified_recompute(out)
+            loss = out.float().square().mean()
+            loss.backward()
+            return loss
+
+        def zero_grads(x):
+            with torch.no_grad():
+                if x.grad is not None:
+                    x.grad.zero_()
+                for p in module.parameters():
+                    if p.grad is not None:
+                        p.grad.zero_()
+
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            for _ in range(2):
+                zero_grads(static_x)
+                run_step(static_x)
+        torch.cuda.current_stream().wait_stream(side)
+
+        graph = torch.cuda.CUDAGraph()
+        for state in get_all_rng_states().values():
+            if isinstance(state, torch.Generator):
+                graph.register_generator_state(state)
+        zero_grads(static_x)
+        with torch.cuda.graph(graph):
+            static_loss = run_step(static_x)
+
+        for _trial in range(2):
+            fresh = torch.randn_like(static_x)
+
+            zero_grads(static_x)
+            ref_x = fresh.detach().clone().requires_grad_(True)
+            ref_loss = run_step(ref_x).detach().clone()
+            ref_x_grad = ref_x.grad.detach().clone()
+            ref_param_grads = [
+                p.grad.detach().clone() for p in module.parameters() if p.grad is not None
+            ]
+
+            zero_grads(static_x)
+            with torch.no_grad():
+                static_x.copy_(fresh)
+            graph.replay()
+            torch.cuda.synchronize()
+
+            torch.testing.assert_close(static_loss, ref_loss)
+            torch.testing.assert_close(static_x.grad, ref_x_grad)
+            replay_param_grads = [p.grad for p in module.parameters() if p.grad is not None]
+            assert len(replay_param_grads) == len(ref_param_grads)
+            for got, want in zip(replay_param_grads, ref_param_grads):
+                torch.testing.assert_close(got, want)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
 
