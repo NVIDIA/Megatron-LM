@@ -384,8 +384,16 @@ class MoEAllGatherTokenDispatcher(MoETokenDispatcher):
         return hidden_states
 
     def combine_postprocess(self, hidden_states):
-        """Restores the original tensor shape."""
-        return hidden_states.view(self.hidden_shape)
+        """Restores the original tensor shape and releases per-forward routing tensors."""
+        output = hidden_states.view(self.hidden_shape)
+        # token_combine is the last consumer of local_probs (dtype only), and combine_preprocess
+        # is the last consumer of local_map and reversed_local_input_permutation_mapping.
+        # Retaining local_probs here pins the recomputed MoE forward graph until the next
+        # iteration. Cached shapes stay intact for partial CUDA graph replay.
+        self.local_probs = None
+        self.local_map = None
+        self.reversed_local_input_permutation_mapping = None
+        return output
 
 
 class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
