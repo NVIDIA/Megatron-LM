@@ -31,10 +31,7 @@ def test_grouped_rs_releases_inputs_after_wait(monkeypatch, async_op):
     weight = module.weight0
 
     def reduce(packed):
-        outputs, handle, release_bufs = weight._reduce_scatter(
-            list(packed.unbind()), async_op=async_op
-        )
-        assert handle is None
+        outputs, release_bufs = weight._reduce_scatter(list(packed.unbind()), async_op=async_op)
         if async_op:
             # Join rs_stream back to the caller stream (matches wait_for_gtp_grad_reduction /
             # CudaGraphRunner._wait_side_streams; weight.rs_event defaults to external=True).

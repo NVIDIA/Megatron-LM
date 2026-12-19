@@ -100,7 +100,7 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
             for index in range(len(params)):
                 packed[index].fill_(group.rank() + 8 * index + use).add_(offset)
             leader.wgrad_reduce_scatter(list(packed.unbind()), async_op=True)
-            assert leader._wgrad_rs_handle is not None and leader._wgrad_rs_handle.handle is None
+            assert leader._wgrad_rs_handle is not None
             del packed
             # The RS stream is delayed above. Overwrite matching allocator blocks before
             # joining it: a padded send copy must not be recycled for these allocations.
@@ -175,18 +175,21 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
         graph.reset()
 
 
+@pytest.mark.parametrize("fp32_accum", [False, True])
 @pytest.mark.parametrize("grouped", [False, True])
-def test_direct_rs_issue_time_event_overlap(monkeypatch, grouped):
+def test_direct_rs_issue_time_event_overlap(monkeypatch, grouped, fp32_accum):
     """Delaying W_curr's RS on rs_stream must not stall W_prev's rs_event or ring slot."""
     group = torch.distributed.group.WORLD
     if not gtp.HAVE_TE or group.size() < 2:
         pytest.skip("requires TransformerEngine GTP and at least two ranks")
+    if fp32_accum and group.size() <= 2:
+        pytest.skip("FP32-accumulation reduce-scatter requires more than two ranks")
     monkeypatch.setattr(gtp, "_FULL_ITERATION", False)
     monkeypatch.setattr(gtp, "_AG_STREAMS", {})
     monkeypatch.setattr(gtp, "_RS_STREAMS", {})
     monkeypatch.setattr(gtp.GTP_CONFIG, "check_param_states", False)
     monkeypatch.setattr(gtp.GTP_CONFIG, "calculate_per_token_loss", False)
-    monkeypatch.setattr(gtp.GTP_CONFIG, "reduce_scatter_with_fp32_accumulation", False)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "reduce_scatter_with_fp32_accumulation", fp32_accum)
 
     shape = (32 * group.size(), 32)
     names = [f"weight{i}" for i in range(2 if grouped else 1)]

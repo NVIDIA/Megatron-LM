@@ -42,10 +42,9 @@ def test_capture_does_not_borrow_eager_wgrad_storage(monkeypatch):
 def test_full_iteration_fp32_accumulation_scratch_lifetime(monkeypatch):
     """Captured send scratch must outlive its RS-stream reader under allocation pressure.
 
-    The RS stream still reads the compute-stream send buffer after _wait_reduce_scatter
-    releases it; without last-reader tracking the graph pool hands that storage to the next
-    compute-stream allocation. (The all-to-all scratch is allocated on the RS stream itself,
-    so compute-stream pressure cannot alias it.)
+    The RS stream still reads the compute-stream send buffer and writes the all-to-all scratch
+    after _wait_reduce_scatter releases them; without last-reader tracking on rs_stream, the graph
+    pool hands that storage to the next compute-stream allocation.
     """
     Utils.initialize_distributed()
     group = torch.distributed.group.WORLD
@@ -110,6 +109,84 @@ def test_full_iteration_fp32_accumulation_scratch_lifetime(monkeypatch):
                 result[0]["loss"], torch.full_like(weight.main_grad, expected), atol=0, rtol=0
             )
         assert calls == [False, True], "Replay must not repeat Python scratch allocation"
+    finally:
+        torch.cuda.synchronize()
+        wrapper.reset_cuda_graph()
+
+
+@pytest.mark.skipif(not HAVE_GTP, reason="GTP requires TransformerEngine >= 2.19")
+def test_full_iteration_fp32_accumulation_lag1_scratch_reuse(monkeypatch):
+    """Lag-1 FP32-accum drain on the compute stream must recycle captured a2a scratch.
+
+    Allocating a2a scratch on the caller (compute) stream and freeing it on the same stream at
+    lag-1 drain keeps graph-pool memory O(1) across layers instead of growing linearly with depth.
+    """
+    Utils.initialize_distributed()
+    group = torch.distributed.group.WORLD
+    world_size = group.size()
+    if world_size <= 2:
+        pytest.skip("FP32-accumulation reduce-scatter requires more than two ranks")
+    assert not gtp.uses_gtp_symm_pool(group, collective="rs")
+    monkeypatch.setattr(gtp, "_wgrad_buf_pool", {})
+    monkeypatch.setattr(gtp, "_FULL_ITERATION", True)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "async_reduction", True)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "reduce_scatter_with_fp32_accumulation", True)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "calculate_per_token_loss", False)
+    monkeypatch.setattr("megatron.core.full_cuda_graph.get_all_rng_states", lambda: {})
+    num_layers = 6
+    layers = torch.nn.ModuleList(
+        [_make_gtp_linear(128, 32 * world_size, group) for _ in range(num_layers)]
+    )
+    gtp.classify_gtp_chains(layers)
+    weights = [layer.weight for layer in layers]
+    for w in weights:
+        w.main_grad = torch.zeros_like(w)
+    sources = [
+        torch.full(w._unsharded_shape, float(group.rank() + i), dtype=torch.bfloat16, device="cuda")
+        for i, w in enumerate(weights)
+    ]
+    captured_a2a_ptrs = []
+
+    def forward_backward_func(**_):
+        for w in weights:
+            w.main_grad.zero_()
+        capturing = torch.cuda.is_current_stream_capturing()
+        for w, src in zip(weights, sources):
+            w.wgrad_reduce_scatter(src, async_op=True)
+            if capturing:
+                assert len(w._rs_a2a_bufs) == 1
+                captured_a2a_ptrs.append(w._rs_a2a_bufs[0].data_ptr())
+        gtp._collect_inflight_wgrad_reduce_scatters()
+        assert all(w._rs_a2a_bufs is None and w._wgrad_input_bufs is None for w in weights)
+        return [{"grads": [w.main_grad for w in weights]}]
+
+    wrapper = FullCudaGraphWrapper(forward_backward_func, cuda_graph_warmup_steps=1)
+    wrapper.reset_cuda_graph()
+    kwargs = dict(
+        model=[torch.nn.Identity()],
+        data_iterator=None,
+        num_microbatches=1,
+        seq_length=1,
+        forward_only=False,
+    )
+    try:
+        wrapper(**kwargs)
+        wrapper(**kwargs)
+        assert len(captured_a2a_ptrs) == num_layers
+        # Lag-1 keeps at most 2 layers' a2a scratch live simultaneously; same-stream alloc+free
+        # lets the CUDA-graph pool recycle addresses across subsequent layers.
+        assert len(set(captured_a2a_ptrs)) <= 2, (
+            f"Expected captured a2a scratch reuse (<=2 unique ptrs), got "
+            f"{len(set(captured_a2a_ptrs))} across {num_layers} layers"
+        )
+        for step in range(5):
+            for i, src in enumerate(sources):
+                src.fill_(group.rank() + step + i)
+            result = wrapper(**kwargs)
+            torch.cuda.synchronize()
+            for i, grad in enumerate(result[0]["grads"]):
+                expected = step + i + (world_size - 1) / 2
+                torch.testing.assert_close(grad, torch.full_like(grad, expected), atol=0, rtol=0)
     finally:
         torch.cuda.synchronize()
         wrapper.reset_cuda_graph()
