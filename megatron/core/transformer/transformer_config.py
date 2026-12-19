@@ -524,7 +524,7 @@ class TransformerConfig(ModelParallelConfig):
     ``transformer_engine``, whose cuDNN fused kernel replays bit-exactly) and rejects ``fla``."""
 
     linear_conv_kernel_dim: Optional[int] = 4
-    """Conv kernel dimension for the gated delta net."""
+    """Conv kernel dimension for the gated delta net. Dynamic inference supports 2 to 4."""
 
     linear_key_head_dim: Optional[int] = 128
     """Query and key head dimension for the gated delta net."""

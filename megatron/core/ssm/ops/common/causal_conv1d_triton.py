@@ -24,6 +24,12 @@ except ImportError:
     HAVE_TRITON = False
 
 
+# The conv widths causal_conv1d_update_kernel computes: it loads weights, shifts the state and
+# sums taps only for WIDTH 2, 3 and 4. At any other width it would return the bias alone and,
+# above 4 with a state of WIDTH columns, shift only three of the state's columns.
+CAUSAL_CONV1D_UPDATE_WIDTHS = (2, 3, 4)
+
+
 @triton.jit
 def causal_conv1d_update_kernel(
     x_ptr,
@@ -268,6 +274,8 @@ def causal_conv1d_update(
     out = torch.empty_like(x)
     state_len = conv_state.shape[-1]
     width = weight.shape[-1]
+    if width not in CAUSAL_CONV1D_UPDATE_WIDTHS:
+        raise ValueError(f"causal_conv1d_update supports conv widths 2 to 4, got {width}")
 
     if bias is not None:
         bias_stride = bias.stride(0)
