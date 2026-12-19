@@ -236,6 +236,35 @@ def test_train_step_supports_bare_distributed_optimizer_for_mxfp8_staging():
     optimizer._copy_main_params_to_param_buffer.assert_called_once_with()
 
 
+def test_train_step_stages_mxfp8_params_when_only_a_later_chunk_has_hooks():
+    """A chunk without bucketed params has no forward pre-hooks even while they are on."""
+
+    class _DistributedOptimizer:
+        def __init__(self) -> None:
+            self.ddp_config = SimpleNamespace(
+                reuse_grad_buf_for_mxfp8_param_ag=True, overlap_param_gather=True
+            )
+            self._copy_main_params_to_param_buffer = mock.Mock()
+
+        def zero_grad(self):
+            pass
+
+    optimizer = _DistributedOptimizer()
+    model = [
+        SimpleNamespace(
+            force_all_reduce=False,
+            zero_grad_buffer=lambda: None,
+            remove_forward_pre_hook_handles=handles,
+        )
+        for handles in ({}, {object(): object()})
+    ]
+
+    with mock.patch.object(training_mod, "DistributedOptimizer", _DistributedOptimizer):
+        _run(model=model, optimizer=optimizer)
+
+    optimizer._copy_main_params_to_param_buffer.assert_called_once_with()
+
+
 def test_model_process_groups_fall_back_when_attribute_is_missing_or_none():
     fallback = object()
     with mock.patch.object(

@@ -1351,17 +1351,18 @@ def test_gate_autograd_accumulation_and_ddp_hooks(
     waited, ready = [], []
     bucket = SimpleNamespace(register_grad_ready=lambda param, force: ready.append((param, force)))
     ddp = SimpleNamespace(
+        module=module,
         use_forward_hook=True,
         param_to_bucket_group={gate: bucket} if gated else {},
+        remove_forward_pre_hook_handles={},
         _finish_param_sync_for_bucket_group=lambda group: waited.append(group),
         ddp_config=SimpleNamespace(overlap_grad_reduce=True),
         force_all_reduce=False,
     )
-    handles = [
-        module.register_forward_pre_hook(
-            ddp_module.DistributedDataParallel._make_forward_pre_hook(ddp)
-        )
-    ]
+    ddp_cls = ddp_module.DistributedDataParallel
+    ddp._make_forward_pre_hook = lambda: ddp_cls._make_forward_pre_hook(ddp)
+    ddp_cls.enable_forward_pre_hook(ddp)
+    handles = list(ddp.remove_forward_pre_hook_handles.values())
     if gated:
         accumulator = gate.expand_as(gate).grad_fn.next_functions[0][0]
         handles.append(
