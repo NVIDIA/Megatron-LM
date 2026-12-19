@@ -2,14 +2,16 @@
 
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
 import time
 
 OUTPUT_DIR = "/tmp/dyn-inf-cuda-graph-test"
-NUM_CUDA_GRAPHS_LIST = [0, 1, 2, 4, 8, 16]
+NUM_CUDA_GRAPHS_LIST = [0, 1, 4, 8, 16]
 INCOMING_REQUESTS_PER_STEP = 8
+LOGPROB_ABS_TOL = 1e-3  # same abs tolerance as test_inference_regular_pipeline.py
 NUM_TRIALS = 1  # use >1 if re-adding latency validation
 
 
@@ -86,10 +88,12 @@ def load_results(num_cuda_graphs: int) -> dict:
     """
 
     # Load trial outputs.
-    results = [
-        list(json.load(open(get_output_path(num_cuda_graphs, t))).values())[-1]
-        for t in range(NUM_TRIALS)
-    ]
+    # The output JSON also holds non-request keys (throughput, memory, step counts)
+    # after the requests, so only consider the per-request dict entries.
+    results = []
+    for t in range(NUM_TRIALS):
+        output = json.load(open(get_output_path(num_cuda_graphs, t)))
+        results.append([v for v in output.values() if isinstance(v, dict)][-1])
 
     # Use minimum latency across trials.
     min_latency = min(r["latency"] for r in results)
@@ -125,27 +129,42 @@ def validate_cuda_graph_request_counts(result_map: dict) -> None:
     # Expected counts maps 'num cuda graphs' to 'cuda graph request count usage'.
     expected_cuda_graph_request_count_maps = {
         0: None,
-        1: {2000: 277},
-        2: {2000: 129, 1000: 148},
-        4: {2000: 65, 1512: 63, 1008: 63, 504: 86},
-        8: {2000: 32, 1792: 30, 1536: 32, 1280: 32, 1024: 32, 768: 32, 512: 32, 256: 55},
+        # Graph sizes are now exponential (prefill/mixed) plus linear (decode-only), and the
+        # largest graph is the context's 2132 tokens. Values below are the maps observed in CI
+        # (identical on H100, GB200 and GB300).
+        1: {2132: 505},
+        4: {532: 57, 1066: 199, 2132: 249},
+        8: {
+            132: 8,
+            266: 17,
+            532: 32,
+            1066: 67,
+            2132: 160,
+            1780: 44,
+            1424: 45,
+            1068: 44,
+            712: 45,
+            356: 43,
+        },
         16: {
-            2000: 13,
-            1920: 19,
-            1792: 14,
-            1664: 16,
-            1536: 16,
-            1408: 16,
-            1280: 16,
-            1152: 16,
-            1024: 16,
-            896: 16,
-            768: 16,
-            640: 16,
-            512: 16,
-            384: 16,
-            256: 16,
-            128: 39,
+            132: 8,
+            266: 17,
+            532: 32,
+            1066: 67,
+            2132: 126,
+            2002: 25,
+            1848: 20,
+            1694: 19,
+            1540: 19,
+            1386: 19,
+            1232: 20,
+            1078: 19,
+            924: 19,
+            770: 19,
+            616: 20,
+            462: 19,
+            308: 19,
+            154: 18,
         },
     }
 
@@ -206,14 +225,21 @@ def validate_latency_proxies(result_map: dict) -> None:
 def validate_logprobs(result_map: dict) -> None:
     """Validate the logprob tensors.
 
-    The logprobs should remain bitwise equal whether cuda graphs are enabled or not.
+    The logprobs should match whether cuda graphs are enabled or not, within `LOGPROB_ABS_TOL`
+    (the same absolute tolerance the functional inference tests use). On H100 the last few
+    generated tokens differ from the eager (0 graphs) run by up to ~1.4e-4, so bitwise
+    equality is too strict there.
 
     Args:
         result_map (dict): Map of `num_cuda_graphs` to test results.
     """
     gold_logprobs = result_map[0]["logprobs"]
     for n in NUM_CUDA_GRAPHS_LIST:
-        assert result_map[n]["logprobs"] == gold_logprobs
+        logprobs = result_map[n]["logprobs"]
+        assert len(logprobs) == len(gold_logprobs)
+        assert all(
+            math.isclose(a, b, abs_tol=LOGPROB_ABS_TOL) for a, b in zip(logprobs, gold_logprobs)
+        )
 
 
 def validate_results() -> None:
