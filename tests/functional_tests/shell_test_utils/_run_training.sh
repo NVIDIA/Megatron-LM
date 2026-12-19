@@ -97,7 +97,25 @@ if [[ "$BEFORE_SCRIPT" != null ]]; then
 fi
 
 # Exit earlier to leave time for properly saving checkpoint
-if [[ "$IS_NEMO_TEST" == "true" ]]; then
+if [[ "${IS_RECIPE_TEST:-false}" == "true" ]]; then
+    # Native recipe: --recipe module:function, then each MODEL_ARGS entry as one dotted
+    # KEY=VALUE config override argument. The recipe names its forward step in
+    # cfg.forward_step; a forward_step MODEL_ARGS entry replaces it.
+    PARAMS=()
+    RECIPE=$(/usr/local/bin/yq '.RECIPE // ""' "$TRAINING_PARAMS_PATH")
+    if [[ -z "$RECIPE" ]]; then
+        echo "Native recipe tests need RECIPE: <module>:<function> in their model_config.yaml."
+        exit 1
+    fi
+    TRAINING_PARAMS_ARRAY=(--recipe "$RECIPE")
+    OVERRIDES=$(/usr/local/bin/yq '... comments="" | .MODEL_ARGS | to_entries | .[] | .key + "=" + (.value | tostring)' "$TRAINING_PARAMS_PATH")
+    while IFS= read -r OVERRIDE; do
+        if [[ -n "$OVERRIDE" ]]; then
+            TRAINING_PARAMS_ARRAY+=("$OVERRIDE")
+        fi
+    done <<<"$OVERRIDES"
+
+elif [[ "$IS_NEMO_TEST" == "true" ]]; then
     PARAMS=()
     # Store the output in a variable first
     TRAINING_PARAMS_STR=$(/usr/local/bin/yq '... comments="" | .MODEL_ARGS | to_entries | .[] | with(select(.value == true); .value = "true") | .key + "=" + (select(.value != "") | .value | tostring)' "$TRAINING_PARAMS_PATH")
@@ -196,7 +214,7 @@ PARAMS=("${PARAMS[@]}" "${TRAINING_PARAMS_ARRAY[@]}")
 # Keep functional validation on FA2 unless the test case selects its own FlashAttention version.
 if [[ " ${TRAINING_PARAMS_ARRAY[*]} " != *" --flash-attention-version "* ]]; then
     export NVTE_FLASH_ATTN_V4=0
-    if [[ "$IS_NEMO_TEST" != "true" ]]; then
+    if [[ "$IS_NEMO_TEST" != "true" && "${IS_RECIPE_TEST:-false}" != "true" ]]; then
         PARAMS+=("--flash-attention-version" "2")
     fi
 fi
