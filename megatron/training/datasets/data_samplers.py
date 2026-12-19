@@ -304,7 +304,9 @@ class RandomSeedDataset(Dataset):
         seed = idx + self.curr_seed
         torch.manual_seed(seed)
         random.seed(seed)
-        np.random.seed(seed)
+        # Preserve NumPy's scalar seed stream where possible. For larger seeds,
+        # pass both uint32 words so indices separated by 2**32 stay distinct.
+        np.random.seed(seed if seed < 2**32 else [seed & 0xFFFFFFFF, seed >> 32])
         return self.dataset[idx]
 
 
