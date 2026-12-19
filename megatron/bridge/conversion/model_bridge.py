@@ -110,6 +110,12 @@ _BridgeImplClass = TypeVar("_BridgeImplClass", bound="MegatronModelBridge")
 
 ExportWeightDtype = torch.dtype | Literal["source", "megatron"]
 
+# Weight quantizers of MoE routed (not shared) experts; group 1 names the experts module.
+_ROUTED_EXPERT_WEIGHT_QUANTIZER = re.compile(
+    r"^((?:.*\.)?experts)\..*\.weight_quantizer(?:\.\d+)*$"
+)
+_UNFOLDED_EXPERTS = "unfolded expert weight quantizers"
+
 
 def validate_export_weight_dtype(weight_dtype: ExportWeightDtype) -> None:
     """Validate an export mode or an explicit BF16, FP16, or FP32 cast."""
@@ -1247,9 +1253,10 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
 
         Raises:
             ValueError: If an enabled quantizer has no HF mapping or holds tensors other than
-                ``_amax`` (which are not exported), a disabled quantizer still rotates or scales its
-                input (which the recipe cannot carry), or ranks disagree on the state of a quantizer
-                exported under the same HF name.
+                ``_amax`` (which are not exported), a MoE routed expert's weight quantizer is not
+                folded, a disabled quantizer still rotates or scales its input (which the recipe
+                cannot carry), or ranks disagree on the state of a quantizer exported under the
+                same HF name.
         """
         from modelopt.torch.quantization.nn import TensorQuantizer
 
@@ -1274,6 +1281,10 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                             f"{global_name} (disabled but rotates or scales its input)"
                         )
                     continue
+                experts = _ROUTED_EXPERT_WEIGHT_QUANTIZER.match(global_name)
+                if experts:
+                    unsupported.append(f"{experts.group(1)} ({_UNFOLDED_EXPERTS})")
+                    continue
                 mapping = registry.megatron_to_hf_lookup(f"{global_name}._amax")
                 hf_names = (
                     amax_mapping_hf_names(mapping, model_config.num_moe_experts) if mapping else []
@@ -1294,7 +1305,14 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
             torch.distributed.all_gather_object(per_rank, (recipe, unsupported))
         unsupported = sorted({name for _, names in per_rank for name in names})
         if unsupported:
-            raise ValueError(f"ModelOpt quantizers cannot be exported: {unsupported}")
+            message = f"ModelOpt quantizers cannot be exported: {unsupported}"
+            if any(_UNFOLDED_EXPERTS in name for name in unsupported):
+                message += (
+                    ". vLLM fake-quant serving merges the expert weight ranges, so fold the weights "
+                    "first (mtq.fold_weight), as examples/post_training/modelopt/export.py "
+                    "--export-vllm-fq does."
+                )
+            raise ValueError(message)
         merged = {}
         for rank_recipe, _ in per_rank:
             for hf_name, state in rank_recipe.items():

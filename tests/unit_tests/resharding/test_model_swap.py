@@ -288,6 +288,7 @@ def test_swap_grouped_hybrid_pipeline(src_pattern, dst_pattern):
                 pipeline_model_parallel_size=pp,
                 pipeline_dtype=torch.float32,
                 num_moe_experts=2,
+                moe_token_dispatcher_type="alltoall",
                 moe_grouped_gemm=True,
                 moe_router_enable_expert_bias=True,
                 moe_router_score_function="sigmoid",

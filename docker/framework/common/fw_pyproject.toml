@@ -58,6 +58,9 @@ override-dependencies = [
     # Force core libraries to be installed from the local paths
     "megatron-bridge; sys_platform == 'never'",        # Never install a competing provider
     "nemo-run @ /opt/Run",
+    # Keep the native MoE extensions and their NVSHMEM ABI from the Bridge layer.
+    "deep-ep; sys_platform == 'never'",
+    "nvidia-nvshmem-cu13; sys_platform == 'never'",
     "transformer-engine; sys_platform == 'never'",     # Preserved from the validated runtime image
     # Pinning versions to solve conflicts
     "leptonai==0.27.3",                        # NeMo-Run requires leptonai.api.v1, absent in 0.47.1
