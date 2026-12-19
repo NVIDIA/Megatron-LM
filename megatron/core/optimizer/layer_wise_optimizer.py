@@ -35,7 +35,11 @@ from .optimizer import (
     _get_param_grad_norm_group,
     _validate_grad_norm_group,
 )
-from .optimizer_config import OptimizerConfig, validate_layer_wise_param_layout
+from .optimizer_config import (
+    OptimizerConfig,
+    validate_layer_wise_ddp_instances,
+    validate_layer_wise_param_layout,
+)
 from .param_layout import (
     FullParamLayout,
     PerBufferParamLayout,
@@ -133,11 +137,7 @@ def configure_ddp_for_layer_wise_optimizer(
         return None
 
     validate_layer_wise_param_layout(layer_wise_param_layout)
-    if ddp_config.num_distributed_optimizer_instances != 1:
-        raise ValueError(
-            "LayerWiseDistributedOptimizer requires num_distributed_optimizer_instances == 1: "
-            "it assigns whole parameters over the full data-parallel group."
-        )
+    validate_layer_wise_ddp_instances(ddp_config.num_distributed_optimizer_instances)
     # The non-LayerWise buffers are sharded by a sibling DistributedOptimizer in both layouts.
     # Padded LayerWise buffers are sharded too; compact layouts leave them replicated.
     ddp_config.use_distributed_optimizer = True
