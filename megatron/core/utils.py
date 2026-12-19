@@ -18,7 +18,7 @@ import time
 import traceback
 import warnings
 from collections import defaultdict
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache, reduce, wraps
@@ -86,7 +86,6 @@ _Wrapped = TypeVar('_Wrapped', bound=Callable)
 """A function or class which has been wrapped by a decorator."""
 
 
-@contextmanager
 def null_decorator(*args, **kwargs):
     """
     No-op decorator.
