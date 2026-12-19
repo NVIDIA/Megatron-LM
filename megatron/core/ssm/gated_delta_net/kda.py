@@ -58,6 +58,59 @@ class KimiDeltaAttentionSubmodules(GatedDeltaNetSubmodules):
     g_b_proj: ModuleSpec | type = IdentityOp
 
 
+def _causal_conv1d_packed_deterministic(
+    qkv: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    cu_seqlens: torch.Tensor,
+    act_fn,
+    dilation: int = 1,
+) -> torch.Tensor:
+    """Deterministic depthwise causal 1D convolution respecting packed THD cu_seqlens."""
+    _, seq_len, _ = qkv.shape
+    if seq_len == 0:
+        return qkv.contiguous()
+    kernel_size = weight.shape[-1]
+    x = qkv.float()
+    w = weight.squeeze(1).float()
+    pad_left = (kernel_size - 1) * dilation
+    x_pad = F.pad(x, (0, 0, pad_left, 0))
+
+    positions = torch.arange(seq_len, device=qkv.device, dtype=torch.long)
+    starts = cu_seqlens.to(device=qkv.device, dtype=torch.long)
+    doc_idx = torch.searchsorted(starts, positions, right=True) - 1
+    pos_in_seq = positions - starts[doc_idx.clamp_min(0)]
+
+    out = x * w[:, kernel_size - 1]
+    for offset in range(1, kernel_size):
+        shift = offset * dilation
+        start = pad_left - shift
+        tap = x_pad[:, start : start + seq_len, :]
+        valid = (pos_in_seq >= shift).to(x.dtype).view(1, seq_len, 1)
+        out = out + (tap * valid) * w[:, kernel_size - 1 - offset]
+
+    if bias is not None:
+        out = out + bias.float()
+    return act_fn(out).to(qkv.dtype).contiguous()
+
+
+@torch.compiler.disable
+def _rms_norm_gated_deterministic(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    weight: Optional[torch.Tensor],
+    eps: float,
+) -> torch.Tensor:
+    """Deterministic PyTorch FP32 equivalent of fla's sigmoid-gated rms_norm_gated."""
+    x_f32 = x.float()
+    rstd = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + eps)
+    y = x_f32 * rstd
+    if weight is not None:
+        y = y * weight.float()
+    y = y * torch.sigmoid(gate.float())
+    return y.to(x.dtype)
+
+
 class KimiDeltaAttention(_GDNBase):
     """Channel-wise Gated DeltaNet variant with direct Q/K/V/F/G projections.
 
@@ -276,6 +329,10 @@ class KimiDeltaAttention(_GDNBase):
             weight = self.out_norm.weight
             if self.config.layernorm_zero_centered_gamma:
                 weight = weight + 1
+            if self.config.deterministic_mode:
+                return _rms_norm_gated_deterministic(
+                    x, gate, weight, eps=self.config.layernorm_epsilon
+                )
             return rms_norm_gated(
                 x, gate, weight, None, activation="sigmoid", eps=self.config.layernorm_epsilon
             )
@@ -355,11 +412,6 @@ class KimiDeltaAttention(_GDNBase):
         if packed_seq_params is not None and packed_seq_params.qkv_format == "thd":
             if batch != 1:
                 raise ValueError("Packed KDA expects batch dimension to be 1.")
-            if self.config.deterministic_mode or causal_conv1d is None:
-                raise ValueError(
-                    "Packed KDA requires causal_conv1d and deterministic_mode=False. "
-                    "The convolution fallback does not support sequence boundaries."
-                )
             cu_seqlens_q = self._resolve_cu_seqlens(
                 packed_seq_params.cu_seqlens_q_padded,
                 packed_seq_params.cu_seqlens_q,
@@ -703,18 +755,33 @@ class KimiDeltaAttention(_GDNBase):
             else None
         )
         if self.config.deterministic_mode or causal_conv1d is None:
-            qkv = qkv.transpose(1, 2).contiguous()
-            conv_out = F.conv1d(
-                input=qkv,
-                weight=conv1d_weight,
-                bias=conv1d_bias,
-                stride=self.conv1d.stride,
-                padding=self.conv1d.padding,
-                dilation=self.conv1d.dilation,
-                groups=self.conv_dim_local_tp // cp_size_headwise,
-            )
-            qkv = self.act_fn(conv_out[..., :kernel_seq_len])
-            qkv = qkv.transpose(1, 2).contiguous()
+            if cu_seqlens_q is not None:
+                if self.conv1d.stride != (1,):
+                    raise ValueError(
+                        "Deterministic packed KDA conv1d requires stride=(1,), "
+                        f"got {self.conv1d.stride}."
+                    )
+                qkv = _causal_conv1d_packed_deterministic(
+                    qkv=qkv,
+                    weight=conv1d_weight,
+                    bias=conv1d_bias,
+                    cu_seqlens=cu_seqlens_q,
+                    act_fn=self.act_fn,
+                    dilation=self.conv1d.dilation[0],
+                )
+            else:
+                qkv = qkv.transpose(1, 2).contiguous()
+                conv_out = F.conv1d(
+                    input=qkv,
+                    weight=conv1d_weight,
+                    bias=conv1d_bias,
+                    stride=self.conv1d.stride,
+                    padding=self.conv1d.padding,
+                    dilation=self.conv1d.dilation,
+                    groups=self.conv_dim_local_tp // cp_size_headwise,
+                )
+                qkv = self.act_fn(conv_out[..., :kernel_seq_len])
+                qkv = qkv.transpose(1, 2).contiguous()
         else:
             if self.activation not in ("silu", "swish"):
                 raise ValueError(f"FLA causal convolution requires SiLU, got {self.activation}.")
