@@ -179,7 +179,9 @@ def _prepend_gpt_layer_axis(entry, gpt_layer_idx: int, num_gpt_layers: int):
     if isinstance(entry, ShardedTensor):
         entry.global_shape = (num_gpt_layers, *entry.global_shape)
         entry.global_offset = (gpt_layer_idx, *entry.global_offset)
-        entry.axis_fragmentations = (num_gpt_layers, *entry.axis_fragmentations)
+        # Uneven optimizer fragments have no regular grid, even with the layer axis.
+        if entry.axis_fragmentations is not None:
+            entry.axis_fragmentations = (num_gpt_layers, *entry.axis_fragmentations)
         entry.prepend_axis_num += 1
     elif isinstance(entry, ShardedObject):
         if entry.global_shape == (1,) and entry.global_offset == (0,):

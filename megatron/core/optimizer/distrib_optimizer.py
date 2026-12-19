@@ -17,7 +17,7 @@ import torch.nn.functional
 from megatron.core.fusions.fused_float_upcast import upcast_storage_range_to_fp32
 from megatron.core.utils import get_model_config, log_single_rank
 
-from ..dist_checkpointing.optimizer import KEEP_VARS_HINT
+from ..dist_checkpointing.optimizer import KEEP_VARS_HINT, make_sharded_optimizer_fragment
 
 HAVE_APEX_OR_TE = True
 USING_TE_OPTIMIZER = False
@@ -1769,9 +1769,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             a ShardedObject with fixed TPxPP structure. During loading, loads the saved data on DP
             rank 0 (None on other ranks). Relies on the parameters scatter done in load_state_dict.
         - 'fully_sharded_model_space': Sharded state dict where each parameter is a separate
-            ShardedTensor, which is a flattened subset of the canonical state representation.
-            Results in fully parallel save and load without any inter-process communication or
-            intermediate buffers/copies.
+            logical tensor. Ordinary DP fragments use rectangular chunks. Loading reuses
+            the destination storage when DCP fills those chunks in place.
 
 
         Regular state dict parameters are saved on DP rank 0 and loaded on all ranks.
@@ -2353,17 +2352,13 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     # The optimizer state of STEP is handled
                     # specifically and is read from param_groups.
                     continue
-                replace_kwargs = dict(
-                    key=f'{prefix}.{state_key}.{sharded_metadata.key}',
-                    data=state_ten,
-                    dtype=state_ten.dtype,
-                    flattened_range=item_slice,
+                tensors[state_key] = make_sharded_optimizer_fragment(
+                    sharded_metadata,
+                    state_ten,
+                    f'{prefix}.{state_key}',
+                    item_slice,
                     replica_id=replica_id,
                 )
-                if isinstance(sharded_metadata, ShardedTensorFactory):
-                    replace_kwargs.pop('dtype')
-                tensors[state_key] = replace(sharded_metadata, **replace_kwargs)
-                tensors[state_key].validate_metadata_integrity()
             return tensors
 
         # Not stored in the checkpoint, used only to identify params in
