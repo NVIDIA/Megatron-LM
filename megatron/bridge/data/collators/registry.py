@@ -34,7 +34,10 @@ class _ModelCollateSpec:
 _MODEL_COLLATE_SPECS: dict[str, _ModelCollateSpec] = {
     "Exaone4_5_Processor": _ModelCollateSpec(
         "megatron.bridge.models.exaone.exaone45.exaone45_collate", "exaone45_collate_fn"
-    )
+    ),
+    "Gemma4Processor": _ModelCollateSpec(
+        "megatron.bridge.models.gemma.gemma_vl.gemma4_vl_collate", "gemma4_vl_collate_fn"
+    ),
 }
 
 
