@@ -61,7 +61,13 @@ FORWARD = [
 
 
 @QUALIFIED
-@pytest.mark.parametrize("rows,hidden", [(1, 2048), (16, 3072), (33, 160), (128, 96), (129, 256)])
+@pytest.mark.parametrize(
+    "rows,hidden",
+    [(1, 2048), (16, 3072), (33, 160), (128, 96), (129, 256)]
+    # Hidden sizes that are multiples of 32 but not of 1024 (2080 and 8224 end in a partial
+    # 128-column scale tile), at row counts crossing the inference schedule regimes.
+    + [(1, 2080), (7, 5632), (33, 8224), (64, 2080), (200, 5632), (1024, 8224)],
+)
 def test_inference_mxfp8_matches_fp32_cast(rows, hidden):
     """Check the fused cast against TE's FP32 quantizer, including the partial scale tile."""
     from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor

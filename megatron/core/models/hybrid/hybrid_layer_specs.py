@@ -35,6 +35,7 @@ from megatron.core.tensor_parallel import (
     InferenceColumnParallelLinear,
     InferenceLayerNormColumnParallelLinear,
     InferenceRowParallelLinear,
+    InferenceTENorm,
 )
 from megatron.core.transformer.attention import SelfAttention, SelfAttentionSubmodules
 from megatron.core.transformer.enums import AttnMaskType
@@ -439,7 +440,7 @@ hybrid_inference_stack_spec = ModuleSpec(
                     module=GatedDeltaNet,
                     submodules=GatedDeltaNetSubmodules(
                         in_proj=InferenceLayerNormColumnParallelLinear,
-                        out_norm=TENorm,
+                        out_norm=InferenceTENorm,
                         out_proj=InferenceRowParallelLinear,
                     ),
                 ),
@@ -453,7 +454,7 @@ hybrid_inference_stack_spec = ModuleSpec(
                     module=GatedDeltaNet2,
                     submodules=GatedDeltaNetSubmodules(
                         in_proj=InferenceLayerNormColumnParallelLinear,
-                        out_norm=TENorm,
+                        out_norm=InferenceTENorm,
                         out_proj=InferenceRowParallelLinear,
                     ),
                 ),
@@ -463,7 +464,7 @@ hybrid_inference_stack_spec = ModuleSpec(
         kda_layer=ModuleSpec(
             module=TransformerLayer,
             submodules=TransformerLayerSubmodules(
-                input_layernorm=TENorm,
+                input_layernorm=InferenceTENorm,
                 self_attention=ModuleSpec(
                     module=KimiDeltaAttention,
                     submodules=KimiDeltaAttentionSubmodules(
@@ -477,7 +478,7 @@ hybrid_inference_stack_spec = ModuleSpec(
                         f_b_proj=InferenceColumnParallelLinear,
                         g_a_proj=TELinear,
                         g_b_proj=InferenceColumnParallelLinear,
-                        out_norm=TENorm,
+                        out_norm=InferenceTENorm,
                         out_proj=InferenceRowParallelLinear,
                     ),
                 ),
@@ -505,7 +506,7 @@ hybrid_inference_stack_spec = ModuleSpec(
         dsa_layer=ModuleSpec(
             module=TransformerLayer,
             submodules=TransformerLayerSubmodules(
-                input_layernorm=TENorm,
+                input_layernorm=InferenceTENorm,
                 self_attention=ModuleSpec(
                     module=MLASelfAttention,
                     params={"attn_mask_type": AttnMaskType.causal},
@@ -523,7 +524,7 @@ hybrid_inference_stack_spec = ModuleSpec(
                                     submodules=DSAIndexerSubmodules(
                                         linear_wq_b=TELinear,
                                         linear_wk=TELinear,
-                                        k_norm=TENorm,
+                                        k_norm=InferenceTENorm,
                                         linear_weights_proj=TELinear,
                                     ),
                                 )
@@ -540,7 +541,7 @@ hybrid_inference_stack_spec = ModuleSpec(
         mla_layer=ModuleSpec(
             module=TransformerLayer,
             submodules=TransformerLayerSubmodules(
-                input_layernorm=TENorm,
+                input_layernorm=InferenceTENorm,
                 self_attention=ModuleSpec(
                     module=MLASelfAttention,
                     params={"attn_mask_type": AttnMaskType.causal},
@@ -605,9 +606,11 @@ hybrid_inference_stack_spec = ModuleSpec(
             # Use inference-optimized MoE layer for end-to-end CUDA graph support
             module=TransformerLayer,
             submodules=TransformerLayerSubmodules(
-                pre_mlp_layernorm=TENorm, mlp=moe_inference, mlp_bda=get_bias_dropout_add
+                pre_mlp_layernorm=InferenceTENorm, mlp=moe_inference, mlp_bda=get_bias_dropout_add
             ),
         ),
+        # Final norm (not fused into a residual seam): FlashInfer RMSNorm at inference.
+        final_norm=InferenceTENorm,
         mtp_block_spec=ModuleSpec(
             module=MultiTokenPredictionBlock,
             submodules=MultiTokenPredictionBlockSubmodules(
@@ -615,14 +618,14 @@ hybrid_inference_stack_spec = ModuleSpec(
                     ModuleSpec(
                         module=MultiTokenPredictionLayer,
                         submodules=MultiTokenPredictionLayerSubmodules(
-                            enorm=TENorm,
-                            hnorm=TENorm,
+                            enorm=InferenceTENorm,
+                            hnorm=InferenceTENorm,
                             # Keep both projection forms available for Hybrid MTP.
                             eh_proj=InferenceColumnParallelLinear,
                             e_proj=InferenceColumnParallelLinear,
                             h_proj=InferenceColumnParallelLinear,
                             mtp_model_layer=None,  # Built via pattern + hybrid_submodules
-                            layer_norm=TENorm,
+                            layer_norm=InferenceTENorm,
                         ),
                     )
                 ]
@@ -645,6 +648,7 @@ gated_delta_product_inference_stack_spec = ModuleSpec(
         dsa_layer=hybrid_inference_stack_spec.submodules.dsa_layer,
         mlp_layer=hybrid_inference_stack_spec.submodules.mlp_layer,
         moe_layer=hybrid_inference_stack_spec.submodules.moe_layer,
+        final_norm=hybrid_inference_stack_spec.submodules.final_norm,
         mtp_block_spec=hybrid_inference_stack_spec.submodules.mtp_block_spec,
     ),
 )
@@ -712,8 +716,9 @@ wide_residual_gated_delta_product_inference_stack_spec = _get_wide_residual_hybr
 
 
 def _replace_norm(spec, norm):
-    """Return ``spec`` with every ``TENorm`` slot, at any depth, naming ``norm`` instead."""
-    if spec is TENorm:
+    """Return ``spec`` with every ``TENorm`` (or ``InferenceTENorm``) slot, at any depth, naming
+    ``norm`` instead."""
+    if spec is TENorm or spec is InferenceTENorm:
         return norm
     if isinstance(spec, ModuleSpec):
         return replace(
@@ -740,8 +745,9 @@ def _replace_norm(spec, norm):
 def with_norm_backend(stack_spec: ModuleSpec, norm_backend: str = "te") -> ModuleSpec:
     """Return ``stack_spec`` with its norms built by ``norm_backend`` (a ``rmsnorm_impl`` value).
 
-    Every norm slot that names ``TENorm`` (layer, QK, MoE pre-MLP, MTP and final norms) names
-    ``get_norm_module_spec(norm_backend)`` instead; ``"te"`` returns ``stack_spec`` itself.
+    Every norm slot that names ``TENorm`` or ``InferenceTENorm`` (layer, QK, MoE pre-MLP, MTP and
+    final norms) names ``get_norm_module_spec(norm_backend)`` instead; ``"te"`` returns
+    ``stack_spec`` itself.
     Norms fused into Transformer Engine linears are not separate slots and stay TE.
     """
     if norm_backend == "te":

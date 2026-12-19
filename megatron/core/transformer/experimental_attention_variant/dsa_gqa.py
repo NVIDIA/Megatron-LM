@@ -16,6 +16,10 @@ from megatron.core.models.common.embeddings import (
 )
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.inference_layers import (
+    _flashinfer_rms_norm,
+    _flashinfer_rms_norm_eligible,
+)
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.transformer.attention import SelfAttention
 from megatron.core.transformer.enums import AttnMaskType
@@ -108,6 +112,26 @@ def _normalized_indexer_input(
         "DSA cannot reproduce the fused main-Q input normalization "
         f"for normalization={norm_spec.normalization!r}."
     )
+
+
+def _normalized_indexer_input_for_inference(
+    hidden_states: torch.Tensor, norm_spec: Optional[_DSAIndexerInputNormSpec]
+) -> torch.Tensor:
+    """`_normalized_indexer_input` for dynamic inference.
+
+    A plain RMSNorm runs as one FlashInfer RMSNorm kernel instead of the reference's chain of
+    elementwise ops, when it applies (the inference-optimized layers' rule); anything else, and
+    batch-invariant mode, runs the reference.
+    """
+    if (
+        norm_spec is not None
+        and norm_spec.normalization == "RMSNorm"
+        and not norm_spec.zero_centered_gamma
+    ):
+        hidden_states = hidden_states.detach()
+        if _flashinfer_rms_norm_eligible(hidden_states, norm_spec.weight):
+            return _flashinfer_rms_norm(hidden_states, norm_spec.weight, norm_spec.eps)
+    return _normalized_indexer_input(hidden_states, norm_spec)
 
 
 # Preserve internal names imported by existing simplified-DSA tests and downstream code.
@@ -817,7 +841,7 @@ class DSGQACoreAttention(MegatronModule):
         assert batch_size == 1, "Dynamic DSA-GQA expects packed tokens with batch=1."
         indexer_hidden_states = hidden_states.detach()
         if _simplified_indexer_uses_main_input_norm(self.config):
-            indexer_hidden_states = _normalized_indexer_input(
+            indexer_hidden_states = _normalized_indexer_input_for_inference(
                 indexer_hidden_states, indexer_input_norm
             )
 

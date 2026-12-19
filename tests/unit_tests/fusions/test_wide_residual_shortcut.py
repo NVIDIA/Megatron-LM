@@ -888,6 +888,20 @@ def test_frozen_and_checkpointed_mxfp8_consumer():
         all_bytes_equal(step(freeze_weight=True, checkpoint=checkpoint)[:2], reference[:2])
 
 
+def test_inference_schedules_fit_any_hidden_multiple_of_32():
+    """Every hidden size that is a multiple of 32 gets an inference schedule its tiling fits:
+    column replicas split H at 32-column groups and each cluster CTA owns whole WIDTH tiles."""
+    import itertools
+
+    for h, m, (n, u), mxfp8 in itertools.product(
+        range(32, 16385, 32), (1, 16, 32, 33, 64, 96, 128), SEAMS, (F, T)
+    ):
+        outputs = ("mxfp8" if mxfp8 else "bf16",) + ("bf16",) * (n - 1)
+        cfg = configs.choose_forward_config(m, h, 3, n, outputs=outputs, inference=True, updates=u)
+        assert h % (32 * cfg.PARTS) == 0
+        assert cfg.CLUSTER == 1 or (cfg.PARTS == 1 and h % (cfg.CLUSTER * cfg.WIDTH) == 0)
+
+
 def test_mxfp8_handoff_row_requirements():
     from megatron.core.fusions.wide_residual_shortcut.api import resolve_handoff_formats
 

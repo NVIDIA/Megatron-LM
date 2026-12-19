@@ -1108,6 +1108,15 @@ def _track_mxfp8_inputs(model):
             marks=seam.QUALIFIED,
             id="mxfp8",
         ),
+        pytest.param(
+            "-M-",
+            partial(_static_prefill_decode, batch=1, prefill=32, decode=1),
+            dict(
+                optimized=True, fp8_param=True, stack=GDP, **(GDP_DIMS | {"hidden": 2080}), **MXFP8
+            ),
+            marks=seam.QUALIFIED,
+            id="mxfp8_partial_scale_tile",
+        ),
         ("M-MMEMEM-M-", _static_prefill_decode, BF16_RESIDUAL),
         ("M*EME", _static_prefill_decode, {}),
         ("MEME*", _dynamic_prefill_decode, dict(stack=GDP, optimized=True)),
@@ -1269,20 +1278,31 @@ def test_seams_use_finalized_model_recipe(model_parallel):
 
 
 @pytest.mark.parametrize(
-    "options,middle_format,outer_format",
+    "options,middle_format,outer_format,hidden",
     [
-        (dict(**MXFP8, fp8_recipe_attrs={"backward_override": "high_precision"}), "bf16", "bf16"),
-        ({}, "mxfp8", "bf16"),
-        (MXFP8, "bf16", "mxfp8"),
+        (
+            dict(**MXFP8, fp8_recipe_attrs={"backward_override": "high_precision"}),
+            "bf16",
+            "bf16",
+            2048,
+        ),
+        ({}, "mxfp8", "bf16", 2048),
+        (MXFP8, "bf16", "mxfp8", 2048),
+        # Hidden sizes that are multiples of 32 but not of 1024.
+        ({}, "mxfp8", "bf16", 288),
+        (MXFP8, "bf16", "mxfp8", 2080),
     ],
 )
 @seam.REQUIRES_FUSED_BACKWARD
-def test_precision_overrides_match_unfused(model_parallel, options, middle_format, outer_format):
-    """Check both sides of a precision boundary, including the high-precision backward override."""
+def test_precision_overrides_match_unfused(
+    model_parallel, options, middle_format, outer_format, hidden
+):
+    """Check both sides of a precision boundary, including the high-precision backward override,
+    at any hidden size that is a multiple of 32."""
     if middle_format != outer_format:
         recipe = _gemm_recipe("*layers.1.mlp.linear_fc*", mxfp8=middle_format == "mxfp8")
         options = dict(**options, quant_recipe=recipe)
-    model, plain = _model_pair("---", hidden=2048, **options)
+    model, plain = _model_pair("---", hidden=hidden, **options)
     _, middle, last = model.decoder.layers
     middle_read, last_read = middle.residual_read_mlp, last.residual_read_mlp
     assert middle_read.update_formats == (last_read.output_format,) == (outer_format,)
@@ -1353,7 +1373,6 @@ _BLOCK_GRAPH = dict(cuda_graph_impl="local", inference_cuda_graph_scope="block")
         (dict(wide_residual=WideResidualConfig(num_streams=7)), "num_streams"),
         (dict(residual_stream_recompute_num_layers=2), "requires selective recomputation"),
         (_residual_replay() | _BLOCK_GRAPH, "requires cuda_graph_impl='none'"),
-        (dict(**MXFP8, hidden_size=1536), "MXFP8 at a hidden_size"),
         (dict(moe_shared_expert_intermediate_size=None), "shortcut blocks without a shared expert"),
         (dict(**_BLOCK_GRAPH, cuda_graph_modules=["mamba"]), "per-layer CUDA graphs"),
     ]
@@ -1475,9 +1494,6 @@ def test_fusion_links_shortcut_across_precision_boundary(model_parallel):
 
 
 def test_fusion_rejects_unsupported_specs(model_parallel, monkeypatch):
-    recipe = _gemm_recipe("*layers.1.mlp.linear_fc*", mxfp8=True)
-    with pytest.raises(ValueError, match="MXFP8 at a hidden_size"):
-        _hybrid_model("---", hidden=256, quant_recipe=recipe)
     with pytest.raises(ValueError, match="at least two layers"):
         _hybrid_model("M", hidden=256)
     layers = specs.wide_residual_hybrid_stack_spec.submodules

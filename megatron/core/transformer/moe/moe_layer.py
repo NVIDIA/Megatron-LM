@@ -262,6 +262,20 @@ def moe_flops(config: TransformerConfig, total_real_tokens_in_batch: float) -> f
     return routed + shared
 
 
+def latent_norm_module(config: TransformerConfig):
+    """Norm module of the latent MoE's norm before its up projection.
+
+    The inference-optimized layers use `InferenceTENorm` (FlashInfer RMSNorm at inference),
+    every other implementation TENorm.
+    """
+    if config.transformer_impl == "inference_optimized":
+        # Imported here to keep the inference layers out of the training import graph.
+        from megatron.core.tensor_parallel.inference_layers import InferenceTENorm
+
+        return InferenceTENorm
+    return TENorm
+
+
 class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
     """Mixture of Experts layer.
 
@@ -364,7 +378,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 **linear_gtp_kwargs,
             )
             if self.config.moe_use_norm_before_up_proj:
-                self.fc2_norm = TENorm(
+                self.fc2_norm = latent_norm_module(self.config)(
                     config=self.config,
                     hidden_size=self.config.moe_latent_size,
                     eps=self.config.layernorm_epsilon,

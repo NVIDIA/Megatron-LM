@@ -2083,9 +2083,6 @@ class TransformerConfig(ModelParallelConfig):
             "context_parallel_size > 1": self.context_parallel_size != 1,
             # A fused block hands its unwritten MoE output to the next layer on the same stage.
             "pipeline_model_parallel_size > 1": self.pipeline_model_parallel_size != 1,
-            "MXFP8 at a hidden_size other than a multiple of 1024 from 2048": (
-                mxfp8 and (self.hidden_size < 2048 or self.hidden_size % 1024)
-            ),
             "MXFP8 with tp_comm_overlap": mxfp8 and self.tp_comm_overlap,
             # The consumer takes the whole operand, including its shared columnwise data.
             "MXFP8 with mlp_chunks_for_training > 1": mxfp8 and self.mlp_chunks_for_training > 1,
