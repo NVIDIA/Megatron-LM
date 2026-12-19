@@ -1,9 +1,16 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+import threading
 from contextlib import contextmanager
+from dataclasses import dataclass
 from enum import Enum
-from typing import Callable, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Iterator, List, Optional, Tuple, TypeVar
 
 import torch
+from torch.utils.checkpoint import checkpoint as torch_checkpoint
+
+_INT16_EXPERT_LIMIT = 1 << 15
+_CHECKPOINT_REPLAY_TLS = threading.local()
+_R = TypeVar('_R')
 
 
 class RouterReplayAction(Enum):
@@ -434,3 +441,186 @@ class ChunkedRouterReplay:
         """Record the indices of all real tokens."""
         if self.action == RouterReplayAction.RECORD and self.recorded:
             self.replay.record_indices(torch.cat(self.recorded, dim=0)[: self.real_tokens])
+
+
+@dataclass
+class CheckpointRouterReplayState:
+    """Thread-local state for one forward or recompute pass of a checkpoint invocation."""
+
+    scope: 'CheckpointRouterReplayScope'
+    is_recompute: bool
+    cursor: int = 0
+    aux_cursor: int = 0
+    drop_cursor: int = 0
+    child_cursor: int = 0
+
+    def record(self, topk_indices: torch.Tensor, num_experts: int) -> None:
+        """Record compact expert indices selected during the forward pass."""
+        dtype = torch.int16 if num_experts <= _INT16_EXPERT_LIMIT else torch.int32
+        self.scope.records.append(topk_indices.detach().to(dtype=dtype))
+        self.cursor += 1
+
+    def replay(self, device: torch.device) -> torch.Tensor:
+        """Return the next stashed expert indices for recomputation."""
+        if self.cursor >= len(self.scope.records):
+            raise RuntimeError(
+                "Checkpoint router replay encountered more router calls during recomputation "
+                f"({self.cursor + 1}) than recorded during forward ({len(self.scope.records)})."
+            )
+        indices = self.scope.records[self.cursor].to(device=device, dtype=torch.int64)
+        self.cursor += 1
+        return indices
+
+    def record_aux_indices(self, topk_indices: torch.Tensor, num_experts: int) -> None:
+        """Record compact aux-loss expert indices selected during the forward pass."""
+        dtype = torch.int16 if num_experts <= _INT16_EXPERT_LIMIT else torch.int32
+        self.scope.aux_records.append(topk_indices.detach().to(dtype=dtype))
+        self.aux_cursor += 1
+
+    def replay_aux_indices(self, device: torch.device) -> torch.Tensor:
+        """Return the next stashed aux-loss expert indices for recomputation."""
+        if self.aux_cursor >= len(self.scope.aux_records):
+            raise RuntimeError(
+                "Checkpoint router replay encountered more aux-loss routing calls during "
+                f"recomputation ({self.aux_cursor + 1}) than recorded during forward "
+                f"({len(self.scope.aux_records)})."
+            )
+        indices = self.scope.aux_records[self.aux_cursor].to(device=device, dtype=torch.int64)
+        self.aux_cursor += 1
+        return indices
+
+    def record_drop_indices(self, capacity_indices: torch.Tensor, num_tokens: int) -> None:
+        """Record compact token-dropping capacity indices selected during the forward pass."""
+        dtype = torch.int16 if num_tokens <= _INT16_EXPERT_LIMIT else torch.int32
+        self.scope.drop_records.append(capacity_indices.detach().to(dtype=dtype))
+        self.drop_cursor += 1
+
+    def replay_drop_indices(self, device: torch.device) -> torch.Tensor:
+        """Return the next stashed token-dropping capacity indices for recomputation."""
+        if self.drop_cursor >= len(self.scope.drop_records):
+            raise RuntimeError(
+                "Checkpoint router replay encountered more token-dropping calls during "
+                f"recomputation ({self.drop_cursor + 1}) than recorded during forward "
+                f"({len(self.scope.drop_records)})."
+            )
+        indices = self.scope.drop_records[self.drop_cursor].to(device=device, dtype=torch.int64)
+        self.drop_cursor += 1
+        return indices
+
+    def acquire_child_scope(self) -> 'CheckpointRouterReplayScope':
+        """Record or retrieve a nested checkpoint scope for this invocation."""
+        if not self.is_recompute:
+            child = CheckpointRouterReplayScope()
+            self.scope.children.append(child)
+            self.child_cursor += 1
+            return child
+        if self.child_cursor >= len(self.scope.children):
+            raise RuntimeError(
+                "Checkpoint router replay encountered more nested checkpoints during "
+                f"recomputation ({self.child_cursor + 1}) than recorded during forward "
+                f"({len(self.scope.children)})."
+            )
+        child = self.scope.children[self.child_cursor]
+        self.child_cursor += 1
+        return child
+
+
+class CheckpointRouterReplayScope:
+    """Invocation-scoped router replay for activation checkpointing.
+
+    Each checkpoint invocation owns its own ``CheckpointRouterReplayScope`` instance rather than
+    sharing a global FIFO queue. Forward passes record compact ``int16`` (or ``int32`` when the
+    index domain exceeds 32768) dispatch indices, capacity-dropping indices, and aux-loss indices,
+    and every backward recomputation pass resets its cursors to ``0`` and replays those exact
+    discrete decisions through identical differentiable graphs. Nested checkpoints own child scopes
+    attached to their enclosing scope so ownership stays identical across forward and recomputation
+    for both reentrant and non-reentrant checkpoints.
+    """
+
+    def __init__(self) -> None:
+        self.records: List[torch.Tensor] = []
+        self.aux_records: List[torch.Tensor] = []
+        self.drop_records: List[torch.Tensor] = []
+        self.children: List['CheckpointRouterReplayScope'] = []
+        self._has_recorded_forward: bool = False
+
+    @contextmanager
+    def step(self, is_recompute: bool) -> Iterator[CheckpointRouterReplayState]:
+        """Activate this scope for one forward or recomputation pass on the current thread."""
+        prev = getattr(_CHECKPOINT_REPLAY_TLS, "state", None)
+        state = CheckpointRouterReplayState(scope=self, is_recompute=is_recompute)
+        _CHECKPOINT_REPLAY_TLS.state = state
+        try:
+            yield state
+        finally:
+            _CHECKPOINT_REPLAY_TLS.state = prev
+
+    def wrap(self, fn: Callable[..., _R]) -> Callable[..., _R]:
+        """Wrap a checkpointed callable so its first call records and subsequent calls replay."""
+
+        def wrapped(*args: Any, **kwargs: Any) -> _R:
+            is_recompute = self._has_recorded_forward
+            try:
+                with self.step(is_recompute=is_recompute):
+                    result = fn(*args, **kwargs)
+            except BaseException:
+                if not is_recompute:
+                    self.records.clear()
+                    self.aux_records.clear()
+                    self.drop_records.clear()
+                    self.children.clear()
+                raise
+            if not is_recompute:
+                self._has_recorded_forward = True
+            return result
+
+        return wrapped
+
+
+def get_active_checkpoint_router_replay() -> Optional[CheckpointRouterReplayState]:
+    """Return the active checkpoint router replay state on the current thread, if any."""
+    return getattr(_CHECKPOINT_REPLAY_TLS, "state", None)
+
+
+def acquire_checkpoint_replay_scope() -> Optional[CheckpointRouterReplayScope]:
+    """Return a checkpoint replay scope for the current invocation, or None if inactive.
+
+    When called inside an active checkpoint replay scope (including under ``torch.no_grad()``
+    during reentrant checkpoint forward), returns a child scope owned by the enclosing scope so
+    both forward and recomputation keep identical nested scope ownership and isolated cursors.
+    Otherwise allocates a new root scope only when gradients are enabled.
+    """
+    active = get_active_checkpoint_router_replay()
+    if active is not None:
+        return active.acquire_child_scope()
+    if torch.is_grad_enabled():
+        return CheckpointRouterReplayScope()
+    return None
+
+
+def checkpoint_with_router_replay(
+    function: Callable[..., _R],
+    *args: Any,
+    enabled: bool = True,
+    use_reentrant: bool = False,
+    **kwargs: Any,
+) -> _R:
+    """Run ``torch.utils.checkpoint.checkpoint`` with invocation-scoped MoE router replay.
+
+    Args:
+        function: Callable to checkpoint.
+        *args: Positional arguments forwarded to ``torch.utils.checkpoint.checkpoint``.
+        enabled: When True and gradients are enabled (or inside an active enclosing replay scope),
+            wrap ``function`` with a dedicated ``CheckpointRouterReplayScope`` so opted-in MoE
+            routers record discrete decisions on forward and replay them on recomputation.
+        use_reentrant: Forwarded to ``torch.utils.checkpoint.checkpoint`` (defaults to ``False``).
+        **kwargs: Additional keyword arguments forwarded to ``torch.utils.checkpoint.checkpoint``.
+
+    Returns:
+        The output of ``function``.
+    """
+    if enabled:
+        replay_scope = acquire_checkpoint_replay_scope()
+        if replay_scope is not None:
+            function = replay_scope.wrap(function)
+    return torch_checkpoint(function, *args, use_reentrant=use_reentrant, **kwargs)

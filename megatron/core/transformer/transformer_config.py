@@ -1022,6 +1022,14 @@ class TransformerConfig(ModelParallelConfig):
     moe_enable_routing_replay: bool = False
     """If True, enable the routing replay feature for MoE layers."""
 
+    moe_router_replay_on_recompute: bool = False
+    """If True, record discrete top-k expert indices, capacity-based token-dropping indices, and
+    auxiliary-loss routing assignments in compact int16/int32 buffers during the forward pass of
+    activation checkpointing and replay them through identical differentiable graphs during
+    backward recomputation. Prevents CheckpointError mismatches and silent wrong gradients caused
+    by boundary-token routing, token-dropping, or aux-loss flips under activation recomputation.
+    External RouterReplay actions take precedence when active."""
+
     moe_router_topk_limited_devices: Optional[int] = None
     """Number of EP ranks to consider for each token in group-limited routing,
     DEPRECATED and replaced by moe_router_num_groups and moe_router_group_topk.
@@ -3596,6 +3604,23 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError(
                     "moe_expert_rank_capacity_factor with the 'hybridep' backend requires "
                     "use_transformer_engine_op_fuser=True or moe_use_grouped_tensor=True."
+                )
+
+        if self.moe_router_replay_on_recompute:
+            if self.moe_router_fusion:
+                raise ValueError(
+                    "moe_router_replay_on_recompute is not supported with moe_router_fusion=True "
+                    "because precomputed_indices is not supported by the fused router."
+                )
+            routing_types = (
+                self.moe_router_load_balancing_type
+                if isinstance(self.moe_router_load_balancing_type, list)
+                else [self.moe_router_load_balancing_type]
+            )
+            if any(rt in ("quantile_balancing", "sinkhorn") for rt in routing_types):
+                raise ValueError(
+                    "moe_router_replay_on_recompute is not supported with "
+                    f"{self.moe_router_load_balancing_type} routing."
                 )
 
         if self.cpu_offloading and (

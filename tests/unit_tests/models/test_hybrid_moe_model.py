@@ -313,6 +313,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "moe_virtual_expert_load_balance": False,
     "moe_z_loss_coeff": None,
     "moe_enable_routing_replay": False,
+    "moe_router_replay_on_recompute": False,
     "mrope_section": None,
     "mup_attn_scale_power": 1.0,
     "mup_base_head_dim": None,
