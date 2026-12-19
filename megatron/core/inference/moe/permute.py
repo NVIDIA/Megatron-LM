@@ -51,12 +51,20 @@ def _ceil_div(a, b):
 
 
 @triton.jit
+def _route_offsets(pair, topk: tl.constexpr, row: tl.constexpr, col: tl.constexpr):
+    """Translate logical pair indices into offsets in a sliced routing buffer."""
+    return (pair // topk).to(tl.int64) * row + (pair % topk).to(tl.int64) * col
+
+
+@triton.jit
 def _count_local_tokens_kernel(
-    routing_map_ptr,  # [max_tokens, topk] flattened expert assignments
+    routing_map_ptr,  # [max_tokens, topk] expert assignments
     tokens_per_expert_ptr,  # [num_local_experts] output counters (zeroed by caller)
     valid_tokens_ptr,  # scalar int32 CUDA tensor: number of valid tokens this iteration
     max_tokens,  # routing-map height
-    topk,  # number of expert choices per token
+    topk: tl.constexpr,
+    route_row: tl.constexpr,
+    route_col: tl.constexpr,
     local_expert_start,  # first global expert index owned by this rank
     num_local_experts: tl.constexpr,  # number of experts on this rank
     BLOCK_SIZE: tl.constexpr,  # number of pairs processed per program
@@ -75,6 +83,8 @@ def _count_local_tokens_kernel(
     valid_pairs = valid_tokens * topk
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < valid_pairs
+    if route_row != topk or route_col != 1:
+        offsets = _route_offsets(offsets, topk, route_row, route_col)
     expert_ids = tl.load(routing_map_ptr + offsets, mask=mask, other=-1)
     local_ids = expert_ids - local_expert_start
     is_local = (local_ids >= 0) & (local_ids < num_local_experts) & mask
@@ -83,11 +93,13 @@ def _count_local_tokens_kernel(
 
 @triton.jit
 def _count_local_tokens_kernel_persistent(
-    routing_map_ptr,  # [max_tokens, topk] flattened expert assignments
+    routing_map_ptr,  # [max_tokens, topk] expert assignments
     tokens_per_expert_ptr,  # [num_local_experts] output counters (zeroed by caller)
     valid_tokens_ptr,  # scalar int32 CUDA tensor: number of valid tokens this iteration
     max_tokens,  # routing-map height
-    topk,  # number of expert choices per token
+    topk: tl.constexpr,
+    route_row: tl.constexpr,
+    route_col: tl.constexpr,
     local_expert_start,  # first global expert index owned by this rank
     num_local_experts: tl.constexpr,  # number of experts on this rank
     num_sms,  # number of SMs (grid size for persistent kernel)
@@ -112,6 +124,8 @@ def _count_local_tokens_kernel_persistent(
         for block_id in tl.range(block_start, block_end):
             offsets = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
             mask = offsets < valid_pairs
+            if route_row != topk or route_col != 1:
+                offsets = _route_offsets(offsets, topk, route_row, route_col)
             expert_ids = tl.load(routing_map_ptr + offsets, mask=mask, other=-1)
             local_ids = expert_ids - local_expert_start
             is_local = (local_ids >= 0) & (local_ids < num_local_experts) & mask
@@ -152,6 +166,9 @@ def compute_local_tokens_per_expert(
         )
         assert pre_initialized_output_buffer.is_contiguous()
         tokens_per_expert = pre_initialized_output_buffer
+    if routing_map.numel() == 0:
+        return tokens_per_expert
+
     BLOCK = 1024
     if persistent:
         num_sms = _get_num_sms(routing_map.device)
@@ -161,6 +178,7 @@ def compute_local_tokens_per_expert(
             valid_tokens,
             max_tokens,
             topk,
+            *routing_map.stride(),
             local_expert_start,
             num_local_experts,
             num_sms,
@@ -173,6 +191,7 @@ def compute_local_tokens_per_expert(
             valid_tokens,
             max_tokens,
             topk,
+            *routing_map.stride(),
             local_expert_start,
             num_local_experts,
             BLOCK_SIZE=BLOCK,
@@ -288,6 +307,12 @@ def _permute_tokens_kernel(
     valid_tokens_ptr,  # scalar int32 CUDA tensor: number of valid tokens this iteration
     hidden_dim,  # hidden dimension
     max_tokens,  # input buffer height (fixed for CG)
+    hidden_row,
+    hidden_col,
+    prob_row,
+    prob_col,
+    route_row,
+    route_col,
     topk: tl.constexpr,  # number of expert choices per token
     local_expert_start,  # first global expert index on this rank
     num_local_experts: tl.constexpr,  # number of experts on this rank
@@ -312,8 +337,9 @@ def _permute_tokens_kernel(
     for pair in tl.range(pid, valid_pairs, NUM_BLOCKS):
         tok = pair // topk
         if tok < valid_tokens:
-            k = pair % topk
-            eid = tl.load(routing_map_ptr + tok * topk + k)
+            k = tl.cast(pair % topk, tl.int64)
+            row = tok.to(tl.int64)
+            eid = tl.load(routing_map_ptr + row * route_row + k * route_col)
             lid = eid - local_expert_start
             # Skip tokens routed to non-local experts
             if lid >= 0 and lid < num_local_experts:
@@ -325,10 +351,12 @@ def _permute_tokens_kernel(
                     m = o < hidden_dim
                     tl.store(
                         out_hidden_ptr + pos.to(tl.int64) * hidden_dim + o,
-                        tl.load(hidden_ptr + tok.to(tl.int64) * hidden_dim + o, mask=m),
+                        tl.load(
+                            hidden_ptr + row * hidden_row + o.to(tl.int64) * hidden_col, mask=m
+                        ),
                         mask=m,
                     )
-                tl.store(out_probs_ptr + pos, tl.load(probs_ptr + tok * topk + k))
+                tl.store(out_probs_ptr + pos, tl.load(probs_ptr + row * prob_row + k * prob_col))
                 # Record source token index for unpermute
                 tl.store(out_src_idx_ptr + pos, tok)
                 if HAS_INVERSE:
@@ -479,6 +507,9 @@ def permute_tokens(
         valid_tokens,
         hidden_dim,
         max_tokens,
+        *hidden_states.stride(),
+        *probs.stride(),
+        *routing_map.stride(),
         topk,
         local_expert_start,
         num_local_experts,
@@ -516,6 +547,13 @@ def _unpermute_tokens_kernel(
     hidden_dim,  # hidden dimension
     num_tokens,  # slot-map height and output capacity
     n_col_tiles,  # cdiv(hidden_dim, BLOCK_H)
+    slot_row,
+    slot_col,
+    expert_row,
+    expert_col,
+    prob_stride,
+    output_row,
+    output_col,
     topk: tl.constexpr,
     TOPK_POW2: tl.constexpr,  # next power of two >= topk
     BLOCK_T: tl.constexpr,  # tokens per tile
@@ -546,10 +584,13 @@ def _unpermute_tokens_kernel(
         cols = (tile % n_col_tiles) * BLOCK_H + tl.arange(0, BLOCK_H)
         tok_mask = toks < valid_tokens
         col_mask = cols < hidden_dim
+        cols = cols.to(tl.int64)
         if BATCH_INVARIANT:
             slots = tl.arange(0, TOPK_POW2)
             rows = tl.load(
-                slot_map_ptr + toks[:, None] * topk + slots[None, :],
+                slot_map_ptr
+                + toks.to(tl.int64)[:, None] * slot_row
+                + slots[None, :].to(tl.int64) * slot_col,
                 mask=tok_mask[:, None] & (slots[None, :] < topk),
                 other=-1,
             )
@@ -560,7 +601,9 @@ def _unpermute_tokens_kernel(
                 # The token's next row above the previous one; INT32_MAX once it has no more.
                 pos = tl.min(tl.where(rows > pos[:, None], rows, 2147483647), axis=1)
                 v = tl.load(
-                    expert_out_ptr + pos.to(tl.int64)[:, None] * hidden_dim + cols[None, :],
+                    expert_out_ptr
+                    + pos.to(tl.int64)[:, None] * expert_row
+                    + cols[None, :] * expert_col,
                     mask=(pos != 2147483647)[:, None] & col_mask[None, :],
                     other=0.0,
                 )
@@ -569,17 +612,23 @@ def _unpermute_tokens_kernel(
         else:
             acc = tl.zeros([BLOCK_T, BLOCK_H], dtype=tl.float32)
             for k in tl.static_range(topk):
-                pos = tl.load(slot_map_ptr + toks * topk + k, mask=tok_mask, other=-1)
+                pos = tl.load(
+                    slot_map_ptr + toks.to(tl.int64) * slot_row + k * slot_col,
+                    mask=tok_mask,
+                    other=-1,
+                )
                 live = tok_mask & (pos >= 0)
-                prob = tl.load(probs_ptr + pos, mask=live, other=0.0)
+                prob = tl.load(probs_ptr + pos.to(tl.int64) * prob_stride, mask=live, other=0.0)
                 v = tl.load(
-                    expert_out_ptr + pos.to(tl.int64)[:, None] * hidden_dim + cols[None, :],
+                    expert_out_ptr
+                    + pos.to(tl.int64)[:, None] * expert_row
+                    + cols[None, :] * expert_col,
                     mask=live[:, None] & col_mask[None, :],
                     other=0.0,
                 )
                 acc += v.to(tl.float32) * prob[:, None]
         tl.store(
-            output_ptr + toks.to(tl.int64)[:, None] * hidden_dim + cols[None, :],
+            output_ptr + toks.to(tl.int64)[:, None] * output_row + cols[None, :] * output_col,
             acc,
             mask=tok_mask[:, None] & col_mask[None, :],
         )
@@ -621,7 +670,7 @@ def unpermute_tokens(
         assert (
             permuted_probs is not None and permuted_probs.dtype == torch.float32
         ), "permuted_probs must be fp32"
-    assert slot_map.is_contiguous() and slot_map.dtype == torch.int32
+    assert slot_map.dtype == torch.int32
     num_tokens, topk = slot_map.shape
     if out is None:
         out = torch.empty(num_tokens, hidden_dim, dtype=torch.float32, device=expert_output.device)
@@ -640,6 +689,10 @@ def unpermute_tokens(
         hidden_dim,
         num_tokens,
         n_col_tiles,
+        *slot_map.stride(),
+        *expert_output.stride(),
+        permuted_probs.stride(0) if permuted_probs is not None else 0,
+        *out.stride(),
         topk=topk,
         TOPK_POW2=triton.next_power_of_2(topk),
         BLOCK_T=token_tile,
@@ -666,6 +719,12 @@ def _permute_quantize_mxfp8_kernel(
     K,
     n_col_blocks,
     max_tokens,  # input buffer height (fixed for CG)
+    hidden_row,
+    hidden_col,
+    prob_row,
+    prob_col,
+    route_row,
+    route_col,
     topk: tl.constexpr,
     local_expert_start,
     num_local_experts: tl.constexpr,
@@ -692,8 +751,9 @@ def _permute_quantize_mxfp8_kernel(
     for pair in tl.range(pid, valid_pairs, NUM_BLOCKS):
         tok = pair // topk
         if tok < valid_tokens:
-            k = pair % topk
-            eid = tl.load(routing_map_ptr + tok * topk + k)
+            k = tl.cast(pair % topk, tl.int64)
+            row = tok.to(tl.int64)
+            eid = tl.load(routing_map_ptr + row * route_row + k * route_col)
             lid = eid - local_expert_start
             if lid >= 0 and lid < num_local_experts:
                 pos = tl.atomic_add(counters_ptr + lid, 1)
@@ -701,9 +761,11 @@ def _permute_quantize_mxfp8_kernel(
                 # Load full row from source token
                 offs = tl.arange(0, BLOCK_K)
                 mask = offs < K
-                x = tl.load(hidden_ptr + tok.to(tl.int64) * K + offs, mask=mask, other=0.0).to(
-                    tl.float32
-                )
+                x = tl.load(
+                    hidden_ptr + row * hidden_row + offs.to(tl.int64) * hidden_col,
+                    mask=mask,
+                    other=0.0,
+                ).to(tl.float32)
 
                 # Per-group-of-32 quantization
                 x_grouped = tl.reshape(x, [BLOCK_GROUPS, 32])
@@ -739,7 +801,7 @@ def _permute_quantize_mxfp8_kernel(
                 tl.store(out_scale_ptr + swizzled_offs, scale_exp, mask=col_mask)
 
                 # Store prob and source index
-                tl.store(out_probs_ptr + pos, tl.load(probs_ptr + tok * topk + k))
+                tl.store(out_probs_ptr + pos, tl.load(probs_ptr + row * prob_row + k * prob_col))
                 tl.store(out_src_idx_ptr + pos, tok)
                 if HAS_INVERSE:
                     tl.store(inverse_map_ptr + tok * num_local_experts + lid, pos)
@@ -866,6 +928,9 @@ def permute_and_quantize_mxfp8(
         K,
         n_col_blocks,
         max_tokens,
+        *hidden_states.stride(),
+        *probs.stride(),
+        *routing_map.stride(),
         topk,
         local_expert_start,
         num_local_experts,

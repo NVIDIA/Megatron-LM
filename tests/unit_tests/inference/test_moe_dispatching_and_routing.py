@@ -1795,6 +1795,14 @@ class TestMaskRoutingPadding:
         return torch.tensor([count], dtype=torch.int32, device="cuda")
 
     @pytest.mark.single_rank
+    def test_strided_routing_map_preserves_sibling_columns(self):
+        base = torch.arange(80, device="cuda", dtype=torch.int32).view(8, 10)
+        expected = base.clone()
+        expected[5:, 1:9:2] = -1
+        mask_routing_padding(base[:, 1:9:2], self._real_token_count(13), tp_rank=1)
+        torch.testing.assert_close(base, expected)
+
+    @pytest.mark.single_rank
     @pytest.mark.parametrize("n_rows, real_count", [(16, 10), (128, 1), (7, 7), (64, 0)])
     def test_masks_rows_past_real_count(self, n_rows, real_count):
         """Rows >= real_count become -1; rows < real_count are untouched (tp_rank=0)."""
