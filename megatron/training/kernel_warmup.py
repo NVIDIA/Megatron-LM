@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 
 from megatron.core.activations import situ_glu, squared_relu, tanh_soft_clamp
-from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.transformer_config import TransformerConfig, is_tanh_gelu
 from megatron.core.utils import log_single_rank
 
 logger = logging.getLogger(__name__)
@@ -233,7 +233,7 @@ def _select_activation_kernel(config: TransformerConfig) -> str | None:
         return "unfused"
     if config.activation_func == F.silu and config.gated_linear_unit:
         return "swiglu"
-    if config.activation_func == F.gelu:
+    if config.activation_func == F.gelu or is_tanh_gelu(config.activation_func):
         if config.gated_linear_unit:
             return "geglu"
         return "gelu" if config.add_bias_linear else None
