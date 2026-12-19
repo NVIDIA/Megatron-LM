@@ -13,9 +13,11 @@ These tests exercise _get_parameter_groups directly and need neither CUDA nor a 
 
 import torch
 
+from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp.src.megatron_fsdp.param_and_grad_buffer import (
     BucketingPolicy,
     _get_parameter_groups,
+    build_data_parallel_buffer_index,
 )
 
 # Row size, i.e. Linear.in_features, is what becomes a group's chunk size factor. These three are
@@ -127,3 +129,167 @@ class TestChunkSizeFactorGrouping:
         assert len(groups) == 1
         assert groups[0].chunk_size_factor == 16384
         assert len(groups[0].params) == 2
+
+
+class TestFragmentPackingOrder:
+    """Fragments must be sorted largest-first before greedy gap filling."""
+
+    def test_fragments_sorted_largest_first_fill_gaps_without_spill(self):
+        """
+        Larger fragments should be placed into padding gaps before smaller ones.
+
+        With chunk_size_factor=16 and regular items of sizes 20 (gap=12) and 30 (gap=2),
+        sorting fragments [2, 12] largest-first places 12 into the 12-element gap and 2 into
+        the 2-element gap, packing all items into 64 elements instead of spilling to 96.
+        """
+        elements = [torch.Size([20]), torch.Size([30]), torch.Size([2]), torch.Size([12])]
+        ddp_config = DistributedDataParallelConfig(
+            data_parallel_sharding_strategy="optim_grads_params"
+        )
+        item_index_map, bucket_index, _ = build_data_parallel_buffer_index(
+            elements=elements,
+            data_parallel_rank=0,
+            data_parallel_world_size=2,
+            is_data_distributed=True,
+            ddp_config=ddp_config,
+            bucket_id=0,
+            chunk_size_factor=16,
+        )
+
+        assert bucket_index.size == 64
+        assert item_index_map[0].global_data_index == 0
+        assert item_index_map[3].global_data_index == 20
+        assert item_index_map[1].global_data_index == 32
+        assert item_index_map[2].global_data_index == 62
+
+    def test_fragment_packing_preserves_non_overlapping_items(self):
+        """Sorting fragments packs multiple gaps tightly with non-overlapping bounds."""
+        # Remainders 9 and 10 sum to 19 > 16, so regular items 25 (gap=7) and 26 (gap=6)
+        # do not pair. Sorted fragments [4, 4, 3, 2] fill 4+3=7 and 4+2=6 with zero spill
+        # (bucket size 64 vs 96 when unsorted).
+        elements = [
+            torch.Size([25]),
+            torch.Size([26]),
+            torch.Size([2]),
+            torch.Size([3]),
+            torch.Size([4]),
+            torch.Size([4]),
+        ]
+        ddp_config = DistributedDataParallelConfig(
+            data_parallel_sharding_strategy="optim_grads_params"
+        )
+        item_index_map, bucket_index, _ = build_data_parallel_buffer_index(
+            elements=elements,
+            data_parallel_rank=0,
+            data_parallel_world_size=2,
+            is_data_distributed=True,
+            ddp_config=ddp_config,
+            bucket_id=0,
+            chunk_size_factor=16,
+        )
+
+        assert len(item_index_map) == len(elements)
+        assert bucket_index.size == 64
+        assert item_index_map[4].global_data_index == 25  # first 4-elem fragment in 7-elem gap
+        assert item_index_map[3].global_data_index == 29  # 3-elem fragment fills remainder of gap 1
+        assert item_index_map[5].global_data_index == 58  # second 4-elem fragment in 6-elem gap
+        assert item_index_map[2].global_data_index == 62  # 2-elem fragment fills remainder of gap 2
+
+        intervals = sorted(
+            (idx.global_data_index, idx.global_data_index + idx.size)
+            for idx in item_index_map.values()
+        )
+        for (_, prev_end), (next_start, next_end) in zip(intervals, intervals[1:]):
+            assert prev_end <= next_start
+            assert next_end <= bucket_index.size
+
+
+class _InnerUnit(torch.nn.Module):
+    def __init__(self, dim: int = 16):
+        super().__init__()
+        self.proj = torch.nn.Linear(dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply inner projection."""
+        return self.proj(x)
+
+
+class _MiddleUnit(torch.nn.Module):
+    def __init__(self, dim: int = 16):
+        super().__init__()
+        self.inner = _InnerUnit(dim)
+        self.proj = torch.nn.Linear(dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply inner unit followed by projection."""
+        return self.proj(self.inner(x))
+
+
+class _OuterUnit(torch.nn.Module):
+    def __init__(self, dim: int = 16):
+        super().__init__()
+        self.inner = _InnerUnit(dim)
+        self.proj = torch.nn.Linear(dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply inner unit followed by outer projection."""
+        return self.proj(self.inner(x))
+
+
+class _NestedUnitsModel(torch.nn.Module):
+    def __init__(self, dim: int = 16):
+        super().__init__()
+        self.block0 = _OuterUnit(dim)
+        self.block1 = _OuterUnit(dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Run two nested outer units sequentially."""
+        return self.block1(self.block0(x))
+
+
+class _ThreeLevelUnitsModel(torch.nn.Module):
+    def __init__(self, dim: int = 16):
+        super().__init__()
+        self.nested = _MiddleUnit(dim)
+        self.standalone = _InnerUnit(dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Run nested unit followed by standalone inner unit."""
+        return self.standalone(self.nested(x))
+
+
+class TestNestedFSDPUnitModules:
+    """Nested FSDP unit submodules must be skipped instead of creating duplicate units."""
+
+    def test_nested_fsdp_unit_modules_are_deduplicated(self):
+        """Inner FSDP units inside an outer FSDP unit must not allocate phantom unit IDs."""
+        model = _NestedUnitsModel()
+        policy = BucketingPolicy(
+            suggested_bucket_size=None,
+            fsdp_unit_modules=[_OuterUnit, _InnerUnit],
+            data_parallel_sharding_strategy="optim_grads_params",
+        )
+        groups, _, _ = _get_parameter_groups(model, policy, meta_device_init_fp8_params={})
+
+        unit_ids = [g.fsdp_unit_id for g in groups]
+        assert unit_ids == [0, 1], f"expected contiguous FSDP unit IDs [0, 1], got {unit_ids}"
+
+        expected_block0 = {id(p) for p in model.block0.parameters()}
+        expected_block1 = {id(p) for p in model.block1.parameters()}
+        assert {id(p) for p in groups[0].params} == expected_block0
+        assert {id(p) for p in groups[1].params} == expected_block1
+
+    def test_standalone_sibling_unit_still_registered_alongside_nested_unit(self):
+        """A standalone instance of a nested unit class must still receive its own FSDP unit ID."""
+        model = _ThreeLevelUnitsModel()
+        policy = BucketingPolicy(
+            suggested_bucket_size=None,
+            fsdp_unit_modules=[_MiddleUnit, _InnerUnit],
+            data_parallel_sharding_strategy="optim_grads_params",
+        )
+        groups, _, _ = _get_parameter_groups(model, policy, meta_device_init_fp8_params={})
+
+        unit_ids = [g.fsdp_unit_id for g in groups]
+        assert unit_ids == [0, 1], f"expected contiguous FSDP unit IDs [0, 1], got {unit_ids}"
+        assert {id(p) for p in groups[0].params} == {id(p) for p in model.nested.parameters()}
+        assert {id(p) for p in groups[1].params} == {id(p) for p in model.standalone.parameters()}
