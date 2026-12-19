@@ -1006,10 +1006,14 @@ class DynamicInferenceEngine(
                 self.create_cuda_graphs()
             capture_time = time.time() - capture_time
 
+            # Suspend already invalidated the media it saw, but requests submitted while
+            # suspended were encoded at admission, and filled the vision cache, with the
+            # weights from before any refit. Invalidate again so the refresh below re-encodes
+            # them under the resumed weights. On the first resume() the media queued so far
+            # was encoded without the weights, and the capture cleared its context entries,
+            # so it is re-encoded even when stale embeddings are allowed.
+            self._invalidate_vision_state(ignore_allow_stale=self._deferred_cuda_graph_capture)
             if self._deferred_cuda_graph_capture:
-                # Media queued before the first resume() was encoded without the weights, and
-                # the capture cleared its context entries: re-encode it in the refresh below.
-                self._invalidate_vision_state(ignore_allow_stale=True)
                 self._deferred_cuda_graph_capture = False
 
             # Request records outlive the context buffers. Refresh every stale
