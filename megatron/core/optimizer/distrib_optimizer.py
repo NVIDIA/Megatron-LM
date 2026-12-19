@@ -3365,6 +3365,24 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         copy_group_params(self.shard_fp32_from_float16_groups, self.model_float16_groups)
         copy_group_params(self.shard_fp32_groups, self.model_fp32_groups)
 
+    def _quantize_nvfp4_main_params_to_model_params(self) -> None:
+        """Quantize FP32 master shards into persistent NVFP4 rowwise param buffers.
+
+        NVFP4 buffers do not alias grad_data (unlike MXFP8 under
+        reuse_grad_buf_for_mxfp8_param_ag), so zero_grad_buffer() does not clear them.
+        Keeping NVFP4 quantization separate from _copy_main_params_to_param_buffer lets
+        steady-state quantization run inside step_with_ready_grads() (and therefore inside
+        --optimizer-cuda-graph), while explicit resync paths invoke both.
+        """
+        if self.is_stub_optimizer or self.ddp_config.use_megatron_fsdp:
+            return
+        if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+            return
+        if self.ddp_config.fp4_param_gather:
+            quantize_nvfp4_param_shard(
+                *self._get_nvfp4_params_and_shard_fp32_from_nvfp4(), self.data_parallel_group
+            )
+
     @torch.no_grad()
     def prepare_model_params_for_param_sync(self) -> None:
         """Stage FP32 master shards into DDP param buffers before explicit param sync."""
@@ -3376,6 +3394,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         for model_chunk in self.model_chunks:
             model_chunk.zero_grad_buffer()
         self._copy_main_params_to_param_buffer()
+        self._quantize_nvfp4_main_params_to_model_params()
 
     @torch.no_grad()
     def _stage_model_params_from_main_params(self) -> None:
@@ -3385,6 +3404,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             # MXFP8 reuses the grad buffer for the param all-gather; the quantization
             # happens after the all-gather, in _post_param_sync.
             self._copy_main_params_to_param_buffer()
+            self._quantize_nvfp4_main_params_to_model_params()
         else:
             self._copy_main_params_to_model_params()
 
@@ -3406,8 +3426,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         Copy FP32 main params directly to param buffer for param all-gather since
         param buffer is not mapped to model params for MXFP8 case.
 
-        In an FP4 model with MXFP8 non-expert params (fp4_param_gather), the NVFP4 params keep
-        their packed param buffer and are quantized from their main params instead.
+        In an FP4 model with MXFP8 non-expert params (fp4_param_gather), NVFP4 params keep
+        their own persistent packed param_data buffer (not aliased with grad_data) and are
+        quantized via _quantize_nvfp4_main_params_to_model_params() instead of here.
         """
         if self.ddp_config.use_megatron_fsdp:
             raise NotImplementedError(
@@ -3425,7 +3446,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         ):
             for shard_main_param, model_param in zip(shard_main_group, model_group):
                 if is_nvfp4tensor(model_param) or self._is_grouped_nvfp4_param(model_param):
-                    # Quantized below.
+                    # NVFP4 params keep persistent param_data and are quantized in
+                    # _quantize_nvfp4_main_params_to_model_params().
                     continue
                 # Get position in param buffer
                 param_range_map = self._get_model_param_range_map(model_param)
@@ -3439,13 +3461,6 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 shard_param_buffer = param_buffer.view(-1)[world_range.start : world_range.end]
 
                 shard_param_buffer.copy_(shard_main_param)
-
-        if self.ddp_config.fp4_param_gather:
-            # Quantize FP32 master shards back to the NVFP4 model params (rowwise only), whose
-            # packed storage is the param buffer, as _copy_main_params_to_model_params does.
-            quantize_nvfp4_param_shard(
-                *self._get_nvfp4_params_and_shard_fp32_from_nvfp4(), self.data_parallel_group
-            )
 
         # Staging params into the DDP param buffer invalidates any prior "already
         # dispatched" state. The next forward pre-hook must run post-sync cleanup,
