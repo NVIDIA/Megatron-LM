@@ -259,6 +259,9 @@ def get_attention_mask(seq_length: int) -> torch.Tensor:
 
 
 # Initialize cache for sequence parallel modules
+# moe_layer_cache holds weak references to the MoE layers of `_moe_layer_cache_owner`, in module
+# order. The model keeps its layers alive while it lives, and the cache must not keep a dropped
+# model's layers and expert weights alive after it.
 moe_layer_cache = None
 _moe_metadata_sync_initialized = False
 _moe_layer_cache_owner = None
@@ -284,7 +287,7 @@ def _init_moe_expert_cache(model):
         if isinstance(module, MoELayer):
             oid = id(module)
             if oid not in seen_modules:
-                moe_layer_cache.append(module)
+                moe_layer_cache.append(weakref.ref(module))
                 seen_modules.add(oid)
 
         for child in module.children():
@@ -293,6 +296,11 @@ def _init_moe_expert_cache(model):
     walk(model)
     _moe_layer_cache_owner = weakref.ref(model)
     _moe_metadata_sync_initialized = False
+
+
+def _cached_moe_layers():
+    """The MoE layers in `moe_layer_cache` that are still alive, in module order."""
+    return [layer for layer in (layer_ref() for layer_ref in moe_layer_cache) if layer is not None]
 
 
 def set_moe_metadata_sync(model) -> None:
@@ -321,7 +329,7 @@ def set_moe_metadata_sync(model) -> None:
             for submodule in module.modules():
                 forward_of[id(submodule)] = id(module)
     synced_forwards = set()
-    for moe_layer in moe_layer_cache:
+    for moe_layer in _cached_moe_layers():
         forward = forward_of.get(id(moe_layer))
         dispatcher = getattr(moe_layer, '_inference_token_dispatcher', None)
         if dispatcher is not None:
@@ -354,7 +362,7 @@ def set_decode_expert_padding(model, set_to: bool = False, capacity_factor: int 
     cfg.moe_expert_capacity_factor = capacity_factor
 
     # Update all token dispatchers
-    for moe_layer in moe_layer_cache:
+    for moe_layer in _cached_moe_layers():
 
         dispatcher = moe_layer.token_dispatcher
         # turn padding on/off
