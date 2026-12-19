@@ -1439,11 +1439,21 @@ class ChunkOffloadHandler:
             PipelineOffloadManager.get_instance().pop_backward_chunk(name)
         cur_backward_chunk = PipelineOffloadManager.get_instance().cur_backward_chunk()
         assert cur_backward_chunk is self, f"Chunk mismatch {cur_backward_chunk} {self}"
-        # Wait for reload to complete before using tensors
-        if not is_graph_capturing() and len(self._reloading_group) > 0:
+        # Wait for reload to complete before using tensors.
+        # Under CUDA graph capture, a reload launched earlier in the same graph
+        # (e.g. attn_proj triggering core_attn reload inside one attention graph)
+        # has forked h2d_stream into the active capture and must be joined before
+        # the consumer backward reads the reloaded buffers.
+        if len(self._reloading_group) > 0:
             for reloading_group in self._reloading_group:
                 if reloading_group._name == name:
-                    reloading_group.wait_reload_event(torch.cuda.current_stream())
+                    if not is_graph_capturing():
+                        reloading_group.wait_reload_event(torch.cuda.current_stream())
+                    else:
+                        with torch.cuda.stream(self.h2d_stream):
+                            h2d_capturing = torch.cuda.is_current_stream_capturing()
+                        if h2d_capturing:
+                            torch.cuda.current_stream().wait_stream(self.h2d_stream)
                     self._reloading_group.remove(reloading_group)
                     break
 
