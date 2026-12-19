@@ -523,6 +523,30 @@ def test_getitem_thd_sft_prompt_is_masked():
     assert loss_mask.sum() > 0  # assistant span still contributes
 
 
+@pytest.mark.parametrize("seq_length,expected_answer", [(2, ""), (3, "d"), (4, "de")])
+def test_getitem_sft_truncation_preserves_targets(seq_length, expected_answer):
+    tok = _FakeTokenizer()
+    messages = [
+        {"role": "user", "content": "abc"},
+        {"role": "assistant", "content": "def"},
+    ]
+    ds = _make_varlen([messages], _make_config(tok, seq_length=seq_length))
+    out = ds[0]
+    # After the shift, "b" and "c" are masked. Only the retained answer is supervised.
+    assert out["labels"].tolist() == [IGNORE_INDEX, IGNORE_INDEX] + tok.tokenize(expected_answer)
+    assert out["loss_mask"].tolist() == [0.0, 0.0] + [1.0] * len(expected_answer)
+
+
+@pytest.mark.parametrize("sbhd", [False, True])
+def test_getitem_pretrain_appends_eod_only_when_it_fits(sbhd):
+    tok = _FakeTokenizer()
+    ds = _make_varlen(["abcd", "abcde", "abcdef"], _make_config(tok, seq_length=4, sbhd=sbhd))
+    # The fifth token is the last label, whether or not more text follows it.
+    assert ds[0]["labels"].tolist() == tok.tokenize("bcd") + [tok.eod]
+    assert ds[1]["labels"].tolist() == tok.tokenize("bcde")
+    assert ds[2]["labels"].tolist() == tok.tokenize("bcde")
+
+
 def test_getitem_thd_pad_masked_by_position_keeps_real_eod():
     """Regression: with pad falling back to eod, the real end-of-document EOD
     target must stay in the loss (masked by position, not by value)."""
