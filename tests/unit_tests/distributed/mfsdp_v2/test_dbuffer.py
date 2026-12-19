@@ -21,6 +21,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.placement imp
     ShardLayout,
     TensorAtomic,
 )
+from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.range import Range
 
 
 def _row_atomic_layout(tensors, mesh, shard_layout, *, block_size=1):
@@ -371,6 +372,10 @@ def test_replicate_get_tensor_view_and_dtensor(distributed_setup):
     _assert_dbuffer_local_tensors_close(buffer, tensors)
     dtensor = buffer.get_dtensor(0)
     torch.testing.assert_close(dtensor.to_local(), tensors[0], rtol=0, atol=0)
+    assert all(
+        buffer.get_owned_rows(index) == Range(0, tensor.size(0))
+        for index, tensor in enumerate(tensors)
+    )
 
 
 def test_distribute_tensors_moves_inputs_to_mesh_device(distributed_setup):
@@ -724,6 +729,19 @@ def test_get_dtensor_from_sharded_buffer(distributed_setup):
     )
     assert dtensor.shape == tensors[0].shape
     assert dtensor.placements == (Shard(0),)
+
+
+def test_get_owned_rows_from_sharded_buffer(distributed_setup):
+    """A sharded view holds the logical tensor's rows given by ``get_owned_rows``."""
+    mesh = init_device_mesh(distributed_setup.device.type, (distributed_setup.world_size,))
+    tensors = _same_tensors_on_all_ranks(distributed_setup.device)
+    sharded_buffer = DBuffer.distribute_tensors(tensors, mesh, [RowAtomic()])
+
+    for index, tensor in enumerate(tensors):
+        view = sharded_buffer.get_tensor_view(index)
+        rows = sharded_buffer.get_owned_rows(index)
+        assert rows.numel == view.size(0)
+        torch.testing.assert_close(view, tensor[rows.start : rows.end], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(

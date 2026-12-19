@@ -54,7 +54,7 @@ class ExecutionOrder:
 
     @property
     def position(self) -> int:
-        """Index of the next event to consume."""
+        """Number of events consumed since the cursor last returned to the start."""
         return self._position
 
     def append(self, item: ExecutionEvent) -> None:
@@ -68,32 +68,39 @@ class ExecutionOrder:
             if module is not None:
                 yield ExecutionEvent(module, kind)
 
-    def expect(self, event: ExecutionEvent) -> None:
-        """Raise when the cursor is not at ``event`` without advancing."""
-        if self.peek() != event:
+    def consume(self, event: ExecutionEvent) -> None:
+        """Check that ``event`` comes next in the trace and move the cursor past it.
+
+        After the last event the cursor stays at the end, so ``remaining()`` is empty
+        and nothing past the trace is prefetched. The cursor wraps to the first event
+        only when another event arrives, as in a schedule with more microbatches than
+        the recorded one.
+        """
+        if self._position == len(self._items):
+            self._position = 0
+        expected = self._event_at(self._position)
+        if expected != event:
             raise RuntimeError(
                 "FSDP module calls diverged from the expected execution order "
-                f"at position {self.position}: expected {self.peek()}, got {event}."
+                f"at position {self._position}: expected {expected}, got {event}."
             )
+        self._position += 1
 
-    def peek(self, offset: int = 0) -> ExecutionEvent | None:
-        """Read an event relative to the cursor without wrapping or advancing."""
-        index = self._position + offset
+    def remaining(self) -> Iterator[ExecutionEvent]:
+        """Yield the events not yet consumed, up to the end of the trace without wrapping."""
+        index = self._position
+        while (event := self._event_at(index)) is not None:
+            yield event
+            index += 1
+
+    def _event_at(self, index: int) -> ExecutionEvent | None:
+        """Return the live event at ``index``, or None past the end of the trace."""
         if not 0 <= index < len(self._items):
             return None
         module_ref, kind = self._items[index]
         module = module_ref()
         return None if module is None else ExecutionEvent(module, kind)
 
-    def successors(self) -> Iterator[ExecutionEvent]:
-        """Look ahead from the current occurrence without wrapping or advancing."""
-        offset = 1
-        while (event := self.peek(offset)) is not None:
-            yield event
-            offset += 1
-
-    def advance(self) -> None:
-        """Consume one occurrence and automatically wrap at the end of the trace."""
-        if not self._items:
-            raise RuntimeError("Cannot advance an empty FSDP execution order.")
-        self._position = (self._position + 1) % len(self._items)
+    def rewind(self) -> None:
+        """Move the cursor back to the first event."""
+        self._position = 0

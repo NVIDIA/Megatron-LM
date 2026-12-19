@@ -1358,11 +1358,16 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="inference_flashinfer_sampling",
         sources=("megatron/core/inference/sampling/flashinfer_sampling.py",),
+        tests=(K + "test_flashinfer_sampling.py",),
         kind="dispatch",
         training_path=False,
-        exempt_reason="FlashInfer top-k / top-p sampling kernels driven by an explicit torch.Generator "
-        "with deterministic=True; a seed-restore replay test needs flashinfer in the unit-test "
-        "container and is tracked as a follow-up.",
+        notes="FlashInfer sampling kernels driven by an explicit torch.Generator with "
+        "deterministic=True. Replayed under side-stream contention at a 131072-token "
+        "vocabulary: chain_speculative_sampling with p != q (rejection and residual rows) and "
+        "q == p (bonus rows); probs_kernel (top_k_mask_logits, temperature softmax, "
+        "deterministic top_p_renorm_probs) on a mixed top-k / top-p batch; and "
+        "sample_from_probs (sampling_from_probs) on full and top-k-supported rows, with a "
+        "fresh seeded generator per replay. Skipped without flashinfer.",
     ),
     KernelEntry(
         name="inference_tp_layers",
@@ -1514,7 +1519,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/dsa_gqa_inference.py",
             "megatron/core/transformer/experimental_attention_variant/dsa_gqa_inference_kernels.py",
         ),
-        tests=(K + "test_inference_kernels.py",),
+        tests=(K + "test_inference_kernels.py", K + "test_dsa_gqa_sp_replay.py"),
         kind="triton",
         training_path=False,
         notes="Deterministic mode routes decode rows, like prefill rows, through Triton scores "
@@ -1596,7 +1601,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="dsa_min_memory_torch",
         sources=("megatron/core/transformer/experimental_attention_variant/dsa_min_memory.py",),
-        tests=("tests/unit_tests/transformer/test_dsa_min_memory_kernels.py",),
+        tests=(
+            "tests/unit_tests/transformer/test_dsa_min_memory_kernels.py",
+            K + "test_dsa_gqa_sp_replay.py",
+        ),
         kind="torch-op",
         notes="index_add_ accumulates the key, value and indexer-K gradients where top-k selects "
         "one key more than once, so the sum order follows kernel scheduling. The accumulation runs "
