@@ -1053,9 +1053,10 @@ def topk_routing_with_score_function(
         )
         else None
     )
-    assert not (
-        fused and (precomputed_indices is not None or ckpt_replay_state is not None)
-    ), "precomputed_indices / checkpoint_router_replay is not supported with the fused top-k score function."
+    assert not (fused and (precomputed_indices is not None or ckpt_replay_state is not None)), (
+        "precomputed_indices / checkpoint_router_replay is not supported with "
+        "the fused top-k score function."
+    )
     if fused:
         if not HAVE_TE or fused_topk_with_score_function is None:
             raise ValueError(
