@@ -14,6 +14,7 @@ import torch
 
 from megatron.core.inference.contexts.dynamic_context import (
     BlockOverflowError,
+    InvalidRequestError,
     MaxSequenceLengthOverflowError,
     PromptPreparationError,
     RequestOverflowError,
@@ -249,6 +250,13 @@ def test_error_event_serialization_with_context_error_factory():
             PromptPreparationError,
             5,
             "Prefix fetch failed",
+            False,
+        ),
+        (
+            DynamicInferenceEventType.ERROR_NONTRANSIENT,
+            InvalidRequestError,
+            6,
+            "prompt is empty",
             False,
         ),
     ]
