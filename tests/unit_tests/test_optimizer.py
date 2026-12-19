@@ -34,6 +34,7 @@ from megatron.core.optimizer import (
     get_standard_config_overrides,
 )
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer.grad_scaler import DynamicGradScaler
 from megatron.core.optimizer.optimizer import (
     Float16OptimizerWithFloat16Params,
     MegatronOptimizer,
@@ -2100,6 +2101,206 @@ def test_synchronize_steps_aligns_lagging_group():
     assert outer._synchronize_steps() == 7
     assert dense.param_groups[0]['step'] == 7
     assert 'step' not in expert.param_groups[0]
+
+
+class _RecordingGradScaler:
+    """Minimal grad scaler stub recording every ``found_inf`` update signal."""
+
+    def __init__(self) -> None:
+        self.updates: list[bool] = []
+
+    def update(self, found_inf: bool) -> None:
+        self.updates.append(found_inf)
+
+
+class _StubMixedPrecisionOptimizer(Float16OptimizerWithFloat16Params):
+    """Minimal MixedPrecisionOptimizer exercising real ``prepare_grads`` without CUDA."""
+
+    def __init__(self, grad_scaler, found_inf: bool = False) -> None:
+        self.config = SimpleNamespace(timers=None, barrier_with_L1_time=False)
+        self.grad_scaler = grad_scaler
+        self.is_stub_optimizer = True
+        self.next_found_inf = found_inf
+
+    def _unscale_main_grads_and_check_for_nan(self) -> bool:
+        return self.next_found_inf
+
+
+def test_chained_optimizer_prepare_grads_updates_scalers_in_lockstep():
+    """All chained grad scalers receive the aggregated overflow signal on every step.
+
+    ``ChainedOptimizer.scale_loss`` reads only ``chained_optimizers[0].get_loss_scale()``.
+    If each sub-optimizer updates its own scaler on its local ``found_inf`` flag, a
+    one-sided overflow (e.g. only MoE expert gradients overflowing) desynchronizes the
+    scalers and corrupts gradient unscaling on subsequent steps.
+    """
+    dense_scaler = _RecordingGradScaler()
+    expert_scaler = _RecordingGradScaler()
+    dense = _StubMixedPrecisionOptimizer(dense_scaler)
+    expert = _StubMixedPrecisionOptimizer(expert_scaler)
+    chained = _chain(dense, expert)
+
+    # One-sided overflow in the second sub-optimizer (e.g. experts only).
+    dense.next_found_inf = False
+    expert.next_found_inf = True
+    assert chained.prepare_grads() is True
+    assert dense_scaler.updates == [True]
+    assert expert_scaler.updates == [True]
+
+    # One-sided overflow in the first sub-optimizer (e.g. dense only).
+    dense.next_found_inf = True
+    expert.next_found_inf = False
+    assert chained.prepare_grads() is True
+    assert dense_scaler.updates == [True, True]
+    assert expert_scaler.updates == [True, True]
+
+    # Finite step across all sub-optimizers.
+    dense.next_found_inf = False
+    expert.next_found_inf = False
+    assert chained.prepare_grads() is False
+    assert dense_scaler.updates == [True, True, False]
+    assert expert_scaler.updates == [True, True, False]
+
+
+def test_chained_optimizer_prepare_grads_nested_shared_and_mixed_children():
+    """Nested chains, shared scalers, and custom sub-optimizers stay consistent."""
+
+    class _CustomOptimizer:
+        """Sub-optimizer implementing the legacy 0-arg ``prepare_grads`` signature."""
+
+        def __init__(self, found_inf: bool = False) -> None:
+            self.next_found_inf = found_inf
+
+        def prepare_grads(self) -> bool:
+            return self.next_found_inf
+
+    # Empty chain is a no-op returning False.
+    assert _chain().prepare_grads() is False
+
+    # Nested ChainedOptimizer: overflow in a nested leaf propagates to the outer sibling.
+    outer_scaler = _RecordingGradScaler()
+    inner_scaler_a = _RecordingGradScaler()
+    inner_scaler_b = _RecordingGradScaler()
+    outer_opt = _StubMixedPrecisionOptimizer(outer_scaler, found_inf=False)
+    inner_opt_a = _StubMixedPrecisionOptimizer(inner_scaler_a, found_inf=False)
+    inner_opt_b = _StubMixedPrecisionOptimizer(inner_scaler_b, found_inf=True)
+    nested = _chain(outer_opt, _chain(inner_opt_a, inner_opt_b))
+
+    assert nested.prepare_grads() is True
+    assert outer_scaler.updates == [True]
+    assert inner_scaler_a.updates == [True]
+    assert inner_scaler_b.updates == [True]
+
+    # Reverse direction: overflow in the outer sibling propagates into the nested chain.
+    outer_opt.next_found_inf = True
+    inner_opt_b.next_found_inf = False
+    assert nested.prepare_grads() is True
+    assert outer_scaler.updates == [True, True]
+    assert inner_scaler_a.updates == [True, True]
+    assert inner_scaler_b.updates == [True, True]
+
+    # Shared scaler is updated once per step, not once per sub-optimizer; a sub-optimizer
+    # without a scaler or without the ``update_grad_scaler`` parameter still contributes.
+    shared_scaler = _RecordingGradScaler()
+    shared_a = _StubMixedPrecisionOptimizer(shared_scaler, found_inf=False)
+    shared_b = _StubMixedPrecisionOptimizer(shared_scaler, found_inf=False)
+    unscaled = _StubMixedPrecisionOptimizer(None, found_inf=False)
+    custom = _CustomOptimizer(found_inf=True)
+    mixed = _chain(shared_a, shared_b, unscaled, custom)
+
+    assert mixed.prepare_grads() is True
+    assert shared_scaler.updates == [True]
+
+    custom.next_found_inf = False
+    assert mixed.prepare_grads() is False
+    assert shared_scaler.updates == [True, False]
+
+
+def test_chained_optimizer_fp16_dynamic_grad_scalers_stay_in_lockstep():
+    """Real FP16 sub-optimizers keep their DynamicGradScalers aligned across steps."""
+    Utils.initialize_model_parallel()
+    try:
+        config = OptimizerConfig(optimizer="sgd", lr=0.1, fp16=True, clip_grad=0.0)
+        dense_param = torch.nn.Parameter(torch.ones(4, dtype=torch.float16, device="cuda"))
+        expert_param = torch.nn.Parameter(torch.ones(4, dtype=torch.float16, device="cuda"))
+
+        def make_scaler() -> DynamicGradScaler:
+            return DynamicGradScaler(
+                initial_scale=16.0,
+                min_scale=1.0,
+                growth_factor=2.0,
+                backoff_factor=0.5,
+                growth_interval=2,
+                hysteresis=1,
+            )
+
+        dense_opt = Float16OptimizerWithFloat16Params(
+            SGD([dense_param], lr=0.1), config, make_scaler(), lambda *args, **kwargs: None
+        )
+        expert_opt = Float16OptimizerWithFloat16Params(
+            SGD([expert_param], lr=0.1), config, make_scaler(), lambda *args, **kwargs: None
+        )
+        chained = ChainedOptimizer([dense_opt, expert_opt])
+
+        # Step 1: only expert gradients overflow while dense gradients remain finite.
+        loss_scale = chained.get_loss_scale()
+        dense_param.grad = torch.ones_like(dense_param) * loss_scale.half()
+        expert_param.grad = torch.full_like(expert_param, float("inf"))
+
+        update_successful, grad_norm, num_zeros = chained.step()
+        assert update_successful is False
+        assert grad_norm is None
+        assert num_zeros is None
+        assert dense_opt.grad_scaler.scale.item() == 8.0
+        assert expert_opt.grad_scaler.scale.item() == 8.0
+        assert chained.get_loss_scale().item() == 8.0
+        torch.testing.assert_close(dense_param.data, torch.ones_like(dense_param))
+        torch.testing.assert_close(expert_param.data, torch.ones_like(expert_param))
+
+        # Step 2: both receive finite gradients scaled by chained.get_loss_scale() (8.0).
+        # Because both scalers backed off to 8.0, both unscale identically to 1.0.
+        chained.zero_grad()
+        loss_scale = chained.get_loss_scale()
+        dense_param.grad = torch.ones_like(dense_param) * loss_scale.half()
+        expert_param.grad = torch.ones_like(expert_param) * loss_scale.half()
+
+        update_successful, _, _ = chained.step()
+        assert update_successful is True
+        expected = torch.full((4,), 0.9, dtype=torch.float16, device="cuda")
+        torch.testing.assert_close(dense_param.data, expected)
+        torch.testing.assert_close(expert_param.data, expected)
+        assert dense_opt.grad_scaler.scale.item() == 8.0
+        assert expert_opt.grad_scaler.scale.item() == 8.0
+
+        # Step 3: reverse one-sided overflow (dense only) backs off both scalers to 4.0.
+        chained.zero_grad()
+        loss_scale = chained.get_loss_scale()
+        dense_param.grad = torch.full_like(dense_param, float("inf"))
+        expert_param.grad = torch.ones_like(expert_param) * loss_scale.half()
+
+        update_successful, grad_norm, num_zeros = chained.step()
+        assert update_successful is False
+        assert grad_norm is None
+        assert num_zeros is None
+        assert dense_opt.grad_scaler.scale.item() == 4.0
+        assert expert_opt.grad_scaler.scale.item() == 4.0
+        assert chained.get_loss_scale().item() == 4.0
+
+        # Steps 4 & 5: two consecutive finite steps trigger growth_interval=2 on both scalers.
+        for _ in range(2):
+            chained.zero_grad()
+            loss_scale = chained.get_loss_scale()
+            dense_param.grad = torch.ones_like(dense_param) * loss_scale.half()
+            expert_param.grad = torch.ones_like(expert_param) * loss_scale.half()
+            update_successful, _, _ = chained.step()
+            assert update_successful is True
+
+        torch.testing.assert_close(dense_param.data, expert_param.data, atol=0, rtol=0)
+        assert dense_opt.grad_scaler.scale.item() == 8.0
+        assert expert_opt.grad_scaler.scale.item() == 8.0
+        assert chained.get_loss_scale().item() == 8.0
+    finally:
+        Utils.destroy_model_parallel()
 
 
 def _decay_layer_params(fp32_decay):
