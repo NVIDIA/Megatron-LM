@@ -282,6 +282,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "under contention with explicit TP groups.",
     ),
     KernelEntry(
+        name="liger_fused_linear_cross_entropy",
+        sources=("megatron/core/ops/loss/liger_fused_linear_cross_entropy.py",),
+        tests=(K + "test_liger_loss.py",),
+        kind="external-lib",
+        notes="Replay cached and chunked projection, loss and both gradients under contention.",
+    ),
+    KernelEntry(
         name="te_batched_linear_matrix_parameter",
         sources=(
             "megatron/core/extensions/te_batched_linear.py",
