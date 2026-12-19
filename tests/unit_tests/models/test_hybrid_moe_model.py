@@ -87,6 +87,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "csa_window_size": 128,
     "cuda_graph_capture_eval": False,
     "cuda_graph_impl": "none",
+    "cuda_graph_batched_input_staging": False,
     "cuda_graph_pair_hybrid_layers": False,
     "cuda_graph_retain_backward_graph": False,
     "cuda_graph_modules": [],
