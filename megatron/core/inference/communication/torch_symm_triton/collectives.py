@@ -23,7 +23,7 @@ try:
 except ImportError:
     _SymmetricMemory = MagicMock()
 
-from .barrier import symm_mem_sync
+from .barrier import decoupled_barrier, symm_mem_sync_if
 from .kernel_config import SYMM_MEM_KERNEL_CONFIG
 from .multimem_asm import ld_128, st_128
 from .utils import are_tensors_nvls_eligible, get_flat_tid, sync_threads
@@ -80,6 +80,7 @@ def _multimem_all_gather_kernel(
     WORLD_SIZE: tl.constexpr,
     BARRIER_BEFORE: tl.constexpr,
     USE_PDL: tl.constexpr = False,
+    SYNC: tl.constexpr = True,
 ):
     """Single-tensor multicast all-gather kernel."""
     if USE_PDL:
@@ -89,7 +90,8 @@ def _multimem_all_gather_kernel(
         # this all-gather reuses the symmetric buffer. The usual RS -> AG
         # sequence gets this ordering from the reduce-scatter; consecutive AGs
         # must request it explicitly.
-        symm_mem_sync(
+        symm_mem_sync_if(
+            SYNC,
             signal_pad_ptrs,
             None,
             RANK,
@@ -103,7 +105,8 @@ def _multimem_all_gather_kernel(
         local_ptr, multicast_ptr, byte_offset, numel, BLOCK_SIZE, NUMEL_PER_THREAD, RANK, WORLD_SIZE
     )
     sync_threads()
-    symm_mem_sync(
+    symm_mem_sync_if(
+        SYNC,
         signal_pad_ptrs,
         None,
         RANK,
@@ -130,6 +133,7 @@ def _multimem_all_gather_3_kernel(
     NUMEL_PER_THREAD: tl.constexpr,
     RANK: tl.constexpr,
     WORLD_SIZE: tl.constexpr,
+    SYNC: tl.constexpr = True,
 ):
     """
     Fused 3-tensor multicast all-gather. Processes three tensors in sequence
@@ -167,7 +171,8 @@ def _multimem_all_gather_3_kernel(
         WORLD_SIZE,
     )
     sync_threads()
-    symm_mem_sync(
+    symm_mem_sync_if(
+        SYNC,
         signal_pad_ptrs,
         None,
         RANK,
@@ -189,6 +194,7 @@ def _multimem_reduce_scatter_kernel(
     WORLD_SIZE: tl.constexpr,
     REDUCE_F32: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
+    SYNC: tl.constexpr = True,
 ):
     """
     Triton kernel to perform multicast reduce-scatter over nvlink using multimem instructions.
@@ -196,7 +202,8 @@ def _multimem_reduce_scatter_kernel(
     """
     if USE_PDL:
         gdc_wait()
-    symm_mem_sync(
+    symm_mem_sync_if(
+        SYNC,
         signal_pad_ptrs,
         None,
         RANK,
@@ -266,6 +273,7 @@ def multimem_all_gather(
     symm_mem_hdl: _SymmetricMemory,
     byte_offset: int = 0,
     barrier_before: bool = False,
+    decoupled_barriers: bool = False,
     **kwargs,
 ) -> torch.Tensor:
     """
@@ -291,6 +299,8 @@ def multimem_all_gather(
     numel_per_thread, num_blocks, config = _kernel_launch_config(
         input_tensor.element_size(), output_tensor.numel(), symm_mem_hdl.world_size, **kwargs
     )
+    if decoupled_barriers and barrier_before:
+        decoupled_barrier(symm_mem_hdl)
     _multimem_all_gather_kernel[(num_blocks, 1, 1)](
         input_tensor.data_ptr(),
         symm_mem_hdl.multicast_ptr,
@@ -304,7 +314,10 @@ def multimem_all_gather(
         BARRIER_BEFORE=barrier_before,
         num_warps=config["num_warps"],
         **pdl_kwargs(),
+        SYNC=not decoupled_barriers,
     )
+    if decoupled_barriers:
+        decoupled_barrier(symm_mem_hdl)
 
     return output_tensor
 
@@ -320,6 +333,7 @@ def multimem_all_gather_fused(
     input_2: torch.Tensor,
     byte_offset_2: int,
     symm_mem_hdl: _SymmetricMemory,
+    decoupled_barriers: bool = False,
     **kwargs,
 ) -> None:
     """
@@ -359,13 +373,17 @@ def multimem_all_gather_fused(
         RANK=symm_mem_hdl.rank,
         WORLD_SIZE=symm_mem_hdl.world_size,
         num_warps=config["num_warps"],
+        SYNC=not decoupled_barriers,
     )
+    if decoupled_barriers:
+        decoupled_barrier(symm_mem_hdl)
 
 
 def multimem_reduce_scatter(
     output_tensor: torch.Tensor,
     input_tensor: torch.Tensor,
     symm_mem_hdl: _SymmetricMemory,
+    decoupled_barriers: bool = False,
     **kwargs,
 ) -> torch.Tensor:
     """
@@ -394,6 +412,8 @@ def multimem_reduce_scatter(
     numel_per_thread, num_blocks, config = _kernel_launch_config(
         output_tensor.element_size(), input_tensor.numel(), symm_mem_hdl.world_size, **kwargs
     )
+    if decoupled_barriers:
+        decoupled_barrier(symm_mem_hdl)
     _multimem_reduce_scatter_kernel[(num_blocks, 1, 1)](
         output_tensor.data_ptr(),
         symm_mem_hdl.multicast_ptr,
@@ -406,6 +426,7 @@ def multimem_reduce_scatter(
         num_warps=config["num_warps"],
         REDUCE_F32=reduce_f32,
         **pdl_kwargs(),
+        SYNC=not decoupled_barriers,
     )
 
     return output_tensor

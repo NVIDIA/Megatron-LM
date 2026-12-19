@@ -5,6 +5,8 @@
 
 from unittest.mock import MagicMock
 
+import torch
+
 from megatron.core.utils import null_decorator
 
 try:
@@ -119,3 +121,59 @@ def symm_mem_sync(
     if flat_tid < world_size:
         _send_signal(send_addrs, "release" if hasPreviousMemAccess else "relaxed")
         _wait_signal(wait_addrs, "acquire" if hasSubsequentMemAccess else "relaxed")
+
+
+@triton.jit
+def symm_mem_sync_if(
+    enabled: tl.constexpr,
+    signal_pad_ptrs,
+    block_id,
+    rank: tl.constexpr,
+    world_size: tl.constexpr,
+    hasPreviousMemAccess: tl.constexpr = False,
+    hasSubsequentMemAccess: tl.constexpr = False,
+):
+    """Run `symm_mem_sync` only when `enabled` is true.
+
+    Normally every block of a collective waits at a cross-GPU barrier. When prefill and
+    decode run collectives on the same GPU at the same time, the waiting blocks of one can
+    hold the SMs the other needs, and the GPUs deadlock. With ``decoupled_barriers=True``
+    the launcher passes ``enabled=False`` and calls ``symm_mem_hdl.barrier()`` before and
+    after the kernel instead. That barrier is a one-block kernel on the current stream. It
+    makes earlier writes visible to peers and peer writes visible to later work. Each thread
+    then has at most one waiting block at a time.
+    """
+    if enabled:
+        symm_mem_sync(
+            signal_pad_ptrs,
+            block_id,
+            rank,
+            world_size,
+            hasPreviousMemAccess=hasPreviousMemAccess,
+            hasSubsequentMemAccess=hasSubsequentMemAccess,
+        )
+
+
+def _default_group_timeout_ms() -> int:
+    """Return the default process group's timeout in milliseconds, or 0 if there is none.
+
+    PyTorch has no public way to read a group's timeout, so this reads the CUDA backend's
+    options. A world without a CUDA backend (for example gloo only) gives 0.
+    """
+    if not torch.distributed.is_initialized():
+        return 0
+    try:
+        backend = torch.distributed.group.WORLD._get_backend(torch.device("cuda"))
+    except RuntimeError:
+        return 0
+    return int(backend.options._timeout.total_seconds() * 1000)
+
+
+def decoupled_barrier(symm_mem_hdl) -> None:
+    """Run the one-block barrier kernel used for decoupled barriers (see `symm_mem_sync_if`).
+
+    Like an NCCL collective under its watchdog, it does not wait for a peer forever. After
+    the default process group's timeout it traps on the device, which fails the
+    process with a CUDA error. This catches a peer process that has died.
+    """
+    symm_mem_hdl.barrier(timeout_ms=_default_group_timeout_ms())
