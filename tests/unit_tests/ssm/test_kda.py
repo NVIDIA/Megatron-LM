@@ -2,6 +2,7 @@
 
 import os
 from dataclasses import fields
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -16,6 +17,7 @@ from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.layers.utils import Symbols, create_layer_config
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.gated_delta_net import HAVE_FLA_GDN2, HAVE_FLA_KDA, KimiDeltaAttention
+from megatron.core.ssm.gated_delta_net import kda as kda_module
 from megatron.core.ssm.gated_delta_net.common import _kda_fp8_disabled
 from megatron.core.ssm.gdn_layer_config import GDNLayerConfig
 from megatron.core.ssm.kda_layer_config import KDALayerConfig
@@ -30,6 +32,7 @@ from tests.unit_tests.transformer.test_multi_latent_attention import (
 )
 
 os.environ.update({"NCCL_NVLS_ENABLE": "0"})
+os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 _KDA_INPUT_GRAD_ATOL = 3.2e-2
 _KDA_INPUT_GRAD_RELATIVE_L2 = 5e-3
@@ -229,11 +232,309 @@ def test_kda_packed_matches_unpacked_cp1(two_stage_gates):
         Utils.destroy_model_parallel()
 
 
+def _assert_bytes_equal(first: torch.Tensor, second: torch.Tensor) -> None:
+    assert first.shape == second.shape
+    assert first.dtype == second.dtype
+    assert torch.equal(
+        first.detach().contiguous().reshape(-1).view(torch.uint8),
+        second.detach().contiguous().reshape(-1).view(torch.uint8),
+    )
+
+
+@pytest.mark.parametrize("with_bias", [False, True])
+@pytest.mark.parametrize("dilation", [1, 2])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_causal_conv1d_packed_deterministic_matches_reference_and_replays(
+    with_bias, dilation, dtype
+):
+    torch.manual_seed(1234)
+    cu_seqlens = torch.tensor([0, 1, 5, 12, 23], dtype=torch.int32)
+    seq_len = int(cu_seqlens[-1].item())
+    channels = 12
+    kernel_size = 4
+
+    qkv = torch.randn((1, seq_len, channels), dtype=dtype)
+    weight = torch.randn((channels, 1, kernel_size), dtype=dtype)
+    bias = torch.randn((channels,), dtype=dtype) if with_bias else None
+    grad_output = torch.randn((1, seq_len, channels), dtype=dtype)
+
+    ref_qkv = qkv.detach().clone().requires_grad_(True)
+    ref_weight = weight.detach().clone().requires_grad_(True)
+    ref_bias = bias.detach().clone().requires_grad_(True) if with_bias else None
+    pad_left = (kernel_size - 1) * dilation
+    ref_segments = []
+    for start, end in zip(cu_seqlens[:-1].tolist(), cu_seqlens[1:].tolist()):
+        seg = ref_qkv[:, start:end, :].float().transpose(1, 2).contiguous()
+        conv_seg = F.conv1d(
+            input=seg,
+            weight=ref_weight.float(),
+            bias=ref_bias.float() if ref_bias is not None else None,
+            stride=1,
+            padding=pad_left,
+            dilation=dilation,
+            groups=channels,
+        )[..., : end - start]
+        ref_segments.append(F.silu(conv_seg).to(dtype).transpose(1, 2).contiguous())
+    ref_out = torch.cat(ref_segments, dim=1)
+    ref_inputs = (ref_qkv, ref_weight, ref_bias) if with_bias else (ref_qkv, ref_weight)
+    ref_grads = torch.autograd.grad(ref_out, ref_inputs, grad_output)
+
+    runs = []
+    for _ in range(3):
+        x = qkv.detach().clone().requires_grad_(True)
+        w = weight.detach().clone().requires_grad_(True)
+        b = bias.detach().clone().requires_grad_(True) if with_bias else None
+        out = kda_module._causal_conv1d_packed_deterministic(
+            qkv=x, weight=w, bias=b, cu_seqlens=cu_seqlens, act_fn=F.silu, dilation=dilation
+        )
+        inputs = (x, w, b) if with_bias else (x, w)
+        grads = torch.autograd.grad(out, inputs, grad_output)
+        runs.append((out.detach(), tuple(g.detach() for g in grads)))
+
+    tol = dict(atol=1e-5, rtol=1e-5) if dtype == torch.float32 else dict(atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(runs[0][0], ref_out.detach(), **tol)
+    for actual_grad, expected_grad in zip(runs[0][1], ref_grads):
+        torch.testing.assert_close(actual_grad, expected_grad, **tol)
+
+    for out, grads in runs[1:]:
+        _assert_bytes_equal(out, runs[0][0])
+        for grad, ref_replay_grad in zip(grads, runs[0][1]):
+            _assert_bytes_equal(grad, ref_replay_grad)
+
+
+@pytest.mark.parametrize("dilation", [1, 2])
+def test_causal_conv1d_packed_deterministic_isolates_documents(dilation):
+    torch.manual_seed(4321)
+    cu_seqlens = torch.tensor([0, 5, 11, 18], dtype=torch.int32)
+    seq_len = int(cu_seqlens[-1].item())
+    channels = 8
+    kernel_size = 4
+
+    qkv = torch.randn((1, seq_len, channels), dtype=torch.float32)
+    weight = torch.randn((channels, 1, kernel_size), dtype=torch.float32)
+    bias = torch.randn((channels,), dtype=torch.float32)
+
+    base_out = kda_module._causal_conv1d_packed_deterministic(
+        qkv=qkv, weight=weight, bias=bias, cu_seqlens=cu_seqlens, act_fn=F.silu, dilation=dilation
+    )
+
+    perturbed_doc0 = qkv.clone()
+    perturbed_doc0[:, :5, :] += 100.0
+    out_doc0 = kda_module._causal_conv1d_packed_deterministic(
+        qkv=perturbed_doc0,
+        weight=weight,
+        bias=bias,
+        cu_seqlens=cu_seqlens,
+        act_fn=F.silu,
+        dilation=dilation,
+    )
+    assert torch.equal(out_doc0[:, 5:, :], base_out[:, 5:, :])
+
+    perturbed_doc1 = qkv.clone()
+    perturbed_doc1[:, 5:11, :] -= 50.0
+    out_doc1 = kda_module._causal_conv1d_packed_deterministic(
+        qkv=perturbed_doc1,
+        weight=weight,
+        bias=bias,
+        cu_seqlens=cu_seqlens,
+        act_fn=F.silu,
+        dilation=dilation,
+    )
+    assert torch.equal(out_doc1[:, :5, :], base_out[:, :5, :])
+    assert torch.equal(out_doc1[:, 11:, :], base_out[:, 11:, :])
+
+    grad_input = qkv.detach().clone().requires_grad_(True)
+    out = kda_module._causal_conv1d_packed_deterministic(
+        qkv=grad_input,
+        weight=weight,
+        bias=bias,
+        cu_seqlens=cu_seqlens,
+        act_fn=F.silu,
+        dilation=dilation,
+    )
+    out[:, 5:11, :].sum().backward()
+    assert torch.equal(grad_input.grad[:, :5, :], torch.zeros_like(grad_input.grad[:, :5, :]))
+    assert torch.equal(grad_input.grad[:, 11:, :], torch.zeros_like(grad_input.grad[:, 11:, :]))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_causal_conv1d_packed_deterministic_handles_empty_sequence(dtype):
+    qkv = torch.empty((1, 0, 8), dtype=dtype)
+    weight = torch.randn((8, 1, 4), dtype=dtype)
+    bias = torch.randn((8,), dtype=dtype)
+    cu_seqlens = torch.tensor([0], dtype=torch.int32)
+
+    out = kda_module._causal_conv1d_packed_deterministic(
+        qkv=qkv, weight=weight, bias=bias, cu_seqlens=cu_seqlens, act_fn=F.silu, dilation=1
+    )
+
+    assert out.shape == (1, 0, 8)
+    assert out.dtype == dtype
+    assert out.is_contiguous()
+
+
+@pytest.mark.parametrize("with_weight", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_rms_norm_gated_deterministic_matches_reference_and_replays(with_weight, dtype):
+    torch.manual_seed(5678)
+    eps = 1e-6
+    x = torch.randn((24, 16), dtype=dtype)
+    gate = torch.randn((24, 16), dtype=dtype)
+    weight = torch.randn((16,), dtype=dtype) if with_weight else None
+    grad_output = torch.randn((24, 16), dtype=dtype)
+
+    ref_x = x.detach().clone().requires_grad_(True)
+    ref_gate = gate.detach().clone().requires_grad_(True)
+    ref_weight = weight.detach().clone().requires_grad_(True) if with_weight else None
+    ref_x_f32 = ref_x.float()
+    ref_norm = ref_x_f32 * torch.rsqrt(ref_x_f32.pow(2).mean(dim=-1, keepdim=True) + eps)
+    if ref_weight is not None:
+        ref_norm = ref_norm * ref_weight.float()
+    ref_out = (ref_norm * torch.sigmoid(ref_gate.float())).to(dtype)
+    ref_inputs = (ref_x, ref_gate, ref_weight) if with_weight else (ref_x, ref_gate)
+    ref_grads = torch.autograd.grad(ref_out, ref_inputs, grad_output)
+
+    runs = []
+    for _ in range(3):
+        x_in = x.detach().clone().requires_grad_(True)
+        gate_in = gate.detach().clone().requires_grad_(True)
+        w_in = weight.detach().clone().requires_grad_(True) if with_weight else None
+        out = kda_module._rms_norm_gated_deterministic(x_in, gate_in, w_in, eps=eps)
+        inputs = (x_in, gate_in, w_in) if with_weight else (x_in, gate_in)
+        grads = torch.autograd.grad(out, inputs, grad_output)
+        runs.append((out.detach(), tuple(g.detach() for g in grads)))
+
+    tol = dict(atol=1e-5, rtol=1e-5) if dtype == torch.float32 else dict(atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(runs[0][0], ref_out.detach(), **tol)
+    for actual_grad, expected_grad in zip(runs[0][1], ref_grads):
+        torch.testing.assert_close(actual_grad, expected_grad, **tol)
+
+    for out, grads in runs[1:]:
+        _assert_bytes_equal(out, runs[0][0])
+        for grad, ref_replay_grad in zip(grads, runs[0][1]):
+            _assert_bytes_equal(grad, ref_replay_grad)
+
+
+@pytest.mark.parametrize("deterministic_mode", [False, True])
+@pytest.mark.parametrize("zero_centered_gamma", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_kda_apply_gated_norm_deterministic_dispatch(
+    monkeypatch, deterministic_mode, zero_centered_gamma, dtype
+):
+    torch.manual_seed(9876)
+    eps = 1e-6
+    x = torch.randn((2, 3, 2, 8), dtype=dtype, requires_grad=True)
+    gate = torch.randn((2, 3, 2, 8), dtype=dtype, requires_grad=True)
+    weight = torch.randn((8,), dtype=dtype, requires_grad=True)
+    calls = {"deterministic": 0, "fla": 0}
+    seen = {}
+
+    orig_det = kda_module._rms_norm_gated_deterministic
+
+    def spy_det(x_arg, gate_arg, weight_arg, eps):
+        calls["deterministic"] += 1
+        seen["weight"] = weight_arg.detach().clone()
+        seen["eps"] = eps
+        return orig_det(x_arg, gate_arg, weight_arg, eps=eps)
+
+    def fake_fla_rms_norm_gated(x_arg, gate_arg, weight_arg, bias, activation, eps):
+        calls["fla"] += 1
+        seen["weight"] = weight_arg.detach().clone()
+        seen["bias"] = bias
+        seen["activation"] = activation
+        seen["eps"] = eps
+        return orig_det(x_arg, gate_arg, weight_arg, eps=eps)
+
+    monkeypatch.setattr(kda_module, "_rms_norm_gated_deterministic", spy_det)
+    monkeypatch.setattr(kda_module, "rms_norm_gated", fake_fla_rms_norm_gated, raising=False)
+
+    stub = SimpleNamespace(
+        value_head_dim=8,
+        two_stage_gates=True,
+        out_norm=SimpleNamespace(weight=weight),
+        config=SimpleNamespace(
+            deterministic_mode=deterministic_mode,
+            layernorm_zero_centered_gamma=zero_centered_gamma,
+            layernorm_epsilon=eps,
+        ),
+    )
+    apply_gated_norm = getattr(
+        KimiDeltaAttention._apply_gated_norm, "__wrapped__", KimiDeltaAttention._apply_gated_norm
+    )
+    out = apply_gated_norm(stub, x, gate)
+
+    expected_weight = weight.detach() + 1 if zero_centered_gamma else weight.detach()
+    torch.testing.assert_close(seen["weight"], expected_weight, atol=0, rtol=0)
+    assert seen["eps"] == eps
+    if deterministic_mode:
+        assert calls == {"deterministic": 1, "fla": 0}
+    else:
+        assert calls == {"deterministic": 0, "fla": 1}
+        assert seen["bias"] is None
+        assert seen["activation"] == "sigmoid"
+
+    ref_x = x.detach().float().reshape(-1, 8)
+    ref_norm = ref_x * torch.rsqrt(ref_x.pow(2).mean(dim=-1, keepdim=True) + eps)
+    ref_out = (
+        ref_norm * expected_weight.float() * torch.sigmoid(gate.detach().float().reshape(-1, 8))
+    ).to(dtype)
+    tol = dict(atol=1e-5, rtol=1e-5) if dtype == torch.float32 else dict(atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(out.detach(), ref_out, **tol)
+
+    out.float().sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+    assert gate.grad is not None and torch.isfinite(gate.grad).all()
+    assert weight.grad is not None and torch.isfinite(weight.grad).all()
+
+
+@pytest.mark.parametrize("deterministic_mode", [False, True])
+def test_kda_packed_deterministic_conv_rejects_non_unit_stride(monkeypatch, deterministic_mode):
+    if not deterministic_mode:
+        monkeypatch.setattr(kda_module, "causal_conv1d", None)
+
+    stub = SimpleNamespace(
+        two_stage_gates=True,
+        value_head_dim=4,
+        qk_dim_local_tp=4,
+        v_dim_local_tp=4,
+        conv_bias=False,
+        conv1d=SimpleNamespace(
+            weight=torch.zeros((12, 1, 4), dtype=torch.float32),
+            bias=None,
+            stride=(2,),
+            dilation=(1,),
+        ),
+        act_fn=F.silu,
+        config=SimpleNamespace(deterministic_mode=deterministic_mode),
+    )
+    qkv = torch.zeros((8, 1, 12), dtype=torch.float32)
+    beta = torch.zeros((8, 1, 1), dtype=torch.float32)
+    raw_g = torch.zeros((8, 1, 4), dtype=torch.float32)
+    gate = torch.zeros((8, 1, 4), dtype=torch.float32)
+    cu_seqlens = torch.tensor([0, 4, 8], dtype=torch.int32)
+
+    with pytest.raises(ValueError, match=r"requires stride=\(1,\)"):
+        KimiDeltaAttention.pre_gated_delta_rule(
+            stub,
+            qkv,
+            beta,
+            batch=1,
+            seq_len=8,
+            cp_size_headwise=1,
+            cp_group_headwise=None,
+            cu_seqlens_q=cu_seqlens,
+            raw_g=raw_g,
+            gate=gate,
+        )
+
+
 @pytest.mark.internal
 @pytest.mark.skipif(not HAVE_FLA_KDA, reason="FLA with KDA support is not installed.")
 @pytest.mark.parametrize("deterministic_mode", [False, True])
 @pytest.mark.parametrize("two_stage_gates", [False, True])
-def test_kda_rejects_packed_convolution_fallback(monkeypatch, deterministic_mode, two_stage_gates):
+def test_kda_packed_convolution_deterministic_fallback(
+    monkeypatch, deterministic_mode, two_stage_gates
+):
     Utils.initialize_model_parallel(1, 1)
     try:
         model_parallel_cuda_manual_seed(321)
@@ -241,18 +542,130 @@ def test_kda_rejects_packed_convolution_fallback(monkeypatch, deterministic_mode
             _make_config(deterministic_mode=deterministic_mode, two_stage_gates=two_stage_gates)
         )
         if not deterministic_mode:
-            monkeypatch.setattr("megatron.core.ssm.gated_delta_net.kda.causal_conv1d", None)
+            monkeypatch.setattr(kda_module, "causal_conv1d", None)
+
+        fallback_calls = 0
+        orig_packed_conv = kda_module._causal_conv1d_packed_deterministic
+
+        def spy_packed_conv(*args, **kwargs):
+            nonlocal fallback_calls
+            fallback_calls += 1
+            return orig_packed_conv(*args, **kwargs)
+
+        monkeypatch.setattr(kda_module, "_causal_conv1d_packed_deterministic", spy_packed_conv)
+
+        torch.manual_seed(321)
         hidden_states = torch.randn(
             (32, 1, kda.config.hidden_size),
             device=torch.cuda.current_device(),
             dtype=torch.bfloat16,
+            requires_grad=True,
         )
-        packed_seq_params = make_test_packed_seq_params(cu_seqlens=[0, 16, 32])
-        with pytest.raises(ValueError, match="deterministic_mode=False"):
-            kda(hidden_states, None, packed_seq_params=packed_seq_params)
-        output, _ = kda(hidden_states, None)
-        assert torch.isfinite(output).all()
+        packed_seq_params = make_test_packed_seq_params(cu_seqlens=[0, 13, 32])
+        packed_output, _ = kda(hidden_states, None, packed_seq_params=packed_seq_params)
+        assert fallback_calls == 1
+        assert packed_output.shape == hidden_states.shape
+        assert torch.isfinite(packed_output).all()
+        packed_output.float().square().mean().backward()
+        assert hidden_states.grad is not None
+        assert torch.isfinite(hidden_states.grad).all()
+
+        with torch.no_grad():
+            seg0_out, _ = kda(hidden_states[:13].detach(), None)
+            seg1_out, _ = kda(hidden_states[13:].detach(), None)
+            separate_output = torch.cat([seg0_out, seg1_out], dim=0)
+            torch.testing.assert_close(
+                packed_output.detach(), separate_output, atol=5e-3, rtol=5e-3
+            )
+
+            perturbed = hidden_states.detach().clone()
+            perturbed[:13] += 10.0
+            perturbed_output, _ = kda(perturbed, None, packed_seq_params=packed_seq_params)
+            assert fallback_calls == 2
+            torch.testing.assert_close(
+                perturbed_output[13:], packed_output.detach()[13:], atol=5e-3, rtol=5e-3
+            )
+
+            unpacked_output, _ = kda(hidden_states.detach(), None)
+            assert torch.isfinite(unpacked_output).all()
+            assert fallback_calls == 2
     finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.internal
+@pytest.mark.skipif(not HAVE_FLA_KDA, reason="FLA with KDA support is not installed.")
+@pytest.mark.parametrize("two_stage_gates", [False, True])
+def test_kda_packed_deterministic_mode_replays_bit_exact(monkeypatch, two_stage_gates):
+    Utils.initialize_model_parallel(1, 1)
+    prior_det = torch.are_deterministic_algorithms_enabled()
+    prior_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        model_parallel_cuda_manual_seed(321)
+        kda = _build_kda(_make_config(deterministic_mode=True, two_stage_gates=two_stage_gates))
+
+        calls = {"conv": 0, "norm": 0}
+        orig_packed_conv = kda_module._causal_conv1d_packed_deterministic
+        orig_det_norm = kda_module._rms_norm_gated_deterministic
+
+        def spy_packed_conv(*args, **kwargs):
+            calls["conv"] += 1
+            return orig_packed_conv(*args, **kwargs)
+
+        @torch.compiler.disable
+        def spy_det_norm(*args, **kwargs):
+            calls["norm"] += 1
+            return orig_det_norm(*args, **kwargs)
+
+        monkeypatch.setattr(kda_module, "_causal_conv1d_packed_deterministic", spy_packed_conv)
+        monkeypatch.setattr(kda_module, "_rms_norm_gated_deterministic", spy_det_norm)
+        if two_stage_gates:
+
+            def forbid_fla_norm(*_args, **_kwargs):
+                raise AssertionError("deterministic_mode must not call FLA rms_norm_gated")
+
+            monkeypatch.setattr(kda_module, "rms_norm_gated", forbid_fla_norm, raising=False)
+
+        torch.manual_seed(321)
+        base_input = torch.randn(
+            (32, 1, kda.config.hidden_size),
+            device=torch.cuda.current_device(),
+            dtype=torch.bfloat16,
+        )
+        grad_output = torch.randn_like(base_input)
+        packed_seq_params = make_test_packed_seq_params(cu_seqlens=[0, 13, 32])
+
+        def run_step():
+            kda.zero_grad(set_to_none=True)
+            x = base_input.detach().clone().requires_grad_(True)
+            out, _ = kda(x, None, packed_seq_params=packed_seq_params)
+            out.backward(grad_output)
+            grads = {
+                name: param.grad.detach().clone()
+                for name, param in kda.named_parameters()
+                if param.grad is not None
+            }
+            return out.detach().clone(), x.grad.detach().clone(), grads
+
+        # Warm up kernel compilation and autotuning before checking replay bit-exactness.
+        run_step()
+        first_out, first_in_grad, first_param_grads = run_step()
+        second_out, second_in_grad, second_param_grads = run_step()
+
+        assert calls["conv"] == 3
+        if two_stage_gates:
+            assert calls["norm"] == 3
+        assert torch.isfinite(first_out).all()
+        assert torch.isfinite(first_in_grad).all()
+        _assert_bytes_equal(first_out, second_out)
+        _assert_bytes_equal(first_in_grad, second_in_grad)
+        assert first_param_grads.keys() == second_param_grads.keys()
+        for name in first_param_grads:
+            assert torch.isfinite(first_param_grads[name]).all(), name
+            _assert_bytes_equal(first_param_grads[name], second_param_grads[name])
+    finally:
+        torch.use_deterministic_algorithms(prior_det, warn_only=prior_warn)
         Utils.destroy_model_parallel()
 
 
