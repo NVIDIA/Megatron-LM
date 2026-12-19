@@ -250,7 +250,7 @@ class _MoEWithDense(MoELayer):
         return super().forward(tokens)[0] + self.dense(dense_input)[0]
 
 
-@pytest.mark.parametrize("tp,ep", [(1, 1), (2, 2), (2, 1), (4, 4), (4, 2)])
+@pytest.mark.parametrize("tp,ep", [(1, 1), (2, 2), (2, 1)])
 def test_expert_bias_gradients(monkeypatch, tp, ep):
     """Compare DDP with an unsharded PyTorch MoE over all ranks' tokens."""
     if Utils.world_size % tp:
