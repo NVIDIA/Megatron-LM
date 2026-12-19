@@ -17,6 +17,7 @@ pytest.importorskip("modelopt", reason="modelopt is not installed")
 import modelopt.torch.opt as mto
 import modelopt.torch.utils.distributed as mdist
 
+from megatron.core import parallel_state
 from megatron.core.post_training.modelopt import checkpointing as core_checkpointing
 from megatron.core.post_training.modelopt.checkpointing import (
     _load_extra_state_from_sharded_checkpoint,
@@ -94,16 +95,20 @@ class TestSaveModeloptState:
             save_modelopt_state([mock.MagicMock()], state_dict)
         assert state_dict["modelopt_state"] is fake_state
 
-    def test_multiple_models_use_indexed_keys(self):
+    def test_multiple_models_use_indexed_keys(self, monkeypatch):
+        # Saving does not set the global virtual pipeline rank.
+        monkeypatch.setattr(
+            parallel_state, "_VIRTUAL_PIPELINE_MODEL_PARALLEL_RANK", mock.sentinel.vp_rank
+        )
         state_dict = {}
         with (
             mock.patch.object(mto.ModeloptStateManager, "is_converted", return_value=True),
             mock.patch.object(mto, "modelopt_state", side_effect=[{"i": i} for i in range(2)]),
-            mock.patch("megatron.core.post_training.modelopt.checkpointing.mpu"),
         ):
             save_modelopt_state([mock.MagicMock(), mock.MagicMock()], state_dict)
         assert "modelopt_state_0" in state_dict
         assert "modelopt_state_1" in state_dict
+        assert parallel_state._VIRTUAL_PIPELINE_MODEL_PARALLEL_RANK is mock.sentinel.vp_rank
 
 
 class TestSaveShardedModeloptState:
