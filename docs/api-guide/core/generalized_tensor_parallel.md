@@ -773,9 +773,9 @@ Because the offsets reconstruct the global shape, the checkpoint is independent 
 >   The load-side factory creates the placeholder locally; it is not read from disk.
 > ```
 
-The GDN-family change above covers model weights only. It does not add support for
-Adam model-space optimizer checkpoints; parameter matching and optimizer layout
-compatibility are separate work.
+Adam model-space checkpoints use source-bound section companions for GDN, GDP
+and Mamba. Optimizer payloads follow the same semantic keys as model weights;
+legacy unsplit GTP state is selected explicitly from saved checkpoint metadata.
 
 **Optimizer state.** The distributed optimizer's master/moment `ShardedObject`s are keyed by `dp_group_idx`. Under GTP_remat/EGTP_remat each peer owns a *different* master shard (the optimizer shards over the gtp_remat/egtp_remat-**excluded** replicate group), so the index is taken from the gtp_remat/egtp_remat-**merged** model-parallel group (`mp_group` for dense, `expt_tp_pp_with_egtp_remat_group` for expert) — giving every peer a distinct key while replicate-group ranks remain true replicas under that key.
 

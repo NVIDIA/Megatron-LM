@@ -35,7 +35,11 @@ from megatron.core._rank_utils import safe_get_rank as get_rank_safe
 from megatron.core._rank_utils import safe_get_world_size
 from megatron.core.dist_checkpointing.dict_utils import dict_list_map_inplace
 from megatron.core.dist_checkpointing.layer_key_aliases import remap_sharded_state_dict_for_load
-from megatron.core.dist_checkpointing.mapping import LocalNonpersistentObject, ShardedObject
+from megatron.core.dist_checkpointing.mapping import (
+    LocalNonpersistentObject,
+    ShardedObject,
+    ShardedTensorFactory,
+)
 from megatron.core.dist_checkpointing.strategies.fully_parallel import (
     FullyParallelLoadStrategyWrapper,
     FullyParallelSaveStrategyWrapper,
@@ -209,6 +213,70 @@ def _checkpoint_model_arg(model_config, arg_name):
     if arg_name in model_config:
         return model_config[arg_name]
     return transformer.get(arg_name, _MISSING_CONFIG_VALUE)
+
+
+def _configure_legacy_gtp_adam(
+    checkpoint_model, checkpoint_args, metadata, checkpoint_name, target_tp
+):
+    """Select only physical projection weights present in an old model-space checkpoint."""
+    layout = metadata.get("distrib_optim_sharding_type")
+    if metadata.get("gtp_adam_semantic_sections"):
+        return {}
+    if layout not in ("fully_reshardable", "fully_sharded_model_space"):
+        return {}
+
+    def saved_arg(name):
+        value = _checkpoint_model_arg(checkpoint_model, name)
+        return getattr(checkpoint_args, name, None) if value is _MISSING_CONFIG_VALUE else value
+
+    if (saved_arg("gtp_weight_remat_size") or 1) <= 1:
+        return {}
+
+    # Only a single stage and chunk give legacy names global layer numbers.
+    single_stage = saved_arg("pipeline_model_parallel_size") == 1 and saved_arg(
+        "virtual_pipeline_model_parallel_size"
+    ) in (None, 1)
+    stored = dist_checkpointing.load_tensors_metadata(checkpoint_name)
+    projections, aliases = set(), {}
+    projection_key = re.compile(
+        r"((?:chained_\d+\.)?optimizer\.state\.(?:exp_avg|exp_avg_sq|param|fp32_param)\.)"
+        r"(module\.module\.)?((?:\w+\.)*in_proj\.weight)",
+    )
+    for key in stored:
+        match = projection_key.fullmatch(key)
+        if not match:
+            continue
+        prefix, wrapped, name = match.groups()
+        if wrapped:
+            if not single_stage or not re.match(r"decoder\.layers\.\d+\.", name):
+                continue
+            if prefix + name not in stored:
+                aliases[prefix + name] = key
+        projections.add(name)
+
+    # Physical tensors concatenate TP-local sections. Changing TP silently permutes rows.
+    if projections:
+        source_tp = saved_arg("tensor_model_parallel_size")
+        if source_tp != target_tp:
+            raise ValueError(
+                f"Legacy unsplit GTP Adam projections require the saved TP size "
+                f"(saved={source_tp}, requested={target_tp}). Reload at the original TP "
+                "and save a new checkpoint before changing TP."
+            )
+        metadata["legacy_gtp_adam_projections"] = projections
+    return aliases
+
+
+def _remap_legacy_gtp_adam_keys(state_dict, aliases):
+    """Retarget only the optimizer slots missing their canonical keys."""
+
+    def resolve(value):
+        if isinstance(value, (dist_checkpointing.ShardedTensor, ShardedTensorFactory)):
+            if value.key in aliases:
+                return replace(value, key=aliases[value.key])
+        return value
+
+    dict_list_map_inplace(resolve, state_dict)
 
 
 # ``load_checkpoint(load_dir=_UNSET)``: the run's load directory. ``None`` clears it (the
@@ -761,6 +829,8 @@ def _build_sharded_state_dict_metadata(
         else:
             metadata['distrib_optim_sharding_type'] = 'dp_reshardable'
 
+    if has_distributed_optimizer:
+        metadata['gtp_adam_semantic_sections'] = True
     metadata['singleton_local_shards'] = False
     metadata['chained_optim_avoid_prefix'] = True
     # Add dp_cp_group to metadata. If not provided, fallback to global parallel state.
@@ -3365,14 +3435,19 @@ def load_checkpoint(
             elif ckpt_world_size != run_world_size:
                 print_rank_0('Job sharding has changed: RNG state will be ignored')
 
-        if ckpt_type == CheckpointType.LOCAL:
-            sharded_sd_metadata = _build_sharded_state_dict_metadata(
-                dp_cp_group=dp_cp_group, ckpt_format=load_format
-            )
-        else:
-            sharded_sd_metadata = dist_checkpointing.load_content_metadata(
-                preloaded_state_dict=state_dict
-            )
+        sharded_sd_metadata = dist_checkpointing.load_content_metadata(
+            preloaded_state_dict=state_dict
+        )
+        if sharded_sd_metadata is not None:
+            sharded_sd_metadata = dict(sharded_sd_metadata)
+        elif ckpt_type == CheckpointType.LOCAL:
+            # Older local saves only supported DP resharding.
+            sharded_sd_metadata = {
+                'distrib_optim_sharding_type': 'dp_reshardable',
+                'singleton_local_shards': False,
+                'chained_optim_avoid_prefix': True,
+            }
+        if ckpt_type != CheckpointType.LOCAL:
             # Global torch-dist checkpoints: adapt the RNG ShardedObject to the stored layout
             # (legacy 2-D keys, DP/CP rescale). Local checkpoints have no global .metadata file.
             if gen_sd_rng_state is not None:
@@ -3463,6 +3538,12 @@ def load_checkpoint(
         # Ensure we have a dict before updating to avoid NoneType AttributeError.
         if sharded_sd_metadata is None:
             sharded_sd_metadata = {}
+        legacy_adam_aliases = {}
+        if gen_sd_optim is not None and ckpt_type == CheckpointType.GLOBAL:
+            legacy_adam_aliases = _configure_legacy_gtp_adam(
+                checkpoint_model, ckpt_args, sharded_sd_metadata, checkpoint_name, run_tp_pp[0]
+            )
+
         sharded_sd_metadata['dp_cp_group'] = dp_cp_group
         # Optimizer load templates use the content version to select checkpoint-era FQNs.
         sharded_sd_metadata['checkpoint_version'] = state_dict.get('checkpoint_version', 0)
@@ -3557,6 +3638,9 @@ def load_checkpoint(
             for model_key in ('model', *(f'model{i}' for i in range(len(model)))):
                 if model_key in load_kwargs['sharded_state_dict']:
                     model_sharded_state_dict_modifier(load_kwargs['sharded_state_dict'][model_key])
+
+        if legacy_adam_aliases:
+            _remap_legacy_gtp_adam_keys(load_kwargs['sharded_state_dict'], legacy_adam_aliases)
 
         # Resolve legacy layer-spec names when the load strategy exists, against the checkpoint
         # it selects. Include optimizer tensors, whose storage keys can contain model keys.

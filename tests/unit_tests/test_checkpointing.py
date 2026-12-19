@@ -2010,6 +2010,7 @@ class TestBuildShardedStateDictMetadata:
             run_config, use_distributed_optimizer=True, dist_ckpt_optim_fully_reshardable=True
         )
         metadata = _build_sharded_state_dict_metadata(dp_cp_group=self.DUMMY_GROUP)
+        assert metadata['gtp_adam_semantic_sections'] is True
         assert metadata['distrib_optim_sharding_type'] == 'fully_reshardable'
         assert metadata['distrib_optim_fully_reshardable_mem_efficient'] is False
 

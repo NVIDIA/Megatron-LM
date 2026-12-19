@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2022-2023, NVIDIA CORPORATION.  All rights reserved.
 
 """Core library classes for representing sharding of tensors and objects.
@@ -101,6 +102,7 @@ class ShardedTensor(ShardedBase):
     prepend_axis_num: int = 0
     allow_shape_mismatch: bool = False
     flattened_range: Optional[slice] = None
+    gtp_pad_length: int = field(default=0, repr=False, compare=False)
 
     def __post_init__(self):
         self.validate_metadata_integrity()
@@ -447,6 +449,21 @@ class ShardedTensorFactory(ShardedBase):
     merge_fn: FactoryMergeFn
     replica_id: ReplicaId = 0
     flattened_range: Optional[slice] = None
+    optimizer_factory: Optional["ShardedTensorFactory"] = field(default=None, repr=False)
+    optimizer_legacy_shard: Optional[ShardedTensor] = field(default=None, repr=False)
+
+    def for_optimizer(self, *, legacy_unsplit: bool = False):
+        """Propagate the final model key/ownership to source-bound optimizer metadata."""
+        if self.optimizer_factory is None:
+            return self
+        replica_id = self.replica_id
+        companion_id = self.optimizer_factory.replica_id
+        # The optimizer owns its TP slot, while PP and DP follow the final model entry.
+        if isinstance(replica_id, tuple) and isinstance(companion_id, tuple):
+            if len(replica_id) == len(companion_id) == 3:
+                replica_id = (replica_id[0], companion_id[1], replica_id[2])
+        target = self.optimizer_legacy_shard if legacy_unsplit else None
+        return replace(target or self.optimizer_factory, key=self.key, replica_id=replica_id)
 
     def build(self):
         """Builds a ShardedStateDict from the original tensor"""
@@ -457,7 +474,14 @@ class ShardedTensorFactory(ShardedBase):
         pass
 
     def without_data(self):
-        return replace(self, data=None)
+        companion = self.optimizer_factory
+        legacy = self.optimizer_legacy_shard
+        return replace(
+            self,
+            data=None,
+            optimizer_factory=companion.without_data() if companion is not None else None,
+            optimizer_legacy_shard=legacy.without_data() if legacy is not None else None,
+        )
 
 
 def apply_factories(sharded_state_dict: ShardedStateDict):

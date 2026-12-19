@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ from megatron.core.dist_checkpointing.mapping import (
     ShardedStateDict,
     ShardedTensorFactory,
 )
+from megatron.core.dist_checkpointing.optimizer import attach_optimizer_factory
 from megatron.core.fusions.fused_bias_geglu import (
     bias_geglu_impl,
     quick_gelu,
@@ -526,8 +528,11 @@ def apply_swiglu_sharded_factory(
     if gtp_size > 1 and not is_dp_sharded:
         from megatron.core.tensor_parallel.gtp_ckpt_util import make_gtp_swiglu_sharded_factory
 
-        return make_gtp_swiglu_sharded_factory(
-            original_sh_ten, sharded_offsets, singleton_local_shards, gtp_size
+        return attach_optimizer_factory(
+            make_gtp_swiglu_sharded_factory(
+                original_sh_ten, sharded_offsets, singleton_local_shards, gtp_size
+            ),
+            original_sh_ten,
         )
 
     @torch.no_grad()
@@ -629,7 +634,7 @@ def apply_swiglu_sharded_factory(
 
     # Construct a ShardedTensorFactory.
     sh_ten_factory_build_function = dp_sh_ten_build_fn if is_dp_sharded else sh_ten_build_fn
-    return ShardedTensorFactory(
+    factory = ShardedTensorFactory(
         original_sh_ten.key,
         original_sh_ten.data,
         sh_ten_factory_build_function,
@@ -637,3 +642,4 @@ def apply_swiglu_sharded_factory(
         original_sh_ten.replica_id,
         flattened_range=original_sh_ten.flattened_range,
     )
+    return factory if is_dp_sharded else attach_optimizer_factory(factory, original_sh_ten)

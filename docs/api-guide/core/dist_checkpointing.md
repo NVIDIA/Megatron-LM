@@ -118,6 +118,22 @@ The loader reuses the local optimizer buffer when DCP fills its views in place.
 It copies separately loaded chunks into that buffer without concatenating them.
 Ordinary fragments must fit within the local model shape.
 
+### Fused Adam checkpoint layouts
+
+Adam model-space checkpoint templates use source-bound companions on section
+factories. Model and optimizer payloads share semantic keys and global
+coordinates, while each optimizer fragment uses its own data and dtype.
+No optimizer all-gather is needed. Both model-space formats preserve final PP
+prefixes and layer axes and propagate current replica ownership. Ordinary/Muon
+consumers retain the model factory rather than opting into Adam companions.
+
+Global checkpoints record `gtp_adam_semantic_sections=True`.
+For older global GTP checkpoints, only stored unsplit `in_proj.weight` Adam keys
+select physical shards. SwiGLU and convolution states retain their sections.
+To change TP with unsplit projections, first reload at the original TP size and
+save a new checkpoint. Legacy `module.module.` keys are used only for numbered
+layers from a single stage and chunk when the canonical key is absent.
+
 ### Workflow for Changing Model Parallelism
 
 You can combine formats to optimize both flexibility and performance:

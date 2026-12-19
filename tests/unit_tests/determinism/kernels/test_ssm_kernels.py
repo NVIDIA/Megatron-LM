@@ -1577,3 +1577,25 @@ def test_gdn_projection_replays_after_gtp_checkpoint_merge():
         replay, (inputs,), replays=3, backward=False, what="GDN checkpoint projection"
     )
     assert torch.equal(outputs["out"], expected)
+
+
+@pytest.mark.single_rank
+def test_ssm_adam_fragment_replays_after_section_merge():
+    """Replay a first-moment update after restoring a fragment across SSM sections."""
+    from dataclasses import replace
+
+    from tests.unit_tests.dist_checkpointing import test_gtp_adam_sections as adam
+
+    seeded()
+    template = adam._gdp_conv_state("cuda")["exp_avg"]
+    moment = torch.randn_like(template.data)
+    grad = torch.randn_like(moment)
+
+    def update(value):
+        entry = replace(template, data=value)
+        return adam._restore(entry, entry.build()).lerp_(grad, 0.1)
+
+    outputs, _ = assert_replays_bit_exact(
+        update, (moment,), replays=3, backward=False, what="SSM Adam first moment"
+    )
+    assert torch.equal(outputs["out"], moment.clone().lerp_(grad, 0.1))

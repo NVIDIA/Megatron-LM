@@ -204,9 +204,11 @@ def _optimizer_fragment_chunks(
     return chunks
 
 
-def _fragment_state(destination: torch.Tensor, chunks: list[ShardedTensor]) -> ShardedStateDict:
+def _fragment_state(
+    destination: torch.Tensor, chunks: list[ShardedTensor], padding: int = 0
+) -> ShardedStateDict:
     """Keep the local destination out of the serialized checkpoint."""
-    state = {'layout': LocalNonpersistentObject(destination)}
+    state = {'layout': LocalNonpersistentObject((destination, padding))}
     # An empty dict would be persisted as common state and collide with a dense load.
     if chunks:
         state['chunks'] = dict(enumerate(chunks))
@@ -216,10 +218,10 @@ def _fragment_state(destination: torch.Tensor, chunks: list[ShardedTensor]) -> S
 @torch.no_grad()
 def _merge_optimizer_fragment(state: ShardedStateDict) -> torch.Tensor:
     """Reuse the destination views filled by DCP, copying only separately loaded chunks."""
-    destination = state['layout']
+    destination, padding = state['layout']
     flat = destination.view(-1)
     chunks = state.get('chunks', {})
-    if sum(t.numel() for t in chunks.values()) != flat.numel():
+    if sum(t.numel() for t in chunks.values()) + padding != flat.numel():
         raise ValueError('Optimizer checkpoint is missing logical fragment data')
     cursor = 0
     for index in range(len(chunks)):
@@ -228,7 +230,57 @@ def _merge_optimizer_fragment(state: ShardedStateDict) -> torch.Tensor:
         if not target.is_set_to(chunk):
             target.copy_(chunk)
         cursor += chunk.numel()
+    if padding:
+        flat[cursor:].zero_()
     return destination
+
+
+def attach_optimizer_factory(
+    factory: ShardedTensorFactory, source: ShardedTensor, *, shard_offset: int = 0
+) -> ShardedTensorFactory:
+    """Use a meta tensor to recover section offsets without gathering model weights."""
+    if source.data is None:
+        raise ValueError("Adam checkpoint layout requires a physical source tensor")
+    build_sections = factory.build_fn
+    meta = torch.empty(factory.data.shape, dtype=factory.data.dtype, device="meta")
+    physical_numel = source.data.numel()
+
+    @torch.no_grad()
+    def build(key, data, replica_id, flattened_range):
+        parts = build_sections(key, meta, replica_id, None)
+        if not isinstance(parts, list) or not parts:
+            raise ValueError('Optimizer section metadata must be a nonempty ordered list')
+        span = flattened_range or slice(0, physical_numel)
+        start = shard_offset + _fragment_start(span, data.numel(), physical_numel)
+        flat = data.detach().reshape(-1)
+        stop = start + flat.numel()
+        chunks = []
+        # Intersect the DP interval with each section before tiling in section coordinates.
+        section_start = 0
+        for part in parts:
+            if isinstance(part, LocalNonpersistentObject):
+                continue
+            if not isinstance(part, ShardedTensor):
+                raise ValueError('Unexpected optimizer section metadata')
+            if not part.key.startswith(key):
+                raise ValueError("Optimizer section keys must share the optimizer key prefix")
+            section_stop = section_start + math.prod(part.local_shape)
+            left, right = max(start, section_start), min(stop, section_stop)
+            if left < right:
+                view = flat[left - start : right - start]
+                chunks.extend(
+                    _optimizer_fragment_chunks(
+                        part, part.key, replica_id, view, left - section_start
+                    )
+                )
+            section_start = section_stop
+        padding = max(0, stop - max(start, section_start))
+        return _fragment_state(flat.view(data.shape), chunks, padding)
+
+    companion = ShardedTensorFactory(
+        factory.key, source.data, build, _merge_optimizer_fragment, source.replica_id
+    )
+    return replace(factory, optimizer_factory=companion, optimizer_legacy_shard=source)
 
 
 def optim_state_to_sharding_state(
