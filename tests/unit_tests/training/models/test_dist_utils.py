@@ -320,6 +320,30 @@ class TestWrapWithMpWrapper:
         _wrap_with_mp_wrapper([stage], cfg, wrapper)
         submodule._maintain_float32_expert_bias.assert_called_once()
 
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    def test_loaded_expert_bias_survives_mixed_precision_wrap(self, dtype):
+        class Router(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.weight = nn.Parameter(torch.ones(3))
+                self.register_buffer(
+                    "expert_bias", torch.tensor([0.1234567, -0.7654321, 0.0001234])
+                )
+
+            def _maintain_float32_expert_bias(self):
+                self.expert_bias.data = self.expert_bias.data.float()
+
+        router = Router()
+        original_bias = router.expert_bias.clone()
+        cfg = _make_transformer_config(fp16=dtype == torch.float16, bf16=dtype == torch.bfloat16)
+        wrapped = _wrap_with_mp_wrapper([router], cfg)[0]
+
+        assert isinstance(wrapped, Float16Module)
+        assert router.weight.dtype == dtype
+        assert router.expert_bias.dtype == torch.float32
+        # A cast back to FP32 cannot recover loaded router values rounded by FP16/BF16.
+        assert torch.equal(router.expert_bias, original_bias)
+
 
 # =============================================================================
 # Section 5 — TestDdpWrap
