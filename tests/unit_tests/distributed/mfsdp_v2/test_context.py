@@ -217,7 +217,8 @@ def test_registration_order_rejects_reordered_execution(distributed_setup):
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     model = Model().to(device)
-    with fully_shard_context(FsdpContext(device=device)):
+    runtime_policy = RuntimePolicy(prefetch_order=PrefetchOrder.REGISTRATION)
+    with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)):
         for layer in model.children():
             fully_shard(layer, mesh, _default_placements())
         fully_shard(model, mesh, _default_placements())
@@ -311,7 +312,8 @@ def test_sibling_roots_share_context_and_cross_root_orders(distributed_setup):
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     model = MultiChildModel(dim=4, num_children=2).to(device)
 
-    with fully_shard_context(FsdpContext(device=device)):
+    runtime_policy = RuntimePolicy(prefetch_order=PrefetchOrder.REGISTRATION)
+    with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)):
         fully_shard(model.layers[0], mesh=mesh, placements=_default_placements())
         fully_shard(model.layers[1], mesh=mesh, placements=_default_placements())
 
@@ -370,7 +372,8 @@ def test_nested_prefetch_orders_use_dfs(distributed_setup):
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     model = NestedSiblingModel(dim=4).to(device)
 
-    with fully_shard_context(FsdpContext(device=device)):
+    runtime_policy = RuntimePolicy(prefetch_order=PrefetchOrder.REGISTRATION)
+    with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)):
         fully_shard(model.left.inner, mesh=mesh, placements=_default_placements())
         fully_shard(model.left, mesh=mesh, placements=_default_placements())
         fully_shard(model.right, mesh=mesh, placements=_default_placements())
@@ -416,7 +419,8 @@ def test_nested_and_sibling_roots_use_cross_root_orders(distributed_setup):
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     model = NestedSiblingModel(dim=4).to(device)
 
-    with fully_shard_context(FsdpContext(device=device)):
+    runtime_policy = RuntimePolicy(prefetch_order=PrefetchOrder.REGISTRATION)
+    with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)):
         fully_shard(model.left.inner, mesh=mesh, placements=_default_placements())
         fully_shard(model.left, mesh=mesh, placements=_default_placements())
         fully_shard(model.right, mesh=mesh, placements=_default_placements())
@@ -546,4 +550,19 @@ def test_delayed_wgrad_requires_explicit_grad_wait(distributed_setup):
         fully_shard(model, mesh=mesh, placements=_default_placements())
 
     with pytest.raises(RuntimeError, match="Delayed weight gradients require"):
+        model(torch.ones(2, 16, device=device, requires_grad=True)).sum().backward()
+
+
+def test_delayed_wgrad_rejects_autograd_completed_execution(distributed_setup):
+    """backward_dw() runs after autograd completes, so the caller must complete execution."""
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    model = te.Linear(16, 16, device=device, delay_wgrad_compute=True)
+    with fully_shard_context(FsdpContext(device=device)) as context:
+        fully_shard(model, mesh=mesh, placements=_default_placements())
+
+    with (
+        context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER),
+        pytest.raises(RuntimeError, match="autograd_completes_execution=False"),
+    ):
         model(torch.ones(2, 16, device=device, requires_grad=True)).sum().backward()
