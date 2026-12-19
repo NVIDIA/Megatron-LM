@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -413,3 +414,41 @@ def test_reset_fused_a2a_buffers_drops_every_buffer(monkeypatch):
     assert fused_a2a._buffer is None
     assert fused_a2a._elastic_buffer is None
     assert fused_a2a._hybrid_ep_buffer is None
+
+
+def test_deepepv2_manager_does_not_keep_the_elastic_buffer(monkeypatch):
+    """DeepEP v2's destructor runs a barrier over the group, so teardown must release it."""
+
+    class ElasticBuffer:
+        pass
+
+    def dispatch(buffer, hidden_states, *args, **kwargs):
+        assert buffer is fused_a2a._elastic_buffer
+        return hidden_states, None, None, None, object()
+
+    def combine(buffer, hidden_states, handle, **kwargs):
+        assert buffer is fused_a2a._elastic_buffer
+        return hidden_states, None
+
+    monkeypatch.setattr(fused_a2a, "_elastic_buffer", ElasticBuffer())
+    monkeypatch.setattr(
+        token_dispatcher, "get_elastic_buffer", lambda *args, **kwargs: fused_a2a._elastic_buffer
+    )
+    monkeypatch.setattr(token_dispatcher, "deepepv2_dispatch", dispatch)
+    monkeypatch.setattr(token_dispatcher, "deepepv2_combine", combine)
+    config = SimpleNamespace(
+        moe_router_dtype="fp32",
+        moe_expert_capacity_factor=None,
+        moe_permute_fusion=False,
+        moe_flex_dispatcher_num_sms=None,
+    )
+    manager = token_dispatcher._DeepepV2Manager(
+        group=object(), num_local_experts=1, router_topk=1, num_experts=2, config=config
+    )
+    manager.token_indices = torch.zeros(2, 1, dtype=torch.int64)
+    manager.token_probs = torch.ones(2, 1)
+    manager.combine(manager.dispatch(torch.ones(2, 4)))
+
+    buffer = weakref.ref(fused_a2a._elastic_buffer)
+    fused_a2a.reset_fused_a2a_buffers()
+    assert buffer() is None
