@@ -3,7 +3,9 @@
 
 """Incremental detokenization for OpenAI-compatible streaming responses."""
 
+import codecs
 import itertools
+import json
 import logging
 import re
 from typing import Any
@@ -20,6 +22,21 @@ _PROMPT_CONTEXT_TOKENS = 8
 # A ByteFallback byte piece, as the decoder recognizes it, and one that continues a character.
 _BYTE_PIECE = re.compile(r"<0x[0-9A-Fa-f]{2}>")
 _CONTINUATION_BYTE_PIECE = re.compile(r"<0x[89ABab][0-9A-Fa-f]>")
+
+
+def _decodes_byte_fallback(native_tokenizer: Any) -> bool:
+    """Return whether a `tokenizers.Tokenizer`'s decoder includes ByteFallback."""
+    decoder = native_tokenizer.decoder
+    if decoder is None:
+        return False
+
+    def has_byte_fallback(node: Any) -> bool:
+        if isinstance(node, dict):
+            return node.get("type") == "ByteFallback" or any(map(has_byte_fallback, node.values()))
+        return isinstance(node, list) and any(map(has_byte_fallback, node))
+
+    # A decoder pickles as its JSON serialization, nested decoders included.
+    return has_byte_fallback(json.loads(decoder.__getstate__()))
 
 
 class HuggingFaceFastIncrementalDetokenizer:
@@ -54,6 +71,9 @@ class HuggingFaceFastIncrementalDetokenizer:
             )
 
         self._native_tokenizer = huggingface_tokenizer._tokenizer
+        # Only a ByteFallback decoder turns `<0xNN>` pieces into bytes; elsewhere a token
+        # spelled that way, such as an added WordPiece token, is ordinary text.
+        self._byte_fallback = _decodes_byte_fallback(self._native_tokenizer)
         # Streaming must drop exactly what the non-streaming response drops, or its
         # concatenated deltas differ from `generated_text`. That is the tokens in the
         # tokenizer's special-tokens map (`all_special_ids`) and the trailing EOS ids
@@ -87,6 +107,9 @@ class HuggingFaceFastIncrementalDetokenizer:
         text does not end in U+FFFD (a cut character, or a literal one); otherwise its first
         fragment would repeat that text. A start in the middle of a character can turn a whole
         run of byte-fallback tokens into U+FFFD, so the context starts on a whole character too.
+        A token-id prompt may also end in the middle of one, which does the same, so that
+        character's bytes go first: the start's trim would otherwise drop the whole run, with the
+        whole characters before the cut.
         """
         kept = (
             token_id
@@ -94,6 +117,7 @@ class HuggingFaceFastIncrementalDetokenizer:
             if token_id not in self._skipped_token_ids
         )
         context = list(itertools.islice(kept, _PROMPT_CONTEXT_TOKENS))[::-1]
+        context = self._before_cut_character(context)
         while context and self._decode_text(context).startswith("\ufffd"):
             context.pop(0)
         while context and self._decode_text(context).endswith("\ufffd"):
@@ -234,6 +258,17 @@ class HuggingFaceFastIncrementalDetokenizer:
         if leading:
             return list(itertools.dropwhile(is_byte_piece, token_ids))
         return list(itertools.dropwhile(is_byte_piece, token_ids[::-1]))[::-1]
+
+    def _before_cut_character(self, token_ids: list[int]) -> list[int]:
+        """Drop the byte pieces (`<0xNN>`) of a character that the ids end inside."""
+        if not self._byte_fallback:
+            return token_ids
+        pieces = [self._native_tokenizer.id_to_token(token_id) or "" for token_id in token_ids]
+        run = list(itertools.takewhile(_BYTE_PIECE.fullmatch, reversed(pieces)))[::-1]
+        # A UTF-8 decoder holds back the bytes of a character that its input ends inside.
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        decoder.decode(bytes(int(piece[3:5], 16) for piece in run))
+        return token_ids[: len(token_ids) - len(decoder.getstate()[0])]
 
     @property
     def text(self) -> str:
