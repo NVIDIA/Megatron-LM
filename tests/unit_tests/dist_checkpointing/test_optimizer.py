@@ -389,7 +389,7 @@ class TestOptimizer:
         sharded_state_dict = optim.sharded_state_dict(model.sharded_state_dict())
 
         # FP32 main copies pair with the BF16 params only, in optimizer order.
-        fp32_params = sharded_state_dict['fp32_from_fp16_params'][0]
+        fp32_params = sharded_state_dict['fp32_from_fp16_params_by_group'][0]
         assert [(sharded.key, tuple(sharded.data.shape)) for sharded in fp32_params] == [
             ('optimizer.state.fp32_param.pre.weight', (8, 8)),
             ('optimizer.state.fp32_param.post.weight', (8, 8)),
