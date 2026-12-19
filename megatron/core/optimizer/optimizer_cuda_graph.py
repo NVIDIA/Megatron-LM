@@ -6,7 +6,11 @@ import logging
 
 import torch
 
-from megatron.core.full_cuda_graph import get_graph_pool, get_shared_capture_stream
+from megatron.core.full_cuda_graph import (
+    get_graph_pool,
+    get_shared_capture_stream,
+    release_shared_graph_pool_if_unused,
+)
 from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
 from megatron.core.transformer.cuda_graphs import no_gc_during_capture
 
@@ -74,6 +78,8 @@ class OptimizerCudaGraphWrapper:
         cls.cuda_graph = None
         cls.result = None
         cls.curr_iteration = 0
+        # The optimizer graph may have been the shared pool's last user.
+        release_shared_graph_pool_if_unused()
 
 
 register_model_parallel_teardown(
