@@ -102,7 +102,7 @@ class MimoOptimizer(MegatronOptimizer):
                     params,
                     max_norm=opt.config.clip_grad,
                     total_norm=grad_norm,
-                    use_decoupled_grad=opt.config.use_precision_aware_optimizer,
+                    use_decoupled_grad=opt.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8,
                 )
 
         num_zeros = self.count_zeros() if self.config.log_num_zeros_in_grad else None
