@@ -59,6 +59,7 @@ def _make_context(
     max_requests: int = 16,
     max_tokens: int = 256,
     multi_latent_attention: bool = False,
+    enable_chunked_prefill: bool = False,
 ) -> DynamicInferenceContext:
     """Build a real `DynamicInferenceContext`, MTP-KV-enabled unless a gate is switched off."""
     if is_hybrid_model:
@@ -90,6 +91,7 @@ def _make_context(
             block_size_tokens=BLOCK_SIZE_TOKENS,
             max_tokens=max_tokens,
             max_requests=max_requests,
+            enable_chunked_prefill=enable_chunked_prefill,
             num_speculative_tokens=num_speculative_tokens,
             mamba_inference_state_config=mamba_inference_state_config,
             layer_type_list=layer_type_list,
@@ -1488,7 +1490,8 @@ class TestMtpSpareBlockLifecycle:
         `_move_book_keeping_tensors`.
         """
         max_allowed_active = 8
-        context = _make_context(max_tokens=max_allowed_active * 3)
+        # max_tokens < MAX_SEQUENCE_LENGTH requires chunked prefill.
+        context = _make_context(max_tokens=max_allowed_active * 3, enable_chunked_prefill=True)
         num_filler = max_allowed_active
         for request_id in range(1, num_filler + 1):
             context.add_request(self._request(context, 1, request_id=request_id))

@@ -665,6 +665,22 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         ):
             self.max_tokens += self.ssm_chunk_alignment
 
+        # Without chunked prefill a request's whole remaining prompt must fit in one step. An
+        # evicted request is re-queued with prompt + generated tokens as its prompt, which can
+        # grow up to max_sequence_length; if that exceeds max_tokens the request can never be
+        # scheduled again and blocks the waiting queue.
+        if (
+            not inference_config.enable_chunked_prefill
+            and inference_config.max_sequence_length > self.max_tokens
+        ):
+            raise ValueError(
+                f"max_sequence_length ({inference_config.max_sequence_length}) exceeds max_tokens "
+                f"({self.max_tokens}) with chunked prefill disabled: a request evicted after "
+                "generating past max_tokens could never be prefilled again. Enable chunked "
+                "prefill, or set max_tokens >= max_sequence_length. max_tokens sizes the "
+                "per-step buffers, so enabling chunked prefill is the recommended fix."
+            )
+
         if self.max_tokens % tp_size:
             raise ValueError(
                 f"max_tokens ({self.max_tokens}) must be divisible by tensor parallel size "

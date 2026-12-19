@@ -72,7 +72,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-cuda-graphs", type=int, default=-1)
     parser.add_argument("--max-new-tokens", type=int, default=64)
     parser.add_argument("--max-sequence-length", type=int, default=2048)
-    parser.add_argument("--max-tokens", type=int, default=1024)
+    # Without chunked prefill, max_tokens must cover max_sequence_length.
+    parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--kv-cache-gb", type=int, default=4)
     parser.add_argument("--image-max-patches", type=int, default=128)
     parser.add_argument("--video-num-frames", type=int, default=8)

@@ -414,7 +414,8 @@ class TestGDPDynamicInference:
         return DynamicInferenceContext(
             model_config=self.model.config,
             inference_config=InferenceConfig(
-                max_sequence_length=_MAX_SEQ_LEN,
+                # Without chunked prefill, max_tokens must cover max_sequence_length.
+                max_sequence_length=128,
                 buffer_size_gb=1.0,
                 block_size_tokens=256,
                 # Materialize all tokens so we can read the prompt's last-token

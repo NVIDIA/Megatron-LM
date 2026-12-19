@@ -185,8 +185,9 @@ _CASES = (
             },
             signals=("chunked", "cuda-graph", "gpt"),
         ),
-        # all-prefills captures to the context ceiling; 512 fits the one-shot prompt.
-        full_budget=2 * _BLOCK_SIZE,
+        # all-prefills captures to the context ceiling; the one-shot arm needs at least
+        # max_sequence_length without chunked prefill.
+        full_budget=_MAX_SEQUENCE_LENGTH,
         chunk_counters=("cuda-graph-mixed-forwards",),
     ),
     _ChunkCase(

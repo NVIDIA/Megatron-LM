@@ -477,7 +477,8 @@ class _AsyncPairScenario:
 
 _BASE_PAIR_CONFIG = {
     "num_requests": 0,
-    "max_sequence_length": 40,
+    # Unchunked prefill needs max_tokens >= max_sequence_length; prompts + outputs <= 21.
+    "max_sequence_length": 32,
     "context_max_requests": 4,
     "context_max_tokens": 32,
     "num_tokens_to_generate": 10,

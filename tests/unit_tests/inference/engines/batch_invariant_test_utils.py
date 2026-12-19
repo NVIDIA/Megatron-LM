@@ -223,6 +223,9 @@ def build_engine(case, backend, fa_version):
         gc_mode=GC_MODE,
     )
     options.update(case.context)
+    if not options.get("enable_chunked_prefill"):
+        # Without chunked prefill, max_tokens must cover max_sequence_length.
+        options["max_sequence_length"] = min(options["max_sequence_length"], options["max_tokens"])
     ctx = DynamicInferenceContext(cfg, InferenceConfig(**options))
     tokenizer = DummyTokenizer(VOCAB, bos=1, eod=VOCAB - 1)
     wrapper = GPTInferenceWrapper(model, ctx)
