@@ -884,7 +884,9 @@ prompts take one dictionary per prompt.
 
 Over HTTP, `/v1/chat/completions` accepts standard OpenAI multimodal content
 parts: `image_url` blocks with either a base64 data URL or a remote `http(s)`
-URL. Remote fetches refuse redirects and non-public addresses.
+URL. Remote fetches refuse redirects and non-public addresses. A part the server
+cannot serve, such as audio, embeddings or an `image_url` with no URL, is refused
+with a 400 instead of being dropped.
 
 Supported models are LLaVA-style models and Nemotron Omni; the wrapped model must
 implement `forward_lm_only`. As an alternative to wiring this up yourself,

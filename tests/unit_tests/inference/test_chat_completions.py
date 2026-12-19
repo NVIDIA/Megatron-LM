@@ -279,11 +279,12 @@ def _user(content):
     ("messages", "expected", "error"),
     [
         pytest.param("hi", ("hi", [], [], []), None, id="non-list-pass-through"),
+        # No media cache backs a `uuid`, so an image part with no URL has no image to serve.
         pytest.param(
             [_user(_IMAGE_WITHOUT_URL)],
-            ([_user(_IMAGE_WITHOUT_URL)], [], [], []),
             None,
-            id="image-block-without-url-is-skipped",
+            "An image_url content part needs an image_url.url",
+            id="image-block-without-url",
         ),
         pytest.param(
             [_user([_INPUT_VIDEO])],
@@ -509,6 +510,15 @@ def test_last_assistant_message_returns_the_last_assistant_turn():
 
 
 _SLOT_TEXT = [{"type": "text", "text": "__S0__"}]
+# Parts the server cannot serve: audio, embeddings, and an image part with no `type`.
+_UNSERVABLE_PARTS = {
+    "audio-url": {"type": "audio_url", "audio_url": {"url": "data:audio/wav;base64,AAAA"}},
+    "input-audio": {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}},
+    "image-embeds": {"type": "image_embeds", "image_embeds": "AAAA"},
+    "video-embeds": {"type": "video_embeds", "video_embeds": "AAAA"},
+    "prompt-embeds": {"type": "prompt_embeds", "data": "AAAA"},
+    "untyped-image": {"image_url": {"url": _image_data_url()}},
+}
 
 
 @pytest.mark.parametrize(
@@ -517,14 +527,42 @@ _SLOT_TEXT = [{"type": "text", "text": "__S0__"}]
         pytest.param({"type": "text", "text": "hi"}, [], None, "hi", None, id="dict"),
         pytest.param(None, [], None, "", None, id="none"),
         pytest.param(5, [], None, "5", None, id="number"),
-        # Bare strings and any dict with `text` are kept; other blocks and values are dropped.
+        # Bare strings and any dict with `text` are kept.
         pytest.param(
-            ["a", {"type": "text", "text": "b"}, {"text": "c"}, {"type": "image_url"}, 7],
+            ["a", {"type": "text", "text": "b"}, {"text": "c"}],
             [],
             None,
             "abc",
             None,
             id="mixed-list",
+        ),
+        # A replayed assistant turn's refusal and thinking parts are text.
+        pytest.param(
+            [
+                {"type": "text", "text": "a"},
+                {"type": "thinking", "thinking": "b", "closed": True},
+                {"type": "refusal", "refusal": "c"},
+            ],
+            [],
+            None,
+            "abc",
+            None,
+            id="refusal-and-thinking-parts",
+        ),
+        # Any other part is refused, not dropped: the text alone is a different request.
+        *(
+            pytest.param(
+                [{"type": "text", "text": "a"}, part],
+                [],
+                None,
+                None,
+                f"Unsupported chat content part type: {part.get('type')!r}",
+                id=name,
+            )
+            for name, part in _UNSERVABLE_PARTS.items()
+        ),
+        pytest.param(
+            ["a", 7], [], None, None, "Unsupported chat content part: int", id="non-text-value"
         ),
         pytest.param(
             [{"type": "text", "text": "question"}, {"type": "text", "text": "__VIDEO__"}],
@@ -584,6 +622,33 @@ def test_sanitize_messages_flattens_content_to_a_string(
             multimodal_prompt_config=multimodal_prompt_config,
         )
         assert sanitized["content"] == expected
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        # OpenAI SDK history keeps a refused turn's text in `refusal`, with no content.
+        pytest.param({"role": "assistant", "refusal": "No."}, "No.", id="no-content"),
+        pytest.param(
+            {"role": "assistant", "content": None, "refusal": "No."}, "No.", id="null-content"
+        ),
+        pytest.param({"role": "assistant", "content": "", "refusal": "No."}, "No.", id="empty"),
+        pytest.param(
+            {"role": "assistant", "content": "Yes.", "refusal": "No."}, "Yes.", id="content-wins"
+        ),
+    ],
+)
+def test_sanitize_messages_replays_an_assistant_refusal_as_content(message, expected):
+    (sanitized,) = _sanitize_messages_for_template([message])
+
+    assert sanitized["content"] == expected
+
+
+def test_sanitize_messages_refuses_a_content_part_in_reasoning():
+    message = {"role": "assistant", "content": "", "reasoning": _UNSERVABLE_PARTS["prompt-embeds"]}
+
+    with pytest.raises(ValueError, match="'reasoning' must be text"):
+        _sanitize_messages_for_template([message])
 
 
 def test_sanitize_messages_coerces_tool_call_arguments_to_mappings():
@@ -1614,6 +1679,30 @@ _FTP_IMAGE = {"type": "image_url", "image_url": {"url": "ftp://example.com/a.png
             400,
             "Failed to load image_url: Unsupported media URL scheme: 'ftp://example.com/a.png'",
             id="image-cannot-be-loaded",
+        ),
+        pytest.param(
+            {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {}}]}]},
+            {},
+            400,
+            "An image_url content part needs an image_url.url.",
+            id="image-without-a-url",
+        ),
+        pytest.param(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "What's happening in this audio?"},
+                            _UNSERVABLE_PARTS["input-audio"],
+                        ],
+                    }
+                ]
+            },
+            {},
+            400,
+            "Unsupported chat content part type: 'input_audio'.",
+            id="unservable-content-part",
         ),
         pytest.param(
             {"messages": [{"role": "user", "content": [_media_block("image", 0)]}]},
