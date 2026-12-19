@@ -5,9 +5,14 @@ stores that prompt once, and the other sequences read it. The batch is an ordina
 a `PackedSeqParams` with `qkv_format="thd"` and three more fields. Every consumer in
 `megatron/core` reads the values of `seq_prefix` and `seq_prefix_len` through
 `get_shared_prefix_plan` of `megatron.core.shared_prefix`. `check_shared_prefix_mtp` reads
-`seq_prefix_halo` from the pack and compares it with the MTP depth. A consumer in
-`megatron/core` that does not handle the fields refuses the batch through `require_flat` in
-`megatron/core/packed_seq_params.py`. Four model ports under `megatron/bridge` refuse it too.
+`seq_prefix_halo` from the pack and compares it with the MTP depth. One list names the module
+classes of `megatron/core` that do not handle the fields: `_classes_without_support` in
+`megatron/core/shared_prefix/plan.py`. `check_shared_prefix_support` refuses a model that
+holds a module of such a class, and such a module refuses the batch in its own training
+forward when it is called outside a checked model. `require_flat` in
+`megatron/core/packed_seq_params.py` refuses the batch at a place that takes no
+shared-prefix pack at all, such as a forward with an inference context. Four model ports
+under `megatron/bridge` refuse the batch too.
 The other ports have no shared-prefix check of their own (see [Limits](#limits)).
 
 ## The three fields
@@ -48,7 +53,8 @@ The producer is the code that builds the pack.
   flat computation for every later pack, and no check runs.
 - Call `check_shared_prefix_support(model)` of `megatron.core.shared_prefix` when the run
   is set up, on the model that will receive the packs. The check covers that model and every
-  module it holds. It raises `NotImplementedError` for the settings that the modules of the
+  module it holds. It raises `NotImplementedError` for a module of a class that does not
+  handle the fields, such as `GatedDeltaNet`, and for the settings that the modules of the
   model state in `shared_prefix_unsupported`, such as dropout and batch-invariant mode. A
   model that was not checked runs the same check on its first shared-prefix pack. A model
   such as `LLaVAModel` hands the packs on to a language model it holds. Call the check on
@@ -147,6 +153,20 @@ the dropout that a module holds. Where another module states entries, its row of
 says so. The dropout of a LoRA adapter is the exception: no module states it, and the check
 reads it from the adapter. A model that no producer checked runs the check on its first
 shared-prefix pack.
+No module states that its class does not handle the fields. The check raises for every
+module of a class of the list `_classes_without_support`, or of a subclass, and names the
+class of the module. The list holds `GatedDeltaNet`, `GatedDeltaNet2`, `KimiDeltaAttention`,
+`MultiLatentAttention`, `AbsorbedMLASelfAttention`, `DSAIndexer`, `CompressedSparseAttention`
+and `DSv4HybridAttention`.
+It also holds `MambaMixer`, `GatedDeltaProductMixer` and `TopKRouter`, which do not handle
+the fields yet.
+The check raises wherever the checked model holds such a module, also inside a custom hybrid
+layer that sets `supports_shared_prefix`. Such a module also refuses the pack in its own
+training forward, for a call outside a checked model: it calls
+`ensure_shared_prefix_support` on itself, which raises while its class is in the list, or
+`validate_packed_inputs`, which calls `require_flat`. A new module class of `megatron/core`
+that reads the boundaries of a pack without the fields goes into the list and calls
+`ensure_shared_prefix_support` on itself in its forward.
 Only the forward sees the other entries, and it raises for them on every pack: a pack or an
 input that does not fit; an attention mask, an attention bias or a mask type; a
 cross-attention layer that gets the pack; a core-attention variant with extra inputs; an
@@ -156,8 +176,9 @@ context-parallel size of the batch; above context-parallel size 1, a pack with
 `cp_partition_mode="contiguous"`, a pack without `cp_partition_mode` in a `HybridStack` with
 a contiguous `boundary_layout`, and a module whose layout differs from the layout of its
 input; a CUDA graph capture or warm-up pass; an inference context; a `decoder_input` with
-MTP; and a consumer that the table lists with "Every shared-prefix batch" or in the row
-"Consumers that do not handle the fields".
+MTP; and the entries of the row "Consumers that do not handle the fields" that are not
+classes of the list, except `finalize_packed_seq_params`, which raises where a producer
+calls it, when it prepares the batch.
 
 | Where | Refused |
 | --- | --- |
@@ -168,7 +189,7 @@ MTP; and a consumer that the table lists with "Every shared-prefix batch" or in 
 | Gated delta product | Every shared-prefix batch. |
 | Whole model | A halo below the MTP depth plus one. Hidden dropout in the model config or in a layer of the stack. MTP hidden-state mixing (`mtp_hsm`). `batch_invariant_mode`. A CUDA graph capture or warm-up pass that holds a shared-prefix pack. An inference context. |
 | MoE router | Every shared-prefix batch. |
-| Consumers that do not handle the fields | `GatedDeltaNet`, `GatedDeltaNet2` and `KimiDeltaAttention`. Multi-latent attention and `AbsorbedMLASelfAttention`. `DSAttention` and the packed DSv4 and CSA attention. A custom hybrid layer that does not set `supports_shared_prefix`. A transformer layer under Transformer Engine CUDA graphs, at every replay. An MoE layer with partial CUDA graphs (`moe_router`, `moe_preprocess`). The LLaVA truncation of a pack. `finalize_packed_seq_params`, where it builds `cp_layout_views`: above context-parallel size 1, for a pack that has none. A `cp_batch` whose pack has no shared prefixes, next to a `packed_seq_params` that has them. The same for the `packed_seq_params_by_layout` of a `HybridStack`, when the stack takes its pack from it. |
+| Consumers that do not handle the fields | `GatedDeltaNet`, `GatedDeltaNet2` and `KimiDeltaAttention`. `MultiLatentAttention` and `AbsorbedMLASelfAttention`. The `DSAIndexer` of `DSAttention`. `DSv4HybridAttention` and `CompressedSparseAttention`. A custom hybrid layer that does not set `supports_shared_prefix`. A transformer layer under Transformer Engine CUDA graphs, at every replay. An MoE layer with partial CUDA graphs (`moe_router`, `moe_preprocess`). The LLaVA truncation of a pack. `finalize_packed_seq_params`, where it builds `cp_layout_views`: above context-parallel size 1, for a pack that has none. A `cp_batch` whose pack has no shared prefixes, next to a `packed_seq_params` that has them. The same for the `packed_seq_params_by_layout` of a `HybridStack`, when the stack takes its pack from it. |
 | Dropout that a module holds | Attention dropout that a layer spec passes to the core attention module while the config has none. Hidden dropout that a layer spec passes to a transformer layer of the model or of the MTP block. The dropout of a LoRA adapter (`LoRAConfig.dropout`). An adapter of `megatron/core/transformer/peft` is not a `MegatronModule`, so `check_shared_prefix_support` reads the dropout of every `AdapterWrapper` that the model holds. |
 | MTP on precomputed embeddings | A `decoder_input` that `HybridModel` gets while its MTP runs, or that `MultiTokenPredictionBlock` gets. An MTP layer fills a zero row of these embeddings with the mean of the rows a rank stores, and a head row is stored once. |
 
