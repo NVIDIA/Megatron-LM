@@ -191,7 +191,7 @@ class KVBlockAllocator:
         # Clear stale per-block data for re-allocated blocks.
         block_ids_list = block_ids.tolist()
         self.routing_replay.clear_for_reallocated(block_ids_list)
-        if self.pc_state is not None:
+        if self.pc_state is not None and self.pc_state.block_prompt_logprobs:
             for bid in block_ids_list:
                 self.pc_state.block_prompt_logprobs.pop(bid, None)
 
@@ -363,11 +363,11 @@ class KVBlockAllocator:
         """
         self._blocks_deregistered_observers.append(observer)
 
-    def get_evictable_block_count(self) -> Tensor:
+    def get_evictable_block_count(self) -> int:
         """Get count of cached blocks that can be evicted (ref_count == 0, hash set).
 
         Returns:
-            Scalar tensor with the number of evictable cached blocks.
+            Number of evictable cached blocks (O(1); maintained incrementally).
         """
         return self.pc_state.get_evictable_block_count()
 

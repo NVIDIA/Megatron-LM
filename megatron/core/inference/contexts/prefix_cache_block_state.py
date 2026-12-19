@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import heapq
+import os
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -13,6 +14,12 @@ from megatron.core.inference.config import PrefixCachingEvictionPolicy
 # alternatives. A cached row takes `(1 + 2 * top_n) * 4` bytes, so a 256-token
 # block stays below 1 MiB.
 MAX_CACHED_PROMPT_TOP_N_LOGPROBS = 100
+
+# Largest LRU sort key: find_lru_evictable orders leaves by timestamp * pool_size + block_id.
+_MAX_LRU_TIMESTAMP = 2**62
+
+# Debug only: when set, every evictable-count query is checked against a full scan of the pool.
+_VERIFY_EVICTABLE_COUNT_ENV = "MEGATRON_PREFIX_CACHE_VERIFY_EVICTABLE_COUNT"
 
 
 class PromptLogprobsBlock:
@@ -54,7 +61,17 @@ class PrefixCacheBlockState:
     return the hashes a caller must forward to `PrefixCacheRegistry`. The state class itself is
     registry-free so that the registry boundary stays the only seam between in-process and
     remote prefix-cache deployments.
+
+    The evictable count (blocks with `ref_count == 0` and a registered hash) is maintained
+    incrementally by every primitive that changes a ref count or a hash, so querying it is O(1).
+    `block_ref_counts` and `block_hashes` must therefore only be mutated through this class's
+    methods. Setting `verify_evictable_count` (or the
+    `MEGATRON_PREFIX_CACHE_VERIFY_EVICTABLE_COUNT=1` environment variable) checks every query
+    against a full scan of the pool.
     """
+
+    # Debug-only consistency check of the incremental evictable count (see class docstring).
+    verify_evictable_count: bool = os.environ.get(_VERIFY_EVICTABLE_COUNT_ENV, "0") == "1"
 
     def __init__(self, pool_size: int, eviction_policy: PrefixCachingEvictionPolicy):
         self.pool_size = pool_size
@@ -65,6 +82,10 @@ class PrefixCacheBlockState:
 
         # `0` = cached/evictable; `>0` = actively held.
         self.block_ref_counts = torch.zeros((pool_size,), dtype=torch.int32, device='cpu')
+
+        # Number of blocks with `ref_count == 0` and a registered hash, kept in step with
+        # `block_ref_counts` / `block_hashes` by every mutation primitive below.
+        self._evictable_count = 0
 
         # Token the block's FINAL MTP draft slot was computed against, or -1 when that slot
         # holds no draft KV. A block's last draft entry pairs its last hidden with the first
@@ -103,10 +124,18 @@ class PrefixCacheBlockState:
         """True when the eviction policy is LRU (`block_timestamps` is allocated)."""
         return self.eviction_policy == PrefixCachingEvictionPolicy.LRU
 
+    def _count_evictable(self, block_ids: Tensor) -> int:
+        """Number of evictable blocks among `block_ids`, which must be distinct."""
+        if block_ids.numel() == 0:
+            return 0
+        evictable = (self.block_ref_counts[block_ids] == 0) & (self.block_hashes[block_ids] != -1)
+        return int(evictable.sum())
+
     def reset(self) -> None:
         """Reset all per-block state. Caller is responsible for clearing the registry."""
         self.block_hashes.fill_(-1)
         self.block_ref_counts.fill_(0)
+        self._evictable_count = 0
         self.block_mtp_next_token.fill_(-1)
         self.block_prompt_logprobs.clear()
         if self.block_timestamps is not None:
@@ -145,7 +174,11 @@ class PrefixCacheBlockState:
         keep = torch.nonzero(~already_registered, as_tuple=True)[0]
         if keep.numel() == 0:
             return []
+        # Every kept block was unregistered, hence not evictable; it becomes evictable
+        # if nothing holds it. The same block may appear more than once.
+        stamped_ids = torch.unique(id_tensor[keep])
         self.block_hashes[id_tensor[keep]] = hash_tensor[keep]
+        self._evictable_count += self._count_evictable(stamped_ids)
         return keep.tolist()
 
     def record_parent_chain(self, block_ids: List[int], parent_ids: List[int]) -> None:
@@ -183,8 +216,10 @@ class PrefixCacheBlockState:
     def on_allocate(self, block_ids: Tensor, lru_clock: int) -> None:
         """Initialize ref counts (and timestamps under LRU) for newly-allocated blocks.
 
-        Called by the allocator immediately after popping `block_ids` from the free pool.
+        Called by the allocator immediately after popping `block_ids` (distinct) from the
+        free pool.
         """
+        self._evictable_count -= self._count_evictable(block_ids)
         self.block_ref_counts[block_ids] = 1
         self.update_timestamps(block_ids, lru_clock)
 
@@ -193,13 +228,37 @@ class PrefixCacheBlockState:
         if block_ids.numel() == 0:
             return
         unique_blocks, retain_counts = torch.unique(block_ids, return_counts=True)
+        self._evictable_count -= self._count_evictable(unique_blocks)
         self.block_ref_counts[unique_blocks] += retain_counts.to(dtype=self.block_ref_counts.dtype)
         self.update_timestamps(unique_blocks, lru_clock)
 
-    def get_evictable_block_count(self) -> Tensor:
-        """Count of blocks that are cached (`ref_count == 0`) and have a registered hash."""
+    def unretain(self, block_ids: Tensor) -> None:
+        """Drop one reference from each distinct block in `block_ids` without releasing it.
+
+        Undoes a `retain` whose owner never materialized (e.g. a failed add): blocks reaching
+        zero stay where they are (registered blocks become evictable again), and nothing is
+        deregistered or returned to the free pool.
+        """
+        if block_ids.numel() == 0:
+            return
+        unique_blocks = torch.unique(block_ids)
+        self.block_ref_counts[unique_blocks] -= 1
+        self._evictable_count += self._count_evictable(unique_blocks)
+
+    def _scan_evictable_block_count(self) -> int:
+        """Full-pool scan of the evictable count; the reference for the incremental count."""
         cached_mask = (self.block_ref_counts == 0) & (self.block_hashes != -1)
-        return cached_mask.sum()
+        return int(cached_mask.sum())
+
+    def get_evictable_block_count(self) -> int:
+        """Count of blocks that are cached (`ref_count == 0`) and have a registered hash."""
+        if self.verify_evictable_count:
+            scanned = self._scan_evictable_block_count()
+            assert self._evictable_count == scanned, (
+                f"incremental evictable count {self._evictable_count} != "
+                f"full-scan count {scanned}"
+            )
+        return self._evictable_count
 
     def extra_blocks_available(self) -> int:
         """How many cached blocks could be made available via eviction.
@@ -210,7 +269,7 @@ class PrefixCacheBlockState:
         """
         if not self.is_lru:
             return 0
-        return int(self.get_evictable_block_count().item())
+        return self.get_evictable_block_count()
 
     # =========================================================================
     # Eviction / deregistration
@@ -243,62 +302,92 @@ class PrefixCacheBlockState:
         a cached child always has all of its ancestors cached too; a naive
         oldest-first eviction breaks it (with chunked prefill an ancestor chunk can
         be allocated first, hence older, yet outlive a younger descendant). We peel
-        the cached forest from its leaves inward with a min-heap: only a leaf (a
-        cached block with no cached children) is evictable, and among evictable
-        leaves we take the one with the oldest own timestamp; evicting a leaf can
-        turn its parent into a leaf, which is then pushed onto the heap. Keying each
-        block by its own recency (and reconsidering a parent only once its children
-        are gone) is what makes this the optimal LRU generalization.
+        the cached forest from its leaves inward: only a leaf (a cached block with
+        no cached children) is evictable, and among evictable leaves we take the
+        one with the oldest (own timestamp, block id); evicting a leaf can turn its
+        parent into a leaf, which then competes by its own key. Keying each block
+        by its own recency (and reconsidering a parent only once its children are
+        gone) is what makes this the optimal LRU generalization.
+
+        Cost. Once the pool is full this runs on almost every allocation, so it
+        must not cost O(cached blocks) in Python. The peel pops exactly
+        `num_blocks_needed` blocks, so at most that many of the initial leaves
+        can be popped, and the ones that are form a prefix of the leaves in key
+        order. The k oldest initial leaves are therefore selected with tensor ops
+        over the pool, and the peel merges that sorted list with a small heap of
+        parents unlocked along the way. The result is identical to a single heap
+        over every leaf; only the work done per call changes.
 
         `None` if fewer than `num_blocks_needed` evictable blocks exist. Callers
         must push the returned blocks back onto the free pool via the allocator
         after `deregister_blocks` clears their state.
         """
         assert self.is_lru, "find_lru_evictable requires LRU eviction policy"
-        cached_mask = (self.block_ref_counts == 0) & (self.block_hashes != -1)
-        cached_block_ids = torch.nonzero(cached_mask, as_tuple=True)[0]
-        num_cached = cached_block_ids.numel()
+        num_cached = self.get_evictable_block_count()
         if num_cached < num_blocks_needed:
             return None
         if num_blocks_needed <= 0:
-            return cached_block_ids[:0]
+            return torch.empty(0, dtype=torch.int64)
+        cached_mask = (self.block_ref_counts == 0) & (self.block_hashes != -1)
 
-        ts = self.block_timestamps[cached_block_ids].tolist()
-        bid = cached_block_ids.tolist()
-        parent_global = self.block_parent_id[cached_block_ids].tolist()
-        child_count = self.block_child_count[cached_block_ids].tolist()
+        # Initial leaves: cached blocks without registered children. For a cached
+        # block all of its children are cached too, so this is its cached-child count.
+        leaf_ids = torch.nonzero(cached_mask & (self.block_child_count == 0), as_tuple=True)[0]
+        leaf_ts = self.block_timestamps[leaf_ids]
+        num_leaf_candidates = min(num_blocks_needed, leaf_ids.numel())
+        if leaf_ids.numel() > 0 and int(leaf_ts.max()) < _MAX_LRU_TIMESTAMP // self.pool_size:
+            # One int64 key per leaf, ordered like (timestamp, block id); block ids
+            # are unique, so the order is total and the selection deterministic.
+            keys = leaf_ts * self.pool_size + leaf_ids
+            order = torch.topk(keys, num_leaf_candidates, largest=False, sorted=True).indices
+        else:
+            # Key would overflow (never with a step clock): order (timestamp, block
+            # id) with a stable sort; nonzero() returns ids in ascending order.
+            order = torch.sort(leaf_ts, stable=True).indices[:num_leaf_candidates]
+        leaves = list(zip(leaf_ts[order].tolist(), leaf_ids[order].tolist()))
 
-        # Map a cached block's global id to its local index so the peel can find a
-        # parent's slot to decrement. Parents that are not cached (root, or a
-        # parent still in use) are absent and are simply treated as peel roots.
-        global_to_local = {bid[i]: i for i in range(num_cached)}
-        parent_local = [global_to_local.get(p, -1) for p in parent_global]
+        # Zero-copy views for O(1) per-block lookups while peeling; `.item` returns a Python
+        # scalar without creating a numpy one.
+        cached_at = cached_mask.numpy().item
+        parent_at = self.block_parent_id.numpy().item
+        child_count_at = self.block_child_count.numpy().item
+        timestamp_at = self.block_timestamps.numpy().item
+        heappush, heappop = heapq.heappush, heapq.heappop
 
-        # Min-heap of currently-evictable leaves keyed by (own timestamp, block
-        # id). Block ids are unique, so the tie-break is total and deterministic.
-        heap = [(ts[i], bid[i], i) for i in range(num_cached) if child_count[i] == 0]
-        heapq.heapify(heap)
+        # Parents become evictable leaves once their last cached child is popped.
+        # A parent that is not cached (root, or still in use) is simply skipped.
+        unlocked: List[Tuple[int, int]] = []
+        remaining_children: Dict[int, int] = {}
+        evicted: List[int] = []
+        num_leaves = len(leaves)
+        next_leaf = 0
+        while len(evicted) < num_blocks_needed:
+            if next_leaf < num_leaves and (not unlocked or leaves[next_leaf] < unlocked[0]):
+                block_id = leaves[next_leaf][1]
+                next_leaf += 1
+            elif unlocked:
+                block_id = heappop(unlocked)[1]
+            else:
+                break
+            evicted.append(block_id)
+            parent = parent_at(block_id)
+            if parent >= 0 and cached_at(parent):
+                count = remaining_children.get(parent)
+                count = (child_count_at(parent) if count is None else count) - 1
+                remaining_children[parent] = count
+                if count == 0:
+                    heappush(unlocked, (timestamp_at(parent), parent))
 
-        evicted_local: List[int] = []
-        while heap and len(evicted_local) < num_blocks_needed:
-            _, _, i = heapq.heappop(heap)
-            evicted_local.append(i)
-            p = parent_local[i]
-            if p >= 0:
-                child_count[p] -= 1
-                if child_count[p] == 0:
-                    heapq.heappush(heap, (ts[p], bid[p], p))
-
-        # A forest is always fully peelable, so the heap always exposes enough
+        # A forest is always fully peelable, so the peel always exposes enough
         # leaves to collect num_blocks_needed (guaranteed by the num_cached check
         # above). Falling short means the parent graph is cyclic -- only possible
         # under a block-hash collision, which we treat as a bug.
-        assert len(evicted_local) == num_blocks_needed, (
-            f"leaf peel evicted {len(evicted_local)} of {num_blocks_needed} "
+        assert len(evicted) == num_blocks_needed, (
+            f"leaf peel evicted {len(evicted)} of {num_blocks_needed} "
             f"requested from {num_cached} cached blocks; parent graph is not a "
             f"forest (likely a block-hash collision)"
         )
-        return cached_block_ids[torch.tensor(evicted_local, dtype=torch.int64)]
+        return torch.tensor(evicted, dtype=torch.int64)
 
     def deregister_blocks(self, block_ids: Tensor) -> List[int]:
         """Reset per-block state for `block_ids`; return their hashes.
@@ -312,6 +401,8 @@ class PrefixCacheBlockState:
             return []
         block_ids_i64 = block_ids.to(torch.int64)
         hashes = self.block_hashes[block_ids_i64].tolist()
+        # Callers pass distinct ids (the parent child-count update below relies on it too).
+        self._evictable_count -= self._count_evictable(block_ids_i64)
 
         if self.block_timestamps is not None:
             # Drop these blocks from their parents' child counts before clearing
@@ -333,8 +424,9 @@ class PrefixCacheBlockState:
         self.block_hashes[block_ids] = -1
         self.block_ref_counts[block_ids] = 0
         self.block_mtp_next_token[block_ids] = -1
-        for bid in block_ids.tolist():
-            self.block_prompt_logprobs.pop(bid, None)
+        if self.block_prompt_logprobs:
+            for bid in block_ids.tolist():
+                self.block_prompt_logprobs.pop(bid, None)
 
         return hashes
 
@@ -367,9 +459,12 @@ class PrefixCacheBlockState:
             remaining_ref_counts >= 0
         ), "released more KV block references than the allocator owns"
         self.block_ref_counts[unique_blocks] = remaining_ref_counts
+        # Every released block held a reference, so none was evictable before.
+        zero_mask = remaining_ref_counts == 0
+        registered_mask = self.block_hashes[unique_blocks] != -1
+        self._evictable_count += int((zero_mask & registered_mask).sum())
 
         if self.eviction_policy == PrefixCachingEvictionPolicy.REF_ZERO:
-            zero_mask = remaining_ref_counts == 0
             if not zero_mask.any():
                 return blocks[:0], []  # empty slice, preserves dtype/device
             zero_blocks = unique_blocks[zero_mask]
@@ -378,7 +473,7 @@ class PrefixCacheBlockState:
 
         # LRU: return only unregistered (no-hash) zero-ref blocks; cached blocks remain
         # in the pool's eviction-eligible reservoir until `find_lru_evictable` claims them.
-        unreg_mask = (remaining_ref_counts == 0) & (self.block_hashes[unique_blocks] == -1)
+        unreg_mask = zero_mask & ~registered_mask
         if not unreg_mask.any():
             return blocks[:0], []
         return unique_blocks[unreg_mask], []
