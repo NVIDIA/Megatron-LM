@@ -594,6 +594,33 @@ def test_evict_lru_keeps_hottest_leaf_over_cold_interior_parent():
     _assert_prefix_invariant(a)
 
 
+def test_evict_lru_follows_release_order():
+    """A release counts as a use: LRU evicts the chain released first, tail before head,
+    whatever order the chains were allocated in.
+
+    A and B are allocated in one step and C in the next; C is released first, then A, then B.
+    If only allocation stamped a block, A and B would tie (broken by block id) and both would
+    look older than C, so C, released before either, would be evicted last.
+    """
+    a = _lru_allocator()
+    chains = {}
+    for name, clock, hashes in (("A", 1, [11, 12]), ("B", 1, [21, 22]), ("C", 2, [31, 32])):
+        a.context.prefix_cache_lru_clock = clock
+        chains[name] = a.allocate_memory_blocks(2).tolist()
+        a.register_kv_block_hashes(chains[name], hashes, [0, hashes[0]])
+    for clock, name in ((3, "C"), (4, "A"), (5, "B")):
+        a.context.prefix_cache_lru_clock = clock
+        a.release_memory_blocks(torch.tensor(chains[name], dtype=torch.int32))
+
+    order = a.pc_state.find_lru_evictable(6).tolist()
+    assert order == chains["C"][::-1] + chains["A"][::-1] + chains["B"][::-1], (order, chains)
+
+    # The chain released last survives an eviction of the other two.
+    assert a.evict_lru_blocks(4) is True
+    assert a.registry.kv_hash_to_block_id == {21: chains["B"][0], 22: chains["B"][1]}
+    _assert_prefix_invariant(a)
+
+
 def test_register_existing_block_is_idempotent_and_keeps_parent_evictable():
     """Re-registering an already registered block must not disturb the prefix
     chain. Callers can re-offer a cached block they matched earlier (a prefill
