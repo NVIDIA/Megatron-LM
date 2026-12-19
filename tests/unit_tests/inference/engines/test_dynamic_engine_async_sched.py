@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from unittest import mock
 
+import msgpack
 import pytest
 import torch
 from transformer_engine.pytorch.fp8 import FP8GlobalStateManager, check_fp8_support
@@ -33,6 +34,7 @@ from megatron.core.inference.disaggregation.pending_handoff_imports import Pendi
 from megatron.core.inference.engines import DynamicInferenceEngine
 from megatron.core.inference.engines.dynamic.loop import _get_decode_only_log_state
 from megatron.core.inference.engines.dynamic_engine import EngineState
+from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_request import (
     DynamicInferenceEventType,
     DynamicInferenceRequest,
@@ -47,6 +49,7 @@ from megatron.core.inference.text_generation_controllers.text_generation_control
     DynamicBatchControllerStepResult,
     TextGenerationController,
 )
+from megatron.core.resharding.refit import clear_plan_cache, swap_model_weights
 from megatron.core.ssm.gated_delta_net import HAVE_FLA
 from megatron.core.ssm.mamba_mixer import _check_mamba_sequence_packing_support
 from megatron.core.transformer.cuda_graphs import CudaGraphManager, delete_cuda_graphs
@@ -751,7 +754,7 @@ _ASYNC_PAIR_SCENARIOS = (
         "model:hybrid-mamba",
         "interaction:mamba-state-compaction",
         config={"model_provider": "hybrid"},
-        signals=("hybrid", "metadata-compaction"),
+        signals=("hybrid", "mamba", "metadata-compaction"),
         prerequisite="mamba",
         atol=5.0e-3,
     ),
@@ -875,6 +878,33 @@ _ASYNC_PAIR_SCENARIOS = (
         signals=("inference-optimized", "moe", "mxfp8"),
         prerequisite="mxfp8",
         atol=0.0,
+    ),
+    _pair_scenario(
+        "mxfp8-transformer-engine",
+        "precision:mxfp8",
+        config={"fp8": True, "fp8_recipe": "mxfp8", "hidden_size": 128},
+        signals=("fp8", "mxfp8"),
+        prerequisite="mxfp8",
+        atol=5.0e-3,
+        parity="reproducible",
+    ),
+    _pair_scenario(
+        "nvfp4-inference-moe",
+        "precision:nvfp4",
+        "implementation:inference-optimized",
+        "model:moe",
+        config={
+            "transformer_impl": "inference_optimized",
+            "hidden_size": 256,
+            "num_moe_experts": 2,
+            "use_moe_layer_spec": True,
+            "inference_grouped_gemm_backend": "flashinfer",
+            "inference_moe_nvfp4_recipe": "per_token",
+        },
+        signals=("inference-optimized", "moe", "nvfp4"),
+        prerequisite="nvfp4",
+        atol=5.0e-2,
+        parity="reproducible",
     ),
     # Four heads of width 64 exercise FlashInfer's supported fused-RoPE kernel.
     # Width 16 crosses half-head boundaries in its vectorized NeoX rotation.
@@ -1106,6 +1136,23 @@ _ASYNC_PARALLEL_SCENARIOS = (
         signals=("etp", "moe", "parallel"),
     ),
     _pair_scenario(
+        "moe-ep2-etp2",
+        "model:moe",
+        "topology:ep",
+        "topology:etp",
+        "interaction:moe-etp-streaming",
+        config={
+            "expert_model_parallel_size": 2,
+            "expert_tensor_parallel_size": 2,
+            "num_moe_experts": 4,
+            "use_moe_layer_spec": True,
+            "moe_token_dispatcher_type": "alltoall",
+            "transformer_impl": "transformer_engine",
+        },
+        signals=("etp", "moe", "parallel", "transformer-engine"),
+        prerequisite="transformer-engine",
+    ),
+    _pair_scenario(
         "optimized-tp2-sp",
         "interaction:optimized-tp-sp",
         "seed:shared-across-dp",
@@ -1258,6 +1305,7 @@ _ASYNC_PARALLEL_GRAPH_SCENARIOS = tuple(
         "tp2-pp2-sp-dp2",
         "moe-ep2-nccl",
         "moe-ep2-etp2-local-allgather",
+        "moe-ep2-etp2",
         "moe-ep2-pp2-nccl",
         "hybrid-gdn-moe-ep2-nccl",
         "moe-ep2-swa-sink-nccl",
@@ -1312,6 +1360,34 @@ _ASYNC_WIDE_PARALLEL_GRAPH_SCENARIOS = tuple(
 _PROMPT_LENGTHS = (9, 5, 12, 7, 10, 6, 11)
 _OUTPUT_LENGTHS = (10, 5, 9, 7, 11, 6, 8)
 _REQUEST_WAVES = ((0, 1, 2), (3, 4), (5, 6))
+
+_STREAMING_SIGNAL_COUNTERS = {
+    "cuda-graph": "cuda_graph_steps",
+    "flashinfer": "sampling-backend:flashinfer",
+    "fp8": "fp8-quantized-forwards",
+    "full-logits": "full-logits-forward",
+    "fused-rope": "fused-rope-kernel",
+    "gdn": "module-forward:gdn",
+    "gdp": "module-forward:gdp",
+    "gpt": "module-forward:gpt",
+    "hybrid": "module-forward:hybrid",
+    "inference-optimized": "module-forward:inference-optimized",
+    "logprobs": "log-probs-calculations",
+    "mamba": "module-forward:mamba",
+    # TE MXFP8-recipe forwards or inference-optimized experts holding MXFP8 weights.
+    "mxfp8": "mxfp8-forwards",
+    "nvfp4": "nvfp4-kernel-forwards",
+    "moe": "module-forward:moe",
+    "nccl-dispatch": "nccl-token-dispatches",
+    "parallel": "module-forward:parallel",
+    "etp": "tp-column-partition-forwards",
+    "processed-logprobs": "log-probs-kernel",
+    "softmax-sink": "sink-correction-calls",
+    "swa-all": "swa-kernel-calls",
+    "swa-alternating": "swa-kernel-calls",
+    "top-n": "log-probs-calculations",
+    "transformer-engine": "module-forward:transformer-engine",
+}
 
 
 def _check_scenario_prerequisite(scenario):
@@ -2258,16 +2334,36 @@ def _instrument_scenario_runtime(env, scenario, runtime, teacher_tokens=None):
         "hybrid": (
             lambda name, module: name in {"MambaMixer", "GatedDeltaNet", "GatedDeltaProductMixer"}
         ),
+        "mamba": lambda name, module: name == "MambaMixer",
+        "gdp": lambda name, module: name == "GatedDeltaProductMixer",
+        "gdn": lambda name, module: name == "GatedDeltaNet",
         "moe": lambda name, module: name in {"MoELayer", "InferenceTopKRouter"},
         "parallel": (
             lambda name, module: "ParallelLinear" in name
+            or "ParallelGroupedLinear" in name
             or name in {"ColumnParallelLinear", "RowParallelLinear"}
         ),
     }
     active_tags = set(scenario.signals) & watched_modules.keys()
+    # Expert-tensor-parallel layers may not shrink their weight shape; accept TP
+    # partition metadata as proof of the split only for those scenarios.
+    accept_partition_metadata = "etp" in scenario.signals
     for module in model.modules():
         class_name = type(module).__name__
         module_name = type(module).__module__
+        if "nvfp4" in scenario.signals and class_name == "InferenceGroupedMLP":
+            original_flashinfer_forward = module._flashinfer_forward
+
+            def traced_nvfp4_forward(
+                *args, _module=module, _forward=original_flashinfer_forward, **kwargs
+            ):
+                result = _forward(*args, **kwargs)
+                assert _module._nvfp4_weights is not None
+                assert not _module._uses_mxfp8_weights
+                runtime["nvfp4-kernel-forwards"] += 1
+                return result
+
+            module._flashinfer_forward = traced_nvfp4_forward
         if "softmax-sink" in scenario.signals and class_name == "SelfAttention":
             _instrument_attention_runtime(module, runtime)
         if "parallel" in scenario.signals and (
@@ -2305,6 +2401,7 @@ def _instrument_scenario_runtime(env, scenario, runtime, teacher_tokens=None):
                 runtime[f"moe-expert-input-width:{inputs[0].shape[-1]}"] += 1
                 runtime[("moe-expert-route-rows", step, routing_map.shape[0])] += 1
                 runtime[f"moe-expert-backend:{_module.inference_grouped_gemm_backend.value}"] += 1
+                runtime["mxfp8-forwards"] += int(bool(_module._uses_mxfp8_weights))
 
             module.register_forward_hook(record_expert, with_kwargs=True)
         if class_name == "InferenceTopKRouter" and "hash-routing" in scenario.signals:
@@ -2401,22 +2498,41 @@ def _instrument_scenario_runtime(env, scenario, runtime, teacher_tokens=None):
                             fp8_enabled and FP8GlobalStateManager.get_fp8_recipe() is not None
                         )
                         if hasattr(_module, "will_execute_quantized"):
-                            runtime["fp8-quantized-forwards"] += int(
-                                _module.will_execute_quantized(fp8_enabled)
+                            quantized = _module.will_execute_quantized(fp8_enabled)
+                            runtime["fp8-quantized-forwards"] += int(quantized)
+                            runtime["mxfp8-forwards"] += int(
+                                quantized
+                                and fp8_enabled
+                                and FP8GlobalStateManager.get_fp8_recipe().mxfp8()
                             )
                     elif _tag == "parallel":
                         name = type(_module).__name__
                         weight = getattr(_module, "weight", None)
                         group = getattr(_module, "tp_group", None)
+                        if group is None:
+                            group = getattr(_module, "_tp_group", None)
                         size = torch.distributed.get_world_size(group) if group is not None else 1
-                        if weight is not None and "ColumnParallelLinear" in name:
+                        if "ColumnParallelGroupedLinear" in name:
+                            assert _module.explicit_expert_comm
+                            runtime["tp-column-partition-forwards"] += int(size > 1)
+                        elif "RowParallelGroupedLinear" in name:
+                            assert _module.explicit_expert_comm
+                            runtime["tp-row-partition-forwards"] += int(size > 1)
+                        elif weight is not None and "ColumnParallelLinear" in name:
                             output_size = getattr(
                                 _module, "output_size", getattr(_module, "out_features", None)
                             )
                             runtime["tp-column-partition-forwards"] += int(
                                 size > 1
                                 and output_size is not None
-                                and weight.shape[0] * size == output_size
+                                and (
+                                    weight.shape[0] * size == output_size
+                                    or (
+                                        accept_partition_metadata
+                                        and getattr(weight, "tensor_model_parallel", False)
+                                        and getattr(weight, "partition_dim", None) == 0
+                                    )
+                                )
                             )
                         elif weight is not None and "RowParallelLinear" in name:
                             input_size = getattr(
@@ -2425,7 +2541,14 @@ def _instrument_scenario_runtime(env, scenario, runtime, teacher_tokens=None):
                             runtime["tp-row-partition-forwards"] += int(
                                 size > 1
                                 and input_size is not None
-                                and weight.shape[1] * size == input_size
+                                and (
+                                    weight.shape[1] * size == input_size
+                                    or (
+                                        accept_partition_metadata
+                                        and getattr(weight, "tensor_model_parallel", False)
+                                        and getattr(weight, "partition_dim", None) == 1
+                                    )
+                                )
                             )
 
                 module.register_forward_pre_hook(record_module)
@@ -2499,10 +2622,10 @@ def _assert_request_parity(
         assert len(generated_logprobs) == len(reference["generated_logprobs"] or [])
         if exact_numerics:
             assert request.generated_tokens == reference["tokens"]
-            assert prompt_logprobs == pytest.approx(
+            assert exact_numerics == "tokens" or prompt_logprobs == pytest.approx(
                 reference["prompt_logprobs"] or [], rel=0, abs=atol
             )
-            assert generated_logprobs == pytest.approx(
+            assert exact_numerics == "tokens" or generated_logprobs == pytest.approx(
                 reference["generated_logprobs"] or [], rel=0, abs=atol
             )
         else:
@@ -2563,12 +2686,30 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
         termination_token=None,
         teacher_tokens=None,
         force_graph_eager=False,
+        streaming=False,
     ):
         RouterReplay.clear_global_router_replay_instances()
+        # A streaming suspend/resume pair refits the same perturbed weights while
+        # suspended in both its legacy and async runs, so their outputs stay comparable.
+        refit = streaming and "suspend-resume" in scenario.signals
+        # Streaming runs the async engine behind a mocked coordinator socket and checks
+        # every partial reply; the default async run matches main's non-streaming path.
+        streaming = streaming and mode == AsyncScheduleMode.ASYNC
         config = dict(_BASE_PAIR_CONFIG)
         config.update(scenario.config)
         config["async_sched_mode"] = mode
         env = cls._build_test_env(_DynamicEngineTestConfig(**config))
+        refit_source = None
+        if refit:
+            # Refit plans are cached by parallel sizes alone, so a plan left by another scenario's
+            # model (a GPT plan reused for a VLM) would skip every tensor name it lacks.
+            clear_plan_cache()
+            model = env.engine.controller.inference_wrapped_model.model
+            refit_env = cls._build_test_env(_DynamicEngineTestConfig(**config))
+            refit_source = refit_env.engine.controller.inference_wrapped_model.model
+            with torch.no_grad():
+                next(refit_source.parameters()).view(-1)[0].add_(1)
+            assert not torch.equal(next(refit_source.parameters()), next(model.parameters()))
         # New FP8 cases round eager steps to the recipe's alignment; main's own FP8 case
         # keeps the upstream test rounder.
         model_config = env.engine.controller.inference_wrapped_model.model.config
@@ -2616,9 +2757,43 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
         if "disagg-handoff" in scenario.signals:
             env.engine._kv_transfer_role = "decode"
             env.engine.context.memory_buffer.zero_()
+        if streaming:
+            runtime["streaming-counter-steps"] = {}
+            runtime["streaming-live-request-ids"] = set()
+            runtime["streaming-partial-steps"] = set()
+            runtime["suspend-resume-streamed-request-ids"] = set()
+            runtime["streaming-token-history"] = {}
+            for request in env.requests:
+                request.sampling_params.streaming = True
+                request.sampling_params.streaming_interval = 1
+            env.engine.use_coordinator = True
+            env.engine.is_mp_coordinator = (
+                parallel_state.get_tensor_model_parallel_rank() == 0
+                and parallel_state.get_pipeline_model_parallel_rank() == 0
+            )
+            if env.engine.is_mp_coordinator:
+                env.engine.socket_for_receiving_requests = mock.MagicMock()
+
+        watched_counters = {
+            "model-forward",
+            *(
+                _STREAMING_SIGNAL_COUNTERS[signal]
+                for signal in scenario.signals
+                if signal in _STREAMING_SIGNAL_COUNTERS
+            ),
+        }
 
         def step():
             context = env.engine.context
+            step_id = runtime["steps"] + 1
+            before = {key: runtime[key] for key in watched_counters}
+            spec_steps_before = env.engine._spec_steps
+            prefix_skipped_before = env.engine._prefill_tokens_skipped
+            sent_before = (
+                len(env.engine.socket_for_receiving_requests.send_multipart.call_args_list)
+                if streaming and env.engine.is_mp_coordinator
+                else 0
+            )
             runtime["max_active"] = max(
                 runtime["max_active"], context.total_request_count - context.paused_request_count
             )
@@ -2626,7 +2801,42 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
             result = env.engine.step_modern()
             runtime["steps"] += 1
             runtime["cuda_graph_steps"] += int(context.using_cuda_graph_this_step())
+            counter_steps = runtime.setdefault("streaming-counter-steps", {})
+            for key in watched_counters:
+                if runtime[key] > before[key]:
+                    counter_steps.setdefault(key, set()).add(step_id)
+            if env.engine._spec_steps > spec_steps_before:
+                counter_steps.setdefault("mtp", set()).add(step_id)
+            if env.engine._prefill_tokens_skipped > prefix_skipped_before:
+                counter_steps.setdefault("prefix-hit", set()).add(step_id)
             runtime["max_paused"] = max(runtime["max_paused"], context.paused_request_count)
+            if streaming and env.engine.is_mp_coordinator:
+                for call in env.engine.socket_for_receiving_requests.send_multipart.call_args_list[
+                    sent_before:
+                ]:
+                    frames = call.args[0]
+                    header, _ = msgpack.unpackb(frames[0], raw=False)
+                    if header != Headers.ENGINE_REPLY_PARTIAL.value:
+                        continue
+                    runtime["streaming-partial-steps"].add(step_id)
+                    for frame in frames[1:]:
+                        partial = msgpack.unpackb(frame, raw=False)
+                        request_id = partial["request_id"]
+                        assert request_id in env.engine.requests
+                        assert partial["new_tokens"]
+                        history = runtime["streaming-token-history"].setdefault(request_id, [])
+                        history.extend(partial["new_tokens"])
+                        request = env.engine.get_request(request_id)
+                        if request.status not in (Status.COMPLETED, Status.FAILED):
+                            runtime["streaming-live-request-ids"].add(request_id)
+                            if request_id in runtime.get("suspend-resume-request-ids", ()):
+                                runtime["suspend-resume-streamed-request-ids"].add(request_id)
+                        if request.sampling_params.return_log_probs:
+                            assert len(partial["new_tokens"]) == len(partial["new_log_probs"])
+                            assert len(partial["new_tokens"]) == len(partial["new_top_n_logprobs"])
+                        else:
+                            assert "new_log_probs" not in partial
+                            assert "new_top_n_logprobs" not in partial
             for request in result["finished_requests"]:
                 env.requests[request.request_id] = request
                 if request.request_id == 1 and any(
@@ -2699,6 +2909,7 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
             if "suspend-resume" in scenario.signals and (
                 wave_idx == 0 or "repeat-suspend-resume" in scenario.signals
             ):
+                runtime["suspend-resume-request-ids"] = set(env.engine.requests)
                 memory_ptr = env.engine.context.memory_buffer.data_ptr()
                 weight_epoch = env.engine._weight_epoch
                 pending_before_suspend = env.engine.controller._async_sched_forward.is_valid
@@ -2711,6 +2922,9 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
                 ]
                 graph_ids_before = [id(runner.fwd_graph) for runner in runners_before]
                 runtime["pending-before-suspend"] += int(pending_before_suspend)
+                if refit_source is not None:
+                    # Mirror the coordinator's stable states around the real lifecycle methods.
+                    env.engine.state = EngineState.PAUSED
                 from megatron.core.inference.engines.dynamic import engine as dynamic_engine_module
 
                 original_delete_cuda_graphs = dynamic_engine_module.delete_cuda_graphs
@@ -2724,6 +2938,11 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
                     dynamic_engine_module, "delete_cuda_graphs", new=traced_delete_cuda_graphs
                 ):
                     env.engine.suspend()
+                if refit_source is not None:
+                    env.engine.state = EngineState.SUSPENDED
+                    swap_model_weights(refit_source, model, "nccl")
+                    assert torch.equal(next(refit_source.parameters()), next(model.parameters()))
+                    runtime["weight-refit"] += 1
                 if "vlm-stale-media" in scenario.signals:
                     vlm_requests = [
                         entry.record[-1]
@@ -2751,6 +2970,8 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
                     env.engine.controller._async_sched_forward.is_valid
                 )
                 env.engine.resume()
+                if refit_source is not None:
+                    env.engine.state = EngineState.RUNNING
                 all_runners_after = [
                     runner
                     for manager in model.modules()
@@ -2791,6 +3012,26 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
             step()
             assert runtime["steps"] < 400, f"{scenario.name} did not converge"
 
+        if streaming and env.engine.is_mp_coordinator:
+            partial_steps = runtime["streaming-partial-steps"]
+            histories = runtime["streaming-token-history"]
+            assert partial_steps
+            assert histories
+            assert partial_steps & runtime["streaming-counter-steps"]["model-forward"]
+            for request_id, history in histories.items():
+                final_tokens = env.requests[request_id].generated_tokens
+                assert history == final_tokens[: len(history)]
+                assert request_id in runtime["streaming-live-request-ids"]
+            for signal in scenario.signals:
+                counter = _STREAMING_SIGNAL_COUNTERS.get(signal)
+                if counter is not None:
+                    assert partial_steps & runtime["streaming-counter-steps"][counter]
+            if "mtp" in scenario.signals:
+                assert partial_steps & runtime["streaming-counter-steps"]["mtp"]
+            if "prefix-hit" in scenario.signals:
+                assert partial_steps & runtime["streaming-counter-steps"]["prefix-hit"]
+            if "suspend-resume" in scenario.signals:
+                assert runtime["suspend-resume-streamed-request-ids"]
         if "context-reset" in scenario.signals:
             for _ in range(2):
                 memory_ptr = env.engine.context.memory_buffer.data_ptr()
@@ -2834,7 +3075,9 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
         return env, runtime
 
     @staticmethod
-    def _assert_runtime_signals(env, scenario, runtime, stop_tokens, termination_token):
+    def _assert_runtime_signals(
+        env, scenario, runtime, stop_tokens, termination_token, streaming=False
+    ):
         context = env.engine.context
         controller = env.engine.controller
         model_config = controller.inference_wrapped_model.model.config
@@ -2914,6 +3157,8 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
             assert runtime["suspend-resume"] == expected_cycles
             assert runtime["pending-before-suspend"] == expected_cycles
             assert runtime["weight-epoch-increments"] == expected_cycles
+            if streaming:
+                assert runtime["weight-refit"] == expected_cycles
             if "recompute" in signals:
                 assert runtime["pending-after-suspend"] == 0
                 assert runtime["pending-after-resume"] == 0
@@ -3207,6 +3452,16 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
                 runtime["module-forward:hybrid"] > 0
                 or expected_replay_module in replayed_module_names
             )
+        for model_family, module_name in (
+            ("mamba", "MambaMixer"),
+            ("gdp", "GatedDeltaProductMixer"),
+            ("gdn", "GatedDeltaNet"),
+        ):
+            if model_family in signals:
+                assert (
+                    runtime[f"module-forward:{model_family}"] > 0
+                    or module_name in replayed_module_names
+                )
         if "transformer-engine" in signals:
             assert model_config.transformer_impl == "transformer_engine"
             assert runtime["module-forward:transformer-engine"] > 0 or any(
@@ -3227,18 +3482,31 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
             assert runtime["fp8-quantized-forwards"] > 0
             assert runtime["fp8-recipe-forwards"] > 0
         if "mxfp8" in signals:
-            from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
+            assert str(model_config.fp8_recipe).lower().endswith("mxfp8")
+            if "moe" in signals:
+                from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
 
-            experts = [
-                module
-                for module in controller.inference_wrapped_model.model.modules()
-                if type(module).__name__ == "InferenceGroupedMLP"
-            ]
-            assert experts
-            assert runtime["module-forward:moe"] > 0
-            assert all(module._uses_mxfp8_weights for module in experts)
-            assert all(isinstance(module._fc1_weight, MXFP8Tensor) for module in experts)
-            assert all(isinstance(module._fc2_weight, MXFP8Tensor) for module in experts)
+                experts = [
+                    module
+                    for module in controller.inference_wrapped_model.model.modules()
+                    if type(module).__name__ == "InferenceGroupedMLP"
+                ]
+                assert experts
+                assert runtime["module-forward:moe"] > 0
+                assert all(module._uses_mxfp8_weights for module in experts)
+                assert all(isinstance(module._fc1_weight, MXFP8Tensor) for module in experts)
+                assert all(isinstance(module._fc2_weight, MXFP8Tensor) for module in experts)
+        if "nvfp4" in signals:
+            assert model_config.inference_moe_nvfp4_recipe == "per_token"
+            assert (
+                getattr(
+                    model_config.inference_grouped_gemm_backend,
+                    "value",
+                    model_config.inference_grouped_gemm_backend,
+                )
+                == "flashinfer"
+            )
+            assert runtime["nvfp4-kernel-forwards"] > 0
         if "routing-replay" in signals:
             assert model_config.moe_enable_routing_replay
             assert context.moe_routing_metadata is not None
@@ -3352,6 +3620,7 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
                 model_config.tensor_model_parallel_size > 1
                 or model_config.pipeline_model_parallel_size > 1
                 or model_config.expert_model_parallel_size > 1
+                or model_config.expert_tensor_parallel_size > 1
             )
             if "cuda-graph" in signals:
                 assert any("ParallelLinear" in name for name in replayed_module_names)
@@ -3389,7 +3658,13 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
                 for module in controller.inference_wrapped_model.model.modules()
                 if type(module).__name__ == "MoELayer"
             }
-            assert dispatchers == {"MoEAllGatherTokenDispatcher"}
+            expected_dispatcher = {
+                "allgather": "MoEAllGatherTokenDispatcher",
+                "alltoall": "MoEAlltoAllTokenDispatcher",
+            }[model_config.moe_token_dispatcher_type]
+            assert dispatchers == {expected_dispatcher}
+            assert runtime["tp-column-partition-forwards"] > 0
+            assert runtime["tp-row-partition-forwards"] > 0
         if "hash-routing" in signals:
             assert runtime["hash-route-forwards"] > 0
 
@@ -3517,7 +3792,7 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
                 assert replayed_steps & nondecode_steps
 
     @classmethod
-    def _assert_scenario_pair(cls, scenario):
+    def _assert_scenario_pair(cls, scenario, streaming=False):
         stop_tokens = None
         termination_token = None
         if scenario.request_profile.startswith("stop"):
@@ -3542,6 +3817,7 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
             AsyncScheduleMode.LEGACY,
             stop_tokens=stop_tokens,
             termination_token=termination_token,
+            streaming=streaming,
         )
         expected = _snapshot_requests(legacy_env.requests)
         del legacy_env
@@ -3554,16 +3830,22 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
             AsyncScheduleMode.ASYNC,
             stop_tokens=stop_tokens,
             termination_token=termination_token,
+            streaming=streaming,
         )
+        # Main keeps pre-suspend scores on recompute (#8426); async drops its pending forward at a
+        # RECOMPUTE suspend and rescores after refit. fork/167 should restore parity; tighten then.
+        rescored = streaming and {"recompute", "suspend-resume"} <= set(scenario.signals)
         _assert_request_parity(
             async_env.requests,
             expected,
             scenario.atol,
             compare_events="events" in scenario.signals,
-            exact_numerics=scenario.parity == "exact",
-            exact_top_n=scenario.parity == "exact" and scenario.exact_top_n,
+            exact_numerics=scenario.parity == "exact" and ("tokens" if rescored else True),
+            exact_top_n=scenario.parity == "exact" and scenario.exact_top_n and not rescored,
         )
-        cls._assert_runtime_signals(async_env, scenario, runtime, stop_tokens, termination_token)
+        cls._assert_runtime_signals(
+            async_env, scenario, runtime, stop_tokens, termination_token, streaming=streaming
+        )
         if scenario.parity == "reproducible" or not scenario.exact_top_n:
             async_expected = _snapshot_requests(async_env.requests)
             del async_env
@@ -3575,6 +3857,7 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
                 AsyncScheduleMode.ASYNC,
                 stop_tokens=stop_tokens,
                 termination_token=termination_token,
+                streaming=streaming,
             )
             _assert_request_parity(
                 repeat_env.requests,
@@ -3584,7 +3867,12 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
                 exact_top_n=True,
             )
             cls._assert_runtime_signals(
-                repeat_env, scenario, repeat_runtime, stop_tokens, termination_token
+                repeat_env,
+                scenario,
+                repeat_runtime,
+                stop_tokens,
+                termination_token,
+                streaming=streaming,
             )
 
 
@@ -3631,6 +3919,31 @@ class TestAsyncSchedulePairwise(_AsyncPairwiseHarness):
         """Real OFFLOAD and RECOMPUTE cycles preserve output parity."""
         try:
             self._assert_scenario_pair(scenario)
+        finally:
+            gc.collect()
+            delete_cuda_graphs()
+            torch.cuda.empty_cache()
+
+    @pytest.mark.parametrize("scenario", _ASYNC_PAIR_SCENARIOS, ids=lambda case: case.name)
+    @torch.inference_mode()
+    def test_async_streaming_matches_legacy_for_pair(self, scenario):
+        """Coordinator streaming partials stay live and consistent with each scenario's feature."""
+        _check_scenario_prerequisite(scenario)
+        try:
+            self._assert_scenario_pair(scenario, streaming=True)
+        finally:
+            gc.collect()
+            delete_cuda_graphs()
+            torch.cuda.empty_cache()
+
+    @pytest.mark.parametrize(
+        "scenario", _ASYNC_SUSPEND_RESUME_SCENARIOS, ids=lambda case: case.name
+    )
+    @torch.inference_mode()
+    def test_async_streaming_survives_suspend_refit_resume(self, scenario):
+        """Streaming continues across a real suspend, weight refit, and resume."""
+        try:
+            self._assert_scenario_pair(scenario, streaming=True)
         finally:
             gc.collect()
             delete_cuda_graphs()
@@ -3815,7 +4128,7 @@ class _AsyncParallelPairHarness(_AsyncPairwiseHarness):
         )
 
     @classmethod
-    def _assert_parallel_async_pair(cls, scenario, world_size):
+    def _assert_parallel_async_pair(cls, scenario, world_size, streaming=False):
         _check_scenario_prerequisite(scenario)
         config = scenario.config
         cls._initialize_topology(scenario)
@@ -3829,12 +4142,15 @@ class _AsyncParallelPairHarness(_AsyncPairwiseHarness):
             assert parallel_state.get_expert_model_parallel_world_size() == config.get(
                 "expert_model_parallel_size", 1
             )
+            assert parallel_state.get_expert_tensor_parallel_world_size() == config.get(
+                "expert_tensor_parallel_size", 1
+            )
             if scenario.name == "tp2-pp2-sp-dp2":
                 assert parallel_state.get_data_parallel_world_size() == 2
             if scenario.name == "moe-ep2-ddp4-edp2-nccl":
                 assert parallel_state.get_data_parallel_world_size() == world_size
                 assert parallel_state.get_expert_data_parallel_world_size() == world_size // 2
-            cls._assert_scenario_pair(scenario)
+            cls._assert_scenario_pair(scenario, streaming=streaming)
         finally:
             gc.collect()
             delete_cuda_graphs()
@@ -3871,6 +4187,17 @@ class TestAsyncSchedulePairwiseParallel(_AsyncParallelPairHarness):
         if world_size < 4:
             pytest.skip("parallel async pair owners require at least four GPUs")
         self._assert_parallel_async_pair(scenario, world_size)
+
+    @pytest.mark.parametrize("scenario", _ASYNC_PARALLEL_SCENARIOS, ids=lambda case: case.name)
+    @torch.inference_mode()
+    def test_async_streaming_matches_legacy_for_parallel_pair(self, scenario):
+        """Coordinator streaming partials stay consistent under each distributed topology."""
+        world_size = int(os.environ.get("WORLD_SIZE", "1"))
+        if scenario.name == "tp2-pp2-sp-dp2" and world_size != 8:
+            pytest.skip("the TP2/PP2/DP2 owner requires exactly eight GPUs")
+        if world_size < 4:
+            pytest.skip("parallel async pair owners require at least four GPUs")
+        self._assert_parallel_async_pair(scenario, world_size, streaming=True)
 
     @pytest.mark.parametrize(
         "scenario", _ASYNC_WIDE_PARALLEL_GRAPH_SCENARIOS, ids=lambda case: case.name
