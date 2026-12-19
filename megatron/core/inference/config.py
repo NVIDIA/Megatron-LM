@@ -652,7 +652,9 @@ class InferenceConfig:
     This is a raw token count (not scaled by speculative decoding). The effective ceiling is
     clamped to `[max_requests * (num_speculative_tokens + 1), max_tokens]` so it never falls
     below the decode bound nor exceeds the token budget. Ignored when `cuda_graph_all_prefills`
-    is set, which extends capture to the full `max_tokens`.
+    is set, which extends capture to the full `max_tokens`. When the decode bound exceeds
+    `max_tokens`, decode-only graphs hold at most `max_tokens // (num_speculative_tokens + 1)`
+    requests, the most a decode step schedules.
     """
 
     static_kv_memory_pointers: bool = False
