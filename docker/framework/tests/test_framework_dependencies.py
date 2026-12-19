@@ -164,7 +164,7 @@ class FrameworkDependencyTests(unittest.TestCase):
             "pyarrow>=21.0.0,<26",
             "fsspec[http]>=2026.6.0",
             "filelock>=4.2.1",
-            "flashinfer-python==0.7.6",
+            "flashinfer-python==0.7.7",
             "nvidia-cudnn-frontend==1.33.0",
             "apache-tvm-ffi==0.1.11",
         ):
