@@ -52,6 +52,8 @@ class DotProductAttention(MegatronModule):
         softmax_scale: Optional[float] = None,
         cp_comm_type: Optional[str] = None,
         pg_collection: Optional[ProcessGroupCollection] = None,
+        k_channels: Optional[int] = None,
+        v_channels: Optional[int] = None,
     ):
         super().__init__(config=config)
 
@@ -65,7 +67,8 @@ class DotProductAttention(MegatronModule):
         self.attn_mask_type = attn_mask_type
         self.attention_type = attention_type  # unused for now
 
-        projection_size = self.config.kv_channels * self.config.num_attention_heads
+        k_channels = self.config.kv_channels if k_channels is None else k_channels
+        v_channels = self.config.kv_channels if v_channels is None else v_channels
 
         # Per attention head and per partition values.
         if pg_collection is None:
@@ -77,10 +80,13 @@ class DotProductAttention(MegatronModule):
         self.tp_group = self.pg_collection.tp
 
         world_size = pg_collection.tp.size()
-        self.hidden_size_per_partition = divide(projection_size, world_size)
-        self.hidden_size_per_attention_head = divide(projection_size, config.num_attention_heads)
         self.num_attention_heads_per_partition = divide(self.config.num_attention_heads, world_size)
         self.num_query_groups_per_partition = divide(self.config.num_query_groups, world_size)
+        self.hidden_size_per_attention_head = k_channels
+        self.hidden_size_per_attention_head_v = v_channels
+        self.hidden_size_per_partition = (
+            self.num_attention_heads_per_partition * self.hidden_size_per_attention_head_v
+        )
 
         coeff = None
         if softmax_scale is None:
@@ -196,7 +202,7 @@ class DotProductAttention(MegatronModule):
         # simple strides to extract the queries.
         query = query.reshape(output_size[2], output_size[0] * output_size[1], -1)
         # [sk, b, np, hn] -> [sk, b * np, hn]
-        key = key.view(output_size[3], output_size[0] * output_size[1], -1)
+        key = key.reshape(output_size[3], output_size[0] * output_size[1], -1)
 
         # preallocting input tensor: [b * np, sq, sk]
         matmul_input_buffer = parallel_state.get_global_memory_buffer().get_tensor(
@@ -249,7 +255,7 @@ class DotProductAttention(MegatronModule):
         output_size = (value.size(1), value.size(2), query.size(0), value.size(3))
 
         # change view [sk, b * np, hn]
-        value = value.view(value.size(0), output_size[0] * output_size[1], -1)
+        value = value.reshape(value.size(0), output_size[0] * output_size[1], -1)
 
         # change view [b * np, sq, sk]
         attention_probs = attention_probs.view(output_size[0] * output_size[1], output_size[2], -1)
