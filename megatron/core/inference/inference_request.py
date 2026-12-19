@@ -293,11 +293,42 @@ def compute_media_hash_keychain(
 _PER_ITEM_MEDIA_KEYS = ("num_tiles", "num_frames", "video_frame_indices", "video_fps")
 
 
+def packed_media_patch_dim(imgs: torch.Tensor) -> int:
+    """Return the patch axis of packed dynamic-resolution ``imgs`` (``[P, D]`` or ``[1, P, D]``)."""
+    if imgs.ndim == 2:
+        return 0
+    if imgs.ndim == 3 and imgs.shape[0] == 1:
+        return 1
+    raise ValueError(
+        "Packed dynamic-resolution media must have shape [total_patches, D] or "
+        f"[1, total_patches, D], got {tuple(imgs.shape)}."
+    )
+
+
+def packed_media_patch_counts(imgs_sizes: torch.Tensor, total_patches: int) -> List[int]:
+    """Return packed patch counts per image or video frame under a uniform patch area."""
+    if imgs_sizes.ndim != 2 or imgs_sizes.shape[1] != 2:
+        raise ValueError(f"Expected imgs_sizes of shape [N, 2], got {tuple(imgs_sizes.shape)}.")
+    if imgs_sizes.is_floating_point() or imgs_sizes.dtype == torch.bool:
+        raise ValueError(f"Expected integer imgs_sizes dtype, got {imgs_sizes.dtype}.")
+    rows = imgs_sizes.tolist()
+    if any(h <= 0 or w <= 0 for h, w in rows):
+        raise ValueError(f"Expected positive image/frame dimensions, got {rows}.")
+    areas = [int(h) * int(w) for h, w in rows]
+    if total_patches <= 0:
+        raise ValueError(f"Cannot split {total_patches} patches by image areas {areas}.")
+    patch_area, remainder = divmod(sum(areas), total_patches)
+    if remainder or patch_area <= 0 or any(area % patch_area for area in areas):
+        raise ValueError(f"Cannot split {total_patches} patches by image areas {areas}.")
+    return [area // patch_area for area in areas]
+
+
 def split_packed_media_items(media_inputs: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Split packed image or video tensors into one dict per image or video.
 
     Static tiling packs ``imgs`` as ``[sum(num_tiles), ...]``. Dynamic resolution packs it as
-    ``[1, total_patches, ...]`` with one ``imgs_sizes`` row per frame, so patches split by area.
+    ``[total_patches, ...]`` or ``[1, total_patches, ...]`` with one ``imgs_sizes`` row per frame,
+    so patches split by area.
     """
     imgs = media_inputs.get("imgs")
     imgs_sizes = media_inputs.get("imgs_sizes")
@@ -309,6 +340,8 @@ def split_packed_media_items(media_inputs: Dict[str, Any]) -> List[Dict[str, Any
         rows_per_item, total_rows = num_tiles.tolist(), imgs.shape[0]
     else:
         num_frames = media_inputs.get("num_frames")
+        if num_frames is not None and num_frames.ndim == 0:
+            return [media_inputs]
         rows_per_item = num_frames.tolist() if num_frames is not None else [1] * len(imgs_sizes)
         total_rows = len(imgs_sizes)
     if len(rows_per_item) == 1:
@@ -321,13 +354,10 @@ def split_packed_media_items(media_inputs: Dict[str, Any]) -> List[Dict[str, Any
     if imgs_sizes is None:
         imgs_per_item = imgs.split(rows_per_item, dim=0)
     else:
-        areas = (imgs_sizes[:, 0] * imgs_sizes[:, 1]).tolist()
-        patch_area, remainder = divmod(sum(areas), imgs.shape[1])
-        if remainder or patch_area == 0 or any(area % patch_area for area in areas):
-            raise ValueError(f"Cannot split {imgs.shape[1]} patches by image areas {areas}.")
-        patches = [area // patch_area for area in areas]
+        patch_dim = packed_media_patch_dim(imgs)
+        patches = packed_media_patch_counts(imgs_sizes, imgs.shape[patch_dim])
         patches_per_item = [sum(patches[start:end]) for start, end in zip(row_starts, row_ends)]
-        imgs_per_item = imgs.split(patches_per_item, dim=1)
+        imgs_per_item = imgs.split(patches_per_item, dim=patch_dim)
 
     items = []
     for index, item_imgs in enumerate(imgs_per_item):
@@ -1031,8 +1061,10 @@ class DynamicInferenceRequest(InferenceRequest):
     uid: str = field(default_factory=lambda: f"chatcmpl-{uuid.uuid4().hex}")
     prompt: Optional[str] = None
     prompt_tokens: Optional[torch.Tensor] = None
-    # Media tensors the vision encoder consumed; kept for the payload stager, never on the wire.
+    # Media for the payload stager (suffix only when opted in), never sent on the wire.
     media_tensors: Optional[Dict[str, torch.Tensor]] = None
+    # Small retained prefix geometry (e.g. imgs_sizes, num_frames, num_tiles), never pixels.
+    prefix_media_geometry: Optional[Dict[str, torch.Tensor]] = None
     # Opaque JSON/msgpack-compatible metadata owned by an external payload stager.
     offload_params: Optional[Dict[str, Any]] = None
     # remaining prompt tokens are used for chunked prefill
@@ -1253,6 +1285,7 @@ class DynamicInferenceRequest(InferenceRequest):
         # crosses back to the REST endpoint.
         obj.pop("offload_params", None)
         obj.pop("media_tensors", None)
+        obj.pop("prefix_media_geometry", None)
         # Engine-only prefix-cache salt maps use integer token positions as keys.
         # Remove them because reply decoding requires string/bytes MessagePack map keys.
         obj.pop("block_hash_salt", None)
@@ -1573,6 +1606,7 @@ class DynamicInferenceRequestRecord:
             uid=old_request.uid,
             prompt_tokens=new_prompt_tokens,
             media_tensors=old_request.media_tensors,
+            prefix_media_geometry=old_request.prefix_media_geometry,
             sampling_params=old_request.sampling_params,
             offload_params=old_request.offload_params,
             status=old_request.status,
@@ -1684,6 +1718,7 @@ class DynamicInferenceRequestRecord:
             prompt=prompt_text,
             prompt_tokens=prompt_tokens,
             media_tensors=first_request.media_tensors,
+            prefix_media_geometry=first_request.prefix_media_geometry,
             offload_params=first_request.offload_params,
             prompt_log_probs=self.requests[0].prompt_log_probs,
             prompt_top_n_logprobs=self.requests[0].prompt_top_n_logprobs,
@@ -1752,18 +1787,21 @@ class FinishedRequestRecord:
 class OffloadedRequestPayload:
     """A finished request's per-token payload, kept off the RESTful reply by payload offload.
 
-    Self-contained: a consumer can rebuild the served sequence from it alone,
-    keyed by the request uid (the OpenAI response id). The top-N scores and the
-    per-step token counts also stay on the reply; they ride here for a resume.
+    The request uid identifies the served sequence.
+    The top-N scores and per-step token counts also stay on the reply and are
+    included here for a resume.
 
     ``prompt_tokens`` is the prompt the model ran on, as the request's host tensor (shared
     with the request, so read-only; a tensor, so left out of ``==``). For a VLM request that
     is the *expanded* sequence (one media token per projected embedding), which is what a
-    trainer needs. ``media_tensors`` is
-    ``None`` for text-only requests; otherwise it holds host copies of what the vision
-    encoder consumed (``imgs`` as packed patches ``[1, total_patches, C*P*P]`` on the
-    HTTP path, ``imgs_sizes``, and ``num_frames`` / ``num_tiles`` when present), so a
-    trainer can project the same media the policy generated against.
+    trainer needs.
+
+    ``media_tensors`` is ``None`` for text-only requests or for stitched VLM turns opted into
+    suffix-only offload (``OFFLOAD_SUFFIX_MEDIA_ONLY_FIELD``) that add no new media. Otherwise it
+    holds compact host copies of ``imgs`` and the corresponding ``imgs_sizes``, ``num_frames``,
+    or ``num_tiles``. When suffix-only offload omits prior media items, ``prefix_media_geometry``
+    holds the small retained metadata (``imgs_sizes`` / ``num_frames`` / ``num_tiles``, never
+    pixels) so consumers can verify retained geometry without re-copying prefix pixels.
     """
 
     prompt_tokens: torch.Tensor = field(compare=False)
@@ -1775,15 +1813,15 @@ class OffloadedRequestPayload:
     prompt_top_n_logprobs: Optional[List[Dict[str, float]]] = None
     generated_top_n_logprobs: Optional[List[Dict[str, float]]] = None
     acceptance_step_lengths: List[int] = field(default_factory=list)
+    prefix_media_geometry: Optional[Dict[str, torch.Tensor]] = None
 
     @classmethod
     def from_request(cls, request: "DynamicInferenceRequest") -> "OffloadedRequestPayload":
         """Copy the payload off a finished (merged) request as plain host-side values.
 
-        Side effect: replaces ``request.prompt_tokens`` and ``request.media_tensors`` with
-        their host copies, so one device-to-host copy serves both this payload and every
-        later host-side read of the finished request (its reply and the caller's result),
-        and a finished request kept alive while its payload is staged holds no device memory.
+        Side effect: replaces ``request.prompt_tokens`` with its host copy and compacts
+        ``request.media_tensors`` and ``request.prefix_media_geometry`` onto host memory so
+        media views neither retain device allocations nor pin oversized CPU slice storages.
         """
 
         def to_plain_list(value):
@@ -1793,26 +1831,37 @@ class OffloadedRequestPayload:
                 return value.cpu().tolist()
             return list(value)
 
+        def to_compact_host(tensor):
+            host = tensor.detach().cpu()
+            if not host.is_contiguous() or host.untyped_storage().nbytes() > host.nbytes:
+                return host.clone(memory_format=torch.contiguous_format)
+            return host
+
+        def compact_tensor_dict(tensors):
+            if tensors is None:
+                return None
+            return {
+                name: to_compact_host(tensor)
+                for name, tensor in tensors.items()
+                if tensor is not None
+            }
+
         if isinstance(request.prompt_tokens, torch.Tensor):
             # One device-to-host copy serves both the payload and the wire reply.
             request.prompt_tokens = request.prompt_tokens.cpu()
-        if request.media_tensors is not None:
-            # VLM media (e.g. ``imgs``) stays on the device after the vision encoder ran.
-            request.media_tensors = {
-                name: tensor.detach().cpu()
-                for name, tensor in request.media_tensors.items()
-                if tensor is not None
-            }
+        request.media_tensors = compact_tensor_dict(request.media_tensors)
+        request.prefix_media_geometry = compact_tensor_dict(request.prefix_media_geometry)
         return cls(
             prompt_tokens=request.prompt_tokens,
             generated_token_ids=list(request.generated_tokens),
             generated_log_probs=to_plain_list(request.generated_log_probs),
             prompt_log_probs=to_plain_list(request.prompt_log_probs),
             routing_indices=request.routing_indices,
-            media_tensors=(None if request.media_tensors is None else dict(request.media_tensors)),
+            media_tensors=copy.copy(request.media_tensors),
             prompt_top_n_logprobs=to_plain_list(request.prompt_top_n_logprobs),
             generated_top_n_logprobs=to_plain_list(request.generated_top_n_logprobs),
             acceptance_step_lengths=list(request.acceptance_step_lengths),
+            prefix_media_geometry=copy.copy(request.prefix_media_geometry),
         )
 
 
@@ -1873,6 +1922,7 @@ class LiveRequestSnapshot:
         """Copy a live record's merged state; the record itself is left untouched."""
         merged = record.merge()
         merged.media_tensors = None
+        merged.prefix_media_geometry = None
         if routing_indices is not None:
             carried = [r.routing_indices for r in record.requests if r.routing_indices is not None]
             total_rows = len(merged.prompt_tokens) + len(merged.generated_tokens) - 1
@@ -1897,6 +1947,10 @@ PREFIX_EOS_TOKEN_ID_FIELD = "eos_token_id"
 # before adding these reserved keys, so clients cannot forge them.
 PREFIX_EXPANDED_TOKEN_COUNT_FIELD = "_prefix_expanded_token_count"
 PREFIX_MEDIA_COUNT_FIELD = "_prefix_media_count"
+# Optional boolean set by a RequestPromptPreparer alongside the prefix stitching fields to
+# opt into suffix-only ``OffloadedRequestPayload.media_tensors`` with retained metadata on
+# ``prefix_media_geometry``.
+OFFLOAD_SUFFIX_MEDIA_ONLY_FIELD = "_offload_suffix_media_only"
 
 # Reserved field a RequestPromptPreparer writes, as ``ResumedGeneration.to_wire()``,
 # to resume a generation at admission; the engine pops it before the request keeps its params.
@@ -2084,10 +2138,14 @@ class RequestPromptPreparer(Protocol):
     store previous turns splice their exact tokens (``OffloadedRequestPayload.
     prompt_tokens`` plus ``generated_token_ids``) the same way for text and
     multimodal requests. When ``PREFIX_MEDIA_COUNT_FIELD`` is present, they must also
-    return the length of that exact prefix as ``PREFIX_EXPANDED_TOKEN_COUNT_FIELD`` so
-    the engine expands only the tokens after it. A preparer that resumes a generation
-    puts ``ResumedGeneration.to_wire()`` under ``RESUMED_GENERATION_FIELD``; its epoch
-    boundaries are the engine's own, counted on the expanded prompt the engine ran.
+    return the length of that exact expanded prefix as ``PREFIX_EXPANDED_TOKEN_COUNT_FIELD`` so
+    the engine expands only the tokens after it. Setting ``OFFLOAD_SUFFIX_MEDIA_ONLY_FIELD``
+    to ``True`` also validates the boundary on pre-expanded prompts and opts into
+    suffix-only ``OffloadedRequestPayload.media_tensors`` with retained metadata on
+    ``OffloadedRequestPayload.prefix_media_geometry``.
+    A preparer that resumes a generation puts ``ResumedGeneration.to_wire()`` under
+    ``RESUMED_GENERATION_FIELD``; its epoch boundaries are the engine's own, counted on the
+    expanded prompt the engine ran.
     """
 
     def prepare_prompt(
