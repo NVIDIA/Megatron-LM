@@ -375,6 +375,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Elementwise with unique stores; bit-identical to the two unfused adds it replaces.",
     ),
     KernelEntry(
+        name="fused_multi_read_rmsnorm",
+        sources=("megatron/core/fusions/fused_multi_read_rmsnorm.py",),
+        tests=(K + "test_fused_triton_kernels.py",),
+        kind="triton",
+        notes="Per-row tl.sum reductions with unique stores; the weight gradient is summed from "
+        "per-program partials in a fixed order (moe_fuse_input_grad).",
+    ),
+    KernelEntry(
         name="fused_qkv_qknorm_rope",
         sources=("megatron/core/fusions/fused_qkv_qknorm_rope.py",),
         tests=(K + "test_fused_triton_kernels.py",),
