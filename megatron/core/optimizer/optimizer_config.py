@@ -454,6 +454,13 @@ class OptimizerConfig:
     all groups are live at once — disable (or lower muon_ns_batch_size) if peak memory is
     tight. Only used when muon_tp_mode='layer_sharded'. Defaults to True."""
 
+    muon_pipeline_chunks: bool = False
+    """Overlap Newton-Schulz with shard exchanges within a serially scheduled
+    layer-sharded Muon group. Applies to GTP-only groups with multiple exchange chunks
+    and SYRK disabled. Full chunks must be evenly homed. A final partial chunk may
+    be uneven, and mixed shapes are supported with muon_ns_batch_size=1. Concurrent
+    parameter group execution takes priority when active."""
+
     muon_scalar_optimizer: str = 'adam'
     """Optimizer for nonlinear parameters (embeddings, biases, norms) when using muon.
     One of 'adam' or 'lion'. Defaults to 'adam'."""
