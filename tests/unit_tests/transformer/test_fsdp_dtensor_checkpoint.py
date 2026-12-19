@@ -29,11 +29,13 @@ non-distributed components: SWiGLU key detection, SWiGLU regex splitting,
 MTP key renaming, and --swiglu-modules prefix filtering.
 """
 
+import copy
 import re
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed.checkpoint as dcp
 
 from megatron.core.dist_checkpointing.core import CheckpointingException
 from megatron.core.dist_checkpointing.validation import StrictHandling
@@ -70,6 +72,12 @@ from megatron.core.transformer.fsdp_dtensor_checkpoint import (
     rename_pp_layer_keys,
     validate_fsdp_dtensor_model_load,
 )
+from megatron.training.checkpointing import (
+    _load_base_checkpoint,
+    preprocess_fsdp_dtensor_state_dict,
+)
+from tests.unit_tests.dist_checkpointing import TempNamedDir
+from tests.unit_tests.test_utilities import Utils
 
 pytestmark = pytest.mark.single_rank
 
@@ -1621,3 +1629,64 @@ class TestMCoreDataGuard:
         m = FakeMetadata()
         assert hasattr(m, "mcore_data")
         assert "key" in m.mcore_data
+
+
+def test_vpp_preprocess_partitions_shared_optimizer_state(no_expert_parallel):
+    """Virtual pipeline chunks share one optimizer state dict without colliding local indices."""
+    chunks = [_pp_stage([1, 2]), _pp_stage([5, 6], mtp_layer_numbers=[2])]
+    state = {
+        f"model{i}": {name: idx for idx, (name, _) in enumerate(chunk.named_parameters())}
+        for i, chunk in enumerate(chunks)
+    }
+    opt_state = {
+        get_global_unique_param_name(chunks, p): {"momentum_buffer": i}
+        for i, p in enumerate(p for chunk in chunks for p in chunk.parameters())
+    }
+    state["optimizer"] = {"state": opt_state, "param_to_group_meta": {}}
+    cfg = SimpleNamespace(gated_linear_unit=False, activation_func=None, num_moe_experts=None)
+
+    processed = preprocess_fsdp_dtensor_state_dict(cfg, state, chunks)
+
+    assert processed["model0"] == {
+        "module.decoder.layers.0.weight": 0,
+        "module.decoder.layers.1.weight": 1,
+    }
+    assert processed["model1"] == {
+        "module.decoder.layers.4.weight": 0,
+        "module.decoder.layers.5.weight": 1,
+        "module.mtp.layers.1.weight": 2,
+    }
+    assert processed["optimizer"]["state"] == opt_state
+
+
+def test_loader_returns_virtual_chunk_sections(run_config, tmp_path_dist_ckpt):
+    """The fsdp_dtensor loader names chunks' layers globally and hands each its section back."""
+    Utils.initialize_distributed()
+    torch.manual_seed(0)
+    chunks = [_pp_stage([1]), _pp_stage([7])]  # Local layer 0 is global layer 0 and 6.
+    with torch.no_grad():
+        for chunk in chunks:
+            for p in chunk.parameters():
+                p.normal_()
+    saved = [copy.deepcopy(chunk.state_dict()) for chunk in chunks]
+    state = {f"model{i}": chunk.state_dict() for i, chunk in enumerate(chunks)}
+    state = preprocess_fsdp_dtensor_state_dict(run_config.model.transformer, state, chunks)
+    assert list(state["model0"]) == list(saved[0])
+    assert list(state["model1"]) == [k.replace("layers.0.", "layers.6.") for k in saved[1]]
+    with TempNamedDir(tmp_path_dist_ckpt / "vpp_loader_sections", sync=True) as load_dir:
+        dcp.save(state, checkpoint_id=load_dir / "iter_0000001")
+        if torch.distributed.get_rank() == 0:
+            (load_dir / "latest_checkpointed_iteration.txt").write_text("1")
+        torch.distributed.barrier()
+
+        chunks = [_pp_stage([1]), _pp_stage([7])]
+        state = {f"model{i}": chunk.state_dict() for i, chunk in enumerate(chunks)}
+        state, *_ = _load_base_checkpoint(
+            load_dir,
+            SimpleNamespace(),
+            sharded_state_dict={**state, "_model": chunks},
+            use_megatron_fsdp=True,
+        )
+    for i, chunk in enumerate(chunks):
+        chunk.load_state_dict(state[f"model{i}"])
+        torch.testing.assert_close(chunk.state_dict(), saved[i])
