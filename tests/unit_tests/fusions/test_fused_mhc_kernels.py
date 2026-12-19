@@ -43,6 +43,23 @@ RAND_LO, RAND_HI = -0.1, 0.1
 COSINE_SIM_THRESH = 0.999
 
 
+def test_cutile_autotune_is_off_in_deterministic_mode(monkeypatch):
+    """Timed cuTile picks can change reduction splits, so deterministic mode keeps the defaults."""
+    from megatron.core import tuning
+    from megatron.core.fusions import fused_mhc_kernels
+
+    monkeypatch.setattr(fused_mhc_kernels, "_CUTILE_EXPERIMENTAL_AVAILABLE", True)
+    try:
+        tuning.set_deterministic_mode(True)
+        assert not fused_mhc_kernels._cutile_autotune_enabled()
+        tuning.set_deterministic_mode(False)
+        assert fused_mhc_kernels._cutile_autotune_enabled()
+    finally:
+        tuning.set_deterministic_mode(None)
+    monkeypatch.setattr(fused_mhc_kernels, "_CUTILE_EXPERIMENTAL_AVAILABLE", False)
+    assert not fused_mhc_kernels._cutile_autotune_enabled()
+
+
 def test_all_mhc_backends_declare_determinism():
     """Every concrete backend declares a valid bit-exact determinism status."""
     from megatron.core.fusions.fused_mhc_kernels import MHC_BACKEND_DETERMINISM
