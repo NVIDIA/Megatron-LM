@@ -19,7 +19,8 @@ from megatron.core.inference.contexts.attention_context.triton.tensor_ops import
 )
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.jit import jit_fuser
-from megatron.core.packed_seq_params import PackedSeqParams, require_flat, resolve_cp_group
+from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
+from megatron.core.shared_prefix import ensure_shared_prefix_support
 from megatron.core.ssm.gated_delta_net.common import (
     _GDNBase,
     a2a_cp_to_hp,
@@ -244,7 +245,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         assert (
             packed_sequence_cp_metadata is None
         ), "GDN does not support packed-sequence chunkwise CP metadata."
-        require_flat(packed_seq_params, "GatedDeltaNet")
+        ensure_shared_prefix_support(self, packed_seq_params)
 
         inference_context = deprecate_inference_params(inference_context, inference_params)
         # Training-only. Inference is dispatched by forward() before this stage, because
@@ -457,7 +458,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
 
         if inference_context is not None:
             # The dynamic-batching branch below reads only the context-parallel group of the pack.
-            require_flat(packed_seq_params, "GatedDeltaNet inference")
+            ensure_shared_prefix_support(self, packed_seq_params)
             if inference_context.is_dynamic_batching():
                 if self.gdn_backend != "fla":
                     raise ValueError(
