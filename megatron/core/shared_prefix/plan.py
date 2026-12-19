@@ -1,7 +1,8 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 """The plan of a shared-prefix packed batch, derived from the ``seq_prefix`` fields of
-``PackedSeqParams``. What a producer sets is stated in docs/developer/shared_prefix.md."""
+``PackedSeqParams``, and the checks that a model, a stack and a consumer of the pack call.
+What a producer sets is stated in docs/developer/shared_prefix.md."""
 
 import itertools
 import math
@@ -11,9 +12,11 @@ from typing import TYPE_CHECKING
 import torch
 from torch import Tensor
 
-from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.packed_seq_params import PackedSeqParams, require_flat
 
 if TYPE_CHECKING:
+    from megatron.core.inference.contexts import BaseInferenceContext
+    from megatron.core.models.hybrid.hybrid_block import HybridStack
     from megatron.core.transformer.module import MegatronModule
 
 
@@ -129,6 +132,60 @@ def ensure_shared_prefix_support(
         and not module.shared_prefix_support_checked
     ):
         check_shared_prefix_support(module)
+
+
+def check_shared_prefix_model_call(
+    model: "MegatronModule",
+    packed_seq_params: PackedSeqParams | None,
+    inference_context: "BaseInferenceContext | None" = None,
+    replaced: PackedSeqParams | None = None,
+) -> None:
+    """What `GPTModel` and `HybridModel` check on the pack that their layers get, in `forward`
+    and in `build_schedule_plan`.
+
+    `replaced` is the `packed_seq_params` argument of a forward whose `cp_batch` gave the pack.
+    A pack without shared prefixes in the place of an argument that has them is refused: the
+    layers would run the rows of the argument as a flat pack. On a shared-prefix pack, a model
+    that no producer checked is checked, `check_shared_prefix_mtp` checks the halo and what
+    else the batch and the call decide, and an inference context is refused."""
+    if packed_seq_params is None or packed_seq_params.seq_prefix is None:
+        require_flat(replaced, "a cp_batch whose pack has no shared prefixes")
+        return
+    # Imported here: megatron.core.transformer imports this module when it is imported.
+    from megatron.core.transformer.multi_token_prediction import check_shared_prefix_mtp
+
+    ensure_shared_prefix_support(model, packed_seq_params)
+    check_shared_prefix_mtp(packed_seq_params, model.config)
+    if inference_context is not None:
+        require_flat(packed_seq_params, "inference")
+
+
+def check_shared_prefix_stack_call(
+    stack: "HybridStack",
+    packed_seq_params: PackedSeqParams | None,
+    cp_group: torch.distributed.ProcessGroup,
+    replaced: PackedSeqParams | None = None,
+) -> None:
+    """What `HybridStack.forward` checks on the pack that its layers get.
+
+    `replaced` is the `packed_seq_params` argument of a forward whose
+    `packed_seq_params_by_layout` gave the pack. A pack without shared prefixes in the place of
+    an argument that has them is refused: the layers would run the rows of the argument as a
+    flat pack. On a shared-prefix pack, a stack that is called outside a checked model is
+    checked: a layer can hold a dropout that the config does not show. Above context-parallel
+    size 1, contiguous rows are refused: a layer without a compute module converts no layout,
+    so a stack of such layers may hold no layer that refuses these rows. The pack names the
+    layout of its rows, else the `boundary_layout` of the stack does. `cp_group` is the
+    context-parallel group of the batch."""
+    if packed_seq_params is None or packed_seq_params.seq_prefix is None:
+        require_flat(replaced, "a packed_seq_params_by_layout without shared prefixes")
+        return
+    ensure_shared_prefix_support(stack, packed_seq_params)
+    if (
+        cp_group.size() > 1
+        and (packed_seq_params.cp_partition_mode or stack.boundary_layout) == "contiguous"
+    ):
+        require_flat(packed_seq_params, "HybridStack (contiguous layout)")
 
 
 def _check_slot_multiple(plan: SharedPrefixPlan, cp_size: int) -> None:
