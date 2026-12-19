@@ -218,6 +218,38 @@ def find_vision_id_index(input_ids: torch.Tensor, image_token_id: int, video_tok
     return [(int(s), int(e), int(v)) for s, e, v in zip(starts_cpu, ends_cpu, vals_cpu)]
 
 
+def _take_media_spans(
+    vision_indexs: list[tuple[int, int, int]],
+    idx: int,
+    token_id: int,
+    thw: list[int],
+    square_merge_size: int,
+) -> tuple[int, int]:
+    """Take the placeholder spans of one image or video, starting at span ``idx``.
+
+    EXAONE 4.5's processor writes each image and each video as one contiguous span, so a video
+    with several temporal patches fills a single span. Layouts that give every temporal patch its
+    own span, as Qwen3-VL's does, also work: spans of the item's token are taken until they hold
+    its ``t * h * w`` patches.
+
+    Returns:
+        The index of the next span and the item's patch count.
+    """
+    num_patches = thw[0] * thw[1] * thw[2]
+    seqlen = 0
+    while seqlen < num_patches:
+        assert (
+            idx < len(vision_indexs) and vision_indexs[idx][2] == token_id
+        ), f"placeholder spans end before the {num_patches} patches of grid {thw}"
+        start, end, _ = vision_indexs[idx]
+        seqlen += (end - start) * square_merge_size
+        idx += 1
+    assert (
+        seqlen == num_patches
+    ), f"placeholder spans hold {seqlen} patches, grid {thw} has {num_patches}"
+    return idx, seqlen
+
+
 def reorganize_inputs(
     input_ids: torch.Tensor,
     pixel_values: torch.Tensor = None,
@@ -246,9 +278,6 @@ def reorganize_inputs(
     image_thw_cpu = image_grid_thw.tolist()
     video_thw_cpu = video_grid_thw.tolist()
     vision_indexs = find_vision_id_index(input_ids.view(-1), image_token_id, video_token_id)
-    len_split = sum([thw[0] for thw in image_thw_cpu])
-    len_split += sum([thw[0] for thw in video_thw_cpu])
-    assert len_split == len(vision_indexs)
 
     vision_values = []
     vision_grid_thw = []
@@ -258,37 +287,31 @@ def reorganize_inputs(
     video_seqlen = 0
     image_seqlen = 0
     while idx < len(vision_indexs):
-        start, end, token_id = vision_indexs[idx]
+        token_id = vision_indexs[idx][2]
         if token_id == image_token_id:
-            seqlen = 0
+            assert image_idx < len(image_thw_cpu), "more image placeholder spans than images"
             thw = image_thw_cpu[image_idx]
-            for i in range(thw[0]):
-                start, end, token_id = vision_indexs[idx + i]
-                assert token_id == image_token_id
-                seqlen += (end - start) * square_merge_size
-            assert seqlen == thw[0] * thw[1] * thw[2]
+            idx, seqlen = _take_media_spans(vision_indexs, idx, token_id, thw, square_merge_size)
             vision_values.append(pixel_values[image_seqlen : (image_seqlen + seqlen)])
             vision_grid_thw.append(thw)
 
             image_idx += 1
-            idx += thw[0]
             image_seqlen += seqlen
         elif token_id == video_token_id:
-            seqlen = 0
+            assert video_idx < len(video_thw_cpu), "more video placeholder spans than videos"
             thw = video_thw_cpu[video_idx]
-            for i in range(thw[0]):
-                start, end, token_id = vision_indexs[idx + i]
-                assert token_id == video_token_id
-                seqlen += (end - start) * square_merge_size
-            assert seqlen == thw[0] * thw[1] * thw[2]
+            idx, seqlen = _take_media_spans(vision_indexs, idx, token_id, thw, square_merge_size)
             vision_values.append(pixel_values_videos[video_seqlen : (video_seqlen + seqlen)])
             vision_grid_thw.append(thw)
 
             video_idx += 1
-            idx += thw[0]
             video_seqlen += seqlen
         else:
             raise AssertionError(f"should not have {token_id=}")
+    assert image_idx == len(image_thw_cpu) and video_idx == len(video_thw_cpu), (
+        f"placeholders cover {image_idx} of {len(image_thw_cpu)} images and "
+        f"{video_idx} of {len(video_thw_cpu)} videos"
+    )
 
     if video_input_mask is None:
         video_input_mask = input_ids == video_token_id
