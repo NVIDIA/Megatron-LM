@@ -680,13 +680,11 @@ def _get_megatron_optimizer_based_on_param_groups(
             assert (
                 config.decoupled_weight_decay
             ), "CPU offloading only supported with decoupled_weight_decay enabled (AdamW mode)."
-            gpu_optimizer_cls = Adam if config.optimizer == 'adam' else SGD
-            cpu_optimizer_cls = CPUAdam if config.optimizer == 'adam' else CPUSGD
-            if config.use_torch_optimizer_for_cpu_offload:
-                gpu_optimizer_cls = cpu_optimizer_cls
             if config.optimizer == 'adam':
-                gpu_optimizer_cls = Adam
                 cpu_optimizer_cls = CPUAdam
+                gpu_optimizer_cls = (
+                    cpu_optimizer_cls if config.use_torch_optimizer_for_cpu_offload else Adam
+                )
                 optimizer_defaults = dict(
                     lr=config.lr,
                     weight_decay=config.weight_decay,
@@ -696,8 +694,10 @@ def _get_megatron_optimizer_based_on_param_groups(
                     fused=True,  # this flag is used to improve the performance of the cpu optimizer
                 )
             else:
-                gpu_optimizer_cls = SGD
                 cpu_optimizer_cls = CPUSGD
+                gpu_optimizer_cls = (
+                    cpu_optimizer_cls if config.use_torch_optimizer_for_cpu_offload else SGD
+                )
                 optimizer_defaults = dict(
                     lr=config.lr, weight_decay=config.weight_decay, momentum=config.sgd_momentum
                 )
