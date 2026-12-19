@@ -226,7 +226,28 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
         world_size = get_pg_size(tp_group)
         vocab_start_index, vocab_end_index = get_vocab_range(partition_vocab_size, rank, world_size)
 
-        if is_batch_invariant_mode_enabled():
+        vocab_size = partition_vocab_size * world_size
+        batch_invariant = is_batch_invariant_mode_enabled()
+        if label_smoothing > 0:
+            # Sum before exp overwrites the logits. Taking log of softmax can underflow.
+            shifted = vocab_parallel_logits - logits_max.unsqueeze(dim=-1)
+            if batch_invariant:
+                from megatron.core.ops.loss.vocab_sum import batch_invariant_vocab_sum
+
+                local_shards = (
+                    divide(batch_invariant_tp_shards, world_size)
+                    if batch_invariant_tp_shards
+                    else 1
+                )
+                shifted_sum = batch_invariant_vocab_sum(shifted, tp_group, local_shards)
+            else:
+                shifted_sum = shifted.sum(dim=-1)
+                torch.distributed.all_reduce(
+                    shifted_sum, op=torch.distributed.ReduceOp.SUM, group=tp_group
+                )
+            del shifted
+
+        if batch_invariant:
             target_mask, masked_target_1d, predicted_logits, sum_exp_logits, exp_logits = (
                 VocabParallelCrossEntropy.reduced_predicted_logits_batch_invariant(
                     vocab_parallel_logits,
@@ -258,7 +279,6 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
             exp_logits, predicted_logits, sum_exp_logits
         )
 
-        vocab_size = exp_logits.size(-1)
         if label_smoothing > 0:
             r"""
             We'd like to assign 1 / (K - 1) probability mass to every index that is not the ground truth.
@@ -272,10 +292,7 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
             assert 1.0 > label_smoothing > 0.0
             smoothing = label_smoothing * vocab_size / (vocab_size - 1)
 
-            # Exp logits at this point are normalized probabilities.
-            # So we can just take the log to get log-probs.
-            log_probs = torch.log(exp_logits)
-            mean_log_probs = log_probs.mean(dim=-1)
+            mean_log_probs = shifted_sum / vocab_size - torch.log(sum_exp_logits)
             loss = (1.0 - smoothing) * loss - smoothing * mean_log_probs
 
         ctx.label_smoothing, ctx.vocab_size = label_smoothing, vocab_size
