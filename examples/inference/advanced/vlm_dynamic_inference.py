@@ -33,12 +33,10 @@ from megatron.training import get_args
 from megatron.training import get_model as _get_model
 from megatron.training import get_run_config, print_rank_0
 from megatron.training.checkpointing import (
-    get_checkpoint_name,
-    get_checkpoint_tracker_filename,
-    get_loaded_iteration,
+    checkpoint_exists,
     load_args_from_checkpoint,
     load_checkpoint,
-    read_metadata,
+    resolve_checkpoint_iteration,
 )
 
 # NOTE: ``get_model`` below does a ``from model import model_provider`` for the
@@ -183,11 +181,7 @@ def _loaded_checkpoint_dir(args):
     Without --ckpt-step this reads the tracker file, which all-reduces across ranks, so every
     rank must call it.
     """
-    if args.ckpt_step is not None:
-        release = False
-    else:
-        _, release = read_metadata(get_checkpoint_tracker_filename(args.load))
-    return get_checkpoint_name(args.load, get_loaded_iteration(), release, return_base_dir=True)
+    return resolve_checkpoint_iteration(args.load, ckpt_step=args.ckpt_step).path
 
 
 def _checkpoint_tensor_keys(args, checkpoint_dir=None):
@@ -392,7 +386,7 @@ def _detect_vlm_from_checkpoint(args, user_passed_attrs=None):
             return False
         # No saved args may also mean no checkpoint at all; fail now rather than after every rank
         # builds the full model.
-        if args.load is None or not os.path.isfile(get_checkpoint_tracker_filename(args.load)):
+        if not checkpoint_exists(args.load):
             raise ValueError(f'No checkpoint found at --load {args.load}')
         args.mimo_checkpoint_prefix_map = _LLAVA_CHECKPOINT_PREFIX_MAP
         _resolve_mimo_vision_args(args, None, user_passed_attrs)
