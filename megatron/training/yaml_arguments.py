@@ -401,7 +401,8 @@ def _print_args(title, args):
 def core_config_from_args(args, dataclass=TransformerConfig):
     """Builds core config object from namespace args from given dataclass
 
-    Raises exception if argument missing in args
+    A field missing from args takes its dataclass default, so configs written before an
+    optional field existed keep working. Raises if a field without a default is missing.
 
     Args:
         args(SimpleNamespace, optional): Namespace to pull argument values from 
@@ -415,7 +416,7 @@ def core_config_from_args(args, dataclass=TransformerConfig):
     for f in dataclasses.fields(dataclass):
         if hasattr(args, f.name):
             kw_args[f.name] = getattr(args, f.name)
-        else:
+        elif f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING:
             raise Exception(f"Missing argument {f.name} for {str(dataclass)} config")
     return kw_args
 
