@@ -889,10 +889,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_gated_norm.py",
             C + "test_hybrid_model.py",
             R + 'test_ssm_replay.py',
+            "tests/unit_tests/ssm/test_kda.py",
         ),
         kind="torch.compile",
         notes="test_fla_chunkwise_cp_replays_fwd_bwd covers FLA CP2 convolution and recurrence. "
-        "deterministic_mode selects torch_chunk_gated_delta_rule over FLA (recorded non-deterministic). "
+        "deterministic_mode selects torch_chunk_gated_delta_rule over FLA (recorded "
+        "non-deterministic), and in KDA selects the FP32 deterministic sigmoid-gated RMSNorm and "
+        "packed THD causal conv1d fallbacks (replayed under contention in test_gated_norm.py and "
+        "covered in tests/unit_tests/ssm/test_kda.py). "
         "Dynamic-inference decode runs the Megatron forks causal_conv1d_update and "
         "fused_recurrent_gated_delta_rule_update (in-kernel gate), both replayed in "
         "test_ssm_kernels.py. Dynamic-inference prefill runs the GDP chunk scan with a single "

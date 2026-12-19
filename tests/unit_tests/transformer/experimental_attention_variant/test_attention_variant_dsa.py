@@ -771,6 +771,201 @@ def test_dsa_kernel_hooks_dispatch_to_backend(monkeypatch):
 
 
 @pytest.mark.single_rank
+def test_dsa_kernel_deterministic_hook_kwargs():
+    def hook_with_det(x, deterministic: bool = False):
+        return x, deterministic
+
+    def hook_with_kwonly_det(x, *, deterministic: bool = False):
+        return x, deterministic
+
+    def legacy_hook(x):
+        return x
+
+    def var_kw_hook(**kwargs):
+        return kwargs
+
+    det_on = SimpleNamespace(deterministic_mode=True)
+    det_off = SimpleNamespace(deterministic_mode=False)
+    det_missing = SimpleNamespace()
+
+    for hook in (hook_with_det, hook_with_kwonly_det):
+        assert dsa_kernels._deterministic_hook_kwargs(hook, det_on) == {"deterministic": True}
+        assert dsa_kernels._deterministic_hook_kwargs(hook, det_off) == {"deterministic": False}
+        assert dsa_kernels._deterministic_hook_kwargs(hook, det_missing) == {"deterministic": False}
+
+    for hook in (legacy_hook, var_kw_hook, None, object()):
+        assert dsa_kernels._deterministic_hook_kwargs(hook, det_on) == {}
+        assert dsa_kernels._deterministic_hook_kwargs(hook, det_off) == {}
+
+
+@pytest.mark.single_rank
+@pytest.mark.parametrize("deterministic_mode", [False, True])
+def test_dsa_kernel_hooks_forward_deterministic_when_declared(monkeypatch, deterministic_mode):
+    config = SimpleNamespace(
+        attention_backend="auto",
+        dsa_kernel_backend="cudnn",
+        deterministic_mode=deterministic_mode,
+    )
+    q = torch.zeros((1, 1, 1, 1))
+    k = torch.ones((1, 1, 1, 1))
+    starts = torch.tensor([0], dtype=torch.int32)
+    ends = torch.tensor([1], dtype=torch.int32)
+    topk_indices = torch.zeros((1, 1, 1), dtype=torch.int32)
+    topk_length = torch.ones((1, 1), dtype=torch.int32)
+    expected_topk = (topk_indices, topk_length)
+    expected_sparse = torch.ones((1, 1, 1, 1))
+    seen = {}
+
+    def run_fused_qk_topk(
+        q,
+        k,
+        weights,
+        index_topk,
+        starts,
+        ends,
+        block_size,
+        use_relu=True,
+        use_local_indexer_varlen=False,
+        single_packed_thd_sequence=False,
+        local_packed_cp_rank=0,
+        local_packed_cp_query_start=0,
+        local_packed_cp_query_len=None,
+        packed_seq_params=None,
+        cp_size=1,
+        deterministic=False,
+    ):
+        del (
+            q,
+            k,
+            weights,
+            index_topk,
+            starts,
+            ends,
+            block_size,
+            use_relu,
+            use_local_indexer_varlen,
+            single_packed_thd_sequence,
+            local_packed_cp_rank,
+            local_packed_cp_query_start,
+            local_packed_cp_query_len,
+            packed_seq_params,
+            cp_size,
+        )
+        seen["topk_deterministic"] = deterministic
+        return expected_topk
+
+    def run_fused_absorbed_sparse_attention(
+        query, key, topk_indices, softmax_scale, v_channels, topk_length=None, deterministic=False
+    ):
+        del query, key, topk_indices, softmax_scale, v_channels, topk_length
+        seen["sparse_deterministic"] = deterministic
+        return expected_sparse
+
+    monkeypatch.setattr(
+        dsa_kernels,
+        "_load_backend",
+        lambda _config: SimpleNamespace(
+            run_fused_qk_topk=run_fused_qk_topk,
+            run_fused_absorbed_sparse_attention=run_fused_absorbed_sparse_attention,
+        ),
+    )
+
+    assert (
+        dsa_kernels.run_fused_qk_topk(config, q, k, q[..., 0], 1, starts, ends, 128)
+        is expected_topk
+    )
+    assert (
+        dsa_kernels.run_fused_absorbed_sparse_attention(
+            config, q, k, topk_indices, 1.0, 1, topk_length
+        )
+        is expected_sparse
+    )
+    assert seen["topk_deterministic"] is deterministic_mode
+    assert seen["sparse_deterministic"] is deterministic_mode
+
+
+@pytest.mark.single_rank
+def test_dsa_kernel_hooks_omit_deterministic_for_legacy_backends(monkeypatch):
+    config = SimpleNamespace(
+        attention_backend="auto", dsa_kernel_backend="tilelang", deterministic_mode=True
+    )
+    q = torch.zeros((1, 1, 1, 1))
+    k = torch.ones((1, 1, 1, 1))
+    starts = torch.tensor([0], dtype=torch.int32)
+    ends = torch.tensor([1], dtype=torch.int32)
+    topk_indices = torch.zeros((1, 1, 1), dtype=torch.int32)
+    topk_length = torch.ones((1, 1), dtype=torch.int32)
+    expected_topk = (topk_indices, None)
+    expected_sparse = torch.ones((1, 1, 1, 1))
+    called = []
+
+    def legacy_run_fused_qk_topk(
+        q,
+        k,
+        weights,
+        index_topk,
+        starts,
+        ends,
+        block_size,
+        use_relu=True,
+        use_local_indexer_varlen=False,
+        single_packed_thd_sequence=False,
+        local_packed_cp_rank=0,
+        local_packed_cp_query_start=0,
+        local_packed_cp_query_len=None,
+        packed_seq_params=None,
+        cp_size=1,
+    ):
+        del (
+            q,
+            k,
+            weights,
+            index_topk,
+            starts,
+            ends,
+            block_size,
+            use_relu,
+            use_local_indexer_varlen,
+            single_packed_thd_sequence,
+            local_packed_cp_rank,
+            local_packed_cp_query_start,
+            local_packed_cp_query_len,
+            packed_seq_params,
+            cp_size,
+        )
+        called.append("topk")
+        return expected_topk
+
+    def legacy_run_fused_absorbed_sparse_attention(
+        query, key, topk_indices, softmax_scale, v_channels, topk_length=None
+    ):
+        del query, key, topk_indices, softmax_scale, v_channels, topk_length
+        called.append("sparse")
+        return expected_sparse
+
+    monkeypatch.setattr(
+        dsa_kernels,
+        "_load_backend",
+        lambda _config: SimpleNamespace(
+            run_fused_qk_topk=legacy_run_fused_qk_topk,
+            run_fused_absorbed_sparse_attention=legacy_run_fused_absorbed_sparse_attention,
+        ),
+    )
+
+    assert (
+        dsa_kernels.run_fused_qk_topk(config, q, k, q[..., 0], 1, starts, ends, 128)
+        is expected_topk
+    )
+    assert (
+        dsa_kernels.run_fused_absorbed_sparse_attention(
+            config, q, k, topk_indices, 1.0, 1, topk_length
+        )
+        is expected_sparse
+    )
+    assert called == ["topk", "sparse"]
+
+
+@pytest.mark.single_rank
 def test_dsa_kernel_dependency_validation(monkeypatch):
     from megatron.core import utils as core_utils
 

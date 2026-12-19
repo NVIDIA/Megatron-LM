@@ -1111,6 +1111,7 @@ def test_cudnn_split_topk_hook_uses_indexer_topk(monkeypatch):
         packed_max_seqlen_q=None,
         packed_max_seqlen_k=None,
         packed_cp_size=1,
+        deterministic=False,
     ):
         seen["q_shape"] = q_bshd.shape
         seen["k_shape"] = k_bsd.shape
@@ -1126,6 +1127,7 @@ def test_cudnn_split_topk_hook_uses_indexer_topk(monkeypatch):
         seen["local_packed_cp_rank"] = local_packed_cp_rank
         seen["local_packed_cp_query_start"] = local_packed_cp_query_start
         seen["local_packed_cp_query_len"] = local_packed_cp_query_len
+        seen["deterministic"] = deterministic
         return (
             torch.tensor([[[1, 0, -1], [2, 1, 0]]], dtype=torch.int32),
             torch.tensor([[2, 3]], dtype=torch.int32),
@@ -1166,6 +1168,7 @@ def test_cudnn_split_topk_hook_uses_indexer_topk(monkeypatch):
     assert seen["use_local_indexer_varlen"] is True
     assert seen["single_packed_thd_sequence"] is True
     assert seen["local_packed_cp_rank"] == 7
+    assert seen["deterministic"] is False
 
 
 @pytest.mark.parametrize("hook", ["split_topk", "split_topk_loss", "full_fusion"])
@@ -1258,6 +1261,7 @@ def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatc
         packed_max_seqlen_q=None,
         packed_max_seqlen_k=None,
         packed_cp_size=1,
+        deterministic=False,
     ):
         seen["return_scores"] = return_scores
         seen["return_topk_scores"] = return_topk_scores
@@ -1268,6 +1272,7 @@ def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatc
         seen["local_packed_cp_rank"] = local_packed_cp_rank
         seen["local_packed_cp_query_start"] = local_packed_cp_query_start
         seen["local_packed_cp_query_len"] = local_packed_cp_query_len
+        seen["deterministic"] = deterministic
         return (
             torch.tensor([[[1, 0], [2, -1]]], dtype=torch.int32),
             torch.tensor([[2, 1]], dtype=torch.int32),
@@ -1332,6 +1337,7 @@ def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatc
     assert seen["use_local_indexer_varlen"] is True
     assert seen["single_packed_thd_sequence"] is True
     assert seen["local_packed_cp_rank"] == 5
+    assert seen["deterministic"] is False
     assert seen["tp_group"] is pg_collection.tp
     assert seen["d_v"] == Config.kv_lora_rank
     torch.testing.assert_close(
@@ -1613,6 +1619,7 @@ def test_cudnn_sparse_loss_uses_selected_topk_scores(monkeypatch):
         packed_max_seqlen_q=None,
         packed_max_seqlen_k=None,
         packed_cp_size=1,
+        deterministic=False,
     ):
         del (
             single_packed_thd_sequence,
@@ -1624,6 +1631,7 @@ def test_cudnn_sparse_loss_uses_selected_topk_scores(monkeypatch):
             packed_max_seqlen_q,
             packed_max_seqlen_k,
             packed_cp_size,
+            deterministic,
         )
         seen["return_scores"] = return_scores
         seen["return_topk_scores"] = return_topk_scores
@@ -2603,7 +2611,9 @@ def test_cudnn_full_fusion_accepts_varlen_when_indexer_loss_disabled(monkeypatch
         local_packed_cp_query_start=0,
         local_packed_cp_query_len=None,
         tp_group=None,
+        deterministic=False,
     ):
+        del deterministic
         seen["sparse_loss"] = sparse_loss
         seen["loss_coeff"] = loss_coeff
         seen["varlen_starts"] = varlen_starts
@@ -2693,7 +2703,9 @@ def test_cudnn_full_fusion_skips_varlen_dense_indexer_loss_under_no_grad(monkeyp
         local_packed_cp_query_start=0,
         local_packed_cp_query_len=None,
         tp_group=None,
+        deterministic=False,
     ):
+        del deterministic
         seen["loss_coeff"] = loss_coeff
         seen["sparse_loss"] = sparse_loss
         return torch.zeros(
@@ -2780,7 +2792,9 @@ def test_cudnn_full_fusion_accepts_local_varlen_for_sparse_indexer_loss(monkeypa
         local_packed_cp_query_start=0,
         local_packed_cp_query_len=None,
         tp_group=None,
+        deterministic=False,
     ):
+        del deterministic
         seen["sparse_loss"] = sparse_loss
         seen["loss_coeff"] = loss_coeff
         seen["use_local_indexer_varlen"] = use_local_indexer_varlen
@@ -2931,7 +2945,9 @@ def test_cudnn_full_fusion_strips_flagged_plain_causal_varlen(monkeypatch):
         local_packed_cp_query_start=0,
         local_packed_cp_query_len=None,
         tp_group=None,
+        deterministic=False,
     ):
+        del deterministic
         seen["called"] = True
         seen["varlen_starts"] = varlen_starts
         seen["varlen_ends"] = varlen_ends
@@ -2991,6 +3007,670 @@ def test_cudnn_full_fusion_strips_flagged_plain_causal_varlen(monkeypatch):
     # Unflagged: the identical bounds are left intact, so dense indexer loss declines fusion.
     assert run(varlen_is_plain_causal=False) is None
     assert "called" not in seen
+
+
+def test_cudnn_dsa_wrapper_supports_deterministic_and_cache(monkeypatch):
+    monkeypatch.setattr(dsa_cudnn_kernels, "_WRAPPER_SUPPORTS_DETERMINISTIC_CACHE", {})
+
+    def new_wrapper(x, deterministic: bool = False):
+        return x, deterministic
+
+    def kwonly_wrapper(x, *, deterministic: bool = False):
+        return x, deterministic
+
+    def legacy_wrapper(x):
+        return x
+
+    def var_kw_wrapper(**kwargs):
+        return kwargs
+
+    assert dsa_cudnn_kernels._wrapper_supports_deterministic(new_wrapper) is True
+    assert dsa_cudnn_kernels._wrapper_supports_deterministic(kwonly_wrapper) is True
+    assert dsa_cudnn_kernels._wrapper_supports_deterministic(legacy_wrapper) is False
+    assert dsa_cudnn_kernels._wrapper_supports_deterministic(var_kw_wrapper) is False
+    assert dsa_cudnn_kernels._wrapper_supports_deterministic(None) is False
+    assert dsa_cudnn_kernels._wrapper_supports_deterministic(object()) is False
+
+    inspect_calls = []
+    orig_supports = dsa_cudnn_kernels._wrapper_supports_deterministic
+
+    def spy_supports(wrapper):
+        inspect_calls.append(wrapper)
+        return orig_supports(wrapper)
+
+    monkeypatch.setattr(dsa_cudnn_kernels, "_wrapper_supports_deterministic", spy_supports)
+
+    assert dsa_cudnn_kernels._cudnn_dsa_deterministic_kwargs(None, True) == {}
+    assert dsa_cudnn_kernels._cudnn_dsa_deterministic_kwargs(new_wrapper, True) == {
+        "deterministic": True
+    }
+    assert dsa_cudnn_kernels._cudnn_dsa_deterministic_kwargs(new_wrapper, False) == {
+        "deterministic": False
+    }
+    assert dsa_cudnn_kernels._cudnn_dsa_deterministic_kwargs(legacy_wrapper, True) == {}
+    assert dsa_cudnn_kernels._cudnn_dsa_deterministic_kwargs(legacy_wrapper, False) == {}
+    assert dsa_cudnn_kernels._cudnn_dsa_deterministic_kwargs(kwonly_wrapper, True) == {
+        "deterministic": True
+    }
+    # Distinct wrapper objects are cached independently and only inspected once each.
+    assert inspect_calls == [new_wrapper, legacy_wrapper, kwonly_wrapper]
+
+
+@pytest.mark.parametrize("chunked", [False, True], ids=["single_chunk", "multi_chunk"])
+@pytest.mark.parametrize("supports_deterministic", [True, False], ids=["supported", "legacy"])
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_cudnn_indexer_top_k_wrapper_chunked_forwards_deterministic(
+    monkeypatch, chunked, supports_deterministic, deterministic
+):
+    monkeypatch.setattr(dsa_cudnn_kernels, "_WRAPPER_SUPPORTS_DETERMINISTIC_CACHE", {})
+    calls = []
+
+    if supports_deterministic:
+
+        def indexer_top_k_wrapper(
+            scores_flat, seq_lens, top_k, next_n, return_val, deterministic=False
+        ):
+            del seq_lens, next_n
+            calls.append((scores_flat.size(0), deterministic))
+            values, indices = scores_flat.topk(top_k, dim=-1)
+            return {"indices": indices.to(torch.int32), "values": values if return_val else None}
+
+    else:
+
+        def indexer_top_k_wrapper(scores_flat, seq_lens, top_k, next_n, return_val):
+            del seq_lens, next_n
+            calls.append((scores_flat.size(0), None))
+            values, indices = scores_flat.topk(top_k, dim=-1)
+            return {"indices": indices.to(torch.int32), "values": values if return_val else None}
+
+    monkeypatch.setattr(
+        dsa_cudnn_kernels,
+        "_cudnn_dsa",
+        SimpleNamespace(indexer_top_k_wrapper=indexer_top_k_wrapper),
+    )
+    if chunked:
+        monkeypatch.setattr(dsa_cudnn_kernels, "_bytes_to_chunk_rows", lambda *_args: 2)
+        n_rows = 5
+    else:
+        n_rows = 4
+
+    scores = torch.arange(n_rows * 4, dtype=torch.float32).view(n_rows, 4)
+    seq_lens = torch.full((n_rows,), 4, dtype=torch.int32)
+    result = dsa_cudnn_kernels._indexer_top_k_wrapper_chunked(
+        scores, seq_lens, topk_k=2, return_topk_scores=True, deterministic=deterministic
+    )
+
+    assert result["indices"].shape == (n_rows, 2)
+    assert result["values"].shape == (n_rows, 2)
+    expected_flag = deterministic if supports_deterministic else None
+    if chunked:
+        assert calls == [(2, expected_flag), (2, expected_flag), (1, expected_flag)]
+    else:
+        assert calls == [(4, expected_flag)]
+
+
+@pytest.mark.parametrize("chunked", [False, True], ids=["single_chunk", "multi_chunk"])
+@pytest.mark.parametrize("supports_deterministic", [True, False], ids=["supported", "legacy"])
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_cudnn_sparse_indexer_backward_forwards_deterministic(
+    monkeypatch, chunked, supports_deterministic, deterministic
+):
+    monkeypatch.setattr(dsa_cudnn_kernels, "_WRAPPER_SUPPORTS_DETERMINISTIC_CACHE", {})
+    calls = []
+
+    if supports_deterministic:
+
+        def indexer_backward_wrapper(
+            q_indexer,
+            weights,
+            k_indexer,
+            attn_score,
+            index_score,
+            topk_indices,
+            sm_scale,
+            loss_coeff,
+            grad_loss,
+            block_I,
+            deterministic=False,
+        ):
+            del attn_score, index_score, topk_indices, sm_scale, loss_coeff, grad_loss, block_I
+            calls.append((q_indexer.size(1), deterministic))
+            return {
+                "d_index_q": torch.ones_like(q_indexer),
+                "d_weights": torch.ones_like(weights),
+                "d_index_k": torch.ones_like(k_indexer),
+            }
+
+    else:
+
+        def indexer_backward_wrapper(
+            q_indexer,
+            weights,
+            k_indexer,
+            attn_score,
+            index_score,
+            topk_indices,
+            sm_scale,
+            loss_coeff,
+            grad_loss,
+            block_I,
+        ):
+            del attn_score, index_score, topk_indices, sm_scale, loss_coeff, grad_loss, block_I
+            calls.append((q_indexer.size(1), None))
+            return {
+                "d_index_q": torch.ones_like(q_indexer),
+                "d_weights": torch.ones_like(weights),
+                "d_index_k": torch.ones_like(k_indexer),
+            }
+
+    monkeypatch.setattr(
+        dsa_cudnn_kernels,
+        "_cudnn_dsa",
+        SimpleNamespace(indexer_backward_wrapper=indexer_backward_wrapper),
+    )
+    if chunked:
+        monkeypatch.setattr(dsa_cudnn_kernels, "_CUDA_GRID_Y_MAX", 2)
+        monkeypatch.setattr(dsa_cudnn_kernels, "_SPARSE_INDEXER_BACKWARD_CHUNK_ROWS", 2)
+        sq = 5
+    else:
+        sq = 3
+
+    q = torch.zeros((1, sq, 2, 4), dtype=torch.bfloat16)
+    weights = torch.zeros((1, sq, 2), dtype=torch.bfloat16)
+    k = torch.zeros((1, 3, 4), dtype=torch.bfloat16)
+    scores = torch.zeros((1, sq, 4), dtype=torch.float32)
+    indices = torch.zeros((1, sq, 4), dtype=torch.int32)
+    grad_q, grad_w, grad_k = dsa_cudnn_kernels._run_sparse_indexer_backward(
+        q,
+        weights,
+        k,
+        scores,
+        scores.clone(),
+        indices,
+        loss_coeff=1.0,
+        grad_loss=torch.ones((), dtype=torch.float32),
+        block_i=128,
+        deterministic=deterministic,
+    )
+
+    assert grad_q.shape == q.shape
+    assert grad_w.shape == weights.shape
+    assert grad_k.shape == k.shape
+    expected_flag = deterministic if supports_deterministic else None
+    if chunked:
+        assert calls == [(2, expected_flag), (2, expected_flag), (1, expected_flag)]
+    else:
+        assert calls == [(3, expected_flag)]
+
+
+@pytest.mark.parametrize("all_rows_nonempty", [False, True], ids=["compacted", "nonempty"])
+@pytest.mark.parametrize("supports_deterministic", [True, False], ids=["supported", "legacy"])
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_cudnn_sparse_attention_backward_forwards_deterministic(
+    monkeypatch, all_rows_nonempty, supports_deterministic, deterministic
+):
+    monkeypatch.setattr(dsa_cudnn_kernels, "_WRAPPER_SUPPORTS_DETERMINISTIC_CACHE", {})
+    monkeypatch.setattr(dsa_cudnn_kernels, "_ensure_dsa_namespace", lambda: None)
+    calls = []
+
+    if supports_deterministic:
+
+        def sparse_attention_backward_wrapper(
+            q,
+            kv,
+            out,
+            dO,
+            lse,
+            attn_sink,
+            indices,
+            softmax_scale,
+            topk_length,
+            deterministic=False,
+        ):
+            del out, dO, lse, attn_sink, indices, softmax_scale, topk_length
+            calls.append((q.size(0), deterministic))
+            return {"dq": torch.ones_like(q), "dkv": torch.full_like(kv, 2.0)}
+
+    else:
+
+        def sparse_attention_backward_wrapper(
+            q, kv, out, dO, lse, attn_sink, indices, softmax_scale, topk_length
+        ):
+            del out, dO, lse, attn_sink, indices, softmax_scale, topk_length
+            calls.append((q.size(0), None))
+            return {"dq": torch.ones_like(q), "dkv": torch.full_like(kv, 2.0)}
+
+    monkeypatch.setattr(
+        dsa_cudnn_kernels,
+        "_cudnn_dsa",
+        SimpleNamespace(sparse_attention_backward_wrapper=sparse_attention_backward_wrapper),
+    )
+
+    sq, b, num_heads, d, d_v, skv = 2, 1, 2, 4, 3, 4
+    topk_length = (
+        torch.tensor([2, 2], dtype=torch.int32)
+        if all_rows_nonempty
+        else torch.tensor([0, 2], dtype=torch.int32)
+    )
+    grad_query, grad_kv = dsa_cudnn_kernels._run_sparse_attention_backward(
+        q_flat=torch.zeros((sq * b, num_heads, d), dtype=torch.bfloat16),
+        kv_flat=torch.zeros((skv * b, d), dtype=torch.bfloat16),
+        attn_sink=torch.full((num_heads,), float("-inf"), dtype=torch.float32),
+        global_idxs=torch.zeros((sq * b, 2), dtype=torch.int32),
+        out_flat=torch.zeros((sq * b, num_heads, d_v), dtype=torch.bfloat16),
+        lse=torch.zeros((sq * b, num_heads), dtype=torch.float32),
+        topk_length=topk_length,
+        softmax_scale=1.0,
+        sq=sq,
+        b=b,
+        num_heads=num_heads,
+        d=d,
+        skv=skv,
+        grad_output=torch.ones((sq, b, num_heads, d_v), dtype=torch.bfloat16),
+        all_rows_nonempty=all_rows_nonempty,
+        deterministic=deterministic,
+    )
+
+    assert grad_query.shape == (sq, b, num_heads, d)
+    assert grad_kv.shape == (skv, b, d)
+    expected_flag = deterministic if supports_deterministic else None
+    assert calls == [(2, expected_flag)]
+    if not all_rows_nonempty:
+        torch.testing.assert_close(grad_query[0], torch.zeros_like(grad_query[0]))
+        torch.testing.assert_close(grad_query[1], torch.ones_like(grad_query[1]))
+    else:
+        torch.testing.assert_close(grad_query, torch.ones_like(grad_query))
+
+
+@pytest.mark.parametrize(
+    "mode", ["varlen", "single_packed_cp", "multi_packed_cp", "dense_scores", "plain_causal"]
+)
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_cudnn_run_fused_qk_topk_propagates_deterministic(monkeypatch, mode, deterministic):
+    monkeypatch.setattr(dsa_cudnn_kernels, "_WRAPPER_SUPPORTS_DETERMINISTIC_CACHE", {})
+    seen = []
+
+    class FakeDSA:
+        @staticmethod
+        def indexer_forward_wrapper(
+            q,
+            k,
+            weights,
+            ratio,
+            sm_scale,
+            cu_seqlens_q=None,
+            cu_seqlens_k=None,
+            max_seqlen_q=None,
+            max_seqlen_k=None,
+        ):
+            del weights, ratio, sm_scale
+            if cu_seqlens_q is not None:
+                del cu_seqlens_k, max_seqlen_q
+                scores = (
+                    torch.arange(max_seqlen_k, dtype=torch.float32)
+                    .view(1, max_seqlen_k)
+                    .expand(q.size(0), max_seqlen_k)
+                    .contiguous()
+                )
+                return {"scores": scores}
+            b, sq = q.shape[:2]
+            sk = k.size(1)
+            scores = torch.arange(sk, dtype=torch.float32).view(1, 1, sk).expand(b, sq, sk).clone()
+            return {"scores": scores}
+
+        @staticmethod
+        def indexer_top_k_wrapper(
+            scores_flat, seq_lens, top_k, next_n, return_val, deterministic=False
+        ):
+            del next_n
+            seen.append(deterministic)
+            scores = scores_flat.clone()
+            key_ids = torch.arange(scores.size(1), device=scores.device).view(1, -1)
+            scores.masked_fill_(key_ids >= seq_lens.view(-1, 1), float("-inf"))
+            values, indices = scores.topk(top_k, dim=-1)
+            return {"indices": indices.to(torch.int32), "values": values if return_val else None}
+
+    monkeypatch.setattr(dsa_cudnn_kernels, "_ensure_dsa_namespace", lambda: None)
+    monkeypatch.setattr(dsa_cudnn_kernels, "_cudnn_dsa", FakeDSA)
+
+    if mode == "varlen":
+        dsa_cudnn_kernels.run_fused_qk_topk(
+            q=torch.ones((2, 1, 1, 1)),
+            k=torch.ones((4, 1, 1)),
+            weights=torch.ones((2, 1, 1)),
+            index_topk=2,
+            starts=torch.tensor([0, 0], dtype=torch.int32),
+            ends=torch.tensor([2, 4], dtype=torch.int32),
+            block_size=128,
+            use_local_indexer_varlen=True,
+            deterministic=deterministic,
+        )
+        assert seen == [deterministic]
+    elif mode == "single_packed_cp":
+        dsa_cudnn_kernels.run_fused_qk_topk(
+            q=torch.ones((4, 1, 1, 1)),
+            k=torch.ones((8, 1, 1)),
+            weights=torch.ones((4, 1, 1)),
+            index_topk=3,
+            starts=torch.zeros(4, dtype=torch.int32),
+            ends=torch.tensor([3, 4, 5, 6], dtype=torch.int32),
+            block_size=128,
+            use_local_indexer_varlen=True,
+            single_packed_thd_sequence=True,
+            local_packed_cp_rank=1,
+            deterministic=deterministic,
+        )
+        assert seen == [deterministic, deterministic]
+    elif mode == "multi_packed_cp":
+        packed_seq_params = PackedSeqParams(
+            qkv_format="thd",
+            cu_seqlens_q=torch.tensor([0, 8, 24], dtype=torch.int32),
+            cu_seqlens_kv=torch.tensor([0, 8, 24], dtype=torch.int32),
+            max_seqlen_q=16,
+            max_seqlen_kv=16,
+        )
+        query_positions = torch.tensor([0, 1, 6, 7, 8, 9, 10, 11, 20, 21, 22, 23])
+        dsa_cudnn_kernels.run_fused_qk_topk(
+            q=torch.ones((12, 1, 1, 1)),
+            k=torch.ones((24, 1, 1)),
+            weights=torch.ones((12, 1, 1)),
+            index_topk=3,
+            starts=torch.tensor([0] * 4 + [8] * 8, dtype=torch.int32),
+            ends=(query_positions + 1).to(torch.int32),
+            block_size=128,
+            use_local_indexer_varlen=True,
+            packed_seq_params=packed_seq_params,
+            cp_size=2,
+            local_packed_cp_rank=0,
+            deterministic=deterministic,
+        )
+        assert seen == [deterministic]
+    elif mode == "dense_scores":
+        dsa_cudnn_kernels._indexer_topk_bshd(
+            torch.ones((1, 2, 1, 1)),
+            torch.ones((1, 4, 1)),
+            torch.ones((1, 2, 1)),
+            topk=2,
+            return_scores=True,
+            deterministic=deterministic,
+        )
+        assert seen == [deterministic]
+    else:
+        dsa_cudnn_kernels._indexer_topk_bshd(
+            torch.ones((1, 2, 1, 1)),
+            torch.ones((1, 4, 1)),
+            torch.ones((1, 2, 1)),
+            topk=2,
+            return_scores=False,
+            deterministic=deterministic,
+        )
+        assert seen == [deterministic]
+
+
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_cudnn_run_fused_absorbed_sparse_attention_autograd_propagates_deterministic(
+    monkeypatch, deterministic
+):
+    monkeypatch.setattr(dsa_cudnn_kernels, "_WRAPPER_SUPPORTS_DETERMINISTIC_CACHE", {})
+    seen = []
+
+    def sparse_attention_backward_wrapper(
+        q, kv, out, dO, lse, attn_sink, indices, softmax_scale, topk_length, deterministic=False
+    ):
+        del out, dO, lse, attn_sink, indices, softmax_scale, topk_length
+        seen.append(deterministic)
+        return {"dq": torch.ones_like(q), "dkv": torch.full_like(kv, 2.0)}
+
+    def fake_flash_mla(q, kv, topk_idxs, softmax_scale, d_v, attn_sink, topk_length):
+        del kv, topk_idxs, softmax_scale, attn_sink, topk_length
+        return (
+            torch.zeros((q.size(0), q.size(1), d_v), dtype=q.dtype),
+            torch.zeros((q.size(0), q.size(1)), dtype=torch.float32),
+        )
+
+    monkeypatch.setattr(dsa_cudnn_kernels, "_ensure_dsa_namespace", lambda: None)
+    monkeypatch.setattr(
+        dsa_cudnn_kernels,
+        "_cudnn_dsa",
+        SimpleNamespace(sparse_attention_backward_wrapper=sparse_attention_backward_wrapper),
+    )
+    monkeypatch.setattr(dsa_cudnn_kernels, "_dsa_fwd_flash_mla", fake_flash_mla)
+
+    value_dim = 512
+    query = torch.zeros((2, 1, 2, value_dim), dtype=torch.bfloat16, requires_grad=True)
+    key = torch.zeros((4, 1, 1, value_dim), dtype=torch.bfloat16, requires_grad=True)
+    topk_indices = torch.tensor([[[0, 1], [1, 2]]], dtype=torch.int32)
+    topk_length = torch.tensor([[2, 2]], dtype=torch.int32)
+
+    output = dsa_cudnn_kernels.run_fused_absorbed_sparse_attention(
+        query=query,
+        key=key,
+        topk_indices=topk_indices,
+        softmax_scale=1.0,
+        v_channels=value_dim,
+        topk_length=topk_length,
+        deterministic=deterministic,
+    )
+    assert output is not None
+    output.float().sum().backward()
+
+    assert seen == [deterministic]
+    torch.testing.assert_close(query.grad, torch.ones_like(query))
+    torch.testing.assert_close(key.grad, torch.full_like(key, 2.0))
+
+
+@pytest.mark.parametrize("deterministic_mode", [False, True])
+def test_cudnn_run_fused_qk_topk_with_loss_autograd_propagates_deterministic(
+    monkeypatch, deterministic_mode
+):
+    monkeypatch.setattr(dsa_cudnn_kernels, "_WRAPPER_SUPPORTS_DETERMINISTIC_CACHE", {})
+    seen = {"topk": [], "indexer_bwd": []}
+
+    class FakeDSA:
+        @staticmethod
+        def indexer_top_k_wrapper(
+            scores_flat, seq_lens, top_k, next_n, return_val, deterministic=False
+        ):
+            del next_n
+            seen["topk"].append(deterministic)
+            scores = scores_flat.clone()
+            key_ids = torch.arange(scores.size(1), device=scores.device).view(1, -1)
+            scores.masked_fill_(key_ids >= seq_lens.view(-1, 1), float("-inf"))
+            values, indices = scores.topk(top_k, dim=-1)
+            return {"indices": indices.to(torch.int32), "values": values if return_val else None}
+
+        @staticmethod
+        def indexer_backward_wrapper(
+            q_indexer,
+            weights,
+            k_indexer,
+            attn_score,
+            index_score,
+            topk_indices,
+            sm_scale,
+            loss_coeff,
+            grad_loss,
+            block_I,
+            deterministic=False,
+        ):
+            del attn_score, index_score, topk_indices, sm_scale, loss_coeff, grad_loss, block_I
+            seen["indexer_bwd"].append(deterministic)
+            return {
+                "d_index_q": torch.ones_like(q_indexer),
+                "d_weights": torch.full_like(weights, 3.0),
+                "d_index_k": torch.full_like(k_indexer, 2.0),
+            }
+
+    def fake_flash_mla(q, kv, topk_idxs, softmax_scale, d_v, attn_sink, topk_length):
+        del kv, topk_idxs, softmax_scale, attn_sink, topk_length
+        return (
+            torch.zeros((q.size(0), q.size(1), d_v), dtype=q.dtype),
+            torch.zeros((q.size(0), q.size(1)), dtype=torch.float32),
+        )
+
+    def fake_attn_target(_q_attn, _k_attn, _lse, topk_indices, *_args, **_kwargs):
+        return torch.full(topk_indices.shape, 0.5, dtype=torch.float32)
+
+    monkeypatch.setattr(dsa_cudnn_kernels, "_ensure_dsa_namespace", lambda: None)
+    monkeypatch.setattr(dsa_cudnn_kernels, "_cudnn_dsa", FakeDSA)
+    monkeypatch.setattr(dsa_cudnn_kernels, "_dsa_fwd_flash_mla", fake_flash_mla)
+    monkeypatch.setattr(dsa_cudnn_kernels, "_compute_attn_target", fake_attn_target)
+
+    value_dim = 512
+    config = SimpleNamespace(kv_lora_rank=value_dim, deterministic_mode=deterministic_mode)
+    q = torch.zeros((2, 1, 2, 4), dtype=torch.bfloat16, requires_grad=True)
+    k = torch.zeros((4, 1, 4), dtype=torch.bfloat16, requires_grad=True)
+    weights = torch.zeros((2, 1, 2), dtype=torch.bfloat16, requires_grad=True)
+    query = torch.zeros((2, 1, 2, value_dim), dtype=torch.bfloat16)
+    key = torch.zeros((4, 1, 1, value_dim), dtype=torch.bfloat16)
+
+    result = dsa_cudnn_kernels.run_fused_qk_topk_with_loss(
+        q=q,
+        k=k,
+        weights=weights,
+        index_topk=2,
+        starts=torch.tensor([0, 0], dtype=torch.int32),
+        ends=torch.tensor([2, 4], dtype=torch.int32),
+        block_size=128,
+        query=query,
+        key=key,
+        softmax_scale=1.0,
+        loss_coeff=0.01,
+        pg_collection=_SingleRankProcessGroups(),
+        config=config,
+        use_local_indexer_varlen=True,
+    )
+    assert result is not None
+    _topk_indices, _topk_length, indexer_loss = result
+    indexer_loss.backward()
+
+    assert seen["topk"] == [deterministic_mode]
+    assert seen["indexer_bwd"] == [deterministic_mode]
+    torch.testing.assert_close(q.grad, torch.ones_like(q))
+    torch.testing.assert_close(k.grad, torch.full_like(k, 2.0))
+    torch.testing.assert_close(weights.grad, torch.full_like(weights, 3.0))
+
+
+@pytest.mark.parametrize("deterministic_mode", [False, True])
+def test_cudnn_run_fused_dsa_attention_autograd_propagates_deterministic(
+    monkeypatch, deterministic_mode
+):
+    monkeypatch.setattr(dsa_cudnn_kernels, "_WRAPPER_SUPPORTS_DETERMINISTIC_CACHE", {})
+    seen = {"topk": [], "indexer_bwd": [], "sparse_attn_bwd": []}
+
+    class FakeDSA:
+        @staticmethod
+        def indexer_top_k_wrapper(
+            scores_flat, seq_lens, top_k, next_n, return_val, deterministic=False
+        ):
+            del next_n
+            seen["topk"].append(deterministic)
+            scores = scores_flat.clone()
+            key_ids = torch.arange(scores.size(1), device=scores.device).view(1, -1)
+            scores.masked_fill_(key_ids >= seq_lens.view(-1, 1), float("-inf"))
+            values, indices = scores.topk(top_k, dim=-1)
+            return {"indices": indices.to(torch.int32), "values": values if return_val else None}
+
+        @staticmethod
+        def indexer_backward_wrapper(
+            q_indexer,
+            weights,
+            k_indexer,
+            attn_score,
+            index_score,
+            topk_indices,
+            sm_scale,
+            loss_coeff,
+            grad_loss,
+            block_I,
+            deterministic=False,
+        ):
+            del attn_score, index_score, topk_indices, sm_scale, loss_coeff, grad_loss, block_I
+            seen["indexer_bwd"].append(deterministic)
+            return {
+                "d_index_q": torch.ones_like(q_indexer),
+                "d_weights": torch.full_like(weights, 3.0),
+                "d_index_k": torch.full_like(k_indexer, 2.0),
+            }
+
+        @staticmethod
+        def sparse_attention_backward_wrapper(
+            q, kv, out, dO, lse, attn_sink, indices, softmax_scale, topk_length, deterministic=False
+        ):
+            del out, dO, lse, attn_sink, indices, softmax_scale, topk_length
+            seen["sparse_attn_bwd"].append(deterministic)
+            return {"dq": torch.ones_like(q), "dkv": torch.full_like(kv, 4.0)}
+
+    def fake_flash_mla(q, kv, topk_idxs, softmax_scale, d_v, attn_sink, topk_length):
+        del kv, topk_idxs, softmax_scale, attn_sink, topk_length
+        return (
+            torch.zeros((q.size(0), q.size(1), d_v), dtype=q.dtype),
+            torch.zeros((q.size(0), q.size(1)), dtype=torch.float32),
+        )
+
+    def fake_attn_target(_q_attn, _k_attn, _lse, topk_indices, *_args, **_kwargs):
+        return torch.full(topk_indices.shape, 0.5, dtype=torch.float32)
+
+    monkeypatch.setattr(dsa_cudnn_kernels, "_ensure_dsa_namespace", lambda: None)
+    monkeypatch.setattr(dsa_cudnn_kernels, "_cudnn_dsa", FakeDSA)
+    monkeypatch.setattr(dsa_cudnn_kernels, "_dsa_fwd_flash_mla", fake_flash_mla)
+    monkeypatch.setattr(dsa_cudnn_kernels, "_compute_attn_target", fake_attn_target)
+
+    value_dim = 512
+    config = SimpleNamespace(
+        dsa_kernel_backend="cudnn",
+        attention_backend=AttnBackend.auto,
+        kv_lora_rank=value_dim,
+        calculate_per_token_loss=False,
+        deterministic_mode=deterministic_mode,
+    )
+    query = torch.zeros((2, 1, 2, value_dim), dtype=torch.bfloat16, requires_grad=True)
+    key = torch.zeros((4, 1, 1, value_dim), dtype=torch.bfloat16, requires_grad=True)
+    up_v_weight = torch.ones((2, 2, value_dim), dtype=torch.bfloat16)
+    q_indexer = torch.zeros((2, 1, 2, 4), dtype=torch.bfloat16, requires_grad=True)
+    k_indexer = torch.zeros((4, 1, 4), dtype=torch.bfloat16, requires_grad=True)
+    indexer_weights = torch.zeros((2, 1, 2), dtype=torch.bfloat16, requires_grad=True)
+
+    result = dsa_cudnn_kernels.run_fused_dsa_attention(
+        config=config,
+        query=query,
+        key=key,
+        value=None,
+        up_v_weight=up_v_weight,
+        q_indexer=q_indexer,
+        k_indexer=k_indexer,
+        indexer_weights=indexer_weights,
+        indexer_topk=2,
+        softmax_scale=1.0,
+        loss_coeff=0.01,
+        sparse_loss=True,
+        calculate_per_token_loss=False,
+        absorbed_mla=True,
+        cp_size=1,
+        attn_mask_type=AttnMaskType.causal,
+        packed_seq_params=None,
+        varlen_starts=torch.tensor([0, 0], dtype=torch.int64),
+        varlen_ends=torch.tensor([2, 4], dtype=torch.int64),
+        key_positions=None,
+        query_valid_rows=None,
+        use_relu=True,
+        use_local_indexer_varlen=True,
+        pg_collection=_SingleRankProcessGroups(),
+    )
+    assert result is not None
+    output, indexer_loss = result
+    (output.float().sum() + indexer_loss).backward()
+
+    assert seen == {
+        "topk": [deterministic_mode],
+        "indexer_bwd": [deterministic_mode],
+        "sparse_attn_bwd": [deterministic_mode],
+    }
+    torch.testing.assert_close(query.grad, torch.ones_like(query))
+    torch.testing.assert_close(key.grad, torch.full_like(key, 4.0))
+    torch.testing.assert_close(q_indexer.grad, torch.ones_like(q_indexer))
+    torch.testing.assert_close(k_indexer.grad, torch.full_like(k_indexer, 2.0))
+    torch.testing.assert_close(indexer_weights.grad, torch.full_like(indexer_weights, 3.0))
 
 
 # Disabled in dev (flaky_in_dev) and LTS (flaky) CI: this real-kernel cuDNN/flash_mla
