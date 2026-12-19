@@ -1104,7 +1104,9 @@ class TokenizerConfig:
     Set to a value outside the dataset to avoid masking real tokens."""
 
     chat_template: Optional[str] = None
-    """Custom chat template in jinja format for conversation formatting."""
+    """Custom chat template in jinja format for conversation formatting: the template itself,
+    or the path of a file that holds it. A value that names no file and has no Jinja markup
+    is rejected."""
 
     use_gigatoken: Optional[bool] = False
     """Whether to use faster implementation of tokenizers (gigatoken)"""
