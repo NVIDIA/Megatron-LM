@@ -680,6 +680,36 @@ class TestBuilderBackedConfig:
         cfg.finalize()  # deferred MCore __post_init__: SSMax / sandwich / MoE validation
         assert cfg.hybrid_layer_pattern == "*-*E*E*E" and cfg.transformer.num_layers == 8
 
+    def test_window_cp_tracks_local_kv_heads(self, converted_config):
+        transformer = converted_config.transformer
+        transformer.context_parallel_size = 2
+        converted_config.finalize()
+        assert transformer.cp_comm_type == "a2a"
+        transformer.tensor_model_parallel_size = 2
+        transformer.sequence_parallel = True
+        converted_config.finalize()
+        assert transformer.cp_comm_type == "all_gather"
+
+    def test_window_cp_only_validates_sliding_layers(self, converted_config):
+        transformer = converted_config.transformer
+        transformer.context_parallel_size = 2
+        modes = [
+            "all_gather" if sliding else "p2p" for sliding in transformer.window_attn_skip_freq
+        ]
+        transformer.cp_comm_type = modes
+        converted_config.finalize()
+        assert transformer.cp_comm_type == modes
+        transformer.cp_comm_type = "p2p"
+        with pytest.raises(ValueError, match="sliding attention"):
+            converted_config.finalize()
+
+    def test_window_cp_rejects_unsplittable_explicit_a2a(self, converted_config):
+        transformer = converted_config.transformer
+        transformer.context_parallel_size = 4
+        transformer.cp_comm_type = "a2a"
+        with pytest.raises(ValueError, match="KV heads"):
+            converted_config.finalize()
+
     def test_finalize_splits_the_pattern_for_pipeline_parallelism(self, hf_config):
         cfg = BeamBridge().hf_config_to_model_config(hf_config)
         cfg.pipeline_model_parallel_size = 2
