@@ -160,6 +160,8 @@ def test_gtp_fp8_checkpoint_casts_replay(monkeypatch, legacy):
         result = dequantize_gtp_native_fp8(weight)
         assert type(weight) is original_type
         assert weight.is_gtp_weight_remat
+        assert not weight._residency_enabled()
+        assert not weight._wgrad_accum_enabled
         assert weight._quantizer is original_quantizer
         assert weight._rowwise_data.data_ptr() == storage_ptr
         # Compare bytes against plain TE on every replay, including signed zeros.

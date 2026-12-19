@@ -281,3 +281,104 @@ def test_direct_rs_issue_time_event_overlap(monkeypatch, grouped):
     finally:
         torch.cuda.synchronize()
         torch.distributed.barrier()
+
+
+def test_full_iteration_residency_and_validation_replay_bit_exact(monkeypatch):
+    """Full-iteration residency reuses repeated intra-step consumes, while validation graphs
+    still gather current shards on replay after an intervening optimizer update."""
+    group = torch.distributed.group.WORLD
+    if not gtp.HAVE_TE or group.size() < 2:
+        pytest.skip("requires TransformerEngine GTP and at least two ranks")
+    monkeypatch.setattr(gtp, "_FULL_ITERATION", True)
+    monkeypatch.setattr(gtp, "_AG_STREAMS", {})
+    monkeypatch.setattr(gtp, "_RS_STREAMS", {})
+    monkeypatch.setattr(gtp.GTP_CONFIG, "weight_prefetch", True)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "check_param_states", False)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "calculate_per_token_loss", False)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "reduce_scatter_with_fp32_accumulation", False)
+
+    model = torch.nn.Module()
+    shape = (16 * group.size(), 32)
+    model.register_parameter(
+        "weight", torch.nn.Parameter(torch.zeros(shape, device="cuda", dtype=torch.bfloat16))
+    )
+    gtp.wrap_module_params_gtp(model, ["weight"], group)
+    gtp.classify_gtp_remat_chains(model, cuda_graph_impl="full_iteration")
+    monkeypatch.setattr(gtp, "_FULL_ITERATION", True)
+    weight = model.weight
+    weight.main_grad = torch.zeros_like(weight, dtype=torch.float32)
+
+    gather_calls = []
+    orig_gather = gtp.gather_along_first_dim
+
+    def observed_gather(*args, **kwargs):
+        gather_calls.append(torch.cuda.is_current_stream_capturing())
+        return orig_gather(*args, **kwargs)
+
+    monkeypatch.setattr(gtp, "gather_along_first_dim", observed_gather)
+
+    def train_step():
+        outs = [weight.all_gather_and_prefetch(fwd=True).detach().clone() for _ in range(3)]
+        gtp.wait_for_gtp_grad_reduction_on_current_stream()
+        return outs
+
+    def eval_step():
+        with torch.no_grad():
+            outs = [weight.all_gather_and_prefetch(fwd=True).detach().clone() for _ in range(2)]
+        gtp.wait_for_gtp_all_gather_on_current_stream()
+        return outs
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    train_graph = torch.cuda.CUDAGraph()
+    eval_graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                train_step()
+        torch.cuda.current_stream().wait_stream(stream)
+        torch.cuda.synchronize()
+        assert weight._residency_enabled()
+
+        gather_calls.clear()
+        with torch.cuda.graph(train_graph, stream=stream):
+            train_outs = train_step()
+        assert gather_calls == [True]
+
+        # Validation warmup followed by validation capture: residency must not suppress the
+        # validation graph's own gather.
+        with torch.cuda.stream(stream):
+            eval_step()
+        torch.cuda.current_stream().wait_stream(stream)
+        torch.cuda.synchronize()
+
+        gather_calls.clear()
+        with torch.cuda.graph(eval_graph, stream=stream):
+            eval_outs = eval_step()
+        assert gather_calls == [True]
+
+        for value in (1, 5, 9, 1):
+            with torch.no_grad():
+                weight.fill_(group.rank() + value)
+            train_graph.replay()
+            torch.cuda.synchronize()
+            expected_train = torch.cat(
+                [torch.full_like(weight, r + value) for r in range(group.size())]
+            )
+            for out in train_outs:
+                assert torch.equal(out, expected_train)
+
+            # Simulate an optimizer update between validation replays.
+            with torch.no_grad():
+                weight.fill_(group.rank() + value + 10)
+            eval_graph.replay()
+            torch.cuda.synchronize()
+            expected_eval = torch.cat(
+                [torch.full_like(weight, r + value + 10) for r in range(group.size())]
+            )
+            for out in eval_outs:
+                assert torch.equal(out, expected_eval)
+    finally:
+        torch.cuda.synchronize()
+        train_graph.reset()
+        eval_graph.reset()
