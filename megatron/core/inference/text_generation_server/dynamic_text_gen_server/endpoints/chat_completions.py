@@ -57,6 +57,7 @@ from .common import (
     submit_streaming_requests,
     unwrap_batch,
     validate_offload_params,
+    validate_unsupported_fields,
 )
 
 logger = logging.getLogger(__name__)
@@ -1394,6 +1395,9 @@ try:
         offload_params_error = validate_offload_params(offload_params)
         if offload_params_error is not None:
             return Response(offload_params_error, status=400)
+        unsupported_fields_error = validate_unsupported_fields(req, completions_mode=False)
+        if unsupported_fields_error is not None:
+            return Response(unsupported_fields_error, status=400)
         try:
             options = _ChatRequestOptions.from_request(req, current_app.config)
         except ValueError as error:

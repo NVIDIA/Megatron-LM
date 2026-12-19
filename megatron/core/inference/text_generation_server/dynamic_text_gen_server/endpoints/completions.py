@@ -27,6 +27,7 @@ from .common import (
     submit_streaming_requests,
     unwrap_batch,
     validate_offload_params,
+    validate_unsupported_fields,
 )
 
 logger = logging.getLogger(__name__)
@@ -215,6 +216,10 @@ try:
         offload_params_error = validate_offload_params(offload_params)
         if offload_params_error is not None:
             return offload_params_error, 400
+
+        unsupported_fields_error = validate_unsupported_fields(req, completions_mode=True)
+        if unsupported_fields_error is not None:
+            return unsupported_fields_error, 400
 
         try:
             include_usage = parse_stream_options(req)
