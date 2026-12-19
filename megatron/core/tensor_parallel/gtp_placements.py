@@ -50,10 +50,7 @@ class RowShardPlacement:
             inputs = [weight.get_padded_shard() for weight in weights]
         if len(weights) > 1:
             gathered = gtp.grouped_gather_along_first_dim(
-                inputs,
-                weights[0].group,
-                quantizers=quantizers,
-                output_tensors=outputs,
+                inputs, weights[0].group, quantizers=quantizers, output_tensors=outputs
             )
         else:
             gathered, _ = gtp.gather_along_first_dim(
