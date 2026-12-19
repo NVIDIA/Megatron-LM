@@ -133,6 +133,11 @@ def _coerce_to_schema_type(value: str, schema_type: str | list[str]) -> Any:
             except (ValueError, TypeError):
                 continue
         if candidate == "number":
+            # Parse integer literals exactly; float() rounds them above 2**53.
+            try:
+                return int(value)
+            except (ValueError, TypeError):
+                pass
             try:
                 parsed = float(value)
             except (ValueError, TypeError):
