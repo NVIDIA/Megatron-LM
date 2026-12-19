@@ -48,7 +48,7 @@ from megatron.bridge.conversion.param_mapping import (
     MegatronParamMapping,
     ReplicatedMapping,
     RowParallelMapping,
-    _module_uses_fsdp,
+    _module_uses_fsdp_v1,
 )
 from megatron.bridge.conversion.utils import get_module_and_param_from_name
 from megatron.bridge.models.glm.glm53flash.glm53flash_config import GLM53FlashModelConfig
@@ -269,7 +269,7 @@ class _ColumnParallelConcatMapping(MegatronParamMapping[dict]):
         local_layout = None
         if owns_weights:
             config = self._get_config(megatron_module) if megatron_module is not None else None
-            local_layout = (self._section_sizes(config), _module_uses_fsdp(megatron_module))
+            local_layout = (self._section_sizes(config), _module_uses_fsdp_v1(megatron_module))
         sizes, materialized = self.broadcast_obj_from_pp_rank(
             local_layout, cache_key=f"{self.hf_param}:layout"
         )
@@ -360,7 +360,7 @@ class _EhProjSplitMapping(MegatronParamMapping[torch.Tensor]):
         if megatron_weights is None:
             return {}
         materialized = self.broadcast_obj_from_pp_rank(
-            _module_uses_fsdp(megatron_module) if owns_weights else None,
+            _module_uses_fsdp_v1(megatron_module) if owns_weights else None,
             cache_key=f"{self.hf_param}:materialized",
         )
         megatron_weights = self.maybe_dequantize(megatron_weights)

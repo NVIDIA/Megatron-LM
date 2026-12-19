@@ -66,6 +66,7 @@ from ..fp8_utils import (
 )
 from ..full_cuda_graph import FullIterationGradCopy
 from ..transformer.fsdp_dtensor_checkpoint import (
+    get_model_ep_rank_and_size,
     get_pp_global_layer_prefixes,
     handle_experts_in_state_dict,
     rename_pp_layer_keys,
@@ -1721,7 +1722,14 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     )
                 name_to_param.update(_name_to_param)
             num_experts = self.model_chunks[0].config.num_moe_experts if self.model_chunks else None
-            name_to_param = handle_experts_in_state_dict(name_to_param, num_experts)
+            ep_rank = ep_size = None
+            if num_experts:
+                # Name experts by the model's own expert-parallel layout, as the checkpoint
+                # handlers in fsdp_dtensor_checkpoint resolve them.
+                ep_rank, ep_size = get_model_ep_rank_and_size(self.model_chunks[0])
+            name_to_param = handle_experts_in_state_dict(
+                name_to_param, num_experts, ep_rank=ep_rank, ep_size=ep_size
+            )
             self.param_to_name = {param: name for name, param in name_to_param.items()}
         assert (
             param in self.param_to_name

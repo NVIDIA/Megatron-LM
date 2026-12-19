@@ -1,5 +1,6 @@
 # Copyright (c) 2024-2026, NVIDIA CORPORATION. All rights reserved.
 import inspect
+import logging
 import tempfile
 from dataclasses import replace
 from types import SimpleNamespace
@@ -9,7 +10,7 @@ import pytest
 import torch
 from packaging.version import Version
 
-from megatron.core import dist_checkpointing, parallel_state
+from megatron.core import _rank_utils, dist_checkpointing, parallel_state
 from megatron.core.dist_checkpointing.layer_key_aliases import remap_sharded_state_dict_for_load
 from megatron.core.dist_checkpointing.mapping import ShardedTensor
 from megatron.core.dist_checkpointing.optimizer import make_sharded_optimizer_tensor
@@ -32,18 +33,20 @@ from megatron.core.post_training.modelopt.gpt.state_dict_hooks import (
     mcore_gpt_load_te_state_dict_pre_hook,
 )
 from megatron.core.post_training.modelopt.hybrid.model_specs import get_hybrid_stack_modelopt_spec
-from megatron.core.post_training.modelopt.layers import Linear, Norm
+from megatron.core.post_training.modelopt.layers import Linear, Norm, RealQuantTransformerLayer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParallelLinear
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexer, DSAttention
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.moe.moe_layer import MoESubmodules
 from megatron.core.transformer.multi_latent_attention import MLASelfAttention
 from megatron.core.transformer.multi_token_prediction import (
     MultiTokenPredictionBlock,
     MultiTokenPredictionLayer,
 )
+from megatron.core.transformer.spec_utils import get_submodules
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.utils import get_te_version
@@ -371,6 +374,8 @@ def test_get_gpt_modelopt_spec_interface():
         "real_quant_cfg": inspect.Parameter.POSITIONAL_OR_KEYWORD,
         "qk_l2_norm": inspect.Parameter.POSITIONAL_OR_KEYWORD,
         "use_arbitrary_attention_mask": inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        "vp_stage": inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        "pp_rank": inspect.Parameter.POSITIONAL_OR_KEYWORD,
     }
 
     expected_defaults = {
@@ -379,6 +384,8 @@ def test_get_gpt_modelopt_spec_interface():
         "real_quant_cfg": "None",
         "qk_l2_norm": False,
         "use_arbitrary_attention_mask": False,
+        "vp_stage": None,
+        "pp_rank": None,
     }
 
     # Check expected parameters are in function signature
@@ -525,8 +532,10 @@ def _modelopt_layer_spec_config(**overrides):
 def test_get_gpt_modelopt_layer_spec_heterogeneous_takes_precedence():
     config = _modelopt_layer_spec_config(heterogeneous_block_specs=True)
     with patch(f"{_GPT_MODELOPT_SPECS}.get_gpt_heterogeneous_layer_spec") as get_spec:
-        result = get_gpt_modelopt_layer_spec(config, use_default_te_spec=True)
-    get_spec.assert_called_once_with(config=config, use_te=True)
+        result = get_gpt_modelopt_layer_spec(
+            config, use_default_te_spec=True, vp_stage=1, pp_rank=1
+        )
+    get_spec.assert_called_once_with(config=config, use_te=True, vp_stage=1, pp_rank=1)
     assert result is get_spec.return_value
 
 
@@ -549,12 +558,16 @@ def test_get_gpt_modelopt_layer_spec_local_spec(cp_size, expected_local):
             local_core_attention=True,
             remap_te_layernorm=True,
             real_quant_cfg="fp8_real_quant",
+            vp_stage=1,
+            pp_rank=1,
         )
     get_spec.assert_called_once_with(
         config=config,
         local_core_attention=expected_local,
         remap_te_layernorm=True,
         real_quant_cfg="fp8_real_quant",
+        vp_stage=1,
+        pp_rank=1,
     )
     assert result is get_spec.return_value
 
@@ -567,3 +580,58 @@ def test_get_gpt_modelopt_mtp_layer_spec_uses_standard_decoder_spec():
     ) as get_specs:
         assert get_gpt_modelopt_mtp_layer_spec(config) is layer_specs[-1]
     get_specs.assert_called_once_with(config, use_transformer_engine=False)
+
+
+def test_real_quant_report_logs_without_a_barrier(monkeypatch, caplog):
+    """The per-layer RealQuant report issues no WORLD barrier.
+
+    Pipeline stages build different numbers of layers, so a per-layer barrier can hang.
+    """
+
+    def _fail(*args, **kwargs):
+        raise AssertionError("the real-quant report must not call barrier")
+
+    monkeypatch.setattr(torch.distributed, "barrier", _fail)
+    monkeypatch.setattr(_rank_utils, "_DEFAULT_LOG_RANKS", (_rank_utils.safe_get_rank(),))
+    layer = SimpleNamespace(
+        state_dict=lambda: {"w": torch.zeros(2, dtype=torch.uint8)},
+        _original_tensor_info={"w": ("torch.bfloat16", "torch.Size([2])")},
+    )
+
+    with caplog.at_level(logging.INFO, logger=RealQuantTransformerLayer.__module__):
+        RealQuantTransformerLayer._report_quantize_tensor_info(layer)
+
+    assert "torch.bfloat16" in caplog.text and "torch.uint8" in caplog.text
+
+
+def test_modelopt_spec_keeps_the_layers_of_the_given_stage(monkeypatch):
+    """get_gpt_modelopt_spec slices by the pp_rank and vp_stage it is given."""
+
+    def forbidden():
+        raise RuntimeError("the global pipeline rank was read")
+
+    monkeypatch.setattr(parallel_state, "get_pipeline_model_parallel_rank", forbidden)
+
+    def moe_layers(vp_stage, pp_rank, **config_kwargs):
+        config = TransformerConfig(
+            hidden_size=64,
+            num_attention_heads=4,
+            num_moe_experts=2,
+            pipeline_model_parallel_size=2,
+            pipeline_dtype=torch.bfloat16,
+            **config_kwargs,
+        )
+        block_spec = get_gpt_modelopt_spec(config, vp_stage=vp_stage, pp_rank=pp_rank)
+        return [
+            isinstance(get_submodules(layer_spec.submodules.mlp), MoESubmodules)
+            for layer_spec in block_spec.layer_specs
+        ]
+
+    # Layers 1 and 3 of three are MoE, split 1 + 2: pipeline rank 1 holds layers 2 and 3.
+    uneven = dict(num_layers=3, num_layers_in_first_pipeline_stage=1, moe_layer_freq=[1, 0, 1])
+    assert moe_layers(None, 1, **uneven) == [False, True]
+    # Layers 1 and 4 of four are MoE, one per virtual stage: stage (1, 1) holds layer 4.
+    virtual = dict(
+        num_layers=4, virtual_pipeline_model_parallel_size=2, moe_layer_freq=[1, 0, 0, 1]
+    )
+    assert moe_layers(1, 1, **virtual) == [True]
