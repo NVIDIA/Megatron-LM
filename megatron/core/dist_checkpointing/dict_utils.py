@@ -91,6 +91,14 @@ def diff(x1: Any, x2: Any, prefix: Tuple = ()) -> Tuple[list, list, list]:
             only_left.extend(_left)
             only_right.extend(_right)
             mismatch.extend(_mismatch)
+    elif (
+        isinstance(x1, np.ndarray) and isinstance(x2, np.ndarray) and (x1.ndim == 0 or x2.ndim == 0)
+    ):
+        # Zero-dimensional arrays have no length and cannot be iterated.
+        only_left = []
+        only_right = []
+        if not np.array_equal(x1, x2):
+            mismatch.append((prefix, type(x1), type(x2)))
     elif isinstance(x1, list) or isinstance(x1, tuple) or isinstance(x1, np.ndarray):
         assert type(x1) == type(x2)
         only_left = list(range(len(x1) - 1, len(x2) - 1, -1))
