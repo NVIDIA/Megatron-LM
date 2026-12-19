@@ -45,11 +45,9 @@ def test_row_shard_gather_single_and_batched(monkeypatch):
     t0 = torch.ones(2, 4)
     out0 = torch.zeros(4, 4)
     w0 = SimpleNamespace(group=fake_group, get_padded_shard=lambda: t0)
-    res = RowShardPlacement.all_gather([w0], [out0], fwd=True, async_op=True)
-    assert isinstance(res, GTPCollectiveResult)
-    assert res.outputs == [out0]
-    assert res.handle is None
-    assert res.scratch_buffers == []
+    res = RowShardPlacement.all_gather([w0], [out0], fwd=True)
+    assert isinstance(res, list)
+    assert res == [out0]
     assert calls[-1][:4] == ("single", t0, fake_group, False)
 
     usage = []
@@ -62,8 +60,8 @@ def test_row_shard_gather_single_and_batched(monkeypatch):
         group=fake_group, _gtp_native_fp8=True, _gtp_gather_quantizer=q1, quantized="qt1"
     )
     outs = [torch.zeros(4, 4), torch.zeros(4, 4)]
-    res_b = RowShardPlacement.all_gather([qw0, qw1], outs, fwd=False, async_op=False)
-    assert res_b.outputs == outs
+    res_b = RowShardPlacement.all_gather([qw0, qw1], outs, fwd=False)
+    assert res_b == outs
     assert usage == [
         ("q0", {"rowwise": False, "columnwise": True}),
         ("q1", {"rowwise": False, "columnwise": True}),
