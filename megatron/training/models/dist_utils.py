@@ -398,6 +398,15 @@ def _ddp_wrap(
         with construction_context:
             for model_chunk_idx, model_chunk in enumerate(model):
                 chunk_kwargs = dict(dp_init_kwargs)
+                chunk_config = get_model_config(model_chunk)
+                if (
+                    is_mfsdp_v2
+                    and chunk_config.init_model_with_meta_device
+                    and not chunk_config.use_cpu_initialization
+                ):
+                    # MFSDP v2 materializes one unit at a time. Without an explicit
+                    # device it resets meta parameters on CPU, bypassing CUDA RNG streams.
+                    chunk_kwargs["device"] = ddp_stream.device
                 disable_bucketing = (
                     (model_chunk_idx > 0)
                     or overlap_param_gather_with_optimizer_step
@@ -438,7 +447,7 @@ def _ddp_wrap(
                     )
 
                 wrapped_chunk = DP(
-                    config=get_model_config(model_chunk),
+                    config=chunk_config,
                     ddp_config=ddp_config,
                     module=model_chunk,
                     disable_bucketing=disable_bucketing,
