@@ -43,7 +43,7 @@ from .parameter_group import (
 from .phase import Phase
 from .placement import BlockAtomic, RowAtomic, ShardLayout
 from .runtime_policy import PrefetchOrder
-from .schedule_policy import SchedulePolicy
+from .schedule_policy import PartialGradPrefetch, SchedulePolicy
 
 
 class FsdpModule:
@@ -354,9 +354,11 @@ class FsdpModule:
 
         def weight_successors() -> Iterator[tuple[FsdpModule, Phase]]:
             for event in order.successors():
-                phase = _weight_prefetch_phase(event.kind)
-                if phase is not None:
-                    yield cast(FsdpModule, event.module), phase
+                match event.kind:
+                    case ExecutionEvent.Kind.PRE_FORWARD:
+                        yield cast(FsdpModule, event.module), Phase.FORWARD
+                    case ExecutionEvent.Kind.PRE_BACKWARD:
+                        yield cast(FsdpModule, event.module), Phase.BACKWARD
 
         successors = weight_successors()
         if prefetch_size is None:
@@ -389,12 +391,13 @@ class FsdpModule:
         for group in self._parameter_groups:
             if not group.requires_grad:
                 continue
+            if fused_wgrad_only and not group.fuse_wgrad_accumulation:
+                continue
+            # The previous module may have already prepared this buffer during backward prefetch.
             if group.partial_grad is not None:
                 continue
             if not group.requires_inner_reduction:
                 group.partial_grad = group.main_grad
-                continue
-            if fused_wgrad_only and not group.fuse_wgrad_accumulation:
                 continue
             with torch.cuda.stream(inner_reduction_stream):
                 group.allocate_partial_gradients()
@@ -484,16 +487,11 @@ class FsdpModule:
         self.unshard(Phase.BACKWARD, wait=True)
         if not recording:
             self._prefetch_parameter_groups(order, self._schedule_policy.backward_prefetch_size)
-        recorded_replay = not recording and context.prefetch_order is PrefetchOrder.RECORDED
 
-        # The previous module in backward order allocated this module's partial_grads;
+        # The previous module in backward order allocated this module's fused partial_grads;
         # the first module allocates its own. Wait even when the previous module is this one's
         # parent, whose reductions have not run yet.
-        self._allocate_partial_gradients(
-            fused_wgrad_only=not (
-                recorded_replay and self._schedule_policy.prefetch_non_fused_partial_grads
-            )
-        )
+        self._allocate_partial_gradients(fused_wgrad_only=True)
         self._bind_partial_gradients()
         # Fused groups write their RS input during backward, so wait here (PRE_BACKWARD).
         # Ordinary groups only consume theirs when packing, and wait in POST_ACCUMULATE_GRAD
@@ -502,22 +500,18 @@ class FsdpModule:
             context.current_stream().wait_event(self._partial_grad_allocated)
 
         if not recording:
-            # Allocate and prepare the next module's reduce-scatter inputs before queuing
-            # this module's reductions. Both run on the same stream, so allocating later
-            # would make the next backward wait for this reduce-scatter and lose overlap.
+            # Allocate and zero the next module's fused buffer before queuing this module's
+            # reduce-scatter. Both run on the same stream, so allocating later would make
+            # the next backward wait for this reduce-scatter and lose the overlap.
             # https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/distributed/fsdp/src/docs/runtime_schedule.md#fused-weight-gradients
-            # Keep using backward order here: the next module's own pre-backward would
-            # allocate these inputs after this module queues its reductions.
+            # Non-fused buffers are needed only when packing; post_accumulate_grad() allocates
+            # them ahead of the next POST_ACCUMULATE_GRAD.
             for next_event in order.successors():
                 if next_event.kind is ExecutionEvent.Kind.POST_ACCUMULATE_GRAD:
                     continue
                 if next_event.kind is ExecutionEvent.Kind.PRE_BACKWARD:
-                    next_module = cast(FsdpModule, next_event.module)
-                    next_module._allocate_partial_gradients(
-                        fused_wgrad_only=not (
-                            recorded_replay
-                            and next_module._schedule_policy.prefetch_non_fused_partial_grads
-                        )
+                    cast(FsdpModule, next_event.module)._allocate_partial_gradients(
+                        fused_wgrad_only=True
                     )
                 break
             order.advance()
@@ -543,6 +537,7 @@ class FsdpModule:
         elif context.prefetch_order is PrefetchOrder.RECORDED:
             order = context.execution_order
             order.expect(event)
+            self._prefetch_next_partial_gradients(order)
             order.advance()
         context.validate_grad_sync()
         self._reduce_gradient_groups()
@@ -552,6 +547,22 @@ class FsdpModule:
             # Supporting that order is YAGNI for now: Megatron drains each microbatch's
             # delayed wgrads before the next backward for this module.
             self.bind_sharded_parameters()
+
+    def _prefetch_next_partial_gradients(self, order: ExecutionOrder) -> None:
+        """Allocate the next reduction's non-fused inputs before queuing this module's.
+
+        Both run on the inner reduction stream, so allocating after this module's
+        reduce-scatter would make the next module's packing wait for it. Stops at the next
+        forward so a buffer never lives through another microbatch's forward.
+        """
+        for next_event in order.successors():
+            if next_event.kind is ExecutionEvent.Kind.PRE_FORWARD:
+                return
+            if next_event.kind is ExecutionEvent.Kind.POST_ACCUMULATE_GRAD:
+                next_module = cast(FsdpModule, next_event.module)
+                if next_module._schedule_policy.prefetch_partial_grads is PartialGradPrefetch.ALL:
+                    next_module._allocate_partial_gradients(fused_wgrad_only=False)
+                return
 
     def _reduce_gradient_groups(self) -> None:
         """Pack gradients and launch their reductions.
@@ -649,19 +660,6 @@ class FsdpModule:
             yield
         finally:
             torch.cuda.nvtx.range_pop()
-
-
-def _weight_prefetch_phase(kind: ExecutionEvent.Kind) -> Phase | None:
-    """Return the weight phase for a hook, or None if it does not gather weights."""
-    match kind:
-        case ExecutionEvent.Kind.PRE_FORWARD:
-            return Phase.FORWARD
-        case ExecutionEvent.Kind.PRE_BACKWARD:
-            return Phase.BACKWARD
-        case ExecutionEvent.Kind.POST_ACCUMULATE_GRAD:
-            return None
-        case _:
-            raise ValueError(f"Unexpected execution event kind: {kind!r}.")
 
 
 def _collect_owned_parameters(root_module: nn.Module) -> dict[str, nn.Parameter]:

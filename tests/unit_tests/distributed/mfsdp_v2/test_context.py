@@ -19,6 +19,7 @@ from torch.distributed.tensor import Partial, Replicate, Shard
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
     GradientFinalizationMode,
+    PartialGradPrefetch,
     Placements,
     PrefetchOrder,
     RuntimePolicy,
@@ -156,9 +157,9 @@ def test_recorded_execution_order(distributed_setup):
         assert parameter.grad.placements == (Replicate(), Shard(0))
 
 
-@pytest.mark.parametrize("enabled", [False, True], ids=["default-off", "opt-in"])
-def test_prefetch_non_fused_partial_grads_policy(distributed_setup, enabled):
-    """Recorded lookahead prefetches non-fused inputs only when the policy opts in."""
+@pytest.mark.parametrize("prefetch", list(PartialGradPrefetch), ids=lambda p: p.name)
+def test_prefetch_partial_grads_policy(distributed_setup, prefetch):
+    """Recorded replay allocates non-fused inputs ahead only with PartialGradPrefetch.ALL."""
     if distributed_setup.world_size < 2:
         pytest.skip("Requires an inner reduce-scatter.")
     device = distributed_setup.device
@@ -174,24 +175,23 @@ def test_prefetch_non_fused_partial_grads_policy(distributed_setup, enabled):
                 layer,
                 mesh=mesh,
                 placements=_default_placements(),
-                schedule_policy=SchedulePolicy(prefetch_non_fused_partial_grads=enabled),
+                schedule_policy=SchedulePolicy(prefetch_partial_grads=prefetch),
             )
 
     inputs = torch.ones(2, 16, device=device)
     model(inputs).sum().backward()
 
     prefetched = []
-    # Runs after FSDP's pre-backward hook, which performs the lookahead.
-    model[1].register_full_backward_pre_hook(
-        lambda _module, _grad: prefetched.append(
-            model[0].parameter_groups[0].partial_grad is not None
-        )
+    # Registered after FSDP's hook, so it runs once model[1] has queued its reduction, which is
+    # when the lookahead allocates model[0]'s input. model[0] hasn't packed its gradients yet.
+    model[1].parameter_groups[0].fsdp_parameters[0].unsharded.register_post_accumulate_grad_hook(
+        lambda _parameter: prefetched.append(model[0].parameter_groups[0].partial_grad is not None)
     )
     model.zero_grad(set_to_none=True)
     model(inputs).sum().backward()
     context.finish_grad_sync()
 
-    assert prefetched == [enabled]
+    assert prefetched == [prefetch is PartialGradPrefetch.ALL]
 
 
 @pytest.mark.parametrize("prefetch_order", [PrefetchOrder.REGISTRATION, PrefetchOrder.RECORDED])

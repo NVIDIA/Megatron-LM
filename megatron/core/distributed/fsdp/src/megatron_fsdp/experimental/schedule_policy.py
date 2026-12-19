@@ -14,7 +14,15 @@
 
 """Scheduling configuration for the minimal Megatron-FSDP path."""
 
+import enum
 from dataclasses import dataclass
+
+
+class PartialGradPrefetch(enum.Enum):
+    """Which reduce-scatter inputs are allocated ahead of the reduction that needs them."""
+
+    FUSED_ONLY = enum.auto()
+    ALL = enum.auto()
 
 
 @dataclass(frozen=True)
@@ -35,18 +43,19 @@ class SchedulePolicy:
             re-entering this module's forward hooks, e.g. a checkpointed submodule.
             Otherwise, backward unshards gather only columnwise planes, and the
             recomputation fails in Transformer Engine.
-        prefetch_non_fused_partial_grads: Whether recorded-order backward lookahead
-            also allocates reduce-scatter inputs for non-fused gradient groups. The
-            default allocates only fused weight-gradient inputs before backward,
-            matching the behavior without prefetch. Enable to prefetch ordinary
-            groups (for example, dense layers and embeddings) one module ahead.
+        prefetch_partial_grads: Which of this module's reduce-scatter inputs are allocated
+            ahead. Fused weight-gradient inputs are always allocated before backward, one
+            module ahead. With ALL, in recorded-order replay, the previous reduction also
+            allocates the non-fused inputs before queuing its own, so packing doesn't wait
+            for that reduce-scatter; this costs their memory from the previous reduction
+            until this module's. With FUSED_ONLY, non-fused inputs are allocated when packing.
     """
 
     forward_prefetch_size: int | None = None
     backward_prefetch_size: int | None = None
     register_hooks: bool = True
     unshard_all_planes_in_backward: bool = False
-    prefetch_non_fused_partial_grads: bool = False
+    prefetch_partial_grads: PartialGradPrefetch = PartialGradPrefetch.FUSED_ONLY
 
     def __post_init__(self) -> None:
         """Validate non-negative prefetch budgets."""
