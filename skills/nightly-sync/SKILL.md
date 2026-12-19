@@ -222,13 +222,21 @@ that are missing from the merged tree. For each:
 
 ### Formatting
 
-Run on ALL changed Python files (relative to `origin/dev`), in this order:
+Run the same formatter CI's `linting` job runs, after every merge, conflict
+resolution or repair and before every push:
 
-1. `black` (version 24, `--config pyproject.toml`)
-2. `isort`
-3. Order matters: black first, then isort — reverse order can undo isort's work
-4. `pylint` on changed `megatron/core/` files — fix missing-docstring and
-   line-too-long violations before pushing
+```bash
+uv sync --only-group linting
+export PATH=".venv/bin:$PATH" BASE_REF=dev
+bash tools/autoformat.sh                  # fixes black and isort
+CHECK_ONLY=true bash tools/autoformat.sh  # must exit 0 before pushing
+```
+
+- `tools/autoformat.sh` runs black, isort, pylint and ruff on every Python file
+  changed against `origin/dev` under `megatron/core/` and `tests/`, in that order.
+- The `linting` group pins the black version that `pyproject.toml` requires.
+  Never use another black version.
+- Fix pylint's missing-docstring and line-too-long violations by hand.
 
 ### Pre-push advisory checks
 
