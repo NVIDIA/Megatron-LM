@@ -35,6 +35,7 @@ from megatron.core.inference.quantization.utils import (
 )
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.transformer.moe.batch_invariant import unpermute_with_bf16_rank_partials
+from megatron.core.transformer.moe.moe_utils import compute_routing_scores_for_aux_loss
 from megatron.core.transformer.utils import precision_aware_checkpoint
 from megatron.core.typed_torch import apply_module
 
@@ -50,6 +51,7 @@ def training_matches_inference_forward(
     intermediate_tensors=None,
     padding_mask: Optional[torch.Tensor] = None,
     input_ids: Optional[torch.Tensor] = None,
+    return_seq_aux_stats: bool = False,
 ):
     """Forward values from the value pass, gradients from the layer's training forward.
 
@@ -67,7 +69,21 @@ def training_matches_inference_forward(
         # The checkpoint's first call runs without grad, its recompute with grad.
         if torch.is_grad_enabled():
             return training_forward(hidden_states, None, padding_mask)
-        return _value_pass(layer, hidden_states, padding_mask, input_ids)
+        value = _value_pass(layer, hidden_states, padding_mask, input_ids)
+        if return_seq_aux_stats:
+            # Generation routes omit the unbiased training scores. Return matching summaries
+            # from both checkpoint passes without rerunning the experts or updating the router.
+            router = layer.router
+            logits = router.gating(hidden_states).reshape(-1, router.num_experts)
+            route_map, scores = compute_routing_scores_for_aux_loss(
+                logits,
+                router.topk,
+                router.score_function,
+                fused=router.config.moe_router_aux_loss_fusion,
+                padding_mask=padding_mask.T.reshape(-1) if padding_mask is not None else None,
+            )
+            return *value, *router._seq_aux_chunk_stats(scores, route_map, hidden_states.shape[0])
+        return value
 
     if torch.is_grad_enabled():
         return precision_aware_checkpoint(
