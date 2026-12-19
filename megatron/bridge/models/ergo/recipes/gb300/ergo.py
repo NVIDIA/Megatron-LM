@@ -15,8 +15,8 @@ from megatron.training.datasets.sft_dataset import SFTDatasetConfig
 _CONTEXT_LENGTH = 131072
 
 
-def ergo_128k_pretrain_config() -> PretrainConfigContainer:
-    """Pretrain on 128K GPT samples. An unset dataset blend selects mock data."""
+def _ergo_128k_config() -> PretrainConfigContainer:
+    """Shared model and training settings for 128K THD batches."""
     from transformers import ErgoConfig
 
     cfg = _pretrain_common()
@@ -31,14 +31,13 @@ def ergo_128k_pretrain_config() -> PretrainConfigContainer:
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 1
     transformer.pipeline_model_parallel_size = 1
-    transformer.context_parallel_size = 16
-    transformer.expert_model_parallel_size = 16
+    transformer.context_parallel_size = 8
+    transformer.expert_model_parallel_size = 32
     transformer.expert_tensor_parallel_size = 1
     transformer.sequence_parallel = False
     transformer.max_seq_length_per_sample = _CONTEXT_LENGTH
-    # CP16 exceeds Ergo's eight KV heads for all-to-all. Ring CP cannot handle
-    # the sliding-window layers, so use all-gather throughout the stack.
-    transformer.cp_comm_type = "all_gather"
+    # Ulysses distributes Ergo's eight KV heads one per CP rank.
+    transformer.cp_comm_type = "a2a"
     # NCCL EP packs aligned expert rows for the grouped GEMMs and fused output RMSNorm.
     transformer.moe_token_dispatcher_type = "flex"
     transformer.moe_flex_dispatcher_backend = "ncclep"
@@ -56,14 +55,14 @@ def ergo_128k_pretrain_config() -> PretrainConfigContainer:
     transformer.gradient_accumulation_fusion = False
     transformer.cross_entropy_loss_fusion = True
     transformer.cross_entropy_fusion_impl = "te"
-    # Each Ergo block is an attention layer followed by a dense or MoE layer.
+    # Recompute two Ergo blocks (attention and dense or MoE in each) per segment.
     transformer.recompute_granularity = "full"
     transformer.recompute_method = "uniform"
-    transformer.recompute_num_layers = 2
+    transformer.recompute_num_layers = 4
 
     cfg.train.train_iters = 25
     cfg.train.micro_batch_size = 1
-    cfg.train.global_batch_size = 8
+    cfg.train.global_batch_size = 16
     cfg.train.manual_gc = False
     cfg.train.manual_gc_interval = 0
     cfg.validation.eval_iters = 0
@@ -105,9 +104,26 @@ def ergo_128k_pretrain_config() -> PretrainConfigContainer:
     return cfg
 
 
+def ergo_128k_pretrain_config() -> PretrainConfigContainer:
+    """Pretrain on 128K GPT samples with THD boundaries between documents."""
+    cfg = _ergo_128k_config()
+    cfg.data.dataset.inter_document_masking = True
+    # CP pads each document to a multiple of 2 * CP. Give NCCL EP a common
+    # dispatch bound across ranks, with room for padding short documents.
+    transformer = cfg.model.transformer
+    transformer.sequence_packing_scheduler = "dp_balanced"
+    transformer.variable_seq_lengths = True
+    transformer.max_seqlen_per_dp_cp_rank = (
+        _CONTEXT_LENGTH // transformer.context_parallel_size + 256
+    )
+    transformer.pad_packed_seq_alignment = 2
+    return cfg
+
+
 def ergo_128k_sft_config() -> PretrainConfigContainer:
     """Fine-tune on packed 128K conversations, with mock SFT data by default."""
-    cfg = ergo_128k_pretrain_config()
+    cfg = _ergo_128k_config()
+    # SFTDataset supplies THD boundaries for the conversations in each pack.
     cfg.data.dataset = SFTDatasetConfig(**asdict(cfg.data.dataset))
     # Use the model's own chat template when switching to the real SFT tokenizer.
     cfg.tokenizer.sft_tokenizer_prompt_format = "default"
