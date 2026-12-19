@@ -388,6 +388,10 @@ def test_rotary_cache_capacity_is_shared_across_instances(embedding_type):
         Utils.destroy_model_parallel()
 
 
+def test_yarn_rotary_cache_capacity_covers_deep_models():
+    assert YarnRotaryEmbedding.cache_parameters() == {"maxsize": 64, "typed": False}
+
+
 @pytest.mark.parametrize("embedding_type", [RotaryEmbedding, YarnRotaryEmbedding])
 def test_class_cache_clear_scope_and_module_lifetime(embedding_type):
     Utils.initialize_model_parallel(1, 1)
