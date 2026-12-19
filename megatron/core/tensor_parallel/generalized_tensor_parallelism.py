@@ -2653,12 +2653,11 @@ class GTPShardedParam(torch.nn.Parameter):
             placement = get_gtp_placement(self)
             nvtx_range_push(f"{nvtx_label}.{placement.name}_rs")
             collective = placement.reduce_scatter(
-                self._weights,
-                wgrads,
-                out_buffers,
-                async_op=async_op and fp32_accumulation,
-                fp32_accumulation=fp32_accumulation,
+                self._weights, wgrads, out_buffers, fp32_accumulation=fp32_accumulation
             )
+            if not async_op and collective.handle is not None:
+                collective.handle.wait()
+                collective.handle = None
             nvtx_range_pop(f"{nvtx_label}.{placement.name}_rs")
             if collective.scratch_buffers:
                 self._rs_a2a_bufs = (self._rs_a2a_bufs or []) + collective.scratch_buffers

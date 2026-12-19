@@ -87,15 +87,11 @@ def test_row_shard_reduce_scatter_single_and_batched(monkeypatch):
 
     w0 = SimpleNamespace(group=fake_group)
     g0, o0 = torch.ones(4, 4), torch.zeros(2, 4)
-    res = RowShardPlacement.reduce_scatter(
-        [w0], [g0], [o0], async_op=False, fp32_accumulation=False
-    )
+    res = RowShardPlacement.reduce_scatter([w0], [g0], [o0], fp32_accumulation=False)
     assert res == GTPCollectiveResult([o0])
     assert len(calls) == 1
 
     g1, o1 = torch.ones(4, 4), torch.zeros(2, 4)
-    res_b = RowShardPlacement.reduce_scatter(
-        [w0, w0], [g0, g1], [o0, o1], async_op=False, fp32_accumulation=False
-    )
+    res_b = RowShardPlacement.reduce_scatter([w0, w0], [g0, g1], [o0, o1], fp32_accumulation=False)
     assert res_b == GTPCollectiveResult([o0, o1])
     assert len(calls) == 3

@@ -63,15 +63,13 @@ class RowShardPlacement:
         return GTPCollectiveResult(gathered)
 
     @staticmethod
-    def reduce_scatter(
-        weights, grads, outputs, *, async_op, fp32_accumulation
-    ) -> GTPCollectiveResult:
-        """Reduce each matrix's full gradient into its local row shard."""
+    def reduce_scatter(weights, grads, outputs, *, fp32_accumulation) -> GTPCollectiveResult:
+        """Enqueue gradient reductions and return any deferred completion to the scheduler."""
         from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
 
         group = weights[0].group
         if fp32_accumulation:
-            return _reduce_row_shards_fp32(grads, outputs, group, async_op=async_op)
+            return _reduce_row_shards_fp32(grads, outputs, group)
         if len(grads) == 1:
             output, _ = gtp.reduce_scatter_along_first_dim(
                 grads[0], group, async_op=False, output=outputs[0]
@@ -86,14 +84,14 @@ class RowShardPlacement:
         return GTPCollectiveResult(reduced)
 
 
-def _reduce_row_shards_fp32(grads, outputs, group, *, async_op):
+def _reduce_row_shards_fp32(grads, outputs, group):
     """Keep the grouped all-to-all and deferred FP32 sums under one completion handle."""
     from megatron.core.distributed.reduce_scatter_with_fp32_accumulation import (
         reduce_scatter_with_fp32_accumulation,
     )
     from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
 
-    reduced, sums, scratch_buffers = [], [], []
+    reduced, sum_handles, scratch_buffers = [], [], []
 
     def issue(grad, output):
         grad = grad.contiguous()
@@ -112,7 +110,7 @@ def _reduce_row_shards_fp32(grads, outputs, group, *, async_op):
             all_to_all_output_tensor=buffer,
         )
         reduced.append(output)
-        sums.append(handle)
+        sum_handles.append(handle)
         scratch_buffers.append(buffer)
 
     if len(grads) > 1:
@@ -122,15 +120,12 @@ def _reduce_row_shards_fp32(grads, outputs, group, *, async_op):
             for grad, output in zip(grads, outputs):
                 issue(grad, output)
         # Only the coalescing manager owns real collective completion. Sums run afterward.
-        for handle in sums:
+        for handle in sum_handles:
             handle.all_to_all_handle = None
-        handle = gtp._GTPCompositeWorkHandle([manager, *sums])
+        handle = gtp._GTPCompositeWorkHandle([manager, *sum_handles])
     else:
         issue(grads[0], outputs[0])
-        handle = sums[0]
-    if not async_op:
-        handle.wait()
-        handle = None
+        handle = sum_handles[0]
     return GTPCollectiveResult(reduced, handle, scratch_buffers)
 
 
