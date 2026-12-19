@@ -373,7 +373,7 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
             isinstance(self.self_attention, IdentityOp)
             and isinstance(self.cross_attention, IdentityOp)
         ):
-            from megatron.core.ssm.gated_delta_net.common import _GDNBase
+            from megatron.core.ops.ssm.gated_delta.common import _GDNBase
 
             # GDN reads packed sequence offsets on the host, which capture forbids, so it
             # stays eager for scheduler-packed THD batches.

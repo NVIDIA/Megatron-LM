@@ -10,8 +10,8 @@ from megatron.core.models.hybrid.layers import utils as layer_utils
 from megatron.core.models.hybrid.layers.hybrid_hyper_connection_cuda_graphs import (
     TECudaGraphHyperConnectionHybridLayerMixin,
 )
+from megatron.core.ops.ssm.context_parallel.chunkwise import PackedSequenceCPMetadata
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.ssm.context_parallel.chunkwise import PackedSequenceCPMetadata
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.hyper_connection import HyperConnectionModule
 from megatron.core.transformer.identity_op import IdentityOp

@@ -1080,7 +1080,7 @@ class TestQwen35BuilderConfig:
     )
     def test_builder_default_layer_spec_builds_gated_delta_net_block(self, bridge_class, config):
         from megatron.core.extensions.transformer_engine_spec_provider import TESpecProvider
-        from megatron.core.ssm.gated_delta_net import GatedDeltaNet
+        from megatron.core.ops.ssm.gated_delta.gdn import GatedDeltaNet
 
         model_config = bridge_class().hf_config_to_model_config(config)
         spec = model_config.hybrid_stack_spec()

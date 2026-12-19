@@ -786,7 +786,7 @@ class ParallelLinearAdapter(nn.Module):
                         f"{key} has {sharded_tensor.local_shape[0]} rows on this rank, but the "
                         f"in_proj output sections {sections} add up to {sum(sections)}"
                     )
-                from megatron.core.ssm.utils import _split_tensor_factory
+                from megatron.core.ops.ssm.common.sharding import _split_tensor_factory
 
                 linear_out_sd[key] = _split_tensor_factory(
                     sharded_tensor, list(sections), list(names), 0

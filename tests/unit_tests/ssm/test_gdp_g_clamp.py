@@ -10,7 +10,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from megatron.core.ssm import gated_delta_product as gdp
+from megatron.core.ops.ssm.gdp import mixer as gdp
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.arguments import _add_network_size_args
 from megatron.training.checkpointing import CheckpointType, load_args_from_checkpoint

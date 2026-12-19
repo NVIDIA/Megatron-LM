@@ -13,8 +13,8 @@ import megatron.core.models.hybrid.fine_grained_callables as hybrid_callables
 import megatron.core.pipeline_parallel.utils as schedule_utils
 from megatron.core.enums import Fp8Recipe
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
+from megatron.core.ops.ssm.mamba2.mixer import MambaMixer
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.ssm.mamba_mixer import MambaMixer
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
