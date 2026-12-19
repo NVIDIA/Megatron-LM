@@ -250,6 +250,8 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
 
     # Class default for subclasses whose __init__ does not call this one.
     export_if_missing_from_source: bool = False
+    # Set by mappings whose native adapter cannot be represented as a single HF adapter.
+    adapter_export_error: str | None = None
 
     def __init__(
         self,
@@ -1034,6 +1036,13 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
         # Use regex to replace any trailing number with 0
         return re.sub(r"\d+$", "0", param_name)
 
+    def broadcast_layer_config(self, module: nn.Module | None, cache_key: str) -> TransformerConfig:
+        """Share the owning layer's geometry with the other pipeline stages."""
+        config = self._get_config(module) if module is not None else None
+        if config is not None and self.pp_size > 1:
+            config = remove_non_pickleables(config, max_depth=3)
+        return self.broadcast_obj_from_pp_rank(config, cache_key)
+
     def _get_config(self, module: nn.Module) -> Any:
         """Extract configuration from module hierarchy."""
         current = module
@@ -1111,8 +1120,12 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
             Dict[str, torch.Tensor]: Mapping from HF parameter names (one per EP rank)
             to the corresponding expert tensors gathered from each EP rank.
         """
-        # Fast path for EP=1: no gathering needed, just return with the given name.
-        if self.ep_size == 1:
+        # Grouped LoRA factors have no expert index. The PEFT exporter gathers them
+        # across EP and selects the owning rank for each global expert.
+        grouped_adapter = (
+            ".experts.linear_fc" in self.megatron_param and ".adapter." in self.megatron_param
+        )
+        if self.ep_size == 1 or grouped_adapter:
             return {str(hf_param_name): megatron_weights}
 
         if megatron_module is None:
@@ -2314,13 +2327,7 @@ class QKVMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
         # rank (also the ones that will early-return) participates in the
         # collective communication.
         # ------------------------------------------------------------------
-        if megatron_module is None:
-            config = self.broadcast_obj_from_pp_rank(None, "qkv_config")
-        else:
-            config = self._get_config(megatron_module)
-            # create shallow copy and remove non-picklable objects with max depth=3
-            config = remove_non_pickleables(config, max_depth=3)
-            config = self.broadcast_obj_from_pp_rank(config, "qkv_config")
+        config = self.broadcast_layer_config(megatron_module, "qkv_config")
 
         # Delegate TP/PP gathering.
         packed_dict = self._tp_mapping.megatron_to_hf(megatron_weights, megatron_module)
@@ -2340,10 +2347,25 @@ class QKVMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
             q, k, v = _split_qkv_weights_scale_by_row(config, packed_qkv, scale_row_block_size)
             q, k, v = q.squeeze(-1), k.squeeze(-1), v.squeeze(-1)
         else:
-            # Split weights
-            q, k, v = split_qkv_weights(config, packed_qkv)
+            return self.split_output_rows(packed_qkv, config, tp_size=self.tp_size)
 
         return {self.hf_param["q"]: q, self.hf_param["k"]: k, self.hf_param["v"]: v}
+
+    def split_output_rows(
+        self, rows: torch.Tensor, config: TransformerConfig, *, tp_size: int
+    ) -> dict[str, torch.Tensor]:
+        """Split gathered output rows using the owning layer's geometry for any feature width."""
+        q, k, v = split_qkv_weights(config, rows, feature_dim=rows.shape[-1])
+        return {self.hf_param["q"]: q, self.hf_param["k"]: k, self.hf_param["v"]: v}
+
+    def gated_query_lora_rows(
+        self, rows: torch.Tensor, *, num_heads: int
+    ) -> dict[str, torch.Tensor]:
+        """HF packs Q and gate rows per head. Canonical query LoRA updates only Q."""
+        query = rows.reshape(num_heads, -1, rows.shape[-1])
+        return {
+            self.hf_param["q"]: torch.cat((query, torch.zeros_like(query)), dim=1).flatten(0, 1)
+        }
 
     def megatron_to_hf_quant(
         self,
@@ -2357,14 +2379,7 @@ class QKVMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
         if not quantization_checker(str(self.megatron_param)):
             return self.megatron_to_hf(megatron_weights, megatron_module)
 
-        if megatron_module is None:
-            config = self.broadcast_obj_from_pp_rank(None, "qkv_config")
-        else:
-            config = self._get_config(megatron_module)
-            import copy
-
-            config = remove_non_pickleables(copy.copy(config), max_depth=3)
-            config = self.broadcast_obj_from_pp_rank(config, "qkv_config")
+        config = self.broadcast_layer_config(megatron_module, "qkv_config")
 
         head_num = config.num_attention_heads
         head_size = config.kv_channels or (config.hidden_size // head_num)
@@ -2402,24 +2417,10 @@ class QKVMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
             raise ValueError(
                 "Biases are usually not quantized. Biases are not supported for quantization."
             )
-        else:
-            # Split weights
-            q_q, k_q, v_q = split_qkv_weights(config, packed_qkv)
-            q_scale, k_scale, v_scale = split_qkv_weights_scale(
-                config, packed_scale, quant_block_size
-            )
-
-        quant_result = {}
-
-        def add_to_result(result, q_tensor, scale_tensor, hf_name):
-            result[hf_name] = q_tensor
-            scale_name = hf_name + "_scale_inv"
-            result[scale_name] = scale_tensor
-
-        add_to_result(quant_result, q_q, q_scale, self.hf_param["q"])
-        add_to_result(quant_result, k_q, k_scale, self.hf_param["k"])
-        add_to_result(quant_result, v_q, v_scale, self.hf_param["v"])
-
+        quant_result = self.split_output_rows(packed_qkv, config, tp_size=self.tp_size)
+        scales = split_qkv_weights_scale(config, packed_scale, quant_block_size)
+        for projection, scale in zip(("q", "k", "v"), scales, strict=True):
+            quant_result[self.hf_param[projection] + "_scale_inv"] = scale
         return quant_result
 
     def resolve(self, captures: Tuple[str, ...]) -> "MegatronParamMapping":
@@ -2475,29 +2476,26 @@ class QKVGMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
         if megatron_weights is not None:
             megatron_weights = self.maybe_dequantize(megatron_weights)
 
-        if megatron_module is None:
-            config = self.broadcast_obj_from_pp_rank(None, "qkvg_config")
-        else:
-            config = self._get_config(megatron_module)
-            config = remove_non_pickleables(config, max_depth=3)
-            config = self.broadcast_obj_from_pp_rank(config, "qkvg_config")
+        config = self.broadcast_layer_config(megatron_module, "qkvg_config")
 
         packed_dict = self._tp_mapping.megatron_to_hf(megatron_weights, megatron_module)
         if not packed_dict:
             return {}
 
-        packed_qkvg = next(iter(packed_dict.values()))
-        if packed_qkvg.ndim == 1:
+        return self.split_output_rows(
+            next(iter(packed_dict.values())), config, tp_size=self.tp_size
+        )
+
+    def split_output_rows(
+        self, rows: torch.Tensor, config: TransformerConfig, *, tp_size: int
+    ) -> dict[str, torch.Tensor]:
+        """Map gathered output rows to the four named HF projections."""
+        if rows.ndim == 1:
             raise NotImplementedError(
                 "QKVGMapping does not support bias tensors; add_qkv_bias must be False."
             )
-        q, k, v, g = split_qkvg_weights(config, packed_qkvg)
-        return {
-            self.hf_param["q"]: q,
-            self.hf_param["k"]: k,
-            self.hf_param["v"]: v,
-            self.hf_param["g"]: g,
-        }
+        projections = split_qkvg_weights(config, rows, feature_dim=rows.shape[-1])
+        return dict(zip(self.hf_param.values(), projections, strict=True))
 
     def resolve(self, captures: Tuple[str, ...]) -> "MegatronParamMapping":
         resolved_megatron_param, resolved_hf_param = self._resolve_names(captures)
@@ -2991,9 +2989,17 @@ class GDNLinearMappingSeparate(MegatronParamMapping[Dict[str, torch.Tensor]]):
         if not packed_dict:
             return {}
 
-        packed_in_proj = next(iter(packed_dict.values()))
-        qkvz, ba = split_gdn_linear_weights(config, packed_in_proj, tp_size=self.tp_size)
-        qkv, z, b, a = _split_gdn_grouped_to_separate(config, qkvz, ba)
+        return self.split_output_rows(
+            next(iter(packed_dict.values())), config, tp_size=self.tp_size
+        )
+
+    def split_output_rows(
+        self, rows: torch.Tensor, config: TransformerConfig, *, tp_size: int
+    ) -> dict[str, torch.Tensor]:
+        """Split gathered base or adapter output rows into their four HF projections."""
+        feature_dim = rows.shape[-1]
+        qkvz, ba = split_gdn_linear_weights(config, rows, tp_size=tp_size, feature_dim=feature_dim)
+        qkv, z, b, a = _split_gdn_grouped_to_separate(config, qkvz, ba, feature_dim=feature_dim)
 
         return {
             self.hf_param["qkv"]: qkv,
@@ -3138,8 +3144,8 @@ class ConcatenatedQKVMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
             # Split biases
             q, k, v = split_qkv_biases(config, packed_qkv)
         else:
-            # Split weights
-            q, k, v = split_qkv_weights(config, packed_qkv)
+            # LoRA B uses the adapter rank as its trailing dimension.
+            q, k, v = split_qkv_weights(config, packed_qkv, feature_dim=packed_qkv.shape[-1])
 
         return {str(self.hf_param): torch.cat((q, k, v), dim=0)}
 

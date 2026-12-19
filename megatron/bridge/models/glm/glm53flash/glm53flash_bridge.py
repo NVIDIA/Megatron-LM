@@ -275,34 +275,32 @@ class _ColumnParallelConcatMapping(MegatronParamMapping[dict]):
         )
         weights = self.maybe_dequantize(megatron_weights)
 
-        if self.tp_size == 1:
-            if sizes is None:
-                sizes = self._equal_sections(weights.shape[0])
-            parts = weights.split(sizes, dim=0)
-            return dict(zip(self._hf_order, parts, strict=True))
-
-        # Each TP rank holds [q_r | k_r | v_r]. A Megatron-FSDP tensor is already
-        # materialized as those rank pieces concatenated in rank order; plain shards
-        # need a TP gather. Either way, regroup the rank pieces section by section.
-        if materialized:
-            shards = list(weights.chunk(self.tp_size, dim=0))
+        if self.tp_size == 1 or materialized:
+            shards = weights.chunk(self.tp_size)
         else:
             shards = self._tp_mapping.gather_from_tp_ranks(weights)
+        return self._split_shards(shards, sizes)
+
+    def split_output_rows(self, rows, config, *, tp_size):
+        """A gathered adapter has the same per-rank [Q, K, V] sections as the base."""
+        return self._split_shards(rows.chunk(tp_size), self._section_sizes(config))
+
+    def _split_shards(self, shards, sizes):
         if sizes is None:
             local_sizes = self._equal_sections(shards[0].shape[0])
         else:
-            if any(size % self.tp_size for size in sizes):
+            if any(size % len(shards) for size in sizes):
                 raise ValueError(
                     "Each KDA Q/K/V section must be divisible by tensor parallel size."
                 )
-            local_sizes = [size // self.tp_size for size in sizes]
-        parts = [
-            torch.cat(section_shards, dim=0)
-            for section_shards in zip(
-                *(shard.split(local_sizes, dim=0) for shard in shards), strict=True
-            )
-        ]
-        return dict(zip(self._hf_order, parts, strict=True))
+            local_sizes = [size // len(shards) for size in sizes]
+        pieces = [shard.split(local_sizes, dim=0) for shard in shards]
+        sections = (
+            pieces[0]
+            if len(pieces) == 1
+            else [torch.cat(parts) for parts in zip(*pieces, strict=True)]
+        )
+        return dict(zip(self._hf_order, sections, strict=True))
 
     def _equal_sections(self, rows: int) -> list[int]:
         if rows % len(self._hf_order):
@@ -324,6 +322,10 @@ class _EhProjSplitMapping(MegatronParamMapping[torch.Tensor]):
     Export: gather both halves, concat along dim 1.
     """
 
+    adapter_export_error = (
+        "GLM MTP e_proj and h_proj form the two input halves of one HF eh_proj. "
+        "Exporting LoRA on either half is unsupported."
+    )
     _export_cache: dict = {}
 
     def __init__(self, megatron_param: str, hf_param: str, index: int):

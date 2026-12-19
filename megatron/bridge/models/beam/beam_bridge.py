@@ -269,6 +269,7 @@ class BeamBridge(MegatronModelBridge):
     # Imports dequantize those weights and exports write plain ones, so saving skips the scales.
     DEQUANTIZED_SOURCE_KEY_SUFFIXES = (f".weight{FP8_WEIGHT_SCALE_SUFFIX}",)
 
+
     @staticmethod
     def get_hf_import_param_names(
         hf_param: str | dict[str, str], available_hf_param_names: set[str] | None = None

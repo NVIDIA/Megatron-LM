@@ -590,13 +590,20 @@ class Gemma4Bridge(MegatronModelBridge):
             return True
 
         layer_types = getattr(text_config, "layer_types", None)
-        return (
-            weight == "v_proj"
-            and getattr(text_config, "attention_k_eq_v", False)
-            and isinstance(layer_types, (list, tuple))
-            and layer_index < len(layer_types)
-            and layer_types[layer_index] == "full_attention"
-        )
+        if weight != "v_proj" or not getattr(text_config, "attention_k_eq_v", False):
+            return False
+        if layer_types is None:
+            # Gemma4TextConfig defaults to global attention every sixth layer and on the last.
+            return (layer_index + 1) % 6 == 0 or layer_index + 1 == num_hidden_layers
+        return layer_index < len(layer_types) and layer_types[layer_index] == "full_attention"
+
+    def _hf_weight_exists(self, name, hf_state_dict):
+        if hf_state_dict:
+            return name in hf_state_dict
+        return not self._is_synthesized_kv_weight(name)
+
+    def _is_active_adapter_target(self, hf_name):
+        return not self._is_synthesized_kv_weight(hf_name)
 
     def maybe_modify_converted_hf_weight(
         self,
@@ -604,24 +611,13 @@ class Gemma4Bridge(MegatronModelBridge):
         converted_weights_dict: dict[str, torch.Tensor],
         hf_state_dict: Mapping[str, torch.Tensor] | None,
     ) -> dict[str, torch.Tensor]:
-        """Drop the K/V weights that exist only in the Megatron model on export."""
-        if hf_state_dict:
-            return {
-                hf_name: tensor
-                for hf_name, tensor in converted_weights_dict.items()
-                if hf_name in hf_state_dict
-            }
-
-        synthesized_names = {
-            hf_name for hf_name in converted_weights_dict if self._is_synthesized_kv_weight(hf_name)
-        }
-        if not synthesized_names:
+        """Keep exactly the K/V weights present in the source, including dormant weights."""
+        kept = [
+            name for name in converted_weights_dict if self._hf_weight_exists(name, hf_state_dict)
+        ]
+        if len(kept) == len(converted_weights_dict):
             return converted_weights_dict
-        return {
-            hf_name: tensor
-            for hf_name, tensor in converted_weights_dict.items()
-            if hf_name not in synthesized_names
-        }
+        return {name: converted_weights_dict[name] for name in kept}
 
     def maybe_modify_loaded_hf_weight(
         self, hf_param: str | dict[str, str], hf_state_dict: Mapping[str, torch.Tensor]
