@@ -72,6 +72,83 @@ class TestStochasticRounding:
         rounding.round(dst, x, "nearest")
         assert torch.equal(dst, x.bfloat16())
 
+    def test_triton_matches_torch_bit_exact(self, monkeypatch):
+        if not rounding.HAVE_TRITON:
+            pytest.skip("Triton is not installed")
+        tiny = torch.finfo(torch.float32).tiny
+        fmax = torch.finfo(torch.float32).max
+        edge = torch.cat(
+            [
+                torch.tensor(
+                    [
+                        float("nan"),
+                        -float("nan"),
+                        float("inf"),
+                        -float("inf"),
+                        0.0,
+                        -0.0,
+                        1.0,
+                        -2.5,
+                        tiny,
+                        -tiny,
+                        1e-45,
+                        -1e-45,
+                        fmax,
+                        -fmax,
+                        0.025 + 1e-6,
+                        -0.0371,
+                    ],
+                    dtype=torch.float32,
+                    device="cuda",
+                ),
+                torch.tensor(
+                    [0x7FC00001, 0x7F800001, 0xFFC01234, 0x7FFFFFFF],
+                    dtype=torch.uint32,
+                    device="cuda",
+                ).view(torch.float32),
+            ]
+        )
+        for seed in (0, 1, -1, (1 << 31) - 1, (1 << 32) - 1, (1 << 63) - 1):
+            tri = torch.empty_like(edge, dtype=torch.bfloat16)
+            ref = torch.empty_like(edge, dtype=torch.bfloat16)
+            rounding.round(tri, edge, "stochastic", seed=seed)
+            rounding._stochastic_round_to_bf16_torch_(ref, edge.clone(), 0, seed)
+            assert torch.equal(tri.view(torch.uint16), ref.view(torch.uint16))
+
+        # Block/chunk boundaries, large offset, and non-contiguous 1-D input.
+        gen = torch.Generator(device="cuda").manual_seed(123)
+        for n in (1, 1023, 1024, 1025, (1 << 18) + 13):
+            x = torch.randn(n, generator=gen, device="cuda", dtype=torch.float32) * 0.03
+            tri = torch.empty(n, dtype=torch.bfloat16, device="cuda")
+            ref = torch.empty(n, dtype=torch.bfloat16, device="cuda")
+            rounding.round(tri, x, "stochastic", seed=777)
+            rounding._stochastic_round_to_bf16_torch_(ref, x.clone(), 0, 777)
+            assert torch.equal(tri.view(torch.uint16), ref.view(torch.uint16))
+
+        x = torch.randn(8193, generator=gen, device="cuda", dtype=torch.float32)
+        tri = torch.empty(8193, dtype=torch.bfloat16, device="cuda")
+        ref = torch.empty(8193, dtype=torch.bfloat16, device="cuda")
+        offset = (1 << 31) + 7
+        rounding.stochastic_round_to_bf16_(tri, x, offset, 42)
+        rounding._stochastic_round_to_bf16_torch_(ref, x.clone(), offset, 42)
+        assert torch.equal(tri.view(torch.uint16), ref.view(torch.uint16))
+
+        strided = x[::2]
+        tri_s = torch.empty(strided.numel(), dtype=torch.bfloat16, device="cuda")
+        ref_s = torch.empty_like(tri_s)
+        rounding.round(tri_s, strided, "stochastic", seed=17)
+        rounding._stochastic_round_to_bf16_torch_(ref_s, strided.contiguous().clone(), 0, 17)
+        assert torch.equal(tri_s.view(torch.uint16), ref_s.view(torch.uint16))
+
+        # Verify HAVE_TRITON=False fallback matches Triton bit-for-bit.
+        fallback = torch.empty(8193, dtype=torch.bfloat16, device="cuda")
+        with monkeypatch.context() as mp:
+            mp.setattr(rounding, "HAVE_TRITON", False)
+            rounding.round(fallback, x, "stochastic", seed=42)
+        tri_zero = torch.empty_like(fallback)
+        rounding.round(tri_zero, x, "stochastic", seed=42)
+        assert torch.equal(fallback.view(torch.uint16), tri_zero.view(torch.uint16))
+
 
 @pytest.mark.parametrize(
     "src_dtype,dst_dtype", [(torch.float32, torch.float16), (torch.float64, torch.bfloat16)]
