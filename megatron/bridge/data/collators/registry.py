@@ -42,6 +42,9 @@ _MODEL_COLLATE_SPECS: dict[str, _ModelCollateSpec] = {
     "MuseSparkProcessor": _ModelCollateSpec(
         "megatron.bridge.models.muse.muse_glimmer.muse_glimmer_collate", "muse_glimmer_collate_fn"
     ),
+    "Gemma4Processor": _ModelCollateSpec(
+        "megatron.bridge.models.gemma.gemma_vl.gemma4_vl_collate", "gemma4_vl_collate_fn"
+    ),
 }
 
 
