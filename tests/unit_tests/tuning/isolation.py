@@ -16,6 +16,8 @@ def reset_tuning_state(monkeypatch) -> None:
         Autotuner = None
     if Autotuner is not None:
         monkeypatch.setattr(Autotuner, "run", inspect.unwrap(Autotuner.run))
+        if hasattr(Autotuner, "_bench"):
+            monkeypatch.setattr(Autotuner, "_bench", inspect.unwrap(Autotuner._bench))
     for name, value in {
         "_installed": False,
         "_policy": None,
