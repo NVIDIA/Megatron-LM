@@ -56,6 +56,15 @@ version = "0.7.7+cu130"
 requires-dist = ["flashinfer-jit-cache-sm80==0.7.7", "flashinfer-jit-cache-sm89==0.7.7", "flashinfer-jit-cache-sm90a==0.7.7", "flashinfer-jit-cache-sm100a==0.7.7", "flashinfer-jit-cache-sm103a==0.7.7", "flashinfer-jit-cache-sm110a==0.7.7 ; platform_machine == 'aarch64'", "flashinfer-jit-cache-sm120f==0.7.7", "flashinfer-jit-cache-sm121a==0.7.7 ; platform_machine == 'aarch64'"]
 
 [[manifest.dependency-metadata]]
+name = "mamba-ssm"
+version = "2.3.2.post1"
+requires-dist = ["apache-tvm-ffi", "einops", "ninja", "packaging", "quack-kernels", "setuptools", "tilelang", "torch ; sys_platform == 'never'", "transformers", "triton ; sys_platform == 'never'"]
+
+[[manifest.dependency-metadata]]
+name = "torch-memory-saver"
+version = "0.0.10b1"
+
+[[manifest.dependency-metadata]]
 name = "transformer-engine"
 version = "2.22.0+d05e4b83"
 requires-dist = ["pydantic<2.14", "importlib-metadata>=1.0", "packaging", "torch>=2.8", "einops", "onnxscript", "onnx", "nvdlfw-inspect", "nvidia-cudnn-frontend>=1.31.0"]
@@ -2163,10 +2172,10 @@ source = { git = "https://github.com/deepseek-ai/FlashMLA?rev=nv_dev#b7643bd5452
 
 [[package]]
 name = "flashinfer-cubin"
-version = "0.7.6"
+version = "0.7.7"
 source = { registry = "https://flashinfer.ai/whl/" }
 wheels = [
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_cubin-0.7.6-py3-none-any.whl", hash = "sha256:e96f034a667dd726f7dcd693f2cbce96ccca488e6fe6b1e4c3e249f56d0a3219" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_cubin-0.7.7-py3-none-any.whl", hash = "sha256:713a28645f6ca3a46fd7b78311a1a432aef63e80b59caf71a4c7166443be4a33" },
 ]
 
 [[package]]
@@ -4499,7 +4508,7 @@ requires-dist = [
     { name = "flash-attn-4", extras = ["cu13"], marker = "extra == 'dev'", specifier = "==4.0.0b34" },
     { name = "flash-linear-attention", marker = "extra == 'bridge-training'", specifier = "==0.6.0" },
     { name = "flash-linear-attention", marker = "extra == 'ssm'", specifier = "==0.5.1" },
-    { name = "flashinfer-cubin", marker = "sys_platform == 'linux' and extra == 'bridge-training'", specifier = "==0.7.6", index = "https://flashinfer.ai/whl/" },
+    { name = "flashinfer-cubin", marker = "sys_platform == 'linux' and extra == 'bridge-training'", specifier = "==0.7.7", index = "https://flashinfer.ai/whl/" },
     { name = "flashinfer-jit-cache", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.7", index = "https://flashinfer.ai/whl/cu130" },
     { name = "flashinfer-jit-cache-sm100a", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.7", index = "https://flashinfer.ai/whl/cu130" },
     { name = "flashinfer-jit-cache-sm103a", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.7", index = "https://flashinfer.ai/whl/cu130" },
