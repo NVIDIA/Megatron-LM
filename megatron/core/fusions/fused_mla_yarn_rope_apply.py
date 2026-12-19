@@ -379,16 +379,16 @@ class _FusedMLARoPEInplace(torch.autograd.Function):
         max_seqlen = None
         batch_size = None
         seq_num = None
+        # The kernel rotates its input in place, and autograd may pass this same gradient tensor
+        # to other nodes as well (an addition hands it to both operands), so rotate a copy.
+        grad = grad.clone(memory_format=torch.contiguous_format)
         if ctx.cu_seqlens_q is None:
             max_seqlen, batch_size, nheads, headdim = grad.shape
-            grad = grad.contiguous().view(-1, nheads, headdim)
+            grad = grad.view(-1, nheads, headdim)
             total_seqlen = grad.shape[0]
         else:
             seq_num = len(ctx.cu_seqlens_q) - 1
-            if ctx.has_position_ids:
-                grad = grad.contiguous()
             total_seqlen, nheads, headdim = grad.shape
-        assert grad.stride(-1) == 1
 
         grid = lambda META: (total_seqlen, triton.cdiv(nheads, META["BLOCK_H"]))
         _autotuned_mla_rope_bwd_inplace_kernel[grid](
@@ -868,9 +868,13 @@ class _FusedMLARoPEKVSplit(torch.autograd.Function):
             dv = dv.contiguous().view(-1, nheads, ctx.v_dim)
             total_seqlen = dk.shape[0]
         else:
-            # thd
+            # thd: the kernel takes any token and head strides, but needs a unit last stride.
             seq_num = len(ctx.cu_seqlens_kv) - 1
             total_seqlen, nheads, _ = dk.shape
+            if dk.stride(-1) != 1:
+                dk = dk.contiguous()
+            if dv.stride(-1) != 1:
+                dv = dv.contiguous()
         assert dk.stride(-1) == 1
         assert dv.stride(-1) == 1
 
@@ -1033,7 +1037,7 @@ def fused_apply_mla_rope_for_q(
 
     New callers should choose :func:`fused_mla_rope_inplace` or
     :func:`fused_mla_rope_out_of_place` explicitly. This legacy name keeps
-    its original mutation behavior and does not add a clone to the hot path.
+    its original mutation behavior and does not clone its input.
     """
     return fused_mla_rope_inplace(
         t,
