@@ -9,7 +9,7 @@ import re
 from collections import ChainMap, defaultdict
 from dataclasses import replace
 from logging import getLogger
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import torch
 import torch.nn.functional
@@ -75,6 +75,7 @@ from . import rounding
 from .grad_scaler import MegatronGradScaler
 from .optimizer import (
     MixedPrecisionOptimizer,
+    _check_optimizer_not_offloaded,
     _missing_param_group_message,
     _zero_grad_group_helper,
     copy_optimizer_param_metadata,
@@ -950,6 +951,19 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             self.optimizer.param_groups = [g["orig_group"] for g in self.opt_group_ranges]
             self.optimizer.load_state_dict(self.optimizer.state_dict())
 
+    def _get_offloadable_main_params(self) -> Iterator[torch.Tensor]:
+        # Precision-aware mode puts DDP buffer views in param_groups and stores master
+        # weights inside the inner optimizer; shard_fp32_groups also alias DDP buffers.
+        if (
+            self.ddp_config.use_megatron_fsdp
+            or self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+        ):
+            return
+        for group in self.shard_fp32_from_float16_groups:
+            for param in group:
+                if param is not None:
+                    yield param
+
     def _get_model_param_range_map(self, param: torch.nn.Parameter):
         """
         Given a model param, get the index sub-range of the param that this
@@ -1147,6 +1161,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         - state_order : The index of a parameter within the shared parameter
             list.
         """
+        _check_optimizer_not_offloaded(self)
         if self.ddp_config.use_megatron_fsdp:
             # When using Megatron-FSDP, directly load the optimizer state
             # into the wrapped optimizer.
@@ -1782,6 +1797,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             )
 
         if is_loading:
+            _check_optimizer_not_offloaded(self)
             checkpoint_version = (metadata or {}).get('checkpoint_version')
             if checkpoint_version is None:
                 log_single_rank(
@@ -2378,6 +2394,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         Inverse of the `get_parameter_state_dp_reshardable` method.
         """
+        _check_optimizer_not_offloaded(self)
         data_parallel_rank = self.data_parallel_group.rank()
         data_parallel_world_size = self.data_parallel_group.size()
 
@@ -2429,6 +2446,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         Inverse of the `sharded_param_state_fs_model_space` method.
         """
+        _check_optimizer_not_offloaded(self)
         param_idx = 0  # matching order with `sharded_param_state_fs_model_space`
         for gbuf_range_maps in self.gbuf_ranges:
             for gbuf_range_map_for_all_buckets in gbuf_range_maps.values():
@@ -2482,6 +2500,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         method, along with `--ckpt-convert-format` and `--ckpt-convert-save` to
         update a legacy-format checkpoint to the modern format.
         """
+        _check_optimizer_not_offloaded(self)
 
         # Data parallelism variables.
         assert self.data_parallel_group_gloo is not None
@@ -2604,6 +2623,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
           buffers. (e.g., one buffer each for main_param, exp_avg, and
           exp_avg_sq).
         """
+        _check_optimizer_not_offloaded(self)
 
         # Selectively load from a legacy checkpoint. The legacy format was used
         # prior to Feb 13, 2024.
@@ -2713,6 +2733,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         Args:
             state_dict (dict): loaded optimizer state dict
         """
+        _check_optimizer_not_offloaded(self)
         param_idx = -1
         for gbuf_idx, gbuf_range_maps in enumerate(self.gbuf_ranges):
             assert len(gbuf_range_maps) == 1, "single dtype supported, for now."
@@ -2922,6 +2943,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         Args:
             filename (str): path to load parameter state from.
         """
+        _check_optimizer_not_offloaded(self)
         if self.is_stub_optimizer:
             return
         state_dict = None
