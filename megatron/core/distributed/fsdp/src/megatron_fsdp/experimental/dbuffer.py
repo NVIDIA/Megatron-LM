@@ -85,6 +85,52 @@ def _validate_layout(layout: GlobalLayout, placements: Iterable[Placement]) -> N
             layout.validate_for_row_atomic(block_size=block_size)
 
 
+class _UnevenAllGatherPlan:
+    """Reuse the row views of an equal-width staging buffer across uneven gathers.
+
+    Release the temporary storage after each collective. Only the views and
+    storage descriptors live as long as the destination buffer.
+    """
+
+    def __init__(self, chunks: list[torch.Tensor], storage: tuple) -> None:
+        self.storage = storage
+        self.width = max(chunk.numel() for chunk in chunks)
+        reference = chunks[0]
+        self.send = reference.new_empty(self.width)
+        self.staging = reference.new_empty(self.width * len(chunks))
+        rows = self.staging.view(len(chunks), self.width)
+        pairs = [
+            (chunk, rows[peer, : chunk.numel()])
+            for peer, chunk in enumerate(chunks)
+            if chunk.numel()
+        ]
+        self.destinations = [chunk for chunk, _ in pairs]
+        self.sources = [row for _, row in pairs]
+        self._release()
+
+    def _release(self) -> None:
+        for tensor in (self.send, self.staging):
+            tensor.untyped_storage().resize_(0)
+
+    def prepare(self, local_buffer: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Allocate staging buffers and pack ``local_buffer`` for an equal-size all-gather."""
+        if self.width == 0:
+            return None
+        for tensor in (self.send, self.staging):
+            tensor.untyped_storage().resize_(tensor.numel() * tensor.element_size())
+        self.send[: local_buffer.numel()].copy_(local_buffer)
+        return self.staging, self.send
+
+    def finish(self) -> None:
+        """Unpack gathered staging chunks into destinations and release temporary storage."""
+        if self.width == 0:
+            return
+        torch._foreach_copy_(self.destinations, self.sources)
+        # Like dropping temporaries: the caching allocator keeps the memory until the
+        # collective that recorded these buffers on its stream completes.
+        self._release()
+
+
 class DBuffer:
     """A distributed buffer holding a group of logical tensors.
 
@@ -518,6 +564,35 @@ class DBuffer:
             f"Unsupported DBuffer placement transition on axis {changed_axis}: {old!r} -> {new!r}."
         )
 
+    def _gather_plan(
+        self,
+        view: "DBuffer",
+        placements: tuple[Placement, ...],
+        axis: int,
+        *,
+        bounded: bool = False,
+    ) -> _UnevenAllGatherPlan | list[torch.Tensor]:
+        """Cache one plan per output axis. Return peer views for a list fallback."""
+        target = view.local_buffer
+        storage = (
+            target.untyped_storage(),
+            target.storage_offset(),
+            target.numel(),
+            placements,
+            bounded,
+        )
+        plans = self.__dict__.setdefault("_gather_plans", {})
+        plan = plans.get(axis)
+        if plan is None or plan.storage != storage:
+            chunks = self._peer_chunks(view, placements, axis)
+            if bounded:
+                width = max(chunk.numel() for chunk in chunks)
+                # Keep the list path when even the temporary buffer would be large.
+                if not width or width * len(chunks) * target.element_size() > 8 * 1024**2:
+                    return chunks
+            plan = plans[axis] = _UnevenAllGatherPlan(chunks, storage)
+        return plan
+
     def allgather(
         self, mesh_axis: int | Iterable[int], *, out: "DBuffer | None" = None
     ) -> "DBuffer":
@@ -578,8 +653,16 @@ class DBuffer:
                     barrier_channel(self.mesh, axis),
                 )
             else:
-                chunks = self._peer_chunks(view, input_placements, axis)
-                dist.all_gather(chunks, inp.local_buffer, group=group)
+                plan = out._gather_plan(view, input_placements, axis, bounded=True)
+                if isinstance(plan, list):
+                    dist.all_gather(plan, inp.local_buffer, group=group)
+                else:
+                    prepared = plan.prepare(inp.local_buffer)
+                    assert prepared is not None
+                    received, send = prepared
+                    send[inp.local_buffer.numel() :].zero_()
+                    dist.all_gather_into_tensor(received, send, group=group)
+                    plan.finish()
             inp = view
         return out
 
