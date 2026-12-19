@@ -666,7 +666,7 @@ class WriteReadNorm(StreamwiseSigmoidWideResidualConnection):
 
     def link_consumers(self, consumers, layer, stack_config) -> None:
         """Bind the seam output to the consumer GEMMs at construction."""
-        from megatron.core.ssm.mamba_mixer import MambaMixer
+        from megatron.core.ops.ssm.mamba2.mixer import MambaMixer
 
         if not 1 <= len(consumers) <= 2:
             raise RuntimeError("a fused read feeds one or two linked consumers")

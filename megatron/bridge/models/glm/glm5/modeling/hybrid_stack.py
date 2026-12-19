@@ -28,8 +28,8 @@ from megatron.core import tensor_parallel
 from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.models.hybrid.hybrid_layer_allocation import validate_segment_layers
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
+from megatron.core.ops.attention.dsa.modules import DSAttention
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
 from megatron.core.transformer.experimental_attention_variant.dsa_layer_config import DSALayerConfig
 from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionLayer
 from megatron.core.transformer.spec_utils import ModuleSpec

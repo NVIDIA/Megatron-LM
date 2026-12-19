@@ -38,11 +38,11 @@ from megatron.core.models.gpt.gpt_layer_specs import (
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.ops.ssm.mamba2.mixer import HAVE_MAMBA_SSM
 from megatron.core.pipeline_parallel.combined_1f1b import combined_forward_backward_step
 from megatron.core.pipeline_parallel.schedules import forward_backward_no_pipelining
 from megatron.core.pipeline_parallel.utils import set_streams
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.ssm.mamba_mixer import HAVE_MAMBA_SSM
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.module import Float16Module

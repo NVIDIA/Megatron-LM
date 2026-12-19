@@ -6,11 +6,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from megatron.core.ops.ssm.common.sharding import _validate_dynamic_cp_head_geometry
+from megatron.core.ops.ssm.gated_delta import common, gdn, gdn2, kda
+from megatron.core.ops.ssm.gdp import mixer as gated_delta_product
+from megatron.core.ops.ssm.mamba2 import mixer as mamba_mixer
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.ssm import gated_delta_product, mamba_mixer
-from megatron.core.ssm.gated_delta_net import common, gdn, gdn2, kda
 from megatron.core.ssm.kda_layer_config import KDALayerConfig
-from megatron.core.ssm.utils import _validate_dynamic_cp_head_geometry
 from megatron.core.transformer import TransformerConfig
 
 pytestmark = pytest.mark.launch_on_gb200
