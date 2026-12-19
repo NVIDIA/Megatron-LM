@@ -785,7 +785,7 @@ class TransformerConfig(ModelParallelConfig):
     )
     """If set, enables the use of FP8 precision through Transformer Engine. There are 5 predefined
     choices (1) 'tensorwise' uses per tensor current scaling recipe, (2) 'delayed'
-    uses delayed scaling recipe, 3) 'mxfp8' for Blackwell architecture only,
+    uses delayed scaling recipe, 3) 'mxfp8' uses MXFP8 block scaling on supported devices,
     4) 'blockwise' for blockwise scaling recipe, 5) 'custom' for custom quantization recipe."""
 
     fp8_param: bool = False
@@ -2164,8 +2164,12 @@ class TransformerConfig(ModelParallelConfig):
         """Validate the NCCL EP plus TE grouped-MLP execution contract."""
         if not self.num_moe_experts or not self.moe_grouped_gemm:
             raise ValueError("The TE MoE backend requires grouped MoE experts")
-        if self.tensor_model_parallel_size != 1 or self.expert_tensor_parallel_size != 1:
-            raise ValueError("The TE MoE backend requires TP=1 and expert TP=1")
+        # Sequence parallelism gives each attention TP rank distinct tokens with the
+        # full hidden dimension. The EP backend still needs complete local experts.
+        if self.expert_tensor_parallel_size != 1:
+            raise ValueError("The TE MoE backend requires expert TP=1")
+        if self.tensor_model_parallel_size > 1 and not self.sequence_parallel:
+            raise ValueError("The TE MoE backend requires sequence parallelism when TP > 1")
         if self.expert_model_parallel_size < 2:
             raise ValueError("The TE MoE backend requires EP>=2")
         if not self.bf16 or self.fp16 or self.fp4 or self.fp4_param:
@@ -2205,12 +2209,6 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError("The TE MoE backend requires transformer_impl='transformer_engine'")
         if self.moe_router_dtype == "fp64":
             raise ValueError("The TE MoE backend requires FP32 router probabilities")
-        if self.cuda_graph_impl != "none" or self.enable_cuda_graph or self.external_cuda_graph:
-            if self.moe_expert_rank_capacity_factor is None:
-                raise ValueError(
-                    "The TE MoE backend requires fixed receive capacity for CUDA graphs; "
-                    "set moe_expert_rank_capacity_factor"
-                )
         if self.moe_expert_rank_capacity_factor is not None and (
             not math.isfinite(self.moe_expert_rank_capacity_factor)
             or self.moe_expert_rank_capacity_factor <= 0
@@ -3778,6 +3776,16 @@ class TransformerConfig(ModelParallelConfig):
             if "moe" not in self.recompute_modules:
                 self.recompute_modules.append("moe")
 
+        if (
+            self.moe_megakernel_backend == "te"
+            and self.recompute_granularity == "selective"
+            and "moe_act" in self.recompute_modules
+        ):
+            raise ValueError(
+                "The TE MoE backend manages its fused SwiGLU activation internally. "
+                "Use 'moe' instead of 'moe_act' in recompute_modules."
+            )
+
         # Validation for "mhc" in recompute_modules
         if self.recompute_granularity == "selective" and "mhc" in self.recompute_modules:
             if not self.enable_mhc_connections:
@@ -3966,6 +3974,13 @@ class TransformerConfig(ModelParallelConfig):
                     raise ValueError(
                         "The TE MoE backend requires offload_modules=['fused_moe_op'] "
                         f"for expert activations instead of {sorted(expert_offload_modules)}."
+                    )
+                if self.recompute_granularity == "full" and self.recompute_method == "uniform":
+                    # Checkpointed layers skip offloading both during forward and replay.
+                    # Only block recompute can leave layers available for offloading.
+                    raise ValueError(
+                        "Uniform full recompute leaves no layers for fine-grained activation "
+                        "offloading. Use block recompute or disable offloading."
                     )
             if "attn_proj" in self.offload_modules and "core_attn" not in self.offload_modules:
                 raise ValueError(
@@ -4863,12 +4878,55 @@ class TransformerConfig(ModelParallelConfig):
         ), 'cuda_graph_modules must be empty when cuda_graph_impl="full_iteration".'
 
         if self.moe_megakernel_backend == "te" and self.cuda_graph_impl != "none":
-            if {CudaGraphModule.moe_router, CudaGraphModule.moe_preprocess} & set(
-                self.cuda_graph_modules
+            if self.cuda_graph_impl != "transformer_engine" and {
+                CudaGraphModule.moe_router,
+                CudaGraphModule.moe_preprocess,
+            } & set(self.cuda_graph_modules):
+                raise ValueError(
+                    "The TE MoE backend supports moe_router/moe_preprocess partial capture "
+                    "only with cuda_graph_impl='transformer_engine'"
+                )
+            # A local manager can capture the whole GPT layer even for an attn or mlp
+            # scope. Block inference also captures MoE. Only partial TE graphs can leave
+            # dynamic receive sizing (which synchronizes with the host) outside capture.
+            captures_moe = (
+                self.cuda_graph_impl in ("local", "full_iteration")
+                or not self.cuda_graph_modules
+                or CudaGraphModule.moe in self.cuda_graph_modules
+            )
+            if captures_moe and self.moe_expert_rank_capacity_factor is None:
+                raise ValueError(
+                    "The TE MoE backend requires fixed receive capacity when CUDA graphs "
+                    "capture MoE; set moe_expert_rank_capacity_factor"
+                )
+            if (
+                self.cuda_graph_impl == "local"
+                and self.recompute_granularity == "selective"
+                and "moe" in self.recompute_modules
+            ):
+                # Local graphs delegate checkpointing to MoETransformerLayer, which does
+                # not own the standard GPT layer's TE MoE forward.
+                raise ValueError(
+                    "The TE MoE backend cannot recompute 'moe' with local CUDA graphs."
+                )
+            if (
+                captures_moe
+                and self.cuda_graph_impl != "full_iteration"
+                and self.fine_grained_activation_offloading
+                and "fused_moe_op" in self.offload_modules
             ):
                 raise ValueError(
-                    "The TE MoE backend requires whole-MoE CUDA graph capture; "
-                    "moe_router/moe_preprocess scopes are not supported"
+                    "Cannot offload fused_moe_op inside a per-layer CUDA graph. "
+                    "Use a partial Transformer Engine graph that leaves experts eager."
+                )
+            if (
+                self.cuda_graph_impl == "full_iteration"
+                and self.moe_paged_stash
+                and self.cuda_graph_warmup_steps < 1
+            ):
+                raise ValueError(
+                    "moe_paged_stash requires cuda_graph_warmup_steps > 0 to sample the "
+                    "schedule before full_iteration capture."
                 )
 
         if self.moe_megakernel_backend == "mok":
@@ -5013,16 +5071,28 @@ class TransformerConfig(ModelParallelConfig):
                         self.cuda_graph_impl == "full_iteration"
                     ), "full recompute is only supported with full iteration CUDA graph."
                 else:
-                    # The recompute module should be inside or outside of the graph scope.
-                    # Recompute module coverring graph scope is not allowed.
                     if (
                         self.cuda_graph_impl == "transformer_engine"
+                        and CudaGraphModule.moe_router in self.cuda_graph_modules
                         and "moe" in self.recompute_modules
                     ):
-                        assert (
-                            CudaGraphModule.moe_router not in self.cuda_graph_modules
-                        ), "moe recompute is not supported with moe_router CUDA graph with: "
-                        "--cuda-graph-impl transformer_engine."
+                        # Only the TE backend can replay the entire MoE from a graphed
+                        # router input. The eager replay must reproduce the same routes.
+                        assert self.moe_megakernel_backend == "te", (
+                            "moe recompute is not supported with moe_router CUDA graph "
+                            "unless moe_megakernel_backend='te'."
+                        )
+                        if (
+                            self.moe_input_jitter_eps is not None
+                            or self.moe_router_force_load_balancing
+                            or self.moe_router_force_biased is not None
+                            or self.moe_enable_routing_replay
+                        ):
+                            raise ValueError(
+                                "Recomputing MoE with a moe_router CUDA graph requires "
+                                "deterministic routing without input jitter, forced routing "
+                                "or routing replay."
+                            )
 
                     # Graphed recompute module doesn't accept random number.
                     # full_cudagraph means either full_iteration impl or an empty per-layer scope

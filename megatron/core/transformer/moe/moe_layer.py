@@ -784,7 +784,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         input_ids: Optional[torch.Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
         replay_topk_idx: Optional[torch.Tensor] = None,
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]] | list[torch.Tensor]:
         """Forward pass for the MoE layer.
 
         The forward pass comprises four main steps:
@@ -805,7 +805,8 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 (see ``ChunkedRouterReplay``). Being an argument, they are also what a
                 recompute of this call replays.
         Returns:
-            A tuple containing the output tensor and the MLP bias, if any.
+            A tuple containing the output tensor and the MLP bias, if any. During TE
+            partial graph capture, a list of tensors consumed by the eager continuation.
         """
         if self.training and self.attn_tp_group.size() > 1 and not self.config.sequence_parallel:
             raise ValueError(
@@ -821,27 +822,9 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                     "CUDA-graph capture; remove moe_router/moe_preprocess from cuda_graph_modules"
                 )
 
-            def megakernel_forward(hidden_states, padding_mask):
-                probs, routing_map = self.route(
-                    hidden_states,
-                    padding_mask,
-                    input_ids,
-                    packed_seq_params=packed_seq_params,
-                    replay_topk_idx=replay_topk_idx,
-                )
-                # Like dropless HybridEP, the megakernel gives padding tokens no routes and skips
-                # them.
-                return apply_module(self.megakernel_experts)(
-                    hidden_states, probs, routing_map, padding_mask
-                )
-
-            if self.moe_layer_recompute and self.training:
-                output = precision_aware_checkpoint(
-                    megakernel_forward, self.config, self.tp_group, hidden_states, padding_mask
-                )
-            else:
-                output = megakernel_forward(hidden_states, padding_mask)
-            return output, None
+            return self.megakernel_experts.forward_moe(
+                self, hidden_states, padding_mask, input_ids, packed_seq_params, replay_topk_idx
+            )
 
         # MoE forward: route -> dispatch -> compute -> combine
         def custom_forward(hidden_states, intermediate_tensors=None, padding_mask=None):
