@@ -20,7 +20,6 @@ def test_grouped_rs_releases_inputs_after_wait(monkeypatch, async_op):
         pytest.skip("requires at least two GPUs")
     monkeypatch.setattr(gtp.GTP_CONFIG, "reduce_scatter_with_fp32_accumulation", False)
     monkeypatch.setattr(gtp.GTP_CONFIG, "calculate_per_token_loss", False)
-    monkeypatch.setattr(gtp.GTP_CONFIG, "check_param_states", False)
     module = torch.nn.Module()
     shape = (64 * group.size(), 64)
     for name in ("weight0", "weight1"):

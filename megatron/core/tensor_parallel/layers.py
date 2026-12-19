@@ -445,10 +445,6 @@ class VocabParallelEmbedding(torch.nn.Module):
                 replica_group=getattr(pg_collection, "dp_cp", None),
             )
             self.gtp_remat_size = gtp_remat_group.size()
-            # Nothing prefetches embedding — it is head of the UNGRAPHED
-            # chain in fwd, and its bwd bypasses all_gather_and_prefetch_bwd
-            # via GTPEmbeddingWeight.backward.
-            self.weight._need_weight_prefetch = False
 
     def _fuse_wgrad_accumulation(self, weight: torch.Tensor) -> bool:
         """Whether the backward adds the weight gradient into ``main_grad`` itself.

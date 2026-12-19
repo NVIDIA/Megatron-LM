@@ -21,7 +21,10 @@ from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
 if not HAVE_GTP:
     pytest.skip("GTP requires TransformerEngine >= 2.19", allow_module_level=True)
 
-from megatron.core.tensor_parallel.generalized_tensor_parallelism import GTPShardedParam
+from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
+    GTPShardedParam,
+    reset_gtp_state,
+)
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (
     _requires_multi_gpu,
     _run_distributed,
@@ -192,7 +195,7 @@ def _worker_custom_pgs_match_mpu(rank, world_size, port):
     grads_mpu = _full_grads(block_mpu, mpu_gtp_group)
 
     del block_mpu
-    GTPShardedParam._chain_state.clear()
+    reset_gtp_state()
 
     # ---------------- Topology 2: custom collection, permuted gtp ranks ----------------
     mpu_ranks = sorted(dist.get_process_group_ranks(mpu_gtp_group))
