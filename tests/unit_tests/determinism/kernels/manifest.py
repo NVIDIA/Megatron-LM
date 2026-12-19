@@ -889,6 +889,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_gated_norm.py",
             C + "test_hybrid_model.py",
             R + 'test_ssm_replay.py',
+            K + "test_gdn_muon.py",
         ),
         kind="torch.compile",
         notes="test_fla_chunkwise_cp_replays_fwd_bwd covers FLA CP2 convolution and recurrence. "
@@ -1182,6 +1183,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_ssm_kernels.py",
             "tests/unit_tests/inference/engines/test_batch_invariant_mamba_prefix_caching.py",
             R + 'test_ssm_replay.py',
+            K + "test_gdn_muon.py",
         ),
         kind="dispatch",
         notes="Selects the pip causal_conv1d / mamba_ssm kernels (causal_conv1d_fn, "
