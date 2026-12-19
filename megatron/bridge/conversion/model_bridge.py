@@ -59,6 +59,11 @@ from megatron.bridge.conversion.fp8_export import (
     detect_fp8_export_layout,
     get_fp8_export_tensors,
 )
+from megatron.bridge.conversion.glu import (
+    get_glu_interleave_size,
+    glu_row_dim,
+    interleave_glu_tensor,
+)
 from megatron.bridge.conversion.gtp import (
     _gather_gtp_weight,
     _get_mapping_shape,
@@ -334,7 +339,18 @@ class WeightConversionTask(Generic[MappingT]):
         if len(split_dims) != 1 or None in split_dims:
             raise ValueError(f"{self.param_name!r} local HF views cannot be combined generically.")
         ordered = sorted(specs, key=lambda spec: spec.split_index)
-        return torch.cat([weights[spec.name] for spec in ordered], dim=ordered[0].split_dim)
+        combined = torch.cat([weights[spec.name] for spec in ordered], dim=ordered[0].split_dim)
+        # The views are this TP shard's [gate; up] rows; interleaved FC1 stores them in blocks.
+        interleave_size = get_glu_interleave_size(
+            getattr(self.megatron_module, "config", None),
+            self.global_param_name,
+            self.megatron_module,
+        )
+        if interleave_size is None:
+            return combined
+        return interleave_glu_tensor(
+            combined, interleave_size, row_dim=glu_row_dim(combined, self.global_param_name)
+        )
 
 
 class _HFNameSuffixMapping:
@@ -2767,7 +2783,8 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
         Returns:
             Dictionary mapping global parameter names to FP8 export layouts.
         """
-        local_fp8_layouts: Dict[str, FP8ExportLayout | Literal[-1]] = {}
+        # -1 marks GTP-sharded and -2 interleaved GLU parameters, which raw export cannot represent.
+        local_fp8_layouts: Dict[str, FP8ExportLayout | Literal[-1, -2]] = {}
         global_name_set = set(sorted_global_param_names_all_pp_ranks)
 
         for vp_stage, model in enumerate(megatron_model):
@@ -2784,7 +2801,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                 if global_name not in global_name_set:
                     continue
 
-                _, local_weights = get_module_and_param_from_name(
+                local_module, local_weights = get_module_and_param_from_name(
                     megatron_model, local_name, vp_stage
                 )
                 if local_weights is None:
@@ -2798,10 +2815,18 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                 if layout is not None:
                     # Reject on every PP rank before creating raw storage views,
                     # which do not retain the parameter's GTP sharding metadata.
-                    local_fp8_layouts[global_name] = -1 if _is_gtp_param(local_weights) else layout
+                    if _is_gtp_param(local_weights):
+                        layout = -1
+                    elif get_glu_interleave_size(
+                        getattr(local_module, "config", None) or model_config,
+                        global_name,
+                        local_module,
+                    ):
+                        layout = -2
+                    local_fp8_layouts[global_name] = layout
 
         # Gather across PP ranks to ensure consistent insertion decisions
-        fp8_layouts_list: list[Dict[str, FP8ExportLayout | Literal[-1]] | None] = [
+        fp8_layouts_list: list[Dict[str, FP8ExportLayout | Literal[-1, -2]] | None] = [
             None
         ] * get_pg_size(pp_group)
         torch.distributed.all_gather_object(fp8_layouts_list, local_fp8_layouts, group=pp_group)
@@ -2815,6 +2840,11 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                     raise ValueError(
                         f"{global_name}: raw FP8 export does not support GTP sharding; "
                         "use gathered dequantized export or gathered quantized export instead"
+                    )
+                if layout == -2:
+                    raise ValueError(
+                        f"{global_name}: raw FP8 export does not support interleaved GLU rows; "
+                        "use gathered dequantized export, which reorders the rows before export"
                     )
                 try:
                     layout.validate()
