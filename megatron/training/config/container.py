@@ -1198,6 +1198,13 @@ class PretrainConfigContainer(ConfigContainerBase):
         if self.checkpoint.ckpt_convert_format is not None:
             # A conversion run exits instead of training from random weights.
             self.checkpoint.exit_on_missing_checkpoint = True
+        if self.checkpoint.dist_ckpt_save_pre_mcore_014:
+            from megatron.training.utils import warn_rank_0
+
+            warn_rank_0(
+                "--dist-ckpt-save-pre-mcore-014 has no effect. The pre-v0.14 checkpoint "
+                "writer has been removed."
+            )
         if not self.builds_optimizer() and self.checkpoint.load_optim:
             from megatron.training.utils import warn_rank_0
 
