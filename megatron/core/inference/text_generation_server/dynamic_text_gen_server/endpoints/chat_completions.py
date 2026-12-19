@@ -1150,6 +1150,12 @@ def _streaming_chat_parsers(parsers, options, n):
         if options.tools_requested
         else ()
     )
+    # Reasoning is parsed whether or not tools were requested.
+    reasoning_start_markers = tuple(
+        marker
+        for parser_name in parsers
+        for marker in getattr(PARSER_MAPPING.get(parser_name), "reasoning_start_markers", ())
+    )
 
     def parse_streaming_text(text, finished=False):
         parsed_text, metadata = apply_parsers(
@@ -1169,6 +1175,7 @@ def _streaming_chat_parsers(parsers, options, n):
         StreamingChatParser(
             parse_streaming_text,
             marker_prefixes=marker_prefixes,
+            reasoning_start_markers=reasoning_start_markers,
             named_tool_choice=options.is_named_tool_choice,
         )
         for _ in range(n)
