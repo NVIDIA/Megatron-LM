@@ -55,6 +55,13 @@ products:
   # unit-test launch deselects them. The scope is this recipe's own, so no PR,
   # merge-queue, nightly or Testmon baseline selection includes these buckets; the
   # "Run large unit tests" label or the workflow_dispatch input runs them.
+  - test_case: [tests/unit_tests/fusions/**/*.py]
+    products:
+      - environment: [dev]
+        tag: [latest]
+        scope: [unit-tests-large]
+        n_repeat: [1]
+        time_limit: [1800]
   - test_case: [tests/unit_tests/inference/**/*.py]
     products:
       - environment: [dev]
