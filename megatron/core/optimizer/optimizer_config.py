@@ -584,9 +584,10 @@ class OptimizerConfig:
             ), "chunked optimizer state offload does not support optimizer CUDA graphs"
 
             if self.use_precision_aware_optimizer:
-                assert self.main_params_dtype in (torch.float32, 'fp32'), (
+                supported_main_param_dtypes = (torch.float32, torch.float16, 'fp32', 'fp16')
+                assert self.main_params_dtype in supported_main_param_dtypes, (
                     "chunked optimizer state offload with precision-aware optimizer requires "
-                    "main_params_dtype=torch.float32"
+                    "main_params_dtype to be torch.float32 or torch.float16"
                 )
                 supported_state_dtypes = (
                     torch.float32,
@@ -806,9 +807,10 @@ class OptimizerConfig:
             ), "chunked optimizer state offload does not support optimizer CUDA graphs"
 
             if self.use_precision_aware_optimizer:
-                assert self.main_params_dtype in fp32, (
+                supported_main_param_dtypes = (torch.float32, torch.float16, 'fp32', 'fp16')
+                assert self.main_params_dtype in supported_main_param_dtypes, (
                     "chunked optimizer state offload with precision-aware optimizer requires "
-                    "main_params_dtype=torch.float32"
+                    "main_params_dtype to be torch.float32 or torch.float16"
                 )
                 supported_state_dtypes = (
                     torch.float32,

@@ -463,8 +463,8 @@ class ChunkedOptimizerStateOffloader:
         """Return whether a tensor belongs to the supported chunked state schema."""
 
         # Shape is sufficient for the admitted fp32/bf16/fp16 Adam moments, the optimizer-owned
-        # fp32 master or its int16 remainder, and the exact Muon momentum schema. TE per-tensor
-        # FP16 moment scales in ``optimizer._scales`` stay resident on CUDA during training and
+        # fp32/fp16 master or int16 remainder, and the exact Muon momentum schema. TE per-tensor
+        # FP16 state scales in ``optimizer._scales`` stay resident on CUDA during training and
         # move to CPU only across checkpoint boundaries. FP8 moments carry Float8Tensor quantizer
         # metadata and remain outside this schema.
         return (

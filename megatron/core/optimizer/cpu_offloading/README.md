@@ -17,7 +17,7 @@ Gradient copy from GPU to CPU, CPU optimizer step, and subsequent parameter copy
 `--chunked-optimizer-state-offload` keeps a configurable fraction of optimizer tensor state and
 master weights in pinned CPU memory between updates, while the optimizer update itself still runs
 on GPU. Tensor state is restored and updated in bounded parameter chunks. A master the optimizer
-owns, precision-aware FusedAdam's `state['master_param']` (an fp32 copy or the int16 remainder of a
+owns, precision-aware FusedAdam's `state['master_param']` (an fp32/fp16 copy or the int16 remainder of a
 BF16 parameter), is part of that tensor state: only the optimizer's own update reads it, so it is
 staged, updated and copied back with its chunk. MCore-owned master weights, which MCore's
 main-to-model copies read after the update, use one full restore window and remain on CUDA across
@@ -58,7 +58,8 @@ The normal tensor-state staging bound is therefore about
 chunk; a single parameter's atomic tensor-state payload can exceed the target and produces a
 runtime warning. Each window is one byte buffer per device shared by every state dtype, so
 chunks that mix FP32, BF16, and scaled FP16 state or masters reuse it rather than adding to the bound.
-For precision-aware TE `FusedAdam` with FP16 moments (`--exp-avg-dtype fp16`, `--exp-avg-sq-dtype fp16`),
+For precision-aware TE `FusedAdam` with scaled FP16 moments or master weights (`--exp-avg-dtype fp16`,
+`--exp-avg-sq-dtype fp16`, `--main-params-dtype fp16`),
 the tiny per-tensor FP32 scaling metadata in `optimizer._scales` (4 bytes per state tensor) stays
 resident on CUDA during training to avoid per-chunk scale transfer overhead and moves to CPU only
 across checkpoint save/load boundaries where TE reads CPU state. A chain

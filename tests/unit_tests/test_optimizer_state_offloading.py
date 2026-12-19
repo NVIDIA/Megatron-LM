@@ -1699,18 +1699,21 @@ def test_optimizer_owned_masters_ride_with_their_state_chunk():
     not TE_FUSED_ADAM_AVAILABLE or not is_te_min_version("2.1.0.dev0"),
     reason="Requires TE FusedAdam with precision-aware optimizer support",
 )
-@pytest.mark.parametrize("store_param_remainders", [False, True])
+@pytest.mark.parametrize(
+    ("main_params_dtype", "store_param_remainders"),
+    [(torch.float32, False), (torch.float32, True), (torch.float16, True)],
+)
 @pytest.mark.usefixtures("model_parallel_context")
-def test_precision_aware_fp16_moments_chunked_offload_matches_reference_and_checkpoints(
-    store_param_remainders,
+def test_precision_aware_fp16_state_chunked_offload_matches_reference_and_checkpoints(
+    main_params_dtype, store_param_remainders
 ):
-    """TE FP16 moments stay bit-exact with CUDA _scales in training and CPU _scales at ckpt."""
+    """TE FP16 moments/masters stay bit-exact with CUDA _scales in training and CPU at ckpt."""
 
     precision_aware = dict(
         num_layers=16 * torch.distributed.get_world_size(),
         lr=1e-3,
         use_precision_aware_optimizer=True,
-        main_params_dtype=torch.float32,
+        main_params_dtype=main_params_dtype,
         exp_avg_dtype=torch.float16,
         exp_avg_sq_dtype=torch.float16,
         store_param_remainders=store_param_remainders,
@@ -1729,6 +1732,11 @@ def test_precision_aware_fp16_moments_chunked_offload_matches_reference_and_chec
     assert manager is not None and len(manager.chunks) > 2
     inner = manager.optimizer
     ref_inner = optimizer_reference.chained_optimizers[0].optimizer
+    scaled_keys = (
+        ("exp_avg", "exp_avg_sq", "master_param")
+        if main_params_dtype == torch.float16
+        else ("exp_avg", "exp_avg_sq")
+    )
 
     def step_both(grad_scale: float) -> None:
         inputs = torch.randn(8, 256, dtype=torch.bfloat16, device="cuda") * grad_scale
@@ -1744,9 +1752,9 @@ def test_precision_aware_fp16_moments_chunked_offload_matches_reference_and_chec
     for grad_scale in (1e-7, 1e-7, 1.0):
         step_both(grad_scale)
 
-    # During training, FP16 moments are pinned CPU while tiny _scales stay resident on CUDA.
+    # During training, FP16 states are pinned CPU while tiny _scales stay resident on CUDA.
     for param in manager.selected_params:
-        for key in ("exp_avg", "exp_avg_sq"):
+        for key in scaled_keys:
             assert inner.state[param][key].device.type == "cpu"
             assert inner.state[param][key].is_pinned()
             assert inner._scales[param][key].is_cuda
@@ -1755,9 +1763,13 @@ def test_precision_aware_fp16_moments_chunked_offload_matches_reference_and_chec
 
     ref_params = [p for group in ref_inner.param_groups for p in group["params"]]
     assert len(ref_params) == len(manager._params)
-    expected_master_dtype = torch.int16 if store_param_remainders else torch.float32
+    expected_master_dtype = (
+        torch.float16
+        if main_params_dtype == torch.float16
+        else (torch.int16 if store_param_remainders else torch.float32)
+    )
     for param_offload, param_ref in zip(manager._params, ref_params):
-        for key in ("exp_avg", "exp_avg_sq"):
+        for key in scaled_keys:
             state_val = inner.state[param_offload][key]
             scale_val = inner._scales[param_offload][key]
             assert state_val.dtype == torch.float16
@@ -1783,26 +1795,26 @@ def test_precision_aware_fp16_moments_chunked_offload_matches_reference_and_chec
     dist_sd = dist_opt.state_dict()
     assert all(g["step"] == 3 for g in dist_sd["optimizer"]["param_groups"])
 
-    # 2. load_state_dict_without_device_cast() preserves CPU moments/scales and does not mutate
+    # 2. load_state_dict_without_device_cast() preserves CPU states/scales and does not mutate
     #    caller-owned CUDA FP32 state_dict tensors in place.
     saved_inner_sd = inner.state_dict()
     for param_state in saved_inner_sd["state"].values():
-        for key in ("exp_avg", "exp_avg_sq"):
+        for key in scaled_keys:
             param_state[key] = param_state[key].cuda()
     caller_snapshots = {
-        pid: {k: param_state[k].clone() for k in ("exp_avg", "exp_avg_sq")}
+        pid: {k: param_state[k].clone() for k in scaled_keys}
         for pid, param_state in saved_inner_sd["state"].items()
     }
     before_unscaled = {
-        p: {k: inner.get_unscaled_state(p, k).clone() for k in ("exp_avg", "exp_avg_sq")}
+        p: {k: inner.get_unscaled_state(p, k).clone() for k in scaled_keys}
         for p in manager.selected_params
     }
     manager.load_state_dict_without_device_cast(saved_inner_sd)
     for pid, param_state in saved_inner_sd["state"].items():
-        for key in ("exp_avg", "exp_avg_sq"):
+        for key in scaled_keys:
             assert torch.equal(param_state[key], caller_snapshots[pid][key])
     for param in manager.selected_params:
-        for key in ("exp_avg", "exp_avg_sq"):
+        for key in scaled_keys:
             assert inner.state[param][key].device.type == "cpu"
             assert inner.state[param][key].is_pinned()
             assert inner._scales[param][key].device.type == "cpu"
@@ -1832,12 +1844,12 @@ def test_precision_aware_fp16_moments_chunked_offload_matches_reference_and_chec
         step_both(1e-4)
 
     for param in manager.selected_params:
-        for key in ("exp_avg", "exp_avg_sq"):
+        for key in scaled_keys:
             assert inner._scales[param][key].is_cuda
 
     optimizer_offload.synchronize_optimizer_state_for_checkpoint()
     for param in manager.selected_params:
-        for key in ("exp_avg", "exp_avg_sq"):
+        for key in scaled_keys:
             assert inner._scales[param][key].device.type == "cpu"
     for (name, p_off), (_, p_ref) in zip(
         model_offload.named_parameters(), model_reference.named_parameters()

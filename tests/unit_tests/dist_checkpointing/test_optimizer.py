@@ -961,20 +961,32 @@ class TestDistributedOptimizer:
         reason="Precision-aware FusedAdam requires TE 2.1.0.dev0",
     )
     @pytest.mark.parametrize(
-        ("source_offload", "destination_offload"), [(False, True), (True, False), (True, True)]
+        ("source_offload", "destination_offload", "main_params_dtype"),
+        [
+            (False, True, torch.float32),
+            (True, False, torch.float32),
+            (True, True, torch.float32),
+            (True, True, torch.float16),
+        ],
     )
-    def test_chunked_offload_fp16_moments_distributed_checkpoint_compatibility(
-        self, tmp_path_dist_ckpt, source_offload, destination_offload
+    def test_chunked_offload_fp16_state_distributed_checkpoint_compatibility(
+        self, tmp_path_dist_ckpt, source_offload, destination_offload, main_params_dtype
     ):
-        """FP16 precision-aware moments + TE _scales round-trip across dist-ckpt and resume."""
+        """FP16 precision-aware moments/masters + TE _scales round-trip across dist-ckpt."""
 
         Utils.initialize_model_parallel(1, 1)
         optimizer_config_kwargs = {
             'lr': 1e-2,
+            'main_params_dtype': main_params_dtype,
             'exp_avg_dtype': torch.float16,
             'exp_avg_sq_dtype': torch.float16,
             'store_param_remainders': True,
         }
+        scaled_keys = (
+            ('exp_avg', 'exp_avg_sq', 'master_param')
+            if main_params_dtype == torch.float16
+            else ('exp_avg', 'exp_avg_sq')
+        )
         with (
             TempNamedDir(tmp_path_dist_ckpt / 'chunked_fp16_A', sync=True) as ckpt_dir_A,
             TempNamedDir(tmp_path_dist_ckpt / 'chunked_fp16_B', sync=True) as ckpt_dir_B,
@@ -1060,7 +1072,7 @@ class TestDistributedOptimizer:
                 restored = dist_optimizer_B._get_main_param_and_optimizer_states(model_param)
                 for key, expected in source_states[param_name].items():
                     actual = restored[key].detach().cpu()
-                    if key == 'param':
+                    if key == 'param' and main_params_dtype == torch.float32:
                         assert torch.equal(actual, expected), (
                             f"optimizer state '{key}' of parameter '{param_name}' "
                             "was not restored from the checkpoint"
@@ -1075,7 +1087,7 @@ class TestDistributedOptimizer:
                     for key, value in manager.optimizer.state[param].items():
                         if isinstance(value, torch.Tensor) and value.numel() == param.numel():
                             assert value.device.type == 'cpu' and value.is_pinned()
-                            if key in ('exp_avg', 'exp_avg_sq'):
+                            if key in scaled_keys:
                                 assert value.dtype == torch.float16
                                 assert manager.optimizer._scales[param][key].device.type == 'cpu'
 
@@ -1092,11 +1104,11 @@ class TestDistributedOptimizer:
                 optimizer_B.offload_optimizer_state_for_forward()
                 manager_B = dist_optimizer_B._optimizer_state_offloader
                 for param in manager_B.selected_params:
-                    for key in ('exp_avg', 'exp_avg_sq'):
+                    for key in scaled_keys:
                         assert manager_B.optimizer._scales[param][key].is_cuda
                 manager_B.synchronize_for_checkpoint()
                 for param in manager_B.selected_params:
-                    for key in ('exp_avg', 'exp_avg_sq'):
+                    for key in scaled_keys:
                         assert manager_B.optimizer._scales[param][key].device.type == 'cpu'
 
             for p_a, p_b in zip(model_A[0].parameters(), model_B[0].parameters()):
