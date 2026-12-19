@@ -1,4 +1,4 @@
-# Copyright (c) 2022-2024, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Helpers for converting a dense model to a MoE model in runtime"""
 
 import copy
@@ -136,11 +136,11 @@ def _convert_to_moe_state_dict(moe_model, dense_model):
     ) = _get_config(moe_model, dense_model)
 
     def _process_router_param(value):
-        value = value.data.data.clone()
+        if value is None:
+            return None
+        value = value.data.clone()
         value = torch.tensor_split(value, granularity, dim=0)[0]
-        value = [t.repeat(granularity, 1) for t in value]
-        value = torch.cat(value, dim=0)
-        return value
+        return value.repeat_interleave(granularity, dim=0)
 
     def _get_moe_activation_scale():
         """
@@ -155,9 +155,9 @@ def _convert_to_moe_state_dict(moe_model, dense_model):
 
     def _get_weight_scale():
         moe_activation_scale = _get_moe_activation_scale()
-        if gated_linear_unit == True:
-            scale = moe_activation_scale ** (1 / 3)
-        elif activation_func_name == ActivationFuncName.squared_relu:
+        if gated_linear_unit and activation_func_name == ActivationFuncName.squared_relu:
+            scale = moe_activation_scale ** (1 / 4)
+        elif gated_linear_unit or activation_func_name == ActivationFuncName.squared_relu:
             scale = moe_activation_scale ** (1 / 3)
         else:
             scale = moe_activation_scale ** (1 / 2)
@@ -167,34 +167,32 @@ def _convert_to_moe_state_dict(moe_model, dense_model):
         param = param.clone()
         scale = _get_weight_scale()
         param = param * scale
-        if activation_func_name == ActivationFuncName.silu and gated_linear_unit == True:
+        if gated_linear_unit:
             param_1, param_2 = torch.chunk(param, 2, dim=0)
             params_1 = torch.tensor_split(param_1, granularity, dim=0)
             params_2 = torch.tensor_split(param_2, granularity, dim=0)
             params = [torch.cat([params_1[i], params_2[i]], dim=0) for i in range(granularity)]
         else:
-            params = torch.tensor_split(param, granularity, dim=0)
+            params = list(torch.tensor_split(param, granularity, dim=0))
         params = params * expansion_rate
         return params
 
     def _process_fc1_bias_param(param):
-        # need to add test case, and re-implement this func according the test result
-        params = _process_fc1_weight_param(param)
-        params = [tensor.squeeze(0) for tensor in params]
-        return params
+        return _process_fc1_weight_param(param)
 
     def _process_fc2_weight_param(param):
         param = param.clone()
         scale = _get_weight_scale()
         param = param * scale
-        params = torch.tensor_split(param, granularity, dim=1)
+        params = list(torch.tensor_split(param, granularity, dim=1))
         params = params * expansion_rate
         return params
 
     def _process_fc2_bias_param(param):
         param = param.clone()
-        params = param.repeat(granularity * expansion_rate, 1)
-        return params
+        if moe_router_pre_softmax:
+            param = param * ((expansion_rate * granularity) / moe_router_topk)
+        return [param.clone() for _ in range(granularity * expansion_rate)]
 
     # Step 1. Copy values from dense state dict to moe state dict as init.
     dense_state_dict = copy.deepcopy(dense_model.state_dict())
@@ -237,6 +235,12 @@ def _convert_to_moe_state_dict(moe_model, dense_model):
         key_replace_new='mlp.router.weight',
         value_process_func=_process_router_param,
     )
+    _convert_key_value(
+        src_dict=moe_state_dict,
+        key_replace_old='mlp.router.bias',
+        key_replace_new='mlp.router.bias',
+        value_process_func=_process_router_param,
+    )
 
     # Step 4. Expand linear layer
     def _expand_key_value(
@@ -256,9 +260,18 @@ def _convert_to_moe_state_dict(moe_model, dense_model):
         for key in keys:
             param = src_dict[key]
             params = value_process_func(param)
-            for idx in range(num_local_experts):
-                new_key = key.replace(key_replace_old, key_replace_new).format(idx)
-                dist_dict[new_key] = params[ep_rank * num_local_experts + idx]
+            start = ep_rank * num_local_experts
+            local_params = params[start : start + num_local_experts]
+            key_template = key.replace(key_replace_old, key_replace_new)
+            if experts_type == ExpertsType.TEGroupedMLP:
+                # TE can pack weights and biases independently. Match the target layout
+                # so an initialized packed tensor cannot shadow the converted parameters.
+                packed_key = key_template.format("")
+                if packed_key in dist_dict:
+                    dist_dict[packed_key] = torch.stack(local_params)
+                    continue
+            for idx, local_param in enumerate(local_params):
+                dist_dict[key_template.format(idx)] = local_param.clone()
         return
 
     if experts_type == ExpertsType.SequentialMLP:
@@ -289,9 +302,19 @@ def _convert_to_moe_state_dict(moe_model, dense_model):
             value_process_func=_process_fc1_weight_param,
         )
         _expand_key_value(
+            key_replace_old='mlp.linear_fc1.bias',
+            key_replace_new='mlp.experts.linear_fc1.bias{}',
+            value_process_func=_process_fc1_bias_param,
+        )
+        _expand_key_value(
             key_replace_old='mlp.linear_fc2.weight',
             key_replace_new='mlp.experts.linear_fc2.weight{}',
             value_process_func=_process_fc2_weight_param,
+        )
+        _expand_key_value(
+            key_replace_old='mlp.linear_fc2.bias',
+            key_replace_new='mlp.experts.linear_fc2.bias{}',
+            value_process_func=_process_fc2_bias_param,
         )
     else:
         raise ValueError(f"unknown moe weight format {experts_type}")
