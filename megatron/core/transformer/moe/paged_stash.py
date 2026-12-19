@@ -11,6 +11,7 @@ from megatron.core.extensions.transformer_engine import is_grouped_tensor_marked
 from megatron.core.full_cuda_graph import FullCudaGraphWrapper
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.tensor_parallel.random import is_checkpoint_without_output_tensor
+from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
 from megatron.core.transformer.moe.ops.paged_stash import (
     GLOBAL_BLOCK_SIZE,
     GLOBAL_MAX_BLOCKS,
@@ -1165,6 +1166,7 @@ class PagedStashRunner:
         # each layer.
         seen_cfg_ids = set()
         self._configs_to_sync_moe_paged_stash = []
+        self._saved_router_state: list[tuple[torch.Tensor, torch.Tensor]] = []
 
         def _track_cfg(c):
             if c is None or not hasattr(c, 'moe_paged_stash'):
@@ -1209,6 +1211,75 @@ class PagedStashRunner:
             qb_logit_span = getattr(router, "qb_logit_span", None)
             if qb_logit_span is not None:
                 qb_logit_span.zero_()
+
+    def _iter_moe_router_candidates(self) -> list:
+        """Return deduplicated router and model modules that may hold MoE router state."""
+        seen_ids: set[int] = set()
+        candidates = []
+        for mlp in self.moe_layers + self.megakernel_moe_layers:
+            router = getattr(mlp, 'router', None)
+            if router is not None and id(router) not in seen_ids:
+                seen_ids.add(id(router))
+                candidates.append(router)
+        for model_chunk in getattr(self, 'model', ()) or ():
+            unwrapped = model_chunk
+            while not hasattr(unwrapped, 'modules') and hasattr(unwrapped, 'module'):
+                unwrapped = unwrapped.module
+            modules_fn = getattr(unwrapped, 'modules', None)
+            if callable(modules_fn):
+                for module in modules_fn():
+                    if id(module) not in seen_ids:
+                        seen_ids.add(id(module))
+                        candidates.append(module)
+        return candidates
+
+    def _snapshot_moe_router_state(self) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        """Snapshot persistent MoE router buffers mutated by finalize_model_grads."""
+        saved: list[tuple[torch.Tensor, torch.Tensor]] = []
+        seen_tensor_ids: set[int] = set()
+        with torch.no_grad():
+            for module in self._iter_moe_router_candidates():
+                for attr in ('expert_bias', 'qb_beta', 'qb_bin_bounds'):
+                    tensor = getattr(module, attr, None)
+                    if isinstance(tensor, torch.Tensor) and id(tensor) not in seen_tensor_ids:
+                        seen_tensor_ids.add(id(tensor))
+                        saved.append((tensor, tensor.detach().clone()))
+        return saved
+
+    def _reset_moe_router_state(self) -> None:
+        """Restore persistent router state and discard per-step accumulators/metrics on rerun.
+
+        Every tensor buffer is updated in place so CUDA graph captures keep valid addresses.
+        """
+        saved_router_state = getattr(self, '_saved_router_state', None)
+        if saved_router_state:
+            with torch.no_grad():
+                for tensor, snapshot in saved_router_state:
+                    tensor.copy_(snapshot)
+
+        self._reset_qb_histograms()
+
+        for module in self._iter_moe_router_candidates():
+            local_tokens = getattr(module, 'local_tokens_per_expert', None)
+            if local_tokens is not None:
+                local_tokens.zero_()
+            reset_global = getattr(module, 'reset_global_aux_loss_tracker', None)
+            if callable(reset_global):
+                reset_global()
+            qb_beta_accum = getattr(module, 'qb_beta_accum', None)
+            if qb_beta_accum is not None:
+                qb_beta_accum.zero_()
+            qb_beta_count = getattr(module, 'qb_beta_count', None)
+            if qb_beta_count is not None:
+                qb_beta_count.zero_()
+            qb_histogram = getattr(module, 'qb_histogram', None)
+            if qb_histogram is not None:
+                qb_histogram.zero_()
+            qb_logit_span = getattr(module, 'qb_logit_span', None)
+            if qb_logit_span is not None:
+                qb_logit_span.zero_()
+
+        get_moe_metrics_tracker().clear()
 
     def data_read(self, data_iterator, model, training, num_microbatches):
         """Read all microbatch inputs from Dataloader and copy to static buffers."""
@@ -1328,7 +1399,9 @@ class PagedStashRunner:
         # The dropless retry replays every microbatch. Preserve CUDA addresses while
         # discarding the failed attempt so each token contributes exactly once.
         if is_training:
-            self._reset_qb_histograms()
+            self._reset_moe_router_state()
+        else:
+            get_moe_metrics_tracker().clear()
 
         # Set grad to zero.
         for model_chunk in self.model:
@@ -1414,82 +1487,89 @@ class PagedStashRunner:
         saved_moe_paged_stash_values = [
             (config, config.moe_paged_stash) for config in self._configs_to_sync_moe_paged_stash
         ]
-        num_tries = 0
-        while True:
-            num_tries += 1
-            data_iterator, data_list = self.data_read(
-                data_iterator, model, training, num_microbatches
+        saved_capacity_factors = [
+            (
+                mlp.token_dispatcher._comm_manager,
+                mlp.token_dispatcher.config.moe_expert_rank_capacity_factor,
             )
+            for mlp in self.moe_layers
+            if hasattr(mlp, 'token_dispatcher')
+            and hasattr(mlp.token_dispatcher._comm_manager, 'moe_expert_rank_capacity_factor')
+        ]
+        self._saved_router_state = self._snapshot_moe_router_state() if training else []
+        num_tries = 0
+        try:
+            while True:
+                num_tries += 1
+                data_iterator, data_list = self.data_read(
+                    data_iterator, model, training, num_microbatches
+                )
 
-            kwargs['data_iterator'] = data_list
-            result = self.forward_backward_func(*args, **kwargs)
+                kwargs['data_iterator'] = data_list
+                result = self.forward_backward_func(*args, **kwargs)
 
-            stash_overflow_ranks, overbudget_ranks, host_spill_ranks = self.check_moe_overflow()
-            if stash_overflow_ranks == 0 and overbudget_ranks == 0:
-                if host_spill_ranks > 0:
+                stash_overflow_ranks, overbudget_ranks, host_spill_ranks = self.check_moe_overflow()
+                if stash_overflow_ranks == 0 and overbudget_ranks == 0:
+                    if host_spill_ranks > 0:
+                        log_single_rank(
+                            logger,
+                            logging.INFO,
+                            "Paged stash: spilled activations to pinned host "
+                            f"on {host_spill_ranks} rank(s) (CUDA stash full). "
+                            "Consider increasing moe_paged_stash_buffer_size_factor_cuda for "
+                            "potentially better performance.",
+                        )
+                    # Only after an actual rerun: rebootstrap NCCL EP
+                    if num_tries > 1:
+                        for mlp in self.moe_layers:
+                            mlp.token_dispatcher.invalidate_ep_bootstrap()
+                        for mlp in self.megakernel_moe_layers:
+                            mlp.megakernel_experts.invalidate_ep_bootstrap()
+                        nccl_ep_release_context()
+                    break
+
+                # Overflow or over-budget: prepare_for_rerun clears capacity factor and paged stash.
+                if overbudget_ranks > 0:
+                    needed = (
+                        f" Peak receive capacity needed was {self._required_recv_capacity} tokens "
+                        "per rank."
+                        if self._required_recv_capacity is not None
+                        else ""
+                    )
+                    factor = (
+                        f" Set moe_expert_rank_capacity_factor >= "
+                        f"{self._required_capacity_factor:.2f} to avoid the rerun; it is not "
+                        "carried across a restart."
+                        if self._required_capacity_factor is not None
+                        else " Consider increasing moe_expert_rank_capacity_factor."
+                    )
                     log_single_rank(
                         logger,
                         logging.INFO,
-                        "Paged stash: spilled activations to pinned host "
-                        f"on {host_spill_ranks} rank(s) (CUDA stash full). "
-                        "Consider increasing moe_paged_stash_buffer_size_factor_cuda for "
-                        "potentially better performance.",
+                        "Paged stash: token drop during MoE token dispatch (over budget) "
+                        f"on {overbudget_ranks} rank(s).{needed}{factor}",
                     )
-                # Restore moe_expert_rank_capacity_factor on every HybridEP MoE layer so the
-                # next step uses the static dispatch budget again (cleared by prepare_for_rerun
-                # on a failed retry).
-                for mlp in self.moe_layers:
-                    if hasattr(mlp, 'token_dispatcher') and hasattr(
-                        mlp.token_dispatcher._comm_manager, 'moe_expert_rank_capacity_factor'
-                    ):
-                        mlp.token_dispatcher._comm_manager.moe_expert_rank_capacity_factor = (
-                            mlp.token_dispatcher.config.moe_expert_rank_capacity_factor
-                        )
-                # Only after an actual rerun: rebootstrap NCCL EP
-                if num_tries > 1:
-                    for mlp in self.moe_layers:
-                        mlp.token_dispatcher.invalidate_ep_bootstrap()
-                    for mlp in self.megakernel_moe_layers:
-                        mlp.megakernel_experts.invalidate_ep_bootstrap()
-                    nccl_ep_release_context()
-                for config, value in saved_moe_paged_stash_values:
-                    config.moe_paged_stash = value
-                break
-
-            # Overflow or over-budget: prepare_for_rerun clears capacity factor and paged stash.
-            if overbudget_ranks > 0:
-                needed = (
-                    f" Peak receive capacity needed was {self._required_recv_capacity} tokens "
-                    "per rank."
-                    if self._required_recv_capacity is not None
-                    else ""
-                )
-                factor = (
-                    f" Set moe_expert_rank_capacity_factor >= "
-                    f"{self._required_capacity_factor:.2f} to avoid the rerun; it is not "
-                    "carried across a restart."
-                    if self._required_capacity_factor is not None
-                    else " Consider increasing moe_expert_rank_capacity_factor."
-                )
-                log_single_rank(
-                    logger,
-                    logging.INFO,
-                    "Paged stash: token drop during MoE token dispatch (over budget) "
-                    f"on {overbudget_ranks} rank(s).{needed}{factor}",
-                )
-            if stash_overflow_ranks > 0:
-                log_single_rank(
-                    logger,
-                    logging.INFO,
-                    "Paged stash: stashing buffer overflow "
-                    f"on {stash_overflow_ranks} rank(s). "
-                    "Consider increasing moe_paged_stash_buffer_size_factor_cuda or "
-                    "moe_paged_stash_buffer_size_factor_cpu.",
-                )
-            # Give up before rebuilding anything: the retry has already run, so another
-            # prepare_for_rerun would tear down and regrow the EP context on the way out.
-            assert (
-                num_tries < _MAX_RERUN_ATTEMPTS
-            ), f"PagedStashRunner: num_tries {num_tries} exceeded max attempts!!!"
-            self.prepare_for_rerun(is_training=training)
+                if stash_overflow_ranks > 0:
+                    log_single_rank(
+                        logger,
+                        logging.INFO,
+                        "Paged stash: stashing buffer overflow "
+                        f"on {stash_overflow_ranks} rank(s). "
+                        "Consider increasing moe_paged_stash_buffer_size_factor_cuda or "
+                        "moe_paged_stash_buffer_size_factor_cpu.",
+                    )
+                # Give up before rebuilding anything: the retry has already run, so another
+                # prepare_for_rerun would tear down and regrow the EP context on the way out.
+                assert (
+                    num_tries < _MAX_RERUN_ATTEMPTS
+                ), f"PagedStashRunner: num_tries {num_tries} exceeded max attempts!!!"
+                self.prepare_for_rerun(is_training=training)
+        finally:
+            self._saved_router_state = []
+            # Always restore capacity factors and moe_paged_stash so the next step starts
+            # with the original static dispatch budget even if a retry raises an exception.
+            for comm_manager, capacity_factor in saved_capacity_factors:
+                comm_manager.moe_expert_rank_capacity_factor = capacity_factor
+            for config, value in saved_moe_paged_stash_values:
+                config.moe_paged_stash = value
         return result
