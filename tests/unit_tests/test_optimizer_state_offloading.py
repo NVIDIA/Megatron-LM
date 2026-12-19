@@ -1693,3 +1693,190 @@ def test_optimizer_owned_masters_ride_with_their_state_chunk():
                 assert torch.equal(value.cpu(), expected.cpu()), key
 
     del model_offload, optimizer_offload, model_reference, optimizer_reference
+
+
+@pytest.mark.parametrize(
+    ("exp_avg_dtype", "exp_avg_sq_dtype"),
+    [
+        (torch.float16, torch.float16),
+        (torch.bfloat16, torch.float16),
+        (torch.float32, torch.float16),
+        (torch.float16, torch.float32),
+        ('fp16', 'fp16'),
+        ('bf16', 'fp16'),
+    ],
+)
+def test_chunked_optimizer_state_offload_config_accepts_fp16_moments(
+    exp_avg_dtype, exp_avg_sq_dtype
+):
+    """OptimizerConfig accepts precision-aware FP16 moments with chunked state offload."""
+
+    config = OptimizerConfig(
+        optimizer="adam",
+        bf16=True,
+        use_distributed_optimizer=True,
+        use_precision_aware_optimizer=True,
+        main_params_dtype=torch.float32,
+        exp_avg_dtype=exp_avg_dtype,
+        exp_avg_sq_dtype=exp_avg_sq_dtype,
+        chunked_optimizer_state_offload=True,
+    )
+    config.validate()
+    assert config.exp_avg_dtype == exp_avg_dtype
+    assert config.exp_avg_sq_dtype == exp_avg_sq_dtype
+
+
+@pytest.mark.skipif(
+    not TE_FUSED_ADAM_AVAILABLE or not is_te_min_version("2.1.0.dev0"),
+    reason="Requires TE FusedAdam with precision-aware optimizer support",
+)
+@pytest.mark.parametrize("store_param_remainders", [False, True])
+@pytest.mark.usefixtures("model_parallel_context")
+def test_precision_aware_fp16_moments_chunked_offload_matches_reference_and_checkpoints(
+    store_param_remainders,
+):
+    """TE FP16 moments + per-tensor FP32 scales stage, offload, and checkpoint cleanly."""
+
+    precision_aware = dict(
+        num_layers=16 * torch.distributed.get_world_size(),
+        lr=1e-3,
+        use_precision_aware_optimizer=True,
+        main_params_dtype=torch.float32,
+        exp_avg_dtype=torch.float16,
+        exp_avg_sq_dtype=torch.float16,
+        store_param_remainders=store_param_remainders,
+    )
+    torch.manual_seed(42)
+    model_offload, optimizer_offload = create_model_and_optimizer(
+        chunk_size_mb=1, **precision_aware
+    )
+    torch.manual_seed(42)
+    model_reference, optimizer_reference = create_model_and_optimizer(
+        chunked_optimizer_state_offload=False, **precision_aware
+    )
+
+    dist_opt = optimizer_offload.chained_optimizers[0]
+    manager = dist_opt._optimizer_state_offloader
+    assert manager is not None and len(manager.chunks) > 2
+    inner = manager.optimizer
+    ref_inner = optimizer_reference.chained_optimizers[0].optimizer
+
+    # Exercise both tiny gradients (1e-7 -> v ~ 1e-14, well below unscaled FP16 min_norm=6.1e-5
+    # so TE per-tensor FP32 scales are essential) and normal-scale gradients.
+    torch.manual_seed(123)
+    for grad_scale in (1e-7, 1e-7, 1.0):
+        inputs = torch.randn(8, 256, dtype=torch.bfloat16, device="cuda") * grad_scale
+        offload_before_forward(optimizer_offload)
+        run_forward_backward_step(model_offload, optimizer_offload, input_tensor=inputs)
+
+        output = model_reference(inputs)
+        output.sum().backward()
+        optimizer_reference.step()
+        optimizer_reference.zero_grad()
+
+    # During training, FP16 moments are offloaded to pinned CPU while tiny _scales stay on CUDA.
+    for param_offload in manager.selected_params:
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert (
+                inner.state[param_offload][key].device.type == "cpu"
+                and inner.state[param_offload][key].is_pinned()
+            )
+            assert inner._scales[param_offload][key].is_cuda
+
+    optimizer_offload.synchronize_optimizer_state_for_checkpoint()
+
+    # After checkpoint sync, FP16 moments are pinned CPU, paired FP32 scales move to CPU, and
+    # both match the non-offloaded reference bit-for-bit.
+    ref_params = [p for group in ref_inner.param_groups for p in group["params"]]
+    assert len(ref_params) == len(manager._params)
+    for param_offload, param_ref in zip(manager._params, ref_params):
+        for key in ("exp_avg", "exp_avg_sq"):
+            state_val = inner.state[param_offload][key]
+            scale_val = inner._scales[param_offload][key]
+            assert state_val.dtype == torch.float16
+            assert state_val.device.type == "cpu" and state_val.is_pinned()
+            assert scale_val.dtype == torch.float32
+            assert scale_val.device.type == "cpu"
+            assert torch.equal(state_val, ref_inner.state[param_ref][key].cpu())
+            assert torch.equal(scale_val, ref_inner._scales[param_ref][key].cpu())
+            torch.testing.assert_close(
+                inner.get_unscaled_state(param_offload, key),
+                ref_inner.get_unscaled_state(param_ref, key).cpu(),
+                atol=0,
+                rtol=0,
+            )
+        expected_master_dtype = torch.int16 if store_param_remainders else torch.float32
+        assert inner.state[param_offload]["master_param"].dtype == expected_master_dtype
+        assert inner.state[param_offload]["master_param"].device.type == "cpu"
+
+    for (name, p_off), (_, p_ref) in zip(
+        model_offload.named_parameters(), model_reference.named_parameters()
+    ):
+        torch.testing.assert_close(p_off, p_ref, atol=0, rtol=0, msg=name)
+
+    # 1. DistributedOptimizer.state_dict() succeeds on offloaded FP16 without unscaling crash.
+    dist_sd = dist_opt.state_dict()
+    assert all(g["step"] == 3 for g in dist_sd["optimizer"]["param_groups"])
+
+    # 2. TE inner.state_dict() -> load_state_dict_without_device_cast preserves state & scales.
+    saved_inner_sd = inner.state_dict()
+    before_unscaled = {
+        p: {k: inner.get_unscaled_state(p, k).clone() for k in ("exp_avg", "exp_avg_sq")}
+        for p in manager.selected_params
+    }
+    manager.load_state_dict_without_device_cast(saved_inner_sd)
+    for param in manager.selected_params:
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert (
+                inner.state[param][key].device.type == "cpu" and inner.state[param][key].is_pinned()
+            )
+            assert inner._scales[param][key].device.type == "cpu"
+            torch.testing.assert_close(
+                inner.get_unscaled_state(param, key),
+                before_unscaled[param][key],
+                atol=1e-6,
+                rtol=1e-3,
+            )
+
+    # 3. Simulated dist-ckpt reload: initialize_state_for_loading ->
+    #    _set_main_param_and_optimizer_states followed by continued chunked training must stay
+    #    aligned with the non-offloaded reference.
+    saved_model_states = {
+        model_param: {
+            k: v.detach().clone()
+            for k, v in dist_opt._get_main_param_and_optimizer_states(model_param).items()
+        }
+        for model_param in dist_opt.model_param_group_index_map
+    }
+    manager.initialize_state_for_loading(dist_opt.init_state_fn, dist_opt.config)
+    for model_param, tensors in saved_model_states.items():
+        dist_opt._set_main_param_and_optimizer_states(
+            model_param, {k: v.clone() for k, v in tensors.items()}
+        )
+    manager.adopt_cpu_optimizer_state()
+
+    for _ in range(2):
+        inputs = torch.randn(8, 256, dtype=torch.bfloat16, device="cuda") * 1e-4
+        offload_before_forward(optimizer_offload)
+        run_forward_backward_step(model_offload, optimizer_offload, input_tensor=inputs)
+
+        output = model_reference(inputs)
+        output.sum().backward()
+        optimizer_reference.step()
+        optimizer_reference.zero_grad()
+
+    # Resumed chunked training restores _scales back to CUDA.
+    for param in manager.selected_params:
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert inner._scales[param][key].is_cuda
+
+    optimizer_offload.synchronize_optimizer_state_for_checkpoint()
+    for param in manager.selected_params:
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert inner._scales[param][key].device.type == "cpu"
+    for (name, p_off), (_, p_ref) in zip(
+        model_offload.named_parameters(), model_reference.named_parameters()
+    ):
+        torch.testing.assert_close(p_off, p_ref, atol=1e-4, rtol=1e-3, msg=name)
+
+    del model_offload, optimizer_offload, model_reference, optimizer_reference

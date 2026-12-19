@@ -1227,7 +1227,18 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         optimizer state (e.g., exp_avg, exp_avg_sq) are stored in a separate
         checkpoint file by calling 'save_parameter_state()'.
         """
-        inner_state_dict = self.optimizer.state_dict()
+        if (
+            self._optimizer_state_offloader is not None
+            and USING_TE_OPTIMIZER
+            and not isinstance(self.optimizer, HybridDeviceOptimizer)
+            and isinstance(self.optimizer, torch.optim.Optimizer)
+        ):
+            # DistributedOptimizer.state_dict() discards inner_state_dict["state"] and only
+            # needs param_groups; skip TE FusedAdam.state_dict() which would unscale every
+            # offloaded FP16/BF16 state tensor into temporary FP32 CPU buffers just to drop them.
+            inner_state_dict = torch.optim.Optimizer.state_dict(self.optimizer)
+        else:
+            inner_state_dict = self.optimizer.state_dict()
         state_dict = {}
 
         # Extract 'step', for non-Apex/TE support.
