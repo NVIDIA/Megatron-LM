@@ -217,8 +217,8 @@ def test_registration_order_rejects_reordered_execution(distributed_setup):
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     model = Model().to(device)
-    registration = RuntimePolicy(prefetch_order=PrefetchOrder.REGISTRATION)
-    with fully_shard_context(FsdpContext(device=device, runtime_policy=registration)):
+    runtime_policy = RuntimePolicy(prefetch_order=PrefetchOrder.REGISTRATION)
+    with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)):
         for layer in model.children():
             fully_shard(layer, mesh, _default_placements())
         fully_shard(model, mesh, _default_placements())
@@ -312,8 +312,8 @@ def test_sibling_roots_share_context_and_cross_root_orders(distributed_setup):
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     model = MultiChildModel(dim=4, num_children=2).to(device)
 
-    registration = RuntimePolicy(prefetch_order=PrefetchOrder.REGISTRATION)
-    with fully_shard_context(FsdpContext(device=device, runtime_policy=registration)):
+    runtime_policy = RuntimePolicy(prefetch_order=PrefetchOrder.REGISTRATION)
+    with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)):
         fully_shard(model.layers[0], mesh=mesh, placements=_default_placements())
         fully_shard(model.layers[1], mesh=mesh, placements=_default_placements())
 
@@ -372,8 +372,8 @@ def test_nested_prefetch_orders_use_dfs(distributed_setup):
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     model = NestedSiblingModel(dim=4).to(device)
 
-    registration = RuntimePolicy(prefetch_order=PrefetchOrder.REGISTRATION)
-    with fully_shard_context(FsdpContext(device=device, runtime_policy=registration)):
+    runtime_policy = RuntimePolicy(prefetch_order=PrefetchOrder.REGISTRATION)
+    with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)):
         fully_shard(model.left.inner, mesh=mesh, placements=_default_placements())
         fully_shard(model.left, mesh=mesh, placements=_default_placements())
         fully_shard(model.right, mesh=mesh, placements=_default_placements())
@@ -419,8 +419,8 @@ def test_nested_and_sibling_roots_use_cross_root_orders(distributed_setup):
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     model = NestedSiblingModel(dim=4).to(device)
 
-    registration = RuntimePolicy(prefetch_order=PrefetchOrder.REGISTRATION)
-    with fully_shard_context(FsdpContext(device=device, runtime_policy=registration)):
+    runtime_policy = RuntimePolicy(prefetch_order=PrefetchOrder.REGISTRATION)
+    with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)):
         fully_shard(model.left.inner, mesh=mesh, placements=_default_placements())
         fully_shard(model.left, mesh=mesh, placements=_default_placements())
         fully_shard(model.right, mesh=mesh, placements=_default_placements())
