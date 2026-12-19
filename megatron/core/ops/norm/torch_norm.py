@@ -35,7 +35,7 @@ class LayerNormBuilder(Protocol):
 class WrappedTorchNorm:
     """
     A conditional wrapper to initialize an instance of PyTorch's
-    `LayerNorm` or `RMSNorm` based on input
+    `LayerNorm` or `RMSNorm`, or Megatron's `L2Norm`, based on input.
     """
 
     def __new__(
@@ -70,11 +70,11 @@ class WrappedTorchNorm:
 
             norm_cls = torch.nn.RMSNorm
         elif config.normalization == "L2Norm":
-            norm_cls = torch.nn.L2Norm
+            norm_cls = L2Norm
         else:
             raise Exception("Only LayerNorm, RMSNorm and L2Norm are currently supported")
 
-        instance = norm_cls(normalized_shape=hidden_size, eps=eps)
+        instance = norm_cls(hidden_size, eps=eps)
         if config.normalization == "RMSNorm":
             instance.weight.is_rmsnorm_weight = True
         instance.returns_residual = False
