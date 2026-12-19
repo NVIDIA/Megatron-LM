@@ -63,7 +63,7 @@ below; until then its module carries the availability checks it had before the m
 | `ssm/gdp/kernels` | Inference-only fork of FLA's GDP kernels and their chunk descriptors |
 | `ssm/context_parallel` | Chunkwise SSM communication and the FLA and cuDNN GDP backends |
 | `attention/dsa` | `modules.py` (DSA over MLA), `dsa_gqa.py` (DSA over GQA) with its min-memory training and paged inference paths, layout/masking, indexer loss, the backend hooks and the TileLang and cuDNN adapters |
-| `attention/dsa/kernels` | TileLang kernels, and the Triton kernels of the DSA-over-GQA min-memory and inference paths |
+| `attention/dsa/kernels` | TileLang kernels, and the Triton kernels of the DSA-over-GQA min-memory, inference and batch-invariant paths |
 | `attention/csa` | `modules.py` with the compressor, indexer and attention modules; `output_rope.py`, the output rotation and its backward reconstruction |
 | `attention/csa/kernels` | SBHD and packed THD sparse attention, teacher LSE, packed layout, indexer loss and CP helpers |
 | `attention/mla.py` | Absorbed MLA operation and its projection/layout helpers |

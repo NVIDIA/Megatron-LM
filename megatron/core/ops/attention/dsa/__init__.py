@@ -40,11 +40,14 @@ declines a shape leaves it to the PyTorch path.
 
 DSA over GQA (``dsa_indexer_mode == "simplified"``): ``DSGQACoreAttention`` takes the query
 ``[sq, b, np, hn]``, a one-group key and value, and the layer input, which
-``SimplifiedDSGQAIndexer`` projects to a one-head query and key. Packed THD input, attention
-bias and context parallelism are rejected, and so is sequence parallelism outside dynamic
-batching. ``dsa_kernel_backend`` chooses ``min-memory-triton`` (``none`` resolves to it) or
+``SimplifiedDSGQAIndexer`` projects to a one-head query and key after gathering
+sequence-parallel input over ``pg_collection.tp``. Attention bias is rejected.
+``dsa_kernel_backend`` chooses ``min-memory-triton`` (``none`` resolves to it) or
 ``min-memory-torch``, which run ``dsa_min_memory`` with its Triton kernels on or off, or
-``reference``, a dense-mask path; ``tilelang`` and ``cudnn`` are rejected.
+``reference``, a dense-mask path; ``tilelang`` and ``cudnn`` are rejected. Only the min-memory
+backends take packed THD input (batch 1, outside CUDA graph capture) and context parallelism
+(``cp_comm_type="allgather"`` with the zigzag ``attention_cp_layout``), and only they run
+``batch_invariant_mode``, which routes and attends with ``kernels.dsa_gqa_batch_invariant``.
 ``dsa_fwd_use_dense_attn`` runs dense attention and a dense KL loss to warm up the indexer.
 
 Only DSA over GQA runs dynamic-batching inference, on the kernels that
@@ -52,7 +55,8 @@ Only DSA over GQA runs dynamic-batching inference, on the kernels that
 indexer-key caches and the backend's step plan (``DSAMetadata`` or ``FlashInferDSAMetadata``);
 ``DSGQACoreAttention`` appends each step's indexer keys. With ``"triton"`` (the default,
 ``dsa_gqa_inference``), prefill rows score with Triton; decode rows score with Gluon and select
-with FlashInfer's GVR2 top-k, or take the prefill row path in deterministic mode.
+with FlashInfer's GVR2 top-k, or take the prefill row path in deterministic mode. In
+``batch_invariant_mode`` every row runs ``kernels.dsa_gqa_batch_invariant``, as training does.
 ``"flashinfer"`` (``dsa_gqa_flashinfer``) runs FlashInfer's DSA kernels and FA4, and raises if
 they are missing. Each backend's module, and FlashInfer with it, is imported on first use.
 """

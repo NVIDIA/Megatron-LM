@@ -137,6 +137,9 @@ FORWARDED = {
     "megatron.core.transformer.experimental_attention_variant.dsa_tilelang_kernels": (
         "megatron.core.ops.attention.dsa.dsa_tilelang_kernels",
     ),
+    "megatron.core.transformer.experimental_attention_variant.dsa_gqa_batch_invariant": (
+        "megatron.core.ops.attention.dsa.kernels.dsa_gqa_batch_invariant",
+    ),
     "megatron.core.transformer.experimental_attention_variant.dsa_gqa_inference_kernels": (
         "megatron.core.ops.attention.dsa.kernels.dsa_gqa_inference_kernels",
     ),
