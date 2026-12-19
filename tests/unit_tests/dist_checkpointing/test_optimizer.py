@@ -961,10 +961,17 @@ class TestDistributedOptimizer:
         reason="Precision-aware FusedAdam requires TE 2.1.0.dev0",
     )
     @pytest.mark.parametrize(
-        ("source_offload", "destination_offload"), [(False, True), (True, False), (True, True)]
+        ("source_offload", "destination_offload", "fp8_recipe"),
+        [
+            (False, True, None),
+            (True, False, None),
+            (True, True, None),
+            (True, False, 'mxfp8'),
+            (True, True, 'mxfp8'),
+        ],
     )
     def test_chunked_offload_fp16_moments_distributed_checkpoint_compatibility(
-        self, tmp_path_dist_ckpt, source_offload, destination_offload
+        self, tmp_path_dist_ckpt, source_offload, destination_offload, fp8_recipe
     ):
         """FP16 precision-aware moments + TE _scales round-trip across dist-ckpt and resume."""
 
@@ -974,6 +981,7 @@ class TestDistributedOptimizer:
             'exp_avg_dtype': torch.float16,
             'exp_avg_sq_dtype': torch.float16,
             'store_param_remainders': True,
+            'fp8_recipe': fp8_recipe,
         }
         with (
             TempNamedDir(tmp_path_dist_ckpt / 'chunked_fp16_A', sync=True) as ckpt_dir_A,
@@ -1019,6 +1027,10 @@ class TestDistributedOptimizer:
             save(optimizer_A.sharded_state_dict(model_sharded_sd_A, metadata=metadata), ckpt_dir_A)
 
             dist_optimizer_A = optimizer_A.chained_optimizers[0]
+            if fp8_recipe == 'mxfp8':
+                assert not dist_optimizer_A.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+            else:
+                assert dist_optimizer_A.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
             source_states = {}
             for model_param in dist_optimizer_A.model_param_group_index_map:
                 tensors = dist_optimizer_A._get_main_param_and_optimizer_states(model_param)
@@ -1066,11 +1078,14 @@ class TestDistributedOptimizer:
                             "was not restored from the checkpoint"
                         )
                     else:
+                        assert expected.dtype == torch.float32 and actual.dtype == torch.float32
                         torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-12)
 
             if destination_offload:
                 manager = dist_optimizer_B._optimizer_state_offloader
                 assert manager is not None
+                if fp8_recipe == 'mxfp8':
+                    assert not manager._master_in_optimizer_state
                 for param in manager.selected_params:
                     for key, value in manager.optimizer.state[param].items():
                         if isinstance(value, torch.Tensor) and value.numel() == param.numel():

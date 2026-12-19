@@ -1783,8 +1783,9 @@ def test_precision_aware_fp16_moments_chunked_offload_matches_reference_and_chec
     dist_sd = dist_opt.state_dict()
     assert all(g["step"] == 3 for g in dist_sd["optimizer"]["param_groups"])
 
-    # 2. load_state_dict_without_device_cast() preserves CPU moments/scales and does not mutate
-    #    caller-owned CUDA FP32 state_dict tensors in place.
+    # 2. load_state_dict_without_device_cast() drains any pending first-chunk prefetch, preserves
+    #    CPU moments/scales, does not mutate caller-owned CUDA FP32 state_dict tensors in place,
+    #    and leaves the first resumed step working.
     saved_inner_sd = inner.state_dict()
     for param_state in saved_inner_sd["state"].values():
         for key in ("exp_avg", "exp_avg_sq"):
@@ -1797,7 +1798,10 @@ def test_precision_aware_fp16_moments_chunked_offload_matches_reference_and_chec
         p: {k: inner.get_unscaled_state(p, k).clone() for k in ("exp_avg", "exp_avg_sq")}
         for p in manager.selected_params
     }
+    manager.prefetch_for_step()
+    assert manager._first_prefetch is not None
     manager.load_state_dict_without_device_cast(saved_inner_sd)
+    assert manager._first_prefetch is None
     for pid, param_state in saved_inner_sd["state"].items():
         for key in ("exp_avg", "exp_avg_sq"):
             assert torch.equal(param_state[key], caller_snapshots[pid][key])
@@ -1812,6 +1816,11 @@ def test_precision_aware_fp16_moments_chunked_offload_matches_reference_and_chec
                 atol=1e-6,
                 rtol=1e-3,
             )
+    step_both(1e-4)
+    for param in manager.selected_params:
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert inner._scales[param][key].is_cuda
+    optimizer_offload.synchronize_optimizer_state_for_checkpoint()
 
     # 3. initialize_state_for_loading -> reload -> resumed training restores _scales to CUDA.
     saved_model_states = {

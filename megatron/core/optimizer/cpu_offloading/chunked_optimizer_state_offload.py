@@ -570,6 +570,10 @@ class ChunkedOptimizerStateOffloader:
                 "when preparing a distributed-checkpoint load"
             )
 
+        if self._first_prefetch is not None:
+            self.offload_for_forward(offload_master=False)
+            self._d2h_stream.synchronize()
+
         # Checkpoint preparation may have put explicit MCore masters on CPU. Restore the
         # selected master window so third-party initializers always observe CUDA parameters.
         self._schedule_master_h2d()
@@ -643,6 +647,10 @@ class ChunkedOptimizerStateOffloader:
             restored_group = dict(saved_group)
             restored_group["params"] = current_group["params"]
             restored_groups.append(restored_group)
+
+        if self._first_prefetch is not None:
+            self.offload_for_forward(offload_master=False)
+            self._d2h_stream.synchronize()
 
         set_scaled_state = getattr(self.optimizer, "set_scaled_state", None)
         state_dtype_map = getattr(self.optimizer, "name_to_dtype_map", None)

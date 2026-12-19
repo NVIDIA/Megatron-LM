@@ -1518,9 +1518,21 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             main_param = self.optimizer.param_groups[group_index]["params"][group_order]
             optim_state = self.optimizer.state[main_param]
             tensors = {"param": main_param}
+            use_te_scaled_state = (
+                self.config.use_precision_aware_optimizer
+                and USING_TE_OPTIMIZER
+                and isinstance(self.optimizer, Adam)
+            )
             for k, v in optim_state.items():
                 if isinstance(v, torch.Tensor):
-                    tensors[k] = v
+                    if (
+                        use_te_scaled_state
+                        and k in self.optimizer.name_to_dtype_map
+                        and v.dtype == torch.float16
+                    ):
+                        tensors[k] = self.optimizer.get_unscaled_state(main_param, k)
+                    else:
+                        tensors[k] = v
         return tensors
 
     @staticmethod
@@ -1630,6 +1642,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             for k, v in optim_state.items():
                 if isinstance(v, torch.Tensor):
                     dst_tensors[k] = v
+            use_te_scaled_state = (
+                self.config.use_precision_aware_optimizer
+                and USING_TE_OPTIMIZER
+                and isinstance(self.optimizer, Adam)
+            )
             # For fp32 model params, main_param is an autograd-tracked view of
             # the model param (built without detach() in
             # _build_model_and_main_param_groups), so the in-place copy must
@@ -1650,7 +1667,26 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         source_key = "param"
                     if not isinstance(tensors[source_key], torch.Tensor):
                         continue
-                    dst_tensors[key].copy_(tensors[source_key])
+                    if (
+                        use_te_scaled_state
+                        and key != "param"
+                        and key in self.optimizer.name_to_dtype_map
+                        and dst_tensors[key].dtype == torch.float16
+                    ):
+                        unscaled = tensors[source_key]
+                        needs_copy = (
+                            unscaled.device == dst_tensors[key].device
+                            and unscaled.dtype == torch.float32
+                        )
+                        self.optimizer.set_scaled_state(
+                            main_param,
+                            key,
+                            unscaled.to(
+                                device=dst_tensors[key].device, dtype=torch.float32, copy=needs_copy
+                            ),
+                        )
+                    else:
+                        dst_tensors[key].copy_(tensors[source_key])
 
     def get_parameter_state_dp_reshardable(self):
         """Get internal representation of parameter state without any copies and modifications.
