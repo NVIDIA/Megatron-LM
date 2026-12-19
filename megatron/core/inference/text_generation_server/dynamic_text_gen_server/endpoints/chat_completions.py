@@ -1479,6 +1479,10 @@ try:
             n = extras["n"]  # Number of choices to generate
             if n < 1:
                 return Response("'n' must be at least 1", status=400)
+            # Each choice is its own engine request.
+            max_n = current_app.config.get("max_engine_requests_per_http_request")
+            if max_n is not None and n > max_n:
+                return Response(f"'n' must be at most {max_n}", status=400)
             prompt_tokens = _apply_bos_policy(
                 prompt_tokens, tokenizer, sampling_params.add_BOS, offload_params
             )
