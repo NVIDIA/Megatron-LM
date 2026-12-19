@@ -145,6 +145,18 @@ Starting from mcore v0.17, asynchronous checkpoint saving is supported for `fsdp
 
 Note that async saving for these formats requires the `nvidia-resiliency-ext` package.
 
+## GDN projection bias layout
+
+Training and Bridge save GDN, GDN2 and KDA `in_proj.bias` under the same named
+sections as `in_proj.weight`. The `gdn_in_proj_bias_split=True` marker lets the
+loader reshard each section independently when tensor parallelism (TP) changes.
+Training also preserves the marker in local checkpoints.
+
+An unmarked checkpoint with a projection bias must first be loaded at the
+original TP size. To migrate from TP2 to TP4, load and resave at TP2, then
+load the new checkpoint at TP4. Both loaders reject an unknown or mismatched
+source TP for an unsplit bias. Bias-free layers need no migration.
+
 ## Subpackages
 
 - [dist_checkpointing.strategies package](dist_checkpointing.strategies.md)
