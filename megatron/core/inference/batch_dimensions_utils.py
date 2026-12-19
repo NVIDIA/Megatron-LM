@@ -514,6 +514,8 @@ class CUDAGraphBatchDimensionBuilder:
             - Optional list of CUDA graph token counts
         """
 
+        cuda_graph_batch_dimensions_list: List[InferenceBatchDimensions] = []
+
         def add_if_valid(token_count: int, prefill_req_count: int, decode_req_count: int) -> None:
             """Helper to create and append batch dimension to list only if it's valid."""
             batch_dim = InferenceBatchDimensions(token_count, prefill_req_count, decode_req_count)
@@ -536,8 +538,6 @@ class CUDAGraphBatchDimensionBuilder:
 
         # Cuda graph token-counts
         # (i.e., token counts used by cuda-graph steps, both decode and non-decode).
-        cuda_graph_prefill_token_counts = None
-        cuda_graph_decode_token_counts = None
         if num_cuda_graphs is not None:
 
             # Lazy import to avoid a circular dependency with config.py.
@@ -662,23 +662,24 @@ class CUDAGraphBatchDimensionBuilder:
                     set(cuda_graph_decode_token_counts) | set(decode_floors), reverse=True
                 )
 
-        cuda_graph_batch_dimensions_list = []
-        if num_cuda_graphs is None:
-            cuda_graph_batch_dimensions_list = []
-        elif (
-            not cuda_graph_mixed_prefill_request_count
-            or cuda_graph_mixed_prefill_request_count <= 0
-            or not use_cuda_graphs_for_non_decode_steps
-        ):  # decode only
-            # Use decode-specific token counts for decode-only graphs
+            # Round once to a whole number of TP-aligned speculative steps. Rounding
+            # tokens down to TP after counting requests can leave too few tokens for
+            # those requests, so is_valid would discard the entire decode graph.
             for size in cuda_graph_decode_token_counts:
-                decode_req_count = min(size // (num_speculative_tokens + 1), max_requests)
-                token_count = decode_req_count * (num_speculative_tokens + 1)
-                token_count = token_count // tp_size * tp_size
+                size = min(size, cuda_graph_max_tokens_decode)
+                token_count = size // min_decode_tokens * min_decode_tokens
                 add_if_valid(
-                    token_count=token_count, prefill_req_count=0, decode_req_count=decode_req_count
+                    token_count=token_count,
+                    prefill_req_count=0,
+                    decode_req_count=token_count // spec_unit,
                 )
-        else:
+
+        if (
+            num_cuda_graphs is not None
+            and cuda_graph_mixed_prefill_request_count is not None
+            and cuda_graph_mixed_prefill_request_count > 0
+            and use_cuda_graphs_for_non_decode_steps
+        ):
             # Mixed prefill and decode mode.
             #
             # Mixed graphs belong to the prefill family, so key off `prefill_distribution`
@@ -739,15 +740,6 @@ class CUDAGraphBatchDimensionBuilder:
                     add_if_valid(
                         token_count=size, prefill_req_count=prefill_req_count, decode_req_count=0
                     )
-
-            # Create decode-only dimensions with optimized token counts
-            for size in cuda_graph_decode_token_counts:
-                decode_req_count = min(size // (num_speculative_tokens + 1), max_requests)
-                token_count = decode_req_count * (num_speculative_tokens + 1)
-                token_count = token_count // tp_size * tp_size
-                add_if_valid(
-                    token_count=token_count, prefill_req_count=0, decode_req_count=decode_req_count
-                )
 
         # Remove duplicates and sort by prefill token count
         cuda_graph_batch_dimensions_list = list(set(cuda_graph_batch_dimensions_list))

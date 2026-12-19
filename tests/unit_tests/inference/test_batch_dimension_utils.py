@@ -393,6 +393,24 @@ class TestSizingDistributions:
         assert min(decode_counts) == min_decode_tokens
         assert max(decode_counts) == max_requests * (num_speculative_tokens + 1)
 
+    @pytest.mark.parametrize("mixed", [False, True])
+    def test_speculative_decode_aligns_requests_and_tokens_together(self, mixed):
+        """A three-token decode step and TP=8 require multiples of 24 tokens."""
+        graphs, _ = CUDAGraphBatchDimensionBuilder.generate_cuda_graph_batch_dimensions_list(
+            tp_size=8,
+            num_cuda_graphs=8,
+            cuda_graph_max_tokens=1024,
+            cuda_graph_mixed_prefill_request_count=MIXED_PREFILL_COUNT,
+            max_requests=256,
+            max_tokens=1024,
+            max_sequence_length=MAX_SEQ_LEN,
+            use_cuda_graphs_for_non_decode_steps=mixed,
+            num_speculative_tokens=2,
+        )
+        decode = [g for g in graphs if g.prefill_req_count == 0]
+        assert [g.token_count for g in decode] == [768, 624, 504, 384, 240, 120, 48, 24]
+        assert all(g.token_count == 3 * g.decode_req_count for g in decode)
+
     @pytest.mark.parametrize("max_requests", [8, 64, 1024])
     @pytest.mark.parametrize("num_cuda_graphs", [1, 2, 3, 4, 16, 32])
     @pytest.mark.parametrize("sizing_distribution", list(CudaGraphSizingDistribution))
