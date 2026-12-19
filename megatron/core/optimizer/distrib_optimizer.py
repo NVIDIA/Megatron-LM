@@ -49,7 +49,6 @@ from ..dist_checkpointing.mapping import (
     ShardedTensorFactory,
     get_checkpoint_parameter_id,
 )
-from ..dist_checkpointing.utils import extract_sharded_tensors_and_factories
 from ..distributed.param_and_grad_buffer import (
     _ParamAndGradBuffer,
     group_params_for_buffers,
@@ -156,6 +155,22 @@ def _is_trailing_padding_only_shard(
 ) -> bool:
     """Whether a DP-local bucket shard starts after the checkpointed buffer payload."""
     return data_parallel_rank * gbuf_local_numel >= gbuf_world_numel_unpadded
+
+
+def _optimizer_checkpoint_metadata(model_state, *, is_loading, metadata):
+    """Prefer source-bound companions over duplicate physical model entries."""
+    legacy = (metadata or {}).get("legacy_gtp_adam_projections", ()) if is_loading else ()
+    result, companions = {}, {}
+    for entry in nested_values(model_state):
+        if not isinstance(entry, (ShardedTensor, ShardedTensorFactory)) or entry.data is None:
+            continue
+        bound = isinstance(entry, ShardedTensorFactory) and entry.optimizer_factory is not None
+        if bound:
+            entry = entry.for_optimizer(legacy_unsplit=entry.key in legacy)
+        target = companions if bound else result
+        target[get_checkpoint_parameter_id(entry.data)] = entry
+    result.update(companions)
+    return result
 
 
 class Range:
@@ -1814,6 +1829,18 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             state_dict = self.sharded_param_state_fsdp_dtensor(is_loading)
             return state_dict
 
+        if sharding_type in ('fully_reshardable', 'fully_sharded_model_space'):
+            # Validate before any collectives, then reuse the same layout for this call only.
+            param_to_sharded_metadata = _optimizer_checkpoint_metadata(
+                model_sharded_state_dict, is_loading=is_loading, metadata=metadata
+            )
+            for buffer in self.buffers:
+                for param in buffer.param_index_map:
+                    if id(param) not in param_to_sharded_metadata:
+                        raise ValueError(
+                            'Optimizer checkpoint requires source-bound model metadata'
+                        )
+
         if not is_loading and sharding_type == 'fully_sharded_bucket_space':
             log_single_rank(
                 logger,
@@ -1858,13 +1885,19 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             gc.collect()  # Prevent memory leaks with GC disabled
         elif sharding_type == 'fully_reshardable':
             param_state = self.sharded_param_state_fully_reshardable(
-                model_sharded_state_dict, is_loading, metadata
+                model_sharded_state_dict,
+                is_loading,
+                metadata,
+                param_to_sharded_metadata=param_to_sharded_metadata,
             )
             gc.collect()  # Prevent memory leaks with GC disabled
         elif sharding_type == 'fully_sharded_model_space':
             # NOTE: this format will be deprecated
             param_state = self.sharded_param_state_fs_model_space(
-                model_sharded_state_dict, is_loading, metadata
+                model_sharded_state_dict,
+                is_loading,
+                metadata,
+                param_to_sharded_metadata=param_to_sharded_metadata,
             )
         else:
             raise NotImplementedError(f'Unknown sharding_type: {sharding_type}')
@@ -1986,6 +2019,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         model_sharded_state_dict: ShardedStateDict,
         is_loading: bool = False,
         metadata: Optional[dict] = None,
+        *,
+        param_to_sharded_metadata: Optional[dict] = None,
     ):
         """Exchange based format in model space representation.
 
@@ -2014,13 +2049,15 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 The checkpoint storage structure can differ between those two flags, but from
                 MCore perspective they are interchangeable.
 
+            param_to_sharded_metadata: Optional prevalidated parameter map for this call.
+
         Returns:
             ShardedStateDict or None: optimizer sharded state dict if memory efficient mode is off
                 (see flag `distrib_optim_fully_reshardable_mem_efficient` explanation above)
                 or during checkpoint loading (`is_loading`). Otherwise, the sharded state dict
                 is returned only on DP rank 0 (None on other ranks).
         """
-        if metadata.get('distrib_optim_fully_reshardable_mem_efficient', False):
+        if (metadata or {}).get('distrib_optim_fully_reshardable_mem_efficient', False):
             use_gloo_comm = True
             return_on_all_ranks = False
         else:
@@ -2032,12 +2069,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             return_on_all_ranks=return_on_all_ranks or is_loading,
         )
 
-        param_to_sharded_metadata = {}
-        model_sharded_state_dict, _ = extract_sharded_tensors_and_factories(
-            model_sharded_state_dict
-        )
-        for sh_base in nested_values(model_sharded_state_dict):
-            param_to_sharded_metadata[get_checkpoint_parameter_id(sh_base.data)] = sh_base
+        if param_to_sharded_metadata is None:
+            param_to_sharded_metadata = _optimizer_checkpoint_metadata(
+                model_sharded_state_dict, is_loading=is_loading, metadata=metadata
+            )
 
         prefix = 'optimizer.state'
         model_space_state = {}
@@ -2302,6 +2337,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         model_sharded_state_dict: ShardedStateDict,
         is_loading: bool = False,
         metadata: Optional[dict] = None,
+        *,
+        param_to_sharded_metadata: Optional[dict] = None,
     ):
         """Sharded state dict where each buffer is mapped to corresponding model param.
 
@@ -2310,12 +2347,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         This will allow changing TP and PP while using DistOpt (as with other optimizers).
         """
 
-        param_to_sharded_metadata = {}
-        model_sharded_state_dict, _ = extract_sharded_tensors_and_factories(
-            model_sharded_state_dict
-        )
-        for sh_base in nested_values(model_sharded_state_dict):
-            param_to_sharded_metadata[get_checkpoint_parameter_id(sh_base.data)] = sh_base
+        if param_to_sharded_metadata is None:
+            param_to_sharded_metadata = _optimizer_checkpoint_metadata(
+                model_sharded_state_dict, is_loading=is_loading, metadata=metadata
+            )
 
         prefix = 'optimizer.state'
         state = {}

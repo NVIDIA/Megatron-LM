@@ -1577,3 +1577,28 @@ def test_gdn_projection_replays_after_gtp_checkpoint_merge():
         replay, (inputs,), replays=3, backward=False, what="GDN checkpoint projection"
     )
     assert torch.equal(outputs["out"], expected)
+
+
+@pytest.mark.single_rank
+def test_ssm_adam_fragment_replays_after_section_merge():
+    """Replay a first-moment update after restoring a fragment across SSM sections."""
+    from dataclasses import replace
+
+    from megatron.core.dist_checkpointing import ShardedTensor
+    from megatron.core.ssm.utils import _split_tensor_factory
+    from tests.unit_tests.dist_checkpointing.test_gtp_adam_sections import _restore
+
+    seeded()
+    source = ShardedTensor.from_rank_offsets("conv1d.weight", torch.randn(8, 1, 3, device="cuda"))
+    factory = _split_tensor_factory(source, [4, 2, 2], ["v", "k", "q"], 0).for_optimizer()
+    moment = torch.randn(13, device="cuda")
+    grad = torch.randn_like(moment)
+
+    def update(value):
+        entry = replace(factory, data=value, flattened_range=slice(7, 20))
+        return _restore(entry, entry.build()).lerp_(grad, 0.1)
+
+    outputs, _ = assert_replays_bit_exact(
+        update, (moment,), replays=3, backward=False, what="SSM Adam first moment"
+    )
+    assert torch.equal(outputs["out"], moment.clone().lerp_(grad, 0.1))

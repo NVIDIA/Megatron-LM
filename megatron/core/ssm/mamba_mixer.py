@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 # Copyright (c) 2024, Tri Dao, Albert Gu.
 
@@ -1836,14 +1837,16 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
         # don't line up with GTP slice boundaries, so gather the shards back to TP-local size
         # (strip the trailing pad rows from the gathered tail) and fall through to the same
         # split path the non-GTP run uses — saved ckpt format matches a non-GTP run.
+        in_proj_source = sharded_state_dict[f"{prefix}in_proj.weight"]
         in_proj_gtp_remat_size = getattr(self.in_proj.weight, "gtp_remat_size", 1)
+        gtp_rank = None
         if in_proj_gtp_remat_size > 1 and HAVE_GTP and is_gtp_param(self.in_proj.weight):
             gtp_remat_group = self.in_proj.weight.group
             # in_proj.weight was already built at the sharded size by the submodule
             # sharded_state_dict above — and, for native-FP8 GTP, dequantized to BF16 there
             # (make_tp_sharded_tensor_for_checkpoint). Gather those (BF16) shards back to the
             # full TP-local size so the [z|x|B|C|dt] split below matches a non-GTP run.
-            local = sharded_state_dict[f"{prefix}in_proj.weight"].data.contiguous()
+            local = in_proj_source.data.contiguous()
             gathered = torch.empty(
                 (local.shape[0] * in_proj_gtp_remat_size,) + local.shape[1:],
                 dtype=local.dtype,
@@ -1852,13 +1855,16 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
             torch.distributed.all_gather_into_tensor(gathered, local, group=gtp_remat_group)
             if gathered.shape[0] != in_proj_dim:
                 gathered = gathered[:in_proj_dim].contiguous()
-            # Gathered weight is replicated across full dp_cp; replica_id needs only the DP slot.
-            dp_cp_rank = torch.distributed.get_rank(metadata['dp_cp_group'])
+            # Distinguish replicas of the gathered model from the local Adam shards.
+            from megatron.core.tensor_parallel.gtp_api import gtp_replica_rank
+
+            dp_cp_rank = gtp_replica_rank(self.in_proj.weight)
+            gtp_rank = torch.distributed.get_rank(gtp_remat_group)
             sharded_state_dict[f"{prefix}in_proj.weight"] = make_tp_sharded_tensor_for_checkpoint(
                 gathered,
                 f"{prefix}in_proj.weight",
                 tp_axis=0,
-                replica_id=(0, 0, dp_cp_rank),
+                replica_id=(0, gtp_rank, dp_cp_rank),
                 prepend_offsets=sharded_offsets,
                 tp_group=self.tp_group,
                 dp_cp_group=metadata['dp_cp_group'],
@@ -1880,6 +1886,8 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
             ],
             ["z", "x", "B", "C", "dt"],
             0,
+            optimizer_source=in_proj_source,
+            shard_offset=gtp_rank * in_proj_source.data.numel() if gtp_rank is not None else 0,
         )
 
         # GTP load-side inverse of the save-time all-gather (see
@@ -1890,9 +1898,8 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
         # (``_gtp_slice_one_param``): F.pad the merged tensor with zeros up to
         # ``gtp_local_size * gtp_remat_size``, then slice by ``gtp_rank``. GTP_remat_size=1 has no
         # pad/slice.
-        if in_proj_gtp_remat_size > 1 and HAVE_GTP and is_gtp_param(self.in_proj.weight):
+        if gtp_rank is not None:
             factory = sharded_state_dict[f"{prefix}in_proj.weight"]
-            gtp_local_rank = torch.distributed.get_rank(self.in_proj.weight.group)
             gtp_local_size = self.in_proj.weight.data.size(0)
             original_merge_fn = factory.merge_fn
 
@@ -1900,7 +1907,7 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
             def _gtp_slice_after_cat(
                 sub_state_dict,
                 _orig=original_merge_fn,
-                _rank=gtp_local_rank,
+                _rank=gtp_rank,
                 _size=gtp_local_size,
                 _gtp_remat_size=in_proj_gtp_remat_size,
             ):

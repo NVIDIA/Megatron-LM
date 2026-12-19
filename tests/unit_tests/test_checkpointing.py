@@ -1147,6 +1147,29 @@ def test_load_base_checkpoint(
     assert ckpt_type == expected_ckpt_type
 
 
+def test_local_checkpoint_writes_optimizer_layout(
+    init_model_parallel, create_args, tmp_path, run_config
+):
+    args = create_args
+    args.ckpt_format = 'torch_dist'
+    args.save = str(tmp_path)
+    args.save_tokenizer_assets = False
+    args.use_distributed_optimizer = True
+    run_config.optimizer.use_distributed_optimizer = True
+    sync_checkpoint_config(args).non_persistent_ckpt_type = 'local'
+    context = {'local_checkpoint_manager': mock.Mock(local_ckpt_dir=args.save)}
+    model = MockModel(TransformerConfig(num_layers=1, kv_channels=1))
+    with mock.patch(
+        'megatron.core.dist_checkpointing.tensor_aware_state_dict.MCoreTensorAwareStateDict.from_state_dict',
+        return_value=(mock.sentinel.payload, None),
+    ) as serialize:
+        save_checkpoint(1, [model], MockState({}), None, 0, context, non_persistent_ckpt=True)
+    saved = serialize.call_args.args[0]['content_metadata']
+    assert saved['distrib_optim_sharding_type'] == 'dp_reshardable'
+    assert saved['gtp_adam_semantic_sections'] is True
+    assert 'dp_cp_group' not in saved
+
+
 @pytest.mark.parametrize("ckpt_format", ["torch", "torch_dcp", "fsdp_dtensor"])
 @pytest.mark.parametrize("iteration", [0, 123])
 def test_save_checkpoint(
@@ -2010,6 +2033,7 @@ class TestBuildShardedStateDictMetadata:
             run_config, use_distributed_optimizer=True, dist_ckpt_optim_fully_reshardable=True
         )
         metadata = _build_sharded_state_dict_metadata(dp_cp_group=self.DUMMY_GROUP)
+        assert metadata['gtp_adam_semantic_sections'] is True
         assert metadata['distrib_optim_sharding_type'] == 'fully_reshardable'
         assert metadata['distrib_optim_fully_reshardable_mem_efficient'] is False
 
