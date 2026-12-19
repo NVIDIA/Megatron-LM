@@ -2,10 +2,13 @@
 
 import asyncio
 import base64
+import http.client
+import io
 import ipaddress
 import json
 import logging
 import socket
+import time
 import traceback
 import urllib.error
 import urllib.parse
@@ -17,6 +20,8 @@ from enum import Enum
 from functools import partial
 from typing import Any, Optional
 
+# A remote media fetch must connect, send its request and read the whole response within this
+# long.
 _MEDIA_FETCH_TIMEOUT_S = 5.0
 _MEDIA_FETCH_USER_AGENT = "megatron-inference"
 
@@ -288,7 +293,74 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_308 = http_error_301
 
 
-_no_redirect_opener = urllib.request.build_opener(_NoRedirectHandler())
+class _DeadlineSocketReader(io.RawIOBase):
+    """Reads a response's socket, giving each read only the time left before a deadline.
+
+    ``http.client`` reads the status line, headers, chunk-size lines and trailers in loops of
+    socket reads, and a server can keep any of those loops going by sending a byte at a time,
+    each inside the socket timeout. Every one of those reads comes through here, so none of the
+    loops can outlast the deadline.
+    """
+
+    def __init__(self, sock: socket.socket, raw: io.RawIOBase, deadline: float) -> None:
+        super().__init__()
+        self._sock = sock
+        self._raw = raw
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        """True: io.BufferedReader reads only from readable streams."""
+        return True
+
+    def readinto(self, buffer) -> Optional[int]:
+        """Read into ``buffer`` within the time left, raising TimeoutError once it is gone."""
+        time_left = self._deadline - time.monotonic()
+        if time_left <= 0:
+            raise TimeoutError("timed out")
+        self._sock.settimeout(time_left)
+        return self._raw.readinto(buffer)
+
+    def close(self) -> None:
+        """Close the socket's raw reader, as closing the response would have."""
+        self._raw.close()
+        super().close()
+
+
+class _DeadlineHandlerMixin:
+    """Make an HTTP(S) handler's ``timeout`` bound the whole request, response included,
+    rather than each socket operation alone. Requests must be opened with a timeout."""
+
+    def do_open(self, http_class, req, **http_conn_args):
+        """Open ``req`` on a connection that reads its response through _DeadlineSocketReader."""
+        deadline = time.monotonic() + req.timeout
+
+        def deadline_response(sock, *args, **kwargs):
+            # Every read of a response goes through response.fp, a buffer over the socket's raw
+            # reader. Put the deadline between them before the status line is read.
+            response = http.client.HTTPResponse(sock, *args, **kwargs)
+            raw = _DeadlineSocketReader(sock, response.fp.detach(), deadline)
+            response.fp = io.BufferedReader(raw)
+            return response
+
+        def deadline_connection(*args, **kwargs):
+            connection = http_class(*args, **kwargs)
+            connection.response_class = deadline_response
+            return connection
+
+        return super().do_open(deadline_connection, req, **http_conn_args)
+
+
+class _DeadlineHTTPHandler(_DeadlineHandlerMixin, urllib.request.HTTPHandler):
+    """urllib's HTTP handler, with the timeout bounding the whole request."""
+
+
+class _DeadlineHTTPSHandler(_DeadlineHandlerMixin, urllib.request.HTTPSHandler):
+    """urllib's HTTPS handler, with the timeout bounding the whole request."""
+
+
+_no_redirect_opener = urllib.request.build_opener(
+    _NoRedirectHandler(), _DeadlineHTTPHandler(), _DeadlineHTTPSHandler()
+)
 
 
 def _extract_media_url_bytes(url: str, *, max_fetch_bytes: int | None = None) -> bytes:
@@ -297,7 +369,10 @@ def _extract_media_url_bytes(url: str, *, max_fetch_bytes: int | None = None) ->
     Supports base64-encoded data URLs (``data:image/...;base64,<b64>``) and
     plain ``http(s)://`` URLs. Data URLs are already bounded by the server's
     request-body limit; remote responses bypass it, so ``max_fetch_bytes``
-    bounds them instead.
+    bounds them instead. A remote fetch fails once it has taken
+    ``_MEDIA_FETCH_TIMEOUT_S`` from connecting to the end of the response, so
+    a server that sends its response a few bytes at a time cannot hold the
+    fetching thread indefinitely.
     """
     if url.startswith("data:"):
         try:
@@ -325,21 +400,37 @@ def _extract_media_url_bytes(url: str, *, max_fetch_bytes: int | None = None) ->
         ):
             raise ValueError(f"Refusing to fetch media from non-public address: {parsed.hostname}")
         req = urllib.request.Request(url, headers={"User-Agent": _MEDIA_FETCH_USER_AGENT})
-        with _no_redirect_opener.open(req, timeout=_MEDIA_FETCH_TIMEOUT_S) as response:
-            if max_fetch_bytes is None:
-                return response.read()
-            data = response.read(max_fetch_bytes + 1)
+        try:
+            with _no_redirect_opener.open(req, timeout=_MEDIA_FETCH_TIMEOUT_S) as response:
+                if max_fetch_bytes is None:
+                    return response.read()
+                data = response.read(max_fetch_bytes + 1)
+        except TimeoutError as exc:
+            raise ValueError(
+                f"Media at {parsed.hostname} took longer than {_MEDIA_FETCH_TIMEOUT_S} s to fetch"
+            ) from exc
         if len(data) > max_fetch_bytes:
             raise ValueError(f"Media at {parsed.hostname} exceeds {max_fetch_bytes} byte limit")
         return data
     raise ValueError(f"Unsupported media URL scheme: {url[:40]!r}")
 
 
+def _has_media_blocks(messages) -> bool:
+    """True when a message carries a block that _extract_multimodal_from_messages loads."""
+    return any(
+        isinstance(chunk, dict) and chunk.get("type") in {"image_url", "video_url", "input_video"}
+        for message in messages
+        if isinstance(message, dict) and isinstance(message.get("content"), list)
+        for chunk in message["content"]
+    )
+
+
 def _extract_multimodal_from_messages(messages, max_fetch_bytes: int | None = None):
     """Extract media bytes and replace structured blocks with internal slots.
 
     Remote image fetching is blocking, so callers must run this function off
-    the event loop. ``max_fetch_bytes`` bounds each remote media response.
+    the event loop when ``_has_media_blocks(messages)``. ``max_fetch_bytes``
+    bounds each remote media response.
     """
     if not isinstance(messages, list):
         return messages, [], [], []
@@ -1407,15 +1498,21 @@ try:
             return Response("'messages' must be a list", status=400)
         # Extract structured media before template sanitization. Remote image fetches block, so
         # keep this work off the event loop; remote responses bypass Quart's request-body limit,
-        # so apply the same bound to them.
+        # so apply the same bound to them. A request without media blocks has nothing to load and
+        # stays on the loop, so it never queues behind slow fetches for an executor thread.
+        extract = partial(
+            _extract_multimodal_from_messages,
+            messages,
+            current_app.config.get("MAX_CONTENT_LENGTH"),
+        )
         try:
-            messages, image_bytes_list, video_bytes_list, media_slots = await asyncio.to_thread(
-                _extract_multimodal_from_messages,
-                messages,
-                current_app.config.get("MAX_CONTENT_LENGTH"),
-            )
+            if _has_media_blocks(messages):
+                extracted = await asyncio.to_thread(extract)
+            else:
+                extracted = extract()
         except ValueError as error:
             return Response(str(error), status=400)
+        messages, image_bytes_list, video_bytes_list, media_slots = extracted
         multi_modal_data = None
         if image_bytes_list:
             multi_modal_data = {"image": image_bytes_list}
