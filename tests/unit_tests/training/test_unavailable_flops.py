@@ -59,7 +59,12 @@ def test_logging_without_flops_continues(monkeypatch, run_config, log_throughput
     monkeypatch.setattr(training, "one_logger_utils", one_logger)
     monkeypatch.setattr(training, "print_rank_last", messages.append)
     monkeypatch.setattr(training, "reduce_max_stat_across_model_parallel_group", lambda x, **kw: x)
-    for getter in ("get_wandb_writer", "get_one_logger", "get_energy_monitor", "get_telemetry"):
+    for getter in (
+        "get_experiment_writer",
+        "get_one_logger",
+        "get_energy_monitor",
+        "get_telemetry",
+    ):
         monkeypatch.setattr(training, getter, lambda: None)
     # Supplying NaN must not trigger another estimator call (None means not computed).
     monkeypatch.setattr(training, "num_floating_point_operations", Mock(side_effect=AssertionError))
