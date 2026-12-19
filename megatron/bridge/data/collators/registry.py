@@ -34,7 +34,11 @@ class _ModelCollateSpec:
 _MODEL_COLLATE_SPECS: dict[str, _ModelCollateSpec] = {
     "Exaone4_5_Processor": _ModelCollateSpec(
         "megatron.bridge.models.exaone.exaone45.exaone45_collate", "exaone45_collate_fn"
-    )
+    ),
+    # Qwen3.5-VL checkpoints ship the Qwen3-VL processor.
+    "Qwen3VLProcessor": _ModelCollateSpec(
+        "megatron.bridge.models.qwen.qwen35.qwen35_vl_collate", "qwen2_5_collate_fn"
+    ),
 }
 
 
