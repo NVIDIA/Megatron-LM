@@ -200,6 +200,26 @@ def test_dev_aligned_hca_backward_replays(sequence_length, cp_size, reconstruct)
     assert len(grads) == 3
 
 
+def test_dev_sbhd_index_lowering_replay():
+    """Replay the fused SBHD compressed + window index lowering (Triton)."""
+    from megatron.core.transformer.experimental_attention_variant.csa_utils import (
+        sbhd_lowering_kernels,
+    )
+
+    if not sbhd_lowering_kernels._TRITON_AVAILABLE:
+        pytest.skip("Triton is unavailable")
+    seeded()
+    head = torch.randint(-1, 9, (2, 64, 48), device="cuda", dtype=torch.int32)
+    window = torch.randint(-1, 64, (1, 64, 16), device="cuda", dtype=torch.int64).expand(2, -1, -1)
+
+    def run(ids):
+        return sbhd_lowering_kernels.lower_sbhd_topk(ids, window, 64, return_head_row_valid=True)
+
+    assert_replays_bit_exact(
+        run, (head,), backward=False, contention=True, what="dev CSA SBHD index lowering"
+    )
+
+
 def test_dev_fused_compressor_forward_and_determinism_guard():
     """Replay actual frontend forward; retain the explicit guard against atomic dAPE backward."""
     from megatron.core.transformer.experimental_attention_variant.csa_utils import fused_compressor
