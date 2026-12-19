@@ -19,6 +19,12 @@ from megatron.core.inference.moe.flashinfer_nvfp4 import require_flashinfer_rout
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    LayerOutput,
+)
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.megakernel import (
     build_megakernel_backend,
@@ -262,7 +268,7 @@ def moe_flops(config: TransformerConfig, total_real_tokens_in_batch: float) -> f
     return routed + shared
 
 
-class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
+class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer, LayerInterface):
     """Mixture of Experts layer.
 
     This layer implements a Mixture of Experts model, where each token is routed to a
@@ -776,6 +782,25 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         hidden_states, probs, residual = self.preprocess(hidden_states, probs, routing_map)
         return hidden_states, probs, residual
 
+    def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Run MoE with the routing inputs from AuxInputs.
+
+        For a full forward, return the output tensor and put any deferred bias in
+        LayerAuxOutputs. Partial CUDA graph capture stops before the layer finishes,
+        so return the intermediate tensors in replay order and leave the bias unset.
+        """
+        result = self(
+            hidden_states,
+            padding_mask=aux_inputs.padding_mask,
+            input_ids=aux_inputs.input_ids,
+            replay_topk_idx=aux_inputs.replay_topk_idx,
+            packed_seq_params=aux_inputs.packed_seq_params,
+        )
+        if isinstance(result, list):
+            return result, LayerAuxOutputs()
+        output, bias = result
+        return output, LayerAuxOutputs(bias=bias)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -784,7 +809,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         input_ids: Optional[torch.Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
         replay_topk_idx: Optional[torch.Tensor] = None,
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]] | list[torch.Tensor]:
         """Forward pass for the MoE layer.
 
         The forward pass comprises four main steps:
