@@ -1302,6 +1302,52 @@ def _gdn_rule_inputs(B, T, H, K, V=None):
 
 
 @pytest.mark.single_rank
+def test_torch_gdn_core_offload_matches_retained_state():
+    """Discarding the last state must leave no unused saves and preserve all gradients."""
+    from megatron.core.activation_policy.offload.fine_grained_activation_offload import (
+        FineGrainedActivationOffloadingInterface as offload,
+    )
+    from megatron.core.activation_policy.offload.fine_grained_activation_offload import (
+        PipelineOffloadManager,
+    )
+    from megatron.core.ssm.gated_delta_net.gdn import torch_chunk_gated_delta_rule
+
+    Utils.initialize_model_parallel(tensor_model_parallel_size=1, pipeline_model_parallel_size=1)
+    offload.reset_instance()
+    try:
+        # Two chunks with padding exercise both the required and the discarded update.
+        q, k, v, g, beta = _gdn_rule_inputs(1, 65, 2, 16)
+        q = torch.nn.functional.normalize(q.detach(), dim=-1).requires_grad_()
+        k = torch.nn.functional.normalize(k.detach(), dim=-1).requires_grad_()
+        inputs = (q, k, v, g, beta)
+        reference, _ = torch_chunk_gated_delta_rule(*inputs, output_final_state=True)
+        expected = torch.autograd.grad(reference.float().sum(), inputs)
+        offload.init_chunk_handler(
+            pp_rank=0,
+            vp_size=None,
+            vp_stage=None,
+            min_offloaded_tensor_size=1,
+            delta_offload_bytes_across_pp_ranks=0,
+            activation_offload_fraction=1.0,
+        )
+        group = offload(True, q, "gdn_core_attn")
+        with group as query:
+            output, state = torch_chunk_gated_delta_rule(query, k, v, g, beta)
+        output = group.group_offload(output)
+        # The scheduler keeps the last group resident after warmup. Check the first pass.
+        chunk = PipelineOffloadManager.get_instance().cur_forward_chunk()
+        assert chunk.offload_groups[0].total_offload_bytes > 0
+        assert state is None
+        actual = torch.autograd.grad(output.float().sum(), inputs)
+        torch.testing.assert_close(output, reference, rtol=0, atol=0)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    finally:
+        torch.cuda.synchronize()
+        offload.reset_instance()
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.single_rank
 def test_torch_chunk_gated_delta_rule_replays_fwd_bwd():
     """The path ``--deterministic-mode`` selects for GDN (FLA is not deterministic)."""
     from megatron.core.ssm.gated_delta_net.gdn import torch_chunk_gated_delta_rule
