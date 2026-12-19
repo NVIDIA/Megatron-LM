@@ -39,6 +39,7 @@ def _mamba_chunk_scan_combined_fwd(
     dt_softplus=False,
     dt_limit=(0.0, float("inf")),
     state_dtype=None,
+    fuse_cb=None,
 ):
     assert is_int_pow_2(chunk_size), "chunk_size must be integer power of 2"
     seqlen, nheads, headdim = x.shape
@@ -52,6 +53,14 @@ def _mamba_chunk_scan_combined_fwd(
     assert dt.shape == (seqlen, nheads)
     assert A.shape == (nheads,)
     assert C.shape == B.shape
+    if fuse_cb is None:
+        heads_per_group = nheads // ngroups
+        fuse_cb = (
+            heads_per_group <= 2
+            and chunk_size in (128, 256)
+            and dstate in (64, 128)
+            and B.dtype in (torch.bfloat16, torch.float16)
+        )
     if z is not None:
         assert z.shape == x.shape
     if D is not None:
@@ -121,7 +130,11 @@ def _mamba_chunk_scan_combined_fwd(
     states = states.unflatten(-1, (-1, dstate))
 
     # 4. Compute batched matrix multiply for C_j^T B_i terms
-    CB = _bmm_chunk_fwd(C, B, chunk_size, cu_chunk_seqlens, output_dtype=torch.float32)
+    CB = (
+        None
+        if fuse_cb
+        else _bmm_chunk_fwd(C, B, chunk_size, cu_chunk_seqlens, output_dtype=torch.float32)
+    )
 
     # 5. Scan and compute the diagonal blocks, taking into
     #    account past causal states.
@@ -146,6 +159,7 @@ def _mamba_chunk_scan_combined_fwd(
         D=D,
         z=z,
         initial_states=initial_states,
+        B=B if fuse_cb else None,
     )
 
     final_states = states[last_chunk_indices]
@@ -174,6 +188,7 @@ def mamba_chunk_scan_combined_varlen(
     dt_limit=(0.0, float("inf")),
     return_raw_states=False,
     state_dtype=None,
+    fuse_cb=None,
 ):
     """
     Argument:
@@ -196,6 +211,9 @@ def mamba_chunk_scan_combined_varlen(
             ``raw_states`` is the full ``(nchunks, nheads, headdim, dstate)``
             chunk-boundary state tensor for the caller to extract from directly.
         state_dtype: The data type of the ssm state
+        fuse_cb: Whether to compute the causal C.T @ B tiles inside the scan. ``None`` selects
+            the fused path for measured low-sharing BF16/FP16 shapes and retains the materialized
+            intermediate for other shapes.
     Return:
         varlen_states: (batch, nheads, headdim, dstate), or
         (varlen_states, raw_states) if return_raw_states is True
@@ -222,6 +240,7 @@ def mamba_chunk_scan_combined_varlen(
         dt_softplus=dt_softplus,
         dt_limit=dt_limit,
         state_dtype=state_dtype,
+        fuse_cb=fuse_cb,
     )
 
     return varlen_states
