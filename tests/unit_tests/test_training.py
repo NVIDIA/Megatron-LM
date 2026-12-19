@@ -759,22 +759,25 @@ class TestPackedSampleAccounting:
         )
 
         container.update_train_iters(train, seq_length=4)
-        assert train.train_iters == 3
+        assert train.train_iters == 2
 
-    def test_sample_schedule_counts_iterations_before_calculator_init(self, sample_schedule_state):
-        """65 samples on 0:8 32:16 is 7 iterations, and startup can still init afterwards."""
+    @pytest.mark.parametrize("samples,expected_iters", [(64, 6), (65, 6), (78, 6), (80, 7)])
+    def test_sample_schedule_counts_iterations_before_calculator_init(
+        self, sample_schedule_state, samples, expected_iters
+    ):
+        """Count only complete steps and leave the runtime calculator available for startup."""
         from megatron.core.num_microbatches_calculator import init_num_microbatches_calculator
         from megatron.training.config import container
 
         train = TrainingConfig(
             micro_batch_size=2,
             global_batch_size=16,
-            train_samples=65,
+            train_samples=samples,
             step_batch_size_schedule="0:8 32:16",
         )
         container.update_train_iters(train)
-        # 4 * 8 + 3 * 16 = 80. The short remainder is still counted.
-        assert train.train_iters == 7
+        # Four batches of 8 and two of 16 use 64 samples. The next step needs 80 total.
+        assert train.train_iters == expected_iters
         init_num_microbatches_calculator(
             rank=0, global_batch_size=16, micro_batch_size=2, data_parallel_size=1
         )
@@ -804,8 +807,8 @@ class TestPackedSampleAccounting:
             step_batch_size_schedule="0:8 32:16",
         )
         container.update_train_iters(train)
-        # 4 * 8 + 3 * 16 = 80. The runtime calculator stays on its own schedule.
-        assert train.train_iters == 7
+        # 4 * 8 + 2 * 16 = 64. The runtime calculator stays on its own schedule.
+        assert train.train_iters == 6
         assert get_current_global_batch_size() == 32
 
     def test_sample_schedule_counts_token_thresholds_from_seq_length(self, sample_schedule_state):
@@ -820,8 +823,8 @@ class TestPackedSampleAccounting:
             step_batch_size_schedule="0:8 32:16",
         )
         container.update_train_iters(train, seq_length=4)
-        # Threshold 32 tokens is 8 samples, then batches of 16: 8 + 16 + 16.
-        assert train.train_iters == 3
+        # The threshold is 8 samples. Only one batch of 16 fits in the remaining 24.
+        assert train.train_iters == 2
 
     def test_scheduler_steps_follow_sample_schedule_before_calculator_init(
         self, run_config, sample_schedule_state
@@ -834,7 +837,7 @@ class TestPackedSampleAccounting:
             step_batch_size_schedule="0:8 32:16",
         )
         run_config._resolve_scheduler_step_fields()
-        assert run_config.train.train_iters == 7
+        assert run_config.train.train_iters == 6
         assert run_config.scheduler.lr_decay_steps == 65
         assert run_config.scheduler.wd_incr_steps == 65
 
