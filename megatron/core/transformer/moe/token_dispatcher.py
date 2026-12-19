@@ -70,6 +70,20 @@ logger = logging.getLogger(__name__)
 _HYBRIDEP_INT16_EXPERT_LIMIT = 1 << 15
 
 
+def _record_current_stream(*tensors: Optional[torch.Tensor]) -> None:
+    """Keep CUDA tensors alive until the work already queued on the current stream has used them.
+
+    Routing tensors are allocated on the compute stream, but under the EP A2A overlap schedule the
+    combine reads them on the communication stream; releasing their last reference there without
+    ``record_stream`` hands the storage back to the compute stream while the read is in flight.
+    On the allocating stream this is a no-op.
+    """
+    stream = torch.cuda.current_stream()
+    for tensor in tensors:
+        if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+            tensor.record_stream(stream)
+
+
 class MoETokenDispatcher:
     """
     MoE Token Dispatcher
@@ -637,6 +651,27 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
         ), "cuda_sync_point must be after cuda_dtoh_point."
         return num_tokens_per_local_expert
 
+    def _release_routing_tensors(self) -> None:
+        """Drop the routing tensors cached by ``dispatch_preprocess`` for ``combine_postprocess``.
+
+        ``probs`` carries the router's autograd graph back to the layer input. Kept until the
+        layer's next forward, it holds that graph, and under full recompute the checkpointed
+        layer input with its gradient, across the rest of the step. Shapes are left alone:
+        CUDA graph replay of the preprocess restores only tensor attributes. The tensors are
+        recorded on the current stream first, because the EP A2A overlap schedule runs the
+        combine on the communication stream.
+        """
+        _record_current_stream(
+            self.probs,
+            self.routing_map,
+            self.reversed_local_input_permutation_mapping,
+            self.batch_invariant_inverse_permutation_mapping,
+        )
+        self.probs = None
+        self.routing_map = None
+        self.reversed_local_input_permutation_mapping = None
+        self.batch_invariant_inverse_permutation_mapping = None
+
     def dispatch_preprocess(
         self, hidden_states: torch.Tensor, routing_map: torch.Tensor, probs: torch.Tensor
     ):
@@ -894,8 +929,8 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
 
         This method un-permutes the tokens back to their original order,
         reshapes the tensor to its original shape, and adds the shared
-        expert output if enabled. It then releases the router probabilities
-        stored by `dispatch_preprocess`, which this forward no longer needs.
+        expert output if enabled. It also releases the routing tensors stored
+        by `dispatch_preprocess` after their final use in this forward.
 
         Args:
             permutated_local_input_tokens (torch.Tensor): Permuted hidden states from token combine.
@@ -915,6 +950,8 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
             batch_invariant_inverse_map=self.batch_invariant_inverse_permutation_mapping,
             ep_invariant_combine=self.config.moe_ep_invariant_combine,
         )
+        # The combine was the last reader of this forward's routing tensors.
+        self._release_routing_tensors()
 
         # Reshape the output tensor
         output = output.view(self.hidden_shape)
@@ -923,9 +960,6 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
         if self.shared_experts is not None:
             shared_expert_output = self.shared_experts.get_output()
             output += shared_expert_output
-        # combine_preprocess is the last consumer of router probs. Retaining them
-        # here pins the recomputed MoE forward graph until the next iteration.
-        self.probs = None
         return output
 
     def _maybe_update_cuda_sync_point(self, point: str):
@@ -1009,6 +1043,19 @@ class _DispatchManager(ABC):
     num_instances is the maximum number of tokens instances dispatched into a target rank, it
     can be the number of local experts, or the size of sub_group.
     """
+
+    def release_router_probs(self) -> None:
+        """Drop the router probabilities cached for this forward once combine has read them.
+
+        ``token_probs`` and ``dispatched_probs`` carry the router's autograd graph back to the
+        layer input. Other routing metadata stays: HybridEP drop-and-pad keeps a static
+        ``tokens_per_expert`` that only ``setup_metadata`` writes and CUDA graph replay skips.
+        """
+        _record_current_stream(
+            getattr(self, "token_probs", None), getattr(self, "dispatched_probs", None)
+        )
+        self.token_probs = None
+        self.dispatched_probs = None
 
     @abstractmethod
     def setup_metadata(
@@ -2553,6 +2600,8 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
         Returns:
             The final MoE layer output reshaped to its original dimensions.
         """
+        # The combine was the last reader of this forward's router probabilities.
+        self._comm_manager.release_router_probs()
         if self.shared_experts is not None:
             self.shared_experts.linear_fc2_forward(hidden_states)
             self.shared_experts.post_forward_comm()
