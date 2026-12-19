@@ -26,6 +26,7 @@ from torch.distributed import DeviceMesh
 from torch.distributed.tensor import Shard
 from torch.distributed.tensor.placement_types import Placement
 
+from .mesh_utils import get_shard_ranks
 from .range import Range
 
 Shape: TypeAlias = torch.Size | Iterable[int]
@@ -221,6 +222,26 @@ class GlobalLayout:
     def get_local_range(self, mesh: DeviceMesh, placements: tuple[Placement, ...]) -> Range:
         """Return this rank's element range in the global buffer for ``placements``."""
         return self.get_rank_range(mesh, placements, mesh.get_rank())
+
+    @functools.cached_property
+    def _sorted_rank_ranges_cache(
+        self,
+    ) -> dict[tuple[DeviceMesh, tuple[Placement, ...]], dict[int, Range]]:
+        return {}
+
+    def get_sorted_rank_ranges(
+        self, mesh: DeviceMesh, placements: tuple[Placement, ...]
+    ) -> dict[int, Range]:
+        """Return this replica's shard ranges keyed by global rank, in buffer offset order."""
+        cache = self._sorted_rank_ranges_cache
+        key = (mesh, placements)
+        if key not in cache:
+            rank_ranges = (
+                (rank, self.get_rank_range(mesh, placements, rank))
+                for rank in get_shard_ranks(mesh, placements)
+            )
+            cache[key] = dict(sorted(rank_ranges, key=lambda item: item[1].start))
+        return cache[key]
 
     def get_tensor_range(self, tensor_index: int) -> Range:
         """Return the full tensor's element range in the global buffer."""

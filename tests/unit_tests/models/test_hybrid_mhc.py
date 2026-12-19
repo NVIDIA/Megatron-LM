@@ -483,6 +483,7 @@ class TestHybridStackMHC:
             num_moe_experts=2,
             moe_ffn_hidden_size=64,
             moe_grouped_gemm=True,
+            moe_token_dispatcher_type="alltoall",
             add_bias_linear=False,
         )
         pg_collection = ProcessGroupCollection.use_mpu_process_groups(

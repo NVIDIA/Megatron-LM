@@ -42,7 +42,10 @@ from tests.unit_tests.determinism.kernels.harness import (
 )
 from tests.unit_tests.test_utilities import Utils
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+pytestmark = [
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU"),
+    pytest.mark.single_rank,
+]
 
 TOKENS = CONTENTION_TOKENS
 FFN = 8192

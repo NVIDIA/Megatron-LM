@@ -238,6 +238,7 @@ class DynamicInferenceEngine(
         self.unified_memory_level = inference_config.unified_memory_level
         start_suspended = inference_config.start_suspended
         self.use_synchronous_zmq_collectives = inference_config.use_synchronous_zmq_collectives
+        self.coordinator_host = inference_config.coordinator_host
         self.ep_consensus_interval = inference_config.ep_consensus_interval
         self.gc_mode = inference_config.gc_mode
         self.vision_embedding_cache_max_bytes = int(
@@ -248,7 +249,9 @@ class DynamicInferenceEngine(
         )
         if self.vision_embedding_cache_max_bytes < 0:
             raise ValueError("vision_embedding_cache_max_bytes must be non-negative.")
-        self._vision_embedding_cache: OrderedDict[str, _VisionCacheEntry] = OrderedDict()
+        self._vision_embedding_cache: OrderedDict[tuple[str, ...], _VisionCacheEntry] = (
+            OrderedDict()
+        )
         self._vision_embedding_cache_bytes = 0
         self.cuda_graph_impl = model_config.cuda_graph_impl
         self.inference_cuda_graph_scope = model_config.inference_cuda_graph_scope
@@ -618,6 +621,7 @@ class DynamicInferenceEngine(
             mtp_pass_depth = not unwrapped.mtp.mtp_use_repeated_layer
             mtp_warmup_depths = range(controller.num_mtp_depths) if mtp_pass_depth else [None]
             mtp_seen_batch_sizes = set()
+            mtp_commit_seen_batch_sizes = set()
 
         tbar = enumerate(context.cuda_graph_batch_dimensions_list)
         if HAVE_TQDM:
@@ -713,6 +717,22 @@ class DynamicInferenceEngine(
                                 context.mtp_metadata.advance_decode_step()
                             context.mtp_metadata.end_forward()
 
+                    # Fixed-shape commit-pass graph: num_speculative_tokens rows per request,
+                    # every row on the dummy block (see `_mtp_commit_pass_graphed`). It is replayed
+                    # only on graphed decode-only steps (`_mtp_commit_graphed_this_step` needs the
+                    # padded step to have no prefill requests), keyed by the decode-only bucket's
+                    # request count, so mixed and prefill buckets do not capture it. The EP-dummy
+                    # commit captures it, on the static inputs every commit graph shares.
+                    if (
+                        context.enable_mtp_kv_cache
+                        and controller._mtp_commit_graph_supported()
+                        and cuda_graph_batch_dimension.prefill_req_count == 0
+                        and n > 0
+                        and n not in mtp_commit_seen_batch_sizes
+                    ):
+                        mtp_commit_seen_batch_sizes.add(n)
+                        controller._mtp_dummy_commit_graphed_forward(context, unwrapped, n)
+
                 context.reset()
 
             # Per-iteration memory accounting, scoped to the CUDA-graph mempool.
@@ -733,6 +753,11 @@ class DynamicInferenceEngine(
 
         if mtp_warmup_enabled and mtp_seen_batch_sizes:
             logger.info("> MTP CUDA graph warmup: %d batch size(s)", len(mtp_seen_batch_sizes))
+
+        # Warmup ran the speculative verify path on dummy decode requests without the end of a
+        # real step, so dummy drafts that happened to match their sampled token are still marked
+        # accepted. Leave the controller as a completed step would.
+        controller._reset_mtp_step_state()
 
         # Memory usage.
         time_end = time.time()
@@ -1060,12 +1085,14 @@ class DynamicInferenceEngine(
                 or request.request_id == self.context.chunked_prefill_request_id
             ):
                 continue
-            # Same scoping as add_request: VLM requests are image-bearing, so
-            # they are salted by their media identity as well.
-            media_cache_key = (
-                request.media_cache_key if isinstance(request, DynamicVLMInferenceRequest) else None
+            media_block_hash_index = (
+                request.media_block_hash_index
+                if isinstance(request, DynamicVLMInferenceRequest)
+                else None
             )
-            request.resalt_block_hashes(_weight_scoped_salt(self._weight_epoch, media_cache_key))
+            request.resalt_block_hashes(
+                _weight_scoped_salt(self._weight_epoch, media_block_hash_index)
+            )
 
     def _validate_async_sched_support_for_config(self) -> None:
         """Validate config-level restrictions for async scheduling.

@@ -112,10 +112,12 @@ class TestParallelTransformerLayer:
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
 
+    @pytest.mark.single_rank
     def test_activation_must_be_positional(self):
         with pytest.raises(TypeError, match="hidden_states"):
             self.parallel_transformer_layer(hidden_states=torch.empty(0), attention_mask=None)
 
+    @pytest.mark.single_rank
     def test_constructor(self):
         parallel_transformer_layer = self.parallel_transformer_layer
         assert isinstance(parallel_transformer_layer, TransformerLayer)
@@ -124,6 +126,7 @@ class TestParallelTransformerLayer:
         num_weights = sum([p.numel() for p in parallel_transformer_layer.parameters()])
         assert num_weights == 1884
 
+    @pytest.mark.single_rank
     @pytest.mark.parametrize("threshold, is_hash_layer", [(None, False), (0, False), (2, True)])
     def test_function_moe_builder_receives_hash_layer_threshold(self, threshold, is_hash_layer):
         config = TransformerConfig(
@@ -156,6 +159,7 @@ class TestParallelTransformerLayer:
         assert layer.mlp.router.hash_moe_layer_threshold == threshold
         assert layer.mlp.router.is_hash_layer is is_hash_layer
 
+    @pytest.mark.single_rank
     def test_mtp_flag_is_forwarded_to_attention(self):
         """All attention builders receive the MTP-layer flag."""
         config = TransformerConfig(
@@ -179,6 +183,7 @@ class TestParallelTransformerLayer:
 
         assert attention_kwargs["is_mtp_layer"] is True
 
+    @pytest.mark.single_rank
     def test_gpu_forward(self):
         parallel_transformer_layer = self.parallel_transformer_layer
         config: TransformerConfig = parallel_transformer_layer.config
@@ -200,6 +205,7 @@ class TestParallelTransformerLayer:
         assert output.shape[1] == micro_batch_size
         assert output.shape[2] == config.hidden_size
 
+    @pytest.mark.single_rank
     def test_chunked_mlp(self):
         with torch.no_grad():
             num_layers = 2
@@ -290,10 +296,12 @@ class TestParallelTransformerLayer:
                 f"max diff={torch.max(torch.abs(grads[1][name] - grads[4][name])).item()}"
             )
 
+    @pytest.mark.single_rank
     def test_get_layer_offset(self):
         config = self.parallel_transformer_layer.config
         assert get_transformer_layer_offset(config) == 0
 
+    @pytest.mark.single_rank
     @pytest.mark.parametrize(
         "config_params,expected_offsets",
         [
@@ -527,6 +535,7 @@ def _make_moe_transformer_layer(*, partial_cudagraph: bool):
     return MoETransformerLayer(config, submodules)
 
 
+@pytest.mark.single_rank
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_moe_router_synchronizes_host_outputs_and_reuses_event():
     layer = object.__new__(MoETransformerLayer)
@@ -547,6 +556,7 @@ def test_moe_router_synchronizes_host_outputs_and_reuses_event():
     assert event.synchronize.call_count == 2
 
 
+@pytest.mark.single_rank
 @pytest.mark.skipif(
     not (HAVE_TE and is_te_min_version("1.5.0")),
     reason="CUDA graph tests require TransformerEngine >= 1.5",
@@ -624,6 +634,7 @@ class TestTransformerLayerCudaGraphManagers:
         _reset_cudagraph_state()
 
 
+@pytest.mark.single_rank
 class TestTransformerLayerWithHyperConnectionRecompute:
     """Test TransformerLayer with HyperConnection and MHC block recomputation."""
 
@@ -1076,6 +1087,7 @@ class TestTransformerLayerWithHyperConnectionRecompute:
             layer(hidden_states, attention_mask=attention_mask)
 
 
+@pytest.mark.single_rank
 class TestMHCRecomputeMemorySaving:
     """Verify that 'mhc' in recompute_modules actually reduces peak GPU memory."""
 
@@ -1186,6 +1198,7 @@ class TestMHCRecomputeMemorySaving:
         )
 
 
+@pytest.mark.single_rank
 @pytest.mark.parametrize("has_mlp", [False, True])
 def test_mhc_context_is_cleared_before_deferred_cuda_graph_runner_call(has_mlp):
     """The context is live only inside the public call; a deferred runner call sees none."""
@@ -1245,6 +1258,7 @@ def test_mhc_context_is_cleared_before_deferred_cuda_graph_runner_call(has_mlp):
     assert layer._mhc_recompute_context is None
 
 
+@pytest.mark.single_rank
 class TestMHCWithCudaGraph:
     """Test HyperConnectionTransformerLayer compatibility with CUDA graphs.
 
@@ -1578,6 +1592,7 @@ class TestMHCWithCudaGraph:
         assert output.shape == (seq_len, batch_size, n_channels)
 
 
+@pytest.mark.single_rank
 class TestMHCWithOffloading:
     """Test HyperConnectionTransformerLayer with fine-grained activation offloading.
 

@@ -25,6 +25,7 @@ from megatron.core.models.common.embeddings.yarn_rotary_pos_embedding import (
     _yarn_linear_ramp_mask,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.transformer.experimental_attention_variant.dsa import rotate_activation
 from megatron.core.transformer.experimental_attention_variant.dsa_min_memory_triton import (
     set_min_memory_triton_enabled,
@@ -69,6 +70,15 @@ def _module_weight(module) -> torch.Tensor:
 def _grad_accumulator(tensor: torch.Tensor) -> torch.Tensor:
     dtype = torch.float32 if tensor.dtype in (torch.float16, torch.bfloat16) else tensor.dtype
     return torch.zeros(tensor.shape, device=tensor.device, dtype=dtype)
+
+
+def _gather_sequence_parallel_hidden_states(
+    hidden_states: torch.Tensor, pg_collection: ProcessGroupCollection, sequence_parallel: bool
+) -> torch.Tensor:
+    """Gather sequence-parallel hidden states across TP when needed by the indexer."""
+    if not sequence_parallel or pg_collection.tp.size() <= 1:
+        return hidden_states
+    return gather_from_sequence_parallel_region(hidden_states, group=pg_collection.tp)
 
 
 def _distributed_rank() -> int:
@@ -1106,6 +1116,8 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
         cache_selected_scores: bool = False,
         cache_indexer_k: bool = False,
         use_triton: bool = True,
+        sequence_parallel: bool = False,
+        gathered_hidden_states: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Run the sparse forward, streaming index scores so the full score matrix is never held."""
         key_chunk_size = _plan_execution(
@@ -1115,6 +1127,13 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
         selected_scores_cache = [] if cache_selected_scores else None
         with _triton_dispatch_enabled(use_triton):
             with torch.no_grad():
+                full_hidden_states = (
+                    gathered_hidden_states
+                    if gathered_hidden_states is not None
+                    else _gather_sequence_parallel_hidden_states(
+                        hidden_states, pg_collection, sequence_parallel
+                    )
+                )
                 # Project the indexer K once for the whole sequence. Routing would otherwise
                 # reproject the causal prefix inside every query tile: at sequence 131072 with a
                 # query chunk of 8192 that is sixteen prefixes totalling 8.5 sequences of work,
@@ -1122,7 +1141,7 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
                 # whether this survives into the backward pass, below; the forward projects once
                 # either way.
                 full_k_index = _build_full_indexer_k(
-                    hidden_states,
+                    full_hidden_states,
                     linear_k_weight,
                     index_head_dim,
                     index_rotary_dim,
@@ -1135,7 +1154,7 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
                     query,
                     key,
                     value,
-                    hidden_states,
+                    full_hidden_states,
                     linear_q_weight,
                     index_topk,
                     index_head_dim,
@@ -1159,6 +1178,8 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
         # Retaining it costs seq * batch * index_head_dim for the whole span between this
         # layer's forward and its backward; recomputing it costs one projection there.
         cached_k = full_k_index if cache_indexer_k else key.new_empty((0,))
+        # Save the SP-sharded hidden_states when sequence_parallel is enabled so we keep
+        # 1/TP activation memory across the forward/backward boundary.
         ctx.save_for_backward(
             query, key, value, hidden_states, linear_q_weight, linear_k_weight, cached_k
         )
@@ -1182,6 +1203,7 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
             tuple(selected_scores_cache) if selected_scores_cache is not None else None
         )
         ctx.use_triton = use_triton
+        ctx.sequence_parallel = sequence_parallel
         return output, indexer_loss
 
     @staticmethod
@@ -1192,22 +1214,6 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
         )
         full_k_index = cached_k if cached_k.numel() > 0 else None
         sq, batch_size, num_query_heads, _ = query.shape
-        if full_k_index is None:
-            # Not retained from the forward, so project it once here for the same reason the
-            # forward does: the tile loop below would otherwise reproject the causal prefix per
-            # tile. This is the recompute the empty cached_k asked for, done once rather than
-            # once per tile, and it is released when this backward returns.
-            with torch.no_grad():
-                full_k_index = _build_full_indexer_k(
-                    hidden_states,
-                    linear_k_weight,
-                    ctx.index_head_dim,
-                    ctx.index_rotary_dim,
-                    ctx.rotary_pos_emb,
-                    ctx.rotary_interleaved,
-                    ctx.use_indexer_rope,
-                    ctx.simplified_input_norm,
-                )
         grad_output = grad_output.reshape(sq, batch_size, num_query_heads, value.size(-1))
         grad_query = _grad_accumulator(query) if ctx.needs_input_grad[0] else None
         grad_key = _grad_accumulator(key) if ctx.needs_input_grad[1] else None
@@ -1223,6 +1229,29 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
             and ctx.loss_coeff > 0
             and (grad_linear_q_weight is not None or grad_linear_k_weight is not None)
         )
+        # Skip the SP activation gather (and indexer K rebuild) when sparse indexer loss is off
+        # and routing is cached, since attention backward only reads Q, K, V and topk_indices.
+        if compute_loss_grad or ctx.routing_topk_cache is None:
+            with torch.no_grad():
+                hidden_states = _gather_sequence_parallel_hidden_states(
+                    hidden_states, ctx.pg_collection, ctx.sequence_parallel
+                )
+            if full_k_index is None:
+                # Not retained from the forward, so project it once here for the same reason the
+                # forward does: the tile loop below would otherwise reproject the causal prefix per
+                # tile. This is the recompute the empty cached_k asked for, done once rather than
+                # once per tile, and it is released when this backward returns.
+                with torch.no_grad():
+                    full_k_index = _build_full_indexer_k(
+                        hidden_states,
+                        linear_k_weight,
+                        ctx.index_head_dim,
+                        ctx.index_rotary_dim,
+                        ctx.rotary_pos_emb,
+                        ctx.rotary_interleaved,
+                        ctx.use_indexer_rope,
+                        ctx.simplified_input_norm,
+                    )
         grad_k_linear_sequence = (
             torch.zeros(
                 (sq, batch_size, ctx.index_head_dim), device=query.device, dtype=torch.float32
@@ -1705,13 +1734,22 @@ class DSASimplifiedDenseIndexerLossFn(torch.autograd.Function):
         rotary_interleaved: bool,
         simplified_input_norm=None,
         use_triton: bool = True,
+        sequence_parallel: bool = False,
+        gathered_hidden_states: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Compute the dense indexer KL loss without materializing the full score matrix."""
         with torch.no_grad(), _triton_dispatch_enabled(use_triton):
+            full_hidden_states = (
+                gathered_hidden_states
+                if gathered_hidden_states is not None
+                else _gather_sequence_parallel_hidden_states(
+                    hidden_states, pg_collection, sequence_parallel
+                )
+            )
             loss = _simplified_dense_indexer_kl_loss_impl(
                 query,
                 key,
-                hidden_states,
+                full_hidden_states,
                 linear_q_weight,
                 linear_k_weight if linear_k_weight.numel() > 0 else None,
                 index_head_dim,
@@ -1741,6 +1779,7 @@ class DSASimplifiedDenseIndexerLossFn(torch.autograd.Function):
         ctx.rotary_interleaved = rotary_interleaved
         ctx.simplified_input_norm = simplified_input_norm
         ctx.use_triton = use_triton
+        ctx.sequence_parallel = sequence_parallel
         return loss
 
     @staticmethod
@@ -1759,6 +1798,10 @@ class DSASimplifiedDenseIndexerLossFn(torch.autograd.Function):
             or (grad_linear_q_weight is None and grad_linear_k_weight is None)
         ):
             return (None, None, None, grad_linear_q_weight, grad_linear_k_weight) + (None,) * 16
+        with torch.no_grad():
+            hidden_states = _gather_sequence_parallel_hidden_states(
+                hidden_states, ctx.pg_collection, ctx.sequence_parallel
+            )
         grad_k_linear_sequence = (
             torch.zeros(
                 (query.size(0), query.size(1), ctx.index_head_dim),
@@ -1969,6 +2012,7 @@ def dsa_min_memory_gqa_forward_only(
     cache_indexer_k: bool = False,
     use_triton: bool = True,
     simplified_input_norm=None,
+    sequence_parallel: bool = False,
 ) -> torch.Tensor:
     """Run min-memory DSA-GQA for no-grad validation/eval forward passes."""
     if getattr(indexer.config, "dsa_indexer_mode", "standard") == "simplified":
@@ -1984,6 +2028,9 @@ def dsa_min_memory_gqa_forward_only(
         key_chunk_size = plan.routing_key_chunk
         linear_k_weight = _module_weight(indexer.linear_k)
         with torch.no_grad(), _triton_dispatch_enabled(use_triton):
+            hidden_states = _gather_sequence_parallel_hidden_states(
+                hidden_states, indexer.pg_collection, sequence_parallel
+            )
             # Project once, as the training forward does. Nothing is retained on this path --
             # there is no backward to feed -- so cache_indexer_k has nothing left to decide.
             full_k_index = _build_full_indexer_k(
@@ -2039,6 +2086,8 @@ def dsa_dense_indexer_loss(
     key_chunk_size: Optional[int] = None,
     use_triton: bool = True,
     simplified_input_norm=None,
+    sequence_parallel: bool = False,
+    gathered_hidden_states: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Run tiled dense DSA indexer KL for dense-attention warmup."""
     _plan = _plan_dense_warmup(
@@ -2069,6 +2118,8 @@ def dsa_dense_indexer_loss(
             getattr(indexer.config, "rotary_interleaved", False),
             simplified_input_norm,
             use_triton,
+            sequence_parallel,
+            gathered_hidden_states,
         )
 
 
@@ -2090,6 +2141,8 @@ def dsa_min_memory_gqa(
     cache_selected_scores: bool = False,
     use_triton: bool = True,
     simplified_input_norm=None,
+    sequence_parallel: bool = False,
+    gathered_hidden_states: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Run the minimum-activation DSA-GQA training backend."""
     _plan = _plan_execution(
@@ -2125,4 +2178,6 @@ def dsa_min_memory_gqa(
             cache_selected_scores,
             cache_indexer_k,
             use_triton,
+            sequence_parallel,
+            gathered_hidden_states,
         )

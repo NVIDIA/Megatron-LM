@@ -14,10 +14,10 @@ import contextlib
 import pytest
 import torch
 
-from megatron.bridge.models.muse_glimmer.modeling_muse_glimmer.model import (
-    MuseGlimmerVisionPatchEmbedder,
+from megatron.bridge.models.muse.muse_glimmer.modeling.model import MuseGlimmerVisionPatchEmbedder
+from megatron.bridge.models.muse.muse_glimmer.muse_glimmer_config import (
+    MuseGlimmerVisionModelConfig,
 )
-from megatron.bridge.models.muse_glimmer.muse_glimmer_config import MuseGlimmerVisionModelConfig
 from tests.unit_tests.determinism.kernels.harness import assert_module_replays_bit_exact, seeded
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
