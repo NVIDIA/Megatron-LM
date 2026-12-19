@@ -421,6 +421,19 @@ def test_container_applies_precision_before_expert_overlap_checks(
         assert not cfg._finalized
 
 
+@pytest.mark.parametrize(
+    "metric", ["layer-residual-accumulator-l2:10", "layer-residual-contribution-l2:5"]
+)
+def test_shortcut_fusion_tensor_metrics(run_config, metric):
+    run_config.logger.tensor_metrics = [metric]
+    run_config.validate()
+    run_config.model.transformer.moe_shortcut_wide_residual_norm_fusion = True
+    with pytest.raises(ValueError, match=metric.split(":")[0]):
+        run_config.validate()
+    run_config.logger.tensor_metrics = ["global-param-l2:10"]
+    run_config.validate()
+
+
 @pytest.mark.parametrize("packed", [False, True])
 def test_dataset_content_limit_and_execution_bound_are_distinct(run_config, packed):
     cfg = run_config
@@ -511,6 +524,35 @@ def test_llava_requires_the_language_execution_width():
         model.validate()
     model.position_embedding_type = "rope"
     model.validate()
+
+
+@pytest.mark.parametrize(
+    "cp,global_layout,linear_layout,rejected",
+    [
+        (1, "contiguous", "auto", False),
+        (2, "zigzag", "auto", False),
+        (2, "contiguous", "auto", True),
+        (2, "auto", "contiguous", True),
+    ],
+)
+def test_llava_config_keeps_its_legacy_cp_boundary(cp, global_layout, linear_layout, rejected):
+    transformer = TransformerConfig(
+        num_layers=2,
+        hidden_size=32,
+        num_attention_heads=4,
+        context_parallel_size=cp,
+        global_cp_layout=global_layout,
+        linear_attention_cp_layout=linear_layout,
+        max_seq_length_per_sample=32,
+    )
+    model = LLaVAModelConfig(transformer=transformer, seq_length=32)
+    if rejected:
+        with pytest.raises(
+            ValueError, match="LLaVA context parallelism.*global_cp_layout='zigzag'"
+        ):
+            model.validate()
+    else:
+        model.validate()
 
 
 @pytest.mark.parametrize(
