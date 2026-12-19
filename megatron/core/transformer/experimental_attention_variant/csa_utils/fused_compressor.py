@@ -15,7 +15,11 @@ This module contains only the framework-side wiring:
   - the dispatch helper :func:`maybe_compress_thd_fused` used by
     ``Compressor._forward_thd``: the fused result when the configuration is supported,
     or ``None`` (the caller keeps its eager implementation, which remains the semantic
-    reference and the fallback everywhere).
+    reference and the fallback everywhere);
+  - the SBHD adapter :func:`maybe_compress_sbhd_fused` used by
+    ``Compressor._forward_sbhd``: each batch element becomes one THD segment
+    ``cu_seqlens = [0, sq, 2 * sq, ...]`` (cached per shape), with a batch-major transpose
+    of the narrow projections for ``b > 1``.
 
 What the fused path replaces (see the frontend's ``docs/fe-oss-apis/csa.md`` for kernel
 details): for a THD packed path, the chain gather-index build -> gather -> ``+ APE`` ->
@@ -65,7 +69,7 @@ static ``total_comp`` capacity through, so no device synchronization is introduc
 """
 
 import logging
-from typing import Optional
+from typing import Optional, Tuple
 
 import torch
 
@@ -223,6 +227,46 @@ class _CompressThdFused(torch.autograd.Function):
         return grad_kv, grad_score, grad_ape, None, None, None, None, None, None
 
 
+def _fused_compressor_supported(
+    kv: torch.Tensor,
+    score: torch.Tensor,
+    ape: torch.Tensor,
+    ratio: int,
+    head_dim: int,
+    coff: int,
+    enabled: bool,
+) -> bool:
+    """Layout-independent dispatch gates shared by the THD and SBHD entry points.
+
+    Checked before any layout work (e.g. the SBHD ``b > 1`` transpose) so a configuration
+    that keeps eager pays nothing for the attempt. See the module docstring for the rules.
+    """
+    if not enabled:
+        return False
+    if kv.device.type != "cuda":
+        return False
+    if not fused_compressor_available(kv.device):
+        return False
+    if ratio not in _SUPPORTED_RATIOS or coff not in _SUPPORTED_COFF:
+        return False
+    if ratio == 128 and head_dim not in _R128_HEAD_DIMS:
+        return False
+    if kv.dtype != torch.bfloat16 or score.dtype != torch.bfloat16:
+        return False
+    if ape.dtype != torch.float32:
+        return False
+    # The backward is not deterministic for dAPE (fp32 atomics); respect torch's
+    # deterministic mode by keeping the (deterministic) eager path.
+    if torch.are_deterministic_algorithms_enabled():
+        return False
+    # The frontend launch path uses raw pointers; keep eager (which torch.compile can
+    # trace and fuse itself) when compiling.
+    is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
+    if is_compiling is not None and is_compiling():
+        return False
+    return True
+
+
 def maybe_compress_thd_fused(
     kv: torch.Tensor,
     score: torch.Tensor,
@@ -243,28 +287,7 @@ def maybe_compress_thd_fused(
     ``check_support`` re-validates the envelope and raises (instead of falling back) on
     anything the gates below let through.
     """
-    if not enabled:
-        return None
-    if kv.device.type != "cuda":
-        return None
-    if not fused_compressor_available(kv.device):
-        return None
-    if ratio not in _SUPPORTED_RATIOS or coff not in _SUPPORTED_COFF:
-        return None
-    if ratio == 128 and head_dim not in _R128_HEAD_DIMS:
-        return None
-    if kv.dtype != torch.bfloat16 or score.dtype != torch.bfloat16:
-        return None
-    if ape.dtype != torch.float32:
-        return None
-    # The backward is not deterministic for dAPE (fp32 atomics); respect torch's
-    # deterministic mode by keeping the (deterministic) eager path.
-    if torch.are_deterministic_algorithms_enabled():
-        return None
-    # The frontend launch path uses raw pointers; keep eager (which torch.compile can
-    # trace and fuse itself) when compiling.
-    is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
-    if is_compiling is not None and is_compiling():
+    if not _fused_compressor_supported(kv, score, ape, ratio, head_dim, coff, enabled):
         return None
     total = kv.shape[0]
     if kv.dim() != 3 or kv.shape[1] != 1 or kv.shape[2] != coff * head_dim:
@@ -287,3 +310,101 @@ def maybe_compress_thd_fused(
         total_comp,
     )
     return out.unsqueeze(1)
+
+
+# ``(batch_size, seqlen, ratio, device) -> (cu_seqlens, cu_seqlens_comp)`` for the SBHD
+# dispatch. Built once per shape outside CUDA-graph capture and reused afterwards, so the
+# steady state adds no kernel and no H2D copy for the metadata. Entries are never evicted:
+# a captured graph keeps reading the cached device buffers, so freeing one could hand its
+# memory to another allocation behind the graph's back. Training uses a handful of static
+# shapes; the size bound only stops growth under variable-length eager use (inference),
+# where shapes past the bound are rebuilt per call instead of cached.
+_SBHD_CU_SEQLENS_CACHE = {}
+_SBHD_CU_SEQLENS_CACHE_MAX_ENTRIES = 64
+
+
+def _sbhd_cu_seqlens(
+    batch_size: int, seqlen: int, ratio: int, device: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Return int32 ``(cu_seqlens, cu_seqlens_comp)`` describing SBHD as THD segments.
+
+    Batch element ``i`` is the segment ``[i * seqlen, (i + 1) * seqlen)`` of the
+    batch-major flattened input and compresses to ``seqlen // ratio`` rows.
+
+    A cache miss inside CUDA-graph capture builds the tensors with device kernels that the
+    graph records (their values only exist once the graph replays), so those tensors are
+    not cached. Running one eager step per shape before capture, which the frontend's JIT
+    already requires, populates the cache instead.
+    """
+    key = (batch_size, seqlen, ratio, str(device))
+    cached = _SBHD_CU_SEQLENS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    steps = torch.arange(batch_size + 1, dtype=torch.int32, device=device)
+    result = (steps * seqlen, steps * (seqlen // ratio))
+    if (
+        not torch.cuda.is_current_stream_capturing()
+        and len(_SBHD_CU_SEQLENS_CACHE) < _SBHD_CU_SEQLENS_CACHE_MAX_ENTRIES
+    ):
+        _SBHD_CU_SEQLENS_CACHE[key] = result
+    return result
+
+
+def maybe_compress_sbhd_fused(
+    kv: torch.Tensor,
+    score: torch.Tensor,
+    ape: torch.Tensor,
+    ratio: int,
+    head_dim: int,
+    coff: int,
+    enabled: bool = True,
+) -> Optional[torch.Tensor]:
+    """Dispatch helper for ``Compressor._forward_sbhd``: fused result or None (use eager).
+
+    ``kv`` / ``score`` are the full (uncut) ``(sq, b, coff * head_dim)`` projection
+    outputs. Each batch element is pooled as one THD segment of length ``sq``: the
+    frontend's per-segment ``seg_len // ratio`` drops the ``sq % ratio`` tail exactly like
+    the eager ``kv[:cutoff]`` (tail tokens receive exact-zero gradients), and the
+    segment-start handling of the overlap window is the eager group-0 ``0`` / ``-inf``
+    fill.
+
+    For ``b == 1`` the SBHD tensors already have the THD ``(total, 1, C)`` layout and are
+    passed through as views. For ``b > 1`` they are transposed batch-major (one copy each
+    of ``kv`` and ``score``, the narrow ``coff * head_dim`` projections rather than the
+    hidden states) and the ``(b * n, 1, head_dim)`` result is transposed back.
+
+    Returns the pooled ``(sq // ratio, b, head_dim)`` bf16 tensor, contiguous like the
+    eager result, or None under the same gates as :func:`maybe_compress_thd_fused`.
+    """
+    if kv.dim() != 3 or score.shape != kv.shape:
+        return None
+    seqlen, batch_size, width = kv.shape
+    n_compressed = seqlen // ratio
+    if n_compressed == 0 or width != coff * head_dim:
+        return None
+    total = seqlen * batch_size
+    if total * width >= 2**31:
+        return None
+    if not _fused_compressor_supported(kv, score, ape, ratio, head_dim, coff, enabled):
+        return None
+    if batch_size == 1:
+        kv_thd, score_thd = kv, score
+    else:
+        kv_thd = kv.transpose(0, 1).reshape(total, 1, width)
+        score_thd = score.transpose(0, 1).reshape(total, 1, width)
+    cu_seqlens, cu_seqlens_comp = _sbhd_cu_seqlens(batch_size, seqlen, ratio, kv.device)
+    out = maybe_compress_thd_fused(
+        kv_thd,
+        score_thd,
+        ape,
+        cu_seqlens,
+        cu_seqlens_comp,
+        batch_size * n_compressed,
+        ratio=ratio,
+        head_dim=head_dim,
+        coff=coff,
+        enabled=True,
+    )
+    if out is None or batch_size == 1:
+        return out
+    return out.view(batch_size, n_compressed, head_dim).transpose(0, 1).contiguous()
