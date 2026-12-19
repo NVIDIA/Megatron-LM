@@ -578,7 +578,8 @@ for the RL loop where you alternate generation and training:
   loop terminates.
 
 These raise `RuntimeError` in direct mode. The context-manager exit calls
-`shutdown()` for you.
+`shutdown()` for you. An instance that is garbage-collected without `shutdown()`
+is shut down in the background, unless `serve()` started a frontend on it.
 
 `suspend()` / `resume()` are also the hook for *weight refit or resharding*
 between training and inference: suspend the engine (optionally offloading the

@@ -271,6 +271,9 @@ class CoordinatorMixin:
                 else set()
             )
 
+            # A daemon, so that a process whose engine was never shut down can still exit. The
+            # coordinator runs until its pipe closes, which the engine's shutdown() does, and at
+            # exit multiprocessing terminates daemon children but waits for any other child.
             self.inference_coordinator_process = spawn_context.Process(
                 target=DataParallelInferenceCoordinator.entrypoint,
                 kwargs={
@@ -304,6 +307,7 @@ class CoordinatorMixin:
                     "initial_state": coordinator_initial_state,
                     "expandable_token_ids": expandable_token_ids,
                 },
+                daemon=True,
             )
             self.inference_coordinator_process.start()
             dp_process_pipe.close()
