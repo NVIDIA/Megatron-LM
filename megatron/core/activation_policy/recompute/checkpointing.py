@@ -170,6 +170,20 @@ def is_activation_recomputing() -> bool:
     return _ACTIVATION_RECOMPUTE.get()
 
 
+@contextlib.contextmanager
+def _checkpointing_scope() -> Iterator[None]:
+    """Only the outermost checkpoint clears the flag on exit."""
+    if is_checkpointing():
+        yield
+        return
+
+    _set_checkpointing()
+    try:
+        yield
+    finally:
+        _unset_checkpointing()
+
+
 _R = TypeVar('_R')
 _Ts = TypeVarTuple('_Ts')
 
@@ -184,6 +198,7 @@ class CheckpointFunction(torch.autograd.Function):
 
     # pylint: disable=missing-function-docstring
     @staticmethod
+    @_checkpointing_scope()
     def forward(
         ctx: Any,
         run_function: Callable[[Unpack[_Ts]], _R],
@@ -192,8 +207,6 @@ class CheckpointFunction(torch.autograd.Function):
         *args: Unpack[_Ts],
     ) -> _R:
         """Forward pass."""
-        _set_checkpointing()
-
         ctx.run_function = run_function
         ctx.distribute_saved_activations = distribute_saved_activations
         ctx.tp_group = tp_group
@@ -223,11 +236,11 @@ class CheckpointFunction(torch.autograd.Function):
         # Store everything.
         ctx.save_for_backward(*args)
 
-        _unset_checkpointing()
         return outputs
 
     # pylint: disable=missing-function-docstring
     @staticmethod
+    @_checkpointing_scope()
     def backward(ctx, *args):
         """Backward pass."""
         from megatron.core.transformer.cuda_graphs import is_graph_capturing
@@ -237,8 +250,6 @@ class CheckpointFunction(torch.autograd.Function):
                 "Checkpointing is not compatible with .grad(), "
                 "please use .backward() if possible"
             )
-        _set_checkpointing()
-
         inputs = ctx.saved_tensors
         if ctx.distribute_saved_activations:
             safely_set_viewless_tensor_data(
@@ -278,7 +289,6 @@ class CheckpointFunction(torch.autograd.Function):
         torch.autograd.backward(outputs, args)
         grads = tuple(inp.grad if isinstance(inp, torch.Tensor) else inp for inp in detached_inputs)
 
-        _unset_checkpointing()
         return (None, None, None) + grads
 
 
@@ -291,6 +301,9 @@ def checkpoint(
     """Checkpoint a model or part of the model.
 
     This has been directly copied from torch.utils.checkpoint.
+
+    When grad is disabled, call the function directly without saving or splitting its inputs.
+    A direct call inside another checkpoint remains part of the enclosing recomputation.
 
     Args:
         function: Callable to checkpoint.
@@ -310,6 +323,8 @@ def checkpoint(
     # CheckpointWithoutOutput. The graph captures all ops directly; recomputation cannot
     # run inside a captured graph.
     if is_graph_warmup() or is_graph_capturing():
+        return function(*args)
+    if not torch.is_grad_enabled():
         return function(*args)
     return CheckpointFunction.apply(function, distribute_saved_activations, tp_group, *args)
 
