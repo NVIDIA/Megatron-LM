@@ -561,7 +561,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "unfused: a vision model's sliding layers open image blocks with the window composed in, "
         "and a caller's padding reaches global layers the same way. DiffusionGemma's "
         "per-layer-type masks (one complete mask per layer type, applied as given) also run "
-        "unfused.",
+        "unfused. Dense layers built with TE "
+        "(get_gemma4_layer_spec) run Megatron Core's TEDotProductAttention in the same two modes, "
+        "the global layer at head_dim 512, replayed per backend in test_dense_te_attention_replays.",
     ),
     # ---------------------------------------------------------------- MoE
     KernelEntry(
@@ -641,7 +643,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "Micro/global-batch QB diagnostic bias and load observations replay byte-exactly. "
         "Fused aux_loss, seq_aux_loss and global_aux_loss replay their logged scalar, "
         "input and router-weight gradients with fused TopK routing, and compare to the unfused reference. "
-        "Flex deepep/ncclep dense routing replays dense indices with compact probs gathered at them. "
+        "Flex ncclep dense routing replays dense indices with compact probs gathered at them. "
         "moe_router_fused_aux_scores (TE fused_topk_with_aux_loss_scores: per-token warp math, "
         "integer-atomic token counts) replays compact probs, indices, expert-bias counts and gradients.",
     ),
@@ -1121,6 +1123,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
         exempt_reason="bincount / scatter_add_ / index_add_ on integer counts: exact regardless of order.",
     ),
     KernelEntry(
+        name="mfsdp_multimem_reduce_scatter",
+        sources=(
+            "megatron/core/distributed/fsdp/src/megatron_fsdp/experimental/multi_mem_kernel.py",
+        ),
+        kind="triton",
+        exempt_reason="Multi-rank NVLS multimem.ld_reduce over torch symmetric memory; the in-switch "
+        "reduction order is hardware defined and needs an NVLink peer group.",
+        notes="test_dbuffer.py checks the symmetric-memory reduce-scatter against independent sums on "
+        "NVLink ranks, in fp32 and bf16.",
+    ),
+    KernelEntry(
         name="inference_nvls_symmetric_memory_collectives",
         sources=(
             "megatron/core/inference/communication/torch_symm_triton/barrier.py",
@@ -1354,11 +1367,16 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="inference_flashinfer_sampling",
         sources=("megatron/core/inference/sampling/flashinfer_sampling.py",),
+        tests=(K + "test_flashinfer_sampling.py",),
         kind="dispatch",
         training_path=False,
-        exempt_reason="FlashInfer top-k / top-p sampling kernels driven by an explicit torch.Generator "
-        "with deterministic=True; a seed-restore replay test needs flashinfer in the unit-test "
-        "container and is tracked as a follow-up.",
+        notes="FlashInfer sampling kernels driven by an explicit torch.Generator with "
+        "deterministic=True. Replayed under side-stream contention at a 131072-token "
+        "vocabulary: chain_speculative_sampling with p != q (rejection and residual rows) and "
+        "q == p (bonus rows); probs_kernel (top_k_mask_logits, temperature softmax, "
+        "deterministic top_p_renorm_probs) on a mixed top-k / top-p batch; and "
+        "sample_from_probs (sampling_from_probs) on full and top-k-supported rows, with a "
+        "fresh seeded generator per replay. Skipped without flashinfer.",
     ),
     KernelEntry(
         name="inference_tp_layers",
@@ -1508,7 +1526,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/ops/attention/dsa/dsa_gqa_inference.py",
             "megatron/core/ops/attention/dsa/kernels/dsa_gqa_inference_kernels.py",
         ),
-        tests=(K + "test_inference_kernels.py",),
+        tests=(K + "test_inference_kernels.py", K + "test_dsa_gqa_sp_replay.py"),
         kind="triton",
         training_path=False,
         notes="Deterministic mode routes decode rows, like prefill rows, through Triton scores "
@@ -1588,7 +1606,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="dsa_min_memory_torch",
         sources=("megatron/core/ops/attention/dsa/dsa_min_memory.py",),
-        tests=("tests/unit_tests/transformer/test_dsa_min_memory_kernels.py",),
+        tests=(
+            "tests/unit_tests/transformer/test_dsa_min_memory_kernels.py",
+            K + "test_dsa_gqa_sp_replay.py",
+        ),
         kind="torch-op",
         notes="index_add_ accumulates the key, value and indexer-K gradients where top-k selects "
         "one key more than once, so the sum order follows kernel scheduling. The accumulation runs "

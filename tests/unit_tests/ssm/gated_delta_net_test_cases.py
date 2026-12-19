@@ -66,11 +66,6 @@ class GatedDeltaNetModuleTestCases(GatedDeltaNetTestBase):
     def test_gpu_forward_thd_correctness(self):
         if self.sp_size > 1:
             pytest.skip("Sequence parallel is not supported for this test case.")
-        # Both formats must run the same compiled gating helpers. Earlier tests in
-        # this process can use up a helper's recompile limit; a call that then matches
-        # no cached entry runs uncompiled, and the rounding difference exceeds these
-        # tolerances. Start from an empty compile cache.
-        torch._dynamo.reset()
 
         if self.use_gdn2:
             # FLA uses different kernels for SBHD and THD:
@@ -120,8 +115,6 @@ class GatedDeltaNetModuleTestCases(GatedDeltaNetTestBase):
     def test_gpu_forward_thd_padding_correctness(self):
         if self.sp_size > 1:
             pytest.skip("Sequence parallel is not supported for this test case.")
-        # Start from an empty compile cache; see test_gpu_forward_thd_correctness.
-        torch._dynamo.reset()
 
         if self.use_gdn2:
             # See test_gpu_forward_thd_correctness: varlen vs batched kernel paths only
@@ -157,18 +150,19 @@ class GatedDeltaNetModuleTestCases(GatedDeltaNetTestBase):
         )
         output_thd_padded, _ = self.gdn(hidden_states_thd, None, packed_seq_params=padded_params)
         output_thd2bshd = output_thd_padded.view(*output_bshd.shape)
+
+        # B) no-padded branch: use actual cu_seqlens when it matches total_sequence_length.
+        no_padding_params = make_test_packed_seq_params(cu_seqlens=[0, 32, 64, 96, 128])
+        output_thd_no_padding, _ = self.gdn(
+            hidden_states_thd, None, packed_seq_params=no_padding_params
+        )
+
         torch.testing.assert_close(
             output_bshd[:, :30, :],
             output_thd2bshd[:, :30, :],
             atol=atol,
             rtol=rtol,
             msg=lambda msg: f"THD padded output mismatch ({rank=}): {msg}",
-        )
-
-        # B) no-padded branch: use actual cu_seqlens when it matches total_sequence_length.
-        no_padding_params = make_test_packed_seq_params(cu_seqlens=[0, 32, 64, 96, 128])
-        output_thd_no_padding, _ = self.gdn(
-            hidden_states_thd, None, packed_seq_params=no_padding_params
         )
         assert output_thd_no_padding.shape == output_thd_padded.shape
 
