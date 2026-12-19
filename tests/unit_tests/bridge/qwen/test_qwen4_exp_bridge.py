@@ -47,6 +47,7 @@ from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_config import (
     Qwen4ExpTransformerConfig,
     Qwen4ExpVLModelConfig,
 )
+from megatron.bridge.models.qwen.qwen4_moe import Qwen4MoeBridge, Qwen4MoeTextBridge
 from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
 from megatron.training.config.utils import serialize_value
 from megatron.training.config.yaml_utils import safe_yaml_representers
@@ -262,6 +263,48 @@ class TestQwen4ExpModelConfig:
             with pytest.raises(NotImplementedError, match="fp32_residual_connection"):
                 config.finalize()
 
+    @pytest.mark.parametrize(
+        "settings",
+        [
+            {"recompute_granularity": "selective"},
+            {
+                "recompute_granularity": "full",
+                "recompute_method": "uniform",
+                "recompute_num_layers": 1,
+            },
+        ],
+        ids=("selective", "full"),
+    )
+    def test_activation_recomputation_is_rejected(self, settings):
+        """The per-layer embedding and the multimodal rotary embedding read state that is set
+        for one forward; a layer replayed for recomputation would run without it."""
+        config = Qwen4ExpTextBridge().hf_config_to_model_config(_namespace(_text_config_dict()))
+        for name, value in settings.items():
+            setattr(config, name, value)
+        with pytest.raises(NotImplementedError, match="activation recomputation"):
+            config.finalize()
+
+    def test_context_parallelism_limits(self, vl_config):
+        """Context parallelism is for the text model at TP=1: QSA and PLE exchange rows across
+        the context-parallel group only, and the vision-language model does not split its inputs."""
+
+        def text_config(**settings):
+            config = Qwen4ExpTextBridge().hf_config_to_model_config(_namespace(_text_config_dict()))
+            for name, value in settings.items():
+                setattr(config, name, value)
+            return config
+
+        text_config(context_parallel_size=2).finalize()
+        with pytest.raises(NotImplementedError, match="tensor_model_parallel_size=1"):
+            text_config(context_parallel_size=2, tensor_model_parallel_size=2).finalize()
+        # The per-layer embedding reads the boundary layout and maps zigzag rows only.
+        with pytest.raises(NotImplementedError, match="zigzag attention and global layouts"):
+            text_config(context_parallel_size=2, global_cp_layout="contiguous").finalize()
+        config = Qwen4ExpBridge().hf_config_to_model_config(vl_config)
+        config.context_parallel_size = 2
+        with pytest.raises(NotImplementedError, match="vision-language"):
+            config.finalize()
+
 
 class TestMegatronBridgeCheckpointPaths:
     """Megatron Bridge keeps the configs and builders in ``modeling_qwen4_exp``; its checkpoints load."""
@@ -318,6 +361,8 @@ class TestMegatronBridgeCheckpointPaths:
             "Qwen4ExpTransformerConfig": Qwen4ExpTransformerConfig,
             "Qwen4ExpVLModelBuilder": Qwen4ExpVLModelBuilder,
             "Qwen4ExpVLModelConfig": Qwen4ExpVLModelConfig,
+            "Qwen4MoeBridge": Qwen4MoeBridge,
+            "Qwen4MoeTextBridge": Qwen4MoeTextBridge,
         }
 
 

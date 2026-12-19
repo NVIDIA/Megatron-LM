@@ -6,18 +6,23 @@
 kernels; the norm-gain gradient reduces per-partition FP32 partials in a fixed order. In
 ``modeling_qwen4_exp/qsa.py`` a detached indexer mean-pools block keys with an FP32
 ``index_add_``, ``qsa_selection.py`` packs the top-k blocks into bitsets with integer
-``scatter_add_``, and the attention runs compiled FlexAttention over the selected tokens. Shapes
-follow Qwen3.8-Flash-Next: hidden size 2560 with four residual streams, 24 query and 2 KV heads
-of width 256, a 4-head indexer of width 128, a 2048-token budget and 4-token blocks.
+``scatter_add_``, and the attention runs compiled FlexAttention over the selected tokens. Under
+context parallelism its queries are one rank's rows and its keys and values the whole sequence.
+Shapes follow Qwen3.8-Flash-Next: hidden size 2560 with four residual streams, 24 query and 2 KV
+heads of width 256, a 4-head indexer of width 128, a 2048-token budget and 4-token blocks.
 """
 
 import contextlib
+import dataclasses
 import math
 
 import pytest
 import torch
 
 from megatron.bridge.models.qwen.qwen4_exp.modeling import norms, qsa
+from megatron.bridge.models.qwen.qwen4_exp.modeling.context_parallel import (
+    build_context_parallel_layout,
+)
 from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa_selection import select_document_blocks
 from megatron.core.packed_seq_params import PackedSeqParams
 from tests.unit_tests.determinism.kernels.harness import (
@@ -108,6 +113,21 @@ def _selection(packed: bool) -> qsa.QSASelection:
     )
 
 
+def _rank_selection(whole: qsa.QSASelection) -> qsa.QSASelection:
+    """The first of two context-parallel ranks' queries over the keys of the whole pack."""
+    boundaries = torch.tensor(PACKED, device="cuda")
+    rows = build_context_parallel_layout(boundaries, 2, 0).local_to_global
+    bits = whole.selected_bits.view(-1, whole.bits_per_row)
+    return dataclasses.replace(
+        whole,
+        doc_ids=whole.doc_ids[:, rows].contiguous(),
+        positions=whole.positions[:, rows].contiguous(),
+        selected_bits=bits[rows].reshape(-1).contiguous(),
+        key_doc_ids=whole.doc_ids,
+        key_positions=whole.positions,
+    )
+
+
 @pytest.mark.skipif(norms.triton is None, reason="needs Triton")
 @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32], ids=("bf16", "fp32"))
 def test_grouped_rmsnorm_replay(weight_dtype):
@@ -153,26 +173,36 @@ def test_qsa_block_selection_replay(packed):
     assert bool(outputs["out[1]"].any())
 
 
-@pytest.mark.parametrize("packed", [False, True], ids=("batched", "packed"))
-def test_qsa_sparse_attention_replay(packed):
-    """Compiled FlexAttention output and query, key and value gradients over selected blocks."""
+@pytest.mark.parametrize(
+    "packed,context_parallel",
+    [(False, False), (True, False), (True, True)],
+    ids=("batched", "packed", "packed-context-parallel"),
+)
+def test_qsa_sparse_attention_replay(packed, context_parallel):
+    """Compiled FlexAttention output and query, key and value gradients over selected blocks.
+
+    Under context parallelism there are fewer queries than keys and values.
+    """
     seeded()
     batch, seq, params = _layout(packed)
     selection = _selection(packed)
+    if context_parallel:
+        selection = _rank_selection(selection)
+    queries = selection.positions.shape[1]
     core = qsa.QSACoreAttention.__new__(qsa.QSACoreAttention)
     torch.nn.Module.__init__(core)
     core.config = type("Config", (), {"qsa_force_sparse": True})()
     core.softmax_scale = 1.0 / math.sqrt(HEAD_DIM)
     core.sparse_backend = "flex"
     core.set_selection(selection)
-    shape = (seq, HEADS, HEAD_DIM) if packed else (seq, batch, HEADS, HEAD_DIM)
-    kv_shape = shape[:-2] + (KV_HEADS, HEAD_DIM)
+    shape = (queries, HEADS, HEAD_DIM) if packed else (queries, batch, HEADS, HEAD_DIM)
+    kv_shape = (seq,) + shape[1:-2] + (KV_HEADS, HEAD_DIM)
     inputs = {
         "query": torch.randn(shape, device="cuda", dtype=torch.bfloat16).requires_grad_(),
         "key": torch.randn(kv_shape, device="cuda", dtype=torch.bfloat16).requires_grad_(),
         "value": torch.randn(kv_shape, device="cuda", dtype=torch.bfloat16).requires_grad_(),
     }
-    out_shape = (seq, HEADS * HEAD_DIM) if packed else (seq, batch, HEADS * HEAD_DIM)
+    out_shape = shape[:-2] + (HEADS * HEAD_DIM,)
 
     def attention(query, key, value):
         return core(query, key, value, None, packed_seq_params=params)
@@ -182,6 +212,6 @@ def test_qsa_sparse_attention_replay(packed):
         inputs,
         grad_outputs={"out": torch.randn(out_shape, device="cuda", dtype=torch.bfloat16)},
         contention=True,
-        what=f"QSA compiled FlexAttention packed={packed}",
+        what=f"QSA compiled FlexAttention packed={packed} context_parallel={context_parallel}",
     )
     assert set(grads) == {"in.query", "in.key", "in.value"}
