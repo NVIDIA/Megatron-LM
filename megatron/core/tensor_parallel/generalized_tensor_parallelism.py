@@ -1962,7 +1962,7 @@ class GTPShardedParam(torch.nn.Parameter):
             # on-demand); overlap with compute comes from ag_stream + ag_event, not c10d async_op.
             placement = get_gtp_placement(self)
             nvtx_range_push(f"{nvtx_label}.{placement.name}_ag")
-            results = placement.all_gather(weights, out_buffers, fwd=fwd)
+            results = placement.all_gather(weights, out_buffers, fwd=fwd).outputs
             nvtx_range_pop(f"{nvtx_label}.{placement.name}_ag")
 
             # Record each asynchronous gather's completion on ag_stream at issue time, before

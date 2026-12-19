@@ -9,10 +9,11 @@ import torch
 
 @dataclass
 class GTPCollectiveResult:
-    """Placement-agnostic result of a GTP reduce-scatter collective.
+    """Placement-agnostic result of a GTP all-gather or reduce-scatter collective.
 
     Attributes:
-        outputs: Reduced gradient shards, index-aligned with the input weights.
+        outputs: Materialized weight tensors (all-gather) or reduced gradient shards
+            (reduce-scatter), index-aligned with the input weights.
         handle: Optional completion handle for deferred work (e.g., FP32-accumulating
             reduce-scatter). ``None`` means the collective and any unpacking are already
             enqueued on the issuing CUDA stream (not that GPU execution has finished);
@@ -34,8 +35,8 @@ class RowShardPlacement:
     name = "row_shard"
 
     @staticmethod
-    def all_gather(weights, outputs, *, fwd) -> list:
-        """Materialize full matrices with the dense or quantized gather on the caller stream."""
+    def all_gather(weights, outputs, *, fwd) -> GTPCollectiveResult:
+        """Materialize full matrices on the caller stream without a deferred handle."""
         # These helpers also depend on the GTP runtime; defer the import to avoid a cycle.
         from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
 
@@ -59,7 +60,7 @@ class RowShardPlacement:
                 output_tensor=outputs[0] if outputs is not None else None,
             )
             gathered = [gathered]
-        return gathered
+        return GTPCollectiveResult(gathered)
 
     @staticmethod
     def reduce_scatter(
