@@ -664,6 +664,7 @@ def test_hybrid_hash_moe_pp_does_not_require_explicit_pipeline_layout():
         num_moe_experts=4,
         moe_num_hash_layers=3,
         hash_moe_vocab_size=128,
+        moe_token_dispatcher_type="alltoall",
         is_hybrid_model=True,
     )
 
@@ -680,6 +681,7 @@ def test_hybrid_hash_moe_pp_does_not_require_explicit_pipeline_layout():
             num_moe_experts=4,
             moe_num_hash_layers=3,
             hash_moe_vocab_size=128,
+            moe_token_dispatcher_type="alltoall",
             is_hybrid_model=False,
         )
 
@@ -712,7 +714,11 @@ def test_hash_moe_threshold_rejects_count_larger_than_pattern():
 
 def test_hash_moe_config_list_threshold_and_placement():
     config = TransformerConfig(
-        num_layers=8, hidden_size=8, num_attention_heads=2, num_moe_experts=2
+        num_layers=8,
+        hidden_size=8,
+        num_attention_heads=2,
+        num_moe_experts=2,
+        moe_token_dispatcher_type="alltoall",
     )
     mlp = MLPLayerConfig.from_config(config)
     moe = MoELayerConfig.from_config(config)
@@ -761,6 +767,7 @@ def test_hybrid_stack_marks_mtp_moe_and_propagates_mtp_depth(monkeypatch):
         hidden_size=8,
         num_attention_heads=2,
         num_moe_experts=2,
+        moe_token_dispatcher_type="alltoall",
         use_cpu_initialization=True,
     )
 
@@ -808,6 +815,7 @@ def test_mtp_layer_passes_its_depth_to_nested_hybrid_stack(monkeypatch):
         hidden_size=8,
         num_attention_heads=2,
         num_moe_experts=2,
+        moe_token_dispatcher_type="alltoall",
         use_cpu_initialization=True,
         mtp_num_layers=2,
     )

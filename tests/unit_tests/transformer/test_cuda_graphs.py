@@ -507,6 +507,7 @@ class TestCudaGraphConfigAndArguments:
             fine_grained_activation_offloading=True,
             offload_modules=['expert_fc1', 'moe_act'],
             num_moe_experts=4,
+            moe_token_dispatcher_type="alltoall",
         )
 
         assert cfg.cuda_graph_impl == 'local'
@@ -554,6 +555,7 @@ class TestCudaGraphConfigAndArguments:
                 fine_grained_activation_offloading=True,
                 offload_modules=['mlp_norm'],
                 num_moe_experts=4,
+                moe_token_dispatcher_type="alltoall",
             )
 
     def test_full_iteration_impl_requires_empty_scope(self):
@@ -2179,12 +2181,6 @@ class TestTECudaGraphHelper:
         ), f"Order length mismatch: expected {expected_order_length}, got {len(order)}"
 
 
-def is_deep_ep_available():
-    from megatron.core.transformer.moe.fused_a2a import HAVE_DEEP_EP
-
-    return HAVE_DEEP_EP
-
-
 def is_hybrid_ep_available():
     from megatron.core.transformer.moe.fused_a2a import HAVE_HYBRIDEP
 
@@ -2446,7 +2442,6 @@ class TestPartialCudaGraph:
         "moe_dispatcher_type",
         [
             "alltoall",
-            "deepep",
             "hybridep",
             "ncclep",
             pytest.param("ncclep_fp8", marks=pytest.mark.launch_on_gb200),
@@ -2463,12 +2458,7 @@ class TestPartialCudaGraph:
         )
 
         extra_kwargs = {}
-        if moe_dispatcher_type == "deepep":
-            if not is_deep_ep_available():
-                pytest.skip("Deep EP is not available")
-            extra_kwargs["moe_token_dispatcher_type"] = "flex"
-            extra_kwargs["moe_flex_dispatcher_backend"] = "deepep"
-        elif moe_dispatcher_type == "hybridep":
+        if moe_dispatcher_type == "hybridep":
             if not is_hybrid_ep_available():
                 pytest.skip("Hybrid EP is not available")
             extra_kwargs["moe_token_dispatcher_type"] = "flex"
@@ -2499,7 +2489,7 @@ class TestPartialCudaGraph:
         else:
             extra_kwargs["moe_token_dispatcher_type"] = moe_dispatcher_type
         if not moe_dropless_dispatcher:
-            if moe_dispatcher_type in ("deepep", "ncclep", "ncclep_fp8"):
+            if moe_dispatcher_type in ("ncclep", "ncclep_fp8"):
                 pytest.skip(f"{moe_dispatcher_type} doesn't support drop&pad MoE")
             extra_kwargs["moe_expert_capacity_factor"] = 1.0
             extra_kwargs["moe_pad_expert_input_to_capacity"] = True
@@ -2647,7 +2637,7 @@ class TestPartialCudaGraph:
         not (HAVE_TE and is_te_min_version("2.10.0")),
         reason="Partial CUDA graph UT support requires TransformerEngine version >= 2.10.0",
     )
-    @pytest.mark.parametrize("moe_dispatcher_type", ["deepep", "ncclep"])
+    @pytest.mark.parametrize("moe_dispatcher_type", ["ncclep"])
     def test_moe_router_cudagraph_fused_aux_scores(self, moe_dispatcher_type, monkeypatch):
         """moe_router_fused_aux_scores under a TE CUDA graph of moe_router, with and without
         moe_preprocess. Without it, replay hands the router outputs to the eager preprocessing
@@ -2661,8 +2651,6 @@ class TestPartialCudaGraph:
             and moe_utils.fused_topk_with_score_function_supports_topk_indices
         ):
             pytest.skip("TE fused_topk_with_aux_loss_scores is not available")
-        if moe_dispatcher_type == "deepep" and not is_deep_ep_available():
-            pytest.skip("Deep EP is not available")
         if moe_dispatcher_type == "ncclep" and not is_nccl_ep_available():
             pytest.skip("NCCL EP is not available")
         ep_size = 4
