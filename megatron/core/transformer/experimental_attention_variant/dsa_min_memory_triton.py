@@ -1897,7 +1897,8 @@ def _triton_sparse_attention_forward(
         BLOCK_D=block_d,
         BLOCK_DV=block_dv,
         VALUE_DTYPE=_value_dtype_tag(value.dtype),
-        USE_DOT_MMA=_use_dot_mma(value.device),
+        # fp32 operands would run the dot on TF32 tensor cores; keep that value sum exact.
+        USE_DOT_MMA=_use_dot_mma(value.device) and value.dtype != torch.float32,
     )
     return output
 
