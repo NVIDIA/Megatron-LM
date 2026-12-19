@@ -21,7 +21,7 @@ import pytest
 import torch
 
 from megatron.core import parallel_state as ps
-from megatron.core.dist_checkpointing import load, load_plain_tensors, save
+from megatron.core.dist_checkpointing import load, load_plain_tensors, load_tensors_metadata, save
 from megatron.core.dist_checkpointing.dict_utils import diff
 from megatron.core.dist_checkpointing.gpt_checkpoint_interop import (
     gpt_compatible_layer_maps,
@@ -40,6 +40,7 @@ from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_with_transformer_engine_spec,
 )
 from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.models.hybrid.hybrid_layer_allocation import get_hybrid_total_layer_count
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.models.hybrid.layers.utils import create_layer_config
@@ -111,6 +112,26 @@ class TestGPTCompatLayerMaps:
         assert maps.mlp_to_gpt == {2: 0, 3: 1}
         assert maps.fresh_init == frozenset()
 
+    @pytest.mark.parametrize(
+        ('bracketed', 'flat'),
+        [('[M*-][M*-]', 'M*-M*-'), ('M[*-]|*[-*]-', 'M*-|*-*-'), ('[M][*E]|[M*E]', 'M*E|M*E')],
+    )
+    def test_bracketed_groups_pair_like_the_flat_pattern(self, bracketed, flat):
+        # Brackets only select EP-overlap schedule entries. The layers stay flat
+        # under decoder.layers, so the GPT pairing must not change.
+        assert gpt_compatible_layer_maps(bracketed) == gpt_compatible_layer_maps(flat)
+
+    def test_bracketed_group_indices_are_global_layer_indices(self):
+        maps = gpt_compatible_layer_maps('M[*-]|*[-*]-')
+        assert maps.attention_to_gpt == {1: 0, 3: 1, 5: 2}
+        assert maps.mlp_to_gpt == {2: 0, 4: 1, 6: 2}
+        assert maps.fresh_init == frozenset({0})
+        assert maps.num_gpt_layers == 3
+
+    def test_rejects_malformed_groups(self):
+        with pytest.raises(ValueError, match='matching'):
+            gpt_compatible_layer_maps('[M*-M*-')
+
     def test_rejects_empty_pattern(self):
         with pytest.raises(ValueError, match='empty'):
             gpt_compatible_layer_maps(None)
@@ -143,6 +164,126 @@ def _sharded_tensor(key):
 
 
 class TestRetargetShardedStateDict:
+    @pytest.mark.parametrize('indexed', [False, True], ids=['homogeneous', 'indexed'])
+    @pytest.mark.parametrize('pattern', ['M*-*-*-', 'M[*-]*[-*]-'])
+    def test_layer_entries_retarget_to_either_gpt_layer_format(self, pattern, indexed):
+        # A bracketed pattern keeps the keys of the pattern without brackets,
+        # so both patterns retarget the same way.
+        maps = gpt_compatible_layer_maps(pattern)
+        # Homogeneous GPT checkpoints have no layer index in their layer keys.
+        checkpoint_keys = [
+            (
+                'decoder.layers.0.self_attention.linear_qkv.weight'
+                if indexed
+                else 'decoder.layers.self_attention.linear_qkv.weight'
+            ),
+            'embedding.word_embeddings.weight',
+        ]
+        cases = {
+            'decoder.layers.1.self_attention.linear_qkv.weight': 0,
+            'decoder.layers.2.mlp.linear_fc1.weight': 0,
+            'decoder.layers.3.self_attention.linear_proj.weight': 1,
+            'decoder.layers.4.pre_mlp_layernorm.weight': 1,
+            'decoder.layers.5.input_layernorm.weight': 2,
+            'decoder.layers.6.mlp.linear_fc2.weight': 2,
+        }
+        sharded_sd = {key: _sharded_tensor(key) for key in cases}
+        sharded_sd['decoder.final_norm.weight'] = _sharded_tensor('decoder.final_norm.weight')
+
+        retarget_sharded_state_dict_to_gpt_checkpoint(sharded_sd, maps, checkpoint_keys)
+
+        # Local state dict keys stay intact; only the storage metadata changes.
+        assert set(sharded_sd) == set(cases) | {'decoder.final_norm.weight'}
+        for source_key, gpt_idx in cases.items():
+            suffix = source_key.split('.', 3)[3]
+            entry = sharded_sd[source_key]
+            if indexed:
+                assert entry.key == f'decoder.layers.{gpt_idx}.{suffix}'
+                assert entry.prepend_axis_num == 0
+                assert entry.global_shape == (4,)
+                assert entry.global_offset == (0,)
+            else:
+                assert entry.key == f'decoder.layers.{suffix}'
+                assert entry.prepend_axis_num == 1
+                assert entry.global_shape == (3, 4)
+                assert entry.global_offset == (gpt_idx, 0)
+        assert sharded_sd['decoder.final_norm.weight'].key == 'decoder.final_layernorm.weight'
+
+    def test_indexed_factories_extra_state_and_fresh_optimizer_state(self):
+        # '[M*E][M*E]' stores its layers as 'M*EM*E' does: layer 3 is the
+        # second Mamba layer and layer 5 the second MoE layer (GPT layer 1).
+        maps = gpt_compatible_layer_maps('[M*E][M*E]')
+        checkpoint_keys = [
+            'decoder.layers.0.mlp.router.weight',
+            'optimizer.state.exp_avg.decoder.layers.0.mlp.router.weight',
+        ]
+
+        def build_fn(key, data, replica_id, flattened_range):
+            return {'chunk': ShardedTensor.from_rank_offsets(key, data, replica_id=replica_id)}
+
+        factory = ShardedTensorFactory(
+            'optimizer.state.exp_avg.decoder.layers.5.mlp.experts.linear_fc1.weight',
+            torch.ones(4),
+            build_fn,
+            lambda sd: sd['chunk'],
+        )
+        # An expert extra state keeps its expert axis and gets no layer axis.
+        extra_state = ShardedObject(
+            'decoder.layers.5.mlp.experts.linear_fc1._extra_state', None, (3,), (1,)
+        )
+        fresh_tensor = torch.ones(4)
+        sharded_sd = {
+            'factory': factory,
+            'extra_state': extra_state,
+            'fresh': ShardedTensor.from_rank_offsets(
+                'optimizer.state.exp_avg.decoder.layers.3.mixer.in_proj.weight', fresh_tensor
+            ),
+            'fresh_norm': _sharded_tensor('decoder.layers.3.norm.weight'),
+        }
+
+        retarget_sharded_state_dict_to_gpt_checkpoint(sharded_sd, maps, checkpoint_keys)
+
+        assert isinstance(sharded_sd['fresh'], LocalNonpersistentObject)
+        assert sharded_sd['fresh'].unwrap() is fresh_tensor
+        assert isinstance(sharded_sd['fresh_norm'], LocalNonpersistentObject)
+        built = factory.build()['chunk']
+        assert built.key == 'optimizer.state.exp_avg.decoder.layers.1.mlp.experts.linear_fc1.weight'
+        assert built.prepend_axis_num == 0
+        assert built.global_offset == (0,)
+        assert extra_state.key == 'decoder.layers.1.mlp.experts.linear_fc1._extra_state'
+        assert extra_state.global_shape == (3,)
+        assert extra_state.global_offset == (1,)
+
+    def test_layer_format_is_detected_per_key_prefix(self):
+        # A multimodal checkpoint can store a homogeneous language model next to
+        # an indexed vision encoder. Each entry follows the format of its own
+        # key prefix, and optimizer state follows the optimizer keys.
+        maps = gpt_compatible_layer_maps('*-')
+        checkpoint_keys = [
+            'vision_model.decoder.layers.0.self_attention.linear_qkv.weight',
+            'language_model.decoder.layers.self_attention.linear_qkv.weight',
+            'optimizer.state.exp_avg.language_model.decoder.layers.0.mlp.linear_fc1.weight',
+        ]
+        sharded_sd = {
+            'lm': _sharded_tensor(
+                'language_model.decoder.layers.0.self_attention.linear_qkv.weight'
+            ),
+            'lm_exp_avg': _sharded_tensor(
+                'optimizer.state.exp_avg.language_model.decoder.layers.1.mlp.linear_fc1.weight'
+            ),
+        }
+
+        retarget_sharded_state_dict_to_gpt_checkpoint(sharded_sd, maps, checkpoint_keys)
+
+        assert (
+            sharded_sd['lm'].key == 'language_model.decoder.layers.self_attention.linear_qkv.weight'
+        )
+        assert sharded_sd['lm'].global_offset == (0, 0)
+        assert sharded_sd['lm_exp_avg'].key == (
+            'optimizer.state.exp_avg.language_model.decoder.layers.0.mlp.linear_fc1.weight'
+        )
+        assert sharded_sd['lm_exp_avg'].prepend_axis_num == 0
+
     def test_keys_point_at_gpt_layout_and_fresh_layers_stay_local(self):
         # GPT checkpoints use the homogeneous layer format: numberless keys
         # with the layer index as the leading sharding axis.
@@ -392,7 +533,7 @@ def initialize_hybrid_model(seed, pattern, parallel, moe, glu=False):
     torch.manual_seed(seed)
     model_parallel_cuda_manual_seed(seed)
 
-    num_layers = len(pattern.replace('|', ''))
+    num_layers = get_hybrid_total_layer_count(pattern)
     config = TransformerConfig(num_layers=num_layers, **_base_config_kwargs(parallel, moe, glu))
     return HybridModel(
         config=config,
@@ -527,10 +668,51 @@ class TestGPTToHybridLoad:
             ((1, 1, 2, 1), (4, 1, 2, 4), 'M*EM*E', True, False),
             # MoE with PP as well.
             ((2, 1, 2, 2), (1, 2, 2, 1), 'M*EM*EM*EM*E', True, False),
+            # Bracketed groups load like the pattern without brackets.
+            ((2, 1, 1, 1), (1, 2, 1, 1), '[M*-][M*-]|[M*-][M*-]', False, True),
+            ((1, 1, 4, 1), (2, 1, 1, 2), '[M*E][M*E]', True, False),
         ],
     )
     def test_gpt_checkpoint_loads_into_hybrid_across_parallel_layouts(
         self, tmp_path_dist_ckpt, src_parallel, dest_parallel, pattern, moe, glu
+    ):
+        self._check_gpt_to_hybrid_roundtrip(
+            tmp_path_dist_ckpt, src_parallel, dest_parallel, pattern, moe, glu
+        )
+
+    @pytest.mark.internal
+    @pytest.mark.parametrize(
+        ('src_parallel', 'dest_parallel', 'pattern', 'moe', 'glu'),
+        [
+            ((2, 1, 1, 1), (1, 2, 1, 1), 'M*-M*-M*-M*-', False, True),
+            ((1, 2, 1, 1), (2, 2, 1, 1), '[M*-][M*-]|[M*-][M*-]', False, False),
+            ((1, 1, 4, 1), (2, 1, 1, 2), '[M*E][M*E]', True, False),
+        ],
+    )
+    def test_indexed_gpt_checkpoint_loads_into_hybrid(
+        self, tmp_path_dist_ckpt, src_parallel, dest_parallel, pattern, moe, glu
+    ):
+        # TransformerBlock saves indexed layer keys (decoder.layers.<i>.) with
+        # non_homogeneous_layers=True and in several other configurations.
+        self._check_gpt_to_hybrid_roundtrip(
+            tmp_path_dist_ckpt,
+            src_parallel,
+            dest_parallel,
+            pattern,
+            moe,
+            glu,
+            non_homogeneous_layers=True,
+        )
+
+    def _check_gpt_to_hybrid_roundtrip(
+        self,
+        tmp_path_dist_ckpt,
+        src_parallel,
+        dest_parallel,
+        pattern,
+        moe,
+        glu,
+        non_homogeneous_layers=False,
     ):
         layer_maps = gpt_compatible_layer_maps(pattern)
         src_tp, src_pp, src_ep, src_etp = src_parallel
@@ -545,7 +727,13 @@ class TestGPTToHybridLoad:
         ):
             # Save a GPT checkpoint under the source parallel layout.
             gpt_model = initialize_gpt_model(1, layer_maps.num_gpt_layers, src_parallel, moe, glu)
-            save(gpt_model.sharded_state_dict(), ckpt_dir_gpt)
+            save(
+                gpt_model.sharded_state_dict(
+                    metadata={'non_homogeneous_layers': non_homogeneous_layers}
+                ),
+                ckpt_dir_gpt,
+            )
+            checkpoint_keys = load_tensors_metadata(ckpt_dir_gpt).keys()
             Utils.destroy_model_parallel()
 
             # Load it into a hybrid model under the destination layout by
@@ -561,7 +749,7 @@ class TestGPTToHybridLoad:
             fresh_snapshot = _snapshot_fresh_layers(hybrid_model, layer_maps)
 
             sharded_sd = hybrid_model.sharded_state_dict()
-            retarget_sharded_state_dict_to_gpt_checkpoint(sharded_sd, layer_maps)
+            retarget_sharded_state_dict_to_gpt_checkpoint(sharded_sd, layer_maps, checkpoint_keys)
             state_dict, missing_keys, unexpected_keys = load(
                 sharded_sd, ckpt_dir_gpt, strict=StrictHandling.RETURN_ALL
             )
@@ -575,7 +763,9 @@ class TestGPTToHybridLoad:
             # Save the hybrid model back under GPT keys (fresh layers stay
             # local and are skipped) and compare both checkpoints tensorwise.
             sharded_sd_back = hybrid_model.sharded_state_dict()
-            retarget_sharded_state_dict_to_gpt_checkpoint(sharded_sd_back, layer_maps)
+            retarget_sharded_state_dict_to_gpt_checkpoint(
+                sharded_sd_back, layer_maps, checkpoint_keys
+            )
             save(sharded_sd_back, ckpt_dir_back)
             Utils.destroy_model_parallel()
 
@@ -651,7 +841,7 @@ def hybrid_provider_for_opt(
 ):
     torch.manual_seed(seed)
     model_parallel_cuda_manual_seed(seed)
-    num_layers = len(pattern.replace('|', ''))
+    num_layers = get_hybrid_total_layer_count(pattern)
     return HybridModel(
         config=_opt_provider_config(num_layers, moe=moe, **kw),
         hybrid_stack_spec=hybrid_stack_spec,
@@ -753,6 +943,7 @@ def _run_gpt_to_hybrid_optimizer_load(
     *,
     finetune=True,
     use_megatron_fsdp=False,
+    non_homogeneous_layers=False,
 ):
     layer_maps = gpt_compatible_layer_maps(pattern)
     num_gpt_layers = layer_maps.num_gpt_layers
@@ -784,6 +975,10 @@ def _run_gpt_to_hybrid_optimizer_load(
                 initialize_fn=partial(gpt_provider_for_opt, num_gpt_layers=num_gpt_layers, moe=moe),
             )
             _seed_optimizer_moments(gpt_optimizer, seed=3)
+            # Make the GPT run save indexed layer keys for model and optimizer state.
+            _unwrap_interop_model(gpt_model[0]).config.hetereogenous_dist_checkpoint = (
+                non_homogeneous_layers
+            )
             _configure_checkpoint_args(
                 mock_args, ckpt_dir, src_parallel, moe, use_megatron_fsdp, gpt_model
             )
@@ -822,7 +1017,7 @@ def _run_gpt_to_hybrid_optimizer_load(
             )
             mock_args.finetune = finetune
             mock_args.hybrid_layer_pattern = pattern
-            mock_args.num_layers = len(pattern.replace('|', ''))
+            mock_args.num_layers = get_hybrid_total_layer_count(pattern)
 
             if not finetune:
                 data_parallel_size = ps.get_data_parallel_world_size()
@@ -891,6 +1086,17 @@ class TestGPTToHybridOptimizerLoad:
             pytest.param(
                 (2, 1, 1, 2, 2), (1, 2, 1, 4, 1), 'M*EM*E', True, True, id='tp2-ep2-etp2-to-pp2-ep4'
             ),
+            pytest.param(
+                (1, 1, 1, 1, 1), (1, 1, 1, 1, 1), '[M*-][M*-]', False, True, id='dp8-grouped'
+            ),
+            pytest.param(
+                (1, 1, 1, 2, 1),
+                (1, 2, 1, 2, 1),
+                '[M*E][M*E]|[M*E][M*E]',
+                True,
+                True,
+                id='ep2-to-pp2-ep2-grouped',
+            ),
         ],
     )
     def test_gpt_optimizer_state_loads_into_hybrid(
@@ -898,6 +1104,30 @@ class TestGPTToHybridOptimizerLoad:
     ):
         _run_gpt_to_hybrid_optimizer_load(
             tmp_path_dist_ckpt, src_parallel, dest_parallel, pattern, moe, finetune=finetune
+        )
+
+    @pytest.mark.internal
+    @pytest.mark.parametrize(
+        ('src_parallel', 'dest_parallel', 'pattern', 'moe'),
+        [
+            pytest.param((1, 1, 1, 1, 1), (2, 1, 1, 1, 1), 'M*-M*-', False, id='dp8-to-tp2-dp4'),
+            pytest.param(
+                (2, 1, 1, 2, 2), (1, 2, 1, 4, 1), 'M*EM*E', True, id='tp2-ep2-etp2-to-pp2-ep4'
+            ),
+            pytest.param((1, 1, 1, 1, 1), (1, 1, 1, 1, 1), '[M*-][M*-]', False, id='dp8-grouped'),
+        ],
+    )
+    def test_indexed_gpt_optimizer_state_loads_into_hybrid(
+        self, tmp_path_dist_ckpt, src_parallel, dest_parallel, pattern, moe
+    ):
+        # load_checkpoint reads the layer format from the GPT checkpoint's tensor keys.
+        _run_gpt_to_hybrid_optimizer_load(
+            tmp_path_dist_ckpt,
+            src_parallel,
+            dest_parallel,
+            pattern,
+            moe,
+            non_homogeneous_layers=True,
         )
 
 
@@ -925,6 +1155,9 @@ class TestGPTToHybridFSDPLoad:
                 id='resume-without-finetune',
             ),
             pytest.param((1, 1, 1, 1, 1), (1, 1, 1, 1, 1), '*-*-', False, True, id='fsdp4-dense'),
+            pytest.param(
+                (1, 1, 1, 1, 1), (1, 1, 1, 1, 1), '[M*-][M*-]', False, True, id='fsdp-grouped'
+            ),
             pytest.param(
                 (2, 1, 1, 1, 1), (1, 1, 1, 1, 1), 'M*-M*-', False, True, id='tp2-fsdp2-to-fsdp4'
             ),

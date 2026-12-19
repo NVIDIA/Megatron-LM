@@ -118,7 +118,6 @@ import re
 from collections import OrderedDict
 
 import torch
-
 from dist_checkpoint_io import (
     DIST_FORMATS,
     FORMAT_TORCH_DIST,
@@ -128,9 +127,10 @@ from dist_checkpoint_io import (
     write_latest_iteration_marker,
 )
 
+from megatron.core.models.hybrid.hybrid_layer_allocation import HybridLayerPattern
 
 # ---------------------------------------------------------------------------
-# Hybrid layer pattern parsing (standalone, no Megatron imports needed)
+# Hybrid layer pattern parsing
 # ---------------------------------------------------------------------------
 
 VALID_LAYER_SYMBOLS = {'M', 'G', '*', '-', 'E'}
@@ -152,24 +152,28 @@ GPT_COMPATIBLE_PATTERN_SYMBOLS = {'M', '*', '-', 'E'}
 def parse_hybrid_layer_pattern(pattern):
     """Parse a hybrid layer pattern string into a list of layer types.
 
-    Strips MTP separators (/) and pipeline stage separators (|), returning only
-    the main decoder pattern as a list of single-character layer types.
+    Strips MTP separators (/), pipeline stage separators (|) and the brackets of
+    EP-overlap layer groups, returning only the main decoder pattern as a list
+    of single-character layer types. Brackets do not change the layer order or
+    the checkpoint keys: '[M*-][M*-]' parses like 'M*-M*-'.
 
     Returns:
         list[str]: e.g. ['M', '*', '-', 'M', '*', '-']
     """
     # Take only the main pattern (before first '/')
     main_pattern = pattern.split('/')[0]
-    # Remove pipeline stage separators
-    main_pattern = main_pattern.replace('|', '')
-    layer_types = list(main_pattern)
-    for ch in layer_types:
-        if ch not in VALID_LAYER_SYMBOLS:
+    for ch in main_pattern:
+        if ch not in VALID_LAYER_SYMBOLS and ch not in '|[]':
             raise ValueError(
                 f"Invalid layer symbol '{ch}' in pattern. "
                 f"Valid symbols: {VALID_LAYER_SYMBOLS}"
             )
-    return layer_types
+    # Remove pipeline stage separators and group brackets
+    return [
+        symbol
+        for segment in main_pattern.split('|')
+        for symbol in HybridLayerPattern.parse(segment).layers
+    ]
 
 
 # Pattern symbols that pair to a GPT-side MLP block. Both dense ('-') and MoE
