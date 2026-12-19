@@ -11,6 +11,7 @@ from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_decoder_block_spec,
     get_gpt_mtp_block_spec,
 )
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.quant_config import MatchContext, RecipeConfig
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
@@ -86,6 +87,7 @@ class TestGPTModelKitchenQuantizationConfig:
             transformer_layer_spec=transformer_layer_spec,
             vocab_size=padded_vocab_size,
             max_sequence_length=max_position_embeddings,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
         expected_types = {
@@ -191,6 +193,7 @@ class TestGPTModelKitchenQuantizationConfig:
             transformer_layer_spec=transformer_layer_spec,
             vocab_size=padded_vocab_size,
             max_sequence_length=max_position_embeddings,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
         expected_types = {
@@ -265,6 +268,7 @@ class TestGPTModelKitchenQuantizationConfig:
         transformer_config = TransformerConfig(
             moe_layer_freq=1,
             num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
             moe_grouped_gemm=True,
@@ -309,6 +313,7 @@ class TestGPTModelKitchenQuantizationConfig:
             transformer_layer_spec=transformer_layer_spec,
             vocab_size=padded_vocab_size,
             max_sequence_length=max_position_embeddings,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
         expected_types = {
@@ -426,6 +431,7 @@ class TestGPTModelKitchenQuantizationConfig:
             transformer_layer_spec=transformer_layer_spec,
             vocab_size=padded_vocab_size,
             max_sequence_length=max_position_embeddings,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
         expected_types = {
@@ -540,6 +546,7 @@ class TestGPTModelKitchenQuantizationConfig:
             transformer_layer_spec=transformer_layer_spec,
             vocab_size=padded_vocab_size,
             max_sequence_length=max_position_embeddings,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
         expected_types = {
@@ -637,6 +644,7 @@ class TestGPTModelTEQuantizationConfig:
             ffn_hidden_size=128,
             moe_ffn_hidden_size=128,
             num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
             mtp_num_layers=1,
             use_cpu_initialization=False,
             add_bias_linear=False,
@@ -662,6 +670,7 @@ class TestGPTModelTEQuantizationConfig:
             ),
             vocab_size=512,
             max_sequence_length=64,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         ).cuda()
         modules = dict(model.named_modules())
         experts = modules[experts_path]
@@ -787,6 +796,7 @@ class TestGPTModelTEQuantizationConfig:
             ffn_hidden_size=256,
             normalization="RMSNorm",
             num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
             gated_linear_unit=True,
             activation_func=torch.nn.functional.silu,
@@ -843,6 +853,7 @@ class TestGPTModelTEQuantizationConfig:
             ),
             vocab_size=256,
             max_sequence_length=32,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
         quantized_names = []
         use_mxfp8_storage = transformer_impl == "inference_optimized" or recipe_storage.get(
@@ -913,6 +924,7 @@ class TestGPTModelTEQuantizationConfig:
             transformer_layer_spec=transformer_layer_spec,
             vocab_size=padded_vocab_size,
             max_sequence_length=max_position_embeddings,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
         expected_types = {
