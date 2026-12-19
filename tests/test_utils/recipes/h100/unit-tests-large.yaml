@@ -76,3 +76,10 @@ products:
         scope: [unit-tests-large]
         n_repeat: [1]
         time_limit: [1800]
+  - test_case: [tests/unit_tests/determinism/**/*.py]
+    products:
+      - environment: [dev]
+        tag: [latest]
+        scope: [unit-tests-large]
+        n_repeat: [1]
+        time_limit: [1800]
