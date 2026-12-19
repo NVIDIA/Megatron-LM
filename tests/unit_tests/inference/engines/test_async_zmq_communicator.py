@@ -1,11 +1,16 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import asyncio
 import struct
 from unittest.mock import MagicMock
 
 import pytest
+import zmq
 
-from megatron.core.inference.engines.async_zmq_communicator import AsyncZMQCommunicator
+from megatron.core.inference.engines.async_zmq_communicator import (
+    _ROUND_FORMAT,
+    AsyncZMQCommunicator,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -22,6 +27,10 @@ def _make_comm(rank=0, world_size=1):
     comm.is_leader = rank == 0
     comm.gather_sock = MagicMock(name="gather_sock")
     comm.bcast_sock = MagicMock(name="bcast_sock")
+    comm._announce_out = None
+    comm._announce_in = None
+    comm._gather_poller = None
+    comm._round = 0
     return comm
 
 
@@ -130,3 +139,214 @@ async def test_reject_zero_values(method_name):
     else:
         with pytest.raises(ValueError):
             fn()
+
+
+async def _make_announce_group(context, world_size):
+    """Connect real ZMQ sockets for `world_size` ranks with the announce channel enabled."""
+    comms = [_make_comm(rank=rank, world_size=world_size) for rank in range(world_size)]
+    leader = comms[0]
+    leader.gather_sock = context.socket(zmq.PULL)
+    gather_port = leader.gather_sock.bind_to_random_port("tcp://127.0.0.1")
+    leader.bcast_sock = context.socket(zmq.PUB)
+    bcast_port = leader.bcast_sock.bind_to_random_port("tcp://127.0.0.1")
+    leader._announce_out = context.socket(zmq.PUB)
+    announce_port = leader._announce_out.bind_to_random_port("tcp://127.0.0.1")
+    leader._announce_in = context.socket(zmq.PULL)
+    uplink_port = leader._announce_in.bind_to_random_port("tcp://127.0.0.1")
+    leader._gather_poller = zmq.Poller()
+    leader._gather_poller.register(leader.gather_sock, zmq.POLLIN)
+    leader._gather_poller.register(leader._announce_in, zmq.POLLIN)
+    for comm in comms[1:]:
+        comm.gather_sock = context.socket(zmq.PUSH)
+        comm.gather_sock.connect(f"tcp://127.0.0.1:{gather_port}")
+        comm._announce_out = context.socket(zmq.PUSH)
+        comm._announce_out.connect(f"tcp://127.0.0.1:{uplink_port}")
+        for name, port in (("bcast_sock", bcast_port), ("_announce_in", announce_port)):
+            sock = context.socket(zmq.SUB)
+            sock.connect(f"tcp://127.0.0.1:{port}")
+            sock.setsockopt(zmq.SUBSCRIBE, b"")
+            setattr(comm, name, sock)
+
+    # A PUB socket drops messages until its subscribers have joined: probe until they have.
+    for publisher, name in (
+        (leader.bcast_sock, "bcast_sock"),
+        (leader._announce_out, "_announce_in"),
+    ):
+        subscribers = [getattr(comm, name) for comm in comms[1:]]
+        pending = list(subscribers)
+        for _ in range(500):
+            if not pending:
+                break
+            publisher.send(struct.pack(_ROUND_FORMAT, 0))
+            await asyncio.sleep(0.01)
+            pending = [sock for sock in pending if not sock.getsockopt(zmq.EVENTS) & zmq.POLLIN]
+        assert not pending, f"subscribers never joined {name}"
+        quiet = False
+        while not quiet:
+            await asyncio.sleep(0.05)
+            quiet = True
+            for sock in subscribers:
+                while sock.getsockopt(zmq.EVENTS) & zmq.POLLIN:
+                    sock.recv()
+                    quiet = False
+    return comms
+
+
+def _close_group(context, comms):
+    for comm in comms:
+        comm.close()
+    context.term()
+
+
+async def _wait_for_announcement(comm, timeout):
+    """Wait the way an idle engine does; True if a round was announced within `timeout`."""
+    loop = asyncio.get_running_loop()
+    announced = asyncio.Event()
+    try:
+        with comm.watching_announcements(loop, announced.set):
+            await asyncio.wait_for(announced.wait(), timeout)
+        return True
+    except asyncio.TimeoutError:
+        return False
+
+
+async def _join_when_announced(comm, value):
+    announced = await _wait_for_announcement(comm, 5.0)
+    return announced, await comm.all_reduce_max(value)
+
+
+@pytest.mark.parametrize("world_size,initiator", [(2, 0), (2, 1), (3, 0), (3, 2)])
+async def test_announced_round_pulls_in_idle_peers(world_size, initiator):
+    """Every idle peer learns of an announced round, whichever rank starts it."""
+    context = zmq.Context()
+    comms = await _make_announce_group(context, world_size)
+    try:
+        idle = [
+            asyncio.ensure_future(_join_when_announced(comm, rank))
+            for rank, comm in enumerate(comms)
+            if rank != initiator
+        ]
+        await asyncio.sleep(0.05)
+        result = await asyncio.wait_for(
+            comms[initiator].all_reduce_max(initiator, announce=True), 2.0
+        )
+        peers = await asyncio.wait_for(asyncio.gather(*idle), 2.0)
+
+        assert result == world_size - 1
+        assert peers == [(True, world_size - 1)] * (world_size - 1)
+    finally:
+        _close_group(context, comms)
+
+
+@pytest.mark.parametrize("initiator", [0, 1, 2])
+async def test_unannounced_round_reaches_no_peer(initiator):
+    """A round started without `announce` is not reported to the peers."""
+    context = zmq.Context()
+    comms = await _make_announce_group(context, 3)
+    try:
+        started = asyncio.ensure_future(comms[initiator].all_reduce_max(0))
+        peers = [comm for rank, comm in enumerate(comms) if rank != initiator]
+        announced = await asyncio.gather(*(_wait_for_announcement(comm, 0.1) for comm in peers))
+        assert announced == [False, False]
+        assert not started.done()
+
+        await asyncio.wait_for(asyncio.gather(*(comm.all_reduce_max(0) for comm in peers)), 2.0)
+        assert await asyncio.wait_for(started, 2.0) == 0
+    finally:
+        _close_group(context, comms)
+
+
+async def test_leader_forwards_an_announcement_while_reducing():
+    """An announcement reaching a leader that is already in the round still reaches the rest."""
+    context = zmq.Context()
+    comms = await _make_announce_group(context, 3)
+    leader, follower, sleeper = comms
+    try:
+        idle = asyncio.ensure_future(_join_when_announced(sleeper, 0))
+        leader_round = asyncio.ensure_future(leader.all_reduce_max(0))
+        await asyncio.sleep(0.05)
+        assert await asyncio.wait_for(follower.all_reduce_max(1, announce=True), 2.0) == 1
+        assert await asyncio.wait_for(leader_round, 2.0) == 1
+        assert await asyncio.wait_for(idle, 2.0) == (True, 1)
+    finally:
+        _close_group(context, comms)
+
+
+async def test_synchronous_leader_forwards_an_announcement_that_trails_the_payload():
+    """A leader blocked in a synchronous reduction forwards an announcement sent before a payload
+    that overtook it."""
+    context = zmq.Context()
+    comms = await _make_announce_group(context, 3)
+    leader, follower, sleeper = comms
+    loop = asyncio.get_running_loop()
+    announce = follower._announce
+    follower._announce = lambda round_id: loop.call_later(0.05, announce, round_id)
+    try:
+        idle = asyncio.ensure_future(_join_when_announced(sleeper, 0))
+        leader_round = asyncio.ensure_future(
+            asyncio.to_thread(asyncio.run, leader.all_reduce_max(0, async_op=False))
+        )
+        await asyncio.sleep(0.05)
+        assert await asyncio.wait_for(follower.all_reduce_max(1, announce=True), 10.0) == 1
+        assert await asyncio.wait_for(idle, 10.0) == (True, 1)
+        assert await asyncio.wait_for(leader_round, 10.0) == 1
+    finally:
+        _close_group(context, comms)
+
+
+async def test_joined_rounds_are_not_announced_again():
+    """Announcements for a round are dropped by every rank that has joined it."""
+    context = zmq.Context()
+    comms = await _make_announce_group(context, 2)
+    leader, follower = comms
+    try:
+        idle = asyncio.ensure_future(_join_when_announced(leader, 0))
+        await asyncio.sleep(0.05)
+        assert await asyncio.wait_for(follower.all_reduce_max(1, announce=True), 2.0) == 1
+        assert await asyncio.wait_for(idle, 2.0) == (True, 1)
+
+        announced = await asyncio.gather(
+            _wait_for_announcement(leader, 0.1), _wait_for_announcement(follower, 0.1)
+        )
+        assert announced == [False, False]
+    finally:
+        _close_group(context, comms)
+
+
+async def test_request_for_a_finished_round_wakes_no_rank():
+    """An announcement that arrives after its round completed is ignored by every rank."""
+    context = zmq.Context()
+    comms = await _make_announce_group(context, 2)
+    leader, follower = comms
+    try:
+        results = await asyncio.wait_for(
+            asyncio.gather(leader.all_reduce_max(0), follower.all_reduce_max(1)), 2.0
+        )
+        assert results == [1, 1]
+        follower._announce_out.send(struct.pack(_ROUND_FORMAT, 1))
+
+        assert await _wait_for_announcement(leader, 0.1) is False
+        assert await _wait_for_announcement(follower, 0.1) is False
+    finally:
+        _close_group(context, comms)
+
+
+async def test_announcement_queued_before_watching_is_seen():
+    """An announcement that arrived before the watch began is reported when it begins."""
+    context = zmq.Context()
+    comms = await _make_announce_group(context, 2)
+    leader, follower = comms
+    try:
+        leader._announce(1)
+        await asyncio.sleep(0.05)
+        assert follower._announce_in.getsockopt(zmq.EVENTS) & zmq.POLLIN
+        assert await _wait_for_announcement(follower, 0.1) is True
+    finally:
+        _close_group(context, comms)
+
+
+async def test_announce_without_the_channel_changes_nothing():
+    comm = _make_comm(rank=1, world_size=2)
+    comm.bcast_sock.recv.return_value = struct.pack("!1i", 5)
+
+    assert await comm.all_reduce_max(3, announce=True) == 5

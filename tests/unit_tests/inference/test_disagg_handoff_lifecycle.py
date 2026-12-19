@@ -2653,7 +2653,10 @@ class _CoordinatorLoopPrefillEngine(DisaggDynamicInferenceEngine):
                 all_reduce_max=self._all_reduce_max
             )
 
-    async def _all_reduce_max(self, local_work, consensus, async_op):
+    async def _wait_while_idle(self, timeout):
+        await asyncio.sleep(0)
+
+    async def _all_reduce_max(self, local_work, consensus, async_op, announce):
         self.all_reduce_inputs.append(local_work)
         return max(local_work, self._peer_work), consensus
 
