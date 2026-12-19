@@ -27,6 +27,7 @@ from megatron.core.utils import get_model_config, get_pg_rank, get_pg_size, log_
 
 from ..fp8_utils import is_blockwise_float8tensor, is_mxfp8tensor
 from .clip_grads import count_zeros_fp32, get_grad_norm_fp32
+from .emerging_optimizers import MuonHFloat16Optimizer, MuonHFP32Optimizer, TensorParallelMuonH
 from .optimizer import (
     ChainedOptimizer,
     Float16OptimizerWithFloat16Params,
@@ -35,7 +36,7 @@ from .optimizer import (
     _get_param_grad_norm_group,
     _validate_grad_norm_group,
 )
-from .optimizer_config import OptimizerConfig, validate_layer_wise_param_layout
+from .optimizer_config import OptimizerConfig, is_muon_parameter, validate_layer_wise_param_layout
 from .param_layout import (
     FullParamLayout,
     PerBufferParamLayout,
@@ -48,21 +49,8 @@ logger = logging.getLogger(__name__)
 
 
 def is_managed_by_layer_wise_optimizer(param: torch.nn.Parameter) -> bool:
-    """Whether a parameter is managed by :class:`LayerWiseDistributedOptimizer`.
-
-    Returns True for the 2D matrix-like weight parameters that Muon orthogonalizes
-    via Newton-Schulz, and False for parameters routed to Muon's scalar fallback:
-    explicit ``use_muon=False`` exclusions, embeddings, and non-matrix parameters.
-
-    This DDP-buffer ownership rule must match Muon's parameter-group routing.
-    """
-    if not getattr(param, 'use_muon', True):
-        return False
-    if not param.dim() == 2:
-        return False
-    if getattr(param, 'is_embedding_or_output_parameter', False):
-        return False
-    return True
+    """Keep layer-wise DDP buffer ownership aligned with Muon's matrix parameter groups."""
+    return is_muon_parameter(param)
 
 
 def _bucket_is_managed_by_layer_wise_optimizer(bucket) -> bool:
@@ -260,6 +248,10 @@ class GraphedGradCopyFloat16Optimizer(Float16OptimizerWithFloat16Params):
                 ((group, group) for group in self.fp32_from_fp32_groups),
             ),
         )
+
+
+class _GraphedMuonHFloat16Optimizer(GraphedGradCopyFloat16Optimizer, MuonHFloat16Optimizer):
+    """Layer-wise Hyperball with graphed gradient copies and model-only restore support."""
 
 
 class LayerWiseDistributedOptimizer(ChainedOptimizer):
@@ -773,7 +765,8 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                         'LayerWiseDistributedOptimizer expects base torch optimizers, '
                         f'got {type(opt).__name__}. Do not pre-wrap with Megatron optimizers.'
                     )
-                wrapper = Float16OptimizerWithFloat16Params
+                hyperball = isinstance(opt, TensorParallelMuonH)
+                wrapper = MuonHFloat16Optimizer if hyperball else Float16OptimizerWithFloat16Params
                 if (
                     model_chunks
                     and getattr(get_model_config(model_chunks[0]), "cuda_graph_impl", "none")
@@ -781,13 +774,23 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                     and not config.optimizer_cuda_graph
                     and not config.optimizer_cpu_offload
                 ):
-                    wrapper = GraphedGradCopyFloat16Optimizer
+                    wrapper = (
+                        _GraphedMuonHFloat16Optimizer
+                        if hyperball
+                        else GraphedGradCopyFloat16Optimizer
+                    )
                 optimizers[i] = wrapper(
                     opt, config, None, init_state_fn_list[i] if init_state_fn_list else None
                 )
                 # Whole-param layouts publish quantized params as Q(bf16(master)) (see
                 # allgather_params); the step's master-to-model copy matches that.
                 optimizers[i].quantize_from_bf16_master = self.param_layout != 'padded'
+        else:
+            for i, opt in enumerate(optimizers):
+                if isinstance(opt, TensorParallelMuonH):
+                    optimizers[i] = MuonHFP32Optimizer(
+                        opt, config, init_state_fn_list[i] if init_state_fn_list else None
+                    )
 
         self.tp_group = getattr(self.pg_collection, 'tp', None)
         self.expert_tp_group = getattr(self.pg_collection, 'expt_tp', self.tp_group)

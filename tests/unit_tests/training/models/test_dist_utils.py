@@ -8,6 +8,7 @@ import torch.nn as nn
 
 from megatron.core.enums import ModelType
 from megatron.core.transformer.module import Float16Module
+from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.models.dist_utils import (
     _ddp_wrap,
     _print_num_params,
@@ -44,15 +45,7 @@ def _make_pg():
 
 
 def _make_transformer_config(**kwargs):
-    cfg = Mock()
-    cfg.virtual_pipeline_model_parallel_size = None
-    cfg.init_model_with_meta_device = False
-    cfg.use_cpu_initialization = False
-    cfg.fp16 = False
-    cfg.bf16 = False
-    for k, v in kwargs.items():
-        setattr(cfg, k, v)
-    return cfg
+    return TransformerConfig(num_layers=1, hidden_size=16, num_attention_heads=1, **kwargs)
 
 
 def _make_model_module():
@@ -1244,6 +1237,41 @@ class TestUnimodalBuildDistributedModels:
 
 
 class TestExplicitExecutionDevice:
+    @pytest.mark.parametrize("meta", [False, True])
+    def test_initializer_runs_once_on_materialized_chunks(self, meta):
+        """Initialize before precision conversion, or immediately after deferred placement."""
+        config = _make_transformer_config(init_model_with_meta_device=meta, bf16=True)
+        groups = _make_pg()
+        events = []
+
+        def build(pg_collection, **kwargs):
+            model = nn.Linear(4, 3, bias=False)
+            model.config = config
+            return model
+
+        def initialize(chunks, pg_collection):
+            assert pg_collection is groups
+            assert chunks[0].weight.device.type == "cpu"
+            events.append("initialize")
+            with torch.no_grad():
+                chunks[0].weight.fill_(7.0)
+
+        def wrap(config, model):
+            events.append("wrap")
+            return model.bfloat16()
+
+        models = unimodal_build_distributed_models(
+            build,
+            config,
+            groups,
+            device="cpu",
+            wrap_with_ddp=False,
+            mixed_precision_wrapper=wrap,
+            model_initializer=initialize,
+        )
+        assert events == (["wrap", "initialize"] if meta else ["initialize", "wrap"])
+        torch.testing.assert_close(models[0].weight, torch.full_like(models[0].weight, 7.0))
+
     @pytest.mark.parametrize("device", ["cuda", "cpu"])
     def test_cpu_initialization_does_not_override_execution_device(self, device):
         from megatron.training.models.dist_utils import (
