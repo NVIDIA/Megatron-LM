@@ -25,13 +25,13 @@ from megatron.core.models.common.embeddings.rotary_pos_embedding import (
     RotaryEmbedding,
 )
 from megatron.core.models.common.language_module.language_module import LanguageModule
-from megatron.core.packed_seq_params import PackedSeqParams, require_flat
+from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.utils import get_quant_config_or_none
-from megatron.core.shared_prefix import ensure_shared_prefix_support
+from megatron.core.shared_prefix import check_shared_prefix_model_call
 from megatron.core.tensor_observation import observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
@@ -39,7 +39,6 @@ from megatron.core.transformer.module import GraphableMegatronModule
 from megatron.core.transformer.moe.paged_stash import paged_stash_init_chunk_handler
 from megatron.core.transformer.multi_token_prediction import (
     MultiTokenPredictionBlock,
-    check_shared_prefix_mtp,
     mtp_on_this_rank,
     process_mtp_loss,
 )
@@ -728,15 +727,12 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             cp_batch (ContextParallelBatch, optional): Producer-owned layout views, as passed
                 by MIMO. Input tensors must already use this batch's boundary layout.
         """
+        caller_params = packed_seq_params
         if cp_batch is not None:
             if cp_batch.boundary_layout != self.config.global_cp_layout:
                 raise ValueError("CP batch boundary must match global_cp_layout")
             cp_batch.prepare_module_layouts()
-            batch_params = cp_batch.get_packed_seq_params()
-            if batch_params is None or batch_params.seq_prefix is None:
-                # The pack of cp_batch replaces the argument.
-                require_flat(packed_seq_params, "a cp_batch whose pack has no shared prefixes")
-            packed_seq_params = batch_params
+            packed_seq_params = cp_batch.get_packed_seq_params()
         if self.config.fine_grained_activation_offloading:
             self.preprocess_for_fine_grained_offloading()
 
@@ -744,11 +740,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             self.preprocess_for_paged_stash()
 
         inference_context = deprecate_inference_params(inference_context, inference_params)
-        # A model that no producer checked is checked on its first shared-prefix batch.
-        ensure_shared_prefix_support(self, packed_seq_params)
-        check_shared_prefix_mtp(packed_seq_params, self.config)
-        if inference_context is not None:
-            require_flat(packed_seq_params, "inference")
+        check_shared_prefix_model_call(self, packed_seq_params, inference_context, caller_params)
 
         preproc_output = self._preprocess(
             input_ids=input_ids,
@@ -1086,8 +1078,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
         if self.config.moe_paged_stash:
             self.preprocess_for_paged_stash()
         # The schedule plan runs the layers without the forward of the model.
-        ensure_shared_prefix_support(self, packed_seq_params)
-        check_shared_prefix_mtp(packed_seq_params, self.config)
+        check_shared_prefix_model_call(self, packed_seq_params)
 
         from ..common.model_chunk_schedule_plan import TransformerModelChunkSchedulePlan
 
