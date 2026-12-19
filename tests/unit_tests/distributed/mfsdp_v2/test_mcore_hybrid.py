@@ -205,6 +205,38 @@ def test_hybrid_matches_zero3_reference(
     torch.testing.assert_close(actual, reference, rtol=1e-2, atol=0)
 
 
+@pytest.mark.parametrize("microbatches", [1, 2])
+@pytest.mark.parametrize("outer_strategy", ["no_shard", "optim"], ids=["hsdp", "hfsdp"])
+def test_hybrid_1d_units_match_zero3_reference(
+    model_parallel_cleanup, outer_strategy, microbatches
+):
+    """1D-only units accumulate locally on 2D hybrid meshes and reduce one axis at a time.
+
+    The root TransformerBlock owns only final_layernorm (1D), so its weights stay replicated
+    and its gradients stay Partial on both mesh axes until the last microbatch while child
+    TransformerLayers stay sharded.
+    """
+    config = _config()
+    Utils.initialize_model_parallel(1, 1, num_distributed_optimizer_instances=1)
+    model, optimizer = _build_model_and_optimizer(config, 1, "no_shard")
+    reference = _train(model, optimizer, microbatches=microbatches)
+    del model, optimizer
+    destroy_model_parallel()
+
+    outer_size = 2
+    Utils.initialize_model_parallel(1, 1, num_distributed_optimizer_instances=outer_size)
+    model, optimizer = _build_model_and_optimizer(config, outer_size, outer_strategy)
+    for group in model.module.parameter_groups:
+        assert all(placement.is_replicate() for placement in group.model_weight.placements)
+        assert not group.requires_inner_reduction
+    for layer in model.module.layers:
+        for group in layer.parameter_groups:
+            assert group.requires_inner_reduction
+    actual = _train(model, optimizer, microbatches=microbatches)
+    assert torch.isfinite(reference).all()
+    torch.testing.assert_close(actual, reference, rtol=1e-2, atol=0)
+
+
 @pytest.mark.parametrize("optimizer_name", ["sgd", "muon"])
 @pytest.mark.parametrize("ep_size", [1, 2])
 @pytest.mark.parametrize("dense_outer_strategy", ["optim", "no_shard"])

@@ -99,6 +99,11 @@ class FsdpUnitCollector:
         """
         return unit in self._partially_recomputed_units
 
+    def owns_only_1d_parameters(self, unit: nn.Module) -> bool:
+        """Return whether this unit owns at least one parameter and all of them are <= 1D."""
+        owned = self._collect_owned_parameters(unit)
+        return bool(owned) and all(parameter.ndim <= 1 for parameter in owned)
+
     def _collect_owned_parameters(self, unit: nn.Module) -> set[nn.Parameter]:
         """Collect this unit's parameters, excluding nested FSDP units."""
         parameters = set()
