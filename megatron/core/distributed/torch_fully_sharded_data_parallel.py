@@ -6,7 +6,7 @@ import torch
 
 try:
     from torch.distributed import DeviceMesh
-    from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
+    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
     HAVE_FSDP = True
 except ImportError:
@@ -21,7 +21,7 @@ from ..models.common.embeddings.language_model_embedding import LanguageModelEmb
 from ..models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from ..transformer.transformer_config import TransformerConfig
 from ..transformer.transformer_layer import TransformerLayer
-from ..utils import to_local_if_dtensor
+from ..utils import is_torch_min_version, to_local_if_dtensor
 from .data_parallel_base import _BaseDataParallel
 from .distributed_data_parallel_config import DistributedDataParallelConfig
 
@@ -80,28 +80,23 @@ class TorchFullyShardedDataParallel(_BaseDataParallel):
         else:
             self.process_group = process_group
 
+        sum_gradients = config.calculate_per_token_loss and self.process_group.size() > 1
+        if sum_gradients and not is_torch_min_version("2.6.0"):
+            raise RuntimeError(
+                "Per-token loss requires PyTorch >= 2.6.0 to set the FSDP2 gradient divide factor "
+                "to 1.0."
+            )
+
         self.device_mesh = DeviceMesh.from_group(self.process_group, "cuda")
         kwargs = {
             "mesh": self.device_mesh,
             "reshard_after_forward": getattr(ddp_config, "reshard_after_forward", True),
         }
-        divide_factor_setter = None
-        force_sum = False
-        if config.calculate_per_token_loss and self.process_group.size() > 1:
-            if hasattr(FSDPModule, "set_gradient_divide_factor"):
-                divide_factor_setter = "set_gradient_divide_factor"
-            elif hasattr(FSDPModule, "set_reduce_scatter_divide_factor"):
-                divide_factor_setter = "set_reduce_scatter_divide_factor"
-            else:
-                raise RuntimeError(
-                    "Per-token loss requires a PyTorch FSDP2 version that supports setting "
-                    "the gradient divide factor to 1.0."
-                )
-            force_sum = hasattr(FSDPModule, "set_force_sum_reduction_for_comms")
-            if not force_sum:
-                # In PyTorch 2.6/2.7, NCCL PreMulSum rejects BF16 and FSDP still
-                # divides FP16 gradients by the group size despite the custom divisor.
-                kwargs["mp_policy"] = MixedPrecisionPolicy(reduce_dtype=torch.float32)
+        use_legacy_divide_factor = sum_gradients and not is_torch_min_version("2.8.0")
+        if use_legacy_divide_factor:
+            # In PyTorch 2.6/2.7, NCCL PreMulSum rejects BF16 and FSDP still
+            # divides FP16 gradients by the group size despite the custom divisor.
+            kwargs["mp_policy"] = MixedPrecisionPolicy(reduce_dtype=torch.float32)
 
         self.ddp_config = ddp_config
 
@@ -145,11 +140,12 @@ class TorchFullyShardedDataParallel(_BaseDataParallel):
 
         def shard_module(module):
             fully_shard(module, **kwargs)
-            if divide_factor_setter is not None:
-                # Sum each FSDP group's gradients; finalize_model_grads divides by global tokens.
-                getattr(module, divide_factor_setter)(1.0)
-                if force_sum:
-                    module.set_force_sum_reduction_for_comms(True)
+            # Sum each FSDP group's gradients; finalize_model_grads divides by global tokens.
+            if use_legacy_divide_factor:
+                module.set_reduce_scatter_divide_factor(1.0)
+            elif sum_gradients:
+                module.set_gradient_divide_factor(1.0)
+                module.set_force_sum_reduction_for_comms(True)
 
         prev_module = None
         for sub_module in self.module.modules():

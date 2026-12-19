@@ -4,6 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from packaging.version import Version
 
 from megatron.core import parallel_state
 from megatron.core.distributed import (
@@ -376,28 +377,46 @@ def test_fsdp2_scale_plain_gradients(kind):
     assert module.frozen.grad is None
 
 
-@pytest.mark.skipif(not HAVE_FSDP or Utils.world_size < 2, reason="Requires multi-rank FSDP2")
-def test_fsdp2_legacy_divide_factor(init_model_parallel, monkeypatch):
-    """Legacy FSDP2 paths pick the right setter, reduce in FP32, or fail before sharding."""
+@pytest.mark.skipif(not HAVE_FSDP, reason="Requires FSDP2")
+@pytest.mark.parametrize("torch_version", ["2.5.1", "2.6.0", "2.7.1", "2.8.0"])
+def test_fsdp2_divide_factor(monkeypatch, torch_version):
+    """Check per-token gradient reduction and reject unsupported versions before sharding."""
+    monkeypatch.setattr(
+        torch_fully_sharded_data_parallel,
+        "is_torch_min_version",
+        lambda version: Version(torch_version) >= Version(version),
+    )
+    monkeypatch.setattr(torch_fully_sharded_data_parallel, "DeviceMesh", Mock())
     shard = Mock()
     monkeypatch.setattr(torch_fully_sharded_data_parallel, "fully_shard", shard)
+    process_group = Mock()
+    process_group.size.return_value = 2
     config = TransformerConfig(num_layers=1, num_attention_heads=1, calculate_per_token_loss=True)
+    module = torch.nn.Linear(2, 2, dtype=torch.bfloat16)
 
-    for setter_name in ("set_gradient_divide_factor", "set_reduce_scatter_divide_factor"):
-        monkeypatch.setattr(
-            torch_fully_sharded_data_parallel, "FSDPModule", SimpleNamespace(**{setter_name: None})
-        )
-        module = torch.nn.Linear(2, 2, dtype=torch.bfloat16)
-        setter = Mock()
-        setattr(module, setter_name, setter)
-        TorchFullyShardedDataParallel(config, DistributedDataParallelConfig(), module)
+    if torch_version == "2.5.1":
+        with pytest.raises(RuntimeError, match="divide factor"):
+            TorchFullyShardedDataParallel(
+                config, DistributedDataParallelConfig(), module, process_group=process_group
+            )
+        shard.assert_not_called()
+        assert all(not hasattr(p, "is_torch_fsdp2_param") for p in module.parameters())
+        return
+
+    module.set_reduce_scatter_divide_factor = Mock()
+    module.set_gradient_divide_factor = Mock()
+    module.set_force_sum_reduction_for_comms = Mock()
+    TorchFullyShardedDataParallel(
+        config, DistributedDataParallelConfig(), module, process_group=process_group
+    )
+    shard.assert_called_once()
+    if torch_version == "2.8.0":
+        assert "mp_policy" not in shard.call_args.kwargs
+        module.set_gradient_divide_factor.assert_called_once_with(1.0)
+        module.set_force_sum_reduction_for_comms.assert_called_once_with(True)
+        module.set_reduce_scatter_divide_factor.assert_not_called()
+    else:
         assert shard.call_args.kwargs["mp_policy"].reduce_dtype == torch.float32
-        setter.assert_called_once_with(1.0)
-
-    shard.reset_mock()
-    monkeypatch.setattr(torch_fully_sharded_data_parallel, "FSDPModule", SimpleNamespace())
-    module = torch.nn.Linear(2, 2)
-    with pytest.raises(RuntimeError, match="divide factor"):
-        TorchFullyShardedDataParallel(config, DistributedDataParallelConfig(), module)
-    shard.assert_not_called()
-    assert not hasattr(module.weight, "is_torch_fsdp2_param")
+        module.set_reduce_scatter_divide_factor.assert_called_once_with(1.0)
+        module.set_gradient_divide_factor.assert_not_called()
+        module.set_force_sum_reduction_for_comms.assert_not_called()
