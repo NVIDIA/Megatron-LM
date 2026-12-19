@@ -2955,6 +2955,7 @@ def test_recompute_suspend_resume_readds_prefix_cached_request_with_fresh_hashes
     partial_prefill.remaining_prompt_tokens = partial_prefill.prompt_tokens[2:]
     partial_prefill.prompt_log_probs = [-0.4]
     partial_prefill.prompt_top_n_logprobs = [{"<2>": -0.4}]
+    partial_prefill.prefix_cache_hit_counted = True
     engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
     engine.context = types.SimpleNamespace(
         chunked_prefill_request_id=-1,
@@ -2998,6 +2999,8 @@ def test_recompute_suspend_resume_readds_prefix_cached_request_with_fresh_hashes
         assert partial_prefill.remaining_prompt_tokens is partial_prefill.prompt_tokens
         assert partial_prefill.finished_chunk_token_count == 0
         assert partial_prefill.prompt_log_probs is partial_prefill.prompt_top_n_logprobs is None
+        # The restarted prefill counts its own prefix-cache hit.
+        assert not partial_prefill.prefix_cache_hit_counted
 
         engine.resume()
 
