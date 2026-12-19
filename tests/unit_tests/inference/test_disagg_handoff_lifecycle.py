@@ -1365,6 +1365,74 @@ def test_peer_failure_quarantines_an_unfinished_local_transfer(handoff_loop):
     engine._notify_request_aborted.assert_called_once_with(4, source_safe=True)
 
 
+@pytest.mark.parametrize("local_failed", [True, False], ids=["local-error", "peer-error"])
+@pytest.mark.parametrize("spare", [False, True], ids=["full", "spare-block"])
+def test_failed_import_holds_capacity_until_shared_cleanup(handoff_loop, local_failed, spare):
+    """All ranks must make the same start-or-defer decision for the next pull."""
+    engine = _HandoffHarness(handoff_loop)
+    tracker = engine._handoff_completion_tracker = _completion_tracker()
+    ctx = engine.context
+    ctx.prefix_cache_lru_clock = 0
+    size = 3 if spare else 2  # Includes the dummy block.
+    state = PrefixCacheBlockState(size, PrefixCachingEvictionPolicy.LRU)
+    ctx.kv_block_allocator = KVBlockAllocator(ctx, size, 0, state, ctx.prefix_cache_registry)
+    params = SamplingParams(num_tokens_to_generate=2)
+    meta = {"resume_tokens": [99]}
+    first = engine.add_request_with_kv_handoff(7, [1, 2], params, meta, [100])
+    pending = engine._pending_kv_imports[0]
+    if local_failed:
+        pending.local_error = RuntimeError("pull failed")
+        pending.handle.storage_safe = True
+    engine._poll_pending_kv_imports()
+    engine._record_handoff_completion_notification(7, failed=True, source_safe=False)
+    engine._admit_pending_kv_imports()
+    assert isinstance(first.exception(), RuntimeError)
+
+    # Only a spare block lets the second pull start and delay cancellation.
+    second = engine.add_request_with_kv_handoff(8, [3, 4], params, meta, [101])
+    _drain_loop(handoff_loop)
+    assert len(engine._kv_transfer_agent.calls) == 1 + int(spare)
+    engine._notify_request_aborted = mock.Mock()
+    assert engine.abort_kv_handoff(8)
+    assert second.cancelled() == (not spare)
+    assert engine._notify_request_aborted.called == second.cancelled()
+
+    # Local completion alone must not return the first block to the pool.
+    pending.handle.storage_safe = True
+    engine._poll_pending_kv_imports()
+    assert ctx.kv_block_allocator.pool_avail == 0
+    tracker._record(7, rank=1, failed=True, source_safe=True)
+    assert tracker.drain_completed() == [(7, True, True)]
+    engine._record_handoff_completion_notification(7, failed=True, source_safe=True)
+    assert ctx.kv_block_allocator.pool_avail == 1
+
+
+def test_peer_failure_after_local_success_holds_blocks_until_shared_cleanup(handoff_loop):
+    """A successful rank must not change its reported result when a peer fails."""
+    engine = _HandoffHarness(handoff_loop)
+    tracker = engine._handoff_completion_tracker = mock.Mock(world_size=2)
+    allocator = engine.context.kv_block_allocator
+    block = int(allocator.allocate_memory_blocks(1)[0])
+    pending = _pending_import(engine, 7, block, 107)
+    pending.handle = mock.Mock(storage_safe=True)
+    pending.handle.poll.return_value = True
+    engine._pending_kv_imports.append(pending)
+
+    # Rank 1 finishes before rank 0 fails with its transfer still outstanding.
+    engine._poll_pending_kv_imports()
+    tracker.report.assert_called_once_with(7, False, True)
+    engine._record_handoff_completion_notification(7, failed=True, source_safe=False)
+    engine._admit_pending_kv_imports()
+    assert isinstance(pending.future.exception(), RuntimeError)
+
+    engine._poll_pending_kv_imports()
+    assert allocator.pc_state.block_ref_counts[block] == 1
+    assert not allocator.releases
+    engine._record_handoff_completion_notification(7, failed=True, source_safe=True)
+    assert allocator.releases == [[block]]
+    tracker.report.assert_called_once_with(7, False, True)
+
+
 def test_completed_handoff_releases_source_while_decode_is_full(handoff_loop):
     engine = _HandoffHarness(handoff_loop)
     engine._notify_kv_read_done = mock.Mock()
