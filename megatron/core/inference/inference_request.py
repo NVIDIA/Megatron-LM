@@ -23,6 +23,16 @@ from megatron.core.inference.utils import detokenize_tokens
 from megatron.core.utils import experimental_api, nvtx_range_pop, nvtx_range_push
 
 
+def _tensor_byte_view(tensor: torch.Tensor) -> np.ndarray:
+    """Return a flat byte view, including for dtypes NumPy cannot represent directly."""
+    flat = tensor.detach().contiguous().cpu().reshape(-1)
+    # Empty and singleton slices can be contiguous with a non-unit stride.
+    # Reinterpreting a wider dtype as uint8 still requires unit stride.
+    if flat.stride(0) != 1:
+        flat = flat.clone(memory_format=torch.contiguous_format)
+    return flat.view(torch.uint8).numpy()
+
+
 def serialize_tensor(tensor: torch.Tensor) -> Dict[str, Any]:
     """Serialize a tensor as contiguous binary data.
 
@@ -32,9 +42,8 @@ def serialize_tensor(tensor: torch.Tensor) -> Dict[str, Any]:
     Returns:
         Dictionary containing dtype, shape, and raw bytes.
     """
-    tensor_cpu = tensor.detach().contiguous().cpu()
-    tensor_bytes = tensor_cpu.reshape(-1).view(torch.uint8).numpy().tobytes()
-    return {"dtype": str(tensor_cpu.dtype), "shape": list(tensor_cpu.shape), "data": tensor_bytes}
+    tensor_bytes = _tensor_byte_view(tensor).tobytes()
+    return {"dtype": str(tensor.dtype), "shape": list(tensor.shape), "data": tensor_bytes}
 
 
 def deserialize_tensor(tensor_data: Any) -> torch.Tensor:
@@ -200,14 +209,10 @@ def update_hash_with_tensor(hash_obj, tensor_data: torch.Tensor):
     """
     Update the hash for data in the form of a Tensor.
     """
-    tensor = tensor_data.detach().contiguous().cpu()
     hash_obj.update(b"T")
-    _update_hash_payload(hash_obj, b"D", str(tensor.dtype).encode())
-    _update_hash_payload(hash_obj, b"H", repr(tuple(tensor.shape)).encode())
-    # Viewing a flattened tensor as uint8 works for dtypes such as
-    # bfloat16 that NumPy cannot represent directly.
-    tensor_bytes = tensor.reshape(-1).view(torch.uint8).numpy()
-    _update_hash_payload(hash_obj, b"V", tensor_bytes)
+    _update_hash_payload(hash_obj, b"D", str(tensor_data.dtype).encode())
+    _update_hash_payload(hash_obj, b"H", repr(tuple(tensor_data.shape)).encode())
+    _update_hash_payload(hash_obj, b"V", _tensor_byte_view(tensor_data))
     return hash_obj
 
 
