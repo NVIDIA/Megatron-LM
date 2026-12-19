@@ -3257,7 +3257,10 @@ def calculate_grpo_loss(
 
     ref_diff = ref_logprobs - current_logprobs
     kl_term = ref_diff.exp() - ref_diff - 1
-    entropy_term = -current_logprobs.exp() * current_logprobs
+    # Sampled-token entropy estimate: E_{y~pi}[-log pi(y)] = H(pi). The value is -log pi(y), and the
+    # gradient is the unbiased score-function form -log pi(y) * grad log pi(y).
+    neg_logprobs = -current_logprobs.detach()
+    entropy_term = neg_logprobs + neg_logprobs * (current_logprobs - current_logprobs.detach())
 
     is_weights = torch.tensor(1.0, dtype=old_logprobs.dtype).to(old_logprobs.device)
     if inference_logprobs is not None:

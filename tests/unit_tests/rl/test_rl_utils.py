@@ -1556,7 +1556,7 @@ class TestRLUtils:
                 0.1,
                 0.1,
                 0.0,
-                dict(loss=0.0, kl_term=0.0, ratios=1.0, entropy_term=-torch.e),
+                dict(loss=0.0, kl_term=0.0, ratios=1.0, entropy_term=-1.0),
                 id="all_pi_eq",
             ),
             # Current probs 2x old; eps 2.1 > ratio keeps clamping inactive; kl_beta 0 leaves
@@ -1565,9 +1565,7 @@ class TestRLUtils:
                 2.0, 1.0, 2.1, 0.0, 0.0, dict(loss=-2.0, kl_term=0.0, ratios=2.0), id="2x_ratios"
             ),
             # kl_beta 0, entropy_weight 1: the loss is exactly the negated entropy term.
-            pytest.param(
-                1.0, 0.0, 0.1, 0.0, 1.0, dict(loss=torch.e, entropy_term=-torch.e), id="entropy"
-            ),
+            pytest.param(1.0, 0.0, 0.1, 0.0, 1.0, dict(loss=1.0, entropy_term=-1.0), id="entropy"),
         ],
     )
     def test_grpo_loss_calculation(
@@ -1586,6 +1584,35 @@ class TestRLUtils:
         outputs = dict(zip(("loss", "kl_term", "ratios", "entropy_term"), outputs))
         for name, want in expected.items():
             torch.testing.assert_close(outputs[name], torch.full_like(outputs[name], want))
+
+    def test_grpo_entropy_term_is_an_unbiased_entropy_estimate(self):
+        # Evaluate the term for every token y of one distribution pi. Its expectation over
+        # y ~ pi must be the entropy of pi, and the expectation of its gradient the gradient
+        # of the entropy.
+        torch.manual_seed(0)
+        vocab_size = 16
+        logits = torch.randn(vocab_size, requires_grad=True)
+        logprobs = torch.log_softmax(logits, dim=-1)
+        probs = logprobs.exp().detach()
+        entropy = -(logprobs.exp() * logprobs).sum()
+
+        current_logprobs = logprobs.view(vocab_size, 1)
+        outputs = rl_utils.calculate_grpo_loss(
+            current_logprobs=current_logprobs,
+            old_logprobs=current_logprobs.detach(),
+            ref_logprobs=current_logprobs.detach(),
+            advantages=torch.zeros(vocab_size),
+            clamp_eps_lower=0.2,
+            clamp_eps_upper=0.2,
+            kl_beta=0.0,
+            entropy_weight=1.0,
+        )
+        expected_entropy_term = (probs * outputs[3].view(vocab_size)).sum()
+
+        torch.testing.assert_close(expected_entropy_term, entropy.detach())
+        (entropy_grad,) = torch.autograd.grad(entropy, logits, retain_graph=True)
+        (term_grad,) = torch.autograd.grad(expected_entropy_term, logits)
+        torch.testing.assert_close(term_grad, entropy_grad)
 
     @pytest.mark.parametrize(
         "current, old, expected_above, expected_below",
