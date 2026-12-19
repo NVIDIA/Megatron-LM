@@ -2312,6 +2312,7 @@ class TestMoEModules:
                 marks=pytest.mark.single_rank,
             ),
             pytest.param("alltoall", 2, {"moe_permute_fusion": HAVE_TE_PERMUTE}, id="alltoall-ep2"),
+            pytest.param("alltoall", 2, {"moe_token_dedup": True}, id="alltoall-dedup-ep2"),
             # DeepEP v1 is deprecated but still runs; keep this replay until its code is removed.
             pytest.param(
                 "flex",
