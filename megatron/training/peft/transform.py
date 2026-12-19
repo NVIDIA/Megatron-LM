@@ -31,7 +31,7 @@ from megatron.core.transformer.peft.utils import (
 )
 from megatron.core.transformer.peft.wrappers import AdapterWrapper
 
-from .config import LoRAConfig
+from .config import LoRAConfig, VLMLoRAConfig
 from .utils import matches, selected_components
 
 
@@ -85,9 +85,8 @@ def _wrap(module, path, components, config, pg_collection):
                 "Grouped expert LoRA does not support Transformer Engine MLP fusion; "
                 "disable transformer.use_transformer_engine_op_fuser"
             )
-        if (
-            module.config.moe_expert_rank_capacity_factor is not None
-            and (not config.share_expert_adapters or config.experts_shared_outer_loras)
+        if module.config.moe_expert_rank_capacity_factor is not None and (
+            not config.share_expert_adapters or config.experts_shared_outer_loras
         ):
             raise NotImplementedError(
                 "Per-expert and shared-outer LoRA do not support static expert rank capacity; "
@@ -268,7 +267,20 @@ def apply_lora(model, config: LoRAConfig, *, pg_collection, training=True):
         if isinstance(declared, str):
             raise TypeError("peft_excluded_module_paths must return a collection of paths")
         excluded = tuple(declared)
-        chunk.requires_grad_(False)
+        if isinstance(config, VLMLoRAConfig):
+            vlm = getattr(chunk, "llava_model", chunk)
+            if not callable(getattr(vlm, "freeze", None)):
+                raise ValueError("VLMLoRAConfig requires a model with a VLM freeze method")
+            vlm.freeze(
+                freeze_language_model=config.freeze_language_model,
+                freeze_vision_model=config.freeze_vision_model,
+                freeze_vision_projection=config.freeze_vision_projection,
+            )
+            chunk._peft_trainable_base_keys = frozenset(
+                name for name, param in chunk.named_parameters() if param.requires_grad
+            )
+        else:
+            chunk.requires_grad_(False)
 
         def visit(parent, prefix=""):
             for name, module in list(parent.named_children()):

@@ -17,6 +17,7 @@ from megatron.core.extensions.transformer_engine import TEColumnParallelGroupedL
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.models.multimodal.llava_model import LLaVAModel
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -29,7 +30,7 @@ from megatron.core.transformer.transformer_block import TransformerBlock
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.models import GPTModelConfig, HybridModelConfig
 from megatron.training.models.mimo import MimoBuildConfig
-from megatron.training.peft import LoRAConfig
+from megatron.training.peft import LoRAConfig, VLMLoRAConfig
 from megatron.training.peft.transform import apply_lora
 from megatron.training.peft.utils import checkpoint_kwargs
 from tests.unit_tests.test_utilities import Utils
@@ -192,6 +193,51 @@ def test_peft_rejects_embedding_gradient_deferral(run_config, shared_outer):
     with pytest.raises(ValueError, match="embedding-gradient deferral"):
         run_config.validate()
     assert transformer.defer_embedding_wgrad_compute
+
+
+@pytest.mark.parametrize("training", [True, False])
+def test_vlm_language_adapter_and_trainable_projector_resume(run_config, training):
+    def build():
+        model = LLaVAModel.__new__(LLaVAModel)
+        nn.Module.__init__(model)
+        model.vision_model = nn.Linear(4, 4)
+        model.vision_projection = nn.Linear(4, 4)
+        model.language_model = nn.Linear(4, 4)
+        return model
+
+    policy = VLMLoRAConfig(target_modules=["language_model"], dim=2, freeze_vision_projection=False)
+    run_config.model.peft = policy
+    assert type(run_config).from_dict(run_config.to_dict()).model.peft == policy
+    model = build()
+    base = deepcopy(model.state_dict())
+    apply_lora(model, policy, pg_collection=None)
+    x = torch.ones(1, 4)
+
+    def forward(chunk):
+        return chunk.language_model(chunk.vision_projection(chunk.vision_model(x)))
+
+    forward(model).sum().backward()
+    assert model.language_model.adapter.linear_out.weight.grad is not None
+    assert model.vision_projection.weight.grad is not None
+    assert model.language_model.to_wrap.weight.grad is None
+    assert model.vision_model.weight.grad is None
+    torch.optim.SGD(model.parameters(), lr=0.1).step()
+    select = checkpoint_kwargs(model, run_config)["adapter_key_filter"]
+    delta = {key: value for key, value in model.state_dict().items() if select(key)}
+    assert set(delta) == {
+        "vision_projection.weight",
+        "vision_projection.bias",
+        "language_model.adapter.linear_in.weight",
+        "language_model.adapter.linear_out.weight",
+    }
+    resumed = build()
+    resumed.load_state_dict(base)
+    apply_lora(resumed, policy, pg_collection=None, training=training)
+    restore = checkpoint_kwargs(resumed, run_config)["adapter_key_filter"]
+    resumed.load_state_dict(
+        {key: value for key, value in delta.items() if restore(key)}, strict=False
+    )
+    torch.testing.assert_close(forward(resumed), forward(model))
 
 
 def test_lora_freezes_base_and_updates_only_adapter():

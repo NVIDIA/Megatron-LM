@@ -169,6 +169,25 @@ delayed-scaling adapters. Loading TE's pickled extra state may require its
 only for checkpoints you trust. Current-scaling and MXFP8 helpers do not need
 persistent scaling history.
 
+## Vision-language models
+
+Use `VLMLoRAConfig` on a builder-backed VLM that implements the three-component
+`freeze` method. For example, train language adapters and the full projector:
+
+```python
+from megatron.training.peft import VLMLoRAConfig
+
+cfg.model.peft = VLMLoRAConfig(
+    target_modules=["language_model.*.linear_qkv"],
+    freeze_vision_projection=False,
+)
+```
+
+The language, vision, and projection freeze flags apply to base weights before
+adapter insertion. A false flag leaves the component eligible for training under
+the model's own freeze policy. Native adapter checkpoints include trainable
+base weights such as the projector. Resume with the same base and policy.
+
 ## Save and resume training
 
 Adapter checkpoints contain adapter weights and training state, not a complete
