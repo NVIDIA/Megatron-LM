@@ -449,6 +449,31 @@ class TestTEWrappers:
 
         assert_replays_bit_exact(fn, (x,), replays=3, what="mark_grouped_tensor")
 
+    def test_te_duplicated_linear_replays(self):
+        """Duplicated weights and biases must carry replicated TP metadata."""
+        seeded()
+        module = te_ext.TELinear(
+            HIDDEN,
+            FFN,
+            parallel_mode="duplicated",
+            config=_config(),
+            init_method=init_method_normal(0.02),
+            bias=True,
+            skip_bias_add=False,
+            skip_weight_param_allocation=False,
+        ).cuda()
+        for param in (module.weight, module.bias):
+            assert not param.tensor_model_parallel
+            assert param.partition_dim == -1
+            assert param.partition_stride == 1
+
+        x = torch.randn(
+            TOKENS // 2, 2, HIDDEN, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        assert_module_replays_bit_exact(
+            module, (x,), replays=3, contention=True, what="duplicated TELinear"
+        )
+
     def test_te_column_parallel_linear_replays(self):
         seeded()
         module = TEColumnParallelLinear(
