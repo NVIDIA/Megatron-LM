@@ -679,12 +679,7 @@ def _get_megatron_optimizer_based_on_param_groups(
                                 opt.state[p]['exp_avg'] = torch.zeros_like(p.data)
                                 opt.state[p]['exp_avg_sq'] = torch.zeros_like(p.data)
                             else:
-                                store_param_remainders = (
-                                    config.store_param_remainders
-                                    and config.main_params_dtype == torch.float32
-                                    and p.dtype == torch.bfloat16
-                                )
-                                opt.initialize_state(p, store_param_remainders)
+                                opt.initialize_state(p, config.store_param_remainders)
 
         elif config.optimizer == 'lion':
             if not HAVE_EMERGING_OPTIMIZERS:

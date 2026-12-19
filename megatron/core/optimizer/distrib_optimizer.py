@@ -1042,11 +1042,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                             continue
                         master_dtype = (
                             torch.int16
-                            if (
-                                self.config.store_param_remainders
-                                and self.config.main_params_dtype == torch.float32
-                                and param.dtype == torch.bfloat16
-                            )
+                            if self.config.store_param_remainders and param.dtype == torch.bfloat16
                             else self.config.main_params_dtype
                         )
                         optimizer_owned_master_dtypes[param] = master_dtype
@@ -1404,11 +1400,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                                 for key in self.optimizer_state_keys
                             }
                             if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
-                                if (
-                                    self.config.store_param_remainders
-                                    and self.config.main_params_dtype == torch.float32
-                                    and self.config.bf16
-                                ):
+                                if self.config.store_param_remainders and self.config.bf16:
                                     tensors["master_param"] = init_shard(torch.int16)
                                 else:
                                     tensors["master_param"] = init_shard(
