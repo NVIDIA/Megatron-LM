@@ -216,7 +216,7 @@ _BT_LIST = [8, 16, 32, 64, 128]
 @triton.jit
 def l2norm_fwd_kernel1(x, y, rstd, eps, D, BD: tl.constexpr):
     """Row-per-program L2 normalization, used when `D > 512`."""
-    i_t = tl.program_id(0)
+    i_t = tl.program_id(0).to(tl.int64)
     x += i_t * D
     y += i_t * D
     cols = tl.arange(0, BD)
