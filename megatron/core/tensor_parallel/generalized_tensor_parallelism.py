@@ -100,6 +100,14 @@ try:
         round_up_to_nearest_multiple,
     )
 
+    try:
+        from transformer_engine.pytorch.tensor.utils import (
+            _nvfp4_2d_multi_tensor_transpose as nvfp4_2d_multi_tensor_transpose,
+        )
+    except ImportError:
+        # Older TE: keep the columnwise NVFP4 shards and gather them (see GTPRematConfig).
+        nvfp4_2d_multi_tensor_transpose = None
+
     HAVE_TE = True
 except (ImportError, ModuleNotFoundError):
     # TE unavailable/too old -> stub the TE-backed names so this module still imports,
@@ -117,6 +125,7 @@ except (ImportError, ModuleNotFoundError):
     MXFP8TensorStorage = NVFP4TensorStorage = MagicMock()
     MXFP8Quantizer = MagicMock()
     nvtx_range_pop = nvtx_range_push = round_up_to_nearest_multiple = MagicMock()
+    nvfp4_2d_multi_tensor_transpose = None
     HAVE_TE = False
 
 
@@ -685,6 +694,14 @@ class GTPRematConfig:
     # TODO: Infer each domain's ring size automatically.
     graph_wgrad_ring_size: int = 2
     eager_wgrad_ring_size: int = 2
+    # Keep only the rowwise half of each native NVFP4 shard. NVFP4 weights use 2D quantization:
+    # the columnwise form holds the same values and scales as the rowwise one, transposed, so
+    # it need not be stored per rank. Backward then all-gathers the rowwise shards, as forward
+    # does, and transposes the gathered weight locally, where it used to all-gather columnwise
+    # shards and re-interleave them. Same bytes on the wire and the same gathered weight;
+    # each rank no longer holds a columnwise copy (data and scales) of every NVFP4 shard.
+    # False restores the stored columnwise shard and its gather.
+    nvfp4_rowwise_only_shards: bool = True
 
 
 GTP_CONFIG = GTPRematConfig()
@@ -989,6 +1006,51 @@ def _gtp_reclass_native_fp8_shard(param):
     return param
 
 
+def _gtp_keep_only_rowwise_nvfp4_shard(param) -> bool:
+    """Drop the columnwise half of a native NVFP4 shard; return whether it was dropped.
+
+    See ``GTPRematConfig.nvfp4_rowwise_only_shards``. The param's own quantizer is switched to
+    rowwise-only as well, so that an update through ``copy_`` (init, checkpoint load) does not
+    bring the columnwise half back.
+    """
+    if not (
+        GTP_CONFIG.nvfp4_rowwise_only_shards
+        and nvfp4_2d_multi_tensor_transpose is not None
+        and isinstance(param, NVFP4TensorStorage)
+        and param._rowwise_data is not None
+    ):
+        return False
+    quantizer = getattr(param, "_quantizer", None)
+    if quantizer is None or not getattr(quantizer, "with_2d_quantization", False):
+        # Without 2D quantization the columnwise scales are not the rowwise ones transposed.
+        return False
+    param._columnwise_data = None
+    param._columnwise_scale_inv = None
+    if getattr(param, "_amax_columnwise", None) is not None:
+        param._amax_columnwise = None
+    quantizer.set_usage(rowwise=True, columnwise=False)
+    param._gtp_nvfp4_rowwise_only = True
+    return True
+
+
+def _gtp_transpose_gathered_nvfp4(gathered_rowwise, out_buffers):
+    """Fill each ``out_buffers[i]``'s columnwise storage from ``gathered_rowwise[i]``.
+
+    ``gathered_rowwise`` are the full weights just all-gathered in rowwise form;
+    ``out_buffers`` are the persistent backward gather buffers, which hold columnwise storage
+    only. The transpose kernel writes straight into that storage, so the buffers keep their
+    addresses across calls (and CUDA-graph replays).
+    """
+    for src, out in zip(gathered_rowwise, out_buffers):
+        src._columnwise_data = out._columnwise_data
+        src._columnwise_scale_inv = out._columnwise_scale_inv
+        src._amax_columnwise = out._amax_columnwise
+    nvfp4_2d_multi_tensor_transpose(gathered_rowwise)
+    for src, out in zip(gathered_rowwise, out_buffers):
+        out._amax_columnwise = src._amax_columnwise
+    return out_buffers
+
+
 def _move_weight_to_symm_pool(param, gtp_remat_group):
     """Swap a weight's storage into the group's registered pool, unless it is already in a
     symmetric pool, still on CPU, or the group has no "ag" registration.
@@ -1051,6 +1113,8 @@ def attach_gtp_to_presharded_module(
         if param is None or is_gtp_param(param):
             continue
         if isinstance(param, QuantizedTensor):
+            # Before pooling, so the pooled layout has no columnwise half either.
+            _gtp_keep_only_rowwise_nvfp4_shard(param)
             # Quantized parameters are pooled now, before an outside owner can
             # take part of its storage. Plain BF16 parameters are placed after
             # wrapping via move_gtp_weights_to_symm_pool.
@@ -1887,6 +1951,14 @@ class GTPShardedParam(torch.nn.Parameter):
         if native_fp8:
             for q in quantizers:
                 q.set_usage(rowwise=fwd, columnwise=not fwd)
+        # NVFP4 shards that keep no columnwise half (GTP_CONFIG.nvfp4_rowwise_only_shards):
+        # backward gathers the rowwise shards into scratch and transposes the gathered weight
+        # into the backward buffer, which holds columnwise storage as before.
+        transpose_after_gather = (
+            native_fp8
+            and not fwd
+            and all(getattr(w, "_gtp_nvfp4_rowwise_only", False) for w in weights)
+        )
 
         # 3. Build gather inputs. The gather collective takes the per-weight quantizers so it can
         #    reconstruct the gathered FP8 tensor's scale/metadata (None for BF16 GTP).
@@ -1971,6 +2043,23 @@ class GTPShardedParam(torch.nn.Parameter):
         with ag_ctx:
             # Enqueue directly on the active stream (ag_stream for async prefetch, caller for
             # on-demand); overlap with compute comes from ag_stream + ag_event, not c10d async_op.
+            gather_outputs = out_buffers
+            if transpose_after_gather:
+                # Checking the buffers out of the cache may have set the quantizers to the
+                # columnwise layout of the backward buffers; the gather itself is rowwise.
+                # The scratch is allocated on the stream the gather and the transpose run on
+                # and released when this call returns, so the next gather can take it over.
+                gather_outputs = []
+                for q, w in zip(quantizers, weights):
+                    q.set_usage(rowwise=True, columnwise=False)
+                    gather_outputs.append(
+                        q.make_empty(
+                            w._unsharded_shape_padded,
+                            dtype=torch.bfloat16,
+                            device=torch.cuda.current_device(),
+                        )
+                    )
+
             if len(gather_weights) > 1:
                 nvtx_range_push(f"{nvtx_label}.batched_gtp_ag")
                 results, _ = grouped_gather_along_first_dim(
@@ -1978,7 +2067,7 @@ class GTPShardedParam(torch.nn.Parameter):
                     gtp_remat_group,
                     async_op=False,
                     quantizers=quantizers,
-                    output_tensors=out_buffers,
+                    output_tensors=gather_outputs,
                 )
                 nvtx_range_pop(f"{nvtx_label}.batched_gtp_ag")
             else:
@@ -1988,11 +2077,17 @@ class GTPShardedParam(torch.nn.Parameter):
                     gtp_remat_group,
                     quantizer=quantizers[0],
                     async_op=False,
-                    output_tensor=out_buffers[0] if out_buffers is not None else None,
+                    output_tensor=gather_outputs[0] if gather_outputs is not None else None,
                 )
                 nvtx_range_pop(f"{nvtx_label}.gtp_ag")
                 results = [weight_total]
 
+            if transpose_after_gather:
+                # Behind the gather on this stream and ahead of the completion event, so a
+                # consumer that waits the event sees the columnwise weight.
+                nvtx_range_push(f"{nvtx_label}.nvfp4_transpose")
+                results = _gtp_transpose_gathered_nvfp4(results, out_buffers)
+                nvtx_range_pop(f"{nvtx_label}.nvfp4_transpose")
             # Record each asynchronous gather's completion on ag_stream at issue time, before
             # later prefetches append unrelated work to the AG stream.
             if async_op:
