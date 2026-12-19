@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import asyncio
+import logging
 from unittest.mock import MagicMock, patch
 
 import msgpack
@@ -597,3 +598,56 @@ async def test_abort_request_ignores_a_request_with_no_local_state(finish_reques
     # The coordinator has already dropped its mapping for a finished request,
     # so the ABORT_REQUEST send would be wasted too.
     fake_socket.send.assert_not_called()
+
+
+async def test_abort_request_and_wait_retries_after_failed_send(caplog):
+    """A failed abort send must not leave a waiter that blocks the retry.
+
+    Regression for https://github.com/NVIDIA/Megatron-LM/issues/10708.
+    """
+    client, _, socket = _make_client()
+    try:
+        request_id, future = client.add_request_with_id([1, 2], SamplingParams())
+        socket.send.side_effect = [zmq.Again(), None]
+
+        with caplog.at_level(logging.WARNING, logger="megatron.core.inference.inference_client"):
+            with pytest.raises(zmq.Again):
+                client.abort_request_and_wait(request_id)
+        failed = [r for r in caplog.records if "Failed to send abort" in r.getMessage()]
+        assert len(failed) == 1
+        assert str(request_id) in failed[0].getMessage()
+        assert failed[0].exc_info is not None and failed[0].exc_info[0] is zmq.Again
+        assert request_id not in client.aborted_request_ids
+        assert request_id not in client.abort_futures
+
+        ack = client.abort_request_and_wait(request_id)
+        assert socket.send.call_count == 2
+        payload = msgpack.unpackb(socket.send.call_args.args[0], raw=False)
+        assert payload == [Headers.ABORT_REQUEST.value, request_id]
+        assert request_id in client.aborted_request_ids
+        assert not ack.done()
+
+        # The acknowledgement of the resent abort resolves the retry's waiter.
+        client._mark_source_safe(request_id)
+        assert await asyncio.wait_for(ack, timeout=2.0)
+        future.cancel()
+    finally:
+        client.stop()
+
+
+async def test_abort_request_and_wait_shares_waiter_after_successful_send():
+    """Once the abort is sent, repeated calls share the outstanding waiter."""
+    client, _, socket = _make_client()
+    try:
+        request_id, future = client.add_request_with_id([1, 2], SamplingParams())
+
+        first = client.abort_request_and_wait(request_id)
+        second = client.abort_request_and_wait(request_id)
+        assert second is first
+        assert socket.send.call_count == 1
+
+        client._mark_source_safe(request_id)
+        assert await asyncio.wait_for(first, timeout=2.0)
+        future.cancel()
+    finally:
+        client.stop()
