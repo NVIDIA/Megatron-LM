@@ -1049,37 +1049,42 @@ def _gtp_rs_phase(rank, saved, fp32_accum, moe=False, gtp_size=4):
 
 @contextlib.contextmanager
 def _fp32accum_probe():
-    """Count fp32-accum dispatches and coalesced batched composites; yields the counter dict.
+    """Count fp32-accum all-to-all dispatches and coalesced batches; yields the counter dict.
 
     Both counters guard against a vacuous pass -- a flag that never switched the collective, or
-    a batched path that regressed to one launch per weight. Patching the module attribute works
-    because ``_reduce_scatter_fp32_accum`` imports the primitive at call time.
+    a batched path that regressed to one launch per weight.
     """
-    import megatron.core.distributed.reduce_scatter_with_fp32_accumulation as rs_fp32_module
-    import megatron.core.tensor_parallel.generalized_tensor_parallelism as gtp_module
-
     counts = {"dispatches": 0, "coalesced_composites": 0}
-    orig_rs = rs_fp32_module.reduce_scatter_with_fp32_accumulation
-    orig_init = gtp_module._GTPCompositeWorkHandle.__init__
+    orig_a2a = dist.all_to_all_single
+    orig_cm = dist._coalescing_manager
+    active_cm_a2a = []
 
-    def _counting_rs(*args, **kwargs):
+    def _counting_a2a(*args, **kwargs):
+        assert kwargs.get("async_op", False) is False
         counts["dispatches"] += 1
-        return orig_rs(*args, **kwargs)
+        if active_cm_a2a:
+            active_cm_a2a[-1] += 1
+        return orig_a2a(*args, **kwargs)
 
-    def _counting_init(self, handles):
-        # The batched path builds _GTPCompositeWorkHandle([cm, *sum_handles]): a coalescing
-        # manager first, then the deferred FP32 sums.
-        if handles and isinstance(handles[0], dist.distributed_c10d._CoalescingManager):
+    @contextlib.contextmanager
+    def _counting_cm(*args, **kwargs):
+        active_cm_a2a.append(0)
+        try:
+            with orig_cm(*args, **kwargs) as cm:
+                yield cm
+        finally:
+            n_a2a = active_cm_a2a.pop()
+        if n_a2a > 1:
+            assert kwargs.get("async_ops", False) is False
             counts["coalesced_composites"] += 1
-        orig_init(self, handles)
 
-    rs_fp32_module.reduce_scatter_with_fp32_accumulation = _counting_rs
-    gtp_module._GTPCompositeWorkHandle.__init__ = _counting_init
+    dist.all_to_all_single = _counting_a2a
+    dist._coalescing_manager = _counting_cm
     try:
         yield counts
     finally:
-        rs_fp32_module.reduce_scatter_with_fp32_accumulation = orig_rs
-        gtp_module._GTPCompositeWorkHandle.__init__ = orig_init
+        dist.all_to_all_single = orig_a2a
+        dist._coalescing_manager = orig_cm
 
 
 def _saved_unsharded_weights(moe=False):

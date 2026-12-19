@@ -41,8 +41,8 @@ def _rank_value(rank: int, world: int) -> float:
 def test_gtp_fp32_accumulation_reduce_scatter_rounds_bf16_main_grad_once(async_op):
     from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
         GTP_CONFIG,
+        GTPShardHandle,
         get_global_GTP_cache,
-        get_rs_stream,
         reset_gtp_state,
         update_gtp_config,
         wrap_module_params_gtp,
@@ -82,17 +82,17 @@ def test_gtp_fp32_accumulation_reduce_scatter_rounds_bf16_main_grad_once(async_o
         if async_op:
             # The async path reserves a persistent output ticket; it must be FP32 and hold
             # the exact shard sum before main_grad.add_ rounds it.
-            outputs, handle, release_bufs = weight._reduce_scatter([wgrad], async_op=True)
-            with torch.cuda.stream(get_rs_stream(weight.chain_id, group)):
-                handle.wait()
+            outputs, release_bufs = weight._reduce_scatter([wgrad], async_op=True)
+            weight._wgrad_rs_handle = GTPShardHandle([weight], reduce_scatter=True)
+            weight._wgrad_input_bufs = release_bufs
+            assert weight._wait_reduce_scatter()
             torch.cuda.synchronize(device)
             (out,) = outputs
             assert out.dtype == torch.float32
             assert out.shape == weight.shape
             assert torch.equal(out, torch.full_like(out, TARGET_SUM))
             assert get_global_GTP_cache().get(weight._rs_ticket).dtype == torch.float32
-            weight._wgrad_input_bufs = release_bufs
-            weight._release_wgrad_scratch()
+            assert weight._rs_a2a_bufs is None and weight._wgrad_input_bufs is None
             weight.main_grad.add_(out)
         else:
             assert weight.wgrad_reduce_scatter(wgrad) is None
