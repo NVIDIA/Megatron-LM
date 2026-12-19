@@ -347,8 +347,17 @@ class MCoreTensorAwareStateDict(TensorAwareStateDict):
                 return recreated_state_dict
             # TODO validate self.sharded_state_dict"] and sharded_state_dict are compatible
 
+            ckpt_sharded_metadata = None
+            strict = parse_strict_flag(strict)
+
+            if StrictHandling.requires_explicit_ckpt_mismatch_check(strict):
+                ckpt_sharded_metadata = {
+                    sh_base.key: sh_base.without_data()
+                    for sh_base in nested_values(self.sharded_state_dict)
+                }
+
             sharded_state_dict, nonpersistent_state_dict, sh_ten_factories = load_preprocess(
-                sharded_state_dict
+                sharded_state_dict, checkpoint_metadata=ckpt_sharded_metadata
             )
             # __adding__ nonpersistent part
             merge(recreated_state_dict, nonpersistent_state_dict)
@@ -356,20 +365,11 @@ class MCoreTensorAwareStateDict(TensorAwareStateDict):
             sharded_part, _ = extract_sharded_base(sharded_state_dict)
 
         # Strictness
-        ckpt_sharded_metadata = None
         local_metadata, global_metadata = None, None
-        strict = parse_strict_flag(strict)
-
-        if StrictHandling.requires_explicit_ckpt_mismatch_check(strict):
-            ckpt_sharded_metadata = {
-                sh_base.key: sh_base.without_data()
-                for sh_base in nested_values(self.sharded_state_dict)
-            }
-
         if validate_access_integrity or StrictHandling.requires_global_app_metadata(strict):
             local_metadata, global_metadata = determine_global_metadata(sharded_part)
 
-        sharded_state_dict, missing_keys, unexpected_keys = validate_integrity_and_strict_load(
+        sharded_part, missing_keys, unexpected_keys = validate_integrity_and_strict_load(
             sharded_part,
             strict,
             validate_access_integrity,
