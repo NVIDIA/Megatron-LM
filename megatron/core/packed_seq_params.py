@@ -44,6 +44,11 @@ class PackedSeqParams:
     cp_partition_mode: Literal["zigzag", "contiguous"] | None = None
     # Producer-owned acyclic route/metadata context; filtered before calling TE.
     cp_layout_views: "CPLayoutViews | None" = None
+    # Shared prefixes (megatron.core.shared_prefix)
+    seq_prefix: Tensor | None = None
+    seq_prefix_len: Tensor | None = None
+    seq_prefix_halo: int | None = None
+    seq_prefix_cache: object = None
 
     def __post_init__(self):
         """Pre-compute seq_idx for Mamba mixer CUDA graph compatibility.
@@ -58,6 +63,8 @@ class PackedSeqParams:
         cu_seqlens_q_padded[-1] == max_seqlen then this additional sequence index will not be
         included.
         """
+        # dataclasses.replace reruns this: a copy with other fields derives its own plan.
+        self.seq_prefix_cache = None
         # Ordinary copies start with a fresh plan. Local graph capture explicitly
         # binds the recorded fixed layout to its own offset buffer.
         self._gdp_packed_plan: "GDPPackedTrainingPlan | None" = None
@@ -89,6 +96,21 @@ class PackedSeqParams:
                 .to(torch.int32)
                 .unsqueeze(0)  # Add a batch dimension
             )
+
+    def __getstate__(self) -> dict:
+        """The state that copy.copy, copy.deepcopy and pickle take, without the cached
+        shared-prefix plan. The cache names the layout tensors of this pack by id, so a copy
+        derives its own plan."""
+        return {**self.__dict__, "seq_prefix_cache": None}
+
+
+def require_flat(packed_seq_params: PackedSeqParams | None, consumer: str) -> None:
+    """Refuse a shared-prefix batch."""
+    if packed_seq_params is not None and packed_seq_params.seq_prefix is not None:
+        raise NotImplementedError(
+            f"{consumer} does not yet (but will soon!) implement the shared-prefix contract "
+            "(PackedSeqParams.seq_prefix); pack without shared prefixes for this model"
+        )
 
 
 def resolve_cp_group(

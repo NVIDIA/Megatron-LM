@@ -310,6 +310,9 @@ class _BeamSSMaxCoreAttentionMixin:
         config = kwargs.get("config", args[0] if args else None)
         layer_number = kwargs.get("layer_number", args[1] if len(args) > 1 else 1)
         self._beam_ssmax = _is_ssmax_layer(config, layer_number)
+        if self._beam_ssmax:
+            # SSMax takes positions from the boundaries of the call it wraps.
+            self.supports_shared_prefix = False
         pg_collection = kwargs.get("pg_collection")
         if pg_collection is not None and hasattr(pg_collection, "cp"):
             self._beam_cp_group = pg_collection.cp

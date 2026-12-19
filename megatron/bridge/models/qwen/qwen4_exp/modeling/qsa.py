@@ -56,7 +56,7 @@ from megatron.bridge.models.qwen.qwen3.modeling.rope import apply_rotary_pos_emb
 from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa_selection import select_document_blocks
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.models.common.embeddings.rope_utils import _rotate_half, apply_rotary_pos_emb
-from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.packed_seq_params import PackedSeqParams, require_flat
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.transformer.attention import SelfAttention, SelfAttentionSubmodules
@@ -499,6 +499,9 @@ class QSACoreAttention(torch.nn.Module):
     :class:`QwenSparseSelfAttention` through :meth:`set_selection` right before the call.
     """
 
+    # The flag of the core-attention interface: no gathered call of a shared-prefix batch.
+    supports_shared_prefix: bool = False
+
     def estimate_flops(
         self,
         *,
@@ -815,6 +818,8 @@ class QwenSparseSelfAttention(Qwen3VLSelfAttention):
         inference_params: BaseInferenceContext | None = None,
     ) -> tuple[Tensor, Tensor | None]:
         """Register a shape-proven dense or indexed selection, then run regular attention."""
+        # The indexer and the sparse kernels read only the stored boundaries.
+        require_flat(packed_seq_params, "QwenSparseSelfAttention")
         if inference_context is not None or inference_params is not None:
             raise NotImplementedError(
                 "QwenSparseSelfAttention does not support inference contexts yet."

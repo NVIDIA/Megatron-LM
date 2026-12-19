@@ -12,7 +12,7 @@ import torch
 from torch import Tensor
 
 from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
-from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.packed_seq_params import PackedSeqParams, require_flat
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.mlp import MLP
@@ -523,6 +523,9 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
         counterpart of ``_reconstruct_packed_graph_inputs``.
         """
         packed = kwargs.get("packed_seq_params")
+        # The attention graph split of a layer with hyper connections comes here without the
+        # check of _te_cuda_graph_prepare_replay, and the graph gets only the flat offsets.
+        require_flat(packed, "Transformer Engine CUDA graphs (TransformerLayer)")
         if packed is None or self.config.sequence_packing_scheduler is None:
             return kwargs
         kwargs = dict(kwargs)
@@ -604,6 +607,11 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
             kwargs = dict(**positional_inputs, **kwargs)
         kwargs.setdefault("attention_mask", None)
         kwargs = {k: v for k, v in kwargs.items() if v is not None or k == "attention_mask"}
+        # The graph rebuilds flat cu_seqlens metadata and would drop the shared-prefix fields.
+        # Checked before the eager attention below replaces kwargs.
+        require_flat(
+            kwargs.get("packed_seq_params"), "Transformer Engine CUDA graphs (TransformerLayer)"
+        )
 
         context = None
         if (
