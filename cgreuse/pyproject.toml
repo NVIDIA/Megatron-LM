@@ -1,0 +1,18 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+[build-system]
+# setup.py builds the runtime extension against the PyTorch it runs with: build without isolation
+# (pip wheel --no-build-isolation), in the environment the jobs use.
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cgreuse"
+version = "0.1.0"
+description = "Persisted CUDA graphs for training: a graph captured once is rebuilt by later jobs"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["torch", "numpy"]
+
+[project.optional-dependencies]
+zstd = ["zstandard"]  # the graph file compressed with zstandard (else zlib)
