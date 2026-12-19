@@ -234,10 +234,11 @@ async def _run_text_gen_server(
         apply_optional_sampling_default(app.config, 'default_top_k', default_top_k)
         app.config['eval_mode'] = eval_mode
 
-        # Applying the chat template is synchronous and O(prompt); on the event loop it
-        # stalls every other request this replica owns, including delivery of responses
-        # that already finished. One worker is enough - the point is the yield, not
-        # throughput. The copy is required: HF tokenizers are not thread-safe.
+        # Applying the chat template and tokenizing a completions prompt are synchronous and
+        # O(prompt); on the event loop they stall every other request this replica owns,
+        # including delivery of responses that already finished. One worker is enough - the
+        # point is the yield, not throughput. The copy is required: HF tokenizers are not
+        # thread-safe.
         app.config['tokenize_executor'] = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="tokenize"
         )

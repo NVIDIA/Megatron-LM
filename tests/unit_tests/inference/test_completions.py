@@ -7,6 +7,11 @@ test_endpoints_common.py, which also pins the behavior the two endpoints share; 
 behavior is pinned in test_chat_completions.py.
 """
 
+import asyncio
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 
 pytest.importorskip("quart")
@@ -312,6 +317,101 @@ async def test_completions_prompt_variants_are_tokenized_and_echoed(
     assert client.prompt_tokens == expected_prompt_tokens
     payload = await response.get_json()
     assert [choice["text"] for choice in payload["choices"]] == expected_texts
+
+
+# --- prompt tokenization off the event loop -----------------------------------
+
+# How long the gated tokenizer holds the prompt before giving up on the test releasing it.
+_TOKENIZE_GATE_S = 5.0
+
+
+class _GatedTokenizer(Tokenizer):
+    """Holds the first (prompt) call until the test releases it, as a long prompt holds the real
+    tokenizer. ``released_in_time`` says whether the release came while the call still waited."""
+
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.released_in_time = None
+
+    def _hold(self):
+        if not self.entered.is_set():
+            self.entered.set()
+            self.released_in_time = self.release.wait(timeout=_TOKENIZE_GATE_S)
+
+    def tokenize(self, prompt):
+        self._hold()
+        return super().tokenize(prompt)
+
+    def detokenize(self, token_ids, **kwargs):
+        self._hold()
+        return super().detokenize(token_ids, **kwargs)
+
+
+class _ThreadRecordingTokenizer(Tokenizer):
+    """Tokenizes every prompt to ``prompt_tokens``, recording the thread each call ran on."""
+
+    def __init__(self, prompt_tokens) -> None:
+        self.prompt_tokens = list(prompt_tokens)
+        self.threads = []
+
+    def tokenize(self, prompt):
+        del prompt
+        self.threads.append(threading.current_thread().name)
+        return list(self.prompt_tokens)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt", ["hello", [5, 6]], ids=["text", "token-ids"])
+async def test_prompt_tokenization_does_not_block_the_event_loop(prompt):
+    """While a prompt is tokenized (or token ids detokenized), the replica's loop keeps running.
+
+    Tokenizing is O(prompt) and request bodies may be up to 1 GiB, so on the loop one long prompt
+    stalled every stream, reply and request the replica owns. Here the loop is free only if this
+    test can release the tokenizer while it is still holding the prompt.
+    """
+    tokenizer = _GatedTokenizer()
+    client = ReplyingClient()
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="tokenize") as executor:
+        # The server's configuration. The gate is on both tokenizers so it holds the prompt
+        # wherever the endpoint tokenizes it.
+        app = build_app(
+            COMPLETIONS_PATH,
+            client,
+            tokenizer=tokenizer,
+            tokenizer_copy=tokenizer,
+            tokenize_executor=executor,
+        )
+        request = asyncio.create_task(
+            app.test_client().post(COMPLETIONS_PATH, json={"prompt": prompt})
+        )
+        deadline = time.monotonic() + _TOKENIZE_GATE_S
+        while not tokenizer.entered.is_set():
+            assert time.monotonic() < deadline, "the prompt never reached the tokenizer"
+            await asyncio.sleep(0.01)
+        tokenizer.release.set()
+        response = await request
+
+    assert response.status_code == 200, await response.get_data(as_text=True)
+    assert tokenizer.released_in_time, "the event loop was blocked while the prompt was tokenized"
+    assert len(client.prompt_tokens) == 1
+
+
+@pytest.mark.asyncio
+async def test_prompt_is_tokenized_by_the_private_copy_on_the_tokenize_executor():
+    """The shared tokenizer is not thread-safe, so the executor tokenizes with its own copy."""
+    tokenizer_copy = _ThreadRecordingTokenizer([20, 21])
+    client = ReplyingClient()
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="tokenize") as executor:
+        app = build_app(
+            COMPLETIONS_PATH, client, tokenizer_copy=tokenizer_copy, tokenize_executor=executor
+        )
+        response = await app.test_client().post(COMPLETIONS_PATH, json={"prompt": ["a", "b"]})
+
+    assert response.status_code == 200, await response.get_data(as_text=True)
+    assert client.prompt_tokens == [[20, 21], [20, 21]]
+    assert len(tokenizer_copy.threads) == 2
+    assert all(name.startswith("tokenize") for name in tokenizer_copy.threads)
 
 
 # --- response formatting --------------------------------------------------------
