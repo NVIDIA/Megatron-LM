@@ -44,7 +44,7 @@ settings used. It needs Transformers with the Qwen4-MoE or the Qwen4-Exp model c
 with the latter the saved config is renamed to ``qwen4_moe``, as the release names it.
 The release's MTP head has no counterpart in those classes and is absent from the proxy.
 
-:func:`proxy_text_pretrain_config` is the H100 text recipe at the proxy's scale, for
+:func:`proxy_text_pretrain_config` is the shared text recipe layout at the proxy's scale, for
 native training on a generated proxy.
 """
 
@@ -223,10 +223,10 @@ def generate(hf_path: Path, output: Path, seed: int) -> dict[str, Any]:
 
 
 def proxy_text_pretrain_config():
-    """Return the H100 text recipe at proxy scale, for MLM's native training entrypoint.
+    """Return the shared text recipe layout at proxy scale, for MLM's native entrypoint.
 
     Resume and parallelism checks train for a few steps and keep several checkpoints, which
-    the 35B recipe does not allow on one node. Everything but scale is that recipe: frozen
+    the 35B layout does not allow on one node. Everything but scale is that layout: frozen
     n-gram tables sharded over expert-parallel ranks, mock token IDs, AdamW and its
     schedule. The proxy has 16 experts, so EP is 4 on 8 GPUs, and sequences are 256 tokens:
     past the proxy's 64-token indexer budget, so the sparse attention selects blocks.
@@ -239,9 +239,7 @@ def proxy_text_pretrain_config():
     Returns:
         Text-only training configuration for the proxy.
     """
-    from megatron.bridge.models.qwen.qwen4_moe.recipes.h100.qwen4_35b_a3b import (
-        _frozen_ngram_pretrain_config,
-    )
+    from megatron.bridge.models.qwen.qwen4_moe.recipes.common import _frozen_ngram_pretrain_config
 
     proxy = os.environ.get(PROXY_ENV)
     if not proxy or not (Path(proxy) / "proxy.json").is_file():

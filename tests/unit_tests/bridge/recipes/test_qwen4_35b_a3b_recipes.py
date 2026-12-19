@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""The Qwen4-35B-A3B release config builds the text recipe and the image+text model, offline."""
+"""The Qwen4-35B-A3B release config builds the shared recipe layout and the image+text model."""
 
 from copy import deepcopy
 from pathlib import Path
@@ -16,7 +16,10 @@ from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_config import (
     Qwen4ExpVLModelConfig,
 )
 from megatron.bridge.models.qwen.qwen4_moe import Qwen4MoeBridge
-from megatron.bridge.models.qwen.qwen4_moe.recipes.h100 import qwen4_35b_a3b
+from megatron.bridge.models.qwen.qwen4_moe.recipes.common import (
+    REVISION,
+    _frozen_ngram_pretrain_config,
+)
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.training.config import PretrainConfigContainer, container
 
@@ -25,13 +28,8 @@ if "qwen4_moe" not in CONFIG_MAPPING:
     pytest.skip("Transformers does not provide the Qwen4 configs.", allow_module_level=True)
 
 HF_ID = "Qwen/Qwen4-35B-A3B"
-REVISION = "c93e56b88723044caa5fb44d752795e41f7a0cc8"
 # config.json of HF_ID at REVISION.
 RELEASE_CONFIG = Path(__file__).parent / "fixtures" / "qwen4_35b_a3b_c93e56b8_config.json"
-TEXT_RECIPE = "qwen4_35b_a3b_text_frozen_ngram_pretrain_32gpu_h100_bf16_config"
-IMAGE_TEXT_RECIPE = (
-    "qwen4_35b_a3b_synthetic_image_text_frozen_ngram_pretrain_32gpu_h100_bf16_config"
-)
 WORLD_SIZE = 32
 
 
@@ -55,23 +53,23 @@ def hf_config_reads(monkeypatch, tmp_path_factory):
 
 @pytest.fixture
 def launch_size(monkeypatch):
-    """Finalize against the 32 GPUs the recipe is written for, not this test's ranks."""
+    """Finalize against the 32 GPUs the layout is written for, not this test's ranks."""
     monkeypatch.setattr(container, "safe_get_world_size", lambda: WORLD_SIZE)
 
 
 @pytest.mark.parametrize(
-    ("recipe", "model_config", "text_only"),
-    [(TEXT_RECIPE, Qwen4ExpModelConfig, True), (IMAGE_TEXT_RECIPE, Qwen4ExpVLModelConfig, False)],
+    ("model_config", "text_only"),
+    [(Qwen4ExpModelConfig, True), (Qwen4ExpVLModelConfig, False)],
 )
-def test_recipe_validates_serializes_and_finalizes(
-    recipe, model_config, text_only, hf_config_reads, launch_size, tmp_path, monkeypatch
+def test_recipe_layout_validates_serializes_and_finalizes(
+    model_config, text_only, hf_config_reads, launch_size, tmp_path, monkeypatch
 ):
     monkeypatch.chdir(tmp_path)
-    cfg = getattr(qwen4_35b_a3b, recipe)()
+    cfg = _frozen_ngram_pretrain_config(HF_ID, text_only=text_only)
     # The config is read once, at the pinned revision; the release needs no remote code.
     assert hf_config_reads == [(HF_ID, REVISION, False)]
     assert get_hf_source_from_model_config(cfg.model) == (HF_ID, REVISION)
-    # The text recipe trains the text-only conversion config of the image+text release.
+    # The text layout trains the text-only conversion config of the image+text release.
     assert type(cfg.model) is model_config
     assert bool(cfg.model.hf_model_text_only) is text_only
     before = deepcopy(cfg.to_dict())
