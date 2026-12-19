@@ -56,6 +56,7 @@ from megatron.bridge.models.glm.glm53flash.modeling.model import (
     GLM53FlashModel,
     glm5next_hybrid_stack_spec,
 )
+from megatron.core import parallel_state
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.transformer.enums import AttnBackend
 
@@ -401,6 +402,19 @@ class GLM53FlashBridge(MegatronModelBridge):
     DEQUANTIZED_SOURCE_KEY_SUFFIXES = ("_scale_inv",)
     # vLLM's GLM-5.3-Flash MLA loads K/V-cache scales only under k_proj / v_proj names.
     KV_SCALES_ON_KV_PROJECTIONS = True
+
+    def _split_qkv_linear_out_weight(self, megatron_model, linear_out_weight):
+        """Gathered KDA LoRA B contains [Q_rank, K_rank, V_rank] on each TP rank."""
+        model = megatron_model[0] if isinstance(megatron_model, list) else megatron_model
+        config = model.config
+        if not config.kda_two_stage_gates:
+            return super()._split_qkv_linear_out_weight(megatron_model, linear_out_weight)
+        q_dim = config.linear_num_key_heads * config.linear_key_head_dim
+        v_dim = config.linear_num_value_heads * config.linear_value_head_dim
+        tp_size = parallel_state.get_tensor_model_parallel_world_size()
+        shards = linear_out_weight.reshape(tp_size, -1, *linear_out_weight.shape[1:])
+        q, k, v = shards.split((q_dim // tp_size, q_dim // tp_size, v_dim // tp_size), dim=1)
+        return {"q_proj": q.flatten(0, 1), "k_proj": k.flatten(0, 1), "v_proj": v.flatten(0, 1)}
 
     def hf_config_to_model_config_kwargs(self, hf_config) -> dict[str, Any]:
         """Convert the Hugging Face GLM-5.3-Flash config to builder config kwargs.

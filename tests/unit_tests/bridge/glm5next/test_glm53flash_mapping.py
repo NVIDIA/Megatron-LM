@@ -493,3 +493,26 @@ def test_fp8_source_import_dequantizes_and_export_drops_inverse_scales():
     # Saved artifacts drop quantization_config, so export writes plain weights and
     # strict saving must not expect the source inverse scales.
     assert GLM53FlashBridge.DEQUANTIZED_SOURCE_KEY_SUFFIXES == ("_scale_inv",)
+
+
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+def test_glm53flash_kda_lora_preserves_qkv_rows(tp_size, monkeypatch):
+    bridge = GLM53FlashBridge()
+    model = SimpleNamespace(
+        config=SimpleNamespace(
+            kda_two_stage_gates=True,
+            linear_num_key_heads=4,
+            linear_key_head_dim=2,
+            linear_num_value_heads=4,
+            linear_value_head_dim=3,
+        )
+    )
+    sections = torch.arange(28 * 3).reshape(28, 3).split([8, 8, 12])
+    shards = [torch.cat(parts) for parts in zip(*(s.chunk(tp_size) for s in sections))]
+    monkeypatch.setattr(
+        glm53flash_bridge.parallel_state, "get_tensor_model_parallel_world_size", lambda: tp_size
+    )
+    names = [f"model.layers.0.self_attn.{p}_proj.weight" for p in "qkv"]
+    slices = bridge._get_fused_adapter_linear_out_slices([model], names, torch.cat(shards))
+    for name, expected in zip(names, sections):
+        torch.testing.assert_close(slices[name], expected)
