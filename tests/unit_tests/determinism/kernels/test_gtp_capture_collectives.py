@@ -38,6 +38,19 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
     monkeypatch.setattr(gtp, "_FULL_ITERATION", full_iteration)
     params = list(model.parameters())
     leader = params[0]
+    # Nonuniform values expose element reordering in the placement transport.
+    shard_pattern = (
+        torch.arange(leader.numel(), device="cuda")
+        .reshape(leader.shape)
+        .remainder(7)
+        .to(leader.dtype)
+    )
+    grad_pattern = (
+        torch.arange(shape[0] * shape[1], device="cuda")
+        .reshape(shape)
+        .remainder(11)
+        .to(leader.dtype)
+    )
     assert all((param.pad_length > 0) == padded for param in params)
     for param in params:
         param.main_grad = torch.zeros_like(param)
@@ -90,7 +103,7 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
         for use in range(3):
             with torch.no_grad():
                 for index, param in enumerate(params):
-                    param.fill_(group.rank() + 8 * index + use).add_(offset)
+                    param.copy_(shard_pattern).add_(group.rank() + 8 * index + use).add_(offset)
             gathered, handle = leader._all_gather_weight(async_op=True, fwd=True)
             handle.wait()
             torch.cuda.current_stream().wait_event(leader.ag_event)
@@ -98,7 +111,7 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
             results.extend(tensor.clone() for tensor in tensors)
             packed = torch.empty((len(params), *shape), device="cuda", dtype=torch.bfloat16)
             for index in range(len(params)):
-                packed[index].fill_(group.rank() + 8 * index + use).add_(offset)
+                packed[index].copy_(grad_pattern).add_(group.rank() + 8 * index + use).add_(offset)
             leader.wgrad_reduce_scatter(list(packed.unbind()), async_op=True)
             assert leader._wgrad_rs_handle is not None and leader._wgrad_rs_handle.handle is None
             del packed
@@ -127,18 +140,18 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
             for index in range(len(params)):
                 actual = step_results[use * len(params) + index]
                 expected = torch.cat(
-                    [
-                        torch.full_like(params[index], rank + 8 * index + use + value)
-                        for rank in range(group.size())
-                    ]
+                    [shard_pattern + rank + 8 * index + use + value for rank in range(group.size())]
                 )
                 assert torch.equal(actual, expected)
         for index, actual in enumerate(step_results[3 * len(params) :]):
             expected = 3 * ((group.size() - 1) / 2 + 8 * index + value) + 3
-            expected_grad = torch.full_like(actual, expected)
+            expected_grad = torch.zeros_like(actual)
             # Padding contributes zero, including the tail of the last rank's shard.
             valid_rows = max(0, min(actual.shape[0], shape[0] - group.rank() * actual.shape[0]))
-            expected_grad[valid_rows:].zero_()
+            row_start = group.rank() * actual.shape[0]
+            expected_grad[:valid_rows] = (
+                3 * grad_pattern[row_start : row_start + valid_rows] + expected
+            )
             assert torch.equal(actual, expected_grad)
 
     stream = torch.cuda.Stream()
