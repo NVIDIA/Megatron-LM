@@ -1063,6 +1063,158 @@ def test_legacy_query_api_remains_in_place(input_format):
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
+# -------------------------------------------------------------------------------------------------
+# Row offsets past the int32 range.
+#
+# Every kernel here moves to its row with pid_m times the row stride. In int32 that product wraps
+# once it passes 2**31 - 1, and the row is then read or written 2**32 elements early. The absorbed
+# MLA's query (128 heads x (512 + 64) dims) gets there from row 29,128 on, and the key/value split's
+# kv (128 heads x (128 + 128) dims) from row 65,536 on. Each test puts the tensor whose offset
+# would wrap behind 2**31 sentinel elements, which hold every wrapped access, so a wrap changes the
+# pad instead of faulting. Each needs 9 to 14 GiB of device memory, hence the large marker.
+# -------------------------------------------------------------------------------------------------
+
+_INT32_MAX = 2**31 - 1
+_PAD = 2**31
+_SENTINEL = 3.0
+
+
+def _rows_past_int32(row_stride):
+    """A row count 16 past the first row whose offset passes int32, and the rows to check."""
+    first_wrapped = _INT32_MAX // row_stride + 1
+    num_rows = first_wrapped + 16
+    # Every wrapped offset then lands at most 2**31 elements before the tensor, inside the pad.
+    assert num_rows * row_stride <= 2 * _PAD
+    rows = torch.cat([torch.arange(16), torch.arange(first_wrapped - 4, num_rows)]).cuda()
+    return num_rows, rows
+
+
+def _behind_pad(shape, dtype=torch.bfloat16):
+    """A tensor of ``shape`` placed after ``_PAD`` sentinel elements, and that pad."""
+    buffer = torch.empty(_PAD + torch.Size(shape).numel(), dtype=dtype, device="cuda")
+    buffer[:_PAD].fill_(_SENTINEL)
+    return buffer[_PAD:].view(shape), buffer[:_PAD]
+
+
+def _assert_pad_unchanged(pad, name):
+    low, high = torch.aminmax(pad)
+    assert (
+        low.item() == high.item() == _SENTINEL
+    ), f"{int((pad != _SENTINEL).sum())} elements before {name} changed: a row offset wrapped"
+
+
+@pytest.mark.large
+@pytest.mark.skipif(not HAVE_TRITON, reason="Triton not available")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("direction", ["forward", "backward"])
+def test_inplace_rope_rows_past_int32_offsets(direction):
+    """The absorbed MLA's query: the rows whose offsets pass int32 are rotated in place too."""
+    heads, nope_dim, emb_dim, block_h = 128, 512, 64, 16
+    num_rows, rows = _rows_past_int32(heads * (nope_dim + emb_dim))
+    cos, sin, cu_seqlens = _thd_rope_tables([0, num_rows], emb_dim, torch.bfloat16)
+    query, pad = _behind_pad((num_rows, heads, nope_dim + emb_dim))
+    query.normal_(generator=torch.Generator(device="cuda").manual_seed(617))
+    expected = _q_inplace_torch_reference(query[rows], cos, sin, rows, nope_dim, direction)
+
+    kernel = (
+        _mla_rope_fwd_inplace_kernel if direction == "forward" else _mla_rope_bwd_inplace_kernel
+    )
+    kernel[(num_rows, triton.cdiv(heads, block_h))](
+        query,
+        cos,
+        sin,
+        nope_dim,
+        emb_dim,
+        heads,
+        None,
+        1,
+        cu_seqlens,
+        None,
+        query.stride(0),
+        query.stride(1),
+        cos.stride(0),
+        sin.stride(0),
+        0,
+        1,
+        INVERSE=False,
+        REMOVE_INTERLEAVING=False,
+        BLOCK_H=block_h,
+    )
+
+    torch.testing.assert_close(query[rows].float(), expected.float(), **dtype_tols(query.dtype))
+    _assert_pad_unchanged(pad, "the query")
+
+
+@pytest.mark.large
+@pytest.mark.skipif(not HAVE_TRITON, reason="Triton not available")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("direction", ["forward", "backward"])
+def test_kv_split_rope_rows_past_int32_offsets(direction):
+    """The key/value split: the rows whose kv offsets pass int32 are copied too.
+
+    The forward reads kv and the backward writes its gradient, so each puts that tensor behind
+    the pad. The backward is launched directly, as its autograd function allocates the gradient.
+    """
+    heads, k_dim, v_dim, emb_dim = 128, 128, 128, 64
+    num_rows, rows = _rows_past_int32(heads * (k_dim + v_dim))
+    cos, sin, cu_seqlens = _thd_rope_tables([0, num_rows], emb_dim, torch.bfloat16)
+    generator = torch.Generator(device="cuda").manual_seed(617)
+
+    def randn(*shape):
+        return torch.randn(shape, dtype=torch.bfloat16, device="cuda", generator=generator)
+
+    if direction == "forward":
+        kv, pad = _behind_pad((num_rows, heads, k_dim + v_dim))
+        kv.normal_(generator=generator)
+        with _pinned_block_h(16), torch.no_grad():
+            key, value = fused_mla_rope_kv_split(
+                kv, randn(num_rows, 1, emb_dim), cos, sin, emb_dim, k_dim, v_dim, cu_seqlens
+            )
+        copies = [(key[rows, :, :k_dim], kv[rows, :, :k_dim]), (value[rows], kv[rows, :, k_dim:])]
+    else:
+        d_key, d_value = randn(num_rows, heads, k_dim + emb_dim), randn(num_rows, heads, v_dim)
+        d_kv, pad = _behind_pad((num_rows, heads, k_dim + v_dim))
+        d_kv.zero_()
+        d_emb = d_key.new_empty(num_rows, 1, emb_dim)
+        with _pinned_block_h(16):
+            fused_mla_rope_module._mla_rope_bwd_kv_split_kernel[
+                lambda META: (num_rows, triton.cdiv(heads, META["BLOCK_H"]))
+            ](
+                d_key,
+                d_value,
+                d_kv,
+                d_emb,
+                cos,
+                sin,
+                emb_dim,
+                k_dim,
+                v_dim,
+                heads,
+                None,
+                1,
+                cu_seqlens,
+                d_key.stride(0),
+                d_key.stride(1),
+                d_value.stride(0),
+                d_value.stride(1),
+                d_kv.stride(0),
+                d_kv.stride(1),
+                d_emb.stride(0),
+                0,
+                1,
+                REMOVE_INTERLEAVING=False,
+                STORE_D_KV=True,
+            )
+        copies = [
+            (d_kv[rows, :, :k_dim], d_key[rows, :, :k_dim]),
+            (d_kv[rows, :, k_dim:], d_value[rows]),
+        ]
+
+    for actual, expected in copies:
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    _assert_pad_unchanged(pad, "kv" if direction == "forward" else "the kv gradient")
+
+
 class TestApplyRotaryPosEmbMlaFusionConflict:
     """Test apply_rotary_pos_emb: mla_rotary_interleaved vs apply_rope_fusion conflict."""
 
