@@ -336,8 +336,9 @@ jobs:
           fi
           # Read rules from the base so a PR cannot narrow its own test scope.
           gh api -H 'Accept: application/vnd.github.raw+json' \
-            "repos/$GITHUB_REPOSITORY/contents/.github/workflows/config/unit-test-scopes.json?ref=$BASE_SHA" \
-            > "$RUNNER_TEMP/scopes.json"
+            "repos/$GITHUB_REPOSITORY/contents/.github/workflows/config/unit-test-scopes.yml?ref=$BASE_SHA" \
+            > "$RUNNER_TEMP/scopes.yml"
+          yq -o json .mappings "$RUNNER_TEMP/scopes.yml" > "$RUNNER_TEMP/scopes.json"
           python - "$files" "$RUNNER_TEMP/scopes.json" <<'PY'
           import json
           import os

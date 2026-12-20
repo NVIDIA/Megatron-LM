@@ -1365,7 +1365,7 @@ def test_unit_test_scope_requires_the_whole_diff(tmp_path, pr_files_environment,
     assert result.returncode == 0 and outputs["ready"] == "true", result.stderr
 
     step = _step("cicd-main.yml", "configure", "test-scope")
-    rules = ROOT / ".github/workflows/config/unit-test-scopes.json"
+    rules = ROOT / ".github/workflows/config/unit-test-scopes.yml"
     script = 'gh() { cat "$RULES"; }\n' + step["run"]
     env = {
         **pr_files_environment,

@@ -1,0 +1,11 @@
+# Unit-test directories that can stand in for the whole suite. When every changed
+# path of a PR or merge group lives under one mapping's `source_dirs` (directory
+# prefix match), CI runs only that mapping's `unit_test_dir`. Any other change
+# keeps the usual scope.
+#
+# CI reads this file from the base commit, so an edit applies once it has landed.
+mappings:
+  - source_dirs:
+      - megatron/bridge
+      - examples/bridge
+    unit_test_dir: tests/unit_tests/bridge
