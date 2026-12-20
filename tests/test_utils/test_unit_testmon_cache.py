@@ -163,7 +163,7 @@ def test_runtime_tracks_normalized_exact_versions_and_duplicate_distributions(mo
         ["torch", "2.11.0"],
         ["transformer-engine-cu12", "2.5.0"],
     ]
-    assert identity["testmon"] == "2.4.2"
+    assert identity["testmon"] == cache._testmon_version()
     assert identity["python"]
 
 
@@ -487,6 +487,7 @@ def test_action_resolver_uses_prefix_restores_and_never_bootstraps(
     helper = tmp_path / "tests/unit_tests/testmon_cache.py"
     helper.parent.mkdir(parents=True)
     shutil.copy2(HELPER, helper)
+    shutil.copy2(ROOT / "pyproject.toml", tmp_path)
     if restore == "miss":
         shutil.rmtree(directory)
     elif restore == "invalid":

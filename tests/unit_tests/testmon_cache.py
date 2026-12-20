@@ -11,13 +11,13 @@ import platform
 import re
 import sqlite3
 import sys
+import tomllib
 from contextlib import closing
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, distributions, version
 from pathlib import Path
 
 SCHEMA = 1
-TESTMON_VERSION = "2.4.2"
 PHASES = ("prod", "experimental")
 PLATFORMS = {
     "dgx_h100": {"cloud": "aws-h100", "recipe": "tests/test_utils/recipes/h100/unit-tests.yaml"},
@@ -31,6 +31,16 @@ COMPATIBILITY_FILES: set[str] = {"tests/test_utils/python_scripts/download_unit_
 SHARD_COMPATIBILITY_FILES: set[str] = {"tests/unit_tests/shard_selection.py"}
 COMPATIBILITY_GLOBS: tuple[str, ...] = ()
 DATABASE_TABLES = {"metadata", "environment", "file", "fp", "test"}
+
+
+def _testmon_version() -> str:
+    # The host validates caches before pytest-testmon is installed.
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    groups = tomllib.loads(pyproject.read_text())["dependency-groups"]
+    for requirement in groups["testmon"]:
+        if requirement.startswith("pytest-testmon=="):
+            return requirement.removeprefix("pytest-testmon==")
+    raise ValueError("Expected an exact pytest-testmon pin in the testmon dependency group")
 
 
 def _normalized_name(name: str) -> str:
@@ -156,7 +166,7 @@ def cache_identity(
     inputs = {str(path.relative_to(root)): _digest(path) for path in sorted(paths)}
     contract = {
         "schema": SCHEMA,
-        "testmon": TESTMON_VERSION,
+        "testmon": _testmon_version(),
         "platform": recipe_platform,
         "bucket": bucket,
         "environment": "dev",
@@ -216,7 +226,7 @@ def record_phase(cache_dir: Path, phase: str) -> None:
         raise ValueError(f"unable to checkpoint Testmon database {database}: {error}") from error
     _validate_database(database)
     identity = runtime_identity()
-    if identity["testmon"] != TESTMON_VERSION:
+    if identity["testmon"] != _testmon_version():
         raise ValueError("unexpected pytest-testmon version")
     _write_json(
         database.parent / "metadata.json",
@@ -241,7 +251,7 @@ def validate_phase(cache_dir: Path, phase: str, *, check_runtime: bool = True) -
     ):
         raise ValueError(f"incomplete Testmon phase: {phase}")
     runtime = metadata.get("runtime")
-    if not isinstance(runtime, dict) or runtime.get("testmon") != TESTMON_VERSION:
+    if not isinstance(runtime, dict) or runtime.get("testmon") != _testmon_version():
         raise ValueError(f"invalid Testmon runtime metadata: {phase}")
     if check_runtime and runtime != runtime_identity():
         raise ValueError(f"Testmon runtime environment changed: {phase}")
