@@ -64,10 +64,17 @@ def _kv_spec(attention: torch.nn.Module) -> tuple[str, bool] | None:
             )
         fp8 = name == "Q" or spec == "FP8"
         block_sizes = None if fp8 else {-1: 16, "type": "dynamic", "scale_bits": (4, 3)}
+        actual_block_sizes = quantizer.block_sizes
+        if isinstance(actual_block_sizes, dict):
+            # fp8_upcast only simulates the engine reading the NVFP4 cache as FP8; the exported
+            # format and scales are unchanged.
+            actual_block_sizes = {
+                key: value for key, value in actual_block_sizes.items() if key != "fp8_upcast"
+            }
         if (
             quantizer.num_bits != ((4, 3) if fp8 else (2, 1))
             or quantizer.axis is not None
-            or quantizer.block_sizes != block_sizes
+            or actual_block_sizes != block_sizes
             or quantizer._dynamic
             or getattr(quantizer, "bias", None) is not None
             or getattr(quantizer, "bias_value", None) is not None
@@ -88,9 +95,10 @@ class _KVExportHook:
     values: torch.Tensor | None = None
     # Name the K/V scales after k_proj / v_proj instead of the attention.
     on_kv_projections: bool = False
-    # Checkpoints follow ModelOpt's exporters: FP8 K/V scales of at least one, and no Q scale
-    # unless Q is calibrated.
+    # Checkpoints follow ModelOpt's exporters: no Q scale unless Q is calibrated.
     checkpoint: bool = False
+    # Raise FP8 K/V scales to at least one, as ModelOpt's exporters do by default.
+    clamp_fp8_scales: bool = False
 
     def validate(self) -> None:
         """Reject a KV quantization changed since the plan was built."""
@@ -111,7 +119,7 @@ class _KVExportHook:
         from modelopt.torch.export.quantized_weight_export import capture_kv_cache_export_state
 
         state = capture_kv_cache_export_state(
-            self.attention, clamp_fp8_scales=self.checkpoint, cpu=False
+            self.attention, clamp_fp8_scales=self.clamp_fp8_scales, cpu=False
         )
         if state is None:
             raise ValueError("KV quantizers were disabled after export planning")

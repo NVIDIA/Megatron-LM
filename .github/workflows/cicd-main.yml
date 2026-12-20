@@ -282,7 +282,6 @@ jobs:
           IS_PR: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/pull-request/') }}
           IS_MAINTAINER: ${{ needs.is-not-external-contributor.outputs.is_maintainer }}
           EPHEMERAL_RUNNER: ${{ needs.ephemeral-runner-routing.outputs.runner_label_base }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
           REGISTRY_AWS: ${{ env.container-registry }}
           REGISTRY_GCP_H100: ${{ env.container-registry-gcp-h100 }}
         run: |
@@ -382,19 +381,11 @@ jobs:
             else
               H100_BUILD_RUNNER=$EPHEMERAL_RUNNER
               H100_GPU_RUNS_ON="\"$EPHEMERAL_RUNNER\""
-              if [[ "$EPHEMERAL_RUNNER" == ephe-v2-* ]]; then
-                H100_BUILD_RUNNER="${EPHEMERAL_RUNNER}-a${RUN_ATTEMPT}"
-                H100_GPU_RUNS_ON="\"${H100_BUILD_RUNNER}\""
-              fi
             fi
           elif [ "$IS_MAINTAINER" != "true" ] \
             || { [ "$IS_PR" == "true" ] && [ "$PREFLIGHT_IS_MEMBER" != "true" ]; }; then
             H100_BUILD_RUNNER=$EPHEMERAL_RUNNER
             H100_GPU_RUNS_ON="\"$EPHEMERAL_RUNNER\""
-            if [[ "$EPHEMERAL_RUNNER" == ephe-v2-* ]]; then
-              H100_BUILD_RUNNER="${EPHEMERAL_RUNNER}-a${RUN_ATTEMPT}"
-              H100_GPU_RUNS_ON="\"${H100_BUILD_RUNNER}\""
-            fi
           fi
 
           if [ "$MERGE_QUEUE_JOBS" == "true" ]; then
@@ -1297,7 +1288,10 @@ jobs:
       - configure
       - cicd-integration-gate
       - cicd-parse-integration-tests-h100
-    runs-on: ${{ fromJSON(needs.configure.outputs.h100_gpu_runs_on) }}
+    runs-on: >-
+      ${{ startsWith(fromJSON(needs.configure.outputs.h100_gpu_runs_on), 'ephe-v2-')
+          && format('{0}-a{1}', fromJSON(needs.configure.outputs.h100_gpu_runs_on), github.run_attempt)
+          || fromJSON(needs.configure.outputs.h100_gpu_runs_on) }}
     name: "${{ matrix.model }}/${{ matrix.test_case }} - latest"
     env:
       PIP_DISABLE_PIP_VERSION_CHECK: 1
