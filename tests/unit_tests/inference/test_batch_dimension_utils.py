@@ -104,7 +104,7 @@ class TestCUDAGraphTokenCountAlignment:
     HYBRID (the shipping default) deliberately spaces the two families differently, so
     that alignment does not hold. It does not need to: a prefill on any EP rank sends
     every rank eager (`adjust_batch_dims_for_expert_parallelism` returns None as soon as
-    the all-reduced non-decode flag is set), so a mixed graph is never selected while
+    the all-reduced prefill count is positive), so a mixed graph is never selected while
     another rank is decode-only. What EP does rely on is that every rank picks the same
     graph for a decode-only step, which
     `test_decode_only_ep_ranks_select_the_same_graph` covers for both distributions.
@@ -149,18 +149,11 @@ class TestCUDAGraphTokenCountAlignment:
     )
     @pytest.mark.parametrize("num_cuda_graphs", [1, 4, 16, 32, -1])
     def test_decode_only_ep_ranks_select_the_same_graph(self, num_cuda_graphs, sizing_distribution):
-        """On a decode-only step, EP ranks all-reduce-max their token count and then match
-        independently against their own (identical) graph list. Every rank must land on the
-        same graph, or the ranks replay mismatched captures.
-
-        The all-reduce is emulated here rather than run over a process group: the ranks
-        differ only in their local decode_req_count, which is what could pull them onto
-        different rungs."""
+        """Without token padding, a shared token limit alone fixes the decode graph."""
         graph_list = _generate_graphs(num_cuda_graphs, sizing_distribution=sizing_distribution)
         per_rank_decode_counts = [1, 3, 7, 16, 33, 64, MAX_REQUESTS]
 
-        # adjust_batch_dims_for_expert_parallelism elevates every rank's token count to
-        # the group max, leaving decode_req_count local.
+        # Keep the local request counts here to check the unpadded ladders in isolation.
         synced_token_count = max(per_rank_decode_counts)
         selected = {
             CUDAGraphBatchDimensionBuilder.match_graph_config(
@@ -176,6 +169,25 @@ class TestCUDAGraphTokenCountAlignment:
             f"{sorted(str(s) for s in selected)}"
         )
         assert None not in selected, "Decode-only step at the request limit found no graph"
+
+    def test_ep_sync_checks_decode_slots_after_token_padding(self, monkeypatch):
+        """A padded graph can fit the peer's tokens without fitting its decode requests."""
+        monkeypatch.setattr(
+            "megatron.core.inference.batch_dimensions_utils.get_pg_size", lambda _: 2
+        )
+
+        class Peer:
+            @staticmethod
+            def sync_all_reduce_max(*values):
+                # The other rank has 41 decode requests with three tokens each.
+                return tuple(max(x, y) for x, y in zip(values, (123, 0, 41)))
+
+        small = BD(128, 0, 40)
+        large = BD(256, 0, 80)
+        selected = CUDAGraphBatchDimensionBuilder.match_graph_config(
+            BD(120, 0, 40), [large, small], ep_zmq_communicator=Peer(), num_speculative_tokens=2
+        )
+        assert selected == large
 
 
 class TestGenerateCUDAGraphEdgeCases:
