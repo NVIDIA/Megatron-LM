@@ -619,7 +619,7 @@ jobs:
       # Set UNIT_TESTMON_USE_CACHE_BASE=false to keep testing the normal PR merge.
       # Eligibility excludes merge groups, full-suite requests, and LTS runs.
       - name: Checkout PR for Testmon baseline preparation
-        if: github.ref != 'refs/heads/pull-request/10906' && steps.unit-test-pr-files.outputs.ready == 'true' && fromJSON(steps.get-pr-info.outputs.pr-info || '{}').base.ref == 'main' && vars.UNIT_TESTMON_USE_CACHE_BASE != 'false'
+        if: steps.unit-test-pr-files.outputs.ready == 'true' && fromJSON(steps.get-pr-info.outputs.pr-info || '{}').base.ref == 'main' && vars.UNIT_TESTMON_USE_CACHE_BASE != 'false'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ steps.resolve-sha.outputs.sha }}
@@ -627,7 +627,7 @@ jobs:
 
       - name: Prepare PR on the Testmon baseline
         id: prepare-testmon-checkout
-        if: github.ref != 'refs/heads/pull-request/10906' && steps.unit-test-pr-files.outputs.ready == 'true' && fromJSON(steps.get-pr-info.outputs.pr-info || '{}').base.ref == 'main' && vars.UNIT_TESTMON_USE_CACHE_BASE != 'false'
+        if: steps.unit-test-pr-files.outputs.ready == 'true' && fromJSON(steps.get-pr-info.outputs.pr-info || '{}').base.ref == 'main' && vars.UNIT_TESTMON_USE_CACHE_BASE != 'false'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_HEAD: ${{ fromJSON(steps.get-pr-info.outputs.pr-info || '{}').head.sha }}
