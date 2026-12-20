@@ -108,8 +108,12 @@ class FsdpContext:
         self.autograd_completes_execution = runtime_policy.autograd_completes_execution
         self.use_symmetric_memory = runtime_policy.use_symmetric_memory
         self.execution_order = ExecutionOrder()
+        self.eval_execution_order = ExecutionOrder()
         self.prefetch_order = runtime_policy.prefetch_order
         self._recording_execution_order = runtime_policy.prefetch_order is PrefetchOrder.RECORDED
+        self._recording_eval_execution_order = (
+            runtime_policy.prefetch_order is PrefetchOrder.RECORDED
+        )
         self._post_autograd_hook_registered = False
         self._delayed_post_backward_callbacks: list[
             tuple[nn.Module, Callable[[nn.Module], None]]
@@ -156,6 +160,11 @@ class FsdpContext:
     def is_recording_execution_order(self) -> bool:
         """Whether module calls are being recorded for subsequent prefetching."""
         return self._recording_execution_order
+
+    @property
+    def is_recording_eval_execution_order(self) -> bool:
+        """Whether evaluation forward calls are being recorded for subsequent prefetching."""
+        return self._recording_eval_execution_order
 
     def register_module(self, module: nn.Module) -> None:
         """Register a module after its FSDP initialization completes in this context."""
@@ -315,6 +324,11 @@ class FsdpContext:
     def post_backward(self) -> None:
         """Complete the execution order after all backwards in this schedule."""
         self._finish_execution_order()
+
+    def post_eval_forward(self) -> None:
+        """Complete evaluation forward recording, or rewind replay for the next forward."""
+        self._recording_eval_execution_order = False
+        self.eval_execution_order.rewind()
 
     def post_microbatch(self) -> None:
         """Release deferred module weights after each microbatch backward."""

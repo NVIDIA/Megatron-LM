@@ -202,6 +202,70 @@ def test_repeated_evaluation_between_training_steps(distributed_setup, prefetch_
     assert all(parameter.grad is not None for parameter in model.parameters())
 
 
+def test_recorded_evaluation_prefetch(distributed_setup):
+    """Evaluation records and replays a separate forward-only order for prefetch."""
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            # Register in reverse call order to verify replay follows recorded execution.
+            self.second = nn.Linear(16, 16, bias=False)
+            self.first = nn.Linear(16, 16, bias=False)
+
+        def forward(self, x):
+            return self.second(self.first(x))
+
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    model = Model().to(device)
+    unsharded_weights = {layer: layer.weight for layer in model.children()}
+    with fully_shard_context(
+        FsdpContext(
+            device=device, runtime_policy=RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
+        )
+    ) as context:
+        for layer in model.children():
+            fully_shard(layer, mesh, _default_placements())
+        fully_shard(model, mesh, _default_placements())
+
+    inputs = torch.ones(2, 16, device=device)
+    model(inputs).sum().backward()
+    assert not context.is_recording_execution_order
+    assert context.is_recording_eval_execution_order
+
+    model.eval()
+    with torch.no_grad():
+        model(inputs)
+    assert not context.is_recording_eval_execution_order
+    assert list(context.eval_execution_order) == [
+        ExecutionEvent(model, ExecutionEvent.Kind.PRE_FORWARD),
+        ExecutionEvent(model.first, ExecutionEvent.Kind.PRE_FORWARD),
+        ExecutionEvent(model.second, ExecutionEvent.Kind.PRE_FORWARD),
+    ]
+
+    def check_prefetched(layer, _args):
+        storage_bytes = unsharded_weights[layer].untyped_storage().nbytes()
+        assert storage_bytes > 0
+
+    handles = [
+        layer.register_forward_pre_hook(check_prefetched, prepend=True)
+        for layer in (model.first, model.second)
+    ]
+    try:
+        # Repeat evaluation to verify replay prefetches and rewinds cleanly.
+        with torch.no_grad():
+            model(inputs)
+            model(inputs)
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    model.train()
+    model.zero_grad(set_to_none=True)
+    model(inputs).sum().backward()
+    assert all(parameter.grad is not None for parameter in model.parameters())
+
+
 def test_registration_order_rejects_reordered_execution(distributed_setup):
     """Execution must follow registration order when recording is disabled."""
 
