@@ -4463,7 +4463,7 @@ def _resume(engine, wire, media):
             ),
             "has kv_cache_epoch boundaries outside the sequence it resumes",
         ),
-        (False, _ROUTED, "has routing indices for 5 tokens of a sequence of 5"),
+        (False, _ROUTED, "has routing indices for 5 tokens of a sequence of 5 routed from token 0"),
         (False, ResumedGeneration([7, 8], 6, **_SCORED, **_STAMPED), "overflow"),
     ],
     ids=[
