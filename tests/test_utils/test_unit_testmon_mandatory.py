@@ -261,6 +261,40 @@ def test_merge_selection_replaces_node_ids_of_mandatory_files(tmp_path):
     assert selection.read_text().splitlines() == expected
 
 
+def test_merge_selection_preserves_collection_order(tmp_path):
+    selection = tmp_path / "selected-tests"
+    initial = [
+        "tests/unit_tests/test_zeta.py::TestZ::test_second",
+        "tests/unit_tests/foo/test_mid.py::test_b single_rank",
+        "tests/unit_tests/test_alpha.py::test_only single_rank",
+        "tests/unit_tests/foo/test_mid.py::test_a",
+        "tests/unit_tests/test_zeta.py::TestZ::test_first",
+    ]
+    selection.write_text("".join(f"{nodeid}\n" for nodeid in initial))
+
+    assert mandatory.merge_selection(selection, []) == initial
+    assert selection.read_text().splitlines() == initial
+
+    merged = mandatory.merge_selection(
+        selection,
+        [
+            "tests/unit_tests/foo/test_mid.py",
+            "tests/unit_tests/bar/test_unselected_b.py",
+            "tests/unit_tests/bar/test_unselected_a.py",
+        ],
+    )
+    expected = [
+        "tests/unit_tests/test_zeta.py::TestZ::test_second",
+        "tests/unit_tests/foo/test_mid.py",
+        "tests/unit_tests/test_alpha.py::test_only single_rank",
+        "tests/unit_tests/test_zeta.py::TestZ::test_first",
+        "tests/unit_tests/bar/test_unselected_b.py",
+        "tests/unit_tests/bar/test_unselected_a.py",
+    ]
+    assert merged == expected
+    assert selection.read_text().splitlines() == expected
+
+
 def _invoke(project, changed, bucket, platform="dgx_h100", *extra):
     work = project / "work"
     work.mkdir(exist_ok=True)
