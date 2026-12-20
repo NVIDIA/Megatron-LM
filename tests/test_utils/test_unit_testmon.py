@@ -746,7 +746,10 @@ def test_cpu_selection(cpu_baseline, change, mode, selected):
         # The experimental phase deselects this unittest method but must keep its placeholder.
         nodeid = "tests/unit_tests/example/test_other.py::TestOther::test_other"
         with closing(sqlite3.connect(directory / "experimental/.testmondata")) as db:
-            placeholders = db.execute("SELECT test_name FROM test_execution WHERE duration IS NULL")
+            placeholders = db.execute(
+                "SELECT f.path || t.name FROM test t JOIN file f ON f.id = t.file_id "
+                "WHERE t.duration IS NULL"
+            )
             assert (nodeid,) in placeholders.fetchall()
 
         manifest = directory / "manifest.json"

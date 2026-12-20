@@ -857,7 +857,7 @@ run_testmon_phase() {
     local phase="$2"
     shift 2
     if [[ "${UNIT_TESTMON_INSTALLED:-false}" != "true" ]]; then
-        uv pip install --python /opt/venv/bin/python --no-deps "pytest-testmon==2.2.0" || return
+        uv pip install --python /opt/venv/bin/python --no-deps "pytest-testmon==2.4.2" || return
         UNIT_TESTMON_INSTALLED=true
     fi
     local -a launch=(

@@ -15,16 +15,6 @@ from pathlib import Path
 PHASES = ("prod", "experimental")
 
 
-class _BaselineTestNames:
-    def pytest_itemcollected(self, item) -> None:
-        # Testmon 2.2.0 misses unittest.TestCase methods in pytest_pycollect_makeitem.
-        # It deduplicates these IDs before writing placeholders for deselected tests.
-        collector = item.config.pluginmanager.get_plugin("TestmonCollect")
-        raw_test_names = getattr(collector, "raw_test_names", None)
-        if isinstance(raw_test_names, list):
-            raw_test_names.append(item.nodeid)
-
-
 class _SelectionOutput:
     def __init__(self, output: Path):
         self.output = output
@@ -110,7 +100,7 @@ def _run(args: argparse.Namespace) -> int:
     if not pytest_args:
         raise RuntimeError("pytest arguments are required after --")
 
-    plugins: list[object] = []
+    selection_plugin = None
     if args.mode == "baseline":
         # pytest-cov combines its own files at exit; separate ranks so they never race.
         os.environ["COVERAGE_FILE"] = f".coverage.unit_tests.rank{rank}"
@@ -118,7 +108,6 @@ def _run(args: argparse.Namespace) -> int:
             # pytest-cov erases that file when a session starts; keep the earlier launches' lines.
             pytest_args.append("--cov-append")
         if rank == 0:
-            plugins.append(_BaselineTestNames())
             database = _database(args.cache_dir, args.phase)
             if args.append:
                 validate_phase(args.cache_dir, args.phase)
@@ -139,7 +128,7 @@ def _run(args: argparse.Namespace) -> int:
         database = _copy_database(args.cache_dir, args.phase, rank)
         selection_file = database.parent / "selected-tests"
         selection_file.unlink(missing_ok=True)
-        plugins.append(_SelectionOutput(selection_file))
+        selection_plugin = _SelectionOutput(selection_file)
         pytest_args.extend(
             (
                 "-o",
@@ -159,6 +148,7 @@ def _run(args: argparse.Namespace) -> int:
 
     import pytest
 
+    plugins = [selection_plugin] if selection_plugin else []
     result = int(pytest.main(pytest_args, plugins=plugins))
     if args.mode == "baseline" and rank == 0 and result in (0, 5):
         record_phase(args.cache_dir, args.phase)

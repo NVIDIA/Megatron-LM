@@ -17,7 +17,7 @@ from importlib.metadata import PackageNotFoundError, distributions, version
 from pathlib import Path
 
 SCHEMA = 1
-TESTMON_VERSION = "2.2.0"
+TESTMON_VERSION = "2.4.2"
 PHASES = ("prod", "experimental")
 PLATFORMS = {
     "dgx_h100": {"cloud": "aws-h100", "recipe": "tests/test_utils/recipes/h100/unit-tests.yaml"},
@@ -30,14 +30,7 @@ TRACKED_ENVIRONMENT_PACKAGE_PREFIXES = ("transformer-engine-",)
 COMPATIBILITY_FILES: set[str] = {"tests/test_utils/python_scripts/download_unit_tests_dataset.py"}
 SHARD_COMPATIBILITY_FILES: set[str] = {"tests/unit_tests/shard_selection.py"}
 COMPATIBILITY_GLOBS: tuple[str, ...] = ()
-DATABASE_TABLES = {
-    "metadata",
-    "environment",
-    "test_execution",
-    "file_fp",
-    "test_execution_file_fp",
-    "suite_execution_file_fsha",
-}
+DATABASE_TABLES = {"metadata", "environment", "file", "fp", "test"}
 
 
 def _normalized_name(name: str) -> str:
@@ -196,7 +189,7 @@ def _validate_database(database: Path) -> None:
         with closing(
             sqlite3.connect(database.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
         ) as connection:
-            if connection.execute("PRAGMA user_version").fetchone() != (14,):
+            if connection.execute("PRAGMA user_version").fetchone() != (17,):
                 raise ValueError(f"unsupported Testmon database schema: {database}")
             if connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
                 raise ValueError(f"corrupt Testmon database: {database}")
