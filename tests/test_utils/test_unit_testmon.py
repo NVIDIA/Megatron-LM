@@ -294,11 +294,11 @@ def test_new_test_file_is_discovered_from_old_baseline(project, cache):
 
 
 def test_changed_function_selects_and_runs_only_affected_cases_in_same_file(project, tmp_path):
-    parameter_ids = ["space value", 'quote " and $value']
+    parameter_ids = ["zebra", "space value", 'quote " and $value']
     (project / "tests/test_app.py").write_text(
         "import pytest\nfrom app import active, unused\n\n"
         "class TestApp:\n"
-        f"    @pytest.mark.parametrize('value', [1, 2], ids={parameter_ids!r})\n"
+        f"    @pytest.mark.parametrize('value', [1, 2, 3], ids={parameter_ids!r})\n"
         "    def test_active(self, value):\n"
         "        assert active(value) == value + 1\n\n"
         "    def test_unused(self):\n"
@@ -314,18 +314,20 @@ def test_changed_function_selects_and_runs_only_affected_cases_in_same_file(proj
 
     result = _invoke(project, cache, "select")
     assert result.returncode == 0, result.stdout + result.stderr
-    expected = sorted(
+    expected = [
         f"tests/test_app.py::TestApp::test_active[{parameter_id}]" for parameter_id in parameter_ids
-    )
+    ]
     phase = cache / ".testmon-work/prod"
     rank_zero = phase / "rank-0/selected-tests"
     assert rank_zero.read_text().splitlines() == expected
     assert _snapshot(cache / "prod") == before
 
-    # Merge overlapping, differently ordered rank results without dropping node IDs.
-    rank_zero.write_text("\n".join(reversed(expected)) + "\n")
+    # Merge overlapping ranks: preserve rank-0 order and append rank-1-only items in order.
+    rank_zero.write_text("\n".join(expected[:2]) + "\n")
     (phase / "rank-1").mkdir()
-    (phase / "rank-1/selected-tests").write_text(expected[0] + "\n")
+    (phase / "rank-1/selected-tests").write_text(
+        "\n".join((expected[1], expected[0], expected[2])) + "\n"
+    )
     runner = _source("tests/unit_tests/run_ci_test.sh")
     result = subprocess.run(
         ["bash", "-e", "-u", "-o", "pipefail"],
@@ -365,9 +367,166 @@ def test_changed_function_selects_and_runs_only_affected_cases_in_same_file(proj
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert (phase / "selected-tests").read_text().splitlines() == expected
-    assert "collected 2 items" in result.stdout
-    assert "2 passed" in result.stdout
+    assert "collected 3 items" in result.stdout
+    assert "3 passed" in result.stdout
     assert _snapshot(cache / "prod") == before
+
+
+def test_selection_preserves_collection_order_across_functions_classes_and_params(
+    project, tmp_path
+):
+    (project / "tests/test_app.py").write_text(textwrap.dedent("""\
+            import time
+            import pytest
+            from app import active
+
+            def test_zeta():
+                time.sleep(0.05)
+                assert active(1) == 2
+
+            class TestMiddle:
+                @pytest.mark.parametrize("label", ["z", "a"])
+                def test_param(self, label):
+                    if label == "z":
+                        time.sleep(0.03)
+                    assert active(1) == 2
+
+                def test_beta(self):
+                    time.sleep(0.02)
+                    assert active(2) == 3
+
+                def test_alpha(self):
+                    assert active(3) == 4
+
+            def test_alpha_last():
+                assert active(4) == 5
+            """))
+    cache = tmp_path / "cache"
+    baseline = _invoke(project, cache, "baseline")
+    assert baseline.returncode == 0, baseline.stdout + baseline.stderr
+    (project / "app.py").write_text(
+        "def active(value):\n    return 1 + value\n\n" "def unused(value):\n    return value - 1\n"
+    )
+
+    result = _invoke(project, cache, "select")
+    assert result.returncode == 0, result.stdout + result.stderr
+    expected = [
+        "tests/test_app.py::test_zeta",
+        "tests/test_app.py::TestMiddle::test_param[z]",
+        "tests/test_app.py::TestMiddle::test_param[a]",
+        "tests/test_app.py::TestMiddle::test_beta",
+        "tests/test_app.py::TestMiddle::test_alpha",
+        "tests/test_app.py::test_alpha_last",
+    ]
+    selected = cache / ".testmon-work/prod/rank-0/selected-tests"
+    assert selected.read_text().splitlines() == expected
+
+
+def test_merge_rank_selections_preserves_numeric_rank_order_and_requires_all_ranks(tmp_path):
+    phase = tmp_path / ".testmon-work/prod"
+    per_rank = {
+        0: ["tests/test_z.py::test_b", "tests/test_a.py::test_1"],
+        1: ["tests/test_a.py::test_1", "tests/test_m.py::test_second"],
+        2: ["tests/test_rank2.py::test_two", "tests/test_rank2.py::test_one"],
+        10: ["tests/test_rank2.py::test_two", "tests/test_rank10.py::test_last"],
+    }
+    for rank in range(11):
+        rank_dir = phase / f"rank-{rank}"
+        rank_dir.mkdir(parents=True)
+        lines = per_rank.get(rank, [])
+        (rank_dir / "selected-tests").write_text("".join(f"{line}\n" for line in lines))
+
+    runner = _source("tests/unit_tests/run_ci_test.sh")
+    script = "\n".join(
+        (
+            "NUM_NODES=1 GPUS_PER_NODE=11",
+            f"UNIT_TESTMON_CACHE_DIR={str(tmp_path)!r}",
+            _functions(runner, "merge_rank_selections"),
+            "merge_rank_selections prod",
+        )
+    )
+    result = subprocess.run(
+        ["bash", "-e", "-u", "-o", "pipefail"],
+        input=script,
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (phase / "selected-tests").read_text().splitlines() == [
+        "tests/test_z.py::test_b",
+        "tests/test_a.py::test_1",
+        "tests/test_m.py::test_second",
+        "tests/test_rank2.py::test_two",
+        "tests/test_rank2.py::test_one",
+        "tests/test_rank10.py::test_last",
+    ]
+
+    (phase / "rank-1/selected-tests").unlink()
+    missing = subprocess.run(
+        ["bash", "-e", "-u", "-o", "pipefail"],
+        input=script,
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert missing.returncode == 1
+    assert "Expected 11 Testmon selections for prod, found 10." in missing.stdout
+
+
+def test_run_profiled_command_select_preserves_main_and_profile_order(tmp_path):
+    phase = tmp_path / ".testmon-work/prod"
+    rank0 = phase / "rank-0"
+    rank1 = phase / "rank-1"
+    rank2 = phase / "rank-2"
+    for rank_dir in (rank0, rank1, rank2):
+        rank_dir.mkdir(parents=True)
+    (rank0 / "selected-tests.main").write_text("tests/test_z.py::test_z\ntests/test_a.py::test_a\n")
+    (rank0 / "selected-tests.transfer").write_text(
+        "tests/test_a.py::test_a\ntests/test_t.py::test_2\ntests/test_t.py::test_1\n"
+    )
+    (rank0 / "selected-tests.delayed").write_text(
+        "tests/test_d.py::test_y\ntests/test_d.py::test_x\n"
+    )
+    (rank0 / "selected-tests.blockwise").write_text(
+        "tests/test_t.py::test_2\ntests/test_b.py::test_first\n"
+    )
+    (rank1 / "selected-tests.transfer").write_text(
+        "tests/test_t.py::test_2\ntests/test_t.py::test_1\n"
+    )
+    (rank2 / "selected-tests.transfer").write_text("")
+
+    runner = _source("tests/unit_tests/run_ci_test.sh")
+    lines = (
+        "UNIT_TEST_PACK=0 NUM_NODES=1 UNIT_LAUNCH=0",
+        "NODE_DEVICES=(0 1 2 3 4 5 6 7) NODE_GPUS=8",
+        f"UNIT_TESTMON_CACHE_DIR={str(tmp_path)!r}",
+        "UNIT_PROFILES=(transfer delayed blockwise)",
+        "launch_profile() { return 0; }",
+        _functions(runner, "profile_spec", "run_profiled_command"),
+        "run_profiled_command prod select false tests/unit_tests/testmon_selector.py",
+    )
+    result = _run_runner_functions(runner, tmp_path, *lines)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (rank0 / "selected-tests").read_text().splitlines() == [
+        "tests/test_z.py::test_z",
+        "tests/test_a.py::test_a",
+        "tests/test_t.py::test_2",
+        "tests/test_t.py::test_1",
+        "tests/test_d.py::test_y",
+        "tests/test_d.py::test_x",
+        "tests/test_b.py::test_first",
+    ]
+    assert (rank1 / "selected-tests").read_text().splitlines() == [
+        "tests/test_t.py::test_2",
+        "tests/test_t.py::test_1",
+    ]
+    assert (rank2 / "selected-tests").read_text() == ""
+
+    (rank2 / "selected-tests.transfer").unlink()
+    missing = _run_runner_functions(runner, tmp_path, *lines)
+    assert missing.returncode == 1
+    assert f"Missing Testmon selections in {rank2}." in missing.stderr
 
 
 @pytest.mark.parametrize("single_rank_selected", (True, False))

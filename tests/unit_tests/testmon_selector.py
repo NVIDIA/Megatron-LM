@@ -18,15 +18,24 @@ PHASES = ("prod", "experimental")
 class _SelectionOutput:
     def __init__(self, output: Path):
         self.output = output
+        self._collection_order: dict[str, int] = {}
+
+    def pytest_collection_modifyitems(self, items) -> None:
+        # Runs before TestmonSelect.pytest_collection_modifyitems (trylast), which
+        # reorders selected items by avg_durations.
+        for index, item in enumerate(items):
+            self._collection_order.setdefault(item.nodeid, index)
 
     def pytest_collection_finish(self, session) -> None:
+        ordered_items = sorted(
+            session.items,
+            key=lambda item: self._collection_order.get(item.nodeid, len(self._collection_order)),
+        )
         # " single_rank" after a node id tells run_ci_test.sh which selected tests have that
         # marker: its one-GPU shards get those ids only.
-        selected_tests = sorted(
-            {
-                item.nodeid + (" single_rank" if item.get_closest_marker("single_rank") else "")
-                for item in session.items
-            }
+        selected_tests = dict.fromkeys(
+            item.nodeid + (" single_rank" if item.get_closest_marker("single_rank") else "")
+            for item in ordered_items
         )
         self.output.write_text("".join(f"{nodeid}\n" for nodeid in selected_tests))
 
