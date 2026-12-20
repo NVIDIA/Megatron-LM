@@ -61,20 +61,6 @@ def _get_thd_token_idx(cu_seqlens, pid_m, seq_num, cp_rank, cp_size):
     return token_idx
 
 
-@triton.autotune(
-    configs=[
-        triton.Config({"BLOCK_H": 1}),
-        triton.Config({"BLOCK_H": 2}),
-        triton.Config({"BLOCK_H": 4}),
-        triton.Config({"BLOCK_H": 8}),
-        triton.Config({"BLOCK_H": 16}),
-        triton.Config({"BLOCK_H": 32}),
-        triton.Config({"BLOCK_H": 64}),
-        triton.Config({"BLOCK_H": 128}),
-    ],
-    key=["emb_dim", "head_num"],
-    restore_value=["Q"],
-)
 @triton.jit
 def _mla_rope_fwd_inplace_kernel(
     Q,
@@ -139,27 +125,35 @@ def _mla_rope_fwd_inplace_kernel(
     Q = Q + pid_m * stride_x_seq + pid_head * BLOCK_H * stride_x_nheads
 
     x_off = tl.arange(0, BLOCK_H)[:, None] * stride_x_nheads + nope_dim
-    mask = x_off < head_num * stride_x_nheads
-    # x1 = t[..., 0::2], x2 = t[..., 1::2]
-    x_1_off = x_off + tl.arange(0, emb_dim // 2)[None, :] * 2
-    x_2_off = x_1_off + 1
-    x_1 = tl.load(Q + x_1_off, mask=mask)
-    x_2 = tl.load(Q + x_2_off, mask=mask)
+    mask = (pid_head * BLOCK_H + tl.arange(0, BLOCK_H))[:, None] < head_num
+    # x1 = t[..., 0::2], x2 = t[..., 1::2], split from one contiguous load of the emb_dim elements.
+    x_emb_off = x_off + tl.arange(0, emb_dim)[None, :]
+    x = tl.load(Q + x_emb_off, mask=mask)
+    x_1, x_2 = tl.split(tl.reshape(x, (BLOCK_H, emb_dim // 2, 2)))
 
-    x_left = x_1 * cos_left - x_2 * sin_left
-    x_right = x_2 * cos_right + x_1 * sin_right
+    # x_left = x_1 * cos_left - x_2 * sin_left, x_right = x_2 * cos_right + x_1 * sin_right.
+    # The products are paired into FMAs explicitly: the pairing the compiler picks on its own
+    # changes with the load pattern and with BLOCK_H. These are the pairings the kernel compiled
+    # to with two stride-2 loads, so the rounding is unchanged.
+    x_left = tl.fma(x_1, cos_left, -(x_2 * sin_left))
+    if INVERSE:
+        x_right = tl.fma(x_2, cos_right, x_1 * sin_right)
+    else:
+        x_right = tl.fma(x_1, sin_right, x_2 * cos_right)
 
     if REMOVE_INTERLEAVING:
-        tl.store(Q + x_1_off, x_left, mask=mask)
-        tl.store(Q + x_2_off, x_right, mask=mask)
+        tl.store(Q + x_emb_off, tl.interleave(x_left, x_right), mask=mask)
     else:
+        # The interleaved input and split output layouts alias. Finish all loads
+        # before any warp stores to the overlapping destination addresses.
+        tl.debug_barrier()
         x_left_off = x_off + tl.arange(0, emb_dim // 2)[None, :]
         x_right_off = x_left_off + emb_dim // 2
         tl.store(Q + x_left_off, x_left, mask=mask)
         tl.store(Q + x_right_off, x_right, mask=mask)
 
 
-@triton.autotune(
+_autotuned_mla_rope_fwd_inplace_kernel = triton.autotune(
     configs=[
         triton.Config({"BLOCK_H": 1}),
         triton.Config({"BLOCK_H": 2}),
@@ -171,8 +165,10 @@ def _mla_rope_fwd_inplace_kernel(
         triton.Config({"BLOCK_H": 128}),
     ],
     key=["emb_dim", "head_num"],
-    restore_value=["DO"],
-)
+    restore_value=["Q"],
+)(_mla_rope_fwd_inplace_kernel)
+
+
 @triton.jit
 def _mla_rope_bwd_inplace_kernel(
     DO,
@@ -235,7 +231,7 @@ def _mla_rope_bwd_inplace_kernel(
     DO = DO + pid_m * stride_x_seq + pid_head * BLOCK_H * stride_x_nheads
 
     x_off = tl.arange(0, BLOCK_H)[:, None] * stride_x_nheads + nope_dim
-    mask = x_off < head_num * stride_x_nheads
+    mask = (pid_head * BLOCK_H + tl.arange(0, BLOCK_H))[:, None] < head_num
     if REMOVE_INTERLEAVING:
         x_1_off = x_off + tl.arange(0, emb_dim // 2)[None, :] * 2
         x_2_off = x_1_off + 1
@@ -252,8 +248,28 @@ def _mla_rope_bwd_inplace_kernel(
     x_1 = x_left * cos_left + x_right * sin_right
     x_2 = -x_left * sin_left + x_right * cos_right
 
+    if not REMOVE_INTERLEAVING:
+        # The split input and interleaved output layouts alias. Finish all loads
+        # before any warp stores to the overlapping destination addresses.
+        tl.debug_barrier()
     tl.store(DO + x_1_off, x_1, mask=mask)
     tl.store(DO + x_2_off, x_2, mask=mask)
+
+
+_autotuned_mla_rope_bwd_inplace_kernel = triton.autotune(
+    configs=[
+        triton.Config({"BLOCK_H": 1}),
+        triton.Config({"BLOCK_H": 2}),
+        triton.Config({"BLOCK_H": 4}),
+        triton.Config({"BLOCK_H": 8}),
+        triton.Config({"BLOCK_H": 16}),
+        triton.Config({"BLOCK_H": 32}),
+        triton.Config({"BLOCK_H": 64}),
+        triton.Config({"BLOCK_H": 128}),
+    ],
+    key=["emb_dim", "head_num"],
+    restore_value=["DO"],
+)(_mla_rope_bwd_inplace_kernel)
 
 
 class _FusedMLARoPEInplace(torch.autograd.Function):
@@ -312,7 +328,7 @@ class _FusedMLARoPEInplace(torch.autograd.Function):
         assert emb_dim % 4 == 0
 
         grid = lambda META: (total_seqlen, triton.cdiv(nheads, META["BLOCK_H"]))
-        _mla_rope_fwd_inplace_kernel[grid](
+        _autotuned_mla_rope_fwd_inplace_kernel[grid](
             q,
             cos,
             sin,
@@ -375,7 +391,7 @@ class _FusedMLARoPEInplace(torch.autograd.Function):
         assert grad.stride(-1) == 1
 
         grid = lambda META: (total_seqlen, triton.cdiv(nheads, META["BLOCK_H"]))
-        _mla_rope_bwd_inplace_kernel[grid](
+        _autotuned_mla_rope_bwd_inplace_kernel[grid](
             grad,
             cos,
             sin,
@@ -566,7 +582,7 @@ def _mla_rope_fwd_kv_split_kernel(
 
     KV_ptr = KV + pid_m * stride_kv_seq + pid_head * BLOCK_H * stride_kv_nheads
     kv_off = tl.arange(0, BLOCK_H)[:, None] * stride_kv_nheads
-    mask = kv_off < head_num * stride_kv_nheads
+    mask = (pid_head * BLOCK_H + tl.arange(0, BLOCK_H))[:, None] < head_num
     k_in_off = kv_off + tl.arange(0, k_dim)[None, :]
     v_in_off = kv_off + k_dim + tl.arange(0, v_dim)[None, :]
     k = tl.load(KV_ptr + k_in_off, mask=mask)
@@ -648,6 +664,7 @@ def _mla_rope_bwd_kv_split_kernel(
     cp_rank,
     cp_size,
     REMOVE_INTERLEAVING: tl.constexpr,
+    STORE_D_KV: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
     """
@@ -665,6 +682,9 @@ def _mla_rope_bwd_kv_split_kernel(
         dKV: [seq_len, batch_size, head_num, k_dim + v_dim]
             or [total_seq_len, head_num, k_dim + v_dim]
         dEMB: [seq_len, batch_size, emb_dim] or [total_seq_len, emb_dim]
+
+    With STORE_D_KV=False only dEMB is computed (by the programs with pid_head == 0); dV and dKV
+    are not accessed.
     """
     pid_m = tl.program_id(axis=0)
     pid_head = tl.program_id(axis=1)
@@ -674,20 +694,21 @@ def _mla_rope_bwd_kv_split_kernel(
     else:
         token_idx = _get_thd_token_idx(cu_seqlens_kv, pid_m, seq_num, cp_rank, cp_size)
 
-    dKV_ptr = dKV + pid_m * stride_dkv_seq + pid_head * BLOCK_H * stride_dkv_nheads
-    dkv_off = tl.arange(0, BLOCK_H)[:, None] * stride_dkv_nheads
-    mask = dkv_off < head_num * stride_dkv_nheads
-    dk_out_off = dkv_off + tl.arange(0, k_dim)[None, :]
-    dv_out_off = dkv_off + k_dim + tl.arange(0, v_dim)[None, :]
+    if STORE_D_KV:
+        dKV_ptr = dKV + pid_m * stride_dkv_seq + pid_head * BLOCK_H * stride_dkv_nheads
+        dkv_off = tl.arange(0, BLOCK_H)[:, None] * stride_dkv_nheads
+        mask = (pid_head * BLOCK_H + tl.arange(0, BLOCK_H))[:, None] < head_num
+        dk_out_off = dkv_off + tl.arange(0, k_dim)[None, :]
+        dv_out_off = dkv_off + k_dim + tl.arange(0, v_dim)[None, :]
 
-    dK_ptr = dK + pid_m * stride_dk_seq + pid_head * BLOCK_H * stride_dk_nheads
-    dV_ptr = dV + pid_m * stride_dv_seq + pid_head * BLOCK_H * stride_dv_nheads
-    dk_in_off = tl.arange(0, BLOCK_H)[:, None] * stride_dk_nheads + tl.arange(0, k_dim)[None, :]
-    dv_in_off = tl.arange(0, BLOCK_H)[:, None] * stride_dv_nheads + tl.arange(0, v_dim)[None, :]
-    dk = tl.load(dK_ptr + dk_in_off, mask=mask)
-    dv = tl.load(dV_ptr + dv_in_off, mask=mask)
-    tl.store(dKV_ptr + dk_out_off, dk, mask=mask)
-    tl.store(dKV_ptr + dv_out_off, dv, mask=mask)
+        dK_ptr = dK + pid_m * stride_dk_seq + pid_head * BLOCK_H * stride_dk_nheads
+        dV_ptr = dV + pid_m * stride_dv_seq + pid_head * BLOCK_H * stride_dv_nheads
+        dk_in_off = tl.arange(0, BLOCK_H)[:, None] * stride_dk_nheads + tl.arange(0, k_dim)[None, :]
+        dv_in_off = tl.arange(0, BLOCK_H)[:, None] * stride_dv_nheads + tl.arange(0, v_dim)[None, :]
+        dk = tl.load(dK_ptr + dk_in_off, mask=mask)
+        dv = tl.load(dV_ptr + dv_in_off, mask=mask)
+        tl.store(dKV_ptr + dk_out_off, dk, mask=mask)
+        tl.store(dKV_ptr + dv_out_off, dv, mask=mask)
 
     if pid_head == 0:
         x_left_accum = tl.zeros((BLOCK_H, emb_dim // 2), dtype=tl.float32)
@@ -695,17 +716,21 @@ def _mla_rope_bwd_kv_split_kernel(
         for i in tl.static_range(triton.cdiv(head_num, BLOCK_H)):
             dK_ptr = dK + pid_m * stride_dk_seq + i * BLOCK_H * stride_dk_nheads
             x_off = tl.arange(0, BLOCK_H)[:, None] * stride_dk_nheads + k_dim
-            mask = x_off < head_num * stride_dk_nheads
+            mask = (i * BLOCK_H + tl.arange(0, BLOCK_H))[:, None] < head_num
+            # ``other=0`` is required, not cosmetic: a masked-out lane is undefined without it,
+            # and these values are added unconditionally into the accumulators below and then
+            # reduced with ``tl.sum``. Every other masked load in this file feeds a masked store,
+            # which discards the invalid lanes; a reduction cannot.
             if REMOVE_INTERLEAVING:
                 x_1_off = x_off + tl.arange(0, emb_dim // 2)[None, :] * 2
                 x_2_off = x_1_off + 1
-                x_left = tl.load(dK_ptr + x_1_off, mask=mask)
-                x_right = tl.load(dK_ptr + x_2_off, mask=mask)
+                x_left = tl.load(dK_ptr + x_1_off, mask=mask, other=0.0)
+                x_right = tl.load(dK_ptr + x_2_off, mask=mask, other=0.0)
             else:
                 x_left_off = x_off + tl.arange(0, emb_dim // 2)[None, :]
                 x_right_off = x_left_off + emb_dim // 2
-                x_left = tl.load(dK_ptr + x_left_off, mask=mask)
-                x_right = tl.load(dK_ptr + x_right_off, mask=mask)
+                x_left = tl.load(dK_ptr + x_left_off, mask=mask, other=0.0)
+                x_right = tl.load(dK_ptr + x_right_off, mask=mask, other=0.0)
             x_left_accum += x_left
             x_right_accum += x_right
         x_left_accum = tl.sum(x_left_accum, axis=0)
@@ -877,11 +902,67 @@ class _FusedMLARoPEKVSplit(torch.autograd.Function):
             ctx.cp_rank,
             ctx.cp_size,
             REMOVE_INTERLEAVING=ctx.remove_interleaving,
+            STORE_D_KV=True,
         )
         if ctx.cu_seqlens_kv is None:
             d_kv = d_kv.view(max_seqlen, batch_size, nheads, ctx.k_dim + ctx.v_dim)
             d_emb = d_emb.view(max_seqlen, batch_size, 1, ctx.emb_dim)
         return d_kv, d_emb, None, None, None, None, None, None, None, None, None, None
+
+
+def fused_mla_rope_kv_split_emb_grad(
+    dk: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, emb_dim: int, k_dim: int, v_dim: int
+) -> torch.Tensor:
+    """Gradient of k_pos_emb in the backward of :func:`fused_mla_rope_kv_split` (sbhd, without
+    interleaving removal), without the key/value gradient.
+
+    Launches the backward kernel of :func:`fused_mla_rope_kv_split` with the same autotuning key,
+    so that it shares its tuned BLOCK_H (and with it the order of the sum over heads): within a
+    process, the result is bitwise identical to the d_emb of that backward. For callers that
+    produce the key/value gradient by other means.
+
+    Args:
+        dk: [seq_len, batch_size, head_num, k_dim + emb_dim]
+        cos/sin: [max_seq_len, 1, 1, emb_dim]
+        emb_dim, k_dim, v_dim: as for :func:`fused_mla_rope_kv_split`
+
+    Returns:
+        d_emb: [seq_len, batch_size, 1, emb_dim]
+    """
+    max_seqlen, batch_size, nheads, _ = dk.shape
+    dk = dk.contiguous().view(-1, nheads, emb_dim + k_dim)
+    assert cos.is_contiguous() and sin.is_contiguous()
+    total_seqlen = dk.shape[0]
+    d_emb = dk.new_empty(total_seqlen, 1, emb_dim)
+    # dV and dKV are not accessed; dk stands in for them, so that the autotuning key (which
+    # includes the tensors' dtypes) is that of the full backward.
+    _mla_rope_bwd_kv_split_kernel[(total_seqlen, 1)](
+        dk,
+        dk,
+        dk,
+        d_emb,
+        cos,
+        sin,
+        emb_dim,
+        k_dim,
+        v_dim,
+        nheads,
+        batch_size,
+        None,
+        None,
+        dk.stride(0),
+        dk.stride(1),
+        dk.stride(0),
+        dk.stride(1),
+        dk.stride(0),
+        dk.stride(1),
+        d_emb.stride(0),
+        0,
+        1,
+        REMOVE_INTERLEAVING=False,
+        STORE_D_KV=False,
+    )
+    return d_emb.view(max_seqlen, batch_size, 1, emb_dim)
 
 
 def fused_mla_rope_kv_split(

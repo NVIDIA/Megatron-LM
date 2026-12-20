@@ -27,6 +27,9 @@ try:
     from torch.distributed.checkpoint.metadata import TensorStorageMetadata
     from torch.distributed.tensor.placement_types import Replicate, Shard
 
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
+        get_containing_parameter_group,
+    )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.param_and_grad_buffer import (
         make_fsdp_dtensor,
     )
@@ -48,7 +51,7 @@ from megatron.core.dist_checkpointing.core import CheckpointingException
 from megatron.core.dist_checkpointing.validation import StrictHandling, parse_strict_flag
 from megatron.core.tensor_parallel.layers import copy_tensor_model_parallel_attributes
 from megatron.core.transformer.transformer_layer import TransformerLayer
-from megatron.core.utils import get_attr_wrapped_model
+from megatron.core.utils import get_attr_wrapped_model, get_pg_rank, get_pg_size
 
 
 def _strip_wrapper_prefixes(path):
@@ -57,6 +60,11 @@ def _strip_wrapper_prefixes(path):
     while parts and parts[0] in ('module', 'model'):
         parts = parts[1:]
     return '.'.join(parts)
+
+
+def _is_mfsdp_v2_param(param):
+    """Whether ``param`` is managed by MFSDP v2."""
+    return get_containing_parameter_group(param) is not None
 
 
 def _intersect_slice(s1, s2):
@@ -71,18 +79,64 @@ def _shift_slice(s, offset):
     return slice(s.start + offset, s.stop + offset)
 
 
-def get_ep_layer_offset(num_experts: int | None = None) -> int:
+def get_ep_rank_and_size(pg_collection) -> tuple[int | None, int | None]:
+    """Return the expert-parallel rank and size of ``pg_collection`` for the helpers below.
+
+    Returns ``(None, None)``, which makes the helpers read the global grid, when there is no
+    collection or it does not set ``ep``. An ``ep`` set to None means expert parallelism is off.
+
+    Args:
+        pg_collection: The process-group collection of the model that owns the experts.
+    """
+    if pg_collection is None or "ep" not in vars(pg_collection):
+        return None, None
+    return get_pg_rank(pg_collection.ep), get_pg_size(pg_collection.ep)
+
+
+def get_model_ep_rank_and_size(model) -> tuple[int | None, int | None]:
+    """Return the expert-parallel rank and size of a possibly wrapped model's collection.
+
+    Walks the ``module`` wrapper chain (DDP, FSDP, Float16Module) to the first module that has a
+    ``pg_collection``. Returns ``(None, None)``, which makes the helpers below read the global
+    grid, when no module in the chain has one.
+
+    Args:
+        model: The model, or a wrapper around it.
+    """
+    while not hasattr(model, "pg_collection"):
+        if not hasattr(model, "module"):
+            return None, None
+        model = model.module
+    return get_ep_rank_and_size(model.pg_collection)
+
+
+def get_ep_layer_offset(
+    num_experts: int | None = None, *, ep_rank: int | None = None, ep_size: int | None = None
+) -> int:
     """
     Get the expert layer offset for the current model.
 
     Args:
         num_experts: Total number of experts in the model. If None, returns 0.
+        ep_rank: This rank's expert-parallel rank in the model that owns the experts.
+        ep_size: Expert-parallel size of that model. Pass ``ep_rank`` and ``ep_size``
+            together; integers keep offline tools that have no process groups working. When
+            both are omitted, they are read from the global parallel grid.
 
     Returns:
         The expert layer offset for the current EP rank.
+
+    Raises:
+        ValueError: If only one of ``ep_rank`` and ``ep_size`` is given.
     """
-    ep_size = parallel_state.get_expert_model_parallel_world_size()
-    ep_rank = parallel_state.get_expert_model_parallel_rank()
+    if ep_rank is None and ep_size is None:
+        # Migration fallback for callers that do not pass the model's expert-parallel layout.
+        ep_size = parallel_state.get_expert_model_parallel_world_size()
+        ep_rank = parallel_state.get_expert_model_parallel_rank()
+    elif ep_rank is None or ep_size is None:
+        raise ValueError(
+            f"Pass ep_rank and ep_size together, got ep_rank={ep_rank} and ep_size={ep_size}"
+        )
     num_local_experts = num_experts // ep_size if num_experts else 0
     local_expert_offset = ep_rank * num_local_experts
 
@@ -126,18 +180,27 @@ def get_expert_index_from_key(key):
     return None
 
 
-def handle_experts_in_state_dict(state_dict, num_experts: int | None = None):
+def handle_experts_in_state_dict(
+    state_dict,
+    num_experts: int | None = None,
+    *,
+    ep_rank: int | None = None,
+    ep_size: int | None = None,
+):
     """
     Rewrite expert keys in state dict.
 
     Args:
         state_dict: The state dictionary to process.
         num_experts: Total number of experts in the model. If None, no expert processing occurs.
+        ep_rank: Expert-parallel rank of the model that owns the experts; see
+            ``get_ep_layer_offset``.
+        ep_size: Expert-parallel size of that model; see ``get_ep_layer_offset``.
 
     Returns:
         The processed state dictionary with rewritten expert keys.
     """
-    local_expert_start = get_ep_layer_offset(num_experts)
+    local_expert_start = get_ep_layer_offset(num_experts, ep_rank=ep_rank, ep_size=ep_size)
     local_expert_end = get_total_num_experts(num_experts)
 
     def should_keep_expert_key(expert_index):
@@ -184,17 +247,26 @@ def handle_experts_in_state_dict(state_dict, num_experts: int | None = None):
     return state_dict
 
 
-def expert_param_local_key(key: str, num_experts: int | None = None) -> str:
+def expert_param_local_key(
+    key: str,
+    num_experts: int | None = None,
+    *,
+    ep_rank: int | None = None,
+    ep_size: int | None = None,
+) -> str:
     """Get the module parameter corresponding to the key.
 
     Args:
         key: The parameter key to process.
         num_experts: Total number of experts in the model. If None, no expert processing occurs.
+        ep_rank: Expert-parallel rank of the model that owns the experts; see
+            ``get_ep_layer_offset``.
+        ep_size: Expert-parallel size of that model; see ``get_ep_layer_offset``.
 
     Returns:
         The local parameter key with adjusted expert indices.
     """
-    local_expert_offset = get_ep_layer_offset(num_experts)
+    local_expert_offset = get_ep_layer_offset(num_experts, ep_rank=ep_rank, ep_size=ep_size)
     expert_index = get_expert_index_from_key(key)
     if expert_index is not None:
         new_expert_index = expert_index - local_expert_offset
@@ -211,6 +283,144 @@ def expert_param_local_key(key: str, num_experts: int | None = None) -> str:
         key = new_key
 
     return key
+
+
+# A ``layers.<index>.`` path segment, at the start of a path or after a ``.``.
+_LAYER_INDEX_SEGMENT = re.compile(r"(?<![^.])layers\.\d+\.")
+
+
+def _rename_layer_prefix(path, prefix_map):
+    """Rewrite the longest ``...layers.<index>.`` prefix of ``path`` found in ``prefix_map``."""
+    longest = None
+    for match in _LAYER_INDEX_SEGMENT.finditer(path):
+        if path[: match.end()] in prefix_map:
+            longest = path[: match.end()]
+    if longest is None:
+        return path
+    return prefix_map[longest] + path[len(longest) :]
+
+
+def _rename_pp_layer_key(key, prefix_map):
+    """Rename the layer prefix of a state dict ``key``, keeping its wrapper prefix."""
+    path = _strip_wrapper_prefixes(key)
+    return key[: len(key) - len(path)] + _rename_layer_prefix(path, prefix_map)
+
+
+def get_pp_global_layer_prefixes(model):
+    """Map this pipeline stage's local layer key prefixes to the global ones used on disk.
+
+    ``TransformerBlock``, ``HybridStack`` and ``MultiTokenPredictionBlock`` hold only the
+    layers of their own pipeline stage, so ``state_dict()`` and ``named_parameters()`` number
+    them from 0 on every stage. Their ``sharded_state_dict`` stores entry ``i`` of the
+    ``layers`` list under ``layers.<layer_number - 1>.`` instead; this applies the same rule
+    to the plain module paths used by ``fsdp_dtensor`` checkpoints. A nested ``layers`` list
+    is renamed under its already renamed parent.
+
+    Args:
+        model: The model, possibly wrapped in ``module.``/``model.`` wrappers.
+
+    Returns:
+        dict: ``'<path>.layers.<local index>.'`` to ``'<path>.layers.<layer_number - 1>.'``,
+        both without wrapper prefixes, for every layer whose two names differ. Empty without
+        pipeline parallelism.
+    """
+    prefix_map = {}
+    # Parents are visited before their children, so a nested list sees its parent's rename.
+    for name, module in model.named_modules():
+        layers = getattr(module, "layers", None)
+        if not isinstance(layers, torch.nn.ModuleList):
+            continue
+        path = _strip_wrapper_prefixes(name)
+        parent = _rename_layer_prefix(f"{path}.", prefix_map) if path else ""
+        local_base = f"{path}.layers." if path else "layers."
+        global_base = f"{parent}layers."
+        for local_index, layer in enumerate(layers):
+            layer_number = getattr(layer, "layer_number", None)
+            if not isinstance(layer_number, int) or isinstance(layer_number, bool):
+                continue
+            local_prefix = f"{local_base}{local_index}."
+            global_prefix = f"{global_base}{layer_number - 1}."
+            if global_prefix != local_prefix:
+                prefix_map[local_prefix] = global_prefix
+    return prefix_map
+
+
+def rename_pp_layer_keys(state_dict, prefix_map):
+    """Rename the layer prefixes of ``state_dict``'s keys, keeping each key's wrapper prefix.
+
+    Args:
+        state_dict (dict): Mapping keyed by state dict or parameter names.
+        prefix_map (dict): Layer prefix mapping without wrapper prefixes, e.g. from
+            :func:`get_pp_global_layer_prefixes` or its inverse.
+
+    Returns:
+        dict: A renamed copy of ``state_dict``.
+
+    Raises:
+        CheckpointingException: If two keys are renamed to the same name.
+    """
+    renamed = {}
+    for key, value in state_dict.items():
+        new_key = key
+        if prefix_map and isinstance(key, str):
+            new_key = _rename_pp_layer_key(key, prefix_map)
+        if new_key in renamed:
+            raise CheckpointingException(
+                f"Pipeline-parallel layer renaming maps two state dict entries to {new_key!r}."
+            )
+        renamed[new_key] = value
+    return renamed
+
+
+def handle_pp_layers_in_state_dict(model, model_state_dict, optimizer_state_dict):
+    """Rename stage-local layer keys to the global layer indices used on disk.
+
+    Each pipeline stage numbers its own layers from 0, so without this every stage saves
+    ``layers.0``, ``layers.1``, ...: Torch DCP keeps a single copy of each colliding key as
+    if it were replicated, and a load at another pipeline-parallel size restores the wrong
+    layers. Keys are renamed by :func:`get_pp_global_layer_prefixes`, matching
+    ``sharded_state_dict`` and therefore ``torch_dist`` checkpoints.
+
+    Must run after the handlers that resolve keys against live module paths, which are
+    stage-local. Optimizer state is expected in the stage-local naming produced by
+    :func:`localize_pp_layers_in_optimizer_state_dict`.
+
+    No-op without pipeline parallelism.
+    """
+    prefix_map = get_pp_global_layer_prefixes(model)
+    if not prefix_map:
+        return model_state_dict, optimizer_state_dict
+
+    model_state_dict = rename_pp_layer_keys(model_state_dict, prefix_map)
+    if optimizer_state_dict is not None and len(optimizer_state_dict.get("state", {})) != 0:
+        optimizer_state_dict = optimizer_state_dict.copy()
+        optimizer_state_dict["state"] = rename_pp_layer_keys(
+            optimizer_state_dict["state"], prefix_map
+        )
+    return model_state_dict, optimizer_state_dict
+
+
+def localize_pp_layers_in_optimizer_state_dict(model, model_state_dict, optimizer_state_dict):
+    """Rename global layer indices in optimizer state keys to stage-local ones.
+
+    Optimizer FQNs are globally unique (see :func:`get_global_unique_param_name`), while the
+    state dict handlers resolve keys against live, stage-local module paths. This runs before
+    them; :func:`handle_pp_layers_in_state_dict` renames the keys back to global afterwards.
+
+    No-op without pipeline parallelism.
+    """
+    prefix_map = get_pp_global_layer_prefixes(model)
+    if (
+        not prefix_map
+        or optimizer_state_dict is None
+        or len(optimizer_state_dict.get("state", {})) == 0
+    ):
+        return model_state_dict, optimizer_state_dict
+
+    inverse_map = {global_prefix: local for local, global_prefix in prefix_map.items()}
+    optimizer_state_dict = optimizer_state_dict.copy()
+    optimizer_state_dict["state"] = rename_pp_layer_keys(optimizer_state_dict["state"], inverse_map)
+    return model_state_dict, optimizer_state_dict
 
 
 def handle_swiglu_in_state_dict(model, model_state_dict, optimizer_state_dict):
@@ -230,6 +440,10 @@ def handle_swiglu_in_state_dict(model, model_state_dict, optimizer_state_dict):
     num_experts = (
         getattr(model_config, 'num_moe_experts', None) if model_config is not None else None
     )
+    # The model's own expert-parallel layout maps its local experts to global indices.
+    ep_rank = ep_size = None
+    if num_experts:
+        ep_rank, ep_size = get_model_ep_rank_and_size(model)
 
     # ------------------------------------------------------------------
     # Build per-TransformerLayer gated_linear_unit map.
@@ -286,6 +500,16 @@ def handle_swiglu_in_state_dict(model, model_state_dict, optimizer_state_dict):
             f"got {data.shape[swiglu_shard_axis]}"
         )
 
+        if _is_mfsdp_v2_param(dist_param):
+            return tuple(
+                split_dtensor(
+                    data,
+                    data.shape[swiglu_shard_axis] // 2,
+                    dim=swiglu_shard_axis,
+                    update_uneven_dtensor_chunk_meta=True,
+                )
+            )
+
         fsdp_slice = dist_param.megatron_fsdp_slice
         megatron_fsdp_dist_index = dist_param.megatron_fsdp_dist_index
 
@@ -338,6 +562,7 @@ def handle_swiglu_in_state_dict(model, model_state_dict, optimizer_state_dict):
         )
         return weight_w, weight_v
 
+    parameters = {_strip_wrapper_prefixes(name): param for name, param in model.named_parameters()}
     model_state_dict = model_state_dict.copy()
     _swiglu_split_count = 0
     _swiglu_skip_count = 0
@@ -346,7 +571,7 @@ def handle_swiglu_in_state_dict(model, model_state_dict, optimizer_state_dict):
             if not _key_in_glu_layer(key):
                 _swiglu_skip_count += 1
                 continue
-            dist_param = model.get_parameter(f"module.{key}")
+            dist_param = parameters[_strip_wrapper_prefixes(key)]
             weight_w, weight_v = split_swiglu_linear_fc1(
                 model_state_dict[key],
                 dist_param,
@@ -377,10 +602,13 @@ def handle_swiglu_in_state_dict(model, model_state_dict, optimizer_state_dict):
                     continue
                 new_opt_state_dict[f"{key}_w"] = opt_state_dict[key].copy()
                 new_opt_state_dict[f"{key}_v"] = opt_state_dict[key].copy()
-                for subkey in ["exp_avg", "exp_avg_sq"]:
-                    dist_param = model.get_parameter(
-                        expert_param_local_key(key[len("module.") :], num_experts)
+                for subkey in ("exp_avg", "exp_avg_sq", "momentum_buffer"):
+                    if subkey not in opt_state_dict[key]:
+                        continue
+                    local_key = expert_param_local_key(
+                        key, num_experts, ep_rank=ep_rank, ep_size=ep_size
                     )
+                    dist_param = parameters[_strip_wrapper_prefixes(local_key)]
                     weight_w, weight_v = split_swiglu_linear_fc1(
                         opt_state_dict[key][subkey],
                         dist_param,
@@ -511,6 +739,7 @@ def handle_gdn_in_state_dict(model, model_state_dict, optimizer_state_dict):
         return results
 
     # ---- Model state dict ------------------------------------------------
+    parameters = {_strip_wrapper_prefixes(name): param for name, param in model.named_parameters()}
     model_state_dict = model_state_dict.copy()
     _gdn_split_count = 0
     for key in list(model_state_dict.keys()):
@@ -518,7 +747,7 @@ def handle_gdn_in_state_dict(model, model_state_dict, optimizer_state_dict):
         if match is None:
             continue
         sizes, names, dim = match
-        dist_param = model.get_parameter(f"module.{key}")
+        dist_param = parameters[_strip_wrapper_prefixes(key)]
         sub_tensors = split_gdn_fused(model_state_dict[key], dist_param, sizes, dim)
         for sub_name, tensor in zip(names, sub_tensors):
             model_state_dict[f"{key}.{sub_name}"] = tensor
@@ -545,8 +774,10 @@ def handle_gdn_in_state_dict(model, model_state_dict, optimizer_state_dict):
                 sizes, names, dim = match
                 for sub_name in names:
                     new_opt_state[f"{key}.{sub_name}"] = opt_state[key].copy()
-                for subkey in ["exp_avg", "exp_avg_sq"]:
-                    dist_param = model.get_parameter(key[len("module.") :])
+                for subkey in ("exp_avg", "exp_avg_sq", "momentum_buffer"):
+                    if subkey not in opt_state[key]:
+                        continue
+                    dist_param = parameters[_strip_wrapper_prefixes(key)]
                     sub_tensors = split_gdn_fused(opt_state[key][subkey], dist_param, sizes, dim)
                     for sub_name, tensor in zip(names, sub_tensors):
                         new_opt_state[f"{key}.{sub_name}"][subkey] = tensor
@@ -569,6 +800,11 @@ def split_fused_fsdp_param(data, dist_param, split_sizes, is_expert_param=False,
     even two-way split to arbitrary section sizes.
     """
     assert HAVE_MEGATRON_FSDP, "This function requires Megatron-FSDP to be installed."
+
+    if _is_mfsdp_v2_param(dist_param):
+        return list(
+            split_dtensor(data, split_sizes, dim=split_dim, update_uneven_dtensor_chunk_meta=True)
+        )
 
     fsdp_slice = dist_param.megatron_fsdp_slice
     dist_index = dist_param.megatron_fsdp_dist_index
@@ -713,6 +949,7 @@ def handle_mla_down_proj_in_state_dict(model, model_state_dict, optimizer_state_
 
     rewritten = 0
 
+    parameters = {_strip_wrapper_prefixes(name): param for name, param in model.named_parameters()}
     model_state_dict = model_state_dict.copy()
     for key in list(model_state_dict.keys()):
         match = match_mla_fused_down_proj_key(key, fused_splits)
@@ -731,7 +968,7 @@ def handle_mla_down_proj_in_state_dict(model, model_state_dict, optimizer_state_
             continue
 
         sections = split_fused_fsdp_param(
-            model_state_dict[key], model.get_parameter(f'module.{key}'), split_sizes
+            model_state_dict[key], parameters[_strip_wrapper_prefixes(key)], split_sizes
         )
         for proj_name, section in zip(MLA_UNFUSED_DOWN_PROJS, sections):
             model_state_dict[f'{wrapper}{attention_path}.{proj_name}.{leaf}'] = section
@@ -767,8 +1004,10 @@ def handle_mla_down_proj_in_state_dict(model, model_state_dict, optimizer_state_
             ]
             for new_key in new_keys:
                 new_optimizer_state[new_key] = optimizer_state[key].copy()
-            dist_param = model.get_parameter(key[len("module.") :])
-            for subkey in ["exp_avg", "exp_avg_sq"]:
+            dist_param = parameters[_strip_wrapper_prefixes(key)]
+            for subkey in ("exp_avg", "exp_avg_sq", "momentum_buffer"):
+                if subkey not in optimizer_state[key]:
+                    continue
                 sections = split_fused_fsdp_param(
                     optimizer_state[key][subkey], dist_param, split_sizes
                 )
@@ -788,14 +1027,14 @@ MTP_INNER_LAYER_CHECKPOINT_NAME = 'transformer_layer'
 def get_mtp_inner_layer_paths(model):
     """Paths of MTP layers whose inner layer is renamed on disk.
 
-    Mamba MTP layers (``mtp_layer_pattern`` set) are excluded, matching
+    Hybrid MTP layers (defined by either a pattern or config list) are excluded, matching
     ``MultiTokenPredictionLayer.sharded_state_dict``: for them ``mtp_model_layer`` is
     already the native checkpoint name.
     """
     return [
         _strip_wrapper_prefixes(name)
         for name, mod in model.named_modules()
-        if hasattr(mod, MTP_INNER_LAYER) and getattr(mod, 'mtp_layer_pattern', None) is None
+        if hasattr(mod, MTP_INNER_LAYER) and not getattr(mod, 'is_hybrid_mtp', False)
     ]
 
 
@@ -996,7 +1235,9 @@ def validate_fsdp_dtensor_model_load(
         "because of a fused vs. unfused module variant or a renamed submodule. "
         "fsdp_dtensor checkpoints bypass sharded_state_dict(), so key remapping "
         "implemented there does not apply; add the mapping to "
-        "preprocess_fsdp_dtensor_state_dict instead."
+        "preprocess_fsdp_dtensor_state_dict instead. A checkpoint saved with pipeline "
+        "parallelism before its layer keys used global layer indices also fails here; such "
+        "checkpoints lost layers to key collisions when saved and cannot be loaded."
     )
 
     if strict in (
@@ -1058,13 +1299,19 @@ def validate_loaded_state_dict(state_dict, checkpoint_path):
             ), f"key: {key}; {value} {load_item_dict[key]}"
 
 
-def get_global_unique_param_name(model_chunks, param):
+def get_global_unique_param_name(
+    model_chunks, param, *, ep_rank: int | None = None, ep_size: int | None = None
+):
     """
     Get the global unique parameter name for a given model and parameter.
 
     Args:
         model_chunks: List of model chunks to search for the parameter.
         param: The parameter to find the name for.
+        ep_rank: Expert-parallel rank of the model; see ``get_ep_layer_offset``.
+        ep_size: Expert-parallel size of the model; see ``get_ep_layer_offset``. When both
+            are omitted, they come from the model chunks' ``pg_collection``, so the name
+            matches the keys ``handle_swiglu_in_state_dict`` resolves against the model.
 
     Returns:
         The global unique parameter name.
@@ -1075,24 +1322,24 @@ def get_global_unique_param_name(model_chunks, param):
             if p is param:
                 param_name = name
                 break
+        if param_name is not None:
+            break
     if param_name is None:
         raise ValueError("Parameter not found in model chunks")
 
-    # Get PP unique parameter name
-    if re.search(r"layers\.(\d+)", param_name) and "mtp" not in param_name:
-        tf_layer_number = -1
-        for module in model.modules():
-            if not isinstance(module, TransformerLayer):
-                continue
-            for p in module.parameters():
-                if p is param:
-                    tf_layer_number = module.layer_number
-                    break
-        if tf_layer_number != -1:
-            param_name = re.sub(r"layers\.(\d+)", f"layers.{tf_layer_number - 1}", param_name)
+    # Get PP unique parameter name, with the global layer indices of the model state dict.
+    param_name = _rename_pp_layer_key(param_name, get_pp_global_layer_prefixes(model))
 
     # Get EP unique parameter name
     num_experts = model_chunks[0].config.num_moe_experts if model_chunks else None
-    param_name = next(iter(handle_experts_in_state_dict({param_name: None}, num_experts).keys()))
+    if num_experts and ep_rank is None and ep_size is None:
+        ep_rank, ep_size = get_model_ep_rank_and_size(model_chunks[0])
+    param_name = next(
+        iter(
+            handle_experts_in_state_dict(
+                {param_name: None}, num_experts, ep_rank=ep_rank, ep_size=ep_size
+            ).keys()
+        )
+    )
 
     return param_name

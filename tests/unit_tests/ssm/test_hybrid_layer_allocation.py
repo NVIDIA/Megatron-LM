@@ -7,24 +7,35 @@ from unittest.mock import patch
 import pytest
 
 from megatron.core.models.hybrid.hybrid_layer_allocation import (
+    HybridLayerPattern,
+    MTPSplit,
     ParsedHybridPattern,
+    PipelineSplit,
     Symbols,
     get_hybrid_layer_counts,
     get_hybrid_total_layer_count,
     get_hybrid_total_pipeline_segment_count,
     get_layer_maps_from_layer_type_list,
+    get_layer_type_list_from_layer_config_list,
+    parse_hybrid_layer_config_list,
     parse_hybrid_pattern,
     pattern_from_ratios,
     select_pipeline_segment,
+    select_pipeline_segment_from_config_list,
+    select_pipeline_segment_pattern,
     validate_segment_layers,
 )
 from megatron.core.models.hybrid.layers import utils as layer_utils
 from megatron.core.ssm.gdn_layer_config import GDNLayerConfig
+from megatron.core.ssm.kda_layer_config import KDALayerConfig
 from megatron.core.ssm.mamba_layer_config import MambaLayerConfig
 from megatron.core.ssm.mlp_layer_config import MLPLayerConfig
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.attention_layer_config import AttentionLayerConfig
 from megatron.core.transformer.experimental_attention_variant.dsa_layer_config import DSALayerConfig
+from megatron.core.transformer.experimental_attention_variant.dsv4_layer_config import (
+    CSALayerConfig,
+)
 from megatron.core.transformer.mla_layer_config import MLALayerConfig
 from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
 from megatron.core.transformer.transformer_config import MLATransformerConfig
@@ -32,12 +43,56 @@ from megatron.core.transformer.transformer_config import MLATransformerConfig
 _EXPECTED_LAYER_CONFIG_CLASSES = {
     Symbols.MAMBA: MambaLayerConfig,
     Symbols.GDN: GDNLayerConfig,
+    Symbols.KDA: KDALayerConfig,
     Symbols.ATTENTION: AttentionLayerConfig,
     Symbols.DS_ATTENTION: DSALayerConfig,
+    Symbols.CSA: CSALayerConfig,
+    Symbols.HCA: CSALayerConfig,
     Symbols.MLA: MLALayerConfig,
+    Symbols.WINDOW: CSALayerConfig,
     Symbols.MLP: MLPLayerConfig,
     Symbols.MOE: MoELayerConfig,
 }
+
+_DSV4_COMPRESS_RATIOS = {Symbols.CSA: 4, Symbols.HCA: 128, Symbols.WINDOW: 0}
+
+
+@pytest.mark.internal
+@pytest.mark.parametrize("sentinel", [PipelineSplit, MTPSplit])
+def test_split_sentinels_cannot_be_instantiated(sentinel):
+    with pytest.raises(TypeError, match=f"Use the bare {sentinel.__name__} class instead"):
+        sentinel()
+
+
+@pytest.mark.internal
+@pytest.mark.parametrize("explicit_splits", [False, True])
+def test_select_pipeline_segment_from_parsed_config_list(explicit_splits):
+    layer = MLPLayerConfig(num_layers=3, hidden_size=64, num_attention_heads=4)
+    mtp_layer = MLPLayerConfig.from_config(layer)
+    mtp_layer.ffn_hidden_size *= 2
+    entries = [layer, PipelineSplit, layer, layer] if explicit_splits else [layer] * 3
+    parsed = parse_hybrid_layer_config_list([*entries, MTPSplit, mtp_layer], expected_num_layers=3)
+
+    with patch("megatron.core.models.hybrid.hybrid_layer_allocation.log_on_each_pipeline_stage"):
+        configs, offset = select_pipeline_segment_from_config_list(
+            parsed,
+            pp_group=None,
+            vp_stage=1 if explicit_splits else None,
+            virtual_pipeline_model_parallel_size=2 if explicit_splits else None,
+        )
+        if explicit_splits:
+            with pytest.raises(ValueError, match="PP x VPP topology"):
+                select_pipeline_segment_from_config_list(parsed, pp_group=None, vp_stage=None)
+
+    assert offset == (1 if explicit_splits else 0)
+    assert len(configs) == (2 if explicit_splits else 3)
+    assert len({id(config) for config in configs}) == len(configs)
+    assert all(type(config) is MLPLayerConfig for config in configs)
+    assert all(config is not layer and config is not mtp_layer for config in configs)
+    assert all(config.ffn_hidden_size == layer.ffn_hidden_size for config in configs)
+    assert all(config.is_hybrid_model for config in configs)
+    assert not layer.is_hybrid_model
+    assert parsed.mtp_layer_config_list == (mtp_layer,)
 
 
 def _make_transformer_config() -> TransformerConfig:
@@ -50,10 +105,12 @@ def _assert_layer_config_types(layer_config_list, pattern: str) -> None:
     ]
 
 
-def _assert_config_contents_equal(actual, expected) -> None:
-    assert vars(actual).keys() == vars(expected).keys()
+def _assert_source_config_preserved(actual, expected) -> None:
+    actual_vars = vars(actual)
+    # Layer-specific defaults can add fields beyond the copied source config.
+    assert vars(expected).keys() <= actual_vars.keys()
     for field_name, expected_value in vars(expected).items():
-        actual_value = getattr(actual, field_name)
+        actual_value = actual_vars[field_name]
         if isinstance(expected_value, functools.partial):
             assert isinstance(actual_value, functools.partial)
             assert actual_value.func is expected_value.func
@@ -109,10 +166,67 @@ class TestPatternFromRatios:
 
 
 @pytest.mark.internal
+class TestHybridLayerPattern:
+
+    def test_flat_layers_and_schedule_entries(self):
+        pattern = HybridLayerPattern.parse("M[*E]-")
+        assert pattern.layers == ("M", "*", "E", "-")
+        assert pattern.num_layers() == 4
+        assert pattern.schedule_group_sizes == (1, 2, 1)
+        assert list(pattern.groups()) == [("M",), ("*", "E"), ("-",)]
+        assert pattern.has_groups
+        assert str(pattern) == "M[*E]-"
+        assert not HybridLayerPattern.parse("M*E-").has_groups
+
+    def test_single_layer_groups_are_plain_layers(self):
+        pattern = HybridLayerPattern.parse("[M][E]")
+        assert pattern.schedule_group_sizes == (1, 1)
+        assert not pattern.has_groups
+        assert str(pattern) == "ME"
+
+    @pytest.mark.parametrize(
+        "start, stop, expected",
+        [(0, 1, "M"), (1, 3, "[*E]"), (0, 3, "M[*E]"), (3, 4, "-"), (1, 1, "")],
+    )
+    def test_slice_keeps_whole_groups(self, start, stop, expected):
+        assert str(HybridLayerPattern.parse("M[*E]-").slice(start, stop)) == expected
+
+    @pytest.mark.parametrize("start, stop", [(0, 2), (2, 4), (2, 3), (-1, 2), (0, 5), (3, 2)])
+    def test_slice_rejects_split_groups_and_bad_ranges(self, start, stop):
+        with pytest.raises(ValueError):
+            HybridLayerPattern.parse("M[*E]-").slice(start, stop)
+
+    @pytest.mark.parametrize(
+        "layers, sizes", [(("M", "E"), (1,)), (("E", "M"), (2,)), (("M",), (0, 1))]
+    )
+    def test_rejects_invalid_partitions(self, layers, sizes):
+        with pytest.raises(ValueError):
+            HybridLayerPattern(layers, sizes)
+
+
+@pytest.mark.internal
 class TestValidateSegmentLayers:
 
     def setup_method(self):
         self.config = _make_transformer_config()
+
+    def test_group_patterns(self):
+        """Brackets group schedule entries. Layer configs stay one per physical layer."""
+        result = validate_segment_layers("M[M*]-", self.config)
+        _assert_layer_config_types(result, "MM*-")
+        assert get_layer_type_list_from_layer_config_list(result) == ['M', 'M', '*', '-']
+        assert len({id(config) for config in result}) == len(result)
+
+    @pytest.mark.parametrize(
+        "group",
+        ["M*E", "M*-", "MGE", "M+E", "MD-", "*", "MCE", "MHE", "MWE", "MM", "**", "M*M*-", "-E"],
+    )
+    def test_group_patterns_parse(self, group):
+        """Groups keep each layer's own checkpoint key, so layer types may repeat."""
+        pattern = HybridLayerPattern.parse(f"[{group}]")
+        assert pattern.layers == tuple(group)
+        assert pattern.schedule_group_sizes == (len(group),)
+        _assert_layer_config_types(validate_segment_layers(f"[{group}]", self.config), group)
 
     def test_valid_patterns(self):
         """Test that valid segment patterns produce configs in the correct order."""
@@ -126,6 +240,7 @@ class TestValidateSegmentLayers:
             "GEGEGE*E",
             "MDMD",
             "M+M+",
+            "WECEH+",
         ]:
             result = validate_segment_layers(pattern, self.config)
             _assert_layer_config_types(result, pattern)
@@ -147,8 +262,10 @@ class TestValidateSegmentLayers:
         assert type(layer_config_list[0]) is config_class
         assert isinstance(layer_config_list[0], TransformerConfig)
         assert layer_config_list[0] is not self.config
-        _assert_config_contents_equal(layer_config_list[0], self.config)
+        _assert_source_config_preserved(layer_config_list[0], self.config)
         assert layer_config_list[0].hidden_size == self.config.hidden_size
+        if layer_symbol in _DSV4_COMPRESS_RATIOS:
+            assert layer_config_list[0].compress_ratio == _DSV4_COMPRESS_RATIOS[layer_symbol]
         _assert_layer_config_types(layer_config_list, layer_symbol)
 
     def test_all_layer_symbols_have_an_expected_config_class(self):
@@ -203,6 +320,10 @@ class TestValidateSegmentLayers:
         with pytest.raises(ValueError):
             validate_segment_layers("M/M", self.config)  # MTP separator not valid in a segment
         with pytest.raises(ValueError):
+            validate_segment_layers("M[[M]]", self.config)  # nested groups are not valid
+        with pytest.raises(ValueError):
+            validate_segment_layers("M[EM]", self.config)  # MoE must be last in a group
+        with pytest.raises(ValueError):
             # Not allowed to have both standard Attention and MLA/DSA
             validate_segment_layers("MDM*-", self.config)
         with pytest.raises(ValueError):
@@ -210,6 +331,17 @@ class TestValidateSegmentLayers:
             # as DSA: * uses the model-level rotary_pos_emb while + uses MLA's
             # own decoupled RoPE).
             validate_segment_layers("M+M*-", self.config)
+
+    def test_dsv4_attention_symbols(self):
+        assert {Symbols.WINDOW, Symbols.CSA, Symbols.HCA, Symbols.MLA} <= Symbols.MLA_ATTENTION
+        assert CSALayerConfig in Symbols.ATTENTION_LAYER_CONFIGS
+        layer_configs = validate_segment_layers("WDCH+", self.config)
+        _assert_layer_config_types(layer_configs, "WDCH+")
+        assert [layer_configs[index].compress_ratio for index in (0, 2, 3)] == [
+            _DSV4_COMPRESS_RATIOS[symbol] for symbol in (Symbols.WINDOW, Symbols.CSA, Symbols.HCA)
+        ]
+        with pytest.raises(ValueError):
+            validate_segment_layers("W*C", self.config)
 
 
 @pytest.mark.internal
@@ -219,6 +351,8 @@ class TestGetHybridTotalLayerCount:
         assert get_hybrid_total_layer_count("M*M*") == 4
         assert get_hybrid_total_layer_count("MMMM") == 4
         assert get_hybrid_total_layer_count("M") == 1
+        assert get_hybrid_total_layer_count("[M*E]") == 3
+        assert get_hybrid_total_layer_count("M[M*]-") == 4
 
     def test_with_pipe_separators(self):
         assert get_hybrid_total_layer_count("M-M-|M-M*-") == 9
@@ -264,6 +398,8 @@ class TestParseHybridPattern:
         """Test patterns without MTP (no / separator)."""
         test_cases = [
             ("M*M*", "M*M*"),
+            ("[M*E]", "[M*E]"),
+            ("M[M*]-", "M[M*]-"),
             ("MMMM", "MMMM"),
             ("*M*M", "*M*M"),
             ("MM-*", "MM-*"),
@@ -311,12 +447,18 @@ class TestParseHybridPattern:
             ("MMMM/*M/*M/*M", "MMMM", "*M", 3),
             ("M*/*/*/*", "M*", "*", 3),
             ("M/M/M/M/M", "M", "M", 4),
+            ("C-H-/W-/W-", "C-H-", "W-", 2),
         ]
         for pattern, expected_main, expected_mtp, expected_depths in test_cases:
             result = parse_hybrid_pattern(pattern)
             assert result.main_pattern == expected_main, f"Failed for pattern: {pattern}"
             assert result.mtp_pattern == expected_mtp, f"Failed for pattern: {pattern}"
             assert result.mtp_num_depths == expected_depths, f"Failed for pattern: {pattern}"
+
+    @pytest.mark.parametrize("pattern", ["*-/C-", "C-/*-"])
+    def test_rejects_standard_and_mla_attention_across_main_and_mtp(self, pattern):
+        with pytest.raises(ValueError, match="both Attention and MLA/DSA/CSA/HCA/Window"):
+            parse_hybrid_pattern(pattern)
 
     def test_pipe_with_mtp(self):
         """Test patterns with both pipe and MTP separators."""
@@ -342,10 +484,21 @@ class TestParseHybridPattern:
             "M*X*",  # X is not valid
             "MaMM",  # a is not valid
             "M*M*1",  # 1 is not valid
+            "M[M*]X",  # X is not valid after a group
         ]
         for pattern in invalid_patterns:
             with pytest.raises(ValueError, match="not a valid layer symbol"):
                 parse_hybrid_pattern(pattern)
+
+    def test_invalid_group_syntax(self):
+        with pytest.raises(ValueError, match="without a matching"):
+            parse_hybrid_pattern("M[M*")
+        with pytest.raises(ValueError, match="not supported"):
+            parse_hybrid_pattern("M[M[*]]")
+        with pytest.raises(ValueError, match="cannot be empty"):
+            parse_hybrid_pattern("M[]")
+        with pytest.raises(ValueError, match="must be the last"):
+            parse_hybrid_pattern("M[EM]")
 
     def test_invalid_symbols_in_mtp_pattern(self):
         """Test that invalid symbols in MTP pattern raise ValueError."""
@@ -420,75 +573,103 @@ class TestGetHybridLayerCounts:
     def test_simple_pattern(self):
         assert get_hybrid_layer_counts("M*M*") == {
             '*': 2,
+            'C': 0,
             'D': 0,
             'G': 0,
+            'H': 0,
+            'K': 0,
             'M': 2,
             '+': 0,
             '-': 0,
             'E': 0,
+            'W': 0,
         }
 
     def test_all_layer_types(self):
         # Not allowed to have both standard Attention and MLA/DSA, so we do separate asserts.
         assert get_hybrid_layer_counts("MG*-E") == {
             '*': 1,
+            'C': 0,
             'D': 0,
             'G': 1,
+            'H': 0,
+            'K': 0,
             'M': 1,
             '+': 0,
             '-': 1,
             'E': 1,
+            'W': 0,
         }
         assert get_hybrid_layer_counts("MGD-E") == {
             '*': 0,
+            'C': 0,
             'D': 1,
             'G': 1,
+            'H': 0,
+            'K': 0,
             'M': 1,
             '+': 0,
             '-': 1,
             'E': 1,
+            'W': 0,
         }
         assert get_hybrid_layer_counts("MG+-E") == {
             '*': 0,
+            'C': 0,
             'D': 0,
             'G': 1,
+            'H': 0,
+            'K': 0,
             'M': 1,
             '+': 1,
             '-': 1,
             'E': 1,
+            'W': 0,
         }
 
     def test_with_pipes(self):
         # Pipes should be skipped in counting
         assert get_hybrid_layer_counts("M*|M*") == {
             '*': 2,
+            'C': 0,
             'D': 0,
             'G': 0,
+            'H': 0,
+            'K': 0,
             'M': 2,
             '+': 0,
             '-': 0,
             'E': 0,
+            'W': 0,
         }
         assert get_hybrid_layer_counts("M-M-|M-M*-") == {
             '*': 1,
+            'C': 0,
             'D': 0,
             'G': 0,
+            'H': 0,
+            'K': 0,
             'M': 4,
             '+': 0,
             '-': 4,
             'E': 0,
+            'W': 0,
         }
 
     def test_with_mtp(self):
         # MTP pattern "MM" repeated 2 depths -> 4 extra mamba layers
         assert get_hybrid_layer_counts("M*M*/MM/MM") == {
             '*': 2,
+            'C': 0,
             'D': 0,
             'G': 0,
+            'H': 0,
+            'K': 0,
             'M': 6,
             '+': 0,
             '-': 0,
             'E': 0,
+            'W': 0,
         }
 
     def test_with_pipes_and_mtp(self):
@@ -496,91 +677,138 @@ class TestGetHybridLayerCounts:
         # MTP: MM x 2 depths -> +4 mamba
         assert get_hybrid_layer_counts("M-M-|M-M*-/MM/MM") == {
             '*': 1,
+            'C': 0,
             'D': 0,
             'G': 0,
+            'H': 0,
+            'K': 0,
             'M': 8,
             '+': 0,
             '-': 4,
             'E': 0,
+            'W': 0,
         }
 
     def test_moe_pattern(self):
         assert get_hybrid_layer_counts("MEME") == {
             '*': 0,
+            'C': 0,
             'D': 0,
             'G': 0,
+            'H': 0,
+            'K': 0,
             'M': 2,
             '+': 0,
             '-': 0,
             'E': 2,
+            'W': 0,
+        }
+
+    def test_group_pattern(self):
+        assert get_hybrid_layer_counts("M[M*]E") == {
+            '*': 1,
+            'C': 0,
+            'D': 0,
+            'G': 0,
+            'H': 0,
+            'K': 0,
+            'M': 2,
+            '+': 0,
+            '-': 0,
+            'E': 1,
+            'W': 0,
         }
 
     def test_mtp_with_attention(self):
         # MTP pattern "*M" repeated 3 depths -> 3 attn + 3 mamba from MTP
         assert get_hybrid_layer_counts("MMMM/*M/*M/*M") == {
             '*': 3,
+            'C': 0,
             'D': 0,
             'G': 0,
+            'H': 0,
+            'K': 0,
             'M': 7,
             '+': 0,
             '-': 0,
             'E': 0,
+            'W': 0,
         }
 
     def test_gdn_pattern(self):
         assert get_hybrid_layer_counts("GMGM") == {
             '*': 0,
+            'C': 0,
             'D': 0,
             'G': 2,
+            'H': 0,
+            'K': 0,
             'M': 2,
             '+': 0,
             '-': 0,
             'E': 0,
+            'W': 0,
         }
 
     def test_gdn_hybrid_pattern(self):
         # GDN + Mamba + Attention
         assert get_hybrid_layer_counts("G*GM*") == {
             '*': 2,
+            'C': 0,
             'D': 0,
             'G': 2,
+            'H': 0,
+            'K': 0,
             'M': 1,
             '+': 0,
             '-': 0,
             'E': 0,
+            'W': 0,
         }
 
     def test_dsa_pattern(self):
         assert get_hybrid_layer_counts("DMDM") == {
             '*': 0,
+            'C': 0,
             'D': 2,
             'G': 0,
+            'H': 0,
+            'K': 0,
             'M': 2,
             '+': 0,
             '-': 0,
             'E': 0,
+            'W': 0,
         }
 
     def test_mla_pattern(self):
         assert get_hybrid_layer_counts("+M+M") == {
             '*': 0,
+            'C': 0,
             'D': 0,
             'G': 0,
+            'H': 0,
+            'K': 0,
             'M': 2,
             '+': 2,
             '-': 0,
             'E': 0,
+            'W': 0,
         }
 
     def test_empty_pattern(self):
         assert get_hybrid_layer_counts("") == {
             '*': 0,
+            'C': 0,
             'D': 0,
             'G': 0,
+            'H': 0,
+            'K': 0,
             'M': 0,
             '+': 0,
             '-': 0,
             'E': 0,
+            'W': 0,
         }
 
 
@@ -656,6 +884,21 @@ class TestSelectPipelineSegment:
             )
             _assert_layer_config_types(layer_configs, expected_pattern)
             assert offset == expected_offset, f"Failed for vp_stage={vp_stage}"
+
+    @patch('megatron.core.models.hybrid.hybrid_layer_allocation.log_on_each_pipeline_stage')
+    def test_group_segment_offsets(self, mock_log):
+        layer_configs, offset = select_pipeline_segment(
+            "[M*E]|M-", self.config, pp_group=None, vp_stage=1
+        )
+        _assert_layer_config_types(layer_configs, "M-")
+        assert offset == 3
+
+    @patch('megatron.core.models.hybrid.hybrid_layer_allocation.log_on_each_pipeline_stage')
+    def test_group_segment_pattern(self, mock_log):
+        segment, offset = select_pipeline_segment_pattern("M-|[M*E]-", pp_group=None, vp_stage=1)
+        assert str(segment) == "[M*E]-"
+        assert segment.schedule_group_sizes == (3, 1)
+        assert offset == 2
 
     @patch('megatron.core.models.hybrid.hybrid_layer_allocation.log_on_each_pipeline_stage')
     def test_empty_segment(self, mock_log):
@@ -903,6 +1146,15 @@ class TestSelectPipelineSegmentLegacyFallback:
             call_args = mock_warn.call_args
             assert "DEPRECATION" in call_args[0][2]
 
+    def test_auto_split_keeps_groups_whole(self):
+        layers, offset = self._call_for_rank("[M*][M*]", pp_rank=1, pp_size=2)
+        _assert_layer_config_types(layers, "M*")
+        assert offset == 2
+
+    def test_auto_split_rejects_splitting_a_group(self):
+        with pytest.raises(ValueError, match="split a bracketed"):
+            self._call_for_rank("[M*M*]", pp_rank=0, pp_size=2)
+
     def test_all_ranks_cover_full_pattern(self):
         """All ranks together should reconstruct the original layer list."""
         pattern = "M*M*M*"
@@ -992,6 +1244,13 @@ class TestGetLayerMapsFromLayerTypeList:
         assert mamba_map == {1: 0, 3: 1}
         assert mlp_map == {}
         assert moe_map == {}
+
+    def test_dsv4_attention_variants(self):
+        """C/H/W layers get independent maps and retain their local ordering."""
+        maps = get_layer_maps_from_layer_type_list(["C", "H", "W", "C"])
+        assert maps[Symbols.CSA] == {0: 0, 3: 1}
+        assert maps[Symbols.HCA] == {1: 0}
+        assert maps[Symbols.WINDOW] == {2: 0}
 
     def test_mixed_dsa_and_mla(self):
         """DSA and MLA layers maintain separate local indices."""

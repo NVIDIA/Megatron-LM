@@ -5,8 +5,8 @@ import faulthandler
 import json
 import logging
 import signal
-import socket
 import time
+import uuid
 from collections import OrderedDict, deque
 from multiprocessing import Event
 from multiprocessing.connection import Connection
@@ -14,15 +14,22 @@ from multiprocessing.connection import Connection
 import numpy as np
 import torch
 
+from megatron.core.inference.bind_address import advertised_endpoint, resolve_bind_host
 from megatron.core.inference.config import (
     MediaCacheCoordinatorPolicy,
     PrefixCachingCoordinatorPolicy,
 )
+from megatron.core.inference.disaggregation.coordinator_runtime import DisaggCoordinatorRuntime
+from megatron.core.inference.disaggregation.handoff_ownership import HandoffOwnership
 from megatron.core.inference.headers import Headers, UnknownHeaderError
-from megatron.core.inference.inference_request import compute_block_hashes_batched
-from megatron.core.inference.text_generation_controllers.text_generation_controller import (
-    TextGenerationController,
+from megatron.core.inference.inference_request import (
+    DynamicInferenceRequest,
+    Status,
+    compute_routing_block_hashes,
 )
+from megatron.core.inference.routing import select_engine
+from megatron.core.inference.sampling_params import SamplingParams
+from megatron.core.inference.utils import detokenize_tokens
 
 from .handlers import HANDLERS
 from .state import CoordinatorState
@@ -89,6 +96,8 @@ class DataParallelInferenceCoordinator:
         next_request_id (int): A counter for generating unique server-side request IDs.
     """
 
+    disaggregated_runtime: DisaggCoordinatorRuntime | None = None
+
     # Exposed as a class attribute for backwards compatibility; the canonical
     # definition lives in state.py.
     CoordinatorState = CoordinatorState
@@ -115,6 +124,9 @@ class DataParallelInferenceCoordinator:
         vision_embedding_cache_enabled: bool = False,
         schedule_output_path: str | None = None,
         hostname: str | None = None,
+        disaggregated: bool = False,
+        initial_state: CoordinatorState = CoordinatorState.RUNNING,
+        expandable_token_ids: set[int] | None = None,
     ):
         """
         Initializes the inference coordinator.
@@ -129,8 +141,11 @@ class DataParallelInferenceCoordinator:
                 expected to connect.
             tokenizer: The tokenizer to use for prompt tokenization and detokenization.
             inference_coordinator_port (Optional[int]): The TCP port number to bind the server to.
-            prefix_cache_ttl_seconds (float): How long a routed block is assumed to
-                still be held by the engine it was routed to.
+            hostname (str | None): Address to bind the ROUTER socket to. Defaults to loopback;
+                see `megatron.core.inference.bind_address`. The address reported to the parent
+                is one a peer can connect to, even when this is a wildcard like ``0.0.0.0``.
+            prefix_cache_ttl_seconds (float): How long routed prefix blocks and media are
+                assumed to remain cached by their assigned engines.
             prefix_caching_routing_alpha (float): How hard to penalise load when
                 routing on prefix affinity: score = cache_score - alpha *
                 relative_load, measured against the fleet mean. Dimensionless and
@@ -143,6 +158,12 @@ class DataParallelInferenceCoordinator:
                 reusable projected media embeddings.
             max_requests (int): Max concurrent requests per rank, used to cap load
                 balancing and to gate media affinity on spare capacity.
+            expandable_token_ids (Optional[set[int]]): Compact media token IDs whose
+                consecutive expanded runs are collapsed for routing hashes.
+            initial_state (CoordinatorState): State the control-signal machine starts in.
+                RUNNING by default; SUSPENDED when the engines are constructed without weights.
+                It must match the engines' start state: RESUME is honored only from SUSPENDED,
+                so engines built suspended behind a RUNNING coordinator never resume.
         """
         assert HAVE_ZMQ, (
             "please install the pyzmq library to use DataParallelInferenceCoordinator\n"
@@ -152,7 +173,9 @@ class DataParallelInferenceCoordinator:
             "please install the messagepack library to use DataParallelInferenceCoordinator\n"
             "pip install msgpack"
         )
+        assert initial_state in (CoordinatorState.RUNNING, CoordinatorState.SUSPENDED)
         self.pipe_connection = pipe_connection
+        self.instance_id = uuid.uuid4().hex
         self.data_parallel_size = data_parallel_size
         self.context = zmq.Context()
 
@@ -163,8 +186,7 @@ class DataParallelInferenceCoordinator:
         # 3. data parallel ranks return completed requests to this socket. We route them back to
         #    the user that had submitted the request originally.
 
-        # Get local IP.
-        local_ip = hostname or socket.gethostname()
+        local_ip = resolve_bind_host(hostname)
 
         self.router_socket = self.context.socket(zmq.ROUTER)
         # Raise error if the other side of the connection has dropped.
@@ -187,11 +209,12 @@ class DataParallelInferenceCoordinator:
                 )
         if not is_bound:
             self.router_socket.bind_to_random_port(f"tcp://{local_ip}")
-        self.addr = self.router_socket.getsockopt_string(zmq.LAST_ENDPOINT)
+        self.addr = advertised_endpoint(
+            self.router_socket.getsockopt_string(zmq.LAST_ENDPOINT), local_ip
+        )
 
         # Send the address to the parent process.
         self.pipe_connection.send(self.addr)
-        self.pipe_connection.close()
 
         logging.info("Inference Coordinator: waiting for connections from data parallel ranks...")
         # First wait for all data parallel ranks to establish connections.
@@ -212,12 +235,13 @@ class DataParallelInferenceCoordinator:
         self.request_id_to_client_id = {}
         self.request_id_to_client_request_id = {}
         self.request_id_to_rank = {}  # Maps request_id → rank identity for pending count tracking
+        self.request_id_to_sampling_params = {}
         self.removed_engine_identities = set()
         self.client_request_to_request_id = {}
 
         self.next_request_id = 0
         self.tokenizer = tokenizer
-        self.state = CoordinatorState.RUNNING
+        self.state = initial_state
 
         # Prefix caching state for routing.
         self.block_size_tokens = block_size_tokens
@@ -227,6 +251,7 @@ class DataParallelInferenceCoordinator:
         self.prefix_cache_ttl_seconds = prefix_cache_ttl_seconds
         self.media_cache_coordinator_policy = media_cache_coordinator_policy
         self.media_cache_routing_weight = media_cache_routing_weight
+        self.expandable_token_ids = set(expandable_token_ids or ())
         self.vision_embedding_cache_enabled = vision_embedding_cache_enabled
         if self.media_cache_routing_weight < 0:
             raise ValueError("media_cache_routing_weight must be non-negative.")
@@ -257,14 +282,21 @@ class DataParallelInferenceCoordinator:
         # removing an engine renumbers the ranks, which would leave queued entries
         # pointing at the wrong one.
         self._hash_expiry: deque = deque()
-        self._media_cache_affinity: OrderedDict[str, bytes] = OrderedDict()
+        self._media_cache_affinity: OrderedDict[tuple[str, ...], dict[bytes, float]] = OrderedDict()
         self._media_cache_affinity_max_entries = _DEFAULT_MEDIA_CACHE_AFFINITY_MAX_ENTRIES
+        self._media_affinity_expiry: deque = deque()
 
         # Clients that have completed the CONNECT handshake.
         self.known_clients = set()
+        self.handoff_ownership = HandoffOwnership()
 
         # Header -> handler dispatch table, sourced from the handler registry.
         self._handlers = dict(HANDLERS)
+        self.disaggregated_runtime = DisaggCoordinatorRuntime(self) if disaggregated else None
+
+    def is_disaggregated_inference(self) -> bool:
+        """Whether this coordinator manages native prefill/decode handoffs."""
+        return self.disaggregated_runtime is not None
 
     def get_least_loaded_data_parallel_rank(self):
         """
@@ -275,17 +307,34 @@ class DataParallelInferenceCoordinator:
         Returns:
             bytes: The ZMQ identity of the least-loaded data parallel rank.
         """
-        if not self._identities_list:
-            raise RuntimeError("No engines connected")
-        best_idx = int(np.argmin(self._pending_counts))
-        return self._identities_list[best_idx]
+        return select_engine(self._identities_list, self._pending_counts)
 
-    def _update_media_affinity(self, media_cache_key: str, identity: bytes) -> None:
-        """Record the rank most recently assigned a generated media key."""
-        self._media_cache_affinity.pop(media_cache_key, None)
-        self._media_cache_affinity[media_cache_key] = identity
+    def _update_media_affinity(self, media_hash_keychain: tuple[str, ...], identity: bytes) -> None:
+        """Record every rank assigned the complete media keychain."""
+        now = time.monotonic()
+        assigned_identities = self._media_cache_affinity.pop(media_hash_keychain, {})
+        assigned_identities[identity] = now
+        self._media_cache_affinity[media_hash_keychain] = assigned_identities
+        self._media_affinity_expiry.append((now, media_hash_keychain, identity))
         if len(self._media_cache_affinity) > self._media_cache_affinity_max_entries:
             self._media_cache_affinity.popitem(last=False)
+
+        self._expire_media_affinity(now)
+
+    def _expire_media_affinity(self, now):
+        """Prune media-engine assignments that exceed the cache TTL."""
+        ttl = self.prefix_cache_ttl_seconds
+        while self._media_affinity_expiry:
+            touched, media_hash_keychain, identity = self._media_affinity_expiry[0]
+            if now - touched <= ttl:
+                break
+            self._media_affinity_expiry.popleft()
+            assigned_identities = self._media_cache_affinity.get(media_hash_keychain)
+            if assigned_identities is None or assigned_identities.get(identity) != touched:
+                continue
+            del assigned_identities[identity]
+            if not assigned_identities:
+                del self._media_cache_affinity[media_hash_keychain]
 
     def _register_rank_identity(self, identity):
         """Register a new rank identity in the scoring data structures.
@@ -307,6 +356,15 @@ class DataParallelInferenceCoordinator:
             len(self._identities_list),
         )
 
+    def _forget_client_request(self, request_id):
+        """Remove both directions of client routing and return the former client IDs."""
+        self.request_id_to_sampling_params.pop(request_id, None)
+        client_identity = self.request_id_to_client_id.pop(request_id, None)
+        client_request_id = self.request_id_to_client_request_id.pop(request_id, None)
+        if client_identity is not None and client_request_id is not None:
+            self.client_request_to_request_id.pop((client_identity, client_request_id), None)
+        return client_identity, client_request_id
+
     def _remove_engine(self, identity):
         """Remove a disconnected engine from all routing bookkeeping.
         Called both during shutdown and when an engine becomes unreachable mid-operation
@@ -314,13 +372,31 @@ class DataParallelInferenceCoordinator:
         rebuild are acceptable because the number of connected engines is small; optimize
         only if dynamic registration/deregistration at high engine counts becomes a use case.
         """
+        if identity not in self.identities_of_data_parallel_ranks:
+            return
+        if not self.is_disaggregated_inference():
+            affected_request_ids = [
+                request_id
+                for request_id, assigned_identity in self.request_id_to_rank.items()
+                if assigned_identity == identity
+            ]
+            for request_id in affected_request_ids:
+                self._fail_request(request_id, f"engine {identity!r} disconnected")
+
         self.identities_of_data_parallel_ranks.remove(identity)
         self.removed_engine_identities.add(identity)
-        self._media_cache_affinity = OrderedDict(
-            (media_key, assigned_identity)
-            for media_key, assigned_identity in self._media_cache_affinity.items()
-            if assigned_identity != identity
-        )
+        remaining_media_affinity = OrderedDict()
+        for media_keychain, assigned_identities in self._media_cache_affinity.items():
+            remaining_identities = {
+                assigned_identity: timestamp
+                for assigned_identity, timestamp in assigned_identities.items()
+                if assigned_identity != identity
+            }
+            if remaining_identities:
+                remaining_media_affinity[media_keychain] = remaining_identities
+        self._media_cache_affinity = remaining_media_affinity
+        # Losing the control connection does not prove source allocations are gone.
+        # Keep handoff ownership so cleanup can retry if the engine reconnects.
         idx = self.identity_to_rank_index.pop(identity, None)
         if idx is None:
             return
@@ -345,30 +421,103 @@ class DataParallelInferenceCoordinator:
             if new_row:
                 new_hash_table[h] = new_row
         self._hash_table = new_hash_table
+        # Remove role routing and fail disaggregated work assigned to the dead engine.
+        if self.is_disaggregated_inference():
+            self.disaggregated_runtime.remove_engine(identity)
         logging.warning(
             "Coordinator: removed engine %s (now %d engines)",
             identity,
             len(self.identities_of_data_parallel_ranks),
         )
 
-    def _send_to_engine(self, identity, frames):
-        """Send a message to an engine, removing it from the pool if unreachable.
+    def _send_to_engine(self, identity, frames, *, remove_unreachable=True):
+        """Send a message to an engine, optionally removing it if unreachable.
 
         Args:
             identity: ZMQ identity of the target engine.
             frames (list): Raw frames to send, metadata frame first.
 
         Returns:
-            True if the send succeeded, False if the engine was unreachable and removed.
+            True if the send succeeded, otherwise False.
         """
         try:
             self.router_socket.send_multipart([identity, *frames])
             return True
         except zmq.error.ZMQError as e:
             if e.errno == zmq.EHOSTUNREACH:
-                self._remove_engine(identity)
+                if remove_unreachable:
+                    self._remove_engine(identity)
                 return False
             raise
+
+    def _send_to_client(self, frames):
+        """Best-effort reply to a client that may have disconnected.
+
+        Frames include the ROUTER identity. Request bookkeeping must still finish
+        when the consumer has gone away; transport errors other than an absent
+        route remain fatal.
+        """
+        try:
+            self.router_socket.send_multipart(frames)
+            return True
+        except zmq.ZMQError as error:
+            if error.errno != zmq.EHOSTUNREACH:
+                raise
+            self.known_clients.discard(frames[0])
+            logging.warning("Coordinator: client %r disconnected before its reply", frames[0])
+            return False
+
+    def _cleanup_request(self, request_id):
+        """Release one request's client ownership and engine load exactly once."""
+        client_identity = self.request_id_to_client_id.pop(request_id, None)
+        client_request_id = self.request_id_to_client_request_id.pop(request_id, None)
+        sampling_params = self.request_id_to_sampling_params.pop(request_id, None)
+        if client_identity is not None and client_request_id is not None:
+            self.client_request_to_request_id.pop((client_identity, client_request_id), None)
+
+        assigned_rank = self.request_id_to_rank.pop(request_id, None)
+        if assigned_rank is not None:
+            idx = self.identity_to_rank_index.get(assigned_rank)
+            if idx is not None:
+                assert self._pending_counts[idx] >= 1
+                self._pending_counts[idx] -= 1
+        return client_identity, client_request_id, sampling_params
+
+    def _fail_request(self, request_id, reason, sampling_params=None):
+        """Resolve an owned request with the engine's existing failed-reply schema."""
+        client_identity, client_request_id, stored_sampling_params = self._cleanup_request(
+            request_id
+        )
+        if client_identity is None or client_request_id is None:
+            return False
+
+        serialized_sampling_params = (
+            sampling_params if sampling_params is not None else stored_sampling_params
+        )
+        try:
+            params = (
+                serialized_sampling_params
+                if isinstance(serialized_sampling_params, SamplingParams)
+                else SamplingParams.deserialize(serialized_sampling_params or {})
+            )
+        except (AssertionError, TypeError, ValueError):
+            # Invalid saved parameters must not prevent a terminal failure reply.
+            logging.warning(
+                "Coordinator: invalid sampling parameters for failed request %d", request_id
+            )
+            params = SamplingParams()
+        failed_request = DynamicInferenceRequest(
+            request_id=request_id,
+            prompt_tokens=torch.empty(0, dtype=torch.int64),
+            sampling_params=params,
+            status=Status.FAILED,
+        )
+        failed_request.add_event_fail()
+        metadata = msgpack.packb([Headers.ENGINE_REPLY.value, client_request_id], use_bin_type=True)
+        body = msgpack.packb(failed_request.serialize(), use_bin_type=True)
+        logging.error("Coordinator: failing request %d: %s", request_id, reason)
+        self._send_to_client([client_identity, metadata, body])
+        return True
 
     def _broadcast_to_engines(self, payload):
         """Send a deserialized payload to every connected data parallel rank."""
@@ -376,24 +525,21 @@ class DataParallelInferenceCoordinator:
         for data_parallel_rank_id in list(self.identities_of_data_parallel_ranks):
             self._send_to_engine(data_parallel_rank_id, [serialized])
 
-    def compute_request_hashes(self, prompt, cache_salt: str | None = None):
+    def compute_request_hashes(self, prompt):
         """Compute compact-prompt affinity hashes on CPU.
-
-        For text requests these equal the engine's KV block hashes. For
-        multimodal requests they are routing proxies: the coordinator does not
-        preprocess media or expand placeholders, so the engine independently
-        computes authoritative KV hashes from its post-expansion tokens. With a
-        common media salt, compact-prefix matches remain a useful affinity
-        signal because equal media have equal expansion behavior.
 
         Callers decide whether hashes are wanted at all: computing them requires
         the decoded prompt, and decoding it is the cost the caller is usually
         trying to avoid. See handle_submit_request.
 
+        Multimodal hashes are not salted into request hashes, as they need to
+        align with the position of multimodal embeddings associated with a media
+        item to ensure prefix block hashes are computed accurately for caching.
+        A position-to-hash mapping will be passed to compute_block_hashes_batched
+        as block-wise cache salt in the inference engine.
+
         Args:
             prompt: Either a string (to be tokenized) or a list of token IDs.
-            cache_salt: Optional media identity mixed into the prompt hash
-                chain for multimodal affinity.
 
         Returns:
             List of integer routing hashes, one per complete block in the prompt.
@@ -402,12 +548,13 @@ class DataParallelInferenceCoordinator:
             tokens = self.tokenizer.tokenize(prompt)
         else:
             tokens = list(prompt)
-        token_tensor = torch.tensor(tokens, dtype=torch.int64)
-        return compute_block_hashes_batched(
-            token_tensor, self.block_size_tokens, cache_salt=cache_salt
+        return compute_routing_block_hashes(
+            tokens, self.block_size_tokens, self.expandable_token_ids
         )
 
-    def get_best_data_parallel_rank(self, request_hashes, media_cache_key: str | None = None):
+    def get_best_data_parallel_rank(
+        self, request_hashes, media_hash_keychain: tuple[str, ...] | None = None
+    ):
         """Select the best DP rank based on media affinity, prefix affinity, and load.
 
         Uses ``score = cache_score - alpha * relative_load``, where
@@ -417,13 +564,39 @@ class DataParallelInferenceCoordinator:
 
         Args:
             request_hashes: List of block hashes for the request.
-            media_cache_key: Internally generated content key for request media.
+            media_hash_keychain: Internally generated content keys for request media.
 
         Returns:
             bytes: The ZMQ identity of the selected data parallel rank.
         """
+        return select_engine(
+            self._identities_list,
+            self._pending_counts,
+            affinity_scores=self.get_routing_affinity(
+                self._identities_list, self._pending_counts, request_hashes, media_hash_keychain
+            ),
+            routing_alpha=self.prefix_caching_routing_alpha,
+        )
+
+    def get_routing_affinity(
+        self,
+        identities: list[bytes],
+        counts: np.ndarray,
+        request_hashes: list[int],
+        media_hash_keychain: tuple[str, ...] | None = None,
+    ) -> np.ndarray | None:
+        """Read normalized cache affinity for an ordered eligible engine pool.
+
+        Return None when no candidate has a policy-enabled cache hit. Counts
+        align with identities and gate media affinity at request capacity.
+        Cache state stays here; callers own eligibility, load and selection.
+        """
         # Use load-balancing if text or multimodal coordination affinity is deactivated.
-        has_media = isinstance(media_cache_key, str) and bool(media_cache_key)
+        has_media = (
+            isinstance(media_hash_keychain, tuple)
+            and bool(media_hash_keychain)
+            and all(isinstance(key, str) and key for key in media_hash_keychain)
+        )
         use_prefix_affinity = (
             self.enable_prefix_caching
             and bool(request_hashes)
@@ -436,28 +609,33 @@ class DataParallelInferenceCoordinator:
             and self.media_cache_coordinator_policy == MediaCacheCoordinatorPolicy.AFFINITY
         )
         if not use_prefix_affinity and not use_media_affinity:
-            return self.get_least_loaded_data_parallel_rank()
+            return None
 
         # Compute text affinity.
-        n_ranks = len(self._identities_list)
+        n_ranks = len(identities)
         prefix_blocks = np.zeros(n_ranks, dtype=np.float64)
         if use_prefix_affinity:
             prefix_blocks = self._prefix_depth_vector(request_hashes)
+            if identities is not self._identities_list:
+                prefix_blocks = prefix_blocks[
+                    [self.identity_to_rank_index[identity] for identity in identities]
+                ]
 
         # Compute multimodal affinity.
         media_hit = np.zeros(n_ranks, dtype=np.float64)
         if use_media_affinity:
-            media_identity = self._media_cache_affinity.get(media_cache_key)
-            media_rank_idx = self.identity_to_rank_index.get(media_identity)
-            if (
-                media_rank_idx is not None
-                and self._pending_counts[media_rank_idx] < self.max_requests
-            ):
-                media_hit[media_rank_idx] = 1.0
+            # Lookup engine ranks that have affinity with the keychain.
+            media_identities = self._media_cache_affinity.get(media_hash_keychain, {})
+            for media_identity in media_identities:
+                if media_identity in identities:
+                    media_rank_idx = identities.index(media_identity)
+                    if counts[media_rank_idx] < self.max_requests:
+                        # Multimodal keychain engine rank affinity hit.
+                        media_hit[media_rank_idx] = 1.0
 
         # If there are no hits anywhere, just fall-back to load balancing.
         if not prefix_blocks.any() and not media_hit.any():
-            return self.get_least_loaded_data_parallel_rank()
+            return None
 
         # Fraction of this request's reusable work that each rank already holds,
         # combining prompt blocks with a weighted media hit. Normalized by the most
@@ -468,32 +646,7 @@ class DataParallelInferenceCoordinator:
         maximum_reusable_work = prefix_block_count + (
             self.media_cache_routing_weight if use_media_affinity else 0.0
         )
-        cache_score = (
-            reusable_work / maximum_reusable_work if maximum_reusable_work > 0 else reusable_work
-        )
-
-        # Penalise a rank for the load it carries *relative to the fleet* rather
-        # than for its absolute occupancy. Measuring against max_requests scales
-        # the term by a configured ceiling instead of the actual operating point:
-        # with a large ceiling a sizeable imbalance stays a small fraction of it,
-        # so affinity wins however lopsided the fleet gets. Against the mean the
-        # term vanishes while ranks are even -- at saturation this is pure affinity
-        # -- and grows only as they diverge, which is the drain at the end of a
-        # batch, exactly when work should spread to idle ranks.
-        #
-        # Subtractive rather than a convex blend, so a full cache hit cannot cancel
-        # the load term and strand work on a saturated rank. Both terms are
-        # normalized, which is what makes alpha dimensionless.
-        #
-        # The mean is floored at 1 so a near-idle fleet does not turn a single
-        # in-flight request into a large relative load and thrash on noise.
-        mean_load = float(self._pending_counts.mean()) if n_ranks else 0.0
-        relative_load = (self._pending_counts - mean_load) / max(1.0, mean_load)
-        scores = cache_score - self.prefix_caching_routing_alpha * relative_load
-
-        # Tiebreak: highest score, then least loaded, then lowest rank index.
-        order = np.lexsort((np.arange(n_ranks), self._pending_counts, -scores))
-        return self._identities_list[int(order[0])]
+        return reusable_work / maximum_reusable_work if maximum_reusable_work > 0 else reusable_work
 
     def _update_rank_hashes(self, rank_identity, request_hashes):
         """Record that a rank owns the given hashes.
@@ -582,13 +735,32 @@ class DataParallelInferenceCoordinator:
         A handler that returns a truthy value stops the loop.
         """
         # Todo [Siddharth]: Make this more robust to handle invalid messages.
+        self.router_socket.setsockopt(zmq.RCVTIMEO, 1000)
+        next_handoff_sweep = 0.0
         while True:
+            now = time.monotonic()
+            if now >= next_handoff_sweep:
+                if self.pipe_connection.poll(0):
+                    break
+                for request_id, engine in self.handoff_ownership.expired_unclaimed():
+                    if self._send_to_engine(
+                        engine,
+                        [msgpack.packb([Headers.RELEASE_KV.value, request_id])],
+                        remove_unreachable=False,
+                    ):
+                        self.handoff_ownership.release(request_id)
+                next_handoff_sweep = now + 1.0
             # Messages are one or more frames. frames[0] is the metadata frame:
             # a header plus whatever the coordinator needs to route the message.
             # Any later frames are opaque payload bodies, forwarded without ever
             # being decoded here -- that is what keeps this loop's cost
             # independent of prompt length.
-            sender_identity, *frames = self.router_socket.recv_multipart()
+            try:
+                sender_identity, *frames = self.router_socket.recv_multipart()
+            except zmq.Again:
+                if self.pipe_connection.poll(0):
+                    break
+                continue
 
             # An empty payload is a data parallel rank (re-)registering itself.
             if frames[0] == b"":
@@ -610,12 +782,13 @@ class DataParallelInferenceCoordinator:
             self.identities_of_data_parallel_ranks.append(sender_identity)
             self._register_rank_identity(sender_identity)
 
-    def detokenize(self, finished_request):
-        """
-        Detokenizes the generated tokens in the finished request.
+    def finalize_text(self, finished_request: dict) -> None:
+        """Populate ``generated_text`` by detokenizing a finished request's tokens.
 
-        This method uses the coordinator's tokenizer to convert the list of
-        generated token IDs back into human-readable text.
+        The coordinator does this only when ``detokenize_generations`` is enabled.
+        The ``/v1/chat/completions`` and ``/v1/completions`` handlers disable it,
+        so their reply bodies pass through unchanged and the frontend detokenizes
+        the generated token IDs while formatting the response.
 
         Args:
             finished_request (dict): The serialized merged request containing the
@@ -631,7 +804,7 @@ class DataParallelInferenceCoordinator:
         detokenize_stop_sequence = (finished_request.get("sampling_params", {}) or {}).get(
             "detokenize_stop_sequence", False
         )
-        finished_request["generated_text"] = TextGenerationController.detokenize(
+        finished_request["generated_text"] = detokenize_tokens(
             self.tokenizer,
             finished_request["generated_tokens"],
             remove_EOD=not detokenize_stop_sequence,
@@ -661,6 +834,9 @@ class DataParallelInferenceCoordinator:
         vision_embedding_cache_enabled: bool = False,
         schedule_output_path: str | None = None,
         hostname: str | None = None,
+        disaggregated: bool = False,
+        initial_state: CoordinatorState = CoordinatorState.RUNNING,
+        expandable_token_ids: set[int] | None = None,
     ):
         """
         Class method to instantiate and run the coordinator, for use in a separate process.
@@ -687,6 +863,10 @@ class DataParallelInferenceCoordinator:
             vision_embedding_cache_enabled (bool): Whether engines retain
                 reusable projected media embeddings.
             max_requests (int): Max concurrent requests per rank.
+            initial_state (CoordinatorState): State the control-signal machine starts in.
+                RUNNING by default; SUSPENDED when the engines are constructed without weights.
+            expandable_token_ids (Optional[set[int]]): Compact media token IDs whose
+                consecutive expanded runs are collapsed for routing hashes.
         """
         coordinator = cls(
             pipe_connection,
@@ -705,6 +885,9 @@ class DataParallelInferenceCoordinator:
             vision_embedding_cache_enabled=vision_embedding_cache_enabled,
             schedule_output_path=schedule_output_path,
             hostname=hostname,
+            disaggregated=disaggregated,
+            initial_state=initial_state,
+            expandable_token_ids=expandable_token_ids,
         )
         ready_event.set()
         try:

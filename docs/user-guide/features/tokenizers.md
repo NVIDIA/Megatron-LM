@@ -1,11 +1,11 @@
-<!---
+{/*
    Copyright (c) 2022-2026, NVIDIA CORPORATION. All rights reserved.
    NVIDIA CORPORATION and its licensors retain all intellectual property
    and proprietary rights in and to this software, related documentation
    and any modifications thereto. Any use, reproduction, disclosure or
    distribution of this software and related documentation without an express
    license agreement from NVIDIA CORPORATION is strictly prohibited.
--->
+*/}
 
 # Tokenizers
 
@@ -131,8 +131,23 @@ MegatronTokenizer.write_metadata(
     tokenizer_path="/path/to/tokenizer.model",
     tokenizer_library="sentencepiece",
     tokenizer_class=CustomTokenizer,
+    trust_remote_class=True,
+)
+
+# Load the tokenizer with the custom class
+tokenizer = MegatronTokenizer.from_pretrained(
+    tokenizer_path="/path/to/tokenizer.model",
+    trust_remote_class=True,
 )
 ```
+
+> **Custom classes require `trust_remote_class=True`.** Only `MegatronTokenizerText` and
+> `MegatronTokenizerVision` are loaded by default. Any other tokenizer class, including a subclass
+> such as `CustomTokenizer`, is rejected with a `ValueError` unless you pass
+> `trust_remote_class=True` to both `write_metadata()` and `from_pretrained()`. Loading a custom
+> class imports and executes its code, so only enable this for tokenizer directories and metadata
+> files you trust. The setting is never read from the metadata file. In training scripts, set
+> `--trust-remote-class`.
 
 ### TikToken Tokenizers
 
@@ -206,6 +221,19 @@ encoded_docs = tokenizer.tokenize_files("data.jsonl", field="text")
 
 `tokenize_files()` is only supported for the `huggingface` and `megatron` tokenizer libraries,
 and only when the tokenizer was constructed with `use_gigatoken=True`.
+
+**Faster Conversation Tokenization for SFT and Multimodal**
+
+`use_gigatoken=True` also speeds up `tokenize_conversation()` on the SFT (`SFTTokenizer`) and
+multimodal (`MegatronMultimodalTokenizer`) tokenizers: the chat template is rendered to text once,
+then re-encoded with GigaToken instead of the default Hugging Face tokenizer, while producing the
+same token ids. On a benchmark of a single conversation with 1370 messages, this measured ~30x
+faster than the default Hugging Face tokenizer:
+
+| Tokenizer | Execution time (1370-message conversation) |
+|---|---|
+| GigaToken (`use_gigatoken=True`) | 0.206449 s |
+| Hugging Face default | 6.432063 s |
 
 ## Integration with Megatron-LM
 

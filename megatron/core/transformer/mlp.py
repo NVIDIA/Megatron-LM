@@ -10,7 +10,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from megatron.core.activations import situ_glu, tanh_soft_clamp
+from megatron.core.activations import situ_glu, squared_relu, tanh_soft_clamp
 from megatron.core.dist_checkpointing import ShardedTensor
 from megatron.core.dist_checkpointing.mapping import (
     ReplicaId,
@@ -24,6 +24,7 @@ from megatron.core.fusions.fused_bias_geglu import (
 )
 from megatron.core.fusions.fused_bias_gelu import bias_gelu_impl
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl, weighted_bias_swiglu_impl
+from megatron.core.fusions.fused_weighted_squared_relu import weighted_squared_relu_impl
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -153,6 +154,22 @@ class MLPSubmodules:
     """
 
 
+def _mlp_projection_flops(
+    total_real_tokens_in_batch: float, fc1_dims: tuple[int, int], fc2_dims: tuple[int, int]
+) -> float:
+    """Count both dense MLP projections using their global input and output widths."""
+    fc1_in, fc1_out = fc1_dims
+    fc2_in, fc2_out = fc2_dims
+    return 2 * total_real_tokens_in_batch * (fc1_in * fc1_out + fc2_in * fc2_out)
+
+
+def mlp_flops(config: TransformerConfig, tokens: float) -> float:
+    """Estimate a standard hidden-to-FFN-to-hidden MLP from its configuration."""
+    hidden, ffn = config.hidden_size, not_none(config.ffn_hidden_size)
+    fc1_width = 2 * ffn if config.gated_linear_unit else ffn
+    return _mlp_projection_flops(tokens, (hidden, fc1_width), (ffn, hidden))
+
+
 class MLP(MegatronModule):
     """
     MLP will take the input with h hidden state, project it to 4*h
@@ -169,6 +186,17 @@ class MLP(MegatronModule):
      b: batch size
      s: sequence length
     """
+
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+    ) -> float:
+        """Estimate projection FLOPs for a dense MLP."""
+        forward = _mlp_projection_flops(total_real_tokens_in_batch, self._fc1_dims, self._fc2_dims)
+        return (3 if include_backward else 1) * forward
 
     def __init__(
         self,
@@ -217,9 +245,13 @@ class MLP(MegatronModule):
         # shared_experts.
         use_latent_size = (self.config.moe_latent_size is not None) and is_expert
 
-        self.linear_fc1 = submodules.linear_fc1(
+        # Keep the global projection dimensions before the linear backends partition them.
+        self._fc1_dims = (
             self.input_size if not use_latent_size else not_none(self.config.moe_latent_size),
             ffn_hidden_size,
+        )
+        self.linear_fc1 = submodules.linear_fc1(
+            *self._fc1_dims,
             config=self.config,
             init_method=not_none(self.config.init_method),
             gather_output=False,
@@ -238,11 +270,14 @@ class MLP(MegatronModule):
         else:
             self.activation_func = self.config.activation_func
 
-        self.linear_fc2 = submodules.linear_fc2(
+        self._fc2_dims = (
             not_none(self.config.ffn_hidden_size),
             not_none(
                 self.config.hidden_size if not use_latent_size else self.config.moe_latent_size
             ),
+        )
+        self.linear_fc2 = submodules.linear_fc2(
+            *self._fc2_dims,
             config=self.config,
             init_method=not_none(self.config.output_layer_init_method),
             bias=self.config.add_bias_linear,
@@ -347,9 +382,22 @@ class MLP(MegatronModule):
 
                     intermediate_parallel = glu(intermediate_parallel)
             else:
-                if tanh_clamp_scale is not None:
-                    intermediate_parallel = tanh_soft_clamp(intermediate_parallel, tanh_clamp_scale)
-                intermediate_parallel = self.activation_func(intermediate_parallel)
+                if (
+                    tanh_clamp_scale is not None
+                    and self.activation_func == squared_relu
+                    and self.config.use_fused_weighted_squared_relu
+                ):
+                    # Fused clamp + squared-ReLU saves only the FC1 output for backward
+                    # instead of both the FC1 output and the clamped intermediate.
+                    intermediate_parallel = weighted_squared_relu_impl(
+                        intermediate_parallel, None, tanh_clamp_scale
+                    )
+                else:
+                    if tanh_clamp_scale is not None:
+                        intermediate_parallel = tanh_soft_clamp(
+                            intermediate_parallel, tanh_clamp_scale
+                        )
+                    intermediate_parallel = self.activation_func(intermediate_parallel)
 
             if per_token_scale is not None:
                 original_dtype = intermediate_parallel.dtype
@@ -413,9 +461,12 @@ class MLP(MegatronModule):
         input_size: int | None = None,
         ffn_hidden_size: int | None = None,
         name: str | None = None,
+        hash_moe_layer_threshold: int | None = None,
     ) -> MLP:
         """Helper function to build an MLP as a TransformerLayer's mlp submodule."""
         del is_mtp_layer
+        if hash_moe_layer_threshold is not None and hash_moe_layer_threshold > 0:
+            raise ValueError("Dense MLP does not support hash MoE routing.")
         assert hasattr(
             pg_collection, 'tp'
         ), 'TP process group is required for MLP in TransformerLayer'
@@ -469,6 +520,15 @@ def apply_swiglu_sharded_factory(
         is_dp_sharded = dp_size > 1
     else:
         is_dp_sharded = False
+
+    source_param = getattr(original_sh_ten.data, "_gtp_dequant_src", original_sh_ten.data)
+    gtp_size = getattr(source_param, "gtp_remat_size", 1)
+    if gtp_size > 1 and not is_dp_sharded:
+        from megatron.core.tensor_parallel.gtp_ckpt_util import make_gtp_swiglu_sharded_factory
+
+        return make_gtp_swiglu_sharded_factory(
+            original_sh_ten, sharded_offsets, singleton_local_shards, gtp_size
+        )
 
     @torch.no_grad()
     def sh_ten_build_fn(

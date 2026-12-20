@@ -14,11 +14,13 @@ without CUDA graphs) and compared:
 
 import random
 import types
+from unittest import mock
 
 import pytest
 import torch
 
 from megatron.core import parallel_state
+from megatron.core.inference.batch_dimensions_utils import TOKEN_ROUNDER
 from megatron.core.inference.config import InferenceConfig, PrefixCachingEvictionPolicy
 from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
 from megatron.core.inference.engines import DynamicInferenceEngine
@@ -33,8 +35,13 @@ from megatron.core.inference.text_generation_controllers.text_generation_control
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-from megatron.core.transformer.cuda_graphs import CudaGraphManager, _CudagraphGlobalRecord
+from megatron.core.transformer.cuda_graphs import (
+    CudaGraphManager,
+    _CudagraphGlobalRecord,
+    _CudaGraphRunner,
+)
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_fa_min_version
 from tests.unit_tests.inference.engines.ssm_test_helpers import (
@@ -55,6 +62,12 @@ def set_rounder(value):
     DynamicInferenceContext.ROUNDER = value
     DynamicInferenceContext.TOKEN_ROUNDER = value
     DynamicInferenceContext.REQUEST_ROUNDER = value
+
+
+def reset_rounder():
+    DynamicInferenceContext.ROUNDER = TOKEN_ROUNDER
+    DynamicInferenceContext.TOKEN_ROUNDER = TOKEN_ROUNDER
+    DynamicInferenceContext.REQUEST_ROUNDER = 4  # the default in dynamic_context.py
 
 
 @pytest.mark.internal
@@ -103,6 +116,7 @@ class TestPrefixCachingCudaGraphs:
                 parallel_output=True,
                 pre_process=parallel_state.is_pipeline_first_stage(),
                 post_process=parallel_state.is_pipeline_last_stage(),
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             ).cuda()
             mamba_config = None
         else:  # hybrid
@@ -130,6 +144,7 @@ class TestPrefixCachingCudaGraphs:
                 hybrid_layer_pattern="M*-",
                 pre_process=parallel_state.is_pipeline_first_stage(),
                 post_process=parallel_state.is_pipeline_last_stage(),
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             ).cuda()
             mamba_config = ssm_state_config(model)
 
@@ -221,12 +236,39 @@ class TestPrefixCachingCudaGraphs:
     def _run_scenario(self, engine, batch_structure, prompts):
         """Run the prefix-sharing scenario with the given batch structure.
 
-        Returns (outputs, step_log) where step_log is a list of
-        (prefill_req_count, decode_req_count, using_cuda_graph) per step.
+        Returns outputs, a per-step dimension log, and actual runner replay evidence.
         """
         ctx = engine.context
         finished = {}
         step_log = []
+        replay_evidence = []
+        replay_calls_by_step = {}
+
+        original_replay = _CudaGraphRunner.replay_graph_capture
+
+        def traced_replay(runner, is_first_microbatch, args, kwargs):
+            step = len(step_log)
+            replay_calls_by_step[step] = replay_calls_by_step.get(step, 0) + 1
+            if not replay_evidence or replay_evidence[-1]["step"] != step:
+                real = ctx.batch_dimensions
+                padded = ctx.padded_batch_dimensions
+                active_slice = slice(ctx.paused_request_count, ctx.total_request_count)
+                replay_evidence.append(
+                    {
+                        "step": step,
+                        "real": (real.token_count, real.prefill_req_count, real.decode_req_count),
+                        "padded": (
+                            padded.token_count,
+                            padded.prefill_req_count,
+                            padded.decode_req_count,
+                        ),
+                        "request_ids": tuple(ctx.request_ids[active_slice].tolist()),
+                        "input_ids": tuple(
+                            ctx.token_to_input_ids[: ctx.active_token_count].tolist()
+                        ),
+                    }
+                )
+            return original_replay(runner, is_first_microbatch, args, kwargs)
 
         def _step_and_log():
             result = engine.step_modern()
@@ -237,32 +279,32 @@ class TestPrefixCachingCudaGraphs:
                     ctx.using_cuda_graph_this_step(),
                 )
             )
-            for record in result["finished_request_records"]:
-                merged = record.merge()
-                finished[merged.request_id] = list(merged.generated_tokens)
+            for request in result["finished_requests"]:
+                finished[request.request_id] = list(request.generated_tokens)
 
-        if batch_structure in ("prefill", "decode"):
-            # Add all 4 requests before first step.
-            for i, prompt in enumerate(prompts):
-                engine._add_request(self._make_request(i, prompt))
-            while engine.has_unfinished_requests():
-                _step_and_log()
+        with mock.patch.object(_CudaGraphRunner, "replay_graph_capture", new=traced_replay):
+            if batch_structure in ("prefill", "decode"):
+                # Add all 4 requests before first step.
+                for i, prompt in enumerate(prompts):
+                    engine._add_request(self._make_request(i, prompt))
+                while engine.has_unfinished_requests():
+                    _step_and_log()
 
-        elif batch_structure == "mixed":
-            # Add req 0+1 first, step until both are decoding, then add 2+3.
-            for i in [0, 1]:
-                engine._add_request(self._make_request(i, prompts[i]))
-            reqs_added = False
-            while engine.has_unfinished_requests():
-                _step_and_log()
-                if not reqs_added:
-                    last_p, last_d, _ = step_log[-1]
-                    if last_p == 0 and last_d > 0:
-                        for i in [2, 3]:
-                            engine._add_request(self._make_request(i, prompts[i]))
-                        reqs_added = True
+            elif batch_structure == "mixed":
+                # Add req 0+1 first, step until both are decoding, then add 2+3.
+                for i in [0, 1]:
+                    engine._add_request(self._make_request(i, prompts[i]))
+                reqs_added = False
+                while engine.has_unfinished_requests():
+                    _step_and_log()
+                    if not reqs_added:
+                        last_p, last_d, _ = step_log[-1]
+                        if last_p == 0 and last_d > 0:
+                            for i in [2, 3]:
+                                engine._add_request(self._make_request(i, prompts[i]))
+                            reqs_added = True
 
-        return finished, step_log
+        return finished, step_log, replay_evidence, replay_calls_by_step
 
     @pytest.mark.flaky_in_dev  # Issue #6130
     @pytest.mark.parametrize(
@@ -285,17 +327,33 @@ class TestPrefixCachingCudaGraphs:
 
         # Baseline: no CUDA graphs.
         baseline_engine = self._build_engine(model, mamba_config, num_cuda_graphs=None)
-        baseline_outputs, _ = self._run_scenario(baseline_engine, batch_structure, prompts)
+        baseline_outputs, _, _, _ = self._run_scenario(baseline_engine, batch_structure, prompts)
 
         # CG enabled.
         cg_engine = self._build_engine(model, mamba_config, num_cuda_graphs=2)
-        cg_outputs, step_log = self._run_scenario(cg_engine, batch_structure, prompts)
+        cg_outputs, step_log, replay_evidence, replay_calls_by_step = self._run_scenario(
+            cg_engine, batch_structure, prompts
+        )
 
         # 1. Correctness: generated tokens must match.
         for req_id in range(4):
             assert baseline_outputs[req_id] == cg_outputs[req_id], (
                 f"req {req_id}: baseline {baseline_outputs[req_id]} != " f"cg {cg_outputs[req_id]}"
             )
+
+        # Selection is not sufficient evidence: every selected step must invoke an
+        # actual production runner, and an eager step must not invoke one.
+        assert replay_evidence
+        for step, (_, _, using_graph) in enumerate(step_log):
+            assert bool(replay_calls_by_step.get(step, 0)) is using_graph
+
+        # A stable graph shape must consume changing live tokens. Exact eager parity
+        # above makes this a stale-input correctness oracle, not just a repeatability check.
+        replay_inputs = {}
+        for event in replay_evidence:
+            key = (event["padded"], event["request_ids"])
+            replay_inputs.setdefault(key, set()).add(event["input_ids"])
+        assert any(len(inputs) > 1 for inputs in replay_inputs.values())
 
         # 2. CUDA graph usage at expected batch types.
         if batch_structure == "prefill":
@@ -314,6 +372,10 @@ class TestPrefixCachingCudaGraphs:
             assert any(
                 p > 0 and d > 0 and cg for p, d, cg in step_log
             ), f"no mixed CG step found in {step_log}"
+            # The stressed wave reuses captured runners at multiple sizes and changes
+            # request identity as the short first wave finishes.
+            assert len({event["padded"] for event in replay_evidence}) >= 2
+            assert len({event["request_ids"] for event in replay_evidence}) >= 2
 
 
 @pytest.mark.internal
@@ -336,13 +398,14 @@ class TestHybridChunkedPrefillIntermediateState:
 
     @classmethod
     def teardown_class(cls):
-        set_rounder(64)
+        reset_rounder()
         Utils.destroy_model_parallel()
 
     def _create_hybrid_model(self, num_cuda_graphs=None, ssm_mixer="mamba"):
         """Create a hybrid (SSM + attention) model with the requested mixer."""
         cuda_graph_impl = "local" if num_cuda_graphs else "none"
         config = TransformerConfig(
+            flash_attention_version=2,
             params_dtype=torch.bfloat16,
             num_layers=3,
             hidden_size=256,
@@ -366,6 +429,7 @@ class TestHybridChunkedPrefillIntermediateState:
             hybrid_layer_pattern="M*-",
             pre_process=parallel_state.is_pipeline_first_stage(),
             post_process=parallel_state.is_pipeline_last_stage(),
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         ).cuda()
         for param in model.parameters():
             param.data = param.data.to(config.params_dtype)
@@ -483,9 +547,8 @@ class TestHybridChunkedPrefillIntermediateState:
         baseline_outputs = {}
         while baseline_engine.has_unfinished_requests():
             result = baseline_engine.step_modern()
-            for record in result["finished_request_records"]:
-                merged = record.merge()
-                baseline_outputs[merged.request_id] = list(merged.generated_tokens)
+            for request in result["finished_requests"]:
+                baseline_outputs[request.request_id] = list(request.generated_tokens)
 
         # Test: prefix caching + chunked prefill, max_tokens=400.
         test_engine = self._build_engine(
@@ -500,9 +563,8 @@ class TestHybridChunkedPrefillIntermediateState:
         test_outputs = {}
 
         def collect_finished(result):
-            for record in result["finished_request_records"]:
-                merged = record.merge()
-                test_outputs[merged.request_id] = list(merged.generated_tokens)
+            for request in result["finished_requests"]:
+                test_outputs[request.request_id] = list(request.generated_tokens)
 
         # Phase 1: run req0 to completion (seeds cache).
         req0 = self._make_request(0, prompt0, enable_pc=True)
@@ -512,7 +574,7 @@ class TestHybridChunkedPrefillIntermediateState:
 
         # Verify req0 cached its Mamba state.
         assert (
-            len(ctx.mamba_slot_allocator.hash_to_block_id) > 0
+            len(ctx.mamba_slot_allocator.registry.mamba_hash_to_block_id) > 0
         ), "req0 should have cached Mamba state"
 
         # Phase 2: add req1 + req2 simultaneously.
@@ -581,9 +643,8 @@ class TestHybridChunkedPrefillIntermediateState:
         outputs = {}
         while engine.has_unfinished_requests():
             result = engine.step_modern()
-            for record in result["finished_request_records"]:
-                merged = record.merge()
-                outputs[merged.request_id] = list(merged.generated_tokens)
+            for request in result["finished_requests"]:
+                outputs[request.request_id] = list(request.generated_tokens)
 
         # Generation completes and produces the requested number of tokens.
         assert len(outputs[0]) == NUM_TOKENS_TO_GENERATE
