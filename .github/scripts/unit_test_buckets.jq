@@ -18,12 +18,10 @@ def unit_test_entries:
         end
     end;
 
-# Keep the normal matrix (including recipe opt-outs) unless one directory owns the diff.
+# Keep the whole matrix unless one directory owns the diff ($UNIT_TEST_DIR).
 # Include child buckets because find_test_cases.py excludes them from the parent.
-def unit_test_matrix:
-  [.products[] | select(.testmon != false) | unit_test_entries]
-  + [.products[] | select(.testmon == false) | unit_test_entries + {mode: "testmon-disabled"}]
-  | (env.UNIT_TEST_DIR // "") as $dir
+def unit_test_scope:
+  (env.UNIT_TEST_DIR // "") as $dir
   | if $dir == "" then .
     else
       ($dir + "/**/*.py") as $bucket

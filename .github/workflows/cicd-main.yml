@@ -1018,7 +1018,11 @@ jobs:
         env:
           UNIT_TEST_DIR: ${{ needs.configure.outputs.unit_test_dir }}
         run: |
-          yq -o json . tests/test_utils/recipes/h100/unit-tests.yaml | jq -c -L "$RUNNER_TEMP" 'include "unit_test_buckets"; unit_test_matrix' > unit-tests.json
+          # yq only converts YAML: given no opt-outs, its object construction still emits the
+          # constant mode field, adding an entry with no bucket. jq builds none. A product with
+          # `shards: N` becomes N entries with shard "K/N" (.github/scripts/unit_test_buckets.jq,
+          # saved before the restore).
+          yq -o json . tests/test_utils/recipes/h100/unit-tests.yaml | jq -c -L "$RUNNER_TEMP" 'include "unit_test_buckets"; [.products[] | select(.testmon != false) | unit_test_entries] + [.products[] | select(.testmon == false) | unit_test_entries + {"mode": "testmon-disabled"}] | sort_by(.model, .test_case) | unit_test_scope' > unit-tests.json
           echo "unit-tests=$(cat unit-tests.json)" | tee -a $GITHUB_OUTPUT
 
   cicd-unit-tests-latest:
@@ -1168,7 +1172,11 @@ jobs:
         env:
           UNIT_TEST_DIR: ${{ needs.configure.outputs.unit_test_dir }}
         run: |
-          yq -o json . tests/test_utils/recipes/gb200/unit-tests.yaml | jq -c -L "$RUNNER_TEMP" 'include "unit_test_buckets"; unit_test_matrix' > unit-tests-gb200.json
+          # yq only converts YAML: given no opt-outs, its object construction still emits the
+          # constant mode field, adding an entry with no bucket. jq builds none. A product with
+          # `shards: N` becomes N entries with shard "K/N" (.github/scripts/unit_test_buckets.jq,
+          # saved before the restore).
+          yq -o json . tests/test_utils/recipes/gb200/unit-tests.yaml | jq -c -L "$RUNNER_TEMP" 'include "unit_test_buckets"; [.products[] | select(.testmon != false) | unit_test_entries] + [.products[] | select(.testmon == false) | unit_test_entries + {"mode": "testmon-disabled"}] | sort_by(.model, .test_case) | unit_test_scope' > unit-tests-gb200.json
           echo "unit-tests-gb200=$(cat unit-tests-gb200.json)" | tee -a $GITHUB_OUTPUT
 
   cicd-unit-tests-latest-gb200:

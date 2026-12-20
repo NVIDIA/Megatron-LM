@@ -1352,7 +1352,7 @@ def _run_configure(
         (["megatron/bridge/model.py", "examples/bridge/run.py"], True),
         (["examples/bridge/run.py", "megatron/core/model.py"], False),
         (["megatron/bridge_extra/model.py"], False),
-        (["tests/unit_tests/bridge/test_model.py"], False),
+        (["megatron/bridge/model.py", "tests/unit_tests/bridge/test_model.py"], True),
     ],
 )
 def test_unit_test_scope_requires_the_whole_diff(tmp_path, pr_files_environment, paths, scoped):
