@@ -106,6 +106,26 @@ def test_build_row_atomic_layout_dispatches_on_shard_layout():
         layout_builder.build_row_atomic_layout(shapes, dp_size=2, shard_layout="padded")
 
 
+def test_hybrid_layout_keeps_blocks_whole_and_bounds_padding():
+    """Five blocks fit into six inner slots. A single block would double in size."""
+
+    def build(blocks):
+        return layout_builder.build_row_atomic_layout(
+            [(blocks * 32, 64)],
+            dp_size=4,
+            block_size=32,
+            inner_size=2,
+            shard_layout=ShardLayout.HYBRID,
+        )
+
+    layout = build(5)
+    assert layout.size == 6 * 32 * 64
+    assert layout.has_equal_partitions(2)
+    assert not layout.has_equal_shard_sizes
+    layout.validate_for_row_atomic(block_size=32)
+    assert build(1).size == 32 * 64
+
+
 def test_validate_for_row_atomic_checks_boundaries_not_segment_sizes():
     """Unequal segments pass when every boundary is a whole number of rows into its tensor."""
     shapes = (torch.Size((4, 4)), torch.Size((2, 4)))

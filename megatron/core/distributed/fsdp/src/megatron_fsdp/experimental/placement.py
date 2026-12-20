@@ -51,6 +51,10 @@ class ShardLayout(enum.Enum):
     """No padding. Tensors are packed back to back and segments end on the row/block
     boundary nearest to an even split."""
 
+    HYBRID = "hybrid"
+    """Pad for equal inner shards on a two-dimensional mesh when this costs at most
+    20% extra storage. Outer shards may be uneven. Otherwise use UNPADDED."""
+
 
 class RowAtomic(Shard):
     """DBuffer-specific dim-0 shard placement that keeps each row intact."""

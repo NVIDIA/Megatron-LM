@@ -129,6 +129,7 @@ def fully_shard(
             ``ShardLayout.PADDED`` (default) pads every group to equal shards;
             ``ShardLayout.UNPADDED`` packs each group without padding and splits it at row
             boundaries (32-row block boundaries for MXFP8) into generally unequal shards.
+            ``ShardLayout.HYBRID`` allows limited padding for equal inner shards on a 2D mesh.
     """
     if isinstance(module, FsdpModule):
         raise ValueError("This module is already managed by FSDP.")

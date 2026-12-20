@@ -167,10 +167,26 @@ class GlobalLayout:
         end = self.rank_to_offset[rank + 1] if rank + 1 < self.dp_size else self.size
         return end - self.rank_to_offset[rank]
 
-    @property
+    @functools.cached_property
     def has_equal_shard_sizes(self) -> bool:
         """Whether every rank's segment has the same numel."""
         return len({self.rank_size(rank) for rank in range(self.dp_size)}) == 1
+
+    @functools.cached_property
+    def _equal_partitions(self) -> dict[int, bool]:
+        return {}
+
+    def has_equal_partitions(self, count: int) -> bool:
+        """Whether combining adjacent rank segments gives count equal shards."""
+        if count <= 0 or self.dp_size % count:
+            raise ValueError("Partition count must be positive and divide the number of shards")
+        if count not in self._equal_partitions:
+            step = self.dp_size // count
+            self._equal_partitions[count] = self.size % count == 0 and all(
+                offset == i * (self.size // count)
+                for i, offset in enumerate(self.rank_to_offset[::step])
+            )
+        return self._equal_partitions[count]
 
     @functools.cached_property
     def _rank_range_cache(self) -> dict[tuple[DeviceMesh, tuple[Placement, ...], int], Range]:

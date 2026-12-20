@@ -321,6 +321,9 @@ class DistributedDataParallelConfig:
       will be unsharded.
     """
 
+    megatron_fsdp_hybrid_shards: bool = False
+    """Use bounded inner-axis padding for Megatron-FSDP v2 with hybrid sharding."""
+
     megatron_fsdp_padded_shards: bool = True
     """Megatron-FSDP v2 only. If true (default), pad each parameter group so every rank
     gets an equal shard. If false, pack the group without padding and split it into
