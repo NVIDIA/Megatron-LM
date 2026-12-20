@@ -11,6 +11,7 @@ import pytest
 import torch
 from transformers import PretrainedConfig
 
+from megatron.bridge.data.builders.direct_hf_sft import DirectHFSFTDatasetConfig
 from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig
 from megatron.bridge.models.muse.muse_spark_open import MuseSparkBridge, MuseSparkModelConfig
 from megatron.bridge.models.muse.muse_spark_open.recipes.gb200 import muse_spark_open
@@ -42,6 +43,11 @@ SFT_RECIPES = {
         65536,
     ),
 }
+# Image-text SFT recipe -> (GPUs, decoder blocks per pipeline stage).
+MULTIMODAL_RECIPES = {
+    "muse_spark_open_sft_192gpu_gb200_bf16_multimodal_config": (192, (21, 22, 19))
+}
+CORD_V2_REVISION = "7f0115a4b758a71d6473b8d085751692da2fef98"
 VLM_FORWARD_STEP = "megatron.training.forward_steps.vlm_step:forward_step"
 NUM_BLOCKS = 62
 # Muse Spark Open's decoder alternates three sliding-window blocks with one full-attention block,
@@ -132,10 +138,19 @@ def sft_recipe(request, monkeypatch):
     return SimpleNamespace(name=request.param, build=build, gpus=gpus, blocks=blocks, width=width)
 
 
-@pytest.fixture(params=[*RECIPES, *SFT_RECIPES])
+@pytest.fixture(params=list(MULTIMODAL_RECIPES))
+def multimodal_recipe(request, monkeypatch):
+    """An image-text SFT recipe, finalized against the GPUs it is written for."""
+    gpus, blocks = MULTIMODAL_RECIPES[request.param]
+    monkeypatch.setattr(container, "safe_get_world_size", lambda: gpus)
+    build = getattr(muse_spark_open, request.param)
+    return SimpleNamespace(name=request.param, build=build, gpus=gpus, blocks=blocks)
+
+
+@pytest.fixture(params=[*RECIPES, *SFT_RECIPES, *MULTIMODAL_RECIPES])
 def every_recipe(request, monkeypatch):
     """Any pretraining or SFT recipe, finalized against the GPUs it is written for."""
-    gpus = {**RECIPES, **SFT_RECIPES}[request.param][0]
+    gpus = {**RECIPES, **SFT_RECIPES, **MULTIMODAL_RECIPES}[request.param][0]
     monkeypatch.setattr(container, "safe_get_world_size", lambda: gpus)
     return SimpleNamespace(name=request.param, build=getattr(muse_spark_open, request.param))
 
@@ -474,3 +489,148 @@ def test_tulu3_100k_sft_recipe_outlasts_the_first_packing_run():
     # ranks wait at a collective, so the 10-minute default would abort it.
     cfg = muse_spark_open.muse_spark_open_sft_192gpu_gb200_bf16_config()
     assert cfg.dist.distributed_timeout_minutes == 60
+
+
+def test_multimodal_recipe_validates_serializes_and_finalizes(
+    multimodal_recipe, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    cfg = multimodal_recipe.build()
+    assert type(cfg.model) is MuseSparkModelConfig
+    assert cfg.forward_step == VLM_FORWARD_STEP
+    before = deepcopy(cfg.to_dict())
+    cfg.validate()
+    assert cfg.to_dict() == before
+    # Every call builds fresh config sections.
+    assert multimodal_recipe.build().to_dict() == before
+
+    restored = PretrainConfigContainer.from_dict(before)
+    assert restored.to_dict() == before
+    restored.finalize()
+    assert isinstance(restored.data.dataset, DirectHFSFTDatasetConfig)
+    assert restored.get_data_parallel_size() == 16
+    assert restored.model.seq_length == restored.data.dataset.seq_length == 4096
+    assert _stage_blocks(restored.model.hybrid_layer_pattern) == multimodal_recipe.blocks
+    assert restored.model.transformer.num_layers == 2 * NUM_BLOCKS
+    assert not (tmp_path / "megatron_experiments").exists()
+
+
+def test_multimodal_recipe_trains_the_vision_tower_on_cord_v2(multimodal_recipe, hf_config_reads):
+    cfg = multimodal_recipe.build()
+    # Like Bridge, the recipe reads the repository's default revision, without remote code.
+    assert hf_config_reads == [(HF_ID, False, None)]
+    # The full multimodal model; image-text data never exercises the audio tower.
+    assert not cfg.model.hf_model_text_only
+    assert not cfg.model.freeze_language_model
+    assert not cfg.model.freeze_vision_model
+    assert not cfg.model.freeze_vision_projection
+    assert cfg.model.freeze_audio_model
+    dataset = cfg.data.dataset
+    assert isinstance(dataset, DirectHFSFTDatasetConfig)
+    assert dataset.source.dataset_name == "cord_v2"
+    assert dataset.source.split == "train"
+    assert dataset.source.load_kwargs == {"revision": CORD_V2_REVISION}
+    assert dataset.hf_processor_path == HF_ID
+    assert dataset.hf_processor_kwargs == {"max_image_tokens": 256}
+    assert not dataset.do_validation
+    assert not dataset.do_test
+    assert cfg.data.dataloader.num_workers == 4
+    assert cfg.tokenizer.tokenizer_type == "NullTokenizer"
+
+
+# Bridge's finalized values (c935cf135) for the image-text recipe. Where Bridge's runtime overrides a
+# stored field, this has the value that takes effect: its scheduler's weight decay.
+MULTIMODAL_EXPECTED = {
+    "train.train_iters": 100,
+    "train.global_batch_size": 64,
+    "train.micro_batch_size": 1,
+    "train.manual_gc": True,
+    "train.manual_gc_interval": 10,
+    "validation.eval_interval": 0,
+    "validation.eval_iters": 0,
+    "rng.seed": 5678,
+    "optimizer.lr": 5e-6,
+    "optimizer.min_lr": 0.0,
+    "optimizer.weight_decay": 0.033,
+    "optimizer.adam_beta1": 0.9,
+    "optimizer.adam_beta2": 0.95,
+    "optimizer.adam_eps": 1e-8,
+    "optimizer.clip_grad": 1.0,
+    "optimizer.bf16": True,
+    "optimizer.params_dtype": torch.bfloat16,
+    "optimizer.use_distributed_optimizer": True,
+    "optimizer.use_precision_aware_optimizer": False,
+    "scheduler.lr_decay_style": "cosine",
+    "scheduler.lr_decay_iters": 100,
+    "scheduler.lr_warmup_iters": 10,
+    "scheduler.lr_warmup_init": 0.0,
+    "scheduler.start_weight_decay": 0.033,
+    "scheduler.end_weight_decay": 0.033,
+    "scheduler.weight_decay_incr_style": "constant",
+    "ddp.use_distributed_optimizer": True,
+    "ddp.grad_reduce_in_fp32": True,
+    "ddp.overlap_grad_reduce": False,
+    "ddp.overlap_param_gather": False,
+    "ddp.average_in_collective": True,
+    "ddp.data_parallel_sharding_strategy": "optim_grads_params",
+    "ddp.check_for_nan_in_grad": True,
+    "logger.log_interval": 1,
+    "logger.log_throughput": True,
+    "checkpoint.save_interval": 100,
+    "checkpoint.load": None,
+    "checkpoint.save_optim": False,
+    "checkpoint.save_rng": False,
+    "model.seq_length": 4096,
+    "model.vocab_size": 202048,
+    "model.share_embeddings_and_output_weights": False,
+    "model.transformer.hidden_size": 8192,
+    "model.transformer.num_moe_experts": 256,
+    "model.transformer.moe_router_topk": 8,
+    "model.transformer.window_size": (2047, 0),
+    "model.transformer.bf16": True,
+    "model.transformer.params_dtype": torch.bfloat16,
+    "model.transformer.pipeline_dtype": torch.bfloat16,
+    "model.transformer.tensor_model_parallel_size": 4,
+    "model.transformer.pipeline_model_parallel_size": 3,
+    "model.transformer.virtual_pipeline_model_parallel_size": None,
+    "model.transformer.expert_model_parallel_size": 64,
+    "model.transformer.expert_tensor_parallel_size": 1,
+    "model.transformer.context_parallel_size": 1,
+    "model.transformer.cp_comm_type": "a2a",
+    "model.transformer.sequence_parallel": True,
+    "model.transformer.transformer_impl": "transformer_engine",
+    "model.transformer.attention_backend": AttnBackend.auto,
+    "model.transformer.cross_entropy_loss_fusion": True,
+    "model.transformer.cross_entropy_fusion_impl": "native",
+    "model.transformer.bias_activation_fusion": True,
+    "model.transformer.gradient_accumulation_fusion": True,
+    "model.transformer.apply_rope_fusion": True,
+    "model.transformer.moe_router_fusion": True,
+    "model.transformer.deallocate_pipeline_outputs": True,
+    "model.transformer.recompute_granularity": "full",
+    "model.transformer.recompute_method": "uniform",
+    "model.transformer.recompute_num_layers": 1,
+    "model.transformer.moe_token_dispatcher_type": "flex",
+    "model.transformer.moe_flex_dispatcher_backend": "hybridep",
+    "model.transformer.moe_flex_dispatcher_num_sms": 32,
+    "model.transformer.moe_permute_fusion_into_hybridep": True,
+    "model.transformer.moe_shared_expert_overlap": False,
+    "model.transformer.deterministic_mode": False,
+    "model.transformer.cuda_graph_impl": "none",
+    "model.transformer.fp8": None,
+    "tokenizer.vocab_size": 32000,
+}
+
+
+def test_finalized_multimodal_recipe_matches_bridge(multimodal_recipe):
+    cfg = multimodal_recipe.build()
+    cfg.finalize()
+    actual = {key: _value(cfg, key) for key in MULTIMODAL_EXPECTED}
+    assert actual == MULTIMODAL_EXPECTED
+
+
+def test_shorter_multimodal_run_keeps_the_decay_horizon(multimodal_recipe):
+    cfg = multimodal_recipe.build()
+    cfg.train.train_iters = 50
+    cfg.finalize()
+    assert cfg.scheduler.lr_decay_iters == 100

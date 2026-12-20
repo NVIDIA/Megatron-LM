@@ -18,7 +18,7 @@
 # https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c935cf1354b6b5e953b5fddc2d031e6237374be6/src/megatron/bridge/recipes/inkling/gb200/inkling2.py
 # (SFT).
 
-"""Inkling 2 Small GB200 text pretraining and SFT using MLM config types and MLM's training loop.
+"""Inkling 2 Small GB200 pretraining and SFT using MLM config types and MLM's training loop.
 
 The pretraining recipe follows the Megatron Bridge recipe of the same name at
 b690617f90af2419fcaf372dd31dda4a5712ce90, adapted to native MLM config ownership. No separate
@@ -42,6 +42,13 @@ and its projection frozen. Training reads the tokenizer and the dataset from the
 directory. These models keep the release's 201,024-row vocabulary: set
 cfg.checkpoint.pretrained_checkpoint to a Megatron checkpoint imported from the release to
 fine-tune it. Without one, training starts from random weights.
+
+The image-text recipe, inkling2_small_sft_128gpu_gb200_bf16_multimodal_config, follows Bridge's
+recipe of the same name at the same commit: full fine-tuning on the CORD-v2 receipts, image
+encoder and projection included. Rows go through the Inkling2SFTProcessor ported with it
+(megatron.bridge.models.inkling.inkling2.inkling2_processor), which renders each conversation
+with the release's message framing and gives each image one token per 40x40-pixel patch, and
+every row is padded to the 4,096-token sequence length.
 
 Launch with MLM's examples/bridge/recipes/run_recipe.py on the recipe's GPU count, four GPUs per
 node. On each of the 32 nodes of a 128-GPU recipe, for example:
@@ -69,6 +76,7 @@ from megatron.training.config import PretrainConfigContainer
 
 _MODEL_ID = "thinkingmachines/Inkling-2-Small"
 _TULU3_REVISION = "b14afda60f1bbebe55d5d2fa1e4df5042f97f8be"  # pragma: allowlist secret
+_CORD_V2_REVISION = "7f0115a4b758a71d6473b8d085751692da2fef98"  # pragma: allowlist secret
 
 
 def inkling2_small_pretrain_128gpu_gb200_bf16_config() -> PretrainConfigContainer:
@@ -136,6 +144,32 @@ def inkling2_small_pretrain_128gpu_gb200_bf16_config() -> PretrainConfigContaine
     return cfg
 
 
+def _inkling2_small_128gpu_sft_common() -> PretrainConfigContainer:
+    """Build the text and image SFT decoder with TP4, PP4 and EP32 on GB200."""
+    cfg = _sft_common()
+    cfg.model = AutoBridge.from_hf_pretrained(_MODEL_ID).get_model_config()
+    transformer = cfg.model.transformer
+    transformer.tensor_model_parallel_size = 4
+    transformer.pipeline_model_parallel_size = 4
+    transformer.expert_model_parallel_size = 32
+    transformer.sequence_parallel = True
+    transformer.inkling2_compile_ops = True
+    transformer.moe_token_dispatcher_type = "flex"
+    transformer.moe_flex_dispatcher_backend = "hybridep"
+    transformer.moe_flex_dispatcher_num_sms = 32
+    transformer.moe_permute_fusion_into_hybridep = True
+    # Keep whole attention/MoE blocks together when splitting the checkpoint's decoder.
+    pattern = cfg.model.hybrid_layer_pattern
+    stages = transformer.pipeline_model_parallel_size
+    if not pattern or len(pattern) % (2 * stages):
+        raise ValueError("Inkling 2 Small SFT needs an equal number of decoder blocks per stage.")
+    width = len(pattern) // stages
+    cfg.model.hybrid_layer_pattern = "|".join(
+        pattern[i : i + width] for i in range(0, len(pattern), width)
+    )
+    return cfg
+
+
 def inkling2_small_sft_128gpu_gb200_bf16_config() -> PretrainConfigContainer:
     """Return the Inkling 2 Small BF16 full SFT recipe for 128 GB200 GPUs (TP4, PP4, EP32).
 
@@ -149,26 +183,13 @@ def inkling2_small_sft_128gpu_gb200_bf16_config() -> PretrainConfigContainer:
     from megatron.bridge.data.sft_processing import ChatSFTPreprocessingConfig
     from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
 
-    cfg = _sft_common()
-    cfg.model = AutoBridge.from_hf_pretrained(_MODEL_ID).get_model_config()
+    cfg = _inkling2_small_128gpu_sft_common()
     cfg.model.seq_length = 8192
-    cfg.model.hybrid_layer_pattern = "|".join("*E" * blocks for blocks in (12, 12, 12, 12))
     cfg.model.freeze_vision_model = True
     cfg.model.freeze_vision_projection = True
     transformer = cfg.model.transformer
     transformer.pipeline_dtype = torch.bfloat16
-    transformer.tensor_model_parallel_size = 4
-    transformer.pipeline_model_parallel_size = 4
-    transformer.expert_model_parallel_size = 32
     transformer.expert_tensor_parallel_size = 1
-    transformer.sequence_parallel = True
-    # Run the AttnRes mixtures, short convolutions, clips and SiTU activations as compiled, fused
-    # kernels.
-    transformer.inkling2_compile_ops = True
-    transformer.moe_token_dispatcher_type = "flex"
-    transformer.moe_flex_dispatcher_backend = "hybridep"
-    transformer.moe_flex_dispatcher_num_sms = 32
-    transformer.moe_permute_fusion_into_hybridep = True
     # Packed rows can give EP ranks different token counts; HybridEP needs equal ones, so it pads
     # to the group maximum.
     transformer.moe_hybridep_pad_uneven_dispatch_inputs = True
@@ -307,32 +328,19 @@ def inkling2_small_sft_128gpu_gb200_bf16_long_context_config() -> PretrainConfig
     from megatron.bridge.data.sft_processing import ChatSFTPreprocessingConfig
     from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
 
-    cfg = _sft_common()
-    cfg.model = AutoBridge.from_hf_pretrained(_MODEL_ID).get_model_config()
+    cfg = _inkling2_small_128gpu_sft_common()
     cfg.model.seq_length = 32768
-    cfg.model.hybrid_layer_pattern = "|".join("*E" * blocks for blocks in (12, 12, 12, 12))
     cfg.model.freeze_vision_model = True
     cfg.model.freeze_vision_projection = True
     transformer = cfg.model.transformer
     transformer.pipeline_dtype = torch.bfloat16
-    transformer.tensor_model_parallel_size = 4
-    transformer.pipeline_model_parallel_size = 4
     transformer.context_parallel_size = 4
-    transformer.expert_model_parallel_size = 32
     transformer.expert_tensor_parallel_size = 1
-    transformer.sequence_parallel = True
     # Context-parallel SFT weights the loss by token across ranks.
     transformer.calculate_per_token_loss = True
-    # Run the AttnRes mixtures, short convolutions, clips and SiTU activations as compiled, fused
-    # kernels.
-    transformer.inkling2_compile_ops = True
     transformer.recompute_granularity = "full"
     transformer.recompute_method = "block"
     transformer.recompute_num_layers = 20
-    transformer.moe_token_dispatcher_type = "flex"
-    transformer.moe_flex_dispatcher_backend = "hybridep"
-    transformer.moe_flex_dispatcher_num_sms = 32
-    transformer.moe_permute_fusion_into_hybridep = True
     # Packed rows can give EP ranks different token counts; HybridEP needs equal ones, so it pads
     # to the group maximum.
     transformer.moe_hybridep_pad_uneven_dispatch_inputs = True
@@ -378,9 +386,73 @@ def inkling2_small_sft_128gpu_gb200_bf16_long_context_config() -> PretrainConfig
     return cfg
 
 
+def inkling2_small_sft_128gpu_gb200_bf16_multimodal_config() -> PretrainConfigContainer:
+    """Return the Inkling 2 Small BF16 image-text full SFT recipe for 128 GB200 GPUs (TP4, PP4, EP32).
+
+    Early, unoptimized recipe: it uses full activation recompute on every layer.
+
+    A 100-step run on CORD-v2 receipts. Sequence parallelism over TP4 leaves eight data-parallel
+    replicas, eight receipts each per step (GBS 64). Images take one token per 40x40-pixel patch,
+    and a receipt over 3,072 image tokens is encoded at the largest same-aspect size within that
+    budget; the image encoder and its projection train with the language model. Each pipeline
+    stage holds 12 decoder blocks and one EP32 group of 32 contiguous ranks in one NVL72 domain,
+    which dispatches the experts with HybridEP. Every sample is padded to the full sequence
+    length, so every rank dispatches the same number of tokens. As in Bridge, every layer
+    recomputes its activations. The last step saves the model weights, without optimizer or RNG
+    state.
+    """
+    from megatron.bridge.data.builders.direct_hf_sft import DirectHFSFTDatasetConfig
+    from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
+
+    cfg = _inkling2_small_128gpu_sft_common()
+    transformer = cfg.model.transformer
+    transformer.recompute_granularity = "full"
+    transformer.recompute_method = "uniform"
+    transformer.recompute_num_layers = 1
+    cfg.mixed_precision = "bf16_mixed"
+    cfg.train.train_iters = 100
+    cfg.train.global_batch_size = 64
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
+    cfg.validation.eval_interval = 0
+    cfg.validation.eval_iters = 0
+    cfg.optimizer.adam_beta2 = 0.95
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+    cfg.scheduler.lr_warmup_iters = 10
+    # As in Bridge, overriding train_iters keeps this decay horizon.
+    cfg.scheduler.lr_decay_iters = 100
+    cfg.ddp.average_in_collective = True
+    cfg.ddp.data_parallel_sharding_strategy = "optim_grads_params"
+    # The SFT processor marks assistant turns and caps images at 3,072 tokens to leave room
+    # for the answer. Native-resolution CORD-v2 receipts can use up to 7,676 image tokens.
+    cfg.data.dataset = DirectHFSFTDatasetConfig(
+        seq_length=4096,
+        source=HFDatasetSourceConfig(
+            dataset_name="cord_v2", split="train", load_kwargs={"revision": _CORD_V2_REVISION}
+        ),
+        hf_processor_path=_MODEL_ID,
+        hf_processor_class=(
+            "megatron.bridge.models.inkling.inkling2.inkling2_processor.Inkling2SFTProcessor"
+        ),
+        hf_processor_kwargs={"max_image_tokens": 3072},
+        do_validation=False,
+        do_test=False,
+    )
+    cfg.data.dataloader.num_workers = 4
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 32000
+    cfg.logger.log_throughput = True
+    cfg.checkpoint.load = None
+    cfg.checkpoint.save_optim = False
+    cfg.checkpoint.save_rng = False
+    cfg.forward_step = "megatron.training.forward_steps.vlm_step:forward_step"
+    return cfg
+
+
 __all__ = [
     "inkling2_small_pretrain_128gpu_gb200_bf16_config",
     "inkling2_small_sft_128gpu_gb200_bf16_config",
     "inkling2_small_sft_96gpu_gb200_bf16_config",
     "inkling2_small_sft_128gpu_gb200_bf16_long_context_config",
+    "inkling2_small_sft_128gpu_gb200_bf16_multimodal_config",
 ]
