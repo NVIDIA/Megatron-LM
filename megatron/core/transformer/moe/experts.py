@@ -1,9 +1,12 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 from __future__ import annotations
 
+import functools
 import inspect
 import logging
-from collections.abc import Callable
+import warnings
+import weakref
+from collections.abc import Callable, Iterable
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
@@ -15,11 +18,21 @@ import torch
 import torch.nn.functional as F
 
 from megatron.core import tensor_parallel
-from megatron.core.activations import squared_relu
+from megatron.core._rank_utils import warn_single_rank
+from megatron.core.activations import situ_glu, squared_relu, tanh_soft_clamp
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.enums import Fp4Recipe, Fp8Recipe
-from megatron.core.extensions.transformer_engine import HAVE_TE
+from megatron.core.extensions.transformer_engine import (
+    HAVE_TE,
+    TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT,
+    _get_fp8_autocast_for_quant_recipe,
+    _get_fp8_autocast_recipe_for_quant_params,
+)
+from megatron.core.extensions.transformer_engine import (
+    mark_grouped_tensor as _mark_te_grouped_tensor,
+)
+from megatron.core.fp8_utils import is_grouped_tensor
 from megatron.core.fusions.fused_bias_geglu import quick_gelu, weighted_bias_quick_geglu_impl
 from megatron.core.fusions.fused_bias_swiglu import weighted_bias_swiglu_impl
 from megatron.core.fusions.fused_weighted_squared_relu import weighted_squared_relu_impl
@@ -36,6 +49,10 @@ from megatron.core.transformer.mlp import (
     apply_swiglu_sharded_factory,
 )
 from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.moe.ep_invariant_combine import (
+    EPInvariantCombineArgs,
+    num_leaf_blocks,
+)
 from megatron.core.transformer.moe.moe_utils import (
     ProcessGroupCollection,
     get_align_size_for_quantization,
@@ -85,8 +102,50 @@ except ImportError:
 
 from megatron.core.inference.moe import ActivationType as McoreActivationType
 from megatron.core.inference.moe import InferenceGroupedGemmBackend, mcore_fused_moe, vllm_fused_moe
+from megatron.core.inference.moe.flashinfer_mxfp8 import (
+    FlashInferCutlassMXFP8Weight,
+    FlashInferRoutedMXFP8Weight,
+    attach_routed_mxfp8_writeback,
+    flashinfer_cutlass_mxfp8_moe,
+    flashinfer_routed_mxfp8_moe,
+    prepare_cutlass_mxfp8_weights,
+    prepare_routed_mxfp8_weights,
+    require_flashinfer_cutlass_mxfp8,
+    require_flashinfer_routed_mxfp8,
+)
+from megatron.core.inference.moe.flashinfer_nvfp4 import (
+    flashinfer_routed_nvfp4_moe,
+    prepare_routed_nvfp4_weights,
+    require_flashinfer_routed_nvfp4,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _te_supports_scaled_tanh_srelu() -> bool:
+    """Whether the installed TE provides ``ScaledTanhSReLU`` accepting ``tanh_clamp_scale``.
+
+    Checked by capability rather than version so it works against a development TE, and not
+    cached because tests swap the TE module out.
+    """
+    if not HAVE_TE:
+        return False
+    try:
+        from transformer_engine.pytorch.ops import ScaledTanhSReLU
+    except ImportError:
+        return False
+    return "tanh_clamp_scale" in inspect.signature(ScaledTanhSReLU).parameters
+
+
+def _require_te_tanh_clamp_support(config) -> None:
+    """Raise an actionable error if the op fuser is asked to clamp and the installed TE cannot."""
+    if config.activation_func_tanh_clamp_scale is None or _te_supports_scaled_tanh_srelu():
+        return
+    raise RuntimeError(
+        "activation_func_tanh_clamp_scale with use_transformer_engine_op_fuser requires a "
+        "Transformer Engine providing ops.ScaledTanhSReLU(tanh_clamp_scale=...). Upgrade "
+        "Transformer Engine, or unset use_transformer_engine_op_fuser to use the unfused path."
+    )
 
 
 class GroupedLinearFc1Interface(Protocol):
@@ -113,6 +172,7 @@ class GroupedLinearFc1Builder(Protocol):
         output_size: int,
         /,
         *,
+        num_virtual_experts: int = 0,
         config: TransformerConfig,
         init_method: Callable[[torch.Tensor], None],
         bias: bool,
@@ -150,6 +210,7 @@ class GroupedLinearFc2Builder(Protocol):
         output_size: int,
         /,
         *,
+        num_virtual_experts: int = 0,
         config: TransformerConfig,
         init_method: Callable[[torch.Tensor], None],
         bias: bool,
@@ -178,6 +239,51 @@ class GroupedMLPSubmodules:
     """
     Builder for an activation function module; only used if config.use_te_activation_func is True.
     """
+
+
+@functools.lru_cache(maxsize=1)
+def _te_grouped_tensor_supports_sharded_weights() -> bool:
+    """Whether TE threads the sharded parameters through its grouped-tensor path.
+
+    Added by https://github.com/NVIDIA/TransformerEngine/pull/3517.
+
+    TODO: replace with ``is_te_min_version`` once that fix ships in a bumped TE release. Fixed
+    and unfixed builds both report 2.20.0.dev0 today, so no version can distinguish them yet.
+    """
+    try:
+        from transformer_engine.pytorch.module.grouped_linear import _GroupedLinear
+
+        signature = inspect.signature(_GroupedLinear._forward_grouped_tensor)
+    except (ImportError, AttributeError, ValueError):
+        return False
+    return "is_dist_weight" in signature.parameters
+
+
+class _VirtualExpertFC2WgradStore:
+    """Start the FC2 virtual-expert gradient reduction when TE enqueues FC2's wgrad GEMM.
+
+    Installed on the executing FC2 GroupedLinear module or op. TE's delayed-wgrad
+    protocol hands the wgrad GEMM to ``put`` instead of launching it; this store
+    runs the GEMM at once and starts the reduction behind FC1's dgrad and wgrad GEMMs
+    instead of the dispatch-backward all-to-all. The queue stays empty, so TE's
+    ``backward_dw`` has nothing to run.
+    """
+
+    context = None
+
+    def __init__(self, load_balancer) -> None:
+        # TE's backward context retains this store; the manager holds routing tensors.
+        self._load_balancer = weakref.proxy(load_balancer)
+
+    @staticmethod
+    def delay_wgrad_compute() -> bool:
+        """TE routes the wgrad GEMM through :meth:`put` when this is true."""
+        return True
+
+    def put(self, tensors, wgrad_gemm) -> None:
+        """Run the wgrad GEMM now and start FC2's virtual-expert reduction behind it."""
+        wgrad_gemm(*tensors)
+        self._load_balancer.start_fc2_grad_reduce()
 
 
 class TEGroupedMLP(MegatronModule):
@@ -214,10 +320,14 @@ class TEGroupedMLP(MegatronModule):
         if self.config.gated_linear_unit:
             ffn_hidden_size *= 2
 
+        num_virtual_experts = (
+            self.num_local_experts if self.config.moe_virtual_expert_load_balance else 0
+        )
         self.linear_fc1 = submodules.linear_fc1(
             self.num_local_experts,
             self.input_size if self.config.moe_latent_size is None else self.config.moe_latent_size,
             ffn_hidden_size,
+            num_virtual_experts=num_virtual_experts,
             config=self.config,
             init_method=not_none(self.config.init_method),
             bias=self.config.add_bias_linear,
@@ -241,6 +351,7 @@ class TEGroupedMLP(MegatronModule):
                 if self.config.moe_latent_size is None
                 else self.config.moe_latent_size
             ),
+            num_virtual_experts=num_virtual_experts,
             config=self.config,
             init_method=not_none(self.config.output_layer_init_method),
             bias=self.config.add_bias_linear,
@@ -251,20 +362,44 @@ class TEGroupedMLP(MegatronModule):
             name=(name + ".linear_fc2") if name is not None else None,
         )
 
-        self.offload_expert_fc1 = (
-            self.config.fine_grained_activation_offloading
-            and "expert_fc1" in self.config.offload_modules
-        )
+        # Keep BF16 overrides on the TE ops path. _fused_forward applies the resolved
+        # precision context, and TE selects either a joint fusion or its basic operations.
+        self._with_fused_impl: bool = self.config.use_transformer_engine_op_fuser
+        # Fused implementation with Transformer Engine op fuser API
+        if self.config.use_transformer_engine_op_fuser:
+            _require_te_tanh_clamp_support(self.config)
+            assert (
+                self._is_fused_impl_supported()
+            ), "Fused GroupedMLP is not supported for this configuration."
 
-        self.offload_moe_act = (
-            self.config.fine_grained_activation_offloading
-            and "moe_act" in self.config.offload_modules
-        )
-
+        # Fine-grained activation offloading. "fused_group_mlp" and "expert_fc1" + "moe_act"
+        # describe the same thing for the two GroupedMLP paths: the fused TE op-fuser path
+        # exposes only the input of the whole fc1 -> act -> fc2 block, the unfused path exposes
+        # the fc1 input and the activation input separately. The config accepts either spelling
+        # (they are mutually exclusive there); each instance maps it onto its own path.
+        # BF16 overrides retain the TE ops path and offload the whole block input as well.
+        offloading = self.config.fine_grained_activation_offloading
+        self.offload_expert_fc1 = offloading and "expert_fc1" in self.config.offload_modules
+        self.offload_moe_act = offloading and "moe_act" in self.config.offload_modules
         self.offload_fused_group_mlp = (
-            self.config.fine_grained_activation_offloading
-            and "fused_group_mlp" in self.config.offload_modules
+            offloading and "fused_group_mlp" in self.config.offload_modules
         )
+        if self._with_fused_impl:
+            if self.offload_expert_fc1 or self.offload_moe_act:
+                if not (self.offload_expert_fc1 and self.offload_moe_act):
+                    # Message text is constant so the default warning filter shows it once.
+                    warnings.warn(
+                        "Fused GroupedMLPs can only offload the input of the whole "
+                        "fc1 -> act -> fc2 block; a partial 'expert_fc1' or 'moe_act' selection "
+                        "is treated as 'fused_group_mlp' there."
+                    )
+                self.offload_fused_group_mlp = True
+            self.offload_expert_fc1 = False
+            self.offload_moe_act = False
+        elif self.offload_fused_group_mlp:
+            self.offload_fused_group_mlp = False
+            self.offload_expert_fc1 = True
+            self.offload_moe_act = True
 
         self.activation_recompute = (
             self.config.recompute_granularity == 'selective'
@@ -283,12 +418,15 @@ class TEGroupedMLP(MegatronModule):
 
             set_save_original_input(self.linear_fc1)
 
-        # Fused implementation with Transformer Engine op fuser API
-        if self.config.use_transformer_engine_op_fuser:
-            assert (
-                self._is_fused_impl_supported()
-            ), "Fused GroupedMLP is not supported for this configuration."
-        self._with_fused_impl: bool = self.config.use_transformer_engine_op_fuser
+        # Routed expert inputs use the same alignment via get_align_size_for_quantization.
+        # Probe once here to keep signature inspection out of the first forward pass.
+        # Older TE versions select fusion through the legacy environment variable instead.
+        self._grouped_linear_kwargs = {}
+        if self._with_fused_impl:
+            if "split_alignment" in inspect.signature(te.pytorch.ops.GroupedLinear).parameters:
+                self._grouped_linear_kwargs["split_alignment"] = (
+                    TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT
+                )
         self._fused_ops: Optional[Tuple[torch.nn.Module]] = None
         if (
             self.config.gated_linear_unit
@@ -303,6 +441,40 @@ class TEGroupedMLP(MegatronModule):
             )
 
         self._use_grouped_tensor = self.config.moe_use_grouped_tensor
+
+        # Imported lazily: a module-scope import can silently flip HAVE_GTP to False
+        from megatron.core.tensor_parallel import gtp_api
+
+        # GTP wraps a grouped module's weight0..N as a set, so weight0 is representative -- the
+        # same assumption TE makes when it gates on weights[0].
+        fc1_weight0 = getattr(self.linear_fc1, "weight0", None)
+        has_gtp_sharded_weights = gtp_api.HAVE_GTP and gtp_api.is_gtp_param(fc1_weight0)
+        # Two independent blockers keep a sharded layer off the grouped-tensor path:
+        #   1. Older TE mishandles sharded weights there. Probed rather than version-gated:
+        #      fixed and unfixed builds currently share a version.
+        #   2. GTP's fp8 gather materializes row-wise data only, but that path needs column-wise
+        #      in forward for a trainable weight. Independent of the TE version.
+        blocked_by_te = not _te_grouped_tensor_supports_sharded_weights()
+        blocked_by_fp8_gather = getattr(fc1_weight0, "_gtp_native_fp8", False)
+        if (
+            self._use_grouped_tensor
+            and not self._with_fused_impl
+            and has_gtp_sharded_weights
+            and (blocked_by_te or blocked_by_fp8_gather)
+        ):
+            if self.config.moe_paged_stash:
+                raise RuntimeError(
+                    "moe_paged_stash requires GroupedTensor execution, but these GTP-sharded "
+                    "expert weights require the split-quantize fallback. Disable "
+                    "moe_paged_stash for this configuration."
+                )
+            # Fall back to the split-quantize path, which handles sharded weights.
+            # Both sides of the boundary have to agree, so flip both.
+            # mcore: selects the tokens_per_expert form below (CUDA tensor vs host list).
+            self._use_grouped_tensor = False
+            # TE: selects the path inside GroupedLinear.forward, which reads this per-forward.
+            self.linear_fc1.use_grouped_tensor = False
+            self.linear_fc2.use_grouped_tensor = False
         if self.config.fp8 or self.config.fp4 or self._use_grouped_tensor:
             assert HAVE_TE, "Quantized or TE grouped-tensor GroupedMLP execution requires TE."
             align_size = (
@@ -313,8 +485,27 @@ class TEGroupedMLP(MegatronModule):
                 self.num_local_experts, align_size=align_size
             )
 
-    @staticmethod
-    def _apply_packed_bias(intermediate_parallel, packed_bias, tokens_per_expert, permuted_probs):
+    def bind_virtual_experts(self, load_balancer) -> None:
+        """Bind native and virtual runtime weights after main gradients are initialized."""
+        if self._fused_ops is not None:
+            raise RuntimeError("Virtual-expert weights must be bound before fused ops are created.")
+
+        for fc_layer, linear in enumerate((self.linear_fc1, self.linear_fc2)):
+            runtime_weights = load_balancer.runtime_weights(fc_layer)
+            if len(runtime_weights) != linear.num_gemms:
+                raise ValueError("Runtime weight count must match grouped-linear GEMMs.")
+            # TE's unfused path reads weight{i} with getattr(); the fused op copies these
+            # same references below. Avoid registering virtual experts as parameters so DDP
+            # and checkpointing don't pick them up.
+            for index, weight in enumerate(runtime_weights):
+                object.__setattr__(linear, f"weight{index}", weight)
+        # For non GTP, trigger the virtual expert reduce scatter on TE's 'wgrad_store'
+        if not getattr(self.linear_fc2.weight0, "is_distributed_weight", False):
+            self.linear_fc2.wgrad_store = _VirtualExpertFC2WgradStore(load_balancer)
+
+    def _apply_packed_bias(
+        self, intermediate_parallel, packed_bias, tokens_per_expert, permuted_probs
+    ):
         """Apply a packed expert bias without reading token counts on the host."""
         # TODO: get rid of the .float() by having fused kernel compute in FP32
         shape = intermediate_parallel.shape
@@ -322,6 +513,10 @@ class TEGroupedMLP(MegatronModule):
         output_dtype = intermediate_parallel.dtype
         flat_output = intermediate_parallel.view(-1, hidden_size).float()
         flat_probs = permuted_probs.reshape(-1, 1).float()
+        if self.config.moe_paged_stash:
+            # The multiply below saves these two token-shaped operands. The additive output
+            # operand is not saved by autograd and does not need a marker.
+            _mark_te_grouped_tensor(flat_probs)
 
         if tokens_per_expert.device != packed_bias.device:
             raise ValueError("Packed MoE bias and tokens_per_expert must be on the same device.")
@@ -339,10 +534,11 @@ class TEGroupedMLP(MegatronModule):
         bias_per_token = torch.repeat_interleave(
             packed_bias.float(), tokens_per_expert, dim=0, output_size=flat_output.size(0)
         )
+        if self.config.moe_paged_stash:
+            _mark_te_grouped_tensor(bias_per_token)
         return (flat_output + bias_per_token * flat_probs).view(shape).to(output_dtype)
 
-    @staticmethod
-    def _apply_bias(intermediate_parallel, bias_parallel, tokens_per_expert, permuted_probs):
+    def _apply_bias(self, intermediate_parallel, bias_parallel, tokens_per_expert, permuted_probs):
         if bias_parallel is None:
             return intermediate_parallel
 
@@ -350,7 +546,7 @@ class TEGroupedMLP(MegatronModule):
         # GroupedTensor [num_experts, hidden_size]. The grouped-tensor backend also provides
         # tokens_per_expert as a tensor on the same device.
         if isinstance(bias_parallel, torch.Tensor) and isinstance(tokens_per_expert, torch.Tensor):
-            return TEGroupedMLP._apply_packed_bias(
+            return self._apply_packed_bias(
                 intermediate_parallel, bias_parallel, tokens_per_expert, permuted_probs
             )
 
@@ -396,8 +592,6 @@ class TEGroupedMLP(MegatronModule):
         # Check for unsupported features
         if self.tp_group.size() > 1:
             return False  # Tensor parallelism is not supported
-        if getattr(self, "offload_expert_fc1", False) or getattr(self, "offload_moe_act", False):
-            return False  # Selective expert_fc1/moe_act offload is only supported unfused.
         if self.config.moe_apply_probs_on_input:
             return False  # Pre-multiplying probs is not supported
 
@@ -426,6 +620,12 @@ class TEGroupedMLP(MegatronModule):
         )
         if not (use_glu_fusion or use_srelu_fusion):
             return False
+        if self.config.activation_func_tanh_clamp_scale is not None:
+            # Only non-gated squared ReLU can be soft-clamped on the fused path, and only when TE
+            # provides ScaledTanhSReLU. A clamped gated activation is SiTU-GLU, which the fused GLU
+            # path does not implement. Returning False selects the unfused (clamped) path.
+            if not use_srelu_fusion or not _te_supports_scaled_tanh_srelu():
+                return False
         if self.config.activation_func == F.silu:
             if self.config.activation_func_clamp_value is not None:
                 if not is_te_min_version("2.17.0.dev0"):
@@ -447,12 +647,8 @@ class TEGroupedMLP(MegatronModule):
         else:
             return False
 
-        # Check TE CuTe DSL fused kernel conditions (must match TE's
-        # fuse_grouped_mlp_ops matching logic).
-        import os
-
-        if use_glu_fusion and int(os.environ.get("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "0")) <= 0:
-            return False
+        # TE can execute GroupedLinear -> activation -> GroupedLinear without a fused kernel.
+        # Leave CuTeDSL eligibility and layout checks to TE's fusion matcher.
         return True
 
     def _make_fused_ops(self) -> torch.nn.Module:
@@ -466,7 +662,7 @@ class TEGroupedMLP(MegatronModule):
             single_grouped_weight: bool,
             single_grouped_bias: bool,
         ) -> None:
-            """Register real GroupedLinear params on a meta TE op shell."""
+            """Give a fused op the weights exposed by its source GroupedLinear."""
             if single_grouped_weight:
                 op.register_parameter("weight", linear.get_parameter("weight"))
                 for idx in range(linear.num_gemms):
@@ -474,7 +670,7 @@ class TEGroupedMLP(MegatronModule):
             else:
                 op.register_parameter("weight", None)
                 for idx in range(linear.num_gemms):
-                    op.register_parameter(f"weight{idx}", linear.get_parameter(f"weight{idx}"))
+                    op.register_parameter(f"weight{idx}", getattr(linear, f"weight{idx}"))
 
             if not linear.use_bias:
                 return
@@ -526,6 +722,7 @@ class TEGroupedMLP(MegatronModule):
             single_grouped_weight=fc1_single_grouped_weight,
             single_grouped_bias=fc1_single_grouped_bias,
             delay_wgrad_compute=fc1_delay_wgrad_compute,
+            **self._grouped_linear_kwargs,
         )
 
         # In single grouped mode, clear stale per-expert meta params so TE does not reset
@@ -533,13 +730,6 @@ class TEGroupedMLP(MegatronModule):
         register_grouped_linear_params(
             op, self.linear_fc1, fc1_single_grouped_weight, fc1_single_grouped_bias
         )
-        # FP8 dispatch: the FC1 input arrives as an opaque MXFP8 carrier tensor (TE EP dispatch
-        # packs E4M3 data + scales into a plain tensor's storage); tell TE to rebuild the
-        # grouped view at the op boundary.
-        # Only works with TE PR https://github.com/NVIDIA/TransformerEngine/pull/3355
-        # TODO: remove after TE support the grouped tensor path
-        if getattr(self.config, 'moe_dispatch_fwd_dtype', 'bf16') == 'mxfp8':
-            op.ep_mxfp8_carrier_input = True
         ops.append(op)
 
         # Activation and post-multiply probs (SwiGLU, clamped GLU, or SReLU).
@@ -603,15 +793,16 @@ class TEGroupedMLP(MegatronModule):
             and self.config.use_fused_weighted_squared_relu
             and not self.config.gated_linear_unit
         ):
-            if (
-                "activation_recompute_in_mlp"
-                in inspect.signature(te.pytorch.ops.ScaledSReLU).parameters
-            ):
-                op = te.pytorch.ops.ScaledSReLU(
-                    activation_recompute_in_mlp=activation_recompute_in_mlp
-                )
+            clamp_scale = self.config.activation_func_tanh_clamp_scale
+            if clamp_scale is not None:
+                srelu_cls = te.pytorch.ops.ScaledTanhSReLU
+                kwargs = {"tanh_clamp_scale": clamp_scale}
             else:
-                op = te.pytorch.ops.ScaledSReLU()
+                srelu_cls = te.pytorch.ops.ScaledSReLU
+                kwargs = {}
+            if "activation_recompute_in_mlp" in inspect.signature(srelu_cls).parameters:
+                kwargs["activation_recompute_in_mlp"] = activation_recompute_in_mlp
+            op = srelu_cls(**kwargs)
         else:
             raise RuntimeError(
                 "_make_fused_ops expected SwiGLU, quick_gelu, or weighted squared_relu; "
@@ -634,6 +825,7 @@ class TEGroupedMLP(MegatronModule):
             delay_wgrad_compute=fc2_delay_wgrad_compute,
             # Preserve p * (FC2(x) + bias) after the scaled activation moves p before FC2.
             **fc2_bias_kwargs,
+            **self._grouped_linear_kwargs,
         )
 
         # In single grouped mode, clear stale per-expert meta params so TE does not reset
@@ -641,13 +833,7 @@ class TEGroupedMLP(MegatronModule):
         register_grouped_linear_params(
             op, self.linear_fc2, fc2_single_grouped_weight, fc2_single_grouped_bias
         )
-        # FP8 combine backward: the FC2 output grad arrives as an opaque MXFP8 carrier tensor
-        # (TE EP combine backward, same packing as dispatch); tell TE to rebuild the grouped
-        # view at the op boundary.
-        # Only works with TE PR https://github.com/NVIDIA/TransformerEngine/pull/3355
-        # TODO: remove after TE support the grouped tensor path
-        if getattr(self.config, 'moe_combine_bwd_dtype', 'bf16') == 'mxfp8':
-            op.ep_mxfp8_carrier_grad = True
+        op.wgrad_store = self.linear_fc2.wgrad_store
         ops.append(op)
 
         # Emulate submodule pre-forward hooks
@@ -683,20 +869,38 @@ class TEGroupedMLP(MegatronModule):
 
     @staticmethod
     def _ensure_main_grad(linear_module: torch.nn.Module) -> None:
-        """Expose FSDP main_grad buffers required by TE fused wgrad accumulation."""
+        """Expose FSDP main_grad buffers without changing the owner's accumulation policy."""
         if not getattr(linear_module, "fuse_wgrad_accumulation", False):
             return
         for param in linear_module.parameters(recurse=False):
             get_main_grad = getattr(param, "get_main_grad", None)
             if get_main_grad is not None and getattr(param, "main_grad", None) is None:
                 param.main_grad = get_main_grad()
-            if hasattr(param, "overwrite_main_grad"):
-                param.overwrite_main_grad = True
 
     def _ensure_main_grad_for_fused_impl(self) -> None:
         """Expose wrapper parameter main_grad buffers before TE fused ops run."""
         self._ensure_main_grad(self.linear_fc1)
         self._ensure_main_grad(self.linear_fc2)
+
+    def _get_paged_stash_scope(self, permuted_local_hidden_states, tokens_per_expert):
+        """Start a paged-stash group and return the input and saved-tensor context."""
+        if not self.config.moe_paged_stash:
+            return permuted_local_hidden_states, nullcontext()
+
+        permuted_local_hidden_states = paged_stash_group_start(permuted_local_hidden_states)
+        max_num_tokens = permuted_local_hidden_states.shape[0]
+        # Average/expected tokens is a pre-padding estimate used by paged stashing heuristics.
+        # moe_expert_rank_capacity_factor is required when moe_paged_stash is enabled.
+        cap_factor = self.config.moe_expert_rank_capacity_factor
+        avg_num_tokens = (
+            int(max_num_tokens // cap_factor) if cap_factor is not None and cap_factor > 0 else None
+        )
+        return permuted_local_hidden_states, get_paged_stash_context(
+            name="grouped_mlp",
+            max_num_tokens=max_num_tokens,
+            num_tokens_tensor=tokens_per_expert.sum(),
+            avg_num_tokens=avg_num_tokens,
+        )
 
     def _fused_forward(
         self,
@@ -707,6 +911,23 @@ class TEGroupedMLP(MegatronModule):
         grad_input_buffer: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Forward pass using Transformer Engine operation fuser API."""
+
+        # Resolve after GPTModel's finish_init sweep, using the original modules' current
+        # train/eval mode. The whole TE sequence must execute under one precision override.
+        fc1_recipe = _get_fp8_autocast_recipe_for_quant_params(
+            self.linear_fc1.te_quant_params, self.linear_fc1.training
+        )
+        fc2_recipe = _get_fp8_autocast_recipe_for_quant_params(
+            self.linear_fc2.te_quant_params, self.linear_fc2.training
+        )
+        if fc1_recipe != fc2_recipe:
+            raise ValueError(
+                "TE grouped-MLP op-fuser requires the same precision override for linear_fc1 "
+                "and linear_fc2. Apply the override to both linears."
+            )
+        quant_context = (
+            nullcontext() if fc1_recipe is None else _get_fp8_autocast_for_quant_recipe(fc1_recipe)
+        )
 
         # Construct fused impl if needed
         # Note: We initialize during the first forward pass in case
@@ -731,8 +952,8 @@ class TEGroupedMLP(MegatronModule):
             pass
         # Regular AllToAll normally reaches this branch because its permutation does not insert
         # the padding needed by the fused grouped-MLP contract. FP8/FP4 require recipe-specific
-        # alignment, while the TE operation-fuser grouped-tensor path currently uses 256-token
-        # expert segments.
+        # alignment, while the TE operation-fuser grouped-tensor path requires expert segments
+        # aligned to TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT.
         elif self.config.fp8 or self.config.fp4 or self._use_grouped_tensor:
             tokens_per_expert = tokens_per_expert.tolist()
             unpadded_tokens_per_expert = tokens_per_expert
@@ -761,42 +982,48 @@ class TEGroupedMLP(MegatronModule):
                 "The Transformer Engine operation-fuser MoE path requires "
                 "moe_use_grouped_tensor=True."
             )
-        # if the number of tokens is 0, pad the hidden states to 256
-
-        if self.config.moe_paged_stash:
-            permuted_local_hidden_states = paged_stash_group_start(permuted_local_hidden_states)
-            max_num_tokens = permuted_local_hidden_states.shape[0]
-            # Average/expected tokens is a pre-padding estimate used by paged stashing heuristics.
-            # moe_expert_rank_capacity_factor is required when moe_paged_stash is enabled.
-            cap_factor = self.config.moe_expert_rank_capacity_factor
-            avg_num_tokens = (
-                int(max_num_tokens // cap_factor)
-                if cap_factor is not None and cap_factor > 0
-                else None
-            )
-            stash_context = get_paged_stash_context(
-                name="grouped_mlp",
-                max_num_tokens=max_num_tokens,
-                num_tokens_tensor=tokens_per_expert.sum(),
-                avg_num_tokens=avg_num_tokens,
-            )
-        else:
-            stash_context = nullcontext()
+        permuted_local_hidden_states, stash_context = self._get_paged_stash_scope(
+            permuted_local_hidden_states, tokens_per_expert
+        )
         fine_grained_activation_offloading = getattr(self, "offload_fused_group_mlp", False)
         offload_name = "fused_group_mlp"
         fused_group_mlp_manager = off_interface(
             fine_grained_activation_offloading, permuted_local_hidden_states, offload_name
         )
         with fused_group_mlp_manager as permuted_local_hidden_states:
-            # NCCL-EP zero-copy is active exactly when ``output_buffer`` is not None, and then the
-            # fused-MLP input aliases the persistent symm buffer (also the fc2 output combine
-            # reads), whose storage is non-resizable — so skip the force-release in that case.
+            # In case of MXFP8 Dispatch permuted_local_hidden_states is GroupedTensor which does
+            # not have a single backing storage to release. Rely on garbage collection to do its
+            # job.
             forced_released_tensors = (
                 [permuted_local_hidden_states]
-                if fine_grained_activation_offloading and output_buffer is None
+                if fine_grained_activation_offloading
+                and output_buffer is None
+                and not is_grouped_tensor(permuted_local_hidden_states)
                 else []
             )
-            with stash_context:
+            post_probs = None
+            if self.config.deterministic_mode:
+                if output_buffer is not None:
+                    raise RuntimeError(
+                        "deterministic operation-fuser grouped MLP does not support NCCL-EP "
+                        "zero-copy output buffers: probability scaling changes the output storage."
+                    )
+                # moe_combine_bwd_dtype is the wire dtype of the gradient that the NCCL-EP combine
+                # all-to-all sends back in backward. With 'mxfp8' that gradient reaches FC2
+                # already quantized, so no autograd op may sit between FC2 and the combine.
+                if self.config.moe_combine_bwd_dtype != "bf16":
+                    raise RuntimeError(
+                        "deterministic operation-fuser grouped MLP requires "
+                        "moe_combine_bwd_dtype='bf16': FC2 consumes the quantized combine "
+                        "gradient as-is, so probability scaling cannot run after FC2."
+                    )
+                # TE's fused scaled-activation dprob uses atomics. Applying the probabilities
+                # after FC2 gives an ordinary torch reduction. FC2 scales its bias by the same
+                # probabilities, so with unit scales the output is still p * (FC2(act) + bias).
+                # Whether the FC2 bias gradient is deterministic is left to TE to enforce.
+                post_probs = permuted_probs
+                permuted_probs = torch.ones_like(permuted_probs)
+            with stash_context, quant_context:
                 # NCCL-EP zero-copy: route the fc2 output (fwd combine reads it one-sided) and the
                 # fc1 dgrad (bwd dispatch scatters it one-sided) into caller-provided symm buffers.
                 # op_kwargs keys are basic-op indices into [fc1, activation, fc2]: 0=fc1, -1=fc2.
@@ -818,6 +1045,8 @@ class TEGroupedMLP(MegatronModule):
                     *fc2_extra_inputs,  # FC2 splits and, for bias, its per-token scale
                     **({"op_kwargs": op_kwargs} if op_kwargs else {}),
                 )
+                if post_probs is not None:
+                    output = (output * post_probs.unsqueeze(-1).float()).to(output.dtype)
         output = fused_group_mlp_manager.group_offload(
             output, forced_released_tensors=forced_released_tensors
         )
@@ -836,6 +1065,199 @@ class TEGroupedMLP(MegatronModule):
         x = x.transpose(1, 2).contiguous()
         x = x.view(shape)
         return x
+
+    def _unfused_forward(
+        self,
+        permuted_local_hidden_states: torch.Tensor,
+        tokens_per_expert: torch.Tensor | list[int],
+        permuted_probs: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run FC1, activation, and FC2 without the TE operation fuser."""
+        if self.config.moe_apply_probs_on_input:
+            assert (
+                self.config.moe_router_topk == 1
+            ), "`moe_apply_probs_on_input` only works with `moe_router_topk`=1."
+            # MulBackward saves both operands before GroupedLinear sees the scaled input.
+            if self.config.moe_paged_stash:
+                _mark_te_grouped_tensor(permuted_local_hidden_states, permuted_probs)
+            original_dtype = permuted_local_hidden_states.dtype
+            permuted_local_hidden_states = permuted_probs * permuted_local_hidden_states
+            permuted_local_hidden_states = permuted_local_hidden_states.to(original_dtype)
+            # Probs already applied, so reset to 1.
+            permuted_probs = torch.ones_like(permuted_probs)
+
+        def bias_act_func(intermediate_parallel, bias_parallel, permuted_probs):
+            if self.config.moe_paged_stash:
+                _mark_te_grouped_tensor(intermediate_parallel, permuted_probs)
+
+            # Whether activation function is interleaved GLU
+            with_glu_interleaving = (
+                self.config.gated_linear_unit
+                and self.config.moe_mlp_glu_interleave_size is not None
+            )
+
+            if self.config.use_te_activation_func:
+                if bias_parallel is not None:
+                    intermediate_parallel = intermediate_parallel + bias_parallel
+                if with_glu_interleaving:
+                    intermediate_parallel = self._remove_glu_interleaving(
+                        intermediate_parallel, self.config.moe_mlp_glu_interleave_size
+                    )
+                intermediate_parallel = self.activation_func(intermediate_parallel)
+                if permuted_probs is not None:
+                    original_dtype = intermediate_parallel.dtype
+                    intermediate_parallel = intermediate_parallel * permuted_probs
+                    intermediate_parallel = intermediate_parallel.to(original_dtype)
+            elif self.config.bias_activation_fusion and not with_glu_interleaving:
+                if self.activation_func == F.silu and self.config.gated_linear_unit:
+                    # dtype is handled inside the fused kernel
+                    intermediate_parallel = weighted_bias_swiglu_impl(
+                        intermediate_parallel,
+                        bias_parallel,
+                        permuted_probs,
+                        self.config.activation_func_fp8_input_store,
+                        self.config.activation_func_clamp_value,
+                        gate_clamp_scale=self.config.activation_func_tanh_clamp_scale,
+                        linear_clamp_scale=self.config.activation_func_tanh_clamp_scale_linear,
+                    )
+                elif self.activation_func == quick_gelu and self.config.gated_linear_unit:
+                    intermediate_parallel = weighted_bias_quick_geglu_impl(
+                        intermediate_parallel,
+                        bias_parallel,
+                        permuted_probs,
+                        self.config.activation_func_fp8_input_store,
+                        self.config.glu_linear_offset,
+                        self.config.activation_func_clamp_value,
+                    )
+                else:
+                    raise ValueError(
+                        "Only support fusion of swiglu and quick_gelu in TEGroupedMLP."
+                    )
+            elif (
+                self.activation_func == squared_relu and self.config.use_fused_weighted_squared_relu
+            ):
+                assert (
+                    bias_parallel is None
+                ), "Bias is not supported with fused weighted squared relu."
+                intermediate_parallel = weighted_squared_relu_impl(
+                    intermediate_parallel,
+                    permuted_probs,
+                    self.config.activation_func_tanh_clamp_scale,
+                )
+            else:
+                tanh_clamp_scale = self.config.activation_func_tanh_clamp_scale
+                if self.config.gated_linear_unit:
+                    if with_glu_interleaving:
+                        intermediate_parallel = self._remove_glu_interleaving(
+                            intermediate_parallel, self.config.moe_mlp_glu_interleave_size
+                        )
+                    if tanh_clamp_scale is not None:
+                        intermediate_parallel = situ_glu(
+                            intermediate_parallel,
+                            tanh_clamp_scale,
+                            self.config.activation_func_tanh_clamp_scale_linear,
+                            self.config.glu_linear_offset,
+                        )
+                    else:
+
+                        def glu(x):
+                            x_glu, x_linear = torch.chunk(x, 2, dim=-1)
+                            if (val := self.config.activation_func_clamp_value) is not None:
+                                x_glu = x_glu.clamp(min=None, max=val)
+                                x_linear = x_linear.clamp(min=-val, max=val)
+                            return self.config.activation_func(x_glu) * (
+                                x_linear + self.config.glu_linear_offset
+                            )
+
+                        intermediate_parallel = glu(intermediate_parallel)
+                else:
+                    if tanh_clamp_scale is not None:
+                        intermediate_parallel = tanh_soft_clamp(
+                            intermediate_parallel, tanh_clamp_scale
+                        )
+                    intermediate_parallel = self.activation_func(intermediate_parallel)
+                original_dtype = intermediate_parallel.dtype
+                intermediate_parallel = intermediate_parallel * permuted_probs
+                intermediate_parallel = intermediate_parallel.to(original_dtype)
+            return intermediate_parallel
+
+        # Only set up the checkpoint when a backward pass will actually follow.
+        # CheckpointWithoutOutput discards the activation and relies on a grad hook to
+        # recompute it; under torch.no_grad() the output does not require grad, so the
+        # hook is never registered and the discard is left without its counterpart.
+        # self.training is not sufficient here: when "moe" is also in recompute_modules,
+        # CheckpointFunction invokes this forward once under no_grad and again under
+        # enable_grad during backward, and self.training is True in both cases.
+        setup_activation_checkpoint = self.activation_recompute and torch.is_grad_enabled()
+
+        # With both unfused groups enabled, offload fc1 + activation as ONE group named
+        # "fused_group_mlp", like the fused path: the saved-tensor hooks catch everything saved
+        # inside (fc1 input, fc1 output), so it goes to CPU in one D2H burst after fc2 and comes
+        # back in one reload, and the offload manager sees fused and unfused
+        # experts as one stream of same-named groups (its skip/lookahead logic is per name; with
+        # distinct names a fused decoder layer followed only by unfused, e.g. bf16 MTP, experts
+        # looked like "the last fused_group_mlp group" and was never offloaded).
+        offload_group_mlp = self.offload_expert_fc1 and self.offload_moe_act
+        # TE leaves its native grouped-tensor path while CPU offloading is active, and the
+        # split-quantize fallback it takes instead cannot consume the capacity-padded inputs
+        # HybridEP / virtual experts hand grouped-tensor experts (rows > sum(tokens_per_expert)).
+        # Keep fc1 outside the offload context there and start the group at the activation.
+        group_includes_fc1 = offload_group_mlp and not self._use_grouped_tensor
+        offload_expert_fc1 = self.offload_expert_fc1 and not offload_group_mlp
+        offload_moe_act = (self.offload_moe_act and not offload_group_mlp) or (
+            offload_group_mlp and not group_includes_fc1
+        )
+        moe_act_group_name = "fused_group_mlp" if offload_group_mlp else "moe_act"
+        group_mlp_manager = off_interface(
+            group_includes_fc1, permuted_local_hidden_states, "fused_group_mlp"
+        )
+        with group_mlp_manager as permuted_local_hidden_states:
+            expert_fc1_manager = off_interface(
+                offload_expert_fc1, permuted_local_hidden_states, "expert_fc1"
+            )
+            with expert_fc1_manager as permuted_local_hidden_states:
+                fc1_output, bias_parallel = apply_module(self.linear_fc1)(
+                    permuted_local_hidden_states, tokens_per_expert
+                )
+            fc1_output = expert_fc1_manager.group_offload(
+                fc1_output,
+                forced_released_tensors=[permuted_local_hidden_states],
+                delay_offload=self.config.delay_offload_until_cuda_graph,
+            )
+
+            moe_act_manager = off_interface(offload_moe_act, fc1_output, moe_act_group_name)
+
+            if setup_activation_checkpoint:
+                self.activation_checkpoint = tensor_parallel.CheckpointWithoutOutput()
+                with moe_act_manager as fc1_output:
+                    bias_act_output = self.activation_checkpoint.checkpoint(
+                        bias_act_func, fc1_output, bias_parallel, permuted_probs
+                    )
+            else:
+                with moe_act_manager as fc1_output:
+                    bias_act_output = bias_act_func(fc1_output, bias_parallel, permuted_probs)
+        # fc2 runs outside the group-MLP offload group's saved-tensor hooks: with moe_act
+        # recompute its saved input is discarded (storage resized to 0) right after fc2, and an
+        # offload group must not hold such a tensor. The commit still happens after fc2 (below).
+        output, output_bias = apply_module(self.linear_fc2)(bias_act_output, tokens_per_expert)
+        if setup_activation_checkpoint:
+            self.activation_checkpoint.discard_output_and_register_recompute(output)
+
+        # Delay the offload of the moe act until after the linear_fc2 has been computed
+        # to make sure the fc1_output is reloaded to GPU before recomputing moe_act.
+        output = moe_act_manager.group_offload(
+            output,
+            forced_released_tensors=[fc1_output],
+            delay_offload=self.config.delay_offload_until_cuda_graph,
+        )
+        # Group-MLP offload group: commit after fc2 so fc1_output is reloaded before the
+        # moe_act recompute.
+        output = group_mlp_manager.group_offload(
+            output,
+            forced_released_tensors=[permuted_local_hidden_states, fc1_output],
+            delay_offload=self.config.delay_offload_until_cuda_graph,
+        )
+        return self._apply_bias(output, output_bias, tokens_per_expert, permuted_probs)
 
     def forward(
         self,
@@ -915,133 +1337,20 @@ class TEGroupedMLP(MegatronModule):
         elif isinstance(tokens_per_expert, torch.Tensor):
             tokens_per_expert = tokens_per_expert.tolist()
 
-        if self.config.moe_apply_probs_on_input:
-            assert (
-                self.config.moe_router_topk == 1
-            ), "`moe_apply_probs_on_input` only works with `moe_router_topk`=1."
-            original_dtype = permuted_local_hidden_states.dtype
-            permuted_local_hidden_states = permuted_probs * permuted_local_hidden_states
-            permuted_local_hidden_states = permuted_local_hidden_states.to(original_dtype)
-            # Probs already applied, so reset to 1.
-            permuted_probs = torch.ones_like(permuted_probs)
-
-        expert_fc1_manager = off_interface(
-            self.offload_expert_fc1, permuted_local_hidden_states, "expert_fc1"
+        permuted_local_hidden_states, stash_context = self._get_paged_stash_scope(
+            permuted_local_hidden_states, tokens_per_expert
         )
-        with expert_fc1_manager as permuted_local_hidden_states:
-            fc1_output, bias_parallel = apply_module(self.linear_fc1)(
-                permuted_local_hidden_states, tokens_per_expert
+        with stash_context:
+            output = self._unfused_forward(
+                permuted_local_hidden_states, tokens_per_expert, permuted_probs
             )
-        fc1_output = expert_fc1_manager.group_offload(
-            fc1_output,
-            forced_released_tensors=[permuted_local_hidden_states],
-            delay_offload=self.config.delay_offload_until_cuda_graph,
-        )
-
-        moe_act_manager = off_interface(self.offload_moe_act, fc1_output, "moe_act")
-
-        def bias_act_func(intermediate_parallel, bias_parallel, permuted_probs):
-
-            # Whether activation function is interleaved GLU
-            with_glu_interleaving = (
-                self.config.gated_linear_unit
-                and self.config.moe_mlp_glu_interleave_size is not None
-            )
-
-            if self.config.use_te_activation_func:
-                if bias_parallel is not None:
-                    intermediate_parallel = intermediate_parallel + bias_parallel
-                if with_glu_interleaving:
-                    intermediate_parallel = self._remove_glu_interleaving(
-                        intermediate_parallel, self.config.moe_mlp_glu_interleave_size
-                    )
-                intermediate_parallel = self.activation_func(intermediate_parallel)
-                if permuted_probs is not None:
-                    original_dtype = intermediate_parallel.dtype
-                    intermediate_parallel = intermediate_parallel * permuted_probs
-                    intermediate_parallel = intermediate_parallel.to(original_dtype)
-            elif self.config.bias_activation_fusion and not with_glu_interleaving:
-                if self.activation_func == F.silu and self.config.gated_linear_unit:
-                    # dtype is handled inside the fused kernel
-                    intermediate_parallel = weighted_bias_swiglu_impl(
-                        intermediate_parallel,
-                        bias_parallel,
-                        permuted_probs,
-                        self.config.activation_func_fp8_input_store,
-                        self.config.activation_func_clamp_value,
-                    )
-                elif self.activation_func == quick_gelu and self.config.gated_linear_unit:
-                    intermediate_parallel = weighted_bias_quick_geglu_impl(
-                        intermediate_parallel,
-                        bias_parallel,
-                        permuted_probs,
-                        self.config.activation_func_fp8_input_store,
-                        self.config.glu_linear_offset,
-                        self.config.activation_func_clamp_value,
-                    )
-                else:
-                    raise ValueError(
-                        "Only support fusion of swiglu and quick_gelu in TEGroupedMLP."
-                    )
-            elif (
-                self.activation_func == squared_relu and self.config.use_fused_weighted_squared_relu
-            ):
-                assert (
-                    bias_parallel is None
-                ), "Bias is not supported with fused weighted squared relu."
-                intermediate_parallel = weighted_squared_relu_impl(
-                    intermediate_parallel, permuted_probs
-                )
-            else:
-                if self.config.gated_linear_unit:
-
-                    def glu(x):
-                        if with_glu_interleaving:
-                            x = self._remove_glu_interleaving(
-                                x, self.config.moe_mlp_glu_interleave_size
-                            )
-                        x_glu, x_linear = torch.chunk(x, 2, dim=-1)
-                        if (val := self.config.activation_func_clamp_value) is not None:
-                            x_glu = x_glu.clamp(min=None, max=val)
-                            x_linear = x_linear.clamp(min=-val, max=val)
-                        return self.config.activation_func(x_glu) * (
-                            x_linear + self.config.glu_linear_offset
-                        )
-
-                    intermediate_parallel = glu(intermediate_parallel)
-                else:
-                    intermediate_parallel = self.activation_func(intermediate_parallel)
-                original_dtype = intermediate_parallel.dtype
-                intermediate_parallel = intermediate_parallel * permuted_probs
-                intermediate_parallel = intermediate_parallel.to(original_dtype)
-            return intermediate_parallel
-
-        if self.activation_recompute:
-            self.activation_checkpoint = tensor_parallel.CheckpointWithoutOutput()
-            with moe_act_manager as fc1_output:
-                bias_act_output = self.activation_checkpoint.checkpoint(
-                    bias_act_func, fc1_output, bias_parallel, permuted_probs
-                )
-        else:
-            with moe_act_manager as fc1_output:
-                bias_act_output = bias_act_func(fc1_output, bias_parallel, permuted_probs)
-        output, output_bias = apply_module(self.linear_fc2)(bias_act_output, tokens_per_expert)
-        if self.activation_recompute:
-            self.activation_checkpoint.discard_output_and_register_recompute(output)
-
-        # Delay the offload of the moe act until after the linear_fc2 has been computed
-        # to make sure the fc1_output is reloaded to GPU before recomputing moe_act.
-        output = moe_act_manager.group_offload(
-            output,
-            forced_released_tensors=[fc1_output],
-            delay_offload=self.config.delay_offload_until_cuda_graph,
-        )
-        output = self._apply_bias(output, output_bias, tokens_per_expert, permuted_probs)
 
         # upad and concat the output
         if unpadded_tokens_per_expert is not None:
             output = self.quantization_unpadding(output, unpadded_tokens_per_expert)
 
+        if self.config.moe_paged_stash:
+            output = paged_stash_group_commit(output, name="grouped_mlp")
         output_bias = None
 
         return output, output_bias
@@ -1133,9 +1442,13 @@ class InferenceGroupedMLP(TEGroupedMLP):
     Inherits from TEGroupedMLP to reuse weight initialization and checkpoint compatibility.
     Supports three forward paths:
     - Training: delegates to parent TEGroupedMLP
-    - Inference + CUDA graphed: FlashInfer cutlass_fused_moe (fused permute + GEMM)
-    - Inference + eager: torch.nn.functional.grouped_mm with GPU-resident cumsum offsets
+    - Inference + FlashInfer: CUTLASS fused MoE for BF16 and tanh-clamped MXFP8,
+      routed block-scale MoE for other MXFP8 activations and per-token NVFP4
+    - Inference + torch: torch.nn.functional.grouped_mm with GPU-resident cumsum offsets
+    - Inference + vLLM: Triton fused MoE for BF16, MCore scaled grouped GEMM for MXFP8
     """
+
+    _EXPERT_WEIGHT_GROUPS = (("linear_fc1", "_fc1_weight"), ("linear_fc2", "_fc2_weight"))
 
     def __init__(
         self,
@@ -1157,13 +1470,44 @@ class InferenceGroupedMLP(TEGroupedMLP):
         # Concatenated weights are built lazily on first forward to ensure
         # checkpoint loading has already populated the per-expert parameters.
         self._concatenated_weights_built = False
+        self._uses_mxfp8_weights: bool | None = None
+        self.inference_grouped_gemm_backend = config.inference_grouped_gemm_backend
+        self._nvfp4_recipe = config.inference_moe_nvfp4_recipe
+        self._nvfp4_weights = None
 
-        if HAVE_FLASHINFER:
+        if self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER:
+            if not HAVE_FLASHINFER:
+                raise RuntimeError(
+                    "flashinfer-python is required when inference_grouped_gemm_backend="
+                    "'flashinfer'."
+                )
             self._flashinfer_activation_type = self._resolve_flashinfer_activation_type()
 
         self._mcore_activation_type = self._resolve_mcore_activation_type()
-        self.inference_grouped_gemm_backend = config.inference_grouped_gemm_backend
+        self._activation_clamp_scale = config.activation_func_tanh_clamp_scale
+        # Allocate with the inference weights, after model-wide dtype conversion.
+        # A registered floating-point buffer would be cast by Module.bfloat16(),
+        # violating FlashInfer's FP32 ABI. Keep this graph-stable tensor unregistered.
+        self._flashinfer_clamp_limit = None
         self._nvls_dispatcher = config.inference_moe_token_dispatcher_type == 'nvls'
+        self._flashinfer_mxfp8_token_capacity = config.inference_flashinfer_mxfp8_token_capacity
+
+    @torch.inference_mode(False)
+    def _build_flashinfer_clamp_limit(self, device: torch.device) -> None:
+        """Allocate the FP32 limit once during inference warmup, before graph capture."""
+        if (
+            self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
+            and self._activation_clamp_scale is not None
+        ):
+            routed = (
+                self._uses_mxfp8_weights and self.config.inference_flashinfer_backend != "cutlass"
+            )
+            self._flashinfer_clamp_limit = torch.full(
+                (self.num_local_experts if routed else 1,),
+                self._activation_clamp_scale,
+                dtype=torch.float32,
+                device=device,
+            )
 
     def _resolve_flashinfer_activation_type(self):
         """Map megatron activation config to FlashInfer ActivationType."""
@@ -1172,12 +1516,29 @@ class InferenceGroupedMLP(TEGroupedMLP):
         ), "flashinfer-python is required to resolve FlashInfer activation type."
         func = self.config.activation_func
         if func == F.silu:
-            return ActivationType.Silu
+            # Gated experts reach FlashInfer only with inference_moe_nvfp4_recipe: config
+            # validation rejects them for the BF16 and MXFP8 FlashInfer paths.
+            return ActivationType.Swiglu if self.config.gated_linear_unit else ActivationType.Silu
         elif func == F.gelu:
             return ActivationType.Gelu
         elif func == F.relu:
             return ActivationType.Relu
         elif func == squared_relu:
+            if self.config.activation_func_tanh_clamp_scale is not None:
+                clamped_relu2 = getattr(ActivationType, "ClampedRelu2", None)
+                if (
+                    clamped_relu2 is None
+                    or "clamped_relu2_limit"
+                    not in inspect.signature(fused_moe.cutlass_fused_moe).parameters
+                ):
+                    raise RuntimeError(
+                        "The installed FlashInfer does not provide "
+                        "ActivationType.ClampedRelu2 with clamped_relu2_limit. "
+                        "Install flashinfer-python>=0.7.2 "
+                        "or select "
+                        "inference_grouped_gemm_backend='torch' or 'vllm'."
+                    )
+                return clamped_relu2
             return ActivationType.Relu2
         raise ValueError(f"No FlashInfer ActivationType mapping for activation_func={func}")
 
@@ -1191,64 +1552,205 @@ class InferenceGroupedMLP(TEGroupedMLP):
             return McoreActivationType.SWIGLU
         raise ValueError(f"No mcore_fused_moe ActivationType mapping for activation_func={func}")
 
-    # Later refits update these buffers, so create normal tensors without tracking gradients.
+    @staticmethod
+    def _unwrap_mxfp8_weight(weight: object) -> MXFP8Tensor | None:
+        """Return the MCore MXFP8 storage carried by a weight, if any."""
+        if isinstance(weight, MXFP8Tensor):
+            return weight
+        data = getattr(weight, "data", None)
+        return data if isinstance(data, MXFP8Tensor) else None
+
+    @staticmethod
+    def _require_uniform_weight_format(format_flags: Iterable[bool], format_name: str) -> bool:
+        """Return whether every expert projection uses a format, rejecting mixtures."""
+        flags = tuple(format_flags)
+        if any(flags) != all(flags):
+            raise TypeError(
+                "FC1 and FC2 expert weights must use one precision within an MoE layer; "
+                f"found a mixture of {format_name} and BF16 weights. Adjust the selective "
+                "TE precision recipe to select both expert projections."
+            )
+        return all(flags)
+
+    def _expert_weights_use_mxfp8(self) -> bool:
+        """Return whether all per-expert FC1 and FC2 weights use MCore MXFP8 storage."""
+        return InferenceGroupedMLP._require_uniform_weight_format(
+            (
+                InferenceGroupedMLP._unwrap_mxfp8_weight(
+                    getattr(getattr(self, linear_name), f"weight{expert_index}")
+                )
+                is not None
+                for linear_name, _ in InferenceGroupedMLP._EXPERT_WEIGHT_GROUPS
+                for expert_index in range(self.num_local_experts)
+            ),
+            "MXFP8",
+        )
+
+    def _stack_mxfp8_linear_weight(self, linear_name: str, backend: str) -> MXFP8Tensor:
+        """Stack one linear's per-expert MXFP8 weights in canonical layout."""
+        linear = getattr(self, linear_name)
+        q_list, s_list = [], []
+        source_dtype: torch.dtype | None = None
+        for i in range(self.num_local_experts):
+            weight = getattr(linear, f'weight{i}')
+            mxfp8 = InferenceGroupedMLP._unwrap_mxfp8_weight(weight)
+            if mxfp8 is None:
+                raise RuntimeError(
+                    f"Expected MXFP8Tensor for {linear_name}.weight{i}, "
+                    f"got {type(weight).__name__}. Was quantize_model_to_mxfp8 called?"
+                )
+            validate_mxfp8_tensor(
+                mxfp8, expected_backend=backend, tensor_name=f"{linear_name}.weight{i}"
+            )
+            if mxfp8.dtype is not None:
+                source_dtype = source_dtype or mxfp8.dtype
+                if mxfp8.dtype != source_dtype:
+                    raise RuntimeError(
+                        f"Conflicting source dtypes for {linear_name} expert weights: "
+                        f"{source_dtype} and {mxfp8.dtype}."
+                    )
+            q_list.append(mxfp8.data)
+            s_list.append(mxfp8.scale)
+        return MXFP8Tensor(
+            data=torch.stack(q_list, dim=0).contiguous(),
+            scale=torch.stack(s_list, dim=0).contiguous(),
+            dtype=source_dtype,
+            backend=backend,
+        )
+
     @torch.inference_mode(False)
     @torch.no_grad()
     def _build_concatenated_mxfp8_weights(self):
-        """Build stacked MXFP8 weight tensors from per-expert MXFP8Tensor attributes.
+        """Build contiguous expert stacks after checkpoint loading.
 
-        After quantize_model_to_mxfp8, each per-expert weight (weight0, weight1, ...)
-        has been replaced with an MXFP8Tensor. This method stacks their data and
-        scales into _fc1_weight / _fc2_weight for scaled_grouped_mm.
-
-        Note: this creates a contiguous copy since per-expert MXFP8Tensor attributes
-        are not contiguous across experts. This is a one-time cost at first forward.
-
-        Unlike _build_concatenated_weights, this does not create nn.Parameter views
-        back into the buffer — MXFP8 weights are not nn.Parameters (they are plain
-        MXFP8Tensor attributes set by quantize_model_to_mxfp8). This path is only
-        intended for non-colocated inference.
+        Torch, vLLM and FlashInfer CUTLASS rebind each per-expert MXFP8Tensor to
+        its stacked view. FlashInfer routed derives a shuffled Major-K stack and makes
+        the canonical tensors write through to it, releasing their storage.
         """
 
+        use_flashinfer = (
+            self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
+        )
+        use_flashinfer_cutlass = (
+            use_flashinfer and self.config.inference_flashinfer_backend == "cutlass"
+        )
         backend = resolve_mxfp8_backend(self.inference_grouped_gemm_backend)
-        for linear_name, buf_name in [('linear_fc1', '_fc1_weight'), ('linear_fc2', '_fc2_weight')]:
+        if use_flashinfer_cutlass:
+            require_flashinfer_cutlass_mxfp8()
+        elif use_flashinfer:
+            require_flashinfer_routed_mxfp8()
+        for linear_name, buf_name in InferenceGroupedMLP._EXPERT_WEIGHT_GROUPS:
             linear = getattr(self, linear_name)
-            q_list, s_list = [], []
-            for i in range(self.num_local_experts):
-                w = getattr(linear, f'weight{i}')
-                if isinstance(w, MXFP8Tensor):
-                    mxfp8 = w
-                elif hasattr(w, 'data') and isinstance(w.data, MXFP8Tensor):
-                    mxfp8 = w.data
-                else:
-                    raise RuntimeError(
-                        f"Expected MXFP8Tensor for {linear_name}.weight{i}, "
-                        f"got {type(w).__name__}. Was quantize_model_to_mxfp8 called?"
-                    )
-                validate_mxfp8_tensor(
-                    mxfp8, expected_backend=backend, tensor_name=f"{linear_name}.weight{i}"
+            stacked_weight = self._stack_mxfp8_linear_weight(linear_name, backend)
+            if use_flashinfer_cutlass:
+                concatenated_weight = prepare_cutlass_mxfp8_weights(stacked_weight)
+                logger.info(
+                    "Prepared FlashInfer CUTLASS MXFP8 %s weights: experts=%d shape=(%d, %d)",
+                    linear_name,
+                    self.num_local_experts,
+                    concatenated_weight.logical_rows,
+                    concatenated_weight.logical_cols,
                 )
-                q_list.append(mxfp8.data)
-                s_list.append(mxfp8.scale)
+            elif use_flashinfer:
+                concatenated_weight = prepare_routed_mxfp8_weights(stacked_weight)
+                logger.info(
+                    "Prepared FlashInfer routed MXFP8 %s weights: experts=%d "
+                    "shape=(%d, %d)->(%d, %d)",
+                    linear_name,
+                    self.num_local_experts,
+                    concatenated_weight.logical_rows,
+                    concatenated_weight.logical_cols,
+                    concatenated_weight.padded_rows,
+                    concatenated_weight.padded_cols,
+                )
+                for i in range(self.num_local_experts):
+                    weight = InferenceGroupedMLP._unwrap_mxfp8_weight(getattr(linear, f'weight{i}'))
+                    attach_routed_mxfp8_writeback(weight, concatenated_weight, i)
+            else:
+                concatenated_weight = stacked_weight
+            setattr(self, buf_name, concatenated_weight)
 
-            stacked_data = torch.stack(q_list, dim=0).contiguous()
-            stacked_scale = torch.stack(s_list, dim=0).contiguous()
+            # Preserve the wrappers referenced by refit plans; only redirect their
+            # storage. CUTLASS's packed-int32 scales view these same canonical bytes.
+            if not use_flashinfer or use_flashinfer_cutlass:
+                for i in range(self.num_local_experts):
+                    w = getattr(linear, f'weight{i}')
+                    if isinstance(w, MXFP8Tensor):
+                        w.data = stacked_weight.data[i]
+                        w.scale = stacked_weight.scale[i]
+                    elif hasattr(w, 'data') and isinstance(w.data, MXFP8Tensor):
+                        w.data.data = stacked_weight.data[i]
+                        w.data.scale = stacked_weight.scale[i]
+        self._uses_mxfp8_weights = True
 
-            setattr(
-                self, buf_name, MXFP8Tensor(data=stacked_data, scale=stacked_scale, backend=backend)
-            )
+    @torch.inference_mode(False)
+    @torch.no_grad()
+    def refresh_flashinfer_mxfp8_weights(self) -> bool:
+        """Refresh derived FlashInfer expert weights in place after an MXFP8 refit.
 
-            # Redirect per-expert weight .data to views into the stacked buffer,
-            # mirroring _build_concatenated_weights. This frees the original
-            # allocations while keeping the Parameter objects intact.
-            for i in range(self.num_local_experts):
-                w = getattr(linear, f'weight{i}')
-                if isinstance(w, MXFP8Tensor):
-                    w.data = stacked_data[i]
-                    w.scale = stacked_scale[i]
-                elif hasattr(w, 'data') and isinstance(w.data, MXFP8Tensor):
-                    w.data.data = stacked_data[i]
-                    w.data.scale = stacked_scale[i]
+        Returns whether derived FlashInfer weights were refreshed.
+        """
+        if (
+            not self._concatenated_weights_built
+            or self.inference_grouped_gemm_backend != InferenceGroupedGemmBackend.FLASHINFER
+        ):
+            return False
+
+        if not self._uses_mxfp8_weights or isinstance(
+            self._fc1_weight, FlashInferCutlassMXFP8Weight
+        ):
+            # Selective-precision recipes also build BF16 expert weights for
+            # FlashInfer. BF16 and CUTLASS MXFP8 share canonical storage and are
+            # refit directly; routed MXFP8 is written through by refit as well.
+            return False
+
+        # Refit already wrote through to the routed weights (attach_routed_mxfp8_writeback);
+        # returning True still makes refit synchronize before graphs replay.
+        return True
+
+    @torch.inference_mode(False)
+    @torch.no_grad()
+    def _build_flashinfer_nvfp4_weights(self):
+        """Quantize the BF16 expert stacks into routed per-token NVFP4 weights.
+
+        The BF16 stacks stay resident as the refit destination; the NVFP4 stacks
+        are a derived representation consumed only by the FlashInfer kernel.
+        """
+        require_flashinfer_routed_nvfp4()
+        self._nvfp4_weights = prepare_routed_nvfp4_weights(self._fc1_weight, self._fc2_weight)
+        logger.info(
+            "Prepared FlashInfer per-token NVFP4 weights: experts=%d "
+            "hidden=%d->%d intermediate=%d->%d",
+            self.num_local_experts,
+            self._nvfp4_weights.hidden_size,
+            self._nvfp4_weights.padded_hidden_size,
+            self._nvfp4_weights.intermediate_size,
+            self._nvfp4_weights.padded_intermediate_size,
+        )
+
+    @torch.inference_mode(False)
+    @torch.no_grad()
+    def refresh_flashinfer_nvfp4_weights(self) -> bool:
+        """Requantize routed NVFP4 expert weights in place after the BF16 weights change.
+
+        Returns whether derived FlashInfer weights were refreshed.
+        """
+        if self._nvfp4_weights is None:
+            return False
+        prepare_routed_nvfp4_weights(self._fc1_weight, self._fc2_weight, out=self._nvfp4_weights)
+        return True
+
+    def refresh_cache(self) -> None:
+        """Requantize the per-token NVFP4 expert weights after a refit.
+
+        Refit writes the BF16 stacks, so without this the NVFP4 kernel keeps
+        serving the weights quantized at the first forward.
+        """
+        super().refresh_cache()
+        if self.refresh_flashinfer_nvfp4_weights():
+            # Requantization is asynchronous. Synchronize before another stream replays
+            # graphs that read these derived weight buffers.
+            torch.cuda.synchronize()
 
     @torch.inference_mode(False)  # needed for non-colocated inference.
     def _build_concatenated_weights(self):
@@ -1293,11 +1795,101 @@ class InferenceGroupedMLP(TEGroupedMLP):
         # Register big tensors as non-persistent buffers (for .to() device movement, not saved)
         self.register_buffer('_fc1_weight', _fc1_weight, persistent=False)
         self.register_buffer('_fc2_weight', _fc2_weight, persistent=False)
+        self._uses_mxfp8_weights = False
+
+    def build_inference_weights(self) -> None:
+        """Build expert stacks once, preserving source storage until copies finish."""
+        if not InferenceMode.is_active():
+            raise RuntimeError("Expert weight preparation requires InferenceMode")
+        if self._concatenated_weights_built:
+            return
+        # Packing happens on the first expert forward, normally during warmup before
+        # CUDA graph capture; later forwards reuse the packed weights. With shortcut
+        # overlap, this first forward runs on the side stream, while the original
+        # weights may have been allocated on the main stream. Rebinding parameters
+        # releases their old storage before the asynchronous packing copies finish.
+        # Without record_stream, a main-stream allocation could reuse and overwrite
+        # that storage while the side stream is still reading it. Protect the source
+        # allocations (both data and scales for MXFP8) until those reads finish;
+        # this delays allocator reuse without synchronizing the two streams.
+        for linear_name, _ in self._EXPERT_WEIGHT_GROUPS:
+            for i in range(self.num_local_experts):
+                weight = getattr(getattr(self, linear_name), f"weight{i}")
+                mxfp8 = self._unwrap_mxfp8_weight(weight)
+                tensors = (mxfp8.data, mxfp8.scale) if mxfp8 is not None else (weight,)
+                for tensor in tensors:
+                    if tensor.is_cuda:
+                        tensor.record_stream(torch.cuda.current_stream(tensor.device))
+        weight_device = self.linear_fc1.weight0.device
+        if InferenceGroupedMLP._expert_weights_use_mxfp8(self):
+            self._build_concatenated_mxfp8_weights()
+        else:
+            self._build_concatenated_weights()
+            if self._nvfp4_recipe is not None:
+                self._build_flashinfer_nvfp4_weights()
+        self._build_flashinfer_clamp_limit(weight_device)
+        self._concatenated_weights_built = True
 
     def _flashinfer_forward(self, hidden_states, routing_map, probs):
         """FlashInfer fused MoE kernel for CUDA-graphed inference iterations."""
         assert HAVE_FLASHINFER, "flashinfer-python is required for FlashInfer forward path."
+        assert self._activation_clamp_scale is None or (
+            self._flashinfer_activation_type == ActivationType.ClampedRelu2
+        ), (
+            "activation_func_tanh_clamp_scale is only supported by FlashInfer with "
+            "squared_relu (ActivationType.ClampedRelu2). Use "
+            "inference_grouped_gemm_backend=vllm or torch for other activations."
+        )
         assert probs.dtype == torch.float32, "FlashInfer forward path requires fp32 probabilities."
+        if self._uses_mxfp8_weights:
+            if not isinstance(
+                self._fc1_weight, (FlashInferCutlassMXFP8Weight, FlashInferRoutedMXFP8Weight)
+            ) or type(self._fc1_weight) is not type(self._fc2_weight):
+                raise TypeError("FC1 and FC2 must use the same FlashInfer MXFP8 format")
+            out = NVLSAllGatherVDispatcher._get_rsv_tensor() if self._nvls_dispatcher else None
+            if isinstance(self._fc1_weight, FlashInferCutlassMXFP8Weight):
+                output = flashinfer_cutlass_mxfp8_moe(
+                    hidden_states,
+                    routing_map,
+                    probs,
+                    self._fc1_weight,
+                    self._fc2_weight,
+                    ep_size=self.ep_group.size(),
+                    ep_rank=self.ep_group.rank(),
+                    activation_type=self._flashinfer_activation_type,
+                    out=out,
+                    activation_clamp_limit=self._flashinfer_clamp_limit,
+                )
+            else:
+                output = flashinfer_routed_mxfp8_moe(
+                    hidden_states,
+                    routing_map,
+                    probs,
+                    self._fc1_weight,
+                    self._fc2_weight,
+                    num_experts=self.num_local_experts * self.ep_group.size(),
+                    local_expert_offset=self.ep_group.rank() * self.num_local_experts,
+                    activation_type=self._flashinfer_activation_type.value,
+                    out=out,
+                    token_capacity=self._flashinfer_mxfp8_token_capacity,
+                    use_bounded_rows=InferenceMode.use_bounded_mxfp8_rows(),
+                    activation_clamp_limit=self._flashinfer_clamp_limit,
+                )
+            return output, None
+        if self._nvfp4_weights is not None:
+            output = flashinfer_routed_nvfp4_moe(
+                hidden_states,
+                routing_map,
+                probs,
+                self._nvfp4_weights,
+                num_experts=self.num_local_experts * self.ep_group.size(),
+                local_expert_offset=self.ep_group.rank() * self.num_local_experts,
+                activation_type=self._flashinfer_activation_type.value,
+                out=(NVLSAllGatherVDispatcher._get_rsv_tensor() if self._nvls_dispatcher else None),
+                token_capacity=self._flashinfer_mxfp8_token_capacity,
+                use_bounded_rows=InferenceMode.use_bounded_mxfp8_rows(),
+            )
+            return output, None
         output = fused_moe.cutlass_fused_moe(
             hidden_states,
             routing_map.int(),
@@ -1307,14 +1899,32 @@ class InferenceGroupedMLP(TEGroupedMLP):
             hidden_states.dtype,
             quant_scales=None,
             activation_type=self._flashinfer_activation_type,
+            **(
+                {"clamped_relu2_limit": self._flashinfer_clamp_limit}
+                if self._activation_clamp_scale is not None
+                else {}
+            ),
             ep_size=self.ep_group.size(),
             ep_rank=self.ep_group.rank(),
-            output=NVLSAllGatherVDispatcher._get_rsv_tensor() if self._nvls_dispatcher else None,
+            # FlashInfer's BF16 CUTLASS kernel requires a BF16 output, while the
+            # NVLS reduce-scatter buffer is FP32. Let the kernel return BF16;
+            # token_combine() copies it into the symmetric FP32 buffer.
+            output=None,
         )[0]
         return output, None
 
+    def _batch_invariant_kwargs(self) -> Optional[EPInvariantCombineArgs]:
+        """``moe_ep_invariant_combine``: this rank's subtree of the combine tree (token_combine
+        sums the rank partials over the rest of the tree) and the expert-TP group, else None."""
+        if not self.config.moe_ep_invariant_combine:
+            return None
+        return EPInvariantCombineArgs(
+            leaves=num_leaf_blocks(self.config.num_moe_experts) // self.ep_group.size(),
+            expert_tp_group=self.tp_group,
+        )
+
     def _mcore_fused_moe_forward(self, hidden_states, probs, routing_map):
-        """Torch grouped_mm fused MoE forward via mcore_fused_moe."""
+        """MCore grouped GEMM for Torch and the vLLM-selected MXFP8 fallback."""
         local_expert_start = self.ep_group.rank() * self.num_local_experts
         output = mcore_fused_moe(
             hidden_states,
@@ -1328,6 +1938,8 @@ class InferenceGroupedMLP(TEGroupedMLP):
             routing_map=routing_map,
             disable_fused_quant_kernels=self.config.inference_moe_disable_fused_quant_kernels,
             out=NVLSAllGatherVDispatcher._get_rsv_tensor() if self._nvls_dispatcher else None,
+            activation_clamp_scale=self._activation_clamp_scale,
+            batch_invariant_kwargs=self._batch_invariant_kwargs(),
         )
         return output, None
 
@@ -1346,6 +1958,8 @@ class InferenceGroupedMLP(TEGroupedMLP):
             routing_map=routing_map,
             out=NVLSAllGatherVDispatcher._get_rsv_tensor() if self._nvls_dispatcher else None,
             num_tokens_hint=InferenceAllGatherDispatcherBase._get_host_valid_tokens_estimate(),
+            activation_clamp_scale=self._activation_clamp_scale,
+            batch_invariant_kwargs=self._batch_invariant_kwargs(),
         )
         return output, None
 
@@ -1356,13 +1970,14 @@ class InferenceGroupedMLP(TEGroupedMLP):
         permuted_probs: torch.Tensor,
         routing_map: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        """Forward pass with three modes:
+        """Forward pass with backend-selected inference grouped GEMMs:
 
         - Training: delegates to parent TEGroupedMLP.
-        - Inference + CUDA graphed: FlashInfer cutlass_fused_moe. tokens_per_expert
-          is not used in this path; the FlashInfer kernel operates directly on
-          routing_map.
-        - Inference + eager: torch.nn.functional.grouped_mm with GPU-resident cumsum offsets.
+        - Inference + FlashInfer: fused BF16 or MXFP8 MoE. tokens_per_expert is not
+          used in this path; the FlashInfer kernels operate directly on routing_map.
+        - Inference + torch: torch.nn.functional.grouped_mm with GPU-resident cumsum offsets.
+        - Inference + vLLM: Triton fused MoE for BF16; MXFP8 layers use MCore's
+          scaled grouped-GEMM path because the vLLM kernel is BF16-only.
 
         Args:
             permuted_local_hidden_states: [num_tokens, hidden_size] input hidden states.
@@ -1375,20 +1990,14 @@ class InferenceGroupedMLP(TEGroupedMLP):
 
         if not InferenceMode.is_active():
             assert (
-                not self.config.fp8_recipe == "mxfp8"
+                not self.config.fp8
+                or self.config.fp8_recipe != Fp8Recipe.mxfp8
+                or self.config.moe_training_matches_inference
             ), "MXFP8 inference optimized is not compatible with training / colocated RL."
             return super().forward(permuted_local_hidden_states, tokens_per_expert, permuted_probs)
 
         # Lazily build concatenated weights on first forward (after checkpoint load)
-        if not self._concatenated_weights_built:
-            w = self.linear_fc1.weight0
-            if isinstance(w, MXFP8Tensor) or (
-                hasattr(w, 'data') and isinstance(w.data, MXFP8Tensor)
-            ):
-                self._build_concatenated_mxfp8_weights()
-            else:
-                self._build_concatenated_weights()
-            self._concatenated_weights_built = True
+        self.build_inference_weights()
 
         if self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER:
             assert routing_map is not None, "routing_map is required for FlashInfer forward pass."
@@ -1401,15 +2010,40 @@ class InferenceGroupedMLP(TEGroupedMLP):
                 permuted_local_hidden_states, permuted_probs, routing_map=routing_map
             )
         elif self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.VLLM:
+            # The vLLM kernel integrated here handles BF16, not MCore's MXFP8 layout.
+            # Use MCore's scaled grouped GEMM for MXFP8 without dequantizing the weights;
+            # BF16 layers in a mixed-precision recipe still use the vLLM path below.
+            if self._uses_mxfp8_weights:
+                return self._mcore_fused_moe_forward(
+                    permuted_local_hidden_states, permuted_probs, routing_map=routing_map
+                )
             return self._vllm_forward(
                 permuted_local_hidden_states, permuted_probs, routing_map=routing_map
             )
+        raise ValueError(
+            f"Unsupported inference grouped-GEMM backend: {self.inference_grouped_gemm_backend}"
+        )
+
+
+@functools.lru_cache(maxsize=1)
+def _warn_sequential_mlp_deprecated() -> None:
+    """Emit the migration warning once, even when a model has many MoE layers."""
+    warn_single_rank(
+        "SequentialMLP is deprecated. Use TEGroupedMLP with "
+        "transformer_impl='transformer_engine' and "
+        "moe_grouped_gemm=True (the default). The local backend still uses SequentialMLP; "
+        "switch to the Transformer Engine backend to migrate.",
+        FutureWarning,
+        stacklevel=3,
+    )
 
 
 class SequentialMLP(MegatronModule):
     """An implementation of the Experts layer using a sequence of MLP layers.
 
     This class executes each expert sequentially.
+
+    Deprecated. Use TEGroupedMLP on the Transformer Engine backend instead.
     """
 
     # TODO(M4): breaking api, switched from pass in tp_group to pass in pg_collection.
@@ -1421,6 +2055,8 @@ class SequentialMLP(MegatronModule):
         pg_collection: Optional[ProcessGroupCollection] = None,
         name: str | None = None,
     ):
+
+        _warn_sequential_mlp_deprecated()
 
         if config.moe_ffn_hidden_size == config.ffn_hidden_size:
             super().__init__(config=config)

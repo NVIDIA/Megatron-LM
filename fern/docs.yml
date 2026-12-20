@@ -1,0 +1,33 @@
+# yaml-language-server: $schema=https://schema.buildwithfern.dev/docs-yml.json
+
+instances:
+  - url: https://nvidia-megatron.docs.buildwithfern.com/megatron
+    custom-domain: docs.nvidia.com/megatron
+
+redirects: ./redirects.yml
+
+title: Megatron Core
+
+global-theme: nvidia
+
+navbar-links:
+  - type: github
+    value: https://github.com/NVIDIA/Megatron-LM
+
+logo:
+  right-text: Megatron Core
+
+experimental:
+  basepath-aware: true
+
+versions:
+  - display-name: "nightly"
+    path: ../docs/index.yml
+    slug: nightly
+    default: true
+  - display-name: "0.21.0 (latest)"
+    ref: core_v0.21.0
+    slug: "0.21.0"
+  - display-name: "Archives"
+    path: versions/archives.yml
+    slug: archives

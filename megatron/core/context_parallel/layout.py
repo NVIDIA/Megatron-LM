@@ -2,13 +2,12 @@
 
 """Context-parallel sequence-layout conversion."""
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Literal
 
 import torch
 
-from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel.mappings import all_to_all
 
 CPLayout = Literal["contiguous", "zigzag"]
@@ -34,15 +33,22 @@ class THDCPLayoutPlan:
 
     contiguous_local_token_count: int
     zigzag_local_token_count: int
-    cu_seqlens_padded: torch.Tensor
-    max_seqlen_padded: int
-    pad_between_seqs: bool
     forward_send_indices: torch.Tensor
     forward_receive_positions: torch.Tensor
     forward_input_split_sizes: tuple[int, ...]
     forward_output_split_sizes: tuple[int, ...]
     reverse_send_indices: torch.Tensor
     reverse_receive_indices: torch.Tensor
+
+
+@dataclass(frozen=True, eq=False)
+class _THDZigzagMetadata:
+    """Metadata describing the padded zigzag ordering of a packed token stream."""
+
+    rank_order_indices: torch.Tensor
+    cu_seqlens_padded: torch.Tensor
+    pad_between_seqs: bool
+    source_token_count: int
 
 
 @dataclass(frozen=True)
@@ -255,13 +261,11 @@ def _build_layout_redistribution_plan(
 def _build_thd_cp_layout_plan_from_rank_order_indices(
     rank_order_indices: torch.Tensor,
     source_token_count: int,
-    cu_seqlens_padded: torch.Tensor,
     cp_size: int,
     cp_rank: int,
     tp_size: int = 1,
     tp_rank: int = 0,
     group_rank_by_logical_rank: tuple[int, ...] | None = None,
-    pad_between_seqs: bool | torch.Tensor = False,
 ) -> THDCPLayoutPlan:
     """Build a packed layout plan from source indices grouped by target logical rank.
 
@@ -332,28 +336,13 @@ def _build_thd_cp_layout_plan_from_rank_order_indices(
     forward_output_split_sizes = torch.zeros(
         group_size, dtype=torch.int64, device=rank_order_indices.device
     ).index_add_(0, source_group_ranks, torch.ones_like(source_group_ranks))
-    if not isinstance(pad_between_seqs, torch.Tensor):
-        pad_between_seqs = torch.tensor(
-            pad_between_seqs, dtype=torch.bool, device=rank_order_indices.device
-        )
-    plan_metadata = torch.cat(
-        (
-            forward_input_split_sizes,
-            forward_output_split_sizes,
-            (cu_seqlens_padded[1:] - cu_seqlens_padded[:-1]).max().to(torch.int64).view(1),
-            pad_between_seqs.to(dtype=torch.int64, device=rank_order_indices.device).view(1),
-        )
-    ).tolist()
+    plan_metadata = torch.cat((forward_input_split_sizes, forward_output_split_sizes)).tolist()
     forward_input_split_sizes = tuple(plan_metadata[:group_size])
     forward_output_split_sizes = tuple(plan_metadata[group_size : 2 * group_size])
-    max_seqlen_padded, pad_between_seqs = plan_metadata[-2:]
 
     return THDCPLayoutPlan(
         contiguous_local_token_count=contiguous_local_token_count,
         zigzag_local_token_count=zigzag_local_token_count,
-        cu_seqlens_padded=cu_seqlens_padded,
-        max_seqlen_padded=max_seqlen_padded,
-        pad_between_seqs=bool(pad_between_seqs),
         forward_send_indices=forward_send_indices,
         forward_receive_positions=forward_receive_positions,
         forward_input_split_sizes=forward_input_split_sizes,
@@ -363,14 +352,12 @@ def _build_thd_cp_layout_plan_from_rank_order_indices(
     )
 
 
-def _build_thd_rank_order_indices(
-    cu_seqlens: torch.Tensor,
-    cu_seqlens_padded: torch.Tensor | None,
-    cp_size: int,
-    tp_size: int,
-    expected_source_token_count: int | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build padded dual-chunk attention order without Transformer Engine helpers."""
+def _build_thd_zigzag_metadata(
+    cu_seqlens: torch.Tensor, cu_seqlens_padded: torch.Tensor | None, cp_size: int, tp_size: int
+) -> _THDZigzagMetadata:
+    """Build padded dual-chunk metadata without Transformer Engine helpers."""
+    if cp_size < 1 or tp_size < 1:
+        raise ValueError("CP and TP sizes must be positive")
     if cu_seqlens.ndim != 1 or cu_seqlens.numel() < 2:
         raise ValueError("cu_seqlens must be one-dimensional with at least two entries")
     if cu_seqlens.dtype != torch.int32:
@@ -390,34 +377,45 @@ def _build_thd_rank_order_indices(
 
     source_lengths = source_cu_seqlens[1:] - source_cu_seqlens[:-1]
 
-    # The token counts are needed on the host to validate and allocate the route tensors.
     alignment = 2 * cp_size
     target_lengths = (
         torch.div(source_lengths + alignment - 1, alignment, rounding_mode="floor") * alignment
     )
-    source_token_count, target_token_count = torch.stack(
-        (source_cu_seqlens[-1].to(torch.int64), target_lengths.sum().to(torch.int64))
-    ).tolist()
-    if (
-        expected_source_token_count is not None
-        and source_token_count != expected_source_token_count
-    ):
-        raise ValueError(
-            "The packed token count does not match the physical cumulative sequence lengths, got "
-            f"{expected_source_token_count} and {source_token_count}"
-        )
 
     # CP attention needs two equal chunks per CP rank. Pad each sequence to that granularity,
     # then add only enough padding to the last sequence to split the batch evenly over TP.
-    local_target_token_count = target_token_count // cp_size
-    tp_padding = (-local_target_token_count) % tp_size
-    if tp_padding:
-        target_lengths = target_lengths.clone()
-        target_lengths[-1] += tp_padding * cp_size
-        target_token_count += tp_padding * cp_size
+    local_target_token_count = torch.div(target_lengths.sum(), cp_size, rounding_mode="floor")
+    # Keep the final sequence divisible into two CP chunks even for odd TP sizes.
+    local_alignment = 2 * tp_size if tp_size % 2 else tp_size
+    tp_padding = torch.remainder(-local_target_token_count, local_alignment)
+    target_lengths = target_lengths.clone()
+    target_lengths[-1] += tp_padding * cp_size
     target_cu_seqlens = torch.cat(
         (torch.zeros_like(cu_seqlens[:1]), target_lengths.cumsum(dim=0, dtype=torch.int32))
     )
+
+    # These values must be host-known by the route allocator and PackedSeqParams. Read them back
+    # together so target-layout metadata does not add another device synchronization.
+    logical_lengths = cu_seqlens[1:] - cu_seqlens[:-1]
+    valid_boundaries = (
+        (cu_seqlens[0] == 0)
+        & (source_cu_seqlens[0] == 0)
+        & torch.all(logical_lengths >= 0)
+        & torch.all(source_lengths >= logical_lengths)
+    )
+    target_token_count, pad_between_seqs, valid_boundaries, source_token_count = torch.stack(
+        (
+            target_cu_seqlens[-1].to(torch.int64),
+            torch.any(cu_seqlens != target_cu_seqlens).to(torch.int64),
+            valid_boundaries.to(torch.int64),
+            source_cu_seqlens[-1].to(torch.int64),
+        )
+    ).tolist()
+    if not valid_boundaries:
+        raise ValueError(
+            "Packed boundaries must start at zero, be nondecreasing, and provide at least "
+            "the logical length of each sequence in physical storage"
+        )
 
     target_positions = torch.arange(target_token_count, dtype=torch.int64, device=cu_seqlens.device)
     sequence_ids = torch.searchsorted(target_cu_seqlens[1:], target_positions, right=True)
@@ -448,26 +446,29 @@ def _build_thd_rank_order_indices(
     )
     rank_order_indices = torch.empty_like(source_indices)
     rank_order_indices.scatter_(0, rank_order_positions, source_indices)
-    return rank_order_indices, target_cu_seqlens
+    return _THDZigzagMetadata(
+        rank_order_indices=rank_order_indices,
+        cu_seqlens_padded=target_cu_seqlens,
+        pad_between_seqs=bool(pad_between_seqs),
+        source_token_count=source_token_count,
+    )
 
 
 def build_thd_cp_layout_plan(
-    cu_seqlens: torch.Tensor,
-    total_tokens: int,
+    rank_order_indices: torch.Tensor,
+    source_token_count: int,
     cp_group: torch.distributed.ProcessGroup,
-    cu_seqlens_padded: torch.Tensor | None = None,
     sequence_parallel: bool = False,
     tp_group: torch.distributed.ProcessGroup | None = None,
     tp_cp_group: torch.distributed.ProcessGroup | None = None,
 ) -> THDCPLayoutPlan:
-    """Build a reusable packed sequence layout plan for attention.
+    """Build a reusable packed sequence layout-conversion plan.
 
     Args:
-        cu_seqlens: Global cumulative actual sequence lengths in ``torch.int32``.
-        total_tokens: Global token count in the contiguous residual stream.
+        rank_order_indices: Contiguous source indices in target rank order.
+        source_token_count: Global token count in the contiguous layout.
         cp_group: Context-parallel process group.
-        cu_seqlens_padded: Optional physical offsets already present in the input.
-        sequence_parallel: Whether the residual stream is also sharded over TP ranks.
+        sequence_parallel: Whether the contiguous input is also sharded over TP ranks.
         tp_group: Tensor-parallel process group, required with sequence parallelism.
         tp_cp_group: Combined TP x CP process group, required when TP size is greater than one.
 
@@ -475,30 +476,14 @@ def build_thd_cp_layout_plan(
         A rank-local plan reusable for both directions of the layout conversion.
     """
     context = _get_layout_parallel_context(cp_group, sequence_parallel, tp_group, tp_cp_group)
-    if total_tokens % context.group_size != 0:
-        raise ValueError(
-            "The packed token count must be divisible by CP * TP, got "
-            f"{total_tokens}, CP size {context.cp_size}, and TP size {context.tp_size}"
-        )
-
-    rank_order_indices, target_cu_seqlens_padded = _build_thd_rank_order_indices(
-        cu_seqlens,
-        cu_seqlens_padded,
-        context.cp_size,
-        context.tp_size,
-        expected_source_token_count=total_tokens,
-    )
-    pad_between_seqs = torch.any(cu_seqlens != target_cu_seqlens_padded)
     return _build_thd_cp_layout_plan_from_rank_order_indices(
         rank_order_indices,
-        source_token_count=total_tokens,
-        cu_seqlens_padded=target_cu_seqlens_padded,
+        source_token_count=source_token_count,
         cp_size=context.cp_size,
         cp_rank=context.cp_rank,
         tp_size=context.tp_size,
         tp_rank=context.tp_rank,
         group_rank_by_logical_rank=context.group_rank_by_logical_rank,
-        pad_between_seqs=pad_between_seqs,
     )
 
 
@@ -572,11 +557,10 @@ def _redistribute_thd_layout(
     """Apply a packed sequence layout plan with a differentiable all-to-all-v."""
     if source_layout == target_layout:
         return input_
+    forward = source_layout == "contiguous"
     context = _get_layout_parallel_context(cp_group, sequence_parallel, tp_group, tp_cp_group)
     expected_token_count = (
-        plan.contiguous_local_token_count
-        if source_layout == "contiguous"
-        else plan.zigzag_local_token_count
+        plan.contiguous_local_token_count if forward else plan.zigzag_local_token_count
     )
     if input_.shape[0] != expected_token_count:
         raise ValueError(
@@ -588,16 +572,14 @@ def _redistribute_thd_layout(
     if plan.forward_send_indices.device != input_.device:
         raise ValueError("The THD layout plan and input must be on the same device")
 
-    if source_layout == "contiguous" and target_layout == "zigzag":
+    if forward:
         send_indices = plan.forward_send_indices
         input_split_sizes = plan.forward_input_split_sizes
         output_split_sizes = plan.forward_output_split_sizes
-    elif source_layout == "zigzag" and target_layout == "contiguous":
+    else:
         send_indices = plan.reverse_send_indices
         input_split_sizes = plan.forward_output_split_sizes
         output_split_sizes = plan.forward_input_split_sizes
-    else:
-        raise ValueError(f"Unsupported THD layout conversion: {source_layout} to {target_layout}")
 
     send_buffer = input_.index_select(0, send_indices)
     received = all_to_all(
@@ -606,7 +588,7 @@ def _redistribute_thd_layout(
         output_split_sizes_=list(output_split_sizes),
         input_split_sizes=list(input_split_sizes),
     )
-    if source_layout == "contiguous":
+    if forward:
         output = received.new_zeros((plan.zigzag_local_token_count, *received.shape[1:]))
         output.index_copy_(0, plan.forward_receive_positions, received)
         return output
@@ -663,158 +645,66 @@ def zigzag_to_contiguous(
     )
 
 
-@dataclass(eq=False)
-class ContextParallelLayoutManager:
-    """Manage CP layout transitions across a sequence of layers."""
-
-    layer_layouts: tuple[CPLayout, ...]
-    boundary_layout: CPLayout
-    sequence_parallel: bool
-    cp_group: torch.distributed.ProcessGroup
-    tp_group: torch.distributed.ProcessGroup | None
-    tp_cp_group: torch.distributed.ProcessGroup | None
-    requires_conversion: bool = field(init=False)
-
-    def __post_init__(self) -> None:
-        """Determine whether the layer sequence needs layout conversion."""
-        self.requires_conversion = self.cp_group.size() > 1 and any(
-            layout != self.boundary_layout for layout in self.layer_layouts
+def convert_cp_layout(
+    input_: torch.Tensor,
+    source_layout: CPLayout,
+    target_layout: CPLayout,
+    cp_group: torch.distributed.ProcessGroup,
+    sequence_parallel: bool = False,
+    tp_group: torch.distributed.ProcessGroup | None = None,
+    tp_cp_group: torch.distributed.ProcessGroup | None = None,
+    thd_plan: THDCPLayoutPlan | None = None,
+) -> torch.Tensor:
+    """Convert a tensor between physical CP layouts."""
+    if cp_group.size() == 1:
+        return input_
+    if source_layout == target_layout:
+        return input_
+    if source_layout == "contiguous" and target_layout == "zigzag":
+        return contiguous_to_zigzag(
+            input_, cp_group, sequence_parallel, tp_group, tp_cp_group, thd_plan
         )
-
-    def _convert_cp_layout(
-        self,
-        hidden_states: torch.Tensor,
-        source_layout: CPLayout,
-        target_layout: CPLayout,
-        thd_plan: THDCPLayoutPlan | None = None,
-    ) -> torch.Tensor:
-        if not self.requires_conversion or source_layout == target_layout:
-            return hidden_states
-        if source_layout == "contiguous" and target_layout == "zigzag":
-            return contiguous_to_zigzag(
-                hidden_states,
-                self.cp_group,
-                self.sequence_parallel,
-                self.tp_group,
-                self.tp_cp_group,
-                thd_plan,
-            )
-        if source_layout == "zigzag" and target_layout == "contiguous":
-            return zigzag_to_contiguous(
-                hidden_states,
-                self.cp_group,
-                self.sequence_parallel,
-                self.tp_group,
-                self.tp_cp_group,
-                thd_plan,
-            )
-        raise ValueError(f"Unsupported CP layout conversion: {source_layout} to {target_layout}")
-
-    def prepare_layer_input(
-        self, layer_index: int, hidden_states: torch.Tensor, thd_plan: THDCPLayoutPlan | None = None
-    ) -> torch.Tensor:
-        """Convert when a layer requires a different layout than its predecessor."""
-        source_layout = (
-            self.boundary_layout if layer_index == 0 else self.layer_layouts[layer_index - 1]
+    if source_layout == "zigzag" and target_layout == "contiguous":
+        return zigzag_to_contiguous(
+            input_, cp_group, sequence_parallel, tp_group, tp_cp_group, thd_plan
         )
-        return self._convert_cp_layout(
-            hidden_states, source_layout, self.layer_layouts[layer_index], thd_plan
-        )
-
-    def finalize_layer_output(
-        self, layer_index: int, hidden_states: torch.Tensor, thd_plan: THDCPLayoutPlan | None = None
-    ) -> torch.Tensor:
-        """Restore the boundary layout after the final layer."""
-        if layer_index != len(self.layer_layouts) - 1:
-            return hidden_states
-        return self._convert_cp_layout(
-            hidden_states, self.layer_layouts[layer_index], self.boundary_layout, thd_plan
-        )
-
-    def build_packed_zigzag_layout(
-        self, packed_seq_params: PackedSeqParams
-    ) -> tuple[THDCPLayoutPlan, PackedSeqParams]:
-        """Build one THD conversion plan and its zigzag-layout metadata."""
-        if packed_seq_params.qkv_format != "thd":
-            raise ValueError(
-                "Packed CP layout conversion requires packed_seq_params.qkv_format='thd'"
-            )
-
-        cu_seqlens = packed_seq_params.cu_seqlens_q
-        if cu_seqlens is None:
-            raise ValueError("Packed CP layout conversion requires actual query lengths")
-        if packed_seq_params.cu_seqlens_kv is not cu_seqlens:
-            raise ValueError("Packed CP layout conversion requires shared Q/KV sequence metadata")
-
-        cu_seqlens_padded = packed_seq_params.cu_seqlens_q_padded
-        if packed_seq_params.cu_seqlens_kv_padded is not cu_seqlens_padded:
-            raise ValueError("Packed CP layout conversion requires shared Q/KV padding metadata")
-
-        total_tokens = packed_seq_params.total_tokens
-        if total_tokens is None:
-            raise ValueError("Packed CP layout conversion requires total_tokens")
-        plan = build_thd_cp_layout_plan(
-            cu_seqlens,
-            total_tokens,
-            self.cp_group,
-            cu_seqlens_padded=cu_seqlens_padded,
-            sequence_parallel=self.sequence_parallel,
-            tp_group=self.tp_group,
-            tp_cp_group=self.tp_cp_group,
-        )
-        zigzag_packed_seq_params = replace(
-            packed_seq_params,
-            cu_seqlens_q_padded=plan.cu_seqlens_padded,
-            cu_seqlens_kv_padded=plan.cu_seqlens_padded,
-            max_seqlen_q=plan.max_seqlen_padded,
-            max_seqlen_kv=plan.max_seqlen_padded,
-            total_tokens=None,
-            seq_idx=None,
-            pad_between_seqs=plan.pad_between_seqs,
-        )
-        return plan, zigzag_packed_seq_params
-
-    def build_forward_state(
-        self, packed_seq_params: PackedSeqParams | None
-    ) -> "ContextParallelLayoutState | None":
-        """Build the layout state for one forward pass."""
-        if not self.requires_conversion:
-            return None
-
-        thd_plan = None
-        zigzag_packed_seq_params = packed_seq_params
-        if packed_seq_params is not None:
-            thd_plan, zigzag_packed_seq_params = self.build_packed_zigzag_layout(packed_seq_params)
-
-        return ContextParallelLayoutState(
-            manager=self,
-            thd_plan=thd_plan,
-            contiguous_packed_seq_params=packed_seq_params,
-            zigzag_packed_seq_params=zigzag_packed_seq_params,
-        )
+    raise ValueError(f"Unsupported CP layout conversion: {source_layout} to {target_layout}")
 
 
-@dataclass(eq=False)
-class ContextParallelLayoutState:
-    """Per-forward state for CP layout conversion."""
+def convert_cp_partition_mode(
+    x: torch.Tensor,
+    *,
+    source_partition_mode: CPLayout,
+    target_partition_mode: CPLayout,
+    seq_dim: int = 0,
+    sequence_parallel: bool = False,
+    cp_group: torch.distributed.ProcessGroup | None = None,
+    tp_group: torch.distributed.ProcessGroup | None = None,
+    tp_cp_group: torch.distributed.ProcessGroup | None = None,
+    thd_plan: THDCPLayoutPlan | None = None,
+) -> torch.Tensor:
+    """Convert a tensor using the canonical CP or TP x CP redistribution plan.
 
-    manager: ContextParallelLayoutManager
-    thd_plan: THDCPLayoutPlan | None
-    contiguous_packed_seq_params: PackedSeqParams | None
-    zigzag_packed_seq_params: PackedSeqParams | None
-
-    def prepare_layer(
-        self, layer_index: int, hidden_states: torch.Tensor
-    ) -> tuple[torch.Tensor, PackedSeqParams | None]:
-        """Prepare a layer's input and matching packed metadata."""
-        hidden_states = self.manager.prepare_layer_input(layer_index, hidden_states, self.thd_plan)
-        packed_seq_params = (
-            self.zigzag_packed_seq_params
-            if self.manager.layer_layouts[layer_index] == "zigzag"
-            else self.contiguous_packed_seq_params
-        )
-        return hidden_states, packed_seq_params
-
-    def finalize_layer(self, layer_index: int, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Finalize a layer's output layout."""
-        return self.manager.finalize_layer_output(layer_index, hidden_states, self.thd_plan)
+    This partition-mode spelling shares the implementation of ``convert_cp_layout``.
+    For THD, pass the plan produced by ``get_batches_on_this_cp_rank`` and use that
+    batch's target-layout metadata. Changing a layout name on the source metadata is
+    insufficient: padding can change the physical sequence lengths during conversion.
+    Route construction belongs to batch preparation, never to this conversion edge.
+    """
+    for mode in (source_partition_mode, target_partition_mode):
+        if mode not in ("contiguous", "zigzag"):
+            raise ValueError(f"Expected a concrete CP partition mode, got {mode!r}")
+    if cp_group is None or cp_group.size() == 1 or source_partition_mode == target_partition_mode:
+        return x
+    moved = x.movedim(seq_dim, 0) if seq_dim != 0 else x
+    converted = convert_cp_layout(
+        moved,
+        source_partition_mode,
+        target_partition_mode,
+        cp_group,
+        sequence_parallel,
+        tp_group,
+        tp_cp_group,
+        thd_plan,
+    )
+    return converted.movedim(0, seq_dim).contiguous() if seq_dim != 0 else converted

@@ -1,7 +1,6 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """General utilities."""
-import json
 import os
 import sys
 import warnings
@@ -12,10 +11,10 @@ from typing import Optional
 
 import torch
 
-from megatron.core.msc_utils import maybe_msc
 from megatron.core._rank_utils import safe_get_rank as _safe_get_rank
 from megatron.core._slurm_utils import resolve_slurm_local_rank
 from megatron.core.dist_checkpointing.strategies.nvrx import has_nvrx_async_support
+from megatron.core.msc_utils import MultiStorageClientFeature
 
 try:
     from transformer_engine.pytorch.optimizers import multi_tensor_applier, multi_tensor_l2norm
@@ -36,7 +35,11 @@ except ImportError:
         )
 
 from megatron.core import mpu
-from megatron.core.datasets.utils import get_blend_from_list
+from megatron.core.models.mimo.config.role import MIMO_LANGUAGE_MODULE_KEY
+from megatron.core.process_groups_config import (
+    MultiModuleProcessGroupCollection,
+    ProcessGroupCollection,
+)
 from megatron.core.tensor_parallel import param_is_not_tensor_parallel_duplicate
 from megatron.core.transformer.module import param_is_not_shared
 from megatron.core.utils import (
@@ -45,8 +48,8 @@ from megatron.core.utils import (
     to_local_if_dtensor,
     unwrap_model,
 )
-from megatron.training import get_adlr_autoresume, get_args, get_timers
-
+from megatron.training import get_adlr_autoresume, get_timers, get_train_state
+from megatron.training.global_vars import get_run_config
 
 
 def _compute_norm_2(params_list):
@@ -64,32 +67,49 @@ def _get_param_data(param, force_create_fp32_copy, bf16):
     """Extract the appropriate data tensor from a param for norm computation.
 
     Returns (data_tensor, is_sharded) where is_sharded indicates the param has
-    a sharded main_param from the distributed optimizer.
+    a DP-sharded optimizer main_param. Non-owners may have no main_param attribute.
     """
     if bf16:
-        if not force_create_fp32_copy and hasattr(param, 'main_param'):
+        if not force_create_fp32_copy:
             if getattr(param, 'main_param_sharded', False):
-                if param.main_param is not None:
-                    return param.main_param, True
-                return None, True
-            return param.main_param, False
+                return getattr(param, 'main_param', None), True
+            if hasattr(param, 'main_param'):
+                return param.main_param, False
         return param.data.float(), False
     return param.data, False
 
 
-def calc_params_l2_norm(model, force_create_fp32_copy=False):
-    """Calculate l2 norm of parameters"""
-    args = get_args()
+def calc_params_l2_norm(
+    model,
+    force_create_fp32_copy=False,
+    *,
+    pg_collection: ProcessGroupCollection | MultiModuleProcessGroupCollection | None = None,
+    return_squared_tensor=False,
+    trainable_only=False,
+):
+    """Calculate the parameter L2 norm using global, single-model, or multi-module groups."""
     if not isinstance(model, list):
         model = [model]
 
-    if getattr(args, 'use_megatron_fsdp', False):
+    if isinstance(pg_collection, MultiModuleProcessGroupCollection):
+        return _calc_mimo_params_l2_norm(
+            model,
+            pg_collection,
+            force_create_fp32_copy=force_create_fp32_copy,
+            return_squared_tensor=return_squared_tensor,
+        )
+
+    cfg = get_run_config()
+
+    if cfg.ddp.use_megatron_fsdp:
         # All Megatron FSDP parameters are expected to be PyTorch DTensor.
         # params_data is a dict of device_mesh -> list of local tensors.
         params = []
         for model_chunk in model:
             model_chunk.stop_communication()
             for name, param in model_chunk.named_parameters():
+                if trainable_only and not param.requires_grad:
+                    continue
                 if not hasattr(param, "_local_tensor"):
                     raise RuntimeError(
                         f"Megatron FSDP requires parameters are PyTorch DTensor. "
@@ -97,7 +117,9 @@ def calc_params_l2_norm(model, force_create_fp32_copy=False):
                     )
                 params.append(param)
 
-        return calc_dtensor_params_l2_norm(params)
+        return calc_dtensor_params_l2_norm(
+            params, return_squared_tensor=return_squared_tensor
+        )
 
     # 8 buckets: 4 categories × (non-sharded, sharded optimizer main_param).
     # Each category needs different reduction groups.
@@ -110,13 +132,34 @@ def calc_params_l2_norm(model, force_create_fp32_copy=False):
     moe_gtp_params_data = []        # MoE-GTP_remat, non-sharded
     moe_gtp_sharded_params_data = []  # MoE-GTP_remat sharded → expert_dp
 
-    gtp_rank = mpu.get_gtp_weight_remat_rank()
-    egtp_rank = mpu.get_expert_gtp_weight_remat_rank()
-    tp_group = mpu.get_tensor_model_parallel_group()
-    expert_tp_group = mpu.get_expert_tensor_parallel_group()
+    if pg_collection is None:
+        gtp_rank = mpu.get_gtp_weight_remat_rank()
+        egtp_rank = mpu.get_expert_gtp_weight_remat_rank()
+        tp_group = mpu.get_tensor_model_parallel_group()
+        expert_tp_group = mpu.get_expert_tensor_parallel_group()
+        dp_cp_group = mpu.get_data_parallel_group(
+            with_context_parallel=True, with_gtp_remat=False
+        )
+        expert_dp_group = mpu.get_expert_data_parallel_group(with_gtp_remat=False)
+        expert_gtp_group = mpu.get_expert_gtp_weight_remat_group()
+        dense_reduce_group = mpu.get_model_parallel_group()
+        expert_reduce_group = mpu.get_expert_tensor_model_pipeline_parallel_group()
+    else:
+        gtp_rank = get_pg_rank(pg_collection.gtp_remat)
+        egtp_rank = get_pg_rank(pg_collection.expt_gtp_remat)
+        tp_group = pg_collection.tp
+        expert_tp_group = pg_collection.expt_tp
+        dp_cp_group = pg_collection.dp_cp
+        expert_dp_group = pg_collection.expt_dp
+        expert_gtp_group = pg_collection.expt_gtp_remat
+        dense_reduce_group = pg_collection.mp
+        expert_reduce_group = pg_collection.tp_ep_pp
 
     for model_chunk in model:
         for param in model_chunk.parameters():
+            if trainable_only and not param.requires_grad:
+                continue
+
             is_gtp = getattr(param, 'is_gtp_weight_remat', False)
 
             # Filter TP duplicates. GTP_remat params are always unique across TP ranks
@@ -137,9 +180,12 @@ def calc_params_l2_norm(model, force_create_fp32_copy=False):
 
             # Route to the correct bucket.
             if is_expert:
-                assert param_is_not_shared(param)
+                if not param_is_not_shared(param):
+                    continue
                 param = to_local_if_dtensor(param)
-                data, is_sharded = _get_param_data(param, force_create_fp32_copy, args.bf16)
+                data, is_sharded = _get_param_data(
+                    param, force_create_fp32_copy, cfg.model.transformer.bf16
+                )
                 if data is None:
                     continue
                 if is_gtp:
@@ -149,7 +195,9 @@ def calc_params_l2_norm(model, force_create_fp32_copy=False):
             else:
                 if param_is_not_shared(param):
                     param = to_local_if_dtensor(param)
-                    data, is_sharded = _get_param_data(param, force_create_fp32_copy, args.bf16)
+                    data, is_sharded = _get_param_data(
+                        param, force_create_fp32_copy, cfg.model.transformer.bf16
+                    )
                     if data is None:
                         continue
                     if is_gtp:
@@ -176,14 +224,14 @@ def calc_params_l2_norm(model, force_create_fp32_copy=False):
     # over-count by gtp_remat. No-op for non-GTP_remat runs.
     _sum_reduce(
         sharded_norm_2,
-        mpu.get_data_parallel_group(with_context_parallel=True, with_gtp_remat=False),
+        dp_cp_group,
     )
     _sum_reduce(
         gtp_sharded_norm_2,
-        mpu.get_data_parallel_group(with_context_parallel=True, with_gtp_remat=False),
+        dp_cp_group,
     )
-    _sum_reduce(moe_sharded_norm_2, mpu.get_expert_data_parallel_group(with_gtp_remat=False))
-    _sum_reduce(moe_gtp_sharded_norm_2, mpu.get_expert_data_parallel_group(with_gtp_remat=False))
+    _sum_reduce(moe_sharded_norm_2, expert_dp_group)
+    _sum_reduce(moe_gtp_sharded_norm_2, expert_dp_group)
 
     # --- Combine dense + GTP_remat norms ---
     # model_parallel group = TP×GTP_remat×PP, so GTP_remat reduction is implicit.
@@ -193,12 +241,10 @@ def calc_params_l2_norm(model, force_create_fp32_copy=False):
     # expert_model_parallel = TP×EP×PP (does NOT include EGTP_remat), so we need
     # an explicit EGTP_remat reduction for MoE-GTP_remat before the model-parallel reduce.
     moe_gtp_combined_norm_2 = moe_gtp_norm_2 + moe_gtp_sharded_norm_2
-    _sum_reduce(moe_gtp_combined_norm_2, mpu.get_expert_gtp_weight_remat_group())
+    _sum_reduce(moe_gtp_combined_norm_2, expert_gtp_group)
     moe_total_norm_2 = moe_norm_2 + moe_sharded_norm_2 + moe_gtp_combined_norm_2
 
     # --- Model-parallel reductions ---
-    dense_reduce_group = mpu.get_model_parallel_group()
-    expert_reduce_group = mpu.get_expert_tensor_model_pipeline_parallel_group()
     ranks_in_dense_reduce_group = torch.distributed.get_process_group_ranks(dense_reduce_group)
     ranks_in_expert_reduce_group = torch.distributed.get_process_group_ranks(expert_reduce_group)
 
@@ -210,10 +256,58 @@ def calc_params_l2_norm(model, force_create_fp32_copy=False):
         _sum_reduce(moe_total_norm_2, expert_reduce_group)
         norm_2 += moe_total_norm_2
 
+    if return_squared_tensor:
+        return norm_2
     return norm_2.item() ** 0.5
 
 
-def calc_dtensor_params_l2_norm(params):
+def _get_mimo_module(model_chunk, module_name):
+    """Get a MIMO module by its topology name."""
+    if module_name == MIMO_LANGUAGE_MODULE_KEY:
+        return model_chunk.language_model
+    return model_chunk.modality_submodules[module_name]
+
+
+@torch.no_grad()
+def _calc_mimo_params_l2_norm(
+    model,
+    pg_collection: MultiModuleProcessGroupCollection,
+    *,
+    force_create_fp32_copy=False,
+    return_squared_tensor=False,
+):
+    """Calculate a combined parameter L2 norm across MIMO model grids."""
+    model_chunks = [unwrap_model(model_chunk) for model_chunk in model]
+    module_names = sorted(model_chunks[0].mimo_config.module_to_grid_map)
+    norm_sq = torch.zeros(len(module_names), device='cuda', dtype=torch.float32)
+
+    for index, name in enumerate(module_names):
+        if name not in pg_collection.keys():
+            continue
+
+        module_chunks_on_rank = [_get_mimo_module(model_chunk, name) for model_chunk in model_chunks]
+        # With PP > 1, all stages must enter the module collectives even if one stage
+        # owns no trainable parameters. A PP=1 module can be skipped locally.
+        if pg_collection[name].pp.size() == 1 and not any(
+            param.requires_grad for module in module_chunks_on_rank for param in module.parameters()
+        ):
+            continue
+
+        module_norm_sq = calc_params_l2_norm(
+            module_chunks_on_rank,
+            force_create_fp32_copy,
+            pg_collection=pg_collection[name],
+            return_squared_tensor=True,
+            trainable_only=True,
+        )
+        norm_sq[index].copy_(module_norm_sq.reshape(()))
+
+    torch.distributed.all_reduce(norm_sq, op=torch.distributed.ReduceOp.MAX)
+    total_norm_sq = norm_sq.sum()
+    return total_norm_sq if return_squared_tensor else total_norm_sq.sqrt().item()
+
+
+def calc_dtensor_params_l2_norm(params, return_squared_tensor=False):
     """Calculate l2 norm of DTensor parameters."""
     params_data = defaultdict(list)
     for param in params:
@@ -247,6 +341,8 @@ def calc_dtensor_params_l2_norm(params):
                 )
         total_norm_2 += norm_2
 
+    if return_squared_tensor:
+        return total_norm_2
     return total_norm_2.item() ** 0.5
 
 
@@ -316,14 +412,14 @@ def report_memory(name, process_group=None):
     process_group: optional data-parallel group to gate the rank-0 print on; None falls back
         to ``mpu.get_data_parallel_rank()`` (byte-identical for callers passing nothing).
     """
-    args = get_args()
+    cfg = get_run_config()
     mega_bytes = 1024.0 * 1024.0
     string = name + ' memory (MB)'
     string += f" | allocated: {torch.cuda.memory_allocated() / mega_bytes:.2f}"
     string += f" | max allocated: {torch.cuda.max_memory_allocated() / mega_bytes:.2f}"
     string += f" | reserved: {torch.cuda.memory_reserved() / mega_bytes:.2f}"
     string += f" | max reserved: {torch.cuda.max_memory_reserved() / mega_bytes:.2f}"
-    if args.log_device_memory_used:
+    if cfg.logger.log_device_memory_used:
         string += f" | total device memory used: {torch.cuda.device_memory_used() / mega_bytes:.2f}"
     is_dp_rank_0 = (
         get_pg_rank(process_group) == 0
@@ -357,13 +453,18 @@ def check_adlr_autoresume_termination(iteration, model, optimizer, opt_param_sch
     """Check for autoresume signal and exit if it is received."""
     from megatron.training.checkpointing import save_checkpoint
 
-    args = get_args()
     autoresume = get_adlr_autoresume()
     # Add barrier to ensure consistnecy.
     torch.distributed.barrier()
     if autoresume.termination_requested():
-        if args.save:
-            save_checkpoint(iteration, model, optimizer, opt_param_scheduler)
+        if get_run_config().checkpoint.save:
+            save_checkpoint(
+                iteration,
+                model,
+                optimizer,
+                opt_param_scheduler,
+                get_train_state().num_floating_point_operations_so_far,
+            )
         print_rank_0(">>> autoresume termination request found!")
         if torch.distributed.get_rank() == 0:
             autoresume.request_resume()
@@ -479,6 +580,34 @@ def warn_rank_0(message, rank=None):
             warnings.warn(message)
 
 
+def setup_multi_storage_client(enable_msc: bool) -> None:
+    """Apply the process-wide Multi-Storage Client policy: enable the feature flag when
+    requested, disable it otherwise (a process does not inherit the flag from an earlier run in
+    the same interpreter), and fail early when it is requested but the package is missing.
+    Warns once, when the flag turns on.
+
+    ``parse_args`` calls it for ``--enable-msc``; a script or entry point that enables MSC itself
+    calls it before any path is read (a configuration YAML loaded from an ``msc://`` path
+    included). MSC applies to datasets, tokenizers and configuration files as much as to
+    checkpoints, which is why it is not a setting of any one config section; consumers ask
+    ``MultiStorageClientFeature.is_enabled()``.
+    """
+    if not enable_msc:
+        MultiStorageClientFeature.disable()
+        return
+    was_enabled = MultiStorageClientFeature.is_enabled()
+    MultiStorageClientFeature.enable()
+    if not MultiStorageClientFeature.is_enabled():
+        MultiStorageClientFeature.disable()
+        raise RuntimeError(
+            "MSC was requested (--enable-msc or setup_multi_storage_client(True)) but the "
+            "multistorageclient package is not installed. Install it with "
+            "`pip install multi-storage-client`."
+        )
+    if not was_enabled:
+        warn_rank_0('The MSC feature is enabled.')
+
+
 def is_rank0():
     """Returns true if called in the rank0, false otherwise."""
     return _safe_get_rank() == 0
@@ -499,9 +628,18 @@ def print_rank_last(message):
         print(message, flush=True)
 
 
-def is_hybrid_model(args):
-    """Returns True if the model is a hybrid Mamba-Transformer model."""
-    return args.hybrid_layer_pattern is not None
+def is_hybrid_model(model_config):
+    """Return whether the runtime builds a HybridModel.
+
+    ``is_hybrid_model`` is the explicit model-family marker used by Python
+    config-list architectures. Pattern presence remains the fallback for
+    command-line configurations and checkpoints created before the marker was
+    introduced.
+    """
+    return bool(
+        getattr(model_config, "is_hybrid_model", False)
+        or getattr(model_config, "hybrid_layer_pattern", None) is not None
+    )
 
 
 def is_gtp_remat_active(args):
@@ -530,51 +668,17 @@ def get_device_arch_version():
 
 
 def get_blend_and_blend_per_split(args):
-    """Get blend and blend_per_split from passed-in arguments."""
-    use_data_path = args.data_path is not None or args.data_args_path is not None
-    use_per_split_data_path = (
-        any(
-            elt is not None
-            for elt in [args.train_data_path, args.valid_data_path, args.test_data_path]
-        )
-        or args.per_split_data_args_path is not None
+    """Adapt legacy path arguments to the shared args-free blend parser."""
+    from megatron.training.datasets.utils import get_blend_and_blend_per_split as parse_blends
+
+    return parse_blends(
+        data_paths=args.data_path,
+        data_args_path=args.data_args_path,
+        train_data_paths=args.train_data_path,
+        valid_data_paths=args.valid_data_path,
+        test_data_paths=args.test_data_path,
+        per_split_data_args_path=args.per_split_data_args_path,
     )
-
-    blend = None
-    blend_per_split = None
-    if use_data_path:
-        if args.data_args_path is not None:
-            assert args.data_path is None
-            with maybe_msc.open(args.data_args_path, 'r') as f:
-                blend = get_blend_from_list(f.read().split())
-        else:
-            assert args.data_path is not None
-            blend = get_blend_from_list(args.data_path)
-    elif use_per_split_data_path:
-        if args.per_split_data_args_path is not None:
-            with maybe_msc.open(args.per_split_data_args_path, 'r') as f:
-                per_split_data_args = json.load(f)
-                # Each element in blend_per_split should be a list of files (and optional
-                # weights), so split string if needed.
-                for split in ["train", "valid", "test"]:
-                    if isinstance(per_split_data_args[split], str):
-                        per_split_data_args[split] = per_split_data_args[split].split()
-
-                blend_per_split = [
-                    get_blend_from_list(per_split_data_args["train"]),
-                    get_blend_from_list(per_split_data_args["valid"]),
-                    get_blend_from_list(per_split_data_args["test"]),
-                ]
-        else:
-            blend_per_split = [
-                get_blend_from_list(args.train_data_path),
-                get_blend_from_list(args.valid_data_path),
-                get_blend_from_list(args.test_data_path),
-            ]
-    else:
-        blend, blend_per_split = None, None
-
-    return blend, blend_per_split
 
 
 def update_use_dist_ckpt(args):

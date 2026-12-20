@@ -2,19 +2,102 @@
 
 import asyncio
 import contextlib
+import gc
 import logging
 import multiprocessing
 import sys
+import weakref
 from importlib.metadata import PackageNotFoundError, version
+from typing import Any, Optional
 
 import torch
 
-from megatron.core.utils import get_model_config
+from megatron.core.utils import accepts_parameter, get_model_config
 
 try:
     FLASHINFER_JIT_CACHE_VERSION = version("flashinfer-jit-cache")
 except PackageNotFoundError:
     FLASHINFER_JIT_CACHE_VERSION = None
+
+
+def detokenize_tokens(
+    tokenizer: Any, tokens: list[int], remove_EOD: bool = True, skip_special_tokens: bool = True
+) -> str:
+    """Convert token IDs to text using the inference detokenization policy.
+
+    Args:
+        tokenizer: Tokenizer that supplies ``detokenize`` and optionally ``eod``.
+        tokens: Token IDs to detokenize.
+        remove_EOD: Remove trailing end-of-sequence tokens before detokenization: every id in
+            ``model_eos_token_ids``, which also stops generation.
+        skip_special_tokens: Pass special-token removal through when supported.
+
+    Returns:
+        The decoded text.
+    """
+    if not tokens:
+        return ""
+
+    if remove_EOD:
+        eos_token_ids = model_eos_token_ids(tokenizer)
+        while tokens and tokens[-1] in eos_token_ids:
+            tokens = tokens[:-1]
+    if not tokens:
+        return ""
+
+    if accepts_parameter(tokenizer.detokenize, "skip_special_tokens"):
+        return tokenizer.detokenize(tokens, skip_special_tokens=skip_special_tokens)
+    return tokenizer.detokenize(tokens)
+
+
+def get_language_model(model: torch.nn.Module) -> torch.nn.Module:
+    """Return the language model: the one a multimodal wrapper holds, or the model itself.
+
+    Multimodal wrappers (e.g. LLaVAModel) keep the language model under ``language_model``.
+    Inference code that reads language-model state (vocab size, MTP block, embedding) resolves
+    it here rather than checking for a specific wrapper class.
+    """
+    language_model = getattr(model, "language_model", None)
+    return model if language_model is None else language_model
+
+
+def lm_head_can_emit(output_layer: torch.nn.Module, dtype: torch.dtype) -> bool:
+    """Whether the LM head `output_layer` can emit logits in `dtype`."""
+    if dtype == output_layer.config.params_dtype:
+        return True
+    # Deferred to avoid import loops.
+    from megatron.core.extensions.transformer_engine import te_general_gemm
+    from megatron.core.tensor_parallel.layers import ColumnParallelLinear
+    from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+        is_batch_invariant_mode_enabled,
+    )
+
+    # Batch-invariant mode guarantees logits bitwise-identical to the training forward.
+    if is_batch_invariant_mode_enabled():
+        return False
+    return te_general_gemm is not None and isinstance(output_layer, ColumnParallelLinear)
+
+
+def model_eos_token_ids(tokenizer: Any) -> frozenset:
+    """Return the model-level EOS token IDs.
+
+    Honors `generation_config.eos_token_id` (which HF may declare as a LIST, e.g.
+    `[2, 11]`) in addition to the tokenizer's single `eod`. The generation_config is
+    read off the tokenizer if present (HF tokenizers attach it; other tokenizers
+    won't).
+    """
+    ids = set()
+    eod = getattr(tokenizer, "eod", None)
+    if eod is not None:
+        ids.add(int(eod))
+    gen_cfg = getattr(tokenizer, "generation_config", None)
+    if isinstance(gen_cfg, dict):
+        eos = gen_cfg.get("eos_token_id")
+        if isinstance(eos, int) and not isinstance(eos, bool):
+            ids.add(eos)
+        elif isinstance(eos, (list, tuple)):
+            ids.update(int(e) for e in eos if isinstance(e, int) and not isinstance(e, bool))
+    return frozenset(ids)
 
 
 class InferenceMode:
@@ -26,6 +109,7 @@ class InferenceMode:
     """
 
     _is_active: bool = False
+    _use_bounded_mxfp8_rows: bool = False
 
     @classmethod
     def is_active(cls) -> bool:
@@ -34,13 +118,25 @@ class InferenceMode:
 
     @classmethod
     def set_active(cls) -> None:
-        """Mark the inference engine as active. Idempotent."""
+        """Mark the inference engine active and reset its phase to the safe default."""
         cls._is_active = True
+        cls._use_bounded_mxfp8_rows = False
+
+    @classmethod
+    def set_bounded_mxfp8_rows(cls, enabled: bool) -> None:
+        """Select bounded FlashInfer MXFP8 rows for the current inference step."""
+        cls._use_bounded_mxfp8_rows = enabled
+
+    @classmethod
+    def use_bounded_mxfp8_rows(cls) -> bool:
+        """Return whether the current step may use the configured bounded row prefix."""
+        return cls._use_bounded_mxfp8_rows
 
     @classmethod
     def unset_active(cls) -> None:
         """Mark the inference engine as inactive. Idempotent."""
         cls._is_active = False
+        cls._use_bounded_mxfp8_rows = False
 
     @classmethod
     @contextlib.contextmanager
@@ -51,6 +147,61 @@ class InferenceMode:
             yield
         finally:
             cls.unset_active()
+
+
+class DeferredFullGC:
+    """Process-wide switch that stops CPython's automatic full garbage collections.
+
+    `defer_full` keeps CPython's automatic collection of young objects and stops its full
+    collections for as long as the engine serves. A full collection walks every live
+    container object of the process - that is to say, every request in flight, every record,
+    etcetera. This is on the host's critical path and takes a very long time.
+    Nothing is lost by skipping full garbage collection: young-object garbage collection
+    has been observed to be sufficient to avoid memory leaks.
+
+    An engine with `gc_mode="defer_full"` sets it at start and on `resume()`, and unsets it on
+    `suspend()` and `shutdown()`. The collector's thresholds are process-wide, so is this state.
+    """
+
+    # CPython's generation-2 threshold while full collections are deferred.
+    # This is meant to represent a very high-water mark.
+    DEFERRED_THRESHOLD: int = 2**31 - 1
+    # The generation-2 threshold that `set_active` replaced; None while inactive.
+    _replaced_threshold: Optional[int] = None
+
+    @classmethod
+    def is_active(cls) -> bool:
+        """Return True while automatic full collections are deferred."""
+        return cls._replaced_threshold is not None
+
+    @classmethod
+    def set_active(cls) -> None:
+        """Stop CPython's automatic full collections. Idempotent."""
+        if cls.is_active():
+            return
+        threshold0, threshold1, cls._replaced_threshold = gc.get_threshold()
+        gc.set_threshold(threshold0, threshold1, cls.DEFERRED_THRESHOLD)
+
+    @classmethod
+    def collect_if_due(cls) -> None:
+        """Run the deferred full collection, if one is due, while the engine is idle."""
+        if cls.is_active() and gc.get_count()[2] > cls._replaced_threshold:
+            gc.collect()
+
+    @classmethod
+    def unset_active(cls) -> int:
+        """Restore CPython's automatic full collections and run the deferred one. Idempotent.
+
+        Returns:
+            int: The number of unreachable objects the collection found; 0 when inactive.
+        """
+        if not cls.is_active():
+            return 0
+        threshold0, threshold1, _ = gc.get_threshold()
+        gc.set_threshold(threshold0, threshold1, cls._replaced_threshold)
+        cls._replaced_threshold = None
+        # Reference cycles that outlived the young generations have waited for this collection.
+        return gc.collect()
 
 
 def device_memory_summary() -> str:
@@ -110,6 +261,7 @@ def get_attention_mask(seq_length: int) -> torch.Tensor:
 # Initialize cache for sequence parallel modules
 moe_layer_cache = None
 _moe_metadata_sync_initialized = False
+_moe_layer_cache_owner = None
 
 
 def _init_moe_expert_cache(model):
@@ -118,8 +270,9 @@ def _init_moe_expert_cache(model):
     """
     from megatron.core.transformer.moe.moe_layer import MoELayer
 
-    global moe_layer_cache
-    if moe_layer_cache is not None:
+    global moe_layer_cache, _moe_layer_cache_owner, _moe_metadata_sync_initialized
+    cached_owner = _moe_layer_cache_owner() if _moe_layer_cache_owner is not None else None
+    if moe_layer_cache is not None and (_moe_layer_cache_owner is None or cached_owner is model):
         return  # already initialized
 
     # Cache for moe layers.
@@ -132,29 +285,48 @@ def _init_moe_expert_cache(model):
             oid = id(module)
             if oid not in seen_modules:
                 moe_layer_cache.append(module)
+                seen_modules.add(oid)
 
         for child in module.children():
             walk(child)
 
     walk(model)
+    _moe_layer_cache_owner = weakref.ref(model)
+    _moe_metadata_sync_initialized = False
 
 
 def set_moe_metadata_sync(model) -> None:
     """Set _runs_metadata_sync on inference dispatchers.
 
-    Exactly one dispatcher per model — the first MoE layer — fires update_metadata
-    each step. All subsequent layers skip it to avoid redundant collective calls.
+    The dispatcher metadata (the valid-token count the experts read and, at EP > 1, the
+    per-rank token layout) describes the rows of one forward pass, so exactly one dispatcher
+    per forward fires update_metadata: that of the first inference MoE layer of the main model
+    forward, and of each MTP layer. Speculative decoding runs every MTP layer as a forward
+    of its own (`forward_single_position`) on request-shaped rows, without the decoder's MoE
+    layers. All other layers skip it to avoid redundant collective calls.
     Must be called once after the model is built and put into eval mode.
     """
+    from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionLayer
+
     global moe_layer_cache, _moe_metadata_sync_initialized
+    _init_moe_expert_cache(model)
     if _moe_metadata_sync_initialized:
         return
     if moe_layer_cache is None:
         _init_moe_expert_cache(model)
-    for i, moe_layer in enumerate(moe_layer_cache):
+    # The forward each MoE layer runs in: its MTP layer, or None for the main forward.
+    forward_of = {}
+    for module in model.modules():
+        if isinstance(module, MultiTokenPredictionLayer):
+            for submodule in module.modules():
+                forward_of[id(submodule)] = id(module)
+    synced_forwards = set()
+    for moe_layer in moe_layer_cache:
+        forward = forward_of.get(id(moe_layer))
         dispatcher = getattr(moe_layer, '_inference_token_dispatcher', None)
         if dispatcher is not None:
-            dispatcher._runs_metadata_sync = i == 0
+            dispatcher._runs_metadata_sync = forward not in synced_forwards
+            synced_forwards.add(forward)
     _moe_metadata_sync_initialized = True
 
 
@@ -173,8 +345,7 @@ def set_decode_expert_padding(model, set_to: bool = False, capacity_factor: int 
     - capacity_factor: Capacity scaling shared by router and dispatchers.
     """
     global moe_layer_cache
-    if moe_layer_cache is None:
-        _init_moe_expert_cache(model)
+    _init_moe_expert_cache(model)
 
     cfg = get_model_config(model)
 
@@ -247,7 +418,8 @@ def check_flashinfer_jit_cache_installed(log_version: bool = False):
         )
     elif cuda_major == "13":
         install_cmd = (
-            "Install it with:\n\npip install flashinfer-jit-cache "
+            "Install the 'inference' extra (e.g. `uv sync --extra inference`), or install "
+            "it with:\n\npip install flashinfer-jit-cache "
             "--index-url https://flashinfer.ai/whl/cu130\n"
         )
     else:

@@ -1,11 +1,16 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 
-from dataclasses import dataclass
+import os
+from dataclasses import asdict, dataclass, field
 from typing import Optional, Tuple
 
 import torch
 
 from ..utils import is_torch_min_version
+
+# Sharding strategy names, ordered as the ZeRO ladder: each level shards one more
+# buffer than the last. Both data-parallel axes take a value from this set.
+_SHARDING_STRATEGIES = ("no_shard", "optim", "optim_grads", "optim_grads_params")
 
 
 @dataclass
@@ -13,7 +18,11 @@ class DistributedDataParallelConfig:
     """Configuration for DistributedDataParallel."""
 
     grad_reduce_in_fp32: bool = False
-    """If true, reduce grads in fp32."""
+    """If true, accumulate and reduce grads in fp32 with DDP. With Megatron-FSDP,
+    explicitly set megatron_fsdp_main_grads_dtype to torch.float32 and
+    megatron_fsdp_grad_comm_dtype to torch.float32 or None (inherit main grads).
+    This flag validates those MFSDP settings; it does not override them.
+    """
 
     overlap_grad_reduce: bool = False
     """If true, overlap grad all-reduce / reduce-scatter with backward compute."""
@@ -26,6 +35,21 @@ class DistributedDataParallelConfig:
     PP stage will independently launch as needed.
     """
 
+    gtp_remat_reduce_scatter_with_fp32_accumulation: bool = False
+    """Accumulate the GTP weight-rematerialization reduce-scatter in FP32."""
+
+    param_gather_in_forward_order: bool = field(default=False, kw_only=True)
+    """If true, the param all-gathers of all bucket groups are dispatched in forward order: the
+    bucket group whose first parameter is registered first goes first. This applies to
+    DistributedDataParallel.start_param_sync and to the distributed optimizers' bucket-group
+    param sync. By default they are dispatched in bucket order, which starts at the end of the
+    model, so the first forward waits for every all-gather of its model chunk. Only the dispatch
+    order changes: the collectives and their results are the same. Does not apply to
+    force_sync=True. The timing changes only with overlap_param_gather; without it, every
+    all-gather finishes before the forward pass. All ranks of a data-parallel group must use the
+    same value (DistributedDataParallel checks this at setup).
+    """
+
     use_distributed_optimizer: bool = False
     """If true, issue reduce-scatter collectives to aggregate gradients and clean up
        originally allocated model parameters, otherwise issue all-reduce collectives.
@@ -34,6 +58,23 @@ class DistributedDataParallelConfig:
     num_distributed_optimizer_instances: int = 1
     """Sets the factor by which the DP domain is sharded to have the partial DistOpt
        enabled. Defaults to 1, which means DistOpt is across entire DP domain.
+    """
+
+    expert_num_distributed_optimizer_instances: Optional[int] = None
+    """Same as `num_distributed_optimizer_instances`, for experts; only MFSDP v2 supports a
+       different value. None is replaced with `num_distributed_optimizer_instances`.
+    """
+
+    shard_embedding_grad_allreduce: bool = field(default=False, kw_only=True)
+    """If true, the all-reduce of tied embedding (and position-embedding) gradients across
+       pipeline stages only covers the part of the gradient inside the embedding group's
+       distributed-optimizer shards, instead of the whole gradient. After the DP reduce-scatter
+       nothing else reads the rest of the gradient, so the optimizer sees the same values while
+       the all-reduce moves about 1/DP of the bytes. Only takes effect when the grad buffers
+       are reduce-scattered into optimizer shards (distributed optimizer with a sharded buffer
+       layout); otherwise (and when gradient reduction is forced to an all-reduce) the whole
+       gradient is reduced. Keyword-only, so that positional arguments
+       of the fields after it keep their meaning.
     """
 
     check_for_nan_in_grad: bool = False
@@ -54,6 +95,11 @@ class DistributedDataParallelConfig:
     """Number of buckets for data-parallel communication. Should only specify one of
        `bucket_size` and `num_buckets`. If `num_buckets` is specified, `bucket_size`
        will be determined at runtime."""
+
+    _bucket_size_resolved: bool = field(default=False, repr=False)
+    """Whether bucket_size has been resolved from the model and process-group size.
+    Saved with the config so a resolved num_buckets/bucket_size pair can be restored.
+    """
 
     pad_buckets_for_high_nccl_busbw: bool = False
     """If true, make sure the bucket size is divisible by a large power of 2 (2^16) to
@@ -84,14 +130,23 @@ class DistributedDataParallelConfig:
        perform the param all-gather in fp4."""
 
     reuse_grad_buf_for_mxfp8_param_ag: bool = False
-    """If true, reuse the grad buffer for param AG when using mxfp8 recipe. Should be 
-       set to True only when fp8_recipe is mxfp8 and fp8_param_gather is True."""
+    """Stage MXFP8 parameter all-gathers in gradient storage. Enable only for the MXFP8
+    recipe with ``fp8_param_gather``, or for an FP4 model with ``fp4_param_gather`` whose
+    quant_recipe gives some linears MXFP8 params (fp8_quantization_recipe mxfp8 with
+    fp8_param). In the FP4 case only the buffers that hold MXFP8 params use gradient storage;
+    NVFP4 and high-precision buffers keep their own param buffer. Compact LayerWise also
+    receives into gradient storage whenever ``overlap_param_gather`` is enabled, even if this
+    field is False."""
 
     use_megatron_fsdp: bool = False
     """If true, use the FSDP code path for DDP."""
 
     megatron_fsdp_version: int = 1
     """Megatron-FSDP implementation version. Valid values are 1 and 2."""
+
+    overlap_outer_communication: bool = False
+    """Overlap MFSDP v2's last-microbatch outer-DP gradient reduction with inner-DP
+    reductions on a separate CUDA stream."""
 
     use_custom_fsdp: bool = False
     """
@@ -103,6 +158,16 @@ class DistributedDataParallelConfig:
     data_parallel_sharding_strategy: str = 'no_shard'
     """Sharding strategy for FSDP. Valid values are 'no_shard', 'optim',
       'optim_grads', 'optim_grads_params'."""
+
+    expert_data_parallel_sharding_strategy: Optional[str] = None
+    """Sharding strategy applied to expert (MoE) parameters on DP-Shard. Valid values are
+      'no_shard', 'optim', 'optim_grads', 'optim_grads_params'. When set,
+      `data_parallel_sharding_strategy` only applies to non-expert parameters, which allows
+      trading DP-Shard communication against memory separately for the two parameter classes
+      (e.g. 'optim' on non-experts and 'optim_grads_params' on experts). Expert parameters are
+      already sharded over a narrower DP group than non-expert parameters when expert
+      parallelism is enabled, so the two classes have very different traffic-per-byte.
+      None is replaced with `data_parallel_sharding_strategy` during finalization."""
 
     gradient_reduce_div_fusion: bool = True
     """If true, perform gradient reduce and division fusion."""
@@ -133,6 +198,14 @@ class DistributedDataParallelConfig:
       | NVL+IB               | True      | 6 / 6               |
       | IB                   | False     | 1 / 4               |
       | IB                   | True      | 1 / 1               |
+    """
+
+    grad_buffer_offload: bool = False
+    """If true, gradient buffers may be released between training phases.
+
+    With ``nccl_ub``, gradient storage is allocated in a separate NCCL memory
+    pool so that it can be deregistered, released, recreated, and registered
+    again without disturbing persistent parameter storage.
     """
 
     fsdp_double_buffer: bool = False
@@ -166,6 +239,14 @@ class DistributedDataParallelConfig:
     """
     Sharding strategy for outer data parallel group in Hybrid Sharded Data Parallel (HSDP) mode.
     Valid values are 'no_shard', 'optim'. This option is only effective when Hybrid FSDP is enabled.
+    """
+
+    expert_outer_dp_sharding_strategy: Optional[str] = None
+    """Sharding strategy for the outer expert data-parallel group in MFSDP v2.
+    Valid values are ``'no_shard'``, ``'optim'``, ``'optim_grads'``, and
+    ``'optim_grads_params'``. None is replaced with
+    ``outer_dp_sharding_strategy`` during finalization (``'no_shard'`` if only dense parameters
+    have an outer axis).
     """
 
     disable_symmetric_registration: bool = False
@@ -240,6 +321,14 @@ class DistributedDataParallelConfig:
       will be unsharded.
     """
 
+    megatron_fsdp_padded_shards: bool = True
+    """Megatron-FSDP v2 only. If true (default), pad each parameter group so every rank
+    gets an equal shard. If false, pack the group without padding and split it into
+    generally unequal per-rank shards at row boundaries (32-row block boundaries for
+    MXFP8), which saves the padding memory and communication but is incompatible with
+    nccl_ub (symmetric memory).
+    """
+
     megatron_fsdp_max_pool_double_buffer: bool = False
     """
     Builds a double buffer maxpool that can be recycled across asymmetric / hybrid
@@ -249,15 +338,99 @@ class DistributedDataParallelConfig:
     FSDP units, such as models with hybrid architectures (e.g. Mamba and MoE).
     """
 
-    def __post_init__(self):
-        import os
+    hfsdp_param_gather_overlap: bool = False
+    """If true, pipeline HFSDP parameter gathers across the DP-Outer and DP-Inner
+    communication domains. DP-Inner retains its size-based prefetch policy, while
+    DP-Outer is prefetched one additional FSDP unit beyond the DP-Inner frontier.
+    Only effective with ``outer_dp_sharding_strategy='optim'``.
+    """
 
-        """Check the validity of the config."""
+    def finalize(self) -> None:
+        """Resolve local defaults after recipe edits and before wrapper construction.
+
+        Training containers first derive optimizer-owned fields. Standalone MCore
+        wrappers also call this method; repeated calls preserve resolved settings.
+        """
+        self._canonicalize()
+        self.validate()
+
+    def _canonicalize(self) -> None:
+        """Resolve local defaults and aliases after recipe edits."""
+        if self.expert_num_distributed_optimizer_instances is None:
+            self.expert_num_distributed_optimizer_instances = (
+                self.num_distributed_optimizer_instances
+            )
+        if self.expert_data_parallel_sharding_strategy is None:
+            self.expert_data_parallel_sharding_strategy = self.data_parallel_sharding_strategy
+        if self.expert_outer_dp_sharding_strategy is None:
+            # Experts without an outer axis cannot inherit a dense outer sharding strategy.
+            only_dense_outer = (
+                self.expert_num_distributed_optimizer_instances
+                <= 1
+                < self.num_distributed_optimizer_instances
+            )
+            self.expert_outer_dp_sharding_strategy = (
+                "no_shard" if only_dense_outer else self.outer_dp_sharding_strategy
+            )
+        if self.megatron_fsdp_max_pool_double_buffer:
+            self.fsdp_double_buffer = True
+        if self.use_megatron_fsdp and self.megatron_fsdp_version == 1 and self.nccl_ub:
+            self.fsdp_double_buffer = True
+
+    def validate(self) -> None:
+        """Check user settings without mutation, including edits after construction.
+
+        Optimizer-owned buffer policy may still be stale here. Its resolved layout
+        is checked by the training container and at DDP wrapper construction.
+        Unresolved defaults are checked without requiring canonicalization first.
+        """
+        for name in (
+            "data_parallel_sharding_strategy",
+            "expert_data_parallel_sharding_strategy",
+            "outer_dp_sharding_strategy",
+            "expert_outer_dp_sharding_strategy",
+        ):
+            value = getattr(self, name)
+            if value is None and name == "expert_data_parallel_sharding_strategy":
+                value = self.data_parallel_sharding_strategy
+            if value is None and name == "expert_outer_dp_sharding_strategy":
+                value = self.outer_dp_sharding_strategy
+            if value not in _SHARDING_STRATEGIES:
+                raise ValueError(
+                    f"{name} must be one of {list(_SHARDING_STRATEGIES)}, got {value!r}."
+                )
+        if (
+            self.expert_num_distributed_optimizer_instances is not None
+            and self.expert_num_distributed_optimizer_instances
+            != self.num_distributed_optimizer_instances
+            and not (self.use_megatron_fsdp and self.megatron_fsdp_version == 2)
+        ):
+            raise ValueError(
+                "expert_num_distributed_optimizer_instances can only differ with MFSDP v2."
+            )
+        if self.use_megatron_fsdp and self.grad_reduce_in_fp32:
+            if self.megatron_fsdp_main_grads_dtype != torch.float32:
+                raise ValueError(
+                    "grad_reduce_in_fp32=True with Megatron-FSDP requires "
+                    "megatron_fsdp_main_grads_dtype=torch.float32 for FP32 accumulation. "
+                    "The legacy flag does not override MFSDP dtypes. Set this explicitly "
+                    "or set grad_reduce_in_fp32=False to use the configured precision policy."
+                )
+            if self.megatron_fsdp_grad_comm_dtype not in (None, torch.float32):
+                raise ValueError(
+                    "grad_reduce_in_fp32=True with Megatron-FSDP requires "
+                    "megatron_fsdp_grad_comm_dtype=torch.float32 or None "
+                    "(inherit the FP32 main-gradient dtype) for FP32 communication. "
+                    "The legacy flag does not override MFSDP dtypes. Set this explicitly "
+                    "or set grad_reduce_in_fp32=False to use the configured precision policy."
+                )
         if self.megatron_fsdp_version not in (1, 2):
             raise ValueError("megatron_fsdp_version must be either 1 or 2")
-
-        if self.reuse_grad_buf_for_mxfp8_param_ag:
-            assert self.fp8_param_gather, "Reuse grad buffer only when keeping params in MXFP8."
+        if self.overlap_outer_communication:
+            if not self.use_megatron_fsdp:
+                raise ValueError("overlap_outer_communication requires Megatron-FSDP.")
+            if self.megatron_fsdp_version != 2:
+                raise ValueError("overlap_outer_communication requires Megatron-FSDP v2.")
 
         if self.nccl_ub and not is_torch_min_version("2.11.0a0"):
             if 'expandable_segments:True' in os.getenv('PYTORCH_CUDA_ALLOC_CONF', '').split(','):
@@ -273,9 +446,37 @@ class DistributedDataParallelConfig:
             )
 
         if self.num_buckets is not None:
-            assert self.bucket_size is None, "Cannot specify both num_buckets and bucket_size"
+            if not self._bucket_size_resolved:
+                assert self.bucket_size is None, "Cannot specify both num_buckets and bucket_size"
             assert self.num_buckets > 0, "num_buckets must be greater than 0"
 
-        if self.megatron_fsdp_max_pool_double_buffer:
-            # MaxPoolAllocator is a type of double-buffer allocator.
-            self.fsdp_double_buffer = True
+    def resolve_bucket_size(self, *, num_parameters: int, data_parallel_size: int) -> None:
+        """Resolve buckets in place after model construction and process-group setup.
+
+        Repeated calls with the same inputs preserve the resolved value. num_buckets,
+        when provided, remains authoritative. An explicit or previously resolved
+        bucket_size is otherwise retained. Per-chunk bucketing overrides stay local
+        to the wrappers and must not overwrite this run-wide setting.
+        Re-resolution is supported before wrapper construction, not after buffers exist.
+        """
+        if self.num_buckets is not None:
+            assert self.num_buckets > 0, "num_buckets must be greater than 0"
+            if not self._bucket_size_resolved:
+                assert self.bucket_size is None, "Cannot specify both num_buckets and bucket_size"
+            bucket_size = num_parameters // self.num_buckets
+        elif self.bucket_size is None:
+            bucket_size = max(40000000, 1000000 * data_parallel_size)
+        else:
+            bucket_size = self.bucket_size
+        self.bucket_size = bucket_size if self.overlap_grad_reduce else None
+        self._bucket_size_resolved = True
+
+    def to_cfg_dict(self) -> dict:
+        """Include the resolution marker when saving the otherwise public config."""
+        return {
+            "_target_": f"{type(self).__module__}.{type(self).__qualname__}",
+            **{
+                key: list(value) if isinstance(value, tuple) else value
+                for key, value in asdict(self).items()
+            },
+        }

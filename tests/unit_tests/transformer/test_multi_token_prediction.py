@@ -1,4 +1,4 @@
-# Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import itertools
 import os
@@ -8,8 +8,9 @@ import types
 import pytest
 import torch
 
+from megatron.core.context_parallel import ContextParallelBatch, get_batches_on_this_cp_rank
 from megatron.core.enums import ModelType
-from megatron.core.extensions.transformer_engine import HAVE_TE
+from megatron.core.extensions.transformer_engine import HAVE_TE, _resolve_is_first_microbatch
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_local_spec,
@@ -17,9 +18,14 @@ from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_mtp_block_spec,
 )
 from megatron.core.models.gpt.gpt_model import GPTModel
-from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
+from megatron.core.models.hybrid.hybrid_layer_specs import (
+    hybrid_stack_spec,
+    wide_residual_hybrid_stack_spec,
+)
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
 from megatron.core.num_microbatches_calculator import destroy_num_microbatches_calculator
+from megatron.core.ops.loss.cross_entropy import vocab_parallel_cross_entropy
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.parallel_state import (
     get_context_parallel_group,
@@ -28,20 +34,32 @@ from megatron.core.parallel_state import (
     get_tensor_model_parallel_group,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel import scatter_to_sequence_parallel_region
+from megatron.core.tensor_parallel.layers import ColumnParallelLinear
 from megatron.core.tensor_parallel.random import checkpoint as tensor_parallel_checkpoint
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import multi_token_prediction as mtp_module
+from megatron.core.transformer.enums import InferenceCudaGraphScope
+from megatron.core.transformer.hyper_connection import learned_output_contract
+from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.multi_token_prediction import (
+    MTPLossAutoScaler,
     MTPLossLoggingHelper,
     MultiTokenPredictionBlock,
+    MultiTokenPredictionInputs,
+    MultiTokenPredictionLayer,
     _initialize_hidden_state_mixing_rng_tracker,
     _mix_hidden_state_history,
-    _mtp_logits_are_vocab_sharded,
     _packed_seq_params_for_local_hsm_roll,
+    get_mtp_layer_offset,
+    get_mtp_num_layers_to_build,
+    mtp_on_this_rank,
     process_mtp_loss,
     roll_tensor,
+    roll_tensor_precomputed_embeddings,
 )
 from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.wide_residual_config import WideResidualConfig
 from megatron.core.utils import (
     get_batch_on_this_cp_rank,
     get_pg_rank,
@@ -49,18 +67,24 @@ from megatron.core.utils import (
     is_te_min_version,
     unwrap_model,
 )
-from megatron.training.argument_utils import gpt_config_from_args, hybrid_config_from_args
+from megatron.training.argument_utils import (
+    gpt_config_from_args,
+    hybrid_config_from_args,
+    pretrain_cfg_container_from_args,
+)
 from megatron.training.arguments import core_transformer_config_from_args, parse_args, validate_args
 from megatron.training.checkpointing import load_checkpoint, save_checkpoint
 from megatron.training.global_vars import (
     destroy_global_vars,
     get_args,
+    get_run_config,
+    initialize_runtime_services,
     set_args,
-    set_global_variables,
+    set_run_config,
 )
 from megatron.training.training import get_model, setup_model_and_optimizer
 from tests.unit_tests.dist_checkpointing import TempNamedDir
-from tests.unit_tests.test_utilities import Utils
+from tests.unit_tests.test_utilities import Utils, sync_checkpoint_config
 
 if HAVE_TE:
     from megatron.core.extensions.transformer_engine import TEColumnParallelGroupedLinear
@@ -87,6 +111,64 @@ def _randint_stub(expected_size, make_result):
     return fake_randint
 
 
+@pytest.mark.parametrize("precision", ["bf16", "fp4"])
+def test_checkpointed_forward_uses_layer_tp_group_not_global(precision, monkeypatch):
+    """MTP full recompute must use the layer's TP group, never the global MPU one: a model
+    built from an explicit ProcessGroupCollection may never initialize global MPU."""
+    import megatron.core.transformer.utils as transformer_utils
+
+    def _uninitialized_global_tp_group(*args, **kwargs):
+        raise AssertionError("tensor model parallel group is not initialized")
+
+    monkeypatch.setattr(
+        mtp_module.parallel_state, "get_tensor_model_parallel_group", _uninitialized_global_tp_group
+    )
+    calls = []
+
+    def fake_tensor_parallel_checkpoint(function, distribute_saved_activations, *args, tp_group):
+        calls.append(("tensor_parallel", tp_group))
+        return function(*args)
+
+    def fake_te_checkpoint(
+        function, distribute_saved_activations, get_rng_tracker, tp_group, *args, **kwargs
+    ):
+        calls.append(("te", tp_group))
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr(
+        transformer_utils.tensor_parallel, "checkpoint", fake_tensor_parallel_checkpoint
+    )
+    monkeypatch.setattr(
+        "megatron.core.extensions.transformer_engine.te_checkpoint", fake_te_checkpoint
+    )
+
+    # Bypass __init__ so no process groups are built; set only what the recompute path reads.
+    layer = MultiTokenPredictionLayer.__new__(MultiTokenPredictionLayer)
+    tp_group = object()
+    config = types.SimpleNamespace(
+        fp8=None,
+        fp4="nvfp4" if precision == "fp4" else None,
+        fp8_recipe=None,
+        recompute_method="uniform",
+        recompute_num_layers=1,
+        distribute_saved_activations=False,
+    )
+    object.__setattr__(layer, "config", config)
+    object.__setattr__(layer, "tp_group", tp_group)
+    object.__setattr__(layer, "is_hybrid_mtp", False)
+    object.__setattr__(
+        layer,
+        "_proj_and_transformer_layer",
+        lambda **kwargs: kwargs["hidden_states"] + kwargs["decoder_input"],
+    )
+
+    output = layer._checkpointed_forward(torch.ones(2, 1, 4), torch.full((2, 1, 4), 2.0))
+
+    assert torch.equal(output, torch.full((2, 1, 4), 3.0))
+    expected = ("te", tp_group) if precision == "fp4" else ("tensor_parallel", tp_group)
+    assert calls == [expected]
+
+
 class TestMultiTokenPredictionLayer:
     def setup_method(self, method):
         os.environ['CUDA_DEVICE_MAX_CONNECTIONS'] = '1'
@@ -96,7 +178,7 @@ class TestMultiTokenPredictionLayer:
         destroy_global_vars()
         destroy_num_microbatches_calculator()
 
-    def _create_config_and_mtp_block_spec(self, tp, cp, use_te=False):
+    def _create_config_and_mtp_block_spec(self, tp, cp, use_te=False, use_repeated_layer=False):
         Utils.initialize_model_parallel(tensor_model_parallel_size=tp, context_parallel_size=cp)
         config = TransformerConfig(
             mtp_num_layers=2,
@@ -107,6 +189,7 @@ class TestMultiTokenPredictionLayer:
             tensor_model_parallel_size=tp,
             sequence_parallel=True if tp > 1 else False,
             context_parallel_size=cp,  # Enable CP for MTP testing
+            mtp_use_repeated_layer=use_repeated_layer,
         )
         if use_te:
             transformer_layer_spec = get_gpt_layer_with_transformer_engine_spec()
@@ -116,6 +199,117 @@ class TestMultiTokenPredictionLayer:
             config=config, spec=transformer_layer_spec, use_transformer_engine=use_te
         )
         return config, mtp_block_spec
+
+    def test_mtp_placement_uses_explicit_pipeline_group(self, monkeypatch):
+        """An explicit PP group must avoid global MPU reads during model construction."""
+
+        pp_group = object()
+        pp_rank = 1
+
+        def explicit_pg_rank(group):
+            assert group is pp_group
+            return pp_rank
+
+        def explicit_pg_size(group):
+            assert group is pp_group
+            return 2
+
+        def unexpected_global_read(*args, **kwargs):
+            raise AssertionError("global pipeline state must not be read")
+
+        monkeypatch.setattr(mtp_module, "get_pg_rank", explicit_pg_rank)
+        monkeypatch.setattr(mtp_module, "get_pg_size", explicit_pg_size)
+        monkeypatch.setattr(
+            mtp_module.parallel_state, "get_pipeline_model_parallel_rank", unexpected_global_read
+        )
+        monkeypatch.setattr(
+            mtp_module.parallel_state,
+            "get_pipeline_model_parallel_world_size",
+            unexpected_global_read,
+        )
+        monkeypatch.setattr(
+            mtp_module.parallel_state,
+            "get_virtual_pipeline_model_parallel_world_size",
+            unexpected_global_read,
+        )
+
+        assert mtp_on_this_rank(
+            mtp_num_layers=1, ignore_virtual=False, vp_stage=0, pp_group=pp_group, vp_size=1
+        )
+        pp_rank = 0
+        assert not mtp_on_this_rank(
+            mtp_num_layers=1, ignore_virtual=False, vp_stage=0, pp_group=pp_group, vp_size=1
+        )
+
+        config = TransformerConfig(
+            mtp_num_layers=1,
+            mtp_loss_scaling_factor=1.0,
+            num_layers=2,
+            hidden_size=8,
+            num_attention_heads=1,
+            pipeline_model_parallel_size=2,
+            pipeline_dtype=torch.float32,
+            use_cpu_initialization=True,
+        )
+        assert get_mtp_num_layers_to_build(config, pp_rank=1) == 1
+        assert get_mtp_num_layers_to_build(config, pp_rank=0) == 0
+
+        layout_config = TransformerConfig(
+            mtp_num_layers=1,
+            mtp_loss_scaling_factor=1.0,
+            num_layers=2,
+            hidden_size=8,
+            num_attention_heads=1,
+            pipeline_model_parallel_size=2,
+            pipeline_model_parallel_layout=[['embedding', 'decoder', 'decoder', 'mtp'], ['loss']],
+            pipeline_dtype=torch.float32,
+            use_cpu_initialization=True,
+        )
+        assert get_mtp_layer_offset(layout_config, pp_rank=0) == 0
+        assert get_mtp_layer_offset(layout_config, pp_rank=1) == 1
+
+    def test_process_mtp_loss_uses_explicit_metric_group(self, monkeypatch):
+        """MTP metric reduction must use the language model's supplied data group."""
+        metric_avg_group = object()
+        captured = {}
+
+        def unexpected_global_read(*args, **kwargs):
+            raise AssertionError("global data-parallel state must not be read")
+
+        def capture_metrics(*args, **kwargs):
+            captured["avg_group"] = kwargs["avg_group"]
+
+        monkeypatch.setattr(
+            mtp_module.parallel_state, "get_data_parallel_group", unexpected_global_read
+        )
+        monkeypatch.setattr(MTPLossLoggingHelper, "save_metrics_to_tracker", capture_metrics)
+
+        config = TransformerConfig(
+            mtp_num_layers=1,
+            mtp_loss_scaling_factor=1.0,
+            num_layers=2,
+            hidden_size=1,
+            num_attention_heads=1,
+            use_cpu_initialization=True,
+        )
+        seq_len = 4
+        hidden_states = torch.ones(2 * seq_len, 1, 1)
+
+        process_mtp_loss(
+            hidden_states=hidden_states,
+            labels=torch.zeros(1, seq_len, dtype=torch.long),
+            loss_mask=torch.ones(1, seq_len),
+            output_layer=lambda hidden, **kwargs: (hidden, None),
+            output_weight=None,
+            is_training=True,
+            compute_language_model_loss=lambda labels, logits: torch.ones_like(
+                labels, dtype=logits.dtype
+            ),
+            config=config,
+            metric_avg_group=metric_avg_group,
+        )
+
+        assert captured["avg_group"] is metric_avg_group
 
     def test_hsm_mix_preserves_dtype_and_gradients(self, monkeypatch):
         """HSM selects per-element history entries without changing dtype or gradients."""
@@ -174,6 +368,33 @@ class TestMultiTokenPredictionLayer:
         for peer_mixed in gathered[1:]:
             torch.testing.assert_close(peer_mixed, gathered[0])
         assert torch.unique(gathered[0][..., 0]).numel() > 1
+
+    def test_hsm_rng_differs_across_gtp_data_lanes(self):
+        """GTP ranks carry distinct microbatches and must draw independent HSM masks."""
+        gtp = 2
+        world_size = int(os.environ.get("WORLD_SIZE", "1"))
+        if world_size < gtp or world_size % gtp:
+            pytest.skip(f"GTP={gtp} requires a world size divisible by {gtp}")
+        Utils.initialize_model_parallel(gtp_remat_size=gtp)
+        model_parallel_cuda_manual_seed(_SEED, force_reset_rng=True)
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups(
+            required_pgs=['dp', 'gtp_remat']
+        )
+        rng_tracker_name = _initialize_hidden_state_mixing_rng_tracker(
+            pg_collection.dp, pg_collection.gtp_remat
+        )
+
+        history = [
+            torch.full((32, 2, 4), value, dtype=torch.float32, device="cuda")
+            for value in (1.0, 2.0, 3.0)
+        ]
+        mixed = _mix_hidden_state_history(
+            torch.stack(history[:-1]), history[-1], rng_tracker_name=rng_tracker_name
+        )
+        gathered = [torch.empty_like(mixed) for _ in range(gtp)]
+        torch.distributed.all_gather(gathered, mixed, group=pg_collection.gtp_remat)
+
+        assert not torch.equal(gathered[0], gathered[1])
 
     def test_hsm_rng_differs_across_sequence_parallel_owners(self):
         """Disjoint TP+CP token shards receive different tracked RNG slices."""
@@ -276,15 +497,16 @@ class TestMultiTokenPredictionLayer:
 
     @pytest.mark.parametrize("mtp_num_layers", [None, 0, 1])
     def test_mtp_hsm_requires_multiple_layers(self, mtp_num_layers):
-        """TransformerConfig rejects HSM when there is no history to mix."""
+        """The MTP block rejects HSM when there is no history to mix."""
+        config = TransformerConfig(
+            num_layers=2,
+            hidden_size=4,
+            num_attention_heads=1,
+            mtp_num_layers=mtp_num_layers,
+            mtp_hsm=True,
+        )
         with pytest.raises(ValueError, match="mtp_hsm=True requires mtp_num_layers >= 2"):
-            TransformerConfig(
-                num_layers=2,
-                hidden_size=4,
-                num_attention_heads=1,
-                mtp_num_layers=mtp_num_layers,
-                mtp_hsm=True,
-            )
+            MultiTokenPredictionBlock(config=config, spec=object(), mtp_num_depths=0)
 
     @pytest.mark.parametrize(
         ("training", "expected_second_input"), [(True, [1.0, 2.0]), (False, [2.0, 2.0])]
@@ -295,16 +517,27 @@ class TestMultiTokenPredictionLayer:
             num_layers=2, hidden_size=4, num_attention_heads=1, mtp_num_layers=2, mtp_hsm=True
         )
         seen_inputs = []
+        seen_masks = []
 
         class _IncrementLayer:
-            def __call__(self, hidden_states, input_ids, position_ids, padding_mask, **kwargs):
+            def __call__(
+                self,
+                hidden_states,
+                input_ids,
+                position_ids,
+                padding_mask,
+                mtp_input_mask=None,
+                **kwargs,
+            ):
                 seen_inputs.append(hidden_states.clone())
-                return hidden_states + 1, input_ids, position_ids, padding_mask
+                seen_masks.append(mtp_input_mask)
+                return hidden_states + 1, input_ids, position_ids, padding_mask, mtp_input_mask
 
         block = types.SimpleNamespace(
             config=config,
             training=training,
             vp_stage=None,
+            pp_rank=0,
             mtp_use_repeated_layer=False,
             cp_group=None,
             tp_group=None,
@@ -322,18 +555,65 @@ class TestMultiTokenPredictionLayer:
         )
 
         hidden_states = torch.ones(2, 1, config.hidden_size)
+        mtp_input_mask = torch.tensor([[True, False]])
         MultiTokenPredictionBlock.forward(
             block,
             input_ids=torch.zeros(1, 2, dtype=torch.long),
             position_ids=torch.zeros(1, 2, dtype=torch.long),
             hidden_states=hidden_states,
             attention_mask=torch.ones(1, 1, 2, 2, dtype=torch.bool),
+            mtp_input_mask=mtp_input_mask,
         )
 
         torch.testing.assert_close(seen_inputs[0], hidden_states)
         torch.testing.assert_close(
             seen_inputs[1],
             torch.tensor(expected_second_input).view(2, 1, 1).expand_as(hidden_states),
+        )
+        assert len(seen_masks) == 2
+        assert all(mask is mtp_input_mask for mask in seen_masks)
+
+    def test_block_rolls_precomputed_embeddings_for_each_depth(self):
+        config = TransformerConfig(
+            num_layers=2, hidden_size=1, num_attention_heads=1, mtp_num_layers=2
+        )
+        seen_embeddings = []
+
+        class _CaptureLayer:
+            def __call__(
+                self, hidden_states, input_ids, position_ids, padding_mask, decoder_input, **kwargs
+            ):
+                seen_embeddings.append(decoder_input.clone())
+                return hidden_states, input_ids, position_ids, padding_mask, None
+
+        block = types.SimpleNamespace(
+            config=config,
+            training=True,
+            vp_stage=None,
+            pp_rank=0,
+            mtp_use_repeated_layer=False,
+            cp_group=None,
+            tp_group=None,
+            hidden_state_mixing_rng_tracker_name=None,
+            sequence_parallel=False,
+            layers=[_CaptureLayer(), _CaptureLayer()],
+        )
+        decoder_input = torch.arange(4, dtype=torch.float32).view(4, 1, 1)
+
+        MultiTokenPredictionBlock.forward(
+            block,
+            input_ids=None,
+            position_ids=None,
+            hidden_states=torch.ones_like(decoder_input),
+            decoder_input=decoder_input,
+            attention_mask=None,
+        )
+
+        torch.testing.assert_close(
+            seen_embeddings[0], torch.tensor([1.0, 2.0, 3.0, 0.0]).view(4, 1, 1)
+        )
+        torch.testing.assert_close(
+            seen_embeddings[1], torch.tensor([2.0, 3.0, 0.0, 0.0]).view(4, 1, 1)
         )
 
     @pytest.mark.parametrize("packed", [False, True])
@@ -347,12 +627,19 @@ class TestMultiTokenPredictionLayer:
         class _IncrementLayer:
             def __call__(self, hidden_states, input_ids, position_ids, padding_mask, **kwargs):
                 seen_inputs.append(hidden_states.clone())
-                return hidden_states + 10, input_ids, position_ids, padding_mask
+                return (
+                    hidden_states + 10,
+                    input_ids,
+                    position_ids,
+                    padding_mask,
+                    kwargs.get("mtp_input_mask"),
+                )
 
         block = types.SimpleNamespace(
             config=config,
             training=True,
             vp_stage=None,
+            pp_rank=0,
             mtp_use_repeated_layer=False,
             cp_group=None,
             tp_group=None,
@@ -423,7 +710,13 @@ class TestMultiTokenPredictionLayer:
         mtp_block_spec = get_gpt_mtp_block_spec(
             config=config, spec=transformer_layer_spec, use_transformer_engine=False
         )
-        mtp = MultiTokenPredictionBlock(config=config, spec=mtp_block_spec)
+        mtp = MultiTokenPredictionBlock(
+            config=config,
+            spec=mtp_block_spec,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['cp', 'tp', 'pp']
+            ),
+        )
 
         assert isinstance(mtp, MultiTokenPredictionBlock)
         assert mtp.config.mtp_detach_heads is True
@@ -440,7 +733,13 @@ class TestMultiTokenPredictionLayer:
 
         torch.manual_seed(_SEED)
         config, mtp_block_spec = self._create_config_and_mtp_block_spec(tp, cp=1)
-        mtp = MultiTokenPredictionBlock(config=config, spec=mtp_block_spec)
+        mtp = MultiTokenPredictionBlock(
+            config=config,
+            spec=mtp_block_spec,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['cp', 'tp', 'pp']
+            ),
+        )
 
         assert isinstance(mtp, MultiTokenPredictionBlock)
         assert len(mtp.layers) == config.mtp_num_layers
@@ -466,7 +765,13 @@ class TestMultiTokenPredictionLayer:
         torch.manual_seed(_SEED)
         Utils.initialize_model_parallel(tensor_model_parallel_size=tp, context_parallel_size=cp)
         config, mtp_block_spec = self._create_config_and_mtp_block_spec(tp, cp, use_te=True)
-        mtp = MultiTokenPredictionBlock(config=config, spec=mtp_block_spec)
+        mtp = MultiTokenPredictionBlock(
+            config=config,
+            spec=mtp_block_spec,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['cp', 'tp', 'pp']
+            ),
+        )
 
         assert isinstance(mtp, MultiTokenPredictionBlock)
         assert len(mtp.layers) == config.mtp_num_layers
@@ -485,56 +790,255 @@ class TestMultiTokenPredictionLayer:
         elif tp == 4:
             assert num_weights == 15216 * config.mtp_num_layers
 
-    def test_get_embeddings_rolls_padding_mask(self):
-        """Test that _get_embeddings rolls padding_mask alongside input ids."""
+    @pytest.mark.skipif(not HAVE_TE, reason="transformer_engine not available")
+    @pytest.mark.parametrize('repeated', [False, True])
+    def test_repeated_layer_opts_out_of_is_first_microbatch(self, repeated):
+        """A shared MTP layer must hand TE None, because its first forward is its last backward."""
         torch.manual_seed(_SEED)
-        config, mtp_block_spec = self._create_config_and_mtp_block_spec(tp=1, cp=1)
-        mtp = MultiTokenPredictionBlock(config=config, spec=mtp_block_spec)
-        mtp_layer = mtp.layers[0]
-
-        seq_len = 6
-        batch_size = 2
-        input_ids = torch.tensor([[1, 2, 3, 4, 0, 0], [5, 6, 7, 0, 0, 0]], dtype=torch.int64)
-        position_ids = torch.arange(seq_len, dtype=torch.int64).repeat(batch_size, 1)
-        padding_mask = torch.tensor(
-            [[True, True, True, True, False, False], [True, True, True, False, False, False]]
+        config, mtp_block_spec = self._create_config_and_mtp_block_spec(
+            tp=1, cp=1, use_te=True, use_repeated_layer=repeated
         )
-        hidden_states = torch.randn(seq_len, batch_size, config.hidden_size)
+        mtp = MultiTokenPredictionBlock(
+            config=config,
+            spec=mtp_block_spec,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['tp', 'cp', 'pp']
+            ),
+        )
+
+        # Quantization is what would otherwise make TE act on the flag, so ask under it.
+        config.fp8 = "hybrid"
+        mtp.set_is_first_microbatch()
+        te_modules = [m for m in mtp.modules() if hasattr(m, 'is_first_microbatch')]
+        assert te_modules, "expected the TE spec to produce modules carrying is_first_microbatch"
+
+        if repeated:
+            assert len(mtp.layers) == 1
+            assert all(_resolve_is_first_microbatch(m) is None for m in te_modules)
+        else:
+            assert len(mtp.layers) == config.mtp_num_layers
+            assert all(_resolve_is_first_microbatch(m) is True for m in te_modules)
+
+    @pytest.mark.parametrize("tp", [1, 2])
+    @pytest.mark.parametrize("cp", [1, 2])
+    @pytest.mark.parametrize("layout", ["unpacked", "packed", "padded_packed"])
+    @pytest.mark.parametrize("cp_layout", ["zigzag", "contiguous"])
+    def test_get_embeddings_rolls_padding_mask(self, tp, cp, layout, cp_layout):
+        """Shifted sequence ends and existing padding stay excluded at every MTP depth."""
+        if Utils.world_size < tp * cp:
+            pytest.skip(f"TP={tp}, CP={cp} requires at least {tp * cp} ranks")
+        torch.manual_seed(_SEED)
+        config, mtp_block_spec = self._create_config_and_mtp_block_spec(tp=tp, cp=cp, use_te=cp > 1)
+        mtp_layer = MultiTokenPredictionBlock(
+            config=config,
+            spec=mtp_block_spec,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['cp', 'tp', 'pp']
+            ),
+        ).layers[0]
+        # Only the token-field preprocessing is exercised; no attention forward runs.
+        mtp_layer.config.attention_cp_layout = cp_layout
+        cp_group = get_context_parallel_group()
+        cp_rank = torch.distributed.get_rank(group=cp_group)
+        tp_rank = torch.distributed.get_rank(group=get_tensor_model_parallel_group())
+        capacities = [16] if layout == "unpacked" else [8, 12]
+        lengths = [5, 9] if layout == "padded_packed" else capacities
+        logical, physical, local_indices = [0], [0], []
+        for length, capacity in zip(lengths, capacities):
+            start = physical[-1]
+            width = capacity // (2 * cp)
+            for chunk in (cp_rank, 2 * cp - cp_rank - 1):
+                local_indices.extend(range(start + chunk * width, start + (chunk + 1) * width))
+            logical.append(logical[-1] + length)
+            physical.append(start + capacity)
+        if cp_layout == "contiguous":
+            width = physical[-1] // cp
+            local_indices = list(range(cp_rank * width, (cp_rank + 1) * width))
+        index = torch.tensor(local_indices, device="cuda")
+        packed_seq_params = None
+        if layout != "unpacked":
+            cu_seqlens = torch.tensor(logical, dtype=torch.int32, device="cuda")
+            padded = torch.tensor(physical, dtype=torch.int32, device="cuda")
+            packed_seq_params = PackedSeqParams(
+                cu_seqlens_q=cu_seqlens,
+                cu_seqlens_kv=cu_seqlens,
+                cu_seqlens_q_padded=padded if layout == "padded_packed" else None,
+                cu_seqlens_kv_padded=padded if layout == "padded_packed" else None,
+                qkv_format="thd",
+            )
+
+        # Cover right-padded, fully valid, and entirely padded rows. Expected masks
+        # come from original valid lengths, independently of the rolling helper.
+        valid_lengths = [[length - 2, length, 0] for length in lengths]
+        full_mask = torch.ones(3, physical[-1], dtype=torch.bool, device="cuda")
+        for start, row_lengths in zip(physical, valid_lengths):
+            for row, length in enumerate(row_lengths):
+                full_mask[row, start : start + length] = False
+        padding_mask = full_mask.index_select(-1, index)
+        # Match GPT preprocessing: IDs retain the CP-local layout, while the
+        # padding mask and hidden states are sharded along sequence over TP.
+        padding_mask = padding_mask.chunk(tp, dim=-1)[tp_rank].contiguous()
+        input_ids = torch.arange(physical[-1], device="cuda").repeat(3, 1).index_select(-1, index)
+        position_ids = input_ids.clone()
+        hidden_states = torch.randn(index.numel() // tp, 3, config.hidden_size, device="cuda")
 
         def fake_embedding(input_ids, position_ids):
-            return torch.zeros(seq_len, batch_size, config.hidden_size, dtype=hidden_states.dtype)
+            return torch.zeros(input_ids.size(1) // tp, 3, config.hidden_size, device="cuda")
 
-        rolled_input_ids, rolled_position_ids, rolled_padding_mask, _, _ = (
-            mtp_layer._get_embeddings(
+        for depth in range(1, 4):
+            original_mask = padding_mask.clone()
+            input_ids, position_ids, shifted_mask, _, _, _ = mtp_layer._get_embeddings(
                 input_ids=input_ids,
                 position_ids=position_ids,
                 padding_mask=padding_mask,
                 embedding=fake_embedding,
                 hidden_states=hidden_states,
-                packed_seq_params=None,
+                packed_seq_params=packed_seq_params,
             )
+            expected = torch.ones_like(full_mask)
+            for start, row_lengths in zip(physical, valid_lengths):
+                for row, length in enumerate(row_lengths):
+                    expected[row, start : start + max(length - depth, 0)] = False
+            expected = expected.index_select(-1, index)
+            expected = expected.chunk(tp, dim=-1)[tp_rank].contiguous()
+            passed = torch.tensor(
+                [torch.equal(shifted_mask, expected), torch.equal(padding_mask, original_mask)],
+                dtype=torch.int32,
+                device="cuda",
+            )
+            # Fail together so a boundary failure cannot strand a peer in the next roll.
+            torch.distributed.all_reduce(passed, op=torch.distributed.ReduceOp.MIN)
+            assert passed.all().item(), f"Invalid padding mask at MTP depth {depth}"
+            padding_mask = shifted_mask
+
+    @pytest.mark.parametrize("with_mask", [False, True])
+    def test_get_embeddings_does_not_add_a_mask_roll(self, monkeypatch, with_mask):
+        """Conditioning validity shares the token-ID roll instead of adding an exchange."""
+        torch.manual_seed(_SEED)
+        config, mtp_block_spec = self._create_config_and_mtp_block_spec(tp=1, cp=1)
+        mtp_layer = MultiTokenPredictionBlock(
+            config=config,
+            spec=mtp_block_spec,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['cp', 'tp', 'pp']
+            ),
+        ).layers[0]
+        input_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.int64)
+        position_ids = torch.arange(input_ids.size(1), dtype=torch.int64).unsqueeze(0)
+        hidden_states = torch.randn(input_ids.size(1), 1, config.hidden_size)
+        mtp_input_mask = input_ids != 2 if with_mask else None
+        rolled_shapes = []
+
+        def capture_roll(tensor, *args, **kwargs):
+            rolled_shapes.append(tensor.shape)
+            return roll_tensor(tensor, *args, **kwargs)
+
+        monkeypatch.setattr(
+            "megatron.core.transformer.multi_token_prediction.roll_tensor", capture_roll
         )
 
-        expected_input_ids, _ = roll_tensor(input_ids, shifts=-1, dims=-1)
-        expected_position_ids, _ = roll_tensor(position_ids, shifts=-1, dims=-1)
-        expected_padding_mask, _ = roll_tensor(padding_mask, shifts=-1, dims=-1)
+        result = mtp_layer._get_embeddings(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            embedding=lambda input_ids, position_ids: torch.zeros(
+                input_ids.size(1), input_ids.size(0), config.hidden_size
+            ),
+            hidden_states=hidden_states,
+            mtp_input_mask=mtp_input_mask,
+        )
 
-        assert torch.equal(rolled_input_ids, expected_input_ids)
-        assert torch.equal(rolled_position_ids, expected_position_ids)
-        assert torch.equal(rolled_padding_mask, expected_padding_mask)
+        assert result[2] is None
+        assert len(rolled_shapes) == 2  # Token metadata and position IDs.
+        expected_metadata_batch = 2 * input_ids.size(0) if with_mask else input_ids.size(0)
+        assert rolled_shapes[0][0] == expected_metadata_batch
+
+    @pytest.mark.parametrize("cp", [1, 2])
+    def test_get_embeddings_rolls_packed_ids_and_validity_together(self, cp):
+        """Packed CP rolling keeps token IDs and their validity exactly aligned."""
+        torch.manual_seed(_SEED)
+        config, mtp_block_spec = self._create_config_and_mtp_block_spec(tp=1, cp=cp, use_te=cp > 1)
+        mtp = MultiTokenPredictionBlock(
+            config=config,
+            spec=mtp_block_spec,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['cp', 'tp', 'pp']
+            ),
+        )
+        mtp_layer = mtp.layers[0]
+        cp_group = get_context_parallel_group() if cp > 1 else None
+        cp_rank = torch.distributed.get_rank(group=cp_group) if cp_group is not None else 0
+
+        if cp == 1:
+            input_ids = torch.tensor([[1, 2, 3, 4, 5]], dtype=torch.int64).cuda()
+            expected_ids = torch.tensor([[2, 3, 0, 5, 0]], dtype=torch.int64).cuda()
+            cu_seqlens = torch.tensor([0, 3, 5], dtype=torch.int32).cuda()
+            max_seqlen = 3
+        elif cp_rank == 0:
+            input_ids = torch.tensor(
+                [[1, 2, 7, 8, 11, 12, 13, 20, 21, 22]], dtype=torch.int64
+            ).cuda()
+            expected_ids = torch.tensor(
+                [[2, 3, 8, 0, 12, 13, 14, 21, 22, 0]], dtype=torch.int64
+            ).cuda()
+            cu_seqlens = torch.tensor([0, 8, 20], dtype=torch.int32).cuda()
+            max_seqlen = 6
+        else:
+            input_ids = torch.tensor(
+                [[3, 4, 5, 6, 14, 15, 16, 17, 18, 19]], dtype=torch.int64
+            ).cuda()
+            expected_ids = torch.tensor(
+                [[4, 5, 6, 7, 15, 16, 17, 18, 19, 20]], dtype=torch.int64
+            ).cuda()
+            cu_seqlens = torch.tensor([0, 8, 20], dtype=torch.int32).cuda()
+            max_seqlen = 6
+
+        packed_seq_params = PackedSeqParams(
+            cu_seqlens_q=cu_seqlens,
+            cu_seqlens_kv=cu_seqlens,
+            max_seqlen_q=max_seqlen,
+            max_seqlen_kv=max_seqlen,
+            qkv_format='thd',
+        )
+        mtp_input_mask = (input_ids != 3) & (input_ids != 14)
+        position_ids = torch.arange(input_ids.size(1), device="cuda").unsqueeze(0)
+        hidden_states = torch.randn(input_ids.size(1), 1, config.hidden_size, device="cuda")
+
+        def fake_embedding(input_ids, position_ids):
+            return torch.zeros(
+                input_ids.size(1), input_ids.size(0), config.hidden_size, device="cuda"
+            )
+
+        rolled_ids, _, _, rolled_mask, _, _ = mtp_layer._get_embeddings(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            embedding=fake_embedding,
+            hidden_states=hidden_states,
+            packed_seq_params=packed_seq_params,
+            mtp_input_mask=mtp_input_mask,
+        )
+
+        expected_mask = (expected_ids != 0) & (expected_ids != 3) & (expected_ids != 14)
+        torch.testing.assert_close(rolled_ids, expected_ids)
+        torch.testing.assert_close(rolled_mask, expected_mask)
 
     def test_forward_propagates_rolled_padding_mask(self, monkeypatch):
         """Test forward passes rolled padding_mask to transformer path."""
         torch.manual_seed(_SEED)
         config, mtp_block_spec = self._create_config_and_mtp_block_spec(tp=1, cp=1)
-        mtp = MultiTokenPredictionBlock(config=config, spec=mtp_block_spec)
+        mtp = MultiTokenPredictionBlock(
+            config=config,
+            spec=mtp_block_spec,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['cp', 'tp', 'pp']
+            ),
+        )
         mtp_layer = mtp.layers[0]
 
         seq_len = 4
         batch_size = 2
         input_ids = torch.tensor([[1, 2, 3, 0], [4, 5, 0, 0]], dtype=torch.int64)
         position_ids = torch.arange(seq_len, dtype=torch.int64).repeat(batch_size, 1)
-        padding_mask = torch.tensor([[True, True, True, False], [True, True, False, False]])
+        padding_mask = torch.tensor([[False, False, False, True], [False, False, True, True]])
         hidden_states = torch.randn(seq_len, batch_size, config.hidden_size)
         attention_mask = torch.ones((batch_size, 1, seq_len, seq_len), dtype=torch.bool)
         seen = {}
@@ -557,6 +1061,8 @@ class TestMultiTokenPredictionLayer:
             inference_params=None,
             packed_seq_params=None,
             sequence_len_offset=None,
+            packed_seq_params_by_layout=None,
+            cp_layout_plan=None,
         ):
             seen["padding_mask"] = padding_mask
             return hidden_states
@@ -567,7 +1073,7 @@ class TestMultiTokenPredictionLayer:
             types.MethodType(fake_proj_and_transformer_layer, mtp_layer),
         )
 
-        _, _, _, returned_padding_mask = mtp_layer.forward(
+        _, _, _, returned_padding_mask, _ = mtp_layer.forward(
             input_ids=input_ids,
             position_ids=position_ids,
             hidden_states=hidden_states,
@@ -576,7 +1082,9 @@ class TestMultiTokenPredictionLayer:
             embedding=fake_embedding,
         )
 
-        expected_padding_mask, _ = roll_tensor(padding_mask, shifts=-1, dims=-1)
+        expected_padding_mask = torch.tensor(
+            [[False, False, True, True], [False, True, True, True]]
+        )
         assert torch.equal(seen["padding_mask"], expected_padding_mask)
         assert torch.equal(returned_padding_mask, expected_padding_mask)
 
@@ -587,7 +1095,13 @@ class TestMultiTokenPredictionLayer:
         torch.manual_seed(_SEED)
         config, mtp_block_spec = self._create_config_and_mtp_block_spec(tp=1, cp=1)
         config.mtp_detach_heads = True
-        mtp = MultiTokenPredictionBlock(config=config, spec=mtp_block_spec)
+        mtp = MultiTokenPredictionBlock(
+            config=config,
+            spec=mtp_block_spec,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['cp', 'tp', 'pp']
+            ),
+        )
         mtp_layer = mtp.layers[0]
 
         seq_len = 4
@@ -601,7 +1115,7 @@ class TestMultiTokenPredictionLayer:
         def fake_embedding(input_ids, position_ids):
             return emb_weight.clone()
 
-        _, _, _, decoder_input, returned_hidden_states = mtp_layer._get_embeddings(
+        _, _, _, _, decoder_input, returned_hidden_states = mtp_layer._get_embeddings(
             input_ids=input_ids,
             position_ids=position_ids,
             embedding=fake_embedding,
@@ -636,7 +1150,13 @@ class TestMultiTokenPredictionLayer:
         torch.manual_seed(_SEED)
         config, mtp_block_spec = self._create_config_and_mtp_block_spec(tp=1, cp=1)
         config.sequence_parallel = True
-        mtp = MultiTokenPredictionBlock(config=config, spec=mtp_block_spec)
+        mtp = MultiTokenPredictionBlock(
+            config=config,
+            spec=mtp_block_spec,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['cp', 'tp', 'pp']
+            ),
+        )
         mtp_layer = mtp.layers[0]
 
         seq_len = 4
@@ -684,7 +1204,13 @@ class TestMultiTokenPredictionLayer:
         config.mtp_detach_heads = detach_heads
         # Runs on GPU because _concat_embeddings exercises the (fused) norm and
         # projection kernels; the rest of the MTP transformer layer is stubbed out.
-        mtp = MultiTokenPredictionBlock(config=config, spec=mtp_block_spec).cuda()
+        mtp = MultiTokenPredictionBlock(
+            config=config,
+            spec=mtp_block_spec,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['cp', 'tp', 'pp']
+            ),
+        ).cuda()
 
         # Replace each MTP transformer layer with an identity so the test isolates
         # gradient flow to the detach logic (not the attention kernels). Must be an
@@ -741,6 +1267,82 @@ class TestMultiTokenPredictionLayer:
             assert hidden_states.grad is not None
             assert emb_weight.grad is not None
 
+    @pytest.mark.parametrize("mtp_num_layers", [1, 2])
+    def test_invalid_conditioning_embedding_has_no_input_gradient(self, mtp_num_layers):
+        """A later causal loss must not update an invalid tied embedding row.
+
+        The selected output position can attend to the earlier invalid MTP input.
+        Its embedding value remains available in the forward pass, but its row in
+        the shared embedding table must be detached from the input-side gradient.
+        """
+        torch.manual_seed(_SEED)
+        Utils.initialize_model_parallel(tensor_model_parallel_size=1, context_parallel_size=1)
+        model_parallel_cuda_manual_seed(_SEED)
+        config = TransformerConfig(
+            mtp_num_layers=mtp_num_layers,
+            num_layers=2,
+            hidden_size=32,
+            num_attention_heads=4,
+            use_cpu_initialization=True,
+            attention_dropout=0.0,
+            hidden_dropout=0.0,
+        )
+        layer_spec = get_gpt_layer_local_spec()
+        mtp_block_spec = get_gpt_mtp_block_spec(
+            config=config, spec=layer_spec, use_transformer_engine=False
+        )
+        mtp = MultiTokenPredictionBlock(
+            config=config,
+            spec=mtp_block_spec,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['cp', 'tp', 'pp']
+            ),
+        ).cuda()
+
+        vocab_size = 16
+        invalid_token_ids = (9, 10)
+
+        class SharedEmbedding(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(
+                    torch.randn(vocab_size, config.hidden_size, device="cuda")
+                )
+
+            def forward(self, input_ids, position_ids):
+                return torch.nn.functional.embedding(input_ids, self.weight).transpose(0, 1)
+
+        embedding = SharedEmbedding()
+        input_ids = torch.tensor(
+            [[4, invalid_token_ids[0], 5, invalid_token_ids[1], 6, 7]], device="cuda"
+        )
+        position_ids = torch.arange(input_ids.size(1), device="cuda").unsqueeze(0)
+        mtp_input_mask = torch.ones_like(input_ids, dtype=torch.bool)
+        for invalid_token_id in invalid_token_ids:
+            mtp_input_mask &= input_ids != invalid_token_id
+        hidden_states = torch.randn(
+            input_ids.size(1), 1, config.hidden_size, device="cuda", requires_grad=True
+        )
+
+        output = mtp(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            hidden_states=hidden_states,
+            attention_mask=None,
+            embedding=embedding,
+            mtp_input_mask=mtp_input_mask,
+        )
+
+        # Each MTP output at position 4 can causally attend to every invalid
+        # shifted embedding that remains in that prediction depth.
+        seq_len = input_ids.size(1)
+        mtp_outputs = output[seq_len:].reshape(mtp_num_layers, seq_len, 1, config.hidden_size)
+        mtp_outputs[:, 4].square().sum().backward()
+
+        for invalid_token_id in invalid_token_ids:
+            assert torch.count_nonzero(embedding.weight.grad[invalid_token_id]) == 0
+        assert torch.count_nonzero(embedding.weight.grad[6]) > 0
+
     @pytest.mark.parametrize("detach_heads", [False, True])
     def test_process_mtp_loss_detaches_output_weight(self, detach_heads):
         """process_mtp_loss must detach the output-head weight when mtp_detach_heads=True
@@ -785,7 +1387,6 @@ class TestMultiTokenPredictionLayer:
             loss_mask=loss_mask,
             output_layer=output_layer,
             output_weight=output_weight,
-            runtime_gather_output=None,
             is_training=False,
             compute_language_model_loss=compute_language_model_loss,
             config=config,
@@ -824,7 +1425,6 @@ class TestMultiTokenPredictionLayer:
             loss_mask=torch.zeros(1, seq_len),
             output_layer=output_layer,
             output_weight=output_weight,
-            runtime_gather_output=None,
             is_training=False,
             compute_language_model_loss=compute_language_model_loss,
             config=config,
@@ -835,6 +1435,342 @@ class TestMultiTokenPredictionLayer:
         assert torch.count_nonzero(hidden_states.grad[seq_len:]) == 0
         assert output_weight.grad is not None
         assert torch.count_nonzero(output_weight.grad) == 0
+
+    @pytest.mark.parametrize(
+        ("normalize_by_main_tokens", "expected_valid_gradient"), [(False, 4.0 / 3.0), (True, 1.0)]
+    )
+    def test_process_mtp_loss_main_token_normalization_is_opt_in(
+        self, normalize_by_main_tokens, expected_valid_gradient
+    ):
+        """The opt-in path leaves MTP as a sum for global main-token finalization."""
+        config = TransformerConfig(
+            mtp_num_layers=1,
+            mtp_loss_scaling_factor=1.0,
+            mtp_normalize_loss_by_main_tokens=normalize_by_main_tokens,
+            calculate_per_token_loss=True,
+            num_layers=2,
+            hidden_size=1,
+            num_attention_heads=1,
+            use_cpu_initialization=True,
+        )
+        seq_len = 4
+        hidden_states = torch.ones(2 * seq_len, 1, 1, requires_grad=True)
+        mtp_module.MTPLossAutoScaler.set_loss_scale(torch.tensor(1.0))
+
+        result = process_mtp_loss(
+            hidden_states=hidden_states,
+            labels=torch.arange(seq_len).unsqueeze(0),
+            loss_mask=torch.ones(1, seq_len),
+            output_layer=lambda hidden, **kwargs: (hidden, None),
+            output_weight=None,
+            is_training=False,
+            compute_language_model_loss=lambda labels, logits: logits.squeeze(-1).transpose(0, 1),
+            config=config,
+        )
+        result.sum().backward()
+
+        mtp_grad = hidden_states.grad[seq_len:, 0, 0]
+        expected = torch.tensor(
+            [expected_valid_gradient] * (seq_len - 1) + [0.0], dtype=mtp_grad.dtype
+        )
+        assert torch.allclose(mtp_grad, expected)
+
+    def test_main_token_mtp_normalization_requires_per_token_loss(self):
+        with pytest.raises(
+            ValueError,
+            match="mtp_normalize_loss_by_main_tokens=True requires calculate_per_token_loss=True",
+        ):
+            TransformerConfig(
+                mtp_num_layers=1,
+                mtp_normalize_loss_by_main_tokens=True,
+                calculate_per_token_loss=False,
+                num_layers=2,
+                hidden_size=1,
+                num_attention_heads=1,
+                use_cpu_initialization=True,
+            )
+
+    def test_process_mtp_loss_masks_later_steps_after_invalid_input(self):
+        """Mask an MTP prediction after its conditioning path reaches an invalid token."""
+        config = TransformerConfig(
+            mtp_num_layers=2,
+            mtp_loss_scaling_factor=1.0,
+            num_layers=2,
+            hidden_size=1,
+            num_attention_heads=1,
+            use_cpu_initialization=True,
+        )
+        seq_len = 5
+        hidden_states = torch.ones(
+            (1 + config.mtp_num_layers) * seq_len, 1, config.hidden_size, requires_grad=True
+        )
+
+        def output_layer(hidden, weight=None, runtime_gather_output=None):
+            return hidden, None
+
+        def compute_language_model_loss(labels, logits):
+            return logits.squeeze(-1).transpose(0, 1)
+
+        # Input validity: [text, modality, text, text, padding]. The first-step path
+        # starting at position 1 consumes only valid text at position 2. The second-step
+        # path starting at position 0 crosses the modality token at position 1.
+        process_mtp_loss(
+            hidden_states=hidden_states,
+            labels=torch.tensor([[10, 13, 100, 101, 0]]),
+            loss_mask=torch.tensor([[0.0, 0.0, 1.0, 1.0, 0.0]]),
+            mtp_input_mask=torch.tensor([[True, False, True, True, True]]),
+            output_layer=output_layer,
+            output_weight=None,
+            is_training=False,
+            compute_language_model_loss=compute_language_model_loss,
+            config=config,
+        ).sum().backward()
+
+        first_step_grad = hidden_states.grad[seq_len : 2 * seq_len, 0, 0]
+        second_step_grad = hidden_states.grad[2 * seq_len :, 0, 0]
+
+        assert first_step_grad[1] != 0  # The one-step text-only path remains supervised.
+        assert second_step_grad[0] == 0  # The path that crossed the modality is masked.
+        assert second_step_grad[1] != 0  # Its neighboring text-only path remains supervised.
+
+    @pytest.mark.parametrize("with_mtp_input_mask", [False, True])
+    def test_process_mtp_loss_co_rolls_conditioning_mask(self, monkeypatch, with_mtp_input_mask):
+        """Conditioning validity must not add a CP roll at each prediction depth."""
+        config = TransformerConfig(
+            mtp_num_layers=2,
+            mtp_loss_scaling_factor=1.0,
+            num_layers=2,
+            hidden_size=1,
+            num_attention_heads=1,
+            use_cpu_initialization=True,
+        )
+        seq_len = 5
+        rolled = []
+
+        def capture_roll(tensor, *args, **kwargs):
+            rolled.append((tensor.shape, kwargs.get("return_sum", True)))
+            return roll_tensor(tensor, *args, **kwargs)
+
+        monkeypatch.setattr(mtp_module, "roll_tensor", capture_roll)
+        process_mtp_loss(
+            hidden_states=torch.ones((1 + config.mtp_num_layers) * seq_len, 1, 1),
+            labels=torch.arange(seq_len).unsqueeze(0),
+            loss_mask=torch.ones(1, seq_len),
+            mtp_input_mask=(
+                torch.tensor([[True, False, True, True, True]]) if with_mtp_input_mask else None
+            ),
+            output_layer=lambda hidden, **kwargs: (hidden, None),
+            output_weight=None,
+            is_training=False,
+            compute_language_model_loss=lambda labels, logits: torch.ones_like(
+                labels, dtype=logits.dtype
+            ),
+            config=config,
+        )
+
+        assert len(rolled) == 2 * config.mtp_num_layers
+        if with_mtp_input_mask:
+            assert [shape[0] for shape, _ in rolled] == [1, 2, 1, 2]
+            assert all(not return_sum for _, return_sum in rolled)
+        else:
+            assert [shape[0] for shape, _ in rolled] == [1, 1, 1, 1]
+            assert [return_sum for _, return_sum in rolled] == [False, True, False, True]
+
+    def test_process_mtp_loss_preserves_main_layout_hidden_states(self):
+        config = TransformerConfig(
+            mtp_num_layers=1,
+            num_layers=2,
+            hidden_size=8,
+            num_attention_heads=2,
+            use_cpu_initialization=True,
+        )
+        seq_len = 4
+        mtp_hidden_states = torch.randn(
+            (1 + config.mtp_num_layers) * seq_len, 1, config.hidden_size, requires_grad=True
+        )
+        main_hidden_states = torch.randn(seq_len, 1, config.hidden_size, requires_grad=True)
+        output_weight = torch.nn.Parameter(torch.randn(16, config.hidden_size))
+
+        def output_layer(hidden, weight=None, runtime_gather_output=None):
+            return torch.matmul(hidden, weight.t()), None
+
+        def compute_language_model_loss(labels, logits):
+            return logits.square().sum(dim=-1).transpose(0, 1)
+
+        result = process_mtp_loss(
+            hidden_states=mtp_hidden_states,
+            labels=torch.arange(seq_len).unsqueeze(0),
+            loss_mask=torch.ones(1, seq_len),
+            output_layer=output_layer,
+            output_weight=output_weight,
+            is_training=False,
+            compute_language_model_loss=compute_language_model_loss,
+            config=config,
+            main_hidden_states=main_hidden_states,
+        )
+        torch.testing.assert_close(result, main_hidden_states)
+
+        result.sum().backward()
+
+        torch.testing.assert_close(main_hidden_states.grad, torch.ones_like(main_hidden_states))
+        assert torch.count_nonzero(mtp_hidden_states.grad[seq_len:]) > 0
+
+    @pytest.mark.parametrize("calculate_per_token_loss", [False, True])
+    def test_process_mtp_loss_early_backward_matches_deferred_path(
+        self, monkeypatch, calculate_per_token_loss
+    ):
+        """mtp_loss_early_backward must reproduce the deferred path's output and gradients
+        (including the MTP loss scale) while running each head's projection exactly once and
+        accumulating the output-weight gradient already during the forward pass."""
+        monkeypatch.setattr(MTPLossLoggingHelper, "save_metrics_to_tracker", lambda *a, **k: None)
+        monkeypatch.setattr(MTPLossAutoScaler, "main_loss_backward_scale", torch.tensor(0.5))
+        seq_len, batch_size, vocab_size, hidden_size, num_heads = 5, 2, 16, 8, 2
+        torch.manual_seed(_SEED)
+        base_hidden = torch.randn((1 + num_heads) * seq_len, batch_size, hidden_size)
+        base_weight = torch.randn(vocab_size, hidden_size)
+        labels = torch.randint(0, vocab_size, (batch_size, seq_len))
+        loss_mask = torch.ones(batch_size, seq_len)
+        loss_mask[0, -2:] = 0.0
+
+        def run(early_backward):
+            config = TransformerConfig(
+                mtp_num_layers=num_heads,
+                num_layers=2,
+                hidden_size=hidden_size,
+                num_attention_heads=2,
+                use_cpu_initialization=True,
+                calculate_per_token_loss=calculate_per_token_loss,
+                mtp_loss_early_backward=early_backward,
+            )
+            hidden_states = base_hidden.clone().requires_grad_(True)
+            output_weight = torch.nn.Parameter(base_weight.clone())
+            calls = {"output_layer": 0}
+
+            def output_layer(hidden, weight=None, runtime_gather_output=None):
+                calls["output_layer"] += 1
+                return torch.matmul(hidden, weight.t()), None
+
+            def compute_language_model_loss(labels, logits):
+                return (
+                    torch.nn.functional.cross_entropy(
+                        logits.float().view(-1, vocab_size),
+                        labels.transpose(0, 1).reshape(-1),
+                        reduction="none",
+                    )
+                    .view(seq_len, batch_size)
+                    .transpose(0, 1)
+                )
+
+            result = process_mtp_loss(
+                hidden_states=hidden_states,
+                labels=labels,
+                loss_mask=loss_mask,
+                output_layer=output_layer,
+                output_weight=output_weight,
+                is_training=True,
+                compute_language_model_loss=compute_language_model_loss,
+                config=config,
+                metric_avg_group=object(),
+            )
+            weight_grad_after_forward = (
+                None if output_weight.grad is None else output_weight.grad.clone()
+            )
+            assert hidden_states.grad is None
+            # Main-loss backward: unit upstream gradient on the returned hidden states.
+            result.backward(torch.ones_like(result))
+            return (
+                result.detach(),
+                hidden_states.grad,
+                output_weight.grad,
+                weight_grad_after_forward,
+                calls["output_layer"],
+            )
+
+        deferred = run(early_backward=False)
+        early = run(early_backward=True)
+
+        torch.testing.assert_close(early[0], deferred[0])
+        torch.testing.assert_close(early[1], deferred[1])
+        torch.testing.assert_close(early[2], deferred[2])
+        # Deferred: weight grad only exists after the main backward.
+        assert deferred[3] is None
+        # Early: the full MTP contribution to the weight grad is already there after forward.
+        torch.testing.assert_close(early[3], deferred[2])
+        # No recompute in either mode: one vocab projection per head.
+        assert deferred[4] == num_heads and early[4] == num_heads
+
+    def test_process_mtp_loss_early_backward_frees_head_graph_before_next_head(self):
+        """Each head's logits must be released (backward done) before the next head runs."""
+        config = TransformerConfig(
+            mtp_num_layers=2,
+            num_layers=2,
+            hidden_size=8,
+            num_attention_heads=2,
+            use_cpu_initialization=True,
+            mtp_loss_early_backward=True,
+        )
+        seq_len = 4
+        hidden_states = torch.randn(3 * seq_len, 1, config.hidden_size, requires_grad=True)
+        output_weight = torch.nn.Parameter(torch.randn(16, config.hidden_size))
+        weight_grad_snapshots = []
+
+        def output_layer(hidden, weight=None, runtime_gather_output=None):
+            # Entering head k: head k-1 must already have back-propagated into the weight.
+            weight_grad_snapshots.append(None if weight.grad is None else weight.grad.clone())
+            return torch.matmul(hidden, weight.t()), None
+
+        result = process_mtp_loss(
+            hidden_states=hidden_states,
+            labels=torch.arange(seq_len).unsqueeze(0),
+            loss_mask=torch.ones(1, seq_len),
+            output_layer=output_layer,
+            output_weight=output_weight,
+            is_training=False,
+            compute_language_model_loss=lambda labels, logits: logits.square()
+            .sum(dim=-1)
+            .transpose(0, 1),
+            config=config,
+        )
+        assert weight_grad_snapshots[0] is None
+        assert weight_grad_snapshots[1] is not None
+        assert torch.count_nonzero(weight_grad_snapshots[1]) > 0
+        assert torch.count_nonzero(output_weight.grad - weight_grad_snapshots[1]) > 0
+
+        result.sum().backward()
+        # The injected head gradients reach the MTP head inputs through the main backward.
+        assert torch.count_nonzero(hidden_states.grad[seq_len:]) > 0
+
+    def test_process_mtp_loss_early_backward_is_skipped_without_grad(self):
+        """Under no_grad there is no graph to back-propagate; the plain path must be taken."""
+        config = TransformerConfig(
+            mtp_num_layers=1,
+            num_layers=2,
+            hidden_size=8,
+            num_attention_heads=2,
+            use_cpu_initialization=True,
+            mtp_loss_early_backward=True,
+        )
+        seq_len = 4
+        hidden_states = torch.randn(2 * seq_len, 1, config.hidden_size)
+        output_weight = torch.nn.Parameter(torch.randn(16, config.hidden_size))
+        with torch.no_grad():
+            result = process_mtp_loss(
+                hidden_states=hidden_states,
+                labels=torch.arange(seq_len).unsqueeze(0),
+                loss_mask=torch.ones(1, seq_len),
+                output_layer=lambda hidden, weight=None, runtime_gather_output=None: (
+                    torch.matmul(hidden, weight.t()),
+                    None,
+                ),
+                output_weight=output_weight,
+                is_training=False,
+                compute_language_model_loss=lambda labels, logits: logits.square()
+                .sum(dim=-1)
+                .transpose(0, 1),
+                config=config,
+            )
+        assert output_weight.grad is None
+        torch.testing.assert_close(result, hidden_states[:seq_len])
 
 
 class TestMTPHiddenStateRollUnderParallelism:
@@ -852,13 +1788,13 @@ class TestMTPHiddenStateRollUnderParallelism:
     A hidden state's value encodes the index of the newest token it has consumed:
     the backbone state owning global position ``p`` starts at ``p + 1``, and each
     stubbed MTP layer adds ``1``. A distinct offset per (batch, channel) pair is
-    added so a transposed permute in the flatten/roll/unflatten round trip cannot
-    slip through. ``0`` is therefore never a legitimate value, which keeps it
-    usable as the "no local continuation" sentinel that ``roll_tensor`` writes
-    and hidden-state mixing replaces with the newest entry.
+    added to catch mixing across those axes when rolling the stacked history.
+    ``0`` is never a legitimate value, so it marks unavailable continuations that
+    hidden-state mixing replaces with the newest entry. Contiguous CP and CP=1
+    exchange across SP seams; zigzag CP keeps a local fallback under SP or padding.
 
     Under that encoding the alignment property collapses to one closed form: at
-    depth ``d``, *every* history entry must read ``base(p) + d`` in the slot
+    depth ``d``, every nonzero history entry must read ``base(p) + d`` in the slot
     owning global position ``p``, no matter how many times it was rolled. An
     entry created at depth ``j`` holds ``base(p) + j`` and is rolled ``d - j``
     times, giving ``base(p + d - j) + j == base(p) + d``. A misaligned roll shows
@@ -868,8 +1804,7 @@ class TestMTPHiddenStateRollUnderParallelism:
     Nothing here needs weights, data, or a real model: a ``SimpleNamespace``
     supplies the attributes ``MultiTokenPredictionBlock.forward`` reads, and the
     sharding is reproduced with the same helpers production uses. Real process
-    groups and CUDA are still required, because ``roll_tensor``'s CP path *is*
-    point-to-point communication.
+    groups and CUDA are still required because the CP/SP paths exchange boundary tokens.
     """
 
     SEQ_LENGTH = 32
@@ -880,6 +1815,22 @@ class TestMTPHiddenStateRollUnderParallelism:
     # a value still decodes to exactly one (position, batch, channel) triple, which is
     # what lets a cross-channel mix-up be told apart from a plain positional shift.
     CHANNEL_STRIDE = 1000.0
+
+    @classmethod
+    def _hsm_config(cls, tp, cp, sequence_parallel, cp_layout="zigzag"):
+        return TransformerConfig(
+            num_layers=2,
+            hidden_size=cls.HIDDEN_SIZE,
+            num_attention_heads=cls.HIDDEN_SIZE,
+            mtp_num_layers=cls.MTP_NUM_LAYERS,
+            mtp_hsm=True,
+            tensor_model_parallel_size=tp,
+            context_parallel_size=cp,
+            linear_cp_layout=cp_layout,
+            attention_cp_layout=cp_layout,
+            cp_comm_type="all_gather",
+            sequence_parallel=sequence_parallel,
+        )
 
     def setup_method(self, method):
         os.environ['CUDA_DEVICE_MAX_CONNECTIONS'] = '1'
@@ -899,14 +1850,19 @@ class TestMTPHiddenStateRollUnderParallelism:
 
     @classmethod
     def _local_global_positions(
-        cls, cp_group, tp_group, sequence_parallel, cu_seqlens, cu_seqlens_padded=None
+        cls,
+        cp_group,
+        tp_group,
+        sequence_parallel,
+        cu_seqlens,
+        cu_seqlens_padded=None,
+        cp_layout="zigzag",
     ):
         """Return the global token positions this rank owns, in local order.
 
         Reproduces the production sharding: ``get_batch_on_this_cp_rank`` applies the
-        context-parallel layout (per-sequence zigzag, or per-document zigzag when the
-        batch is packed), then the sequence-parallel scatter keeps a contiguous 1/tp
-        slice of what remains (``tensor_parallel.mappings._split_along_first_dim``).
+        requested context-parallel layout, then the sequence-parallel scatter keeps
+        a contiguous 1/tp slice (``tensor_parallel.mappings._split_along_first_dim``).
         """
         positions = torch.arange(cls.SEQ_LENGTH, device="cuda").view(1, cls.SEQ_LENGTH)
         batch = {
@@ -916,7 +1872,9 @@ class TestMTPHiddenStateRollUnderParallelism:
                 None if cu_seqlens_padded is None else cu_seqlens_padded.view(1, -1)
             ),
         }
-        batch = get_batch_on_this_cp_rank(batch, is_hybrid_cp=False, cp_group=cp_group)
+        batch = get_batch_on_this_cp_rank(
+            batch, dynamic_cp=False, cp_group=cp_group, use_contiguous_cp=cp_layout == "contiguous"
+        )
         positions = batch["tokens"][0]
         if sequence_parallel:
             positions = positions.chunk(get_pg_size(tp_group))[get_pg_rank(tp_group)]
@@ -947,7 +1905,13 @@ class TestMTPHiddenStateRollUnderParallelism:
 
     @classmethod
     def _sentinel_mask(
-        cls, global_positions, rolls, cu_seqlens, sequence_parallel, cu_seqlens_padded=None
+        cls,
+        global_positions,
+        rolls,
+        cu_seqlens,
+        sequence_parallel,
+        cu_seqlens_padded=None,
+        local_roll=True,
     ):
         """Slots where the roll legitimately has no continuation to pull in.
 
@@ -956,7 +1920,7 @@ class TestMTPHiddenStateRollUnderParallelism:
         rule: MTP must not predict across a document boundary however the tokens are
         laid out.
 
-        Under sequence parallelism ``roll_tensor`` exchanges nothing across shards, so
+        Zigzag CP's local roll exchanges nothing across sequence-parallel shards, so
         a second, layout-driven rule applies: a slot is a sentinel whenever its
         continuation is not sitting in the next local slot. That covers the end of the
         shard, and with packed input it also covers the seam inside each document,
@@ -967,7 +1931,7 @@ class TestMTPHiddenStateRollUnderParallelism:
         mask = global_positions + rolls >= cls._document_end(
             global_positions, cu_seqlens, cu_seqlens_padded
         )
-        if sequence_parallel or cu_seqlens_padded is not None:
+        if local_roll and (sequence_parallel or cu_seqlens_padded is not None):
             local_count = len(global_positions)
             target = torch.arange(local_count, device=global_positions.device) + rolls
             in_shard = target < local_count
@@ -1024,7 +1988,13 @@ class TestMTPHiddenStateRollUnderParallelism:
 
             def __call__(self, hidden_states, input_ids, position_ids, padding_mask=None, **kwargs):
                 layer_inputs.append(hidden_states.detach().clone())
-                return hidden_states + 1, input_ids, position_ids, padding_mask
+                return (
+                    hidden_states + 1,
+                    input_ids,
+                    position_ids,
+                    padding_mask,
+                    kwargs.get("mtp_input_mask"),
+                )
 
         rolled_history = []
         mixed_states = []
@@ -1069,6 +2039,7 @@ class TestMTPHiddenStateRollUnderParallelism:
             config=config,
             training=True,
             vp_stage=None,
+            pp_rank=0,
             mtp_use_repeated_layer=False,
             cp_group=cp_group,
             tp_group=tp_group,
@@ -1101,6 +2072,7 @@ class TestMTPHiddenStateRollUnderParallelism:
         sequence_parallel,
         num_depths,
         cu_seqlens_padded=None,
+        local_roll=True,
     ):
         """Assert every candidate, every mix, and every layer input targets the same token."""
         assert len(rolled_history) == num_depths - 1, "HSM should mix at every depth but the first"
@@ -1112,7 +2084,12 @@ class TestMTPHiddenStateRollUnderParallelism:
             for entry_index, entry in enumerate(history):
                 rolls = depth - entry_index
                 sentinel = self._sentinel_mask(
-                    global_positions, rolls, cu_seqlens, sequence_parallel, cu_seqlens_padded
+                    global_positions,
+                    rolls,
+                    cu_seqlens,
+                    sequence_parallel,
+                    cu_seqlens_padded,
+                    local_roll=local_roll,
                 )
                 tolerated = sentinel.view(-1, 1, 1).expand_as(entry) & (entry == 0)
                 report = self._mismatch_report(
@@ -1166,8 +2143,9 @@ class TestMTPHiddenStateRollUnderParallelism:
             (2, 4, True),  # Second CP width, so the property is not pinned to CP=2. Needs 8 ranks.
         ],
     )
+    @pytest.mark.parametrize("cp_layout", ["zigzag", "contiguous"])
     def test_hsm_roll_keeps_every_candidate_on_the_same_target(
-        self, monkeypatch, tp, cp, sequence_parallel, force_oldest_selection
+        self, monkeypatch, tp, cp, sequence_parallel, force_oldest_selection, cp_layout
     ):
         """Rolled HSM candidates must all predict the same token as the newest one."""
         if int(os.environ.get("WORLD_SIZE", "1")) < tp * cp:
@@ -1176,21 +2154,12 @@ class TestMTPHiddenStateRollUnderParallelism:
         model_parallel_cuda_manual_seed(_SEED, force_reset_rng=True)
 
         batch_size = 2
-        config = TransformerConfig(
-            num_layers=2,
-            hidden_size=self.HIDDEN_SIZE,
-            num_attention_heads=self.HIDDEN_SIZE,
-            mtp_num_layers=self.MTP_NUM_LAYERS,
-            mtp_hsm=True,
-            tensor_model_parallel_size=tp,
-            context_parallel_size=cp,
-            sequence_parallel=sequence_parallel,
-        )
+        config = self._hsm_config(tp, cp, sequence_parallel, cp_layout)
         tp_group = get_tensor_model_parallel_group()
         cp_group = get_context_parallel_group()
 
         global_positions = self._local_global_positions(
-            cp_group, tp_group, sequence_parallel, cu_seqlens=None
+            cp_group, tp_group, sequence_parallel, cu_seqlens=None, cp_layout=cp_layout
         )
         assert len(global_positions) == self.SEQ_LENGTH // (cp * (tp if sequence_parallel else 1))
         hidden_states = self._base_values(global_positions, batch_size)
@@ -1216,6 +2185,7 @@ class TestMTPHiddenStateRollUnderParallelism:
             cu_seqlens=None,
             sequence_parallel=sequence_parallel,
             num_depths=self.MTP_NUM_LAYERS,
+            local_roll=cp_layout == "zigzag" and cp > 1,
         )
 
     @pytest.mark.skipif(not HAVE_TE, reason="per-document CP partitioning needs transformer_engine")
@@ -1242,8 +2212,16 @@ class TestMTPHiddenStateRollUnderParallelism:
         ],
     )
     @pytest.mark.parametrize("padded_boundaries", [False, True])
+    @pytest.mark.parametrize("cp_layout", ["zigzag", "contiguous"])
     def test_hsm_roll_respects_packed_document_boundaries(
-        self, monkeypatch, tp, cp, sequence_parallel, force_oldest_selection, padded_boundaries
+        self,
+        monkeypatch,
+        tp,
+        cp,
+        sequence_parallel,
+        force_oldest_selection,
+        padded_boundaries,
+        cp_layout,
     ):
         """With packed input the roll must stop at document ends, never cross them.
 
@@ -1260,16 +2238,7 @@ class TestMTPHiddenStateRollUnderParallelism:
         model_parallel_cuda_manual_seed(_SEED, force_reset_rng=True)
 
         batch_size = 1
-        config = TransformerConfig(
-            num_layers=2,
-            hidden_size=self.HIDDEN_SIZE,
-            num_attention_heads=self.HIDDEN_SIZE,
-            mtp_num_layers=self.MTP_NUM_LAYERS,
-            mtp_hsm=True,
-            tensor_model_parallel_size=tp,
-            context_parallel_size=cp,
-            sequence_parallel=sequence_parallel,
-        )
+        config = self._hsm_config(tp, cp, sequence_parallel, cp_layout)
         tp_group = get_tensor_model_parallel_group()
         cp_group = get_context_parallel_group()
 
@@ -1291,7 +2260,7 @@ class TestMTPHiddenStateRollUnderParallelism:
         )
 
         global_positions = self._local_global_positions(
-            cp_group, tp_group, sequence_parallel, cu_seqlens=cu_seqlens
+            cp_group, tp_group, sequence_parallel, cu_seqlens=cu_seqlens, cp_layout=cp_layout
         )
         assert len(global_positions) == self.SEQ_LENGTH // (cp * (tp if sequence_parallel else 1))
         hidden_states = self._base_values(global_positions, batch_size)
@@ -1318,6 +2287,7 @@ class TestMTPHiddenStateRollUnderParallelism:
             cu_seqlens=cu_seqlens,
             sequence_parallel=sequence_parallel,
             num_depths=self.MTP_NUM_LAYERS,
+            local_roll=cp_layout == "zigzag" and cp > 1,
         )
 
     def test_shard_boundary_translation_handles_production_packed_params(self):
@@ -1331,8 +2301,8 @@ class TestMTPHiddenStateRollUnderParallelism:
 
         Also pins which packed-parameter shapes are recognised. One tensor used as both
         ``cu_seqlens_q`` and ``cu_seqlens_q_padded`` is what the training scripts build
-        when ``CP > 1`` and must be translated; genuinely different padded boundaries
-        are not handled and must leave the caller alone rather than be mistranslated.
+        when ``CP > 1`` and must be translated. Genuinely different padded boundaries
+        must also be translated, retaining repeated boundaries at local seams.
         """
         tp, cp = 2, 2
         if int(os.environ.get("WORLD_SIZE", "1")) < tp * cp:
@@ -1410,8 +2380,8 @@ class TestMTPHiddenStateRollUnderParallelism:
         )
         assert really_padded is not None
         expected_padded = {
-            (0, 0): [0, 4, 8, 8, 8],
-            (0, 1): [0, 0, 0, 4, 8],
+            (0, 0): [0, 4, 4, 4, 8, 8, 8, 8, 8],
+            (0, 1): [0, 0, 0, 0, 0, 4, 4, 4, 8],
             (1, 0): [0, 6, 8, 8, 8],
             (1, 1): [0, 0, 0, 6, 8],
         }[(get_pg_rank(cp_group), get_pg_rank(tp_group))]
@@ -1436,8 +2406,9 @@ class TestMTPHiddenStateRollUnderParallelism:
             (2, 4, True),
         ],
     )
+    @pytest.mark.parametrize("cp_layout", ["zigzag", "contiguous"])
     def test_hsm_roll_respects_genuinely_padded_boundaries(
-        self, monkeypatch, tp, cp, sequence_parallel, force_oldest_selection
+        self, monkeypatch, tp, cp, sequence_parallel, force_oldest_selection, cp_layout
     ):
         """Genuine padding stays aligned in every supported TP/CP/SP layout."""
         if int(os.environ.get("WORLD_SIZE", "1")) < tp * cp:
@@ -1449,7 +2420,8 @@ class TestMTPHiddenStateRollUnderParallelism:
         tp_group = get_tensor_model_parallel_group()
         cp_group = get_context_parallel_group()
         cu_seqlens = torch.tensor([0, 10, 20], dtype=torch.int32, device="cuda")
-        padded = torch.tensor([0, 16, 32], dtype=torch.int32, device="cuda")
+        # CP1 needs no zigzag chunk alignment, including for odd physical lengths.
+        padded = torch.tensor([0, 15 if cp == 1 else 16, 32], dtype=torch.int32, device="cuda")
         params = PackedSeqParams(
             cu_seqlens_q=cu_seqlens,
             cu_seqlens_kv=cu_seqlens,
@@ -1458,20 +2430,16 @@ class TestMTPHiddenStateRollUnderParallelism:
             qkv_format='thd',
         )
         positions = self._local_global_positions(
-            cp_group, tp_group, sequence_parallel, cu_seqlens, cu_seqlens_padded=padded
+            cp_group,
+            tp_group,
+            sequence_parallel,
+            cu_seqlens,
+            cu_seqlens_padded=padded,
+            cp_layout=cp_layout,
         )
         batch_size = 2
         hidden_states = self._base_values(positions, batch_size=batch_size)
-        config = TransformerConfig(
-            num_layers=2,
-            hidden_size=self.HIDDEN_SIZE,
-            num_attention_heads=self.HIDDEN_SIZE,
-            mtp_num_layers=self.MTP_NUM_LAYERS,
-            mtp_hsm=True,
-            tensor_model_parallel_size=tp,
-            context_parallel_size=cp,
-            sequence_parallel=sequence_parallel,
-        )
+        config = self._hsm_config(tp, cp, sequence_parallel, cp_layout)
         rolled_history, mixed_states, layer_inputs, output = self._run_hsm_block(
             monkeypatch,
             config,
@@ -1495,9 +2463,10 @@ class TestMTPHiddenStateRollUnderParallelism:
             sequence_parallel,
             self.MTP_NUM_LAYERS,
             cu_seqlens_padded=padded,
+            local_roll=cp_layout == "zigzag" and cp > 1,
         )
 
-        padding = ((positions >= 10) & (positions < 16)) | (positions >= 26)
+        padding = positions >= self._document_end(positions, cu_seqlens, padded)
         for history, mixed in zip(rolled_history, mixed_states):
             torch.testing.assert_close(mixed[padding], history[-1][padding])
 
@@ -1525,16 +2494,7 @@ class TestMTPHiddenStateRollUnderParallelism:
             cp_group, tp_group, True, cu_seqlens, cu_seqlens_padded=padded
         )
         hidden_states = self._base_values(positions, batch_size=1).requires_grad_()
-        config = TransformerConfig(
-            num_layers=2,
-            hidden_size=self.HIDDEN_SIZE,
-            num_attention_heads=self.HIDDEN_SIZE,
-            mtp_num_layers=self.MTP_NUM_LAYERS,
-            mtp_hsm=True,
-            tensor_model_parallel_size=tp,
-            context_parallel_size=cp,
-            sequence_parallel=True,
-        )
+        config = self._hsm_config(tp, cp, sequence_parallel=True)
         _, _, _, output = self._run_hsm_block(
             monkeypatch,
             config,
@@ -1584,14 +2544,7 @@ class TestMTPHiddenStateRollUnderParallelism:
         model_parallel_cuda_manual_seed(_SEED, force_reset_rng=True)
 
         batch_size = 1 if packed else 2
-        config = TransformerConfig(
-            num_layers=2,
-            hidden_size=self.HIDDEN_SIZE,
-            num_attention_heads=self.HIDDEN_SIZE,
-            mtp_num_layers=self.MTP_NUM_LAYERS,
-            mtp_hsm=True,
-            context_parallel_size=cp,
-        )
+        config = self._hsm_config(1, cp, sequence_parallel=False)
         tp_group = get_tensor_model_parallel_group()
         cp_group = get_context_parallel_group()
 
@@ -1643,36 +2596,22 @@ class TestMTPHiddenStateRollUnderParallelism:
             num_depths=self.MTP_NUM_LAYERS,
         )
 
-    def test_sequence_parallel_shard_boundary_falls_back_to_newest_state(self, monkeypatch):
-        """Make the accepted sequence-parallel degradation explicit.
-
-        ``roll_tensor`` exchanges boundary tokens across CP ranks but not across
-        sequence-parallel shards, so the last slot of every shard loses its
-        continuation and is zero-filled. Those slots are exactly the ones
-        Hidden-state mixing maps back onto the newest entry, which is why the alignment
-        property above still holds. This test pins both halves of that bargain,
-        and pins that the loss is confined to the shard boundary.
-        """
+    @pytest.mark.parametrize("cp", [1, 2])
+    @pytest.mark.parametrize("cp_layout", ["zigzag", "contiguous"])
+    def test_sequence_parallel_shard_boundaries(self, monkeypatch, cp, cp_layout):
+        """Contiguous HSM retains SP continuations; zigzag CP keeps its local fallback."""
         tp = 2
-        if int(os.environ.get("WORLD_SIZE", "1")) < tp:
-            pytest.skip(f"TP={tp} requires at least {tp} ranks")
-        Utils.initialize_model_parallel(tensor_model_parallel_size=tp)
+        if int(os.environ.get("WORLD_SIZE", "1")) < tp * cp:
+            pytest.skip(f"TP={tp} x CP={cp} requires at least {tp * cp} ranks")
+        Utils.initialize_model_parallel(tensor_model_parallel_size=tp, context_parallel_size=cp)
         model_parallel_cuda_manual_seed(_SEED, force_reset_rng=True)
 
         batch_size = 2
-        config = TransformerConfig(
-            num_layers=2,
-            hidden_size=self.HIDDEN_SIZE,
-            num_attention_heads=self.HIDDEN_SIZE,
-            mtp_num_layers=2,
-            mtp_hsm=True,
-            tensor_model_parallel_size=tp,
-            sequence_parallel=True,
-        )
+        config = self._hsm_config(tp, cp, sequence_parallel=True, cp_layout=cp_layout)
         tp_group = get_tensor_model_parallel_group()
         cp_group = get_context_parallel_group()
         global_positions = self._local_global_positions(
-            cp_group, tp_group, sequence_parallel=True, cu_seqlens=None
+            cp_group, tp_group, sequence_parallel=True, cu_seqlens=None, cp_layout=cp_layout
         )
         hidden_states = self._base_values(global_positions, batch_size)
 
@@ -1689,19 +2628,12 @@ class TestMTPHiddenStateRollUnderParallelism:
         oldest_after_one_roll, newest = rolled_history[0]
         zeroed = (oldest_after_one_roll == 0).all(dim=-1).all(dim=-1)
 
-        # Exactly one slot per shard is lost: the final one.
-        expected_zeroed = torch.zeros_like(zeroed)
-        expected_zeroed[-1] = True
+        expected_zeroed = global_positions + 1 >= self.SEQ_LENGTH
+        if cp_layout == "zigzag" and cp > 1:
+            expected_zeroed[-1] = True
         torch.testing.assert_close(zeroed, expected_zeroed)
-
-        # On every rank but the last, that slot has a real continuation elsewhere in
-        # the sequence, so the zero is sequence-parallel sharding, not the sequence end.
-        last_global_position = int(global_positions[-1])
-        if get_pg_rank(tp_group) < tp - 1:
-            assert last_global_position + 1 < self.SEQ_LENGTH
-
-        # The fallback restores the target: the mixed state matches the newest entry.
-        torch.testing.assert_close(mixed_states[0][-1], newest[-1])
+        torch.testing.assert_close(oldest_after_one_roll[~zeroed], (hidden_states + 1)[~zeroed])
+        torch.testing.assert_close(mixed_states[0][zeroed], newest[zeroed])
         torch.testing.assert_close(mixed_states[0], hidden_states + 1)
 
 
@@ -1726,6 +2658,7 @@ class TestMultiTokenPrediction:
     ):
         model_parallel_cuda_manual_seed(_SEED)
         args = get_args()
+        cfg_container = get_run_config()
         config = core_transformer_config_from_args(args)
         transformer_layer_spec = layer_spec_fn(
             args.num_experts, args.moe_grouped_gemm, args.qk_layernorm
@@ -1737,9 +2670,7 @@ class TestMultiTokenPrediction:
             config=config,
             transformer_layer_spec=transformer_layer_spec,
             mtp_block_spec=mtp_block_spec,
-            # create_test_args builds args without a tokenizer, so args.vocab_size stays
-            # None; padded_vocab_size is what the training entrypoint passes anyway.
-            vocab_size=args.padded_vocab_size,
+            vocab_size=cfg_container.model.vocab_size,
             max_sequence_length=args.max_position_embeddings,
             pre_process=pre_process,
             post_process=post_process,
@@ -1748,6 +2679,7 @@ class TestMultiTokenPrediction:
             share_embeddings_and_output_weights=not args.untie_embeddings_and_output_weights,
             position_embedding_type=args.position_embedding_type,
             rotary_percent=args.rotary_percent,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
         return model
@@ -1761,6 +2693,7 @@ class TestMultiTokenPrediction:
         fp8=None,
         full_recompute=False,
         mtp_hsm=False,
+        freeze_base_model_for_mtp=False,
     ):
         destroy_global_vars()
         destroy_num_microbatches_calculator()
@@ -1770,6 +2703,7 @@ class TestMultiTokenPrediction:
         args.num_layers = 2
         args.mtp_num_layers = 2
         args.mtp_hsm = mtp_hsm
+        args.freeze_base_model_for_mtp = freeze_base_model_for_mtp
         args.mtp_loss_scaling_factor = 0.1
         args.padded_vocab_size = 128800
         args.hidden_size = 128
@@ -1783,6 +2717,7 @@ class TestMultiTokenPrediction:
         args.context_parallel_size = cp
         args.position_embedding_type = 'rope'
         args.num_experts = 8
+        args.moe_token_dispatcher_type = "alltoall"
         args.train_iters = 1
         args.ckpt_format = 'torch_dist'
         args.moe_router_topk = 2
@@ -1812,7 +2747,13 @@ class TestMultiTokenPrediction:
         args.swiglu = True
 
         validate_args(args)
-        set_global_variables(args, False)
+        set_args(args)
+        # Temporary args/config duplication during the training-loop refactor:
+        # migrated settings use config; remaining settings still use legacy args.
+        cfg = pretrain_cfg_container_from_args(args)
+        cfg.finalize()
+        set_run_config(cfg)
+        initialize_runtime_services(args, build_tokenizer=False, training=True)
         return args
 
     def get_batch(self, seq_length, micro_batch_size):
@@ -1967,6 +2908,7 @@ class TestMultiTokenPrediction:
             tmp_path_dist_ckpt / 'test_mtp_model_reconfiguration_model_A'
         ) as ckpt_dir_A:
             set_ckpt_path(ckpt_dir_A)
+            sync_checkpoint_config(get_args())
             save_checkpoint(
                 iteration,
                 gpt_model_ref,
@@ -1990,11 +2932,14 @@ class TestMultiTokenPrediction:
             gpt_model, optimizer, opt_param_scheduler = setup_model_and_optimizer(
                 ModelType.encoder_or_decoder, self.model_provider
             )
-            load_checkpoint(gpt_model, optimizer, opt_param_scheduler, strict=False)
+            sync_checkpoint_config(args)
+            load_checkpoint(
+                gpt_model, optimizer, opt_param_scheduler, strict=False, restore_training_state=True
+            )
             batch["output_ref"] = output_ref
             # Get batch for current CP rank (handles CP tensor splitting)
             batch = get_batch_on_this_cp_rank(
-                batch, is_hybrid_cp=False, cp_group=get_context_parallel_group()
+                batch, dynamic_cp=False, cp_group=get_context_parallel_group()
             )
             tokens, labels, loss_mask, attention_mask, position_ids, output_ref = batch.values()
             output = gpt_model[0].forward(
@@ -2026,6 +2971,57 @@ class TestMultiTokenPrediction:
             # for param in gpt_model[0].parameters():
             for name, param in gpt_model[0].named_parameters():
                 assert param.main_grad is not None
+
+    @pytest.mark.skipif(
+        not HAVE_TE or not is_te_min_version("2.1.0"),
+        reason="grouped_gemm requires TransformerEngine >= 2.1.0",
+    )
+    @pytest.mark.parametrize("full_recompute", [False, True])
+    def test_forward_backward_with_frozen_base(self, full_recompute):
+        """Frozen-backbone training builds gradients and optimizer state only for MTP."""
+        args = self.create_test_args(
+            tp=1,
+            cp=1,
+            sequence_length=self.seq_length,
+            micro_batch_size=self.micro_batch_size,
+            full_recompute=full_recompute,
+            freeze_base_model_for_mtp=True,
+        )
+        set_args(args)
+        torch.manual_seed(_SEED)
+        Utils.initialize_model_parallel(tensor_model_parallel_size=1, context_parallel_size=1)
+        model_parallel_cuda_manual_seed(_SEED)
+
+        gpt_model, optimizer, _ = setup_model_and_optimizer(
+            ModelType.encoder_or_decoder, self.model_provider
+        )
+        batch = self.get_batch(self.seq_length, self.micro_batch_size)
+        output = gpt_model[0].forward(
+            input_ids=batch['tokens'],
+            position_ids=batch['position_ids'],
+            attention_mask=batch['attention_mask'],
+            labels=batch['labels'],
+            loss_mask=batch['loss_mask'],
+        )
+
+        assert torch.isfinite(output).all()
+        tracker = MTPLossLoggingHelper.tracker
+        assert torch.isfinite(tracker['loss_values']).all()
+
+        output.mean().backward()
+        trainable_numel = sum(
+            param.numel() for param in gpt_model[0].parameters() if param.requires_grad
+        )
+        optimizer_numel = sum(param.numel() for param in optimizer.get_parameters())
+        assert optimizer_numel == trainable_numel
+        for name, param in gpt_model[0].named_parameters():
+            if 'mtp.layers.' in name:
+                assert param.requires_grad
+                assert param.main_grad is not None
+                assert torch.isfinite(param.main_grad).all()
+            else:
+                assert not param.requires_grad
+                assert getattr(param, 'main_grad', None) is None
 
     @pytest.mark.skipif(
         not HAVE_TE or not is_te_min_version("2.1.0"),
@@ -2067,7 +3063,7 @@ class TestMultiTokenPrediction:
 
         batch = self.get_batch(self.seq_length, self.micro_batch_size)
         batch = get_batch_on_this_cp_rank(
-            batch, is_hybrid_cp=False, cp_group=get_context_parallel_group()
+            batch, dynamic_cp=False, cp_group=get_context_parallel_group()
         )
         gpt_model, _, _ = setup_model_and_optimizer(
             ModelType.encoder_or_decoder, self.model_provider
@@ -2138,7 +3134,9 @@ class TestMultiTokenPrediction:
         not HAVE_TE or not is_te_min_version("2.1.0"),
         reason="grouped_gemm requires TransformerEngine >= 2.1.0",
     )
-    @pytest.mark.parametrize(("tp", "cp"), [(1, 1), (2, 1), (2, 2)])
+    @pytest.mark.parametrize(
+        ("tp", "cp"), [(1, 1), (2, 1), pytest.param(2, 2, marks=pytest.mark.flaky_in_dev)]
+    )
     def test_packed_sequences(self, tp, cp):
         """Test MTP with packed sequences."""
         # Create args with packed sequences support
@@ -2297,6 +3295,29 @@ class TestMultiTokenPrediction:
         assert torch.equal(rolled, expected)
         Utils.destroy_model_parallel()
 
+    def test_roll_precomputed_embeddings_respects_packed_boundaries(self):
+        embeddings = torch.arange(10, dtype=torch.float32).view(5, 1, 2)
+        cu_seqlens = torch.tensor([0, 3, 5], dtype=torch.int32)
+        packed_seq_params = PackedSeqParams(
+            cu_seqlens_q=cu_seqlens,
+            cu_seqlens_kv=cu_seqlens,
+            max_seqlen_q=3,
+            max_seqlen_kv=3,
+            qkv_format='thd',
+        )
+
+        rolled = roll_tensor_precomputed_embeddings(embeddings, packed_seq_params=packed_seq_params)
+
+        expected = torch.cat(
+            (
+                embeddings[1:3],
+                torch.zeros_like(embeddings[:1]),
+                embeddings[4:5],
+                torch.zeros_like(embeddings[:1]),
+            )
+        )
+        torch.testing.assert_close(rolled, expected)
+
     def test_process_mtp_loss_skips_when_no_labels_and_no_input_ids(self):
         """When labels and input_ids are both None, MTP loss is skipped (early return)."""
         config = TransformerConfig(
@@ -2318,7 +3339,6 @@ class TestMultiTokenPrediction:
             loss_mask=None,
             output_layer=output_layer,
             output_weight=None,
-            runtime_gather_output=None,
             is_training=False,
             compute_language_model_loss=compute_language_model_loss,
             config=config,
@@ -2344,9 +3364,10 @@ class TestMultiTokenPrediction:
         # hidden_states is chunked into (1 + mtp_num_layers) along dim 0.
         hidden_states = torch.ones(2, 1, 5)
         input_ids = torch.tensor([[10, 20, 30, 40, 50]], dtype=torch.long)
-        seen = {'labels': None, 'masked_loss': None}
+        seen = {'labels': None, 'masked_loss': None, 'runtime_gather_output': None}
 
         def output_layer(hidden, weight=None, runtime_gather_output=None):
+            seen['runtime_gather_output'] = runtime_gather_output
             return hidden.clone(), None
 
         def compute_language_model_loss(mtp_labels, mtp_logits):
@@ -2360,7 +3381,6 @@ class TestMultiTokenPrediction:
             loss_mask=None,
             output_layer=output_layer,
             output_weight=None,
-            runtime_gather_output=None,
             is_training=False,
             compute_language_model_loss=compute_language_model_loss,
             config=config,
@@ -2373,6 +3393,204 @@ class TestMultiTokenPrediction:
         # [10,20,30,40,50] -> [20,30,40,50,0] -> [30,40,50,0,0].
         assert seen['labels'] is not None, "loss should be computed in RL mode"
         assert torch.equal(seen['labels'], torch.tensor([[30, 40, 50, 0, 0]], dtype=torch.long))
+        # The vocab-parallel MTP loss needs sharded logits.
+        assert seen['runtime_gather_output'] is False
+
+    @pytest.mark.parametrize("tp", [2, 4])
+    def test_process_mtp_loss_keeps_logits_vocab_sharded(self, tp, monkeypatch):
+        """An output layer that gathers by default (parallel_output=False) must give the same MTP
+        loss, acceptance counts and gradients as a sharded one. Gathered MTP logits would make
+        the vocab-parallel loss see a TP-times larger vocabulary: loss +ln(TP), wrong gradients."""
+        if int(os.environ.get("WORLD_SIZE", "1")) < tp:
+            pytest.skip(f"TP={tp} requires at least {tp} ranks")
+        Utils.initialize_model_parallel(tensor_model_parallel_size=tp)
+        torch.manual_seed(_SEED)
+        model_parallel_cuda_manual_seed(_SEED)
+        tp_group = get_tensor_model_parallel_group()
+        config = TransformerConfig(
+            hidden_size=64,
+            num_layers=2,
+            num_attention_heads=4,
+            mtp_num_layers=1,
+            use_cpu_initialization=True,
+        )
+        seq_len, vocab_size = 16, 256
+        # Identical on every TP rank; the targets land on every rank's vocab shard.
+        hidden_states = torch.randn(
+            (1 + config.mtp_num_layers) * seq_len, self.micro_batch_size, config.hidden_size
+        ).cuda()
+        labels = torch.randint(0, vocab_size, (self.micro_batch_size, seq_len)).cuda()
+
+        def compute_language_model_loss(labels, logits):
+            # LanguageModule.compute_language_model_loss: [b, s] labels vs [s, b, v/tp] logits.
+            loss = vocab_parallel_cross_entropy(
+                logits, labels.transpose(0, 1).contiguous(), tp_group=tp_group
+            )
+            return loss.transpose(0, 1).contiguous()
+
+        monkeypatch.setattr(MTPLossAutoScaler, "main_loss_backward_scale", torch.tensor(1.0))
+        results = {}
+        for gather_output in (False, True):
+            torch.manual_seed(_SEED)  # Same weights for both layers.
+            output_layer = ColumnParallelLinear(
+                config.hidden_size,
+                vocab_size,
+                config=config,
+                init_method=config.init_method,
+                bias=False,
+                gather_output=gather_output,
+                tp_group=tp_group,
+            ).cuda()
+            MTPLossLoggingHelper.clean_metrics_in_tracker()
+            hidden = hidden_states.clone().requires_grad_(True)
+            process_mtp_loss(
+                hidden_states=hidden,
+                labels=labels,
+                loss_mask=None,
+                output_layer=output_layer,
+                output_weight=None,
+                is_training=True,
+                compute_language_model_loss=compute_language_model_loss,
+                config=config,
+                tp_group=tp_group,
+            ).sum().backward()
+            tracker = MTPLossLoggingHelper.tracker
+            metrics = torch.cat(
+                [tracker[key] for key in ("loss_values", "correct_values", "total_values")]
+            )
+            results[gather_output] = (metrics, output_layer.weight.grad, hidden.grad)
+
+        for sharded, gathered in zip(results[False], results[True]):
+            torch.testing.assert_close(gathered, sharded)
+
+    def test_process_mtp_loss_counts_with_argmax_from_loss(self, monkeypatch):
+        """When the loss returns the argmax of the logits, the acceptance counts use it."""
+        captured = {}
+        calls = []
+
+        def capture_metrics(loss, correct, total, *args, **kwargs):
+            captured["correct"], captured["total"] = correct, total
+
+        monkeypatch.setattr(MTPLossLoggingHelper, "save_metrics_to_tracker", capture_metrics)
+        monkeypatch.setattr(MTPLossAutoScaler, "main_loss_backward_scale", torch.tensor(1.0))
+        config = TransformerConfig(
+            mtp_num_layers=1,
+            mtp_loss_scaling_factor=1.0,
+            num_layers=2,
+            hidden_size=3,
+            num_attention_heads=1,
+            use_cpu_initialization=True,
+        )
+        seq_len = 4
+        # The MTP logits are all zero, so their own argmax would be token 0 everywhere.
+        hidden_states = torch.zeros(2 * seq_len, 1, 3)
+        labels = torch.tensor([[0, 1, 2, 0]])
+        # Labels after the MTP roll are [1, 2, 0, 0], the last one masked.
+        preds_from_loss = torch.tensor([[1], [2], [0], [1]])
+
+        def compute_language_model_loss(labels, logits, return_argmax=False):
+            calls.append(return_argmax)
+            loss = torch.ones_like(labels, dtype=logits.dtype)
+            return (loss, preds_from_loss) if return_argmax else loss
+
+        for is_training in (True, False):
+            process_mtp_loss(
+                hidden_states=hidden_states,
+                labels=labels,
+                loss_mask=torch.ones(1, seq_len),
+                output_layer=lambda hidden, **kwargs: (hidden, None),
+                output_weight=None,
+                is_training=is_training,
+                compute_language_model_loss=compute_language_model_loss,
+                config=config,
+                metric_avg_group=object(),
+            )
+
+        assert calls == [True, False]
+        assert captured["correct"].item() == 3
+        assert captured["total"].item() == 3
+
+    @pytest.mark.skipif(not HAVE_TE, reason="needs Transformer Engine")
+    @pytest.mark.parametrize("tp", [1, 2])
+    def test_process_mtp_loss_te_argmax_matches_acceptance_argmax(self, tp, monkeypatch):
+        """Acceptance counts from the argmax of TE's cross entropy equal those from the logits,
+        and the loss and gradients do not change."""
+        from megatron.core.extensions import transformer_engine as te_extensions
+
+        if not getattr(te_extensions, "_TE_FUSED_PARALLEL_CE_RETURN_ARGMAX", False):
+            pytest.skip("TE's parallel_cross_entropy cannot return the argmax")
+        if int(os.environ.get("WORLD_SIZE", "1")) < tp:
+            pytest.skip(f"TP={tp} requires at least {tp} ranks")
+        Utils.initialize_model_parallel(tensor_model_parallel_size=tp)
+        torch.manual_seed(_SEED)
+        model_parallel_cuda_manual_seed(_SEED)
+        tp_group = get_tensor_model_parallel_group()
+        config = TransformerConfig(
+            hidden_size=64,
+            num_layers=2,
+            num_attention_heads=4,
+            mtp_num_layers=2,
+            use_cpu_initialization=True,
+        )
+        # A small vocabulary, so that some predictions are right.
+        seq_len, vocab_size = 64, 16
+        hidden_states = torch.randn(
+            (1 + config.mtp_num_layers) * seq_len, self.micro_batch_size, config.hidden_size
+        ).cuda()
+        labels = torch.randint(0, vocab_size, (self.micro_batch_size, seq_len)).cuda()
+        argmax_requests = []
+
+        def loss_with_argmax(labels, logits, return_argmax=False):
+            out = te_extensions.te_cross_entropy(
+                logits, labels.transpose(0, 1).contiguous(), tp_group, return_argmax=return_argmax
+            )
+            loss, argmax = out if return_argmax else (out, None)
+            loss = loss.transpose(0, 1).contiguous()
+            if not return_argmax:
+                return loss
+            argmax_requests.append(argmax is not None)
+            return loss, argmax
+
+        def loss_without_argmax(labels, logits):
+            return loss_with_argmax(labels, logits)
+
+        monkeypatch.setattr(MTPLossAutoScaler, "main_loss_backward_scale", torch.tensor(1.0))
+        results = []
+        for compute_language_model_loss in (loss_without_argmax, loss_with_argmax):
+            torch.manual_seed(_SEED)  # Same weights for both runs.
+            output_layer = ColumnParallelLinear(
+                config.hidden_size,
+                vocab_size,
+                config=config,
+                init_method=config.init_method,
+                bias=False,
+                gather_output=False,
+                tp_group=tp_group,
+            ).cuda()
+            MTPLossLoggingHelper.clean_metrics_in_tracker()
+            hidden = hidden_states.clone().requires_grad_(True)
+            process_mtp_loss(
+                hidden_states=hidden,
+                labels=labels,
+                loss_mask=None,
+                output_layer=output_layer,
+                output_weight=None,
+                is_training=True,
+                compute_language_model_loss=compute_language_model_loss,
+                config=config,
+                tp_group=tp_group,
+            ).sum().backward()
+            tracker = MTPLossLoggingHelper.tracker
+            metrics = torch.cat(
+                [tracker[key] for key in ("loss_values", "correct_values", "total_values")]
+            )
+            results.append((metrics, output_layer.weight.grad, hidden.grad))
+
+        assert argmax_requests == [True] * config.mtp_num_layers
+        correct_values = results[0][0][config.mtp_num_layers : 2 * config.mtp_num_layers]
+        assert correct_values.sum() > 0
+        for without_argmax, with_argmax in zip(*results):
+            torch.testing.assert_close(with_argmax, without_argmax, rtol=0, atol=0)
 
     @pytest.mark.parametrize("cp", [1, 2])
     def test_roll_tensor_with_packed_sequences(self, cp):
@@ -2477,6 +3695,270 @@ class TestMultiTokenPrediction:
 
         Utils.destroy_model_parallel()
 
+    def test_roll_tensor_with_attention_padded_packed_sequences_without_cp(self):
+        tensor = torch.arange(1, 25)
+        expected = torch.zeros_like(tensor)
+        expected[:2] = torch.tensor([2, 3])
+        expected[8:17] = torch.arange(10, 19)
+        cu_seqlens = torch.tensor([0, 3, 13], dtype=torch.int32)
+        cu_seqlens_padded = torch.tensor([0, 8, 24], dtype=torch.int32)
+        packed_seq_params = PackedSeqParams(
+            cu_seqlens_q=cu_seqlens,
+            cu_seqlens_kv=cu_seqlens,
+            cu_seqlens_q_padded=cu_seqlens_padded,
+            cu_seqlens_kv_padded=cu_seqlens_padded,
+            qkv_format="thd",
+            pad_between_seqs=True,
+        )
+
+        rolled, _ = roll_tensor(tensor, shifts=-1, dims=-1, packed_seq_params=packed_seq_params)
+
+        torch.testing.assert_close(rolled, expected)
+
+    def test_roll_tensor_rolls_trailing_slots_after_final_packed_sequence(self):
+        tensor = torch.arange(10)
+        logical = torch.tensor([0, 3], dtype=torch.int32)
+        physical = torch.tensor([0, 8], dtype=torch.int32)
+        packed_seq_params = PackedSeqParams(
+            cu_seqlens_q=logical,
+            cu_seqlens_kv=logical,
+            cu_seqlens_q_padded=physical,
+            cu_seqlens_kv_padded=physical,
+            qkv_format="thd",
+            pad_between_seqs=True,
+            total_tokens=tensor.numel(),
+        )
+
+        rolled, _ = roll_tensor(tensor, packed_seq_params=packed_seq_params)
+
+        torch.testing.assert_close(rolled, torch.tensor([1, 2, 0, 0, 0, 0, 0, 0, 9, 0]))
+
+    @pytest.mark.parametrize("dims", [-1, 0])
+    def test_roll_tensor_local_packed_gradients_with_trailing_slots(self, dims):
+        tensor = torch.arange(20, dtype=torch.float32).reshape(2, 10).movedim(-1, dims)
+        tensor.requires_grad_()
+        logical = torch.tensor([0, 3], dtype=torch.int32)
+        physical = torch.tensor([0, 8], dtype=torch.int32)
+        packed = PackedSeqParams(
+            cu_seqlens_q=logical,
+            cu_seqlens_kv=logical,
+            cu_seqlens_q_padded=physical,
+            cu_seqlens_kv_padded=physical,
+            qkv_format="thd",
+        )
+        weights = torch.arange(1, 21, dtype=torch.float32).reshape_as(tensor)
+
+        rolled, rolled_sum = roll_tensor(
+            tensor, dims=dims, packed_seq_params=packed, return_sum=False
+        )
+        assert rolled_sum is None
+        (rolled * weights).sum().backward()
+
+        expected_grad = torch.zeros_like(tensor)
+        expected_grad.select(dims, 1).copy_(weights.select(dims, 0))
+        expected_grad.select(dims, 2).copy_(weights.select(dims, 1))
+        expected_grad.select(dims, 9).copy_(weights.select(dims, 8))
+        torch.testing.assert_close(tensor.grad, expected_grad)
+
+    def test_roll_tensor_with_no_packed_documents_rolls_trailing_slots(self):
+        tensor = torch.arange(4)
+        boundaries = torch.tensor([0], dtype=torch.int32)
+        packed = PackedSeqParams(
+            cu_seqlens_q=boundaries,
+            cu_seqlens_kv=boundaries,
+            cu_seqlens_q_padded=boundaries,
+            cu_seqlens_kv_padded=boundaries,
+            qkv_format="thd",
+        )
+
+        rolled, rolled_sum = roll_tensor(tensor, packed_seq_params=packed)
+
+        torch.testing.assert_close(rolled, torch.tensor([1, 2, 3, 0]))
+        torch.testing.assert_close(rolled_sum, rolled.sum())
+
+    def test_roll_tensor_accepts_cpu_boundaries_with_cuda_tokens(self):
+        if not torch.cuda.is_available():
+            pytest.skip("CUDA is required")
+        tensor = torch.arange(10, device="cuda")
+        logical = torch.tensor([0, 3], dtype=torch.int32)
+        physical = torch.tensor([0, 8], dtype=torch.int32)
+        packed = PackedSeqParams(
+            cu_seqlens_q=logical,
+            cu_seqlens_kv=logical,
+            cu_seqlens_q_padded=physical,
+            cu_seqlens_kv_padded=physical,
+            qkv_format="thd",
+        )
+
+        rolled, _ = roll_tensor(tensor, packed_seq_params=packed)
+
+        torch.testing.assert_close(
+            rolled, torch.tensor([1, 2, 0, 0, 0, 0, 0, 0, 9, 0], device="cuda")
+        )
+
+    @pytest.mark.parametrize("device", ["cpu", "cuda"])
+    def test_roll_tensor_rejects_misaligned_cp_document(self, device):
+        if device == "cuda" and not torch.cuda.is_available():
+            pytest.skip("CUDA is required")
+
+        class CPGroup:
+            def size(self):
+                return 2
+
+        tensor = torch.tensor([7], device=device)
+        boundaries = torch.tensor([0, 2], dtype=torch.int32, device=device)
+        packed = PackedSeqParams(
+            cu_seqlens_q=boundaries, cu_seqlens_kv=boundaries, qkv_format="thd"
+        )
+
+        with pytest.raises(ValueError, match="divisible by twice the CP size"):
+            roll_tensor(tensor, cp_group=CPGroup(), packed_seq_params=packed)
+        torch.testing.assert_close(tensor + 1, tensor.new_tensor([8]))
+
+    def test_roll_tensor_packed_cp_gradients(self):
+        cp = 4
+        if int(os.environ.get("WORLD_SIZE", "1")) < cp:
+            pytest.skip(f"CP={cp} requires at least {cp} ranks")
+        Utils.initialize_model_parallel(tensor_model_parallel_size=1, context_parallel_size=cp)
+        cp_group = get_context_parallel_group()
+        cp_rank = get_pg_rank(cp_group)
+        tensor = torch.tensor([1.0, 2.0, 3.0, 4.0], device="cuda", requires_grad=True)
+        weights = torch.tensor([1.0, 2.0, 3.0, 4.0], device="cuda")
+        boundaries = torch.tensor([0, 16], dtype=torch.int32, device="cuda")
+        packed = PackedSeqParams(
+            cu_seqlens_q=boundaries, cu_seqlens_kv=boundaries, qkv_format="thd"
+        )
+
+        rolled, rolled_sum = roll_tensor(
+            tensor, cp_group=cp_group, packed_seq_params=packed, return_sum=False
+        )
+        assert rolled_sum is None
+        expected = torch.tensor(
+            [2.0, 3.0 if cp_rank == cp - 1 else 1.0, 4.0, 0.0 if cp_rank == 0 else 3.0],
+            device="cuda",
+        )
+        torch.testing.assert_close(rolled, expected)
+        unpacked_rolled, _ = roll_tensor(tensor.detach(), cp_group=cp_group, return_sum=False)
+        torch.testing.assert_close(unpacked_rolled, expected)
+        (rolled * weights).sum().backward()
+
+        # The first token of each chunk is sent to a neighbor; its gradient comes back from there.
+        expected_grad = torch.tensor(
+            [0.0 if cp_rank == 0 else 2.0, 1.0, 2.0 if cp_rank == cp - 1 else 4.0, 3.0],
+            device="cuda",
+        )
+        torch.testing.assert_close(tensor.grad, expected_grad)
+        Utils.destroy_model_parallel()
+
+    def test_roll_tensor_zigzag_cp_gradients(self):
+        cp = 4
+        if int(os.environ.get("WORLD_SIZE", "1")) < cp:
+            pytest.skip(f"CP={cp} requires at least {cp} ranks")
+        Utils.initialize_model_parallel(tensor_model_parallel_size=1, context_parallel_size=cp)
+        cp_group = get_context_parallel_group()
+        cp_rank = get_pg_rank(cp_group)
+        tensor = torch.tensor([1.0, 2.0, 3.0, 4.0], device="cuda", requires_grad=True)
+        weights = torch.tensor([1.0, 2.0, 3.0, 4.0], device="cuda")
+
+        rolled, _ = roll_tensor(tensor, cp_group=cp_group, return_sum=False)
+        (rolled * weights).sum().backward()
+
+        # Same layout as the packed single-document case: chunk starts go to the neighbors.
+        expected_grad = torch.tensor(
+            [0.0 if cp_rank == 0 else 2.0, 1.0, 2.0 if cp_rank == cp - 1 else 4.0, 3.0],
+            device="cuda",
+        )
+        torch.testing.assert_close(tensor.grad, expected_grad)
+        Utils.destroy_model_parallel()
+
+    def test_roll_tensor_with_attention_padded_packed_sequences(self):
+        cp = 4
+        if int(os.environ.get("WORLD_SIZE", "1")) < cp:
+            pytest.skip(f"CP={cp} requires at least {cp} ranks")
+        Utils.initialize_model_parallel(tensor_model_parallel_size=1, context_parallel_size=cp)
+        cp_group = get_context_parallel_group()
+        cp_rank = get_pg_rank(cp_group)
+
+        local_tensors = (
+            [1, 0, 5, 6, 0, 0],
+            [2, 0, 7, 8, 0, 0],
+            [3, 0, 9, 10, 0, 0],
+            [0, 0, 11, 12, 13, 14],
+        )
+        expected_tensors = (
+            [2, 0, 6, 7, 0, 0],
+            [3, 0, 8, 9, 0, 0],
+            [0, 0, 10, 11, 0, 0],
+            [0, 0, 12, 13, 14, 0],
+        )
+        tensor = torch.tensor(local_tensors[cp_rank], device="cuda")
+        expected = torch.tensor(expected_tensors[cp_rank], device="cuda")
+        cu_seqlens = torch.tensor([0, 3, 13], dtype=torch.int32, device="cuda")
+        cu_seqlens_padded = torch.tensor([0, 8, 24], dtype=torch.int32, device="cuda")
+        packed_seq_params = PackedSeqParams(
+            cu_seqlens_q=cu_seqlens,
+            cu_seqlens_kv=cu_seqlens,
+            cu_seqlens_q_padded=cu_seqlens_padded,
+            cu_seqlens_kv_padded=cu_seqlens_padded,
+            qkv_format="thd",
+            pad_between_seqs=True,
+        )
+
+        rolled, _ = roll_tensor(
+            tensor, shifts=-1, dims=-1, cp_group=cp_group, packed_seq_params=packed_seq_params
+        )
+
+        torch.testing.assert_close(rolled, expected)
+
+        # pretrain_gpt supplies the physical boundaries as both arrays and
+        # leaves pad_between_seqs unset.
+        physical_only = PackedSeqParams(
+            cu_seqlens_q=cu_seqlens_padded,
+            cu_seqlens_kv=cu_seqlens_padded,
+            cu_seqlens_q_padded=cu_seqlens_padded,
+            cu_seqlens_kv_padded=cu_seqlens_padded,
+            qkv_format="thd",
+        )
+        rolled_physical_only, _ = roll_tensor(
+            tensor, cp_group=cp_group, packed_seq_params=physical_only
+        )
+        torch.testing.assert_close(rolled_physical_only, expected)
+
+        unpadded = PackedSeqParams(
+            cu_seqlens_q=cu_seqlens_padded, cu_seqlens_kv=cu_seqlens_padded, qkv_format="thd"
+        )
+        rolled_unpadded, _ = roll_tensor(tensor, cp_group=cp_group, packed_seq_params=unpadded)
+        torch.testing.assert_close(rolled_unpadded, expected)
+
+        # Fixed-size RL metadata may contain empty documents anywhere, while
+        # trailing local slots beyond the final boundary form another segment.
+        tensor_with_tail = torch.cat((tensor, torch.tensor([99, 100], device="cuda")))
+        physical_with_empty = torch.tensor([0, 0, 8, 8, 24, 24], dtype=torch.int32, device="cuda")
+        logical_with_empty = torch.tensor([0, 0, 3, 3, 13, 13], dtype=torch.int32, device="cuda")
+        packed_with_empty = PackedSeqParams(
+            cu_seqlens_q=logical_with_empty,
+            cu_seqlens_kv=logical_with_empty,
+            cu_seqlens_q_padded=physical_with_empty,
+            cu_seqlens_kv_padded=physical_with_empty,
+            qkv_format="thd",
+            pad_between_seqs=True,
+            total_tokens=tensor_with_tail.numel() * cp,
+        )
+        rolled_with_tail, _ = roll_tensor(
+            tensor_with_tail, cp_group=cp_group, packed_seq_params=packed_with_empty
+        )
+        expected_with_tail = torch.cat((expected, torch.tensor([100, 0], device="cuda")))
+        torch.testing.assert_close(rolled_with_tail, expected_with_tail)
+
+        unpadded_with_tail = PackedSeqParams(
+            cu_seqlens_q=physical_with_empty, cu_seqlens_kv=physical_with_empty, qkv_format="thd"
+        )
+        rolled_unpadded_with_tail, _ = roll_tensor(
+            tensor_with_tail, cp_group=cp_group, packed_seq_params=unpadded_with_tail
+        )
+        torch.testing.assert_close(rolled_unpadded_with_tail, expected_with_tail)
+        Utils.destroy_model_parallel()
+
 
 class TestMTPLossLoggingHelper:
     def setup_method(self, method):
@@ -2512,18 +3994,6 @@ class TestMTPLossLoggingHelper:
         assert tracker["total_values"][layer_number] == total
         assert tracker["reduce_group"] is None
         assert tracker["avg_group"] is None
-
-    def test_mtp_logits_are_vocab_sharded(self):
-        """Test detection for vocab-sharded versus gathered MTP logits."""
-
-        class DummyOutputLayer:
-            def __init__(self, gather_output):
-                self.gather_output = gather_output
-
-        assert _mtp_logits_are_vocab_sharded(DummyOutputLayer(gather_output=True), None) is False
-        assert _mtp_logits_are_vocab_sharded(DummyOutputLayer(gather_output=False), None) is True
-        assert _mtp_logits_are_vocab_sharded(DummyOutputLayer(gather_output=True), True) is False
-        assert _mtp_logits_are_vocab_sharded(DummyOutputLayer(gather_output=True), False) is True
 
     def test_track_mtp_metrics(self):
         """Test tracking MTP metrics including acceptance rate."""
@@ -2670,6 +4140,475 @@ class TestMultiTokenPredictionHybrid:
         destroy_num_microbatches_calculator()
         MTPLossLoggingHelper.tracker = {}
 
+    def test_mtp_gradient_to_external_projection_with_sequence_parallelism(self, monkeypatch):
+        """The MTP loss reaches the external embedding projection on both TP ranks."""
+        if Utils.world_size % 2:
+            pytest.skip("requires a world size divisible by TP2")
+        Utils.initialize_model_parallel(tensor_model_parallel_size=2)
+        tp_group = get_tensor_model_parallel_group()
+        monkeypatch.setattr(
+            MTPLossAutoScaler, "main_loss_backward_scale", torch.ones((), device="cuda")
+        )
+
+        hidden_size = 32
+        torch.manual_seed(_SEED)
+        projection = torch.nn.Linear(hidden_size, hidden_size, bias=False).cuda()
+        features = torch.randn(16, 1, hidden_size).cuda()
+        positions = torch.arange(16, device="cuda").unsqueeze(0)
+        tokens = torch.randint(32, (1, 16)).cuda()
+        labels = tokens.roll(-1, dims=1)
+
+        def projection_gradient(sequence_parallel):
+            torch.manual_seed(_SEED)
+            model_parallel_cuda_manual_seed(_SEED)
+            config = TransformerConfig(
+                num_layers=1,
+                hidden_size=hidden_size,
+                num_attention_heads=4,
+                ffn_hidden_size=64,
+                tensor_model_parallel_size=2,
+                sequence_parallel=sequence_parallel,
+                freeze_base_model_for_mtp=True,
+                mtp_num_layers=1,
+                mtp_detach_heads=False,
+                hidden_dropout=0.0,
+                attention_dropout=0.0,
+                gradient_accumulation_fusion=False,
+                use_cpu_initialization=True,
+            )
+            model = HybridModel(
+                config=config,
+                hybrid_stack_spec=hybrid_stack_spec,
+                vocab_size=32,
+                max_sequence_length=16,
+                hybrid_layer_pattern="-/-",
+                position_embedding_type="none",
+            ).cuda()
+            projection.zero_grad(set_to_none=True)
+            embeddings = projection(features)
+            if sequence_parallel:
+                embeddings = scatter_to_sequence_parallel_region(embeddings, group=tp_group)
+            loss = model(
+                input_ids=tokens,
+                position_ids=positions,
+                attention_mask=None,
+                decoder_input=embeddings,
+                labels=labels,
+            )
+            loss.mean().backward()
+            return projection.weight.grad
+
+        expected = projection_gradient(False)
+        assert expected is not None and expected.norm() > 0
+        actual = projection_gradient(True)
+        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-6)
+
+    @pytest.mark.parametrize("tp,cp", [(1, 1), (2, 1), (1, 2), (2, 2)])
+    @pytest.mark.parametrize("with_mask", [False, True])
+    @pytest.mark.parametrize("precomputed", [False, True])
+    def test_hybrid_mtp_moe_receives_padding_mask(self, tp, cp, with_mask, precomputed):
+        """Real hybrid MoE routers receive the shifted mask at both MTP depths."""
+        if Utils.world_size < tp * cp:
+            pytest.skip(f"TP={tp}, CP={cp} requires at least {tp * cp} ranks")
+        Utils.initialize_model_parallel(tensor_model_parallel_size=tp, context_parallel_size=cp)
+        model_parallel_cuda_manual_seed(_SEED)
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=128,
+            num_attention_heads=4,
+            ffn_hidden_size=256,
+            tensor_model_parallel_size=tp,
+            sequence_parallel=tp > 1,
+            context_parallel_size=cp,
+            linear_cp_layout="zigzag",
+            attention_cp_layout="zigzag",
+            num_moe_experts=4,
+            moe_router_topk=2,
+            moe_aux_loss_coeff=0.01,
+            moe_grouped_gemm=True,
+            moe_token_dispatcher_type="alltoall",
+            add_bias_linear=False,
+            use_cpu_initialization=True,
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
+        )
+        model = HybridModel(
+            config=config,
+            hybrid_stack_spec=hybrid_stack_spec,
+            vocab_size=32,
+            max_sequence_length=16,
+            hybrid_layer_pattern="-/E/E",
+            position_embedding_type="none",
+        ).cuda()
+        # Inspect MTP activations directly while keeping the real embedding,
+        # backbone, MTP layers, expert routers, and backward path.
+        model.post_process = False
+        cp_rank = get_context_parallel_group().rank()
+        tp_rank = get_tensor_model_parallel_group().rank()
+        indices = torch.arange(16, device="cuda").reshape(2 * cp, -1)
+        indices = indices[[cp_rank, 2 * cp - cp_rank - 1]].flatten()
+        valid_lengths = torch.tensor([10, 16, 0], device="cuda").unsqueeze(1)
+        input_ids = indices.unsqueeze(0).expand(3, -1).contiguous()
+        padding_mask = input_ids >= valid_lengths if with_mask else None
+        seen_masks = []
+
+        def capture_router_mask(_module, args, kwargs):
+            mask = args[1] if len(args) > 1 else kwargs.get("padding_mask")
+            seen_masks.append(mask.clone() if mask is not None else None)
+
+        handles = [
+            module.register_forward_pre_hook(capture_router_mask, with_kwargs=True)
+            for module in model.mtp.modules()
+            if isinstance(module, TopKRouter)
+        ]
+        assert len(handles) == 2
+        try:
+            output = model(
+                input_ids=input_ids,
+                position_ids=input_ids,
+                attention_mask=None,
+                padding_mask=padding_mask,
+                decoder_input=model.embedding(input_ids, input_ids) if precomputed else None,
+            )
+            assert len(seen_masks) == 2
+            for depth, actual in enumerate(seen_masks, start=1):
+                if not with_mask:
+                    assert actual is None
+                    continue
+                expected = input_ids >= (valid_lengths - depth).clamp_min(0)
+                expected = expected.chunk(tp, dim=1)[tp_rank].transpose(0, 1)
+                torch.testing.assert_close(actual, expected)
+            assert torch.isfinite(output).all()
+            output.float().square().mean().backward()
+            router_grads = [
+                module.weight.grad
+                for module in model.mtp.modules()
+                if isinstance(module, TopKRouter)
+            ]
+            assert all(grad is not None and torch.isfinite(grad).all() for grad in router_grads)
+        finally:
+            for handle in handles:
+                handle.remove()
+
+    @pytest.mark.parametrize("tp", [1, 2])
+    @pytest.mark.parametrize("packed", [False, True])
+    @pytest.mark.parametrize("with_mask", [False, True])
+    def test_prepare_cp_layout_converts_padding_mask(self, tp, packed, with_mask):
+        """Real CP redistribution preserves masks, including newly inserted THD padding."""
+        cp = 2
+        if Utils.world_size < tp * cp:
+            pytest.skip(f"TP={tp}, CP={cp} requires at least {tp * cp} ranks")
+        Utils.initialize_model_parallel(tensor_model_parallel_size=tp, context_parallel_size=cp)
+        cp_group = get_context_parallel_group()
+        tp_group = get_tensor_model_parallel_group()
+        tp_cp_group = get_tensor_and_context_parallel_group()
+        tokens = torch.arange(1, 9, device="cuda").unsqueeze(0)
+        batch = {
+            "tokens": tokens,
+            "position_ids": tokens - 1,
+            "labels": tokens + 1,
+            "loss_mask": torch.ones_like(tokens, dtype=torch.float32),
+            "attention_mask": None,
+        }
+        if packed:
+            batch["cu_seqlens"] = torch.tensor([[0, 3, 8]], dtype=torch.int32, device="cuda")
+            batch["max_seqlen"] = torch.tensor([5], dtype=torch.int32, device="cuda")
+        cp_batch = get_batches_on_this_cp_rank(
+            batch,
+            boundary_layout="contiguous",
+            dynamic_cp=False,
+            cp_group=cp_group,
+            additional_layouts=("zigzag",),
+            sequence_parallel=tp > 1,
+            tp_group=tp_group,
+            tp_cp_group=tp_cp_group,
+            tokens_per_sample=8,
+        )
+        source = cp_batch.get_batch("contiguous")
+        local_tokens = source["tokens"].chunk(tp, dim=1)[tp_group.rank()]
+        # Multiples of three mark existing padding. New THD padding receives
+        # token ID zero in the independently prepared target batch.
+        padding_mask = local_tokens.remainder(3) == 0 if with_mask else None
+        original_mask = padding_mask.clone() if with_mask else None
+        block = types.SimpleNamespace(
+            config=types.SimpleNamespace(attention_cp_layout="zigzag"),
+            cp_group=cp_group,
+            tp_group=tp_group,
+            tp_cp_group=tp_cp_group,
+            sequence_parallel=tp > 1,
+        )
+        prepared = MultiTokenPredictionBlock.prepare_cp_layout(
+            block,
+            input_ids=source["tokens"],
+            position_ids=source["position_ids"],
+            hidden_states=local_tokens.transpose(0, 1).unsqueeze(-1).float(),
+            decoder_input=None,
+            mhc_multistream=None,
+            labels=source["labels"],
+            loss_mask=source["loss_mask"],
+            mtp_input_mask=None,
+            packed_seq_params=cp_batch.get_packed_seq_params("contiguous"),
+            cp_batch=cp_batch,
+            padding_mask=padding_mask,
+        )
+        target_tokens = cp_batch.get_batch("zigzag")["tokens"].chunk(tp, dim=1)[tp_group.rank()]
+        torch.testing.assert_close(
+            prepared.hidden_states.squeeze(-1).transpose(0, 1), target_tokens.float()
+        )
+        if with_mask:
+            torch.testing.assert_close(prepared.padding_mask, target_tokens.remainder(3) == 0)
+            torch.testing.assert_close(padding_mask, original_mask)
+        else:
+            assert prepared.padding_mask is None
+
+    def test_hybrid_mtp_delegates_full_recompute_to_nested_stack(self):
+        """Hybrid MTP must not add an outer checkpoint around its HybridStack."""
+        layer = MultiTokenPredictionLayer.__new__(MultiTokenPredictionLayer)
+        torch.nn.Module.__init__(layer)
+        layer.config = types.SimpleNamespace(recompute_granularity='full')
+        layer.is_hybrid_mtp = True
+        layer.training = True
+
+        input_ids = torch.arange(4).reshape(1, 4)
+        position_ids = torch.arange(4).reshape(1, 4)
+        padding_mask = torch.zeros_like(input_ids, dtype=torch.bool)
+        mtp_input_mask = torch.ones_like(input_ids, dtype=torch.bool)
+        decoder_input = torch.randn(4, 1, 8)
+        hidden_states = torch.randn(4, 1, 8)
+        calls = {"inner": 0, "outer": 0}
+
+        def get_embeddings(_self, **_kwargs):
+            return (
+                input_ids,
+                position_ids,
+                padding_mask,
+                mtp_input_mask,
+                decoder_input,
+                hidden_states,
+            )
+
+        def inner_forward(_self, **kwargs):
+            calls["inner"] += 1
+            assert kwargs["hidden_states"] is hidden_states
+            return hidden_states + 1
+
+        def outer_forward(_self, **_kwargs):
+            calls["outer"] += 1
+            raise AssertionError("Hybrid MTP must not use the outer checkpoint")
+
+        layer._get_embeddings = types.MethodType(get_embeddings, layer)
+        layer._proj_and_transformer_layer = types.MethodType(inner_forward, layer)
+        layer._checkpointed_forward = types.MethodType(outer_forward, layer)
+
+        output, *_ = layer(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            hidden_states=hidden_states,
+            attention_mask=None,
+            padding_mask=padding_mask,
+            embedding=object(),
+        )
+
+        assert calls == {"inner": 1, "outer": 0}
+        torch.testing.assert_close(output, hidden_states + 1)
+
+    @pytest.mark.skipif(not HAVE_TE, reason="transformer_engine not available")
+    def test_full_recompute_with_multi_layer_chunks_mamba(self):
+        """Hybrid MTP chunks are recomputed once without an outer MTP checkpoint."""
+        args = self.create_test_args(
+            tp=1,
+            cp=1,
+            sequence_length=self.seq_length,
+            micro_batch_size=self.micro_batch_size,
+            full_recompute=True,
+        )
+        # The main pattern has four symbols and each MTP pattern has two. A chunk
+        # size larger than both should checkpoint each nested HybridStack once.
+        args.recompute_num_layers = 8
+        set_args(args)
+
+        torch.manual_seed(_SEED)
+        Utils.initialize_model_parallel(tensor_model_parallel_size=1, context_parallel_size=1)
+        batch = self.get_batch(self.seq_length, self.micro_batch_size)
+
+        model_parallel_cuda_manual_seed(_SEED)
+        cfg_container = Utils.pretrain_config_from_global_args(args, "hybrid")
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        model, _, _ = setup_model_and_optimizer(
+            ModelType.encoder_or_decoder,
+            self.model_provider,
+            cfg_container=cfg_container,
+            pg_collection=pg_collection,
+        )
+
+        mtp_layers = [
+            module
+            for module in unwrap_model(model[0]).modules()
+            if isinstance(module, MultiTokenPredictionLayer)
+        ]
+        assert len(mtp_layers) == args.mtp_num_layers
+
+        inner_layer_forward_counts = {}
+
+        def count_inner_layer_forward(module, _inputs, _output):
+            inner_layer_forward_counts[module] += 1
+
+        hook_handles = []
+        for mtp_layer in mtp_layers:
+            for inner_layer in mtp_layer.mtp_model_layer.layers:
+                inner_layer_forward_counts[inner_layer] = 0
+                hook_handles.append(inner_layer.register_forward_hook(count_inner_layer_forward))
+
+        try:
+            output = model[0].forward(
+                input_ids=batch['tokens'],
+                position_ids=batch['position_ids'],
+                attention_mask=batch['attention_mask'],
+                labels=batch['labels'],
+                loss_mask=batch['loss_mask'],
+            )
+            output.mean().backward()
+        finally:
+            for handle in hook_handles:
+                handle.remove()
+
+        # Each nested layer runs once in the original forward and once when its HybridStack
+        # chunk is recomputed in backward. An outer MTP checkpoint would add a third execution.
+        assert inner_layer_forward_counts
+        assert all(count == 2 for count in inner_layer_forward_counts.values())
+
+        for name, param in model[0].named_parameters():
+            assert param.main_grad is not None, f"Gradient missing for {name}"
+
+    def _build_shortcut_mtp_model(self, *, disable_mtp=None, repeated=True, wide=False):
+        Utils.initialize_model_parallel(tensor_model_parallel_size=1, context_parallel_size=1)
+        model_parallel_cuda_manual_seed(_SEED)
+        overrides = {} if disable_mtp is None else {"moe_shortcut_disable_mtp": disable_mtp}
+        config = TransformerConfig(
+            num_layers=2,
+            mtp_num_layers=2,
+            mtp_use_repeated_layer=repeated,
+            hidden_size=64,
+            num_attention_heads=4,
+            ffn_hidden_size=128,
+            moe_ffn_hidden_size=128,
+            num_moe_experts=2,
+            moe_router_topk=1,
+            moe_router_pre_softmax=True,
+            moe_grouped_gemm=True,
+            moe_token_dispatcher_type="allgather",
+            moe_shortcut_connection=True,
+            moe_shortcut_parallel=True,
+            moe_shortcut_post_norm=True,
+            wide_residual=WideResidualConfig(num_streams=3) if wide else None,
+            attention_dropout=0.0,
+            hidden_dropout=0.0,
+            add_bias_linear=False,
+            normalization="RMSNorm",
+            use_cpu_initialization=True,
+            **overrides,
+        )
+        return HybridModel(
+            config=config,
+            hybrid_stack_spec=wide_residual_hybrid_stack_spec if wide else hybrid_stack_spec,
+            vocab_size=128,
+            max_sequence_length=4,
+            hybrid_layer_pattern="*E/*E/*E",
+            position_embedding_type="none",
+        ).cuda()
+
+    @pytest.mark.skipif(not HAVE_TE, reason="Transformer Engine is required")
+    @pytest.mark.parametrize("repeated", [False, True], ids=["separate", "repeated"])
+    @pytest.mark.parametrize("wide", [False, True], ids=["ordinary", "wide-decoder"])
+    def test_disable_mtp_shortcuts_runs_sequential_moe(self, repeated, wide):
+        """Both MTP depths route normalized attention outputs and backpropagate through the norm."""
+        model = self._build_shortcut_mtp_model(disable_mtp=True, repeated=repeated, wide=wide)
+        decoder_block = model.decoder.layers[0]
+        assert isinstance(decoder_block, ShortcutMoEBlock)
+        assert decoder_block.overlap_mode
+        assert model.decoder.config is model.config
+        assert model.decoder.uses_wide_residual_stream == wide
+        assert len(model.mtp.layers) == (1 if repeated else 2)
+
+        shortcut_flags = (
+            "moe_shortcut_connection",
+            "moe_shortcut_parallel",
+            "moe_shortcut_post_norm",
+        )
+        recordings = []
+        handles = []
+        for mtp_layer in model.mtp.layers:
+            stack = mtp_layer.mtp_model_layer
+            assert stack.config is not model.config
+            for flag in shortcut_flags:
+                assert getattr(model.config, flag)
+                assert not getattr(stack.config, flag)
+                assert not any(getattr(layer.config, flag) for layer in stack.layers)
+            assert not stack.uses_wide_residual_stream
+            assert stack.residual_stream_readout is None
+            assert len(stack.layers) == 2
+            attention, moe = stack.layers
+            assert attention._get_residual_connection_for_self_attention(operation="read") is None
+            assert moe._get_residual_connection_for_mlp(operation="read") is None
+            assert list(moe.pre_mlp_layernorm.parameters()), "MTP must retain its MoE norm"
+            calls = {"attention": [], "norm": []}
+            recordings.append((moe, calls))
+
+            def record_attention(_module, _inputs, output, calls=calls):
+                calls["attention"].append(output[0].detach().clone())
+
+            def record_norm(_module, inputs, calls=calls):
+                calls["norm"].append(inputs[0].detach().clone())
+
+            handles.append(attention.register_forward_hook(record_attention))
+            handles.append(moe.pre_mlp_layernorm.register_forward_pre_hook(record_norm))
+
+        hidden_states = torch.randn(
+            4, 1, model.config.hidden_size, device="cuda", requires_grad=True
+        )
+        input_ids = torch.arange(4, device="cuda").unsqueeze(0)
+        try:
+            output = model.mtp(
+                input_ids=input_ids,
+                position_ids=input_ids,
+                hidden_states=hidden_states,
+                attention_mask=None,
+                embedding=model.embedding,
+            )
+            assert output.shape == (12, 1, model.config.hidden_size)
+            (output * torch.randn_like(output)).sum().backward()
+        finally:
+            for handle in handles:
+                handle.remove()
+
+        expected_calls = 2 if repeated else 1
+        for moe, calls in recordings:
+            assert len(calls["attention"]) == len(calls["norm"]) == expected_calls
+            for attention_output, norm_input in zip(calls["attention"], calls["norm"]):
+                torch.testing.assert_close(norm_input, attention_output, rtol=0, atol=0)
+            norm_grad = moe.pre_mlp_layernorm.weight.grad
+            assert norm_grad is not None and torch.isfinite(norm_grad).all()
+            assert torch.count_nonzero(norm_grad) > 0
+        assert hidden_states.grad is not None and torch.isfinite(hidden_states.grad).all()
+        assert all(layer.eh_proj.weight.grad is not None for layer in model.mtp.layers)
+
+    @pytest.mark.skipif(not HAVE_TE, reason="Transformer Engine is required")
+    def test_mtp_shortcuts_remain_enabled_by_default(self):
+        """Omitting the new flag preserves repeated shortcut MTP under a wide decoder."""
+        model = self._build_shortcut_mtp_model(wide=True)
+        assert model.config.moe_shortcut_disable_mtp is False
+        assert isinstance(model.decoder.layers[0], ShortcutMoEBlock)
+        assert len(model.mtp.layers) == 1
+        stack = model.mtp.layers[0].mtp_model_layer
+        assert stack.config is model.config
+        assert len(stack.layers) == 1
+        shortcut = stack.layers[0]
+        assert isinstance(shortcut, ShortcutMoEBlock)
+        assert shortcut.is_mtp_layer and shortcut.overlap_mode
+        assert shortcut.shortcut_residual_read is None
+        assert list(shortcut.shortcut_post_norm.parameters())
+        assert not stack.uses_wide_residual_stream
+
     def model_provider(self, pre_process=True, post_process=True, **config_kwargs):
         """Model provider for Mamba hybrid models with MTP.
 
@@ -2679,6 +4618,7 @@ class TestMultiTokenPredictionHybrid:
         """
         model_parallel_cuda_manual_seed(_SEED)
         args = get_args()
+        cfg_container = get_run_config()
         config = core_transformer_config_from_args(args)
 
         # MTP is configured via unified pattern in hybrid_layer_pattern
@@ -2686,7 +4626,7 @@ class TestMultiTokenPredictionHybrid:
         model = HybridModel(
             config=config,
             hybrid_stack_spec=hybrid_stack_spec,
-            vocab_size=args.vocab_size,
+            vocab_size=cfg_container.model.vocab_size,
             max_sequence_length=args.max_position_embeddings,
             pre_process=pre_process,
             post_process=post_process,
@@ -2696,6 +4636,7 @@ class TestMultiTokenPredictionHybrid:
             share_embeddings_and_output_weights=not args.untie_embeddings_and_output_weights,
             position_embedding_type=args.position_embedding_type,
             rotary_percent=args.rotary_percent,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
         return model
 
@@ -2747,7 +4688,13 @@ class TestMultiTokenPredictionHybrid:
         args.swiglu = True
 
         validate_args(args)
-        set_global_variables(args, False)
+        set_args(args)
+        # Temporary args/config duplication during the training-loop refactor:
+        # migrated settings use config; remaining settings still use legacy args.
+        cfg = pretrain_cfg_container_from_args(args)
+        cfg.finalize()
+        set_run_config(cfg)
+        initialize_runtime_services(args, build_tokenizer=False, training=True)
         return args
 
     def get_batch(self, seq_length, micro_batch_size):
@@ -2771,7 +4718,14 @@ class TestMultiTokenPredictionHybrid:
     @staticmethod
     def _make_forward_stub():
         hidden_states = torch.arange(4, dtype=torch.float32).reshape(2, 1, 2)
-        call_counts = {"mtp": 0, "mtp_loss": 0, "main_loss": 0}
+        call_counts = {
+            "mtp": 0,
+            "mtp_loss": 0,
+            "main_loss": 0,
+            "decoder_input": None,
+            "mtp_input_mask": None,
+        }
+        metric_avg_group = object()
 
         def decoder(**kwargs):
             decoder_hidden_states = kwargs["hidden_states"]
@@ -2783,11 +4737,36 @@ class TestMultiTokenPredictionHybrid:
 
         def mtp(**kwargs):
             call_counts["mtp"] += 1
+            call_counts["decoder_input"] = kwargs.get("decoder_input")
+            call_counts["mtp_input_mask"] = kwargs.get("mtp_input_mask")
             decoder_hidden_states = kwargs["hidden_states"]
             return torch.cat((decoder_hidden_states, decoder_hidden_states + 100.0), dim=0)
 
+        class MTPStub:
+            def __init__(self):
+                self.forward_impl = mtp
+
+            def prepare_cp_layout(self, **kwargs):
+                return MultiTokenPredictionInputs(
+                    input_ids=kwargs["input_ids"],
+                    position_ids=kwargs["position_ids"],
+                    hidden_states=kwargs["hidden_states"],
+                    decoder_input=kwargs["decoder_input"],
+                    mhc_multistream=kwargs["mhc_multistream"],
+                    labels=kwargs["labels"],
+                    loss_mask=kwargs["loss_mask"],
+                    padding_mask=kwargs["padding_mask"],
+                    mtp_input_mask=kwargs["mtp_input_mask"],
+                    packed_seq_params=kwargs["packed_seq_params"],
+                )
+
+            def __call__(self, **kwargs):
+                return self.forward_impl(**kwargs)
+
         def output_layer(output, **kwargs):
             return output, None
+
+        output_layer.gather_output = False
 
         def compute_language_model_loss(labels, logits):
             call_counts["main_loss"] += 1
@@ -2796,28 +4775,37 @@ class TestMultiTokenPredictionHybrid:
         model = types.SimpleNamespace(
             config=types.SimpleNamespace(
                 fine_grained_activation_offloading=False,
+                global_cp_layout="contiguous",
+                freeze_base_model_for_mtp=False,
                 moe_paged_stash=False,
+                moe_num_hash_layers=0,
                 multi_latent_attention=False,
                 mtp_num_layers=1,
                 use_mup=False,
                 inference_cuda_graph_scope=None,
+                sequence_parallel=False,
             ),
             pre_process=False,
             post_process=True,
+            hybrid_layer_config_list=None,
+            _has_custom_layers=False,
             position_embedding_type='none',
             decoder=decoder,
             share_embeddings_and_output_weights=False,
             mtp_process=True,
             embedding=None,
-            mtp=mtp,
+            mtp=MTPStub(),
             output_layer=output_layer,
+            lm_head_can_emit_fp32=False,
             training=True,
             compute_language_model_loss=compute_language_model_loss,
-            pg_collection=types.SimpleNamespace(cp=None),
+            pg_collection=types.SimpleNamespace(
+                cp=None, tp=None, tp_cp=None, dp_cp=metric_avg_group
+            ),
             tp_group=None,
             _scale_logits=lambda logits: logits,
         )
-        return model, hidden_states, call_counts
+        return model, hidden_states, call_counts, metric_avg_group
 
     @pytest.mark.parametrize(
         (
@@ -2844,19 +4832,22 @@ class TestMultiTokenPredictionHybrid:
         expected_main_loss_calls,
     ):
         """Test that MTP execution and the main output contract are independent."""
-        model, hidden_states, call_counts = self._make_forward_stub()
+        model, hidden_states, call_counts, metric_avg_group = self._make_forward_stub()
         labels = torch.tensor([[3, 4]]) if provide_labels else None
         input_ids = torch.zeros(1, 2, dtype=torch.long)
         loss_mask = torch.ones(1, 2)
+        mtp_input_mask = torch.ones(1, 2, dtype=torch.bool)
 
         def process_mtp_loss_spy(**kwargs):
             call_counts["mtp_loss"] += 1
             assert kwargs["labels"] is labels
             assert kwargs["input_ids"] is input_ids
             assert kwargs["loss_mask"] is loss_mask
-            return torch.chunk(kwargs["hidden_states"], 1 + kwargs["config"].mtp_num_layers, dim=0)[
-                0
-            ]
+            assert kwargs["mtp_input_mask"] is mtp_input_mask
+            assert kwargs["metric_avg_group"] is metric_avg_group
+            assert kwargs["main_hidden_states"] is hidden_states
+            assert kwargs["tp_group"] is model.tp_group
+            return kwargs["main_hidden_states"]
 
         monkeypatch.setattr(
             "megatron.core.models.hybrid.hybrid_model.process_mtp_loss", process_mtp_loss_spy
@@ -2870,9 +4861,14 @@ class TestMultiTokenPredictionHybrid:
             decoder_input=hidden_states,
             labels=labels,
             loss_mask=loss_mask,
+            mtp_input_mask=mtp_input_mask,
             compute_mtp_loss=compute_mtp_loss,
         )
 
+        expected_block_mask = mtp_input_mask if expected_mtp_calls else None
+        expected_decoder_input = hidden_states if expected_mtp_calls else None
+        assert call_counts.pop("decoder_input") is expected_decoder_input
+        assert call_counts.pop("mtp_input_mask") is expected_block_mask
         assert call_counts == {
             "mtp": expected_mtp_calls,
             "mtp_loss": expected_mtp_loss_calls,
@@ -2883,16 +4879,171 @@ class TestMultiTokenPredictionHybrid:
         else:
             torch.testing.assert_close(output, hidden_states.transpose(0, 1).contiguous())
 
+    @pytest.mark.parametrize("with_mask", [False, True])
+    def test_forward_uses_mtp_cp_layout_inputs(self, monkeypatch, with_mask):
+        model, hidden_states, call_counts, metric_avg_group = self._make_forward_stub()
+        static_cp_group = types.SimpleNamespace(size=lambda: 1)
+        runtime_cp_group = types.SimpleNamespace(size=lambda: 2)
+        contiguous_packed_seq_params = PackedSeqParams(local_cp_size=2, cp_group=runtime_cp_group)
+        zigzag_packed_seq_params = PackedSeqParams(local_cp_size=2, cp_group=runtime_cp_group)
+        zigzag_hidden_states = hidden_states + 10.0
+        padding_mask = torch.tensor([[False, True]]) if with_mask else None
+        zigzag_padding_mask = torch.tensor([[True, False]]) if with_mask else None
+        captured = {}
+
+        expected_packed_seq_params_by_layout = {
+            "contiguous": contiguous_packed_seq_params,
+            "zigzag": zigzag_packed_seq_params,
+        }
+        cp_layout_plan = object()
+        tp_group = types.SimpleNamespace(size=lambda: 2)
+        tp_cp_group = object()
+        runtime_tp_cp_group = object()
+        model.pg_collection = types.SimpleNamespace(
+            cp=static_cp_group, tp=tp_group, tp_cp=tp_cp_group, dp_cp=metric_avg_group
+        )
+        model.mtp.config = types.SimpleNamespace(attention_cp_layout="zigzag")
+        model.mtp.cp_group = static_cp_group
+        model.mtp.tp_group = tp_group
+        model.mtp.tp_cp_group = tp_cp_group
+        model.mtp.sequence_parallel = True
+        model.mtp.prepare_cp_layout = types.MethodType(
+            MultiTokenPredictionBlock.prepare_cp_layout, model.mtp
+        )
+        # The batch fetch attaches the runtime TP x CP group to each layout's packed params.
+        contiguous_packed_seq_params.tp_cp_group = runtime_tp_cp_group
+        zigzag_packed_seq_params.tp_cp_group = runtime_tp_cp_group
+
+        def convert_cp_layout_spy(
+            layer_hidden_states,
+            source_layout,
+            target_layout,
+            passed_cp_group,
+            sequence_parallel,
+            passed_tp_group,
+            passed_tp_cp_group,
+            thd_plan,
+        ):
+            assert source_layout == "contiguous"
+            assert target_layout == "zigzag"
+            assert passed_cp_group is runtime_cp_group
+            assert sequence_parallel
+            assert passed_tp_group is tp_group
+            assert passed_tp_cp_group is runtime_tp_cp_group
+            assert thd_plan is cp_layout_plan
+            if layer_hidden_states.dtype == torch.bool:
+                torch.testing.assert_close(layer_hidden_states, (~padding_mask).transpose(0, 1))
+                return (~zigzag_padding_mask).transpose(0, 1).contiguous()
+            assert layer_hidden_states is hidden_states
+            return zigzag_hidden_states
+
+        monkeypatch.setattr(
+            "megatron.core.transformer.multi_token_prediction.convert_cp_layout",
+            convert_cp_layout_spy,
+        )
+
+        def mtp(**kwargs):
+            call_counts["mtp"] += 1
+            captured["mtp"] = kwargs
+            return torch.cat((kwargs["hidden_states"], kwargs["hidden_states"] + 100.0), dim=0)
+
+        model.mtp.forward_impl = mtp
+        input_ids = torch.tensor([[1, 2]])
+        position_ids = torch.tensor([[0, 1]])
+        labels = torch.tensor([[2, 3]])
+        loss_mask = torch.ones(1, 2)
+        mtp_input_mask = torch.tensor([[True, False]])
+        zigzag_input_ids = torch.tensor([[4, 3]])
+        zigzag_position_ids = torch.tensor([[3, 2]])
+        zigzag_labels = torch.tensor([[5, 4]])
+        zigzag_loss_mask = torch.tensor([[1.0, 0.0]])
+        zigzag_mtp_input_mask = torch.tensor([[False, True]])
+        batches_by_layout = {
+            "contiguous": {
+                "tokens": input_ids,
+                "position_ids": position_ids,
+                "labels": labels,
+                "loss_mask": loss_mask,
+                "mtp_input_mask": mtp_input_mask,
+            },
+            "zigzag": {
+                "tokens": zigzag_input_ids,
+                "position_ids": zigzag_position_ids,
+                "labels": zigzag_labels,
+                "loss_mask": zigzag_loss_mask,
+                "mtp_input_mask": zigzag_mtp_input_mask,
+            },
+        }
+        cp_batch = ContextParallelBatch(
+            boundary_layout="contiguous",
+            batches_by_layout=batches_by_layout,
+            packed_seq_params_by_layout=expected_packed_seq_params_by_layout,
+            thd_plan=cp_layout_plan,
+        )
+        cp_batch.prepare_module_layouts()
+        expected_packed_seq_params_by_layout = cp_batch.packed_seq_params_by_layout
+        contiguous_packed_seq_params = cp_batch.get_packed_seq_params("contiguous")
+        zigzag_packed_seq_params = cp_batch.get_packed_seq_params("zigzag")
+
+        def process_mtp_loss_spy(**kwargs):
+            call_counts["mtp_loss"] += 1
+            captured["mtp_loss"] = kwargs
+            return kwargs["main_hidden_states"]
+
+        monkeypatch.setattr(
+            "megatron.core.models.hybrid.hybrid_model.process_mtp_loss", process_mtp_loss_spy
+        )
+
+        output = HybridModel.forward(
+            model,
+            input_ids=input_ids,
+            position_ids=position_ids,
+            attention_mask=None,
+            decoder_input=hidden_states,
+            labels=labels,
+            loss_mask=loss_mask,
+            mtp_input_mask=mtp_input_mask,
+            packed_seq_params=contiguous_packed_seq_params,
+            cp_batch=cp_batch,
+            padding_mask=padding_mask,
+        )
+
+        assert captured["mtp"]["hidden_states"] is zigzag_hidden_states
+        assert captured["mtp"]["decoder_input"] is zigzag_hidden_states
+        assert captured["mtp"]["input_ids"] is zigzag_input_ids
+        assert captured["mtp"]["position_ids"] is zigzag_position_ids
+        assert captured["mtp"]["mtp_input_mask"] is zigzag_mtp_input_mask
+        assert captured["mtp"]["packed_seq_params"] is zigzag_packed_seq_params
+        assert (
+            captured["mtp"]["packed_seq_params_by_layout"] is expected_packed_seq_params_by_layout
+        )
+        assert captured["mtp"]["cp_layout_plan"] is cp_layout_plan
+        if with_mask:
+            torch.testing.assert_close(captured["mtp"]["padding_mask"], zigzag_padding_mask)
+        else:
+            assert captured["mtp"]["padding_mask"] is None
+        assert captured["mtp_loss"]["labels"] is zigzag_labels
+        assert captured["mtp_loss"]["loss_mask"] is zigzag_loss_mask
+        assert captured["mtp_loss"]["packed_seq_params"] is zigzag_packed_seq_params
+        assert captured["mtp_loss"]["input_ids"] is zigzag_input_ids
+        assert captured["mtp_loss"]["main_hidden_states"] is hidden_states
+        torch.testing.assert_close(output, labels.to(dtype=hidden_states.dtype) + 1000.0)
+
     @pytest.mark.parametrize("compute_mtp_loss", [True, False])
+    @pytest.mark.parametrize("spec_tokens,block_graph", [(1, False), (1, True), (0, False)])
     def test_compute_mtp_loss_does_not_control_speculative_decoding(
-        self, monkeypatch, compute_mtp_loss
+        self, monkeypatch, compute_mtp_loss, spec_tokens, block_graph
     ):
         """Test the auxiliary MTP switch does not disable speculative-decoding state capture."""
-        model, hidden_states, call_counts = self._make_forward_stub()
+        model, hidden_states, call_counts, _ = self._make_forward_stub()
+        buffer = None
+        if block_graph:
+            model.config.inference_cuda_graph_scope = InferenceCudaGraphScope.block
+            buffer = hidden_states.new_full((4, *hidden_states.shape[1:]), -1)
         inference_context = types.SimpleNamespace(
             is_dynamic_batching=lambda: True,
-            num_speculative_tokens=1,
-            mtp_decoder_hidden_states=None,
+            num_speculative_tokens=spec_tokens,
+            mtp_decoder_hidden_states=buffer,
             config=types.SimpleNamespace(materialize_only_last_token_logits=False),
         )
 
@@ -2917,7 +5068,16 @@ class TestMultiTokenPredictionHybrid:
             )
 
         torch.testing.assert_close(output, hidden_states.transpose(0, 1).contiguous())
-        torch.testing.assert_close(inference_context.mtp_decoder_hidden_states, hidden_states)
+        if block_graph:
+            assert inference_context.mtp_decoder_hidden_states is buffer
+            torch.testing.assert_close(buffer[: hidden_states.shape[0]], hidden_states)
+            assert torch.all(buffer[hidden_states.shape[0] :] == -1)
+        elif spec_tokens:
+            assert inference_context.mtp_decoder_hidden_states is hidden_states
+        else:
+            assert inference_context.mtp_decoder_hidden_states is None
+        assert call_counts.pop("decoder_input") is None
+        assert call_counts.pop("mtp_input_mask") is None
         assert call_counts == {"mtp": 0, "mtp_loss": 0, "main_loss": 0}
 
     @pytest.mark.skipif(not HAVE_TE, reason="transformer_engine not available")
@@ -2992,6 +5152,7 @@ class TestMultiTokenPredictionHybrid:
 
         with TempNamedDir(tmp_path_dist_ckpt / 'test_mtp_mamba_model_reconfiguration') as ckpt_dir:
             set_ckpt_path(ckpt_dir)
+            sync_checkpoint_config(get_args())
             save_checkpoint(
                 iteration,
                 mamba_model_ref,
@@ -3019,11 +5180,18 @@ class TestMultiTokenPredictionHybrid:
                 cfg_container=cfg_container,
                 pg_collection=pg_collection,
             )
-            load_checkpoint(mamba_model, optimizer, opt_param_scheduler, strict=False)
+            sync_checkpoint_config(args)
+            load_checkpoint(
+                mamba_model,
+                optimizer,
+                opt_param_scheduler,
+                strict=False,
+                restore_training_state=True,
+            )
 
             batch["output_ref"] = output_ref
             batch = get_batch_on_this_cp_rank(
-                batch, is_hybrid_cp=False, cp_group=get_context_parallel_group()
+                batch, dynamic_cp=False, cp_group=get_context_parallel_group()
             )
             tokens, labels, loss_mask, attention_mask, position_ids, output_ref = batch.values()
             output = mamba_model[0].forward(
@@ -3078,3 +5246,232 @@ class TestMultiTokenPredictionHybrid:
                 pytest.fail(f"Attention mask validation failed for Mamba hybrid model: {e}")
             else:
                 raise
+
+
+class TestContiguousMTPRoll:
+    """MTP activation rolls use the correct sequence axis, CP/SP groups, and boundaries."""
+
+    @pytest.fixture(scope="class", params=[1, 2], ids=lambda cp: f"tp2-cp{cp}")
+    def groups(self, request):
+        cp = request.param
+        if Utils.world_size < 2 * cp or Utils.world_size % (2 * cp):
+            pytest.skip(f"requires a world size divisible by TP2 x CP{cp}")
+        Utils.initialize_model_parallel(tensor_model_parallel_size=2, context_parallel_size=cp)
+        yield get_tensor_model_parallel_group(), get_context_parallel_group()
+        Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize("activation", ["embeddings", "hsm"])
+    def test_activation_roll_forward_backward(self, groups, activation):
+        tp, cp = groups
+        full = torch.arange(1, 257, device="cuda", dtype=torch.float32).view(32, 2, 4)
+        full.requires_grad_()
+        params = PackedSeqParams(
+            cu_seqlens_q=torch.tensor([0, 5, 17], dtype=torch.int32, device="cuda"),
+            cu_seqlens_q_padded=torch.tensor([0, 8, 20], dtype=torch.int32, device="cuda"),
+        )
+        expected = torch.zeros_like(full)
+        # Two documents followed by the trailing segment outside the packed metadata.
+        for start, end in ((0, 5), (8, 20), (20, 32)):
+            expected[start : end - 1] = full[start + 1 : end]
+
+        def shard(tensor):
+            local = tensor.chunk(cp.size())[cp.rank()].chunk(tp.size())[tp.rank()]
+            return local.unsqueeze(2).movedim(0, 1) if activation == "hsm" else local
+
+        local = shard(full.detach()).contiguous().requires_grad_()
+        kwargs = dict(
+            cp_group=cp,
+            sp_group=tp,
+            packed_seq_params=params,
+            cp_layout="zigzag" if cp.size() == 1 else "contiguous",
+        )
+        if activation == "hsm":
+            output = mtp_module._roll_hidden_state_history(local, **kwargs)
+        else:
+            output = roll_tensor_precomputed_embeddings(local, **kwargs)
+        torch.testing.assert_close(output, shard(expected), atol=0, rtol=0)
+        assert output.is_contiguous()
+        dout = torch.arange(1, full.numel() + 1, device=full.device).view_as(full).float()
+        expected.backward(dout)
+        output.backward(shard(dout))
+        torch.testing.assert_close(local.grad, shard(full.grad), atol=0, rtol=0)
+
+
+class TestRollTensorWithCPSubgroup:
+    """Roll-tensor CP paths on a CP group that is a strict subgroup of WORLD.
+
+    Regression coverage for the CP-boundary exchange being issued on the
+    default (WORLD) process group instead of ``cp_group``: with
+    WORLD == CP group the two are indistinguishable, so these tests run
+    TP2 x CP2 to make the CP group a strict subgroup.
+    """
+
+    def setup_method(self, method):
+        Utils.initialize_model_parallel(tensor_model_parallel_size=2, context_parallel_size=2)
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    @staticmethod
+    def _cp_shard(tensor, cp_rank, cp_size, dim=-1):
+        """Shard along ``dim`` in the load-balanced two-chunk CP layout."""
+        chunks = tensor.chunk(2 * cp_size, dim=dim)
+        return torch.cat([chunks[cp_rank], chunks[2 * cp_size - 1 - cp_rank]], dim=dim)
+
+    @pytest.mark.parametrize("dims", [0, 1, -1])
+    def test_roll_tensor_cp_boundary_exchange(self, monkeypatch, dims):
+        cp_group = get_context_parallel_group()
+        cp_size = cp_group.size()
+        cp_rank = torch.distributed.get_rank(group=cp_group)
+
+        # Spy on the batched P2P launch: every boundary-exchange op must be
+        # addressed to the CP communicator, never the default (WORLD) group.
+        seen_groups = []
+        calls = []
+        real_batch_isend_irecv = torch.distributed.batch_isend_irecv
+
+        def spy_batch_isend_irecv(ops):
+            seen_groups.extend(op.group for op in ops)
+            calls.append(len(ops))
+            return real_batch_isend_irecv(ops)
+
+        monkeypatch.setattr(torch.distributed, "batch_isend_irecv", spy_batch_isend_irecv)
+
+        full = torch.arange(16 * 2 * 3, dtype=torch.float32, device="cuda").reshape(16, 2, 3)
+        full = full.movedim(0, dims)
+        # Oracle: the documented single-rank semantics on the full sequence.
+        expected_full, _ = roll_tensor(full.clone(), shifts=-1, dims=dims)
+        expected_local = self._cp_shard(expected_full, cp_rank, cp_size, dim=dims)
+
+        local = self._cp_shard(full, cp_rank, cp_size, dim=dims).contiguous()
+        rolled, rolled_sum = roll_tensor(local, shifts=-1, dims=dims, cp_group=cp_group)
+
+        assert torch.equal(rolled, expected_local)
+        assert rolled_sum == expected_local.sum()
+        assert seen_groups, "CP boundary exchange must go through batch_isend_irecv"
+        assert len(calls) == 1
+        assert all(group is cp_group for group in seen_groups)
+
+    @pytest.mark.parametrize("dims", [-1, 0, 1])
+    def test_roll_tensor_packed_seq_cp_boundary_exchange(self, monkeypatch, dims):
+        cp_group = get_context_parallel_group()
+        cp_size = cp_group.size()
+        cp_rank = torch.distributed.get_rank(group=cp_group)
+
+        seen_batches = []
+        real_batch_isend_irecv = torch.distributed.batch_isend_irecv
+
+        def spy_batch_isend_irecv(ops):
+            seen_batches.append([op.group for op in ops])
+            return real_batch_isend_irecv(ops)
+
+        monkeypatch.setattr(torch.distributed, "batch_isend_irecv", spy_batch_isend_irecv)
+
+        seq_lengths = [8, 16]  # each divisible by 2 * cp_size
+        cu_seqlens = torch.tensor([0, 8, 24], dtype=torch.int32, device="cuda")
+        full = torch.arange(2 * 3 * 24, dtype=torch.float32, device="cuda").reshape(2, 3, 24)
+
+        packed_seq_params = PackedSeqParams(cu_seqlens_q=cu_seqlens)
+        # Oracle: single-rank packed semantics (per-sequence roll) on the full tensor.
+        expected_full, _ = roll_tensor(
+            full.clone(), shifts=-1, dims=-1, packed_seq_params=packed_seq_params
+        )
+
+        def shard_packed(tensor):
+            pieces = []
+            start = 0
+            for length in seq_lengths:
+                seq = tensor[..., start : start + length]
+                pieces.append(self._cp_shard(seq, cp_rank, cp_size))
+                start += length
+            return torch.cat(pieces, dim=-1)
+
+        expected_local = shard_packed(expected_full).movedim(-1, dims)
+        local = shard_packed(full).movedim(-1, dims).contiguous()
+        rolled, rolled_sum = roll_tensor(
+            local, shifts=-1, dims=dims, cp_group=cp_group, packed_seq_params=packed_seq_params
+        )
+
+        assert torch.equal(rolled, expected_local)
+        assert rolled_sum == expected_local.sum()
+        assert len(seen_batches) == 1, "All packed documents must share one boundary exchange"
+        assert seen_batches[0]
+        assert all(group is cp_group for group in seen_batches[0])
+
+    @pytest.mark.parametrize("sequence_parallel", [False, True])
+    def test_roll_precomputed_embeddings_zigzag_cp_gradients(self, sequence_parallel):
+        """Each shard gets the gradient a dense roll gives it, including tokens sent across CP
+        and SP ranks."""
+        cp_group = get_context_parallel_group()
+        tp_group = get_tensor_model_parallel_group()
+        cp_size, cp_rank = cp_group.size(), cp_group.rank()
+        sp_group = tp_group if sequence_parallel else None
+        sp_size, sp_rank = (tp_group.size(), tp_group.rank()) if sequence_parallel else (1, 0)
+
+        def shard(tensor):
+            return self._cp_shard(tensor, cp_rank, cp_size, dim=0).chunk(sp_size)[sp_rank]
+
+        torch.manual_seed(_SEED)
+        full = torch.randn(16, 2, 3, device="cuda", requires_grad=True)
+        weight = torch.randn_like(full)
+        # Dense reference: shift left by one along the sequence, zero-fill the last row.
+        dense_rolled = torch.cat((full[1:], torch.zeros_like(full[:1])))
+        (dense_rolled * weight).sum().backward()
+
+        local = shard(full.detach()).clone().requires_grad_()
+        rolled = roll_tensor_precomputed_embeddings(
+            local, dims=0, sp_group=sp_group, cp_group=cp_group, cp_layout="zigzag"
+        )
+        (rolled * shard(weight)).sum().backward()
+
+        torch.testing.assert_close(rolled, shard(dense_rolled.detach()))
+        torch.testing.assert_close(local.grad, shard(full.grad))
+
+
+class TestLearnedOutputContract:
+    """Tests for the learned n-stream to one-stream mHC contraction."""
+
+    def setup_method(self, method):
+        Utils.initialize_model_parallel(1, 1)
+        model_parallel_cuda_manual_seed(_SEED)
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_shape_and_dtype(self, dtype):
+        hidden_size, n_streams = 32, 4
+        hidden_states = torch.randn(8, 2, n_streams * hidden_size, device="cuda", dtype=dtype)
+        head_fn = torch.randn(n_streams, n_streams * hidden_size, device="cuda")
+        base = torch.zeros(n_streams, device="cuda")
+        scale = torch.ones(1, device="cuda")
+
+        output = learned_output_contract(hidden_states, head_fn, base, scale, n_streams, eps=1e-6)
+
+        assert output.shape == (8, 2, hidden_size)
+        assert output.dtype == dtype
+
+    def test_gradient_and_reference(self):
+        hidden_size, n_streams, eps = 8, 2, 1e-6
+        hidden_states = torch.randn(
+            2, 1, n_streams * hidden_size, device="cuda", dtype=torch.float32, requires_grad=True
+        )
+        head_fn = torch.randn(n_streams, n_streams * hidden_size, device="cuda", requires_grad=True)
+        base = torch.zeros(n_streams, device="cuda", requires_grad=True)
+        scale = torch.ones(1, device="cuda", requires_grad=True)
+
+        output = learned_output_contract(hidden_states, head_fn, base, scale, n_streams, eps)
+        rsqrt = torch.rsqrt(hidden_states.square().mean(-1, keepdim=True) + eps)
+        mixes = torch.nn.functional.linear(hidden_states, head_fn) * rsqrt
+        weights = torch.sigmoid(mixes * scale + base) + eps
+        expected = torch.sum(
+            weights.unsqueeze(-1)
+            * hidden_states.view(*hidden_states.shape[:-1], n_streams, hidden_size),
+            dim=-2,
+        )
+        torch.testing.assert_close(output, expected)
+
+        output.sum().backward()
+        for tensor in (hidden_states, head_fn, base, scale):
+            assert tensor.grad is not None
+            assert torch.count_nonzero(tensor.grad) > 0

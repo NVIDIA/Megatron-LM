@@ -835,6 +835,8 @@ class FlextronTopKRouterElasticityManager:
         """Attach hooks to TopKRouter for expert masking."""
         if not self.enabled:
             return
+        if router.config.moe_num_hash_layers > 0:
+            raise ValueError("Flextron expert elasticity does not support hash MoE routing.")
 
         # Store original method for restoration
         original_routing = router.routing
@@ -862,7 +864,7 @@ class FlextronTopKRouterElasticityManager:
                     logits = router.apply_z_loss(logits)
                     assert self.config.moe_router_load_balancing_type == "none"
 
-                    scores, routing_map, _ = topk_softmax_with_capacity(
+                    scores, routing_map, tokens_per_expert = topk_softmax_with_capacity(
                         logits,
                         self.config.moe_router_topk,
                         capacity_factor=self.config.moe_expert_capacity_factor,
@@ -882,9 +884,12 @@ class FlextronTopKRouterElasticityManager:
                         num_experts=self.config.num_moe_experts,
                     )
 
+                    # Count the expert-bias tokens before token dropping. The bias balances the
+                    # router's selection; with pad-to-capacity every expert would count exactly
+                    # its capacity.
                     if self.config.moe_router_enable_expert_bias and torch.is_grad_enabled():
                         with torch.no_grad():
-                            router.local_tokens_per_expert += routing_map.sum(dim=0)
+                            router.local_tokens_per_expert += tokens_per_expert
 
                     return scores, routing_map
                 else:

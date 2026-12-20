@@ -1,39 +1,72 @@
-# Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2024, Tri Dao, Albert Gu.
 
 # Some of this code was adopted from https://github.com/state-spaces/mamba/
 # This source code is licensed under the Apache license found in the
 # LICENSE file in the root directory of this source tree.
 
-import copy
+import warnings
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Optional, Tuple, Union
+from typing import List, Optional, Sequence, Tuple, Union
 
 import torch
 from torch import Tensor, nn
 
-from megatron.core.context_parallel import ContextParallelLayoutManager
+from megatron.core.context_parallel import CPLayout, THDCPLayoutPlan
+from megatron.core.context_parallel.module import attach_cp_layout_views, get_cp_boundary_layout
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.enums import Fp8Recipe
-from megatron.core.extensions.transformer_engine import TELayerNormColumnParallelLinear, TENorm
+from megatron.core.extensions.transformer_engine import TENorm
 from megatron.core.fp4_utils import get_fp4_context
 from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
-from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols as LayerSymbols
-from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.models.hybrid.hybrid_layer_allocation import (
+    get_layer_type_list_from_layer_config_list,
+    validate_layer_group,
+    validate_segment_layers,
+)
+from megatron.core.models.hybrid.layers import utils as layer_utils
+from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
+from megatron.core.models.hybrid.shortcut_block import (
+    ShortcutMoEBlock,
+    group_layers_into_shortcut_blocks,
+)
+from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.recompute import checkpointed_forward
+from megatron.core.ssm.context_parallel.chunkwise import build_packed_sequence_cp_metadata
+from megatron.core.ssm.mamba_layer import MambaLayer
+from megatron.core.tensor_observation import observe_layer_residuals
+from megatron.core.tensor_parallel.random import CheckpointWithoutOutputManager
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.cuda_graphs import annotate_first_last_layer
-from megatron.core.transformer.identity_op import IdentityOp
-from megatron.core.transformer.module import MegatronModule
-from megatron.core.transformer.multi_latent_attention import FusedMLASelfAttention
+from megatron.core.transformer.hyper_connection import (
+    HyperConnectionModule,
+    learned_output_contract,
+)
+from megatron.core.transformer.module import MegatronModule, estimate_layer_flops, mark_keep_in_fp32
+from megatron.core.transformer.residual_recompute import (
+    build_recompute_block_end_plan,
+    build_recompute_layer_managers,
+    build_residual_stream_recompute_plan,
+    finalize_recompute_block,
+)
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_layer import TransformerLayer
-from megatron.core.transformer.utils import sharded_state_dict_default
+from megatron.core.transformer.utils import (
+    ensure_metadata_has_dp_cp_group,
+    make_sharded_tensors_for_checkpoint,
+    sharded_state_dict_default,
+)
+from megatron.core.transformer.wide_residual import (
+    build_wide_residual_readout,
+    expand_wide_residual_stream,
+    wide_residual_recompute_enabled,
+)
+from megatron.core.typed_torch import apply_module
 from megatron.core.utils import WrappedTensor, deprecate_inference_params, make_viewless_tensor
 
 
@@ -43,14 +76,21 @@ class HybridStackSubmodules:
     A class for the module specs for the HybridStack.
     """
 
-    mamba_layer: Union[ModuleSpec, type] = IdentityOp
-    gdn_layer: Union[ModuleSpec, type] = IdentityOp
-    attention_layer: Union[ModuleSpec, type] = IdentityOp
-    dsa_layer: Union[ModuleSpec, type] = IdentityOp
-    mla_layer: Union[ModuleSpec, type] = IdentityOp
-    mlp_layer: Union[ModuleSpec, type] = IdentityOp
-    moe_layer: Union[ModuleSpec, type] = IdentityOp
-    mtp_block_spec: Optional[ModuleSpec] = None
+    mamba_layer: ModuleSpec | type | None = None
+    gdn_layer: ModuleSpec | type | None = None
+    gdn2_layer: ModuleSpec | None = None
+    kda_layer: ModuleSpec | type | None = None
+    attention_layer: ModuleSpec | type | None = None
+    dsa_layer: ModuleSpec | type | None = None
+    csa_layer: ModuleSpec | type | None = None
+    csa_qk_layernorm_layer: ModuleSpec | type | None = None
+    mla_layer: ModuleSpec | type | None = None
+    mla_fused_down_proj_layer: ModuleSpec | None = None
+    mlp_layer: ModuleSpec | type | None = None
+    moe_layer: ModuleSpec | type | None = None
+    mtp_block_spec: ModuleSpec | None = None
+    mtp_stack_submodules: "HybridStackSubmodules | None" = None
+    final_norm: ModuleSpec | type = TENorm
 
 
 class HybridStack(MegatronModule):
@@ -62,10 +102,18 @@ class HybridStack(MegatronModule):
         submodules (HybridStackSubmodules): the submodules for the stack
         pre_process (bool, optional): whether to include an embedding layer.
             Defaults to True.
-        layer_type_list (list, optional): pre-computed list of layer type symbols for
-            this pipeline segment. When provided (by HybridModel), pipeline stage
-            selection has already been done via '|' separators in the pattern.
-        pp_layer_offset (int, optional): the global layer offset for this pipeline
+        layer_type_list (list[str], optional): This argument exists for backwards-compatibility
+            reasons, allowing callers to construct ``HybridStack`` directly with layer symbols.
+            It is immediately converted to independent per-layer configs.
+        layer_config_list (Sequence[TransformerConfig], optional): per-layer configs for this
+            pipeline segment. When provided by HybridModel, pipeline stage selection has already
+            been done via '|' separators in the pattern. Exactly one of ``layer_type_list`` or
+            ``layer_config_list`` must be provided.
+        schedule_group_sizes (Sequence[int], optional): number of consecutive layers in each
+            EP-overlap schedule entry, for example ``(1, 2, 1)`` for ``M[*E]-``. Read them from
+            ``HybridLayerPattern.schedule_group_sizes``. Only the EP-overlap schedule uses them.
+            Defaults to one entry per layer.
+        pp_layer_offset (int, optional): the global physical layer offset for this pipeline
             segment. Defaults to 0.
         post_layer_norm (bool, optional): whether to include a final layer norm.
             Defaults to True.
@@ -76,6 +124,10 @@ class HybridStack(MegatronModule):
         pg_collection (ProcessGroupCollection): the required model communication
             process groups to use.
         is_mtp_layer (bool, optional): whether this is an MTP layer. Defaults to False.
+        boundary_layout (CPLayout, optional): CP layout at the stack boundary.
+        mtp_layer_number (int, optional): enclosing MTP depth for nested MoE metrics.
+        hash_moe_layer_threshold (int, optional): global Hybrid layer-number threshold used
+            to select hash-routed MoE layers.
     """
 
     def __init__(
@@ -83,7 +135,7 @@ class HybridStack(MegatronModule):
         config: TransformerConfig,
         submodules: HybridStackSubmodules,
         pre_process: bool = True,
-        layer_type_list: Optional[list[str]] = None,
+        layer_type_list: list[str] | None = None,
         pp_layer_offset: int = 0,
         post_layer_norm: bool = True,
         post_process: bool = True,
@@ -91,17 +143,76 @@ class HybridStack(MegatronModule):
         dtype=None,
         pg_collection: ProcessGroupCollection = None,
         is_mtp_layer: bool = False,
+        mtp_layer_number: Optional[int] = None,
+        hash_moe_layer_threshold: Optional[int] = None,
         name: str | None = None,
+        layer_config_list: Sequence[TransformerConfig] | None = None,
+        boundary_layout: CPLayout | None = None,
+        schedule_group_sizes: Sequence[int] | None = None,
     ) -> None:
         """
         Args:
             name (str | None): module instance name passed top-down from its paranet module
         """
+        if (layer_type_list is None) == (layer_config_list is None):
+            raise ValueError("Exactly one of layer_type_list or layer_config_list must be provided")
+        if layer_type_list is not None:
+            if any(
+                not isinstance(layer_symbol, str) or len(layer_symbol) != 1
+                for layer_symbol in layer_type_list
+            ):
+                raise ValueError("Each entry in layer_type_list must be a single layer symbol")
+            segment = ''.join(layer_type_list)
+            warnings.warn(
+                "DEPRECATED(layer_type_list): please use `layer_config_list` instead",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            layer_config_list = validate_segment_layers(segment, config)
+
+        assert layer_config_list is not None
+        if schedule_group_sizes is not None:
+            # Schedule entries only group layers for EP overlap. All modules and configs stay
+            # physical. Custom layers have no symbol, so only multi-layer groups map to one.
+            schedule_group_sizes = tuple(schedule_group_sizes)
+            if any(size < 1 for size in schedule_group_sizes) or sum(schedule_group_sizes) != len(
+                layer_config_list
+            ):
+                raise ValueError(
+                    f"schedule_group_sizes {schedule_group_sizes} do not partition "
+                    f"{len(layer_config_list)} layers."
+                )
+            group_start = 0
+            for size in schedule_group_sizes:
+                if size > 1:
+                    validate_layer_group(
+                        get_layer_type_list_from_layer_config_list(
+                            layer_config_list[group_start : group_start + size]
+                        )
+                    )
+                group_start += size
+        for layer_config in layer_config_list:
+            if layer_utils.get_custom_layer_type(layer_config) is None:
+                segment = layer_utils.get_layer_symbol_from_config(layer_config)
+            else:
+                # Custom layers have no built-in symbol. An empty segment skips symbol-specific
+                # checks while preserving MTP validation.
+                segment = ""
+            layer_utils.validate_tp_comm_overlap(layer_config, segment, has_mtp=is_mtp_layer)
+
         super().__init__(config=config)
         self.pre_process = pre_process
         self.post_layer_norm = post_layer_norm
         self.post_process = post_process
         self.is_mtp_layer = is_mtp_layer
+        # MTP consumes the decoder readout and shifted-token embedding at hidden_size.
+        # Its auxiliary stack therefore remains ordinary width when the decoder is wide.
+        self.uses_wide_residual_stream = self.config.wide_residual is not None and not is_mtp_layer
+        boundary_layout = (
+            get_cp_boundary_layout(self.config) if boundary_layout is None else boundary_layout
+        )
+        self.mtp_layer_number = mtp_layer_number
+        self.boundary_layout = boundary_layout
 
         assert pg_collection is not None, "pg_collection must be provided for HybridStack"
 
@@ -114,56 +225,71 @@ class HybridStack(MegatronModule):
         self.input_tensor = None
         self.pg_collection = pg_collection
 
-        assert layer_type_list is not None, (
-            "layer_type_list must be provided. It should be pre-computed from "
-            "--hybrid-layer-pattern by HybridModel."
-        )
-        self.layer_type_list = layer_type_list
-        self._cp_layout_manager = None
-        if self.cp_group.size() > 1:
-            layer_layouts = tuple(
-                (
-                    self.config.attention_cp_layout
-                    if layer_type in LayerSymbols.ATTENTION_LAYERS
-                    else self.config.linear_cp_layout
-                )
-                for layer_type in self.layer_type_list
-            )
-            self._cp_layout_manager = ContextParallelLayoutManager(
-                layer_layouts=layer_layouts,
-                boundary_layout=self.config.linear_cp_layout,
-                sequence_parallel=self.config.sequence_parallel,
-                cp_group=self.cp_group,
-                tp_group=self.tp_group,
-                tp_cp_group=self.tp_cp_group,
-            )
-        if getattr(self.config, "mla_down_proj_fusion", False):
-            submodules = self._fuse_mla_down_proj(submodules)
+        self._mhc_block_end_plan: Optional[Tuple[bool, ...]] = None
 
+        self.layer_config_list = layer_config_list
+        self.schedule_group_sizes = schedule_group_sizes
+        self._has_custom_layers = any(
+            layer_utils.get_custom_layer_type(layer_config) is not None
+            for layer_config in self.layer_config_list
+        )
+        self._has_linear_layer_with_chunkwise_cp = any(
+            type(layer_config) is layer_utils.MambaLayerConfig
+            and layer_config.linear_cp_mode == "chunkwise"
+            for layer_config in self.layer_config_list
+        )
+        required_cp_layouts = {self.boundary_layout}
         # Build layers from the pre-selected segment
         self.layers = nn.ModuleList()
-        for i, layer_type in enumerate(self.layer_type_list):
+        for i, layer_config in enumerate(self.layer_config_list):
             layer_number = i + 1 + pp_layer_offset
-            if self.config.fp8:
-                quant_init_context = get_fp8_context(self.config, i + pp_layer_offset, is_init=True)
-            elif self.config.fp4:
-                quant_init_context = get_fp4_context(self.config, i + pp_layer_offset, is_init=True)
+            if layer_config.fp8:
+                quant_init_context = get_fp8_context(
+                    layer_config, i + pp_layer_offset, is_init=True
+                )
+            elif layer_config.fp4:
+                quant_init_context = get_fp4_context(
+                    layer_config, i + pp_layer_offset, is_init=True
+                )
             else:
                 quant_init_context = nullcontext()
             with quant_init_context:
-                if layer_type == LayerSymbols.MAMBA:
+                custom_layer_type = layer_utils.get_custom_layer_type(layer_config)
+                if custom_layer_type is not None:
+                    layer = custom_layer_type(
+                        config=layer_config,
+                        pg_collection=pg_collection,
+                        layer_number=layer_number,
+                        pp_layer_offset=pp_layer_offset,
+                        is_mtp_layer=is_mtp_layer,
+                        mtp_layer_number=mtp_layer_number,
+                        name=(name + f".layers.{i}") if name is not None else None,
+                    )
+                    if (
+                        layer.config is not layer_config
+                        or getattr(layer, "layer_number", None) != layer_number
+                    ):
+                        raise ValueError(
+                            "Custom layers must preserve the supplied config and layer number."
+                        )
+                    if getattr(layer, "tp_group", None) is not pg_collection.tp:
+                        raise ValueError("Custom layers must retain the supplied tp_group.")
+                elif type(layer_config) is layer_utils.MambaLayerConfig:
+                    self._assert_submodule_configured(submodules, "mamba_layer")
                     layer = build_module(
                         submodules.mamba_layer,
-                        config=self.config,
+                        config=layer_config,
                         layer_number=layer_number,
                         pp_layer_offset=pp_layer_offset,
                         pg_collection=pg_collection,
+                        is_mtp_layer=is_mtp_layer,
                         name=(name + f".layers.{i}") if name is not None else None,
                     )
-                elif layer_type == LayerSymbols.ATTENTION:
+                elif type(layer_config) is layer_utils.AttentionLayerConfig:
+                    self._assert_submodule_configured(submodules, "attention_layer")
                     layer = build_module(
                         submodules.attention_layer,
-                        config=self.config,
+                        config=layer_config,
                         layer_number=layer_number,
                         pg_collection=pg_collection,
                         is_mtp_layer=is_mtp_layer,
@@ -171,10 +297,11 @@ class HybridStack(MegatronModule):
                         pp_layer_offset=pp_layer_offset,
                         name=(name + f".layers.{i}") if name is not None else None,
                     )
-                elif layer_type == LayerSymbols.DS_ATTENTION:
+                elif type(layer_config) is layer_utils.DSALayerConfig:
+                    self._assert_submodule_configured(submodules, "dsa_layer")
                     layer = build_module(
                         submodules.dsa_layer,
-                        config=self.config,
+                        config=layer_config,
                         layer_number=layer_number,
                         pg_collection=pg_collection,
                         is_mtp_layer=is_mtp_layer,
@@ -182,57 +309,122 @@ class HybridStack(MegatronModule):
                         pp_layer_offset=pp_layer_offset,
                         name=(name + f".layers.{i}") if name is not None else None,
                     )
-                elif layer_type == LayerSymbols.MLA:
+                elif type(layer_config) is layer_utils.CSALayerConfig:
+                    csa_layer_spec_name = (
+                        "csa_qk_layernorm_layer" if layer_config.qk_layernorm else "csa_layer"
+                    )
+                    self._assert_submodule_configured(submodules, csa_layer_spec_name)
+                    csa_layer_spec = getattr(submodules, csa_layer_spec_name)
                     layer = build_module(
-                        submodules.mla_layer,
-                        config=self.config,
+                        csa_layer_spec,
+                        config=layer_config,
                         layer_number=layer_number,
                         pg_collection=pg_collection,
                         is_mtp_layer=is_mtp_layer,
                         add_layer_offset=False,
                         pp_layer_offset=pp_layer_offset,
+                        name=(name + f".layers.{i}") if name is not None else None,
                     )
-                elif layer_type == LayerSymbols.MLP:
+                elif type(layer_config) is layer_utils.MLALayerConfig:
+                    mla_layer_spec_name = (
+                        "mla_fused_down_proj_layer"
+                        if getattr(layer_config, "mla_down_proj_fusion", False)
+                        else "mla_layer"
+                    )
+                    self._assert_submodule_configured(submodules, mla_layer_spec_name)
+                    mla_layer_spec = getattr(submodules, mla_layer_spec_name)
+                    layer = build_module(
+                        mla_layer_spec,
+                        config=layer_config,
+                        layer_number=layer_number,
+                        pg_collection=pg_collection,
+                        is_mtp_layer=is_mtp_layer,
+                        add_layer_offset=False,
+                        pp_layer_offset=pp_layer_offset,
+                        name=(name + f".layers.{i}") if name is not None else None,
+                    )
+                elif type(layer_config) is layer_utils.MLPLayerConfig:
+                    self._assert_submodule_configured(submodules, "mlp_layer")
                     layer = build_module(
                         submodules.mlp_layer,
-                        config=self.config,
-                        layer_number=layer_number,
-                        pg_collection=pg_collection,
-                        add_layer_offset=False,
-                        name=(name + f".layers.{i}") if name is not None else None,
-                    )
-                elif layer_type == LayerSymbols.MOE:
-                    layer = build_module(
-                        submodules.moe_layer,
-                        config=self.config,
+                        config=layer_config,
                         layer_number=layer_number,
                         pg_collection=pg_collection,
                         is_mtp_layer=is_mtp_layer,
                         add_layer_offset=False,
                         name=(name + f".layers.{i}") if name is not None else None,
                     )
-                elif layer_type == LayerSymbols.GDN:
-                    gdn_layer_spec = submodules.gdn_layer
-                    if self.config.experimental_attention_variant == "gdn2":
-                        # 'G' layers build the GDN2 variant when the gdn2 experimental
-                        # attention variant is selected.
-                        from megatron.core.ssm.gated_delta_net import GatedDeltaNet2
-
-                        gdn_layer_spec = copy.deepcopy(gdn_layer_spec)
-                        gdn_layer_spec.submodules.self_attention.module = GatedDeltaNet2
+                elif type(layer_config) is layer_utils.MoELayerConfig:
+                    self._assert_submodule_configured(submodules, "moe_layer")
                     layer = build_module(
-                        gdn_layer_spec,
-                        config=self.config,
+                        submodules.moe_layer,
+                        config=layer_config,
                         layer_number=layer_number,
                         pg_collection=pg_collection,
+                        is_mtp_layer=is_mtp_layer,
+                        add_layer_offset=False,
+                        hash_moe_layer_threshold=hash_moe_layer_threshold,
+                        name=(name + f".layers.{i}") if name is not None else None,
+                    )
+                elif type(layer_config) is layer_utils.GDNLayerConfig:
+                    gdn_layer_spec_name = (
+                        "gdn2_layer"
+                        if layer_config.experimental_attention_variant == "gdn2"
+                        else "gdn_layer"
+                    )
+                    self._assert_submodule_configured(submodules, gdn_layer_spec_name)
+                    gdn_layer_spec = getattr(submodules, gdn_layer_spec_name)
+                    layer = build_module(
+                        gdn_layer_spec,
+                        config=layer_config,
+                        layer_number=layer_number,
+                        pg_collection=pg_collection,
+                        is_mtp_layer=is_mtp_layer,
+                        # Set to False as we do not want to change offset.
+                        add_layer_offset=False,
+                        pp_layer_offset=pp_layer_offset,
+                        name=(name + f".layers.{i}") if name is not None else None,
+                    )
+                elif type(layer_config) is layer_utils.KDALayerConfig:
+                    self._assert_submodule_configured(submodules, "kda_layer")
+                    layer = build_module(
+                        submodules.kda_layer,
+                        config=layer_config,
+                        layer_number=layer_number,
+                        pg_collection=pg_collection,
+                        is_mtp_layer=is_mtp_layer,
                         # Set to False as we do not want to change offset.
                         add_layer_offset=False,
                         pp_layer_offset=pp_layer_offset,
                         name=(name + f".layers.{i}") if name is not None else None,
                     )
                 else:
-                    raise ValueError("unexpected layer_type")
+                    raise ValueError(
+                        f"Unexpected hybrid layer config type: {type(layer_config).__name__}"
+                    )
+            if self.is_mtp_layer and self.mtp_layer_number is not None:
+                self._set_mtp_layer_number_for_moe_metrics(layer, self.mtp_layer_number)
+
+            if self.uses_wide_residual_stream and not getattr(
+                layer, "supports_wide_residual_connections", False
+            ):
+                raise ValueError(
+                    "wide_residual requires HybridStack layer specs to name explicit "
+                    "wide-residual layer classes; "
+                    f"layer {layer_number} constructed {type(layer).__name__}."
+                )
+            # Keep caller-owned configs intact, including custom constructor side effects.
+            layer.cp_boundary_layout = self.boundary_layout
+            compute_layout = getattr(layer, "cp_input_layout", None)
+            if compute_layout is None and layer_utils.get_custom_layer_type(layer_config):
+                compute_layout = layer_config.linear_attention_cp_layout
+            if compute_layout is not None:
+                required_cp_layouts.add(compute_layout)
+            if self.config.enable_mhc_connections:
+                layer = HyperConnectionHybridLayer(config=layer_config, layer=layer)
             self.layers.append(layer)
+
+        self.required_cp_layouts = frozenset(required_cp_layouts)
 
         if self.config.cuda_graph_impl == "local":
             annotate_first_last_layer(self.layers)
@@ -240,33 +432,103 @@ class HybridStack(MegatronModule):
         # Required for activation recomputation
         self.num_layers_per_pipeline_rank = len(self.layers)
 
+        self.residual_stream_readout = (
+            build_wide_residual_readout(self.config)
+            if self.post_process and self.uses_wide_residual_stream
+            else None
+        )
+
         if self.post_process and self.post_layer_norm:
             # Final layer norm before output.
-            self.final_norm = TENorm(
+            self.final_norm = build_module(
+                submodules.final_norm,
                 config=self.config,
                 hidden_size=self.config.hidden_size,
                 eps=self.config.layernorm_epsilon,
             )
 
-    def _fuse_mla_down_proj(self, submodules: HybridStackSubmodules) -> HybridStackSubmodules:
-        # Avoid modifying the original object so users don't get surprised about their `submodules`
-        # being modified underneath them.
-        submodules = copy.deepcopy(submodules)
-        mla_spec = submodules.mla_layer
-        # We always fuse the input layernorm because Hybrid always uses TransformerEngine.
-        mla_spec.submodules.input_layernorm = IdentityOp
-        mla_spec.submodules.self_attention.module = FusedMLASelfAttention
-        mla_spec.submodules.self_attention.submodules.linear_qkv_down_proj = (
-            TELayerNormColumnParallelLinear
-        )
-        mla_spec.submodules.self_attention.submodules.linear_q_down_proj = None
-        mla_spec.submodules.self_attention.submodules.linear_kv_down_proj = None
-        mla_spec.submodules.sharded_state_dict_keys_map = {
-            "self_attention.linear_q_down_proj.layer_norm_": "input_layernorm.",
-            "self_attention.linear_kv_down_proj.layer_norm_": "input_layernorm.",
-            "self_attention.linear_qkv_down_proj.layer_norm_": "input_layernorm.",
-        }
-        return submodules
+        if self.config.enable_mhc_connections and self.post_process and not self.is_mtp_layer:
+            hc_mult = self.config.mhc_num_residual_streams
+            hc_dim = self.config.hidden_size * hc_mult
+            if self.config.mhc_learned_output_contract:
+                self.hc_head_fn = mark_keep_in_fp32(nn.Parameter(torch.randn(hc_mult, hc_dim)))
+                self.hc_head_base = mark_keep_in_fp32(nn.Parameter(torch.zeros(hc_mult)))
+                self.hc_head_scale = mark_keep_in_fp32(nn.Parameter(torch.ones(1)))
+                nn.init.xavier_uniform_(self.hc_head_fn)
+                if self.config.sequence_parallel:
+                    setattr(self.hc_head_fn, 'sequence_parallel', True)
+                    setattr(self.hc_head_base, 'sequence_parallel', True)
+                    setattr(self.hc_head_scale, 'sequence_parallel', True)
+
+        self._execution_layer_indices = list(range(len(self.layers)))
+        if self.config.moe_shortcut_connection:
+            self.layers = group_layers_into_shortcut_blocks(
+                self.layers, self.layer_config_list, self.config, pp_layer_offset=pp_layer_offset
+            )
+            self._execution_layer_indices = [
+                (
+                    layer.attn_local_idx
+                    if isinstance(layer, ShortcutMoEBlock)
+                    else layer.layer_number - pp_layer_offset - 1
+                )
+                for layer in self.layers
+            ]
+        self._residual_stream_atomic_layer_pairs = self._shortcut_layer_pairs()
+        self._execution_layer_config_list = [
+            self.layer_config_list[layer_index] for layer_index in self._execution_layer_indices
+        ]
+
+    def _assert_submodule_configured(
+        self, submodules: HybridStackSubmodules, attr_name: str
+    ) -> None:
+        if getattr(submodules, attr_name, None) is None:
+            raise ValueError(
+                f"Tried to build a `{attr_name}` for `{self.__class__.__name__}`, but the "
+                f"`{submodules.__class__.__name__}` doesn't have a `{attr_name}` spec configured."
+            )
+
+    def _shortcut_layer_pairs(self) -> tuple[tuple[int, int], ...]:
+        """Return physical layer indices that must share one residual replay block."""
+
+        pairs = []
+        for layer in self.layers:
+            if not isinstance(layer, ShortcutMoEBlock):
+                continue
+            if layer.attn_local_idx is None or layer.moe_local_idx is None:
+                raise RuntimeError("A registered ShortcutMoEBlock is missing physical indices.")
+            if layer.moe_local_idx != layer.attn_local_idx + 1:
+                raise RuntimeError("A ShortcutMoEBlock must contain adjacent physical layers.")
+            pairs.append((layer.attn_local_idx, layer.moe_local_idx))
+        return tuple(pairs)
+
+    @property
+    def layer_type_list(self) -> list[str]:
+        """Return layer symbols derived from the per-layer configs.
+
+        This property exists for backwards-compatibility reasons so callers that read
+        ``HybridStack.layer_type_list`` continue to work. ``layer_config_list`` remains
+        the source of truth.
+        """
+        return get_layer_type_list_from_layer_config_list(self.layer_config_list)
+
+    @staticmethod
+    def _set_mtp_layer_number_for_moe_metrics(
+        layer: torch.nn.Module, mtp_layer_number: int
+    ) -> None:
+        """Propagate the enclosing MTP depth to nested MTP MoE routers."""
+        for module in layer.modules():
+            router = getattr(module, "router", None)
+            if router is not None and getattr(router, "is_mtp_layer", False):
+                router.mtp_layer_number = mtp_layer_number
+
+    @staticmethod
+    def _uses_hash_routing(layer: torch.nn.Module) -> bool:
+        """Return whether a (possibly mHC-wrapped) TransformerLayer uses hash routing."""
+        inner_layer = getattr(layer, "inner_layer", layer)
+        if not isinstance(inner_layer, TransformerLayer):
+            return False
+        router = getattr(getattr(inner_layer, "mlp", None), "router", None)
+        return bool(getattr(router, "is_hash_layer", False))
 
     def set_input_tensor(self, input_tensor: Tensor):
         """Set input tensor to be used instead of forward()'s input.
@@ -278,17 +540,81 @@ class HybridStack(MegatronModule):
         forward_step_func"""
         self.input_tensor = input_tensor
 
+    def estimate_flops(self, *, forward_grad_enabled: bool | None = None, **kwargs) -> float:
+        """Sum the layers executed on this pipeline chunk, including shortcut pairs."""
+        return sum(
+            estimate_layer_flops(layer, forward_grad_enabled=forward_grad_enabled, **kwargs)
+            for layer in self.physical_layers()
+        )
+
+    def physical_layers(self) -> tuple[nn.Module, ...]:
+        """Return one layer per layer_type_list entry, in execution order.
+
+        self.layers holds what runs: Shortcut-MoE registers each paired layer and the MoE
+        after it as a single ShortcutMoEBlock. This unpacks those pairs, so the result lines up
+        index-for-index with layer_type_list and layer_config_list.
+        """
+        physical_layers = []
+        for layer in self.layers:
+            if isinstance(layer, ShortcutMoEBlock):
+                physical_layers.extend((layer.compute_layer, layer.moe_layer))
+            else:
+                physical_layers.append(layer)
+        return tuple(physical_layers)
+
     def mamba_state_shapes_per_request(self) -> Optional[Tuple[Tuple[int], Tuple[int]]]:
         """
         Returns the recurrent mixer's conv and SSM state shapes per input sequence
         if this block contains Mamba or GDN layers (this may not be the case with PP > 1).
+        The inference cache sizes every layer from these shapes, so all layers must agree.
         """
-        for layer_type, layer in zip(self.layer_type_list, self.layers):
-            if layer_type == LayerSymbols.MAMBA:
-                return layer.mamba_state_shapes_per_request()
-            if layer_type == LayerSymbols.GDN:
-                return layer.self_attention.mamba_state_shapes_per_request()
-        return None
+        shapes = first_layer_idx = None
+        for layer_idx, (layer_config, layer) in enumerate(
+            zip(self.layer_config_list, self.physical_layers(), strict=True)
+        ):
+            if type(layer_config) is layer_utils.MambaLayerConfig:
+                layer_shapes = layer.mamba_state_shapes_per_request()
+            elif type(layer_config) is layer_utils.GDNLayerConfig:
+                layer_shapes = None
+                if hasattr(layer, 'mamba_state_shapes_per_request'):
+                    layer_shapes = layer.mamba_state_shapes_per_request()
+                if layer_shapes is None:
+                    layer_shapes = layer.self_attention.mamba_state_shapes_per_request()
+            else:
+                continue
+            if shapes is None:
+                shapes, first_layer_idx = layer_shapes, layer_idx
+            elif layer_shapes != shapes:
+                raise ValueError(
+                    f"Recurrent layers must share one inference state shape; layer "
+                    f"{first_layer_idx} has {shapes} but layer {layer_idx} has {layer_shapes}"
+                )
+        return shapes
+
+    def _compute_mhc_block_end_plan(self) -> Tuple[bool, ...]:
+        """Compute deterministic per-layer mHC recompute block boundaries."""
+        return build_recompute_block_end_plan(len(self.layers), self.config.mhc_recompute_layer_num)
+
+    def _build_mhc_recompute_layer_plan(
+        self, use_mhc_recompute: bool
+    ) -> Tuple[List[Optional[CheckpointWithoutOutputManager]], List[bool]]:
+        """Build single-use recompute managers for this forward pass."""
+        num_layers = len(self.layers)
+        if not use_mhc_recompute or num_layers == 0:
+            return [None] * num_layers, [False] * num_layers
+
+        if self._mhc_block_end_plan is None:
+            self._mhc_block_end_plan = self._compute_mhc_block_end_plan()
+        block_ends = self._mhc_block_end_plan
+
+        return build_recompute_layer_managers(block_ends), list(block_ends)
+
+    @staticmethod
+    def _finalize_mhc_recompute_layer(
+        manager: Optional[CheckpointWithoutOutputManager], hidden_states: Tensor, is_block_end: bool
+    ) -> None:
+        """Finalize the current mHC recompute block when its last layer finishes."""
+        finalize_recompute_block(manager, hidden_states, is_block_end)
 
     def forward(
         self,
@@ -300,6 +626,10 @@ class HybridStack(MegatronModule):
         inference_params: Optional[BaseInferenceContext] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
         padding_mask=None,
+        padding_mask_by_layout: dict[CPLayout, Tensor | None] | None = None,
+        packed_seq_params_by_layout: dict[CPLayout, PackedSeqParams | None] | None = None,
+        cp_layout_plan: THDCPLayoutPlan | None = None,
+        input_ids: Optional[Tensor] = None,
     ):
         """
         Forward function of the HybridStack class.
@@ -315,15 +645,51 @@ class HybridStack(MegatronModule):
             inference_context (BaseInferenceContext): the inference parameters.
             rotary_pos_emb (Tensor, optional): the rotary positional embeddings.
                 Defaults to None.
+            input_ids (Tensor, optional): Token IDs forwarded to hash-routed
+                TransformerLayer instances and custom layers. Defaults to None.
+                Custom layers must accept None; HybridModel does not forward IDs to MTP stacks.
         Returns:
             Tensor: the output tensor.
         """
 
         inference_context = deprecate_inference_params(inference_context, inference_params)
+        if self._has_custom_layers and (inference_context is not None or InferenceMode.is_active()):
+            raise ValueError("Custom hybrid layers do not support inference contexts yet.")
 
-        cp_layout_state = None
-        if self._cp_layout_manager is not None:
-            cp_layout_state = self._cp_layout_manager.build_forward_state(packed_seq_params)
+        runtime_cp_group = resolve_cp_group(self.cp_group, packed_seq_params)
+        assert runtime_cp_group is not None, "HybridStack requires a CP group"
+
+        if (
+            packed_seq_params is not None
+            and packed_seq_params.cp_layout_views is None
+            and packed_seq_params_by_layout is not None
+            and cp_layout_plan is not None
+        ):
+            # Thin adapter for callers of the existing prebuilt stack-metadata API.
+            packed_seq_params_by_layout = attach_cp_layout_views(
+                packed_seq_params_by_layout, cp_layout_plan
+            )
+            packed_seq_params = packed_seq_params_by_layout[self.boundary_layout]
+
+        packed_sequence_cp_metadata = None
+        if (
+            self._has_linear_layer_with_chunkwise_cp
+            and runtime_cp_group.size() > 1
+            and packed_seq_params is not None
+        ):
+            linear_params: PackedSeqParams | None = packed_seq_params
+            if packed_seq_params_by_layout is not None:
+                linear_params = packed_seq_params_by_layout["contiguous"]
+            elif packed_seq_params.cp_layout_views is not None:
+                # Metadata-only callers still provide the consumer's physical view.
+                linear_params = packed_seq_params.cp_layout_views.contiguous
+            if linear_params is None or linear_params.seq_idx is None:
+                raise ValueError("Packed chunkwise CP requires packed_seq_params.seq_idx")
+            packed_sequence_cp_metadata = build_packed_sequence_cp_metadata(
+                linear_params.seq_idx,
+                cp_rank=runtime_cp_group.rank(),
+                cp_size=runtime_cp_group.size(),
+            )
 
         if not self.pre_process:
             # See set_input_tensor()
@@ -332,6 +698,15 @@ class HybridStack(MegatronModule):
         # Delete the obsolete reference to the initial input tensor if necessary
         if isinstance(hidden_states, WrappedTensor):
             hidden_states = hidden_states.unwrap()
+
+        if self.config.enable_mhc_connections and self.pre_process and not self.is_mtp_layer:
+            hidden_states = HyperConnectionModule.input_expand(
+                hidden_states, self.config.mhc_num_residual_streams
+            )
+        elif self.uses_wide_residual_stream and self.pre_process:
+            hidden_states = expand_wide_residual_stream(
+                hidden_states, self.config.wide_residual.num_streams
+            )
 
         if inference_context and inference_context.is_static_batching():
             # NOTE(bnorick): match BaseInferenceContext attributes for
@@ -380,6 +755,27 @@ class HybridStack(MegatronModule):
             def get_inner_quant_context(config, layer_number):
                 return nullcontext()
 
+        use_mhc_recompute = (
+            self.training
+            and self.config.enable_mhc_connections
+            and self.config.recompute_granularity == 'selective'
+            and "mhc" in self.config.recompute_modules
+        )
+        mhc_layer_managers, mhc_block_ends = self._build_mhc_recompute_layer_plan(use_mhc_recompute)
+        use_residual_stream_recompute = (
+            self.uses_wide_residual_stream
+            and wide_residual_recompute_enabled(self.config, self.training)
+        )
+        residual_stream_recompute_plan = (
+            build_residual_stream_recompute_plan(
+                self.num_layers_per_pipeline_rank,
+                self.config.residual_stream_recompute_num_layers,
+                atomic_layer_pairs=self._residual_stream_atomic_layer_pairs,
+            )
+            if use_residual_stream_recompute
+            else [None] * self.num_layers_per_pipeline_rank
+        )
+
         with outer_fp8_context:
             if self.config.recompute_granularity == 'full' and self.training:
                 hidden_states = checkpointed_forward(
@@ -392,46 +788,177 @@ class HybridStack(MegatronModule):
                     attention_bias=None,
                     packed_seq_params=packed_seq_params,
                     padding_mask=padding_mask,
+                    input_ids=input_ids,
                     use_inner_quantization_context=(use_inner_fp8_context or use_fp4_context),
-                    cp_layout_state=cp_layout_state,
+                    packed_sequence_cp_metadata=packed_sequence_cp_metadata,
                 )
             else:
-                for layer_index, layer in enumerate(self.layers):
-                    layer_packed_seq_params = packed_seq_params
-                    if cp_layout_state is not None:
-                        hidden_states, layer_packed_seq_params = cp_layout_state.prepare_layer(
-                            layer_index, hidden_states
-                        )
-                    # Layers have 1-indexed layer numbers attribute.
-                    inner_quant_context = get_inner_quant_context(
-                        self.config, layer.layer_number - 1
+                for layer_idx, (physical_layer_idx, layer_config, layer) in enumerate(
+                    zip(
+                        self._execution_layer_indices,
+                        self._execution_layer_config_list,
+                        self.layers,
+                        strict=True,
                     )
-                    with inner_quant_context:
-                        if isinstance(layer, TransformerLayer):
-                            hidden_states, _ = layer(
-                                hidden_states=hidden_states,
-                                attention_mask=attention_mask,
-                                inference_context=inference_context,
-                                rotary_pos_emb=rotary_pos_emb,
-                                sequence_len_offset=sequence_len_offset,
-                                packed_seq_params=layer_packed_seq_params,
-                                padding_mask=padding_mask,
-                            )
-                        else:  # MambaLayer, Expert, or MLP
-                            hidden_states = layer(
-                                hidden_states=hidden_states,
-                                attention_mask=attention_mask,
-                                inference_context=inference_context,
-                                packed_seq_params=layer_packed_seq_params,
-                            )
+                ):
+                    layer_packed_seq_params = packed_seq_params
+                    residual_stream_recompute_context = residual_stream_recompute_plan[
+                        physical_layer_idx
+                    ]
+                    mhc_manager = mhc_layer_managers[layer_idx]
+                    if mhc_manager is not None:
+                        mhc_manager.is_last_layer_in_recompute_block = mhc_block_ends[layer_idx]
+                    layer_cp_metadata = (
+                        packed_sequence_cp_metadata
+                        if type(layer_config) is layer_utils.MambaLayerConfig
+                        and layer_config.linear_cp_mode == "chunkwise"
+                        else None
+                    )
 
-                    # The attention layer (currently a simplified transformer layer)
-                    # outputs a tuple of (hidden_states, context). Context is intended
-                    # for cross-attention, and is not needed in our model.
-                    if isinstance(hidden_states, tuple):
-                        hidden_states = hidden_states[0]
-                    if cp_layout_state is not None:
-                        hidden_states = cp_layout_state.finalize_layer(layer_index, hidden_states)
+                    if isinstance(layer, ShortcutMoEBlock):
+                        if layer.moe_local_idx is None:
+                            raise RuntimeError(
+                                "A registered ShortcutMoEBlock is missing its MoE physical index."
+                            )
+                        moe_recompute_context = residual_stream_recompute_plan[layer.moe_local_idx]
+                        hidden_states = layer(
+                            hidden_states=hidden_states,
+                            attention_mask=attention_mask,
+                            inference_context=inference_context,
+                            rotary_pos_emb=rotary_pos_emb,
+                            sequence_len_offset=sequence_len_offset,
+                            packed_seq_params=layer_packed_seq_params,
+                            padding_mask=padding_mask,
+                            quant_context_factory=get_inner_quant_context,
+                            packed_sequence_cp_metadata=layer_cp_metadata,
+                            attn_recompute_context=residual_stream_recompute_context,
+                            moe_recompute_context=moe_recompute_context,
+                        )
+                        residual_stream_recompute_context = moe_recompute_context
+                    else:
+                        # Computation branches restore the residual boundary before returning.
+                        residual_accumulator = hidden_states
+                        layer_padding_mask = padding_mask
+                        # Layers have 1-indexed layer numbers attribute.
+                        inner_quant_context = get_inner_quant_context(
+                            layer_config, layer.layer_number - 1
+                        )
+                        is_custom_layer = (
+                            layer_utils.get_custom_layer_type(layer_config) is not None
+                        )
+                        layer_input_ids = input_ids
+                        with inner_quant_context:
+                            if is_custom_layer and not isinstance(
+                                layer, HyperConnectionHybridLayer
+                            ):
+                                hidden_states = layer_utils.invoke_custom_layer(
+                                    layer,
+                                    hidden_states,
+                                    attention_mask=attention_mask,
+                                    rotary_pos_emb=rotary_pos_emb,
+                                    packed_seq_params=layer_packed_seq_params,
+                                    padding_mask=layer_padding_mask,
+                                    input_ids=layer_input_ids,
+                                )
+                            elif isinstance(layer, (TransformerLayer, HyperConnectionHybridLayer)):
+                                layer_kwargs = dict(
+                                    attention_mask=attention_mask,
+                                    inference_context=inference_context,
+                                    rotary_pos_emb=rotary_pos_emb,
+                                    sequence_len_offset=sequence_len_offset,
+                                    packed_seq_params=layer_packed_seq_params,
+                                    padding_mask=layer_padding_mask,
+                                )
+                                if layer_cp_metadata is not None:
+                                    layer_kwargs["packed_sequence_cp_metadata"] = layer_cp_metadata
+                                if residual_stream_recompute_context is not None:
+                                    if isinstance(layer, HyperConnectionHybridLayer):
+                                        raise TypeError(
+                                            "'residual_stream' recomputation cannot be applied to "
+                                            "HyperConnectionHybridLayer. Wide residuals replay "
+                                            "connection reads, connected norms, and writes "
+                                            "through ResidualStreamRecomputeContext, while mHC "
+                                            "uses its own mhc_recompute_manager. For mHC, select "
+                                            "'mhc' in recompute_modules and configure "
+                                            "mhc_recompute_layer_num instead."
+                                        )
+                                    layer_kwargs["residual_stream_recompute_context"] = (
+                                        residual_stream_recompute_context
+                                    )
+                                if mhc_manager is not None and isinstance(
+                                    layer, HyperConnectionHybridLayer
+                                ):
+                                    layer_kwargs["mhc_recompute_manager"] = mhc_manager
+                                if input_ids is not None and (
+                                    is_custom_layer or self._uses_hash_routing(layer)
+                                ):
+                                    layer_kwargs["input_ids"] = layer_input_ids
+                                hidden_states, _ = layer(hidden_states, **layer_kwargs)
+                            elif isinstance(layer, MambaLayer):
+                                layer_kwargs = dict(
+                                    attention_mask=attention_mask,
+                                    inference_context=inference_context,
+                                    packed_seq_params=layer_packed_seq_params,
+                                )
+                                if layer_cp_metadata is not None:
+                                    layer_kwargs["packed_sequence_cp_metadata"] = layer_cp_metadata
+                                if residual_stream_recompute_context is not None:
+                                    layer_kwargs["residual_stream_recompute_context"] = (
+                                        residual_stream_recompute_context
+                                    )
+                                hidden_states = layer(hidden_states, **layer_kwargs)
+                            else:  # Expert or MLP
+                                if residual_stream_recompute_context is not None:
+                                    raise TypeError(
+                                        "Residual-stream recomputation in HybridStack supports "
+                                        "TransformerLayer and MambaLayer modules only."
+                                    )
+                                hidden_states = layer(
+                                    hidden_states=hidden_states,
+                                    attention_mask=attention_mask,
+                                    inference_context=inference_context,
+                                    packed_seq_params=layer_packed_seq_params,
+                                )
+
+                        if isinstance(hidden_states, tuple):
+                            hidden_states = hidden_states[0]
+                        observe_layer_residuals(layer, residual_accumulator, hidden_states)
+
+                    if (
+                        residual_stream_recompute_context is not None
+                        and self.config.residual_stream_recompute_num_layers != 1
+                    ):
+                        residual_stream_recompute_context.finalize(hidden_states)
+                    self._finalize_mhc_recompute_layer(
+                        manager=mhc_manager,
+                        hidden_states=hidden_states,
+                        is_block_end=mhc_block_ends[layer_idx],
+                    )
+
+        if self.residual_stream_readout is not None:
+            hidden_states = apply_module(self.residual_stream_readout)(hidden_states)
+
+        mhc_multistream = None
+        if self.config.enable_mhc_connections and self.post_process and not self.is_mtp_layer:
+            if (self.config.mtp_num_layers or 0) > 0:
+                mhc_multistream = hidden_states
+            if self.config.mhc_learned_output_contract:
+                hidden_states = learned_output_contract(
+                    hidden_states,
+                    self.hc_head_fn,
+                    self.hc_head_base,
+                    self.hc_head_scale,
+                    self.config.mhc_num_residual_streams,
+                    self.config.layernorm_epsilon,
+                )
+            else:
+                n = self.config.mhc_num_residual_streams
+                hidden_states = (
+                    hidden_states.unflatten(-1, (n, self.config.hidden_size))
+                    .float()
+                    .mean(dim=-2)
+                    .to(hidden_states.dtype)
+                )
 
         # Final layer norm.
         if self.post_process and self.post_layer_norm:
@@ -443,6 +970,14 @@ class HybridStack(MegatronModule):
             inp=hidden_states, requires_grad=hidden_states.requires_grad, keep_graph=True
         )
 
+        if not self.pre_process and not self.post_process and len(self.layers) == 0:
+            # The schedule may pseudo-deallocate our output after sending it. An
+            # empty stage must not return the input object itself: its shape and
+            # storage are still needed to receive and propagate the gradient.
+            hidden_states = hidden_states.clone()
+
+        if mhc_multistream is not None:
+            return hidden_states, mhc_multistream
         return hidden_states
 
     def sharded_state_dict(
@@ -467,8 +1002,16 @@ class HybridStack(MegatronModule):
             dict: The sharded state dictionary for the current object.
         """
 
+        sharded_offsets = sharded_offsets or ()
         sharded_state_dict = {}
         layer_prefix = f'{prefix}layers.'
+
+        if self._has_custom_layers:
+            metadata = dict(metadata or {})
+            if metadata.get("dp_cp_group") is None:
+                metadata["dp_cp_group"] = getattr(self.pg_collection, "dp_cp", None)
+            if metadata["dp_cp_group"] is None:
+                raise ValueError("Custom layer checkpoints require pg_collection.dp_cp.")
 
         for local_layer_idx, layer in enumerate(self.layers):
 
@@ -500,6 +1043,20 @@ class HybridStack(MegatronModule):
                         tp_group=self.tp_group,
                     )
                 )
+
+        local_state_dict: dict = {}
+        self._save_to_state_dict(local_state_dict, '', keep_vars=True)
+        if local_state_dict:
+            metadata = ensure_metadata_has_dp_cp_group(metadata)
+            sharded_state_dict.update(
+                make_sharded_tensors_for_checkpoint(
+                    local_state_dict,
+                    prefix,
+                    sharded_offsets=sharded_offsets,
+                    tp_group=self.tp_group,
+                    dp_cp_group=metadata['dp_cp_group'],
+                )
+            )
 
         return sharded_state_dict
 

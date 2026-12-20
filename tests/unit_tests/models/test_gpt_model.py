@@ -3,7 +3,9 @@
 import inspect
 import logging
 import os
+from contextlib import nullcontext
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -25,8 +27,12 @@ from megatron.core.models.gpt.gpt_layer_specs import (
     get_mlp_module_spec,
 )
 from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.post_training.modelopt.gpt.model_specs import get_gpt_modelopt_spec
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.attention import Attention
+from megatron.core.transformer.cuda_graphs import delete_cuda_graphs
+from megatron.core.transformer.enums import InferenceCudaGraphScope
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_fa_min_version, is_te_min_version
@@ -54,6 +60,7 @@ class TestGPTModel:
                 transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(),
                 vocab_size=100,
                 max_sequence_length=4,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             )
         self.mock_log_single_rank = mock_log_single_rank
 
@@ -77,6 +84,66 @@ class TestGPTModel:
 
         num_weights = sum([p.numel() for p in self.gpt_model.parameters()])
         assert num_weights == 6240
+
+    def test_constructor_rejects_hash_routed_moe(self):
+        config = TransformerConfig(
+            num_layers=2,
+            hidden_size=12,
+            num_attention_heads=4,
+            num_moe_experts=4,
+            moe_num_hash_layers=1,
+            hash_moe_vocab_size=100,
+            moe_token_dispatcher_type="alltoall",
+            use_cpu_initialization=True,
+        )
+
+        with pytest.raises(ValueError, match="supported only by HybridModel"):
+            GPTModel(
+                config=config,
+                transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(),
+                vocab_size=100,
+                max_sequence_length=4,
+            )
+
+    @pytest.mark.parametrize("mtp_num_layers", [None, 0, 1])
+    def test_hsm_requires_two_mtp_layers(self, mtp_num_layers):
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=12,
+            num_attention_heads=4,
+            use_cpu_initialization=True,
+            mtp_num_layers=mtp_num_layers,
+            mtp_hsm=True,
+        )
+        with pytest.raises(ValueError, match="mtp_hsm=True requires mtp_num_layers >= 2"):
+            GPTModel(
+                config=config,
+                transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(),
+                vocab_size=100,
+                max_sequence_length=4,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+            )
+
+        assert config.mtp_hsm is True
+
+    def test_rejects_hybrid_mtp_override(self):
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=12,
+            num_attention_heads=4,
+            use_cpu_initialization=True,
+            mtp_hybrid_override_pattern="*",
+        )
+        with pytest.raises(
+            ValueError, match="mtp_hybrid_override_pattern is not supported by GPTModel"
+        ):
+            GPTModel(
+                config=config,
+                transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(),
+                vocab_size=100,
+                max_sequence_length=4,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+            )
 
     @pytest.mark.internal
     def test_set_input_tensor(self):
@@ -270,7 +337,7 @@ def test_get_mlp_module_spec_interface():
     expected_defaults = {
         "use_te": True,
         "num_experts": None,
-        "moe_grouped_gemm": False,
+        "moe_grouped_gemm": True,
         "fp8": None,
         "use_te_op_fuser": False,
     }
@@ -312,6 +379,7 @@ class TestGPTWithFusedOps:
             transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(use_te_op_fuser=True),
             vocab_size=100,
             max_sequence_length=4,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def teardown_method(self, method) -> None:
@@ -366,6 +434,7 @@ def test_gpt_with_te_activation_func(num_experts, gated_linear_unit):
         gated_linear_unit=gated_linear_unit,
         num_moe_experts=num_experts,
         moe_grouped_gemm=(num_experts is not None),
+        moe_token_dispatcher_type="alltoall",
     )
     gpt_model = GPTModel(
         config=transformer_config,
@@ -374,6 +443,7 @@ def test_gpt_with_te_activation_func(num_experts, gated_linear_unit):
         ),
         vocab_size=128,
         max_sequence_length=128,
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     )
 
     # test
@@ -404,6 +474,7 @@ def test_gpt_with_te_activation_func(num_experts, gated_linear_unit):
 class TestGPTModelWithCustomPG:
     def setup_method(self, method):
         Utils.destroy_model_parallel()
+        Utils.initialize_distributed()
 
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
@@ -513,6 +584,7 @@ class TestGPTWithDynamicInference:
             vocab_size=128,
             max_sequence_length=DynamicInferenceContext.TOKEN_ROUNDER,
             parallel_output=True,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
         self.gpt_model = Float16Module(self.gpt_model.config, self.gpt_model)
 
@@ -591,6 +663,139 @@ class TestGPTWithDynamicInference:
         assert torch.all(padding_logits == 0.0), "Logits for padding tokens are not all zero."
 
 
+class TestGPTDynamicInferencePaddingWithCudaGraphs:
+    """Padding-token zeroing must hold when a forward is replayed from a CUDA graph.
+
+    The zeroing only runs for FP8/FP4 models, so these BF16 tests patch
+    `is_using_quantization_scales` to exercise it without FP8 hardware.
+    """
+
+    def setup_method(self, method):
+        os.environ.pop('NVTE_FUSED_ATTN', None)
+        os.environ.pop('NVTE_FLASH_ATTN', None)
+        os.environ.pop('NVTE_UNFUSED_ATTN', None)
+        Utils.initialize_model_parallel(1, 1)
+        model_parallel_cuda_manual_seed(123, inference_rng_tracker=True, force_reset_rng=True)
+
+    def teardown_method(self, method):
+        delete_cuda_graphs()
+        model_parallel_cuda_manual_seed(123, force_reset_rng=True)
+        Utils.destroy_model_parallel()
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @pytest.mark.parametrize(
+        "inference_cuda_graph_scope", [InferenceCudaGraphScope.layer, InferenceCudaGraphScope.block]
+    )
+    @torch.inference_mode()
+    def test_padding_logits_are_zero_after_cuda_graph_replay(self, inference_cuda_graph_scope):
+        """Replaying a graph with fewer real tokens than it holds still zeroes the padding rows.
+
+        Graphs are captured the way the engine captures them, with dummy requests that fill
+        the graph. Prefill attention never writes the rows of padding tokens, so the test
+        poisons those rows to stand in for stale memory.
+        """
+        config = TransformerConfig(
+            num_layers=2,
+            hidden_size=64,
+            num_attention_heads=4,
+            use_cpu_initialization=True,
+            params_dtype=torch.bfloat16,
+            bf16=True,
+            cuda_graph_impl="local",
+            inference_cuda_graph_scope=inference_cuda_graph_scope,
+            inference_rng_tracker=True,
+        )
+        model = GPTModel(
+            config=config,
+            transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(),
+            vocab_size=128,
+            max_sequence_length=DynamicInferenceContext.TOKEN_ROUNDER,
+            parallel_output=True,
+        )
+        model = Float16Module(config, model).cuda().eval()
+
+        context = DynamicInferenceContext(
+            model_config=TransformerConfig(
+                params_dtype=config.params_dtype,
+                num_layers=config.num_layers,
+                kv_channels=config.hidden_size // config.num_attention_heads,
+                num_attention_heads=config.num_attention_heads,
+            ),
+            # Prefill steps only have 64-token graphs.
+            inference_config=InferenceConfig(
+                max_sequence_length=DynamicInferenceContext.TOKEN_ROUNDER,
+                buffer_size_gb=1.0,
+                block_size_tokens=256,
+                max_tokens=DynamicInferenceContext.TOKEN_ROUNDER,
+                max_requests=4,
+                materialize_only_last_token_logits=False,
+                num_cuda_graphs=1,
+                use_cuda_graphs_for_non_decode_steps=True,
+            ),
+        )
+
+        # Rows of the attention kernel output at or past this index get a stale value.
+        stale_from = torch.zeros(1, dtype=torch.int32, device="cuda")
+        flash_decode_and_prefill = Attention.flash_decode_and_prefill
+
+        def flash_decode_and_prefill_with_stale_rows(self, *args, **kwargs):
+            output = flash_decode_and_prefill(self, *args, **kwargs)
+            rows = torch.arange(output.shape[0], dtype=torch.int32, device=output.device)
+            is_stale = (rows >= stale_from).view(-1, *([1] * (output.dim() - 1)))
+            return output.masked_fill(is_stale, 1.0e4)
+
+        def forward():
+            input_ids, position_ids = context.current_input_and_position_ids()
+            with InferenceMode.active():
+                return model.forward(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    attention_mask=None,
+                    inference_context=context,
+                    runtime_gather_output=True,
+                )
+
+        with (
+            patch.object(
+                Attention, "flash_decode_and_prefill", flash_decode_and_prefill_with_stale_rows
+            ),
+            patch(
+                "megatron.core.transformer.attention.is_using_quantization_scales",
+                return_value=True,
+            ),
+            patch(
+                "megatron.core.models.gpt.gpt_model.is_using_quantization_scales", return_value=True
+            ),
+        ):
+            for graph_batch_dimensions in context.cuda_graph_batch_dimensions_list:
+                context.initialize_attention_state(
+                    construct_graph_dimensions=graph_batch_dimensions
+                )
+                stale_from.fill_(context.padded_active_token_count)
+                forward()
+                context.reset()
+
+            active_token_count = 10
+            context.add_request(
+                DynamicInferenceRequest(
+                    request_id=0,
+                    prompt_tokens=torch.arange(active_token_count, dtype=torch.long, device='cuda'),
+                    sampling_params=SamplingParams(num_tokens_to_generate=1),
+                )
+            )
+            context.initialize_attention_state()
+            assert context.using_cuda_graph_this_step()
+            stale_from.fill_(active_token_count)
+            logits = forward()
+
+        padding_logits = logits[0, active_token_count : context.padded_active_token_count, :]
+        assert padding_logits.numel() > 0
+        assert torch.all(padding_logits == 0.0), "Logits for padding tokens are not all zero."
+
+
 def test_get_transformer_layer_spec_forwards_use_te_activation_func():
     """Test that _get_transformer_layer_spec forwards use_te_activation_func.
 
@@ -627,3 +832,226 @@ def test_get_transformer_layer_spec_forwards_use_te_activation_func():
         assert (
             call_kwargs.get('use_te_activation_func') is True
         ), "use_te_activation_func must be forwarded from config"
+
+
+def test_gpt_builder_forwards_rope_scaling_factor(run_config):
+    """Test that gpt_builder forwards rope_scaling_factor to GPTModel.
+
+    Regression test for https://github.com/NVIDIA/Megatron-LM/issues/6305
+    The --rope-scaling-factor flag was silently ignored because gpt_builder
+    passed rope_scaling but not rope_scaling_factor, so GPTModel always fell
+    back to its default factor of 8.0.
+    """
+    run_config.tokenizer.padded_vocab_size = 512
+    mock_config = MagicMock()
+
+    mock_args = MagicMock()
+    mock_args.spec = None
+    mock_args.transformer_impl = "transformer_engine"
+    mock_args.experimental_attention_variant = None
+    mock_args.num_experts = None
+    mock_args.heterogeneous_layers_config_path = None
+    mock_args.mtp_num_layers = None
+    mock_args.use_rope_scaling = True
+    mock_args.rope_scaling_factor = 32.0
+
+    with (
+        patch('gpt_builders.GPTModel') as mock_gpt_model,
+        patch('gpt_builders._get_transformer_layer_spec'),
+    ):
+        from gpt_builders import gpt_builder
+
+        gpt_builder(mock_args, pre_process=True, post_process=True, config=mock_config)
+
+        mock_gpt_model.assert_called_once()
+        _, call_kwargs = mock_gpt_model.call_args
+        assert call_kwargs["vocab_size"] == 512
+        assert (
+            call_kwargs.get('rope_scaling_factor') == 32.0
+        ), "rope_scaling_factor must be forwarded from args"
+
+
+@pytest.mark.parametrize(
+    ("init_model_with_meta_device", "use_cpu_initialization", "fp8_output_proj"),
+    [
+        pytest.param(False, False, False, id="eager"),
+        pytest.param(True, False, False, id="meta"),
+        pytest.param(True, True, False, id="meta_cpu_init"),
+        pytest.param(
+            True,
+            False,
+            True,
+            id="meta_te_lm_head",
+            marks=pytest.mark.skipif(
+                not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10),
+                reason="MXFP8 output projection requires Blackwell (SM >= 10)",
+            ),
+        ),
+    ],
+)
+def test_tied_embedding_copies_match_across_pipeline_stages(
+    init_model_with_meta_device, use_cpu_initialization, fp8_output_proj
+):
+    """The last-stage copy of a tied embedding equals the first-stage embedding at construction,
+    also when the model is built on the meta device (the TE LM head is a tied copy that is meta)."""
+    Utils.initialize_model_parallel(pipeline_model_parallel_size=2)
+    model_parallel_cuda_manual_seed(123)
+    params_dtype = torch.bfloat16 if fp8_output_proj else torch.float32
+    fp8_kwargs = (
+        dict(bf16=True, fp8="hybrid", fp8_recipe="mxfp8", fp8_output_proj=True)
+        if fp8_output_proj
+        else {}
+    )
+    config = TransformerConfig(
+        num_layers=2,
+        hidden_size=128,
+        num_attention_heads=4,
+        pipeline_model_parallel_size=2,
+        pipeline_dtype=params_dtype,
+        params_dtype=params_dtype,
+        # Distinct init distributions, so the copies cannot already match before the sync.
+        embedding_init_method_std=1.0,
+        init_model_with_meta_device=init_model_with_meta_device,
+        use_cpu_initialization=use_cpu_initialization,
+        **fp8_kwargs,
+    )
+    # CPU initialization under meta-device initialization is the ModelOpt checkpoint-load flow,
+    # which builds with the ModelOpt spec; TE linear layers cannot be CPU-initialized on meta.
+    transformer_layer_spec = (
+        get_gpt_modelopt_spec(config)
+        if use_cpu_initialization
+        else get_gpt_layer_with_transformer_engine_spec()
+    )
+    with torch.device("meta") if init_model_with_meta_device else nullcontext():
+        model = GPTModel(
+            config=config,
+            transformer_layer_spec=transformer_layer_spec,
+            vocab_size=128,
+            max_sequence_length=8,
+            pre_process=parallel_state.is_pipeline_first_stage(),
+            post_process=parallel_state.is_pipeline_last_stage(),
+            share_embeddings_and_output_weights=True,
+        )
+
+    # The decoder keeps the production device placement (ModelOpt materializes it after
+    # construction), so the cases above exercise the real layers rather than a stand-in.
+    assert any(p.is_meta for p in model.decoder.parameters()) == init_model_with_meta_device
+    weight = model.shared_embedding_or_output_weight()
+    assert not weight.is_meta
+    embd_group = parallel_state.get_embedding_group()
+    reference = weight.detach().clone()
+    torch.distributed.broadcast(
+        reference, src=torch.distributed.get_process_group_ranks(embd_group)[0], group=embd_group
+    )
+    assert torch.equal(weight, reference)
+
+    Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("share_embeddings_and_output_weights", [True, False])
+def test_word_embedding_marker_reaches_tied_copies_only(share_embeddings_and_output_weights):
+    """Input-embedding transforms reach a tied output copy, but not an untied output head."""
+    Utils.initialize_model_parallel(pipeline_model_parallel_size=2)
+    model_parallel_cuda_manual_seed(123)
+    config = TransformerConfig(
+        num_layers=2,
+        hidden_size=128,
+        num_attention_heads=4,
+        pipeline_model_parallel_size=2,
+        pipeline_dtype=torch.float32,
+    )
+    model = GPTModel(
+        config=config,
+        transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(),
+        vocab_size=128,
+        max_sequence_length=8,
+        pre_process=parallel_state.is_pipeline_first_stage(),
+        post_process=parallel_state.is_pipeline_last_stage(),
+        share_embeddings_and_output_weights=share_embeddings_and_output_weights,
+    )
+
+    if parallel_state.is_pipeline_first_stage():
+        assert model.embedding.word_embeddings.weight.is_word_embedding_parameter
+    if parallel_state.is_pipeline_last_stage():
+        marked = getattr(model.output_layer.weight, "is_word_embedding_parameter", False)
+        assert marked == share_embeddings_and_output_weights
+
+    Utils.destroy_model_parallel()
+
+
+class _FakeProcessGroup:
+    """Process group stand-in exposing only the rank and size that a sequence split reads."""
+
+    def __init__(self, rank, size) -> None:
+        self._rank = rank
+        self._size = size
+
+    def rank(self):
+        return self._rank
+
+    def size(self):
+        return self._size
+
+
+@pytest.mark.parametrize("embedding_scatters", [True, False])
+def test_preprocess_splits_padding_mask_over_model_tp_group(monkeypatch, embedding_scatters):
+    """Under sequence parallelism the padding mask is split over ``pg_collection.tp``.
+
+    Regression test for https://github.com/NVIDIA/Megatron-LM/issues/7452 (finding 5): the
+    decoder input was split over the model's TP group but the MoE padding mask over the global
+    TP group, so a rank whose rank differs between the two groups masked tokens it does not hold.
+    """
+    sequence_length, batch_size, hidden_size = 8, 2, 4
+    model_tp_group = _FakeProcessGroup(rank=1, size=2)
+    # Stands in for the global TP group that an omitted ``group`` falls back to.
+    global_tp_group = _FakeProcessGroup(rank=0, size=2)
+    scatter_groups = []
+
+    def fake_scatter(tensor, group=None):
+        group = global_tp_group if group is None else group
+        scatter_groups.append(group)
+        chunk = tensor.shape[0] // group.size()
+        return tensor[group.rank() * chunk : (group.rank() + 1) * chunk]
+
+    monkeypatch.setattr(
+        "megatron.core.models.gpt.gpt_model.tensor_parallel.scatter_to_sequence_parallel_region",
+        fake_scatter,
+    )
+    # Each hidden state holds its token position, so the output shows which tokens a rank holds.
+    embeddings = (
+        torch.arange(sequence_length, dtype=torch.float32)
+        .view(sequence_length, 1, 1)
+        .expand(sequence_length, batch_size, hidden_size)
+    )
+    chunk = sequence_length // model_tp_group.size()
+    local_tokens = torch.arange(sequence_length)[
+        model_tp_group.rank() * chunk : (model_tp_group.rank() + 1) * chunk
+    ]
+    # The embedding either splits over its own tp_group (pg_collection.tp) or leaves it to GPTModel.
+    embedding = MagicMock(
+        return_value=embeddings[local_tokens] if embedding_scatters else embeddings
+    )
+    embedding.scatter_to_sequence_parallel = embedding_scatters
+    model = SimpleNamespace(
+        pre_process=True,
+        embedding=embedding,
+        config=SimpleNamespace(sequence_parallel=True, multi_latent_attention=False),
+        pg_collection=SimpleNamespace(tp=model_tp_group),
+        position_embedding_type="none",
+    )
+    padding_mask = torch.zeros(batch_size, sequence_length, dtype=torch.bool)
+    padding_mask[0, 3:] = True
+    padding_mask[1, 6:] = True
+
+    output = GPTModel._preprocess(
+        model,
+        input_ids=torch.zeros(batch_size, sequence_length, dtype=torch.long),
+        position_ids=torch.arange(sequence_length).repeat(batch_size, 1),
+        padding_mask=padding_mask,
+    )
+    decoder_input, local_padding_mask = output[0], output[5]
+
+    assert torch.equal(decoder_input[:, 0, 0].long(), local_tokens)
+    assert torch.equal(local_padding_mask, padding_mask[:, local_tokens])
+    # Every split, the padding mask included, uses the model's TP group.
+    assert all(group is model_tp_group for group in scatter_groups)

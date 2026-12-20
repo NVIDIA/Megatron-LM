@@ -5,19 +5,58 @@
 import asyncio
 import json
 import logging
+import math
 import time
 import uuid
+from collections.abc import Iterable
 
 from megatron.core.inference.inference_request import unwrap_serialized_tensors
 
+from .endpoints.common import generation_finish_reason
+
 logger = logging.getLogger(__name__)
+
+# JSON cannot represent non-finite floats: `orjson.dumps` encodes them as null and the
+# std-json fallback emits `-Infinity` literals that strict parsers reject.
+# Use the standard floor of -9999.0, which other inference backends also use, e.g. vLLM:
+# https://github.com/vllm-project/vllm/blob/85c1365bd971/vllm/entrypoints/openai/completion/serving.py#L703
+# https://github.com/vllm-project/vllm/blob/85c1365bd971/vllm/entrypoints/generate/base/serving.py#L376-L388
+JSON_SAFE_LOGPROB_FLOOR = -9999.0
+
+
+def json_safe_logprob(logprob: float) -> float:
+    """Clamp one logprob to a finite, JSON-representable value."""
+    return logprob if math.isfinite(logprob) else JSON_SAFE_LOGPROB_FLOOR
+
+
+def json_safe_logprobs(logprobs: Iterable[float]) -> list[float]:
+    """Clamp a sequence of logprobs elementwise."""
+    return [json_safe_logprob(logprob) for logprob in logprobs]
+
+
+def json_safe_top_n_logprobs(
+    top_n_logprobs: Iterable[dict[str, float] | None],
+) -> list[dict[str, float] | None]:
+    """Clamp the values of per-position `{token: logprob}` dicts."""
+    return [
+        (
+            {token: json_safe_logprob(logprob) for token, logprob in entry.items()}
+            if isinstance(entry, dict)
+            else entry
+        )
+        for entry in top_n_logprobs
+    ]
 
 
 def _top_logprob_entries(top_logprobs):
     if not isinstance(top_logprobs, dict):
         return []
     return [
-        {"token": str(token), "logprob": logprob, "bytes": list(str(token).encode("utf-8"))}
+        {
+            "token": str(token),
+            "logprob": json_safe_logprob(logprob),
+            "bytes": list(str(token).encode("utf-8")),
+        }
         for token, logprob in top_logprobs.items()
     ]
 
@@ -34,7 +73,7 @@ def _token_logprobs(tokenizer, token_ids, log_probs, top_log_probs, chat, start_
         entries.append(
             {
                 "token": token,
-                "logprob": log_probs[i] if i < len(log_probs) else None,
+                "logprob": json_safe_logprob(log_probs[i]) if i < len(log_probs) else None,
                 "bytes": list(token.encode("utf-8")),
                 "top_logprobs": _top_logprob_entries(token_top_logprobs),
             }
@@ -46,10 +85,10 @@ def _token_logprobs(tokenizer, token_ids, log_probs, top_log_probs, chat, start_
     return {
         "tokens": [entry["token"] for entry in entries],
         "token_logprobs": [entry["logprob"] for entry in entries],
-        "top_logprobs": [
+        "top_logprobs": json_safe_top_n_logprobs(
             top_log_probs[i] if top_log_probs is not None and i < len(top_log_probs) else None
             for i in range(len(entries))
-        ],
+        ),
         "text_offset": offsets,
     }
 
@@ -57,10 +96,10 @@ def _token_logprobs(tokenizer, token_ids, log_probs, top_log_probs, chat, start_
 def _prompt_logprobs(tokenizer, token_ids, log_probs, top_log_probs):
     token_ids = list(token_ids or [])
     tokens = [tokenizer.detokenize([token_id]) for token_id in token_ids]
-    token_logprobs = [None] + list(log_probs or [])
+    token_logprobs = [None] + json_safe_logprobs(log_probs or [])
     token_logprobs = token_logprobs[: len(tokens)]
     token_logprobs.extend([None] * (len(tokens) - len(token_logprobs)))
-    prompt_top_logprobs = [None] + list(top_log_probs or [])
+    prompt_top_logprobs = [None] + json_safe_top_n_logprobs(top_log_probs or [])
     prompt_top_logprobs = prompt_top_logprobs[: len(tokens)]
     prompt_top_logprobs.extend([None] * (len(tokens) - len(prompt_top_logprobs)))
 
@@ -78,9 +117,7 @@ def _prompt_logprobs(tokenizer, token_ids, log_probs, top_log_probs):
 
 
 def _finish_reason(result):
-    requested = (result.get("sampling_params") or {}).get("num_tokens_to_generate")
-    generated = len(result.get("generated_tokens") or [])
-    return "length" if requested is not None and generated >= requested else "stop"
+    return generation_finish_reason(result)
 
 
 def _safe_content_prefix(content, markers):
@@ -125,7 +162,7 @@ class StreamingChatParser:
     def parse(self, text, *, finished=False):
         """Parse accumulated text and return zero or more structured deltas."""
         try:
-            content, metadata = self._parse(text)
+            content, metadata = self._parse(text, finished=finished)
         except Exception:
             logger.exception("Failed to parse a streaming chat delta.")
             return []
@@ -369,6 +406,9 @@ async def openai_stream(
                 delta = ""
                 logprobs = None
 
+            if is_final:
+                delta += state["detokenizer"].finish()
+
             parser = state["parser"]
             if parser is not None:
                 parsed_deltas = parser.parse(state["detokenizer"].text, finished=is_final)
@@ -395,7 +435,7 @@ async def openai_stream(
                             }
                         ]
                     )
-            elif new_tokens:
+            elif delta or logprobs is not None:
                 choice = {"index": index, "logprobs": logprobs, "finish_reason": None}
                 choice["delta" if chat else "text"] = {"content": delta} if chat else delta
                 yield sse([choice])
@@ -406,9 +446,12 @@ async def openai_stream(
             prompt_len = result.get("prompt_length")
             if prompt_len is None:
                 prompt_len = len(result.get("prompt_tokens") or [])
-            prompt_tokens = max(prompt_tokens, prompt_len)
+            prompt_tokens = max(prompt_tokens, prompt_len) if chat else prompt_tokens + prompt_len
             completion_tokens += len(result.get("generated_tokens") or [])
-            cached_token_count = max(cached_token_count, result.get("num_cached_tokens", 0))
+            if chat:
+                cached_token_count = max(cached_token_count, result.get("num_cached_tokens", 0))
+            else:
+                cached_token_count += result.get("num_cached_tokens", 0)
             parser = state["parser"]
             choice = {
                 "index": index,
@@ -417,7 +460,7 @@ async def openai_stream(
                     parser.finish_reason(result) if parser is not None else _finish_reason(result)
                 ),
                 "generation_token_ids": list(state["tokens"]),
-                "generation_log_probs": list(state["log_probs"]),
+                "generation_log_probs": json_safe_logprobs(state["log_probs"]),
                 "generated_text": state["detokenizer"].text,
                 "generated_length": len(state["tokens"]),
             }

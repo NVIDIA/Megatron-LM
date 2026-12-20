@@ -1,23 +1,33 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Memory-accounting tests for Megatron-FSDP."""
+"""Memory-accounting tests for Megatron-FSDP.
 
+Tests asserting memory usage or storage release belong here, including during
+CUDA graph capture and replay.
+"""
+
+import gc
 import logging
 
 import pytest
 import torch
 import torch.distributed as dist
+import transformer_engine.pytorch as te
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import Partial, Replicate, Shard
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
+    FsdpContext,
+    GradientFinalizationMode,
     Placements,
+    PrefetchOrder,
+    RuntimePolicy,
     fully_shard,
     fully_shard_context,
     fully_shard_optimizer,
 )
-from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.placement import Flat
+from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.placement import RowAtomic
 from megatron.core.distributed.fsdp.src.megatron_fsdp.mixed_precision import MixedPrecisionPolicy
 
 logger = logging.getLogger(__name__)
@@ -51,7 +61,7 @@ class ElementwiseModel(nn.Module):
         return torch.relu(x + self.weight[0])
 
 
-def _flat_placements() -> Placements:
+def _default_placements() -> Placements:
     return Placements(dp_axes=[0], parameter=[Shard(0)], gradient=[Shard(0)], optimizer=[Shard(0)])
 
 
@@ -71,6 +81,45 @@ def _mb(num_bytes: int) -> str:
     return f"{num_bytes / 1024**2:.2f} MB"
 
 
+def test_shared_layer_releases_storage(distributed_setup):
+    """Release weights per invocation while accumulating gradients from both uses."""
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    layer = nn.Linear(4, 4, bias=False, device=device)
+    nn.init.ones_(layer.weight)
+    full_weight = layer.weight
+    model = nn.Sequential(layer, layer)
+    with fully_shard_context(
+        FsdpContext(
+            device=device, runtime_policy=RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
+        )
+    ):
+        fully_shard(layer, mesh, _default_placements())
+
+    sharded_weight = layer.weight
+    completions = []
+
+    def check_data_and_grad(module, _grad_input, _grad_output):
+        # Each invocation releases its weight storage when its backward finishes.
+        assert module.weight is sharded_weight
+        assert full_weight.untyped_storage().nbytes() == 0
+        if not completions:
+            # The shared weight's gradient still awaits the other use's contribution.
+            assert module.weight.grad is None
+        completions.append(module)
+
+    # Observe PyTorch's completion independently of MFSDP's hook wrapper.
+    layer.register_full_backward_hook(check_data_and_grad)
+    x = torch.ones(2, 4, device=device, requires_grad=True)
+    model(x).sum().backward()
+    assert len(completions) == 2
+    # Each use contributes 8 to every weight gradient.
+    torch.testing.assert_close(
+        layer.weight.grad.full_tensor(), torch.full((4, 4), 16.0, device=device)
+    )
+    torch.testing.assert_close(x.grad, torch.full_like(x, 16.0))
+
+
 @pytest.mark.parametrize("main_params_dtype", [torch.bfloat16, torch.float32])
 def test_persistent_sharded_storage(distributed_setup, main_params_dtype):
     """FSDP should retain only its sharded weights and gradients at rest."""
@@ -84,10 +133,10 @@ def test_persistent_sharded_storage(distributed_setup, main_params_dtype):
     dim = 4096
     dtype = torch.bfloat16
     model = MultiChildModel(dim=dim, num_children=8).to(dtype=dtype)
-    placements = _flat_placements()
+    placements = _default_placements()
     policy = MixedPrecisionPolicy(main_params_dtype=main_params_dtype)
     allocated_before = torch.cuda.memory_allocated(device)
-    with fully_shard_context(device=device):
+    with fully_shard_context(FsdpContext(device=device)):
         for layer in model.layers:
             fully_shard(layer, mesh=mesh, placements=placements, mixed_precision_policy=policy)
         fully_shard(model, mesh=mesh, placements=placements, mixed_precision_policy=policy)
@@ -97,11 +146,16 @@ def test_persistent_sharded_storage(distributed_setup, main_params_dtype):
     if main_params_dtype == dtype:
         # Model and main weights alias, leaving only one BF16 weight buffer and one
         # BF16 main-gradient buffer per child.
-        assert all(
-            group.model_weight is group.main_weight
-            for layer in model.layers
-            for group in layer.parameter_groups
-        )
+        for layer_index, layer in enumerate(model.layers):
+            for group_index, group in enumerate(layer.parameter_groups):
+                assert group.model_weight is group.main_weight, (
+                    f"Layer {layer_index}, parameter group {group_index} should alias "
+                    "model and main weights."
+                )
+                assert group.post_optimizer_model_weight is group.model_weight, (
+                    f"ZeRO-3 layer {layer_index}, parameter group {group_index} should use "
+                    "model_weight itself as its post-optimizer model weight."
+                )
         expected_per_child_nbytes = 2 * child_weight_nbytes
     else:
         # FP32 main weights require a distinct buffer in addition to the BF16 model
@@ -122,10 +176,10 @@ def test_persistent_sharded_storage(distributed_setup, main_params_dtype):
 
 
 @pytest.mark.parametrize(
-    "unify_communication_stream", [False, True], ids=["separate_streams", "unified_stream"]
+    "overlap_allgather_reduction", [True, False], ids=["separate_streams", "unified_stream"]
 )
 def test_training_step_peak_memory_bounds_full_size_buffers(
-    distributed_setup, unify_communication_stream
+    distributed_setup, overlap_allgather_reduction
 ):
     """A training step should stay within its full-size-buffer bound."""
     rank = distributed_setup.rank
@@ -137,10 +191,18 @@ def test_training_step_peak_memory_bounds_full_size_buffers(
     mesh = init_device_mesh(device.type, (world_size,))
     dim = 4096
     dtype = torch.bfloat16
-    model = MultiChildModel(dim=dim, num_children=8).to(dtype=dtype)
-    placements = _flat_placements()
+    # Keep full-sized weights/gradients without cuBLAS's version-dependent scratch.
+    model = MultiChildModel(dim=dim, num_children=0)
+    model.layers.extend(ElementwiseModel(dim) for _ in range(8))
+    model = model.to(dtype=dtype)
+    placements = _default_placements()
     policy = MixedPrecisionPolicy(main_params_dtype=dtype, main_grads_dtype=dtype)
-    with fully_shard_context(device=device, unify_communication_stream=unify_communication_stream):
+    with fully_shard_context(
+        FsdpContext(
+            device=device,
+            runtime_policy=RuntimePolicy(overlap_allgather_reduction=overlap_allgather_reduction),
+        )
+    ):
         for layer in model.layers:
             fully_shard(layer, mesh=mesh, placements=placements, mixed_precision_policy=policy)
         fully_shard(model, mesh=mesh, placements=placements, mixed_precision_policy=policy)
@@ -154,30 +216,34 @@ def test_training_step_peak_memory_bounds_full_size_buffers(
         model(x).float().sum().backward()
         optimizer.step()
 
-    child_weight_nbytes = dim * dim * torch.empty((), dtype=dtype).element_size()
+    # Materialize gradient state and record the traversal before measuring prefetch.
+    train_step()
+
+    gc.collect()
+    torch.cuda.synchronize(device)
     resting_allocated = torch.cuda.memory_allocated(device)
     torch.cuda.reset_peak_memory_stats(device)
     train_step()
     peak_delta = torch.cuda.max_memory_allocated(device) - resting_allocated
 
-    # Backward keeps the current child and one prefetched child unsharded. The current
-    # child also has a full wgrad until it is copied into a full reduce-scatter input.
-    # With separate streams, their allocation cannot reuse the released full-weight
-    # storage, for a four-buffer peak. With a unified stream, the release precedes the
-    # allocation on that stream, reducing the peak to three. Allow one additional buffer
-    # for cuBLAS workspace, allocator granularity, and small temporaries.
-    full_buffer_bound = 4 if unify_communication_stream else 5
-    bound_nbytes = full_buffer_bound * child_weight_nbytes
+    # Backward keeps the current child and one prefetched child unsharded. Gradient
+    # readiness can precede module completion, so the full wgrad and packed reduce-scatter
+    # input may also coexist before resharding. Both stream configurations therefore
+    # allow four full buffers. The slack on top covers
+    # allocator granularity and small temporaries, measured at ~169 KiB.
+    child_weight_nbytes = dim * dim * torch.empty((), dtype=dtype).element_size()
+    full_buffer_bound = 4
+    bound_nbytes = full_buffer_bound * child_weight_nbytes + 1024**2
 
     assert peak_delta < bound_nbytes, (
         "FSDP training-step peak memory exceeded the full-size-buffer bound: "
         f"rank={rank}, peak_delta={_mb(peak_delta)}, "
-        f"{full_buffer_bound}_full_child_buffers={_mb(bound_nbytes)}"
+        f"bound={_mb(bound_nbytes)} ({full_buffer_bound} full child buffers + 1.00 MB)"
     )
 
 
-def test_zero1_memory_matches_sharded_optimizer_and_replicated_weight(distributed_setup):
-    """First-step peak memory should match the expected ZeRO-1 training allocations."""
+def test_zero1_memory_uses_sharded_optimizer_and_replicated_weight(distributed_setup):
+    """ZeRO-1 keeps optimizer state sharded while model weights are replicated."""
     world_size = distributed_setup.world_size
     device = distributed_setup.device
     if world_size < 2:
@@ -187,84 +253,68 @@ def test_zero1_memory_matches_sharded_optimizer_and_replicated_weight(distribute
     num_tokens = 256
     dtype = torch.bfloat16
     x = torch.ones(num_tokens, dim, device=device, dtype=dtype)
+    # Clear process-global caches before the baseline so releasing a previous
+    # test's workspace cannot hide this model's allocations.
+    torch._C._cuda_clearCublasWorkspaces()
+    gc.collect()
+    torch.cuda.synchronize(device)
+    allocated_before_setup = torch.cuda.memory_allocated(device)
     model = ElementwiseModel(dim).to(device=device, dtype=dtype)
     mesh = init_device_mesh(device.type, (world_size,))
     placements = _zero1_placements()
-    with fully_shard_context(device=device):
+    with fully_shard_context(FsdpContext(device=device)):
         fully_shard(model, mesh=mesh, placements=placements)
     optimizer = torch.optim.Adam(model.parameters(), lr=0.01, foreach=False)
     fully_shard_optimizer(optimizer)
     (parameter_group,) = model.parameter_groups
 
-    allocated_before_training = torch.cuda.memory_allocated(device)
+    full_bf16_weight_nbytes = dim * dim * torch.empty((), dtype=dtype).element_size()
+    sharded_bf16_weight_nbytes = full_bf16_weight_nbytes // world_size
+    sharded_fp32_weight_nbytes = (
+        dim * dim // world_size * torch.empty((), dtype=torch.float32).element_size()
+    )
     torch.cuda.reset_peak_memory_stats(device)
 
-    loss = model(x).sum()
-    loss.backward()
-    optimizer.step()
-    assert parameter_group.model_weight.placements == (Flat(),)
+    def train_step() -> None:
+        loss = model(x).sum()
+        loss.backward()
+        optimizer.step()
 
-    actual_optimizer_size = sum(
+    train_step()
+    peak_nbytes = torch.cuda.max_memory_allocated(device) - allocated_before_setup
+    resting_nbytes = torch.cuda.memory_allocated(device) - allocated_before_setup
+    assert parameter_group.model_weight.placements == (Replicate(),)
+    assert parameter_group.post_optimizer_model_weight.placements == (RowAtomic(),)
+
+    optimizer_state_nbytes = sum(
         state["exp_avg"].to_local().nbytes + state["exp_avg_sq"].to_local().nbytes
         for state in optimizer.state.values()
     )
-    actual_training_growth = torch.cuda.max_memory_allocated(device) - allocated_before_training
-
-    # Theoretical sharded Adam size.
-    shard_numel = dim * dim // world_size
-    fp32_size = torch.empty((), dtype=torch.float32).element_size()
-    bf16_size = torch.empty((), dtype=dtype).element_size()
-    theoretical_optimizer_size = 2 * shard_numel * fp32_size
-
-    # ElementwiseModel itself is the only layer in this test model.
-    num_layers = 1
-    full_bf16_weight_size = dim * dim * bf16_size
-    sharded_bf16_weight_size = full_bf16_weight_size // world_size
-    sharded_fp32_weight_size = shard_numel * fp32_size
-    activation_size = num_tokens * dim * bf16_size
-    # Backward peak growth:
-    # - Unsharded model weight: dim * dim * bf16_size.
-    backward_model_weight_size = full_bf16_weight_size
-    # - Full parameter gradient: dim * dim * bf16_size.
-    backward_parameter_gradient_size = full_bf16_weight_size
-    # - Unreduced partial-gradient buffer: dim * dim * bf16_size.
-    backward_partial_gradient_size = full_bf16_weight_size
-    # - Earlier-layer activations: (num_layers - 1) * num_tokens * dim * bf16_size.
-    #   This one-layer model has no stacked activation at its backward peak.
-    backward_stacked_activation_size = (num_layers - 1) * activation_size
-    # - Released baseline model-weight shard: -(dim * dim * bf16_size / world_size).
-    released_sharded_model_weight_size = sharded_bf16_weight_size
-    theoretical_backward_growth = (
-        backward_model_weight_size
-        + backward_parameter_gradient_size
-        + backward_partial_gradient_size
-        + backward_stacked_activation_size
-        - released_sharded_model_weight_size
+    # The Partial main gradient retains a full buffer; its optimizer-layout view is
+    # sharded and aliases that storage. Model weights are replicated; FP32 main
+    # weights and the two Adam states are sharded.
+    full_bf16_grad_nbytes = full_bf16_weight_nbytes
+    assert parameter_group.main_grad.placements == (Partial("avg"),)
+    assert parameter_group.main_grad.local_buffer.nbytes == full_bf16_grad_nbytes
+    assert parameter_group.pre_optimizer_main_grad.local_buffer.nbytes == sharded_bf16_weight_nbytes
+    expected_resting_nbytes = (
+        full_bf16_weight_nbytes + full_bf16_grad_nbytes + 3 * sharded_fp32_weight_nbytes
     )
-
-    # First-Adam-step peak growth:
-    # - Model weight grows from sharded to full BF16: full - sharded BF16 weight.
-    optimizer_model_weight_growth = full_bf16_weight_size - sharded_bf16_weight_size
-    # - BF16 main gradient shrinks from full to sharded: -(full - sharded BF16 weight).
-    optimizer_main_gradient_reduction = full_bf16_weight_size - sharded_bf16_weight_size
-    # - Casted gradient: shard_numel * fp32_size.
-    optimizer_casted_gradient_size = sharded_fp32_weight_size
-    # - Optimizer states exp_avg and exp_avg_sq: 2 * shard_numel * fp32_size.
-    optimizer_state_size = 2 * sharded_fp32_weight_size
-    # - Two FP32 buffers that briefly coexist while Adam computes the
-    #   bias-corrected denominator: 2 * shard_numel * fp32_size.
-    optimizer_temporary_size = 2 * sharded_fp32_weight_size
-    theoretical_optimizer_growth = (
-        optimizer_model_weight_growth
-        - optimizer_main_gradient_reduction
-        + optimizer_casted_gradient_size
-        + optimizer_state_size
-        + optimizer_temporary_size
+    # On the first backward, unpacked wgrad and packed collective input coexist
+    # with persistent weights/gradients, before Adam's two states are created.
+    backward_peak_nbytes = (
+        full_bf16_weight_nbytes
+        + full_bf16_grad_nbytes
+        + sharded_fp32_weight_nbytes
+        + 2 * full_bf16_grad_nbytes
     )
-    theoretical_training_growth = max(theoretical_backward_growth, theoretical_optimizer_growth)
-
-    assert actual_optimizer_size == theoretical_optimizer_size
-    assert abs(actual_training_growth - theoretical_training_growth) < 1024**2
+    # Adam additionally holds the casted gradient and the sqrt and division
+    # intermediates in ``denom = (exp_avg_sq.sqrt() / bias_correction2_sqrt).add_(eps)``.
+    optimizer_peak_nbytes = expected_resting_nbytes + 3 * sharded_fp32_weight_nbytes
+    expected_peak_nbytes = max(backward_peak_nbytes, optimizer_peak_nbytes)
+    assert optimizer_state_nbytes == 2 * sharded_fp32_weight_nbytes
+    assert resting_nbytes < expected_resting_nbytes + 1024**2
+    assert peak_nbytes < expected_peak_nbytes + 1024**2
 
 
 def test_deleted_model_releases_fsdp_storage(distributed_setup):
@@ -278,8 +328,8 @@ def test_deleted_model_releases_fsdp_storage(distributed_setup):
     # only detects storage retained by the deleted FSDP model itself.
     allocated_before = torch.cuda.memory_allocated(device)
     model = ElementwiseModel(dim=8192).to(dtype=torch.bfloat16, device=device)
-    with fully_shard_context(device=device):
-        fully_shard(model, mesh=mesh, placements=_flat_placements())
+    with fully_shard_context(FsdpContext(device=device)):
+        fully_shard(model, mesh=mesh, placements=_default_placements())
 
     x = torch.ones(1, 8192, dtype=torch.bfloat16, device=device)
     output = model(x)
@@ -300,9 +350,9 @@ def test_fully_shard_returns_to_resting_memory(distributed_setup):
     dim = 4096
     dtype = torch.bfloat16
     model = MultiChildModel(dim=dim, num_children=2).to(dtype=dtype, device=device)
-    placements = _flat_placements()
+    placements = _default_placements()
     policy = MixedPrecisionPolicy(main_params_dtype=dtype, main_grads_dtype=dtype)
-    with fully_shard_context(device=device):
+    with fully_shard_context(FsdpContext(device=device)):
         for layer in model.layers:
             fully_shard(layer, mesh=mesh, placements=placements, mixed_precision_policy=policy)
         fully_shard(model, mesh=mesh, placements=placements, mixed_precision_policy=policy)
@@ -341,7 +391,7 @@ def test_fully_shard_returns_to_resting_memory(distributed_setup):
     [
         pytest.param(_zero1_placements, id="zero1"),
         pytest.param(_zero2_placements, id="zero2"),
-        pytest.param(_flat_placements, id="zero3"),
+        pytest.param(_default_placements, id="zero3"),
     ],
 )
 def test_fully_shard_reduces_peak_training_memory(distributed_setup, placements_factory):
@@ -378,7 +428,7 @@ def test_fully_shard_reduces_peak_training_memory(distributed_setup, placements_
 
     torch.manual_seed(4321)
     model = nn.Sequential(*[nn.Linear(dim, dim, dtype=dtype) for _ in range(layers)]).to(device)
-    with fully_shard_context(device=device):
+    with fully_shard_context(FsdpContext(device=device)):
         for layer in model:
             fully_shard(
                 layer,
@@ -405,3 +455,32 @@ def test_fully_shard_reduces_peak_training_memory(distributed_setup, placements_
         f"Expected FSDP to reduce peak training memory on rank {rank}: "
         f"baseline={_mb(baseline_peak)}, sharded={_mb(sharded_peak)}"
     )
+
+
+@pytest.mark.parametrize(
+    "mode", [GradientFinalizationMode.REDUCE_OUTER_AND_WAIT, GradientFinalizationMode.REDUCE_OUTER]
+)
+def test_fused_wgrad_releases_buffers(distributed_setup, mode):
+    """Release the reduce-scatter input after backward in either finalization mode."""
+    if distributed_setup.world_size < 2:
+        pytest.skip("Requires a separate reduce-scatter input.")
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    layer = te.Linear(16, 16, device=device, fuse_wgrad_accumulation=True)
+    with fully_shard_context(FsdpContext(device=device)) as context:
+        fully_shard(layer, mesh=mesh, placements=_default_placements())
+    (group,) = layer.parameter_groups
+    x = torch.randn(4, 16, device=device)
+
+    def train():
+        layer.zero_grad(set_to_none=True)
+        with context.finalize_gradients(mode=mode):
+            layer(x).sum().backward()
+        if mode == GradientFinalizationMode.REDUCE_OUTER:
+            context.finish_grad_sync()
+        assert group.partial_grad is None
+
+    train()
+    allocated = torch.cuda.memory_allocated(device)
+    train()
+    assert torch.cuda.memory_allocated(device) == allocated

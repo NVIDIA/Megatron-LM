@@ -9,7 +9,9 @@ on:
 
 jobs:
   pre-flight:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@c1a0837f362a1a696e647238ab1cf916b2a7cf4a # v1.8.6
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@037094bcc9138c72bc125418e6e3653f9e1c4160 # v1.11.0
+    with:
+      workflow_ref: 037094bcc9138c72bc125418e6e3653f9e1c4160 # pragma: allowlist secret
     if: github.repository == 'NVIDIA/Megatron-LM'
 
   codeowners-approval:
@@ -32,12 +34,18 @@ jobs:
           ref: v0.1
           path: codeowner-multi-approval-action
 
-      - name: Check Codeowners Approval
-        uses: ./codeowner-multi-approval-action
+      - name: Install uv
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
         with:
-          pr-number: ${{ fromJSON(steps.get-pr-info.outputs.pr-info || '{}').number }}
-          repo-name: ${{ github.repository }}
-          github-token: ${{ secrets.PAT }}
+          version: 0.7.2
+          enable-cache: false
+
+      - name: Check Codeowners Approval
+        env:
+          GITHUB_TOKEN: ${{ secrets.PAT }}
+          PR_NUMBER: ${{ fromJSON(steps.get-pr-info.outputs.pr-info || '{}').number }}
+          REPO_NAME: ${{ github.repository }}
+        run: uv run codeowner-multi-approval-action/check_code_owners_approval.py --pr-number "$PR_NUMBER" --repo-name "$REPO_NAME"
 
   multi-approval-bot-summary:
     needs: [pre-flight, codeowners-approval]

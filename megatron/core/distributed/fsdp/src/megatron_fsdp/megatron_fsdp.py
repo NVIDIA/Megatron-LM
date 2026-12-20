@@ -10,7 +10,7 @@
 # distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
-# limitations under the License.import functools
+# limitations under the License.
 
 import functools
 import importlib
@@ -40,7 +40,14 @@ from .param_and_grad_buffer import (
     override_sharded_param_methods_with_safety_checks,
     to_local_if_dtensor,
 )
-from .utils import FSDPDistributedIndex, log_single_rank
+from .utils import (
+    FSDPDistributedIndex,
+    all_sharding_strategies_in,
+    any_sharding_strategy_in,
+    get_sharding_strategy,
+    is_torch_min_version,
+    log_single_rank,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -271,7 +278,13 @@ class MegatronFSDP(torch.nn.Module):
             )
         else:
             self.ddp_config = ddp_config
+        # Non-expert sharding strategy. Expert parameters may be sharded differently, so
+        # decisions that cover the whole model must consult both strategies instead: see
+        # any_sharding_strategy_in / all_sharding_strategies_in.
         self.data_parallel_sharding_strategy = self.ddp_config.data_parallel_sharding_strategy
+        self.expert_data_parallel_sharding_strategy = get_sharding_strategy(
+            self.ddp_config, is_expert_param=True
+        )
         self.mp_policy = mixed_precision_policy
         self.calculate_per_token_loss = calculate_per_token_loss
         self.init_model_with_meta_device = init_model_with_meta_device
@@ -323,12 +336,15 @@ class MegatronFSDP(torch.nn.Module):
             else []
         )
 
-        # Determine if we should delay the gradient reduction.
-        self.is_delay_grad_reduce = self.data_parallel_sharding_strategy in ["no_shard", "optim"]
-        if self.data_parallel_sharding_strategy == "optim_grads_params":
+        # Determine if we should delay the gradient reduction. Only if no parameter class
+        # shards gradients, since a sharded class reduces on every backward pass.
+        self.is_delay_grad_reduce = all_sharding_strategies_in(
+            self.ddp_config, ["no_shard", "optim"]
+        )
+        if any_sharding_strategy_in(self.ddp_config, ["optim_grads_params"]):
             # Default to overlapped parameter gather when fully-sharding.
             self.ddp_config.overlap_param_gather = True
-        if self.ddp_config.data_parallel_sharding_strategy in ["optim_grads_params", "optim_grads"]:
+        if any_sharding_strategy_in(self.ddp_config, ["optim_grads_params", "optim_grads"]):
             # Default to overlapped gradient reduce-scatter when sharding gradients.
             self.ddp_config.overlap_grad_reduce = True
         if not self.is_delay_grad_reduce:
@@ -366,6 +382,31 @@ class MegatronFSDP(torch.nn.Module):
                 break
         return expert_params
 
+    def _sharding_strategy_for_param(self, param) -> str:
+        """The DP-Shard sharding strategy of the parameter group owning this parameter."""
+        group_id = self.param_and_grad_buffer.param_to_param_group[param]
+        return self.param_and_grad_buffer.parameter_groups[group_id].sharding_strategy
+
+    def _reduces_grad_every_backward(self, param) -> bool:
+        """
+        Whether this parameter's gradients are sharded, and therefore reduced on every
+        backward pass rather than once per optimization cycle.
+        """
+        # Frozen parameters are grouped separately from trainable ones and such a group is
+        # never given a gradient buffer, so there is no reduction to describe.
+        if not param.requires_grad:
+            return False
+        if self._sharding_strategy_for_param(param) in ["no_shard", "optim"]:
+            return False
+        # A gradient-sharding strategy still reduces only once per cycle when its DP-Shard
+        # group holds a single rank, so the strategy alone is not enough to answer this.
+        # Such a group shards nothing: the reduction degenerates to a local rescale, which
+        # cannot carry a premul-sum multiplier and so is applied explicitly instead (see
+        # ParamAndGradBuffer). Its buffer therefore accumulates microbatches in place, and
+        # reducing every backward would rescale those accumulated microbatches repeatedly.
+        bucket_id = self.param_and_grad_buffer.param_to_param_group[param]
+        return self.grad_reduce_pipeline.get_fsdp_buffer(bucket_id).data_parallel_group.size() > 1
+
     def _init_fsdp_param_and_grad_buffer(self):
         if self.calculate_per_token_loss:
             # We don't need to scale the gradients in this case.
@@ -391,6 +432,9 @@ class MegatronFSDP(torch.nn.Module):
                 suggested_bucket_size=self.bucket_size,
                 fsdp_unit_modules=self.fsdp_unit_modules,
                 data_parallel_sharding_strategy=self.data_parallel_sharding_strategy,
+                expert_data_parallel_sharding_strategy=(
+                    self.ddp_config.expert_data_parallel_sharding_strategy
+                ),
             ),
             dist_index=self.dist_index,
             mixed_precision_policy=self.mp_policy,
@@ -419,7 +463,7 @@ class MegatronFSDP(torch.nn.Module):
         # Set the suggested communication unit size for reduce-scatter and all-gather pipelines.
         suggested_communication_unit_size = self.ddp_config.suggested_communication_unit_size
         if suggested_communication_unit_size is None:
-            if self.data_parallel_sharding_strategy == "optim_grads_params":
+            if any_sharding_strategy_in(self.ddp_config, ["optim_grads_params"]):
                 total_param_elements = 0
                 total_fsdp_module = 0
                 for module in self.module.modules():
@@ -436,16 +480,23 @@ class MegatronFSDP(torch.nn.Module):
                 suggested_communication_unit_size = 1_000_000_000
 
             # Cap to 1B elements.
-            suggested_communication_unit_size = max(
+            suggested_communication_unit_size = min(
                 1_000_000_000, suggested_communication_unit_size
             )
 
         self.suggested_RS_queue_capacity = suggested_communication_unit_size
         self.suggested_AG_prefetch_size = suggested_communication_unit_size // 2
 
-        if self.data_parallel_sharding_strategy == "optim_grads_params":
+        # Only optim_grads_params shards model weights, so only those parameters are
+        # released after use and have to be all-gathered before being accessed again.
+        fully_sharded_params = [
+            p
+            for p in self.module.parameters()
+            if self._sharding_strategy_for_param(p) == "optim_grads_params"
+        ]
+        if fully_sharded_params:
             override_sharded_param_methods_with_safety_checks(
-                self.module.parameters(), self.all_gather_pipeline
+                fully_sharded_params, self.all_gather_pipeline
             )
 
     def _import_class_from_path(self, class_path: str):
@@ -462,12 +513,17 @@ class MegatronFSDP(torch.nn.Module):
         prefetch_order=PrefetchOrder.FORWARD_PASS_ORDER,
         wait_bucket_ready=True,
         bwd=False,
+        recompute=False,
     ):
         """
         All-gather parameters across the data parallel group and wait for
         the all-gather operation to complete.
+
+        `prefetch`, `prefetch_order`, `bwd` and `recompute` are passed through to
+        `AllGatherPipeline.all_gather_params`, which documents them. If
+        `wait_bucket_ready`, block until the buckets of `params` are gathered.
         """
-        if self.data_parallel_sharding_strategy == "no_shard":
+        if all_sharding_strategies_in(self.ddp_config, ["no_shard"]):
             return
 
         ag_pipeline = self.all_gather_pipeline
@@ -489,6 +545,7 @@ class MegatronFSDP(torch.nn.Module):
                 and (self.microbatch_count == 0 or self.model_auto_sync)
             ),
             bwd=bwd,
+            recompute=recompute,
         )
         if wait_bucket_ready:
             for param in params:
@@ -507,10 +564,10 @@ class MegatronFSDP(torch.nn.Module):
             # Transformer Engine accumulates gradient on top of the `main_grad`
             # buffer when gradient accumulation fusion in enabled. When sharding
             # the gradient, we want to overwrite the allocated gradient buffer.
-            param.overwrite_main_grad = self.data_parallel_sharding_strategy in [
-                "optim_grads",
-                "optim_grads_params",
-            ]
+            # This is a property of the parameter's own strategy: expert and non-expert
+            # parameters can differ, and a class whose gradients are not sharded has to
+            # keep accumulating across microbatches.
+            param.overwrite_main_grad = self._reduces_grad_every_backward(param)
 
     def _register_fsdp_hooks(self, root_module):
         """Register necessary hooks for Fully Sharded Data Parallel (FSDP) execution on the model.
@@ -543,6 +600,7 @@ class MegatronFSDP(torch.nn.Module):
         self.forward_hooks = {}
         self.backward_pre_hooks = {}
         self.grad_acc_hooks = {}
+        self.grad_acc_nodes = []
 
         """
         An FSDP unit is a module designed to manage the lifecycle of model parameters
@@ -622,6 +680,12 @@ class MegatronFSDP(torch.nn.Module):
             """
             for param in module.parameters():
                 bucket_id = self.param_and_grad_buffer.param_to_param_group[param]
+                if not self.param_and_grad_buffer.parameter_groups[
+                    bucket_id
+                ].has_sharded_model_weights():
+                    # Nothing to release, and re-gathering these weights on the next
+                    # forward pass would be wasted communication.
+                    continue
                 self.all_gather_pipeline.release_bucket(bucket_id, bwd, lazy=lazy)
 
             if not self.ddp_config.keep_fp8_transpose_cache:
@@ -693,7 +757,7 @@ class MegatronFSDP(torch.nn.Module):
             - Marks the module as IDLE in the training state machine.
             """
             assert isinstance(module, tuple(fsdp_unit_modules))
-            assert self.data_parallel_sharding_strategy == "optim_grads_params"
+            assert any_sharding_strategy_in(self.ddp_config, ["optim_grads_params"])
 
             # Release parameters for this module after backward.
             release_module_parameters(module, bwd=True)
@@ -754,30 +818,27 @@ class MegatronFSDP(torch.nn.Module):
             for param in param_list:
                 _grad_acc(param)
 
-            # Only reduce if we are sharding gradients, or are on the final microbatch.
-            # If is_last_microbatch is not specified, then we should reduce gradients
-            # if model_auto_sync is enabled, otherwise wait until is_last_microbatch
-            # is specified by the user, context manager, or FW before reduction.
-            grad_reduce_every_bprop = self.data_parallel_sharding_strategy in [
-                "optim_grads",
-                "optim_grads_params",
-            ]
+            # Parameter classes that shard gradients reduce on every backward pass. The
+            # rest accumulate locally and are only reduced once per optimization cycle,
+            # and only when overlapping: without overlap_grad_reduce their reduction is
+            # start_grad_sync()'s job, and doing both would reduce those unsharded
+            # gradient buffers twice.
             is_last_microbatch = getattr(self, "is_last_microbatch", False)
+            reduce_unsharded_grads_now = (
+                is_last_microbatch or self.model_auto_sync
+            ) and self.ddp_config.overlap_grad_reduce
 
-            if grad_reduce_every_bprop or (
-                # "no_shard" and "optim" can have overlapped or non-overlapped
-                # gradient reduction. Non-overlapped gradient reduction happens
-                # in start_grad_sync() or synchronize_gradient_reduce().
-                # Must only happen once on the final microbatch prior to optimization,
-                # or else unsharded gradient buffers will be redundantly reduced.
-                self.ddp_config.overlap_grad_reduce
-                and (is_last_microbatch or self.model_auto_sync)
-            ):
+            if reduce_unsharded_grads_now:
+                params_to_reduce = param_list
+            else:
+                params_to_reduce = [p for p in param_list if self._reduces_grad_every_backward(p)]
+
+            if params_to_reduce:
                 # Launch asynchronous reduce-scatter of gradients before the optimizer
                 # step. This requires a later call to finish_grad_sync() to wait for
                 # completion.
                 self.grad_reduce_pipeline.reduce_gradients(
-                    param_list,
+                    params_to_reduce,
                     suggested_queue_capacity=self.suggested_RS_queue_capacity,
                     outer_fsdp_group_grad_reduce=(
                         # HSDP all-reduce or HFSDP reduce-scatter on the DP-Outer PG.
@@ -808,6 +869,7 @@ class MegatronFSDP(torch.nn.Module):
                 params=param_list,
                 prefetch=fsdp_forward_prefetch,
                 prefetch_order=PrefetchOrder.FORWARD_PASS_ORDER,
+                recompute=input_training_state == TrainingState.PRE_BACKWARD,
             )
             return None
 
@@ -872,26 +934,28 @@ class MegatronFSDP(torch.nn.Module):
             for param in ordered_params:
                 _grad_acc(param)
 
-            # Only reduce if we are sharding gradients, or are on the final microbatch.
-            # If is_last_microbatch is not specified, then we should reduce gradients
-            # if model_auto_sync is enabled, otherwise wait until is_last_microbatch
-            # is specified by the user, context manager, or FW before reduction.
-            grad_reduce_every_bprop = self.data_parallel_sharding_strategy in [
-                "optim_grads",
-                "optim_grads_params",
-            ]
+            # Reduce the remaining gradients. Parameter classes that shard gradients reduce
+            # on every backward pass; the rest accumulate locally and are only reduced once
+            # per optimization cycle, and only when overlapping, since without
+            # overlap_grad_reduce their reduction is start_grad_sync()'s job and doing both
+            # would reduce those unsharded gradient buffers twice.
+            grad_reduce_every_bprop = any_sharding_strategy_in(
+                self.ddp_config, ["optim_grads", "optim_grads_params"]
+            )
             is_last_microbatch = getattr(self, "is_last_microbatch", False)
-            if grad_reduce_every_bprop or (
-                # "no_shard" and "optim" can have overlapped or non-overlapped
-                # gradient reduction. Non-overlapped gradient reduction happens
-                # in start_grad_sync() or synchronize_gradient_reduce().
-                # Must only happen once on the final microbatch prior to optimization,
-                # or else unsharded gradient buffers will be redundantly reduced.
-                self.ddp_config.overlap_grad_reduce
-                and (is_last_microbatch or self.model_auto_sync)
-            ):
+            reduce_unsharded_grads_now = (
+                is_last_microbatch or self.model_auto_sync
+            ) and self.ddp_config.overlap_grad_reduce
+
+            if grad_reduce_every_bprop or reduce_unsharded_grads_now:
+                if reduce_unsharded_grads_now:
+                    params_to_reduce = ordered_params
+                else:
+                    params_to_reduce = [
+                        p for p in ordered_params if self._reduces_grad_every_backward(p)
+                    ]
                 self.grad_reduce_pipeline.reduce_gradients(
-                    ordered_params,
+                    params_to_reduce,
                     suggested_queue_capacity=self.suggested_RS_queue_capacity,
                     outer_fsdp_group_grad_reduce=(
                         self.dist_index.use_hybrid_fsdp
@@ -946,7 +1010,7 @@ class MegatronFSDP(torch.nn.Module):
                 return
             self._root_pre_backward_hook_issued = True
 
-            if self.data_parallel_sharding_strategy == "optim_grads_params":
+            if any_sharding_strategy_in(self.ddp_config, ["optim_grads_params"]):
                 for sub_module in root_module.modules():
                     # Set PRE_BACKWARD state to skip resharding and forward pre-fetching
                     # when performing activation recomputation / gradient checkpointing.
@@ -955,7 +1019,10 @@ class MegatronFSDP(torch.nn.Module):
                 ag_pipeline = self.all_gather_pipeline
                 for bucket_id in range(ag_pipeline.num_buckets):
                     group = self.param_and_grad_buffer.parameter_groups[bucket_id]
-                    if group.fsdp_unit_id is not None:
+                    if (
+                        group.fsdp_unit_id is not None
+                        and group.sharding_strategy == "optim_grads_params"
+                    ):
                         ag_pipeline.bucket_can_be_released[
                             ag_pipeline.get_bucket_key(bucket_id, bwd=False)
                         ] = True
@@ -975,7 +1042,10 @@ class MegatronFSDP(torch.nn.Module):
 
         @torch.compiler.disable
         def _post_forward(module: nn.Module, input: Any, output: Any):
-            assert self.data_parallel_sharding_strategy == "optim_grads_params"
+            # A unit module can mix parameter classes, so this hook is registered whenever
+            # either class is fully sharded and release_module_parameters() decides what to
+            # release group by group. Asserting a single model-wide strategy here would
+            # reject a model whose experts alone are fully sharded.
 
             # When composed with module-hook-based activation recomputation, the
             # post-backward hook is responsible for resharding the module parameters
@@ -1043,7 +1113,7 @@ class MegatronFSDP(torch.nn.Module):
             If we are not sharding anything, we do not have a model weight buffer and thus
             have nothing to all-gather / un-shard.
             """
-            if self.data_parallel_sharding_strategy != "no_shard":
+            if not all_sharding_strategies_in(self.ddp_config, ["no_shard"]):
                 self.forward_pre_hooks[f"{module._get_name()} parameter unshard"] = (
                     module.register_forward_pre_hook(
                         _pre_forward_param_unshard, prepend=True, with_kwargs=True
@@ -1070,6 +1140,14 @@ class MegatronFSDP(torch.nn.Module):
         self.pre_backward = partial(_root_pre_backward, module=None, skip_backward_hook=True)
         self.post_backward = _root_post_backward
 
+        def _post_accumulate_hook(param):
+            if getattr(param, 'skip_backward_post_hook', False) or (
+                param.grad is None and not getattr(param, 'grad_added_to_main_grad', False)
+            ):
+                return
+            _process_post_backward_gradients([param])
+
+        use_tensor_post_hook = is_torch_min_version("2.8.0")
         fsdp_modules = []
         for name, module in root_module.named_modules():
             # Set post backward hook for TE grouped gemm if enabled comm overlap
@@ -1089,19 +1167,19 @@ class MegatronFSDP(torch.nn.Module):
             if isinstance(module, tuple(fsdp_unit_modules)):
                 fsdp_modules.append(module)
 
-                if self.ddp_config.data_parallel_sharding_strategy == "optim_grads_params":
+                if any_sharding_strategy_in(self.ddp_config, ["optim_grads_params"]):
                     # Register the forward post-hook to reshard FSDP unit module parameters
                     # after the forward pass, except when recomputing forward activations,
                     # in which case we skip resharding for the subsequent backward pass.
-                    # Only relevant when using ZeRO-3 / FSDP.
+                    # Only relevant when a parameter class is fully sharded, i.e. ZeRO-3,
+                    # which for an MoE model may be the expert parameters alone.
                     self.forward_hooks[f"release module {name} parameters"] = (
                         module.register_forward_hook(_post_forward, prepend=False)
                     )
 
                 _register_pre_backward_param_unshard_hook(module)
-            elif (
-                not self.ddp_config.keep_fp8_transpose_cache
-                and self.data_parallel_sharding_strategy == "optim_grads_params"
+            elif not self.ddp_config.keep_fp8_transpose_cache and any_sharding_strategy_in(
+                self.ddp_config, ["optim_grads_params"]
             ):
                 # Register the forward post-hook to release FP8 transpose cache
                 # after the forward pass for non-FSDP unit modules.
@@ -1114,7 +1192,7 @@ class MegatronFSDP(torch.nn.Module):
             # Register the post-backward hook to deallocate model parameters
             # and reduce-scatter gradients after the backward pass.
             if isinstance(module, tuple(fsdp_unit_modules)):
-                if self.ddp_config.data_parallel_sharding_strategy == "optim_grads_params":
+                if any_sharding_strategy_in(self.ddp_config, ["optim_grads_params"]):
                     self.forward_pre_hooks[f"module {name} register post-backward hook"] = (
                         module.register_forward_pre_hook(
                             functools.partial(
@@ -1133,15 +1211,19 @@ class MegatronFSDP(torch.nn.Module):
                 # Only register grad acc hook for parameters that require gradients.
                 if not param.requires_grad:
                     continue
-                self.grad_acc_hooks[f"grad_acc and reduce for {self.param_to_name[param]}"] = (
-                    param.register_post_accumulate_grad_hook(
-                        lambda p: (
-                            None
-                            if getattr(p, 'skip_backward_post_hook', False)
-                            else _process_post_backward_gradients([p])
-                        )
+
+                hook_name = f"grad_acc and reduce for {self.param_to_name[param]}"
+                if use_tensor_post_hook:
+                    self.grad_acc_hooks[hook_name] = param.register_post_accumulate_grad_hook(
+                        _post_accumulate_hook
                     )
-                )
+                else:
+                    # Before PyTorch 2.8, tensor post-accumulate hooks skip None gradients.
+                    grad_acc = torch.autograd.graph.get_gradient_edge(param).node
+                    self.grad_acc_nodes.append(grad_acc)
+                    self.grad_acc_hooks[hook_name] = grad_acc.register_hook(
+                        lambda *_, p=param: _post_accumulate_hook(p)
+                    )
 
         # Register root module pre- and post-backward hooks in cases where the
         # forward function of root module is not called, but rather the forward
@@ -1224,7 +1306,7 @@ class MegatronFSDP(torch.nn.Module):
         """
         if sync_model and (
             # Will reduce gradient buffer data in-place across DP-Shard.
-            self.data_parallel_sharding_strategy in ["no_shard", "optim"]
+            any_sharding_strategy_in(self.ddp_config, ["no_shard", "optim"])
             # Will reduce gradient buffer data in-place across DP-Outer.
             or self.dist_index.use_hybrid_fsdp
         ):
@@ -1261,7 +1343,7 @@ class MegatronFSDP(torch.nn.Module):
         finally:
             self.reset_mixed_precision_policy(mp_policy_backup)
 
-    def reset_mixed_precision_policy(self, mixed_precision_policy: MixedPrecisionPolicy):
+    def reset_mixed_precision_policy(self, mixed_precision_policy: MixedPrecisionPolicy) -> None:
         """
         Re-configure MixedPrecisionPolicy for MegatronFSDP / ParamAndGradBuffer.
         """
@@ -1269,13 +1351,12 @@ class MegatronFSDP(torch.nn.Module):
             # Preserve the original main parameter + gradient data-type.
             main_params_dtype=self.mp_policy.main_params_dtype,
             main_grads_dtype=self.mp_policy.main_grads_dtype,
-            # Gradient communication data-type can only be reset
-            # if symmetric buffers / NCCL UB are not used, because
-            # inflates FixedPoolAllocator memory & breaks NCCL UBR.
+            # Fixed buffers are allocated for the initial communication dtype and cannot
+            # adopt a new dtype without rebuilding and, for NCCL UBR, re-registering them.
             grad_comm_dtype=(
-                mixed_precision_policy.grad_comm_dtype
+                self.mp_policy.grad_comm_dtype
                 if self.ddp_config.nccl_ub or self.ddp_config.fsdp_double_buffer
-                else self.mp_policy.grad_comm_dtype
+                else mixed_precision_policy.grad_comm_dtype
             ),
         )
         self.mp_policy = mp_policy_reset
@@ -1296,7 +1377,7 @@ class MegatronFSDP(torch.nn.Module):
         """
         self._replace_param_with_raw_if_needed()
 
-        if self.data_parallel_sharding_strategy == "no_shard":
+        if all_sharding_strategies_in(self.ddp_config, ["no_shard"]):
             return
 
         if not force_sync and self.ddp_config.overlap_param_gather:
@@ -1308,18 +1389,16 @@ class MegatronFSDP(torch.nn.Module):
                 )
         else:
             self.synchronize_param_gather()
-            for bucket_id in range(self.all_gather_pipeline.num_buckets):
+            # Leave sharded weights to the forward pre-hooks, which gather them one FSDP unit at a
+            # time and over DP-Outer when needed, as they do after finish_grad_sync().
+            bucket_ids = [
+                bucket_id
+                for bucket_id, group in enumerate(self.param_and_grad_buffer.parameter_groups)
+                if group.model_weight_buffer is not None and not group.has_sharded_model_weights()
+            ]
+            for bucket_id in bucket_ids:
                 self.all_gather_pipeline.async_bucket_gather(bucket_id=bucket_id, bwd=False)
-                group = self.param_and_grad_buffer.parameter_groups[bucket_id]
-                if group.model_weight_buffer is None:
-                    continue
-
-                if group.model_weight_buffer.is_data_distributed:
-                    # If model weight is sharded, we wait for the all-gather to complete and
-                    # then release the bucket immediately to save memory usage.
-                    self.all_gather_pipeline.wait_bucket_ready(bucket_id, False)
-
-            for bucket_id in range(self.all_gather_pipeline.num_buckets):
+            for bucket_id in bucket_ids:
                 self.all_gather_pipeline.wait_bucket_ready(bucket_id, False)
 
     def start_grad_sync(self, *unused):
@@ -1332,7 +1411,7 @@ class MegatronFSDP(torch.nn.Module):
         communication ops.
         """
         if not self.ddp_config.overlap_grad_reduce:
-            if self.data_parallel_sharding_strategy == "no_shard":
+            if all_sharding_strategies_in(self.ddp_config, ["no_shard"]):
                 self.param_and_grad_buffer.all_reduce_gradients(
                     async_op=self.ddp_config.overlap_grad_reduce
                 )
@@ -1356,12 +1435,12 @@ class MegatronFSDP(torch.nn.Module):
             self.grad_reduce_pipeline.wait_for_previous_grad_reduce(0)
             self.grad_reduce_pipeline.reset()
         else:
-            assert self.data_parallel_sharding_strategy not in [
-                "optim_grads",
-                "optim_grads_params",
-            ], (
+            assert not any_sharding_strategy_in(
+                self.ddp_config, ["optim_grads", "optim_grads_params"]
+            ), (
                 "Cannot sync-reduce gradients for optim_grads / optim_grads_params!"
-                "Ensure that overlap_grad_reduce=True for ZeRO-2 and ZeRO-3."
+                "Ensure that overlap_grad_reduce=True for ZeRO-2 and ZeRO-3, including when"
+                " only expert parameters use one of those strategies."
             )
             # Synchronous gradient reduction when sharding optimizer state or not sharding.
             self.start_grad_sync()

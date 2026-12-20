@@ -8,7 +8,11 @@ from typing import AsyncGenerator, Dict, List, Optional, Union
 import torch
 
 from megatron.core.inference.async_stream import AsyncStream
-from megatron.core.inference.config import InferenceConfig, MambaInferenceStateConfig
+from megatron.core.inference.config import (
+    InferenceConfig,
+    MambaInferenceStateConfig,
+    layer_types_from_model,
+)
 from megatron.core.inference.contexts import DynamicInferenceContext, StaticInferenceContext
 from megatron.core.inference.engines.abstract_engine import AbstractEngine
 from megatron.core.inference.engines.dynamic_engine import DynamicInferenceEngine
@@ -105,6 +109,7 @@ class StaticInferenceEngine(AbstractEngine):
                         max_sequence_length=original_context.max_sequence_length,
                         buffer_size_gb=buffer_size_gb,
                         mamba_inference_state_config=mamba_inference_state_config,
+                        layer_type_list=layer_types_from_model(self.inference_wrapped_model.model),
                         max_requests=max_batch_size,
                         num_cuda_graphs=1,
                         block_size_tokens=256,
@@ -235,7 +240,7 @@ class StaticInferenceEngine(AbstractEngine):
         if prompts:
             if add_BOS:
                 sampling_params.add_BOS = True
-            request_records = self.dynamic_engine.generate(
+            requests = self.dynamic_engine.generate(
                 prompts=prompts, sampling_params=sampling_params
             )
         elif inference_requests:
@@ -243,12 +248,11 @@ class StaticInferenceEngine(AbstractEngine):
             sampling_params = inference_requests[0].sampling_params
             if add_BOS:
                 sampling_params.add_BOS = True
-            request_records = self.dynamic_engine.generate(
+            requests = self.dynamic_engine.generate(
                 prompts=prompts, sampling_params=sampling_params
             )
 
-        # Return the underlying `InferenceRequest` objects from the `DynamicInferenceRequestRecord`s.
-        return [record.merge() for record in request_records]
+        return [request.finalize_text(self.controller.tokenizer) for request in requests]
 
     def generate_using_legacy_static_engine(
         self,

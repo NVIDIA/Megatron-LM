@@ -1,10 +1,15 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 from abc import ABC, abstractmethod
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
 import torch
 from torch import Tensor
+
+from megatron.core.inference.sampling.speculative import (
+    chain_speculative_sampling_torch,
+    sample_from_probs_torch,
+)
 
 
 class Sampling(ABC):
@@ -26,6 +31,7 @@ class Sampling(ABC):
         gather_indices: Optional[Tensor] = None,
         token_to_request_index: Optional[Tensor] = None,
         output: Optional[Tensor] = None,
+        sequence_lengths: Optional[Tensor] = None,
         eager: bool = False,
         cache_key: Any = None,
     ) -> Tensor:
@@ -37,12 +43,14 @@ class Sampling(ABC):
             context: The active DynamicInferenceContext.
             no_top_k, no_top_p: Required batch-level dispatch flags (whether NO active
                 request uses top-k / top-p). The caller computes them once from the
-                pinned CPU sampling metadata (see the controller's
-                `_active_requests_sampling_filter_flags`), so the kernel never has to.
+                pinned CPU sampling metadata (see the context's
+                `active_sampling_filter_flags`), so the kernel never has to.
             gather_indices: If provided, only sample from `logits[gather_indices[:n], :]`.
             token_to_request_index: Per-token request mapping; when set, sampling
                 parameters are gathered per-token instead of per-request.
             output: Optional caller-owned destination tensor of shape `[n]`.
+            sequence_lengths: Positions of the pending logits, before async scheduling
+                advances the live context. Used by request-local sampling.
             eager, cache_key: Accepted for API symmetry; ignored (no CUDA graph).
 
         Returns:
@@ -134,3 +142,51 @@ class Sampling(ABC):
             `[num_rows, vocab_size]` log-probs; filtered-out tokens are `-inf`.
         """
         ...
+
+    def probs_kernel(
+        self, logits: Tensor, context, *, token_to_request_index: Optional[Tensor] = None
+    ) -> Tensor:
+        """Per-row probabilities of the distribution this backend samples from.
+
+        Temperature-scaled, top-k / top-p filtered and renormalized, exactly as for
+        `log_probs_kernel`; filtered-out tokens have probability 0. A greedy (`is_greedy`)
+        row is one-hot on the lowest-index argmax of its logits.
+
+        Args:
+            logits: `[num_rows, vocab_size]` raw logits.
+            context: The active DynamicInferenceContext.
+            token_to_request_index: Optional per-row request mapping (see `log_probs_kernel`).
+
+        Returns:
+            `[num_rows, vocab_size]` float32 probabilities.
+        """
+        return self.log_probs_kernel(
+            logits, context, token_to_request_index=token_to_request_index
+        ).exp_()
+
+    def sample_from_probs(self, probs: Tensor) -> Tensor:
+        """Draw one token per row of `probs` (`[N, V]`, rows with positive mass).
+
+        Returns:
+            `[N]` int64 token ids.
+        """
+        return sample_from_probs_torch(probs, self._rng)
+
+    def chain_speculative_sampling(
+        self, draft_probs: Tensor, draft_token_ids: Tensor, target_probs: Tensor
+    ) -> Tuple[Tensor, Tensor]:
+        """Speculative (rejection) sampling verification of a chain of drafts per request.
+
+        See `chain_speculative_sampling_torch` for the semantics.
+
+        Args:
+            draft_probs: `[B, D, V]` draft distributions.
+            draft_token_ids: `[B, D]` draft tokens.
+            target_probs: `[B, D + 1, V]` target distributions.
+
+        Returns:
+            (`[B, D + 1]` int64 tokens padded with -1, `[B]` int64 accepted-draft counts).
+        """
+        return chain_speculative_sampling_torch(
+            draft_probs, draft_token_ids, target_probs, generator=self._rng
+        )
