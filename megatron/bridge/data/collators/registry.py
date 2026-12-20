@@ -49,6 +49,12 @@ _MODEL_COLLATE_SPECS: dict[str, _ModelCollateSpec] = {
     "Gemma4Processor": _ModelCollateSpec(
         "megatron.bridge.models.gemma.gemma_vl.gemma4_vl_collate", "gemma4_vl_collate_fn"
     ),
+    # Inkling2's processor renders the reference framing token by token instead of a chat template.
+    "Inkling2SFTProcessor": _ModelCollateSpec(
+        "megatron.bridge.models.inkling.inkling2.inkling2_collate",
+        "inkling2_collate_fn",
+        always_use_model_collate=True,
+    ),
 }
 
 
