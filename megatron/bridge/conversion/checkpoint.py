@@ -18,6 +18,9 @@ from typing import Any, Iterator
 import torch.distributed as dist
 
 from megatron.core import dist_checkpointing, parallel_state
+from megatron.core.dist_checkpointing.dict_utils import nested_values
+from megatron.core.dist_checkpointing.mapping import ShardedTensor
+from megatron.core.dist_checkpointing.state_dict_utils import load_preprocess
 from megatron.core.utils import unwrap_model
 from megatron.training.checkpointing import get_checkpoint_name, get_checkpoint_tracker_filename
 from megatron.training.config import (
@@ -116,6 +119,35 @@ def _model_state_dict(models: list, metadata: dict | None = None) -> dict:
         "model" if len(models) == 1 else f"model{i}": model.sharded_state_dict(metadata=metadata)
         for i, model in enumerate(unwrap_model(models))
     }
+
+
+def _validate_adapter_checkpoint_keys(checkpoint: Path, template: dict) -> None:
+    """Check that the export topology requests exactly the trained adapter matrices."""
+
+    def adapter_keys(keys):
+        return {
+            key
+            for key in keys
+            if ".adapter." in f".{key}"
+            and ".optimizer." not in f".{key}"
+            and (".linear_in.weight" in key or ".linear_out.weight" in key)
+        }
+
+    expanded, _, _ = load_preprocess(template)
+    local = adapter_keys(
+        value.key for value in nested_values(expanded) if isinstance(value, ShardedTensor)
+    )
+    by_rank = [None] * dist.get_world_size()
+    dist.all_gather_object(by_rank, local)
+    requested = set().union(*by_rank)
+    saved = adapter_keys(dist_checkpointing.load_tensors_metadata(str(checkpoint)))
+    if omitted := saved - requested:
+        raise ValueError(
+            "Checkpoint adapter weights are absent from the reconstructed model. "
+            f"Check the layer-specific LoRA targets and pipeline layout: {sorted(omitted)[:5]}"
+        )
+    if missing := requested - saved:
+        raise ValueError(f"Missing checkpoint weights for export: {sorted(missing)[:5]}")
 
 
 def _rank_zero_action(action) -> None:
