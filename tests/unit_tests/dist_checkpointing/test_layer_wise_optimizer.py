@@ -1,11 +1,13 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
 
+from functools import partial
 from unittest import mock
 
 import pytest
 import torch
 
-from megatron.core.dist_checkpointing import load, save
+from megatron.core import parallel_state
+from megatron.core.dist_checkpointing import load, load_plain_tensors, save
 from megatron.core.dist_checkpointing.dict_utils import nested_values
 from megatron.core.dist_checkpointing.mapping import LocalNonpersistentObject, ShardedTensor
 from megatron.core.models.gpt.gpt_layer_specs import (
@@ -24,6 +26,7 @@ from tests.unit_tests.dist_checkpointing import (
     setup_model_and_optimizer,
     setup_moe_model_and_optimizer,
 )
+from tests.unit_tests.dist_checkpointing.utils import initialize_moe_model
 from tests.unit_tests.test_utilities import Utils
 
 PARAM_LAYOUTS = ['padded', 'compact']
@@ -281,6 +284,18 @@ class TestLayerWiseOptimizer:
             state_dict = load(load_sharded_sd, ckpt_dir)
             optimizer_B.load_state_dict(state_dict)
 
+            # Saving the loaded state again must reproduce the original values. Changing TP/PP
+            # at a fixed world size also changes the DP size LayerWise shards over.
+            with TempNamedDir(
+                tmp_path_dist_ckpt / 'test_layer_wise_resharding_B', sync=True
+            ) as ckpt_dir_B:
+                optim_sd_B = optimizer_B.sharded_state_dict(model_sharded_sd, metadata=metadata)
+                save(optim_sd_B, ckpt_dir_B)
+
+                Utils.destroy_model_parallel()
+                Utils.initialize_model_parallel(1, 1)
+                check_equal(load_plain_tensors(ckpt_dir), load_plain_tensors(ckpt_dir_B))
+
     @pytest.mark.parametrize(('tp', 'pp', 'ep'), [(1, 1, 2), (2, 1, 4), (1, 2, 4)])
     @pytest.mark.parametrize('param_layout', PARAM_LAYOUTS)
     def test_layer_wise_optimizer_with_moe(self, tmp_path_dist_ckpt, tp, pp, ep, param_layout):
@@ -360,3 +375,196 @@ class TestLayerWiseOptimizer:
                 assert len(sh_base.replica_id) == 3
                 # DP component should be 0 for layer-wise optimizer
                 assert sh_base.replica_id[2] == 0
+
+    @staticmethod
+    def _check_metadata_roundtrip(ckpt_dir, setup):
+        """Save a known ``common_step`` and group-level ``step``, load them into a fresh
+        optimizer and check them on every param this rank owns.
+
+        Returns the number of params checked and the mismatches, without raising, so that the
+        caller can fail on all ranks together.
+        """
+        metadata = {'distrib_optim_sharding_type': 'dp_reshardable'}
+        model_A, optimizer_A = setup(seed=2)
+        for sub_optimizer in _layer_wise_of(optimizer_A).chained_optimizers:
+            for group in sub_optimizer.optimizer.param_groups:
+                if group['params']:
+                    group['step'] = 5
+                for param in group['params']:
+                    sub_optimizer.optimizer.state[param]['step'] = torch.tensor(7.0)
+        save(
+            optimizer_A.sharded_state_dict(model_A[0].sharded_state_dict(), metadata=metadata),
+            ckpt_dir,
+        )
+
+        model_B, optimizer_B = setup(seed=3)
+        load_sharded_sd = optimizer_B.sharded_state_dict(
+            model_B[0].sharded_state_dict(), is_loading=True, metadata=metadata
+        )
+        optimizer_B.load_state_dict(load(load_sharded_sd, ckpt_dir))
+
+        checked, errors = 0, []
+        for sub_optimizer in _layer_wise_of(optimizer_B).chained_optimizers:
+            for group in sub_optimizer.optimizer.param_groups:
+                for param in group['params']:
+                    group_step = group.get('step')
+                    common_step = sub_optimizer.optimizer.state[param].get('step')
+                    if group_step != 5 or common_step is None or float(common_step) != 7.0:
+                        errors.append(f"group step {group_step}, common_step {common_step}")
+                    checked += 1
+        return checked, errors
+
+    @staticmethod
+    def _assert_all_ranks(checked, errors):
+        """Fail on every rank together, so that no rank waits in a later collective."""
+        results = [None] * torch.distributed.get_world_size()
+        torch.distributed.all_gather_object(results, (checked, errors))
+        assert sum(rank_checked for rank_checked, _ in results) > 0
+        failures = {
+            rank: rank_errors[0] for rank, (_, rank_errors) in enumerate(results) if rank_errors
+        }
+        assert not failures, f"Metadata not restored on ranks: {failures}"
+
+    def test_layer_wise_optimizer_metadata_with_empty_rank0(self, tmp_path_dist_ckpt):
+        """Rank 0 writes the common state even if it owns no LayerWise param, so the per-param
+        ``common_step`` must come from a data-parallel peer."""
+        if torch.distributed.get_world_size() < 2:
+            pytest.skip("Needs at least 2 ranks")
+        Utils.initialize_model_parallel(1, 1)
+        shard_params_ping_pong = LayerWiseDistributedOptimizer._shard_params_ping_pong
+
+        def shard_without_rank0(self, optimizers, *args, **kwargs):
+            # Shard as usual, then hand data-parallel rank 0's params to rank 1, so that every
+            # param still has an owner (the checkpoint stays complete) but rank 0 owns none.
+            param_groups = [group for optimizer in optimizers for group in optimizer.param_groups]
+            all_params = [list(group['params']) for group in param_groups]
+            shard_params_ping_pong(self, optimizers, *args, **kwargs)
+            self.dp_cp_params_list[1] += self.dp_cp_params_list[0]
+            self.dp_cp_params_list[0] = []
+            rank = torch.distributed.get_rank(group=self.dp_cp)
+            owned = {id(param) for param in self.dp_cp_params_list[rank]}
+            for group, params in zip(param_groups, all_params):
+                group['params'] = [param for param in params if id(param) in owned]
+
+        def setup(seed):
+            return setup_model_and_optimizer(
+                seed=seed,
+                tp=1,
+                pp=1,
+                bf16=True,
+                dist_opt=False,
+                initialize_fn=initialize_gpt_model,
+                optimizer='dist_muon',
+                param_layout='compact',
+            )
+
+        with (
+            TempNamedDir(tmp_path_dist_ckpt / 'test_layer_wise_empty_rank0', sync=True) as ckpt_dir,
+            mock.patch.object(
+                LayerWiseDistributedOptimizer, '_shard_params_ping_pong', new=shard_without_rank0
+            ),
+        ):
+            checked, errors = self._check_metadata_roundtrip(ckpt_dir, setup)
+        if torch.distributed.get_rank() == 0 and checked:
+            errors.append(f"rank 0 owns {checked} params")
+        self._assert_all_ranks(checked, errors)
+
+    def test_layer_wise_optimizer_metadata_with_dense_pp_stage0(self, tmp_path_dist_ckpt):
+        """MoE layers only on the last pipeline stage: no rank of stage 0 (which holds rank 0)
+        owns an expert param, so the expert ``common_step`` and group metadata must come from
+        another stage."""
+        world_size = torch.distributed.get_world_size()
+        if world_size < 4 or world_size % 4:
+            pytest.skip("Needs a multiple of 4 ranks")
+        pp, ep = 2, 2
+        Utils.initialize_model_parallel(
+            pipeline_model_parallel_size=pp, expert_model_parallel_size=ep
+        )
+
+        def setup(seed):
+            return setup_moe_model_and_optimizer(
+                seed=seed,
+                tp=1,
+                pp=pp,
+                ep=ep,
+                initialize_fn=partial(
+                    initialize_real_model, is_moe=True, moe_layer_freq=[0, 0, 0, 1, 1, 1]
+                ),
+                bf16=True,
+                dist_opt=False,
+                optimizer='dist_muon',
+            )
+
+        with TempNamedDir(
+            tmp_path_dist_ckpt / 'test_layer_wise_dense_stage0', sync=True
+        ) as ckpt_dir:
+            checked, errors = self._check_metadata_roundtrip(ckpt_dir, setup)
+        self._assert_all_ranks(checked, errors)
+
+    @pytest.mark.parametrize('param_layout', PARAM_LAYOUTS)
+    def test_layer_wise_optimizer_single_rank_dense_group(self, tmp_path_dist_ckpt, param_layout):
+        """TP spans all ranks (dp_cp has one rank) while experts shard over expt_dp.
+
+        Every expert param must still have exactly one main replica in the checkpoint.
+        """
+        world_size = torch.distributed.get_world_size()
+        if world_size < 4 or world_size % 2:
+            pytest.skip("Needs an even number of at least 4 ranks")
+        tp, ep, etp = world_size, 2, 1
+        Utils.initialize_model_parallel(
+            tensor_model_parallel_size=tp,
+            expert_model_parallel_size=ep,
+            expert_tensor_parallel_size=etp,
+        )
+        assert parallel_state.get_data_parallel_world_size(with_context_parallel=True) == 1
+        assert parallel_state.get_expert_data_parallel_world_size() == world_size // ep
+        metadata = {'distrib_optim_sharding_type': 'dp_reshardable'}
+
+        def setup(seed):
+            return setup_model_and_optimizer(
+                seed=seed,
+                tp=tp,
+                pp=1,
+                ep=ep,
+                etp=etp,
+                bf16=True,
+                dist_opt=False,
+                initialize_fn=partial(initialize_moe_model, use_sp=True),
+                optimizer='dist_muon',
+                param_layout=param_layout,
+            )
+
+        with (
+            TempNamedDir(
+                tmp_path_dist_ckpt / 'test_layer_wise_dense_dp1_A', sync=True
+            ) as ckpt_dir_A,
+            TempNamedDir(
+                tmp_path_dist_ckpt / 'test_layer_wise_dense_dp1_B', sync=True
+            ) as ckpt_dir_B,
+        ):
+            model_A, optimizer_A = setup(seed=2)
+            layer_wise = _layer_wise_of(optimizer_A)
+            assert layer_wise.dp_cp_params_list is None
+            owned = [len(params) for params in layer_wise.expt_dp_params_list]
+            assert 0 < max(owned) < sum(owned)
+
+            optim_sd_A = optimizer_A.sharded_state_dict(
+                model_A[0].sharded_state_dict(), metadata=metadata
+            )
+            zero_distopt_padding(optim_sd_A)
+            # Raises if two ranks claim the main replica of the same expert param.
+            save(optim_sd_A, ckpt_dir_A, validate_access_integrity=True)
+
+            model_B, optimizer_B = setup(seed=3)
+            model_sharded_sd_B = model_B[0].sharded_state_dict()
+            load_sharded_sd = optimizer_B.sharded_state_dict(
+                model_sharded_sd_B, is_loading=True, metadata=metadata
+            )
+            optimizer_B.load_state_dict(load(load_sharded_sd, ckpt_dir_A))
+            optim_sd_B = optimizer_B.sharded_state_dict(model_sharded_sd_B, metadata=metadata)
+            zero_distopt_padding(optim_sd_B)
+            save(optim_sd_B, ckpt_dir_B, validate_access_integrity=True)
+
+            Utils.destroy_model_parallel()
+            Utils.initialize_model_parallel(1, 1)
+            check_equal(load_plain_tensors(ckpt_dir_A), load_plain_tensors(ckpt_dir_B))
