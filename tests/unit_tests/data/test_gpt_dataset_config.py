@@ -40,6 +40,7 @@ def test_construction_needs_no_tokenizer_and_derives_the_sources():
     sources (read-only properties, nothing is assigned); the blend / split rules and what needs
     the tokenizer are validate()'s, which the builder runs."""
     mock = _config()
+    assert mock.sequence_length == 16
     assert mock.tokenizer is None and mock.token_dtype_code is None
     assert mock.mock is True and mock.split is None  # the even split is derived, not written
     assert mock.split_matrix == _base().split_matrix == _base(split="1,1,1").split_matrix

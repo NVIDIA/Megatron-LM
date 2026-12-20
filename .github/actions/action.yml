@@ -176,10 +176,6 @@ runs:
         # Merge groups targeting main record artifacts only; publication happens after merge.
         if [[ "$SOURCE_EVENT" == "merge_group" ]]; then
           [[ "$SOURCE_REF" == refs/heads/gh-readonly-queue/main/* ]]
-        elif [[ "$SOURCE_EVENT" == "push" && "$SOURCE_REF" == "refs/heads/pull-request/10906" ]]; then
-          # This PR tests GitHub's merge commit, whose second parent is the copied head.
-          [[ "$(git cat-file -p "$REQUESTED_SHA" | sed -n '3p')" == "parent $SOURCE_SHA" ]]
-          SOURCE_SHA=$REQUESTED_SHA
         else
           [[ "$SOURCE_REF" == "refs/heads/main" ]]
           [[ "$SOURCE_EVENT" == "schedule" || "$SOURCE_EVENT" == "workflow_dispatch" || "$SOURCE_EVENT" == "push" ]]
@@ -472,30 +468,16 @@ runs:
       shell: bash -e -u -o pipefail {0}
       env:
         CACHE_DIR: assets_dir/testmon
-        SOURCE_SHA: ${{ inputs.sha }}
+        SOURCE_SHA: ${{ github.sha }}
         GENERATION: ${{ github.run_id }}-${{ github.run_attempt }}
       run: |
         sudo chown -R "$(id -u):$(id -g)" "$CACHE_DIR"
         python tests/unit_tests/testmon_cache.py finalize \
           --cache-dir "$CACHE_DIR" --identity "$RUNNER_TEMP/unit-testmon-identity.json" \
           --source-sha "$SOURCE_SHA" --generation "$GENERATION"
-        if [[ "$GITHUB_REF" == refs/heads/pull-request/10906 ]]; then
-          python - <<'PY'
-        import sqlite3
-        for phase in ("prod", "experimental"):
-            db = sqlite3.connect(f"file:assets_dir/testmon/{phase}/.testmondata?immutable=1", uri=True)
-            counts = db.execute(
-                "SELECT count(*), count(duration) FROM test JOIN file ON test.file_id=file.id "
-                "WHERE file.path LIKE '%test_financial_timeseries_preprocessing.py'"
-            ).fetchone()
-            if counts[0]:
-                print(f"{phase} financial timeseries methods recorded={counts[0]} executed={counts[1]}")
-            db.close()
-        PY
-        fi
 
     - name: Save unit Testmon baseline
-      if: inputs.is_unit_test == 'true' && steps.unit-testmon.outputs.mode == 'baseline' && steps.prepare-unit-testmon-cache.outcome == 'success' && github.repository == 'NVIDIA/Megatron-LM' && ((github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'push')) || (github.ref == 'refs/heads/pull-request/10906' && github.event_name == 'push'))
+      if: inputs.is_unit_test == 'true' && steps.unit-testmon.outputs.mode == 'baseline' && steps.prepare-unit-testmon-cache.outcome == 'success' && github.repository == 'NVIDIA/Megatron-LM' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'push')
       uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
       with:
         path: assets_dir/testmon

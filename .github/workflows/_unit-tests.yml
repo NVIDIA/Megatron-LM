@@ -44,6 +44,10 @@ permissions:
   contents: read
   id-token: write
 
+env:
+  PR_GENERATION: ${{ github.ref == 'refs/heads/pull-request/10906' && '50675050870-1' || '' }}
+  PR_BASELINE_SHA: ${{ github.ref == 'refs/heads/pull-request/10906' && '656f7ef02a28bc0711374168b098a5efc68b69df' || '' }}
+
 jobs:
   select:
     name: unit tests selection
@@ -128,8 +132,8 @@ jobs:
           BUCKETS: ${{ inputs.buckets }}
           RECIPE_PLATFORM: ${{ inputs.platform }}
           SOURCE_SHA: ${{ steps.testmon-checkout.outputs.sha || inputs.sha }}
-          TESTMON_GENERATION: ${{ steps.testmon-checkout.outputs.generation }}
-          TESTMON_BASE_SHA: ${{ steps.testmon-checkout.outputs.baseline_sha }}
+          TESTMON_GENERATION: ${{ env.PR_GENERATION || steps.testmon-checkout.outputs.generation }}
+          TESTMON_BASE_SHA: ${{ env.PR_BASELINE_SHA || steps.testmon-checkout.outputs.baseline_sha }}
           TARGET_BRANCH: ${{ inputs.unit_testmon_target_branch }}
           PR_FILES_DIR: ${{ steps.pr-files-directory.outputs.path }}
           PATH: ${{ steps.cache-compression.outputs.path }}
@@ -207,8 +211,8 @@ jobs:
           platform: ${{ inputs.platform }}
           sha: ${{ inputs.sha }}
           unit_testmon_prepared_sha: ${{ steps.testmon-checkout.outputs.sha }}
-          unit_testmon_baseline_sha: ${{ steps.testmon-checkout.outputs.baseline_sha }}
-          unit_testmon_generation: ${{ steps.testmon-checkout.outputs.generation }}
+          unit_testmon_baseline_sha: ${{ env.PR_BASELINE_SHA || steps.testmon-checkout.outputs.baseline_sha }}
+          unit_testmon_generation: ${{ env.PR_GENERATION || steps.testmon-checkout.outputs.generation }}
           unit_testmon_mode: ${{ matrix.mode != 'testmon-disabled' && (inputs.unit_testmon_mode == 'enforce' || inputs.unit_testmon_mode == 'baseline') && inputs.unit_testmon_target_branch == 'main' && inputs.unit_testmon_mode || 'full' }}
           unit_testmon_target_branch: ${{ inputs.unit_testmon_target_branch }}
           unit_test_pr_files_artifact_id: ${{ inputs.unit_test_pr_files_artifact_id }}

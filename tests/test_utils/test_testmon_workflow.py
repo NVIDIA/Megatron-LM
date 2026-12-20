@@ -806,8 +806,10 @@ def test_prepared_checkout_is_restored_by_the_workflow_or_else_by_the_action(
         ]
     assert workflow_restores == (caller == "current")
     steps = {"testmon-checkout": identity if workflow_restores else skipped}
+    env = SimpleNamespace(PR_GENERATION="", PR_BASELINE_SHA="")
     call = {
-        name: _expression(job[run]["with"][name], inputs=inputs, steps=steps) for name in passed
+        name: _expression(job[run]["with"][name], inputs=inputs, steps=steps, env=env)
+        for name in passed
     }
     # An action from before unit_testmon_prepared_sha ignores the new inputs. It checks out
     # sha, which must exist on the remote, and restores the artifact again itself.

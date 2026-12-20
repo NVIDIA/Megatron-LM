@@ -466,7 +466,6 @@ jobs:
           UNIT_TESTMON_ELIGIBLE=false
           if [[ "$LABELS_VALID" == "true" \
             && "$UNIT_TESTMON_REQUESTED" == "true" \
-            && "$REF" != "refs/heads/pull-request/10906" \
             && "$EVENT_NAME" == "push" \
             && "$REF" =~ ^refs/heads/pull-request/[0-9]+$ \
             && "$MERGE_QUEUE_JOBS" != "true" \
@@ -620,7 +619,7 @@ jobs:
       # Set UNIT_TESTMON_USE_CACHE_BASE=false to keep testing the normal PR merge.
       # Eligibility excludes merge groups, full-suite requests, and LTS runs.
       - name: Checkout PR for Testmon baseline preparation
-        if: steps.unit-test-pr-files.outputs.ready == 'true' && fromJSON(steps.get-pr-info.outputs.pr-info || '{}').base.ref == 'main' && vars.UNIT_TESTMON_USE_CACHE_BASE != 'false'
+        if: github.ref != 'refs/heads/pull-request/10906' && steps.unit-test-pr-files.outputs.ready == 'true' && fromJSON(steps.get-pr-info.outputs.pr-info || '{}').base.ref == 'main' && vars.UNIT_TESTMON_USE_CACHE_BASE != 'false'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ steps.resolve-sha.outputs.sha }}
@@ -628,7 +627,7 @@ jobs:
 
       - name: Prepare PR on the Testmon baseline
         id: prepare-testmon-checkout
-        if: steps.unit-test-pr-files.outputs.ready == 'true' && fromJSON(steps.get-pr-info.outputs.pr-info || '{}').base.ref == 'main' && vars.UNIT_TESTMON_USE_CACHE_BASE != 'false'
+        if: github.ref != 'refs/heads/pull-request/10906' && steps.unit-test-pr-files.outputs.ready == 'true' && fromJSON(steps.get-pr-info.outputs.pr-info || '{}').base.ref == 'main' && vars.UNIT_TESTMON_USE_CACHE_BASE != 'false'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_HEAD: ${{ fromJSON(steps.get-pr-info.outputs.pr-info || '{}').head.sha }}
@@ -990,7 +989,7 @@ jobs:
       container-image: ${{ format('{0}/megatron-lm:{1}-{2}', needs.configure.outputs.h100_registry, needs.configure.outputs.sha, needs.configure.outputs.h100_cloud) }}
       sha: ${{ needs.configure.outputs.sha }}
       # Merge groups targeting main record Testmon baselines for the post-merge publisher.
-      unit_testmon_mode: ${{ github.event_name == 'push' && github.ref == 'refs/heads/pull-request/10906' && 'baseline' || github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && 'baseline' || (needs.configure.outputs.unit_testmon_eligible == 'true' && 'enforce' || 'full') }}
+      unit_testmon_mode: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && 'baseline' || (needs.configure.outputs.unit_testmon_eligible == 'true' && 'enforce' || 'full') }}
       unit_testmon_target_branch: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && 'main' || needs.configure.outputs.target_branch }}
       unit_test_pr_files_artifact_id: ${{ needs.configure.outputs.unit_test_pr_files_artifact_id }}
       unit_testmon_checkout_artifact_id: ${{ needs.configure.outputs.unit_testmon_checkout_artifact_id }}
@@ -1146,7 +1145,7 @@ jobs:
       platform: dgx_gb200
       sha: ${{ needs.configure.outputs.sha }}
       # Merge groups targeting main record Testmon baselines for the post-merge publisher.
-      unit_testmon_mode: ${{ github.event_name == 'push' && github.ref == 'refs/heads/pull-request/10906' && 'baseline' || github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && 'baseline' || (needs.configure.outputs.unit_testmon_eligible == 'true' && 'enforce' || 'full') }}
+      unit_testmon_mode: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && 'baseline' || (needs.configure.outputs.unit_testmon_eligible == 'true' && 'enforce' || 'full') }}
       unit_testmon_target_branch: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && 'main' || needs.configure.outputs.target_branch }}
       unit_test_pr_files_artifact_id: ${{ needs.configure.outputs.unit_test_pr_files_artifact_id }}
       unit_testmon_checkout_artifact_id: ${{ needs.configure.outputs.unit_testmon_checkout_artifact_id }}
