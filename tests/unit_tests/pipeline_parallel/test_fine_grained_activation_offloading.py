@@ -803,6 +803,7 @@ def _build_gpt_model(
         # MoE
         num_moe_experts=num_experts,
         moe_grouped_gemm=(num_experts is not None),
+        moe_token_dispatcher_type="alltoall",
         # Fine-grained activation offloading
         fine_grained_activation_offloading=fine_grained_activation_offloading,
         offload_modules=offload_modules,
@@ -1636,6 +1637,7 @@ def _build_gpt_model_with_cuda_graph(
         # MoE
         num_moe_experts=num_experts,
         moe_grouped_gemm=(num_experts is not None),
+        moe_token_dispatcher_type="alltoall",
         # Fine-grained activation offloading
         fine_grained_activation_offloading=fine_grained_activation_offloading,
         offload_modules=offload_modules,

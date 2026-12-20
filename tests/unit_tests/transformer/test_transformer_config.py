@@ -21,23 +21,28 @@ def _make_glu_interleave_config(**overrides):
         num_moe_experts=2,
         moe_router_topk=1,
         moe_router_pre_softmax=True,
+        moe_token_dispatcher_type="alltoall",
         gated_linear_unit=True,
     )
     kwargs.update(overrides)
     return TransformerConfig(**kwargs)
 
 
-@pytest.mark.parametrize("kind", ["routed", "shared"])
+@pytest.mark.parametrize("kind", ["routed", "shared", "dense"])
 def test_glu_interleave_rejects_fp32_model_parameters(kind):
-    interleave_kwargs = (
-        {"moe_mlp_glu_interleave_size": 32}
-        if kind == "routed"
-        else {
+    interleave_kwargs = {
+        "routed": {"moe_mlp_glu_interleave_size": 32},
+        "shared": {
             "use_grouped_gemm_for_shared_expert": True,
             "moe_shared_expert_intermediate_size": 256,
             "moe_shared_expert_glu_interleave_size": 32,
-        }
-    )
+        },
+        "dense": {
+            "use_grouped_gemm_for_dense_mlp": True,
+            "use_transformer_engine_op_fuser": True,
+            "mlp_glu_interleave_size": 32,
+        },
+    }[kind]
     with pytest.raises(
         ValueError, match="GLU interleave is not supported with FP32 model parameters"
     ):
@@ -52,15 +57,66 @@ def test_glu_interleave_accepts_low_precision_model_parameters(params_dtype):
         use_grouped_gemm_for_shared_expert=True,
         moe_shared_expert_intermediate_size=256,
         moe_shared_expert_glu_interleave_size=32,
+        use_grouped_gemm_for_dense_mlp=True,
+        use_transformer_engine_op_fuser=True,
+        mlp_glu_interleave_size=32,
     )
 
     assert config.params_dtype == params_dtype
+
+
+def test_gtp_canonical_grouped_gemm_requires_discrete_weights():
+    kwargs = dict(
+        moe_grouped_gemm=True,
+        use_transformer_engine_op_fuser=True,
+        expert_gtp_weight_remat_size=2,
+        params_dtype=torch.bfloat16,
+    )
+    with pytest.raises(ValueError, match="GTP weight sharding requires"):
+        _make_glu_interleave_config(moe_single_grouped_weight=True, **kwargs)
+    config = _make_glu_interleave_config(moe_single_grouped_weight=False, **kwargs)
+    assert config.moe_mlp_glu_interleave_size is None
+
+
+def test_dense_grouped_interleave_rejects_gtp_weight_sharding():
+    with pytest.raises(AssertionError, match="Dense MLP GLU interleave.*GTP"):
+        _make_glu_interleave_config(
+            use_grouped_gemm_for_dense_mlp=True,
+            use_transformer_engine_op_fuser=True,
+            mlp_glu_interleave_size=32,
+            gtp_weight_remat_size=2,
+            params_dtype=torch.bfloat16,
+        )
 
 
 @pytest.mark.parametrize(
     "overrides",
     [
         pytest.param({}, id="interleave-disabled"),
+        pytest.param({"mlp_glu_interleave_size": 32}, id="dense-without-grouped-gemm"),
+        pytest.param(
+            {"use_grouped_gemm_for_dense_mlp": True, "mlp_glu_interleave_size": 32},
+            id="dense-without-op-fuser",
+        ),
+        pytest.param(
+            {
+                "use_grouped_gemm_for_dense_mlp": True,
+                "use_transformer_engine_op_fuser": True,
+                "transformer_impl": "local",
+                "mlp_glu_interleave_size": 32,
+            },
+            id="dense-local-backend",
+        ),
+        pytest.param(
+            {
+                "use_grouped_gemm_for_dense_mlp": True,
+                "use_transformer_engine_op_fuser": True,
+                "mlp_glu_interleave_size": 32,
+                "tensor_model_parallel_size": 2,
+                "expert_tensor_parallel_size": 1,
+            },
+            id="dense-tp-fallback",
+        ),
         pytest.param(
             {"gated_linear_unit": False, "moe_mlp_glu_interleave_size": 32}, id="non-glu-routed"
         ),
@@ -460,6 +516,7 @@ def test_shortcut_rejects_incompatible_configurations(overrides, error, message)
             num_attention_heads=4,
             moe_router_topk=1,
             moe_router_pre_softmax=True,
+            moe_token_dispatcher_type="alltoall",
             **overrides,
         )
 
@@ -472,6 +529,7 @@ def test_shortcut_accepts_local_block_cuda_graphs():
         num_moe_experts=2,
         moe_router_topk=1,
         moe_router_pre_softmax=True,
+        moe_token_dispatcher_type="alltoall",
         moe_shortcut_connection=True,
         cuda_graph_impl="local",
         inference_cuda_graph_scope="block",
@@ -488,6 +546,7 @@ def _make_shortcut_memory_config(**overrides):
         num_moe_experts=2,
         moe_router_topk=1,
         moe_router_pre_softmax=True,
+        moe_token_dispatcher_type="alltoall",
         moe_shortcut_connection=True,
         moe_shortcut_post_norm=True,
         recompute_modules=[],
@@ -592,6 +651,7 @@ def test_squared_relu_tanh_clamp_allows_te_op_fuser():
         num_attention_heads=4,
         num_moe_experts=4,
         moe_grouped_gemm=True,
+        moe_token_dispatcher_type="alltoall",
         activation_func=squared_relu,
         use_fused_weighted_squared_relu=True,
         activation_func_tanh_clamp_scale=16.0,
@@ -893,6 +953,7 @@ def test_offload_modules_fused_group_mlp_excludes_unfused_expert_knobs():
         num_attention_heads=2,
         num_moe_experts=2,
         moe_grouped_gemm=True,
+        moe_token_dispatcher_type="alltoall",
         use_transformer_engine_op_fuser=True,
         fine_grained_activation_offloading=True,
     )

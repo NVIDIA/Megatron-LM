@@ -14,10 +14,12 @@
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/53c20f81cb575f19af34ff0ae1749fb13b07999b/src/megatron/bridge/models/conversion/auto_bridge.py
 # KV-cache scale export adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/57a7082a072ab79f6ac58906426e64d309cdb42b/src/megatron/bridge/models/conversion/auto_bridge.py
+# PEFT export adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/11e361527de041f292f7cb9e97c191bb063bf87d/src/megatron/bridge/models/conversion/auto_bridge.py
 # Source license: Apache-2.0.
 
 from __future__ import annotations
 
+import copy
 import inspect
 import json
 import logging
@@ -29,6 +31,7 @@ from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Any,
+    ClassVar,
     Generic,
     Iterable,
     List,
@@ -52,19 +55,23 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 if TYPE_CHECKING:
     from megatron.bridge.conversion.modelopt_utils import ModelOptExportPlan
     from megatron.bridge.conversion.param_mapping import LocalHFParam, LocalMXFP8Param
+    from megatron.training.peft.config import LoRAConfig
 
 from safetensors.torch import save_file
 from transformers.configuration_utils import PretrainedConfig
 
 from megatron.bridge.conversion import model_bridge
 from megatron.bridge.conversion.model_bridge import (
+    ExportWeightDtype,
     HFWeightTuple,
     MegatronModelBridge,
     MegatronWeightTuple,
     WeightConversionTask,
     suppress_hf_passthrough,
+    validate_export_weight_dtype,
 )
 from megatron.bridge.conversion.model_builder import build_distributed_models
+from megatron.bridge.conversion.modelopt_utils import _raise_distributed_errors, _world_group
 from megatron.bridge.conversion.utils import get_causal_lm_class_name_via_auto_map
 from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM, _ConfigOnlyPretrainedShim
 from megatron.bridge.hf_pretrained.masked_lm import PreTrainedMaskedLM
@@ -77,6 +84,20 @@ from megatron.training.models.base import ModelConfig
 from megatron.training.utils.common_utils import get_local_rank_preinit
 
 logger = logging.getLogger(__name__)
+
+
+def _raise_hf_export_errors(error: Exception | None, context: str) -> None:
+    """Synchronize failures without replacing a local exception or its traceback."""
+    message = f"{type(error).__name__}: {error}" if error is not None else None
+    try:
+        _raise_distributed_errors(message, _world_group(), context)
+    except RuntimeError:
+        if error is None:
+            raise
+    if error is not None:
+        # Raise outside the summary handler to retain the original exception chain.
+        raise error.with_traceback(error.__traceback__)
+
 
 MegatronModelT = TypeVar("MegatronModelT", bound=MegatronModule)
 
@@ -461,6 +482,8 @@ class AutoBridge(Generic[MegatronModelT]):
         the appropriate weight mappings. Custom architectures require implementing
         a MegatronModelBridge subclass.
     """
+
+    SUPPORTED_WEIGHT_DTYPE_MODES: ClassVar[frozenset[str]] = frozenset({"source", "megatron"})
 
     def __init__(
         self,
@@ -911,9 +934,10 @@ class AutoBridge(Generic[MegatronModelT]):
         cpu: bool = False,
         show_progress: bool = True,
         conversion_tasks: Optional[List[WeightConversionTask]] = None,
-        weight_dtype: Optional[torch.dtype] = None,
+        weight_dtype: ExportWeightDtype = "source",
         with_megatron_names: bool = False,
         current_pp_stage_only: bool = False,
+        merge_adapter_weights: bool = True,
     ) -> Iterable["HFWeightTuple"]:
         """
         Export Megatron model weights to HuggingFace format.
@@ -932,7 +956,12 @@ class AutoBridge(Generic[MegatronModelT]):
                 *Please note that this is an advanced feature and should be used with caution.
                 The tasks needs to be built with the `get_conversion_tasks` method first and
                 carefully adjust based on your needs.*
-            weight_dtype: Plain export dtype; skips quantized *.scale companions when set.
+            merge_adapter_weights: Merge LoRA updates into the base tensors during export.
+            weight_dtype: ``"source"`` re-encodes FP8/FP4 weights against source scales
+                where supported; other tensors keep their Megatron dtype. ``"megatron"``
+                keeps converted values and dtypes without re-encoding. A ``torch.dtype``
+                casts floating weights. ``"source"`` does not force every tensor to the
+                reference checkpoint's dtype.
             with_megatron_names: Yield ``HFSourcedWeightTuple`` (param_name, weight,
                 megatron_param_names) instead of the two-field tuple, so each exported weight can
                 be traced back to the Megatron parameter(s) it came from (e.g. by RL weight-sync
@@ -960,6 +989,12 @@ class AutoBridge(Generic[MegatronModelT]):
             ...     cpu=True
             ... ))
         """
+        validate_export_weight_dtype(weight_dtype)
+        if self.export_weight_dtype == "fp8" and weight_dtype != "source":
+            raise ValueError(
+                f"weight_dtype={weight_dtype!r} cannot be combined with "
+                "export_weight_dtype='fp8'; use weight_dtype='source' or disable FP8 parameter export."
+            )
         # Build conversion tasks based on export_weight_dtype configuration
         if conversion_tasks is None and self.export_weight_dtype == "fp8":
             if not isinstance(model, list):
@@ -980,6 +1015,7 @@ class AutoBridge(Generic[MegatronModelT]):
             show_progress=show_progress,
             conversion_tasks=conversion_tasks,
             weight_dtype=weight_dtype,
+            **({"merge_adapter_weights": False} if not merge_adapter_weights else {}),
             # Only forward the flag when set so bridges with a custom streamer keep working by default.
             **({"with_megatron_names": True} if with_megatron_names else {}),
             **({"current_pp_stage_only": True} if current_pp_stage_only else {}),
@@ -1020,7 +1056,10 @@ class AutoBridge(Generic[MegatronModelT]):
                 if alias is not None:
                     tied_weight_aliases[alias] = task.mapping.hf_param
         return build_modelopt_export_plan(
-            conversion_tasks, model=model, tied_weight_aliases=tied_weight_aliases
+            conversion_tasks,
+            model=model,
+            tied_weight_aliases=tied_weight_aliases,
+            kv_scales_on_kv_projections=bridge.KV_SCALES_ON_KV_PROJECTIONS,
         )
 
     def export_hf_weight_groups_modelopt(
@@ -1129,6 +1168,236 @@ class AutoBridge(Generic[MegatronModelT]):
             conversion_tasks=conversion_tasks,
         )
 
+    def export_adapter_weights(
+        self,
+        model: list[MegatronModelT],
+        cpu: bool = True,
+        show_progress: bool = True,
+        exclude_adapter_base_prefixes: Iterable[str] | None = None,
+        expand_shared_outer: bool = False,
+        stack_3d_moe: bool = False,
+        with_megatron_names: bool = False,
+    ) -> Iterable["HFWeightTuple"]:
+        """
+        Export only adapter weights from a Megatron model without merging them into base tensors.
+
+        This is useful when you want to save or inspect LoRA adapters independently from the
+        underlying pretrained weights.
+
+        Args:
+            model: Megatron model instance or list of instances
+            cpu: Whether to move tensors to CPU before yielding
+            show_progress: Display progress bar during export
+            exclude_adapter_base_prefixes: Megatron adapter base prefixes to
+                skip before resolving HuggingFace parameter mappings.
+            expand_shared_outer: Replicate the shared factor across experts, using numbered
+                module names or a stacked tensor according to the HF base layout.
+                Default ``False``; no effect for non-shared-outer adapters.
+            stack_3d_moe: Emit shared-outer routed-expert LoRA as the two stacked 3D
+                tensors vLLM's 3D-MoE consumer (``FusedMoE3DWithLoRA``) looks up
+                (``...experts.base_layer`` for gate_up_proj, bare ``...experts`` for
+                down_proj), instead of the per-expert 2D ``pack_moe`` layout.
+                Default ``False``; no effect for non-shared-outer adapters.
+            with_megatron_names: Yield ``HFSourcedWeightTuple`` whose ``megatron_param_names``
+                holds the adapter's ``linear_in`` (lora_A) or ``linear_out`` (lora_B) Megatron
+                weight name. Default ``False`` keeps the two-field tuple.
+
+        Yields:
+            HFWeightTuple: Named tuples of (param_name, weight_tensor) for adapter parameters,
+            or HFSourcedWeightTuple when ``with_megatron_names`` is set
+
+        Note:
+            With ``expand_shared_outer``, the per-expert copies of the shared factor alias one
+            storage rather than being cloned. ``safetensors.torch.save_file`` rejects tensors
+            that share memory, so callers serializing these tensors directly must clone them
+            first — :meth:`save_hf_adapter` already does.
+        """
+        bridge = self._model_bridge
+        # Some mappings select the expert layout from the source checkpoint keys.
+        bridge.hf_pretrained = self.hf_pretrained
+        if with_megatron_names:
+            _check_with_megatron_names_support(bridge.stream_adapter_weights_megatron_to_hf, bridge)
+        return bridge.stream_adapter_weights_megatron_to_hf(
+            model,
+            cpu=cpu,
+            show_progress=show_progress,
+            exclude_adapter_base_prefixes=exclude_adapter_base_prefixes,
+            expand_shared_outer=expand_shared_outer,
+            stack_3d_moe=stack_3d_moe,
+            **({"with_megatron_names": True} if with_megatron_names else {}),
+        )
+
+    def save_hf_adapter(
+        self,
+        model: list[MegatronModelT],
+        path: str | Path,
+        peft_config: "LoRAConfig",
+        base_model_name_or_path: Optional[str] = None,
+        show_progress: bool = True,
+        exclude_adapter_base_prefixes: Iterable[str] | None = None,
+        expand_shared_outer: bool = False,
+        allow_serving_layout: bool = False,
+    ) -> None:
+        """Save LoRA adapter weights as a HuggingFace PEFT-compatible directory.
+
+        The output directory contains ``adapter_config.json`` and
+        ``adapter_model.safetensors`` and can be loaded directly with
+        ``peft.PeftModel.from_pretrained(base_model, path)`` -- except when
+        ``allow_serving_layout`` is used, which writes a serving-only layout.
+
+        Args:
+            model: Megatron model instance or list of instances.
+            path: Directory path where the adapter files will be saved.
+            peft_config: The LoRA / DoRA config used during training (provides
+                ``dim``, ``alpha``, ``dropout``, etc.).
+            base_model_name_or_path: HuggingFace model identifier or local path
+                of the base model this adapter was trained on.  If *None*, the
+                value is inferred from ``hf_pretrained.model_name_or_path``.
+            show_progress: Display progress bar during export.
+            exclude_adapter_base_prefixes: Megatron adapter base prefixes to
+                skip before resolving HuggingFace parameter mappings.
+            expand_shared_outer: Replicate the shared factor across experts for PEFT loading.
+                Packed HF parameters receive a stack with one slice per expert. Numbered HF
+                modules receive a factor under each expert's name. Default ``False`` keeps the shared ``[1, ...]`` factor as
+                exported, which then requires ``allow_serving_layout``.
+            allow_serving_layout: Write shared-outer MoE LoRA pairs in the serving layout (the
+                shared factor once as ``[1, ...]`` under the expert-agnostic name, next to its
+                per-expert partner) instead of raising. Serving stacks keyed on the leading
+                expert dim (SGLang ``experts_shared_outer_loras``) read this layout; it is not
+                loadable by ``PeftModel.from_pretrained``. Default ``False``.
+
+        Example:
+            >>> bridge.save_hf_adapter(
+            ...     megatron_model,
+            ...     "./my-lora-adapter",
+            ...     peft_config=lora,
+            ...     base_model_name_or_path="Qwen/Qwen3-4B",
+            ... )
+            >>> # Load with HuggingFace PEFT
+            >>> from peft import PeftModel
+            >>> from transformers import AutoModelForCausalLM
+            >>> base = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-4B")
+            >>> model = PeftModel.from_pretrained(base, "./my-lora-adapter")
+
+        Note:
+            This method is collective -- all ranks must call it.  Only rank 0
+            writes files to disk; the other ranks participate in the generator
+            to gather distributed (TP/PP/EP) tensors.
+
+            For language-only adapters extracted from a VL model, construct the
+            bridge from the standalone HF text base before exporting.
+        """
+        if getattr(self, "text_only", False) is True:
+            raise ValueError(
+                "Adapter export from a projected VL source requires a standalone HF text base. "
+                "Construct AutoBridge from that base before exporting."
+            )
+
+        import json
+
+        from safetensors.torch import save_file
+
+        from megatron.bridge.conversion.peft_bridge import (
+            build_adapter_config_dict,
+            convert_adapter_weights_to_peft_state,
+            infer_rank_pattern_from_adapter_weights,
+        )
+
+        if dist.is_initialized():
+            dist.barrier()
+
+        is_rank0 = not dist.is_initialized() or dist.get_rank() == 0
+
+        # Every rank drives the export generator, because gathering the sharded
+        # adapter tensors is collective; only rank 0 writes the adapter, so only
+        # rank 0 keeps the gathered weights. Keeping them on every rank made the
+        # host memory of an export scale with the number of ranks per node
+        # (one full copy of the adapter per rank), which exhausts host memory for
+        # large per-expert MoE adapters.
+        raw_adapter_weights: list[HFWeightTuple] = []
+        exported_count = 0
+        for exported_weight in self.export_adapter_weights(
+            model,
+            cpu=True,
+            show_progress=show_progress,
+            exclude_adapter_base_prefixes=exclude_adapter_base_prefixes,
+            expand_shared_outer=expand_shared_outer,
+        ):
+            exported_count += 1
+            if is_rank0:
+                raw_adapter_weights.append(
+                    HFWeightTuple(
+                        exported_weight.param_name, exported_weight.weight.detach().clone()
+                    )
+                )
+            del exported_weight
+        if exported_count == 0:
+            raise RuntimeError(
+                "No adapter weights were found on the model. "
+                "Ensure the model has PEFT adapters applied before calling save_hf_adapter()."
+            )
+
+        # Rank 0 converts and writes alone, so a failure there has to reach every
+        # rank: the others would otherwise wait forever at the final collective.
+        # As in prepare_hf_dataset_sources, rank 0 broadcasts a status string,
+        # re-raises its own exception, and the other ranks raise a RuntimeError
+        # that names it.
+        write_error: Exception | None = None
+        if is_rank0:
+            try:
+                adapter_state, module_adapter_keys, target_parameters = (
+                    convert_adapter_weights_to_peft_state(
+                        raw_adapter_weights, allow_serving_layout=allow_serving_layout
+                    )
+                )
+                rank_pattern = infer_rank_pattern_from_adapter_weights(
+                    raw_adapter_weights, default_rank=getattr(peft_config, "dim", 32)
+                )
+                del raw_adapter_weights
+
+                save_dir = Path(path)
+                save_dir.mkdir(parents=True, exist_ok=True)
+
+                if base_model_name_or_path is None:
+                    base_model_name_or_path = str(
+                        getattr(self.hf_pretrained, "model_name_or_path", "")
+                        or getattr(self.hf_pretrained, "name_or_path", "")
+                    )
+
+                model_bridge = self._model_bridge
+                target_modules = model_bridge._adapter_target_modules(module_adapter_keys)
+                adapter_config = build_adapter_config_dict(
+                    peft_config,
+                    target_modules=target_modules,
+                    target_parameters=target_parameters,
+                    base_model_name_or_path=base_model_name_or_path,
+                    rank_pattern=rank_pattern,
+                )
+
+                if not allow_serving_layout:
+                    model_bridge.prepare_hf_adapter(adapter_state, adapter_config)
+
+                config_path = save_dir / "adapter_config.json"
+                with open(config_path, "w") as f:
+                    json.dump(adapter_config, f, indent=2)
+
+                weights_path = save_dir / "adapter_model.safetensors"
+                save_file(adapter_state, str(weights_path))
+            except Exception as error:
+                write_error = error
+
+        if dist.is_initialized():
+            status = [
+                None if write_error is None else f"{type(write_error).__name__}: {write_error}"
+            ]
+            dist.broadcast_object_list(status, src=0)
+            if status[0] is not None:
+                if write_error is not None:
+                    raise write_error
+                raise RuntimeError(f"Rank zero failed to write the HF adapter: {status[0]}")
+        elif write_error is not None:
+            raise write_error
+
     def save_hf_pretrained(
         self,
         model: list[MegatronModelT],
@@ -1138,7 +1407,7 @@ class AutoBridge(Generic[MegatronModelT]):
         strict: bool = True,
         distributed_save: bool = False,
         save_every_n_ranks: int = 1,
-        weight_dtype: Optional[torch.dtype] = None,
+        weight_dtype: ExportWeightDtype = "source",
     ) -> None:
         """
         Save a Megatron model in HuggingFace format.
@@ -1146,6 +1415,11 @@ class AutoBridge(Generic[MegatronModelT]):
         This method exports the complete model including configuration, tokenizer,
         and weights to a directory that can be loaded with HuggingFace's
         from_pretrained methods.
+
+        With ``weight_dtype="megatron"``, converted tensors retain their values and
+        dtypes without re-encoding. The default ``"source"`` re-encodes FP8/FP4 weights
+        against source scales where supported; other tensors keep their Megatron dtype.
+        It does not reproduce every source tensor's dtype. A ``torch.dtype`` requests a cast.
 
         If the original model was loaded with trust_remote_code=True, any custom
         modeling files (e.g., modeling_*.py, configuration_*.py) will be preserved
@@ -1170,7 +1444,11 @@ class AutoBridge(Generic[MegatronModelT]):
                 For example, if set to 2, only ranks 0, 2, 4, ... will save weights.
                 This is useful for reducing I/O pressure when dealing with large-scale distributed
                 training. Only effective when distributed_save=True. Default is 1 (all ranks save).
-            weight_dtype: Plain export dtype; skips quantized *.scale companions when set.
+            weight_dtype: ``"source"`` re-encodes FP8/FP4 weights against source scales
+                where supported; other tensors keep their Megatron dtype. ``"megatron"``
+                keeps converted values and dtypes without re-encoding. A ``torch.dtype``
+                casts floating weights. ``"source"`` does not force every tensor to the
+                reference checkpoint's dtype.
 
         Example:
             >>> # Save model after training
@@ -1185,7 +1463,16 @@ class AutoBridge(Generic[MegatronModelT]):
             saves the configuration files, while weight saving is coordinated
             across all ranks.
         """
-        model_bridge = self._save_hf_artifacts(path, source_path)
+        validate_export_weight_dtype(weight_dtype)
+        error = None
+        model_bridge = None
+        try:
+            model_bridge = self._save_hf_artifacts(
+                path, source_path, model=model, weight_dtype=weight_dtype
+            )
+        except Exception as exception:
+            error = exception
+        _raise_hf_export_errors(error, "HF artifact export failed")
 
         self.save_hf_weights(
             model,
@@ -1196,12 +1483,18 @@ class AutoBridge(Generic[MegatronModelT]):
             save_every_n_ranks=save_every_n_ranks,
             weight_dtype=weight_dtype,
         )
-        if model_bridge is not None and (not dist.is_initialized() or dist.get_rank() == 0):
-            weight_postprocessor = getattr(
-                type(model_bridge), "postprocess_hf_export_weights", None
-            )
-            if weight_postprocessor is not None:
-                weight_postprocessor(model_bridge, Path(path))
+        error = None
+        try:
+            if not dist.is_initialized() or dist.get_rank() == 0:
+                if model_bridge is not None:
+                    weight_postprocessor = getattr(
+                        type(model_bridge), "postprocess_hf_export_weights", None
+                    )
+                    if weight_postprocessor is not None:
+                        weight_postprocessor(model_bridge, Path(path))
+        except Exception as exception:
+            error = exception
+        _raise_hf_export_errors(error, "HF export post-processing failed")
 
     def save_hf_pretrained_modelopt(
         self,
@@ -1212,6 +1505,7 @@ class AutoBridge(Generic[MegatronModelT]):
         show_progress: bool = True,
         source_path: Optional[Union[str, Path]] = None,
         max_shard_size: int = 5 * 1024**3,
+        clamp_kv_cache_scales: bool = True,
     ) -> None:
         """Save a ModelOpt-quantized Megatron model as a quantized HuggingFace checkpoint.
 
@@ -1230,6 +1524,8 @@ class AutoBridge(Generic[MegatronModelT]):
             source_path: Directory with custom modeling files to preserve, as in
                 :meth:`save_hf_pretrained`.
             max_shard_size: Maximum size in bytes of each safetensors shard.
+            clamp_kv_cache_scales: Raise FP8 KV-cache scales to at least 1.0, as ModelOpt's
+                exporters do by default. Disable to keep scales learned in QAT.
 
         Raises:
             NotImplementedError: If the bridge post-processes exported weights.
@@ -1245,8 +1541,6 @@ class AutoBridge(Generic[MegatronModelT]):
         # quantizer sidecars.
         from megatron.bridge.conversion.modelopt_utils import (
             _checkpoint_export_plan,
-            _raise_distributed_errors,
-            _world_group,
             check_exportable_quantizers,
             check_fused_sibling_scales,
             save_safetensors_shards,
@@ -1264,7 +1558,7 @@ class AutoBridge(Generic[MegatronModelT]):
         check_exportable_quantizers(model)
         if export_plan is None:
             export_plan = self.build_hf_modelopt_export_plan(model)
-        export_plan = _checkpoint_export_plan(export_plan)
+        export_plan = _checkpoint_export_plan(export_plan, clamp_kv_cache_scales)
         rank = dist.get_rank() if dist.is_initialized() else 0
         output_path = Path(path).resolve()
         # Rank 0 saves the artifacts; fail the other ranks too before the export collectives.
@@ -1319,7 +1613,14 @@ class AutoBridge(Generic[MegatronModelT]):
             error, _world_group(), f"ModelOpt HF export to {output_path} failed"
         )
 
-    def _save_hf_artifacts(self, path: str | Path, source_path: Optional[Union[str, Path]]) -> Any:
+    def _save_hf_artifacts(
+        self,
+        path: str | Path,
+        source_path: Optional[Union[str, Path]],
+        *,
+        model: list[MegatronModelT] | None = None,
+        weight_dtype: ExportWeightDtype = "source",
+    ) -> Any:
         """Check the bridge supports HF export and save the config and tokenizer artifacts on rank 0.
 
         Returns:
@@ -1346,6 +1647,19 @@ class AutoBridge(Generic[MegatronModelT]):
         is_config_only = isinstance(self.hf_pretrained, PretrainedConfig)
 
         def _save_artifacts():
+            config = copy.deepcopy(
+                self.hf_pretrained if is_config_only else self.hf_pretrained.config
+            )
+            if weight_dtype != "source":
+                if model_bridge is None:
+                    raise NotImplementedError("Plain HF export requires a model bridge")
+                native = self._get_model_instance(model)
+                output_dtype = (
+                    weight_dtype
+                    if isinstance(weight_dtype, torch.dtype)
+                    else getattr(getattr(native, "config", None), "params_dtype", None)
+                )
+                model_bridge.prepare_plain_hf_export_config(config, output_dtype)
             if is_config_only:
                 artifact_source_path = self.hf_model_id or source_path
                 if artifact_source_path is not None:
@@ -1378,7 +1692,7 @@ class AutoBridge(Generic[MegatronModelT]):
                         artifact_source = artifact_cls.from_pretrained(
                             artifact_source_path, **artifact_kwargs
                         )
-                    artifact_source.config = self.hf_pretrained
+                    artifact_source.config = config
                     additional_files = (
                         getattr(model_bridge_instance, "ADDITIONAL_FILE_PATTERNS", None) or None
                     )
@@ -1390,7 +1704,7 @@ class AutoBridge(Generic[MegatronModelT]):
 
                     # A bridge built directly from a config has no reference artifacts to preserve.
                     Path(path).mkdir(parents=True, exist_ok=True)
-                    config_dict = self.hf_pretrained.to_dict()
+                    config_dict = config.to_dict()
                     if not self.trust_remote_code:
                         config_dict.pop("auto_map", None)
                     with open(Path(path) / "config.json", "w") as _f:
@@ -1401,7 +1715,9 @@ class AutoBridge(Generic[MegatronModelT]):
                 additional_files = (
                     getattr(self._model_bridge, "ADDITIONAL_FILE_PATTERNS", None) or None
                 )
-                self.hf_pretrained.save_artifacts(
+                artifact_source = copy.copy(self.hf_pretrained)
+                artifact_source.config = config
+                artifact_source.save_artifacts(
                     path, original_source_path=source_path, additional_files=additional_files
                 )
 
@@ -1416,6 +1732,27 @@ class AutoBridge(Generic[MegatronModelT]):
             _save_artifacts()
         return model_bridge
 
+    def _plain_export_source_key_renames(self) -> dict[str, str]:
+        """Validate packed-to-plain names before conversion collectives."""
+        result: list[Any] = [{}, None]
+        if not dist.is_initialized() or dist.get_rank() == 0:
+            try:
+                result[0] = self._model_bridge.hf_source_encoding_key_renames(self.hf_pretrained)
+                source = getattr(getattr(self.hf_pretrained, "state", None), "source", None)
+                if result[0] and isinstance(source, SafeTensorsStateSource):
+                    source._filter_source_keys(
+                        source.key_to_filename_map, None, None, source_key_renames=result[0]
+                    )
+            except Exception as exception:
+                result[1] = f"{type(exception).__name__}: {exception}"
+        if dist.is_initialized():
+            dist.broadcast_object_list(result, src=0)
+        if result[1] is not None:
+            raise ValueError(
+                f"Cannot resolve source tensor renames for a plain HF export: {result[1]}"
+            )
+        return result[0]
+
     def save_hf_weights(
         self,
         model: list[MegatronModelT],
@@ -1424,7 +1761,7 @@ class AutoBridge(Generic[MegatronModelT]):
         strict: bool = True,
         distributed_save: bool = False,
         save_every_n_ranks: int = 1,
-        weight_dtype: Optional[torch.dtype] = None,
+        weight_dtype: ExportWeightDtype = "source",
     ) -> None:
         """
         Save Megatron model weights in HuggingFace safetensors format.
@@ -1445,7 +1782,11 @@ class AutoBridge(Generic[MegatronModelT]):
                 part of weights independently.
             save_every_n_ranks: Interval for saving weights across ranks in distributed mode.
                 For example, if set to 2, only ranks 0, 2, 4, ... will save weights.
-            weight_dtype: Plain export dtype; skips quantized *.scale companions when set.
+            weight_dtype: ``"source"`` re-encodes FP8/FP4 weights against source scales
+                where supported; other tensors keep their Megatron dtype. ``"megatron"``
+                keeps converted values and dtypes without re-encoding. A ``torch.dtype``
+                casts floating weights. ``"source"`` does not force every tensor to the
+                reference checkpoint's dtype.
 
         Raises:
             ValueError: If the state source doesn't support streaming save
@@ -1463,6 +1804,7 @@ class AutoBridge(Generic[MegatronModelT]):
             - Automatically handles model sharding for large models
             - The saved weights can be loaded with HuggingFace's from_pretrained
         """
+        validate_export_weight_dtype(weight_dtype)
         is_distributed = dist.is_initialized()
         rank = dist.get_rank() if is_distributed else 0
         output_path = Path(path).resolve()
@@ -1471,6 +1813,9 @@ class AutoBridge(Generic[MegatronModelT]):
         if is_distributed:
             dist.barrier()
         bridge = self._model_bridge
+        source_key_renames = (
+            self._plain_export_source_key_renames() if weight_dtype == "megatron" else {}
+        )
         generator = bridge.stream_weights_megatron_to_hf(
             model,
             self.hf_pretrained,
@@ -1483,11 +1828,17 @@ class AutoBridge(Generic[MegatronModelT]):
         quantizer_recipe = None
         # Import lazily so Bridge conversion modules can load before ModelOpt
         # registers its Megatron-Bridge plugin hooks.
-        from modelopt.torch.quantization.utils import is_quantized
+        try:
+            from modelopt.torch.quantization.utils import is_quantized
+        except ModuleNotFoundError as error:
+            if error.name != "modelopt":
+                raise
+            quantized = False
+        else:
+            quantized = any(is_quantized(chunk) for chunk in model)
 
         # Building the recipe is collective, so decide on every rank from all chunks: a pipeline
         # stage can hold no quantizers (e.g. only the embedding).
-        quantized = any(is_quantized(chunk) for chunk in model)
         if is_distributed:
             per_rank = [None] * dist.get_world_size()
             dist.all_gather_object(per_rank, quantized)
@@ -1557,7 +1908,7 @@ class AutoBridge(Generic[MegatronModelT]):
                     )
                 ignored_source_key_suffixes = tuple(
                     dict.fromkeys(
-                        (plain_export_suffixes if weight_dtype is not None else ())
+                        (plain_export_suffixes if weight_dtype != "source" else ())
                         + tuple(getattr(type(bridge), "DEQUANTIZED_SOURCE_KEY_SUFFIXES", ()))
                     )
                 )
@@ -1579,6 +1930,7 @@ class AutoBridge(Generic[MegatronModelT]):
                     save_every_n_ranks=save_every_n_ranks,
                     ignored_source_key_prefixes=ignored_source_key_prefixes,
                     ignored_source_key_suffixes=ignored_source_key_suffixes or None,
+                    source_key_renames=source_key_renames,
                     export_if_missing_from_source=export_if_missing_from_source,
                 )
             else:
@@ -1903,6 +2255,82 @@ class AutoBridge(Generic[MegatronModelT]):
                 show_progress=show_progress,
                 source_path=source_path,
                 strict=strict,
+            )
+
+    def export_adapter_ckpt(
+        self,
+        peft_checkpoint: str | Path,
+        output_path: str | Path,
+        show_progress: bool = True,
+        exclude_adapter_base_prefixes: Iterable[str] | None = None,
+        expand_shared_outer: bool = False,
+    ) -> None:
+        """Export a saved Megatron LoRA checkpoint as a Hugging Face PEFT directory.
+
+        Construct the bridge from the original HF base. The checkpoint can be a
+        training run directory or an iteration directory. Its run_config.yaml
+        supplies the adapter settings used to build the trained model.
+        """
+        from megatron.bridge.conversion.checkpoint import (
+            _model_state_dict,
+            _validate_adapter_checkpoint_keys,
+            load_model_config,
+            resolve_checkpoint_path,
+            temporary_distributed_context,
+        )
+        from megatron.core import dist_checkpointing
+        from megatron.core.utils import unwrap_model
+        from megatron.training.checkpointing import apply_peft_adapter_filter_to_state_dict
+        from megatron.training.peft.transform import apply_lora
+
+        checkpoint = resolve_checkpoint_path(peft_checkpoint)
+        saved_model, _ = load_model_config(checkpoint)
+        peft = saved_model.peft
+        if peft is None:
+            raise ValueError(f"No PEFT config in {checkpoint}/run_config.yaml")
+
+        # Rebuild from the HF base, as in Bridge's checkpoint exporter. The saved
+        # training parallelism need not match the topology used for conversion.
+        config = self.get_model_config()
+        # Shared-outer grouped GEMMs construct packed matrices in half precision.
+        dtype = (
+            saved_model.transformer.params_dtype
+            if peft.experts_shared_outer_loras
+            else torch.float32
+        )
+        # Layer-specific adapters may have been saved under separate per-layer keys.
+        config.transformer.hetereogenous_dist_checkpoint = (
+            saved_model.transformer.hetereogenous_dist_checkpoint
+        )
+        config.transformer.params_dtype = dtype
+        config.transformer.pipeline_dtype = dtype
+        config.transformer.use_cpu_initialization = True
+        with temporary_distributed_context():
+            groups = self._get_or_initialize_pg_collection(config.transformer)
+            config.pre_wrap_hooks.append(
+                partial(apply_lora, config=peft, pg_collection=groups, training=False)
+            )
+            models = self.get_model(
+                config, pg_collection=groups, wrap_with_ddp=False, mixed_precision_wrapper=None
+            )
+            common = dist_checkpointing.load_common_state_dict(str(checkpoint))
+            metadata = dist_checkpointing.load_content_metadata(preloaded_state_dict=common)
+            template = apply_peft_adapter_filter_to_state_dict(
+                _model_state_dict(models, metadata), lambda key: ".adapter." in f".{key}"
+            )
+            _validate_adapter_checkpoint_keys(checkpoint, template)
+            loaded = dist_checkpointing.load(template, str(checkpoint))
+            for index, chunk in enumerate(unwrap_model(models)):
+                chunk.load_state_dict(
+                    loaded["model" if len(models) == 1 else f"model{index}"], strict=False
+                )
+            self.save_hf_adapter(
+                models,
+                output_path,
+                peft_config=peft,
+                show_progress=show_progress,
+                exclude_adapter_base_prefixes=exclude_adapter_base_prefixes,
+                expand_shared_outer=expand_shared_outer,
             )
 
     def push_to_hub(self, path: str | Path) -> None: ...

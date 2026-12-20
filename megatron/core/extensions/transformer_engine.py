@@ -38,12 +38,12 @@ from megatron.core.parallel_state import (
     get_context_parallel_group,
     get_hierarchical_context_parallel_groups,
     get_tensor_model_parallel_group,
-    get_tensor_model_parallel_world_size,
     model_parallel_is_initialized,
     register_model_parallel_teardown,
 )
 from megatron.core.process_groups_config import (
     ProcessGroupCollection,
+    amax_reduction_group,
     resolve_gtp_remat_group,
     warn_global_process_group_fallback,
 )
@@ -486,7 +486,18 @@ def _get_fp8_model_init_for_quant_params(qparams: TEQuantizationParams | None, t
     return _get_fp8_model_init_for_quant_recipe(qrecipe)
 
 
-def _get_fp8_autocast_for_quant_recipe(qrecipe: TEQuantizationRecipe):
+def _get_fp8_autocast_for_quant_recipe(
+    qrecipe: TEQuantizationRecipe, *, pg_collection: Optional[ProcessGroupCollection] = None
+):
+    """Return the autocast context that applies a per-module quantization recipe.
+
+    Args:
+        qrecipe: Recipe of the module.
+        pg_collection: Process groups of the model that owns the module. A quantized autocast
+            reduces amaxes over ``amax_reduction_group(pg_collection, qrecipe.tp_only_amax_red)``.
+            When omitted, it uses the global amax reduction group of ``parallel_state`` if model
+            parallelism is initialized, and passes no group otherwise.
+    """
     if FP8GlobalStateManager.is_fp8_enabled():
         if not qrecipe.override_quantized_autocast:
             return nullcontext()
@@ -498,11 +509,14 @@ def _get_fp8_autocast_for_quant_recipe(qrecipe: TEQuantizationRecipe):
         # Force BF16 for this layer and override autocast
         return fp8_autocast(enabled=False)
     else:
-        amax_group = None
-        if model_parallel_is_initialized():
+        if pg_collection is not None:
+            amax_group = amax_reduction_group(pg_collection, qrecipe.tp_only_amax_red)
+        elif model_parallel_is_initialized():
             amax_group = get_amax_reduction_group(
                 with_context_parallel=True, tp_only_amax_red=qrecipe.tp_only_amax_red
             )
+        else:
+            amax_group = None
         if (
             qrecipe.fp8_quantization_recipe == Fp8Recipe.custom
             or qrecipe.fp4_quantization_recipe == Fp4Recipe.custom
@@ -589,9 +603,24 @@ def _get_fused_linears_quant_context(linear_fc1, linear_fc2, what: str):
     return nullcontext() if recipe is None else _get_fp8_autocast_for_quant_recipe(recipe)
 
 
-def _get_fp8_autocast_for_quant_params(qparams: TEQuantizationParams | None, training: bool):
+def _get_fp8_autocast_for_quant_params(
+    qparams: TEQuantizationParams | None,
+    training: bool,
+    *,
+    pg_collection: Optional[ProcessGroupCollection] = None,
+):
+    """Return the autocast context for the training or evaluation recipe in ``qparams``.
+
+    Args:
+        qparams: Per-module quantization parameters, or None if the module has none.
+        training: Whether the module is in training mode.
+        pg_collection: Process groups of the model that owns the module; see
+            ``_get_fp8_autocast_for_quant_recipe``.
+    """
     recipe = _get_fp8_autocast_recipe_for_quant_params(qparams, training)
-    return nullcontext() if recipe is None else _get_fp8_autocast_for_quant_recipe(recipe)
+    if recipe is None:
+        return nullcontext()
+    return _get_fp8_autocast_for_quant_recipe(recipe, pg_collection=pg_collection)
 
 
 def _get_should_context_be_quantized_recipe(
@@ -680,6 +709,11 @@ def _get_extra_te_kwargs(config: TransformerConfig):
 def condition_init_method(config, init_method):
     """Condition TE init_method on config.perform_initialization."""
     return init_method if config.perform_initialization else (lambda w: None)
+
+
+def get_te_weight_local_shape(weight: torch.Tensor) -> tuple[int, ...]:
+    """Logical weight shape after TP, before GTP weight sharding."""
+    return tuple(getattr(weight, "_unsharded_shape", weight.shape))
 
 
 def _gtp_pre_init(
@@ -1132,14 +1166,20 @@ if HAVE_TE and is_te_min_version("1.13.0"):
                 f"{', '.join(missing_attrs)}."
             )
 
-    def _get_te_ops_tensor_parallel_context() -> (
-        Tuple[int, Optional[torch.distributed.ProcessGroup]]
-    ):
-        """Return tensor-parallel world size and group for TE ops."""
-        tp_world_size = get_tensor_model_parallel_world_size()
-        tp_group = None
-        if tp_world_size > 1:
-            tp_group = get_tensor_model_parallel_group()
+    def _get_te_ops_tensor_parallel_context(
+        tp_group: Optional[torch.distributed.ProcessGroup],
+    ) -> Tuple[int, Optional[torch.distributed.ProcessGroup]]:
+        """Return tensor-parallel world size and group for TE ops.
+
+        Args:
+            tp_group: Tensor-parallel group of the module that the TE ops implement.
+
+        Returns:
+            The size of ``tp_group``, and ``tp_group`` if that size is greater than 1, else None.
+        """
+        tp_world_size = get_pg_size(tp_group)
+        if tp_world_size == 1:
+            tp_group = None
         return tp_world_size, tp_group
 
     def _get_te_ops_rng_state_tracker_function() -> Optional[Callable]:
@@ -2618,9 +2658,11 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
     """Wrapper for the Transformer-Engine's `DotProductAttention` layer
     that also has "flash attention" enabled.
 
-    Note that if Megatron's parallel_state has not been initialized yet, the
-    tp_group and cp_group passed to TE will be None and must be set later
-    via set_tensor_parallel_group() and set_context_parallel_group().
+    Note that if no pg_collection is passed and Megatron's parallel_state has
+    not been initialized yet, the tp_group and cp_group passed to TE will be
+    None and must be set later via set_tensor_parallel_group() and
+    set_context_parallel_group(). A pg_collection that is passed must hold the
+    context-parallel group when context_parallel_size > 1.
     """
 
     cp_stream: torch.cuda.Stream = None
@@ -2830,6 +2872,8 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
         self.kept_packed_seq_params.discard("seq_idx")
         self.kept_packed_seq_params.discard("tokens_per_sample")
         self.kept_packed_seq_params.discard("cp_scatter_cache")
+        self.kept_packed_seq_params.discard("cp_partition_mode")
+        self.kept_packed_seq_params.discard("cp_layout_views")
         # Runtime groups belong to MCore layout conversion and CP binding, not TE's forward API.
         self.kept_packed_seq_params.difference_update({"cp_group", "local_cp_size", "tp_cp_group"})
 
@@ -3838,7 +3882,8 @@ if HAVE_TE and is_te_min_version("1.13.0"):
             # Container for fusible ops
             fused_impl = te.pytorch.ops.Sequential()
 
-            tp_world_size, tp_group = _get_te_ops_tensor_parallel_context()
+            # The ops alias FC1's and FC2's weights, which MLP shards over self.tp_group.
+            tp_world_size, tp_group = _get_te_ops_tensor_parallel_context(self.tp_group)
             rng_state_tracker_function = _get_te_ops_rng_state_tracker_function()
 
             # Check submodule types
@@ -3880,12 +3925,16 @@ if HAVE_TE and is_te_min_version("1.13.0"):
             if op is not None:
                 fused_impl.append(op)
 
-            # Activation op
-            op = _make_te_ops_activation(
-                self.activation_func,
-                self.config.gated_linear_unit,
-                self.config.activation_func_fp8_input_store,
-            )
+            # Activation op. With use_te_activation_func, the spec's TEActivationOp has
+            # already built a TE op (e.g. te.pytorch.ops.SwiGLU); use it as is.
+            if isinstance(self.activation_func, te.pytorch.ops.FusibleOperation):
+                op = self.activation_func
+            else:
+                op = _make_te_ops_activation(
+                    self.activation_func,
+                    self.config.gated_linear_unit,
+                    self.config.activation_func_fp8_input_store,
+                )
             fused_impl.append(op)
 
             # FC2 linear op
@@ -3912,6 +3961,14 @@ if HAVE_TE and is_te_min_version("1.13.0"):
 
         def forward(self, hidden_states: torch.Tensor, **kwargs) -> Tuple[Tensor, Optional[Tensor]]:
             """Forward."""
+
+            from megatron.core.transformer.peft.wrappers import AdapterWrapper
+
+            # Whole-MLP fusion bypasses the projections' forward methods and their adapters.
+            if any(
+                isinstance(layer, AdapterWrapper) for layer in (self.linear_fc1, self.linear_fc2)
+            ):
+                return MLP.forward(self, hidden_states, **kwargs)
 
             # The fused ops bypass the linear wrappers' forward, which would apply a quant_recipe
             # override; apply it here for the whole sequence (it must match for both linears).
@@ -3963,12 +4020,11 @@ if HAVE_TE and is_te_min_version("1.13.0"):
             )
 
     class TEFusedMLPWithGroupedLinear(TEFusedMLP):
-        """Dense MLP using GroupedLinear(num_groups=1) to trigger
-        ForwardGroupedMLP_CuTeGEMMSwiGLU_MXFP8 fusion on SM100+ with MXFP8 recipe.
+        """Dense MLP using fused grouped GEMM with one group.
 
-        Subclass of TEFusedMLP -> does not modify TEFusedMLP or TEGroupedMLP.
-        The fused kernel fires automatically via the TE op fuser when it detects
-        the GroupedLinear -> ScaledSwiGLU -> GroupedLinear pattern with MXFP8 recipe.
+        The TE op fuser selects cuDNN BF16, MXFP8, or NVFP4 kernels on SM100+
+        for the GroupedLinear -> ScaledSwiGLU -> GroupedLinear sequence.
+        FC1 weights use the configured canonical or interleave32 layout.
         """
 
         def __init__(self, *args, **kwargs):
@@ -3992,6 +4048,14 @@ if HAVE_TE and is_te_min_version("1.13.0"):
                     f"activation_func={self.config.activation_func}, "
                     f"gated_linear_unit={self.config.gated_linear_unit}."
                 )
+            interleave = self.config.mlp_glu_interleave_size
+            if self.config.tensor_model_parallel_size == 1 and interleave is not None:
+                ffn_size = get_te_weight_local_shape(self.linear_fc2.weight)[1]
+                if ffn_size % interleave:
+                    raise ValueError(
+                        f"{self.__class__.__name__} requires mlp_glu_interleave_size to divide "
+                        f"the FFN size, but got {interleave} for an FFN size of {ffn_size}."
+                    )
             self._grouped_linear_kwargs = {}
             if "split_alignment" in inspect.signature(te.pytorch.ops.GroupedLinear).parameters:
                 self._grouped_linear_kwargs["split_alignment"] = (
@@ -4006,7 +4070,7 @@ if HAVE_TE and is_te_min_version("1.13.0"):
         def _make_fused_impl(self) -> te.pytorch.ops.Sequential:
             """Construct fused module with GroupedLinear(num_groups=1) + ScaledSwiGLU."""
 
-            tp_world_size = get_tensor_model_parallel_world_size()
+            tp_world_size = get_pg_size(self.tp_group)
             if tp_world_size > 1:
                 return super()._make_fused_impl()
 
@@ -4033,7 +4097,7 @@ if HAVE_TE and is_te_min_version("1.13.0"):
 
             # Norm op (same as TEFusedMLP)
             norm_type = self.linear_fc1.normalization
-            norm_shape = self.linear_fc1.weight.size(1)
+            norm_shape = get_te_weight_local_shape(self.linear_fc1.weight)[1]
             kwargs = {
                 "eps": self.linear_fc1.eps,
                 "device": "meta",
@@ -4059,15 +4123,13 @@ if HAVE_TE and is_te_min_version("1.13.0"):
             norm_seq.append(op)
             self._norm_seq = (norm_seq,)
 
-            # GLU interleave size must match ScaledSwiGLU and the CuTe kernel.
-            _GLU_INTERLEAVE_SIZE = 32
-
             # FC1: GroupedLinear(num_groups=1) instead of BasicLinear
             weight = self.linear_fc1.weight
+            fc1_shape = get_te_weight_local_shape(weight)
             op = te.pytorch.ops.GroupedLinear(
                 num_groups=1,
-                in_features=weight.size(1),
-                out_features=weight.size(0) * tp_world_size,
+                in_features=fc1_shape[1],
+                out_features=fc1_shape[0] * tp_world_size,
                 device="meta",
                 dtype=weight.dtype,
                 bias=False,
@@ -4076,19 +4138,24 @@ if HAVE_TE and is_te_min_version("1.13.0"):
                 **self._grouped_linear_kwargs,
             )
             op.weight0 = weight
-            op._glu_interleave_size = _GLU_INTERLEAVE_SIZE  # signals fuser_forward to interleave
             fused_impl.append(op)
 
-            # ScaledSwiGLU with glu_interleave_size=32
-            # Required by ForwardGroupedMLP_CuTeGEMMSwiGLU_MXFP8
-            fused_impl.append(te.pytorch.ops.ScaledSwiGLU(glu_interleave_size=32))
+            # Interpret the existing FC1 parameter rows in the selected runtime layout.
+            # Changing this option does not permute parameters or optimizer state here.
+            activation_op = te.pytorch.ops.ScaledSwiGLU(
+                glu_interleave_size=self.config.mlp_glu_interleave_size
+            )
+            # Dense MLPs are not router-gated and do not need probability gradients.
+            activation_op._grouped_mlp_unit_activation_scale = True
+            fused_impl.append(activation_op)
 
             # FC2: GroupedLinear(num_groups=1) instead of BasicLinear
             weight = self.linear_fc2.weight
+            fc2_shape = get_te_weight_local_shape(weight)
             op = te.pytorch.ops.GroupedLinear(
                 num_groups=1,
-                in_features=weight.size(1),
-                out_features=weight.size(0),
+                in_features=fc2_shape[1],
+                out_features=fc2_shape[0],
                 device="meta",
                 dtype=weight.dtype,
                 bias=False,
@@ -4097,8 +4164,6 @@ if HAVE_TE and is_te_min_version("1.13.0"):
                 **self._grouped_linear_kwargs,
             )
             op.weight0 = weight
-            # FC2 has no SwiGLU — MXFP8 quantization done on-the-fly in fuser_forward.
-            # No _mxfp8_weight0 pre-computation to avoid ~28 GB persistent FP8 tensors.
             fused_impl.append(op)
 
             return fused_impl
@@ -4111,7 +4176,7 @@ if HAVE_TE and is_te_min_version("1.13.0"):
         ) -> None:
             """Register hook forwarding for the grouped and normalization boundaries."""
 
-            if get_tensor_model_parallel_world_size() > 1:
+            if get_pg_size(self.tp_group) > 1:
                 super()._register_hooks_on_fused_impl(
                     fused_impl, pre_forward_submodules=pre_forward_submodules
                 )
@@ -4140,21 +4205,15 @@ if HAVE_TE and is_te_min_version("1.13.0"):
         def forward(self, hidden_states: torch.Tensor, **kwargs) -> Tuple[Tensor, Optional[Tensor]]:
             """Forward pass using GroupedLinear(num_groups=1) + ScaledSwiGLU."""
 
-            if get_tensor_model_parallel_world_size() > 1:
+            if get_pg_size(self.tp_group) > 1:
                 return super().forward(hidden_states, **kwargs)
 
-            # This path picks its own recipe below and bypasses the linear wrappers, so it
-            # cannot apply a quant_recipe precision override.
-            if (
-                _get_fused_linears_quant_recipe(
-                    self.linear_fc1, self.linear_fc2, self.__class__.__name__
-                )
-                is not None
+            from megatron.core.transformer.peft.wrappers import AdapterWrapper
+
+            if any(
+                isinstance(layer, AdapterWrapper) for layer in (self.linear_fc1, self.linear_fc2)
             ):
-                raise ValueError(
-                    f"{self.__class__.__name__} does not support a quant_recipe precision "
-                    "override on linear_fc1/linear_fc2; use TEFusedMLP or the unfused MLP."
-                )
+                return MLP.forward(self, hidden_states, **kwargs)
 
             orig_shape = hidden_states.shape
             hidden_size = hidden_states.size(-1)
@@ -4175,25 +4234,15 @@ if HAVE_TE and is_te_min_version("1.13.0"):
                 total_tokens, device=hidden_states.device, dtype=hidden_states.dtype
             )
 
-            # Build fused impl and cache recipe lazily on first forward pass.
-            # Both are created once and reused — avoids object creation every call.
-            # This recipe cache is a hack (TEFusedMLP does not need
-            # it). Keep it for now for expediency, but future
-            # developers are warned that this should be refactored to
-            # use the model's recipe config like the other TE modules.
+            # Cache the model's compute recipe; retain the explicit legacy FP4 override.
             if not hasattr(self, '_recipe'):
                 if os.getenv("FP4_RECIPE", "") == "nvfp4":
                     self._recipe = te.common.recipe.NVFP4BlockScaling()
                 elif os.getenv("FP4_RECIPE", "") == "nvfp4_ue5m3":
 
-                    def _make_nvfp4_ue5m3_quantizer(
-                        role: te.pytorch.QuantizerRole,
-                    ) -> te.pytorch.NVFP4Quantizer:
-                        """Construct NVFP4 quantizer with UE5M3 scales and no per-tensor
-                        scale for activations."""
-                        tensor_type = role.tensor_type if role is not None else None
-                        if not tensor_type:
-                            tensor_type = "input"
+                    def make_nvfp4_ue5m3_quantizer(role):
+                        """Retain the legacy UE5M3 recipe independently of the weight layout."""
+                        tensor_type = getattr(role, "tensor_type", None) or "input"
                         with_rht = tensor_type in ("input", "grad_output")
                         return te.pytorch.NVFP4Quantizer(
                             scale_dtype=te.pytorch.DType.kFloat8UE5M3,
@@ -4205,28 +4254,40 @@ if HAVE_TE and is_te_min_version("1.13.0"):
                             disable_second_level_scale=tensor_type == "input",
                         )
 
-                    # Construct custom recipe for NVFP4 with UE5M3 scales
                     self._recipe = te.common.recipe.CustomRecipe(
-                        qfactory=_make_nvfp4_ue5m3_quantizer
+                        qfactory=make_nvfp4_ue5m3_quantizer
                     )
                     self._recipe.enable_cutedsl_fused_grouped_mlp = True
+                elif self.config.fp8:
+                    # Recipe helpers import TE linear wrappers, so keep these imports lazy.
+                    from megatron.core.fp8_utils import get_fp8_recipe
+
+                    self._recipe = get_fp8_recipe(self.config)
+                elif self.config.fp4:
+                    from megatron.core.fp4_utils import get_fp4_recipe
+
+                    self._recipe = get_fp4_recipe(self.config)
                 else:
-                    self._recipe = te.common.recipe.MXFP8BlockScaling()
+                    self._recipe = None
             recipe = self._recipe
 
             if self._fused_impl is None:
-                with te.pytorch.quantized_model_init(enabled=True, recipe=recipe):
-                    fused_impl = self._make_fused_impl()
-                    self._register_hooks_on_fused_impl(fused_impl)
-                    self._fused_impl = (fused_impl,)
+                # The ops alias existing parameters, just like routed experts. Compute
+                # precision must not force a different parameter initialization/storage mode.
+                fused_impl = self._make_fused_impl()
+                self._register_hooks_on_fused_impl(fused_impl)
+                self._fused_impl = (fused_impl,)
 
             # Apply norm in BF16 OUTSIDE the MXFP8 autocast to preserve the rstd
             # tensor used by RMSNorm backward (running it inside causes up to 10^6
             # gradient amplification, and causes convergence issues).
             normed = self._norm_seq[0](hidden_states_2d)
 
-            with te.pytorch.autocast(enabled=True, recipe=recipe):
-                out = self._fused_impl[0](normed, tokens_per_expert, scales, tokens_per_expert)
+            with te.pytorch.autocast(enabled=recipe is not None, recipe=recipe):
+                with _get_fused_linears_quant_context(
+                    self.linear_fc1, self.linear_fc2, self.__class__.__name__
+                ):
+                    out = self._fused_impl[0](normed, tokens_per_expert, scales, tokens_per_expert)
 
             out = out.view(*orig_shape[:-1], out.size(-1))
 
@@ -4585,10 +4646,9 @@ try:
                 "An MXFP8 cross entropy gradient (cross_entropy_mxfp8_grad) requires a "
                 "Transformer Engine whose parallel_cross_entropy accepts grad_quantizer."
             )
-        import transformer_engine_torch as tex
         from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
 
-        fp8_dtypes = {"e4m3": tex.DType.kFloat8E4M3, "e5m2": tex.DType.kFloat8E5M2}
+        fp8_dtypes = {"e4m3": te.pytorch.DType.kFloat8E4M3, "e5m2": te.pytorch.DType.kFloat8E5M2}
         if grad_fp8_format not in fp8_dtypes:
             raise ValueError(f"grad_fp8_format must be 'e4m3' or 'e5m2', got {grad_fp8_format!r}")
         return MXFP8Quantizer(fp8_dtypes[grad_fp8_format], rowwise=True, columnwise=True)
@@ -4667,7 +4727,6 @@ try:
             layout=layout,
             out=out,
             bias=bias,
-            use_split_accumulator=False,
             grad=grad,
             ub=None,
             ub_type=None,
