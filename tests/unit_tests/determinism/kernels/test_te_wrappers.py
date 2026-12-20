@@ -1450,6 +1450,73 @@ class TestBatchInvariantPerModuleFP8:
             build()
 
 
+@pytest.mark.launch_on_gb200
+def test_delayed_fp8_amax_replays_on_collection_group():
+    """Use the scales from an interleaved pair on the second forward and backward."""
+    world_size = Utils.world_size
+    if world_size < 4 or world_size % 2:
+        pytest.skip("requires at least two pairs of ranks")
+    if torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("requires FP8 support")
+
+    # The global amax group spans WORLD. The collection pairs i with i + world_size // 2.
+    Utils.initialize_model_parallel()
+    try:
+        seeded()
+        config = _config(fp8="e4m3", fp8_recipe=Fp8Recipe.delayed, fp8_amax_history_len=1)
+        rank = torch.distributed.get_rank()
+        stride = world_size // 2
+        first = rank % stride
+        # The higher rank supplies the largest input, the lower rank the largest gradient.
+        values = torch.linspace(-1, 1, 32 * 64, device="cuda", dtype=torch.bfloat16).view(32, 64)
+        x = (values * (rank + 1)).requires_grad_()
+        dy = values * (world_size - rank)
+
+        with Utils.interleaved_group(2) as group:
+            groups = ProcessGroupCollection(tp_dp_cp=group)
+
+            def replay(inp):
+                # Reset both TE's reduction buffers and the module's local amax history.
+                te_ext.FP8GlobalStateManager.reset()
+                layer = te.Linear(64, 64, bias=False, params_dtype=torch.bfloat16)
+
+                def step():
+                    with get_fp8_context(config, pg_collection=groups):
+                        out = layer(inp)
+                    dx, dw = torch.autograd.grad(out, (inp, layer.weight), dy)
+                    return out, dx, dw
+
+                # Delayed scaling uses each step's reduced amax for the next step.
+                step()
+                input_scale = layer.fp8_meta["scaling_fwd"].scale[0].clone()
+                grad_scale = layer.fp8_meta["scaling_bwd"].scale[0].clone()
+                out, dx, dw = step()
+                return dict(
+                    output=out, dx=dx, dw=dw, input_scale=input_scale, grad_scale=grad_scale
+                )
+
+            try:
+                result, _ = assert_replays_bit_exact(
+                    replay,
+                    (x,),
+                    backward=False,
+                    restore_rng=True,
+                    contention=True,
+                    what="delayed FP8 amax on a collection group",
+                )
+            finally:
+                # TE retains the group until reset, even after the autocast exits.
+                te_ext.FP8GlobalStateManager.reset()
+
+        # E4M3 with margin zero scales the maximum magnitude to 448.
+        assert result["out.input_scale"].item() == pytest.approx(448 / (first + stride + 1))
+        assert result["out.grad_scale"].item() == pytest.approx(448 / (world_size - first))
+        for name in ("out.output", "out.dx", "out.dw"):
+            assert torch.isfinite(result[name]).all() and result[name].any()
+    finally:
+        Utils.destroy_model_parallel()
+
+
 # --- fused MLP on a module tensor-parallel group ------------------------------------------------
 
 
