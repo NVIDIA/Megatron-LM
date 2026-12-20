@@ -17,7 +17,7 @@ on:
         type: string
         default: dgx_h100
       runner:
-        description: JSON-encoded runner label or object with group and labels
+        description: JSON-encoded runner label or object with group and labels; ephe-v2 labels omit the run attempt
         type: string
         required: true
       container-image:
@@ -164,7 +164,10 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.select.outputs.matrix || inputs.buckets) }}
-    runs-on: ${{ fromJSON(inputs.runner) }}
+    runs-on: >-
+      ${{ startsWith(fromJSON(inputs.runner), 'ephe-v2-')
+          && format('{0}-a{1}', fromJSON(inputs.runner), github.run_attempt)
+          || fromJSON(inputs.runner) }}
     timeout-minutes: 60
     env:
       PIP_DISABLE_PIP_VERSION_CHECK: 1
