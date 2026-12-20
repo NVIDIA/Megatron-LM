@@ -200,7 +200,7 @@ def test_fsdp_full_tensor_restores_each_tp_shard(mock_distributed_env):
         ]
     )
     with (
-        patch("megatron.bridge.conversion.param_mapping._module_uses_fsdp", return_value=True),
+        patch("megatron.bridge.conversion.param_mapping._module_uses_fsdp_v1", return_value=True),
         patch.object(mapping, "gather_from_tp_ranks", side_effect=AssertionError("already full")),
     ):
         exported = mapping.megatron_to_hf(full, module)
@@ -397,3 +397,35 @@ def test_modelopt_export_pairs_gate_and_up_rows_with_their_scales(
         logical = deinterleave_glu_tensor(scales, size) if interleave else scales
         assert torch.equal(exported["hf.gate"], logical[: rows // 2])
         assert torch.equal(exported["hf.up"], logical[rows // 2 :])
+
+
+@pytest.mark.parametrize("remote_pp", [False, True])
+def test_raw_fp8_detection_rejects_interleaved_glu_rows(monkeypatch, remote_pp):
+    # -2 already marks Megatron-FSDP v2, so interleaved GLU needs its own marker and message.
+    from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+    from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+
+    class _Bridge(MegatronModelBridge):
+        def mapping_registry(self):
+            return MegatronMappingRegistry()
+
+    model = torch.nn.Linear(2, 2, bias=False)
+    model.glu_interleave_size = 32
+    path = "megatron.bridge.conversion.model_bridge"
+    monkeypatch.setattr(f"{path}._megatron_local_name_to_global", lambda *args: DENSE)
+    monkeypatch.setattr(f"{path}.detect_fp8_export_layout", lambda *args, **kwargs: object())
+    monkeypatch.setattr(f"{path}.get_pg_size", lambda group: 2)
+
+    def gather(layouts, local, **kwargs):
+        assert local == ({} if remote_pp else {DENSE: -3})
+        layouts[:] = [{DENSE: -3}, {}]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    with pytest.raises(ValueError, match="raw FP8 export does not support interleaved GLU rows"):
+        _Bridge()._detect_fp8_params(
+            [] if remote_pp else [model],
+            SimpleNamespace(gated_linear_unit=True),
+            [DENSE],
+            None,
+            "rowwise_scale_inv",
+        )

@@ -1196,17 +1196,22 @@ class TransformerConfig(ModelParallelConfig):
     specified capacity, similar to GShard, Switch-Transformer, and DeepSpeed-MoE. Note that this is
     currently unsupported so should remain False."""
 
-    moe_token_dispatcher_type: Literal['allgather', 'alltoall', 'flex'] = "alltoall"
-    """The type of token dispatcher to use. The default is 'alltoall'.
-    Options are 'allgather','alltoall' and 'flex'."""
+    moe_token_dispatcher_type: Optional[Literal['allgather', 'alltoall', 'flex']] = None
+    """The type of token dispatcher to use. When unset, MoE models use 'flex' (with its default
+    'ncclep' backend) and dense models keep 'alltoall'. Options are 'allgather', 'alltoall' and
+    'flex'."""
 
     moe_enable_deepep: bool = False
     """[Experimental] Enable DeepEP for efficient token dispatching and combine in MoE models."""
 
-    moe_flex_dispatcher_backend: Literal['deepep', 'deepepv2', 'hybridep', 'ncclep'] = "deepep"
-    """[Experimental] The backend to use for flex token dispatcher. The default is "deepep".
-    Options are "deepep", "deepepv2", "hybridep", and "ncclep". Currently only "hybridep"
-    backend supports the MNNVL case. "ncclep" uses NVIDIA NCCL Expert Parallelism via
+    moe_flex_dispatcher_backend: Optional[Literal['deepep', 'deepepv2', 'hybridep', 'ncclep']] = (
+        None
+    )
+    """[Experimental] The backend to use for flex token dispatcher. Options are "deepep",
+    "deepepv2", "hybridep", and "ncclep". When unset, the flex dispatcher uses "ncclep" ("deepep"
+    with the deprecated moe_enable_deepep); other dispatchers leave it unset. "deepep" (DeepEP v1)
+    is deprecated: it still runs but warns, and "ncclep" replaces it. The "hybridep" and "ncclep"
+    backends support the MNNVL case. "ncclep" uses NVIDIA NCCL Expert Parallelism via
     TransformerEngine's transformer_engine.pytorch.ep API."""
 
     moe_virtual_expert_load_balance: bool = False
@@ -2717,6 +2722,11 @@ class TransformerConfig(ModelParallelConfig):
         if self.expert_model_parallel_size > 1 and self.num_moe_experts is None:
             raise ValueError("num_moe_experts must be non None to use expert-parallel.")
 
+        if self.moe_token_dispatcher_type is None:
+            # MoE models default to flex, whose backend defaults to 'ncclep' below. Dense models
+            # dispatch no tokens and keep the historical 'alltoall'.
+            self.moe_token_dispatcher_type = "flex" if self.num_moe_experts else "alltoall"
+
         if self.inference_flashinfer_backend not in ("trtllm", "cutlass", "auto"):
             raise ValueError(
                 f"Unknown inference_flashinfer_backend: {self.inference_flashinfer_backend}"
@@ -3098,15 +3108,23 @@ class TransformerConfig(ModelParallelConfig):
         if self.moe_enable_deepep:
             if self.moe_token_dispatcher_type != "flex":
                 raise ValueError("DeepEP backend is only supported with flex token dispatcher.")
-            if self.moe_flex_dispatcher_backend != "deepep":
+            if self.moe_flex_dispatcher_backend not in (None, "deepep"):
                 raise ValueError("Only one backend is supported for flex token dispatcher.")
             self.moe_flex_dispatcher_backend = "deepep"
             warnings.warn(
-                "moe_enable_deepep is deprecated."
+                "moe_enable_deepep is deprecated. "
                 "Please use --moe-flex-dispatcher-backend=deepep instead."
             )
 
         if self.moe_token_dispatcher_type == "flex":
+            if self.moe_flex_dispatcher_backend is None:
+                self.moe_flex_dispatcher_backend = "ncclep"
+            elif self.moe_flex_dispatcher_backend == "deepep":
+                warn_single_rank(
+                    "moe_flex_dispatcher_backend='deepep' (DeepEP v1) is deprecated and will be "
+                    "removed in a future release. Use 'ncclep', the default flex backend, instead.",
+                    FutureWarning,
+                )
             if self.moe_pad_expert_input_to_capacity and (
                 self.moe_enable_deepep or self.moe_flex_dispatcher_backend in ("deepep", "deepepv2")
             ):
@@ -5519,14 +5537,38 @@ class TransformerConfig(ModelParallelConfig):
                     f"'min-memory-torch', 'reference'); got {self.dsa_kernel_backend!r}. "
                     "'tilelang' and 'cudnn' select fused kernels and are MLA-only."
                 )
-                # DSA over MLA supports CP/SP (upstream gates CP on cp_comm_type=allgather
-                # below). The GQA path has no CP support yet. Sequence parallelism is supported
-                # by dynamic-batching inference only: its indexer gathers the sequence shards.
-                # Training and static inference (DSGQACoreAttention.forward) reject it at run
-                # time, since the min-memory kernels have no sequence-parallel gather.
-                assert (
-                    self.context_parallel_size == 1
-                ), "Context parallelism is not supported by DSA over GQA."
+                assert not self.batch_invariant_mode or min_memory_dsa_backend, (
+                    "Batch-invariant DSA over GQA shares its routing and attention kernels "
+                    "with inference through a min-memory dsa_kernel_backend; got "
+                    f"{self.dsa_kernel_backend!r}."
+                )
+                # DSA over GQA supports all-gather CP through the min-memory backends
+                # (the cp_comm_type='allgather' check runs below); sequence parallelism is
+                # supported in both training (including min-memory backends) and dynamic-batching
+                # inference.
+                assert self.context_parallel_size == 1 or min_memory_dsa_backend, (
+                    "Context parallelism for DSA over GQA requires a min-memory "
+                    f"dsa_kernel_backend; got {self.dsa_kernel_backend!r}."
+                )
+                assert self.context_parallel_size == 1 or self.attention_cp_layout == "zigzag", (
+                    "Context parallelism for DSA over GQA currently supports "
+                    "attention_cp_layout='zigzag' only; "
+                    f"got {self.attention_cp_layout!r}."
+                )
+                # Packed DSA-GQA slices each document on the host via cu_seqlens.tolist(),
+                # which cannot run during CUDA graph capture.
+                assert not (
+                    self.sequence_packing_scheduler is not None
+                    and self.cuda_graph_impl != "none"
+                    and (
+                        self.cuda_graph_impl == "full_iteration"
+                        or not self.cuda_graph_modules
+                        or CudaGraphModule.attn in self.cuda_graph_modules
+                    )
+                ), (
+                    "Packed DSA over GQA does not support attention CUDA graph capture "
+                    "because document segmentation reads cu_seqlens on the host."
+                )
             assert not self.apply_rope_fusion, "RoPE fusion is not supported for DSAttention"
             if min_memory_dsa_backend:
                 if dense_dsa_warmup:

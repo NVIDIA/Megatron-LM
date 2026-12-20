@@ -200,6 +200,8 @@ class TestModelOptModelConfigFromArgs:
             local_core_attention=True,
             remap_te_layernorm=True,
             real_quant_cfg="None",
+            vp_stage=None,
+            pp_rank=None,
         )
 
     def test_gpt_default_te_spec_honors_disable_moe_grouped_gemm(self):

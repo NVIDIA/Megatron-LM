@@ -663,8 +663,8 @@ class GTPRematConfig:
     pad_for_alignment: int = 16
     check_param_states: bool = False
     weight_prefetch: bool = True
-    # True (default): non-chain-head wgrad RS is async_op=True and finalizes
-    # (handle.wait + main_grad.add_) in a later bwd's cascade walk, overlapping RS with
+    # True (default): non-chain-head wgrad RS runs asynchronously on rs_stream and finalizes
+    # (rs_event.wait + main_grad.add_) in a later bwd's cascade walk, overlapping RS with
     # compute. False: every wgrad RS is synchronous + inline (no overlap).
     async_reduction: bool = True
     # Mirrors config.calculate_per_token_loss. When True, DDP applies NO 1/dp pre-scaling
@@ -1245,10 +1245,12 @@ def wrap_module_params_gtp(
 
 
 class GTPShardHandle:
-    """Wrapper around a ``dist`` async-work handle for a GTP AG / RS.
+    """Host-side lifecycle handle for an in-flight GTP AG / RS.
 
     Tracks the participating shards so the wait-site can transition their GTPWeightState
-    and prune the param from _inflight_comm_params when the collective completes.
+    and prune the param from _inflight_comm_params when the collective is drained.
+    ``handle`` is ``None`` for direct-dispatch AG and ordinary RS, and holds the
+    deferred Work handle only for FP32-accumulation RS.
     """
 
     def __init__(self, handle, gtp_shards, reduce_scatter=False):
@@ -1265,7 +1267,7 @@ class GTPShardHandle:
         register_capture_comm(param, stream, reduce_scatter=reduce_scatter)
 
     def wait(self):
-        """Wait on the underlying NCCL work and update the shards' state."""
+        """Wait on any deferred NCCL work, update shard state, and retire in-flight tracking."""
         if self.handle is not None:
             self.handle.wait()
             self.handle = None  # Release NCCL Work and its C++ tensor references promptly
@@ -1973,10 +1975,9 @@ class GTPShardedParam(torch.nn.Parameter):
             # on-demand); overlap with compute comes from ag_stream + ag_event, not c10d async_op.
             if len(gather_weights) > 1:
                 nvtx_range_push(f"{nvtx_label}.batched_gtp_ag")
-                results, _ = grouped_gather_along_first_dim(
+                results = grouped_gather_along_first_dim(
                     gather_weights,
                     gtp_remat_group,
-                    async_op=False,
                     quantizers=quantizers,
                     output_tensors=out_buffers,
                 )
@@ -2115,13 +2116,13 @@ class GTPShardedParam(torch.nn.Parameter):
                     "cache.get() would return stale data. Check the chain's "
                     "_need_weight_prefetch flag and issuer's prefetch logic."
                 )
-        # This handoff marker is specific to CUDA graphs: capture-side wait_async_comms drains
-        # the producer's Work handle and sets it. In eager execution, the consumer drains the
-        # handle directly instead.
+        # Handoff marker set when an AG's host handle was already retired before consume
+        # (capture-side wait_async_comms or eager _peek_gathered_weight) so _prefetch_available()
+        # knows the gather is ready. In normal eager/intra-graph consume, retire inline below.
         _was_drained = getattr(self, "_already_ag_drained", False)
         if _was_drained:
-            # The producer consumed the Work handle and recorded ag_event. Clear the host-side
-            # handoff marker, but retain the event wait that orders this consumer after the AG.
+            # The producer already retired host tracking (ag_event was recorded at issue time).
+            # Clear the handoff marker, but retain the event wait ordering this consumer after AG.
             self._already_ag_drained = False
         else:
             # Intra-graph or eager consume: drain inline.
@@ -2204,8 +2205,8 @@ class GTPShardedParam(torch.nn.Parameter):
         # rowwise gather via the _recompute_* slot).
         # CUDA-graph handoff marker equivalent to _already_ag_drained for recompute AGs.
         if self._recompute_already_drained:
-            # The producer consumed the Work handle and recorded _recompute_ag_event. Clear the
-            # host-side handoff marker, but retain the event wait that orders this consumer.
+            # The producer already retired host tracking (_recompute_ag_event was recorded at
+            # issue time). Clear the handoff marker, but retain the event wait.
             self._recompute_already_drained = False
         else:
             self._wait_recompute_param_gather()
@@ -3327,8 +3328,9 @@ def wait_async_comms(
     operations belong to the producer graph. Partial graphs use ``external=True`` to emit
     event-record and event-wait nodes that preserve the dependency
     between separately captured graphs at replay. The host must launch the producer graph before
-    the consumer graph so its record is the one observed by the wait. An AG handoff marker prevents
-    the consumer from re-draining host tracking; the consumer still waits on the event.
+    the consumer graph so its record is the one observed by the wait. An AG handoff marker tells
+    the consumer's ``_prefetch_available()`` that the gather is already ready after its host
+    handle was retired; the consumer still waits on the event.
     When requested, an RS result is also accumulated into ``main_grad`` before graph completion.
     Full-iteration graphs use internal events because the producer and consumer are in one
     graph, exposing their dependencies to capture-time allocator reuse.
@@ -3362,8 +3364,8 @@ def wait_async_comms(
         param._wait_param_gather()
         if had_ag:
             param._already_ag_drained = True
-        # Recompute-forward chain: drain its separate in-flight rowwise AG and mark the handoff.
-        # The consumer skips re-draining the Work handle but still waits on the external event.
+        # Recompute-forward chain: retire its separate rowwise AG tracking and mark the handoff.
+        # The consumer skips re-draining host tracking but still waits on the external event.
         if param._recompute_prefetch_handle is not None:
             param._wait_recompute_param_gather()
             param._recompute_already_drained = True
@@ -3396,41 +3398,10 @@ def wait_async_comms(
                 param._already_finalized = True
 
 
-@dataclass
-class BatchedNVFP4AllGatherAsyncHandle:
-    """Handle for batched asynchronous NVFP4 all-gathers."""
-
-    output_handles: List[_NVFP4AllGatherAsyncHandle]
-    outer_async_handle: torch.distributed.Work
-    _synchronized: bool = False
-
-    def wait(self) -> None:
-        """Wait for the async operation to complete and post-process the tensor."""
-        if self._synchronized:
-            return
-        self.outer_async_handle.wait()
-        # Fixes interleaved data for transposed tensor/scale inv and pads scale inv if needed.
-        for output_handle in self.output_handles:
-            if output_handle is not None:
-                assert output_handle.async_handle is None
-                output_handle.wait()
-                # release any tensor references just in case
-                output_handle.output = None
-                output_handle.columnwise_data_interleaved = None
-                output_handle.columnwise_scale_inv_interleaved = None
-
-        self._synchronized = True
-
-
 def grouped_gather_along_first_dim(
-    weights: list,
-    process_group,
-    async_op: bool = False,
-    quantizers: list = None,
-    output_tensors: list = None,
+    weights: list, process_group, quantizers: list = None, output_tensors: list = None
 ):
-    """All-gather multiple weights in one coalesced op; handles NVFP4 post-processing for both
-    sync and async paths."""
+    """All-gather multiple weights directly on the active stream in one coalesced op."""
     # Determine device from first weight.
     inp = weights[0]
     if isinstance(inp, NVFP4TensorStorage):
@@ -3444,9 +3415,7 @@ def grouped_gather_along_first_dim(
 
     weights_all = []
     weight_handles = []
-    with torch.distributed._coalescing_manager(
-        group=process_group, device=device, async_ops=async_op
-    ) as gather_coalescing_manager:
+    with torch.distributed._coalescing_manager(group=process_group, device=device, async_ops=False):
         for i, weight in enumerate(weights):
             weight_all, weight_handle = gather_along_first_dim(
                 weight,
@@ -3458,18 +3427,11 @@ def grouped_gather_along_first_dim(
             weights_all.append(weight_all)
             weight_handles.append(weight_handle)
 
-    if async_op:
-        handle = gather_coalescing_manager
-        has_nvfp4_handles = any(isinstance(wh, _NVFP4AllGatherAsyncHandle) for wh in weight_handles)
-        if has_nvfp4_handles:
-            handle = BatchedNVFP4AllGatherAsyncHandle(weight_handles, handle)
-    else:
-        for wh in weight_handles:
-            if isinstance(wh, _NVFP4AllGatherAsyncHandle):
-                wh.wait()
-        handle = None
+    for wh in weight_handles:
+        if isinstance(wh, _NVFP4AllGatherAsyncHandle):
+            wh.wait()
 
-    return weights_all, handle
+    return weights_all
 
 
 class GTPEmbeddingWeight(torch.autograd.Function):

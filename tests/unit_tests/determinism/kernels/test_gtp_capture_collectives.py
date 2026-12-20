@@ -47,20 +47,13 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
     offset = torch.zeros((), device="cuda", dtype=torch.bfloat16)
     observations = []
     rs_observations = []
-    gather_name = "grouped_gather_along_first_dim" if grouped else "gather_along_first_dim"
-    gather = getattr(gtp, gather_name)
-
-    def observed_gather(*args, **kwargs):
-        observations.append((torch.cuda.is_current_stream_capturing(), kwargs["async_op"]))
-        assert torch.cuda.current_stream() == ag_stream
-        return gather(*args, **kwargs)
-
-    monkeypatch.setattr(gtp, gather_name, observed_gather)
     if grouped:
         coalescing_manager = torch.distributed._coalescing_manager
 
         def observed_manager(*args, **kwargs):
-            if torch.cuda.current_stream() == rs_stream:
+            if torch.cuda.current_stream() == ag_stream:
+                observations.append((torch.cuda.is_current_stream_capturing(), kwargs["async_ops"]))
+            elif torch.cuda.current_stream() == rs_stream:
                 rs_observations.append(
                     (torch.cuda.is_current_stream_capturing(), kwargs["async_ops"])
                 )
@@ -70,6 +63,14 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
 
         monkeypatch.setattr(torch.distributed, "_coalescing_manager", observed_manager)
     else:
+        gather = gtp.gather_along_first_dim
+
+        def observed_gather(*args, **kwargs):
+            observations.append((torch.cuda.is_current_stream_capturing(), kwargs["async_op"]))
+            assert torch.cuda.current_stream() == ag_stream
+            return gather(*args, **kwargs)
+
+        monkeypatch.setattr(gtp, "gather_along_first_dim", observed_gather)
         reduce_scatter = gtp.reduce_scatter_along_first_dim
 
         def observed_reduce_scatter(*args, **kwargs):
@@ -199,49 +200,26 @@ def test_direct_rs_issue_time_event_overlap(monkeypatch, grouped):
         gtp.wrap_module_params_gtp(mod, names, group, is_grouped=grouped)
         modules.append(mod)
     gtp.classify_gtp_remat_chains(torch.nn.ModuleList(modules), cuda_graph_impl="none")
-    leaders = []
-    for mod in modules:
-        params = list(mod.parameters())
-        for p in params:
-            p.main_grad = torch.zeros_like(p)
-        leaders.append(params[0])
+    all_params = [p for m in modules for p in m.parameters()]
+    for p in all_params:
+        p.main_grad = torch.zeros_like(p)
 
-    w_prev, w_curr = leaders
+    w_prev, w_curr = [next(m.parameters()) for m in modules]
     assert w_prev.chain_id == w_curr.chain_id
     slot = GraphWgradRingSlot.allocate(w_prev._weights[0], key=("test_overlap", 0), index=0)
     w_prev._weights[0]._gtp_graph_wgrad_ring_slot = slot
     rs_stream = gtp.get_rs_stream(w_prev.chain_id, group)
 
     # Warm up NCCL communicator on rs_stream before timing.
-    warm_in = [
-        torch.ones(shape, device="cuda", dtype=torch.bfloat16) for _ in range(len(w_prev._weights))
-    ]
-    w_prev.wgrad_reduce_scatter(warm_in if grouped else warm_in[0], async_op=True)
+    w_prev.wgrad_reduce_scatter(
+        [torch.ones(shape, device="cuda", dtype=torch.bfloat16) for _ in w_prev._weights],
+        async_op=True,
+    )
     gtp.wait_for_gtp_grad_reduction_on_current_stream()
-    for mod in modules:
-        for p in mod.parameters():
-            p.main_grad.zero_()
+    for p in all_params:
+        p.main_grad.zero_()
     torch.cuda.synchronize()
     torch.distributed.barrier()
-
-    # Inject a delay on rs_stream right before w_curr's RS (the 2nd RS issued).
-    target_obj, target_name = (
-        (torch.distributed, "_coalescing_manager")
-        if grouped
-        else (gtp, "reduce_scatter_along_first_dim")
-    )
-    orig_fn = getattr(target_obj, target_name)
-    rs_call_count = 0
-
-    def delayed_rs(*args, **kwargs):
-        nonlocal rs_call_count
-        if torch.cuda.current_stream() == rs_stream:
-            rs_call_count += 1
-            if rs_call_count == 2:
-                torch.cuda._sleep(150_000_000)
-        return orig_fn(*args, **kwargs)
-
-    monkeypatch.setattr(target_obj, target_name, delayed_rs)
 
     prev_grads = [
         torch.full(shape, float(group.rank() + 1 + i), device="cuda", dtype=torch.bfloat16)
@@ -256,9 +234,11 @@ def test_direct_rs_issue_time_event_overlap(monkeypatch, grouped):
 
     try:
         # 1. Enqueue w_prev async RS (records rs_event + slot.ready_event at issue time).
-        w_prev.wgrad_reduce_scatter(prev_grads if grouped else prev_grads[0], async_op=True)
-        # 2. Enqueue delayed w_curr async RS, which drains & finalizes w_prev on compute stream.
-        w_curr.wgrad_reduce_scatter(curr_grads if grouped else curr_grads[0], async_op=True)
+        w_prev.wgrad_reduce_scatter(prev_grads, async_op=True)
+        # 2. Delay rs_stream before w_curr's RS; issue-time events on w_prev must stay ahead.
+        with torch.cuda.stream(rs_stream):
+            torch.cuda._sleep(150_000_000)
+        w_curr.wgrad_reduce_scatter(curr_grads, async_op=True)
         # Verify slot.ready_event also excludes w_curr's delayed RS, not just rs_event.
         torch.cuda.current_stream().wait_event(slot.ready_event)
         w_prev_done_evt.record()
