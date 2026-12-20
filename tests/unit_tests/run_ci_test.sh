@@ -432,7 +432,7 @@ run_profiled_command() {
     local phase="$1" mode="$2" append="$3" pack=false
     shift 3
     local profile rank_dir pid devices used=0 rc=0
-    local -a pids=()
+    local -a pids=() rank_files=()
     if [[ ( "$mode" == full || "$mode" == selected ) && "$UNIT_TEST_PACK" == 1 \
         && "$NUM_NODES" -eq 1 ]]; then
         pack=true
@@ -486,7 +486,21 @@ run_profiled_command() {
     [[ "$rc" -eq 0 ]] || return "$rc"
     if [[ "$mode" == select ]]; then
         for rank_dir in "$UNIT_TESTMON_CACHE_DIR/.testmon-work/$phase"/rank-*; do
-            cat "$rank_dir"/selected-tests.* | LC_ALL=C sort -u > "$rank_dir/selected-tests" || return
+            [[ -d "$rank_dir" ]] || continue
+            rank_files=()
+            if [[ -f "$rank_dir/selected-tests.main" ]]; then
+                rank_files+=("$rank_dir/selected-tests.main")
+            fi
+            for profile in "${UNIT_PROFILES[@]}"; do
+                if [[ -f "$rank_dir/selected-tests.$profile" ]]; then
+                    rank_files+=("$rank_dir/selected-tests.$profile")
+                fi
+            done
+            if (( ${#rank_files[@]} == 0 )); then
+                echo "Missing Testmon selections in $rank_dir." >&2
+                return 1
+            fi
+            awk 'NF && !seen[$0]++' "${rank_files[@]}" > "$rank_dir/selected-tests" || return
         done
     fi
 }
@@ -707,18 +721,23 @@ run_baseline_tests() {
 
 merge_rank_selections() {
     local phase="$1"
-    local output="$UNIT_TESTMON_CACHE_DIR/.testmon-work/$phase/selected-tests"
+    local phase_dir="$UNIT_TESTMON_CACHE_DIR/.testmon-work/$phase"
+    local output="$phase_dir/selected-tests"
     local expected_ranks=$((NUM_NODES * GPUS_PER_NODE))
-    local -a rank_selections
+    local rank path
+    local -a rank_selections=()
 
-    shopt -s nullglob
-    rank_selections=("$UNIT_TESTMON_CACHE_DIR/.testmon-work/$phase"/rank-*/selected-tests)
-    shopt -u nullglob
-    if [[ "${#rank_selections[@]}" -ne "$expected_ranks" ]]; then
+    for ((rank = 0; rank < expected_ranks; rank++)); do
+        path="$phase_dir/rank-$rank/selected-tests"
+        if [[ -f "$path" ]]; then
+            rank_selections+=("$path")
+        fi
+    done
+    if (( expected_ranks < 1 || ${#rank_selections[@]} != expected_ranks )); then
         echo "Expected $expected_ranks Testmon selections for $phase, found ${#rank_selections[@]}."
         return 1
     fi
-    cat "${rank_selections[@]}" | LC_ALL=C sort -u > "$output"
+    awk 'NF && !seen[$0]++' "${rank_selections[@]}" > "$output"
 }
 
 # Unit tests mapped to changed source directories in
