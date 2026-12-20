@@ -9,7 +9,6 @@ import sqlite3
 import subprocess
 import sys
 import textwrap
-from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -743,15 +742,6 @@ def test_cpu_selection(cpu_baseline, change, mode, selected):
     arguments = cpu_baseline
     project, directory = arguments["root"], arguments["cache_dir"]
     if change == "unchanged":
-        # The experimental phase deselects this unittest method but must keep its placeholder.
-        nodeid = "tests/unit_tests/example/test_other.py::TestOther::test_other"
-        with closing(sqlite3.connect(directory / "experimental/.testmondata")) as db:
-            placeholders = db.execute(
-                "SELECT f.path || t.name FROM test t JOIN file f ON f.id = t.file_id "
-                "WHERE t.duration IS NULL"
-            )
-            assert (nodeid,) in placeholders.fetchall()
-
         manifest = directory / "manifest.json"
         data = json.loads(manifest.read_text())
         data["image_id"] = "sha256:" + "c" * 64

@@ -227,7 +227,7 @@ def test_invalid_phase_is_rejected_without_repair(generation, mutation):
         database.write_bytes(b"not SQLite")
     elif mutation == "schema":
         connection = sqlite3.connect(database)
-        connection.execute("PRAGMA user_version=14")
+        connection.execute("PRAGMA user_version=13")
         connection.close()
     elif mutation == "wal":
         database.with_name(database.name + "-wal").write_bytes(b"unfinished transaction")
