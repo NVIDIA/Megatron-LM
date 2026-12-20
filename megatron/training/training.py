@@ -2226,6 +2226,7 @@ def wrap_model_chunks_with_ddp(
                     autograd_completes_execution=False,
                     use_symmetric_memory=ddp_config.nccl_ub,
                     overlap_outer_communication=ddp_config.overlap_outer_communication,
+                    rs_prefetch_window=ddp_config.fsdp_rs_prefetch_window,
                 )
             )
         )

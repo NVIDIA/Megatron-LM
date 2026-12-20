@@ -58,3 +58,15 @@ class RuntimePolicy:
     Pipeline schedulers disable this and call context.post_backward()
     explicitly after the complete schedule. Deferred cleanup still runs per backward.
     """
+
+    rs_prefetch_window: int = 0
+    """Number of upcoming unfused reduce-scatter inputs to prepare on the reduction stream.
+
+    Zero disables prefetch. Each additional slot can keep one unsharded gradient buffer live.
+    The first backward records the order. Later backwards fall back to demand allocation if
+    that order changes.
+    """
+
+    def __post_init__(self) -> None:
+        if self.rs_prefetch_window < 0:
+            raise ValueError("rs_prefetch_window must be nonnegative")

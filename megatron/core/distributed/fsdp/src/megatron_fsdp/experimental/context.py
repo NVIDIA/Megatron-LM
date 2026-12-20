@@ -23,6 +23,7 @@ import torch
 from torch import nn
 
 from .execution_order import ExecutionEvent, ExecutionOrder
+from .rs_prefetch import ReduceScatterPrefetch
 from .runtime_policy import PrefetchOrder, RuntimePolicy
 
 
@@ -131,6 +132,11 @@ class FsdpContext:
         # Outer all-gather separation is not implemented yet; the outer option
         # currently affects only reduction.
         self.inner_reduction_stream = torch.cuda.Stream(device)
+        self.rs_prefetch = (
+            ReduceScatterPrefetch(runtime_policy.rs_prefetch_window, self.inner_reduction_stream)
+            if runtime_policy.rs_prefetch_window
+            else None
+        )
         self.allgather_stream = (
             torch.cuda.Stream(device)
             if overlap_allgather_reduction
@@ -322,6 +328,8 @@ class FsdpContext:
         while self._delayed_post_backward_callbacks:
             module, callback = self._delayed_post_backward_callbacks.pop()
             callback(module)
+        if self.rs_prefetch is not None:
+            self.rs_prefetch.finish()
 
     def _post_autograd(self) -> None:
         """Run deferred cleanup and the configured automatic completion and gradient wait."""
