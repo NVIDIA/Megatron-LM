@@ -766,16 +766,13 @@ def test_qwen3vl_full_thd_empty_cp_shards(
     ids = labels % 12
     ids[:, 3] = model.vision_start_token_id
     ids[:, 4 : 4 + 4 * size] = model.video_token_id
-    positions = torch.arange(3 * length, device=device).view(3, 1, length)
+    cu = torch.tensor([0, length], dtype=torch.int32, device=device)
     batch = dict(
         input_ids=ids,
-        position_ids=positions,
+        position_ids=torch.arange(3 * length, device=device).view(3, 1, length),
         labels=labels,
         loss_mask=(ids != model.video_token_id).float(),
-        packed_seq_params=PackedSeqParams(
-            qkv_format="thd",
-            cu_seqlens_q=torch.tensor([0, length], dtype=torch.int32, device=device),
-        ),
+        packed_seq_params=PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu),
         pixel_values_videos=torch.randn(16 * size, model.vision_model.patch_dim, device=device),
         video_grid_thw=torch.tensor([[1, 4, 4 * size]]),
     )
@@ -790,9 +787,7 @@ def test_qwen3vl_full_thd_empty_cp_shards(
     )
     actual, mask = model(**batch)
     actual.sum().backward()
-    index = (
-        torch.arange(length, device=device).view(2 * size, 4)[[rank, 2 * size - 1 - rank]].flatten()
-    )
+    index = labels.view(2 * size, -1)[[rank, 2 * size - 1 - rank]].flatten()
     torch.testing.assert_close(actual, expected[index])
     torch.testing.assert_close(
         weight.grad, expected_grad if rank == 0 else torch.zeros_like(weight)
@@ -800,9 +795,8 @@ def test_qwen3vl_full_thd_empty_cp_shards(
     torch.testing.assert_close(mask, batch["loss_mask"][:, index])
     kwargs = model.language_model.last_kwargs
     assert kwargs is not None
-    torch.testing.assert_close(kwargs["input_ids"], ids[:, index])
-    torch.testing.assert_close(kwargs["labels"], labels[:, index])
-    torch.testing.assert_close(kwargs["position_ids"], positions[:, :, index])
+    for key in ("input_ids", "labels", "position_ids"):
+        torch.testing.assert_close(kwargs[key], batch[key][..., index])
 
 
 @pytest.mark.skipif(
