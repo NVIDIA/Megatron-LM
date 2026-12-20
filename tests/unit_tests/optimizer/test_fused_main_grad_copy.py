@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer, Range
+from megatron.core.transformer.cuda_graphs import no_gc_during_capture
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
@@ -125,7 +126,8 @@ def test_fused_main_grad_copy_cuda_graph():
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
+    # GC can free a CUDA memory pool and trigger an invalid sync during capture.
+    with no_gc_during_capture(), torch.cuda.graph(graph, stream=stream):
         optimizer._copy_model_grads_to_main_grads_eager()
     outputs = [master.grad for _, master in model_master_pairs(optimizer)]
     for _ in range(3):

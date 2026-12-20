@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""The Gemma 4 collator.
+"""The Gemma 4 collator and its registration for the Gemma 4 processor.
 
 Ported from Megatron Bridge's collator tests at c935cf1354b6b5e953b5fddc2d031e6237374be6
 (tests/unit_tests/data/collators/test_model_collators.py): the Gemma 4 tests and the tests of the
@@ -13,6 +13,21 @@ import pytest
 import torch
 
 import megatron.bridge.models.gemma.gemma_vl.gemma4_vl_collate as gemma4_vl_collate
+from megatron.bridge.data.collators.registry import always_use_model_collate, resolve_model_collate
+
+
+def test_model_collate_registry_rejects_unknown_processor():
+    with pytest.raises(ValueError, match="No VLM collate function"):
+        resolve_model_collate("UnknownProcessor")
+
+
+def test_gemma4_processor_does_not_force_its_collator():
+    assert not always_use_model_collate("Gemma4Processor")
+
+
+def test_gemma4_processor_registered_in_collate_fns():
+    """Gemma4Processor must resolve to its model-owned collator."""
+    assert resolve_model_collate("Gemma4Processor") is gemma4_vl_collate.gemma4_vl_collate_fn
 
 
 def test_gemma4_vl_collate_fn_declares_gemma4_boundaries(monkeypatch):

@@ -33,11 +33,13 @@ pytest.importorskip("transformers", minversion="5.23")
 
 from megatron.bridge.data.builders.direct_hf_sft import (
     DirectHFSFTDatasetConfig,
+    build_direct_hf_sft_split,
     load_direct_hf_sft_processor,
 )
 from megatron.bridge.data.collators.registry import always_use_model_collate, resolve_model_collate
 from megatron.bridge.data.datasets.utils import IGNORE_INDEX
 from megatron.bridge.data.energon.hf_task_encoder import HFTaskEncoder
+from megatron.bridge.data.sft_processing import ChatSFTPreprocessingConfig
 from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
 from megatron.bridge.models.inkling.inkling2.inkling2_collate import (
     Inkling2VisualInputs,
@@ -49,7 +51,7 @@ from megatron.bridge.models.inkling.inkling2.inkling2_image_processing import (
     resize_lanczos3,
 )
 from megatron.bridge.models.inkling.inkling2.inkling2_processor import (
-    Inkling2Processor,
+    Inkling2SFTProcessor,
     reasoning_effort_level,
 )
 from megatron.bridge.models.inkling.inkling2.inkling2_tokenizer import (
@@ -100,7 +102,7 @@ WORDS += ("level", ":", "0", "9", "0.9", "tool_declare", "add", "finish")
 SPECIAL_TOKENS = (*FRAMING, INKLING2_BOS_TOKEN, INKLING2_EOS_TOKEN)
 TOKENS = ("<unk>", "<pad>", *FRAMING, *WORDS, INKLING2_BOS_TOKEN, INKLING2_EOS_TOKEN)
 IMAGE_TOKEN_ID = TOKENS.index(IMAGE_TOKEN)
-PORTED_PROCESSOR = f"{Inkling2Processor.__module__}.{Inkling2Processor.__qualname__}"
+PORTED_PROCESSOR = f"{Inkling2SFTProcessor.__module__}.{Inkling2SFTProcessor.__qualname__}"
 MEAN = np.array([0.5, 0.5, 0.5], dtype=np.float32)
 STD = np.array([0.5, 0.5, 0.5], dtype=np.float32)
 # One OpenAI-style tool and one bare function whose description, parameters and type take the template's defaults.
@@ -173,7 +175,7 @@ def _conversation(image: Image.Image | None) -> list[dict]:
 
 
 def _release_template_ids(
-    processor: Inkling2Processor, conversation: list[dict], image_tokens: list[int], **kwargs
+    processor: Inkling2SFTProcessor, conversation: list[dict], image_tokens: list[int], **kwargs
 ):
     """The release template's token IDs for a conversation, with each image placeholder repeated per patch."""
     text = processor.tokenizer.apply_chat_template(
@@ -317,15 +319,27 @@ class TestImageBudget:
 class TestProcessor:
     def test_the_dataset_loader_resolves_the_ported_processor(self, checkpoint: Path) -> None:
         processor = load_direct_hf_sft_processor(_dataset_config(checkpoint), None)
-        assert isinstance(processor, Inkling2Processor)
+        assert isinstance(processor, Inkling2SFTProcessor)
         assert processor.image_token_id == IMAGE_TOKEN_ID
         # Keep HF's native processor registration intact; the image-text recipe selects this processor explicitly.
-        assert not isinstance(AutoProcessor.from_pretrained(checkpoint), Inkling2Processor)
-        assert always_use_model_collate("Inkling2Processor")
-        assert resolve_model_collate("Inkling2Processor") is inkling2_collate_fn
+        assert not isinstance(AutoProcessor.from_pretrained(checkpoint), Inkling2SFTProcessor)
+        assert always_use_model_collate("Inkling2SFTProcessor")
+        assert resolve_model_collate("Inkling2SFTProcessor") is inkling2_collate_fn
+
+    def test_hf_processor_keeps_text_only_collation(self, checkpoint: Path) -> None:
+        cfg = _dataset_config(checkpoint)
+        cfg.hf_processor_class = None
+        cfg.preprocessing = ChatSFTPreprocessingConfig(loss_mode="full")
+        processor = load_direct_hf_sft_processor(cfg, None)
+        assert type(processor).__name__ == "Inkling2Processor"
+        processor.chat_template = "{% for m in messages %}{{ m['content'] }} {% endfor %}"
+        processor.tokenizer.chat_template = processor.chat_template
+        rows = [{"conversation": [{"role": "user", "content": "Describe this image ."}]}]
+        dataset = build_direct_hf_sft_split(cfg, cfg.source, 1, processor, examples=rows)
+        assert dataset.collate_fn([dataset[0]])["loss_mask"].sum() > 0
 
     def test_image_turn_renders_the_release_framing(self, checkpoint: Path) -> None:
-        processor = Inkling2Processor.from_pretrained(checkpoint)
+        processor = Inkling2SFTProcessor.from_pretrained(checkpoint)
         ids = processor.tokenizer.convert_tokens_to_ids
         input_ids, mask, images = processor.render(_conversation(_image(81, 41)))
 
@@ -355,7 +369,7 @@ class TestProcessor:
     def test_conversations_match_the_release_template_with_one_placeholder_per_patch(
         self, checkpoint: Path, effort
     ) -> None:
-        processor = Inkling2Processor.from_pretrained(checkpoint, reasoning_effort=effort)
+        processor = Inkling2SFTProcessor.from_pretrained(checkpoint, reasoning_effort=effort)
         call = {"id": "c", "type": "function", "function": {"name": "f", "arguments": {"k": "v"}}}
         conversation = [
             {"role": "system", "content": ""},
@@ -403,10 +417,10 @@ class TestProcessor:
             json.dumps({**config, "image_token_id": IMAGE_TOKEN_ID - 1})
         )
         with pytest.raises(ValueError, match="but the model replaces token"):
-            Inkling2Processor.from_pretrained(checkpoint)
+            Inkling2SFTProcessor.from_pretrained(checkpoint)
 
     def test_rendered_text_and_images_match_the_conversation_path(self, checkpoint: Path) -> None:
-        processor = Inkling2Processor.from_pretrained(checkpoint)
+        processor = Inkling2SFTProcessor.from_pretrained(checkpoint)
         processor.tokenizer.chat_template = RELEASE_TEMPLATE
         image = _image(81, 41)
         prompt = [
@@ -428,7 +442,7 @@ class TestProcessor:
         assert torch.equal(batch.get("image_grid_thw"), images[0].grid_thw)
 
     def test_rendered_text_needs_one_image_per_placeholder(self, checkpoint: Path) -> None:
-        processor = Inkling2Processor.from_pretrained(checkpoint)
+        processor = Inkling2SFTProcessor.from_pretrained(checkpoint)
         with pytest.raises(ValueError, match="more image placeholders than images"):
             processor(text=["<|message_user|><|content_image|>" + IMAGE_TOKEN + "<|end_message|>"])
         with pytest.raises(ValueError, match="More images than image placeholders"):
@@ -440,7 +454,7 @@ class TestProcessor:
     def test_rendered_text_takes_one_image_as_a_path_or_bytes(
         self, checkpoint: Path, tmp_path: Path
     ) -> None:
-        processor = Inkling2Processor.from_pretrained(checkpoint)
+        processor = Inkling2SFTProcessor.from_pretrained(checkpoint)
         path = tmp_path / "image.png"
         _image(81, 41).save(path)
         text = "<|message_user|><|content_image|>" + IMAGE_TOKEN + "<|end_message|>"
@@ -454,7 +468,7 @@ class TestProcessor:
             assert batch["image_grid_thw"].tolist() == [[1, 2, 3]]
 
     def test_batches_pad_right_and_keep_images_in_order(self, checkpoint: Path) -> None:
-        processor = Inkling2Processor.from_pretrained(checkpoint)
+        processor = Inkling2SFTProcessor.from_pretrained(checkpoint)
         batch = processor(
             [_conversation(_image(40, 40)), _conversation(None), _conversation(_image(81, 41))]
         )
@@ -466,7 +480,7 @@ class TestProcessor:
         assert int((batch["input_ids"] == IMAGE_TOKEN_ID).sum()) == 7
 
     def test_text_is_cut_to_fit_but_images_never_are(self, checkpoint: Path) -> None:
-        processor = Inkling2Processor.from_pretrained(checkpoint)
+        processor = Inkling2SFTProcessor.from_pretrained(checkpoint)
         assert processor([_conversation(None)], max_length=5)["input_ids"].shape == (1, 5)
         with pytest.raises(ValueError, match="image placeholders do not fit"):
             processor([_conversation(_image(81, 41))], max_length=5)
@@ -475,7 +489,7 @@ class TestProcessor:
     def test_images_outside_user_or_tool_messages_are_rejected(
         self, checkpoint: Path, role: str
     ) -> None:
-        processor = Inkling2Processor.from_pretrained(checkpoint)
+        processor = Inkling2SFTProcessor.from_pretrained(checkpoint)
         conversation = [{"role": role, "content": [{"type": "image", "image": _image(40, 40)}]}]
         with pytest.raises(ValueError, match="only supported for user and tool messages"):
             processor.render(conversation)
@@ -485,7 +499,7 @@ class TestCollator:
     def test_labels_follow_the_assistant_turn_and_images_pass_through(
         self, checkpoint: Path
     ) -> None:
-        processor = Inkling2Processor.from_pretrained(checkpoint)
+        processor = Inkling2SFTProcessor.from_pretrained(checkpoint)
         examples = [
             {"conversation": _conversation(_image(81, 41))},
             {"conversation": _conversation(None)},
@@ -513,7 +527,7 @@ class TestCollator:
     def test_rows_render_with_their_tools_and_reasoning_effort(
         self, checkpoint: Path, row_effort
     ) -> None:
-        processor = Inkling2Processor.from_pretrained(checkpoint, reasoning_effort="low")
+        processor = Inkling2SFTProcessor.from_pretrained(checkpoint, reasoning_effort="low")
         call = {
             "id": "c",
             "type": "function",
@@ -549,7 +563,7 @@ class TestCollator:
     def test_template_arguments_the_template_does_not_read_are_rejected(
         self, checkpoint: Path
     ) -> None:
-        processor = Inkling2Processor.from_pretrained(checkpoint)
+        processor = Inkling2SFTProcessor.from_pretrained(checkpoint)
         example = {
             "conversation": _conversation(None),
             "chat_template_kwargs": {"enable_thinking": False},
@@ -564,7 +578,7 @@ class TestCollator:
             )
 
     def test_a_cut_that_leaves_no_assistant_token_is_rejected(self, checkpoint: Path) -> None:
-        processor = Inkling2Processor.from_pretrained(checkpoint)
+        processor = Inkling2SFTProcessor.from_pretrained(checkpoint)
         example = {"conversation": _conversation(None)}
         # The processor alone still cuts text to fit; the training collator refuses a row whose
         # cut leaves no assistant target.
@@ -577,7 +591,7 @@ class TestCollator:
     def test_energon_task_encoder_collates_with_the_registry_collator(
         self, checkpoint: Path
     ) -> None:
-        processor = Inkling2Processor.from_pretrained(checkpoint)
+        processor = Inkling2SFTProcessor.from_pretrained(checkpoint)
         examples = [{"conversation": _conversation(None)}]
         encoder = HFTaskEncoder(
             processor=processor,
@@ -598,22 +612,21 @@ class TestCollator:
         assert batch["visual_inputs"] is None
 
     def test_text_only_batches_have_no_visual_inputs(self, checkpoint: Path) -> None:
-        processor = Inkling2Processor.from_pretrained(checkpoint)
+        processor = Inkling2SFTProcessor.from_pretrained(checkpoint)
         batch = inkling2_collate_fn(
             [{"conversation": _conversation(None)}], processor, sequence_length=32
         )
         assert batch["visual_inputs"] is None
 
-    def test_another_processor_class_of_the_same_name_is_rejected(self) -> None:
-        # Transformers' processor of the same name reaches this collator through the registry's class-name match.
-        processor = type("Inkling2Processor", (), {})()
+    def test_explicit_collator_rejects_hf_processor(self, checkpoint: Path) -> None:
+        processor = AutoProcessor.from_pretrained(checkpoint)
         with pytest.raises(TypeError, match="hf_processor_class"):
             inkling2_collate_fn(
                 [{"conversation": _conversation(None)}], processor, sequence_length=32
             )
 
     def test_in_batch_packing_is_rejected(self, checkpoint: Path) -> None:
-        processor = Inkling2Processor.from_pretrained(checkpoint)
+        processor = Inkling2SFTProcessor.from_pretrained(checkpoint)
         with pytest.raises(ValueError, match="in-batch packing"):
             inkling2_collate_fn(
                 [{"conversation": _conversation(None)}],

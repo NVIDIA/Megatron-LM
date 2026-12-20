@@ -32,7 +32,7 @@ Bridge's dataset adapters write) or ``reasoning`` instead of ``reasoning_content
 as Transformers does from version 5.22; and an image part carries its pixels in ``image``.
 
 ``DirectHFSFTDatasetConfig.hf_processor_class`` names it, and ``hf_processor_path`` the checkpoint directory or Hub
-repository it loads. ``AutoProcessor`` resolves Transformers' processor of the same name; Bridge's image-text
+repository it loads. ``AutoProcessor`` resolves Transformers' Inkling2Processor; Bridge's image-text
 recipes explicitly select this processor for the model-owned batch format.
 """
 
@@ -116,7 +116,7 @@ def reasoning_effort_level(effort: str | float | None) -> str:
     return "0" if level == 0.0 else str(level)
 
 
-class Inkling2Processor:
+class Inkling2SFTProcessor:
     """Turns conversations with images into Inkling2 token IDs, assistant masks and vision patches.
 
     Args:
@@ -159,7 +159,7 @@ class Inkling2Processor:
         max_image_tokens: int | None = None,
         reasoning_effort: str | float | None = None,
         **kwargs: Any,
-    ) -> Inkling2Processor:
+    ) -> Inkling2SFTProcessor:
         """Load the tokenizer, image processing and image placeholder of a checkpoint.
 
         Args:
@@ -572,9 +572,14 @@ class Inkling2Processor:
         }
 
 
+# Older serialized recipes import this processor by its original module path.
+Inkling2Processor = Inkling2SFTProcessor
+
+
 __all__ = [
     "DEFAULT_REASONING_EFFORT",
     "REASONING_EFFORTS",
     "Inkling2Processor",
+    "Inkling2SFTProcessor",
     "reasoning_effort_level",
 ]

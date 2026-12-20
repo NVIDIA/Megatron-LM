@@ -23,6 +23,7 @@ def te_config(**overrides):
         moe_router_topk=2,
         moe_router_load_balancing_type="none",
         moe_router_dtype="fp32",
+        moe_token_dispatcher_type="alltoall",
         moe_grouped_gemm=True,
         gated_linear_unit=True,
         activation_func=F.silu,

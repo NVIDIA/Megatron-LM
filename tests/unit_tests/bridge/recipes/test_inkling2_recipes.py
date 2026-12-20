@@ -50,7 +50,7 @@ MULTIMODAL_PEFT_RECIPE = "inkling2_small_peft_32gpu_gb200_bf16_multimodal_config
 PEFT_RECIPES = {**TEXT_PEFT_RECIPES, MULTIMODAL_PEFT_RECIPE: (32, 4, [24, 24])}
 # The frozen base a LoRA run loads; validation only requires one to be named.
 BASE_CHECKPOINT = "/checkpoints/inkling2-small-base"
-PORTED_PROCESSOR = "megatron.bridge.models.inkling.inkling2.inkling2_processor.Inkling2Processor"
+PORTED_PROCESSOR = "megatron.bridge.models.inkling.inkling2.inkling2_processor.Inkling2SFTProcessor"
 # config.json of the release, thinkingmachines/Inkling-2-Small at revision 78cb6c0e.
 RELEASE_CONFIG = (
     Path(__file__).parents[1] / "inkling" / "fixtures" / "inkling2_small_78cb6c0e_config.json"

@@ -515,6 +515,15 @@ class TestGemma4MoELayerSpec:
 
         assert block_spec.call_args.args == (transformer,)
 
+    def test_forwards_the_pipeline_rank_of_the_model(self):
+        model_config = Gemma4Bridge().hf_config_to_model_config(_moe_hf_config())
+
+        with patch(f"{_BUILDER}.gemma4_block_spec", return_value="block-spec") as block_spec:
+            gemma4_moe_layer_spec(model_config, vp_stage=1, pp_rank=2)
+
+        assert block_spec.call_args.kwargs["vp_stage"] == 1
+        assert block_spec.call_args.kwargs["pp_rank"] == 2
+
     def test_forwards_vp_stage_from_gpt_model_builder(self):
         model_config = Gemma4Bridge().hf_config_to_model_config(_moe_hf_config())
         pg_collection = SimpleNamespace(pp=SimpleNamespace(rank=lambda: 0, size=lambda: 1))

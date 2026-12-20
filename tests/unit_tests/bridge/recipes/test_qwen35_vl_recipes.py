@@ -214,6 +214,28 @@ def test_recipe_validates_serializes_and_finalizes(
     assert not (tmp_path / "megatron_experiments").exists()
 
 
+# The 35B-preset alignment covers the pretraining and SFT recipes; the LoRA recipes keep the
+# settings their Bridge parity runs used.
+@pytest.mark.parametrize(
+    "module,name,size,hf_id", [param for param in RECIPE_PARAMS if "_peft_" not in param.id]
+)
+def test_recipes_follow_35b_fusions(module, name, size, hf_id, monkeypatch):
+    transformer = _finalized(module, name, size, monkeypatch).model.transformer
+    assert transformer.gdn_pre_gated_delta_rule_fusion
+    assert transformer.cross_entropy_loss_fusion
+    assert transformer.cross_entropy_fusion_impl == "te"
+    if transformer.num_moe_experts:
+        assert transformer.moe_grouped_gemm
+        assert transformer.moe_token_dispatcher_type == "flex"
+        if module is h100_recipes:
+            assert transformer.moe_flex_dispatcher_backend == "hybridep"
+            assert transformer.moe_permute_fusion_into_hybridep
+            assert transformer.moe_router_fusion == ("_sft_" in name)
+        else:
+            assert transformer.moe_flex_dispatcher_backend == "ncclep"
+            assert transformer.moe_router_fusion
+
+
 @pytest.mark.parametrize("module,name,size,hf_id", FINETUNE_PARAMS)
 def test_fine_tuning_recipes_train_on_cord_v2_with_the_checkpoint_vocabulary(
     module, name, size, hf_id, monkeypatch
