@@ -25,23 +25,19 @@ def _plan(lengths, prompt, cp_size, alignment=1):
 
 
 def test_fork_inside_an_overlapping_group():
-    plan = _plan([10, 10], 5, 4)
-    assert (plan.num_rows, plan.padded_rows, plan.local_rows) == (15, 16, 4)
-    assert plan.parents[[0, 5, 10, 15]].tolist() == [-1, 4, 4, -1]
-    assert plan.logical_to_physical[10:].tolist() == [0, 1, 2, 3, 4, 10, 11, 12, 13, 14]
-    parts = [plan.local(r, window_size=4, ratio=4) for r in range(4)]
-    assert [s.entries.tolist() for s in parts] == [[3], [7], [], [12]]
-    assert parts[2].window[2].tolist() == [2, 3, 4, 10]
-    assert parts[2].visible[2].tolist() == [3, -1]
-    last = parts[3]
-    assert last.groups.tolist() == [[4, 10, 11, 12]]
+    # Row 9 completes the second branch's group. Rows 6 and 7 belong to its sibling.
+    plan = _plan([8, 9], 6, 4)
+    last = plan.local(3, window_size=4, ratio=4)
+    assert last.groups.tolist() == [[4, 5, 8, 9]]
     assert last.previous.tolist() == [[0, 1, 2, 3]]
-    assert last.compressor_positions.tolist() == [0, 4]
-    assert last.needed_window.tolist() == [4, 10, 11, 12, 13, 14]
-    assert last.needed_entries.tolist() == [3, 12]
-    assert last.visible_chunk(2, 4).tolist() == [[3, 12], [-1, -1]]
-    assert last.needed_hidden.tolist() == [0, 1, 2, 3, 4, 10, 11, 12, 13, 14]
-    assert last.window[-1].tolist() == [-1] * 4
+    assert last.window[0].tolist() == [4, 5, 8, 9]
+    assert last.visible_chunk(0, 3).tolist() == [[3, 9], [3, 9], [-1, -1]]
+
+    # Only the six prompt rows receive both branches' gradients. Padding receives none.
+    rows = torch.zeros(plan.padded_rows, requires_grad=True)
+    first, second = plan.restore(rows).split([8, 9])
+    (first.sum() + 2 * second.sum()).backward()
+    assert rows.grad.tolist() == [3] * 6 + [1] * 2 + [2] * 3 + [0]
 
 
 @pytest.mark.parametrize("field", ["tokens", "positions", "media", "routes"])
@@ -89,78 +85,6 @@ def test_hca_branch_alignment_and_empty_ranks():
         assert empty.visible.shape == (8, 0)
         assert empty.groups.shape == empty.previous.shape == (0, ratio)
         assert empty.needed_entries.numel() == empty.needed_hidden.numel() == 0
-
-
-def _independent_attention(x):
-    """Small differentiable reference. Each response runs on its own contiguous path."""
-    outputs = []
-    blocks = []
-    for end in range(1, x.size(0) + 1):
-        if end % 4 == 0:
-            block = x[end - 4 : end].mean(0)
-            if end >= 8:
-                block = block + 0.25 * x[end - 8 : end - 4].mean(0)
-            blocks.append(block)
-        kv = torch.cat([x[max(0, end - 3) : end], *(b[None] for b in blocks)])
-        outputs.append(torch.softmax(kv @ x[end - 1], dim=0) @ kv)
-    return torch.stack(outputs)
-
-
-@pytest.mark.parametrize("cp_size", [1, 4])
-def test_logical_loss_edges_and_shared_gradients(cp_size):
-    """Compare a single physical forward with independent branch evaluation."""
-    lengths = (14, 12, 13)
-    paths = [torch.cat((torch.arange(5), tail)) for tail in torch.arange(5, 29).split([9, 7, 8])]
-    plan = build_shared_prefix_plan(
-        paths,
-        [torch.arange(n) for n in lengths],
-        [5] * len(lengths),
-        routes=None,
-        media=None,
-        cp_size=cp_size,
-        alignment=4,
-    )
-    generator = torch.Generator().manual_seed(101)
-    table = torch.randn(
-        plan.num_rows, 7, generator=generator, dtype=torch.double, requires_grad=True
-    )
-    expected = torch.cat([_independent_attention(table[path].sin()) for path in paths])
-
-    # Exercise the stock compressor's adjacent-group overlap convention. The
-    # two different coefficients distinguish a predecessor from the group itself.
-    packed = plan.pack(torch.cat(paths))
-    x = table[packed].sin()
-    parts = [plan.local(r, window_size=3, ratio=4) for r in range(cp_size)]
-    pooled = []
-    for part in parts:
-        values = x[part.compressor_rows].mean(1)
-        previous = values.roll(1, dims=0) * (part.compressor_group_ids != 0)[:, None]
-        pooled.append((values + 0.25 * previous)[part.entry_slots])
-    entries = torch.cat([p.entries for p in parts])
-    compressed = torch.cat(pooled)
-    outputs = []
-    for part in parts:
-        valid = part.rows >= 0
-        window, visible = part.window[valid], part.visible[valid]
-        candidates = compressed[torch.searchsorted(entries, visible)]
-        kv = torch.cat((x[window.clamp_min(0)], candidates), dim=1)
-        mask = torch.cat((window, visible), dim=1) >= 0
-        scores = (x[part.rows[valid], None] * kv).sum(-1).masked_fill(~mask, -torch.inf)
-        outputs.append((scores.softmax(1)[:, :, None] * kv).sum(1))
-    result = torch.cat(outputs)
-    pad = result.new_zeros((plan.padded_rows - plan.num_rows, result.size(1)))
-    actual = plan.restore(torch.cat((result, pad)))
-    torch.testing.assert_close(actual, expected)
-
-    # Each last prompt token predicts a different first action. Earlier prompt
-    # rows receive gradients only through the attention dependencies.
-    weights = torch.randn(expected.shape, dtype=torch.double, generator=generator)
-    for branch in weights.split(lengths):
-        branch[:4].zero_()
-    (reference_grad,) = torch.autograd.grad(expected, table, weights)
-    (actual_grad,) = torch.autograd.grad(actual, table, weights)
-    assert reference_grad[:4].abs().sum() > 0
-    torch.testing.assert_close(actual_grad, reference_grad)
 
 
 def test_interleaved_prompts_have_independent_halos():

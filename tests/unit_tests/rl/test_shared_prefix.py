@@ -9,16 +9,8 @@ import torch
 from megatron.rl.shared_prefix import RolloutLayout, _validate_shared_layers, plan_rollouts
 
 
-class _Partition:
-    def __init__(self, rank, size):
-        self._rank = rank
-        self._size = size
-
-    def size(self):
-        return self._size
-
-    def rank(self):
-        return self._rank
+def _group(rank=0, size=1):
+    return SimpleNamespace(rank=lambda: rank, size=lambda: size)
 
 
 @pytest.mark.parametrize("size", [1, 2, 4])
@@ -33,10 +25,10 @@ def test_packed_scores_and_adjoint(size, share):
     contributions = []
     for rank in range(size):
         plan, local, edges = plan_rollouts(
-            tokens, positions, layout, _Partition(rank, size), share=share
+            tokens, positions, layout, _group(rank, size), share=share
         )
         assert plan.shared_length == (3 if share else 0)
-        contributions.append(edges.logprobs(source[local], _Partition(0, 1)))
+        contributions.append(edges.logprobs(source[local], _group()))
     actual = sum(contributions)
     expected = torch.zeros_like(actual)
     for start, stop in ((0, 5), (7, 11)):
@@ -57,9 +49,9 @@ def test_empty_bin_stays_connected():
     tokens = torch.zeros(1, 16, dtype=torch.long)
     layout = RolloutLayout((), (), torch.zeros_like(tokens))
     for rank in range(4):
-        _, local, edges = plan_rollouts(tokens, tokens, layout, _Partition(rank, 4))
+        _, local, edges = plan_rollouts(tokens, tokens, layout, _group(rank, 4))
         logits = torch.randn(*local.shape, 8, requires_grad=True)
-        result = edges.logprobs(logits, _Partition(0, 1))
+        result = edges.logprobs(logits, _group())
         assert result.shape == (1, 15) and not result.any()
         result.sum().backward()
         assert logits.grad is not None and not logits.grad.any()
@@ -74,7 +66,7 @@ def test_reject_malformed_bin(starts, lengths, invalid):
     mask = torch.zeros_like(tokens)
     mask[0, invalid] = 1
     with pytest.raises(ValueError):
-        plan_rollouts(tokens, tokens, RolloutLayout(starts, lengths, mask), _Partition(0, 1))
+        plan_rollouts(tokens, tokens, RolloutLayout(starts, lengths, mask), _group())
 
 
 @pytest.mark.parametrize("lengths", [(0, 0), (5, 0), (0, 5)])
@@ -85,7 +77,7 @@ def test_zero_length_rows_have_no_predictions(lengths):
         mask[0, -1] = 1
     starts = (0, lengths[0])
     layout = RolloutLayout(starts, lengths, mask)
-    _, _, edges = plan_rollouts(ids, ids, layout, _Partition(0, 1))
+    _, _, edges = plan_rollouts(ids, ids, layout, _group())
     assert edges.destinations.tolist() == (list(range(4)) if sum(lengths) else [])
 
 
