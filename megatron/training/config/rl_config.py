@@ -125,6 +125,9 @@ class RLConfig:
     rl_use_sequence_packing: bool = field(default=False, metadata=_BOOL_OPTIONAL)
     """Enable sequence packing."""
 
+    rl_share_packed_prefix: bool = field(default=False, metadata=_BOOL_OPTIONAL)
+    """Share the common text prompt in a dense DSv4 packed policy microbatch."""
+
     rl_sequence_packing_max_sequences_per_bin: int = 50
     """Maximum number of sequences that can be packed into a single bin."""
 
@@ -320,6 +323,10 @@ class RLConfig:
                 "Drop --rl-training-cuda-graphs, or use --recompute-granularity selective."
             )
 
+        if self.rl_share_packed_prefix and (
+            not self.rl_use_sequence_packing or self.rl_training_cuda_graphs
+        ):
+            raise ValueError("Shared prompts require eager packed RL training.")
         if self.rl_use_sequence_packing and micro_batch_size != 1:
             raise ValueError(
                 "micro_batch_size must be 1 when using sequence packing. To increase compute per "

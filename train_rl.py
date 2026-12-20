@@ -330,7 +330,12 @@ def forward_step(data_iterator, model: GPTModel, loss_only: bool = False):
     with stimer:
         logprobs_or_hidden_states = get_logprobs(
             model_to_use, tokens, position_ids, no_grad=False,
-            packed_seq_params=packed_seq_params
+            packed_seq_params=packed_seq_params,
+            rollout_layout=(
+                runtime_state.packing_context.rollout_layout(bin_tensor.item())
+                if cfg.rl.rl_share_packed_prefix
+                else None
+            ),
         )
 
         if not is_pipeline_last_stage():

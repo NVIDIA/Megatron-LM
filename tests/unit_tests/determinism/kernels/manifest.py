@@ -305,12 +305,24 @@ KERNELS: Tuple[KernelEntry, ...] = (
         exempt_reason="Decorator only (selects torch.compile / torch.jit.script); every decorated function is registered above.",
     ),
     KernelEntry(
+        name="dsv4_shared_prefix",
+        sources=(
+            "megatron/core/transformer/experimental_attention_variant/csa_utils/shared_prefix.py",
+            "megatron/core/transformer/experimental_attention_variant/csa_utils/shared_prefix_cp.py",
+            "megatron/rl/shared_prefix.py",
+        ),
+        tests=(K + "test_dsv4_shared_prefix_replay.py",),
+        kind="torch-op",
+        notes="Repeated compressor inputs and shared prediction edges under contention.",
+    ),
+    KernelEntry(
         name="dsv4_q_rms_norm",
         sources=(
             "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
         ),
         tests=(
             K + "test_fused_activations.py",
+            K + "test_dsv4_shared_prefix_replay.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_hybrid_attention.py",
         ),
         kind="torch.compile",

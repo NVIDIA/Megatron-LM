@@ -68,6 +68,15 @@ class PackingContext:
     bin_advantages: List[torch.Tensor] = field(default_factory=list)
     cached_packed_seq_params: List[Optional[PackedSeqParams]] = field(default_factory=list)
 
+    def rollout_layout(self, bin_idx: int):
+        """Return the unshifted generation mask and the unpadded document spans."""
+        from megatron.rl.shared_prefix import RolloutLayout
+
+        info = self.packing_info
+        lengths = tuple(info.seq_lengths[i] for i in info.bin_seq_indices[bin_idx])
+        starts = tuple(info.seq_starts[bin_idx][: len(lengths)])
+        return RolloutLayout(starts, lengths, self.packed_loss_mask[bin_idx : bin_idx + 1])
+
 
 def load_packed_data_by_index(bin_idx: int, packing_context: PackingContext, logprobs_is_correction: bool):
     """Load packed data by index.

@@ -21,6 +21,8 @@ from megatron.core.transformer.experimental_attention_variant.csa_utils import (
     cp_utils,
     packed_layout,
     packed_sparse_attention,
+    shared_prefix,
+    shared_prefix_cp,
 )
 from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexerLossAutoScaler
 from tests.unit_tests.test_utilities import Utils
@@ -812,3 +814,250 @@ def test_packed_deterministic_forward_grad_mode_parity(cp_size, loss_coeff, monk
     finally:
         Utils.destroy_model_parallel()
         torch.use_deterministic_algorithms(prior, warn_only=prior_warn)
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and HAVE_TE), reason="requires CUDA and TE")
+@pytest.mark.parametrize(
+    "ratio,prompt,tail,alignment",
+    [
+        (0, 5, 5, 1),
+        (4, 5, 5, 1),  # Rank 2 has queries but owns no completed group.
+        (4, 5, 5, 5),  # Rank 3 is entirely padding while the others exchange rows.
+        (128, 129, 131, 1),
+    ],
+)
+def test_shared_prefix_cp4_matches_independent_trajectories(ratio, prompt, tail, alignment):
+    """Compare path-local SBHD with a fork inside a compression group and a CP shard."""
+    if Utils.world_size < 4:
+        pytest.skip("requires 4 ranks")
+    Utils.initialize_model_parallel(
+        tensor_model_parallel_size=1, pipeline_model_parallel_size=1, context_parallel_size=4
+    )
+    try:
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        ref_pg = copy(pg)
+        ref_pg.cp = _CP1()
+        torch.manual_seed(198)
+        model_parallel_cuda_manual_seed(198)
+        cfg = _make_config(
+            num_layers=1,
+            csa_compress_ratios=[ratio],
+            csa_dense_mode=True,
+            csa_window_size=4,
+            context_parallel_size=4,
+            apply_rope_fusion=False,
+            gradient_accumulation_fusion=False,
+        )
+        layer = _build_attention(cfg, 1, pg).core_attention.cuda()
+        ref = _build_attention(
+            replace(cfg, context_parallel_size=1), 1, ref_pg
+        ).core_attention.cuda()
+        ref.load_state_dict(layer.state_dict())
+
+        # Token IDs directly index the input table. Neither reference path uses
+        # the planner to choose ancestors, compression groups or gradient edges.
+        prefix, first, second = torch.arange(prompt + 2 * tail).split([prompt, tail, tail])
+        paths = [torch.cat((prefix, suffix)) for suffix in (first, second)]
+        plan = shared_prefix.build_shared_prefix_plan(
+            paths,
+            [torch.arange(len(path)) for path in paths],
+            [prompt, prompt],
+            routes=None,
+            media=None,
+            cp_size=4,
+            alignment=alignment,
+        )
+        rank = pg.cp.rank()
+        context = shared_prefix_cp.build_shared_prefix_context(
+            plan, rank, window_size=cfg.csa_window_size, ratio=ratio
+        ).to("cuda")
+        start = rank * plan.local_rows
+        rows = slice(start, start + plan.local_rows)
+        shapes = [
+            (cfg.num_attention_heads, cfg.v_head_dim),
+            (1, cfg.v_head_dim),
+            (cfg.hidden_size,),
+        ]
+        inputs = [
+            torch.randn(
+                plan.padded_rows, 1, *shape, dtype=torch.bfloat16, device="cuda", requires_grad=True
+            )
+            for shape in shapes
+        ]
+        local = [t[rows].detach().requires_grad_() for t in inputs]
+        paths = [p.cuda() for p in paths]
+        expected = []
+        for path in paths:
+            q, k, x = (t[path] for t in inputs)
+            expected.append(ref(q, k, k, attention_mask=None, x=x))
+        expected = torch.cat(expected)
+        grad = torch.randn_like(expected)
+        expected.backward(grad)
+
+        # Two distinct cotangents land on each prompt row. Even a padding-only
+        # rank must traverse all collective adjoints with empty selections.
+        output = layer.forward_shared_prefix(*local, context, chunk_size=3)
+        slots = torch.cat(paths) - start
+        owned = (slots >= 0) & (slots < plan.local_rows)
+        actual = output.index_select(0, slots[owned])
+        actual.backward(grad[owned])
+        for name, param in layer.named_parameters():
+            reduced = param.grad.float()
+            dist.all_reduce(reduced, group=pg.cp)
+            _assert_match(reduced, ref.get_parameter(name).grad.float())
+        _assert_match(actual, expected[owned])
+        assert output[context.shard.rows < 0].count_nonzero() == 0
+        for part, full in zip(local, inputs):
+            if full.grad is None:
+                assert part.grad is None
+            else:
+                _assert_match(part.grad, full.grad[rows])
+
+        if ratio == 4:
+            layer.indexer = torch.nn.Identity()
+            with pytest.raises(ValueError, match="learned indexer"):
+                layer.forward_shared_prefix(*local, context)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_shared_prefix_cp4_local_hybrid_model():
+    """Check all three attention types, embeddings, MLPs and output projection against SBHD."""
+    from megatron.core.models.hybrid.hybrid_model import HybridModel
+    from megatron.core.models.hybrid.local_dsv4_spec import local_dsv4_stack_spec
+
+    if Utils.world_size < 4:
+        pytest.skip("requires 4 ranks")
+
+    def build_decoder(config, groups):
+        return HybridModel(
+            config=config,
+            hybrid_stack_spec=local_dsv4_stack_spec,
+            hybrid_layer_pattern="WCH",
+            vocab_size=512,
+            max_sequence_length=512,
+            position_embedding_type="rope",
+            pg_collection=groups,
+        ).cuda()
+
+    Utils.initialize_model_parallel(
+        tensor_model_parallel_size=1, pipeline_model_parallel_size=1, context_parallel_size=4
+    )
+    try:
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        ref_pg = copy(pg)
+        ref_pg.cp = pg.tp
+        torch.manual_seed(198)
+        model_parallel_cuda_manual_seed(198)
+        cfg = _make_config(
+            num_layers=3,
+            csa_compress_ratios=[0, 4, 128],
+            csa_dense_mode=True,
+            csa_window_size=4,
+            transformer_impl="local",
+            normalization="RMSNorm",
+            qk_layernorm=True,
+            context_parallel_size=4,
+            global_cp_layout="contiguous",
+            linear_cp_layout="contiguous",
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
+            apply_rope_fusion=False,
+            gradient_accumulation_fusion=False,
+        )
+        cfg = replace(cfg, bf16=False, params_dtype=torch.float32)
+        model = build_decoder(cfg, pg)
+        reference = build_decoder(replace(cfg, context_parallel_size=1), ref_pg)
+        reference.load_state_dict(model.state_dict())
+
+        # Local TP1 uses the entire duplicated projections and the same 2D
+        # grouped output checkpoint as the TE implementation.
+        for layer, factor in zip(model.decoder.layers[1:], (2, 1)):
+            state = layer.self_attention.state_dict()
+            assert state["linear_q_down_proj.weight"].shape == (cfg.q_lora_rank, cfg.hidden_size)
+            assert state["linear_o_group_proj"].shape == (
+                cfg.output_projection_groups * cfg.output_projection_lora_rank,
+                cfg.num_attention_heads * cfg.v_head_dim // cfg.output_projection_groups,
+            )
+            for key in ("linear_wkv", "linear_wgate"):
+                weight = state[f"core_attention.compressor.{key}.weight"]
+                assert weight.shape == (factor * cfg.v_head_dim, cfg.hidden_size)
+
+        # Both the HCA group and the CSA overlap straddle the fork.
+        prefix, a, b = torch.arange(391).split([129, 131, 131])
+        paths = [torch.cat((prefix, tail)) for tail in (a, b)]
+        positions = [torch.arange(len(path)) for path in paths]
+        plan = shared_prefix.build_shared_prefix_plan(
+            paths, positions, [129, 129], routes=None, media=None, cp_size=4
+        )
+        params = shared_prefix_cp.build_shared_prefix_params(
+            plan, pg.cp.rank(), ratios=cfg.csa_compress_ratios, window_size=4, device="cuda"
+        )
+        start = pg.cp.rank() * plan.local_rows
+        tokens = plan.pack(torch.cat(paths))[start : start + plan.local_rows]
+        logits = model(tokens[None].cuda(), params.positions[None], None, packed_seq_params=params)
+        expected = reference(torch.stack(paths).cuda(), torch.stack(positions).cuda(), None)
+        expected = expected.flatten(0, 1)
+        grad = torch.randn_like(expected)
+        dist.broadcast(grad, src=dist.get_global_rank(pg.cp, 0), group=pg.cp)
+        expected.backward(grad)
+
+        slots = torch.cat(paths).cuda() - start
+        owned = (slots >= 0) & (slots < plan.local_rows)
+        actual = logits[0].index_select(0, slots[owned])
+        actual.backward(grad[owned])
+        _assert_match(actual, expected[owned])
+        for name, param in model.named_parameters():
+            assert param.grad is not None, name
+            dist.all_reduce(param.grad, group=pg.cp)
+            _assert_match(param.grad, reference.get_parameter(name).grad)
+
+        # Both compressor ratios have active AdamW moments after the long batch.
+        # Each short path has three tokens, even though the physical pack has four.
+        compressors = {n: p for n, p in model.named_parameters() if ".compressor." in n}
+        assert compressors
+        optimizer = torch.optim.AdamW(compressors.values(), lr=0.01)
+        optimizer.step()
+        before = {name: p.detach().clone() for name, p in compressors.items()}
+        model.zero_grad(set_to_none=True)
+        reference.zero_grad(set_to_none=True)
+        paths = [torch.tensor([0, 1, 2]), torch.tensor([0, 1, 3])]
+        positions = [torch.arange(3), torch.arange(3)]
+        short = shared_prefix.build_shared_prefix_plan(
+            paths, positions, [2, 2], routes=None, media=None, cp_size=4
+        )
+        params = shared_prefix_cp.build_shared_prefix_params(
+            short, pg.cp.rank(), ratios=cfg.csa_compress_ratios, window_size=4, device="cuda"
+        )
+        local = short.pack(torch.cat(paths))[pg.cp.rank()].reshape(1, 1).cuda()
+        actual = model(local, params.positions[None], None, packed_seq_params=params)
+        expected = reference(torch.stack(paths).cuda(), torch.stack(positions).cuda(), None)
+        actual.sum().backward()
+        expected.sum().backward()
+        optimizer.step()
+        for name, param in compressors.items():
+            assert reference.get_parameter(name).grad is None
+            assert param.grad is None, name
+            assert optimizer.state[param]["step"].item() == 1
+            assert torch.equal(param, before[name])
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.single_rank
+def test_local_dsv4_checks_effective_compression_ratio():
+    """A per-layer override takes precedence over the global ratios."""
+    from megatron.core.models.backends import LocalSpecProvider
+    from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention_module_specs import (
+        get_dsv4_hybrid_module_spec_for_backend,
+    )
+    from megatron.core.transformer.spec_utils import build_module
+
+    config = _make_config(
+        num_layers=1, csa_compress_ratios=[0], transformer_impl="local", apply_rope_fusion=False
+    )
+    spec = get_dsv4_hybrid_module_spec_for_backend(config, LocalSpecProvider())
+    groups = ProcessGroupCollection(tp=_CP1(), cp=_CP1())
+    with pytest.raises(ValueError, match="dense unfused attention"):
+        build_module(spec, config=config, layer_number=1, pg_collection=groups, compress_ratio=4)

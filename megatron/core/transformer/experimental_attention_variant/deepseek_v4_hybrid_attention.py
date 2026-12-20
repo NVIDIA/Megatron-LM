@@ -28,6 +28,9 @@ from megatron.core.transformer.experimental_attention_variant.csa import (
     CompressedSparseAttentionBuilder,
 )
 from megatron.core.transformer.experimental_attention_variant.csa_utils import cp_utils
+from megatron.core.transformer.experimental_attention_variant.csa_utils.shared_prefix_cp import (
+    SharedPrefixPackedSeqParams,
+)
 from megatron.core.transformer.experimental_attention_variant.dsa_kernels import (
     use_fused_dsa_kernels,
 )
@@ -189,9 +192,8 @@ class DSv4HybridAttention(Attention):
             )
         assert config.multi_latent_attention, "Currently only MLA supports sparse attention."
         assert config.qk_l2_norm is False, "qk_l2_norm is not supported with MLA."
-        assert (
-            config.transformer_impl == "transformer_engine"
-        ), "DSv4 HybridModel currently supports only the transformer-engine implementation."
+        if config.transformer_impl not in ("local", "transformer_engine"):
+            raise ValueError("DSv4 requires the local or transformer-engine implementation.")
 
         super().__init__(
             config=config,
@@ -248,6 +250,14 @@ class DSv4HybridAttention(Attention):
                     f"{ratio_idx + 1} entries, got {len(self.config.csa_compress_ratios)}."
                 )
             compress_ratio = self.config.csa_compress_ratios[ratio_idx]
+        if config.transformer_impl == "local" and (
+            config.dsa_kernel_backend != "none"
+            or config.apply_rope_fusion
+            or (compress_ratio == 4 and not config.csa_dense_mode)
+            or config.fp8
+            or config.fp4
+        ):
+            raise ValueError("Local DSv4 requires dense unfused attention and unquantized weights.")
         use_compressed_yarn = compress_ratio > 1
         rope_base = (
             self.config.csa_compress_rotary_base if use_compressed_yarn else self.config.rotary_base
@@ -304,12 +314,14 @@ class DSv4HybridAttention(Attention):
         )
         self._uses_te_batched_linear = submodules.linear_o_group_proj is not None
         if not self._uses_te_batched_linear:
-            warnings.warn(
-                "transformer_engine.pytorch.ops.BatchedLinear is unavailable. Please upgrade "
-                "Transformer Engine to avoid a performance regression; "
-                "DSv4HybridAttention.linear_o_group_proj is falling back to PyTorch batched GEMMs.",
-                stacklevel=2,
-            )
+            if self.config.transformer_impl == "transformer_engine":
+                warnings.warn(
+                    "transformer_engine.pytorch.ops.BatchedLinear is unavailable. Please upgrade "
+                    "Transformer Engine to avoid a performance regression; "
+                    "DSv4HybridAttention.linear_o_group_proj is falling back to PyTorch "
+                    "batched GEMMs.",
+                    stacklevel=2,
+                )
             group_proj_out_size = (
                 self.config.output_projection_groups * self.config.output_projection_lora_rank
             )
@@ -507,13 +519,33 @@ class DSv4HybridAttention(Attention):
         cp_group = self.pg_collection.cp
         cp_size = cp_group.size()
         packed_seq = packed_seq_params is not None
-        if packed_seq:
+        shared = isinstance(packed_seq_params, SharedPrefixPackedSeqParams)
+        if shared:
+            if (
+                self.config.apply_rope_fusion
+                or self.core_attention.use_fused_kernels
+                or self.config.num_moe_experts
+                or self.config.mtp_num_layers
+                or self.config.hidden_dropout
+                or self.config.attention_dropout
+                or self.config.fp8
+                or self.config.fp4
+            ):
+                raise ValueError(
+                    "Shared-prefix DSv4 requires unfused attention, dense unquantized layers, "
+                    "zero dropout and no MTP."
+                )
+            if self._dsv4_compress_ratio not in packed_seq_params.contexts:
+                raise ValueError("Missing shared-prefix context for this compression ratio.")
+            if hidden_states.shape[:2] != (packed_seq_params.positions.numel(), 1):
+                raise ValueError("Shared-prefix DSv4 requires one hidden state per local slot.")
+        elif packed_seq:
             cp_utils.validate_packed_inputs(packed_seq_params, self.config, cp_group)
             if hidden_states.shape[1] != 1:
                 raise ValueError("Packed DSv4 hidden states require a singleton batch dimension.")
         elif cp_size > 1:
             raise ValueError("DSv4 context parallelism requires packed THD input.")
-        use_thd_cp = cp_size > 1
+        use_thd_cp = cp_size > 1 and not shared
 
         boundary_hidden = None
         if use_thd_cp:
@@ -644,7 +676,9 @@ class DSv4HybridAttention(Attention):
             mscale = 1.0
             rotary_pos_cos = None
             rotary_pos_sin = None
-            if self.config.apply_rope_fusion:
+            if shared:
+                rotary_pos_emb = packed_seq_params.rotary_embedding(self.rotary_pos_emb)
+            elif self.config.apply_rope_fusion:
                 # ``mscale=1.0`` strips yarn's concentration factor from the
                 # cached cos/sin so the fused kernel matches the unfused
                 # path's forced ``mscale=1.0`` (DSv4 "pure rotation").
@@ -881,9 +915,14 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             name=name,
         )
 
-        q_down_proj_kwargs = {}
-        if submodules.linear_q_down_proj in [TELinear]:
-            q_down_proj_kwargs['parallel_mode'] = 'duplicated'
+        if config.transformer_impl == "local":
+            if submodules.linear_q_down_proj is not tensor_parallel.ColumnParallelLinear:
+                raise ValueError("Local DSv4 requires the local column-parallel projection.")
+            if pg_collection is None:
+                raise ValueError("Local DSv4 requires an explicit process group collection.")
+            q_down_proj_kwargs = {"tp_group": pg_collection.tp}
+        elif submodules.linear_q_down_proj is TELinear:
+            q_down_proj_kwargs = {"parallel_mode": "duplicated", "tp_group": None}
         else:
             raise ValueError(f"Unsupported linear_q_down_proj: {submodules.linear_q_down_proj}")
 
@@ -898,7 +937,6 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             is_expert=False,
             tp_comm_buffer_name='q_down_proj',
             skip_weight_param_allocation=False,
-            tp_group=None,
             name=(name + ".linear_q_down_proj") if name is not None else None,
             **q_down_proj_kwargs,
         )
@@ -988,7 +1026,10 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
         rotary_pos_cos = None
         rotary_pos_sin = None
         packed_seq = packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'
-        if self.config.apply_rope_fusion:
+        shared = isinstance(packed_seq_params, SharedPrefixPackedSeqParams)
+        if shared:
+            rotary_pos_emb = packed_seq_params.rotary_embedding(self.rotary_pos_emb)
+        elif self.config.apply_rope_fusion:
             # ``mscale=1.0`` strips yarn's concentration factor from the
             # cached cos/sin so the fused kernel matches the unfused
             # path's forced ``mscale=1.0`` (DSv4 "pure rotation").
@@ -1032,7 +1073,7 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
         k_pos_emb = None
         boundary_kv_compressed = boundary_hidden
 
-        if packed_seq_params is not None:
+        if packed_seq_params is not None and not shared:
             # If sequence packing, TE expect [t, h, d] shaped qkv input.
             # In Megatron-Core, the qkv shape is [t, 1, h, d].
             # So we need to reshape qkv from [t, 1, h, d] to [t, h, d].

@@ -14,6 +14,7 @@ from megatron.core.models.common.embeddings import RotaryEmbedding, apply_rotary
 from megatron.core.ops.attention.csa.output_rope import OutputRopeParams
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.layers import ColumnParallelLinear
 from megatron.core.tensor_parallel.mappings import async_gather_from_sequence_parallel_region
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.experimental_attention_variant.dsa import (
@@ -45,6 +46,7 @@ from .csa_utils.packed_sparse_attention import (
     defer_reduce_scatter_wait,
     get_flash_mla_topk_alignment,
 )
+from .csa_utils.shared_prefix_cp import SharedPrefixContext, SharedPrefixPackedSeqParams
 
 #: Bit-exact determinism status for the eager CSA operations introduced here.
 #: The operations use CUDA reductions and indexed accumulation, but bit-exact
@@ -482,6 +484,12 @@ class Compressor(MegatronModule):
         self.rotary_pos_emb = rotary_pos_emb
 
         proj_out_dim = self.coff * head_dim
+        # At TP=1 a column-parallel layer owns the entire projection.
+        projection_kwargs = (
+            {"tp_group": pg_collection.tp}
+            if submodules.linear_wkv is ColumnParallelLinear
+            else {"parallel_mode": "duplicated"}
+        )
 
         with get_fp8_disabled_context(config, is_init=True):
             self.linear_wkv = build_module(
@@ -493,8 +501,8 @@ class Compressor(MegatronModule):
                 bias=False,
                 skip_bias_add=False,
                 skip_weight_param_allocation=False,
-                parallel_mode="duplicated",
                 name=(name + ".linear_wkv") if name is not None else None,
+                **projection_kwargs,
             )
 
             self.linear_wgate = build_module(
@@ -506,8 +514,8 @@ class Compressor(MegatronModule):
                 bias=False,
                 skip_bias_add=False,
                 skip_weight_param_allocation=False,
-                parallel_mode="duplicated",
                 name=(name + ".linear_wgate") if name is not None else None,
+                **projection_kwargs,
             )
 
         # keep to high precision (FP32 in the reference DeepSeek V4 checkpoint)
@@ -1237,6 +1245,12 @@ class CompressedSparseAttention(MegatronModule):
         Returns:
             output: [sq, b, np * v_head_dim]
         """
+        if isinstance(packed_seq_params, SharedPrefixPackedSeqParams):
+            if attention_mask is not None or attention_bias is not None:
+                raise ValueError("Shared-prefix attention derives visibility from its paths.")
+            return self.forward_shared_prefix(
+                query, key, not_none(x), packed_seq_params.contexts[self.compress_ratio]
+            )
         if packed_seq_params is not None:
             cp_utils.validate_packed_inputs(packed_seq_params, self.config, self.pg_collection.cp)
             if attention_mask is not None:
@@ -1401,6 +1415,83 @@ class CompressedSparseAttention(MegatronModule):
 
         nvtx_range_pop("compressed_sparse_attn")
         return output
+
+    def forward_shared_prefix(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        x: torch.Tensor,
+        context: SharedPrefixContext,
+        *,
+        chunk_size: int = 128,
+    ) -> torch.Tensor:
+        """Run window, dense CSA or HCA over one physical rollout tree.
+
+        The caller supplies position-correct local Q and KV, including padding,
+        and retains the per-trajectory loss edges. This eager path deliberately
+        does not change the flat THD or sparse-indexer contracts.
+        """
+        cp = self.pg_collection.cp
+        shard = context.shard
+        rows = shard.rows.numel()
+        if self.indexer is not None:
+            raise ValueError("Shared-prefix CSA does not support the learned indexer.")
+        if cp.size() != context.size or cp.rank() != context.rank:
+            raise ValueError("The shared-prefix context belongs to a different CP rank.")
+        if context.ratio != self.compress_ratio or shard.window.size(1) != self.window_size:
+            raise ValueError("The shared-prefix context does not match this attention layer.")
+        if (
+            chunk_size <= 0
+            or query.shape != (rows, 1, self.num_attention_heads, self.v_head_dim)
+            or key.shape != (rows, 1, 1, self.v_head_dim)
+            or x.ndim != 3
+            or x.shape[:2] != (rows, 1)
+        ):
+            raise ValueError(
+                "Expected local packed Q, KV and hidden states and a positive chunk size."
+            )
+
+        window_kv = context.kv.gather(key.squeeze(2), cp)
+        kv = window_kv
+        # Match SBHD when every trajectory is shorter than the ratio. A synthetic
+        # group here would turn unused parameters into zero gradients, advancing
+        # optimizer state and weight decay. A locally empty rank must still join.
+        if context.has_groups:
+            if self.compressor is None or self.config.apply_rope_fusion:
+                raise ValueError(
+                    "Shared-prefix compression requires unfused RoPE and a compressor."
+                )
+            hidden = context.hidden.gather(x, cp)
+            groups = context.compressor_rows.flatten()
+            group_ids = shard.compressor_group_ids
+            positions = shard.compressor_positions
+            if groups.numel() == 0:
+                # Keep the projection parameters and both collective adjoints
+                # in the graph even if this partition ends no complete groups.
+                inputs = hidden[:1].expand(self.compress_ratio, -1, -1)
+                positions = group_ids = group_ids.new_zeros(1)
+            else:
+                inputs = hidden.index_select(0, groups)
+            compressed = self.compressor.forward_packed(
+                inputs,
+                context.cu_groups,
+                max_seqlen_q=context.max_position,
+                compressed_group_ids=group_ids,
+                compressed_position_ids=positions,
+            )
+            owned = compressed.index_select(0, shard.entry_slots)
+            kv = torch.cat((window_kv, context.compressed.gather(owned, cp)))
+
+        outputs = []
+        for start in range(0, rows, chunk_size):
+            stop = min(start + chunk_size, rows)
+            indices = context.indices(start, stop, window_kv.size(0))
+            outputs.append(
+                unfused_compressed_sparse_attn(
+                    query[start:stop], kv, self.attn_sink, indices, self.softmax_scale
+                )
+            )
+        return torch.cat(outputs)
 
     def _forward_packed(
         self,

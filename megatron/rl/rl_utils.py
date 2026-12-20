@@ -1353,7 +1353,10 @@ def _scatter_for_context_parallel(
     )
 
 
-def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=False, packed_seq_params=None):
+def get_logprobs(
+    model, tokens, position_ids, no_grad=False, sequence_packing=False, packed_seq_params=None,
+    *, rollout_layout=None,
+):
     """Get sequence logprobs from their token ids.
 
     Args:
@@ -1362,6 +1365,7 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
         position_ids: position ids that come with tokens.
         no_grad: whether to run in no_grad mode.
         sequence_packing: whether tokens holds packed bins.
+        rollout_layout: optional logical spans for shared-prefix DSv4 evaluation.
         packed_seq_params: Optional PackedSeqParams for sequence packing with TE.
             When provided with qkv_format='thd', the input tokens are sliced to
             remove padding before the forward pass, and outputs are padded back.
@@ -1369,6 +1373,16 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
     Returns:
         Next-token logprobs from `forward()` over the input sequences  [batch, seq_len - 1].
     """
+
+    if rollout_layout is not None:
+        from megatron.rl.shared_prefix import shared_prefix_logprobs
+
+        config = get_attr_wrapped_model(model, "config")
+        group = get_attr_wrapped_model(model, "pg_collection").cp
+        with torch.no_grad() if no_grad else nullcontext():
+            return shared_prefix_logprobs(
+                model, tokens, position_ids, rollout_layout, config, group
+            )
 
     args = get_args()
     cfg = get_run_config()
@@ -2505,6 +2519,11 @@ def logprobs_forward_step(data_iterator, model, is_correction, packing_context=N
             no_grad=True,
             sequence_packing=packing_context is not None,
             packed_seq_params=b_packed_seq_params,
+            rollout_layout=(
+                packing_context.rollout_layout(bin_tensor.item())
+                if packing_context is not None and get_run_config().rl.rl_share_packed_prefix
+                else None
+            ),
         ),
         None,
     )
