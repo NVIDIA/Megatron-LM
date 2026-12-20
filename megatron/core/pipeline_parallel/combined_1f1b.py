@@ -15,6 +15,7 @@ from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.pipeline_parallel.utils import (
     AbstractSchedulePlan,
     ScheduleNode,
+    StructuredScheduleOutput,
     get_comp_stream,
     set_streams,
 )
@@ -453,7 +454,8 @@ def combined_forward_backward_step(
             # Backward pass for loss function
             torch.autograd.backward(b_output_tensor[0], grad_tensors=b_output_tensor_grad[0])
             b_output_tensor_grad[0] = loss_node.get_grad()
-            loss_node_inputs_to_release = loss_node.inputs
+            if not loss_node.free_input:
+                loss_node_inputs_to_release = loss_node.inputs
             loss_node._release_state()
 
     # If fp8_recipe is delayed, wrap the entire pass with get_fp8_context(),
@@ -483,10 +485,27 @@ def combined_forward_backward_step(
     if f_model is not None:
         from megatron.core.pipeline_parallel.schedules import forward_step_calc_loss
 
-        loss_node = ScheduleNode(
-            loss_func, get_comp_stream, f_schedule_plan.event, name="loss_func"
-        )
-        loss_func = loss_node.forward
+        if isinstance(output_tensor, StructuredScheduleOutput):
+            # Pass tensor leaves across the autograd boundary, then reconstruct the
+            # original single argument only when the final stage consumes them.
+            if loss_func is None or collect_non_loss_data:
+                raise ValueError("Structured combined 1F1B output requires a training loss callback")
+            loss_node = ScheduleNode(
+                output_tensor.unpack_fn(loss_func),
+                get_comp_stream,
+                f_schedule_plan.event,
+                free_input=True,
+                name="loss_func",
+            )
+
+            def loss_func(output):
+                return loss_node.forward(output.tensors)
+
+        else:
+            loss_node = ScheduleNode(
+                loss_func, get_comp_stream, f_schedule_plan.event, name="loss_func"
+            )
+            loss_func = loss_node.forward
         output_tensor, num_tokens = forward_step_calc_loss(
             f_model,
             output_tensor,
