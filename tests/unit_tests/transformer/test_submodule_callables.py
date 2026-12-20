@@ -125,6 +125,7 @@ def test_mtp_pre_dispatch_applies_hybrid_empty_decoder_final_norm(monkeypatch, m
 
     class FakeMTPConfig:
         sequence_parallel = False
+        mtp_detach_heads = False
 
     class FakeMTPLayer:
         config = FakeMTPConfig()
