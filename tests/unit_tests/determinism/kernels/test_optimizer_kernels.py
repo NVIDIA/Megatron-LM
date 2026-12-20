@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from megatron.core import parallel_state
 from megatron.core.optimizer import (
     Adam,
     ChainedOptimizer,
@@ -115,11 +116,14 @@ class TestGradNormAndClip:
         every replay updates; above it, every replay skips and leaves params and state untouched.
         """
         seeded()
+        mp_group = parallel_state.get_model_parallel_group()
         main_grads, indexer_grads, mtp_grads = _grads(num=32), _grads(num=8, seed=8), _grads(8, 9)
         mtp_grads = [100 * g for g in mtp_grads]
-        main_norm = float(get_grad_norm_fp32(main_grads + indexer_grads))
+        main_norm = float(
+            get_grad_norm_fp32(main_grads + indexer_grads, grad_stats_parallel_group=mp_group)
+        )
         threshold = main_norm / 2 if main_above_threshold else main_norm * 2
-        assert float(get_grad_norm_fp32(mtp_grads)) > threshold
+        assert float(get_grad_norm_fp32(mtp_grads, grad_stats_parallel_group=mp_group)) > threshold
         params0 = [torch.randn_like(g) for g in main_grads + indexer_grads + mtp_grads]
         config = OptimizerConfig(
             optimizer="adam",

@@ -879,15 +879,89 @@ def test_chained_optimizer_does_not_skip_update_for_large_mtp_grads(dsa_indexer_
 
         # MTP group norm was computed and exceeds the skip threshold ...
         mtp_group_norm = chained_optimizer.grad_norms_by_group.get('mtp', 0.0)
-        assert mtp_group_norm > skip_threshold
+        assert float(mtp_group_norm) > skip_threshold
         # ... yet the update was not skipped, because skip uses the main norm only.
         assert update_successful is True
         assert optimizer.step_called is True
         # The reported grad norm is unchanged: with DSA clipping it still includes MTP.
         if dsa_indexer_clip_grad is None:
-            assert grad_norm == pytest.approx((0.5**2 + 0.25**2) ** 0.5)
+            assert float(grad_norm) == pytest.approx((0.5**2 + 0.25**2) ** 0.5)
         else:
-            assert grad_norm == pytest.approx((0.5**2 + 0.25**2 + 20.0**2) ** 0.5)
+            assert float(grad_norm) == pytest.approx((0.5**2 + 0.25**2 + 20.0**2) ** 0.5)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("dsa_indexer_clip_grad", [None, 0.5])
+@pytest.mark.parametrize("rank_kind", ["mtp_only", "empty", "stub"])
+def test_chained_optimizer_skips_when_rank_has_no_main_params(dsa_indexer_clip_grad, rank_kind):
+    """A rank holding only separate-group params, no params, or a stub optimizer still skips
+    when the global main grad norm exceeds ``grad_norm_skip_threshold``, staying aligned with
+    peer DP ranks that hold main params."""
+    from megatron.core import parallel_state
+
+    class MockOptimizer:
+        """Mock rank-local optimizer with no local main parameters."""
+
+        def __init__(self, params, config, is_stub=False):
+            self.config = config
+            self.params = params
+            self.param_groups = [{"params": params}] if params else []
+            self.step_called = False
+            self.is_stub_optimizer = is_stub
+
+        def prepare_grads(self):
+            return False
+
+        def get_grad_norm(self):
+            # Global reduced main grad norm from peer DP ranks exceeds skip_threshold (1.0).
+            return 2.0
+
+        def get_dsa_split_parameters(self):
+            return [], list(self.params)
+
+        def get_dsa_split_grad_norms(self):
+            return 0.0, 2.0
+
+        def get_parameters(self):
+            return self.params
+
+        def get_grad_stats_parallel_group(self):
+            return parallel_state.get_model_parallel_group()
+
+        def has_grad_norm_group(self, grad_norm_group):
+            return rank_kind == "mtp_only" and grad_norm_group == "mtp"
+
+        def get_grads_for_grad_norm(self, grad_norm_group=None):
+            if grad_norm_group is None:
+                return []
+            return [p.grad for p in self.params if p.grad is not None]
+
+        def step_with_ready_grads(self):
+            self.step_called = True
+            return True
+
+    Utils.initialize_model_parallel()
+    try:
+        config = OptimizerConfig(
+            clip_grad=1.0, grad_norm_skip_threshold=1.0, dsa_indexer_clip_grad=dsa_indexer_clip_grad
+        )
+        if rank_kind == "mtp_only":
+            mtp_param = torch.nn.Parameter(torch.ones(2, 2, device='cuda'))
+            mtp_param.grad = torch.ones_like(mtp_param)
+            mtp_param.grad_norm_group = 'mtp'
+            params = [mtp_param]
+        else:
+            params = []
+        optimizer = MockOptimizer(params, config, is_stub=rank_kind == "stub")
+        chained_optimizer = ChainedOptimizer([optimizer])
+
+        update_successful, grad_norm, num_zeros_in_grad = chained_optimizer.step()
+
+        assert update_successful is False
+        assert float(grad_norm) == pytest.approx(2.0)
+        assert num_zeros_in_grad is None
+        assert optimizer.step_called is False
     finally:
         Utils.destroy_model_parallel()
 

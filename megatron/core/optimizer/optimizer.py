@@ -2329,16 +2329,27 @@ class ChainedOptimizer(MegatronOptimizer):
                 self._last_dsa_split_grad_norms = self.get_dsa_split_grad_norms()
             grad_norm = self.get_grad_norm()
         should_skip_update = False
-
-        # The skip decision uses the main grad norm, which excludes registered separate
-        # grad-norm groups (e.g. MTP). With DSA clipping, grad_norm comes from the DSA split
-        # norms, which include those groups, so compute the main norm for the decision. This is
-        # a collective, so gate it on the shared config only, not on per-rank parameters.
-        skip_decision_grad_norm = grad_norm
-        if self.config.dsa_indexer_clip_grad is not None and math.isfinite(
-            self.config.grad_norm_skip_threshold
-        ):
-            skip_decision_grad_norm = self.get_grad_norm()
+        grad_norm_skip_threshold = self.config.grad_norm_skip_threshold
+        if math.isfinite(grad_norm_skip_threshold):
+            # The skip decision uses the main grad norm, which excludes registered separate
+            # grad-norm groups (e.g. MTP). With DSA clipping, grad_norm comes from the DSA split
+            # norms, which include those groups, so compute the main norm for the decision. Decide
+            # once outside the per-optimizer loop from the shared config and globally reduced norm
+            # so every rank takes the same step/skip branch even if it holds no local main params.
+            skip_decision_grad_norm = grad_norm
+            if self.config.dsa_indexer_clip_grad is not None:
+                skip_decision_grad_norm = self.get_grad_norm()
+            if (
+                skip_decision_grad_norm is not None
+                and skip_decision_grad_norm > grad_norm_skip_threshold
+            ):
+                log_single_rank(
+                    logger,
+                    logging.INFO,
+                    "skipping grad norm because it's too large %s",
+                    skip_decision_grad_norm,
+                )
+                should_skip_update = True
 
         should_clip = any(
             not (hasattr(optimizer, 'is_stub_optimizer') and optimizer.is_stub_optimizer)
@@ -2358,30 +2369,6 @@ class ChainedOptimizer(MegatronOptimizer):
 
             # All members share this config (asserted in __init__).
             use_decoupled_grad = self._uses_decoupled_grad(parameters)
-            main_params = []
-            params_by_grad_norm_group = {}
-            for p in parameters:
-                grad_norm_group = _get_param_grad_norm_group(p)
-                if _is_separate_grad_norm_group(grad_norm_group):
-                    params_by_grad_norm_group.setdefault(grad_norm_group, []).append(p)
-                else:
-                    main_params.append(p)
-
-            # Decide on skipping before clipping, so the DSA indexer path below applies it too.
-            grad_norm_skip_threshold = optimizer.config.grad_norm_skip_threshold
-            if (
-                main_params
-                and math.isfinite(grad_norm_skip_threshold)
-                and skip_decision_grad_norm > grad_norm_skip_threshold
-            ):
-                log_single_rank(
-                    logger,
-                    logging.INFO,
-                    "skipping grad norm because it's too large %s",
-                    skip_decision_grad_norm,
-                )
-                should_skip_update = True
-
             if optimizer.config.dsa_indexer_clip_grad is not None:
                 indexer_clip_grad = optimizer.config.dsa_indexer_clip_grad
                 indexer_params, non_indexer_params = optimizer.get_dsa_split_parameters()
@@ -2400,6 +2387,15 @@ class ChainedOptimizer(MegatronOptimizer):
                         use_decoupled_grad=use_decoupled_grad,
                     )
                 continue
+            main_params = []
+            params_by_grad_norm_group = {}
+            for p in parameters:
+                grad_norm_group = _get_param_grad_norm_group(p)
+                if _is_separate_grad_norm_group(grad_norm_group):
+                    params_by_grad_norm_group.setdefault(grad_norm_group, []).append(p)
+                else:
+                    main_params.append(p)
+
             if optimizer.config.clip_grad > 0.0:
                 if main_params:
                     clip_grad_by_total_norm_fp32(
