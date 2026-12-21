@@ -17,6 +17,7 @@ from megatron.core.extensions.transformer_engine import (
     TERowParallelGroupedLinear,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel import gtp_placements
 from megatron.core.tensor_parallel.gtp_api import (
     gtp_native_fp8_load_context,
     wrap_module_params_gtp,
@@ -327,6 +328,7 @@ def test_grouped_local_graph_replay(expert_group, registered):
         num_moe_experts=2,
         moe_expert_capacity_factor=1.0,
         moe_pad_expert_input_to_capacity=True,
+        moe_token_dispatcher_type="alltoall",
         cuda_graph_impl="local",
         cuda_graph_modules=["moe"],
         cuda_graph_warmup_steps=2,
@@ -463,7 +465,7 @@ def test_sync_fallback_records_completion(expert_group, monkeypatch, recompute, 
     else:
         op = _make_gtp_linear(128, 128, group)
         param = op.weight
-    original_gather = gtp.gather_along_first_dim
+    original_gather = gtp_placements.gather_along_first_dim
     calls = []
 
     ag_stream = gtp.get_ag_stream(param.chain_id, group)
@@ -476,7 +478,7 @@ def test_sync_fallback_records_completion(expert_group, monkeypatch, recompute, 
         calls.append(True)
         return result, handle
 
-    monkeypatch.setattr(gtp, "gather_along_first_dim", direct_dispatch_gather)
+    monkeypatch.setattr(gtp_placements, "gather_along_first_dim", direct_dispatch_gather)
     result, handle = param._all_gather_weight(async_op=True, fwd=True, recompute=recompute)
     assert calls == [True]  # Dense and single-expert weights use the non-coalesced path.
     assert handle.handle is None

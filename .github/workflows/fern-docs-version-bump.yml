@@ -14,7 +14,7 @@
 # limitations under the License.
 
 # Opens a draft PR linking a final core_vX.Y.Z release from the Archives page.
-# Nightly continues to use the content on main; this does not snapshot a release.
+# Adding an archive link leaves the default nightly guide unchanged.
 # Requires FERN_DOCS_BOT_FORK=owner/repository and the BOT_ID/BOT_KEY app installed
 # on both the upstream repository and that personal fork.
 
@@ -153,6 +153,6 @@ jobs:
           title: 'docs: link ${{ steps.version.outputs.version }} in Fern archives'
           body: |
             Adds the released ${{ steps.version.outputs.version }} developer guide to Fern's Archives page.
-            Nightly remains the default documentation version.
+            `nightly` remains the default documentation version.
 
-            Verify the archive URL before merging, then publish with a docs/v* tag or manual dispatch.
+            Verify the archive URL before merging. The next nightly build will publish the link.

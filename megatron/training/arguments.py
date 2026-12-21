@@ -1706,7 +1706,14 @@ def validate_args(args, defaults={}):
             )
 
     if args.fake_process_group:
-        assert args.moe_token_dispatcher_type != "flex", "Fake process group is not supported with flex token dispatcher."
+        # An unset dispatcher means flex for MoE models (see TransformerConfig).
+        uses_flex = args.moe_token_dispatcher_type == "flex" or (
+            args.moe_token_dispatcher_type is None and args.num_experts
+        )
+        assert not uses_flex, (
+            "Fake process group is not supported with flex token dispatcher, the default for MoE "
+            "models; set --moe-token-dispatcher-type alltoall."
+        )
         # Disable gloo process groups for fake process group
         args.use_gloo_process_groups = False
         warn_rank_0('use_gloo_process_groups is set to False for fake process group.')
@@ -1758,6 +1765,12 @@ def validate_args(args, defaults={}):
                 '--freeze-all-layers incompatible with overlap_param_gather. Disabling overlap_param_gather.'
             )
             args.overlap_param_gather = False
+
+    if args.param_gather_in_forward_order and not args.overlap_param_gather:
+        warn_rank_0(
+            '--param-gather-in-forward-order has no effect without --overlap-param-gather: '
+            'every param all-gather finishes before the forward pass.'
+        )
 
     # Inference args
     if args.inference_batch_times_seqlen_threshold > -1:
@@ -3099,6 +3112,12 @@ def _add_distributed_args(parser):
                        help='If not set, all PP stages will launch param all-gathers simultaneously. '
                        'Otherwise, each PP stage will independently launch as needed.',
                        dest='align_param_gather')
+    group.add_argument('--param-gather-in-forward-order', action='store_true', default=False,
+                       help='If set, the param all-gathers of all bucket groups are dispatched in '
+                       'forward order (first layers first) instead of bucket order (last layers '
+                       'first), both by DDP start_param_sync and by the distributed optimizer. '
+                       'Same collectives and results. Changes the timing only with '
+                       '--overlap-param-gather. Use the same value on all ranks.')
     group.add_argument('--use-distributed-optimizer', action='store_true',
                        help='Use distributed optimizer.')
     group.add_argument('--shard-embedding-grad-allreduce', action='store_true',
