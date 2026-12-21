@@ -23,13 +23,21 @@ def qualified_device(properties):
     properties [torch.cuda._CudaDeviceProperties]: Result of torch.cuda.get_device_properties().
 
     Returns:
-        True for the 152-SM GB300 on which the number of resident CTAs was measured.
+        True for a qualified GB300 (SM 10.3, 152 SMs) or Rubin (SM 10.7) GPU with enough shared
+        memory per block for the staged persistent backward schedule.
     """
-    return (
+    if (
         "GB300" in properties.name
         and properties.major == 10
         and properties.minor == 3
         and properties.multi_processor_count == SMS
+    ):
+        return True
+    return (
+        properties.major == 10
+        and properties.minor == 7
+        and properties.multi_processor_count > 0
+        and getattr(properties, "shared_memory_per_block_optin", SM_SHARED_BYTES) >= SM_SHARED_BYTES
     )
 
 
@@ -287,8 +295,19 @@ class _BackwardConfig(NamedTuple):
     SPARE_SHARED: int
 
 
-def get_backward_knobs(m, h, streams, readers=1, *, grid="auto", bf16=False, second=False):
-    """Choose a persistent grid and register limit that fit the staged inputs on GB300.
+def get_backward_knobs(
+    m,
+    h,
+    streams,
+    readers=1,
+    *,
+    grid="auto",
+    bf16=False,
+    second=False,
+    sms=SMS,
+    sm_shared_bytes=SM_SHARED_BYTES,
+):
+    """Choose a persistent grid and register limit that fit the staged inputs.
 
     m [int]: Number of token rows.
     h [int]: Hidden features per stream.
@@ -297,6 +316,8 @@ def get_backward_knobs(m, h, streams, readers=1, *, grid="auto", bf16=False, sec
     grid [int | str]: Total CTAs, or "auto" to fit whole row groups on the GPU.
     bf16 [bool]: The input residual uses two bytes per value. FP32 uses four.
     second [bool]: One reader also has a second consumer gradient to stage.
+    sms [int]: Number of streaming multiprocessors on the target GPU.
+    sm_shared_bytes [int]: Usable shared memory per SM in bytes.
 
     Returns:
         A _BackwardConfig with the grid size, register cap and remaining shared memory.
@@ -307,13 +328,13 @@ def get_backward_knobs(m, h, streams, readers=1, *, grid="auto", bf16=False, sec
     shared_bytes = 4096 * ((2 if bf16 else 4) * streams + reader_grad_bytes + 2) + 3000
     # Two readers on multiple FP32 streams need more registers for their gradients.
     max_ctas = 4 if readers == 1 or streams == 1 else (3 if bf16 else 2)
-    ctas_per_sm = min(SM_SHARED_BYTES // shared_bytes, max_ctas)
+    ctas_per_sm = min(sm_shared_bytes // shared_bytes, max_ctas)
     if grid == "auto":
         ctas_per_group = _cdiv(h, 256)
-        grid = min(_cdiv(m, 16), max(1, ctas_per_sm * SMS // ctas_per_group)) * ctas_per_group
+        grid = min(_cdiv(m, 16), max(1, ctas_per_sm * sms // ctas_per_group)) * ctas_per_group
     # Register caps preserve the target residency measured on GB300 for 2K–10K hidden features.
     maxnreg = {4: 128, 3: 168}.get(ctas_per_sm, 255)
-    return _BackwardConfig(grid, maxnreg, SM_SHARED_BYTES // ctas_per_sm - shared_bytes)
+    return _BackwardConfig(grid, maxnreg, sm_shared_bytes // ctas_per_sm - shared_bytes)
 
 
 def choose_backward_layout(spare, h, readers, *, bf16, mxfp8, paired_shares):
