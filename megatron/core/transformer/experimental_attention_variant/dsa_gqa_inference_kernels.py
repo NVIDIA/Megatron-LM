@@ -565,6 +565,7 @@ def dsa_gqa_sparse_attention(
     softmax_scale: float,
     *,
     out: torch.Tensor,
+    slices: Optional[int] = None,
 ) -> None:
     """Attend each row's query heads to its selected paged keys and values.
 
@@ -580,6 +581,9 @@ def dsa_gqa_sparse_attention(
         softmax_scale: Attention score scale.
         out: Caller-owned BF16 output ``[rows,query_heads,value_head_dim]``. A row with no
             valid selected key gets zeros.
+        slices: Partial reductions per row. Defaults to a count sized to fill the GPU for
+            this row count; batch-invariant callers fix it so a row's reduction tree does not
+            depend on the other rows.
     """
     if not HAVE_TRITON:
         raise RuntimeError("Triton is required for the DSA sparse attention kernel.")
@@ -620,7 +624,8 @@ def dsa_gqa_sparse_attention(
         return
     topk = topk_indices.size(1)
     heads_per_group = num_query_heads // num_groups
-    slices = _num_slices(num_rows, num_groups, topk, _num_sms(query.device.index))
+    if slices is None:
+        slices = _num_slices(num_rows, num_groups, topk, _num_sms(query.device.index))
     slice_len = triton.cdiv(topk, slices)
     partial_rows = num_rows * slices * num_query_heads
     partial_out = torch.empty(partial_rows, value_dim, dtype=torch.float32, device=query.device)

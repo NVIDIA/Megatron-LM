@@ -207,7 +207,7 @@ bridge-training = [
     "diffusers>=0.36.0",
     "flash-linear-attention==0.6.0",
     # Keep this pin in lockstep with flashinfer-python in inference.
-    "flashinfer-cubin==0.7.6; sys_platform == 'linux'",
+    "flashinfer-cubin==0.7.7; sys_platform == 'linux'",
     "hydra-core>=1.3.4,<1.4",
     "librosa",
     "mistral-common>=1.10.0",
@@ -375,6 +375,28 @@ explicit = true
 name = "flashinfer-cu130"
 url = "https://flashinfer.ai/whl/cu130"
 explicit = true
+
+# Reuse the locked metadata without invoking CUDA-dependent build backends.
+[[tool.uv.dependency-metadata]]
+name = "mamba-ssm"
+version = "2.3.2.post1"
+requires-dist = [
+    "apache-tvm-ffi",
+    "einops",
+    "ninja",
+    "packaging",
+    "quack-kernels",
+    "setuptools",
+    "tilelang",
+    "torch; sys_platform == 'never'",
+    "transformers",
+    "triton; sys_platform == 'never'",
+]
+
+[[tool.uv.dependency-metadata]]
+name = "torch-memory-saver"
+version = "0.0.10b1"
+requires-dist = []
 
 [tool.isort]
 profile = "black"                                                          # black-compatible
