@@ -1675,7 +1675,11 @@ async def test_chat_template_comes_from_the_server_never_the_request(server_temp
     body = {
         **CHAT_BODY,
         "tools": [{"type": "function", "function": {"name": "f"}}],
-        "chat_template_kwargs": {"chat_template": "{{ request }}", "enable_thinking": False},
+        "chat_template_kwargs": {
+            "chat_template": "{{ request }}",
+            "enable_thinking": False,
+            "documents": [{"text": "d"}],
+        },
     }
 
     response = await app.test_client().post(CHAT_PATH, json=body)
@@ -1684,10 +1688,69 @@ async def test_chat_template_comes_from_the_server_never_the_request(server_temp
     ((messages, kwargs),) = tokenizer.template_calls
     assert messages == CHAT_BODY["messages"]
     assert kwargs.get("chat_template") == server_template
+    # Template variables and documents still reach the template.
     assert kwargs["enable_thinking"] is False
+    assert kwargs["documents"] == [{"text": "d"}]
     assert (kwargs["tokenize"], kwargs["add_generation_prompt"]) == (True, True)
     # Tools reach the template with the parameters it expects.
     assert kwargs["tools"][0]["function"]["parameters"] == {"type": "object", "properties": {}}
+
+
+def _hf_tokenizer_with_pad_token():
+    """A real Hugging Face tokenizer, built offline: "hello" is id 2 and "[PAD]" id 1."""
+    from tokenizers import Tokenizer as BackendTokenizer
+    from tokenizers import models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    backend = BackendTokenizer(
+        models.WordLevel({"[UNK]": 0, "[PAD]": 1, "hello": 2}, unk_token="[UNK]")
+    )
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    hf_tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, unk_token="[UNK]", pad_token="[PAD]"
+    )
+    hf_tokenizer.chat_template = "{% for m in messages %}{{ m['content'] }} {% endfor %}"
+    return hf_tokenizer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "chat_template_kwargs",
+    [
+        # Padding grows the prompt on the frontend to whatever length the request names.
+        pytest.param({"padding": "max_length", "max_length": 64}, id="pad"),
+        # Truncation silently cuts the prompt, and the engine answers a different one.
+        pytest.param({"truncation": True, "max_length": 2}, id="truncate"),
+        pytest.param({"tokenize": False}, id="tokenize"),
+        pytest.param({"tokenizer_kwargs": {}}, id="tokenizer-kwargs"),
+        pytest.param({"return_tensors": "pt", "enable_thinking": False}, id="return-tensors"),
+    ],
+)
+async def test_chat_template_kwargs_cannot_set_tokenizer_options(chat_template_kwargs):
+    client = ReplyingClient()
+    app = build_app(CHAT_PATH, client, tokenizer=_wrapping(_hf_tokenizer_with_pad_token()))
+    messages = [{"role": "user", "content": "hello hello hello hello"}]
+    options = sorted(set(chat_template_kwargs) - {"enable_thinking"})
+    template_variables = {k: v for k, v in chat_template_kwargs.items() if k not in options}
+
+    response = await app.test_client().post(
+        CHAT_PATH, json={"messages": messages, "chat_template_kwargs": chat_template_kwargs}
+    )
+
+    # Nothing reaches the engine: not padded, not cut, not at all.
+    assert client.prompt_tokens == []
+    assert response.status_code == 400
+    assert await response.get_data(as_text=True) == (
+        "chat_template_kwargs may only set chat template variables; these are tokenizer "
+        f"options the server sets: {', '.join(options)}"
+    )
+
+    # Without the options, the same request is served with its 4-token prompt.
+    response = await app.test_client().post(
+        CHAT_PATH, json={"messages": messages, "chat_template_kwargs": template_variables}
+    )
+    assert response.status_code == 200, await response.get_data(as_text=True)
+    assert client.prompt_tokens == [[2, 2, 2, 2]]
 
 
 @pytest.mark.asyncio
