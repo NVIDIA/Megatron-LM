@@ -1187,7 +1187,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 reshaped = hidden_states.squeeze(1).unsqueeze(0)
                 hidden_states = inference_context.last_token_logits(reshaped).unsqueeze(1)
 
-        logits = _project_logits(
+        logits, gather_output = _project_logits(
             self, hidden_states, output_weight, runtime_gather_output, inference_context
         )
 
@@ -1266,7 +1266,7 @@ def _run_output_processor(model, output_processor, **inputs):
 def _project_logits(
     model, hidden_states, output_weight, runtime_gather_output, inference_context=None
 ):
-    """Project decoder outputs, apply MuP scaling and publish the logits observation."""
+    """Return the scaled logits and whether the output layer gathered the full vocabulary."""
     in_inference_mode = InferenceMode.is_active()
     # Inference consumes logits in fp32: emit them so when the head can, upcast otherwise.
     emit_fp32 = in_inference_mode and model.lm_head_can_emit_fp32
@@ -1300,4 +1300,4 @@ def _project_logits(
         batch_dim=1,
     )
 
-    return logits
+    return logits, gather_output
