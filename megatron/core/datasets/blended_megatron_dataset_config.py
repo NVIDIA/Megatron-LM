@@ -82,9 +82,10 @@ class BlendedMegatronDatasetConfig:
     """
 
     node_local_cache: bool = False
-    """Build dataset index caches once per node (local rank 0) instead of once globally (rank 0).
+    """Build dataset index caches once per node instead of once globally (rank 0).
        Use when ``path_to_cache`` points to node-local storage such as ``/dev/shm`` or local NVMe
-       to avoid shared-filesystem write/read contention.
+       to avoid shared-filesystem write/read contention. Each node elects the lowest-rank dataset
+       consumer sharing that node-local cache directory as its cache writer.
     """
 
     def validate(self) -> None:

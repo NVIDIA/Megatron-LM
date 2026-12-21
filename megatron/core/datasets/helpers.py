@@ -9,9 +9,11 @@ from megatron.core.datasets.helpers_cpp import *
 from megatron.core.datasets.helpers_cpp import build_sample_idx_int32, build_sample_idx_int64
 
 try:
+    from megatron.core.datasets.helpers_cpp import build_document_idx as _build_document_idx_cpp
     from megatron.core.datasets.helpers_cpp import (
-        build_document_idx as _build_document_idx_cpp,
         build_shuffle_idx_int64 as _build_shuffle_idx_int64_cpp,
+    )
+    from megatron.core.datasets.helpers_cpp import (
         build_shuffle_idx_uint32 as _build_shuffle_idx_uint32_cpp,
     )
 except ImportError:
@@ -26,7 +28,7 @@ def build_document_idx(
     numpy_random_state: numpy.random.RandomState,
     separate_final_epoch: bool,
 ) -> numpy.ndarray:
-    """Build and shuffle the 1-D int32 document index using C++ MT19937 (bitwise-identical to NumPy)."""
+    """Build and shuffle the 1-D int32 document index using C++ MT19937 (bitwise-equal to NumPy)."""
     if _build_document_idx_cpp is not None:
         state_name, mt_key, pos, has_gauss, cached_gaussian = numpy_random_state.get_state()
         if state_name == "MT19937":
@@ -56,23 +58,16 @@ def build_document_idx(
 
 
 def build_shuffle_idx(
-    num_samples: int,
-    total_size: int,
-    numpy_random_state: numpy.random.RandomState,
+    num_samples: int, total_size: int, numpy_random_state: numpy.random.RandomState
 ) -> numpy.ndarray:
-    """Build and shuffle the 1-D sample shuffle index using C++ MT19937 (bitwise-identical to NumPy)."""
+    """Build and shuffle the 1-D sample shuffle index using C++ MT19937 (bitwise-equal to NumPy)."""
     use_int64 = total_size >= (numpy.iinfo(numpy.uint32).max - 1)
     cpp_fn = _build_shuffle_idx_int64_cpp if use_int64 else _build_shuffle_idx_uint32_cpp
     if cpp_fn is not None:
         state_name, mt_key, pos, has_gauss, cached_gaussian = numpy_random_state.get_state()
         if state_name == "MT19937":
             mt_key_copy = numpy.array(mt_key, dtype=numpy.uint32, copy=True)
-            shuffle_idx, new_pos = cpp_fn(
-                int(num_samples),
-                int(total_size),
-                mt_key_copy,
-                int(pos),
-            )
+            shuffle_idx, new_pos = cpp_fn(int(num_samples), int(total_size), mt_key_copy, int(pos))
             numpy_random_state.set_state(
                 (state_name, mt_key_copy, int(new_pos), has_gauss, cached_gaussian)
             )
