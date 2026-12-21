@@ -364,6 +364,10 @@ def _embedding_tensor(module, seq_len=16):
     return result[0] if isinstance(result, tuple) else result
 
 
+def _entry_kinds(owner_cls):
+    return [dict(k.params)["kind"] for k in get_capture_constant_cache().entries_for(owner_cls)]
+
+
 @pytest.mark.parametrize("embedding_type", [RotaryEmbedding, YarnRotaryEmbedding])
 def test_rotary_cache_capacity_is_shared_across_instances(embedding_type):
     Utils.initialize_model_parallel(1, 1)
@@ -473,9 +477,7 @@ def test_identical_layers_share_emb_and_cos_sin_without_cache_overflow(embedding
         torch.testing.assert_close(cos_short, cos_0[:32], rtol=0, atol=0)
         torch.testing.assert_close(sin_short, sin_0[:32], rtol=0, atol=0)
         assert emb_calls == 1
-        assert [k.kind for k in get_capture_constant_cache().entries_for(embedding_type)] == [
-            "cos_sin"
-        ]
+        assert _entry_kinds(embedding_type) == ["cos_sin"]
 
         # 2. Forward + reverse recompute + next forward across 64 layers hits one shared emb entry.
         emb_0 = _embedding_tensor(layers[0], 64)
@@ -483,10 +485,7 @@ def test_identical_layers_share_emb_and_cos_sin_without_cache_overflow(embedding
             for layer in pass_layers:
                 assert _embedding_tensor(layer, 64) is emb_0
         assert emb_calls == 2
-        assert [k.kind for k in get_capture_constant_cache().entries_for(embedding_type)] == [
-            "cos_sin",
-            "emb",
-        ]
+        assert _entry_kinds(embedding_type) == ["cos_sin", "emb"]
 
         # 3. Mutating a tracked tensor (once or repeatedly) or runtime scalar isolates that
         # instance from shared entries while invalidating stale per-instance entries.
@@ -520,10 +519,7 @@ def test_identical_layers_share_emb_and_cos_sin_without_cache_overflow(embedding
         assert _embedding_tensor(layers[0], 64) is emb_0
         del mutated, emb_mut1, emb_mut2, cos_mut1, scalar_mutated, emb_scalar
         gc.collect()
-        assert [k.kind for k in get_capture_constant_cache().entries_for(embedding_type)] == [
-            "cos_sin",
-            "emb",
-        ]
+        assert _entry_kinds(embedding_type) == ["cos_sin", "emb"]
 
         # 4. Shared entries stay alive until the last matching instance is collected.
         emb_ref = weakref.ref(emb_0)
@@ -578,9 +574,7 @@ def test_cos_sin_cuda_graph_capture_constants_lifecycle(embedding_type, cache_st
         if cache_state == "cold":
             assert len(get_capture_constant_cache().entries_for(embedding_type)) == 0
         elif cache_state == "warm_emb":
-            assert [k.kind for k in get_capture_constant_cache().entries_for(embedding_type)] == [
-                "emb"
-            ]
+            assert _entry_kinds(embedding_type) == ["emb"]
 
         module.clear_cache()
         gc.collect()
@@ -700,10 +694,7 @@ def test_cp_cos_sin_shrink_and_regrow_uses_exact_seq_len(embedding_type):
                 torch.testing.assert_close(cos_0, expected_cos, rtol=0, atol=0)
                 torch.testing.assert_close(sin_0, expected_sin, rtol=0, atol=0)
 
-            assert [k.kind for k in get_capture_constant_cache().entries_for(embedding_type)] == [
-                "cos_sin",
-                "cos_sin",
-            ]
+            assert _entry_kinds(embedding_type) == ["cos_sin", "cos_sin"]
     finally:
         embedding_type.clear_cache()
         Utils.destroy_model_parallel()
@@ -727,9 +718,7 @@ class _StandaloneRotaryModule(torch.nn.Module):
 
     def forward(self, seq_len: int) -> torch.Tensor:
         key = ConstantCacheKey.from_params(
-            self._cache_owner.resolve(self),
-            "emb",
-            {"seq_len": seq_len, "device": self.inv_freq.device},
+            self._cache_owner.resolve(self), {"seq_len": seq_len, "device": self.inv_freq.device}
         )
         return get_capture_constant_cache().get(
             key,

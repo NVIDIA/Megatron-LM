@@ -1008,15 +1008,12 @@ class ConstantCacheKey:
     """
 
     owner: Hashable
-    kind: str
     params: tuple[tuple[str, Hashable], ...]
 
     @classmethod
-    def from_params(
-        cls, owner: Hashable, kind: str, params: Mapping[str, Hashable]
-    ) -> "ConstantCacheKey":
+    def from_params(cls, owner: Hashable, params: Mapping[str, Hashable]) -> "ConstantCacheKey":
         """Build an immutable, order-independent cache key from runtime lookup parameters."""
-        return cls(owner, kind, tuple(sorted(params.items())))
+        return cls(owner, tuple(sorted(params.items())))
 
 
 class ConstantCacheOwner:
