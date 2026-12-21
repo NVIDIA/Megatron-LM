@@ -1881,6 +1881,22 @@ def test_full_test_guards_override_selective_requests(
     assert "| `unit_testmon_eligible` | `false` |" in summary
 
 
+@pytest.mark.parametrize(
+    ("labels", "expected"),
+    [
+        (["Batch PR", "Run Merge-Queue jobs"], "true"),
+        (["Batch PR"], "false"),
+        (["Run Merge-Queue jobs"], "false"),
+    ],
+)
+def test_batch_pr_records_testmon_baselines_only_in_merge_queue_mode(
+    tmp_path: Path, configure_environment: dict[str, str], labels: list[str], expected: str
+) -> None:
+    result, outputs = _run_configure(tmp_path, configure_environment, labels)
+    assert result.returncode == 0, result.stderr
+    assert outputs["unit_testmon_baseline"] == expected
+
+
 @pytest.mark.parametrize("has_tests", [False, True], ids=["empty", "selected"])
 def test_cpu_selection_controls_gpu_execution_and_coverage(tmp_path, shell_environment, has_tests):
     # Hosted runners provide zstd, but the existing GPU baselines use gzip.

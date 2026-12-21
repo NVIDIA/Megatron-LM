@@ -554,6 +554,15 @@ def test_action_resolver_uses_prefix_restores_and_never_bootstraps(
     [
         ({}, True),
         ({"SOURCE_REF": "refs/heads/pull-request/6934"}, False),
+        # A batch PR tests its merge commit, which is not the pushed branch head.
+        (
+            {
+                "SOURCE_EVENT": "push",
+                "SOURCE_REF": "refs/heads/pull-request/6934",
+                "SOURCE_SHA": "c" * 40,
+            },
+            True,
+        ),
         ({"SOURCE_REPOSITORY": "fork/Megatron-LM"}, False),
         ({"SOURCE_EVENT": "pull_request"}, False),
         ({"REQUESTED_SHA": "c" * 40}, False),
