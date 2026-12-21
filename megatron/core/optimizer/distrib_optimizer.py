@@ -42,6 +42,7 @@ from ..config_logger import has_config_logger_enabled, log_config_to_disk
 from ..dist_checkpointing import ShardedTensor
 from ..dist_checkpointing.dict_utils import nested_values
 from ..dist_checkpointing.mapping import (
+    DeferredUnscaledTensor,
     LocalNonpersistentObject,
     ShardedObject,
     ShardedStateDict,
@@ -1235,10 +1236,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         optimizer state (e.g., exp_avg, exp_avg_sq) are stored in a separate
         checkpoint file by calling 'save_parameter_state()'.
         """
-        if self._optimizer_state_offloader is not None and self._is_te_precision_aware_adam():
+        if self._is_te_precision_aware_adam():
             # DistributedOptimizer.state_dict() discards inner_state_dict["state"] and only
             # needs param_groups; skip TE FusedAdam.state_dict() which would unscale every
-            # offloaded FP16/BF16 state tensor into temporary FP32 CPU buffers just to drop them.
+            # FP16/BF16/FP8 state tensor into temporary FP32 buffers just to drop them.
             inner_state_dict = torch.optim.Optimizer.state_dict(self.optimizer)
         else:
             inner_state_dict = self.optimizer.state_dict()
@@ -1517,12 +1518,40 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             else:
                 raise NotImplementedError(f'Unknown sharding_type: {sharding_type}')
 
-    def _get_main_param_and_optimizer_states(self, model_param):
+    def _get_te_state_for_checkpoint(
+        self, opt_param: torch.Tensor, state_name: str, defer_unscale: bool
+    ) -> torch.Tensor:
+        """Return TE optimizer state, optionally deferring FP16/BF16->FP32 unscaling."""
+        if defer_unscale and self._is_te_precision_aware_adam():
+            state_tensor = self.optimizer.state[opt_param][state_name]
+            target_dtype = self.optimizer.name_to_dtype_map.get(state_name)
+            if (
+                type(state_tensor) is torch.Tensor
+                and target_dtype in (torch.float16, torch.bfloat16)
+                and state_tensor.dtype == target_dtype
+            ):
+                scale = (
+                    self.optimizer._scales[opt_param][state_name]
+                    if target_dtype == torch.float16
+                    else None
+                )
+                return DeferredUnscaledTensor(
+                    state_tensor, scale=scale, unscaled_dtype=torch.float32
+                )
+        return self.optimizer.get_unscaled_state(opt_param, state_name)
+
+    def _get_main_param_and_optimizer_states(self, model_param, defer_unscale: bool = False):
         """Return a dict containing the main param and optimizer states corresponding to the input
         model_param.
 
         The returned dict always contains "param" and one entry per optimizer state tensor
         (e.g., "exp_avg" and "exp_avg_sq" for Adam, or just "exp_avg" for Lion).
+
+        Args:
+            model_param: Model parameter whose sharded main param and optimizer states to fetch.
+            defer_unscale: When True, wrap TE precision-aware FP16/BF16 states in
+                :class:`DeferredUnscaledTensor` so checkpoint saving can unscale one shard at a
+                time instead of allocating FP32 copies of all states up front.
         """
         group_index, group_order = self.model_param_group_index_map[model_param]
         if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
@@ -1535,7 +1564,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     tensors[k] = self.optimizer.state[sharded_model_param][k]
                     continue
 
-                tensors[k] = self.optimizer.get_unscaled_state(sharded_model_param, k)
+                tensors[k] = self._get_te_state_for_checkpoint(
+                    sharded_model_param, k, defer_unscale=defer_unscale
+                )
             tensors["param"] = tensors.pop("master_param")
         else:
             main_param = self.optimizer.param_groups[group_index]["params"][group_order]
@@ -1549,7 +1580,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         and k in self.optimizer.name_to_dtype_map
                         and v.dtype == torch.float16
                     ):
-                        tensors[k] = self.optimizer.get_unscaled_state(main_param, k)
+                        tensors[k] = self._get_te_state_for_checkpoint(
+                            main_param, k, defer_unscale=defer_unscale
+                        )
                     else:
                         tensors[k] = v
         return tensors
@@ -1703,7 +1736,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     else:
                         dst_tensors[key].copy_(tensors[source_key])
 
-    def get_parameter_state_dp_reshardable(self):
+    def get_parameter_state_dp_reshardable(self, defer_unscale: bool = False):
         """Get internal representation of parameter state without any copies and modifications.
 
         This is referred to as "fully sharded bucket space" because the optimizer state is
@@ -1725,7 +1758,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 for bucket_idx, gbuf_range_map in enumerate(gbuf_range_map_for_all_buckets):
                     bucket_state = []
                     for model_param, param_range_map in gbuf_range_map["param_map"].items():
-                        tensors = self._get_main_param_and_optimizer_states(model_param)
+                        tensors = self._get_main_param_and_optimizer_states(
+                            model_param, defer_unscale=defer_unscale
+                        )
                         tensors.update(
                             {
                                 "gbuf_local_start": param_range_map["gbuf_local"].start,
@@ -2375,7 +2410,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         data_parallel_rank = self.data_parallel_group.rank()
         data_parallel_world_size = self.data_parallel_group.size()
 
-        state = self.get_parameter_state_dp_reshardable()
+        state = self.get_parameter_state_dp_reshardable(defer_unscale=not is_loading)
         # per_bucket_numel metadata is saved separately for each TPxPP domain.
         for per_bucket_key in ('per_bucket_numel', 'per_bucket_numel_unpadded'):
             key = (
@@ -2534,10 +2569,6 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         # Not stored in the checkpoint, used only to identify params in
         # `sharded_param_state_fs_model_space`.
         def _get_param_state_sharded_tensors(model_param, item_slice):
-            # Main param & optimizer states.
-            tensors = self._get_main_param_and_optimizer_states(model_param)
-            tensors["fp32_param"] = tensors.pop("param")
-
             # Match optimizer parameter with model ShardedTensor (or
             # ShardedTensorFactory).
             try:
@@ -2547,6 +2578,15 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     f"Model param {model_param} not in model_sharded_state_dict"
                     f" Hint: {KEEP_VARS_HINT}"
                 ) from e
+
+            # Main param & optimizer states.
+            defer_unscale = not is_loading and not isinstance(
+                sharded_metadata, ShardedTensorFactory
+            )
+            tensors = self._get_main_param_and_optimizer_states(
+                model_param, defer_unscale=defer_unscale
+            )
+            tensors["fp32_param"] = tensors.pop("param")
 
             # Set DP corresponding replica_id coordinate to 0.
             assert (

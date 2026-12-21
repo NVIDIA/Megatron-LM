@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import ctypes
+import ctypes.util
 import dataclasses
+import functools
 import logging
 import math
 from typing import Callable, Dict, Iterable, List, Mapping, Sequence
@@ -26,8 +29,81 @@ from megatron.core.utils import log_single_rank
 _MASTER_PARAM_KEY = "master_param"
 _NON_OFFLOADABLE_STATE_KEYS = frozenset({"step", "found_inf"})
 _SCALED_STATE_DTYPES = frozenset({torch.float16})
+# PyTorch's CachingHostAllocator rounds pinned allocations up to the next power of two, which
+# inflates non-power-of-two tensors (e.g. hidden_size=6144 -> 48 MiB rounded to 64 MiB, +33%).
+# Bypass it with exact page-granularity cudaHostAlloc for large non-power-of-two buffers while
+# keeping sub-page pooling for small tensors (such as 4-byte FP16 moment scales).
+_EXACT_PINNED_MIN_BYTES = 1 << 20
 
 logger = logging.getLogger(__name__)
+
+
+def _is_power_of_two(n: int) -> bool:
+    return n > 0 and (n & (n - 1)) == 0
+
+
+@functools.lru_cache(maxsize=1)
+def _load_cudart_host_alloc() -> tuple[Callable, Callable] | None:
+    """Resolve ``cudaHostAlloc`` and ``cudaFreeHost`` from the active CUDA runtime."""
+
+    candidates: list[str | None] = [None]
+    found = ctypes.util.find_library("cudart")
+    if found:
+        candidates.append(found)
+    for lib_name in candidates:
+        try:
+            lib = ctypes.CDLL(lib_name)
+            host_alloc = lib.cudaHostAlloc
+            free_host = lib.cudaFreeHost
+        except (AttributeError, OSError):
+            continue
+        host_alloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_uint]
+        host_alloc.restype = ctypes.c_int
+        free_host.argtypes = [ctypes.c_void_p]
+        free_host.restype = ctypes.c_int
+        return host_alloc, free_host
+    return None
+
+
+class _CudaHostBufferOwner:
+    """Deterministic RAII owner for a ``cudaHostAlloc`` allocation backed by ``frombuffer``."""
+
+    def __init__(self, ptr: ctypes.c_void_p, free_fn: Callable) -> None:
+        self._ptr = ptr
+        self._free_fn = free_fn
+
+    def __del__(self) -> None:
+        ptr = self._ptr
+        if ptr is not None and ptr.value:
+            self._ptr = None
+            try:
+                self._free_fn(ptr)
+            except Exception:
+                pass
+
+
+def _try_alloc_exact_pinned_cpu_buffer(
+    shape: torch.Size, dtype: torch.dtype, nbytes: int
+) -> torch.Tensor | None:
+    """Allocate a page-granularity pinned CPU tensor without power-of-two rounding."""
+
+    cudart_fns = _load_cudart_host_alloc()
+    if cudart_fns is None:
+        return None
+    host_alloc, free_host = cudart_fns
+    ptr = ctypes.c_void_p()
+    if host_alloc(ctypes.byref(ptr), nbytes, 0) != 0 or not ptr.value:
+        return None
+    try:
+        buf = (ctypes.c_uint8 * nbytes).from_address(ptr.value)
+        buf._owner = _CudaHostBufferOwner(ptr, free_host)  # pylint: disable=protected-access
+        return torch.frombuffer(buf, dtype=dtype).view(shape)
+    except Exception:
+        try:
+            free_host(ptr)
+        except Exception:
+            pass
+        return None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -394,6 +470,18 @@ class ChunkedOptimizerStateOffloader:
 
     @staticmethod
     def _new_cpu_buffer(tensor: torch.Tensor) -> torch.Tensor:
+        nbytes = tensor.numel() * tensor.element_size()
+        if (
+            tensor.layout == torch.strided
+            and nbytes >= _EXACT_PINNED_MIN_BYTES
+            and not _is_power_of_two(nbytes)
+            and torch.cuda.is_available()
+            and torch.cuda.is_initialized()
+            and torch.version.hip is None
+        ):
+            exact = _try_alloc_exact_pinned_cpu_buffer(tensor.size(), tensor.dtype, nbytes)
+            if exact is not None:
+                return exact
         return torch.empty(
             tensor.size(), dtype=tensor.dtype, layout=tensor.layout, device="cpu", pin_memory=True
         )

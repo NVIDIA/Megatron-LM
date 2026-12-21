@@ -1265,6 +1265,156 @@ class TestDistributedOptimizer:
                 )
 
     @pytest.mark.skipif(
+        not is_te_min_version("2.1.0.dev0"),
+        reason="Precision-aware FusedAdam requires TE 2.1.0.dev0",
+    )
+    @pytest.mark.parametrize(
+        ("moment_dtype", "chunked_offload", "fp8_recipe"),
+        [
+            (torch.float16, True, None),
+            (torch.float16, False, None),
+            (torch.float16, True, 'mxfp8'),
+            (torch.bfloat16, True, None),
+        ],
+    )
+    def test_precision_aware_deferred_unscale_checkpoint_save(
+        self, tmp_path_dist_ckpt, moment_dtype, chunked_offload, fp8_recipe
+    ):
+        """Saving dp_reshardable defers FP16/BF16->FP32 unscaling until per-shard write."""
+        from megatron.core.dist_checkpointing.dict_utils import nested_values
+        from megatron.core.dist_checkpointing.mapping import DeferredUnscaledTensor
+
+        Utils.initialize_model_parallel(1, 1)
+        optimizer_config_kwargs = {
+            'lr': 1e-2,
+            'exp_avg_dtype': moment_dtype,
+            'exp_avg_sq_dtype': moment_dtype,
+            'store_param_remainders': True,
+            'fp8_recipe': fp8_recipe,
+        }
+        with TempNamedDir(
+            tmp_path_dist_ckpt / f'deferred_unscale_{moment_dtype}_{chunked_offload}_{fp8_recipe}',
+            sync=True,
+        ) as ckpt_dir:
+            metadata = {'distrib_optim_sharding_type': 'dp_reshardable'}
+            model, optimizer = setup_model_and_optimizer(
+                seed=7,
+                tp=1,
+                pp=1,
+                chunked_optimizer_state_offload=chunked_offload,
+                optimizer_state_offload_chunk_size_mb=1,
+                use_precision_aware_optimizer=True,
+                optimizer_config_kwargs=optimizer_config_kwargs,
+            )
+            gen = torch.Generator(device='cuda')
+            gen.manual_seed(4321)
+            for _ in range(2):
+                for idx, param in enumerate(model[0].parameters()):
+                    if not param.requires_grad:
+                        continue
+                    grad = torch.randn(
+                        param.shape, device=param.device, dtype=param.dtype, generator=gen
+                    ) * (1e-5 if idx % 2 == 0 else 1e-1)
+                    if hasattr(param, 'main_grad'):
+                        param.main_grad.copy_(grad.to(param.main_grad.dtype))
+                    else:
+                        param.grad = grad.clone()
+                optimizer.step()
+                if chunked_offload:
+                    optimizer.offload_optimizer_state_for_forward()
+
+            dist_opt = optimizer.chained_optimizers[0]
+            inner = dist_opt.optimizer
+
+            # Public get_parameter_state_dp_reshardable() defaults to plain FP32 tensors.
+            eager_state = dist_opt.get_parameter_state_dp_reshardable()
+            for dtype_buckets in eager_state[0].values():
+                for bucket in dtype_buckets:
+                    for entry in bucket:
+                        for key in ('exp_avg', 'exp_avg_sq'):
+                            assert type(entry[key]) is torch.Tensor
+                            assert entry[key].dtype == torch.float32
+
+            # Building sharded_state_dict for save must NOT call get_unscaled_state for moments.
+            orig_get_unscaled = inner.get_unscaled_state
+            moment_unscale_calls = 0
+
+            def _counting_get_unscaled(param, state_name, *args, **kwargs):
+                nonlocal moment_unscale_calls
+                if state_name in ('exp_avg', 'exp_avg_sq'):
+                    moment_unscale_calls += 1
+                return orig_get_unscaled(param, state_name, *args, **kwargs)
+
+            model_sd = model[0].sharded_state_dict()
+            inner.get_unscaled_state = _counting_get_unscaled
+            try:
+                sharded_sd = optimizer.sharded_state_dict(
+                    model_sd, is_loading=False, metadata=metadata
+                )
+            finally:
+                inner.get_unscaled_state = orig_get_unscaled
+
+            assert moment_unscale_calls == 0
+            deferred_moment_tensors = [
+                sh_ten
+                for sh_ten in nested_values(sharded_sd)
+                if isinstance(sh_ten, ShardedTensor)
+                and (sh_ten.key.endswith('.exp_avg') or sh_ten.key.endswith('.exp_avg_sq'))
+                and isinstance(sh_ten.data, DeferredUnscaledTensor)
+            ]
+            assert len(deferred_moment_tensors) > 0
+            for sh_ten in deferred_moment_tensors:
+                assert sh_ten.dtype == torch.float32
+                assert sh_ten.data.dtype == torch.float32
+
+            # Capture exact expected unscaled states before saving.
+            expected_states = {}
+            for model_param in dist_opt.model_param_group_index_map:
+                tensors = dist_opt._get_main_param_and_optimizer_states(model_param)
+                expected_states[dist_opt._param_name(model_param)] = {
+                    key: tensor.detach().cpu().clone()
+                    for key, tensor in tensors.items()
+                    if key != 'step'
+                }
+
+            save(sharded_sd, ckpt_dir)
+
+            # Verify bit-exact FP32 checkpoint content on disk by loading into a fresh FP32-moment
+            # optimizer (no rescaling loss on load, proving exact save-time unscaling).
+            model_fp32, optimizer_fp32 = setup_model_and_optimizer(
+                seed=8,
+                tp=1,
+                pp=1,
+                chunked_optimizer_state_offload=False,
+                use_precision_aware_optimizer=True,
+                initialize_optimizer_state=False,
+                optimizer_config_kwargs={
+                    'lr': 1e-2,
+                    'exp_avg_dtype': torch.float32,
+                    'exp_avg_sq_dtype': torch.float32,
+                    'store_param_remainders': True,
+                    'fp8_recipe': fp8_recipe,
+                },
+            )
+            with torch.no_grad():
+                for p_a, p_b in zip(model[0].parameters(), model_fp32[0].parameters()):
+                    p_b.copy_(p_a)
+
+            load_template = optimizer_fp32.sharded_state_dict(
+                model_fp32[0].sharded_state_dict(), is_loading=True, metadata=metadata
+            )
+            optimizer_fp32.load_state_dict(load(load_template, ckpt_dir))
+
+            dist_opt_fp32 = optimizer_fp32.chained_optimizers[0]
+            for model_param in dist_opt_fp32.model_param_group_index_map:
+                param_name = dist_opt_fp32._param_name(model_param)
+                loaded = dist_opt_fp32._get_main_param_and_optimizer_states(model_param)
+                for key, expected in expected_states[param_name].items():
+                    assert torch.equal(
+                        loaded[key].detach().cpu(), expected
+                    ), f"Deferred-unscaled checkpoint mismatch for {param_name}.{key}"
+
+    @pytest.mark.skipif(
         not is_torch_min_version("2.6a0"),
         reason="distributed optimizer torch_dist formats require PyTorch 2.6a0 or later",
     )

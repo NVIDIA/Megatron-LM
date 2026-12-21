@@ -538,26 +538,28 @@ def _replay_precision_aware_fp16_chunked_offload() -> None:
     class _MixedDtypeModel(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
+            # 1536 x 512 x 2 B = 1.5 MiB per FP16/INT16 state tensor (non-power-of-two >= 1 MiB),
+            # exercising exact cudaHostAlloc pinned CPU buffers as well as chunked staging.
             self.layers = torch.nn.ModuleList(
-                torch.nn.Linear(256, 256, bias=False) for _ in range(4)
+                torch.nn.Linear(1536, 512, bias=False) for _ in range(4)
             )
-            self.alpha = torch.nn.Parameter(torch.ones(256, dtype=torch.float32))
+            self.alpha = torch.nn.Parameter(torch.ones(512, dtype=torch.float32))
             mark_keep_in_fp32(self.alpha)
 
     Utils.initialize_model_parallel(1, 1)
     try:
         seeded()
         init_weights = [
-            torch.randn(256, 256, device="cuda", dtype=torch.bfloat16) for _ in range(4)
+            torch.randn(512, 1536, device="cuda", dtype=torch.bfloat16) for _ in range(4)
         ]
-        init_alpha = torch.randn(256, device="cuda", dtype=torch.float32)
+        init_alpha = torch.randn(512, device="cuda", dtype=torch.float32)
         step_grads = [
             (
                 [
-                    torch.randn(256, 256, device="cuda", dtype=torch.float32) * scale
+                    torch.randn(512, 1536, device="cuda", dtype=torch.float32) * scale
                     for _ in range(4)
                 ],
-                torch.randn(256, device="cuda", dtype=torch.float32) * scale,
+                torch.randn(512, device="cuda", dtype=torch.float32) * scale,
             )
             for scale in (1e-7, 1.0, 1e-3)
         ]
@@ -614,15 +616,24 @@ def _replay_precision_aware_fp16_chunked_offload() -> None:
 
                 opt_a.synchronize_optimizer_state_for_checkpoint()
 
+            from megatron.core.dist_checkpointing.mapping import DeferredUnscaledTensor
+
             outer_sd = opt_a.state_dict()
-            saved_param_states = [
-                {
-                    key: tensor.detach().cpu().clone()
-                    for key, tensor in dist_a._get_main_param_and_optimizer_states(param).items()
-                    if key != "step"
-                }
-                for param in dist_a.model_param_group_index_map
-            ]
+            saved_param_states = []
+            for param in dist_a.model_param_group_index_map:
+                eager_tensors = dist_a._get_main_param_and_optimizer_states(param)
+                deferred_tensors = dist_a._get_main_param_and_optimizer_states(
+                    param, defer_unscale=True
+                )
+                entry = {}
+                for key, tensor in eager_tensors.items():
+                    if key == "step":
+                        continue
+                    deferred = deferred_tensors[key]
+                    if isinstance(deferred, DeferredUnscaledTensor):
+                        assert bytes_equal(deferred.materialize().cpu(), tensor.detach().cpu())
+                    entry[key] = tensor.detach().cpu().clone()
+                saved_param_states.append(entry)
             raw_inner_sd = mgr_a.optimizer.state_dict()
             inner_sd = {
                 "param_groups": raw_inner_sd["param_groups"],
