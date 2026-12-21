@@ -47,6 +47,8 @@ class YarnRotaryEmbedding(RotaryEmbedding):
             FutureWarning is emitted. It becomes required when the fallback is removed.
     """
 
+    _FREQ_TENSOR_ATTRS: tuple[str, ...] = ("inv_freq_extra", "inv_freq_inter")
+
     def __init__(
         self,
         kv_channels: int,
@@ -76,7 +78,7 @@ class YarnRotaryEmbedding(RotaryEmbedding):
 
         device = 'cpu' if use_cpu_initialization else torch.cuda.current_device()
 
-        with torch.inference_mode(False), torch.device(device):
+        with torch.device(device):
             self.inv_freq_extra = 1.0 / (
                 self.rotary_base
                 ** (torch.arange(0, self.dim, 2, dtype=torch.float32, device=device) / self.dim)
@@ -112,21 +114,7 @@ class YarnRotaryEmbedding(RotaryEmbedding):
                         "mscale_all_dim": None if mscale_all_dim is None else float(mscale_all_dim),
                         "correction_range_round_to_int": bool(correction_range_round_to_int),
                     },
-                ),
-                tracked_attrs=(
-                    "inv_freq_extra",
-                    "inv_freq_inter",
-                    "dim",
-                    "rotary_interleaved",
-                    "rotary_base",
-                    "scaling_factor",
-                    "original_max_position_embeddings",
-                    "beta_fast",
-                    "beta_slow",
-                    "mscale",
-                    "mscale_all_dim",
-                    "correction_range_round_to_int",
-                ),
+                )
             )
 
     def _cache_device_and_dtype(self) -> tuple[torch.device, torch.dtype]:
@@ -150,8 +138,7 @@ class YarnRotaryEmbedding(RotaryEmbedding):
         ), "Yarn RoPE does not support interleaved rotary embeddings"
 
         # move `inv_freq_extra` and `inv_freq_inter` to GPU once at the first forward pass
-        self._move_tracked_tensor_to_cuda("inv_freq_extra")
-        self._move_tracked_tensor_to_cuda("inv_freq_inter")
+        self._move_freq_tensors_to_cuda()
 
         low, high = _yarn_find_correction_range(
             self.beta_fast,

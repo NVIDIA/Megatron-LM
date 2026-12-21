@@ -487,37 +487,26 @@ def test_identical_layers_share_emb_and_cos_sin_without_cache_overflow(embedding
         assert emb_calls == 2
         assert _entry_kinds(embedding_type) == ["cos_sin", "emb"]
 
-        # 3. Mutating a tracked tensor (once or repeatedly) or runtime scalar isolates that
-        # instance from shared entries while invalidating stale per-instance entries.
-        mutated = embedding_type(64, 1.0, **kwargs)
-        if embedding_type is YarnRotaryEmbedding:
-            mutated.inv_freq_extra.mul_(2.0)
-        else:
-            mutated.inv_freq.mul_(2.0)
-        emb_mut1 = _embedding_tensor(mutated, 64)
-        cos_mut1, _ = mutated.get_cached_cos_sin(64, dtype=torch.bfloat16)
-        assert not torch.equal(emb_mut1, emb_0)
-        assert not torch.equal(cos_mut1, cos_0)
-        assert _embedding_tensor(mutated, 64) is emb_mut1
-        assert mutated.get_cached_cos_sin(64, dtype=torch.bfloat16)[0] is cos_mut1
+        # 3. Same class with different configs (e.g. different rotary_base / scaling) gets
+        # isolated cache entries and evicts only its own entries upon GC.
+        alt_base_kwargs = {**kwargs, "rotary_base": 500000}
+        alt_base = embedding_type(64, 1.0, **alt_base_kwargs)
+        emb_alt = _embedding_tensor(alt_base, 64)
+        cos_alt, _ = alt_base.get_cached_cos_sin(64, dtype=torch.bfloat16)
+        assert not torch.equal(emb_alt, emb_0)
+        assert not torch.equal(cos_alt, cos_0)
+        assert _embedding_tensor(alt_base, 64) is emb_alt
+        assert alt_base.get_cached_cos_sin(64, dtype=torch.bfloat16)[0] is cos_alt
 
         if embedding_type is YarnRotaryEmbedding:
-            mutated.inv_freq_extra.mul_(3.0)
+            alt_extra = embedding_type(64, 1.0, **{**kwargs, "beta_fast": 16.0})
         else:
-            mutated.inv_freq.mul_(3.0)
-        emb_mut2 = _embedding_tensor(mutated, 64)
-        assert not torch.equal(emb_mut2, emb_mut1)
-        assert _embedding_tensor(mutated, 64) is emb_mut2
-
-        scalar_mutated = embedding_type(64, 1.0, **kwargs)
-        if embedding_type is YarnRotaryEmbedding:
-            scalar_mutated.beta_fast = 16.0
-        else:
-            scalar_mutated.seq_len_interpolation_factor = 2.0
-        emb_scalar = _embedding_tensor(scalar_mutated, 64)
-        assert not torch.equal(emb_scalar, emb_0)
+            alt_extra = embedding_type(64, 1.0, **{**kwargs, "seq_len_interpolation_factor": 2.0})
+        emb_extra = _embedding_tensor(alt_extra, 64)
+        assert not torch.equal(emb_extra, emb_0)
         assert _embedding_tensor(layers[0], 64) is emb_0
-        del mutated, emb_mut1, emb_mut2, cos_mut1, scalar_mutated, emb_scalar
+
+        del alt_base, emb_alt, cos_alt, alt_extra, emb_extra
         gc.collect()
         assert _entry_kinds(embedding_type) == ["cos_sin", "emb"]
 
@@ -612,7 +601,6 @@ def test_inference_mode_cpu_init_and_migration(embedding_type):
                 cos_raw, sin_raw = first.get_cos_sin(16)
                 assert cos_raw.device.type == "cuda"
                 assert sin_raw.device.type == "cuda"
-                assert not first.inv_freq.is_inference()
             emb_first = _embedding_tensor(first, 16)
             emb_second = _embedding_tensor(second, 16)
             cos_first, sin_first = first.get_cached_cos_sin(16, dtype=torch.bfloat16)
@@ -706,19 +694,16 @@ class _StandaloneRotaryModule(torch.nn.Module):
     def __init__(self, dim: int, base: float = 10000.0) -> None:
         super().__init__()
         device = torch.device("cuda", torch.cuda.current_device())
-        with torch.inference_mode(False):
-            self.inv_freq = 1.0 / (
-                base ** (torch.arange(0, dim, 2, dtype=torch.float32, device=device) / dim)
-            )
-            self.freq_scale = torch.ones(dim // 2, dtype=torch.float32, device=device)
-        spec = ConstantCacheSpec.from_params(type(self), {"dim": dim, "base": float(base)})
-        self._cache_owner = get_capture_constant_cache().register_owner(
-            self, spec, tracked_attrs=("inv_freq", "freq_scale")
+        self.inv_freq = 1.0 / (
+            base ** (torch.arange(0, dim, 2, dtype=torch.float32, device=device) / dim)
         )
+        self.freq_scale = torch.ones(dim // 2, dtype=torch.float32, device=device)
+        spec = ConstantCacheSpec.from_params(type(self), {"dim": dim, "base": float(base)})
+        self._cache_spec = get_capture_constant_cache().register_spec(self, spec)
 
     def forward(self, seq_len: int) -> torch.Tensor:
         key = ConstantCacheKey.from_params(
-            self._cache_owner.resolve(self), {"seq_len": seq_len, "device": self.inv_freq.device}
+            self._cache_spec, {"seq_len": seq_len, "device": self.inv_freq.device}
         )
         return get_capture_constant_cache().get(
             key,
@@ -732,18 +717,17 @@ class _StandaloneRotaryModule(torch.nn.Module):
 
 
 def test_standalone_rotary_cache_composition():
-    """Standalone nn.Module classes support multi-tensor tracking and global cache clearing."""
+    """Standalone nn.Module classes support config-based sharing and global cache clearing."""
     Utils.initialize_model_parallel(1, 1)
     try:
         clear_all_capture_constant_caches()
-        a = _StandaloneRotaryModule(32)
-        b = _StandaloneRotaryModule(32)
-        mutated = _StandaloneRotaryModule(32)
-        mutated.freq_scale.mul_(2.0)
+        a = _StandaloneRotaryModule(32, base=10000.0)
+        b = _StandaloneRotaryModule(32, base=10000.0)
+        other_base = _StandaloneRotaryModule(32, base=50000.0)
 
         emb_a = a(16)
         assert b(16) is emb_a
-        assert not torch.equal(mutated(16), emb_a)
+        assert not torch.equal(other_base(16), emb_a)
 
         rope = RotaryEmbedding(32, 1.0)
         rope_ref = weakref.ref(_embedding_tensor(rope, 16))
@@ -761,7 +745,7 @@ def test_standalone_rotary_cache_composition():
 
 def test_rotary_cache_serialization_and_subclass_contracts():
     """Verify torch.save/deepcopy, subclass forward.cache_clear(), and forward() override parity."""
-    # 1. torch.save (CPU init, no process group) and deepcopy (warm & mutated) preserve semantics.
+    # 1. torch.save (CPU init, no process group) and deepcopy share spec and GC cleanly.
     clear_all_capture_constant_caches()
     saved_pairs = []
     for cls in (RotaryEmbedding, YarnRotaryEmbedding):
@@ -774,7 +758,8 @@ def test_rotary_cache_serialization_and_subclass_contracts():
 
     Utils.initialize_model_parallel(1, 1)
     try:
-        for cls, cpu_mod, loaded in saved_pairs:
+        while saved_pairs:
+            cls, cpu_mod, loaded = saved_pairs.pop()
             warm_emb = _embedding_tensor(cpu_mod, 16)
             assert _embedding_tensor(loaded, 16) is warm_emb
 
@@ -782,12 +767,14 @@ def test_rotary_cache_serialization_and_subclass_contracts():
             assert _embedding_tensor(copied, 16) is warm_emb
             assert len(get_capture_constant_cache().entries_for(cls)) == 1
 
-            if cls is YarnRotaryEmbedding:
-                copied.inv_freq_extra.mul_(2.0)
-            else:
-                copied.inv_freq.mul_(2.0)
-            mutated_clone = copy.deepcopy(copied)
-            assert not torch.equal(_embedding_tensor(mutated_clone, 16), warm_emb)
+            warm_ref = weakref.ref(warm_emb)
+            del warm_emb, cpu_mod, loaded
+            gc.collect()
+            assert warm_ref() is not None
+
+            del copied
+            gc.collect()
+            assert warm_ref() is None
 
         # 2. Subclass inheriting forward() clears its own cache via forward.cache_clear().
         class _InheritedForwardRoPE(RotaryEmbedding):
