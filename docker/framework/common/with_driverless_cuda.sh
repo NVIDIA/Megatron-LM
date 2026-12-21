@@ -35,6 +35,11 @@ stub=$(readlink -f "$stub")
 driver_dir=$(mktemp -d "${TMPDIR:-/tmp}/framework-cuda.XXXXXX")
 trap 'rm -rf "$driver_dir"' EXIT
 ln -s "$stub" "$driver_dir/libcuda.so.1"
+# Multinode HybridEP also links NVML, which is mounted with the real driver at runtime.
+nvml_stub="$(dirname "$stub")/libnvidia-ml.so"
+if [[ -f "$nvml_stub" ]]; then
+    ln -s "$nvml_stub" "$driver_dir/libnvidia-ml.so.1"
+fi
 
 status=0
 LD_LIBRARY_PATH="$driver_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$@" || status=$?
