@@ -59,3 +59,33 @@ class TestCountZerosFp32GtpPadding:
         )
 
         assert num_zeros == grad.numel() - 1
+
+    def test_handles_negative_zero_nan_and_non_contiguous_grads(self):
+        base = torch.tensor(
+            [[0.0, -0.0, float("nan"), float("inf")], [1.0, 0.0, -1.0, float("-inf")]],
+            device="cuda",
+            dtype=torch.float32,
+        )
+        # Non-contiguous transposed view + contiguous bf16 slice.
+        p_nc = torch.nn.Parameter(torch.zeros_like(base.t()))
+        p_nc.grad = base.t()
+        bf16_grad = torch.tensor([0.0, -0.0, 2.0, 0.0], device="cuda", dtype=torch.bfloat16)
+        p_bf16 = torch.nn.Parameter(torch.zeros_like(bf16_grad))
+        p_bf16.grad = bf16_grad
+
+        num_zeros = count_zeros_fp32(
+            [p_nc, p_bf16], grad_stats_parallel_group=parallel_state.get_model_parallel_group()
+        )
+        # base has 3 zeros (0.0, -0.0, 0.0); bf16_grad has 3 zeros (0.0, -0.0, 0.0).
+        assert num_zeros == 6
+
+    def test_coalesced_contiguous_storage_views(self):
+        backing = torch.zeros(128, device="cuda", dtype=torch.float32)
+        backing[[0, 17, 64, 99, 127]] = 1.0
+        views = (backing[:40], backing[40:100], backing[100:128])
+        params = [self._make_param(v) for v in views]
+
+        num_zeros = count_zeros_fp32(
+            params, grad_stats_parallel_group=parallel_state.get_model_parallel_group()
+        )
+        assert num_zeros == 128 - 5
