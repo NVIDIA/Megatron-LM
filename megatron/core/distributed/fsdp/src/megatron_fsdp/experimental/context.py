@@ -363,6 +363,9 @@ def _collect_backward_order(
     for child in reversed(list(module.children())):
         _collect_backward_order(child, registered_modules, order)
 
+    if module in registered_modules:
+        order.append(ExecutionEvent(module, ExecutionEvent.Kind.POST_ACCUMULATE_GRAD))
+
 
 def _collect_fsdp_children(
     module: nn.Module, registered_modules: set[nn.Module], children: set[nn.Module]
