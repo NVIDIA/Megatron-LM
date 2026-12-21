@@ -556,7 +556,7 @@ class DeferredUnscaledTensor(torch.Tensor):
     ) -> "DeferredUnscaledTensor":
         if not scaled_tensor.is_contiguous():
             scaled_tensor = scaled_tensor.contiguous()
-        return torch.Tensor._make_wrapper_subclass(
+        wrapper = torch.Tensor._make_wrapper_subclass(
             cls,
             scaled_tensor.size(),
             strides=scaled_tensor.stride(),
@@ -565,22 +565,14 @@ class DeferredUnscaledTensor(torch.Tensor):
             layout=scaled_tensor.layout,
             requires_grad=False,
         )
-
-    def __init__(
-        self,
-        scaled_tensor: torch.Tensor,
-        scale: Optional[torch.Tensor] = None,
-        unscaled_dtype: torch.dtype = torch.float32,
-    ) -> None:
-        if not scaled_tensor.is_contiguous():
-            scaled_tensor = scaled_tensor.contiguous()
-        self._scaled_tensor = scaled_tensor.detach()
-        self._scale = scale.detach() if scale is not None else None
-        self._unscaled_dtype = unscaled_dtype
+        wrapper._scaled_tensor = scaled_tensor.detach()
+        wrapper._scale = scale.detach() if scale is not None else None
+        wrapper._unscaled_dtype = unscaled_dtype
+        return wrapper
 
     def materialize(self) -> torch.Tensor:
         """Materialize the unscaled full-precision tensor."""
-        unscaled = self._scaled_tensor.to(dtype=self._unscaled_dtype)
+        unscaled = self._scaled_tensor.to(dtype=self._unscaled_dtype, copy=True)
         if self._scale is not None:
             unscaled.mul_(self._scale)
         return unscaled
@@ -599,11 +591,13 @@ class DeferredUnscaledTensor(torch.Tensor):
             torch.ops.aten.reshape.default,
         ):
             src, shape = args[0], args[1]
-            return cls(src._scaled_tensor.view(shape), src._scale, src._unscaled_dtype)
+            return cls(src._scaled_tensor.reshape(shape), src._scale, src._unscaled_dtype)
         if func == torch.ops.aten.is_pinned.default:
             return args[0]._scaled_tensor.is_pinned()
         if func == torch.ops.aten.clone.default:
             return args[0].materialize()
+        if func == torch.ops.aten._to_copy.default:
+            return torch.ops.aten._to_copy.default(args[0].materialize(), **(kwargs or {}))
         raise NotImplementedError(
             f"{cls.__name__} does not support {func}; call materialize() first."
         )

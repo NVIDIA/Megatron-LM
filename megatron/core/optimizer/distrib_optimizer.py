@@ -1530,11 +1530,12 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 and target_dtype in (torch.float16, torch.bfloat16)
                 and state_tensor.dtype == target_dtype
             ):
-                scale = (
-                    self.optimizer._scales[opt_param][state_name]
-                    if target_dtype == torch.float16
-                    else None
-                )
+                if target_dtype == torch.float16:
+                    scale = self.optimizer._scales.get(opt_param, {}).get(state_name)
+                    if scale is None:
+                        return self.optimizer.get_unscaled_state(opt_param, state_name)
+                else:
+                    scale = None
                 return DeferredUnscaledTensor(
                     state_tensor, scale=scale, unscaled_dtype=torch.float32
                 )
