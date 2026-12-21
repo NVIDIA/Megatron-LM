@@ -1547,8 +1547,8 @@ def pretrain(
     train_state = get_train_state()
     timers = get_timers()
 
-    # initialize_megatron built the global parallel grid; from here on the model and its
-    # optimizer take their process groups from this one collection. The collection
+    # initialize_megatron built the global parallel grid; from here on the model, its optimizer
+    # and the data pipeline take their process groups from this one collection. The collection
     # carries the Gloo groups the distributed optimizer uses for checkpoint I/O
     # (``intra_dp_cp_gloo`` and ``intra_expt_dp_gloo``), or None for those the job did not create.
     # The training and evaluation schedules keep the caller's pg_collection/p2p_communicator pair,
@@ -1865,6 +1865,11 @@ def pretrain(
     # tracing systems are independent.
     app_metrics['app_build_dataiters_start_time'] = one_logger_utils.get_timestamp_in_ms()
     timers('train/valid/test-data-iterators-setup', log_level=0).start(barrier=True)
+    # A MIMO collection holds one collection per module, and MIMO data providers build their
+    # own loaders, so the data pipeline keeps its global defaults there.
+    data_pg_collection = (
+        pg_collection if isinstance(pg_collection, ProcessGroupCollection) else None
+    )
     if next_train_iterator is None or train_valid_test_dataset_provider is not None:
         with _otel_managed_span(
             'data_loading', 'megatron.startup.dataloader', is_goodput_span=True
@@ -1886,6 +1891,7 @@ def pretrain(
                         vp_stage_train_valid_test_dataset_provider.is_distributed = True
                     iterators = build_train_valid_test_data_iterators(
                         vp_stage_train_valid_test_dataset_provider,
+                        pg_collection=data_pg_collection,
                         build_train_dataloader=build_train,
                         **dataloader_state_groups,
                     )
@@ -1896,6 +1902,7 @@ def pretrain(
                 train_data_iterator, valid_data_iterator, test_data_iterator = (
                     build_train_valid_test_data_iterators(
                         train_valid_test_dataset_provider,
+                        pg_collection=data_pg_collection,
                         build_train_dataloader=build_train,
                         **dataloader_state_groups,
                     )
