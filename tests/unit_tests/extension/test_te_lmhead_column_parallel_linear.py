@@ -670,6 +670,23 @@ class TestMtpOutputLayerFp4Config:
         assert config.mtp_output_layer_fp4
 
 
+def _mtp_call(head, x):
+    """An MTP head's call of the LM head, as process_mtp_loss makes it."""
+    return head(x, runtime_gather_output=False, is_mtp=True)
+
+
+def _mtp_linear(head):
+    """The TE linear layer that runs the MTP heads' projection."""
+    return head.mtp_projection._view[0]
+
+
+def _new_step(head):
+    """Mark a new step on every module, as MegatronModule.set_is_first_microbatch does."""
+    for module in head.modules():
+        if hasattr(module, "is_first_microbatch"):
+            module.is_first_microbatch = True
+
+
 def _bf16_linear_grads(weight, inputs_and_grads):
     """Output of each call and the summed weight gradient of BF16 linear layers."""
     w = weight.detach().float().requires_grad_(True)
@@ -716,10 +733,14 @@ class TestMtpOutputLayerFp4Head:
             init_method=torch.nn.init.normal_,
             bias=False,
         )
-        assert head._mtp_fp4_head is not None
-        assert head._mtp_fp4_head.weight is head.weight
+        assert isinstance(head.mtp_projection, torch.nn.Module)
+        # The TE linear layer binds the LM head's weight Parameter on use.
+        with torch.no_grad():
+            _mtp_call(head, torch.randn(128, 2, 128, dtype=torch.bfloat16, device="cuda"))
+        assert _mtp_linear(head).weight is head.weight
         assert [name for name, _ in head.named_parameters()] == ["weight"]
-        assert len(list(head.modules())) == len(list(plain.modules()))
+        # Only the parameterless step marker is registered; the TE linear layer is not.
+        assert len(list(head.modules())) == len(list(plain.modules())) + 1
         assert head.state_dict().keys() == plain.state_dict().keys()
 
     def test_recipes_and_gradients(self):
@@ -731,15 +752,14 @@ class TestMtpOutputLayerFp4Head:
         dy_mtp = torch.randn(128, 2, 256, dtype=torch.bfloat16, device="cuda")
 
         # The MTP heads run first, as in GPTModel.
-        with head.mtp_head_scope():
-            y_mtp, _ = head(x_mtp)
+        y_mtp, _ = _mtp_call(head, x_mtp)
         y_main, _ = head(x_main)
         (y_main.float() * dy_main.float()).sum().add(
             (y_mtp.float() * dy_mtp.float()).sum()
         ).backward()
 
         assert head.fp8_meta["recipe"].mxfp8()
-        assert head._mtp_fp4_head.fp8_meta["recipe"].nvfp4()
+        assert _mtp_linear(head).fp8_meta["recipe"].nvfp4()
         (ref_main, ref_mtp), ref_dw = _bf16_linear_grads(
             head.weight, [(x_main, dy_main), (x_mtp, dy_mtp)]
         )
@@ -770,8 +790,7 @@ class TestMtpOutputLayerFp4Head:
         with torch.no_grad():
             ref.weight.copy_(head.weight)
         x = torch.randn(128, 2, 128, dtype=torch.bfloat16, device="cuda")
-        with head.mtp_head_scope():
-            y, _ = head(x)
+        y, _ = _mtp_call(head, x)
         with get_fp4_context(config):
             y_ref, _ = ref(x)
         assert torch.equal(y, y_ref)
@@ -781,8 +800,8 @@ class TestMtpOutputLayerFp4Head:
         x = torch.randn(128, 2, 128, dtype=torch.bfloat16, device="cuda")
 
         def mtp_forward():
-            with torch.no_grad(), head.mtp_head_scope():
-                return head(x)[0]
+            with torch.no_grad():
+                return _mtp_call(head, x)[0]
 
         def main_forward():
             with torch.no_grad():
@@ -796,7 +815,7 @@ class TestMtpOutputLayerFp4Head:
         assert torch.equal(mtp_forward(), first)
         main_forward()
         # The first microbatch of the next step quantizes the new weight.
-        head.is_first_microbatch = True
+        _new_step(head)
         refreshed = mtp_forward()
         assert torch.equal(refreshed, -first)
         main_forward()
@@ -808,8 +827,8 @@ class TestMtpOutputLayerFp4Head:
         x = torch.randn(128, 2, 128, dtype=torch.bfloat16, device="cuda")
 
         def mtp_forward():
-            with torch.no_grad(), head.mtp_head_scope():
-                return head(x)[0]
+            with torch.no_grad():
+                return _mtp_call(head, x)[0]
 
         def main_forward():
             with torch.no_grad():
@@ -820,7 +839,7 @@ class TestMtpOutputLayerFp4Head:
         with torch.no_grad():
             head.weight.mul_(-1.0)
         for _ in range(2):
-            head.is_first_microbatch = True
+            _new_step(head)
             main_forward()
             assert not head.is_first_microbatch
             assert torch.equal(mtp_forward(), -first)
@@ -833,12 +852,12 @@ class TestMtpOutputLayerFp4Head:
         materialized), the MTP-head calls use the new Parameter."""
         head = self._head()
         x = torch.randn(128, 2, 128, dtype=torch.bfloat16, device="cuda")
-        with torch.no_grad(), head.mtp_head_scope():
-            first = head(x)[0]
+        with torch.no_grad():
+            first = _mtp_call(head, x)[0]
         head.weight = torch.nn.Parameter(-head.weight.detach().clone())
-        with torch.no_grad(), head.mtp_head_scope():
-            replaced = head(x)[0]
-        assert head._mtp_fp4_head.weight is head.weight
+        with torch.no_grad():
+            replaced = _mtp_call(head, x)[0]
+        assert _mtp_linear(head).weight is head.weight
         assert torch.equal(replaced, -first)
 
     def test_main_grad_accumulation(self):
@@ -853,9 +872,8 @@ class TestMtpOutputLayerFp4Head:
         x_mtp = torch.randn(128, 2, 128, dtype=torch.bfloat16, device="cuda")
         dy_main = torch.randn(128, 2, 256, dtype=torch.bfloat16, device="cuda")
         dy_mtp = torch.randn(128, 2, 256, dtype=torch.bfloat16, device="cuda")
-        head.is_first_microbatch = True
-        with head.mtp_head_scope():
-            y_mtp, _ = head(x_mtp)
+        _new_step(head)
+        y_mtp, _ = _mtp_call(head, x_mtp)
         y_main, _ = head(x_main)
         # The main head's backward runs first, as in GPTModel, where the MTP loss is attached
         # to the main head's input.
@@ -936,7 +954,7 @@ class TestMtpOutputLayerFp4GPTModel:
         ref = TestCrossEntropyMxfp8Grad._run(ref_model, input_ids, labels)
         out = TestCrossEntropyMxfp8Grad._run(model, input_ids, labels)
 
-        assert model.output_layer._mtp_fp4_head.fp8_meta["recipe"].nvfp4()
+        assert _mtp_linear(model.output_layer).fp8_meta["recipe"].nvfp4()
         assert model.output_layer.fp8_meta["recipe"].mxfp8()
         # The main head's backward runs first. The MTP head gets a BF16 gradient.
         main_type, mtp_type = out[3]

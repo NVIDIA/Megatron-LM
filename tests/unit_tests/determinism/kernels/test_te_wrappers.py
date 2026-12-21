@@ -596,6 +596,7 @@ class TestTEWrappers:
         ).cuda()
         # As in test_te_lm_head_two_uses_replays: no is_first_microbatch, so every replay adds.
         head.is_repeated_layer = True
+        head.mtp_projection.is_repeated_layer = True
         head.weight.main_grad = torch.zeros_like(head.weight, dtype=torch.float32)
         head.weight.grad_added_to_main_grad = False
 
@@ -605,8 +606,7 @@ class TestTEWrappers:
                 self.head = head
 
             def forward(self, x, y):
-                with self.head.mtp_head_scope():
-                    mtp_logits = self.head(x)[0]
+                mtp_logits = self.head(x, runtime_gather_output=False, is_mtp=True)[0]
                 return self.head(y)[0] + mtp_logits
 
         x, y = (
@@ -618,7 +618,7 @@ class TestTEWrappers:
         )
         assert torch.count_nonzero(grads["chunk0.head.weight"]) > 0
         assert head.fp8_meta["recipe"].mxfp8()
-        assert head._mtp_fp4_head.fp8_meta["recipe"].nvfp4()
+        assert head.mtp_projection._view[0].fp8_meta["recipe"].nvfp4()
 
     @pytest.mark.parametrize(
         "backend", ["te", "torch"], ids=["te-general-gemm", "torch-mm-fallback"]
