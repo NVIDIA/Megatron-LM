@@ -45,7 +45,7 @@ from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 
 from ._local_pg_sync import can_use_local_sync
 from .tensor_parallel.gtp_parallel_layout import GTPParallelLayout, _RankView
-from .utils import GlobalMemoryBuffer, is_torch_min_version
+from .utils import destroy_global_memory_buffer, get_global_memory_buffer, is_torch_min_version
 
 if TYPE_CHECKING:
     from .process_groups_config import ProcessGroupCollection
@@ -197,9 +197,6 @@ _TENSOR_AND_DATA_PARALLEL_GROUP_WITH_CP = None
 
 # Paralel group of all GPUs in a distributed optimizer instance
 _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP = None
-
-# Memory buffers to avoid dynamic memory allocation
-_GLOBAL_MEMORY_BUFFER = None
 
 
 # Member groups recorded by create_group, in creation order, for timeout updates
@@ -834,6 +831,61 @@ def _inject_gtp_remat_axis(order_str: str, after: str = "cp") -> str:
     return "-".join(toks)
 
 
+def _load_nccl_comm_cfgs(
+    nccl_communicator_config_path: Optional[str], high_priority_stream_groups: Optional[List[str]]
+) -> dict:
+    """Load the NCCL communicator configurations and mark the high priority stream groups."""
+    nccl_comm_cfgs = {}
+    if nccl_communicator_config_path is not None:
+        try:
+            import yaml
+        except ImportError:
+            raise RuntimeError(
+                "Cannot import `yaml`. Setting custom nccl communicator configs "
+                "requires the yaml package."
+            )
+
+        with open(nccl_communicator_config_path, "r") as stream:
+            nccl_comm_cfgs = yaml.safe_load(stream)
+
+    # Set is_high_priority_stream flag to the nccl_comm_cfgs if it is in high_priority_stream_groups
+    high_priority_stream_groups = high_priority_stream_groups or []
+    for pg_name in high_priority_stream_groups:
+        overwrite_nccl_comm_cfgs(nccl_comm_cfgs, pg_name, ("is_high_priority_stream", True))
+    return nccl_comm_cfgs
+
+
+def _assert_process_groups_not_initialized() -> None:
+    """Fail if process groups are registered that destroy_model_parallel() has not cleared."""
+    for group, description in (
+        (_DATA_PARALLEL_GROUP, "data parallel group"),
+        (_GTP_WEIGHT_REMAT_GROUP, "generalized tensor parallel group"),
+        (_CONTEXT_PARALLEL_GROUP, "context parallel group"),
+        (_MODEL_PARALLEL_GROUP, "model parallel group"),
+        (_TENSOR_MODEL_PARALLEL_GROUP, "tensor model parallel group"),
+        (_PIPELINE_MODEL_PARALLEL_GROUP, "pipeline model parallel group"),
+        (_EMBEDDING_GROUP, "embedding group"),
+        (_POSITION_EMBEDDING_GROUP, "position embedding group"),
+        (_TENSOR_AND_DATA_PARALLEL_GROUP, "Tensor + data parallel group"),
+        (_TENSOR_AND_CONTEXT_PARALLEL_GROUP, "Tensor + context parallel group"),
+        (_EXPERT_GTP_WEIGHT_REMAT_GROUP, "Expert generalized tensor parallel group"),
+        (_EXPERT_MODEL_PARALLEL_GROUP, "Expert parallel group"),
+        (_EXPERT_TENSOR_PARALLEL_GROUP, "Expert tensor model parallel group"),
+        (_EXPERT_TENSOR_AND_MODEL_PARALLEL_GROUP, "Expert tensor + model parallel group"),
+        (
+            _EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP,
+            "The expert_tensor_model_pipeline parallel group",
+        ),
+        (_EXPERT_DATA_PARALLEL_GROUP, "Expert data group"),
+        (_EXPERT_DATA_PARALLEL_GROUP_GLOO, "Expert data group-gloo"),
+        (_INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP, "Intra partial expert data group"),
+        (_INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO, "Intra partial expert data group-gloo"),
+        (_INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP, "Inter partial expert data group"),
+        (_INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP, "Intra distributed optimizer instance group"),
+    ):
+        assert group is None, f"{description} is already initialized"
+
+
 # pylint: disable=C0301
 def initialize_model_parallel(
     tensor_model_parallel_size: int = 1,
@@ -1147,23 +1199,12 @@ def initialize_model_parallel(
 
     rank = torch.distributed.get_rank()
 
-    nccl_comm_cfgs = {}
-    if nccl_communicator_config_path is not None:
-        try:
-            import yaml
-        except ImportError:
-            raise RuntimeError(
-                "Cannot import `yaml`. Setting custom nccl communicator configs "
-                "requires the yaml package."
-            )
+    # Fail before creating any group.
+    _assert_process_groups_not_initialized()
 
-        with open(nccl_communicator_config_path, "r") as stream:
-            nccl_comm_cfgs = yaml.safe_load(stream)
-
-    # Set is_high_priority_stream flag to the nccl_comm_cfgs if it is in high_priority_stream_groups
-    high_priority_stream_groups = high_priority_stream_groups or []
-    for pg_name in high_priority_stream_groups:
-        overwrite_nccl_comm_cfgs(nccl_comm_cfgs, pg_name, ("is_high_priority_stream", True))
+    nccl_comm_cfgs = _load_nccl_comm_cfgs(
+        nccl_communicator_config_path, high_priority_stream_groups
+    )
 
     if rank_offset < 0 or rank_offset + world_size > torch.distributed.get_world_size():
         raise ValueError("Model parallel rank range exceeds the distributed world")
@@ -1255,7 +1296,6 @@ def initialize_model_parallel(
     global _DATA_PARALLEL_GLOBAL_RANKS_WITH_CP
     global _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP
     global _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO
-    assert _DATA_PARALLEL_GROUP is None, "data parallel group is already initialized"
 
     num_weight_replicas = (
         layout.num_weight_replicas
@@ -1270,9 +1310,6 @@ def initialize_model_parallel(
     # Build the actual weight-shard group, independently of the token layout.
     global _GTP_WEIGHT_REMAT_GROUP
     global _GTP_WEIGHT_REMAT_GLOBAL_RANKS
-    assert (
-        _GTP_WEIGHT_REMAT_GROUP is None
-    ), "generalized tensor parallel group is already initialized"
     for gtp_ranks in weight_rank_generator._iter_ranks("gtp_remat", local_rank=local_rank):
         group = create_group(
             gtp_ranks,
@@ -1559,7 +1596,6 @@ def initialize_model_parallel(
     # Build the context-parallel groups.
     global _CONTEXT_PARALLEL_GROUP
     global _CONTEXT_PARALLEL_GLOBAL_RANKS
-    assert _CONTEXT_PARALLEL_GROUP is None, 'context parallel group is already initialized'
     for ranks in token_rank_generator._iter_ranks("cp", local_rank=local_rank):
         group = create_group(
             ranks,
@@ -1591,7 +1627,6 @@ def initialize_model_parallel(
     # 'tp-gtp_remat-pp' token spans it directly; with gtp_remat=1 it reduces to plain tp-pp groups.
     global _MODEL_PARALLEL_GROUP
     global _MODEL_PARALLEL_GLOBAL_RANKS
-    assert _MODEL_PARALLEL_GROUP is None, 'model parallel group is already initialized'
     for ranks in weight_rank_generator._iter_ranks("tp-gtp_remat-pp", local_rank=local_rank):
         group = create_group(
             ranks,
@@ -1607,9 +1642,6 @@ def initialize_model_parallel(
     # Build the tensor model-parallel groups.
     global _TENSOR_MODEL_PARALLEL_GROUP
     global _TENSOR_MODEL_PARALLEL_GLOBAL_RANKS
-    assert (
-        _TENSOR_MODEL_PARALLEL_GROUP is None
-    ), 'tensor model parallel group is already initialized'
     for ranks in token_rank_generator._iter_ranks("tp", local_rank=local_rank):
         group = create_group(
             ranks,
@@ -1626,15 +1658,10 @@ def initialize_model_parallel(
     # (first and last rank in each pipeline model-parallel group).
     global _PIPELINE_MODEL_PARALLEL_GROUP
     global _PIPELINE_GLOBAL_RANKS
-    assert (
-        _PIPELINE_MODEL_PARALLEL_GROUP is None
-    ), "pipeline model parallel group is already initialized"
     global _EMBEDDING_GROUP
     global _EMBEDDING_GLOBAL_RANKS
-    assert _EMBEDDING_GROUP is None, "embedding group is already initialized"
     global _POSITION_EMBEDDING_GROUP
     global _POSITION_EMBEDDING_GLOBAL_RANKS
-    assert _POSITION_EMBEDDING_GROUP is None, "position embedding group is already initialized"
     if pipeline_model_parallel_comm_backend == "ucc":
         # The UCC backend provides two key benefits:
         # 1) Achieves better bandwidth utilization than NCCL when using InfiniBand links.
@@ -1755,9 +1782,6 @@ def initialize_model_parallel(
     # Build the tensor + data parallel groups.
     global _TENSOR_AND_DATA_PARALLEL_GROUP
     global _TENSOR_AND_DATA_PARALLEL_GROUP_WITH_CP
-    assert (
-        _TENSOR_AND_DATA_PARALLEL_GROUP is None
-    ), 'Tensor + data parallel group is already initialized'
     # Spans gtp_remat (like dp): gtp_remat peers are distinct-data ranks, so this group serves both
     # FP8 amax reduction and the MoE router's expert-bias / load-balancing token reduction. The
     # gtp_remat axis is a no-op when its size is 1.
@@ -1783,9 +1807,6 @@ def initialize_model_parallel(
             _TENSOR_AND_DATA_PARALLEL_GROUP = group
 
     global _TENSOR_AND_CONTEXT_PARALLEL_GROUP
-    assert (
-        _TENSOR_AND_CONTEXT_PARALLEL_GROUP is None
-    ), 'Tensor + context parallel group is already initialized'
     for ranks in token_rank_generator._iter_ranks("tp-cp", local_rank=local_rank):
         group = create_group(
             ranks,
@@ -1802,9 +1823,6 @@ def initialize_model_parallel(
     # Expert GTP_remat overlaps with the expert DP domain (experts don't use CP).
     global _EXPERT_GTP_WEIGHT_REMAT_GROUP
     global _EXPERT_GTP_WEIGHT_REMAT_GLOBAL_RANKS
-    assert (
-        _EXPERT_GTP_WEIGHT_REMAT_GROUP is None
-    ), 'Expert generalized tensor parallel group is already initialized'
     # EGTP shard groups are get_ranks('gtp_remat') on the expert generator (singletons when
     # expert_gtp_remat_size == 1). See RankGenerator.get_gtp_ranks.
     for egtp_ranks in expert_decoder_rank_generator.get_gtp_ranks(
@@ -1823,7 +1841,6 @@ def initialize_model_parallel(
 
     # Build the expert model parallel group
     global _EXPERT_MODEL_PARALLEL_GROUP, _EXPERT_MODEL_PARALLEL_RANKS
-    assert _EXPERT_MODEL_PARALLEL_GROUP is None, 'Expert parallel group is already initialized'
     for ranks in expert_decoder_rank_generator._iter_ranks("ep", local_rank=local_rank):
         group = create_group(
             ranks,
@@ -1838,9 +1855,6 @@ def initialize_model_parallel(
 
     # Build the expert tensor parallel group
     global _EXPERT_TENSOR_PARALLEL_GROUP
-    assert (
-        _EXPERT_TENSOR_PARALLEL_GROUP is None
-    ), 'Expert tensor model parallel group is already initialized'
     for ranks in expert_decoder_rank_generator._iter_ranks("tp", local_rank=local_rank):
         group = create_group(
             ranks,
@@ -1854,9 +1868,6 @@ def initialize_model_parallel(
 
     # Build the tensor + expert parallel groups
     global _EXPERT_TENSOR_AND_MODEL_PARALLEL_GROUP
-    assert (
-        _EXPERT_TENSOR_AND_MODEL_PARALLEL_GROUP is None
-    ), 'Expert tensor + model parallel group is already initialized'
     for ranks in expert_decoder_rank_generator._iter_ranks("tp-ep", local_rank=local_rank):
         group = create_group(
             ranks,
@@ -1870,9 +1881,6 @@ def initialize_model_parallel(
 
     # Build the expert+tensor+pipeline parallel groups
     global _EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP
-    assert (
-        _EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP is None
-    ), 'The expert_tensor_model_pipeline parallel group is already initialized'
     for ranks in expert_decoder_rank_generator._iter_ranks("tp-ep-pp", local_rank=local_rank):
         group = create_group(
             ranks,
@@ -1905,21 +1913,10 @@ def initialize_model_parallel(
 
     # Build the expert data parallel group
     global _EXPERT_DATA_PARALLEL_GROUP
-    assert _EXPERT_DATA_PARALLEL_GROUP is None, "Expert data group is already initialized"
     global _EXPERT_DATA_PARALLEL_GROUP_GLOO
-    assert _EXPERT_DATA_PARALLEL_GROUP_GLOO is None, "Expert data group-gloo is already initialized"
     global _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP
-    assert (
-        _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP is None
-    ), "Intra partial expert data group is already initialized"
     global _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO
-    assert (
-        _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO is None
-    ), "Intra partial expert data group-gloo is already initialized"
     global _INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP
-    assert (
-        _INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP is None
-    ), "Inter partial expert data group is already initialized"
 
     assert (
         expert_data_parallel_size % expert_num_distributed_optimizer_instances == 0
@@ -2049,9 +2046,6 @@ def initialize_model_parallel(
 
     # build the intra distributed optimizer instance group
     global _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP
-    assert (
-        _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP is None
-    ), "Intra distributed optimizer instance group is already initialized"
 
     if gtp_remat_size > 1 or expert_gtp_remat_size > 1:
         # GTP_remat requires num_distributed_optimizer_instances == 1 (asserted above); dist-opt
@@ -2106,12 +2100,6 @@ def initialize_model_parallel(
                 if rank in intra_dist_opt_ranks:
                     _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP = intra_dist_opt_instance_group
                 intra_dist_opt_ranks = []
-
-    # Initialize global memory buffer
-    # This isn't really "parallel state" but there isn't another good place to
-    # put this. If we end up with a more generic initialization of megatron-core
-    # we could stick it there
-    _set_global_memory_buffer()
 
     # Bootstrap compatibility: ordinary groups still come from the existing MPU grid.
     # Import here because process_groups_config itself imports parallel_state.
@@ -3390,22 +3378,12 @@ def get_inter_distributed_optimizer_instance_group(check_initialized=True, exper
 
 
 def _set_global_memory_buffer():
-    """Initialize global buffer."""
-    global _GLOBAL_MEMORY_BUFFER
-    assert _GLOBAL_MEMORY_BUFFER is None, "global memory buffer is already initialized"
-    _GLOBAL_MEMORY_BUFFER = GlobalMemoryBuffer()
+    """Create the process-wide GlobalMemoryBuffer if it does not exist yet.
 
-
-def get_global_memory_buffer():
-    """Return the global GlobalMemoryBuffer object"""
-    assert _GLOBAL_MEMORY_BUFFER is not None, "global memory buffer is not initialized"
-    return _GLOBAL_MEMORY_BUFFER
-
-
-def destroy_global_memory_buffer():
-    """Sets the global memory buffer to None"""
-    global _GLOBAL_MEMORY_BUFFER
-    _GLOBAL_MEMORY_BUFFER = None
+    Calling this is optional: get_global_memory_buffer (from megatron.core.utils) creates the
+    buffer on first use.
+    """
+    get_global_memory_buffer()
 
 
 def get_all_ranks():
@@ -3621,8 +3599,7 @@ def destroy_model_parallel() -> None:
     global _MPU_PIPELINE_MODEL_PARALLEL_RANK
     _MPU_PIPELINE_MODEL_PARALLEL_RANK = None
 
-    global _GLOBAL_MEMORY_BUFFER
-    _GLOBAL_MEMORY_BUFFER = None
+    destroy_global_memory_buffer()
 
     global _DATA_PARALLEL_GROUP_GLOO
     _DATA_PARALLEL_GROUP_GLOO = None
