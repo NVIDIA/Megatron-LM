@@ -1022,7 +1022,7 @@ class ConstantCacheKey:
 class ConstantCacheOwner:
     """Tracks a shared ``ConstantCacheSpec`` and spec-backing tensor/scalar attributes.
 
-    Held inside ``CaptureConstantCache._owners`` (a ``WeakKeyDictionary``) rather than on
+    Held inside ``CaptureConstantCache._instance_to_owner`` (a ``WeakKeyDictionary``) rather than on
     the module instance so ``torch.save`` and ``copy.deepcopy`` never serialize weakrefs
     or copy class-wide cache tensors. If any tracked attribute is replaced or mutated,
     ``resolve()`` falls back to an isolated per-instance weakref key and invalidates stale
@@ -1127,8 +1127,8 @@ class CaptureConstantCache:
     def __init__(self, capacity: int = DEFAULT_CONSTANT_CACHE_CAPACITY) -> None:
         self.capacity = capacity
         self.entries: OrderedDict[Hashable, tuple[int, Any]] = OrderedDict()
-        self._spec_owners: dict[Hashable, set[ReferenceType[object]]] = {}
-        self._owners: WeakKeyDictionary[object, ConstantCacheOwner] = WeakKeyDictionary()
+        self._spec_to_instance_refs: dict[Hashable, set[ReferenceType[object]]] = {}
+        self._instance_to_owner: WeakKeyDictionary[object, ConstantCacheOwner] = WeakKeyDictionary()
         _REGISTERED_CONSTANT_CACHES.add(self)
 
     def register_owner(
@@ -1144,24 +1144,24 @@ class CaptureConstantCache:
             else:
                 tracked_scalars[attr] = value
 
-        def _on_owner_gc(expired_ref: ReferenceType[object]) -> None:
-            owners = self._spec_owners.get(spec)
-            if owners is None:
+        def _on_instance_gc(expired_ref: ReferenceType[object]) -> None:
+            instance_refs = self._spec_to_instance_refs.get(spec)
+            if instance_refs is None:
                 return
-            owners.discard(expired_ref)
-            if not owners:
-                self._spec_owners.pop(spec, None)
+            instance_refs.discard(expired_ref)
+            if not instance_refs:
+                self._spec_to_instance_refs.pop(spec, None)
                 self.evict_owner(spec)
 
-        owner_ref = ref(instance, _on_owner_gc)
-        self._spec_owners.setdefault(spec, set()).add(owner_ref)
-        owner = ConstantCacheOwner(self, spec, owner_ref, tracked_tensors, tracked_scalars)
-        self._owners[instance] = owner
+        instance_ref = ref(instance, _on_instance_gc)
+        self._spec_to_instance_refs.setdefault(spec, set()).add(instance_ref)
+        owner = ConstantCacheOwner(self, spec, instance_ref, tracked_tensors, tracked_scalars)
+        self._instance_to_owner[instance] = owner
         return owner
 
     def get_owner(self, instance: object) -> ConstantCacheOwner | None:
         """Return the registered ``ConstantCacheOwner`` for ``instance``, if any."""
-        return self._owners.get(instance)
+        return self._instance_to_owner.get(instance)
 
     def instance_owner_key(self, instance: object) -> ReferenceType[object]:
         """Return a per-instance weakref key for unshared or mutated modules."""
