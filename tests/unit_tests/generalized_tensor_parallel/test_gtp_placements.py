@@ -34,10 +34,11 @@ def test_row_shard_gather_single_and_batched(monkeypatch):
     monkeypatch.setattr(gtp_placements, "gather_along_first_dim", fake_gather)
     monkeypatch.setattr(gtp_placements, "grouped_gather_along_first_dim", fake_grouped_gather)
 
+    placement = RowShardPlacement()
     t0 = torch.ones(2, 4)
     out0 = torch.zeros(4, 4)
     w0 = SimpleNamespace(group=fake_group, get_padded_shard=lambda: t0)
-    res = RowShardPlacement.all_gather([w0], [out0], fwd=True)
+    res = placement.all_gather([w0], [out0], fwd=True)
     assert isinstance(res, GTPCollectiveResult)
     assert res.outputs == [out0]
     assert res.handle is None
@@ -54,7 +55,7 @@ def test_row_shard_gather_single_and_batched(monkeypatch):
         group=fake_group, _gtp_native_fp8=True, _gtp_gather_quantizer=q1, quantized="qt1"
     )
     outs = [torch.zeros(4, 4), torch.zeros(4, 4)]
-    res_b = RowShardPlacement.all_gather([qw0, qw1], outs, fwd=False)
+    res_b = placement.all_gather([qw0, qw1], outs, fwd=False)
     assert res_b.outputs == outs
     assert res_b.handle is None
     assert res_b.scratch_buffers == []
@@ -77,13 +78,14 @@ def test_row_shard_reduce_scatter_single_and_batched(monkeypatch):
     monkeypatch.setattr(gtp_placements, "reduce_scatter_along_first_dim", fake_rs)
     monkeypatch.setattr(torch.distributed, "_coalescing_manager", lambda **kw: nullcontext())
 
+    placement = RowShardPlacement()
     w0 = SimpleNamespace(group=fake_group)
     g0, o0 = torch.ones(4, 4), torch.zeros(2, 4)
-    res = RowShardPlacement.reduce_scatter([w0], [g0], [o0], fp32_accumulation=False)
+    res = placement.reduce_scatter([w0], [g0], [o0], fp32_accumulation=False)
     assert res == GTPCollectiveResult([o0])
     assert len(calls) == 1
 
     g1, o1 = torch.ones(4, 4), torch.zeros(2, 4)
-    res_b = RowShardPlacement.reduce_scatter([w0, w0], [g0, g1], [o0, o1], fp32_accumulation=False)
+    res_b = placement.reduce_scatter([w0, w0], [g0, g1], [o0, o1], fp32_accumulation=False)
     assert res_b == GTPCollectiveResult([o0, o1])
     assert len(calls) == 3

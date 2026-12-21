@@ -1942,8 +1942,13 @@ class GTPShardedParam(torch.nn.Parameter):
             # on-demand); overlap with compute comes from ag_stream + ag_event, not c10d async_op.
             placement = self.gtp_placement
             nvtx_range_push(f"{nvtx_label}.{placement.name}_ag")
-            results = placement.all_gather(weights, out_buffers, fwd=fwd).outputs
+            collective = placement.all_gather(weights, out_buffers, fwd=fwd)
             nvtx_range_pop(f"{nvtx_label}.{placement.name}_ag")
+            if collective.handle is not None or collective.scratch_buffers:
+                raise RuntimeError(
+                    f"[GTP] {placement.name} all_gather must be stream-ordered without scratch"
+                )
+            results = collective.outputs
 
             # Record each asynchronous gather's completion on ag_stream at issue time, before
             # later prefetches append unrelated work to the AG stream.
@@ -1953,7 +1958,7 @@ class GTPShardedParam(torch.nn.Parameter):
 
         result = results if self.is_routed_expert else results[0]
 
-        # 5. Wrap host-side AG lifecycle handle (no c10d Work; tracks _inflight_comm_params,
+        # 4. Wrap host-side AG lifecycle handle (no c10d Work; tracks _inflight_comm_params,
         #    capture-comm registration, and optional check_param_states transitions).
         if async_op:
             handle = GTPShardHandle(None, weights)

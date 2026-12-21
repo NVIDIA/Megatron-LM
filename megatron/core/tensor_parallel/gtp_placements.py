@@ -50,15 +50,13 @@ class GTPPlacement(ABC):
 
     name: str
 
-    @staticmethod
     @abstractmethod
-    def all_gather(weights, outputs, *, fwd) -> GTPCollectiveResult:
+    def all_gather(self, weights, outputs, *, fwd) -> GTPCollectiveResult:
         """Materialize full weight matrices from their placement-specific shards."""
 
-    @staticmethod
     @abstractmethod
     def reduce_scatter(
-        weights, grads, outputs, *, fp32_accumulation, alloc_scratch=None
+        self, weights, grads, outputs, *, fp32_accumulation, alloc_scratch=None
     ) -> GTPCollectiveResult:
         """Reduce full weight gradients into their placement-specific shards."""
 
@@ -68,8 +66,7 @@ class RowShardPlacement(GTPPlacement):
 
     name = "row_shard"
 
-    @staticmethod
-    def all_gather(weights, outputs, *, fwd) -> GTPCollectiveResult:
+    def all_gather(self, weights, outputs, *, fwd) -> GTPCollectiveResult:
         """Materialize full matrices on the caller stream without a deferred handle."""
         quantizers = [getattr(weight, "_gtp_gather_quantizer", None) for weight in weights]
         if getattr(weights[0], "_gtp_native_fp8", False):
@@ -93,14 +90,13 @@ class RowShardPlacement(GTPPlacement):
             gathered = [gathered]
         return GTPCollectiveResult(gathered)
 
-    @staticmethod
     def reduce_scatter(
-        weights, grads, outputs, *, fp32_accumulation, alloc_scratch=None
+        self, weights, grads, outputs, *, fp32_accumulation, alloc_scratch=None
     ) -> GTPCollectiveResult:
         """Enqueue gradient reductions and return any deferred completion to the scheduler."""
         group = weights[0].group
         if fp32_accumulation:
-            return _reduce_row_shards_fp32(grads, outputs, group, alloc_scratch=alloc_scratch)
+            return self._reduce_scatter_fp32(grads, outputs, group, alloc_scratch=alloc_scratch)
         if len(grads) == 1:
             output, _ = reduce_scatter_along_first_dim(
                 grads[0], group, async_op=False, output=outputs[0]
@@ -113,6 +109,55 @@ class RowShardPlacement(GTPPlacement):
                 value, _ = reduce_scatter_along_first_dim(grad, group, output=output)
                 reduced.append(value)
         return GTPCollectiveResult(reduced)
+
+    @staticmethod
+    def _reduce_scatter_fp32(grads, outputs, group, *, alloc_scratch=None) -> GTPCollectiveResult:
+        """Keep the grouped all-to-all and deferred FP32 sums under one completion handle."""
+        from megatron.core.distributed.reduce_scatter_with_fp32_accumulation import (
+            reduce_scatter_with_fp32_accumulation,
+        )
+
+        reduced, sum_handles, scratch_buffers = [], [], []
+
+        def issue(grad, output):
+            grad = grad.contiguous()
+            if output is None:
+                shape = (grad.shape[0] // group.size(), *grad.shape[1:])
+                output = torch.empty(shape, dtype=torch.float32, device=grad.device)
+            elif output.dtype != torch.float32:
+                raise RuntimeError(
+                    "[GTP] fp32-accumulating reduce-scatter needs an FP32 output buffer"
+                )
+            if alloc_scratch is not None:
+                buffer = alloc_scratch(tuple(grad.shape), grad.dtype, grad.device)
+            else:
+                buffer = torch.empty(tuple(grad.shape), dtype=grad.dtype, device=grad.device)
+            handle = reduce_scatter_with_fp32_accumulation(
+                output,
+                grad,
+                op=torch.distributed.ReduceOp.SUM,
+                group=group,
+                async_op=True,
+                all_to_all_output_tensor=buffer,
+            )
+            reduced.append(output)
+            sum_handles.append(handle)
+            scratch_buffers.append(buffer)
+
+        if len(grads) > 1:
+            with torch.distributed._coalescing_manager(
+                group=group, device=grads[0].device, async_ops=True
+            ) as manager:
+                for grad, output in zip(grads, outputs):
+                    issue(grad, output)
+            # Only the coalescing manager owns real collective completion. Sums run afterward.
+            for handle in sum_handles:
+                handle.all_to_all_handle = None
+            handle = GTPCompositeWorkHandle([manager, *sum_handles])
+        else:
+            issue(grads[0], outputs[0])
+            handle = sum_handles[0]
+        return GTPCollectiveResult(reduced, handle, scratch_buffers)
 
 
 def grouped_gather_along_first_dim(
@@ -161,50 +206,3 @@ class GTPCompositeWorkHandle:
         """Wait on every underlying handle, in issue order."""
         for handle in self.handles:
             handle.wait()
-
-
-def _reduce_row_shards_fp32(grads, outputs, group, *, alloc_scratch=None):
-    """Keep the grouped all-to-all and deferred FP32 sums under one completion handle."""
-    from megatron.core.distributed.reduce_scatter_with_fp32_accumulation import (
-        reduce_scatter_with_fp32_accumulation,
-    )
-
-    reduced, sum_handles, scratch_buffers = [], [], []
-
-    def issue(grad, output):
-        grad = grad.contiguous()
-        if output is None:
-            shape = (grad.shape[0] // group.size(), *grad.shape[1:])
-            output = torch.empty(shape, dtype=torch.float32, device=grad.device)
-        elif output.dtype != torch.float32:
-            raise RuntimeError("[GTP] fp32-accumulating reduce-scatter needs an FP32 output buffer")
-        if alloc_scratch is not None:
-            buffer = alloc_scratch(tuple(grad.shape), grad.dtype, grad.device)
-        else:
-            buffer = torch.empty(tuple(grad.shape), dtype=grad.dtype, device=grad.device)
-        handle = reduce_scatter_with_fp32_accumulation(
-            output,
-            grad,
-            op=torch.distributed.ReduceOp.SUM,
-            group=group,
-            async_op=True,
-            all_to_all_output_tensor=buffer,
-        )
-        reduced.append(output)
-        sum_handles.append(handle)
-        scratch_buffers.append(buffer)
-
-    if len(grads) > 1:
-        with torch.distributed._coalescing_manager(
-            group=group, device=grads[0].device, async_ops=True
-        ) as manager:
-            for grad, output in zip(grads, outputs):
-                issue(grad, output)
-        # Only the coalescing manager owns real collective completion. Sums run afterward.
-        for handle in sum_handles:
-            handle.all_to_all_handle = None
-        handle = GTPCompositeWorkHandle([manager, *sum_handles])
-    else:
-        issue(grads[0], outputs[0])
-        handle = sum_handles[0]
-    return GTPCollectiveResult(reduced, handle, scratch_buffers)
