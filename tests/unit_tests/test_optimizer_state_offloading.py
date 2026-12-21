@@ -1917,3 +1917,73 @@ def test_precision_aware_fp16_moments_chunked_offload_matches_reference_and_chec
         torch.testing.assert_close(p_off, p_ref, atol=1e-4, rtol=1e-3, msg=name)
 
     del model_offload, optimizer_offload, model_reference, optimizer_reference
+
+
+def _read_process_rss_bytes() -> int:
+    with open("/proc/self/status", encoding="utf-8") as status_file:
+        for line in status_file:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) * 1024
+    raise RuntimeError("VmRSS not found in /proc/self/status")
+
+
+def test_exact_pinned_cpu_buffer_avoids_power_of_two_rounding():
+    """Large non-power-of-two CPU offload buffers avoid CachingHostAllocator rounding waste."""
+
+    # Initialize CUDA context so exact cudaHostAlloc path is active.
+    gpu_src = torch.randn((3 * 1024 * 1024,), dtype=torch.float16, device="cuda")  # 6 MiB
+
+    # Small (<1 MiB) and exact power-of-two buffers remain pinned via standard allocator.
+    small = ChunkedOptimizerStateOffloader._new_cpu_buffer(
+        torch.empty((1,), dtype=torch.float32, device="cuda")
+    )
+    pow2 = ChunkedOptimizerStateOffloader._new_cpu_buffer(
+        torch.empty((1024 * 1024,), dtype=torch.float16, device="cuda")  # 2 MiB
+    )
+    assert small.is_pinned() and small.untyped_storage().size() == small.nbytes
+    assert pow2.is_pinned() and pow2.untyped_storage().size() == pow2.nbytes
+
+    # 16 x 6 MiB = 96 MiB logical (power-of-two rounding to 8 MiB would add +32 MiB = +33.3%).
+    # Use 24 MiB x 12 = 288 MiB logical (power-of-two rounding to 32 MiB would add +96 MiB).
+    sample_24m = torch.empty((12 * 1024 * 1024,), dtype=torch.float16, device="cuda")
+    count = 12
+    logical_bytes = count * sample_24m.numel() * sample_24m.element_size()
+
+    rss_before = _read_process_rss_bytes()
+    buffers = [ChunkedOptimizerStateOffloader._new_cpu_buffer(sample_24m) for _ in range(count)]
+    for buf in buffers:
+        buf.zero_()
+    rss_after = _read_process_rss_bytes()
+
+    for buf in buffers:
+        assert buf.device.type == "cpu"
+        assert buf.dtype == torch.float16
+        assert buf.shape == sample_24m.shape
+        assert buf.is_contiguous()
+        assert buf.is_pinned()
+        assert buf.untyped_storage().size() == buf.numel() * buf.element_size()
+
+    rss_delta = rss_after - rss_before
+    # Without exact cudaHostAlloc, 12 x 24 MiB rounds up to 12 x 32 MiB (+33.3% = 384 MiB).
+    assert rss_delta < logical_bytes * 1.15, (
+        f"Expected exact pinned RSS close to {logical_bytes / 1024**2:.1f} MiB, "
+        f"got {rss_delta / 1024**2:.1f} MiB"
+    )
+
+    # Verify async DMA D2H and H2D round-trip on an exact-pinned 6 MiB buffer.
+    exact_6m = ChunkedOptimizerStateOffloader._new_cpu_buffer(gpu_src)
+    gpu_dst = torch.empty_like(gpu_src)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        exact_6m.copy_(gpu_src, non_blocking=True)
+        gpu_dst.copy_(exact_6m, non_blocking=True)
+    stream.synchronize()
+    assert torch.equal(gpu_dst, gpu_src)
+
+    # Verify views keep the backing allocation alive and dropping the last reference frees it.
+    view_6m = exact_6m.view(-1)
+    del exact_6m, buffers
+    assert torch.equal(view_6m, gpu_src.cpu())
+    del view_6m
+    rss_after_free = _read_process_rss_bytes()
+    assert rss_after_free < rss_after - logical_bytes * 0.5
