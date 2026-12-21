@@ -91,9 +91,11 @@ def test_vit_constructor_groups_support_refit_metadata(monkeypatch):
 
     decoder_groups = []
 
-    def decoder(**kwargs):
-        decoder_groups.append(kwargs["pg_collection"])
-        return torch.nn.Module()
+    def decoder(*, pg_collection, **kwargs):
+        decoder_groups.append(pg_collection)
+        block = torch.nn.Module()
+        block.tp_group = pg_collection.tp
+        return block
 
     monkeypatch.setattr(vit_model, "HAVE_TE", True)
     monkeypatch.setattr(vit_model, "TransformerBlock", decoder)
@@ -115,6 +117,7 @@ def test_vit_constructor_groups_support_refit_metadata(monkeypatch):
     assert entries[0].tensor_parallel_group_ranks == [2, 3]
     assert entries[0].data_parallel_group_ranks == [2, 3]
     assert decoder_groups[0] is pg
+    assert model.tp_group is pg.tp
 
 
 @pytest.mark.parametrize("explicit_none", [False, True])
