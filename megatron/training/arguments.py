@@ -1000,6 +1000,39 @@ def validate_args(args, defaults={}):
     if args.moe_megakernel_backend == "mok" and (args.use_megatron_fsdp or args.use_torch_fsdp2):
         raise ValueError("MOK has not been validated with Megatron-FSDP or Torch FSDP2")
 
+    if getattr(args, "moe_expert_fake_quant", None) is not None:
+        if args.moe_expert_fake_quant != "mxfp4":
+            raise ValueError(
+                "--moe-expert-fake-quant must be 'mxfp4', "
+                f"got {args.moe_expert_fake_quant!r}."
+            )
+        if args.use_megatron_fsdp or args.use_torch_fsdp2:
+            raise ValueError(
+                "--moe-expert-fake-quant is not supported with Megatron-FSDP or Torch FSDP2."
+            )
+        if not (args.bf16 or args.fp16):
+            raise ValueError(
+                "--moe-expert-fake-quant requires --bf16 or --fp16 training with fp32 master weights."
+            )
+        if args.use_precision_aware_optimizer and args.main_params_dtype not in (
+            'fp32',
+            torch.float32,
+        ):
+            raise ValueError(
+                "--moe-expert-fake-quant requires fp32 master weights (--main-params-dtype fp32)."
+            )
+        if args.fp4 or args.fp4_param_gather:
+            raise ValueError(
+                "--moe-expert-fake-quant is not supported with --fp4-format / --fp4-param-gather."
+            )
+        if args.fp8 is not None and args.fp8_recipe != "mxfp8":
+            raise ValueError(
+                "--moe-expert-fake-quant with --fp8-format requires --fp8-recipe mxfp8, "
+                f"got --fp8-recipe {args.fp8_recipe!r}."
+            )
+        if not args.num_experts:
+            raise ValueError("--moe-expert-fake-quant requires --num-experts.")
+
     if args.use_megatron_fsdp:
         # NOTE: The flag `use_custom_fsdp` is deprecated and will be removed in future versions.
         #       Please use `use_megatron_fsdp` instead, as all functionality will be migrated there.

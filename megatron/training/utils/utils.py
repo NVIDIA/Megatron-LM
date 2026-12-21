@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import logging
 import os
@@ -38,9 +38,7 @@ def start_memory_history_recording(profiling: ProfilingConfig | None) -> None:
         trace_alloc_record_context=True,
     )
 
-    def _oom_observer(
-        device: int, alloc: int, device_alloc: int, device_free: int
-    ) -> None:
+    def _oom_observer(device: int, alloc: int, device_alloc: int, device_free: int) -> None:
         """Dump a snapshot on OOM so we can inspect what was live at the failure."""
         rank = safe_get_rank()
         base, ext = os.path.splitext(profiling.memory_snapshot_path)
@@ -54,3 +52,40 @@ def start_memory_history_recording(profiling: ProfilingConfig | None) -> None:
         f"Memory history recording enabled (rank {safe_get_rank()}); "
         f"snapshots will be written to '{profiling.memory_snapshot_path}'."
     )
+
+
+def initialize_moe_expert_fake_quant_weights(model, optimizer) -> None:
+    """Publish initial fake-quantized MoE expert weights before step 0 forward.
+
+    Ensures fresh runs, ``--finetune`` / ``--no-load-optim`` runs, and eval-only
+    runs all begin on the target quantization grid while keeping FP32 optimizer
+    master weights unrounded.
+    """
+    if optimizer is not None and not getattr(optimizer, 'is_stub_optimizer', False):
+        optimizer.quantize_and_sync_model_params_from_main_params()
+        return
+
+    from megatron.core.fp8_utils import (
+        copy_tensor_to_quantized_param,
+        is_float8tensor,
+        is_grouped_tensor_with_quantized_storage,
+    )
+    from megatron.core.quantization.fake_quant import (
+        MOE_EXPERT_FAKE_QUANT_ATTR,
+        maybe_fake_quantize_expert_weight,
+    )
+
+    chunks = [model] if isinstance(model, torch.nn.Module) else model
+    with torch.no_grad():
+        for chunk in chunks:
+            for param in chunk.parameters():
+                if getattr(param, MOE_EXPERT_FAKE_QUANT_ATTR, None) is None:
+                    continue
+                if is_float8tensor(param) or is_grouped_tensor_with_quantized_storage(param):
+                    copy_tensor_to_quantized_param(
+                        param,
+                        param.dequantize(dtype=torch.bfloat16),
+                        mutate_src_for_fake_quant=True,
+                    )
+                else:
+                    maybe_fake_quantize_expert_weight(param)

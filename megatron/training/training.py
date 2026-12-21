@@ -3003,6 +3003,14 @@ def setup_model_and_optimizer(
         torch.distributed.barrier()
         exit()
 
+    # Publish initial fake-quantized MoE expert weights before step 0 forward so
+    # fresh runs, --finetune / --no-load-optim, and eval-only runs all begin on the
+    # target quantization grid while keeping FP32 optimizer master weights unrounded.
+    if getattr(args, 'moe_expert_fake_quant', None) is not None:
+        from megatron.training.utils import initialize_moe_expert_fake_quant_weights
+
+        initialize_moe_expert_fake_quant_weights(model, optimizer)
+
     return model, optimizer, opt_param_scheduler
 
 

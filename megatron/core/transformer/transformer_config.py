@@ -1180,6 +1180,17 @@ class TransformerConfig(ModelParallelConfig):
     parameter via Transformer Engine's `GroupedTensor`. Requires ``moe_grouped_gemm=True``,
     ``moe_use_grouped_tensor=True``, and ``add_bias_linear=True``."""
 
+    moe_expert_fake_quant: Optional[Literal['mxfp4']] = None
+    """Fake-quantize routed MoE expert weights for quantization-aware training (QAT).
+    ``"mxfp4"`` rounds routed MoE expert weights onto the OCP MXFP4 grid (E2M1 elements
+    in 1x32 blocks with E8M0 power-of-two scales) at the parameter publication boundary
+    (before forward/backward consumes the weights, and immediately before MXFP8
+    quantization when ``fp8_param=True``) while keeping the optimizer's fp32 master
+    weights unrounded. Works across all MoE expert backends (``mok``/``te``,
+    ``TEGroupedMLP``, ``SequentialMLP``, ``moe_single_grouped_weight``, TE op fuser),
+    ``fp8_param_gather`` with ``reuse_grad_buf_for_mxfp8_param_ag``, pure BF16/FP16
+    training, and CUDA graphs. ``None`` disables fake quantization."""
+
     moe_aux_loss_coeff: Union[float, List[float]] = 0.0
     """Scaling coefficient for the aux loss. A starting value of 1e-2 is recommended.
     If a list of load balancing types is provided for `moe_router_load_balancing_type`,
@@ -3062,6 +3073,27 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError(
                     "moe_ffn_hidden_size is set but num_moe_experts is None. "
                     "Please set num_moe_experts or remove moe_ffn_hidden_size."
+                )
+
+        if self.moe_expert_fake_quant is not None:
+            if self.moe_expert_fake_quant != "mxfp4":
+                raise ValueError(
+                    "moe_expert_fake_quant must be None or 'mxfp4', "
+                    f"got {self.moe_expert_fake_quant!r}."
+                )
+            if not self.num_moe_experts:
+                raise ValueError("moe_expert_fake_quant requires num_moe_experts to be set.")
+            if self.fp4 or self.fp4_param:
+                raise ValueError("moe_expert_fake_quant does not support FP4 training.")
+            if self.fp8 is not None and self.fp8_recipe != Fp8Recipe.mxfp8:
+                raise ValueError(
+                    "moe_expert_fake_quant with FP8 training requires fp8_recipe='mxfp8', "
+                    f"got fp8_recipe={self.fp8_recipe!r}."
+                )
+            if not (self.bf16 or self.fp16):
+                raise ValueError(
+                    "moe_expert_fake_quant requires bf16 or fp16 training with separate "
+                    "fp32 master weights."
                 )
 
         if self.moe_single_grouped_weight or self.moe_single_grouped_bias:

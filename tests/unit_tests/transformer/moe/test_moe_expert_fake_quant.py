@@ -1,0 +1,674 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from megatron.core.distributed.distributed_data_parallel import DistributedDataParallel
+from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
+from megatron.core.distributed.param_and_grad_buffer import (
+    _ParamAndGradBucket,
+    _ParamAndGradBucketGroup,
+)
+from megatron.core.fp8_utils import (
+    copy_tensor_to_quantized_param,
+    copy_tensors_to_quantized_params,
+    requantize_whole_params_from_high_precision,
+)
+from megatron.core.quantization.fake_quant import (
+    MOE_EXPERT_FAKE_QUANT_ATTR,
+    MOE_EXPERT_FAKE_QUANT_MXFP4,
+    MXFP4_AMAX_FLOOR,
+    MXFP4_BLOCK_SIZE,
+    MXFP4_MAX,
+    _fake_quant_mxfp4_torch,
+    fake_quant_mxfp4,
+    maybe_fake_quantize_expert_weight,
+    tag_moe_expert_fake_quant_params,
+)
+from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.training.arguments import parse_args, validate_args
+from megatron.training.utils import initialize_moe_expert_fake_quant_weights
+
+try:
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+
+    HAVE_TE_MXFP8 = True
+except ImportError:
+    HAVE_TE_MXFP8 = False
+
+
+def _mxfp4_reference(x: torch.Tensor) -> torch.Tensor:
+    """Reference OCP MXFP4 (E2M1 + E8M0 block-32, ties-to-even) in pure fp64 PyTorch."""
+    levels = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float64, device=x.device
+    )
+    blocks = x.reshape(-1, MXFP4_BLOCK_SIZE).to(torch.float64)
+    amax = blocks.abs().amax(dim=-1, keepdim=True).clamp_min(MXFP4_AMAX_FLOOR)
+    scale = torch.pow(2.0, torch.ceil(torch.log2(amax / MXFP4_MAX)))
+    scaled = (blocks / scale).clamp(-MXFP4_MAX, MXFP4_MAX)
+    mag = scaled.abs()
+
+    # Exact ties-to-even lookup against the 8 non-negative E2M1 levels.
+    diffs = (mag.unsqueeze(-1) - levels).abs()
+    min_diff = diffs.min(dim=-1, keepdim=True).values
+    is_tie = diffs == min_diff
+    even_indices = torch.tensor([0, 2, 4, 6], device=x.device)
+    even_mask = torch.zeros_like(is_tie)
+    even_mask[..., even_indices] = True
+    chosen = torch.where((is_tie & even_mask).any(dim=-1, keepdim=True), is_tie & even_mask, is_tie)
+    idx = chosen.to(torch.int64).argmax(dim=-1)
+    q = levels[idx] * torch.sign(scaled)
+    return (q * scale).reshape(x.shape).to(x.dtype)
+
+
+def _make_mxfp8_param(shape, *, device="cuda", init_bf16=None):
+    """Build an nn.Parameter backed by a TE MXFP8Tensor (rowwise + columnwise)."""
+    if init_bf16 is None:
+        init_bf16 = torch.randn(shape, dtype=torch.bfloat16, device=device)
+    quantizer = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+    return torch.nn.Parameter(quantizer.quantize(init_bf16))
+
+
+class TestMXFP4FakeQuantKernel:
+    """Tests for OCP MXFP4 fake-quant kernel semantics (CPU fallback & CUDA Triton)."""
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+    def test_matches_reference_cpu(self, dtype):
+        torch.manual_seed(42)
+        x = torch.randn(16, 128, dtype=dtype) * 0.5
+        out = fake_quant_mxfp4(x)
+        ref = _mxfp4_reference(x)
+        assert torch.equal(out, ref)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton kernel")
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+    def test_triton_matches_torch_and_reference_cuda(self, dtype):
+        torch.manual_seed(123)
+        x = torch.randn(130, 256, dtype=dtype, device="cuda") * 0.7
+        triton_out = fake_quant_mxfp4(x)
+        torch_out = _fake_quant_mxfp4_torch(x.contiguous(), torch.empty_like(x))
+        ref_out = _mxfp4_reference(x)
+        assert torch.equal(triton_out, torch_out)
+        assert torch.equal(triton_out, ref_out)
+
+    @pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+    def test_ties_to_even_and_grid_boundaries(self, device):
+        # Set scale = 1.0 by putting 6.0 in element 0, then test exact E2M1 midpoints:
+        # 0.25 -> 0.0 (even), 0.75 -> 1.0 (even), 1.25 -> 1.0 (even), 1.75 -> 2.0 (even),
+        # 2.5 -> 2.0 (even), 3.5 -> 4.0 (even), 5.0 -> 4.0 (even).
+        row = torch.zeros(MXFP4_BLOCK_SIZE, dtype=torch.float32, device=device)
+        row[0] = 6.0
+        midpoints = [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0]
+        expected = [0.0, 1.0, 1.0, 2.0, 2.0, 4.0, 4.0]
+        for i, v in enumerate(midpoints, start=1):
+            row[i] = v
+            row[i + len(midpoints)] = -v
+
+        out = fake_quant_mxfp4(row.unsqueeze(0)).squeeze(0)
+        assert out[0].item() == 6.0
+        for i, exp in enumerate(expected, start=1):
+            assert out[i].item() == exp
+            assert out[i + len(midpoints)].item() == -exp
+
+    @pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+    def test_exact_power_of_two_scale_and_zero_block(self, device):
+        x = torch.zeros(3, MXFP4_BLOCK_SIZE, dtype=torch.float32, device=device)
+        x[1, 0] = 12.0  # amax / 6 == 2.0 exactly -> scale == 2.0
+        x[1, 1] = 3.0  # 3.0 / 2.0 == 1.5 -> exact E2M1 level
+        x[2, 0] = 1e-40  # subnormal below MXFP4_AMAX_FLOOR -> floored to 2**-126, no NaN
+        out = fake_quant_mxfp4(x)
+        assert torch.all(out[0] == 0.0)
+        assert out[1, 0].item() == 12.0
+        assert out[1, 1].item() == 3.0
+        assert torch.isfinite(out[2]).all()
+
+    @pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+    def test_idempotence_and_inplace_matches_out_of_place(self, device):
+        torch.manual_seed(7)
+        x = torch.randn(64, 128, dtype=torch.bfloat16, device=device)
+        out1 = fake_quant_mxfp4(x)
+        out2 = fake_quant_mxfp4(out1)
+        assert torch.equal(out1, out2)
+
+        inplace = x.clone()
+        ret = fake_quant_mxfp4(inplace, out=inplace)
+        assert ret.data_ptr() == inplace.data_ptr()
+        assert torch.equal(inplace, out1)
+
+    def test_3d_tensor_and_empty_tensor(self):
+        torch.manual_seed(0)
+        x = torch.randn(4, 8, 64, dtype=torch.bfloat16)
+        assert torch.equal(fake_quant_mxfp4(x), _mxfp4_reference(x))
+
+        empty = torch.empty(0, 64, dtype=torch.bfloat16)
+        out = fake_quant_mxfp4(empty)
+        assert out.shape == (0, 64)
+
+    def test_shape_and_output_validation(self):
+        with pytest.raises(ValueError, match="divisible by 32"):
+            fake_quant_mxfp4(torch.randn(4, 30, dtype=torch.bfloat16))
+        with pytest.raises(ValueError, match="divisible by 32"):
+            fake_quant_mxfp4(torch.tensor(1.0))
+
+        x = torch.randn(4, 64, dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="contiguous"):
+            fake_quant_mxfp4(x, out=torch.empty(64, 4, dtype=torch.bfloat16).t())
+        with pytest.raises(ValueError, match="does not match"):
+            fake_quant_mxfp4(x, out=torch.empty(2, 64, dtype=torch.bfloat16))
+
+    @pytest.mark.skipif(
+        not (torch.cuda.is_available() and HAVE_TE_MXFP8),
+        reason="CUDA and Transformer Engine MXFP8Quantizer required",
+    )
+    def test_mxfp4_is_bit_exact_subset_of_mxfp8(self):
+        """Every OCP MXFP4 value must survive MXFP8 quantization without any rounding error."""
+        torch.manual_seed(2026)
+        w = torch.randn(64, 128, dtype=torch.bfloat16, device="cuda") * 0.5
+        w_mxfp4 = fake_quant_mxfp4(w)
+        quantizer = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+        w_mxfp8 = quantizer.quantize(w_mxfp4)
+        w_deq = w_mxfp8.dequantize(dtype=torch.bfloat16)
+        assert torch.equal(w_deq, w_mxfp4)
+
+
+class TestExpertParameterTagging:
+    """Tests for backend-agnostic routed expert parameter tagging."""
+
+    def test_tags_grouped_and_sequential_weights_only(self):
+        class _FakeGroupedExperts(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear_fc1 = torch.nn.Module()
+                self.linear_fc1.weight0 = torch.nn.Parameter(
+                    torch.randn(64, 128, dtype=torch.bfloat16)
+                )
+                self.linear_fc1.weight1 = torch.nn.Parameter(
+                    torch.randn(64, 128, dtype=torch.bfloat16)
+                )
+                self.linear_fc1.bias0 = torch.nn.Parameter(torch.zeros(64, dtype=torch.bfloat16))
+                self.linear_fc2 = torch.nn.Module()
+                self.linear_fc2.weight0 = torch.nn.Parameter(
+                    torch.randn(128, 64, dtype=torch.bfloat16)
+                )
+                self.linear_fc2.weight1 = torch.nn.Parameter(
+                    torch.randn(128, 64, dtype=torch.bfloat16)
+                )
+
+        grouped = _FakeGroupedExperts()
+        assert tag_moe_expert_fake_quant_params(grouped, MOE_EXPERT_FAKE_QUANT_MXFP4) == 4
+        assert getattr(grouped.linear_fc1.weight0, MOE_EXPERT_FAKE_QUANT_ATTR, None) == "mxfp4"
+        assert getattr(grouped.linear_fc1.weight1, MOE_EXPERT_FAKE_QUANT_ATTR, None) == "mxfp4"
+        assert getattr(grouped.linear_fc2.weight0, MOE_EXPERT_FAKE_QUANT_ATTR, None) == "mxfp4"
+        assert getattr(grouped.linear_fc2.weight1, MOE_EXPERT_FAKE_QUANT_ATTR, None) == "mxfp4"
+        assert getattr(grouped.linear_fc1.bias0, MOE_EXPERT_FAKE_QUANT_ATTR, None) is None
+
+        sequential = torch.nn.ModuleList(
+            [torch.nn.Linear(64, 128, bias=True), torch.nn.Linear(128, 64, bias=True)]
+        )
+        assert tag_moe_expert_fake_quant_params(sequential, MOE_EXPERT_FAKE_QUANT_MXFP4) == 2
+        assert getattr(sequential[0].weight, MOE_EXPERT_FAKE_QUANT_ATTR, None) == "mxfp4"
+        assert getattr(sequential[0].bias, MOE_EXPERT_FAKE_QUANT_ATTR, None) is None
+        assert getattr(sequential[1].weight, MOE_EXPERT_FAKE_QUANT_ATTR, None) == "mxfp4"
+        assert getattr(sequential[1].bias, MOE_EXPERT_FAKE_QUANT_ATTR, None) is None
+
+    def test_tags_3d_single_grouped_weight(self):
+        mod = torch.nn.Module()
+        mod.weight = torch.nn.Parameter(torch.randn(4, 64, 128, dtype=torch.bfloat16))
+        mod.bias = torch.nn.Parameter(torch.zeros(4, 64, dtype=torch.bfloat16))
+        assert tag_moe_expert_fake_quant_params(mod, MOE_EXPERT_FAKE_QUANT_MXFP4) == 1
+        assert getattr(mod.weight, MOE_EXPERT_FAKE_QUANT_ATTR, None) == "mxfp4"
+        assert getattr(mod.bias, MOE_EXPERT_FAKE_QUANT_ATTR, None) is None
+
+    def test_tagging_validation_errors(self):
+        bad_shape = torch.nn.Module()
+        bad_shape.weight = torch.nn.Parameter(torch.randn(64, 48, dtype=torch.bfloat16))
+        with pytest.raises(ValueError, match="divisible by 32"):
+            tag_moe_expert_fake_quant_params(bad_shape, MOE_EXPERT_FAKE_QUANT_MXFP4)
+
+        empty = torch.nn.Module()
+        empty.bias = torch.nn.Parameter(torch.zeros(64, dtype=torch.bfloat16))
+        with pytest.raises(RuntimeError, match="No routed expert weight parameters found"):
+            tag_moe_expert_fake_quant_params(empty, MOE_EXPERT_FAKE_QUANT_MXFP4)
+
+        with pytest.raises(ValueError, match="Unsupported moe_expert_fake_quant"):
+            tag_moe_expert_fake_quant_params(empty, "nvfp4")
+
+
+class TestParameterPublicationBoundary:
+    """Tests for fake-quantization at every parameter publication boundary."""
+
+    def test_source_out_of_place_preserves_master(self):
+        torch.manual_seed(11)
+        param = torch.nn.Parameter(torch.empty(16, 64, dtype=torch.bfloat16))
+        setattr(param, MOE_EXPERT_FAKE_QUANT_ATTR, MOE_EXPERT_FAKE_QUANT_MXFP4)
+
+        master = torch.randn(16, 64, dtype=torch.float32)
+        master_orig = master.clone()
+        rounded = maybe_fake_quantize_expert_weight(param, master, in_place=False)
+
+        assert torch.equal(master, master_orig)
+        assert rounded.shape == master.shape
+        assert torch.equal(rounded, fake_quant_mxfp4(master_orig))
+
+        # Flattened 1D source (e.g. from DDP bucket slice) is reshaped using param.shape.
+        flat_master = master_orig.reshape(-1).clone()
+        flat_rounded = maybe_fake_quantize_expert_weight(param, flat_master, in_place=False)
+        assert flat_rounded.shape == flat_master.shape
+        assert torch.equal(flat_master, master_orig.reshape(-1))
+        assert torch.equal(flat_rounded.view_as(param), rounded)
+
+    def test_source_inplace_and_untagged(self):
+        torch.manual_seed(12)
+        tagged = torch.nn.Parameter(torch.empty(8, 64, dtype=torch.bfloat16))
+        setattr(tagged, MOE_EXPERT_FAKE_QUANT_ATTR, MOE_EXPERT_FAKE_QUANT_MXFP4)
+        untagged = torch.nn.Parameter(torch.empty(8, 64, dtype=torch.bfloat16))
+
+        buf = torch.randn(8 * 64, dtype=torch.bfloat16)
+        expected = fake_quant_mxfp4(buf.view(8, 64)).reshape(-1)
+        ret = maybe_fake_quantize_expert_weight(tagged, buf, in_place=True)
+        assert ret.data_ptr() == buf.data_ptr()
+        assert torch.equal(buf, expected)
+
+        untouched = torch.randn(8, 64, dtype=torch.bfloat16)
+        untouched_orig = untouched.clone()
+        ret2 = maybe_fake_quantize_expert_weight(untagged, untouched, in_place=True)
+        assert ret2 is untouched
+        assert torch.equal(untouched, untouched_orig)
+
+    def test_inplace_param_rounding_and_guards(self):
+        torch.manual_seed(13)
+        tagged = torch.nn.Parameter(torch.randn(16, 64, dtype=torch.bfloat16))
+        setattr(tagged, MOE_EXPERT_FAKE_QUANT_ATTR, MOE_EXPERT_FAKE_QUANT_MXFP4)
+        expected = fake_quant_mxfp4(tagged.detach().clone())
+
+        maybe_fake_quantize_expert_weight(tagged)
+        assert torch.equal(tagged.detach(), expected)
+
+        untagged = torch.nn.Parameter(torch.randn(16, 64, dtype=torch.bfloat16))
+        untagged_orig = untagged.detach().clone()
+        maybe_fake_quantize_expert_weight(untagged)
+        assert torch.equal(untagged.detach(), untagged_orig)
+
+        fsdp_param = torch.nn.Parameter(torch.randn(16, 64, dtype=torch.bfloat16))
+        setattr(fsdp_param, MOE_EXPERT_FAKE_QUANT_ATTR, MOE_EXPERT_FAKE_QUANT_MXFP4)
+        setattr(fsdp_param, "__fsdp_param__", True)
+        with pytest.raises(RuntimeError, match="FSDP"):
+            maybe_fake_quantize_expert_weight(fsdp_param)
+        with pytest.raises(RuntimeError, match="FSDP"):
+            maybe_fake_quantize_expert_weight(fsdp_param, torch.randn(16, 64, dtype=torch.bfloat16))
+
+    @pytest.mark.skipif(
+        not (torch.cuda.is_available() and HAVE_TE_MXFP8),
+        reason="CUDA and Transformer Engine MXFP8Quantizer required",
+    )
+    def test_copy_to_mxfp8_param_bit_exact_and_master_preserved(self):
+        """copy_tensor_to_quantized_param & batch/layerwise variants round tagged params only."""
+        torch.manual_seed(20)
+        tagged_p = _make_mxfp8_param((32, 128))
+        setattr(tagged_p, MOE_EXPERT_FAKE_QUANT_ATTR, MOE_EXPERT_FAKE_QUANT_MXFP4)
+        untagged_p = _make_mxfp8_param((32, 128))
+
+        # 1. Single-param path with default mutate_src_for_fake_quant=False (master-weight safe).
+        master_tagged = torch.randn(32, 128, dtype=torch.float32, device="cuda") * 0.5
+        master_tagged_orig = master_tagged.clone()
+        copy_tensor_to_quantized_param(tagged_p, master_tagged)
+        assert torch.equal(master_tagged, master_tagged_orig)
+        expected_from_master = fake_quant_mxfp4(master_tagged_orig)
+        assert torch.equal(tagged_p.dequantize(dtype=torch.float32), expected_from_master)
+
+        # 2. Batch path with BF16 transport buffers (mutate_src_for_fake_quant=True): bit-exact!
+        src_tagged = torch.randn(32, 128, dtype=torch.bfloat16, device="cuda") * 0.5
+        src_untagged = torch.randn(32, 128, dtype=torch.bfloat16, device="cuda") * 0.5
+        expected_tagged = fake_quant_mxfp4(src_tagged.clone())
+        quantizer = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+        expected_untagged = quantizer.quantize(src_untagged.clone()).dequantize(
+            dtype=torch.bfloat16
+        )
+
+        copy_tensors_to_quantized_params(
+            [tagged_p, untagged_p],
+            [src_tagged.reshape(-1), src_untagged.reshape(-1)],
+            mutate_src_for_fake_quant=True,
+        )
+        assert torch.equal(src_tagged, expected_tagged)
+        assert torch.equal(tagged_p.dequantize(dtype=torch.bfloat16), expected_tagged)
+        assert torch.equal(untagged_p.dequantize(dtype=torch.bfloat16), expected_untagged)
+
+        # 3. LayerWise whole-parameter requantization path (mutates temporary BF16 buffer).
+        src_lw = torch.randn(32, 128, dtype=torch.bfloat16, device="cuda") * 0.5
+        expected_lw = fake_quant_mxfp4(src_lw.clone())
+        requantize_whole_params_from_high_precision([tagged_p], [src_lw.reshape(-1)])
+        assert torch.equal(tagged_p.dequantize(dtype=torch.bfloat16), expected_lw)
+
+        # 4. In-place helper must reject quantized TE storage directly.
+        with pytest.raises(RuntimeError, match="quantized TE"):
+            maybe_fake_quantize_expert_weight(tagged_p)
+
+    def test_initialize_moe_expert_fake_quant_weights_helper(self):
+        """initialize_moe_expert_fake_quant_weights delegates to optimizer or rounds eval params."""
+        torch.manual_seed(25)
+        called = []
+
+        class _FakeOptimizer:
+            is_stub_optimizer = False
+
+            def quantize_and_sync_model_params_from_main_params(self):
+                called.append(True)
+
+        mod = torch.nn.Module()
+        mod.weight = torch.nn.Parameter(torch.randn(16, 64, dtype=torch.bfloat16))
+        setattr(mod.weight, MOE_EXPERT_FAKE_QUANT_ATTR, MOE_EXPERT_FAKE_QUANT_MXFP4)
+        mod.other = torch.nn.Parameter(torch.randn(16, 64, dtype=torch.bfloat16))
+
+        # Optimizer path delegates to quantize_and_sync_model_params_from_main_params.
+        initialize_moe_expert_fake_quant_weights([mod], _FakeOptimizer())
+        assert called == [True]
+
+        # Eval-only (optimizer=None) rounds tagged params in place and leaves untagged untouched.
+        expected_w = fake_quant_mxfp4(mod.weight.detach().clone())
+        expected_other = mod.other.detach().clone()
+        initialize_moe_expert_fake_quant_weights([mod], None)
+        assert torch.equal(mod.weight.detach(), expected_w)
+        assert torch.equal(mod.other.detach(), expected_other)
+
+    @pytest.mark.skipif(
+        not (torch.cuda.is_available() and HAVE_TE_MXFP8),
+        reason="CUDA and Transformer Engine MXFP8Quantizer required",
+    )
+    def test_ddp_post_param_sync_rounds_bf16_and_reused_mxfp8_buckets(self):
+        """_ParamAndGradBucketGroup._post_param_sync covers BF16 and reused-grad MXFP8 buckets."""
+        torch.manual_seed(30)
+
+        # Case A: Non-quantized BF16 bucket (DistributedOptimizer BF16/FP16 path).
+        bf16_buf = torch.randn(2 * 32 * 128, dtype=torch.bfloat16, device="cuda") * 0.5
+        p_tagged = torch.nn.Parameter(bf16_buf[: 32 * 128].view(32, 128))
+        setattr(p_tagged, MOE_EXPERT_FAKE_QUANT_ATTR, MOE_EXPERT_FAKE_QUANT_MXFP4)
+        p_untagged = torch.nn.Parameter(bf16_buf[32 * 128 :].view(32, 128))
+
+        expected_tagged = fake_quant_mxfp4(p_tagged.detach().clone())
+        expected_untagged = p_untagged.detach().clone()
+
+        bf16_bucket = _ParamAndGradBucket(
+            params=[p_tagged, p_untagged],
+            param_data=bf16_buf,
+            grad_data=torch.zeros_like(bf16_buf),
+            offset=0,
+            numel_unpadded=bf16_buf.numel(),
+            gradient_scaling_factor=1.0,
+            bucket_id=0,
+            param_index_map={p_tagged: (0, 32 * 128, 0), p_untagged: (32 * 128, 2 * 32 * 128, 0)},
+            params_with_extra_main_grads=[],
+        )
+        bf16_bucket.uses_mxfp8_grad_buf_ag = False
+        assert bf16_bucket.fake_quant_high_precision_params == [p_tagged]
+        group = SimpleNamespace(
+            buckets=[bf16_bucket],
+            ddp_config=DistributedDataParallelConfig(),
+            use_layer_wise_param_gather=False,
+        )
+        _ParamAndGradBucketGroup._post_param_sync(group)
+
+        assert torch.equal(p_tagged.detach(), expected_tagged)
+        assert torch.equal(p_untagged.detach(), expected_untagged)
+
+        # Case B: Reused-grad-buffer MXFP8 bucket (DistributedOptimizer MXFP8 path).
+        mxfp8_tagged = _make_mxfp8_param((32, 128))
+        setattr(mxfp8_tagged, MOE_EXPERT_FAKE_QUANT_ATTR, MOE_EXPERT_FAKE_QUANT_MXFP4)
+        mxfp8_untagged = _make_mxfp8_param((32, 128))
+        transport_buf = torch.randn(2 * 32 * 128, dtype=torch.bfloat16, device="cuda") * 0.5
+        expected_mxfp8_tagged = fake_quant_mxfp4(transport_buf[: 32 * 128].view(32, 128).clone())
+        quantizer = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+        expected_mxfp8_untagged = quantizer.quantize(
+            transport_buf[32 * 128 :].view(32, 128).clone()
+        ).dequantize(dtype=torch.bfloat16)
+
+        mxfp8_bucket = _ParamAndGradBucket(
+            params=[mxfp8_tagged, mxfp8_untagged],
+            param_data=transport_buf,
+            grad_data=transport_buf,
+            offset=0,
+            numel_unpadded=transport_buf.numel(),
+            gradient_scaling_factor=1.0,
+            bucket_id=0,
+            param_index_map={
+                mxfp8_tagged: (0, 32 * 128, 0),
+                mxfp8_untagged: (32 * 128, 2 * 32 * 128, 0),
+            },
+            params_with_extra_main_grads=[],
+        )
+        mxfp8_bucket.uses_mxfp8_grad_buf_ag = True
+        assert mxfp8_bucket.fake_quant_high_precision_params == []
+        group_mxfp8 = SimpleNamespace(
+            buckets=[mxfp8_bucket],
+            ddp_config=DistributedDataParallelConfig(
+                fp8_param_gather=True, reuse_grad_buf_for_mxfp8_param_ag=True
+            ),
+            use_layer_wise_param_gather=False,
+        )
+        _ParamAndGradBucketGroup._post_param_sync(group_mxfp8)
+
+        assert torch.equal(mxfp8_tagged.dequantize(dtype=torch.bfloat16), expected_mxfp8_tagged)
+        assert torch.equal(mxfp8_untagged.dequantize(dtype=torch.bfloat16), expected_mxfp8_untagged)
+        # Transport buffer is zeroed after copy-back.
+        assert torch.all(transport_buf == 0)
+
+
+class TestConfigAndArgumentValidation:
+    """Validation tests for TransformerConfig, DDP._validate_config, and validate_args."""
+
+    @staticmethod
+    def _base_config_kwargs(**overrides):
+        kwargs = dict(
+            num_layers=2,
+            hidden_size=256,
+            num_attention_heads=4,
+            ffn_hidden_size=512,
+            num_moe_experts=4,
+            moe_ffn_hidden_size=256,
+            moe_grouped_gemm=True,
+            bf16=True,
+            fp8="e4m3",
+            fp8_recipe="mxfp8",
+            moe_expert_fake_quant="mxfp4",
+        )
+        kwargs.update(overrides)
+        return kwargs
+
+    @staticmethod
+    def _base_cli_args(*extra):
+        return [
+            "--num-layers",
+            "2",
+            "--hidden-size",
+            "256",
+            "--num-attention-heads",
+            "4",
+            "--seq-length",
+            "64",
+            "--max-position-embeddings",
+            "64",
+            "--micro-batch-size",
+            "1",
+            "--global-batch-size",
+            "1",
+            "--train-iters",
+            "2",
+            "--lr",
+            "1e-4",
+            "--bf16",
+            "--num-experts",
+            "4",
+            "--moe-ffn-hidden-size",
+            "256",
+            "--moe-grouped-gemm",
+            "--fp8-format",
+            "e4m3",
+            "--fp8-recipe",
+            "mxfp8",
+            "--moe-expert-fake-quant",
+            "mxfp4",
+            *extra,
+        ]
+
+    def test_valid_transformer_configs_all_backends(self):
+        # 1. TEGroupedMLP + MXFP8
+        cfg = TransformerConfig(**self._base_config_kwargs())
+        assert cfg.moe_expert_fake_quant == "mxfp4"
+
+        # 2. Pure BF16 (no FP8/FP4)
+        cfg_bf16 = TransformerConfig(**self._base_config_kwargs(fp8=None, fp8_recipe="delayed"))
+        assert cfg_bf16.moe_expert_fake_quant == "mxfp4"
+
+        # 3. SequentialMLP (moe_grouped_gemm=False)
+        cfg_seq = TransformerConfig(**self._base_config_kwargs(moe_grouped_gemm=False))
+        assert cfg_seq.moe_expert_fake_quant == "mxfp4"
+
+        # 4. MoK megakernel + fp8_param + full_iteration CUDA graph
+        cfg_mok = TransformerConfig(
+            **self._base_config_kwargs(
+                moe_megakernel_backend="mok",
+                fp8_param=True,
+                gradient_accumulation_fusion=True,
+                add_bias_linear=False,
+                cuda_graph_impl="full_iteration",
+                gated_linear_unit=True,
+                activation_func=torch.nn.functional.silu,
+                moe_token_dispatcher_type="flex",
+                moe_flex_dispatcher_backend="hybridep",
+            )
+        )
+        assert cfg_mok.moe_expert_fake_quant == "mxfp4"
+        assert cfg_mok.moe_megakernel_backend == "mok"
+
+        # 5. moe_single_grouped_weight + moe_use_grouped_tensor
+        cfg_sgw = TransformerConfig(
+            **self._base_config_kwargs(moe_use_grouped_tensor=True, moe_single_grouped_weight=True)
+        )
+        assert cfg_sgw.moe_expert_fake_quant == "mxfp4"
+
+    @pytest.mark.parametrize(
+        "overrides,match",
+        [
+            ({"moe_expert_fake_quant": "nvfp4"}, "must be None or 'mxfp4'"),
+            ({"num_moe_experts": None, "moe_ffn_hidden_size": None}, "num_moe_experts"),
+            ({"fp8": None, "fp4": "e2m1", "fp4_recipe": "nvfp4"}, "FP4 training"),
+            ({"fp8_recipe": "delayed"}, "fp8_recipe='mxfp8'"),
+            ({"fp8_recipe": "blockwise"}, "fp8_recipe='mxfp8'"),
+            ({"bf16": False, "fp16": False}, "bf16 or fp16"),
+        ],
+    )
+    def test_invalid_transformer_configs(self, overrides, match):
+        with pytest.raises(ValueError, match=match):
+            TransformerConfig(**self._base_config_kwargs(**overrides))
+
+    def test_ddp_validate_config_fp8_param_gather_requires_reuse_grad_buf(self):
+        cfg = TransformerConfig(**self._base_config_kwargs(fp8_param=True))
+        ddp_bad = DistributedDataParallelConfig(
+            fp8_param_gather=True, reuse_grad_buf_for_mxfp8_param_ag=False
+        )
+        with pytest.raises(ValueError, match="reuse_grad_buf_for_mxfp8_param_ag"):
+            DistributedDataParallel._validate_config(cfg, ddp_bad)
+
+        ddp_ok = DistributedDataParallelConfig(
+            fp8_param_gather=True, reuse_grad_buf_for_mxfp8_param_ag=True
+        )
+        DistributedDataParallel._validate_config(cfg, ddp_ok)
+
+    def test_cli_flag_roundtrip_and_new_supported_combos(self):
+        import sys
+        from unittest.mock import patch
+
+        # Default is None when --moe-expert-fake-quant is omitted.
+        with patch.object(sys, "argv", ["prog"]):
+            args = parse_args(extra_args_provider=None, ignore_unknown_args=False)
+            assert args.moe_expert_fake_quant is None
+
+        # Check CLI accepts fp8-param-gather (auto-enables reuse_grad_buf_for_mxfp8_param_ag)
+        # + mok + full_iteration CUDA graph + pure BF16 + sequential experts.
+        with patch.object(
+            sys,
+            "argv",
+            [
+                "prog",
+                *self._base_cli_args(
+                    "--fp8-param-gather",
+                    "--use-distributed-optimizer",
+                    "--moe-megakernel-backend",
+                    "mok",
+                    "--swiglu",
+                    "--moe-token-dispatcher-type",
+                    "flex",
+                    "--moe-flex-dispatcher-backend",
+                    "hybridep",
+                    "--cuda-graph-impl",
+                    "full_iteration",
+                ),
+            ],
+        ):
+            parsed = parse_args()
+            validated = validate_args(parsed)
+            assert validated.moe_expert_fake_quant == "mxfp4"
+            assert validated.moe_megakernel_backend == "mok"
+            assert validated.fp8_param_gather is True
+            assert validated.reuse_grad_buf_for_mxfp8_param_ag is True
+
+        # Pure BF16 + SequentialMLP (no --moe-grouped-gemm, no --fp8-format)
+        with patch.object(
+            sys,
+            "argv",
+            [
+                "prog",
+                "--num-layers",
+                "2",
+                "--hidden-size",
+                "256",
+                "--num-attention-heads",
+                "4",
+                "--seq-length",
+                "64",
+                "--max-position-embeddings",
+                "64",
+                "--micro-batch-size",
+                "1",
+                "--global-batch-size",
+                "1",
+                "--train-iters",
+                "2",
+                "--lr",
+                "1e-4",
+                "--bf16",
+                "--num-experts",
+                "4",
+                "--moe-ffn-hidden-size",
+                "256",
+                "--moe-expert-fake-quant",
+                "mxfp4",
+            ],
+        ):
+            parsed = parse_args()
+            validated = validate_args(parsed)
+            assert validated.moe_expert_fake_quant == "mxfp4"
+            assert validated.moe_grouped_gemm is False
+
+    @pytest.mark.parametrize(
+        "extra,match",
+        [
+            (("--fp8-recipe", "delayed"), "with --fp8-format requires --fp8-recipe mxfp8"),
+            (("--fp8-recipe", "blockwise"), "with --fp8-format requires --fp8-recipe mxfp8"),
+            (
+                ("--use-precision-aware-optimizer", "--main-params-dtype", "fp16"),
+                "fp32 master weights",
+            ),
+        ],
+    )
+    def test_validate_args_rejects_invalid_combinations(self, extra, match):
+        import sys
+        from unittest.mock import patch
+
+        with patch.object(sys, "argv", ["prog", *self._base_cli_args(*extra)]):
+            parsed = parse_args()
+            with pytest.raises(ValueError, match=match):
+                validate_args(parsed)

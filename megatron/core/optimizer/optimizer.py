@@ -1,4 +1,4 @@
-# Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Megatron optimizer."""
 
@@ -1411,14 +1411,33 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
                 model_param.grad = model_param.main_grad
 
     def _copy_main_params_to_model_params(self):
+        from ..fp8_utils import copy_tensor_to_quantized_param, is_grouped_mxfp8tensor
+        from ..quantization.fake_quant import maybe_fake_quantize_expert_weight
+
         if self.quantize_from_bf16_master:
             self._copy_main_params_to_model_params_via_bf16()
             return
         # Only needed for the float16 params.
-        model_data, main_data = self._get_model_and_main_params_data_float16()
-        _multi_tensor_copy_this_to_that(
-            this=main_data, that=model_data, overflow_buf=self._dummy_overflow_buf
-        )
+        model_data, main_data, copied_model_params = [], [], []
+        for model_group, main_group in zip(self.float16_groups, self.fp32_from_float16_groups):
+            for model_param, main_param in zip(model_group, main_group):
+                if is_mxfp8tensor(model_param) or is_grouped_mxfp8tensor(model_param):
+                    copy_tensor_to_quantized_param(model_param, main_param.data)
+                    continue
+                model_data.append(model_param.data)
+                main_data.append(main_param.data)
+                copied_model_params.append(model_param)
+        if model_data:
+            _multi_tensor_copy_this_to_that(
+                this=main_data, that=model_data, overflow_buf=self._dummy_overflow_buf
+            )
+            for model_param in copied_model_params:
+                maybe_fake_quantize_expert_weight(model_param)
+        if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+            for param_group in self.optimizer.param_groups:
+                for model_param in param_group['params']:
+                    if not (is_mxfp8tensor(model_param) or is_grouped_mxfp8tensor(model_param)):
+                        maybe_fake_quantize_expert_weight(model_param)
 
     def _copy_main_params_to_model_params_via_bf16(self):
         """Master-to-model copy of a LayerWise child on the compact layout.
@@ -1428,7 +1447,9 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         gather overwrites them); a param no rank gathers (a single-rank data-parallel group) gets
         the same Q(bf16(master)) here. Other params are copied as usual.
         """
-        model_data, main_data, quantized_params, values = [], [], [], []
+        from ..quantization.fake_quant import maybe_fake_quantize_expert_weight
+
+        model_data, main_data, copied_model_params, quantized_params, values = [], [], [], [], []
         for model_group, main_group in zip(self.float16_groups, self.fp32_from_float16_groups):
             for model_param, main_param in zip(model_group, main_group):
                 if is_mxfp8tensor(model_param) or is_blockwise_float8tensor(model_param):
@@ -1438,10 +1459,13 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
                     continue
                 model_data.append(model_param.data)
                 main_data.append(main_param.data)
+                copied_model_params.append(model_param)
         if model_data:
             _multi_tensor_copy_this_to_that(
                 this=main_data, that=model_data, overflow_buf=self._dummy_overflow_buf
             )
+            for model_param in copied_model_params:
+                maybe_fake_quantize_expert_weight(model_param)
         if quantized_params:
             requantize_whole_params_from_high_precision(quantized_params, values)
 

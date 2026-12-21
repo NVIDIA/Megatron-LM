@@ -1,4 +1,4 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 from __future__ import annotations
 
@@ -424,6 +424,10 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
             pg_collection=pg_collection,
             name=(name + ".experts") if name is not None else None,
         )
+        if self.config.moe_expert_fake_quant is not None:
+            from megatron.core.quantization.fake_quant import tag_moe_expert_fake_quant_params
+
+            tag_moe_expert_fake_quant_params(self.experts, self.config.moe_expert_fake_quant)
 
         comm_manager = getattr(self.token_dispatcher, "_comm_manager", None)
         if isinstance(comm_manager, VirtualExpertLoadBalancer):
