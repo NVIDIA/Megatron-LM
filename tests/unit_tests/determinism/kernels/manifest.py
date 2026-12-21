@@ -1387,7 +1387,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="te_tp_collectives",
-        sources=("megatron/core/tensor_parallel/generalized_tensor_parallelism.py",),
+        sources=(
+            "megatron/core/tensor_parallel/generalized_tensor_parallelism.py",
+            "megatron/core/tensor_parallel/gtp_placements.py",
+        ),
         kind="dispatch",
         tests=("tests/unit_tests/determinism/kernels/test_gtp_capture_collectives.py",),
         notes="Multi-rank bit-exact CUDA graph replay of repeated single/grouped TE weight "
