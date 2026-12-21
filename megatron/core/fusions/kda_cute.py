@@ -131,6 +131,18 @@ def _fma(a, b, c):
     return result.load()
 
 
+@cute.jit
+def _mul(a, b):
+    """Round each tap product before adding it, matching packed causal-conv1d."""
+    result = cute.make_rmem_tensor(8, Float32)
+    for i in cutlass.range_constexpr(4):
+        j = 2 * i
+        x, y = cute.arch.mul_packed_f32x2((a[j], a[j + 1]), (b[j], b[j + 1]))
+        result[j] = x
+        result[j + 1] = y
+    return result.load()
+
+
 class _Plan:
     """Shape-specialized forward or backward launch on the current CUDA stream."""
 
@@ -364,14 +376,10 @@ class _Plan:
                         b = zero
                     if p < 1:
                         d = zero
-                grad = _fma(a, w0, g0)
-                g0 = _fma(b, w1, g1)
-                # Alternate the rounded product to preserve the two-step
-                # convolution gradient accumulation order.
-                if i % 2 == 0:
-                    g1 = _fma(d, w2, prev * w3)
-                else:
-                    g1 = _fma(prev, w3, d * w2)
+                # Packed causal convolution masks each product before accumulation.
+                grad = _mul(a, w0) + g0
+                g0 = _mul(b, w1) + g1
+                g1 = _mul(d, w2) + _mul(prev, w3)
                 prev = dz
                 if i >= 3:
                     _store(dx, (t - 3) * stride + col, grad)
