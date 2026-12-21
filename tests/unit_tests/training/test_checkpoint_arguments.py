@@ -64,8 +64,11 @@ def _describe(action):
 def test_every_legacy_checkpoint_argument_is_unchanged():
     actions = _checkpointing_actions(_full_parser())
     assert set(actions) == set(LEGACY) | set(ADDED_AFTER_SNAPSHOT)
-    for dest, legacy in LEGACY.items():
-        assert _describe(actions[dest]) == legacy, dest
+    for dest, expected in LEGACY.items():
+        # MFSDP resharding added one conversion target after the CLI snapshot.
+        if dest == "ckpt_convert_format":
+            expected = {**expected, "choices": [*expected["choices"], "fsdp_dtensor"]}
+        assert _describe(actions[dest]) == expected, dest
     for dest, default in ADDED_AFTER_SNAPSHOT.items():
         assert actions[dest].default == default, dest
 

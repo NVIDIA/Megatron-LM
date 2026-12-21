@@ -243,9 +243,7 @@ class TestExpertNamesFollowModelEpLayout:
             "model": dict(wrapper.named_parameters()),
             "optimizer": {"state": {optimizer_name: {}}},
         }
-        config = SimpleNamespace(
-            gated_linear_unit=False, activation_func=None, num_moe_experts=8
-        )
+        config = SimpleNamespace(gated_linear_unit=False, activation_func=None, num_moe_experts=8)
 
         processed = preprocess_fsdp_dtensor_state_dict(config, state_dict, [wrapper])
 
