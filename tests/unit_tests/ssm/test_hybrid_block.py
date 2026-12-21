@@ -1223,6 +1223,7 @@ class TestHybridBlock:
             num_moe_experts=1,
             moe_router_topk=1,
             moe_router_pre_softmax=True,
+            moe_token_dispatcher_type="alltoall",
             moe_shortcut_connection=True,
             moe_shared_expert_intermediate_size=256,
             add_bias_linear=False,
@@ -1623,6 +1624,7 @@ class TestHybridBlock:
             num_layers=2,
             num_attention_heads=4,
             num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
             use_cpu_initialization=True,
         )
         with pytest.raises(ValueError, match=match):
