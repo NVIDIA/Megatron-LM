@@ -56,14 +56,21 @@ from megatron.core.models.gpt.gpt_layer_specs import (
 )
 
 
-def default_layer_spec(config: "GPTModelConfig", vp_stage: int, pp_rank: int | None = None) -> ModuleSpec:
+def default_layer_spec(
+    config: "GPTModelConfig",
+    vp_stage: int,
+    pp_rank: int | None = None,
+    pg_collection: ProcessGroupCollection | None = None,
+) -> ModuleSpec:
     """Determine the most appropriate layer specification based on availability.
 
     Args:
-        config: full model config
-        vp_stage: virtual pipeline stage
+        config: GPT model configuration.
+        vp_stage: Virtual pipeline stage of the model chunk.
         pp_rank: pipeline rank from the model process group. Block specs keep only the
             layers of this stage; if None, they use the global pipeline rank.
+        pg_collection: Process groups the model is built on. The ModelOpt spec reads its
+            context-parallel size from them; None reads it from the global parallel state.
     """
     transformer_cfg = config.transformer
     use_te = transformer_cfg.transformer_impl == "transformer_engine"
@@ -96,13 +103,14 @@ def default_layer_spec(config: "GPTModelConfig", vp_stage: int, pp_rank: int | N
 
         # arbitrary attention mask is used for speculative decoding training
         # When context parallel > 1, only causal mask type is supported
-        from megatron.core import parallel_state
+        if config.use_arbitrary_attention_mask is not None:
+            use_arbitrary_attention_mask = config.use_arbitrary_attention_mask
+        elif pg_collection is not None:
+            use_arbitrary_attention_mask = pg_collection.cp.size() == 1
+        else:
+            from megatron.core import parallel_state
 
-        use_arbitrary_attention_mask = (
-            config.use_arbitrary_attention_mask
-            if config.use_arbitrary_attention_mask is not None
-            else parallel_state.get_context_parallel_world_size() == 1
-        )
+            use_arbitrary_attention_mask = parallel_state.get_context_parallel_world_size() == 1
         return get_gpt_modelopt_spec(
             config=config.transformer,
             local_core_attention=False,
@@ -129,6 +137,7 @@ def default_layer_spec(config: "GPTModelConfig", vp_stage: int, pp_rank: int | N
         return get_gpt_heterogeneous_layer_spec(transformer_cfg, use_te, vp_stage=vp_stage, pp_rank=pp_rank)
     else:
         return _te_or_local_layer_spec(config, vp_stage)
+
 
 def _te_or_local_layer_spec(config: "GPTModelConfig", vp_stage: int) -> ModuleSpec:
     """Need to be able to call just these branches for mtp transformer layer spec."""
@@ -335,7 +344,9 @@ class GPTModelBuilder(ModelBuilder[GPTModel, GPTModelConfig]):
         pp_rank = pg_collection.pp.rank()
         transformer_layer_spec = self._model_config.transformer_layer_spec
         if transformer_layer_spec is None:
-            transformer_layer_spec = default_layer_spec(self._model_config, vp_stage, pp_rank)
+            transformer_layer_spec = default_layer_spec(
+                self._model_config, vp_stage, pp_rank, pg_collection=pg_collection
+            )
         elif not isinstance(transformer_layer_spec, ModuleSpec) and callable(transformer_layer_spec):
             # Pass the pipeline position to a spec function that declares it: a block spec must keep
             # the layers of this model's stage, not of the global pipeline rank.
