@@ -91,9 +91,6 @@ try:
         gather_along_first_dim,
         in_fp8_activation_recompute_phase,
     )
-    from transformer_engine.pytorch.distributed import (
-        reduce_scatter_along_first_dim as _te_reduce_scatter_along_first_dim,
-    )
     from transformer_engine.pytorch.quantized_tensor import QuantizedTensor
     from transformer_engine.pytorch.tensor import MXFP8TensorStorage, NVFP4TensorStorage
     from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
@@ -103,8 +100,6 @@ try:
         round_up_to_nearest_multiple,
     )
 
-    # Re-export for placement transport and collective instrumentation.
-    reduce_scatter_along_first_dim = _te_reduce_scatter_along_first_dim
     HAVE_TE = True
 except (ImportError, ModuleNotFoundError):
     # TE unavailable/too old -> stub the TE-backed names so this module still imports,
@@ -116,7 +111,7 @@ except (ImportError, ModuleNotFoundError):
     te = MagicMock()
     MXFP8_BLOCK_SCALING_SIZE = NVFP4_BLOCK_SCALING_SIZE = None
     _NVFP4AllGatherAsyncHandle = MagicMock()
-    gather_along_first_dim = reduce_scatter_along_first_dim = MagicMock()
+    gather_along_first_dim = MagicMock()
     in_fp8_activation_recompute_phase = MagicMock()
     QuantizedTensor = MagicMock()
     MXFP8TensorStorage = NVFP4TensorStorage = MagicMock()
@@ -561,18 +556,6 @@ def _wgrad_pool_put(buf: torch.Tensor, ready_event=None):
     if key not in _wgrad_buf_pool:
         _wgrad_buf_pool[key] = []
     _wgrad_buf_pool[key].append(buf)
-
-
-class _GTPCompositeWorkHandle:
-    """Waits on several collective handles as one, so GTPShardHandle still sees one handle."""
-
-    def __init__(self, handles):
-        self.handles = [h for h in handles if h is not None]
-
-    def wait(self):
-        """Wait on every underlying handle, in issue order."""
-        for handle in self.handles:
-            handle.wait()
 
 
 def _stream_key(chain_id: str, group) -> tuple:
@@ -2653,7 +2636,11 @@ class GTPShardedParam(torch.nn.Parameter):
             placement = get_gtp_placement(self)
             nvtx_range_push(f"{nvtx_label}.{placement.name}_rs")
             collective = placement.reduce_scatter(
-                self._weights, wgrads, out_buffers, fp32_accumulation=fp32_accumulation
+                self._weights,
+                wgrads,
+                out_buffers,
+                fp32_accumulation=fp32_accumulation,
+                alloc_scratch=_wgrad_pool_get,
             )
             if not async_op and collective.handle is not None:
                 collective.handle.wait()

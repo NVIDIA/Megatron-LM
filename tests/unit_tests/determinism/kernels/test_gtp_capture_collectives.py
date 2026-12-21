@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
+from megatron.core.tensor_parallel import gtp_placements
 from megatron.core.tensor_parallel.gtp_cuda_graphs import GraphWgradRingSlot
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (
     _torchrun_dist_init,
@@ -84,7 +85,7 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
             return gather(*args, **kwargs)
 
         monkeypatch.setattr(gtp, "gather_along_first_dim", observed_gather)
-        reduce_scatter = gtp.reduce_scatter_along_first_dim
+        reduce_scatter = gtp_placements.reduce_scatter_along_first_dim
 
         def observed_reduce_scatter(*args, **kwargs):
             assert torch.cuda.current_stream() == rs_stream
@@ -93,7 +94,9 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
                 torch.cuda._sleep(20_000_000)
             return reduce_scatter(*args, **kwargs)
 
-        monkeypatch.setattr(gtp, "reduce_scatter_along_first_dim", observed_reduce_scatter)
+        monkeypatch.setattr(
+            gtp_placements, "reduce_scatter_along_first_dim", observed_reduce_scatter
+        )
 
     def step():
         for param in params:

@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
+from megatron.core.tensor_parallel import gtp_placements
 from megatron.core.tensor_parallel.gtp_placements import (
     GTPCollectiveResult,
     RowShardPlacement,
@@ -82,7 +83,7 @@ def test_row_shard_reduce_scatter_single_and_batched(monkeypatch):
         calls.append((grad, group, async_op, output))
         return output, None
 
-    monkeypatch.setattr(gtp, "reduce_scatter_along_first_dim", fake_rs)
+    monkeypatch.setattr(gtp_placements, "reduce_scatter_along_first_dim", fake_rs)
     monkeypatch.setattr(torch.distributed, "_coalescing_manager", lambda **kw: nullcontext())
 
     w0 = SimpleNamespace(group=fake_group)

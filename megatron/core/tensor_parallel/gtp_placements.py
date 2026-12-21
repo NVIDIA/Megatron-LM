@@ -6,6 +6,13 @@ from dataclasses import dataclass, field
 
 import torch
 
+try:
+    from transformer_engine.pytorch.distributed import reduce_scatter_along_first_dim
+except (ImportError, ModuleNotFoundError):
+    from unittest.mock import MagicMock
+
+    reduce_scatter_along_first_dim = MagicMock()
+
 
 @dataclass
 class GTPCollectiveResult:
@@ -63,15 +70,15 @@ class RowShardPlacement:
         return GTPCollectiveResult(gathered)
 
     @staticmethod
-    def reduce_scatter(weights, grads, outputs, *, fp32_accumulation) -> GTPCollectiveResult:
+    def reduce_scatter(
+        weights, grads, outputs, *, fp32_accumulation, alloc_scratch=None
+    ) -> GTPCollectiveResult:
         """Enqueue gradient reductions and return any deferred completion to the scheduler."""
-        from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
-
         group = weights[0].group
         if fp32_accumulation:
-            return _reduce_row_shards_fp32(grads, outputs, group)
+            return _reduce_row_shards_fp32(grads, outputs, group, alloc_scratch=alloc_scratch)
         if len(grads) == 1:
-            output, _ = gtp.reduce_scatter_along_first_dim(
+            output, _ = reduce_scatter_along_first_dim(
                 grads[0], group, async_op=False, output=outputs[0]
             )
             return GTPCollectiveResult([output])
@@ -79,17 +86,28 @@ class RowShardPlacement:
         reduced = []
         with torch.distributed._coalescing_manager(group=group, async_ops=False):
             for grad, output in zip(grads, outputs):
-                value, _ = gtp.reduce_scatter_along_first_dim(grad, group, output=output)
+                value, _ = reduce_scatter_along_first_dim(grad, group, output=output)
                 reduced.append(value)
         return GTPCollectiveResult(reduced)
 
 
-def _reduce_row_shards_fp32(grads, outputs, group):
+class GTPCompositeWorkHandle:
+    """Waits on several collective handles as one, so GTPShardHandle still sees one handle."""
+
+    def __init__(self, handles):
+        self.handles = [h for h in handles if h is not None]
+
+    def wait(self):
+        """Wait on every underlying handle, in issue order."""
+        for handle in self.handles:
+            handle.wait()
+
+
+def _reduce_row_shards_fp32(grads, outputs, group, *, alloc_scratch=None):
     """Keep the grouped all-to-all and deferred FP32 sums under one completion handle."""
     from megatron.core.distributed.reduce_scatter_with_fp32_accumulation import (
         reduce_scatter_with_fp32_accumulation,
     )
-    from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
 
     reduced, sum_handles, scratch_buffers = [], [], []
 
@@ -100,7 +118,10 @@ def _reduce_row_shards_fp32(grads, outputs, group):
             output = torch.empty(shape, dtype=torch.float32, device=grad.device)
         elif output.dtype != torch.float32:
             raise RuntimeError("[GTP] fp32-accumulating reduce-scatter needs an FP32 output buffer")
-        buffer = gtp._wgrad_pool_get(tuple(grad.shape), grad.dtype, grad.device)
+        if alloc_scratch is not None:
+            buffer = alloc_scratch(tuple(grad.shape), grad.dtype, grad.device)
+        else:
+            buffer = torch.empty(tuple(grad.shape), dtype=grad.dtype, device=grad.device)
         handle = reduce_scatter_with_fp32_accumulation(
             output,
             grad,
@@ -122,7 +143,7 @@ def _reduce_row_shards_fp32(grads, outputs, group):
         # Only the coalescing manager owns real collective completion. Sums run afterward.
         for handle in sum_handles:
             handle.all_to_all_handle = None
-        handle = gtp._GTPCompositeWorkHandle([manager, *sum_handles])
+        handle = GTPCompositeWorkHandle([manager, *sum_handles])
     else:
         issue(grads[0], outputs[0])
         handle = sum_handles[0]
