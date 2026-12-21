@@ -582,6 +582,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         input_ids: Optional[torch.Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
         replay_topk_idx: Optional[torch.Tensor] = None,
+        seq_aux_stats: Optional[list[torch.Tensor]] = None,
     ):
         """Compute token routing for preprocessing.
 
@@ -597,13 +598,13 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         with RouterReplay.replay_indices_for_call(
             getattr(self.router, "router_replay", None), replay_topk_idx
         ):
-            probs, routing_map = apply_module(self.router)(
+            return apply_module(self.router)(
                 hidden_states,
                 padding_mask,
                 input_ids=input_ids,
                 packed_seq_params=packed_seq_params,
+                **({"seq_aux_stats": seq_aux_stats} if seq_aux_stats is not None else {}),
             )
-        return probs, routing_map
 
     @maybe_skip_or_early_return_by_te_cuda_graph("preprocess")
     def preprocess(
@@ -784,6 +785,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         input_ids: Optional[torch.Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
         replay_topk_idx: Optional[torch.Tensor] = None,
+        seq_aux_stats: Optional[list[torch.Tensor]] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Forward pass for the MoE layer.
 
@@ -804,6 +806,8 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 tokens, ``[seq_length * bsz, topk]``, replayed in place of the micro-batch's
                 (see ``ChunkedRouterReplay``). Being an argument, they are also what a
                 recompute of this call replays.
+            seq_aux_stats: If supplied, append local score sums and expert counts for the
+                caller that owns the full sequence.
         Returns:
             A tuple containing the output tensor and the MLP bias, if any.
         """
@@ -813,6 +817,15 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 "are enabled without also enabling sequence parallelism."
             )
         self.select_token_dispatcher()
+        collect_seq_aux = seq_aux_stats is not None
+
+        def return_outputs(outputs):
+            if seq_aux_stats is None:
+                return outputs
+            # The score sums must be checkpoint outputs to receive their gradient on recompute.
+            output, bias, scores, counts = outputs
+            seq_aux_stats.extend((scores, counts))
+            return output, bias
 
         if self.config.moe_megakernel_backend is not None:
             if intermediate_tensors is not None:
@@ -822,18 +835,21 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 )
 
             def megakernel_forward(hidden_states, padding_mask):
+                stats = [] if collect_seq_aux else None
                 probs, routing_map = self.route(
                     hidden_states,
                     padding_mask,
                     input_ids,
                     packed_seq_params=packed_seq_params,
                     replay_topk_idx=replay_topk_idx,
+                    **({"seq_aux_stats": stats} if stats is not None else {}),
                 )
                 # Like dropless HybridEP, the megakernel gives padding tokens no routes and skips
                 # them.
-                return apply_module(self.megakernel_experts)(
+                output = apply_module(self.megakernel_experts)(
                     hidden_states, probs, routing_map, padding_mask
                 )
+                return (output, None, *stats) if stats is not None else output
 
             if self.moe_layer_recompute and self.training:
                 output = precision_aware_checkpoint(
@@ -841,11 +857,12 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 )
             else:
                 output = megakernel_forward(hidden_states, padding_mask)
-            return output, None
+            return return_outputs(output) if collect_seq_aux else (output, None)
 
         # MoE forward: route -> dispatch -> compute -> combine
         def custom_forward(hidden_states, intermediate_tensors=None, padding_mask=None):
             shared_expert_output = None
+            stats = [] if collect_seq_aux else None
             try:
                 if "route" in self.fwd_execution_map:
                     # preprocess rebinds hidden_states to the dispatch input (latent, flattened);
@@ -860,6 +877,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                         input_ids,
                         packed_seq_params=packed_seq_params,
                         replay_topk_idx=replay_topk_idx,
+                        **({"seq_aux_stats": stats} if stats is not None else {}),
                     )
                     hidden_states, probs = self.preprocess(
                         layer_input,
@@ -905,14 +923,19 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 if intermediate_tensors is not None:
                     return output
 
-            return output, mlp_bias
+            return (output, mlp_bias, *stats) if stats is not None else (output, mlp_bias)
 
         if self.config.moe_training_matches_inference and not InferenceMode.is_active():
-            return training_matches_inference_forward(
-                self, custom_forward, hidden_states, intermediate_tensors, padding_mask, input_ids
+            outputs = training_matches_inference_forward(
+                self,
+                custom_forward,
+                hidden_states,
+                intermediate_tensors,
+                padding_mask,
+                input_ids,
+                return_seq_aux_stats=collect_seq_aux,
             )
-
-        if self.moe_layer_recompute and self.training:
+        elif self.moe_layer_recompute and self.training:
             outputs = precision_aware_checkpoint(
                 custom_forward,
                 self.config,
@@ -924,7 +947,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         else:
             outputs = custom_forward(hidden_states, intermediate_tensors, padding_mask)
 
-        return outputs
+        return return_outputs(outputs)
 
     def backward_dw(self, routed_experts: bool = True, shared_experts: bool = False):
         """Compute weight gradients for experts and shared experts."""
