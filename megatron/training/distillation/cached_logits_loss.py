@@ -88,6 +88,7 @@ import torch.utils.data
 from megatron.core import parallel_state
 from megatron.core._rank_utils import safe_get_rank
 from megatron.core.models.common.language_module.language_module import LanguageModule
+from megatron.core.ops.loss.sparse_logprobs import sparse_logprobs
 from megatron.training.distillation.utils import (
     BATCHED_TAR_RE,
     CACHED_LOGITS_LOGPROB_SENTINEL,
@@ -155,9 +156,8 @@ class StudentLogitsCapture:
         # NOTE: Assumes main head runs after MTP layers, overwriting this value prior to pop().
         logits = output[0] if isinstance(output, tuple) else output
         # CrossEntropyTarget consumes logits in place (e.g., native FP32 CE and TE CE with
-        # overwrite_input=True), and topk_kl_div subtracts the row max in place on FP32
-        # input. Keep a differentiable copy so neither loss mutates storage needed by the
-        # other's forward or backward.
+        # overwrite_input=True). Keep a differentiable copy for KD, which reads the original
+        # logits in both forward and backward.
         self._logits = logits.clone()
 
     def pop(self) -> torch.Tensor:
@@ -1137,21 +1137,9 @@ def topk_kl_div(
     add_ghost_token: bool = False,
 ) -> torch.Tensor:
     """Compute the KL divergence between student and teacher's top-K log-probs."""
-    student_logits = student_logits.float()
     teacher_topk_logprobs = teacher_topk_logprobs.float()
 
-    # ---- TP-aware student softmax / log-softmax ----
-    logits_max, _ = student_logits.max(dim=-1, keepdim=True)
-    if tp_size > 1:
-        dist.all_reduce(logits_max, op=dist.ReduceOp.MAX, group=tp_group)
-    student_logits -= logits_max.detach()  # purely for numerical stability
-
-    sum_exp = student_logits.exp().sum(dim=-1, keepdim=True)
-    if tp_size > 1:
-        sum_exp = dist_nn.functional.all_reduce(sum_exp, op=dist.ReduceOp.SUM, group=tp_group)
-    student_logprobs = student_logits - sum_exp.log()
-
-    # ---- Gather student log-probs at teacher's top-K positions (local shard only) ----
+    # ---- Select the teacher's top-K positions on this shard ----
     local_vocab_size = student_logits.size(-1)
     offset = local_vocab_size * tp_rank
     mask = (
@@ -1162,7 +1150,7 @@ def topk_kl_div(
     # Clamp out-of-range indices to avoid index errors; their contributions are zeroed by the mask
     teacher_local_indices = (teacher_topk_indices - offset).clamp(0, local_vocab_size - 1)
     # In TP > 1, may contain duplicate values due to clamping above, so they are masked downstream
-    student_topk_logprobs = torch.gather(student_logprobs, -1, teacher_local_indices)
+    student_topk_logprobs = sparse_logprobs(student_logits, teacher_local_indices, tp_size, tp_group)
 
     # ---- Add a "ghost" token containing sum of non-top-K probabilities to both student and teacher ----
     if add_ghost_token:
