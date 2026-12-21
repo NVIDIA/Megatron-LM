@@ -37,6 +37,24 @@ forward computes `RMSNorm(x) * sigmoid(gate)`; backward uses
 the layout-aware kernel and select their gate formula at compile time. Existing
 KDA head-count and head-dimension constraints still apply.
 
+## Speed-oriented KDA preprocessing
+
+Set `kda_pre_gdr_fast=True` with `gdn_pre_gated_delta_rule_fusion=True` to
+opt in to rolling convolution kernels for packed KDA training. The CLI flags
+are `--kda-pre-gdr-fast` and `--gdn-pre-gated-delta-rule-fusion`. Leave
+`kda_pre_gdr_memory_efficient` off. The two preprocessing modes are mutually
+exclusive. The selective F and output norm checkpoints remain independent.
+
+The optimized path expects contiguous BF16 QKV, batch size one, head
+dimension 128, an even number of local heads, a width-four BF16 filter and
+a local token count divisible by 32. Other layouts use the regular fused
+kernels. Each warp moves a four-token window across two heads. Forward saves
+the same post-SiLU QK as regular fusion. Backward consumes the QKV output
+gradients directly and retains only three rows of SiLU gradients for the CP
+boundary correction. It reuses the existing halo exchange and masks taps at
+document boundaries. FP32 filter-gradient accumulation uses atomic adds.
+As with regular fusion, deterministic mode is unsupported.
+
 ## KDA activation memory controls
 
 These training options are independent. Use `recompute_granularity="selective"`

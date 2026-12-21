@@ -1276,7 +1276,10 @@ class KimiDeltaAttention(_GDNBase):
         A_log = get_parameter_local_cp(self.A_log, dim=0, cp_group=cp_group_headwise)
         dt_bias = get_parameter_local_cp(self.dt_bias, dim=0, cp_group=cp_group_headwise)
         # Both regular and checkpointed preprocessing can use projection views.
-        replay_state = KDAReplayState(reuse_views=not self.use_legacy_fused_projections)
+        replay_state = KDAReplayState(
+            reuse_views=not self.use_legacy_fused_projections,
+            prefer_speed=self.config.kda_pre_gdr_fast,
+        )
         run_pre_kda = partial(
             fused_streamed_pre_kda,
             num_heads=A_log.numel(),

@@ -427,3 +427,90 @@ def test_memory_efficient_pre_kda(cp_size, rank, me, modules, mxfp8, monkeypatch
             )
     finally:
         Utils.destroy_model_parallel()
+
+
+def test_fast_kda_config():
+    """The speed policy only applies to regular fused KDA training."""
+    with pytest.raises(ValueError, match="requires KDA"):
+        replace(_make_config(), kda_pre_gdr_fast=True)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        replace(
+            _make_config(),
+            gdn_pre_gated_delta_rule_fusion=True,
+            kda_pre_gdr_fast=True,
+            kda_pre_gdr_memory_efficient=True,
+        )
+
+
+@pytest.mark.internal
+@pytest.mark.skipif(not HAVE_FUSED_PRE_KDA, reason="requires fused KDA")
+@pytest.mark.parametrize(
+    "cp_size,local_tokens,dim,packed,expected",
+    [
+        (1, 128, 128, True, True),
+        (2, 128, 128, True, True),
+        (1, 128, 128, False, True),
+        (1, 127, 128, True, False),
+        (1, 128, 64, True, False),
+    ],
+)
+def test_fast_kda_preprocessing(cp_size, local_tokens, dim, packed, expected, monkeypatch):
+    """Compare every output and gradient including short documents across a CP split."""
+    from megatron.core import parallel_state
+    from megatron.core.fusions import kda_fast
+
+    if Utils.world_size % cp_size:
+        pytest.skip("requires a multiple of the CP size")
+    Utils.initialize_model_parallel(1, 1, context_parallel_size=cp_size)
+    try:
+        group = parallel_state.get_context_parallel_group()
+        generator = torch.Generator(device="cuda").manual_seed(49 + group.rank())
+
+        def sample(*shape):
+            return torch.randn(*shape, device="cuda", generator=generator, dtype=torch.bfloat16)
+
+        heads = 4
+        c = heads * dim
+        inputs = [sample(local_tokens, 1, k) for k in (3 * c, c, c, heads)]
+        inputs.append(sample(3 * c, 1, 4) * 0.1)
+        for value in inputs:
+            value.requires_grad_()
+        bounds = [0]
+        if packed:
+            bounds.extend([1, 31, 32, 33, 67])
+            if cp_size == 2:
+                bounds.extend([126, 129, 130, 161])
+        bounds.append(local_tokens * cp_size)
+        cu = torch.tensor(bounds, dtype=torch.int32, device="cuda")
+
+        def apply(fast):
+            return fused_pre_kda_module.fused_streamed_pre_kda(
+                *inputs,
+                None,
+                num_heads=heads,
+                head_dim=dim,
+                cp_group=group,
+                cu_seqlens=cu,
+                replay_state=fused_pre_kda_module.KDAReplayState(
+                    reuse_views=True, prefer_speed=fast
+                ),
+            )
+
+        baseline = apply(False)
+        grad = [sample(*v.shape).to(v.dtype) * 0.01 for v in baseline]
+        reference = torch.autograd.grad(baseline, inputs, grad)
+        calls = []
+        launch = kda_fast.rolling_conv
+
+        def record(*args, **kwargs):
+            calls.append(kwargs.get("dx") is not None)
+            return launch(*args, **kwargs)
+
+        monkeypatch.setattr(kda_fast, "rolling_conv", record)
+        actual = apply(True)
+        torch.testing.assert_close(actual, baseline, atol=0, rtol=0)
+        grads = torch.autograd.grad(actual, inputs, grad)
+        assert calls == ([False, True] if expected else [])
+        torch.testing.assert_close(grads, reference, atol=1e-3, rtol=1e-3)
+    finally:
+        Utils.destroy_model_parallel()
