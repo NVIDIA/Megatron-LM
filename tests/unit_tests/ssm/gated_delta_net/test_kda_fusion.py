@@ -285,6 +285,7 @@ def test_memory_efficient_pre_kda(cp_size, rank, recompute, mxfp8, monkeypatch):
                 config,
                 fp8="e4m3",
                 fp8_recipe="mxfp8",
+                gdn_gated_output_norm_fusion=True,
                 linear_num_key_heads=32,
                 linear_num_value_heads=32,
             )
@@ -353,6 +354,7 @@ def test_memory_efficient_pre_kda(cp_size, rank, recompute, mxfp8, monkeypatch):
         actual = y + actual
         if mxfp8:
             assert seen == [True] * 4
+            assert efficient.recompute_norm_out and efficient.out_proj.save_original_input
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
         if recompute != "gdn":
             assert all(storage.nbytes() == 0 for storage in buffers)

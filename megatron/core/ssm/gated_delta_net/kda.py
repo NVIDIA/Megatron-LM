@@ -328,6 +328,24 @@ class KimiDeltaAttention(_GDNBase):
         # Pass raw g to FLA and let the KDA kernel apply A_log and dt_bias.
         self.use_gate_in_kernel = True
 
+        # Rebuild the fused norm locally. TE must retain the original input so the
+        # norm checkpoint can also release the projection's saved activation.
+        if (
+            config.kda_pre_gdr_memory_efficient
+            and config.gdn_gated_output_norm_fusion
+            and not self.recompute_gdn
+            and config.recompute_granularity != "full"
+            and config.linear_cp_mode == "chunkwise"
+            and config.fp8
+            and config.fp8_recipe == "mxfp8"
+            and not _kda_fp8_disabled(config)
+            and hasattr(self.out_proj, "save_original_input")
+        ):
+            from megatron.core.extensions.transformer_engine import set_save_original_input
+
+            set_save_original_input(self.out_proj)
+            self.recompute_norm_out = True
+
     def _setup_variant_attrs(self) -> None:
         """Set KDA dimensions, projection checkpoint metadata, and kernel callable."""
 
