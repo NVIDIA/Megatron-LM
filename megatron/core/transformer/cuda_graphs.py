@@ -938,8 +938,8 @@ def register_capture_constant(tensor: torch.Tensor) -> None:
         constants = _CudagraphGlobalRecord.unowned_capture_constants
         if not constants:
             logger.warning(
-                "CUDA graph captured outside capture_constants(); cached positional "
-                "embeddings it reads are retained for the process lifetime."
+                "CUDA graph captured outside capture_constants(); cached constants "
+                "it reads are retained for the process lifetime."
             )
     constants[id(tensor)] = tensor
 
