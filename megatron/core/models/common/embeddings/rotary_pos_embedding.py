@@ -33,7 +33,6 @@ from megatron.core.transformer.cuda_graphs import (
     ConstantCacheKey,
     ConstantCacheOwner,
     ConstantCacheSpec,
-    clear_all_capture_constant_caches,
     register_capture_constant,
 )
 from megatron.core.utils import deprecate_inference_params, internal_api
@@ -41,22 +40,7 @@ from megatron.core.utils import deprecate_inference_params, internal_api
 logger = logging.getLogger(__name__)
 
 
-__all__ = [
-    'RotaryEmbedding',
-    'MultimodalRotaryEmbedding',
-    'RotaryCacheKey',
-    'RotaryCacheOwner',
-    'RotaryCacheSpec',
-    'RotaryEmbeddingCache',
-    'clear_all_rotary_caches',
-]
-
-DEFAULT_ROTARY_CACHE_CAPACITY = DEFAULT_CONSTANT_CACHE_CAPACITY
-RotaryCacheSpec = ConstantCacheSpec
-RotaryCacheKey = ConstantCacheKey
-RotaryCacheOwner = ConstantCacheOwner
-RotaryEmbeddingCache = CaptureConstantCache
-clear_all_rotary_caches = clear_all_capture_constant_caches
+__all__ = ['RotaryEmbedding', 'MultimodalRotaryEmbedding']
 
 
 class RotaryEmbedding(nn.Module):
@@ -83,14 +67,14 @@ class RotaryEmbedding(nn.Module):
     """
 
     # Maximum number of ordinary cached entries shared across instances of this class.
-    CACHE_CAPACITY_FOR_NON_CG_EMBS = DEFAULT_ROTARY_CACHE_CAPACITY
-    _cache: ClassVar[RotaryEmbeddingCache] = RotaryEmbeddingCache(CACHE_CAPACITY_FOR_NON_CG_EMBS)
+    CACHE_CAPACITY_FOR_NON_CG_EMBS = DEFAULT_CONSTANT_CACHE_CAPACITY
+    _cache: ClassVar[CaptureConstantCache] = CaptureConstantCache(CACHE_CAPACITY_FOR_NON_CG_EMBS)
 
     def __init_subclass__(cls, **kwargs) -> None:
         super().__init_subclass__(**kwargs)
-        # Give each subclass its own isolated RotaryEmbeddingCache unless it defines one.
+        # Give each subclass its own isolated CaptureConstantCache unless it defines one.
         if "_cache" not in cls.__dict__:
-            cls._cache = RotaryEmbeddingCache(cls.CACHE_CAPACITY_FOR_NON_CG_EMBS)
+            cls._cache = CaptureConstantCache(cls.CACHE_CAPACITY_FOR_NON_CG_EMBS)
         if "forward" not in cls.__dict__:
             base_forward = cls.forward
 
@@ -139,7 +123,7 @@ class RotaryEmbedding(nn.Module):
 
         if type(self) is RotaryEmbedding:
             self._register_cache_spec(
-                RotaryCacheSpec.from_params(
+                ConstantCacheSpec.from_params(
                     RotaryEmbedding,
                     {
                         "dim": dim,
@@ -158,13 +142,13 @@ class RotaryEmbedding(nn.Module):
             )
 
     def _register_cache_spec(
-        self, spec: RotaryCacheSpec, tracked_attrs: Sequence[str] = ()
+        self, spec: ConstantCacheSpec, tracked_attrs: Sequence[str] = ()
     ) -> None:
         self._cache_spec = spec
         self._cache_tracked_attrs = tuple(tracked_attrs)
         type(self)._cache.register_owner(self, spec, tracked_attrs=self._cache_tracked_attrs)
 
-    def _ensure_cache_owner(self) -> RotaryCacheOwner | None:
+    def _ensure_cache_owner(self) -> ConstantCacheOwner | None:
         owner = type(self)._cache.get_owner(self)
         if owner is not None:
             return owner
@@ -238,7 +222,7 @@ class RotaryEmbedding(nn.Module):
 
         self._move_tracked_tensor_to_cuda()
         device, emb_dtype = self._cache_device_and_dtype()
-        key = RotaryCacheKey.from_params(
+        key = ConstantCacheKey.from_params(
             self._get_cache_owner(),
             "emb",
             {
@@ -422,7 +406,7 @@ class RotaryEmbedding(nn.Module):
         cp_sharded = cp_group is not None and cp_group.size() > 1 and not packed_seq
         normalized_mscale = self._normalize_cos_sin_mscale(mscale)
 
-        cos_sin_key = RotaryCacheKey.from_params(
+        cos_sin_key = ConstantCacheKey.from_params(
             owner,
             "cos_sin",
             {
@@ -437,7 +421,7 @@ class RotaryEmbedding(nn.Module):
                 "mscale": normalized_mscale,
             },
         )
-        emb_key = RotaryCacheKey.from_params(
+        emb_key = ConstantCacheKey.from_params(
             owner,
             "emb",
             {

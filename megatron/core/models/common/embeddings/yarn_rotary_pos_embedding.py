@@ -10,11 +10,9 @@ from typing import Optional
 import torch
 from torch import Tensor
 
-from megatron.core.models.common.embeddings.rotary_pos_embedding import (
-    RotaryCacheSpec,
-    RotaryEmbedding,
-)
+from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.cuda_graphs import ConstantCacheSpec
 from megatron.core.utils import internal_api
 
 logger = logging.getLogger(__name__)
@@ -100,7 +98,7 @@ class YarnRotaryEmbedding(RotaryEmbedding):
 
         if type(self) is YarnRotaryEmbedding:
             self._register_cache_spec(
-                RotaryCacheSpec.from_params(
+                ConstantCacheSpec.from_params(
                     YarnRotaryEmbedding,
                     {
                         "dim": int(self.dim),

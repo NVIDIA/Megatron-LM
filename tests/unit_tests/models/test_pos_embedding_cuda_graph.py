@@ -13,13 +13,7 @@ import pytest
 import torch
 
 from megatron.core.inference.utils import InferenceMode
-from megatron.core.models.common.embeddings.rotary_pos_embedding import (
-    RotaryCacheKey,
-    RotaryCacheSpec,
-    RotaryEmbedding,
-    RotaryEmbeddingCache,
-    clear_all_rotary_caches,
-)
+from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from megatron.core.models.common.embeddings.yarn_rotary_pos_embedding import YarnRotaryEmbedding
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
@@ -28,9 +22,13 @@ from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.cuda_graphs import (
+    CaptureConstantCache,
+    ConstantCacheKey,
+    ConstantCacheSpec,
     CudaGraphManager,
     _CudagraphGlobalRecord,
     capture_constants,
+    clear_all_capture_constant_caches,
     create_cudagraphs,
     delete_cuda_graphs,
     release_capture_constants,
@@ -698,9 +696,9 @@ def test_cp_cos_sin_shrink_and_regrow_uses_exact_seq_len(embedding_type):
 
 
 class _StandaloneRotaryModule(torch.nn.Module):
-    """Minimal non-RotaryEmbedding module composing RotaryEmbeddingCache."""
+    """Minimal non-RotaryEmbedding module composing CaptureConstantCache."""
 
-    _cache = RotaryEmbeddingCache()
+    _cache = CaptureConstantCache()
 
     def __init__(self, dim: int, base: float = 10000.0) -> None:
         super().__init__()
@@ -710,13 +708,13 @@ class _StandaloneRotaryModule(torch.nn.Module):
                 base ** (torch.arange(0, dim, 2, dtype=torch.float32, device=device) / dim)
             )
             self.freq_scale = torch.ones(dim // 2, dtype=torch.float32, device=device)
-        spec = RotaryCacheSpec.from_params(type(self), {"dim": dim, "base": float(base)})
+        spec = ConstantCacheSpec.from_params(type(self), {"dim": dim, "base": float(base)})
         self._cache_owner = self._cache.register_owner(
             self, spec, tracked_attrs=("inv_freq", "freq_scale")
         )
 
     def forward(self, seq_len: int) -> torch.Tensor:
-        key = RotaryCacheKey.from_params(
+        key = ConstantCacheKey.from_params(
             self._cache_owner.resolve(self),
             "emb",
             {"seq_len": seq_len, "device": self.inv_freq.device},
@@ -733,10 +731,10 @@ class _StandaloneRotaryModule(torch.nn.Module):
 
 
 def test_standalone_rotary_cache_composition():
-    """Standalone nn.Module classes support multi-tensor tracking and clear_all_rotary_caches()."""
+    """Standalone nn.Module classes support multi-tensor tracking and global cache clearing."""
     Utils.initialize_model_parallel(1, 1)
     try:
-        clear_all_rotary_caches()
+        clear_all_capture_constant_caches()
         a = _StandaloneRotaryModule(32)
         b = _StandaloneRotaryModule(32)
         mutated = _StandaloneRotaryModule(32)
@@ -751,19 +749,19 @@ def test_standalone_rotary_cache_composition():
         emb_ref = weakref.ref(emb_a)
         del emb_a
 
-        clear_all_rotary_caches()
+        clear_all_capture_constant_caches()
         gc.collect()
         assert emb_ref() is None
         assert rope_ref() is None
     finally:
-        clear_all_rotary_caches()
+        clear_all_capture_constant_caches()
         Utils.destroy_model_parallel()
 
 
 def test_rotary_cache_serialization_and_subclass_contracts():
     """Verify torch.save/deepcopy, subclass forward.cache_clear(), and forward() override parity."""
     # 1. torch.save (CPU init, no process group) and deepcopy (warm & mutated) preserve semantics.
-    clear_all_rotary_caches()
+    clear_all_capture_constant_caches()
     saved_pairs = []
     for cls in (RotaryEmbedding, YarnRotaryEmbedding):
         cpu_mod = cls(32, 1.0, use_cpu_initialization=True, cp_group=None)
@@ -814,5 +812,5 @@ def test_rotary_cache_serialization_and_subclass_contracts():
         torch.testing.assert_close(cos, expected_emb.cos().to(torch.bfloat16), rtol=0, atol=0)
         torch.testing.assert_close(sin, expected_emb.sin().to(torch.bfloat16), rtol=0, atol=0)
     finally:
-        clear_all_rotary_caches()
+        clear_all_capture_constant_caches()
         Utils.destroy_model_parallel()
