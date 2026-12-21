@@ -47,7 +47,7 @@ class YarnRotaryEmbedding(RotaryEmbedding):
             FutureWarning is emitted. It becomes required when the fallback is removed.
     """
 
-    _FREQ_TENSOR_ATTRS: tuple[str, ...] = ("inv_freq_extra", "inv_freq_inter")
+    _INITIALIZED_TENSORS: tuple[str, ...] = ("inv_freq_extra", "inv_freq_inter")
 
     def __init__(
         self,
@@ -138,7 +138,7 @@ class YarnRotaryEmbedding(RotaryEmbedding):
         ), "Yarn RoPE does not support interleaved rotary embeddings"
 
         # move `inv_freq_extra` and `inv_freq_inter` to GPU once at the first forward pass
-        self._move_freq_tensors_to_cuda()
+        self.move_initialized_tensors_to_gpu()
 
         low, high = _yarn_find_correction_range(
             self.beta_fast,
