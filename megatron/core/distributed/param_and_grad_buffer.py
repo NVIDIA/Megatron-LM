@@ -725,8 +725,7 @@ class _ParamAndGradBucketGroup:
             self.ddp_config.overlap_grad_reduce
             and self.communication_stream is not None
             and (
-                self.ddp_config.num_distributed_optimizer_instances > 1
-                or needs_comm_stream_scaling
+                self.ddp_config.num_distributed_optimizer_instances > 1 or needs_comm_stream_scaling
             )
         )
         scale_on_comm_stream = use_comm_stream and needs_comm_stream_scaling
@@ -740,9 +739,7 @@ class _ParamAndGradBucketGroup:
         # an average or sum in the data-parallel collective.
         # This mutates gradient communication state and must not be tracked by autograd.
         scaling_stream_context = (
-            torch.cuda.stream(self.communication_stream)
-            if scale_on_comm_stream
-            else nullcontext()
+            torch.cuda.stream(self.communication_stream) if scale_on_comm_stream else nullcontext()
         )
         with torch.no_grad(), scaling_stream_context:
             for bucket in self.buckets:
