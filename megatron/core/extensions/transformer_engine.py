@@ -2451,14 +2451,17 @@ class TELMHeadColumnParallelLinear(TEColumnParallelLinear):
         ``is_first_microbatch`` flag is still set for the main head. The FP4 head never runs as
         the first microbatch: for TE, that flag also makes the wgrad GEMM write over main_grad,
         and the FP4 head's backward runs after the main head's backward. Instead, its cached
-        FP4 weight is quantized again in place once per step. When this layer does not track
-        the first microbatch, the FP4 head does not either, and TE quantizes the weight at each
-        call.
+        FP4 weight is quantized again in place once per step. When this layer passes no
+        ``is_first_microbatch`` to TE (``_resolve_is_first_microbatch`` is None), the FP4 head
+        passes none either, and TE quantizes the weight at each call.
         """
         head = self._mtp_fp4_head
         if head.training != self.training:
             head.train(self.training)
-        if _resolve_is_first_microbatch(self) and not self._mtp_fp4_weight_refreshed:
+        is_first_microbatch = _resolve_is_first_microbatch(self)
+        # With None, TE quantizes the weight at each call and adds into main_grad.
+        head.is_repeated_layer = is_first_microbatch is None
+        if is_first_microbatch and not self._mtp_fp4_weight_refreshed:
             workspace = head._fp8_workspaces.get("weight")
             if hasattr(workspace, "quantize_"):
                 workspace.quantize_(self.weight)
