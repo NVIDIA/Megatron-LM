@@ -43,6 +43,24 @@ _LAUNCH_VARIABLES = (
 )
 
 
+def _child_coverage_args() -> list[str]:
+    """Record the isolated pytest in a separate data file for the parent's coverage combine."""
+    # The launcher also sets COVERAGE_FILE during test selection. Only start a
+    # tracer when the parent is actually collecting coverage.
+    coverage = sys.modules.get("coverage")
+    tracer = coverage.Coverage.current() if coverage is not None else None
+    if tracer is None:
+        return []
+    data_file = Path(tracer.get_option("run:data_file")).resolve()
+    args = ["-m", "coverage", "run", "--parallel-mode", f"--data-file={data_file}"]
+    if tracer.get_option("run:branch"):
+        args.append("--branch")
+    sources = tracer.get_option("run:source")
+    if sources:
+        args.append("--source=" + ",".join(sources))
+    return args
+
+
 def test_single_process_modules_in_their_own_process(request):
     """The single-process modules pass in a single-process pytest (with this run's marker selection)."""
     if single_process_runs_here():
@@ -55,6 +73,7 @@ def test_single_process_modules_in_their_own_process(request):
     env[SINGLE_PROCESS_ENV] = "1"
     command = [
         sys.executable,
+        *_child_coverage_args(),
         "-m",
         "pytest",
         "-q",
