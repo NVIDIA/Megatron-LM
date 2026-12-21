@@ -1174,9 +1174,14 @@ class ChunkedOptimizerStateOffloader:
         ]
 
     def _make_subset_groups(
-        self, params: Sequence[torch.Tensor], base_group_metadata: Sequence[dict]
+        self,
+        params: Sequence[torch.Tensor],
+        base_group_metadata: Sequence[dict],
+        empty_group_indices: Iterable[int] = (),
     ) -> tuple[List[dict], List[tuple[int, dict]]]:
-        params_by_group = collections.defaultdict(list)
+        params_by_group = collections.defaultdict(
+            list, {index: [] for index in empty_group_indices}
+        )
         for param in params:
             group_index = self._param_group_index_by_id.get(id(param))
             if group_index is None:
@@ -1204,7 +1209,16 @@ class ChunkedOptimizerStateOffloader:
         base_group_metadata: Sequence[dict],
         resulting_group_metadata: Dict[int, dict],
     ) -> None:
-        groups, indexed_groups = self._make_subset_groups(params, base_group_metadata)
+        empty_group_indices = ()
+        if not resulting_group_metadata:
+            # Optimizers such as FusedAdam advance group metadata even for locally empty
+            # groups. Give them those groups during the first subset step.
+            empty_group_indices = tuple(
+                index for index, group in enumerate(original_groups) if not group["params"]
+            )
+        groups, indexed_groups = self._make_subset_groups(
+            params, base_group_metadata, empty_group_indices
+        )
         if not groups:
             return
         self.optimizer.param_groups = groups
