@@ -15,6 +15,7 @@ from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.cuda_graphs import _set_capture_end, _set_capture_start
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.moe.experts import TEGroupedMLP
+from megatron.core.transformer.moe.megakernel.backend import MegakernelBackend
 from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
 from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher
 from megatron.core.transformer.spec_utils import get_submodules
@@ -27,7 +28,7 @@ from tests.unit_tests.test_utilities import Utils
 from tests.unit_tests.transformer.moe.megakernel_test_utils import drop_padding_routes
 
 
-class _RecordingMegakernel(torch.nn.Module):
+class _RecordingMegakernel(MegakernelBackend):
     """Megakernel backend stand-in that records the routes it computes: padding tokens dropped."""
 
     def __init__(self) -> None:
@@ -196,7 +197,7 @@ class TestMoELayerInit:
                     num_experts=1, moe_grouped_gemm=True
                 ).mlp
             )
-            backend = torch.nn.Identity()
+            backend = _RecordingMegakernel()
 
             def fail_if_constructed(*args, **kwargs):
                 del args, kwargs

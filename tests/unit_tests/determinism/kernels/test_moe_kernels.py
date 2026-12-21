@@ -44,6 +44,7 @@ from megatron.core.transformer.moe.experts import (
     TEGroupedMLP,
     _te_supports_scaled_tanh_srelu,
 )
+from megatron.core.transformer.moe.megakernel.backend import MegakernelBackend
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.moe.ops.virtual_expert_triton import VirtualExpertPlannerWorkspace
 from megatron.core.transformer.moe.router import InferenceTopKRouter, TopKRouter
@@ -1004,7 +1005,7 @@ def _padding_mask(pattern, batch_size, seq_length):
     return torch.rand(batch_size, seq_length, device="cuda") < 0.6
 
 
-class _CompactingMegakernel(torch.nn.Module):
+class _CompactingMegakernel(MegakernelBackend):
     """Megakernel backend stand-in that runs MOK's route compaction without MOK or Blackwell.
 
     It compacts the routes it receives with ``routing_map_to_indices``, whose Triton kernel
