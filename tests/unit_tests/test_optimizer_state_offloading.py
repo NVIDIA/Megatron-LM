@@ -1822,6 +1822,35 @@ def test_precision_aware_fp16_moments_chunked_offload_matches_reference_and_chec
             assert inner._scales[param][key].is_cuda
     optimizer_offload.synchronize_optimizer_state_for_checkpoint()
 
+    # 2b. Public DistributedOptimizer.load_state_dict() synchronizes the offloader before calling
+    #     inner.state_dict() so a pending first-chunk prefetch (chunk 0 on CUDA while _scales are
+    #     on CPU) does not trigger a TE get_unscaled_state() device mismatch.
+    dist_sd_after_step = dist_opt.state_dict()
+    before_dist_load = {
+        p: {k: inner.get_unscaled_state(p, k).clone() for k in ("exp_avg", "exp_avg_sq")}
+        for p in manager.selected_params
+    }
+    manager.prefetch_for_step()
+    assert manager._first_prefetch is not None
+    dist_opt.load_state_dict(dist_sd_after_step)
+    assert manager._first_prefetch is None
+    for param in manager.selected_params:
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert inner.state[param][key].device.type == "cpu"
+            assert inner.state[param][key].is_pinned()
+            assert inner._scales[param][key].device.type == "cpu"
+            torch.testing.assert_close(
+                inner.get_unscaled_state(param, key),
+                before_dist_load[param][key],
+                atol=1e-6,
+                rtol=1e-3,
+            )
+    step_both(1e-4)
+    for param in manager.selected_params:
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert inner._scales[param][key].is_cuda
+    optimizer_offload.synchronize_optimizer_state_for_checkpoint()
+
     # 3. initialize_state_for_loading -> reload -> resumed training restores _scales to CUDA.
     saved_model_states = {
         model_param: {

@@ -1353,6 +1353,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         for param_group in state_dict["optimizer"]["param_groups"]:
             needed_groups = make_needed_groups(param_group)
             param_groups_map[needed_groups] = param_group
+        if self._optimizer_state_offloader is not None:
+            self._optimizer_state_offloader.synchronize_for_checkpoint()
         inner_state_dict = self.optimizer.state_dict()
         state_dict_param_groups = []
         for inner_param_group in inner_state_dict["param_groups"]:
@@ -1400,7 +1402,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                                 for key in self.optimizer_state_keys
                             }
                             if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
-                                if self.config.store_param_remainders and self.config.bf16:
+                                if (
+                                    self.config.store_param_remainders
+                                    and model_param.dtype == torch.bfloat16
+                                ):
                                     tensors["master_param"] = init_shard(torch.int16)
                                 else:
                                     tensors["master_param"] = init_shard(
@@ -1609,6 +1614,19 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         return expanded_model_params, expanded_shard_main_params, expanded_start_offsets
 
+    def _set_te_scaled_state(self, param, state_name, tensor):
+        """Invoke TE FusedAdam.set_scaled_state without mutating caller-owned tensors in place."""
+        state = self.optimizer.state.get(param, {})
+        dst = state.get(state_name)
+        target_device = dst.device if isinstance(dst, torch.Tensor) else param.device
+        state_dtype = self.optimizer.name_to_dtype_map.get(state_name, torch.float32)
+        if state_dtype not in (torch.float32, torch.bfloat16):
+            # TE FusedAdam._apply_scale scales unscaled_state in place when it already resides
+            # on dst's device in FP32; copy to protect caller-owned checkpoint tensors.
+            needs_copy = tensor.device == target_device and tensor.dtype == torch.float32
+            tensor = tensor.to(device=target_device, dtype=torch.float32, copy=needs_copy)
+        self.optimizer.set_scaled_state(param, state_name, tensor)
+
     def _set_main_param_and_optimizer_states(self, model_param, tensors):
         """Set the main param and optimizer states corresponding to the input model_param.
 
@@ -1631,10 +1649,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     self.optimizer.state[sharded_model_param][k] = v
                     continue
 
-                if k == "param":
-                    self.optimizer.set_scaled_state(sharded_model_param, "master_param", v)
-                else:
-                    self.optimizer.set_scaled_state(sharded_model_param, k, v)
+                state_name = "master_param" if k == "param" else k
+                self._set_te_scaled_state(sharded_model_param, state_name, v)
         else:
             main_param = self.optimizer.param_groups[group_index]["params"][group_order]
             optim_state = self.optimizer.state[main_param]
@@ -1673,18 +1689,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         and key in self.optimizer.name_to_dtype_map
                         and dst_tensors[key].dtype == torch.float16
                     ):
-                        unscaled = tensors[source_key]
-                        needs_copy = (
-                            unscaled.device == dst_tensors[key].device
-                            and unscaled.dtype == torch.float32
-                        )
-                        self.optimizer.set_scaled_state(
-                            main_param,
-                            key,
-                            unscaled.to(
-                                device=dst_tensors[key].device, dtype=torch.float32, copy=needs_copy
-                            ),
-                        )
+                        self._set_te_scaled_state(main_param, key, tensors[source_key])
                     else:
                         dst_tensors[key].copy_(tensors[source_key])
 

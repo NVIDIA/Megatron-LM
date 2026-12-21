@@ -1094,6 +1094,31 @@ class TestDistributedOptimizer:
                                 assert value.dtype == torch.float16
                                 assert manager.optimizer._scales[param][key].device.type == 'cpu'
 
+            # Verify _set_main_param_and_optimizer_states never mutates caller-owned checkpoint
+            # tensors in place (TE _apply_scale scales FP32 inputs in place when devices match).
+            for model_param in dist_optimizer_B.model_param_group_index_map:
+                param_name = dist_optimizer_B._param_name(model_param)
+                caller_tensors = {
+                    key: tensor.clone() for key, tensor in source_states[param_name].items()
+                }
+                for _ in range(2):
+                    dist_optimizer_B._set_main_param_and_optimizer_states(
+                        model_param, caller_tensors
+                    )
+                    for key, expected in source_states[param_name].items():
+                        assert torch.equal(caller_tensors[key], expected), (
+                            f"caller-owned tensor '{key}' for '{param_name}' was mutated in place"
+                        )
+                restored_after_repeat = dist_optimizer_B._get_main_param_and_optimizer_states(
+                    model_param
+                )
+                for key, expected in source_states[param_name].items():
+                    actual = restored_after_repeat[key].detach().cpu()
+                    if key == 'param':
+                        assert torch.equal(actual, expected)
+                    else:
+                        torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-12)
+
             # Resume for one more step on both optimizers and verify post-resume state & re-save.
             gen_resume = torch.Generator(device='cuda')
             gen_resume.manual_seed(5678)
@@ -1120,6 +1145,120 @@ class TestDistributedOptimizer:
                 )
 
             save(optimizer_B.sharded_state_dict(model_sharded_sd_B, metadata=metadata), ckpt_dir_B)
+
+    @pytest.mark.skipif(
+        not is_te_min_version("2.1.0.dev0"),
+        reason="Precision-aware FusedAdam requires TE 2.1.0.dev0",
+    )
+    def test_chunked_offload_fp16_moments_mixed_bf16_fp32_params_checkpoint(
+        self, tmp_path_dist_ckpt
+    ):
+        """BF16 model with native FP32 params keeps FP32 masters under store_param_remainders."""
+        from megatron.core.transformer.module import convert_module_to_dtype_except_fp32_marked
+
+        Utils.initialize_model_parallel(1, 1)
+
+        def _build_mixed_model_and_optimizer(seed: int):
+            torch.manual_seed(seed)
+            model = MixedDtypeNet().cuda()
+            convert_module_to_dtype_except_fp32_marked(model, torch.bfloat16)
+            assert model.linear1.weight.dtype == torch.bfloat16
+            assert model.linear2.weight.dtype == torch.bfloat16
+            assert model.alpha.dtype == torch.float32
+            ddp_config = DistributedDataParallelConfig(
+                use_distributed_optimizer=True, grad_reduce_in_fp32=True
+            )
+            ddp_model = DistributedDataParallel(
+                TransformerConfig(num_attention_heads=1, num_layers=1), ddp_config, model
+            )
+            optimizer_config = OptimizerConfig(
+                optimizer='adam',
+                lr=1e-2,
+                bf16=True,
+                use_distributed_optimizer=True,
+                use_precision_aware_optimizer=True,
+                exp_avg_dtype=torch.float16,
+                exp_avg_sq_dtype=torch.float16,
+                store_param_remainders=True,
+                chunked_optimizer_state_offload=True,
+                optimizer_state_offload_chunk_size_mb=1,
+            )
+            optim = get_megatron_optimizer(optimizer_config, [ddp_model])
+            return ddp_model, optim
+
+        with TempNamedDir(
+            tmp_path_dist_ckpt / 'chunked_fp16_mixed_bf16_fp32', sync=True
+        ) as ckpt_dir:
+            metadata = {'distrib_optim_sharding_type': 'dp_reshardable'}
+            model_A, optimizer_A = _build_mixed_model_and_optimizer(seed=11)
+            dist_opt_A = optimizer_A.chained_optimizers[0]
+
+            torch.manual_seed(123)
+            for _ in range(2):
+                inputs = torch.randn(8, 128, dtype=torch.bfloat16, device='cuda')
+                model_A(inputs).sum().backward()
+                optimizer_A.step()
+                optimizer_A.offload_optimizer_state_for_forward()
+                optimizer_A.zero_grad()
+
+            save(
+                optimizer_A.sharded_state_dict(model_A.sharded_state_dict(), metadata=metadata),
+                ckpt_dir,
+            )
+
+            source_states = {}
+            for model_param in dist_opt_A.model_param_group_index_map:
+                tensors = dist_opt_A._get_main_param_and_optimizer_states(model_param)
+                expected_param_dtype = (
+                    torch.int16 if model_param.dtype == torch.bfloat16 else torch.float32
+                )
+                assert tensors['param'].dtype == expected_param_dtype
+                source_states[dist_opt_A._param_name(model_param)] = {
+                    key: tensor.detach().cpu().clone()
+                    for key, tensor in tensors.items()
+                    if key != 'step'
+                }
+
+            model_B, optimizer_B = _build_mixed_model_and_optimizer(seed=12)
+            with torch.no_grad():
+                for p_a, p_b in zip(model_A.parameters(), model_B.parameters()):
+                    p_b.copy_(p_a)
+
+            dist_opt_B = optimizer_B.chained_optimizers[0]
+            load_template = optimizer_B.sharded_state_dict(
+                model_B.sharded_state_dict(), is_loading=True, metadata=metadata
+            )
+            for model_param, (group_idx, group_order) in dist_opt_B.model_param_group_index_map.items():
+                shard = dist_opt_B.optimizer.param_groups[group_idx]['params'][group_order]
+                master = dist_opt_B.optimizer.state[shard]['master_param']
+                expected_dtype = (
+                    torch.int16 if model_param.dtype == torch.bfloat16 else torch.float32
+                )
+                assert master.dtype == expected_dtype
+
+            optimizer_B.load_state_dict(load(load_template, ckpt_dir))
+            for model_param in dist_opt_B.model_param_group_index_map:
+                param_name = dist_opt_B._param_name(model_param)
+                restored = dist_opt_B._get_main_param_and_optimizer_states(model_param)
+                for key, expected in source_states[param_name].items():
+                    actual = restored[key].detach().cpu()
+                    if key == 'param':
+                        assert torch.equal(actual, expected)
+                    else:
+                        torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-12)
+
+            inputs = torch.randn(8, 128, dtype=torch.bfloat16, device='cuda')
+            for model, optimizer in ((model_A, optimizer_A), (model_B, optimizer_B)):
+                model(inputs).sum().backward()
+                optimizer.step()
+                optimizer.offload_optimizer_state_for_forward()
+                optimizer.zero_grad()
+
+            for p_a, p_b in zip(model_A.parameters(), model_B.parameters()):
+                atol = 1e-5 if p_a.dtype == torch.float32 else 5e-4
+                torch.testing.assert_close(
+                    p_b.detach().cpu(), p_a.detach().cpu(), rtol=1e-3, atol=atol
+                )
 
     @pytest.mark.skipif(
         not is_torch_min_version("2.6a0"),
