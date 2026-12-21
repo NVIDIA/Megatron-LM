@@ -1,0 +1,16 @@
+# Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/88c69034ade976b6fa21e9851c4d56b1274cb2ee/docker/patches/deepep.patch
+# Source license: Apache-2.0. Original patch content is retained below.
+
+diff --git a/setup.py b/setup.py
+index 2fbb894..4ec9cc7 100644
+--- a/setup.py
++++ b/setup.py
+@@ -229,7 +229,7 @@ def get_extension_deep_ep_cpp():
+                  '-Wno-sign-compare', '-Wno-reorder', '-Wno-attributes']
+     nvcc_flags = ['-O3', '-Xcompiler', '-O3']
+     sources = ['csrc/deep_ep.cpp', 'csrc/kernels/runtime.cu', 'csrc/kernels/layout.cu', 'csrc/kernels/intranode.cu']
+-    include_dirs = ['csrc/']
++    include_dirs = ['csrc/', '/usr/local/cuda/include/cccl/']
+     library_dirs = []
+     nvcc_dlink = []
+     extra_link_args = ['-lcuda']
