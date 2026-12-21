@@ -6,6 +6,7 @@ The HTTP tests reuse the fake inference client and app builder from test_endpoin
 which pins the behavior shared with /v1/completions.
 """
 
+import asyncio
 import base64
 import contextlib
 import copy
@@ -13,9 +14,12 @@ import inspect
 import logging
 import re
 import socket
+import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
@@ -211,6 +215,100 @@ def test_extract_media_url_bytes(
     assert response.read_sizes == expected_read_sizes
 
 
+_CHUNKED_HEAD = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+
+@contextlib.contextmanager
+def _dripping_media_server(head, drip, tail, count=60, interval_s=0.05):
+    """Serve one response on 127.0.0.1: ``head``, then ``drip`` ``count`` times, one every
+    ``interval_s`` (each inside the socket timeout), then ``tail``."""
+    listener = socket.create_server(("127.0.0.1", 0))
+    listener.settimeout(10)
+
+    def serve():
+        try:
+            connection, _ = listener.accept()
+            with connection:
+                connection.recv(65536)  # The request.
+                connection.sendall(head)
+                for _ in range(count):
+                    time.sleep(interval_s)
+                    connection.sendall(drip)
+                connection.sendall(tail)
+        except OSError:
+            pass  # The client hung up.
+
+    server = threading.Thread(target=serve, daemon=True)
+    server.start()
+    try:
+        yield f"http://127.0.0.1:{listener.getsockname()[1]}/drip.png"
+    finally:
+        server.join()
+        listener.close()
+
+
+@pytest.mark.parametrize(
+    ("head", "drip", "tail"),
+    [
+        # The body, a byte at a time.
+        pytest.param(b"HTTP/1.1 200 OK\r\n\r\n", b"x", b"", id="body"),
+        # A header line, a byte at a time.
+        pytest.param(
+            b"HTTP/1.1 200 OK\r\nX-Drip: ",
+            b"x",
+            b"\r\nContent-Length: 1\r\n\r\nx",
+            id="header-line",
+        ),
+        # A chunk-size line's extension, a byte at a time.
+        pytest.param(_CHUNKED_HEAD + b"1;", b"x", b"\r\nx\r\n0\r\n\r\n", id="chunk-size-line"),
+        # Trailer lines after the last chunk, a line at a time.
+        pytest.param(
+            _CHUNKED_HEAD + b"1\r\nx\r\n0\r\n", b"X-Trailer: x\r\n", b"\r\n", id="trailers"
+        ),
+    ],
+)
+def test_remote_media_fetch_fails_at_its_deadline(monkeypatch, head, drip, tail):
+    """Each piece of a dripped response arrives inside the socket timeout; wherever in the
+    response the server drips, the fetch must still end at its deadline."""
+    monkeypatch.setattr(chat_completions_module, "_MEDIA_FETCH_TIMEOUT_S", 0.5)
+    # The SSRF guard refuses loopback; let it pass, and reach the server directly, never by proxy.
+    monkeypatch.setattr(
+        chat_completions_module.socket, "gethostbyname", lambda host: _PUBLIC_ADDRESS
+    )
+    monkeypatch.setenv("no_proxy", "*")
+
+    with _dripping_media_server(head, drip, tail) as url:  # a 3 s drip
+        start = time.monotonic()
+        with pytest.raises(ValueError, match="took longer than 0.5 s to fetch"):
+            _extract_media_url_bytes(url)
+        elapsed = time.monotonic() - start
+
+    assert elapsed < 1.5, f"the fetch took {elapsed:.2f} s against its 0.5 s deadline"
+
+
+@pytest.mark.parametrize("max_fetch_bytes", [None, 5])
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nimage", id="content-length"),
+        pytest.param(b"HTTP/1.1 200 OK\r\n\r\nimage", id="until-close"),
+        pytest.param(
+            _CHUNKED_HEAD + b"2\r\nim\r\n3\r\nage\r\n0\r\nX-Trailer: x\r\n\r\n", id="chunked"
+        ),
+    ],
+)
+def test_remote_media_fetch_reads_the_whole_response(monkeypatch, response, max_fetch_bytes):
+    """A response sent at once comes back whole through the real fetch, however it is framed."""
+    # The SSRF guard refuses loopback; let it pass, and reach the server directly, never by proxy.
+    monkeypatch.setattr(
+        chat_completions_module.socket, "gethostbyname", lambda host: _PUBLIC_ADDRESS
+    )
+    monkeypatch.setenv("no_proxy", "*")
+
+    with _dripping_media_server(response, drip=b"", tail=b"", count=0) as url:
+        assert _extract_media_url_bytes(url, max_fetch_bytes=max_fetch_bytes) == b"image"
+
+
 @pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
 def test_media_fetch_refuses_redirects(code):
     request = urllib.request.Request("https://example.com/a.png")
@@ -255,6 +353,33 @@ async def test_chat_endpoint_bounds_remote_media_by_max_content_length():
 
     assert response.status_code == 400
     assert extract.call_args.args[1] == 2**30
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content", ["hello", [{"type": "text", "text": "hello"}]], ids=["string", "text-parts"]
+)
+async def test_chat_without_media_does_not_wait_for_media_fetches(content):
+    """Slow remote media fetches can fill the loop's default executor; text must not wait on it."""
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    release = threading.Event()
+    slow_fetch = loop.run_in_executor(None, release.wait)  # holds the only worker
+    body = {"messages": [{"role": "user", "content": content}]}
+    try:
+        # The server renders templates on its own executor.
+        with ThreadPoolExecutor(max_workers=1) as tokenize_executor:
+            app = build_app(CHAT_PATH, ReplyingClient(), tokenize_executor=tokenize_executor)
+            request = asyncio.ensure_future(app.test_client().post(CHAT_PATH, json=body))
+            done, _ = await asyncio.wait([request], timeout=5)
+            release.set()  # Lets a request that queued behind the slow fetch finish.
+            response = await request
+    finally:
+        release.set()
+        await slow_fetch
+
+    assert done, "a chat request without media waited for the slow fetch's executor thread"
+    assert response.status_code == 200, await response.get_data(as_text=True)
 
 
 # --- multimodal message extraction --------------------------------------------
