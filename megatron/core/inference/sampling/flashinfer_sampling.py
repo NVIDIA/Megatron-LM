@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -180,6 +180,91 @@ class FlashInferSampling(Sampling):
         output.copy_(sampled_tokens)
         return output
 
+    def _filter_params(self, context, num_rows: int, token_to_request_index: Optional[Tensor]):
+        """Per-row (temperature, top_k, top_p, is_greedy) for the probs / log-probs kernels.
+
+        Disabled filters become the renorm kernels' keep-all sentinels: top_k = vocab_size,
+        top_p = 1.0.
+        """
+        gpu_view = context.gpu_view
+        rows = slice(num_rows)
+        if token_to_request_index is not None:
+            rows = token_to_request_index.to(gpu_view.top_k.device, non_blocking=True)
+        top_k, top_p = gpu_view.top_k[rows], gpu_view.top_p[rows]
+        top_k = top_k.masked_fill(
+            is_no_op_top_k(top_k) | (top_k >= self._vocab_size), self._vocab_size
+        )
+        top_p = top_p.masked_fill(is_no_op_top_p(top_p), 1.0)
+        return gpu_view.temperature[rows], top_k, top_p, gpu_view.is_greedy[rows]
+
+    def probs_kernel(
+        self, logits: Tensor, context, *, token_to_request_index: Optional[Tensor] = None
+    ) -> Tensor:
+        """Per-row fp32 probabilities of the FlashInfer top-k / top-p sampling distribution.
+
+        Top-k masks the logits, FlashInfer's fused temperature softmax renormalizes over the kept
+        set, then its top-p renorm runs (each filter is skipped when no request in the batch uses
+        it). Every step is deterministic, so the stored draft distribution q and the target p are
+        bitwise reproducible and identical on every TP rank, which sample from them with the same
+        generator. `top_k_mask_logits` then `softmax` equals `top_k_renorm_probs` of the softmax,
+        but the mask kernel selects its pivot with integer counts only, on every FlashInfer
+        release; `top_k_renorm_probs` sums the kept mass with float atomics across CTAs unless
+        given `is_deterministic=True`, which FlashInfer 0.6 does not accept.
+
+        A greedy (`is_greedy`) row's distribution is one-hot on the lowest-index argmax of its
+        logits, as in `log_probs_kernel` and `sample_kernel`.
+        """
+        temperature, top_k, top_p, greedy_rows = self._filter_params(
+            context, logits.size(0), token_to_request_index
+        )
+        no_top_k_batch, no_top_p_batch = context.active_sampling_filter_flags()
+        filtered = logits
+        if not no_top_k_batch:
+            filtered = flashinfer.sampling.top_k_mask_logits(logits, top_k)
+        probs = flashinfer.sampling.softmax(filtered, temperature)
+        if not no_top_p_batch:
+            probs = flashinfer.sampling.top_p_renorm_probs(probs, top_p, is_deterministic=True)
+        return self._one_hot_greedy_probs(probs, logits, greedy_rows, context)
+
+    def _one_hot_greedy_probs(
+        self, probs: Tensor, logits: Tensor, greedy_rows: Tensor, context
+    ) -> Tensor:
+        """Make each greedy row of `probs` one-hot on its lowest-index argmax, in place.
+
+        The probability counterpart of `_one_hot_greedy_rows`: masked device-side writes, with
+        no host sync. A batch without greedy requests (pinned CPU metadata) is left as is.
+        """
+        if not bool(self._greedy_requests(context).any()):
+            return probs
+        token = logits.argmax(dim=-1, keepdim=True)
+        greedy_rows = (greedy_rows != 0).unsqueeze(1)
+        kept = probs.gather(1, token).masked_fill_(greedy_rows, 1.0)
+        return probs.masked_fill_(greedy_rows, 0.0).scatter_(1, token, kept)
+
+    def sample_from_probs(self, probs: Tensor) -> Tensor:
+        """Draw one token per row of `probs` with FlashInfer's seeded sampling kernel."""
+        return flashinfer.sampling.sampling_from_probs(
+            probs, deterministic=True, generator=self._rng
+        ).long()
+
+    def chain_speculative_sampling(
+        self, draft_probs: Tensor, draft_token_ids: Tensor, target_probs: Tensor
+    ) -> Tuple[Tensor, Tensor]:
+        """FlashInfer's fused chain speculative sampling kernel.
+
+        It returns `[B, D + 1]` tokens with the accepted drafts, then the replacement/bonus
+        token at index `emitted_draft_token_num`, then -1 padding; `emitted_draft_token_num`
+        counts accepted drafts (no bonus).
+        """
+        output_token_ids, _, emitted = flashinfer.sampling.chain_speculative_sampling(
+            draft_probs,
+            draft_token_ids.int(),
+            target_probs,
+            deterministic=True,
+            generator=self._rng,
+        )
+        return output_token_ids.long(), emitted.long()
+
     def log_probs_kernel(
         self, logits: Tensor, context, *, token_to_request_index: Optional[Tensor] = None
     ) -> Tensor:
@@ -194,20 +279,9 @@ class FlashInferSampling(Sampling):
         Returns:
             Tensor: Per-row log probabilities for the processed distribution.
         """
-        gpu_view = context.gpu_view
-        if token_to_request_index is None:
-            num_rows = logits.size(0)
-            temperature = gpu_view.temperature[:num_rows]
-            top_k = gpu_view.top_k[:num_rows]
-            top_p = gpu_view.top_p[:num_rows]
-            greedy_rows = gpu_view.is_greedy[:num_rows]
-        else:
-            token_to_request_index = token_to_request_index.to(logits.device, non_blocking=True)
-            temperature = gpu_view.temperature[token_to_request_index]
-            top_k = gpu_view.top_k[token_to_request_index]
-            top_p = gpu_view.top_p[token_to_request_index]
-            greedy_rows = gpu_view.is_greedy[token_to_request_index]
-
+        temperature, top_k, top_p, greedy_rows = self._filter_params(
+            context, logits.size(0), token_to_request_index
+        )
         # Every temperature is positive: greedy requests carry the neutral 1.0.
         scaled = logits / temperature.unsqueeze(1)
 
@@ -218,20 +292,12 @@ class FlashInferSampling(Sampling):
                 torch.log_softmax(scaled, dim=-1), logits, greedy_rows, context
             )
 
-        # Sentinel / no-op values disable filtering:
-        # top_k=vocab_size keeps all tokens, top_p=1.0 keeps the full probability mass.
-        no_top_k = is_no_op_top_k(top_k) | (top_k >= self._vocab_size)
-        no_top_p = is_no_op_top_p(top_p)
-        top_k_safe = top_k.masked_fill(no_top_k, self._vocab_size)
-        top_p_safe = top_p.masked_fill(no_top_p, 1.0)
-
-        probs = torch.softmax(scaled, dim=-1)
-        # Renormalize to the kept set (top-k first, then top-p) to match
-        renormed = flashinfer.sampling.top_k_renorm_probs(probs, top_k_safe)
-        renormed = flashinfer.sampling.top_p_renorm_probs(renormed, top_p_safe)
+        # Renormalize to the kept set (top-k first, then top-p).
+        renormed = flashinfer.sampling.top_k_renorm_probs(torch.softmax(scaled, dim=-1), top_k)
+        renormed = flashinfer.sampling.top_p_renorm_probs(renormed, top_p)
         # Unfiltered rows of a mixed batch bypass the renorm rounding entirely.
         log_probs = torch.where(
-            (no_top_k & no_top_p).unsqueeze(1),
+            ((top_k == self._vocab_size) & (top_p == 1.0)).unsqueeze(1),
             torch.log_softmax(scaled, dim=-1),
             torch.log(renormed),
         )
