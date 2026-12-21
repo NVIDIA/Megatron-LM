@@ -127,7 +127,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/csa_utils/thd_indexer_kernels.py",
             "megatron/core/transformer/experimental_attention_variant/csa_utils/fused_sparse_attention.py",
         ),
-        tests=(K + "test_dsv4_dev_replay.py",),
+        tests=(
+            K + "test_dsv4_dev_replay.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_zigzag_cp.py",
+        ),
         kind="triton",
         notes="Real CuTe compaction forward/unique-store backward, Triton/compiled integer "
         "routing metadata, and the cuDNN ``sparse_attn_score_recompute_wrapper`` indexer-loss "
@@ -319,7 +322,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/fusions/fused_bias_geglu.py",
             "megatron/core/fusions/fused_bias_swiglu.py",
         ),
-        tests=(K + "test_fused_activations.py",),
+        tests=(
+            K + "test_fused_activations.py",
+            "tests/unit_tests/distributed/test_dense_owner_reduce_coalescing.py",
+        ),
         kind="torch.compile",
         notes="Replays the FP32 main_grad reduction and write under side-stream contention. "
         "Dropout replays restore the CUDA RNG state.",
@@ -527,6 +533,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/fusions/fused_bias_grad.py",
         ),
         tests=(
+            "tests/unit_tests/distributed/test_dense_owner_reduce_coalescing.py",
             K + "test_tensor_parallel_kernels.py",
             "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
         ),
@@ -991,9 +998,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="ddp_grad_buffer_reductions",
         sources=(
             "megatron/core/distributed/param_and_grad_buffer.py",
+            "megatron/core/distributed/dense_owner_grad.py",
             "megatron/core/distributed/param_gather.py",
         ),
         tests=(
+            "tests/unit_tests/distributed/test_dense_owner_reduce_coalescing.py",
             C + "test_gpt_model.py",
             "tests/unit_tests/distributed/test_param_storage_copyback.py",
             "tests/unit_tests/distributed/test_gradient_scaling.py",
@@ -1446,10 +1455,12 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/csa_utils/csa_indexer_loss_kernels.py",
             "megatron/core/transformer/experimental_attention_variant/csa_utils/packed_sparse_attention.py",
             "megatron/core/transformer/experimental_attention_variant/csa_utils/packed_layout.py",
+            "megatron/core/transformer/experimental_attention_variant/csa_utils/packed_zigzag.py",
         ),
         tests=(
             K + "test_csa_packed_kernels.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_packed_cp.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_zigzag_cp.py",
         ),
         kind="triton",
         notes="Tensor-based packed layout, index sanitation and compiled KL. "
@@ -1548,6 +1559,40 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     # ---------------------------------------------------------------- ERNIE 5.5 (megatron.bridge)
     KernelEntry(
+        name="ernie55_indexer_key_gradient",
+        sources=("megatron/bridge/models/ernie/modeling_ernie55/context_parallel.py",),
+        tests=("tests/unit_tests/bridge/ernie/test_ernie55_cp_gather_gpu.py",),
+        kind="triton",
+        notes="Exact row permutation for contiguous BF16 indexer gradients and double backward.",
+    ),
+    KernelEntry(
+        name="ernie55_moe_training",
+        sources=(
+            "megatron/bridge/models/ernie/modeling_ernie55/fused_situ_prob.py",
+            "megatron/bridge/models/ernie/modeling_ernie55/router_bias_counts.py",
+            "megatron/bridge/models/ernie/modeling_ernie55/muon.py",
+            "megatron/bridge/models/ernie/modeling_ernie55/expert_load.py",
+        ),
+        tests=(K + "test_ernie55_moe_kernels.py",),
+        kind="triton",
+        notes="SiTU gate probabilities, logical-owner counts and batched Muon updates.",
+    ),
+    KernelEntry(
+        name="ernie55_attention_training",
+        sources=(
+            "megatron/bridge/models/ernie/modeling_ernie55/fused_mhc.py",
+            "megatron/bridge/models/ernie/modeling_ernie55/ops.py",
+            "megatron/bridge/models/ernie/modeling_ernie55/chunked_multimax_kernels.py",
+            "megatron/bridge/models/ernie/modeling_ernie55/chunked_multimax_cuda.cu",
+            "megatron/bridge/models/ernie/modeling_ernie55/cuda_head.py",
+            "megatron/bridge/models/ernie/modeling_ernie55/chunked_head.py",
+            "megatron/bridge/models/ernie/modeling_ernie55/strict_mtp_head.py",
+        ),
+        tests=(K + "test_ernie55_attention_kernels.py",),
+        kind="triton",
+        notes="Hyper-connections, VHA, chunked multimax logits and strict MTP head gradients.",
+    ),
+    KernelEntry(
         name="ernie55_fused_ops",
         sources=("megatron/bridge/models/ernie/modeling_ernie55/fused_ops.py",),
         tests=(K + "test_ernie55_kernels.py",),
@@ -1570,7 +1615,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="ernie55_router_scale",
         sources=("megatron/bridge/models/ernie/modeling_ernie55/moe.py",),
-        tests=(K + "test_ernie55_kernels.py",),
+        tests=(K + "test_ernie55_kernels.py", K + "test_ernie55_moe_kernels.py"),
         kind="torch-op",
         notes="ernie55_topk_routing reads the learned per-expert scale as rho[top_indices], so its "
         "backward is an accumulating index_put_ over every token that picked an expert. "

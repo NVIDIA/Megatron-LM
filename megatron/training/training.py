@@ -2103,6 +2103,7 @@ def num_floating_point_operations(
         attn_res_block_layers=None,
         hybrid_layer_pattern=None,
         num_dsa_indexer_layers=0,
+        dsa_config=None,
         dsa_indexer_loss_coeff=None,
         dsa_indexer_use_sparse_loss=False,
         dsa_indexer_kpool=1,
@@ -2166,6 +2167,16 @@ def num_floating_point_operations(
 
         dsa_indexer_flops_total = 0
         if num_dsa_layers:
+            # A hybrid stack can use different head and LoRA dimensions for D and W/C/H.
+            # Override only the D-layer terms, after accounting for the stack's other layers.
+            if dsa_config is not None:
+                num_attn_heads = dsa_config.num_attention_heads
+                q_lora_rank = dsa_config.q_lora_rank
+                kv_lora_rank = dsa_config.kv_lora_rank
+                qk_head_dim = dsa_config.qk_head_dim
+                qk_pos_emb_head_dim = dsa_config.qk_pos_emb_head_dim
+                v_head_dim = dsa_config.v_head_dim
+                attention_output_gate = dsa_config.attention_output_gate
             # Explicit 'D' layers: the same terms as the DSA branch of
             # ``transformer_flops``, i.e. absorbed MLA over the top-k pairs (or the
             # selected KPool pools) plus the lightning indexer.
@@ -2848,14 +2859,21 @@ def num_floating_point_operations(
             has_dsv4_layers and dsv4_o_groups is not None and dsv4_o_lora_rank is not None
         )
 
-        # DSv4 D/C/H/W layers are MLA variants, but their
-        # sparse attention FLOPs are handled by the DSv4 branch.
+        # D, C, H and W are MLA variants. A mixed stack must explicitly supply
+        # D-layer geometry because the DSv4 dimensions describe only W/C/H.
         dsv4_mla_symbols = Symbols.MLA_ATTENTION - {Symbols.MLA}
         dsv4_mla_layers = sum(layer_counts[symbol] for symbol in dsv4_mla_symbols)
         num_mla_layers = layer_counts[Symbols.MLA]
         num_dsa_layers = 0
+        dsa_config = None
         if is_dsv4_hybrid:
-            num_attn_layers = layer_counts[Symbols.ATTENTION] + dsv4_mla_layers
+            resolve_dsa_config = getattr(type(model_config), "dsa_flops_config", None)
+            if layer_counts[Symbols.DS_ATTENTION] and callable(resolve_dsa_config):
+                dsa_config = resolve_dsa_config(model_config)
+                if dsa_config is None:
+                    raise ValueError("Mixed hybrid attention requires a DSA layer config.")
+                num_dsa_layers = layer_counts[Symbols.DS_ATTENTION]
+            num_attn_layers = layer_counts[Symbols.ATTENTION] + dsv4_mla_layers - num_dsa_layers
         else:
             num_attn_layers = layer_counts[Symbols.ATTENTION]
             # Outside DSv4, 'D' layers are DSA over absorbed MLA, counted separately.
@@ -2884,7 +2902,11 @@ def num_floating_point_operations(
             "num_floating_point_operations supports DSA on the hybrid-model path "
             "(--hybrid-layer-pattern) only through explicit 'D' layers."
         )
-        if num_dsa_layers and transformer_cfg.experimental_attention_variant not in (None, "dsa"):
+        if (
+            num_dsa_layers
+            and dsa_config is None
+            and transformer_cfg.experimental_attention_variant not in (None, "dsa")
+        ):
             raise ValueError(
                 "Hybrid DSA FLOPs for 'D' layers require experimental_attention_variant "
                 f"None or 'dsa', got {transformer_cfg.experimental_attention_variant!r}."
@@ -2916,6 +2938,7 @@ def num_floating_point_operations(
             num_attn_layers=num_attn_layers,
             num_mla_layers=num_mla_layers,
             num_dsa_layers=num_dsa_layers,
+            dsa_config=dsa_config,
             num_kda_layers=num_kda_layers,
             num_mamba_layers=num_mamba_layers,
             num_mlp_layers=num_mlp_layers,
@@ -5896,6 +5919,10 @@ def training_log(
             tracked_layers, num_indexer_layers = _get_indexer_logging_layer_counts(cfg.model)
         if dsa_transformer_cfg.csa_dense_mode:
             num_indexer_layers = 0
+        # Custom hybrid stacks can train DSA indexers outside the regular CSA slots.
+        metric_layers = getattr(type(cfg.model), "dsa_indexer_metric_num_layers", None)
+        if callable(metric_layers):
+            num_indexer_layers = metric_layers(cfg.model)
         DSAIndexerLossLoggingHelper.track_indexer_metrics(
             loss_scale=indexer_loss_scale,
             iteration=iteration,
@@ -6686,6 +6713,21 @@ def is_batch_size_transition(
     return has_step_batch_size_schedule and get_current_global_batch_size() != global_batch_size
 
 
+def _te_cuda_graph_helper_class(config: object) -> type[TECudaGraphHelper]:
+    """Resolve a model class's optional TE graph specialization through the config allowlist."""
+    from megatron.training.config.instantiate_utils import _resolve_target
+
+    target = getattr(type(config), "te_cuda_graph_helper", None)
+    if target is None:
+        return TECudaGraphHelper
+    helper = _resolve_target(target, full_key="te_cuda_graph_helper")
+    if not isinstance(helper, type):
+        raise TypeError(f"te_cuda_graph_helper {target!r} is not a class.")
+    if not issubclass(helper, TECudaGraphHelper):
+        raise TypeError(f"te_cuda_graph_helper {target!r} must be a TECudaGraphHelper subclass.")
+    return helper
+
+
 def train(
     forward_step_func,
     model,
@@ -7018,7 +7060,7 @@ def train(
 
     # Initialize CUDA Graphs helper.
     if cfg.model.transformer.cuda_graph_impl in ("transformer_engine", "chunk_wise"):
-        cuda_graph_helper = TECudaGraphHelper(
+        cuda_graph_helper = _te_cuda_graph_helper_class(config)(
             model=model,
             config=config,
             seq_length=sequence_length,

@@ -48,7 +48,10 @@ from megatron.core.transformer.moe.experts import (
 )
 from megatron.core.transformer.moe.megakernel.mok.route_adapter import routing_map_to_mok_inputs
 from megatron.core.transformer.moe.moe_layer import MoELayer
-from megatron.core.transformer.moe.ops.virtual_expert_triton import VirtualExpertPlannerWorkspace
+from megatron.core.transformer.moe.ops.virtual_expert_triton import (
+    VirtualExpertPlannerWorkspace,
+    launch_virtual_expert_planner,
+)
 from megatron.core.transformer.moe.router import InferenceTopKRouter, TopKRouter
 from megatron.core.transformer.moe.router_replay import RouterReplay, RouterReplayAction
 from megatron.core.transformer.moe.token_dispatcher import (
@@ -414,6 +417,38 @@ def test_virtual_expert_planner_matches_reference(
         skews,
         alignments=(1, 32, 128, 256, 1, 256),
     )
+
+
+@pytest.mark.internal
+@pytest.mark.parametrize("ep_size", [2])
+def test_mok_virtual_expert_plan_replays_sparse_lanes(virtual_expert_planner_group, ep_size):
+    """Replay MoK's masked planner kernel on the same symmetric allocator as the other planners."""
+    group = virtual_expert_planner_group
+    rank = dist.get_rank(group)
+    device = torch.device("cuda", torch.cuda.current_device())
+    logical = torch.tensor([[0, 1], [1, 0]]).repeat(ep_size, 257, 1)
+    logical[:, ::2, 1] = -1
+    logical[:, -1] = -1
+    valid = logical >= 0
+    compact = logical[valid].reshape(ep_size, -1, 1)
+    _, _, copies, mapped = _reference_plan(compact, 4, alignment=256)
+    expected = torch.full_like(logical, -1, dtype=mapped.dtype)
+    expected[valid] = mapped.flatten()
+    assert (copies >= 0).any()
+    local = logical[rank].to(device=device, dtype=torch.int32)
+    workspace = VirtualExpertPlannerWorkspace(num_experts=4, device=device, group=group)
+    errors = []
+    try:
+        for _ in range(3):
+            physical, copy_table = launch_virtual_expert_planner(
+                local, workspace, alignment=256, masked_routes=True
+            )
+            _check_equal(physical.cpu(), expected[rank], "physical routes", errors)
+            _check_equal(copy_table.cpu(), copies, "replica IDs", errors)
+            dist.barrier(group=group, device_ids=[device.index])
+        _report(errors, group)
+    finally:
+        workspace.destroy()
 
 
 @pytest.mark.internal
@@ -1104,16 +1139,19 @@ class TestMoEModules:
 
     @pytest.mark.parametrize("backend", ["mok", "cutemok"])
     @pytest.mark.parametrize(
-        "tp,latent,shared,mxfp8,gated",
+        "tp,latent,shared,mxfp8,gated,replicas",
         [
-            (1, None, None, False, False),
-            (2, 256, 512, False, False),
-            (1, None, None, True, False),
-            (1, None, 256, False, False),
-            (1, None, 256, False, True),
+            (1, None, None, False, False, False),
+            (2, 256, 512, False, False, False),
+            (1, None, None, True, False, False),
+            (1, None, 256, False, False, False),
+            (1, None, 256, False, True, False),
+            (1, None, None, False, False, True),
         ],
     )
-    def test_mok_moe_layer_replays(self, tp, latent, shared, mxfp8, gated, backend, monkeypatch):
+    def test_mok_moe_layer_replays(
+        self, tp, latent, shared, mxfp8, gated, replicas, backend, monkeypatch
+    ):
         """Replay real routed-only SiTU and legacy fused SwiGLU, including MXFP8 and dP."""
         if not HAVE_TE or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
             pytest.skip("MOK requires Transformer Engine and SM100/SM103 GPUs")
@@ -1152,7 +1190,9 @@ class TestMoEModules:
             moe_latent_up_projection_rmsnorm=latent is not None,
             moe_shared_expert_intermediate_size=shared,
             moe_shared_expert_gate=gated,
-            activation_func=F.silu if fused else situlu,
+            activation_func=F.silu if fused or replicas else situlu,
+            activation_func_tanh_clamp_scale=2.0 if replicas else None,
+            activation_func_tanh_clamp_scale_linear=8.0 if replicas else None,
             situ_glu_beta1=2.0,
             situ_glu_beta2=8.0,
             bias_activation_fusion=False,
@@ -1164,6 +1204,7 @@ class TestMoEModules:
             fp8_recipe="mxfp8",
             fp8_param=mxfp8,
             moe_megakernel_backend=backend,
+            moe_virtual_expert_load_balance=replicas,
             moe_megakernel_backend_config=dict(
                 shared_expert_mode="fused" if fused else "native",
                 fwd_num_comm_sms=2,
@@ -1180,6 +1221,13 @@ class TestMoEModules:
             layer = MoELayer(config, get_submodules(spec)).cuda()
         megakernel = layer.megakernel_experts
         assert (megakernel.cutemok is None) == (backend == "mok")
+        if replicas:
+            assert megakernel.virtual_layout is not None
+            for linear in (layer.experts.linear_fc1, layer.experts.linear_fc2):
+                assert linear.num_virtual_experts == 0
+                assert (
+                    linear.num_gemms == config.num_moe_experts // config.expert_model_parallel_size
+                )
         assert layer.token_dispatcher is None and layer.megakernel_fuses_shared_expert == fused
         assert (megakernel.shared_fc1_weight is not None) == fused
         assert (megakernel.shared_output_gate_weight is not None) == gated
@@ -2718,3 +2766,23 @@ def test_ep_invariant_tree_replays(weighted):
     assert_replays_bit_exact(
         fn, inputs, replays=3, contention=True, what=f"EP-invariant tree, weighted={weighted}"
     )
+
+
+@pytest.mark.internal
+@pytest.mark.parametrize("ep_size", [2])
+def test_bf16_count_bias_replays_rounded_ties(virtual_expert_planner_group, ep_size):
+    """Compare to the rounded BF16 mean and scale the update before the FP32 bias add."""
+    group = virtual_expert_planner_group
+    # In row two, the rounded mean is 1032, but multiplying 1032 by three
+    # rounds to 3104 instead of the rounded total 3088. The last expert ties.
+    counts = torch.tensor(
+        [[1024, 1023, 1027], [1004, 1056, 1032]], device="cuda", dtype=torch.bfloat16
+    )
+    bias = torch.tensor([[3.0, 2.0, 1.0], [1.0, 2.0, 3.0]], device="cuda")
+    rate = 0.0001
+    bf16_rate = torch.tensor(rate, dtype=torch.bfloat16).item()
+    expected = bias + bias.new_tensor([[0.0, 0.0, 0.0], [bf16_rate, -bf16_rate, 0.0]])
+    with deterministic_algorithms(True):
+        for _ in range(3):
+            updated = moe_utils.get_updated_expert_bias(counts.clone(), bias, rate, group)
+            assert bytes_equal(updated, expected)

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,6 +14,8 @@
 # limitations under the License.
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/cce825743d2c6f0ae46ea9cf3dce1811d90e4d6d/tests/unit_tests/models/ernie/test_ernie55_latent_mqa.py
+# Source license: Apache-2.0.
+# Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/tests/unit_tests/models/ernie/test_ernie55_latent_mqa.py
 # Source license: Apache-2.0.
 
 """CPU tests of the ERNIE 5.5 D layer against an independent fp64 re-derivation of its math.
@@ -86,6 +89,7 @@ from tests.unit_tests.bridge.ernie.ernie55_test_utils import (
     SINGLE_PROCESS_SKIP,
     cpu_current_device,
     patch_cpu_rotary,
+    record_batched_vha_mixes,
 )
 
 pytestmark = [pytest.mark.unit, SINGLE_PROCESS_SKIP]
@@ -911,12 +915,21 @@ class TestCoreDenseRegime:
         ],
         ids=["thd-tail-rows", "thd-padded", "sbhd-b2"],
     )
-    def test_forward_loss_and_gradients_match_oracle(self, pg_collection, monkeypatch, layout):
-        core = _build_core(_config(), pg_collection, seed=1)
+    @pytest.mark.parametrize("vha_batched_mix", [False, True], ids=["matmul-vha", "batched-vha"])
+    def test_forward_loss_and_gradients_match_oracle(
+        self, pg_collection, monkeypatch, layout, vha_batched_mix
+    ):
+        core = _build_core(_config(ernie_vha_batched_mix=vha_batched_mix), pg_collection, seed=1)
+        assert core.vha_batched_mix is vha_batched_mix
         batch = _core_batch(seed=2, **layout)
         index_lists = _capture_index_lists(monkeypatch, core)
 
+        batched_mixes = record_batched_vha_mixes(monkeypatch)
         output = _run_core(core, batch)
+        # Both mixes match the oracle, so only this tells which one the core's one forward ran.
+        assert batched_mixes == (
+            [(output.size(0) * output.size(1), HEADS, V_HEAD)] if vha_batched_mix else []
+        )
         oracle = _oracle_core(core, batch)
 
         # S(t) is every causal key of the row's document: the indexer cannot matter here.
@@ -940,12 +953,21 @@ class TestCoreDenseRegime:
         # x only feeds the indexer, which sees it detached.
         assert batch.x.grad is None
 
-    def test_bf16_forward_matches_oracle(self, pg_collection):
+    @pytest.mark.parametrize("vha_batched_mix", [False, True], ids=["matmul-vha", "batched-vha"])
+    def test_bf16_forward_matches_oracle(self, pg_collection, monkeypatch, vha_batched_mix):
         """The bf16 contracts (bf16 VHA mix and gate) stay within bf16 accuracy of the fp64 math."""
-        core = _build_core(_config(params_dtype=torch.bfloat16), pg_collection, seed=4)
+        core = _build_core(
+            _config(params_dtype=torch.bfloat16, ernie_vha_batched_mix=vha_batched_mix),
+            pg_collection,
+            seed=4,
+        )
         batch = _core_batch(seed=5, doc_lens=[4, 9, 2], dtype=torch.bfloat16)
+        batched_mixes = record_batched_vha_mixes(monkeypatch)
         output = _run_core(core, batch)
         assert output.dtype == torch.bfloat16
+        assert batched_mixes == (
+            [(output.size(0) * output.size(1), HEADS, V_HEAD)] if vha_batched_mix else []
+        )
         oracle = _oracle_core(core, batch)
         _assert_close(output, oracle.output, 3e-2, "bf16 output")
         output.float().sum().backward()
@@ -1511,6 +1533,30 @@ class TestFusedPathWiring:
     are covered by the GPU tests.
     """
 
+    @pytest.mark.parametrize("preserve", [False, True])
+    def test_cp_window_after_remote_padding(self, pg_collection, monkeypatch, preserve):
+        core = _build_fused_core(
+            monkeypatch, pg_collection, seed=71, ernie_dsa_preserve_cp_key_slots=preserve
+        )
+        calls = _install_fused_stand_ins(monkeypatch)
+        batch = _core_batch(seed=72, seqlen=3)
+        indices = torch.tensor(
+            [[[-1, -1, 0, -1], [-1, -1, 0, 1], [0, -1, 1, 2]]], dtype=torch.int32
+        )
+        core._sparse_attention(batch.query, batch.key.squeeze(2), indices, block_layout=False)
+
+        (call,) = [arguments for name, arguments in calls if name == "csa_sparse_attn"]
+        if preserve:
+            expected = indices[0]
+            lengths = [4, 4, 4]
+        else:
+            expected = torch.tensor(
+                [[0, -1, -1, -1], [0, 1, -1, -1], [0, 1, 2, -1]], dtype=torch.int32
+            )
+            lengths = [1, 2, 3]
+        assert torch.equal(call["topk_idxs"], expected)
+        assert call["topk_length"].tolist() == lengths
+
     @pytest.mark.parametrize(
         "native_sink_grad", [False, True], ids=["sink-grad-fallback", "native-sink-grad"]
     )
@@ -1627,6 +1673,72 @@ class TestFusedPathWiring:
                 args for name, args in calls if name == "_deterministic_sparse_bwd_kwargs"
             ]
             assert deterministic_args["requested"] is False
+
+    @pytest.mark.parametrize(
+        "native_sink_grad", [False, True], ids=["sink-grad-fallback", "native-sink-grad"]
+    )
+    @pytest.mark.parametrize(
+        ("overrides", "graph_workspace"),
+        [
+            (
+                dict(
+                    deterministic_mode=True,
+                    cuda_graph_impl="transformer_engine",
+                    ernie_graph_d_layers=True,
+                ),
+                True,
+            ),
+            (
+                dict(deterministic_mode=True, cuda_graph_impl="none", ernie_graph_d_layers=False),
+                False,
+            ),
+            (
+                dict(
+                    deterministic_mode=False,
+                    cuda_graph_impl="transformer_engine",
+                    ernie_graph_d_layers=True,
+                ),
+                False,
+            ),
+        ],
+        ids=["deterministic-d-graphs", "deterministic-eager", "d-graphs"],
+    )
+    def test_deterministic_workspace_mode_on_both_sink_gradient_paths(
+        self, pg_collection, monkeypatch, native_sink_grad, overrides, graph_workspace
+    ):
+        """Both sink-gradient paths request the deterministic sparse-backward workspace in the same mode.
+
+        Megatron-Core keeps one deterministic workspace per device and rejects callers that mix CUDA-graph and
+        non-graph mode; its DSv4 (H) layers request graph mode whenever graphs are on. Graphed D layers in
+        deterministic mode request it too, through ``csa_sparse_attn`` (native sink gradient) or Megatron-Core's
+        ``_deterministic_sparse_bwd_kwargs`` (the analytic fallback, ``ernie_native_sink_grad=False``).
+        """
+        if "cuda_graph" not in inspect.signature(fused_sparse_attention.csa_sparse_attn).parameters:
+            pytest.skip(
+                "this Megatron-Core build has no CUDA-graph mode for the deterministic sparse backward"
+            )
+        monkeypatch.setattr(latent_mqa_core, "_check_fused_geometry", lambda config: None)
+        config = _with_cudnn_backend(_config(ernie_native_sink_grad=native_sink_grad))
+        for name, value in overrides.items():
+            if not hasattr(config, name):
+                raise ValueError(f"{type(config).__name__} has no field {name!r}")
+            # Set after finalize: the core reads them when it is built (deterministic mode and graphs need CUDA).
+            setattr(config, name, value)
+        core = _build_core(config, pg_collection, seed=121)
+        calls = _install_fused_stand_ins(monkeypatch)
+        _run_and_backward(core, _core_batch(seed=122, doc_lens=[1, 2, 15, 3, 20]), grad_seed=123)
+
+        deterministic = overrides["deterministic_mode"]
+        if native_sink_grad:
+            (attn_args,) = [arguments for name, arguments in calls if name == "csa_sparse_attn"]
+            assert attn_args["deterministic"] is deterministic
+            assert attn_args["cuda_graph"] is graph_workspace
+        else:
+            (deterministic_args,) = [
+                args for name, args in calls if name == "_deterministic_sparse_bwd_kwargs"
+            ]
+            assert deterministic_args["requested"] is deterministic
+            assert deterministic_args["cuda_graph"] is graph_workspace
 
     @pytest.mark.parametrize("per_token", [False, True], ids=["per-row-loss", "per-token-loss"])
     def test_batched_loss_hook_runs_per_sample(self, pg_collection, monkeypatch, per_token):

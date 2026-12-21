@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -58,6 +59,14 @@ def _module_value(name: str):
     if CudaGraphModule is not None:
         return CudaGraphModule[name]
     return CudaGraphScope[name]
+
+
+def cuda_graph_module_names(config: Any) -> list[str]:
+    """Return the distinct per-layer scopes from the current or legacy graph config."""
+    modules = _member_name_list(getattr(config, "cuda_graph_modules", None))
+    scopes = _member_name_list(getattr(config, "cuda_graph_scope", None))
+    full = {"full", "full_iteration", "full_iteration_inference"}
+    return [name for name in dict.fromkeys(modules + scopes) if name not in full]
 
 
 def set_cuda_graph_modules(config: Any, modules: Any) -> None:

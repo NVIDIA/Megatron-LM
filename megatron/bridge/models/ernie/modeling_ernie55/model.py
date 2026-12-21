@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,15 +15,19 @@
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/cce825743d2c6f0ae46ea9cf3dce1811d90e4d6d/src/megatron/bridge/models/ernie/modeling_ernie55/model.py
 # Source license: Apache-2.0.
+# Adapted from https://github.com/jingqiny-99/Megatron-Bridge/blob/80890a212a6e7ed76d42721323967a1c22e3cfcd/src/megatron/bridge/models/ernie/modeling_ernie55/model.py
+# Source license: Apache-2.0.
 
 """ERNIE 5.5 model: Megatron-Core's ``HybridModel`` plus the ERNIE post-construction contract."""
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Any
 
 import torch
 
+from megatron.bridge.models.ernie.modeling_ernie55.cuda_graph import use_ernie55_d_layer_cuda_graphs
 from megatron.bridge.models.ernie.modeling_ernie55.fused_dispatch import install_ernie55_fused_ops
 from megatron.bridge.models.ernie.modeling_ernie55.hca_attention import (
     check_ernie55_attention_layers,
@@ -38,7 +43,10 @@ from megatron.bridge.models.ernie.modeling_ernie55.mtp_loss import (
     PER_ROW_MTP_LOSS_SUPPORTED,
     per_row_mtp_loss_in,
 )
-from megatron.bridge.models.ernie.modeling_ernie55.muon import tag_ernie55_muon_params
+from megatron.bridge.models.ernie.modeling_ernie55.muon import (
+    install_ernie55_batched_muon,
+    tag_ernie55_muon_params,
+)
 from megatron.bridge.models.ernie.modeling_ernie55.output_layer import (
     install_ernie55_multimax,
     register_multimax_grad_norm_group,
@@ -48,8 +56,10 @@ from megatron.core.dist_checkpointing.mapping import (
     ShardedTensor,
     ShardedTensorFactory,
 )
+from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid import hybrid_model as mcore_hybrid_model
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.tensor_observation import is_observing_tensor
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 __all__ = ["Ernie55HybridModel"]
@@ -63,6 +73,10 @@ class Ernie55HybridModel(HybridModel):
 
     * every hyper-connection module, the MTP stack's included, uses the ERNIE 5.5 eager fp32
       arithmetic (:mod:`~megatron.bridge.models.ernie.modeling_ernie55.hyper_connection`);
+    * with Transformer Engine CUDA graphs and ``ernie_graph_mtp_layers``, every MTP depth's D-layer wrapper gets its
+      graph inputs and host plan
+      (:func:`~megatron.bridge.models.ernie.modeling_ernie55.cuda_graph.use_ernie55_d_layer_cuda_graphs`; the
+      decoder's are converted by its stack);
     * the ``multimax`` gradient-norm group is registered with Megatron-Core, on every pipeline
       stage (the optimizer's per-group collectives need the same group list on every rank);
     * the output layer, when this stage has one, applies multimax to the main and the MTP logits
@@ -73,7 +87,10 @@ class Ernie55HybridModel(HybridModel):
     * every attention module is checked to be an ERNIE H or D layer;
     * ``ernie_fused_ops`` takes effect: the Triton kernels' dispatchers are installed in Megatron-Core,
       and the SiTU-GLU kernel is turned on or off for this model's clamp scales
-      (:mod:`~megatron.bridge.models.ernie.modeling_ernie55.fused_dispatch`).
+      (:mod:`~megatron.bridge.models.ernie.modeling_ernie55.fused_dispatch`);
+    * ``ernie_muon_ns_batch_size`` takes effect: above 1, Megatron-Core's ``muon`` optimizer is built as
+      :class:`~megatron.bridge.models.ernie.modeling_ernie55.muon.Ernie55BatchedMuon` (batched Newton-Schulz),
+      at 1 as Megatron-Core's own (:func:`~megatron.bridge.models.ernie.modeling_ernie55.muon.install_ernie55_batched_muon`).
 
     With ``ernie_per_row_loss`` the forward normalizes every MTP depth per row, with the row's supervised
     tokens counted over the context-parallel group, instead of Megatron-Core's per-rank token mean
@@ -94,6 +111,14 @@ class Ernie55HybridModel(HybridModel):
         super().__init__(config, *args, **kwargs)
         if self.config.enable_mhc_connections:
             use_ernie55_hyper_connections(self)
+            mtp = getattr(self, "mtp", None)
+            if (
+                getattr(self.config, "cuda_graph_impl", "none") == "transformer_engine"
+                and getattr(self.config, "ernie_graph_mtp_layers", False)
+                and mtp is not None
+            ):
+                for depth in mtp.layers:
+                    use_ernie55_d_layer_cuda_graphs(depth.mtp_model_layer, mtp=True)
         output_layer = getattr(self, "output_layer", None)
         if output_layer is not None:
             install_ernie55_multimax(output_layer, self.config)
@@ -111,24 +136,82 @@ class Ernie55HybridModel(HybridModel):
         check_ernie55_attention_layers(self)
         tag_ernie55_muon_params(self)
         install_ernie55_fused_ops(self.config)
+        install_ernie55_batched_muon(self.config)
 
     def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
         """Megatron-Core's ``HybridModel.forward``, with the per-row MTP loss under ``ernie_per_row_loss``.
 
-        Arguments and return value are ``HybridModel.forward``'s. With ``ernie_per_row_loss`` on a stage that runs
+        Arguments and return value are ``HybridModel.forward``'s. With ``ernie_chunked_head_rows`` enabled,
+        its post-decoder output processor computes the main training loss in chunks. A caller-supplied
+        output processor takes precedence. With ``ernie_per_row_loss`` on a stage that runs
         MTP, Megatron-Core's ``process_mtp_loss`` is replaced by
         :func:`~megatron.bridge.models.ernie.modeling_ernie55.mtp_loss.ernie55_process_mtp_loss` for this call
         (Megatron-Core builds without the grouped MTP roll keep their own loss, which is the same at CP = 1; the
         config validation rejects per-row MTP at CP > 1 on them).
         """
         if (
+            self.training
+            and torch.is_grad_enabled()
+            and getattr(self.config, "ernie_reuse_checkpoint_topk", False)
+        ):
+            from .checkpoint_topk import prepare_checkpoint_topk
+
+            prepare_checkpoint_topk(kwargs)
+        if getattr(self.config, "ernie_head_reference_wgrad", False) and self.training:
+            from .head_owners import reference_head_pack
+
+            with reference_head_pack(kwargs.get("packed_seq_params"), self.pg_collection.cp):
+                return self._forward_with_mtp_loss(*args, **kwargs)
+        return self._forward_with_mtp_loss(*args, **kwargs)
+
+    def _forward_with_mtp_loss(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        decoder_input: torch.Tensor | None = None,
+        labels: torch.Tensor | None = None,
+        inference_context: Any = None,
+        runtime_gather_output: bool | None = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        if (
+            labels is not None
+            and self.training
+            and torch.is_grad_enabled()
+            and getattr(getattr(self, "output_layer", None), "chunked_training_loss", None)
+            is not None
+            and kwargs.get("output_processor") is None
+            and inference_context is None
+            and kwargs.get("inference_params") is None
+            and not InferenceMode.is_active()
+            and not self.config.use_mup
+            and not (
+                self.config.cross_entropy_loss_fusion
+                and self.config.cross_entropy_fusion_impl == "linear"
+            )
+            and not is_observing_tensor("output_logits")
+        ):
+            from .chunked_head import process_main_training_loss
+
+            kwargs["output_processor"] = process_main_training_loss
+
+        use_row_loss = (
             PER_ROW_MTP_LOSS_SUPPORTED
             and getattr(self.config, "ernie_per_row_loss", False)
             and getattr(self, "mtp_process", False)
-        ):
-            with per_row_mtp_loss_in(mcore_hybrid_model):
-                return super().forward(*args, **kwargs)
-        return super().forward(*args, **kwargs)
+        )
+        with per_row_mtp_loss_in(mcore_hybrid_model) if use_row_loss else nullcontext():
+            return super().forward(
+                input_ids,
+                position_ids,
+                attention_mask,
+                decoder_input,
+                labels,
+                inference_context,
+                runtime_gather_output,
+                **kwargs,
+            )
 
     def peft_excluded_module_paths(self) -> frozenset[str]:
         """Modules PEFT leaves untouched: the SD-MTP body and the decoder layers it aliases.

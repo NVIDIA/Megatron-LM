@@ -18,6 +18,7 @@ include = [
 ]
 
 [tool.setuptools.package-data]
+"megatron.bridge.models.ernie" = ["ernie55_chat_template.jinja", "modeling_ernie55/*.cu"]
 "megatron.core.allocator" = ["csrc/*.cpp"]
 
 [tool.setuptools.dynamic]
@@ -311,6 +312,9 @@ markers = [
 ]
 
 [tool.coverage.run]
+# Include imported Bridge and training modules alongside the unit runner's
+# explicit Core source directory, including in spawned distributed workers.
+source_pkgs = ["megatron"]
 concurrency = ["thread", "multiprocessing"]
 omit = [
     "/tmp/*",
