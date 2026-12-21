@@ -4542,6 +4542,8 @@ try:
             # The kernel reads consecutive int32 values from the data pointer, on the device of
             # `t`. A dtype cast returns an int32 tensor as it is, with its strides and its device.
             start_positions = start_positions.to(device=t.device, dtype=torch.int32).contiguous()
+            # The kernel reads the boundaries without their strides too: a strided view is copied.
+            cu_seqlens = cu_seqlens.contiguous()
             return apply_rotary_pos_emb(
                 t,
                 freqs,
