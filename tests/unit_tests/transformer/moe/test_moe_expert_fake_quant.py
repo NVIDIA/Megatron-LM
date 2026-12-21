@@ -407,6 +407,7 @@ class TestParameterPublicationBoundary:
         group = SimpleNamespace(
             buckets=[bf16_bucket],
             ddp_config=DistributedDataParallelConfig(),
+            num_optimizer_shards=1,
             use_layer_wise_param_gather=False,
         )
         _ParamAndGradBucketGroup._post_param_sync(group)
@@ -446,6 +447,7 @@ class TestParameterPublicationBoundary:
             ddp_config=DistributedDataParallelConfig(
                 fp8_param_gather=True, reuse_grad_buf_for_mxfp8_param_ag=True
             ),
+            num_optimizer_shards=1,
             use_layer_wise_param_gather=False,
         )
         _ParamAndGradBucketGroup._post_param_sync(group_mxfp8)
@@ -530,6 +532,7 @@ class TestConfigAndArgumentValidation:
         cfg_mok = TransformerConfig(
             **self._base_config_kwargs(
                 moe_megakernel_backend="mok",
+                moe_shared_expert_intermediate_size=256,
                 fp8_param=True,
                 gradient_accumulation_fusion=True,
                 add_bias_linear=False,
@@ -615,7 +618,7 @@ class TestConfigAndArgumentValidation:
             assert validated.fp8_param_gather is True
             assert validated.reuse_grad_buf_for_mxfp8_param_ag is True
 
-        # Pure BF16 + SequentialMLP (no --moe-grouped-gemm, no --fp8-format)
+        # Pure BF16 + SequentialMLP (--no-moe-grouped-gemm, no --fp8-format)
         with patch.object(
             sys,
             "argv",
@@ -644,6 +647,7 @@ class TestConfigAndArgumentValidation:
                 "4",
                 "--moe-ffn-hidden-size",
                 "256",
+                "--no-moe-grouped-gemm",
                 "--moe-expert-fake-quant",
                 "mxfp4",
             ],
