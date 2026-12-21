@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Hashable, Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
 
 if TYPE_CHECKING:
     from megatron.core.transformer.transformer_config import TransformerConfig
@@ -29,10 +29,10 @@ from megatron.core.models.common.embeddings.rope_utils import (  # for backward 
 from megatron.core.process_groups_config import warn_global_process_group_fallback
 from megatron.core.transformer.cuda_graphs import (
     DEFAULT_CONSTANT_CACHE_CAPACITY,
-    CaptureConstantCache,
     ConstantCacheKey,
     ConstantCacheOwner,
     ConstantCacheSpec,
+    get_capture_constant_cache,
     register_capture_constant,
 )
 from megatron.core.utils import deprecate_inference_params, internal_api
@@ -66,15 +66,11 @@ class RotaryEmbedding(nn.Module):
             FutureWarning is emitted. It becomes required when the fallback is removed.
     """
 
-    # Maximum number of ordinary cached entries shared across instances of this class.
+    # Maximum number of ordinary cached entries in the shared constant cache.
     CACHE_CAPACITY_FOR_NON_CG_EMBS = DEFAULT_CONSTANT_CACHE_CAPACITY
-    _cache: ClassVar[CaptureConstantCache] = CaptureConstantCache(CACHE_CAPACITY_FOR_NON_CG_EMBS)
 
     def __init_subclass__(cls, **kwargs) -> None:
         super().__init_subclass__(**kwargs)
-        # Give each subclass its own isolated CaptureConstantCache unless it defines one.
-        if "_cache" not in cls.__dict__:
-            cls._cache = CaptureConstantCache(cls.CACHE_CAPACITY_FOR_NON_CG_EMBS)
         if "forward" not in cls.__dict__:
             base_forward = cls.forward
 
@@ -146,21 +142,24 @@ class RotaryEmbedding(nn.Module):
     ) -> None:
         self._cache_spec = spec
         self._cache_tracked_attrs = tuple(tracked_attrs)
-        type(self)._cache.register_owner(self, spec, tracked_attrs=self._cache_tracked_attrs)
+        get_capture_constant_cache().register_owner(
+            self, spec, tracked_attrs=self._cache_tracked_attrs
+        )
 
     def _ensure_cache_owner(self) -> ConstantCacheOwner | None:
-        owner = type(self)._cache.get_owner(self)
+        cache = get_capture_constant_cache()
+        owner = cache.get_owner(self)
         if owner is not None:
             return owner
         spec = getattr(self, "_cache_spec", None)
         if spec is None:
             return None
         tracked_attrs = getattr(self, "_cache_tracked_attrs", ())
-        return type(self)._cache.register_owner(self, spec, tracked_attrs=tracked_attrs)
+        return cache.register_owner(self, spec, tracked_attrs=tracked_attrs)
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
-        owner = type(self)._cache.get_owner(self)
+        owner = get_capture_constant_cache().get_owner(self)
         # If this instance already diverged from its registered spec, do not let a
         # deserialized or deep-copied clone re-register under the original spec.
         if owner is not None and not owner.is_valid(self):
@@ -174,7 +173,7 @@ class RotaryEmbedding(nn.Module):
         owner = self._ensure_cache_owner()
         if owner is not None:
             return owner.resolve(self)
-        return type(self)._cache.instance_owner_key(self)
+        return get_capture_constant_cache().instance_owner_key(self)
 
     def _cache_device_and_dtype(self) -> tuple[torch.device, torch.dtype]:
         # CPU initialization defers frequency tensors' transfer until the first forward.
@@ -186,12 +185,12 @@ class RotaryEmbedding(nn.Module):
     @classmethod
     def clear_cache(cls) -> None:
         """Clear this class's ordinary caches; live CUDA graphs retain their constants."""
-        cls._cache.clear()
+        get_capture_constant_cache().clear(owner_cls=cls)
 
     @classmethod
     def cache_parameters(cls) -> dict[str, int | bool]:
         """Return legacy LRU parameters for the ordinary embedding cache."""
-        return cls._cache.parameters()
+        return get_capture_constant_cache().parameters()
 
     def _get_emb_and_scale(self, max_seq_len: int, offset: int) -> tuple[Tensor, float]:
         """Compute an uncached embedding and its attention scaling factor."""
@@ -234,7 +233,7 @@ class RotaryEmbedding(nn.Module):
                 "dtype": emb_dtype,
             },
         )
-        return self._cache.get(
+        return get_capture_constant_cache().get(
             key,
             seq_len=max_seq_len,
             compute=lambda: self._compute_sharded_emb(max_seq_len, offset, packed_seq, cp_group),
@@ -446,7 +445,7 @@ class RotaryEmbedding(nn.Module):
                     emb, scale = result, 1.0
                 register_capture_constant(emb)
             else:
-                cached_emb = self._cache.peek(emb_key)
+                cached_emb = get_capture_constant_cache().peek(emb_key)
                 if cached_emb is not None:
                     emb, scale = cached_emb
                     register_capture_constant(emb)
@@ -455,7 +454,7 @@ class RotaryEmbedding(nn.Module):
             return self._compute_cos_sin(emb, scale, dtype, mscale=normalized_mscale)
 
         slice_fn = None if cp_sharded else (lambda pair, n: (pair[0][:n, ...], pair[1][:n, ...]))
-        return self._cache.get(
+        return get_capture_constant_cache().get(
             cos_sin_key,
             seq_len=seq_len,
             compute=_compute_cos_sin,
