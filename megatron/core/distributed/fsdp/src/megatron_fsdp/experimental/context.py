@@ -23,7 +23,6 @@ import torch
 from torch import nn
 
 from .execution_order import ExecutionEvent, ExecutionOrder
-from .phase import Phase
 from .runtime_policy import PrefetchOrder, RuntimePolicy
 
 
@@ -71,7 +70,7 @@ class FsdpContext:
     # The optimizer runs on the current stream and must wait for reductions on
     # this context's reduce-scatter stream. Each context owns its own stream, so
     # independent roots sharing a context need only one completion callback.
-    _post_backward_hook_registered: bool
+    _post_autograd_hook_registered: bool
 
     def __init__(
         self,
@@ -106,11 +105,12 @@ class FsdpContext:
             raise ValueError(f"FsdpContext requires a CUDA device, got {device}.")
 
         self._gradient_finalization_mode = gradient_finalization_mode
+        self.autograd_completes_execution = runtime_policy.autograd_completes_execution
         self.use_symmetric_memory = runtime_policy.use_symmetric_memory
         self.execution_order = ExecutionOrder()
         self.prefetch_order = runtime_policy.prefetch_order
         self._recording_execution_order = runtime_policy.prefetch_order is PrefetchOrder.RECORDED
-        self._post_backward_hook_registered = False
+        self._post_autograd_hook_registered = False
         self._delayed_post_backward_callbacks: list[
             tuple[nn.Module, Callable[[nn.Module], None]]
         ] = []
@@ -184,7 +184,9 @@ class FsdpContext:
                     continue
                 self._module_names[module] = name
                 if not self._recording_execution_order:
-                    self.execution_order.append(ExecutionEvent(module, Phase.FORWARD))
+                    self.execution_order.append(
+                        ExecutionEvent(module, ExecutionEvent.Kind.PRE_FORWARD)
+                    )
 
         if not self._recording_execution_order:
             for root in reversed(list(self._roots)):
@@ -250,7 +252,7 @@ class FsdpContext:
         """Require a caller-owned wait or a pending autograd completion callback."""
         if (
             self._gradient_finalization_mode is not GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
-            or self._post_backward_hook_registered
+            or self._post_autograd_hook_registered
         ):
             return
         raise RuntimeError(
@@ -289,24 +291,46 @@ class FsdpContext:
         """
         self.inner_reduction_stream.wait_stream(self.current_stream())
 
-    def post_backward(self) -> None:
-        """Finish backward cleanup and synchronize gradients when finalization is enabled."""
-        self._run_delayed_post_backward_callbacks()
-        self._recording_execution_order = False
-        # Standalone training can call optimizer.step() immediately after backward.
-        # Wait for reductions on the last microbatch; earlier microbatches keep
-        # overlapping reduction with compute. MCore calls finish_grad_sync() itself
-        # after its schedule completes, including delayed weight gradients.
-        if self._gradient_finalization_mode is GradientFinalizationMode.REDUCE_OUTER_AND_WAIT:
-            self.finish_grad_sync()
-        self._post_backward_hook_registered = False
+    def _finish_execution_order(self) -> None:
+        """Finish recording, or rewind replay for the next execution window.
 
-    def _run_delayed_post_backward_callbacks(self) -> None:
-        """Run deferred module completion callbacks once."""
+        A replay window need not end where the trace does. With a varying number of
+        microbatches per step, for example from packing variable-length sequences,
+        a shorter window ends mid-trace and a longer one wraps past the trace's end.
+        Each microbatch of a non-pipelined schedule repeats the same hooks, so both
+        still follow the trace. Every hook is checked with ExecutionOrder.consume(),
+        so a window that does not follow the trace still fails.
+
+        A window that matches the trace ends with the cursor at the end of the trace, so
+        its last hooks look ahead to nothing and replay costs nothing extra. A
+        mismatched window costs some performance but not
+        correctness. Its last backward prefetches the first forward of a microbatch that
+        never runs, and finish_grad_sync() reshards that module. Where a longer window
+        wraps, the lookahead stops at the trace's end, so nothing is prefetched for the
+        next microbatch; that module gathers its weights when it runs.
+        """
+        self._recording_execution_order = False
+        self.execution_order.rewind()
+
+    def post_backward(self) -> None:
+        """Complete the execution order after all backwards in this schedule."""
+        self._finish_execution_order()
+
+    def post_microbatch(self) -> None:
+        """Release deferred module weights after each microbatch backward."""
         # Finish children before parents to close nested backward NVTX ranges.
         while self._delayed_post_backward_callbacks:
             module, callback = self._delayed_post_backward_callbacks.pop()
             callback(module)
+
+    def _post_autograd(self) -> None:
+        """Run deferred cleanup and the configured automatic completion and gradient wait."""
+        self.post_microbatch()
+        self._post_autograd_hook_registered = False
+        if self.autograd_completes_execution:
+            self.post_backward()
+        if self._gradient_finalization_mode is GradientFinalizationMode.REDUCE_OUTER_AND_WAIT:
+            self.finish_grad_sync()
 
     def register_post_backward_hook(self) -> None:
         """Register one final callback for deferred cleanup and optional gradient sync.
@@ -317,15 +341,15 @@ class FsdpContext:
         reductions. Wait once at context-level autograd completion instead.
         """
 
-        if self._post_backward_hook_registered:
+        if self._post_autograd_hook_registered:
             # Another root sharing this context already queued the completion wait.
             return
-        self._post_backward_hook_registered = True
+        self._post_autograd_hook_registered = True
 
         # TODO(wujingyue): Switch to torch.autograd.graph.queue_callback() when Megatron-LM
         # requires a PyTorch version that includes it:
         # https://github.com/pytorch/pytorch/pull/193958
-        torch.autograd.Variable._execution_engine.queue_callback(self.post_backward)
+        torch.autograd.Variable._execution_engine.queue_callback(self._post_autograd)
 
 
 def _collect_backward_order(
@@ -333,7 +357,7 @@ def _collect_backward_order(
 ) -> None:
     """Collect one root's static backward prefetch order."""
     if module in registered_modules:
-        order.append(ExecutionEvent(module, Phase.BACKWARD))
+        order.append(ExecutionEvent(module, ExecutionEvent.Kind.PRE_BACKWARD))
 
     for child in reversed(list(module.children())):
         _collect_backward_order(child, registered_modules, order)

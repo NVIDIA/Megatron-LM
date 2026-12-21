@@ -11,7 +11,7 @@ from safetensors.torch import load_file
 from transformers import GlmMoeDsaConfig, GlmMoeDsaForCausalLM
 
 from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.glm_moe_dsa.glm5_bridge import GLM5Bridge
+from megatron.bridge.models.glm.glm5.glm5_bridge import GLM5Bridge
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
 

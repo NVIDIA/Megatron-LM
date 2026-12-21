@@ -19,6 +19,7 @@ def _create_engine(
     is_hybrid=False,
     warn_after=100,
     chunked_prefill_request_id=-1,
+    num_speculative_tokens=0,
 ):
     """Mock engine instance."""
     engine = types.SimpleNamespace()
@@ -28,6 +29,7 @@ def _create_engine(
         num_prefill_requests=num_prefill,
         num_decode_requests=num_decode,
         is_hybrid_model=is_hybrid,
+        num_speculative_tokens=num_speculative_tokens,
         use_cuda_graphs_for_non_decode_steps=True,
         chunked_prefill_request_id=chunked_prefill_request_id,
     )
@@ -150,6 +152,27 @@ class TestFindCgChunkSize:
         )
         assert engine._find_cg_chunk_size(max_chunk_tokens=100) == 100
 
+    @pytest.mark.parametrize(
+        "num_speculative_tokens,cg_list,expected",
+        [
+            (3, [_get_cudagraph(128, 2, 6)], None),
+            (0, [_get_cudagraph(128, 2, 6)], 40),
+            (3, [_get_cudagraph(128, 2, 6), _get_cudagraph(128, 1, 7)], 40),
+        ],
+        ids=["mtp-prefill-slots-only", "no-mtp-spills-into-prefill-slot", "mtp-decode-slot-graph"],
+    )
+    def test_speculative_decodes_need_decode_slots(self, num_speculative_tokens, cg_list, expected):
+        # 7 decode requests of num_speculative_tokens + 1 tokens each, plus a 40-token chunk.
+        # With speculation a graph needs a decode slot per decode request: the (128, 2, 6) graph
+        # only fits the 8 requests by placing a decode request in its second prefill slot.
+        engine = _create_engine(
+            cg_list,
+            active_tok=7 * (num_speculative_tokens + 1),
+            num_decode=7,
+            num_speculative_tokens=num_speculative_tokens,
+        )
+        assert engine._find_cg_chunk_size(max_chunk_tokens=40) == expected
+
     def test_empty_cg_list_returns_none(self):
         engine = _create_engine([], active_tok=0)
         assert engine._find_cg_chunk_size(max_chunk_tokens=50) is None
@@ -226,6 +249,20 @@ class TestCgAdmissionCheck:
         # Non-strict: total=128 >= 71 ✓ on either CG; both match. Admit.
         non_strict_engine = _create_engine(cg_list, is_hybrid=False)
         assert non_strict_engine._cg_admission_check(_make_request(), candidate) is True
+
+    def test_speculative_decode_does_not_spill_into_prefill_slots(self):
+        # With 3 speculative tokens, 7 D + 1 P verifies 7 * 4 + 1 = 29 logit rows. The
+        # (128, 2, 6) graph has 8 request slots but returns only 6 * 4 + 2 = 26 rows.
+        cg_list = [_get_cudagraph(128, 2, 6)]
+        candidate = InferenceBatchDimensions(
+            token_count=68, prefill_req_count=1, decode_req_count=7
+        )
+
+        no_spec_engine = _create_engine(cg_list)
+        assert no_spec_engine._cg_admission_check(_make_request(), candidate) is True
+
+        spec_engine = _create_engine(cg_list, num_speculative_tokens=3)
+        assert spec_engine._cg_admission_check(_make_request(), candidate) is False
 
 
 class TestFindChunkSizeStrictBoundary:

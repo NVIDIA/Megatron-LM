@@ -18,6 +18,7 @@
 """Unit tests for the Nemotron Omni bridges: config mapping, weight mappings and export."""
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -27,26 +28,32 @@ from safetensors.torch import save_file
 from torch import nn
 from transformers import PretrainedConfig
 
-from megatron.bridge.models.conversion import checkpoint as checkpoint_module
-from megatron.bridge.models.conversion.auto_bridge import AutoBridge
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import (
+from megatron.bridge.conversion import checkpoint as checkpoint_module
+from megatron.bridge.conversion.auto_bridge import AutoBridge
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import (
     HFSourcedWeightTuple,
     HFWeightTuple,
     MegatronModelBridge,
     get_model_bridge,
 )
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
-from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource, StateDict
-from megatron.bridge.models.nemotron_3.super_vl_bridge import Nemotron35SuperVLBridge
-from megatron.bridge.models.nemotron_omni import nemotron_omni_bridge as bridge_module
-from megatron.bridge.models.nemotron_omni.nemotron_omni_bridge import (
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource, StateDict
+from megatron.bridge.models.nemotron.nemotron_3_5_super_vl.super_vl_bridge import (
+    Nemotron35SuperVLBridge,
+)
+from megatron.bridge.models.nemotron.nemotron_omni import nemotron_omni_bridge as bridge_module
+from megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_bridge import (
     NemotronOmniBridge,
     NemotronSuperOmniBridge,
     _LegacyNemotronOmniBridge,
 )
-from megatron.bridge.models.nemotron_omni.nemotron_omni_builder import NemotronOmniModelBuilder
-from megatron.bridge.models.nemotron_omni.nemotron_omni_config import NemotronOmniModelConfig
+from megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_builder import (
+    NemotronOmniModelBuilder,
+)
+from megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_config import (
+    NemotronOmniModelConfig,
+)
 from megatron.core.activations import squared_relu
 
 
@@ -154,6 +161,69 @@ def _model_config(**overrides) -> NemotronOmniModelConfig:
             raise ValueError(f"NemotronOmniModelConfig has no field {name!r}.")
         setattr(model_config, name, value)
     return model_config
+
+
+@pytest.mark.parametrize(
+    "model_type, trust_remote_code, needs_alias",
+    [
+        ("NemotronH_Nano_Omni_Reasoning_V3", True, True),
+        ("NemotronH_Nano_Omni_Reasoning_V3", False, False),
+        ("llama", True, False),
+    ],
+)
+def test_omni_remote_kernel_decorator(tmp_path, model_type, trust_remote_code, needs_alias):
+    config = SimpleNamespace(model_type=model_type)
+    integrations = SimpleNamespace(use_kernel_forward_from_hub=Mock())
+    with (
+        patch("transformers.AutoConfig.from_pretrained", return_value=config),
+        patch("transformers.integrations", integrations),
+    ):
+        model = PreTrainedCausalLM.from_pretrained(tmp_path, trust_remote_code=trust_remote_code)
+        assert model.config is config
+        if needs_alias:
+            assert integrations.use_kernel_func_from_hub is integrations.use_kernel_forward_from_hub
+        else:
+            assert not hasattr(integrations, "use_kernel_func_from_hub")
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        None,
+        SimpleNamespace(model_type="NemotronH_Nano_Omni_Reasoning_V3"),
+        "config",
+        Path("config"),
+    ],
+    ids=["omitted", "resolved", "string", "path"],
+)
+def test_omni_model_before_config(tmp_path, config):
+    integrations = SimpleNamespace(use_kernel_forward_from_hub=Mock())
+    kwargs = {"config": config} if config is not None else {}
+
+    def load_model(path, **model_kwargs):
+        assert integrations.use_kernel_func_from_hub is integrations.use_kernel_forward_from_hub
+        assert model_kwargs == {"trust_remote_code": True, **kwargs}
+        return Mock()
+
+    model = PreTrainedCausalLM.from_pretrained(tmp_path, trust_remote_code=True, **kwargs)
+    with (
+        patch("transformers.integrations", integrations),
+        patch("transformers.AutoModelForCausalLM.from_pretrained", side_effect=load_model),
+    ):
+        assert model.model is not None
+
+
+def test_omni_preserves_existing_kernel_decorator(tmp_path):
+    config = SimpleNamespace(model_type="NemotronH_Nano_Omni_Reasoning_V3")
+    original = Mock()
+    integrations = SimpleNamespace(use_kernel_func_from_hub=original)
+    with (
+        patch("transformers.AutoConfig.from_pretrained", return_value=config),
+        patch("transformers.integrations", integrations),
+    ):
+        model = PreTrainedCausalLM.from_pretrained(tmp_path, trust_remote_code=True)
+        assert model.config is config
+        assert integrations.use_kernel_func_from_hub is original
 
 
 def test_public_nemotron_omni_architectures_are_registered():
@@ -615,7 +685,7 @@ def test_nemotron_omni_stage_local_export_does_not_replace_remote_video(tmp_path
         patch.object(
             MegatronModelBridge, "_stream_weight_events_megatron_to_hf", return_value=iter(())
         ),
-        patch("megatron.bridge.models.conversion.model_bridge._get_pp_rank", return_value=0),
+        patch("megatron.bridge.conversion.model_bridge._get_pp_rank", return_value=0),
     ):
         assert (
             list(bridge.stream_weights_megatron_to_hf([], config, current_pp_stage_only=True)) == []
@@ -645,7 +715,7 @@ def test_nemotron_omni_recovered_video_respects_device_and_dtype(tmp_path):
 def test_omni_grouped_modelopt_export_preserves_boundaries_and_media(
     tmp_path, monkeypatch, mapped_video
 ):
-    from megatron.bridge.models.conversion.modelopt_utils import ModelOptExportPlan
+    from megatron.bridge.conversion.modelopt_utils import ModelOptExportPlan
 
     bridge = NemotronOmniBridge()
     video = bridge._HF_VIDEO_EMBEDDER_KEY
@@ -718,8 +788,10 @@ def test_export_preserves_optional_reasoning_parser(tmp_path, has_parser):
     (source / "unrelated.py").write_text("# Not an export artifact\n")
     pretrained = PreTrainedCausalLM(model_name_or_path=str(source))
 
+    bridge = NemotronOmniBridge()
+    bridge.trust_remote_code = True
     pretrained._copy_custom_modeling_files(
-        source, target, file_patterns=NemotronOmniBridge.ADDITIONAL_FILE_PATTERNS
+        source, target, file_patterns=bridge.ADDITIONAL_FILE_PATTERNS
     )
 
     assert (target / "modeling.py").read_bytes() == (source / "modeling.py").read_bytes()
@@ -730,10 +802,35 @@ def test_export_preserves_optional_reasoning_parser(tmp_path, has_parser):
         assert (target / parser_name).read_bytes() == parser_source
 
 
+def test_nano_omni_export_updates_deprecated_kernel_import(tmp_path):
+    (tmp_path / "modeling.py").write_text("# Model entrypoint\n")
+    language_path = tmp_path / "modeling_nemotron_h.py"
+    source = (
+        "from transformers.integrations import (\n"
+        "    use_kernel_forward_from_hub,\n"
+        "    use_kernel_func_from_hub,\n"
+        ")\n"
+    )
+    language_path.write_text(source)
+    super_bridge = NemotronSuperOmniBridge()
+    super_bridge.trust_remote_code = True
+    super_bridge.postprocess_hf_export_artifacts(tmp_path)
+    assert language_path.read_text() == source
+
+    bridge = NemotronOmniBridge()
+    bridge.trust_remote_code = True
+    bridge.postprocess_hf_export_artifacts(tmp_path)
+    bridge.postprocess_hf_export_artifacts(tmp_path)
+    updated = language_path.read_text()
+    assert updated.count("use_kernel_forward_from_hub as use_kernel_func_from_hub") == 1
+    assert "\n    use_kernel_func_from_hub," not in updated
+
+
 def test_nemotron_omni_export_exposes_transitive_dynamic_modules(tmp_path):
     modeling_path = tmp_path / "modeling.py"
     modeling_path.write_text("from .configuration import NemotronOmniConfig\n")
     bridge = NemotronOmniBridge()
+    bridge.trust_remote_code = True
 
     bridge.postprocess_hf_export_artifacts(tmp_path)
     bridge.postprocess_hf_export_artifacts(tmp_path)
@@ -745,6 +842,7 @@ def test_nemotron_omni_export_exposes_transitive_dynamic_modules(tmp_path):
 
 def test_nemotron_omni_export_requires_modeling_entrypoint(tmp_path):
     bridge = NemotronOmniBridge()
+    bridge.trust_remote_code = True
 
     with pytest.raises(FileNotFoundError, match="missing required artifact.*modeling.py"):
         bridge.postprocess_hf_export_artifacts(tmp_path)
@@ -771,7 +869,7 @@ def test_run_config_restores_the_nemotron_omni_config_and_builder(tmp_path):
     run_config = checkpoint_module.get_checkpoint_run_config_filename(str(tmp_path))
     # Megatron Bridge writes this target for builder-backed Nemotron Omni checkpoints too.
     assert (
-        "_target_: megatron.bridge.models.nemotron_omni.nemotron_omni_config.NemotronOmniModelConfig"
+        "_target_: megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_config.NemotronOmniModelConfig"
         in open(run_config).read()
     )
 
@@ -793,22 +891,7 @@ def test_run_config_restores_the_nemotron_omni_config_and_builder(tmp_path):
     ) == NemotronOmniBridge.megatron_to_hf_config(model_config)
 
 
-class _SuperOmniReferenceConfig(PretrainedConfig):
-    """Reads a Super Omni ``config.json`` like the checkpoint's remote-code config class."""
-
-    model_type = "NemotronH_Super_Omni_Reasoning_V3"
-
-    def __init__(self, llm_config=None, vision_config=None, sound_config=None, **kwargs) -> None:
-        super().__init__(**kwargs)
-        self.llm_config = PretrainedConfig(**(llm_config or {}))
-        self.vision_config = PretrainedConfig(**(vision_config or {}))
-        self.sound_config = PretrainedConfig(**sound_config) if sound_config is not None else None
-
-
 def test_config_only_super_omni_export_keeps_the_super_omni_identity(tmp_path):
-    from transformers import AutoConfig
-    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
-
     label = "NemotronH_Super_Omni_Reasoning_V3"
     auto_map = {
         "AutoConfig": f"configuration.{label}_Config",
@@ -833,23 +916,18 @@ def test_config_only_super_omni_export_keeps_the_super_omni_identity(tmp_path):
     checkpoint.mkdir()
     _write_run_config(_model_config(), checkpoint)
 
-    AutoConfig.register(label, _SuperOmniReferenceConfig, exist_ok=True)
-    try:
-        # The loader expects a torch_dist checkpoint; this test only exercises its config path.
-        with patch.object(
-            checkpoint_module.dist_checkpointing,
-            "check_is_distributed_checkpoint",
-            return_value=True,
-        ):
-            bridge = AutoBridge.from_auto_config(str(checkpoint), str(reference))
-    finally:
-        CONFIG_MAPPING._extra_content.pop(label, None)
+    # The loader expects a torch_dist checkpoint; this test only exercises its config path.
+    with patch.object(
+        checkpoint_module.dist_checkpointing, "check_is_distributed_checkpoint", return_value=True
+    ):
+        bridge = AutoBridge.from_auto_config(str(checkpoint), str(reference))
 
     # Config-only export writes the synthesized config: it must name one model throughout.
     exported = bridge.hf_pretrained.to_dict()
     assert exported["architectures"] == [label]
-    assert exported["model_type"] == label
-    assert exported["auto_map"] == auto_map
+    assert exported["model_type"] == "nemotron_h_omni"
+    assert "auto_map" not in exported
+    assert exported["audio_config"]["model_type"] == "parakeet_encoder"
     assert type(bridge._model_bridge) is NemotronSuperOmniBridge
 
 

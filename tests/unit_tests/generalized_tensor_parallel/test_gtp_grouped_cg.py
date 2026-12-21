@@ -17,6 +17,7 @@ from megatron.core.extensions.transformer_engine import (
     TERowParallelGroupedLinear,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel import gtp_placements
 from megatron.core.tensor_parallel.gtp_api import (
     gtp_native_fp8_load_context,
     wrap_module_params_gtp,
@@ -40,7 +41,10 @@ from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (  # noq
     reset_fp8_state,
     reset_gtp_globals,
 )
-from tests.unit_tests.test_utilities import te_reads_legacy_grouped_env
+from tests.unit_tests.test_utilities import (
+    require_canonical_grouped_glu,
+    te_reads_legacy_grouped_env,
+)
 
 
 @pytest.fixture
@@ -189,10 +193,26 @@ def _native_model(group, recipe):
 @pytest.mark.parametrize("registered", [False, True], ids=["default-chains", "registered-chains"])
 @pytest.mark.parametrize("mxfp8", [False, True], ids=["bf16", "native-mxfp8"])
 def test_grouped_full_iteration_replay(expert_group, monkeypatch, mxfp8, registered):
+    _check_grouped_full_iteration_replay(expert_group, monkeypatch, mxfp8, registered)
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
+def test_canonical_grouped_full_iteration_replay(expert_group, monkeypatch):
+    """Native MXFP8 GTP4: fused cuDNN canonical MLPs survive six graph/Adam replays."""
+    require_canonical_grouped_glu("mxfp8")
+    _check_grouped_full_iteration_replay(
+        expert_group, monkeypatch, mxfp8=True, registered=True, fused_canonical=True
+    )
+
+
+def _check_grouped_full_iteration_replay(
+    expert_group, monkeypatch, mxfp8, registered, *, fused_canonical=False
+):
     if mxfp8:
         _requires_mxfp8()
         if te_reads_legacy_grouped_env():
-            monkeypatch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "0")
+            monkeypatch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1" if fused_canonical else "0")
     recipe = MXFP8BlockScaling() if mxfp8 else None
     model = (
         _native_model(expert_group, recipe)
@@ -204,7 +224,7 @@ def test_grouped_full_iteration_replay(expert_group, monkeypatch, mxfp8, registe
             gtp.register_prefetch_chain(role, [getattr(b.mlp.experts, role).weight0 for b in model])
     gtp.classify_gtp_remat_chains(model, cuda_graph_impl="full_iteration")
     assert all(hasattr(p, "_gtp_prefetch_chain_name") for p in model.parameters())
-    params = _initialize_grads(model)
+    params = list(model.parameters())
     assert len(params) == 16
     if mxfp8:
         assert all(getattr(p, "_gtp_native_fp8", False) for p in params)
@@ -217,8 +237,6 @@ def test_grouped_full_iteration_replay(expert_group, monkeypatch, mxfp8, registe
     initial = [m.detach().clone() for m in masters]
     shape = (512, 256) if mxfp8 else (64, 128)
     x = torch.randn(*shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    # Keep AccumulateGrad alive across capture; this reference is load-bearing.
-    input_grad_node = x.expand_as(x).grad_fn.next_functions[0][0]
     inputs = [torch.randn_like(x) for _ in range(6)]
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -244,6 +262,10 @@ def test_grouped_full_iteration_replay(expert_group, monkeypatch, mxfp8, registe
         return snapshots
 
     with torch.cuda.stream(stream):
+        # Fused wgrad returns None, so warmup may not move retained AccumulateGrad
+        # nodes off their creation stream. Create and retain them on the capture stream.
+        _initialize_grads(model)
+        input_grad_node = x.expand_as(x).grad_fn.next_functions[0][0]
         sync_params()
         for _ in range(3):
             _step(model, x, recipe)
@@ -265,6 +287,15 @@ def test_grouped_full_iteration_replay(expert_group, monkeypatch, mxfp8, registe
                 b.mlp.experts._with_fused_impl and b.mlp.experts._fused_ops is not None
                 for b in model
             )
+        if fused_canonical:
+            from transformer_engine.pytorch.ops.fused.grouped_mlp import GroupedMLP_CuTeGEMMGLU
+
+            for block in model:
+                (ops,) = block.mlp.experts._fused_ops
+                forward_ops = ops._module_groups[0]._forward_ops
+                assert len(forward_ops) == 1
+                assert isinstance(forward_ops[0][0], GroupedMLP_CuTeGEMMGLU)
+                assert forward_ops[0][0]._gate_then_up
         expected = trajectory(lambda: _step(model, x, recipe))
         assert any(not torch.equal(m, value) for m, value in zip(masters, initial))
         _copy_weights(masters, initial)
@@ -297,6 +328,7 @@ def test_grouped_local_graph_replay(expert_group, registered):
         num_moe_experts=2,
         moe_expert_capacity_factor=1.0,
         moe_pad_expert_input_to_capacity=True,
+        moe_token_dispatcher_type="alltoall",
         cuda_graph_impl="local",
         cuda_graph_modules=["moe"],
         cuda_graph_warmup_steps=2,
@@ -433,18 +465,20 @@ def test_sync_fallback_records_completion(expert_group, monkeypatch, recompute, 
     else:
         op = _make_gtp_linear(128, 128, group)
         param = op.weight
-    original_gather = gtp.gather_along_first_dim
+    original_gather = gtp_placements.gather_along_first_dim
     calls = []
 
-    def synchronous_fallback(*args, **kwargs):
-        assert kwargs["async_op"] is True
-        kwargs["async_op"] = False
+    ag_stream = gtp.get_ag_stream(param.chain_id, group)
+
+    def direct_dispatch_gather(*args, **kwargs):
+        assert kwargs["async_op"] is False
+        assert torch.cuda.current_stream() == ag_stream
         result, handle = original_gather(*args, **kwargs)
         assert handle is None
         calls.append(True)
-        return result, None
+        return result, handle
 
-    monkeypatch.setattr(gtp, "gather_along_first_dim", synchronous_fallback)
+    monkeypatch.setattr(gtp_placements, "gather_along_first_dim", direct_dispatch_gather)
     result, handle = param._all_gather_weight(async_op=True, fwd=True, recompute=recompute)
     assert calls == [True]  # Dense and single-expert weights use the non-coalesced path.
     assert handle.handle is None

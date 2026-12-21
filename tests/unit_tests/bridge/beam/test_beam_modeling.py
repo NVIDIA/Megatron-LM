@@ -27,8 +27,8 @@ import pytest
 import torch
 
 from megatron.bridge.models.beam.beam_config import BeamTransformerConfig
-from megatron.bridge.models.beam.modeling_beam import model as modeling_beam
-from megatron.bridge.models.beam.modeling_beam.model import (
+from megatron.bridge.models.beam.modeling import model as modeling_beam
+from megatron.bridge.models.beam.modeling.model import (
     AttentionOutputGateBias,
     BeamMLPLayer,
     BeamMoETransformerLayer,
@@ -712,6 +712,7 @@ ROUTER = dict(
     moe_router_topk=2,
     moe_router_load_balancing_type="aux_loss",
     moe_aux_loss_coeff=0,
+    moe_token_dispatcher_type="alltoall",
     use_cpu_initialization=True,
     bf16=True,
     params_dtype=torch.bfloat16,
@@ -1161,6 +1162,7 @@ def _spec_config(**kw):
         num_query_groups=2,
         num_moe_experts=8,
         moe_grouped_gemm=True,
+        moe_token_dispatcher_type="alltoall",
         qk_layernorm=True,
         normalization="RMSNorm",
         attention_output_gate=True,

@@ -25,32 +25,32 @@ import pytest
 import torch
 from transformers import PretrainedConfig
 
-from megatron.bridge.models.minimax_m3.minimax_m3_bridge import MiniMaxM3Bridge
-from megatron.bridge.models.minimax_m3.minimax_m3_builder import (
+from megatron.bridge.models.common.transformer_config import TransformerConfig
+from megatron.bridge.models.minimax.minimax_m3.minimax_m3_bridge import MiniMaxM3Bridge
+from megatron.bridge.models.minimax.minimax_m3.minimax_m3_builder import (
     MiniMaxM3ModelBuilder,
     MiniMaxM3VLModelBuilder,
 )
-from megatron.bridge.models.minimax_m3.minimax_m3_config import (
+from megatron.bridge.models.minimax.minimax_m3.minimax_m3_config import (
     MiniMaxM3ModelConfig,
     MiniMaxM3VLModelConfig,
     MiniMaxM3VLTransformerConfig,
 )
-from megatron.bridge.models.minimax_m3.modeling_minimax_m3_vl.layer_spec import (
+from megatron.bridge.models.minimax.minimax_m3.modeling.layer_spec import (
     _promote_router_weights_to_float32,
     minimax_m3_block_spec,
 )
-from megatron.bridge.models.minimax_m3.modeling_minimax_m3_vl.model import (
+from megatron.bridge.models.minimax.minimax_m3.modeling.model import (
     MiniMaxM3VisionPatchEmbeddings,
     MiniMaxM3VisionTower,
 )
-from megatron.bridge.models.transformer_config import TransformerConfig
 from megatron.core.fusions.fused_bias_geglu import quick_gelu
 from megatron.core.transformer.module import convert_module_to_dtype_except_fp32_marked
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.training.models.gpt import GPTModelBuilder
 from tests.unit_tests.test_utilities import Utils
 
-_BUILDER_MODULE = "megatron.bridge.models.minimax_m3.minimax_m3_builder"
+_BUILDER_MODULE = "megatron.bridge.models.minimax.minimax_m3.minimax_m3_builder"
 
 _TEXT_CONFIG = {
     "hidden_size": 64,
@@ -131,7 +131,7 @@ def _remote_vision_config() -> PretrainedConfig:
 
 def _write_and_load_run_config(model_config, path):
     """Write ``model_config`` to run_config.yaml as MLM's checkpoint saver does, then reload it."""
-    from megatron.bridge.models.conversion import checkpoint as checkpoint_module
+    from megatron.bridge.conversion import checkpoint as checkpoint_module
     from megatron.training.config import (
         CheckpointConfig,
         InferenceConfigContainer,
@@ -309,7 +309,7 @@ class TestMiniMaxM3BlockSpec:
             return SimpleNamespace(layer_specs=[])
 
         monkeypatch.setattr(
-            "megatron.bridge.models.minimax_m3.modeling_minimax_m3_vl.layer_spec"
+            "megatron.bridge.models.minimax.minimax_m3.modeling.layer_spec"
             ".get_gpt_decoder_block_spec",
             fake_get_gpt_decoder_block_spec,
         )
@@ -364,7 +364,7 @@ class TestFloat32RouterTensors:
         the GPT stage is fake: the MiniMax-M3 builder, Megatron-LM's distributed build and
         ``Float16Module`` run as in a real build.
         """
-        from megatron.bridge.models.conversion.model_builder import build_distributed_models
+        from megatron.bridge.conversion.model_builder import build_distributed_models
         from megatron.core import parallel_state
         from megatron.core.process_groups_config import ProcessGroupCollection
         from megatron.core.transformer.module import MegatronModule

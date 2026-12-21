@@ -20,7 +20,7 @@
 import pytest
 import torch
 
-from megatron.bridge.models.qwen.modeling_qwen4_exp import norms
+from megatron.bridge.models.qwen.qwen4_exp.modeling import norms
 
 
 @pytest.mark.parametrize("budget", [1, 40959, 40960, 64 << 20])
