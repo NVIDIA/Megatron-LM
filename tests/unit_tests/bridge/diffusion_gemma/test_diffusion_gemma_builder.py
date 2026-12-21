@@ -201,7 +201,11 @@ class TestDiffusionGemmaModelConfigFromHF:
         }
         assert {field.name for field in dataclasses.fields(model_config.transformer)} - {
             field.name for field in dataclasses.fields(gemma4_config.transformer)
-        } == {"global_image_bidirectional_attention"}
+        } == {
+            "global_image_bidirectional_attention",
+            "final_logit_softcapping_in_fp32",
+            "per_layer_type_attention_mask",
+        }
         assert {field.name for field in dataclasses.fields(model_config)} - {
             field.name for field in dataclasses.fields(gemma4_config)
         } == {"canvas_length", "freeze_self_conditioning"}
@@ -235,48 +239,65 @@ class TestDiffusionGemmaModelConfigFromHF:
             model_config.num_kv_shared_layers = 0
 
     @pytest.mark.parametrize(
-        ("settings", "message"),
+        "settings",
         [
-            (
-                {
-                    "recompute_granularity": "full",
-                    "recompute_method": "uniform",
-                    "recompute_num_layers": 1,
-                },
-                "recompute_granularity='full'",
-            ),
-            (
-                {"recompute_granularity": "selective", "recompute_modules": ["core_attn"]},
-                "selective core_attn recompute",
-            ),
-            # Megatron Core recomputes core_attn when selective recompute names no modules.
-            (
-                {"recompute_granularity": "selective", "recompute_modules": None},
-                "selective core_attn recompute",
-            ),
+            {
+                "recompute_granularity": "full",
+                "recompute_method": "uniform",
+                "recompute_num_layers": 1,
+            },
+            {"recompute_granularity": "selective", "recompute_modules": ["core_attn"]},
+            {"recompute_granularity": "selective", "recompute_modules": None},
+            {"recompute_granularity": "selective", "recompute_modules": ["moe_act"]},
         ],
-        ids=["full", "core-attn", "default-selective"],
+        ids=["full", "core-attn", "default-selective", "moe-act"],
     )
-    def test_finalize_rejects_recompute_that_replays_core_attention(self, settings, message):
-        """A core-attention replay runs without the decoder's encoder-K/V hooks."""
+    def test_finalize_accepts_recompute(self, settings):
+        """The single-pass forward replays exactly under any recompute."""
         model_config = DiffusionGemmaBridge().hf_config_to_model_config(_hf_config())
         for name, value in settings.items():
-            if not hasattr(model_config, name):
-                raise ValueError(f"DiffusionGemmaModelConfig has no field {name!r}.")
             setattr(model_config, name, value)
-
-        with pytest.raises(ValueError, match=message):
-            model_config.finalize()
-
-    @pytest.mark.parametrize("modules", [[], ["moe_act"]], ids=["no-modules", "moe-act"])
-    def test_finalize_accepts_selective_recompute_outside_core_attention(self, modules):
-        model_config = DiffusionGemmaBridge().hf_config_to_model_config(_hf_config())
-        model_config.recompute_granularity = "selective"
-        model_config.recompute_modules = modules
 
         model_config.finalize()
 
-        assert model_config.transformer.recompute_modules == modules
+        assert model_config.transformer.recompute_granularity == settings["recompute_granularity"]
+
+    @pytest.mark.parametrize(
+        "settings",
+        [{"pipeline_model_parallel_size": 2}, {"context_parallel_size": 2}],
+        ids=["pp2", "cp2"],
+    )
+    def test_finalize_rejects_pipeline_and_context_parallelism(self, settings):
+        model_config = DiffusionGemmaBridge().hf_config_to_model_config(_hf_config())
+        for name, value in settings.items():
+            setattr(model_config, name, value)
+
+        with pytest.raises(ValueError, match="neither pipeline nor context parallelism"):
+            model_config.finalize()
+
+    @pytest.mark.parametrize(
+        "settings, match",
+        [
+            ({"moe_expert_capacity_factor": 1.0}, "token dropping"),
+            ({"moe_router_load_balancing_type": "sinkhorn"}, "sinkhorn"),
+            ({"moe_router_load_balancing_type": ["quantile_balancing"]}, "quantile_balancing"),
+        ],
+        ids=["capacity", "sinkhorn", "quantile"],
+    )
+    def test_finalize_rejects_routing_that_depends_on_other_tokens(self, settings, match):
+        """The single pass routes clean targets with the noisy canvas; routing must be per token."""
+        model_config = DiffusionGemmaBridge().hf_config_to_model_config(_hf_config())
+        assert model_config.transformer.moe_expert_capacity_factor is None
+        for name, value in settings.items():
+            setattr(model_config, name, value)
+
+        with pytest.raises(ValueError, match=match):
+            model_config.finalize()
+
+    def test_single_pass_settings_default_on(self):
+        transformer = DiffusionGemmaBridge().hf_config_to_model_config(_hf_config()).transformer
+        assert transformer.per_layer_type_attention_mask is True
+        assert transformer.final_logit_softcapping_in_fp32 is True
 
     def test_checkpoint_run_config_reload(self, tmp_path):
         """A config saved to run_config.yaml reloads as the same config and exports identically."""

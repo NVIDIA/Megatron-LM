@@ -25,7 +25,10 @@ from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.inference.text_generation_controllers.text_generation_controller import (
     TextGenerationController,
 )
-from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
+from megatron.core.models.hybrid.hybrid_layer_specs import (
+    gated_delta_product_inference_stack_spec,
+    hybrid_stack_spec,
+)
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.resharding.refit import (
     clear_all_caches,
@@ -90,6 +93,7 @@ class TestBatchInvariantMambaPrefixCaching:
         chunked,
         kv_cache_management_mode=KVCacheManagementMode.PERSIST,
         exercise_real_refit=True,
+        mixer_family="mamba",
     ):
         model_parallel_cuda_manual_seed(321, inference_rng_tracker=True, force_reset_rng=True)
         torch.manual_seed(321)
@@ -103,6 +107,8 @@ class TestBatchInvariantMambaPrefixCaching:
             mamba_head_dim=32,
             mamba_num_groups=1,
             mamba_state_dim=16,
+            gdp_num_householder=3,
+            gdp_batch_invariant_block_size=32,
             use_cpu_initialization=True,
             hidden_dropout=0.0,
             attention_dropout=0.0,
@@ -124,7 +130,11 @@ class TestBatchInvariantMambaPrefixCaching:
             return (
                 HybridModel(
                     config=cfg,
-                    hybrid_stack_spec=hybrid_stack_spec,
+                    hybrid_stack_spec=(
+                        gated_delta_product_inference_stack_spec
+                        if mixer_family == "gdp"
+                        else hybrid_stack_spec
+                    ),
                     hybrid_layer_pattern="M*-/*" if speculative else "M*-",
                     vocab_size=128,
                     max_sequence_length=1024,
@@ -358,17 +368,26 @@ class TestBatchInvariantMambaPrefixCaching:
         gc.collect()
         return outputs
 
+    @pytest.mark.parametrize("mixer_family", ["mamba", "gdp"])
     @pytest.mark.parametrize("graphs", [False, True])
     @pytest.mark.parametrize("chunked", [False, True])
     @torch.inference_mode()
-    def test_cache_matches_uncached_eager(self, graphs, chunked, monkeypatch):
+    def test_cache_matches_uncached_eager(self, graphs, chunked, mixer_family, monkeypatch):
         self._set_env(monkeypatch)
         with set_batch_invariant_mode(True, backend="te_native"):
             baseline = self._run(
-                prefix=False, graphs=False, chunked=False, exercise_real_refit=False
+                prefix=False,
+                graphs=False,
+                chunked=False,
+                exercise_real_refit=False,
+                mixer_family=mixer_family,
             )
             cached = self._run(
-                prefix=True, graphs=graphs, chunked=chunked, exercise_real_refit=False
+                prefix=True,
+                graphs=graphs,
+                chunked=chunked,
+                exercise_real_refit=False,
+                mixer_family=mixer_family,
             )
         assert cached == baseline
 
