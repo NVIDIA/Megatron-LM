@@ -6,6 +6,11 @@ Adam update. These run once per step on every parameter, so any drift here chang
 whole trajectory even when the model kernels are deterministic.
 """
 
+import os
+import socket
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -526,10 +531,9 @@ def test_embedding_min_norm_projection_replays(monkeypatch, end_in_padding):
     assert bytes_equal(projected[flat_unchanged], shard[flat_unchanged])
 
 
-def test_precision_aware_fp16_chunked_offload_replays() -> None:
+def _replay_precision_aware_fp16_chunked_offload() -> None:
     """Replay TE precision-aware FP16 moments + chunked offload across prefetch and restore."""
-    if not USING_TE_OPTIMIZER or not is_te_min_version("2.1.0.dev0"):
-        pytest.skip("Requires Transformer Engine FusedAdam >= 2.1.0.dev0")
+    assert int(os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS", "1")) > 1
 
     class _MixedDtypeModel(torch.nn.Module):
         def __init__(self) -> None:
@@ -694,3 +698,60 @@ def test_precision_aware_fp16_chunked_offload_replays() -> None:
                 ), f"Precision-aware FP16 chunked offload tensor {idx} differs on replay {replay}"
     finally:
         Utils.destroy_model_parallel()
+
+
+def test_precision_aware_fp16_chunked_offload_replays() -> None:
+    """Replay TE precision-aware FP16 chunked offload under competing CUDA streams."""
+    if not USING_TE_OPTIMIZER or not is_te_min_version("2.1.0.dev0"):
+        pytest.skip("Requires Transformer Engine FusedAdam >= 2.1.0.dev0")
+
+    # determinism/__init__.py defaults CUDA_DEVICE_MAX_CONNECTIONS=1 before CUDA starts, which
+    # serializes RacingStreams and transfer streams into one hardware queue. Launch a focused
+    # subprocess with multiple connections so concurrent H2D/compute/D2H scheduling is exercised.
+    if int(os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS", "1")) > 1:
+        _replay_precision_aware_fp16_chunked_offload()
+        return
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        free_port = sock.getsockname()[1]
+
+    env = os.environ.copy()
+    for key in list(env):
+        if key.startswith("TORCHELASTIC_") or key in (
+            "LOCAL_WORLD_SIZE",
+            "GROUP_RANK",
+            "ROLE_RANK",
+            "ROLE_WORLD_SIZE",
+        ):
+            env.pop(key)
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible:
+        devices = [d.strip() for d in visible.split(",") if d.strip()]
+        env["CUDA_VISIBLE_DEVICES"] = devices[local_rank % len(devices)]
+    else:
+        env["CUDA_VISIBLE_DEVICES"] = str(local_rank % torch.cuda.device_count())
+    env["CUDA_DEVICE_MAX_CONNECTIONS"] = "8"
+    env["WORLD_SIZE"] = "1"
+    env["RANK"] = "0"
+    env["LOCAL_RANK"] = "0"
+    env["MASTER_ADDR"] = "127.0.0.1"
+    env["MASTER_PORT"] = str(free_port)
+    root = Path(__file__).resolve().parents[4]
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(root), env.get("PYTHONPATH"))))
+    script = (
+        "from tests.unit_tests.determinism.kernels.test_optimizer_kernels import "
+        "_replay_precision_aware_fp16_chunked_offload; "
+        "_replay_precision_aware_fp16_chunked_offload()"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
