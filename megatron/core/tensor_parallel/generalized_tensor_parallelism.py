@@ -558,18 +558,6 @@ def _wgrad_pool_put(buf: torch.Tensor, ready_event=None):
     _wgrad_buf_pool[key].append(buf)
 
 
-class _GTPCompositeWorkHandle:
-    """Waits on several collective handles as one, so GTPShardHandle still sees one handle."""
-
-    def __init__(self, handles):
-        self.handles = [h for h in handles if h is not None]
-
-    def wait(self):
-        """Wait on every underlying handle, in issue order."""
-        for handle in self.handles:
-            handle.wait()
-
-
 def _stream_key(chain_id: str, group) -> tuple:
     """Key for the per-(chain, group) AG/RS stream dicts.
 
@@ -1249,12 +1237,11 @@ class GTPShardHandle:
 
     Tracks the participating shards so the wait-site can transition their GTPWeightState
     and prune the param from _inflight_comm_params when the collective is drained.
-    ``handle`` is ``None`` for direct-dispatch AG and ordinary RS, and holds the
-    deferred Work handle only for FP32-accumulation RS.
+    All GTP collectives dispatch directly on ag_stream / rs_stream and synchronize via
+    CUDA events (ag_event / rs_event), so no c10d Work handle is held here.
     """
 
-    def __init__(self, handle, gtp_shards, reduce_scatter=False):
-        self.handle = handle
+    def __init__(self, gtp_shards, reduce_scatter=False):
         self.gtp_shards = gtp_shards
         self.reduce_scatter = reduce_scatter
         _inflight_comm_params.add(gtp_shards[0])
@@ -1267,10 +1254,7 @@ class GTPShardHandle:
         register_capture_comm(param, stream, reduce_scatter=reduce_scatter)
 
     def wait(self):
-        """Wait on any deferred NCCL work, update shard state, and retire in-flight tracking."""
-        if self.handle is not None:
-            self.handle.wait()
-            self.handle = None  # Release NCCL Work and its C++ tensor references promptly
+        """Update shard state and retire host-side in-flight tracking."""
         if GTP_CONFIG.check_param_states:
             for w in self.gtp_shards:
                 if self.reduce_scatter:
@@ -1348,7 +1332,6 @@ def _init_gtp_runtime_attrs(obj):
     obj.rs_state = GTPWeightState.NONE
     obj._wgrad_rs_handle = None
     obj.rs_event = torch.cuda.Event(external=True)
-    obj._rs_completion_recorded = False
     obj._rs_ticket = None
     obj._rs_a2a_bufs = None  # all-to-all scratch held by an in-flight fp32-accum RS
     # Symmetric wgrad slot
@@ -2005,7 +1988,7 @@ class GTPShardedParam(torch.nn.Parameter):
         # 6. Wrap host-side AG lifecycle handle (no c10d Work; tracks _inflight_comm_params,
         #    capture-comm registration, and optional check_param_states transitions).
         if async_op:
-            handle = GTPShardHandle(None, weights)
+            handle = GTPShardHandle(weights)
         else:
             handle = None
 
@@ -2524,34 +2507,52 @@ class GTPShardedParam(torch.nn.Parameter):
         param._set_rs_state(GTPWeightState.NONE)
         return None
 
-    def _wait_reduce_scatter(self, finalize_grad=False) -> bool:
-        """Wait on this weight's in-flight wgrad reduce-scatter, optionally accumulating it.
+    def _wait_reduce_scatter(self, finalize_grad=False, defer_fp32_sum=False) -> bool:
+        """Retire host tracking for this weight's in-flight RS, optionally finalizing it.
 
-        Ordinary RS already records ring-slot readiness and rs_event at issue time; this enters
-        rs_stream so deferred FP32-accum handle.wait() + rs_event.record() (and main_grad.add_
-        when finalize_grad=True) land on rs_stream right after the NCCL RS — starting during AG
-        drain rather than after, avoiding SM-saturation that blocks cross-graph overlap.
+        Every async RS (both ordinary and FP32-accumulating all-to-all) dispatches directly on
+        rs_stream and records ring-slot readiness and rs_event at issue time. When
+        ``defer_fp32_sum=True`` (the lag-1 ``_finalize_pending_wgrad_rs`` hot path), this skips
+        switching to high-priority rs_stream and leaves any pending local FP32 shard sum to run
+        on the caller's normal-priority compute stream after ``rs_event.wait()``. Otherwise
+        (``finalize_grad=True`` or non-finalizing drains), pending FP32 sums and optional
+        ``main_grad.add_`` run on rs_stream right after the collective.
 
         Returns:
             True if this weight had a reduce-scatter in flight and it was waited on, False if
             there was nothing to wait for. wgrad_reduce_scatter needs to tell those apart
             before it reads the result buffer.
         """
-        waited = False
+        if self._wgrad_rs_handle is None:
+            self._release_wgrad_scratch(attrs=("_wgrad_input_bufs",), ready_event=self.rs_event)
+            return False
         rs_stream = self._cached_rs_stream
         if rs_stream is None:
             rs_stream = get_rs_stream(self.chain_id, self.group)
             self._cached_rs_stream = rs_stream
-        with torch.cuda.stream(rs_stream):
-            if self._wgrad_rs_handle is not None:
-                waited = True
-                self._wgrad_rs_handle.wait()
-                if not self._rs_completion_recorded:
-                    self._record_wgrad_ring_slots_ready()
-                    self.rs_event.record()
-                self._wgrad_rs_handle = None
+        self._wgrad_rs_handle.wait()
+        self._wgrad_rs_handle = None
+        # Send buffers were only read by the collective on rs_stream (already guarded by rs_event).
+        self._release_wgrad_scratch(
+            attrs=("_wgrad_input_bufs",), stream=rs_stream, ready_event=self.rs_event
+        )
+        need_sum = self._rs_a2a_bufs is not None and not defer_fp32_sum
+        if need_sum or finalize_grad:
+            with torch.cuda.stream(rs_stream):
+                cache = get_global_GTP_cache()
+                if need_sum:
+                    wgrads = [cache.get(w._rs_ticket) for w in self._weights]
+                    self._finish_fp32_accum_sums(self._rs_a2a_bufs, wgrads)
+                    sum_done = torch.cuda.Event() if not _chain_is_graphed(self.chain_id) else None
+                    if sum_done is not None:
+                        sum_done.record()
+                    self._release_wgrad_scratch(
+                        attrs=("_rs_a2a_bufs",), stream=rs_stream, ready_event=sum_done
+                    )
+                    if not finalize_grad:
+                        # Ensure a subsequent rs_event.wait() observes the completed FP32 sum.
+                        self.rs_event.record()
                 if finalize_grad:
-                    cache = get_global_GTP_cache()
                     for w in self._weights:
                         wgrad_rs = cache.get(w._rs_ticket)
                         w.main_grad.add_(wgrad_rs)
@@ -2563,8 +2564,7 @@ class GTPShardedParam(torch.nn.Parameter):
                     for w in self._weights:
                         self._handle_megatron_grad_accum(w)
                     self._already_finalized = True
-        self._release_wgrad_scratch(stream=rs_stream, ready_event=self.rs_event)
-        return waited
+        return True
 
     def _release_wgrad_scratch(
         self, attrs=("_wgrad_input_bufs", "_rs_a2a_bufs"), stream=None, ready_event=None
@@ -2572,11 +2572,10 @@ class GTPShardedParam(torch.nn.Parameter):
         """Release the buffers a finished RS was reading.
 
         Its wgrad inputs, and the fp32-accum all-to-all scratch (input to the deferred FP32 sum,
-        so only release once the handle has been waited on). Plain UNGRAPHED buffers return
+        so only release once the local sum has been enqueued). Plain UNGRAPHED buffers return
         to the manual pool, graph-pool buffers drop their Python references, and symmetric
-        buffers return to their registered pool. Reuse waits for the last reader.
-        Work.wait() orders only its calling stream: pooled buffers carry the completion event
-        so their next writer waits at checkout, without blocking unrelated compute here.
+        buffers return to their registered pool. Reuse waits for the last reader via ready_event
+        (eager) or record_stream (graphed).
         """
         for attr in attrs:
             bufs = getattr(self, attr, None)
@@ -2586,8 +2585,7 @@ class GTPShardedParam(torch.nn.Parameter):
                 for buf in bufs:
                     _wgrad_pool_put(buf, ready_event=ready_event)
             elif stream is not None:
-                # The FP32 sum is enqueued by handle.wait(). Keep its input alive until
-                # that side-stream read completes, including during graph capture.
+                # Keep graph-pool scratch alive until the reading stream completes.
                 for buf in bufs:
                     buf.record_stream(stream)
             for buf in bufs:
@@ -2620,53 +2618,28 @@ class GTPShardedParam(torch.nn.Parameter):
         if gtp_remat_size > 1 and not GTP_CONFIG.calculate_per_token_loss:
             torch._foreach_mul_(list(wgrads), 1.0 / gtp_remat_size)
 
-    def _reduce_scatter_fp32_accum(self, tensor, out_buffer):
-        """Issue one fp32-accum reduce-scatter (all-to-all now, FP32 sum at wait) -> (out, handle).
+    def _finish_fp32_accum_sums(self, a2a_bufs, out_buffers):
+        """Reduce all-to-all scratch shards in FP32 directly into ``out_buffers``.
 
-        ``out`` is FP32 whatever the wgrad dtype: the consumer's ``main_grad.add_`` then
-        performs the only rounding of a BF16 gradient, instead of rounding the sum into a
+        ``out_buffers`` are FP32 whatever the wgrad dtype: the consumer's ``main_grad.add_``
+        then performs the only rounding of a BF16 gradient, instead of rounding the sum into a
         BF16 output first and again on the add.
-
-        Always issued async, even for a sync RS: under a coalescing manager the all-to-all is
-        only enqueued at context exit, so the handle's FP32 sum must never run inline here. The
-        caller waits the handle (immediately when sync) and then releases the scratch.
-
-        The all-to-all scratch is unsharded-sized, so it comes from the wgrad pool: GTP keeps
-        several RS in flight and an empty_like each would add that much peak memory.
         """
-        # Local import: tensor_parallel has no top-level dependency on core.distributed.
-        from megatron.core.distributed.reduce_scatter_with_fp32_accumulation import (
-            reduce_scatter_with_fp32_accumulation,
-        )
-
-        tensor = tensor.contiguous()
-        if out_buffer is None:
-            out_shape = [tensor.shape[0] // self.group.size(), *tensor.shape[1:]]
-            out_buffer = torch.empty(out_shape, dtype=torch.float32, device=tensor.device)
-        elif out_buffer.dtype != torch.float32:
-            raise RuntimeError(
-                "[GTP] fp32-accumulating reduce-scatter needs an FP32 output buffer, got "
-                f"{out_buffer.dtype} for {self._debug_name}."
+        world_size = self.group.size()
+        for a2a_buf, out_buf in zip(a2a_bufs, out_buffers):
+            if out_buf.dtype != torch.float32:
+                raise RuntimeError(
+                    "[GTP] fp32-accumulating reduce-scatter needs an FP32 output buffer, got "
+                    f"{out_buf.dtype} for {self._debug_name}."
+                )
+            torch.sum(
+                a2a_buf.view((world_size, -1)), dim=0, dtype=torch.float32, out=out_buf.view(-1)
             )
 
-        a2a_buf = _wgrad_pool_get(tuple(tensor.shape), tensor.dtype, tensor.device)
-        handle = reduce_scatter_with_fp32_accumulation(
-            out_buffer,
-            tensor,
-            op=torch.distributed.ReduceOp.SUM,
-            group=self.group,
-            async_op=True,
-            all_to_all_output_tensor=a2a_buf,
-        )
-        # Input to the deferred FP32 sum: held until the handle is waited on, then released by
-        # _release_wgrad_scratch (from _wait_reduce_scatter, or inline on the sync path).
-        self._rs_a2a_bufs = (self._rs_a2a_bufs or []) + [a2a_buf]
-        return out_buffer, handle
-
     def _reduce_scatter(self, wgrads, async_op, nvtx_label=None):
-        """Reduce-scatter one or more wgrads → (outputs, handle, release_bufs). Single
-        tensor: plain RS; multiple: coalesced RS. ``release_bufs`` are the send buffers
-        to free once the collective has been waited on."""
+        """Reduce-scatter one or more wgrads → (outputs, release_bufs). Single tensor:
+        plain RS (or all-to-all for fp32-accum); multiple: coalesced. ``release_bufs``
+        are the send buffers to free once the collective has been waited on."""
         if nvtx_label is None:
             nvtx_label = self._debug_name + ".bwd" + (".async" if async_op else ".sync")
 
@@ -2700,6 +2673,17 @@ class GTPShardedParam(torch.nn.Parameter):
         else:
             out_buffers = [None] * len(wgrads)
 
+        if fp32_accumulation:
+            world_size = self.group.size()
+            tensors = [t.contiguous() for t in wgrads]
+            for t in tensors:
+                assert t.shape[0] % world_size == 0
+            # Allocate all-to-all scratch on the caller (compute) stream BEFORE the
+            # outer→rs_stream event so both allocation and lag-1 deferred-sum release live on
+            # the same stream. Allocating on rs_stream and freeing on default_stream triggers
+            # cross-stream record_stream() deferral that blocks graph-pool reuse during capture.
+            a2a_bufs = [_wgrad_pool_get(tuple(t.shape), t.dtype, t.device) for t in tensors]
+
         # ASYNC RS: issue on rs_stream so its tail reflects the collective's full lifecycle
         # (what external wait_stream(rs_stream) drains depend on). The explicit outer→rs_stream
         # sync event preserves the wgrad-GEMM writer edge the bare stream context drops; held on
@@ -2714,47 +2698,49 @@ class GTPShardedParam(torch.nn.Parameter):
             outer_sync_event.record(outer_stream)
             rs_stream.wait_event(outer_sync_event)
             rs_ctx = torch.cuda.stream(rs_stream)
-            self._rs_completion_recorded = False
         else:
             rs_ctx = nullcontext()
 
         with rs_ctx:
-            # Deferred FP32 sums still need their asynchronous Work lifecycle. Ordinary RS
-            # always dispatches directly on the active stream (rs_stream when async, caller
-            # stream when sync) while preserving asynchronous finalization.
             if fp32_accumulation:
                 nvtx_range_push(f"{nvtx_label}.gtp_rs_fp32accum")
-                outputs, sum_handles = [], []
-                if len(wgrads) > 1:
-                    # Batched: group the all-to-alls into one ncclGroupStart/End, like the plain
-                    # batched RS below. Because the manager waits only on the underlying NCCL
-                    # collective while each fp32-accum handle still owes a local FP32 sum, defer
-                    # the sums behind the manager's work in one composite handle.
+                if async_op:
+                    for t in tensors:
+                        t.record_stream(rs_stream)
+                if len(tensors) > 1:
                     with torch.distributed._coalescing_manager(
-                        group=self.group, device=wgrads[0].device, async_ops=True
-                    ) as cm:
-                        for out_buffer, tensor in zip(out_buffers, wgrads):
-                            out, h = self._reduce_scatter_fp32_accum(tensor, out_buffer)
-                            outputs.append(out)
-                            sum_handles.append(h)
-                    # The grouped work from _end_coalescing is the real completion; the per-op
-                    # handles returned inside the region are not, so drop them and let cm wait.
-                    for h in sum_handles:
-                        h.all_to_all_handle = None
-                    handle = _GTPCompositeWorkHandle([cm, *sum_handles])
+                        group=self.group, device=tensors[0].device, async_ops=False
+                    ):
+                        for a2a_buf, tensor in zip(a2a_bufs, tensors):
+                            torch.distributed.all_to_all_single(
+                                output=a2a_buf, input=tensor, group=self.group, async_op=False
+                            )
                 else:
-                    out, handle = self._reduce_scatter_fp32_accum(wgrads[0], out_buffers[0])
-                    outputs.append(out)
+                    torch.distributed.all_to_all_single(
+                        output=a2a_bufs[0], input=tensors[0], group=self.group, async_op=False
+                    )
+                assert self._rs_a2a_bufs is None
+                self._rs_a2a_bufs = a2a_bufs
                 nvtx_range_pop(f"{nvtx_label}.gtp_rs_fp32accum")
                 if async_op:
-                    return outputs, handle, release_bufs
-                # Sync RS: the FP32 sums were deferred out of the issue loop, so finish here.
-                # Only the a2a scratch is ours to release — the wgrad inputs belong to the
-                # caller on this path (recycled in wgrad_reduce_scatter).
-                handle.wait()
+                    # Only all-to-all reads the wgrad send inputs, so ring-slot readiness and
+                    # rs_event can be recorded immediately; the local FP32 sum runs at lag-1
+                    # drain on the normal-priority compute stream to avoid SM contention.
+                    self._record_wgrad_ring_slots_ready()
+                    self.rs_event.record()
+                    return out_buffers, release_bufs
+                outputs = [
+                    torch.empty(
+                        [t.shape[0] // world_size, *t.shape[1:]],
+                        dtype=torch.float32,
+                        device=t.device,
+                    )
+                    for t in tensors
+                ]
+                self._finish_fp32_accum_sums(a2a_bufs, outputs)
                 self.rs_event.record()
                 self._release_wgrad_scratch(("_rs_a2a_bufs",), ready_event=self.rs_event)
-                return outputs, None, release_bufs
+                return outputs, release_bufs
 
             if async_op:
                 # Padding may create temporary input tensors. Without a Work handle to
@@ -2789,9 +2775,8 @@ class GTPShardedParam(torch.nn.Parameter):
                 # same stream and stall deferred lag-1 finalization.
                 self._record_wgrad_ring_slots_ready()
                 self.rs_event.record()
-                self._rs_completion_recorded = True
 
-            return outputs, None, release_bufs
+            return outputs, release_bufs
 
     def _prepare_wgrad_reduce_scatter_inputs(self, wgrads):
         """Split each wgrad into what the reduce-scatter sends and what to free once it
@@ -2894,17 +2879,15 @@ class GTPShardedParam(torch.nn.Parameter):
         if async_op:
             # Async RS (not last weight — deferred finish). Pre-RS work on caller; NCCL wrap
             # lives at the collective site inside _reduce_scatter (mirrors the AG prefetch sites).
-            _, rs_handle, release_bufs = self._reduce_scatter(
-                wgrads, async_op=True, nvtx_label=nvtx_label
-            )
-            self._wgrad_rs_handle = GTPShardHandle(rs_handle, weights, reduce_scatter=True)
+            _, release_bufs = self._reduce_scatter(wgrads, async_op=True, nvtx_label=nvtx_label)
+            self._wgrad_rs_handle = GTPShardHandle(weights, reduce_scatter=True)
             # Cannot recycle yet: the async RS is still reading these on rs_stream.
             self._wgrad_input_bufs = release_bufs
             ret = tuple([None] * len(wgrads)) if batched else None
         else:
             # Sync reduce-scatter — reached as the natural chain-head case; the RS is
             # complete on return, so the send buffers recycle immediately.
-            wgrads, _, release_bufs = self._reduce_scatter(
+            wgrads, release_bufs = self._reduce_scatter(
                 wgrads, async_op=False, nvtx_label=nvtx_label
             )
             self._record_wgrad_ring_slots_ready()
@@ -2939,7 +2922,7 @@ class GTPShardedParam(torch.nn.Parameter):
         stream, fire grad-ready and release the output tickets. Adding on the current stream
         orders a DP collective that grad-ready dispatches after the add.
         """
-        if not self._wait_reduce_scatter():
+        if not self._wait_reduce_scatter(defer_fp32_sum=True):
             return  # something already waited on it (e.g. a CUDA-graph runner's drain)
         # Whoever finalizes a reduce-scatter also clears its handle, so this one is not in
         # main_grad yet: a set _already_finalized is left over from an earlier one.
@@ -2948,6 +2931,18 @@ class GTPShardedParam(torch.nn.Parameter):
         cache = get_global_GTP_cache()
         weights = self._weights
         wgrads = [cache.get(w._rs_ticket) for w in weights]
+        if self._rs_a2a_bufs is not None:
+            # Run local FP32 shard reduction on the normal-priority compute stream at lag-1
+            # drain so it overlaps with the next layer's all-to-all without SM preemption.
+            nvtx_range_push(f"{self._debug_name}.gtp_rs_fp32sum_deferred")
+            self._finish_fp32_accum_sums(self._rs_a2a_bufs, wgrads)
+            nvtx_range_pop(f"{self._debug_name}.gtp_rs_fp32sum_deferred")
+            sum_done = torch.cuda.Event() if not _chain_is_graphed(self.chain_id) else None
+            if sum_done is not None:
+                sum_done.record()
+            self._release_wgrad_scratch(
+                attrs=("_rs_a2a_bufs",), stream=torch.cuda.current_stream(), ready_event=sum_done
+            )
         nvtx_range_push(f"{self._debug_name}.gtp_wgrad_accum_deferred")
         # Only batch with _foreach_add_ when finalizing multiple (routed) weights.
         if len(weights) == 1:
@@ -3322,9 +3317,10 @@ def wait_async_comms(
     """Drain in-flight GTP asynchronous communication.
 
     This drains AG and recompute-AG host tracking and, unless ``skip_rs`` is set, wgrad RS handles.
-    AG, recompute-AG, and ordinary RS dispatch directly on ``ag_stream`` / ``rs_stream`` and record
-    their completion event at the issue site; draining them here only retires host tracking (only
-    deferred FP32-accum RS still carries a Work handle). During CUDA graph capture, these
+    All GTP collectives (AG, recompute-AG, ordinary RS, and FP32-accum all-to-all) dispatch
+    directly on ``ag_stream`` / ``rs_stream`` and record their completion event at the issue site;
+    draining them here retires host tracking and runs any pending local FP32 shard reduction.
+    During CUDA graph capture, these
     operations belong to the producer graph. Partial graphs use ``external=True`` to emit
     event-record and event-wait nodes that preserve the dependency
     between separately captured graphs at replay. The host must launch the producer graph before

@@ -480,7 +480,7 @@ def test_sync_fallback_records_completion(expert_group, monkeypatch, recompute, 
     monkeypatch.setattr(gtp, "gather_along_first_dim", direct_dispatch_gather)
     result, handle = param._all_gather_weight(async_op=True, fwd=True, recompute=recompute)
     assert calls == [True]  # Dense and single-expert weights use the non-coalesced path.
-    assert handle.handle is None
+    assert isinstance(handle, gtp.GTPShardHandle)
     if recompute:
         param._recompute_prefetch_handle = handle
         param._wait_recompute_param_gather()
