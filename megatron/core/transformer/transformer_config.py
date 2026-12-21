@@ -746,7 +746,11 @@ class TransformerConfig(ModelParallelConfig):
     """Optional lower bound for KDA's bounded gate values."""
 
     gdn_pre_gated_delta_rule_fusion: bool = False
-    """Whether to use streamed Triton pre-GDR preprocessing for GDN-family attention."""
+    """Whether to fuse pre-GDR preprocessing for GDN-family attention."""
+
+    kda_pre_gdr_backend: Literal["triton", "cute"] = "triton"
+    """Backend for fused KDA preprocessing. CuTe requires Blackwell SM10x and packed
+    chunkwise CP. See docs/developer/gdn_ew_fusion.md for the supported layouts."""
 
     gdn_conv_pad_alignment: Optional[int] = None
     """When set, pad packed GDN causal-conv inputs to this token alignment.
@@ -3549,6 +3553,14 @@ class TransformerConfig(ModelParallelConfig):
                             "build or set dsa_kernel_backend='none'."
                         )
 
+        if self.kda_pre_gdr_backend not in ("triton", "cute"):
+            raise ValueError(f"Unknown kda_pre_gdr_backend: {self.kda_pre_gdr_backend!r}.")
+        if self.kda_pre_gdr_backend == "cute" and (
+            self.experimental_attention_variant != "kda" or not self.gdn_pre_gated_delta_rule_fusion
+        ):
+            raise ValueError(
+                "kda_pre_gdr_backend='cute' requires KDA and gdn_pre_gated_delta_rule_fusion."
+            )
         if self.gdn_pre_gated_delta_rule_fusion and self.experimental_attention_variant not in (
             "gdn",
             "kda",

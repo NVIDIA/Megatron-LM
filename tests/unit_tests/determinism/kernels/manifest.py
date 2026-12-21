@@ -220,6 +220,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "Triton scale packing on Blackwell. End-to-end compact-indexer parity is in the dev suite.",
     ),
     KernelEntry(
+        name="kda_cute_preprocessing",
+        sources=("megatron/core/fusions/kda_cute.py",),
+        tests=(K + "test_dev_sync_kernels.py",),
+        kind="cute",
+        notes="Check recurrence inputs and CP gradients against Triton. Deterministic mode "
+        "rejects the atomic convolution filter gradient reduction.",
+    ),
+    KernelEntry(
         name="kda_recurrence",
         sources=("megatron/core/ssm/gated_delta_net/kda.py",),
         tests=(K + "test_dev_sync_kernels.py",),

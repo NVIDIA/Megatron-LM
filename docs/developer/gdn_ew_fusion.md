@@ -37,6 +37,27 @@ forward computes `RMSNorm(x) * sigmoid(gate)`; backward uses
 the layout-aware kernel and select their gate formula at compile time. Existing
 KDA head-count and head-dimension constraints still apply.
 
+## CuTe DSL backend for KDA preprocessing
+
+With `--gdn-pre-gated-delta-rule-fusion` enabled, select
+`--kda-pre-gdr-backend cute` to use the Blackwell SM10x implementation.
+The default backend is `triton`. The CuTe backend requires the CUDA Python driver
+bindings and CUTLASS CuTe DSL with TVM FFI support (tested with CUTLASS DSL 4.5.2).
+These imports are local to the CuTe path.
+
+Use packed THD with contiguous chunkwise context parallelism (CP > 1),
+a local token count divisible by 32, and pairs of 128-wide heads per rank.
+Use separate, contiguous BF16 projections (set `kda_f_lora_rank` or
+`kda_gate_lora_rank`), a bias-free width-four convolution and Q/K L2 normalization.
+The backend checks the layout and rejects unsupported inputs. Filter gradient
+accumulation uses FP32 atomics and is incompatible with deterministic mode.
+
+The main forward grid computes the causal convolution, SiLU, Q/K normalization
+and beta sigmoid. The backward grid reconstructs Q/K SiLU in registers except
+for the first three rows at the CP boundary. The backend keeps the existing
+neighbor exchanges and boundary gradient correction. It does not change the
+recurrence, weights or checkpoint layout.
+
 ## Post-GDR requirements
 
 The post-GDR fusion checks its requirements on **every forward**, including

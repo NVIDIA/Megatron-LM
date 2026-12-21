@@ -1110,6 +1110,7 @@ def fused_streamed_pre_kda(
     seq_idx: Optional[Tensor] = None,
     cp_group=None,
     strict_runtime_validation: bool = True,
+    backend: str = "triton",
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Run streamed fused preprocessing for explicit KDA projection tensors.
 
@@ -1117,10 +1118,15 @@ def fused_streamed_pre_kda(
     views into KDA's legacy fused projection. Returning one gradient per input
     lets autograd merge the view gradients for the legacy checkpoint layout
     without coupling the fused kernel to either projection scheme.
+
+    The optional CuTe backend requires independent contiguous projections and
+    packed chunkwise CP. Its layout checks apply even after warm-up.
     """
 
     cp_size = cp_group.size() if cp_group is not None else 1
-    if strict_runtime_validation:
+    if backend not in ("triton", "cute"):
+        raise ValueError(f"Unknown KDA pre-GDR backend: {backend!r}.")
+    if strict_runtime_validation or backend == "cute":
         _validate_fused_streamed_pre_kda_inputs(
             qkv,
             raw_g,
@@ -1134,6 +1140,13 @@ def fused_streamed_pre_kda(
             cu_seqlens=cu_seqlens,
             seq_idx=seq_idx,
             cp_size=cp_size,
+        )
+
+    if backend == "cute":
+        from megatron.core.fusions.kda_cute import cute_pre_kda
+
+        return cute_pre_kda(
+            qkv, raw_g, gate, beta, conv1d_weight, cu_seqlens, cp_group, num_heads, head_dim
         )
 
     needs_backward = torch.is_grad_enabled() and any(

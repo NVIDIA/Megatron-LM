@@ -1177,6 +1177,7 @@ class KimiDeltaAttention(_GDNBase):
             cu_seqlens=cu_seqlens_q,
             seq_idx=seq_idx,
             cp_group=cp_group,
+            backend=self.config.kda_pre_gdr_backend,
             strict_runtime_validation=strict_runtime_validation,
         )
         return (*outputs, A_log, dt_bias)

@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-from dataclasses import replace
+from argparse import ArgumentParser
+from dataclasses import fields, replace
 
 import pytest
 import torch
@@ -21,6 +22,25 @@ except ImportError:
     HAVE_FUSED_PRE_KDA = False
 else:
     HAVE_FUSED_PRE_KDA = callable(causal_conv1d_bwd_function)
+
+
+def test_kda_pre_gdr_backend():
+    """Expose the opt-in backend to both the generated CLI and TransformerConfig."""
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    from megatron.training.argument_utils import ArgumentGroupFactory
+
+    parser = ArgumentParser()
+    excluded = [f.name for f in fields(TransformerConfig) if f.name != "kda_pre_gdr_backend"]
+    ArgumentGroupFactory(TransformerConfig, exclude=excluded).build_group(parser)
+    config = _make_config()
+    assert parser.parse_args([]).kda_pre_gdr_backend == config.kda_pre_gdr_backend == "triton"
+    args = parser.parse_args(["--kda-pre-gdr-backend", "cute"])
+    with pytest.raises(ValueError, match="gdn_pre_gated_delta_rule_fusion"):
+        replace(config, **vars(args))
+    with pytest.raises(ValueError, match="kda_pre_gdr_backend"):
+        replace(config, kda_pre_gdr_backend="unknown")
+    config = replace(config, gdn_pre_gated_delta_rule_fusion=True, **vars(args))
+    assert config.kda_pre_gdr_backend == "cute"
 
 
 @pytest.mark.internal

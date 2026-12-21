@@ -1385,14 +1385,9 @@ def test_batch_invariant_unfused_mixer_replays_bit_exactly(monkeypatch):
         Utils.destroy_model_parallel()
 
 
-def test_kda_pre_gdr_fusion_is_rejected_under_deterministic_mode():
-    """The streamed pre-GDR fusion for KDA never runs under ``--deterministic-mode``.
-
-    ``gdn_pre_gated_delta_rule_fusion`` reuses the pre-GDR module's timing-based autotuned
-    convolution kernels and atomic boundary-gradient reductions, so KimiDeltaAttention
-    refuses to build with both switches on instead of silently replacing the replayed torch
-    conv1d / L2-norm / ``chunk_kda`` path.
-    """
+@pytest.mark.parametrize("backend", ["triton", "cute"])
+def test_kda_pre_gdr_fusion_is_rejected_under_deterministic_mode(backend):
+    """Both pre-GDR backends use atomic gradient reductions and reject deterministic mode."""
     from megatron.core import parallel_state
     from megatron.core.extensions.transformer_engine import HAVE_TE
     from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
@@ -1425,6 +1420,7 @@ def test_kda_pre_gdr_fusion_is_rejected_under_deterministic_mode():
             is_hybrid_model=True,
             transformer_impl="transformer_engine",
             gdn_pre_gated_delta_rule_fusion=True,
+            kda_pre_gdr_backend=backend,
             deterministic_mode=True,
         )
         spec = hybrid_stack_spec.submodules.kda_layer.submodules.self_attention
