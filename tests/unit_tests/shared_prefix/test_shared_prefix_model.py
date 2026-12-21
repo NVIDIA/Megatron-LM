@@ -39,6 +39,8 @@ PARITY = [
     # bf16 parameters: the gathered call on bf16 tensors without context parallelism.
     case("bf16", Row(GPTModel, mtp=2, mode="bf16")),
     # The head exchange, fused RoPE with a rank and start positions, the MTP roll across ranks.
+    # The shared pack gets no loss mask: the MTP loss must take its pad rows from the plan, or
+    # the last rows of a segment take them as targets and the MTP token counts differ.
     # Transformer Engine has no fp32 attention backend under context parallelism.
     case("cp2", Row(GPTModel, mtp=2, mode="autocast", cp=2)),
     # GPTModel with MTP on one rank, at the fp32 tolerance.

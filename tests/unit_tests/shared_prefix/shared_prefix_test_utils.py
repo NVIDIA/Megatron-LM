@@ -343,9 +343,10 @@ def model_inputs(row: Row, pack: Pack) -> tuple[dict, torch.Tensor | None]:
         attention_mask=None,
         packed_seq_params=build_pack(**pack.lists, on="cuda"),
     )
-    if row.mtp and row.cp > 1:
+    if row.mtp and row.cp > 1 and "holders" not in pack.lists:
         # Under context parallelism the MTP roll runs inside the slots, and without a mask a
-        # flat pack would count its pad rows. On one rank the model gets no loss mask.
+        # flat pack would count its pad rows. A shared pack gets no mask: the MTP loss takes
+        # its pad rows from the plan. On one rank the model gets no loss mask.
         inputs["loss_mask"] = shard(pack.loss_mask)[None]
     if row.tp > 1:
         # The model gathers the vocabulary, so every TP rank computes the same loss.
