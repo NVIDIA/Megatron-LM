@@ -733,6 +733,30 @@ class KimiDeltaAttention(_GDNBase):
     ):
         """Core KDA computation (projections -> conv1d -> KDA -> norm -> out_proj)."""
 
+        pre_kda_checkpoint = None
+        expand_f = None
+        if (
+            self.gdn_pre_gated_delta_rule_fusion
+            and self.config.kda_pre_gdr_memory_efficient
+            and self.training
+            and torch.is_grad_enabled()
+            and not self.recompute_gdn
+            and self.config.recompute_granularity != "full"
+        ):
+            # Save the narrow F latent instead of the expanded decay. Keep projection
+            # collectives outside the replay when using headwise CP or sequence parallelism.
+            if (
+                self.f_latent_dim is not None
+                and self.f_latent_dim < self.qk_dim_local_tp
+                and cp_size_headwise == 1
+                and not self.config.sequence_parallel
+                and not self.config.fp4
+            ):
+                expand_f = partial(self._proj, self.f_b_proj)
+            pre_kda_checkpoint = tensor_parallel.CheckpointWithoutOutput(
+                fp8=self.config.fp8 if expand_f is not None else None
+            )
+
         nvtx_range_push(suffix="in_proj")
         raw_g = None
         gate = None
@@ -764,7 +788,10 @@ class KimiDeltaAttention(_GDNBase):
                 raw_g, _ = self._proj(self.f_proj, hidden_states)
             else:
                 f_latent, _ = self._proj(self.f_a_proj, hidden_states)
-                raw_g, _ = self._proj(self.f_b_proj, f_latent)
+                if expand_f is not None:
+                    raw_g = f_latent
+                else:
+                    raw_g, _ = self._proj(self.f_b_proj, f_latent)
             raw_g, _ = a2a_cp_to_hp(
                 raw_g,
                 (self.qk_dim_local_tp,),
@@ -814,17 +841,7 @@ class KimiDeltaAttention(_GDNBase):
         )
         nvtx_range_pop(suffix="in_proj")
 
-        pre_kda_checkpoint = None
         if self.gdn_pre_gated_delta_rule_fusion:
-            if (
-                self.config.kda_pre_gdr_memory_efficient
-                and self.training
-                and torch.is_grad_enabled()
-                and not self.recompute_gdn
-                and self.config.recompute_granularity != "full"
-            ):
-                # All projection GEMMs are outside this region, even under FP8 training.
-                pre_kda_checkpoint = tensor_parallel.CheckpointWithoutOutput(fp8=None)
             nvtx_range_push(suffix="fused_streamed_pre_kda")
             seq_idx = (
                 packed_seq_params.seq_idx
@@ -844,6 +861,7 @@ class KimiDeltaAttention(_GDNBase):
                 cu_seqlens_q=fused_cu_seqlens_q,
                 seq_idx=seq_idx,
                 checkpoint=pre_kda_checkpoint,
+                expand_f=expand_f,
                 cp_group=cp_group_chunkwise if cp_size_chunkwise > 1 else None,
                 cp_group_headwise=cp_group_headwise,
                 cp_size_headwise=cp_size_headwise,
@@ -1144,6 +1162,7 @@ class KimiDeltaAttention(_GDNBase):
         gate=None,
         strict_runtime_validation=True,
         checkpoint=None,
+        expand_f=None,
     ):
         """Call the streamed KDA fusion with legacy or standalone projection tensors."""
 
@@ -1191,6 +1210,8 @@ class KimiDeltaAttention(_GDNBase):
         )
 
         def preprocess(qkv, raw_g, gate, beta, weight, bias, cu, indices):
+            if expand_f is not None:
+                raw_g, _ = expand_f(raw_g)
             return run_pre_kda(qkv, raw_g, gate, beta, weight, bias, cu_seqlens=cu, seq_idx=indices)
 
         args = (qkv, raw_g, gate, beta, conv1d_weight, conv1d_bias, cu_seqlens_q, seq_idx)

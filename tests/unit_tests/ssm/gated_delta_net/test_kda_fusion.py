@@ -297,6 +297,11 @@ def test_memory_efficient_pre_kda(cp_size, rank, recompute, monkeypatch):
         expected.backward(grad)
 
         calls, buffers, exchanges = [], [], []
+        expansions = []
+        if rank is not None:
+            efficient.f_b_proj.register_forward_pre_hook(
+                lambda module, args: expansions.append(args[0].shape[-1])
+            )
         original = fused_pre_kda_module._triton_pre_kda_forward
         exchange = fused_pre_kda_module._start_left_boundary_exchange
 
@@ -320,6 +325,8 @@ def test_memory_efficient_pre_kda(cp_size, rank, recompute, monkeypatch):
             assert all(storage.nbytes() == 0 for storage in buffers)
         actual.backward(grad)
         assert calls == [False, True]
+        if rank is not None:
+            assert expansions == [rank, rank]
         assert len(exchanges) == (1 if cp_size > 1 else 0)
         torch.testing.assert_close(y.grad, x.grad, atol=1e-3, rtol=1e-3)
         for name, param in efficient.named_parameters():
