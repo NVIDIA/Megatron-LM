@@ -1309,6 +1309,10 @@ def process_mtp_loss(
         )
         mtp_input_mask = mtp_input_mask.to(dtype=torch.bool)
 
+    # An output layer with an MTP-head mode (the TE LM head with mtp_output_layer_fp4) runs the
+    # MTP heads' calls in that mode.
+    mtp_head_scope = getattr(output_layer, "mtp_head_scope", nullcontext)
+
     def _mtp_head_loss(
         mtp_layer_number: int, head_hidden: Tensor, head_labels: Tensor, layer_loss_mask: Tensor
     ):
@@ -1318,7 +1322,10 @@ def process_mtp_loss(
         ``correct``/``total`` are None when not training. All [s, b, v] allocations for
         one head lives here so ``mtp_loss_early_backward`` can run and release it as a unit.
         """
-        mtp_logits, _ = output_layer(head_hidden, weight=output_weight, runtime_gather_output=False)
+        with mtp_head_scope():
+            mtp_logits, _ = output_layer(
+                head_hidden, weight=output_weight, runtime_gather_output=False
+            )
         if scale_logits_fn is not None:
             mtp_logits = scale_logits_fn(mtp_logits)
         if is_observing_tensor("mtp_logits"):

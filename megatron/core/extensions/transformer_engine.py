@@ -2293,7 +2293,12 @@ class TELMHeadColumnParallelLinear(TEColumnParallelLinear):
 
     Active only when ``fp8_output_proj=True`` with ``fp8_recipe='mxfp8'``, or with an FP4 model,
     whose LM head runs under its own MXFP8 autocast.
+
+    With ``mtp_output_layer_fp4=True``, the calls made inside ``mtp_head_scope()`` (the MTP heads)
+    run under the model's FP4 recipe instead. See ``_build_mtp_fp4_head``.
     """
+
+    _nvtx_label = "mxfp8_output_proj_telinear"
 
     def __init__(
         self,
@@ -2374,6 +2379,111 @@ class TELMHeadColumnParallelLinear(TEColumnParallelLinear):
             )
         )
 
+        self._in_mtp_head_scope = False
+        self._mtp_fp4_weight_refreshed = False
+        # Set with object.__setattr__: the FP4 head is not a submodule (see _build_mtp_fp4_head).
+        object.__setattr__(self, "_mtp_fp4_head", None)
+        if config.mtp_output_layer_fp4:
+            self._build_mtp_fp4_head(
+                input_size,
+                output_size,
+                config=config,
+                init_method=init_method,
+                bias=bias,
+                gather_output=gather_output,
+                stride=stride,
+                skip_bias_add=skip_bias_add,
+                is_expert=is_expert,
+                tp_group=tp_group,
+                pg_collection=pg_collection,
+            )
+
+    def _build_mtp_fp4_head(self, input_size, output_size, *, config, **kwargs):
+        """Build the module that runs the MTP heads' calls under the model's FP4 recipe.
+
+        It is a second TE linear layer that uses this layer's weight Parameter (the same
+        object, so the same main_grad, gradient buffer and optimizer state). It has its own
+        recipe state, quantizers and cached FP4 weight. One TE module that changes recipe
+        between calls would rebuild its quantizers and drop its cached weight at each change.
+
+        The module is not registered as a submodule: it adds no parameter and no state-dict key,
+        and it runs only through this layer's ``forward``, after this layer's forward pre-hooks.
+        """
+        from transformer_engine.pytorch.quantized_tensor import QuantizedTensor
+
+        if isinstance(self.weight, QuantizedTensor):
+            raise ValueError(
+                "mtp_output_layer_fp4 does not support a quantized primary LM-head weight."
+            )
+        head_config = copy.copy(config)
+        head_config.mtp_output_layer_fp4 = False
+        # The weight is replaced below: do no initialization and use no RNG.
+        head_config.perform_initialization = False
+        head_config.use_cpu_initialization = False
+        head_config.init_model_with_meta_device = True
+        head = _TELMHeadFP4ColumnParallelLinear(
+            input_size, output_size, config=head_config, **kwargs
+        )
+        head.te_quant_params = None
+        del head.weight
+        head.weight = self.weight
+        head.train(self.training)
+        object.__setattr__(self, "_mtp_fp4_head", head)
+
+    @contextmanager
+    def mtp_head_scope(self):
+        """Mark the calls made inside as MTP-head calls.
+
+        With ``mtp_output_layer_fp4``, these calls run under the model's FP4 recipe.
+        Otherwise the scope has no effect.
+        """
+        previous = self._in_mtp_head_scope
+        self._in_mtp_head_scope = True
+        try:
+            yield
+        finally:
+            self._in_mtp_head_scope = previous
+
+    def _mtp_fp4_head_forward(self, input_, runtime_gather_output):
+        """Run an MTP-head call with the FP4 head.
+
+        The MTP heads run before the main head in each microbatch, so this layer's
+        ``is_first_microbatch`` flag is still set for the main head. The FP4 head never runs as
+        the first microbatch: for TE, that flag also makes the wgrad GEMM write over main_grad,
+        and the FP4 head's backward runs after the main head's backward. Instead, its cached
+        FP4 weight is quantized again in place once per step. When this layer does not track
+        the first microbatch, the FP4 head does not either, and TE quantizes the weight at each
+        call.
+        """
+        head = self._mtp_fp4_head
+        if head.training != self.training:
+            head.train(self.training)
+        if _resolve_is_first_microbatch(self) and not self._mtp_fp4_weight_refreshed:
+            workspace = head._fp8_workspaces.get("weight")
+            if hasattr(workspace, "quantize_"):
+                workspace.quantize_(self.weight)
+            else:
+                # Without an in-place update, drop the cached weight: the next call makes it again.
+                head._fp8_workspaces.pop("weight", None)
+            self._mtp_fp4_weight_refreshed = True
+        head.is_first_microbatch = False
+        return head(input_, runtime_gather_output=runtime_gather_output)
+
+    def _lm_head_quantization_context(self):
+        """Quantization context of the LM-head GEMMs."""
+        from megatron.core.fp8_utils import get_fp8_context
+
+        if self.config.fp4:
+            # An FP4 model has no FP8 context: run the LM head under its own MXFP8 autocast.
+            # MXFP8 needs no amax reduction, so no group is passed.
+            return fp8_autocast(
+                enabled=True,
+                fp8_recipe=te.common.recipe.MXFP8BlockScaling(
+                    fp8_format=te.common.recipe.Format.E4M3
+                ),
+            )
+        return get_fp8_context(self.config)
+
     def get_extra_state(self):
         """Return None to match ``ColumnParallelLinear``'s no-extra-state shim.
 
@@ -2393,26 +2503,18 @@ class TELMHeadColumnParallelLinear(TEColumnParallelLinear):
         output_dtype: Optional[torch.dtype] = None,
     ):
         """Run TE MXFP8 output projection. Returns ``(output, bias)``."""
-        from megatron.core.fp8_utils import get_fp8_context
-
         if weight is not None and weight is not self.weight:
             raise RuntimeError("TE MXFP8 output projection does not support runtime weight.")
         if output_dtype is not None and output_dtype != input_.dtype:
             raise ValueError("TE MXFP8 output projection does not support output_dtype.")
 
-        if self.config.fp4:
-            # An FP4 model has no FP8 context: run the LM head under its own MXFP8 autocast.
-            # MXFP8 needs no amax reduction, so no group is passed.
-            lm_head_context = fp8_autocast(
-                enabled=True,
-                fp8_recipe=te.common.recipe.MXFP8BlockScaling(
-                    fp8_format=te.common.recipe.Format.E4M3
-                ),
-            )
-        else:
-            lm_head_context = get_fp8_context(self.config)
-        with lm_head_context:
-            torch.cuda.nvtx.range_push("mxfp8_output_proj_telinear")
+        if self._in_mtp_head_scope and self._mtp_fp4_head is not None:
+            return self._mtp_fp4_head_forward(input_, runtime_gather_output)
+        # The main head runs after the MTP heads: the next first microbatch refreshes again.
+        self._mtp_fp4_weight_refreshed = False
+
+        with self._lm_head_quantization_context():
+            torch.cuda.nvtx.range_push(self._nvtx_label)
             try:
                 output_parallel, output_bias = super().forward(input_)
             finally:
@@ -2426,6 +2528,25 @@ class TELMHeadColumnParallelLinear(TEColumnParallelLinear):
         else:
             output = output_parallel
         return output, output_bias
+
+
+class _TELMHeadFP4ColumnParallelLinear(TELMHeadColumnParallelLinear):
+    """LM-head output projection under the model's FP4 recipe, for the MTP heads.
+
+    Built by ``TELMHeadColumnParallelLinear._build_mtp_fp4_head``; it uses that layer's weight.
+    """
+
+    _nvtx_label = "fp4_mtp_output_proj_telinear"
+
+    def __init__(self, *args, pg_collection: Optional[ProcessGroupCollection] = None, **kwargs):
+        super().__init__(*args, pg_collection=pg_collection, **kwargs)
+        self._amax_pg_collection = pg_collection
+
+    def _lm_head_quantization_context(self):
+        """The model's FP4 autocast, with the amax-reduction group of the other FP4 layers."""
+        from megatron.core.fp4_utils import get_fp4_context
+
+        return get_fp4_context(self.config, pg_collection=self._amax_pg_collection)
 
 
 class TERowParallelLinear(TELinear):
