@@ -80,6 +80,14 @@ def _streamwise_block_config(batch: int, stream_width: int) -> tuple[int, int, i
     return block_batch, min(128, 1 << (stream_width - 1).bit_length()), 4
 
 
+def _streamwise_read_forward_block_config(batch: int, stream_width: int) -> tuple[int, int, int]:
+    """Use an 8 x 512 tile for wide streamwise reads to halve register pressure and raise occupancy."""
+
+    if stream_width >= 512:
+        return 8, 512, 4
+    return _streamwise_block_config(batch, stream_width)
+
+
 def _streamwise_backward_block_config(batch: int, stream_width: int) -> tuple[int, int, int]:
     """Use a 16 x 512 tile for the backward kernels when 512 divides the stream width.
 
@@ -607,7 +615,7 @@ def _streamwise_sigmoid_read_triton(
     batch = hidden_flat.shape[0]
     stream_width = hidden_flat.shape[1] // num_streams
     output = torch.empty((batch, stream_width), device=hidden_flat.device, dtype=output_dtype)
-    block_batch, block_width, num_warps = _streamwise_block_config(batch, stream_width)
+    block_batch, block_width, num_warps = _streamwise_read_forward_block_config(batch, stream_width)
     grid = (math.ceil(batch / block_batch), math.ceil(stream_width / block_width))
     _streamwise_read_fwd_kernel[grid](
         hidden_flat,
