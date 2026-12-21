@@ -86,11 +86,7 @@ try:
         MXFP8_BLOCK_SCALING_SIZE,
         NVFP4_BLOCK_SCALING_SIZE,
     )
-    from transformer_engine.pytorch.distributed import (
-        _NVFP4AllGatherAsyncHandle,
-        gather_along_first_dim,
-        in_fp8_activation_recompute_phase,
-    )
+    from transformer_engine.pytorch.distributed import in_fp8_activation_recompute_phase
     from transformer_engine.pytorch.quantized_tensor import QuantizedTensor
     from transformer_engine.pytorch.tensor import MXFP8TensorStorage, NVFP4TensorStorage
     from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
@@ -110,8 +106,6 @@ except (ImportError, ModuleNotFoundError):
 
     te = MagicMock()
     MXFP8_BLOCK_SCALING_SIZE = NVFP4_BLOCK_SCALING_SIZE = None
-    _NVFP4AllGatherAsyncHandle = MagicMock()
-    gather_along_first_dim = MagicMock()
     in_fp8_activation_recompute_phase = MagicMock()
     QuantizedTensor = MagicMock()
     MXFP8TensorStorage = NVFP4TensorStorage = MagicMock()
@@ -3266,42 +3260,6 @@ def wait_async_comms(
                     if hasattr(w, "grad_added_to_main_grad"):
                         w.grad_added_to_main_grad = True
                 param._already_finalized = True
-
-
-def grouped_gather_along_first_dim(
-    weights: list, process_group, quantizers: list = None, output_tensors: list = None
-):
-    """All-gather multiple weights directly on the active stream in one coalesced op."""
-    # Determine device from first weight.
-    inp = weights[0]
-    if isinstance(inp, NVFP4TensorStorage):
-        device = (
-            inp._rowwise_data.device
-            if inp._rowwise_data is not None
-            else inp._columnwise_data.device
-        )
-    else:
-        device = inp.device
-
-    weights_all = []
-    weight_handles = []
-    with torch.distributed._coalescing_manager(group=process_group, device=device, async_ops=False):
-        for i, weight in enumerate(weights):
-            weight_all, weight_handle = gather_along_first_dim(
-                weight,
-                process_group,
-                quantizer=quantizers[i],
-                output_tensor=output_tensors[i] if output_tensors is not None else None,
-                external_coalescing=True,
-            )
-            weights_all.append(weight_all)
-            weight_handles.append(weight_handle)
-
-    for wh in weight_handles:
-        if isinstance(wh, _NVFP4AllGatherAsyncHandle):
-            wh.wait()
-
-    return weights_all
 
 
 class GTPEmbeddingWeight(torch.autograd.Function):

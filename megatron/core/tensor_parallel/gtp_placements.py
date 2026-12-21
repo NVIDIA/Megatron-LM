@@ -8,11 +8,19 @@ from dataclasses import dataclass, field
 import torch
 
 try:
-    from transformer_engine.pytorch.distributed import reduce_scatter_along_first_dim
+    from transformer_engine.pytorch.distributed import (
+        _NVFP4AllGatherAsyncHandle,
+        gather_along_first_dim,
+        reduce_scatter_along_first_dim,
+    )
+    from transformer_engine.pytorch.tensor import NVFP4TensorStorage
 except (ImportError, ModuleNotFoundError):
     from unittest.mock import MagicMock
 
+    _NVFP4AllGatherAsyncHandle = MagicMock()
+    gather_along_first_dim = MagicMock()
     reduce_scatter_along_first_dim = MagicMock()
+    NVFP4TensorStorage = MagicMock()
 
 
 @dataclass
@@ -63,9 +71,6 @@ class RowShardPlacement(GTPPlacement):
     @staticmethod
     def all_gather(weights, outputs, *, fwd) -> GTPCollectiveResult:
         """Materialize full matrices on the caller stream without a deferred handle."""
-        # These helpers also depend on the GTP runtime; defer the import to avoid a cycle.
-        from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
-
         quantizers = [getattr(weight, "_gtp_gather_quantizer", None) for weight in weights]
         if getattr(weights[0], "_gtp_native_fp8", False):
             for quantizer in quantizers:
@@ -74,11 +79,11 @@ class RowShardPlacement(GTPPlacement):
         else:
             inputs = [weight.get_padded_shard() for weight in weights]
         if len(weights) > 1:
-            gathered = gtp.grouped_gather_along_first_dim(
+            gathered = grouped_gather_along_first_dim(
                 inputs, weights[0].group, quantizers=quantizers, output_tensors=outputs
             )
         else:
-            gathered, _ = gtp.gather_along_first_dim(
+            gathered, _ = gather_along_first_dim(
                 inputs[0],
                 weights[0].group,
                 async_op=False,
@@ -108,6 +113,42 @@ class RowShardPlacement(GTPPlacement):
                 value, _ = reduce_scatter_along_first_dim(grad, group, output=output)
                 reduced.append(value)
         return GTPCollectiveResult(reduced)
+
+
+def grouped_gather_along_first_dim(
+    weights: list, process_group, quantizers: list = None, output_tensors: list = None
+):
+    """All-gather multiple weights directly on the active stream in one coalesced op."""
+    # Determine device from first weight.
+    inp = weights[0]
+    if isinstance(inp, NVFP4TensorStorage):
+        device = (
+            inp._rowwise_data.device
+            if inp._rowwise_data is not None
+            else inp._columnwise_data.device
+        )
+    else:
+        device = inp.device
+
+    weights_all = []
+    weight_handles = []
+    with torch.distributed._coalescing_manager(group=process_group, device=device, async_ops=False):
+        for i, weight in enumerate(weights):
+            weight_all, weight_handle = gather_along_first_dim(
+                weight,
+                process_group,
+                quantizer=quantizers[i],
+                output_tensor=output_tensors[i] if output_tensors is not None else None,
+                external_coalescing=True,
+            )
+            weights_all.append(weight_all)
+            weight_handles.append(weight_handle)
+
+    for wh in weight_handles:
+        if isinstance(wh, _NVFP4AllGatherAsyncHandle):
+            wh.wait()
+
+    return weights_all
 
 
 class GTPCompositeWorkHandle:

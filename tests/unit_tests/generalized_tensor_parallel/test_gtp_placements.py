@@ -6,7 +6,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
 from megatron.core.tensor_parallel import gtp_placements
 from megatron.core.tensor_parallel.gtp_placements import (
     GTPCollectiveResult,
@@ -42,8 +41,8 @@ def test_row_shard_gather_single_and_batched(monkeypatch):
         calls.append(("grouped", tensors, group, quantizers, output_tensors))
         return output_tensors
 
-    monkeypatch.setattr(gtp, "gather_along_first_dim", fake_gather)
-    monkeypatch.setattr(gtp, "grouped_gather_along_first_dim", fake_grouped_gather)
+    monkeypatch.setattr(gtp_placements, "gather_along_first_dim", fake_gather)
+    monkeypatch.setattr(gtp_placements, "grouped_gather_along_first_dim", fake_grouped_gather)
 
     t0 = torch.ones(2, 4)
     out0 = torch.zeros(4, 4)

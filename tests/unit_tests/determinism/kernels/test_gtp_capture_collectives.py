@@ -77,14 +77,14 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
 
         monkeypatch.setattr(torch.distributed, "_coalescing_manager", observed_manager)
     else:
-        gather = gtp.gather_along_first_dim
+        gather = gtp_placements.gather_along_first_dim
 
         def observed_gather(*args, **kwargs):
             observations.append((torch.cuda.is_current_stream_capturing(), kwargs["async_op"]))
             assert torch.cuda.current_stream() == ag_stream
             return gather(*args, **kwargs)
 
-        monkeypatch.setattr(gtp, "gather_along_first_dim", observed_gather)
+        monkeypatch.setattr(gtp_placements, "gather_along_first_dim", observed_gather)
         reduce_scatter = gtp_placements.reduce_scatter_along_first_dim
 
         def observed_reduce_scatter(*args, **kwargs):
