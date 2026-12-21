@@ -967,6 +967,19 @@ def _default_extract_tensors(value: Any) -> tuple[torch.Tensor, ...]:
     return ()
 
 
+def _key_owner_cls(key: Hashable) -> type | None:
+    if not isinstance(key, ConstantCacheKey):
+        return None
+    if isinstance(key.owner, ConstantCacheSpec):
+        return key.owner.cls
+    if isinstance(key.owner, type):
+        return key.owner
+    if isinstance(key.owner, ReferenceType):
+        instance = key.owner()
+        return None if instance is None else type(instance)
+    return None
+
+
 def clear_all_capture_constant_caches() -> None:
     """Clear all registered CUDA-graph-safe constant caches while retaining live graph constants."""
     for cache in list(_REGISTERED_CONSTANT_CACHES):
@@ -1169,9 +1182,21 @@ class CaptureConstantCache:
             ):
                 self.entries.pop(key, None)
 
-    def clear(self) -> None:
-        """Clear ordinary cached entries; live CUDA graphs retain their constants."""
-        self.entries.clear()
+    def entries_for(self, owner_cls: type) -> list[Hashable]:
+        """Return cached keys currently owned by ``owner_cls``."""
+        return [key for key in self.entries if _key_owner_cls(key) is owner_cls]
+
+    def clear(self, owner_cls: type | None = None) -> None:
+        """Clear ordinary cached entries (all, or only those owned by ``owner_cls``).
+
+        Live CUDA graphs retain their registered capture constants until teardown.
+        """
+        if owner_cls is None:
+            self.entries.clear()
+            return
+        for key in list(self.entries):
+            if _key_owner_cls(key) is owner_cls:
+                self.entries.pop(key, None)
 
     def parameters(self) -> dict[str, int | bool]:
         """Return legacy LRU parameters for compatibility with ``functools.lru_cache``."""
@@ -1231,6 +1256,14 @@ class CaptureConstantCache:
         if slice_fn is not None and seq_len < cached_seq_len:
             return slice_fn(value, seq_len)
         return value
+
+
+_CAPTURE_CONSTANT_CACHE = CaptureConstantCache()
+
+
+def get_capture_constant_cache() -> CaptureConstantCache:
+    """Return the shared CUDA-graph-managed constant tensor cache."""
+    return _CAPTURE_CONSTANT_CACHE
 
 
 def capture_constant_cache(

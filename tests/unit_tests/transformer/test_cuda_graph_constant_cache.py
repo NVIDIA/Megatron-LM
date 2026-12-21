@@ -16,6 +16,7 @@ from megatron.core.transformer.cuda_graphs import (
     capture_constant_cache,
     capture_constants,
     clear_all_capture_constant_caches,
+    get_capture_constant_cache,
     release_capture_constants,
 )
 from tests.unit_tests.test_utilities import Utils
@@ -236,9 +237,9 @@ def test_gpt_flash_decode_cache_capture_and_lazy_compute():
 
 
 def test_generic_owner_spec_sharing_and_eviction():
-    """ConstantCacheSpec/Key/Owner supports arbitrary custom modules outside embeddings."""
+    """Shared cache isolates classes via ConstantCacheSpec.cls without per-class cache attrs."""
     clear_all_capture_constant_caches()
-    cache = CaptureConstantCache(capacity=8)
+    cache = get_capture_constant_cache()
     device = torch.device("cuda", torch.cuda.current_device())
 
     class _CustomConstantModule(torch.nn.Module):
@@ -260,27 +261,54 @@ def test_generic_owner_spec_sharing_and_eviction():
                 ),
             )
 
-    a = _CustomConstantModule(16, scale=1.0)
-    b = _CustomConstantModule(16, scale=1.0)
-    shared = a.table(8)
-    assert b.table(8) is shared
+    class _OtherConstantModule(_CustomConstantModule):
+        def table(self, n: int) -> torch.Tensor:
+            owner = cache.get_owner(self).resolve(self)
+            key = ConstantCacheKey.from_params(owner, "tbl", {"n": n, "device": device})
+            return cache.get(
+                key,
+                compute=lambda: torch.outer(
+                    torch.arange(n, dtype=torch.float32, device=device),
+                    self.weights * self.scale + 1.0,
+                ),
+            )
 
-    # Mutating either tracked tensor or scalar isolates b without polluting a.
-    b.scale = 2.0
-    b_val1 = b.table(8)
-    assert not torch.equal(b_val1, shared)
-    assert a.table(8) is shared
+    try:
+        a = _CustomConstantModule(16, scale=1.0)
+        b = _CustomConstantModule(16, scale=1.0)
+        other = _OtherConstantModule(16, scale=1.0)
+        shared = a.table(8)
+        other_val = other.table(8)
+        assert b.table(8) is shared
+        assert not torch.equal(other_val, shared)
 
-    # Repeated mutation invalidates b's previous per-instance entry.
-    b.weights.mul_(3.0)
-    b_val2 = b.table(8)
-    assert not torch.equal(b_val2, b_val1)
+        # Class-scoped clear only evicts _CustomConstantModule entries.
+        other_ref = weakref.ref(other_val)
+        del other_val
+        cache.clear(owner_cls=_CustomConstantModule)
+        assert len(cache.entries_for(_CustomConstantModule)) == 0
+        assert len(cache.entries_for(_OtherConstantModule)) == 1
+        assert other_ref() is not None
 
-    shared_ref = weakref.ref(shared)
-    del shared, b_val1, b_val2, b
-    gc.collect()
-    assert shared_ref() is not None
+        # Re-populate shared entry and verify mutation isolation + repeated mutation eviction.
+        shared = a.table(8)
+        assert b.table(8) is shared
+        b.scale = 2.0
+        b_val1 = b.table(8)
+        assert not torch.equal(b_val1, shared)
+        assert a.table(8) is shared
 
-    del a
-    gc.collect()
-    assert shared_ref() is None
+        b.weights.mul_(3.0)
+        b_val2 = b.table(8)
+        assert not torch.equal(b_val2, b_val1)
+
+        shared_ref = weakref.ref(shared)
+        del shared, b_val1, b_val2, b
+        gc.collect()
+        assert shared_ref() is not None
+
+        del a
+        gc.collect()
+        assert shared_ref() is None
+    finally:
+        clear_all_capture_constant_caches()

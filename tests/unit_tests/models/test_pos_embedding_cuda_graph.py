@@ -22,7 +22,6 @@ from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.cuda_graphs import (
-    CaptureConstantCache,
     ConstantCacheKey,
     ConstantCacheSpec,
     CudaGraphManager,
@@ -31,6 +30,7 @@ from megatron.core.transformer.cuda_graphs import (
     clear_all_capture_constant_caches,
     create_cudagraphs,
     delete_cuda_graphs,
+    get_capture_constant_cache,
     release_capture_constants,
 )
 from megatron.core.transformer.enums import InferenceCudaGraphScope
@@ -368,6 +368,7 @@ def _embedding_tensor(module, seq_len=16):
 def test_rotary_cache_capacity_is_shared_across_instances(embedding_type):
     Utils.initialize_model_parallel(1, 1)
     try:
+        clear_all_capture_constant_caches()
         first = embedding_type(32, 1.0, rotary_base=10000)
         second = embedding_type(32, 1.0, rotary_base=100000)
         first_tensor = _embedding_tensor(first)
@@ -472,7 +473,9 @@ def test_identical_layers_share_emb_and_cos_sin_without_cache_overflow(embedding
         torch.testing.assert_close(cos_short, cos_0[:32], rtol=0, atol=0)
         torch.testing.assert_close(sin_short, sin_0[:32], rtol=0, atol=0)
         assert emb_calls == 1
-        assert [k.kind for k in embedding_type._cache.entries] == ["cos_sin"]
+        assert [k.kind for k in get_capture_constant_cache().entries_for(embedding_type)] == [
+            "cos_sin"
+        ]
 
         # 2. Forward + reverse recompute + next forward across 64 layers hits one shared emb entry.
         emb_0 = _embedding_tensor(layers[0], 64)
@@ -480,7 +483,10 @@ def test_identical_layers_share_emb_and_cos_sin_without_cache_overflow(embedding
             for layer in pass_layers:
                 assert _embedding_tensor(layer, 64) is emb_0
         assert emb_calls == 2
-        assert [k.kind for k in embedding_type._cache.entries] == ["cos_sin", "emb"]
+        assert [k.kind for k in get_capture_constant_cache().entries_for(embedding_type)] == [
+            "cos_sin",
+            "emb",
+        ]
 
         # 3. Mutating a tracked tensor (once or repeatedly) or runtime scalar isolates that
         # instance from shared entries while invalidating stale per-instance entries.
@@ -514,7 +520,10 @@ def test_identical_layers_share_emb_and_cos_sin_without_cache_overflow(embedding
         assert _embedding_tensor(layers[0], 64) is emb_0
         del mutated, emb_mut1, emb_mut2, cos_mut1, scalar_mutated, emb_scalar
         gc.collect()
-        assert [k.kind for k in embedding_type._cache.entries] == ["cos_sin", "emb"]
+        assert [k.kind for k in get_capture_constant_cache().entries_for(embedding_type)] == [
+            "cos_sin",
+            "emb",
+        ]
 
         # 4. Shared entries stay alive until the last matching instance is collected.
         emb_ref = weakref.ref(emb_0)
@@ -567,9 +576,11 @@ def test_cos_sin_cuda_graph_capture_constants_lifecycle(embedding_type, cache_st
         del cos, sin
 
         if cache_state == "cold":
-            assert len(embedding_type._cache.entries) == 0
+            assert len(get_capture_constant_cache().entries_for(embedding_type)) == 0
         elif cache_state == "warm_emb":
-            assert [k.kind for k in embedding_type._cache.entries] == ["emb"]
+            assert [k.kind for k in get_capture_constant_cache().entries_for(embedding_type)] == [
+                "emb"
+            ]
 
         module.clear_cache()
         gc.collect()
@@ -689,16 +700,17 @@ def test_cp_cos_sin_shrink_and_regrow_uses_exact_seq_len(embedding_type):
                 torch.testing.assert_close(cos_0, expected_cos, rtol=0, atol=0)
                 torch.testing.assert_close(sin_0, expected_sin, rtol=0, atol=0)
 
-            assert [k.kind for k in embedding_type._cache.entries] == ["cos_sin", "cos_sin"]
+            assert [k.kind for k in get_capture_constant_cache().entries_for(embedding_type)] == [
+                "cos_sin",
+                "cos_sin",
+            ]
     finally:
         embedding_type.clear_cache()
         Utils.destroy_model_parallel()
 
 
 class _StandaloneRotaryModule(torch.nn.Module):
-    """Minimal non-RotaryEmbedding module composing CaptureConstantCache."""
-
-    _cache = CaptureConstantCache()
+    """Minimal non-RotaryEmbedding module using the shared CUDA-graph constant cache."""
 
     def __init__(self, dim: int, base: float = 10000.0) -> None:
         super().__init__()
@@ -709,7 +721,7 @@ class _StandaloneRotaryModule(torch.nn.Module):
             )
             self.freq_scale = torch.ones(dim // 2, dtype=torch.float32, device=device)
         spec = ConstantCacheSpec.from_params(type(self), {"dim": dim, "base": float(base)})
-        self._cache_owner = self._cache.register_owner(
+        self._cache_owner = get_capture_constant_cache().register_owner(
             self, spec, tracked_attrs=("inv_freq", "freq_scale")
         )
 
@@ -719,7 +731,7 @@ class _StandaloneRotaryModule(torch.nn.Module):
             "emb",
             {"seq_len": seq_len, "device": self.inv_freq.device},
         )
-        return self._cache.get(
+        return get_capture_constant_cache().get(
             key,
             seq_len=seq_len,
             compute=lambda: torch.outer(
@@ -779,7 +791,7 @@ def test_rotary_cache_serialization_and_subclass_contracts():
 
             copied = copy.deepcopy(cpu_mod)
             assert _embedding_tensor(copied, 16) is warm_emb
-            assert len(cls._cache.entries) == 1
+            assert len(get_capture_constant_cache().entries_for(cls)) == 1
 
             if cls is YarnRotaryEmbedding:
                 copied.inv_freq_extra.mul_(2.0)
