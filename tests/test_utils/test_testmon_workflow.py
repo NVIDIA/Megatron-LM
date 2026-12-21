@@ -1345,17 +1345,7 @@ def _run_configure(
     return _run(script, tmp_path, {**effective_environment, "TEST_PR_LABELS": json.dumps(labels)})
 
 
-@pytest.mark.parametrize(
-    "paths,scoped",
-    [
-        ([], False),
-        (["megatron/bridge/model.py", "examples/bridge/run.py"], True),
-        (["examples/bridge/run.py", "megatron/core/model.py"], False),
-        (["megatron/bridge_extra/model.py"], False),
-        (["megatron/bridge/model.py", "tests/unit_tests/bridge/test_model.py"], True),
-    ],
-)
-def test_unit_test_scope_requires_the_whole_diff(tmp_path, pr_files_environment, paths, scoped):
+def _unit_test_scope(tmp_path, pr_files_environment, paths):
     """Feed the existing validated PR file list to the scope check."""
     records = [{"filename": path} for path in paths]
     Path(pr_files_environment["TEST_PR_RESPONSE"]).write_text(json.dumps(records))
@@ -1375,7 +1365,68 @@ def test_unit_test_scope_requires_the_whole_diff(tmp_path, pr_files_environment,
     }
     result, outputs = _run(script, tmp_path, env)
     assert result.returncode == 0, result.stderr
-    assert outputs == ({"unit_test_dir": "tests/unit_tests/bridge"} if scoped else {})
+    return outputs
+
+
+@pytest.mark.parametrize(
+    "paths,scoped",
+    [
+        ([], False),
+        (["megatron/bridge/model.py", "examples/bridge/run.py"], True),
+        (["examples/bridge/run.py", "megatron/core/model.py"], False),
+        (["megatron/bridge_extra/model.py"], False),
+        (["megatron/bridge/model.py", "tests/unit_tests/bridge/test_model.py"], True),
+    ],
+)
+def test_unit_test_scope_requires_the_whole_diff(tmp_path, pr_files_environment, paths, scoped):
+    outputs = _unit_test_scope(tmp_path, pr_files_environment, paths)
+    assert outputs.get("unit_test_dir") == ("tests/unit_tests/bridge" if scoped else None)
+
+
+@pytest.mark.parametrize(
+    "platform,job",
+    [("dgx_h100", "cicd-parse-unit-tests"), ("dgx_gb200", "cicd-parse-unit-tests-gb200")],
+)
+def test_bridge_model_change_keeps_its_mandatory_tests(
+    tmp_path, shell_environment, pr_files_environment, platform, job
+):
+    """A Bridge-only run still schedules every test mapped to the changed Bridge source."""
+    change = "megatron/bridge/models/qwen/qwen35/qwen35_vl_config.py"
+    scope = _unit_test_scope(tmp_path, pr_files_environment, [change])
+    env = {
+        **shell_environment,
+        "UNIT_TEST_DIR": scope["unit_test_dir"],
+        "UNIT_TEST_EXTRA_DIRS": scope["unit_test_extra_dirs"],
+    }
+    result, outputs = _run(_step("cicd-main.yml", job, "parse-unit-tests")["run"], tmp_path, env)
+    assert result.returncode == 0, result.stderr
+    (matrix,) = outputs.values()
+
+    def mandatory(bucket: str) -> set[str]:
+        """Run the real mandatory-test mapping for one bucket of this platform."""
+        selection = tmp_path / "selected-tests"
+        selection.write_text("")
+        subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "tests/unit_tests/testmon_mandatory.py"),
+                "--changed-files",
+                str(tmp_path / "runner/unit-test-pr-files/changed-files"),
+                "--bucket",
+                bucket,
+                "--platform",
+                platform,
+                "--selection",
+                str(selection),
+            ],
+            cwd=ROOT,
+            check=True,
+        )
+        return set((tmp_path / "mandatory-tests").read_text().splitlines())
+
+    required = mandatory("tests/unit_tests/**/*.py")
+    kept = set().union(*(mandatory(entry["bucket"]) for entry in json.loads(matrix)))
+    assert required and kept == required
 
 
 @pytest.mark.parametrize("event,normal_mode", [("push", "enforce"), ("merge_group", "baseline")])

@@ -224,6 +224,7 @@ jobs:
       sha:            ${{ steps.resolve-sha.outputs.sha }}
       target_branch:  ${{ fromJSON(steps.get-pr-info.outputs.pr-info || '{}').base.ref }}
       unit_test_dir: ${{ steps.test-scope.outputs.unit_test_dir }}
+      unit_test_extra_dirs: ${{ steps.test-scope.outputs.unit_test_extra_dirs }}
       unit_testmon_eligible: ${{ steps.configure.outputs.unit_testmon_eligible }}
       # Only complete merge-group runs can supply baselines to the post-merge publisher.
       unit_testmon_mode: ${{ steps.test-scope.outputs.unit_test_dir == '' && github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && 'baseline' || (steps.configure.outputs.unit_testmon_eligible == 'true' && 'enforce' || 'full') }}
@@ -352,6 +353,8 @@ jobs:
               if paths and all(path.startswith(prefixes) for path in paths):
                   with open(os.environ["GITHUB_OUTPUT"], "a") as output:
                       print("unit_test_dir=" + rule["unit_test_dir"], file=output)
+                      extra = json.dumps(rule.get("extra_unit_test_dirs", []))
+                      print("unit_test_extra_dirs=" + extra, file=output)
                   break
           PY
 
@@ -1017,6 +1020,7 @@ jobs:
         id: parse-unit-tests
         env:
           UNIT_TEST_DIR: ${{ needs.configure.outputs.unit_test_dir }}
+          UNIT_TEST_EXTRA_DIRS: ${{ needs.configure.outputs.unit_test_extra_dirs }}
         run: |
           # yq only converts YAML: given no opt-outs, its object construction still emits the
           # constant mode field, adding an entry with no bucket. jq builds none. A product with
@@ -1171,6 +1175,7 @@ jobs:
         id: parse-unit-tests
         env:
           UNIT_TEST_DIR: ${{ needs.configure.outputs.unit_test_dir }}
+          UNIT_TEST_EXTRA_DIRS: ${{ needs.configure.outputs.unit_test_extra_dirs }}
         run: |
           # yq only converts YAML: given no opt-outs, its object construction still emits the
           # constant mode field, adding an entry with no bucket. jq builds none. A product with

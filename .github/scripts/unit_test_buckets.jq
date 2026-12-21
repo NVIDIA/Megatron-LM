@@ -25,7 +25,9 @@ def unit_test_scope:
   | if $dir == "" then .
     else
       ($dir + "/**/*.py") as $bucket
-      | map(select(.bucket | startswith($dir + "/")))
+      # $UNIT_TEST_EXTRA_DIRS (a JSON list) names tests elsewhere that depend on the changed sources.
+      | ([$dir] + (env.UNIT_TEST_EXTRA_DIRS | fromjson? // [])) as $dirs
+      | map(select(any(.bucket | startswith($dirs[] + "/"); .)))
       | if any(.bucket == $bucket) then .
         # Platforms without a dedicated bucket use their normal catch-all launch settings.
         else [{bucket: $bucket, recipe_bucket: "tests/unit_tests/**/*.py"}] + .
