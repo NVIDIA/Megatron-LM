@@ -242,6 +242,19 @@ def _tensor_spans(src, index, out):
     return out
 
 
+def _collect_tensors(src, out):
+    """Append the tensors of a nested structure to out."""
+    if isinstance(src, torch.Tensor):
+        out.append(src)
+    elif isinstance(src, (tuple, list)):
+        for item in src:
+            _collect_tensors(item, out)
+    elif isinstance(src, dict):
+        for item in src.values():
+            _collect_tensors(item, out)
+    return out
+
+
 def _spans_overlap_across_indices(spans):
     """Return True if memory spans with different indices overlap."""
     # Sweep the spans in start order. Keep the farthest end of each index seen so far on the
@@ -643,7 +656,7 @@ class FullCudaGraphWrapper:
             if iterator is None:
                 chunk_inputs.append(None)
                 continue
-            reads, spans = [], []
+            reads, spans, originals = [], [], []
             for b in range(num_microbatches):
                 # The per-microbatch path copies each microbatch before it reads the next one.
                 # Here all are read first, so keep each one apart from what the iterator reuses:
@@ -652,12 +665,17 @@ class FullCudaGraphWrapper:
                 sequence_types.add(sequence_type)
                 if clone_reads is None:
                     _tensor_spans(inputs, b, spans)
+                    # Keep the tensors read so far alive until the spans are compared. If the
+                    # iterator drops one, the allocator can give its address to a later read,
+                    # which would look like an overwrite.
+                    _collect_tensors(inputs, originals)
                 if clone_reads is not False:
                     inputs = _clone_struct(inputs)
                 reads.append(inputs)
             # Tensors of two microbatches that overlap in memory mean that the iterator wrote
             # a later microbatch over an earlier one. Separate slices of one tensor do not.
             reused_storage = reused_storage or _spans_overlap_across_indices(spans)
+            del originals
             chunk_inputs.append(reads)
         if clone_reads is None and any(inputs is not None for inputs in chunk_inputs):
             # Whether an iterator writes over its earlier outputs is a property of the iterator,

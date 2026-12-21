@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import warnings
+import weakref
 from unittest.mock import Mock, patch
 
 import pytest
@@ -659,6 +660,38 @@ def test_batched_input_staging_snapshots_reads(device, iterator_cls):
             assert torch.equal(static['tokens'].cpu(), _tokens(step, b))
     # Only an iterator that overwrites its tensors makes the reads cloned.
     assert wrapper.clone_reads['training'] == (iterator_cls is _ReusedTensorIterator)
+
+
+class _DroppingIterator(_ReusedDictIterator):
+    """Yields a new tensor in a new dict on every next() and keeps no reference to it."""
+
+    def __init__(self, device):
+        super().__init__(device)
+        self.yielded = []
+
+    def __next__(self):
+        # The earlier tensors of this step must still be alive: if they were freed, the
+        # allocator could give their addresses to later reads and fake an overwrite.
+        assert all(ref() is not None for ref in self.yielded)
+        value = _tokens(self.step, self.microbatch).to(self.device)
+        self.yielded.append(weakref.ref(value))
+        self.microbatch += 1
+        return {'tokens': value}
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_batched_input_staging_holds_first_reads_until_overlap_check(device):
+    """The first step keeps its reads alive until it compares their addresses, so freed and
+    reused addresses do not make the reads of an iterator that never overwrites cloned."""
+    _reset_static_buffers()
+    num_microbatches = 4
+    iterator = _DroppingIterator(device)
+    wrapper = FullCudaGraphWrapper(lambda **_: None, batched_input_staging=True)
+    (chunk_data,) = wrapper.data_read([iterator], [torch.nn.Identity()], True, num_microbatches)
+    torch.cuda.synchronize()
+    for b, static in enumerate(chunk_data):
+        assert torch.equal(static['tokens'].cpu(), _tokens(0, b))
+    assert wrapper.clone_reads['training'] is False
 
 
 def test_batched_input_staging_rows_have_own_version_counters():
