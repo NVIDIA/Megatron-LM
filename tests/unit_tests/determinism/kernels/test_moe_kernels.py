@@ -48,7 +48,10 @@ from megatron.core.transformer.moe.experts import (
 )
 from megatron.core.transformer.moe.megakernel.mok.route_adapter import routing_map_to_mok_inputs
 from megatron.core.transformer.moe.moe_layer import MoELayer
-from megatron.core.transformer.moe.ops.virtual_expert_triton import VirtualExpertPlannerWorkspace
+from megatron.core.transformer.moe.ops.virtual_expert_triton import (
+    VirtualExpertPlannerWorkspace,
+    launch_virtual_expert_planner,
+)
 from megatron.core.transformer.moe.router import InferenceTopKRouter, TopKRouter
 from megatron.core.transformer.moe.router_replay import RouterReplay, RouterReplayAction
 from megatron.core.transformer.moe.token_dispatcher import (
@@ -419,9 +422,7 @@ def test_virtual_expert_planner_matches_reference(
 @pytest.mark.internal
 @pytest.mark.parametrize("ep_size", [2])
 def test_mok_virtual_expert_plan_replays_sparse_lanes(virtual_expert_planner_group, ep_size):
-    """Production MoK planning with empty lanes matches the CPU oracle for valid routes."""
-    from megatron.core.transformer.moe.mok_virtual_experts import MoKVirtualExperts
-
+    """Replay MoK's masked planner kernel on the same symmetric allocator as the other planners."""
     group = virtual_expert_planner_group
     rank = dist.get_rank(group)
     device = torch.device("cuda", torch.cuda.current_device())
@@ -434,18 +435,20 @@ def test_mok_virtual_expert_plan_replays_sparse_lanes(virtual_expert_planner_gro
     expected = torch.full_like(logical, -1, dtype=mapped.dtype)
     expected[valid] = mapped.flatten()
     assert (copies >= 0).any()
-    transport = MoKVirtualExperts(_moe_config(num_moe_experts=4), group, 2)
     local = logical[rank].to(device=device, dtype=torch.int32)
+    workspace = VirtualExpertPlannerWorkspace(num_experts=4, device=device, group=group)
     errors = []
     try:
         for _ in range(3):
-            plan = transport.plan(local)
-            _check_equal(plan.virtual_experts.cpu(), expected[rank], "physical routes", errors)
-            _check_equal(plan.experts_to_copy.cpu(), copies, "replica IDs", errors)
+            physical, copy_table = launch_virtual_expert_planner(
+                local, workspace, alignment=256, masked_routes=True
+            )
+            _check_equal(physical.cpu(), expected[rank], "physical routes", errors)
+            _check_equal(copy_table.cpu(), copies, "replica IDs", errors)
             dist.barrier(group=group, device_ids=[device.index])
         _report(errors, group)
     finally:
-        MoKVirtualExperts.finalize()
+        workspace.destroy()
 
 
 @pytest.mark.internal

@@ -129,6 +129,15 @@ products:
         scope: [unit-tests]
         n_repeat: [1]
         time_limit: [1800]
+  # MoK replicas use CUDA multicast. HybridEP in the MoE bucket selects NCCL.
+  # PyTorch fixes the symmetric memory backend at the first allocation in each process.
+  - test_case: [tests/unit_tests/transformer/moe/test_mok_virtual_experts.py]
+    products:
+      - environment: [dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
   - test_case: [tests/unit_tests/transformer/moe/**/*.py]
     products:
       - environment: [dev]

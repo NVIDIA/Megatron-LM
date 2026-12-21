@@ -123,25 +123,36 @@ def test_repository_gb200_mapping_respects_recipe_and_marker_filtering(monkeypat
     monkeypatch.chdir(ROOT)
     recipe = yaml.safe_load((ROOT / "tests/test_utils/recipes/gb200/unit-tests.yaml").read_text())
     buckets = [case for product in recipe["products"] for case in product["test_case"]]
-    bucket = "tests/unit_tests/**/*.py"
-    assert bucket in buckets
     finder = sys.modules["find_test_cases"]
     monkeypatch.setattr(finder, "get_test_cases", lambda _: buckets)
-    monkeypatch.setattr(sys, "argv", ["find_test_cases.py", bucket, "gb200"])
-    finder.main()
-    ignored = {line.removeprefix("--ignore=") for line in capsys.readouterr().out.splitlines()}
+
+    def ignored_files(bucket):
+        assert bucket in buckets
+        monkeypatch.setattr(sys, "argv", ["find_test_cases.py", bucket, "gb200"])
+        finder.main()
+        return {line.removeprefix("--ignore=") for line in capsys.readouterr().out.splitlines()}
 
     _, patterns = mandatory.triggered_patterns(
         mandatory.load_mappings(CONFIG_PATH),
         ["megatron/core/distributed/fsdp/src/megatron_fsdp/experimental/__init__.py"],
         "dgx_gb200",
     )
-    assert mandatory.mandatory_files(patterns, bucket, ignored) == [
+    # Dedicated processes own these tests. The catch-all must never run them again.
+    bucket = "tests/unit_tests/distributed/mfsdp_v2/**/*.py"
+    catch_all = "tests/unit_tests/**/*.py"
+    assert mandatory.mandatory_files(patterns, catch_all, ignored_files(catch_all)) == []
+    assert mandatory.mandatory_files(patterns, bucket, ignored_files(bucket)) == [
         "tests/unit_tests/distributed/mfsdp_v2/test_gradient_accumulation.py",
         "tests/unit_tests/distributed/mfsdp_v2/test_mcore_dense.py",
         "tests/unit_tests/distributed/mfsdp_v2/test_quantization.py",
         "tests/unit_tests/distributed/mfsdp_v2/test_quantized_dbuffer.py",
     ]
+
+    # The MoK replica test uses CUDA symmetric memory and cannot share HybridEP's NCCL process.
+    replica = "tests/unit_tests/transformer/moe/test_mok_virtual_experts.py"
+    moe = "tests/unit_tests/transformer/moe/**/*.py"
+    assert mandatory.mandatory_files([replica], moe, ignored_files(moe)) == []
+    assert mandatory.mandatory_files([replica], replica, ignored_files(replica)) == [replica]
 
 
 @pytest.mark.parametrize(
