@@ -1397,6 +1397,12 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Native-FP8 checkpoint copy/dequantization, with legacy TE class compatibility.",
     ),
     KernelEntry(
+        name="qwen3_shared_prompt",
+        sources=("megatron/core/ops/attention/qwen3_prefix.py", "megatron/rl/qwen3_prefix.py"),
+        tests=(K + "test_qwen3_shared_prompt.py",),
+        kind="torch-op",
+    ),
+    KernelEntry(
         name="te_thd_partitioned_indices",
         sources=(
             "megatron/core/datasets/data_schedule.py",
