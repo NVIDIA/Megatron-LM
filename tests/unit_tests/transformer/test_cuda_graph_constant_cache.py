@@ -246,14 +246,12 @@ def test_generic_owner_spec_sharing_and_eviction():
         def __init__(self, width: int, scale: float = 1.0) -> None:
             super().__init__()
             self.scale = scale
-            with torch.inference_mode(False):
-                self.weights = torch.ones(width, dtype=torch.float32, device=device)
+            self.weights = torch.ones(width, dtype=torch.float32, device=device)
             spec = ConstantCacheSpec.from_params(type(self), {"width": width, "scale": scale})
-            cache.register_owner(self, spec, tracked_attrs=("weights", "scale"))
+            self._cache_spec = cache.register_spec(self, spec)
 
         def table(self, n: int) -> torch.Tensor:
-            owner = cache.get_owner(self).resolve(self)
-            key = ConstantCacheKey.from_params(owner, {"n": n, "device": device})
+            key = ConstantCacheKey.from_params(self._cache_spec, {"n": n, "device": device})
             return cache.get(
                 key,
                 compute=lambda: torch.outer(
@@ -263,8 +261,7 @@ def test_generic_owner_spec_sharing_and_eviction():
 
     class _OtherConstantModule(_CustomConstantModule):
         def table(self, n: int) -> torch.Tensor:
-            owner = cache.get_owner(self).resolve(self)
-            key = ConstantCacheKey.from_params(owner, {"n": n, "device": device})
+            key = ConstantCacheKey.from_params(self._cache_spec, {"n": n, "device": device})
             return cache.get(
                 key,
                 compute=lambda: torch.outer(
@@ -276,39 +273,45 @@ def test_generic_owner_spec_sharing_and_eviction():
     try:
         a = _CustomConstantModule(16, scale=1.0)
         b = _CustomConstantModule(16, scale=1.0)
+        diff_cfg = _CustomConstantModule(16, scale=2.0)
         other = _OtherConstantModule(16, scale=1.0)
+
         shared = a.table(8)
+        diff_val = diff_cfg.table(8)
         other_val = other.table(8)
         assert b.table(8) is shared
+        assert not torch.equal(diff_val, shared)
         assert not torch.equal(other_val, shared)
+        assert len(cache.entries_for(_CustomConstantModule)) == 2
+        assert len(cache.entries_for(_OtherConstantModule)) == 1
 
         # Class-scoped clear only evicts _CustomConstantModule entries.
         other_ref = weakref.ref(other_val)
-        del other_val
+        del shared, diff_val, other_val
         cache.clear(owner_cls=_CustomConstantModule)
         assert len(cache.entries_for(_CustomConstantModule)) == 0
         assert len(cache.entries_for(_OtherConstantModule)) == 1
         assert other_ref() is not None
 
-        # Re-populate shared entry and verify mutation isolation + repeated mutation eviction.
+        # Re-populate both configs and verify per-spec GC eviction.
         shared = a.table(8)
+        diff_val = diff_cfg.table(8)
         assert b.table(8) is shared
-        b.scale = 2.0
-        b_val1 = b.table(8)
-        assert not torch.equal(b_val1, shared)
-        assert a.table(8) is shared
-
-        b.weights.mul_(3.0)
-        b_val2 = b.table(8)
-        assert not torch.equal(b_val2, b_val1)
 
         shared_ref = weakref.ref(shared)
-        del shared, b_val1, b_val2, b
+        diff_ref = weakref.ref(diff_val)
+        del shared, diff_val, b
         gc.collect()
         assert shared_ref() is not None
+        assert diff_ref() is not None
 
         del a
         gc.collect()
         assert shared_ref() is None
+        assert diff_ref() is not None
+
+        del diff_cfg
+        gc.collect()
+        assert diff_ref() is None
     finally:
         clear_all_capture_constant_caches()

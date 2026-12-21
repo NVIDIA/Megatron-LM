@@ -8,7 +8,7 @@ import math
 import os
 import time
 from collections import OrderedDict, defaultdict
-from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, is_dataclass
@@ -952,11 +952,6 @@ def release_capture_constants(owner_graph: torch.cuda.CUDAGraph) -> None:
 DEFAULT_CONSTANT_CACHE_CAPACITY = 32
 _CacheValue = TypeVar("_CacheValue")
 _REGISTERED_CONSTANT_CACHES: WeakSet["CaptureConstantCache"] = WeakSet()
-_MISSING_ATTR = object()
-
-
-def _tensor_version(tensor: torch.Tensor) -> int | None:
-    return None if tensor.is_inference() else tensor._version
 
 
 def _default_extract_tensors(value: Any) -> tuple[torch.Tensor, ...]:
@@ -1016,96 +1011,6 @@ class ConstantCacheKey:
         return cls(owner, tuple(sorted(params.items())))
 
 
-class ConstantCacheOwner:
-    """Tracks a shared ``ConstantCacheSpec`` and spec-backing tensor/scalar attributes.
-
-    Held inside ``CaptureConstantCache._instance_to_owner`` (a ``WeakKeyDictionary``) rather than on
-    the module instance so ``torch.save`` and ``copy.deepcopy`` never serialize weakrefs
-    or copy class-wide cache tensors. If any tracked attribute is replaced or mutated,
-    ``resolve()`` falls back to an isolated per-instance weakref key and invalidates stale
-    per-instance entries on subsequent mutations.
-    """
-
-    def __init__(
-        self,
-        cache: "CaptureConstantCache",
-        spec: ConstantCacheSpec,
-        owner_ref: ReferenceType[object],
-        tracked_tensors: dict[str, tuple[torch.Tensor, int | None]],
-        tracked_scalars: dict[str, Hashable],
-    ) -> None:
-        self._cache = cache
-        self.spec = spec
-        self._owner_ref = owner_ref
-        self._tracked_tensors = tracked_tensors
-        self._tracked_scalars = tracked_scalars
-        self._last_fallback_fingerprint: tuple[Any, ...] | None = None
-
-    def is_attr_unmodified(self, instance: object, attr: str) -> bool:
-        """Return True iff ``attr`` on ``instance`` still matches its tracked snapshot."""
-        if attr in self._tracked_tensors:
-            tracked_tensor, tracked_version = self._tracked_tensors[attr]
-            current = getattr(instance, attr, None)
-            return (
-                isinstance(current, torch.Tensor)
-                and tracked_version is not None
-                and not current.is_inference()
-                and current is tracked_tensor
-                and current._version == tracked_version
-            )
-        if attr in self._tracked_scalars:
-            expected = self._tracked_scalars[attr]
-            current = getattr(instance, attr, _MISSING_ATTR)
-            return (
-                current is not _MISSING_ATTR
-                and (type(current) is bool) == (type(expected) is bool)
-                and current == expected
-            )
-        return False
-
-    def is_valid(self, instance: object) -> bool:
-        """Return True iff every tracked tensor and scalar attribute on ``instance`` matches."""
-        return all(
-            self.is_attr_unmodified(instance, attr) for attr in self._tracked_tensors
-        ) and all(self.is_attr_unmodified(instance, attr) for attr in self._tracked_scalars)
-
-    def refresh_attr(self, attr: str, tensor: torch.Tensor) -> None:
-        """Update the tracked snapshot for ``attr`` after an intentional internal migration."""
-        if attr in self._tracked_tensors:
-            self._tracked_tensors[attr] = (tensor, _tensor_version(tensor))
-
-    def _current_fingerprint(self, instance: object) -> tuple[Any, ...]:
-        parts: list[Any] = []
-        for attr in self._tracked_tensors:
-            current = getattr(instance, attr, _MISSING_ATTR)
-            if isinstance(current, torch.Tensor):
-                parts.append((id(current), _tensor_version(current)))
-            else:
-                parts.append((type(current), current))
-        for attr in self._tracked_scalars:
-            current = getattr(instance, attr, _MISSING_ATTR)
-            parts.append((type(current) is bool, current))
-        return tuple(parts)
-
-    def resolve(self, instance: object) -> Hashable:
-        """Return the shared spec when valid, or an isolated per-instance weakref key."""
-        if self.is_valid(instance):
-            if self._last_fallback_fingerprint is not None:
-                self._cache.evict_owner(self._cache.instance_owner_key(instance))
-                self._last_fallback_fingerprint = None
-            return self.spec
-
-        instance_key = self._cache.instance_owner_key(instance)
-        fingerprint = self._current_fingerprint(instance)
-        if (
-            self._last_fallback_fingerprint is not None
-            and fingerprint != self._last_fallback_fingerprint
-        ):
-            self._cache.evict_owner(instance_key)
-        self._last_fallback_fingerprint = fingerprint
-        return instance_key
-
-
 class CaptureConstantCache:
     """Shared, CUDA-graph-safe LRU cache for reusable constant GPU tensors.
 
@@ -1117,51 +1022,42 @@ class CaptureConstantCache:
       - Registers every returned tensor with ``register_capture_constant()`` so live CUDA
         graphs retain their inputs across ``clear()`` / ``clear_all_capture_constant_caches()``
         and LRU eviction until graph teardown.
-      - Supports optional config-shared ownership (``ConstantCacheSpec`` + ``ConstantCacheOwner``)
-        with automatic GC eviction when the last live owner instance is collected.
+      - Supports optional config-shared ownership via ``ConstantCacheSpec`` with automatic GC
+        eviction when the last live instance sharing a spec is collected. Callers registering
+        a spec assume its backing configuration and constant tensors are immutable after init;
+        call ``clear(owner_cls=...)`` or ``evict_owner(spec)`` if modified externally.
     """
 
     def __init__(self, capacity: int = DEFAULT_CONSTANT_CACHE_CAPACITY) -> None:
         self.capacity = capacity
         self.entries: OrderedDict[Hashable, tuple[int, Any]] = OrderedDict()
         self._spec_to_instance_refs: dict[Hashable, set[ReferenceType[object]]] = {}
-        self._instance_to_owner: WeakKeyDictionary[object, ConstantCacheOwner] = WeakKeyDictionary()
         _REGISTERED_CONSTANT_CACHES.add(self)
 
-    def register_owner(
-        self, instance: object, spec: ConstantCacheSpec, tracked_attrs: Sequence[str] = ()
-    ) -> ConstantCacheOwner:
-        """Track a live instance sharing ``spec`` and evict entries when the last owner dies."""
-        tracked_tensors: dict[str, tuple[torch.Tensor, int | None]] = {}
-        tracked_scalars: dict[str, Hashable] = {}
-        for attr in tracked_attrs:
-            value = getattr(instance, attr)
-            if isinstance(value, torch.Tensor):
-                tracked_tensors[attr] = (value, _tensor_version(value))
-            else:
-                tracked_scalars[attr] = value
+    def register_spec(self, instance: object, spec: ConstantCacheSpec) -> ConstantCacheSpec:
+        """Track a live instance sharing ``spec`` and evict entries when the last instance dies.
+
+        Idempotent for repeated calls on the same ``(instance, spec)`` pair, so deserialized
+        or deep-copied modules can lazily re-register on first use.
+        """
+        instance_refs = self._spec_to_instance_refs.setdefault(spec, set())
+        if ref(instance) in instance_refs:
+            return spec
 
         def _on_instance_gc(expired_ref: ReferenceType[object]) -> None:
-            instance_refs = self._spec_to_instance_refs.get(spec)
-            if instance_refs is None:
+            refs = self._spec_to_instance_refs.get(spec)
+            if refs is None:
                 return
-            instance_refs.discard(expired_ref)
-            if not instance_refs:
+            refs.discard(expired_ref)
+            if not refs:
                 self._spec_to_instance_refs.pop(spec, None)
                 self.evict_owner(spec)
 
-        instance_ref = ref(instance, _on_instance_gc)
-        self._spec_to_instance_refs.setdefault(spec, set()).add(instance_ref)
-        owner = ConstantCacheOwner(self, spec, instance_ref, tracked_tensors, tracked_scalars)
-        self._instance_to_owner[instance] = owner
-        return owner
-
-    def get_owner(self, instance: object) -> ConstantCacheOwner | None:
-        """Return the registered ``ConstantCacheOwner`` for ``instance``, if any."""
-        return self._instance_to_owner.get(instance)
+        instance_refs.add(ref(instance, _on_instance_gc))
+        return spec
 
     def instance_owner_key(self, instance: object) -> ReferenceType[object]:
-        """Return a per-instance weakref key for unshared or mutated modules."""
+        """Return a per-instance weakref key for unshared modules."""
         return ref(instance, self._remove_expired_entries)
 
     def evict_owner(self, owner: Hashable) -> None:
