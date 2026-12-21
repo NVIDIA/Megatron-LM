@@ -89,6 +89,33 @@ By default cuDNN regenerates chunk states during backward. The optional
 heads and 16,384 local tokens this retains about 3 GiB per layer per
 microbatch, plus space for partial chunks.
 
+### Single-launch packed KDA (experimental)
+
+Select `--kda-gdr-backend persistent` with the contiguous chunkwise CP layout
+described above. This explicitly opts into BF16 state checkpoints every 16
+tokens. Leave `--kda-gdr-save-states` unset. At 96 heads and 16,384 tokens per
+rank the state tape alone takes about 3 GiB per layer. The tape includes
+padding to keep partial chunks of different documents disjoint.
+
+This prototype targets SM100/SM103 GPUs in the same NVLink domain. It uses
+internal FROST device functions from `nvidia-cudnn-frontend==1.32.0` and
+CUTLASS DSL 4.8.0 with TVM FFI. Warm up all ranks on the same stream before
+timing. Each new local document count or communication pattern may trigger
+compilation. Use the same CP group, head count and stream across calls.
+Every rank must run the same sequence of forward and backward calls.
+
+For contiguous inputs and output gradients the steady-state recurrence
+launches one grid per direction. Document offsets stay on the GPU. A CTA
+handles one document and head, constructs its tensor maps, and exchanges
+FP32 boundary states through symmetric memory. For a document spanning
+three or more ranks, interior ranks also compute affine maps while waiting
+for their incoming state. Backward reuses the forward transition transposed.
+The last CTA for each head reduces gate gradients in fixed document order.
+This changes the FP32 summation order relative to standalone cuDNN.
+
+The launch count excludes initial rendezvous, layout conversions, and the
+separate pre-GDR and post-GDR operations.
+
 ## CuTe DSL backend for KDA preprocessing
 
 With `--gdn-pre-gated-delta-rule-fusion` enabled, select

@@ -370,13 +370,15 @@ class KimiDeltaAttention(_GDNBase):
         self.dt_bias_dim = self.qk_dim_local_tp
         self.a_log_dim = self.num_k_heads_local_tp
         self.gate_params_dtype = torch.float32
-        if self.config.kda_gdr_backend in ("nvlink", "cudnn_nvlink"):
+        if self.config.kda_gdr_backend in ("nvlink", "cudnn_nvlink", "persistent"):
             if self.two_stage_gates:
                 raise ValueError("NVLink KDA requires external QK normalization.")
             from megatron.core.fusions.kda_gdr import packed_kda
 
             self.gated_delta_rule = packed_kda
-            if self.config.kda_gdr_backend == "cudnn_nvlink":
+            if self.config.kda_gdr_backend == "persistent":
+                self.gated_delta_rule = partial(packed_kda, persistent=True)
+            elif self.config.kda_gdr_backend == "cudnn_nvlink":
                 self.gated_delta_rule = partial(
                     packed_kda, cudnn=True, save_states=self.config.kda_gdr_save_states
                 )

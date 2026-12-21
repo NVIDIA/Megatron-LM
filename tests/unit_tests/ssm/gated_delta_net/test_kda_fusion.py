@@ -39,6 +39,8 @@ def test_kda_pre_gdr_backend():
     assert not parser.parse_args([]).kda_gdr_save_states
     gdr = parser.parse_args(["--kda-gdr-backend", "cudnn_nvlink", "--kda-gdr-save-states"])
     assert gdr.kda_gdr_backend == "cudnn_nvlink" and gdr.kda_gdr_save_states
+    persistent = parser.parse_args(["--kda-gdr-backend", "persistent"])
+    assert persistent.kda_gdr_backend == "persistent" and not persistent.kda_gdr_save_states
     args = parser.parse_args(["--kda-pre-gdr-backend", "cute"])
     with pytest.raises(ValueError, match="gdn_pre_gated_delta_rule_fusion"):
         replace(config, **vars(args))

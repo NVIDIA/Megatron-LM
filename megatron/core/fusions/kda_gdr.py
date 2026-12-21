@@ -393,6 +393,7 @@ def packed_kda(
     *,
     cudnn=False,
     save_states=False,
+    persistent=False,
 ):
     """Run packed BF16 KDA with normalized inputs and raw decay gates."""
     if not (
@@ -431,6 +432,12 @@ def packed_kda(
             "Expected packed chunkwise CP KDA on SM10x with BF16 128-d heads and safe raw gates"
         )
     inputs = [t.contiguous() for t in (q, k, v, g, beta, A_log, dt_bias)]
+    if persistent:
+        if cudnn or save_states:
+            raise ValueError("Persistent KDA always retains its own state tape.")
+        from .kda_persistent import persistent_scan
+
+        return persistent_scan(*inputs, cp_context, lower_bound)
     if cudnn:
         from .kda_scan import cudnn_scan
 
