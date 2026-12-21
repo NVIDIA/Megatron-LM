@@ -678,6 +678,29 @@ def _check_batch_invariant_gemm_precision(module) -> None:
         )
 
 
+@lru_cache(maxsize=None)
+def _te_main_grad_zeroed_by_owner_attr() -> Optional[str]:
+    """The weight attribute that makes TE add into an owner-zeroed ``main_grad``, or None.
+
+    DistributedDataParallel sets it on the parameters whose ``main_grad`` it sets to zero at the
+    start of each step. TE then always adds the weight gradient into ``main_grad``, also with
+    ``is_first_microbatch=True``. An older TE does not have it and writes over ``main_grad``.
+    """
+    if not HAVE_TE:
+        return None
+    try:
+        from transformer_engine.pytorch.constants import MAIN_GRAD_ZEROED_BY_OWNER
+    except ImportError:
+        return None
+    return MAIN_GRAD_ZEROED_BY_OWNER
+
+
+def _te_adds_into_main_grad_on_first_microbatch(weight) -> bool:
+    """True if TE adds this weight's gradient into ``main_grad`` also on the first microbatch."""
+    attr = _te_main_grad_zeroed_by_owner_attr()
+    return attr is not None and getattr(weight, attr, False)
+
+
 def _resolve_is_first_microbatch(module) -> Optional[bool]:
     """The value to pass TE, or ``None`` meaning "no opinion, just accumulate".
 
@@ -1816,11 +1839,23 @@ class TELinear(te.pytorch.Linear):
     def _te_forward(self, x: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Run TE's linear; inference padding wraps this before any caller-side TP reduction."""
         _is_first_microbatch = _resolve_is_first_microbatch(self)
+        # A call whose backward runs after the backward of a later call on this weight must not
+        # let TE write over main_grad. If TE cannot add on the first microbatch, run this call
+        # without the weight cache and keep the flag set for the later call.
+        keep_first_microbatch = bool(
+            _is_first_microbatch
+            and getattr(self, "_backward_after_later_use", False)
+            and torch.is_grad_enabled()
+            and not _te_adds_into_main_grad_on_first_microbatch(self.weight)
+        )
+        if keep_first_microbatch:
+            _is_first_microbatch = None
         quant_context = _get_fp8_autocast_for_quant_params(self.te_quant_params, self.training)
 
         with quant_context:
             out = super().forward(x, is_first_microbatch=_is_first_microbatch)
-        self.is_first_microbatch = False
+        if not keep_first_microbatch:
+            self.is_first_microbatch = False
         return out
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -2384,6 +2419,23 @@ class TELMHeadColumnParallelLinear(TEColumnParallelLinear):
     def set_extra_state(self, state):
         """No-op to match ``ColumnParallelLinear.set_extra_state`` (ignored)."""
         return
+
+    @contextmanager
+    def backward_after_later_use(self):
+        """Mark calls whose backward runs after the backward of a later call on this weight.
+
+        The MTP heads call the LM head before the main head, and their backward runs after the
+        main head's backward. On the first microbatch, the backward of the call that gets
+        ``is_first_microbatch=True`` writes over ``main_grad`` unless TE adds into an
+        owner-zeroed ``main_grad``. Without that TE support, the marked calls run without the
+        weight cache, and the main head gets ``is_first_microbatch=True``.
+        """
+        previous = getattr(self, "_backward_after_later_use", False)
+        self._backward_after_later_use = True
+        try:
+            yield
+        finally:
+            self._backward_after_later_use = previous
 
     def forward(
         self,
