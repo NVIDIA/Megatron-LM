@@ -146,6 +146,7 @@ runs:
         original-sha: ${{ inputs.sha }}
 
     - name: Setup python
+      if: inputs.is_unit_test == 'true'
       uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
       with:
         python-version: '3.12'
@@ -156,15 +157,6 @@ runs:
         for i in 1 2 3; do
           apt-get update && apt-get install -y uuid-runtime && break
           echo "apt attempt $i failed, retrying..."
-          sleep 10
-        done
-
-    - name: Install uv
-      shell: bash -x -e -u -o pipefail {0}
-      run: |
-        for i in 1 2 3; do
-          curl -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR=/usr/local/bin sh && break
-          echo "uv install attempt $i failed, retrying..."
           sleep 10
         done
 
@@ -383,13 +375,7 @@ runs:
         export PYTHONPATH=$(pwd)
         export NEMORUN_HOME=$(pwd)
         export NCCL_DEBUG=INFO
-        export PIP_DEFAULT_TIMEOUT=120
-        export PIP_RETRIES=5
-        export UV_HTTP_TIMEOUT=120
-        uv venv .venv
-        uv cache clean
-        uv sync --no-cache --only-group test
-        uv run python tests/test_utils/python_scripts/launch_nemo_run_workload.py \
+        exec /opt/venv/bin/python tests/test_utils/python_scripts/launch_nemo_run_workload.py \
           --scope "${{ inputs.unit_test_scope }}" \
           --model unit-tests \
           --test-case "${{ inputs.test_case }}" \
@@ -397,7 +383,7 @@ runs:
           --platform ${{ inputs.platform }} \
           --tag ${{ inputs.tag }} \
           --unit-testmon-mode "${{ steps.unit-testmon.outputs.mode }}" \
-          --container-image ${{ inputs.container-image }} \
+          --container-image "$IMAGE_ID" \
           --hf-home /mnt/datadrive/TestData/nemo-fw/TestData/HF_HOME
 
         RUN_TEST_EOF
@@ -429,19 +415,13 @@ runs:
 
         export PYTHONPATH=$(pwd)
         export NEMORUN_HOME=$(pwd)
-        export PIP_DEFAULT_TIMEOUT=120
-        export PIP_RETRIES=5
-        export UV_HTTP_TIMEOUT=120
-        uv venv .venv
-        uv cache clean
-        uv sync --no-cache --only-group test
-        uv run python tests/test_utils/python_scripts/launch_nemo_run_workload.py \
+        exec /opt/venv/bin/python tests/test_utils/python_scripts/launch_nemo_run_workload.py \
           ${ARGS[@]} \
           --model ${{ inputs.model }} \
           --test-case ${{ inputs.test_case }} \
           --environment dev \
           --platform ${{ inputs.platform }} \
-          --container-image ${{ inputs.container-image }} \
+          --container-image "$IMAGE_ID" \
           --data-dir /mnt/datadrive/TestData/megatron-lm/artifacts \
           --hf-home /mnt/datadrive/TestData/nemo-fw/TestData/HF_HOME
 
@@ -459,6 +439,7 @@ runs:
       shell: bash -x -e -u -o pipefail {0}
       id: run-main-script
       env:
+        CONTAINER_IMAGE: ${{ inputs.container-image }}
         TEST_LABEL: ${{ inputs.unit_test_shard && format('{0} [{1}]', inputs.test_case, inputs.unit_test_shard) || inputs.test_case }}
       run: |
         { set +x; } 2>/dev/null
@@ -470,7 +451,13 @@ runs:
         { set -x; } 2>/dev/null
         echo "::group::Logs"
         EXIT_CODE=0
-        /bin/bash job.sh || EXIT_CODE=$?
+        # NeMo Run asks the runner's Docker daemon to bind the checkout and job directory
+        # into the test container. Keep their absolute paths identical in the launcher.
+        IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$CONTAINER_IMAGE")
+        docker run --rm --init --env NVIDIA_VISIBLE_DEVICES=void --env IMAGE_ID="$IMAGE_ID" \
+          --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock \
+          --volume "$PWD:$PWD" --workdir "$PWD" \
+          --entrypoint /bin/bash "$IMAGE_ID" job.sh || EXIT_CODE=$?
         echo "exit_code=$EXIT_CODE" | tee -a "$GITHUB_OUTPUT"
         echo "::endgroup::"
         exit $EXIT_CODE
@@ -547,6 +534,7 @@ runs:
       shell: bash -e -u -o pipefail {0}
       if: always()
       env:
+        CONTAINER_IMAGE: ${{ inputs.container-image }}
         IS_UNIT_TEST: ${{ inputs.is_unit_test == 'true' }}
         TESTMON_MODE: ${{ steps.unit-testmon.outputs.mode }}
         CACHE_PUBLICATION: ${{ steps.confirm-unit-testmon-cache.outcome }}
@@ -599,7 +587,9 @@ runs:
 
         if [[ "$coverage_report" != "none" ]]; then
           echo "::group::Coverage report"
-          uv run coverage report -i || true
+          docker run --rm --env NVIDIA_VISIBLE_DEVICES=void \
+            --volume "$PWD:/opt/megatron-lm" --workdir /opt/megatron-lm \
+            --entrypoint /opt/venv/bin/python "$CONTAINER_IMAGE" -m coverage report -i || true
           echo "::endgroup::"
         fi
 

@@ -158,7 +158,10 @@ def parse_args(extra_args_provider=None, ignore_unknown_args=False):
                 'Triton autotune CLI arguments cannot be combined with --yaml-cfg; '
                 'set triton_autotune in the YAML configuration instead.'
             )
-        if _wide_residual_config_from_args(args) is not None:
+        if (
+            _wide_residual_config_from_args(args) is not None
+            or args.moe_shortcut_wide_residual_norm_fusion
+        ):
             raise ValueError(
                 'Wide-residual CLI arguments cannot be combined with --yaml-cfg because '
                 'YAML model configuration replaces argparse model arguments.'
@@ -483,7 +486,7 @@ def validate_args(args, defaults={}):
         * args.context_parallel_size
     )
 
-    from megatron.training.config import InferenceSetupConfig, RLConfig
+    from megatron.training.config import InferenceSetupConfig, LoggerConfig, RLConfig
 
     rl_cfg = _default_config_from_args(RLConfig, args)
     _default_config_from_args(InferenceSetupConfig, args).validate()
@@ -916,6 +919,8 @@ def validate_args(args, defaults={}):
         "per-layer FSDP parameter all-gather hooks, leaving the paired attention and MoE layer "
         "parameters sharded. Use DDP or --use-distributed-optimizer instead."
     )
+    if args.moe_shortcut_wide_residual_norm_fusion:
+        _default_config_from_args(LoggerConfig, args).validate_shortcut_fusion_metrics()
 
     if args.use_torch_fsdp2:
         assert is_torch_min_version("2.4.0"), \
@@ -1701,7 +1706,14 @@ def validate_args(args, defaults={}):
             )
 
     if args.fake_process_group:
-        assert args.moe_token_dispatcher_type != "flex", "Fake process group is not supported with flex token dispatcher."
+        # An unset dispatcher means flex for MoE models (see TransformerConfig).
+        uses_flex = args.moe_token_dispatcher_type == "flex" or (
+            args.moe_token_dispatcher_type is None and args.num_experts
+        )
+        assert not uses_flex, (
+            "Fake process group is not supported with flex token dispatcher, the default for MoE "
+            "models; set --moe-token-dispatcher-type alltoall."
+        )
         # Disable gloo process groups for fake process group
         args.use_gloo_process_groups = False
         warn_rank_0('use_gloo_process_groups is set to False for fake process group.')
@@ -1753,6 +1765,12 @@ def validate_args(args, defaults={}):
                 '--freeze-all-layers incompatible with overlap_param_gather. Disabling overlap_param_gather.'
             )
             args.overlap_param_gather = False
+
+    if args.param_gather_in_forward_order and not args.overlap_param_gather:
+        warn_rank_0(
+            '--param-gather-in-forward-order has no effect without --overlap-param-gather: '
+            'every param all-gather finishes before the forward pass.'
+        )
 
     # Inference args
     if args.inference_batch_times_seqlen_threshold > -1:
@@ -3094,6 +3112,12 @@ def _add_distributed_args(parser):
                        help='If not set, all PP stages will launch param all-gathers simultaneously. '
                        'Otherwise, each PP stage will independently launch as needed.',
                        dest='align_param_gather')
+    group.add_argument('--param-gather-in-forward-order', action='store_true', default=False,
+                       help='If set, the param all-gathers of all bucket groups are dispatched in '
+                       'forward order (first layers first) instead of bucket order (last layers '
+                       'first), both by DDP start_param_sync and by the distributed optimizer. '
+                       'Same collectives and results. Changes the timing only with '
+                       '--overlap-param-gather. Use the same value on all ranks.')
     group.add_argument('--use-distributed-optimizer', action='store_true',
                        help='Use distributed optimizer.')
     group.add_argument('--shard-embedding-grad-allreduce', action='store_true',

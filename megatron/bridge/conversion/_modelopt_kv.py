@@ -64,10 +64,17 @@ def _kv_spec(attention: torch.nn.Module) -> tuple[str, bool] | None:
             )
         fp8 = name == "Q" or spec == "FP8"
         block_sizes = None if fp8 else {-1: 16, "type": "dynamic", "scale_bits": (4, 3)}
+        actual_block_sizes = quantizer.block_sizes
+        if isinstance(actual_block_sizes, dict):
+            # fp8_upcast only simulates the engine reading the NVFP4 cache as FP8; the exported
+            # format and scales are unchanged.
+            actual_block_sizes = {
+                key: value for key, value in actual_block_sizes.items() if key != "fp8_upcast"
+            }
         if (
             quantizer.num_bits != ((4, 3) if fp8 else (2, 1))
             or quantizer.axis is not None
-            or quantizer.block_sizes != block_sizes
+            or actual_block_sizes != block_sizes
             or quantizer._dynamic
             or getattr(quantizer, "bias", None) is not None
             or getattr(quantizer, "bias_value", None) is not None
@@ -86,9 +93,12 @@ class _KVExportHook:
     hf_parent: str
     spec: tuple[str, bool] | None
     values: torch.Tensor | None = None
-    # Checkpoints follow ModelOpt's exporters: FP8 K/V scales of at least one, and no Q scale
-    # unless Q is calibrated.
+    # Name the K/V scales after k_proj / v_proj instead of the attention.
+    on_kv_projections: bool = False
+    # Checkpoints follow ModelOpt's exporters: no Q scale unless Q is calibrated.
     checkpoint: bool = False
+    # Raise FP8 K/V scales to at least one, as ModelOpt's exporters do by default.
+    clamp_fp8_scales: bool = False
 
     def validate(self) -> None:
         """Reject a KV quantization changed since the plan was built."""
@@ -109,7 +119,7 @@ class _KVExportHook:
         from modelopt.torch.export.quantized_weight_export import capture_kv_cache_export_state
 
         state = capture_kv_cache_export_state(
-            self.attention, clamp_fp8_scales=self.checkpoint, cpu=False
+            self.attention, clamp_fp8_scales=self.clamp_fp8_scales, cpu=False
         )
         if state is None:
             raise ValueError("KV quantizers were disabled after export planning")
@@ -163,11 +173,14 @@ class _KVExportHook:
         for name, value in zip(("q", "k", "v"), (q_scale, values[1], values[2]), strict=True):
             if name == "q" and self.checkpoint and not self.spec[1]:
                 continue
-            yield HFWeightTuple(f"{self.hf_parent}.{name}_scale", value.clone())
+            parent = self.hf_parent
+            if self.on_kv_projections and name != "q":
+                parent = f"{parent}.{name}_proj"
+            yield HFWeightTuple(f"{parent}.{name}_scale", value.clone())
 
 
 def _local_kv_hooks(
-    tasks: list[WeightConversionTask], model: list[torch.nn.Module]
+    tasks: list[WeightConversionTask], model: list[torch.nn.Module], on_kv_projections: bool = False
 ) -> dict[str, _KVExportHook]:
     hooks: dict[str, _KVExportHook] = {}
     mapped_attention_ids = set()
@@ -192,28 +205,35 @@ def _local_kv_hooks(
     if not attention_with_quantizers:
         return hooks
     for task in tasks:
-        mappings = derive_kv_bmm_amax_map([task.mapping])
+        mappings = derive_kv_bmm_amax_map([task.mapping], mla=True)
         if not mappings or task.megatron_module is None:
             continue
-        local_parent = task.param_name.removesuffix(".linear_qkv.weight") + ".core_attention"
+        # The owning projection (linear_qkv or MLA's key/value up-projection) sits beside
+        # core_attention.
+        local_parent = task.param_name.rsplit(".", 2)[0] + ".core_attention"
         _, attention = get_module_and_param_from_name(model, local_parent, task.vp_stage)
         if id(attention) not in attention_with_quantizers:
             continue
         mapped_attention_ids.add(id(attention))
         spec = _kv_spec(attention)
         hf_parent = mappings[0].hf_param.removesuffix(".k_bmm_quantizer._amax")
-        hooks[task.global_param_name] = _KVExportHook(task, attention, hf_parent, spec)
+        hooks[task.global_param_name] = _KVExportHook(
+            task, attention, hf_parent, spec, on_kv_projections=on_kv_projections
+        )
 
     for module_id, name in quantized_attention.items():
         if module_id not in mapped_attention_ids:
             raise NotImplementedError(
-                f"No supported QKV conversion owns the attention quantizers at {name}"
+                f"No supported QKV or MLA conversion owns the attention quantizers at {name}"
             )
     return hooks
 
 
 def _attach_kv_hooks(
-    tasks: list[WeightConversionTask], local_hooks: dict[str, _KVExportHook], group: Any
+    tasks: list[WeightConversionTask],
+    local_hooks: dict[str, _KVExportHook],
+    group: Any,
+    on_kv_projections: bool = False,
 ) -> dict[str, _KVExportHook]:
     from megatron.bridge.conversion.modelopt_utils import _all_gather_objects
 
@@ -237,5 +257,7 @@ def _attach_kv_hooks(
                 if task.global_param_name in local_hooks
                 else None
             )
-            hooks[task.global_param_name] = _KVExportHook(task, attention, parent, spec)
+            hooks[task.global_param_name] = _KVExportHook(
+                task, attention, parent, spec, on_kv_projections=on_kv_projections
+            )
     return hooks
