@@ -2380,7 +2380,6 @@ class TELMHeadColumnParallelLinear(TEColumnParallelLinear):
         )
 
         self._in_mtp_head_scope = False
-        self._mtp_fp4_weight_refreshed = False
         # Set with object.__setattr__: the FP4 head is not a submodule (see _build_mtp_fp4_head).
         object.__setattr__(self, "_mtp_fp4_head", None)
         if config.mtp_output_layer_fp4:
@@ -2430,6 +2429,20 @@ class TELMHeadColumnParallelLinear(TEColumnParallelLinear):
         head.train(self.training)
         object.__setattr__(self, "_mtp_fp4_head", head)
 
+    @property
+    def is_first_microbatch(self):
+        """The flag that ``set_is_first_microbatch`` sets at the start of each step."""
+        return self._is_first_microbatch
+
+    @is_first_microbatch.setter
+    def is_first_microbatch(self, value):
+        self._is_first_microbatch = value
+        # Each new step must quantize the FP4 head's cached weight again. Record that here and
+        # not from the flag at MTP-call time: another call of this layer earlier in the
+        # microbatch (for example a distillation teacher) clears the flag.
+        if value:
+            self._mtp_fp4_refresh_pending = True
+
     @contextmanager
     def mtp_head_scope(self):
         """Mark the calls made inside as MTP-head calls.
@@ -2447,28 +2460,32 @@ class TELMHeadColumnParallelLinear(TEColumnParallelLinear):
     def _mtp_fp4_head_forward(self, input_, runtime_gather_output):
         """Run an MTP-head call with the FP4 head.
 
-        The MTP heads run before the main head in each microbatch, so this layer's
-        ``is_first_microbatch`` flag is still set for the main head. The FP4 head never runs as
-        the first microbatch: for TE, that flag also makes the wgrad GEMM write over main_grad,
-        and the FP4 head's backward runs after the main head's backward. Instead, its cached
-        FP4 weight is quantized again in place once per step. When this layer passes no
-        ``is_first_microbatch`` to TE (``_resolve_is_first_microbatch`` is None), the FP4 head
-        passes none either, and TE quantizes the weight at each call.
+        The FP4 head never runs as the first microbatch: for TE, that flag also makes the wgrad
+        GEMM write over main_grad, and the FP4 head's backward runs after the main head's
+        backward. Instead, its cached FP4 weight is quantized again in place on the first
+        MTP-head call of each step (see the ``is_first_microbatch`` setter). When this layer
+        passes no ``is_first_microbatch`` to TE (``_resolve_is_first_microbatch`` is None), the
+        FP4 head passes none either, and TE quantizes the weight at each call.
         """
         head = self._mtp_fp4_head
         if head.training != self.training:
             head.train(self.training)
-        is_first_microbatch = _resolve_is_first_microbatch(self)
+        if head.weight is not self.weight:
+            # This layer's weight Parameter was replaced, for example when meta-device
+            # parameters are materialized. Use the new one and drop the stale cached weight.
+            head.weight = self.weight
+            head._fp8_workspaces.pop("weight", None)
+        use_weight_cache = _resolve_is_first_microbatch(self) is not None
         # With None, TE quantizes the weight at each call and adds into main_grad.
-        head.is_repeated_layer = is_first_microbatch is None
-        if is_first_microbatch and not self._mtp_fp4_weight_refreshed:
+        head.is_repeated_layer = not use_weight_cache
+        if use_weight_cache and getattr(self, "_mtp_fp4_refresh_pending", True):
             workspace = head._fp8_workspaces.get("weight")
             if hasattr(workspace, "quantize_"):
                 workspace.quantize_(self.weight)
             else:
                 # Without an in-place update, drop the cached weight: the next call makes it again.
                 head._fp8_workspaces.pop("weight", None)
-            self._mtp_fp4_weight_refreshed = True
+        self._mtp_fp4_refresh_pending = False
         head.is_first_microbatch = False
         return head(input_, runtime_gather_output=runtime_gather_output)
 
@@ -2513,8 +2530,6 @@ class TELMHeadColumnParallelLinear(TEColumnParallelLinear):
 
         if self._in_mtp_head_scope and self._mtp_fp4_head is not None:
             return self._mtp_fp4_head_forward(input_, runtime_gather_output)
-        # The main head runs after the MTP heads: the next first microbatch refreshes again.
-        self._mtp_fp4_weight_refreshed = False
 
         with self._lm_head_quantization_context():
             torch.cuda.nvtx.range_push(self._nvtx_label)

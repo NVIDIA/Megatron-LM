@@ -801,6 +801,46 @@ class TestMtpOutputLayerFp4Head:
         assert torch.equal(refreshed, -first)
         main_forward()
 
+    def test_weight_refresh_after_earlier_main_head_call(self):
+        """A call of the main head earlier in the microbatch, as a distillation teacher makes,
+        clears the layer's flag; the next MTP-head call still quantizes the new weight."""
+        head = self._head()
+        x = torch.randn(128, 2, 128, dtype=torch.bfloat16, device="cuda")
+
+        def mtp_forward():
+            with torch.no_grad(), head.mtp_head_scope():
+                return head(x)[0]
+
+        def main_forward():
+            with torch.no_grad():
+                head(x)
+
+        main_forward()
+        first = mtp_forward()
+        with torch.no_grad():
+            head.weight.mul_(-1.0)
+        for _ in range(2):
+            head.is_first_microbatch = True
+            main_forward()
+            assert not head.is_first_microbatch
+            assert torch.equal(mtp_forward(), -first)
+            with torch.no_grad():
+                head.weight.mul_(-1.0)
+            first = -first
+
+    def test_follows_replaced_weight_parameter(self):
+        """When the layer's weight Parameter is replaced (as when meta-device parameters are
+        materialized), the MTP-head calls use the new Parameter."""
+        head = self._head()
+        x = torch.randn(128, 2, 128, dtype=torch.bfloat16, device="cuda")
+        with torch.no_grad(), head.mtp_head_scope():
+            first = head(x)[0]
+        head.weight = torch.nn.Parameter(-head.weight.detach().clone())
+        with torch.no_grad(), head.mtp_head_scope():
+            replaced = head(x)[0]
+        assert head._mtp_fp4_head.weight is head.weight
+        assert torch.equal(replaced, -first)
+
     def test_main_grad_accumulation(self):
         """With gradient_accumulation_fusion, both heads add into main_grad in the first
         microbatch, in which the main head writes over main_grad."""
