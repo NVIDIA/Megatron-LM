@@ -151,11 +151,10 @@ class TestMoELayerInit:
                 add_bias_linear=False,
                 use_cpu_initialization=True,
             )
-            default = TransformerConfig(**kwargs)
-            assert default.moe_token_dispatcher_type == "flex"
-            assert default.moe_flex_dispatcher_backend == "ncclep"
-            # NCCL EP needs expert TP x EP > 1, so build this single-rank layer on alltoall.
-            config = TransformerConfig(**kwargs, moe_token_dispatcher_type="alltoall")
+            ep_config = TransformerConfig(**kwargs, expert_model_parallel_size=2)
+            assert ep_config.moe_token_dispatcher_type == "flex"
+            assert ep_config.moe_flex_dispatcher_backend == "ncclep"
+            config = TransformerConfig(**kwargs)
             submodules = get_submodules(
                 get_gpt_layer_with_transformer_engine_submodules(num_experts=2).mlp
             )
