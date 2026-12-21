@@ -342,6 +342,14 @@ class TestGatedDeltaNet(GatedDeltaNetModuleTestCases):
 @pytest.mark.internal
 class TestFusedPreGatedDeltaRule:
 
+    @pytest.fixture(scope="class", autouse=True)
+    def _reset_dynamo_cache(self):
+        import torch._dynamo
+
+        torch._dynamo.reset()
+        yield
+        torch._dynamo.reset()
+
     @pytest.fixture(scope='function', autouse=True)
     def setup_method(self):
         Utils.initialize_model_parallel(

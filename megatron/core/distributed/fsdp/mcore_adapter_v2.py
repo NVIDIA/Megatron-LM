@@ -284,14 +284,13 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         # after the schedule completes, including delayed wgrad and custom 1F1B work.
         # Execution also ends at that boundary, even for a single pipeline stage.
         active_context = current_fully_shard_context()
-        prefetch_order = self.prefetch_order_for(config)
         if active_context is None:
             construction_context = fully_shard_context(
                 FsdpContext(
                     device=device,
                     gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
                     runtime_policy=RuntimePolicy(
-                        prefetch_order=prefetch_order,
+                        prefetch_order=PrefetchOrder.RECORDED,
                         autograd_completes_execution=False,
                         use_symmetric_memory=ddp_config.nccl_ub,
                         overlap_outer_communication=ddp_config.overlap_outer_communication,
@@ -299,14 +298,10 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 )
             )
         else:
-            if (
-                prefetch_order is PrefetchOrder.RECORDED
-                and active_context.prefetch_order is not PrefetchOrder.RECORDED
-            ):
+            if active_context.prefetch_order is not PrefetchOrder.RECORDED:
                 raise ValueError(
-                    "The active FSDP context supplied by the caller uses prefetch order "
-                    f"{active_context.prefetch_order}, but the model configuration requires "
-                    f"{prefetch_order}."
+                    "MCore MFSDP v2 schedules require "
+                    "RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)."
                 )
             if active_context.autograd_completes_execution:
                 raise ValueError(
@@ -336,17 +331,6 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         super().__init__(config=config, module=module)
         if config.overlap_moe_expert_parallel_comm:
             register_fsdp_module_hooks(self.module)
-
-    @staticmethod
-    def prefetch_order_for(config: TransformerConfig) -> "PrefetchOrder":
-        """Record ordinary pipeline schedules and repeated shared-MTP execution."""
-        if not config.overlap_moe_expert_parallel_comm and (
-            config.pipeline_model_parallel_size > 1
-            or config.virtual_pipeline_model_parallel_size is not None
-            or config.mtp_use_repeated_layer
-        ):
-            return PrefetchOrder.RECORDED
-        return PrefetchOrder.REGISTRATION
 
     def load_state_dict(self, state_dict, strict=True):
         """Load main weights and refresh the buffers used for forward compute."""

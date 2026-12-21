@@ -23,6 +23,7 @@ from megatron.core.context_parallel.sequence_roll import (
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import apply_prefix_mapping, replace_prefix_for_sharding
 from megatron.core.enums import Fp8Recipe
+from megatron.core.fusions.fused_row_copy import cat_last_dim
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.inference_params import InferenceParams
 from megatron.core.models.backends import BackendSpecProvider, get_backend
@@ -2055,7 +2056,7 @@ class MultiTokenPredictionLayer(MegatronModule):
             hidden_states = make_viewless_tensor(
                 inp=hidden_states, requires_grad=True, keep_graph=True
             )
-            hidden_states = torch.cat((decoder_input, hidden_states), -1)
+            hidden_states = cat_last_dim(decoder_input, hidden_states)
             hidden_states, _ = self.eh_proj(hidden_states)
             if InferenceMode.is_active():
                 hidden_states = inference_all_gather_from_tensor_model_parallel_region(
