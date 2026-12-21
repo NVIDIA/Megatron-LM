@@ -65,11 +65,6 @@ def initialize_moe_expert_fake_quant_weights(model, optimizer) -> None:
         optimizer.quantize_and_sync_model_params_from_main_params()
         return
 
-    from megatron.core.fp8_utils import (
-        copy_tensor_to_quantized_param,
-        is_float8tensor,
-        is_grouped_tensor_with_quantized_storage,
-    )
     from megatron.core.quantization.fake_quant import (
         MOE_EXPERT_FAKE_QUANT_ATTR,
         maybe_fake_quantize_expert_weight,
@@ -79,13 +74,5 @@ def initialize_moe_expert_fake_quant_weights(model, optimizer) -> None:
     with torch.no_grad():
         for chunk in chunks:
             for param in chunk.parameters():
-                if getattr(param, MOE_EXPERT_FAKE_QUANT_ATTR, None) is None:
-                    continue
-                if is_float8tensor(param) or is_grouped_tensor_with_quantized_storage(param):
-                    copy_tensor_to_quantized_param(
-                        param,
-                        param.dequantize(dtype=torch.bfloat16),
-                        mutate_src_for_fake_quant=True,
-                    )
-                else:
+                if getattr(param, MOE_EXPERT_FAKE_QUANT_ATTR, None) is not None:
                     maybe_fake_quantize_expert_weight(param)
