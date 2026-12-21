@@ -253,7 +253,7 @@ def test_generic_owner_spec_sharing_and_eviction():
 
         def table(self, n: int) -> torch.Tensor:
             owner = cache.get_owner(self).resolve(self)
-            key = ConstantCacheKey.from_params(owner, "tbl", {"n": n, "device": device})
+            key = ConstantCacheKey.from_params(owner, {"n": n, "device": device})
             return cache.get(
                 key,
                 compute=lambda: torch.outer(
@@ -264,7 +264,7 @@ def test_generic_owner_spec_sharing_and_eviction():
     class _OtherConstantModule(_CustomConstantModule):
         def table(self, n: int) -> torch.Tensor:
             owner = cache.get_owner(self).resolve(self)
-            key = ConstantCacheKey.from_params(owner, "tbl", {"n": n, "device": device})
+            key = ConstantCacheKey.from_params(owner, {"n": n, "device": device})
             return cache.get(
                 key,
                 compute=lambda: torch.outer(

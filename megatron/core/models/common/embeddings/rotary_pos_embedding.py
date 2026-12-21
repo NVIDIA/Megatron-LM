@@ -223,8 +223,8 @@ class RotaryEmbedding(nn.Module):
         device, emb_dtype = self._cache_device_and_dtype()
         key = ConstantCacheKey.from_params(
             self._get_cache_owner(),
-            "emb",
             {
+                "kind": "emb",
                 "seq_len": max_seq_len,
                 "offset": offset,
                 "packed_seq": packed_seq,
@@ -407,8 +407,8 @@ class RotaryEmbedding(nn.Module):
 
         cos_sin_key = ConstantCacheKey.from_params(
             owner,
-            "cos_sin",
             {
+                "kind": "cos_sin",
                 # Zigzag CP sharding depends on exact seq_len so entries cannot be sliced.
                 "seq_len": seq_len if cp_sharded else None,
                 "offset": offset,
@@ -422,8 +422,8 @@ class RotaryEmbedding(nn.Module):
         )
         emb_key = ConstantCacheKey.from_params(
             owner,
-            "emb",
             {
+                "kind": "emb",
                 "seq_len": seq_len,
                 "offset": offset,
                 "packed_seq": packed_seq,
