@@ -183,6 +183,35 @@ unset CUDA_DEVICE_MAX_CONNECTIONS
 --fsdp-manual-registration
 ```
 
+#### Separate Parameter All-Gather Groups
+
+Set `dist.create_separate_param_all_gather_groups = True` before distributed
+initialization to create separate dense and, when expert parallelism is enabled,
+expert parameter all-gather communicators. The command-line option is
+`--create-separate-param-all-gather-groups`.
+Retain the resulting `ProcessGroupCollection` and pass it to model/FSDP
+construction. Parameter-gather overlap is configured separately.
+
+Core's `initialize_model_parallel()` returns the complete `ProcessGroupCollection`,
+including ordinary groups and optional `dp_cp_ag` / `expt_dp_ag` groups. It returns
+a collection even when AG creation is disabled; callers may still ignore the
+result. Ordinary groups currently come from the existing single-grid MPU
+bootstrap, so this return interface does not introduce independent per-model grids.
+
+The setting has moved from `DistributedDataParallelConfig` to
+`DistributedInitConfig`. Update programmatic or YAML configurations that use
+`ddp.create_all_gather_group` to use
+`dist.create_separate_param_all_gather_groups`; the DDP field has been removed.
+Replace `--create-all-gather-group` with
+`--create-separate-param-all-gather-groups`; the old spelling is not retained.
+
+With multiple distributed optimizer instances, Core creates separate AG groups
+over the inner shard ranks for dense and expert parameters. Megatron-FSDP v1
+currently supports using separate AG groups only without HSDP or HFSDP. Keep
+`dist.create_separate_param_all_gather_groups=False` for either hybrid mode;
+caller-supplied AG groups are also rejected. Hybrid support is deferred to a future
+change.
+
 ### 🤖 Megatron-Core
 
 Megatron-FSDP has a lower-level `FullyShardedDataParallel` class API that can be used with a simplified version of Megatron-LM's training loop.
@@ -230,6 +259,14 @@ def load_model_and_optimizer_state_dict(state_dict):
 Megatron-FSDP checkpointing supports [PyTorch Distributed Checkpoint (DCP)](https://docs.pytorch.org/docs/stable/distributed.checkpoint.html). In Megatron-LM, this is the `--ckpt-format fsdp_dtensor` checkpointing format.
 
 #### Converting Torch DCP to Torch Save (Non-Distributed) Checkpoints
+
+> **Security warning:** In PyTorch 2.14.1 and 2.15.0, `torch_save_to_dcp`
+> and the `torch_to_dcp` CLI mode load checkpoints with `weights_only=False`.
+> A malicious checkpoint can execute arbitrary code during conversion
+> ([CVE-2026-136433](https://www.zerodayinitiative.com/advisories/ZDI-26-1059/)).
+> Use these conversions only with checkpoints from trusted sources whose
+> provenance and integrity you have verified. Converting the output to
+> SafeTensors afterward does not protect the initial load.
 
 PyTorch has utilities to convert Torch DCP checkpoints to and from regular Torch checkpoints:
 ```shell

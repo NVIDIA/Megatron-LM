@@ -22,7 +22,8 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache, reduce, wraps
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, packages_distributions, version
+from importlib.util import find_spec
 from types import TracebackType
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Type, TypeVar, Union
 
@@ -48,6 +49,7 @@ from megatron.core import parallel_state
 from megatron.core.dist_checkpointing.mapping import ShardedTensor, set_checkpoint_parameter_id
 
 try:
+    from packaging.version import InvalidVersion
     from packaging.version import Version as PkgVersion
 
     HAVE_PACKAGING = True
@@ -72,7 +74,8 @@ except Exception:
     # This is a WAR for building docs, where torch is not actually imported
     _torch_version = PkgVersion("0.0.0") if HAVE_PACKAGING else "0.0.0"
 _te_version = None
-_fa_version = None
+# One cached FlashAttention version per family (see get_fa_version); None if unreadable.
+_fa_versions: Dict[int, Optional["PkgVersion"]] = {}
 _flashinfer_version = None
 _mamba_ssm_version = None
 _causal_conv1d_version = None
@@ -357,36 +360,141 @@ def is_torch_min_version(version, check_equality=True):
     return get_torch_version() > PkgVersion(version)
 
 
-def get_fa_version():
-    """Get Flash attention version from __version__; if not available use pip's. Use caching."""
-    if not HAVE_PACKAGING:
-        raise ImportError(
-            "packaging is not installed. Please install it with `pip install packaging`."
-        )
+# The import packages Megatron loads FlashAttention 3 from, in the order it tries them, and the
+# distribution names the FlashAttention 3 builds have shipped under.
+_FA3_MODULES = ("flash_attn_3", "flashattn_hopper")
+_FA3_DISTRIBUTIONS = ("flash-attn-3", "flashattn-hopper")
 
-    def get_fa_version_str():
-        import flash_attn as fa
 
+def _check_fa_family(family):
+    if family not in (2, 3, 4):
+        raise ValueError(f"FlashAttention family must be 2, 3 or 4, not {family!r}.")
+
+
+def _fa_majors(family):
+    """The major versions a family's package reports: flash-attn is FA1 and FA2."""
+    return (1, 2) if family == 2 else (family,)
+
+
+def _distribution_version(name):
+    try:
+        return version(name)
+    except PackageNotFoundError:
+        return None
+
+
+def _module_present(name):
+    try:
+        return find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _read_fa_version_str(family):
+    if family == 2:
+        try:
+            import flash_attn as fa
+        except ImportError:
+            return None
         if hasattr(fa, "__version__"):
             return str(fa.__version__)
-        else:
-            return version("flash-attn")
+        # An FA4-only install imports flash_attn as a namespace for flash_attn.cute, with no
+        # flash-attn distribution.
+        return _distribution_version("flash-attn")
+    if family == 3:
+        modules = [module for module in _FA3_MODULES if _module_present(module)]
+        if not modules:
+            return None
+        # A build's import package need not match its distribution name, so try the
+        # distributions that own these packages first, then the known FA3 distribution names.
+        owners = packages_distributions()
+        candidates = [dist for module in modules for dist in owners.get(module, ())]
+        for dist in dict.fromkeys(candidates + list(_FA3_DISTRIBUTIONS)):
+            if (version_str := _distribution_version(dist)) is not None:
+                return version_str
+        return None
+    return _distribution_version("flash-attn-4")
 
-    global _fa_version
-    if _fa_version is None:
-        _fa_version = PkgVersion(get_fa_version_str())
-    return _fa_version
 
+def get_fa_version(*, family=2):
+    """Get the installed version of one FlashAttention family, or None. Use caching.
 
-def is_fa_min_version(version, check_equality=True):
-    """Check if minimum version of `flash-attn` is installed."""
+    The FlashAttention generations are separate packages, each with its own version:
+
+    ======  ==================================  =================================
+    family  distribution                        import path
+    ======  ==================================  =================================
+    2       flash-attn (FA1 and FA2)            flash_attn
+    3       flash-attn-3, flashattn-hopper      flash_attn_3, flashattn_hopper
+    4       flash-attn-4                        flash_attn.cute
+    ======  ==================================  =================================
+
+    FA4 installs into the flash_attn namespace, but flash_attn.__version__ is FA2's version and
+    flash_attn.cute.__version__ is not FA4's, so family 4 reads the flash-attn-4 distribution.
+    Family 2 reads flash_attn.__version__, else the flash-attn distribution. Family 3 reads the
+    distribution of the FA3 build Megatron imports.
+
+    Args:
+        family: The FlashAttention generation, 2, 3 or 4. Keyword-only.
+
+    Returns:
+        The family's version, or None if that family is not installed or its version cannot be
+        read (or is not one of the family's major versions).
+
+    Raises:
+        ValueError: If family is not 2, 3 or 4.
+    """
     if not HAVE_PACKAGING:
         raise ImportError(
             "packaging is not installed. Please install it with `pip install packaging`."
         )
+    _check_fa_family(family)
+    if family not in _fa_versions:
+        fa_version = None
+        if (version_str := _read_fa_version_str(family)) is not None:
+            try:
+                fa_version = PkgVersion(version_str)
+            except InvalidVersion:
+                fa_version = None
+            if fa_version is not None and fa_version.major not in _fa_majors(family):
+                fa_version = None
+        _fa_versions[family] = fa_version
+    return _fa_versions[family]
+
+
+def is_fa_min_version(version, check_equality=True, *, family=2):
+    """Check if a minimum version of one FlashAttention family is installed.
+
+    Args:
+        version: The minimum version, such as "2.7.3" or "4.0.0b20". Its major version must
+            belong to family.
+        check_equality: Whether the minimum version itself passes.
+        family: The FlashAttention generation, 2 (flash-attn, the default), 3 or 4. Keyword-only.
+            See get_fa_version for the package each family reads.
+
+    Returns:
+        False if the family is not installed or its version cannot be read.
+
+    Raises:
+        ValueError: If family is not 2, 3 or 4, or version is not a version of that family.
+    """
+    if not HAVE_PACKAGING:
+        raise ImportError(
+            "packaging is not installed. Please install it with `pip install packaging`."
+        )
+    _check_fa_family(family)
+    min_version = PkgVersion(version)
+    if min_version.major not in _fa_majors(family):
+        raise ValueError(
+            f"{version} is not a FlashAttention {family} version. The FlashAttention families are "
+            "separate packages, so pass the family this version belongs to."
+        )
+    fa_version = get_fa_version(family=family)
+    if fa_version is None:
+        return False
     if check_equality:
-        return get_fa_version() >= PkgVersion(version)
-    return get_fa_version() > PkgVersion(version)
+        return fa_version >= min_version
+    return fa_version > min_version
 
 
 def get_mamba_version():
@@ -780,6 +888,27 @@ class GlobalMemoryBuffer:
         return self.buffer[(name, dtype)][0:required_len].view(*tensor_shape)
 
 
+_GLOBAL_MEMORY_BUFFER: Optional[GlobalMemoryBuffer] = None
+
+
+def get_global_memory_buffer() -> GlobalMemoryBuffer:
+    """Return the process-wide GlobalMemoryBuffer, creating it on first use.
+
+    The buffer is scratch memory shared by every model in the process. It does not depend on any
+    process group, so it is available without ``parallel_state.initialize_model_parallel``.
+    """
+    global _GLOBAL_MEMORY_BUFFER
+    if _GLOBAL_MEMORY_BUFFER is None:
+        _GLOBAL_MEMORY_BUFFER = GlobalMemoryBuffer()
+    return _GLOBAL_MEMORY_BUFFER
+
+
+def destroy_global_memory_buffer() -> None:
+    """Drop the process-wide GlobalMemoryBuffer; the next use creates an empty one."""
+    global _GLOBAL_MEMORY_BUFFER
+    _GLOBAL_MEMORY_BUFFER = None
+
+
 def _kernel_make_viewless_tensor(inp, requires_grad):
     """Make a viewless tensor.
 
@@ -977,7 +1106,11 @@ def log_on_each_pipeline_stage(
 
 
 def check_param_hashes_across_dp_replicas(
-    model: List[torch.nn.Module], cross_check: bool = False
+    model: List[torch.nn.Module],
+    cross_check: bool = False,
+    *,
+    dp_group: Optional[torch.distributed.ProcessGroup] = None,
+    expt_dp_group: Optional[torch.distributed.ProcessGroup] = None,
 ) -> bool:
     """Computes hashes of all parameters in model, all-gathers hashes across DP replicas,
     and then checks for equality between the locally-computed hashes and those of other ranks.
@@ -986,15 +1119,34 @@ def check_param_hashes_across_dp_replicas(
     tensors from GPU to CPU first; as a result, this function is not intended to be called
     very frequently in the main training loop.
 
+    The DP replicas are given by the model's data-parallel groups. If neither group is passed,
+    the data-parallel groups of the global parallel state are used.
+
     Args:
         model (List[torch.nn.Module]): List of model chunks whose parameter hashes need to
             be checked.
         cross_check (bool): If true, will check whether hashes match across all DP replicas.
+        dp_group (torch.distributed.ProcessGroup, optional): The model's data-parallel
+            replicate group (``pg_collection.dp``), across which the hashes of non-expert
+            parameters are compared.
+        expt_dp_group (torch.distributed.ProcessGroup, optional): The model's expert
+            data-parallel replicate group (``pg_collection.expt_dp``), across which the hashes
+            of expert parameters (``param.allreduce`` is False) are compared. May be None for a
+            model without expert parameters.
 
     Returns:
         True if all param hashes match with corresponding hash on DP replica 0 or
         across all replicas if cross_check is enabled, False otherwise.
+
+    Raises:
+        ValueError: If a group is passed, but this rank holds non-expert parameters and
+            ``dp_group`` is None, or expert parameters and ``expt_dp_group`` is None.
     """
+    if dp_group is None and expt_dp_group is None:
+        # Migration fallback for callers that do not pass the model's groups: the replicate
+        # data-parallel groups of the global parallel state.
+        dp_group = parallel_state.get_data_parallel_group(with_gtp_remat=False)
+        expt_dp_group = parallel_state.get_expert_data_parallel_group(with_gtp_remat=False)
 
     # Compute per-parameter hashes on this rank.
     # Keep track of expert and non-expert parameters separately since they need to be
@@ -1016,16 +1168,26 @@ def check_param_hashes_across_dp_replicas(
                 expert_params.append((model_chunk_id, param_name, param))
                 local_expert_param_hashes.append(param_hash)
 
+    # Before the first collective, make sure there is a group for each kind of parameter that
+    # this rank holds.
+    if non_expert_params and dp_group is None:
+        raise ValueError(
+            "check_param_hashes_across_dp_replicas: dp_group is None, but the model has "
+            "non-expert parameters; pass the model's pg_collection.dp."
+        )
+    if expert_params and expt_dp_group is None:
+        raise ValueError(
+            "check_param_hashes_across_dp_replicas: expt_dp_group is None, but the model has "
+            "expert parameters; pass the model's pg_collection.expt_dp."
+        )
+
     # Use data-modulo-expert parallel group to all-gather expert param hashes, regular
     # data-parallel group for non-expert param hashes.
     all_param_hashes_match = True
     for params, local_param_hashes, all_gather_group in zip(
         [non_expert_params, expert_params],
         [local_non_expert_param_hashes, local_expert_param_hashes],
-        [
-            parallel_state.get_data_parallel_group(with_gtp_remat=False),
-            parallel_state.get_expert_data_parallel_group(with_gtp_remat=False),
-        ],
+        [dp_group, expt_dp_group],
     ):
         # Collect per-parameter hashes across all ranks in group.
         assert len(params) == len(local_param_hashes)
@@ -1153,8 +1315,7 @@ def make_tp_sharded_tensor_for_checkpoint(
             # over FP8 bytes). Dequantize to real BF16 so the checkpoint stores portable
             # high-precision values, not raw FP8 bytes mislabeled as BF16. Offsets above were
             # already read from the FP8 param's GTP attrs; shape is preserved by dequantize.
-            # (dequantize_gtp_native_fp8 restores the base FP8 class for the dequantize call —
-            # TE's tex.dequantize does not recognize the dynamic GTP_<Fp8Tensor> subclass.)
+            # dequantize_gtp_native_fp8 also handles older TE releases that reject subclasses.
             if is_float8tensor(tensor):
                 fp8_param = tensor
                 tensor = dequantize_gtp_native_fp8(tensor)
@@ -1426,8 +1587,6 @@ def drain_embedding_wgrad_compute(
     ), "Length of activation and gradient buffers need to be equal!"
 
     import fused_weight_gradient_mlp_cuda
-
-    from megatron.core.parallel_state import get_global_memory_buffer
 
     input = embedding_activation_buffer.pop(0)
     world_size = tp_group.size()
@@ -2323,7 +2482,10 @@ def get_batch_on_this_tp_rank(
     For SFT and dynamic CP, variable-length metadata (``cu_seqlens``,
     ``cu_seqlens_padded``) is broadcast using a length-prefixed protocol: TP
     rank 0 first sends the numel, then the tensor itself, so receivers can
-    allocate the correct buffer size.
+    allocate the correct buffer size. Padded boundaries are needed even at CP=1
+    when sequence alignment inserts gaps between packed sequences. Packed batches
+    may also carry a boolean ``padding_mask`` of shape (micro_batch_size, sequence
+    length); its presence and contents are broadcast to every TP rank.
 
     For dynamic CP, the sequence length may differ per micro-batch (since it
     depends on `local_cp_size`), so the actual sequence length is broadcast
@@ -2356,7 +2518,8 @@ def get_batch_on_this_tp_rank(
         dict[str, torch.Tensor]: The batch dict with all tensors populated on
         every TP rank. Keys include 'tokens', 'labels', 'loss_mask',
         'position_ids', 'attention_mask', 'cu_seqlens', 'cu_seqlens_padded',
-        'max_seqlen', 'local_cp_size', and 'dynamic_cp_group'.
+        'max_seqlen', 'local_cp_size', and 'dynamic_cp_group'. Packed batches also
+        include 'padding_mask' (None when the source has no mask).
     """
 
     def _broadcast(item):
@@ -2394,8 +2557,7 @@ def get_batch_on_this_tp_rank(
             if has_cu_seqlens or dynamic_cp:
                 _broadcast_cu_seqlens(batch['cu_seqlens'])
                 _broadcast(batch['max_seqlen'])
-                if cp_size > 1:
-                    _broadcast_cu_seqlens(batch['cu_seqlens_padded'])
+                _broadcast_cu_seqlens(batch.get('cu_seqlens_padded'))
             if create_attention_mask_in_dataloader:
                 _broadcast(batch['attention_mask'])
             if dynamic_cp:
@@ -2410,8 +2572,7 @@ def get_batch_on_this_tp_rank(
             if has_cu_seqlens:
                 _broadcast_cu_seqlens(batch['cu_seqlens'])
                 _broadcast(batch['max_seqlen'])
-                if cp_size > 1:
-                    _broadcast_cu_seqlens(batch['cu_seqlens_padded'])
+                _broadcast_cu_seqlens(batch.get('cu_seqlens_padded'))
             if create_attention_mask_in_dataloader:
                 _broadcast(batch['attention_mask'])
 
@@ -2424,8 +2585,7 @@ def get_batch_on_this_tp_rank(
             if has_cu_seqlens:
                 _broadcast_cu_seqlens(batch['cu_seqlens'])
                 _broadcast(batch['max_seqlen'])
-                if cp_size > 1:
-                    _broadcast_cu_seqlens(batch['cu_seqlens_padded'])
+                _broadcast_cu_seqlens(batch.get('cu_seqlens_padded'))
             if create_attention_mask_in_dataloader:
                 _broadcast(batch['attention_mask'])
 
@@ -2439,8 +2599,7 @@ def get_batch_on_this_tp_rank(
 
             _broadcast_cu_seqlens(batch['cu_seqlens'])
             _broadcast(batch['max_seqlen'])
-            if cp_size > 1:
-                _broadcast_cu_seqlens(batch['cu_seqlens_padded'])
+            _broadcast_cu_seqlens(batch.get('cu_seqlens_padded'))
 
     else:
         if dynamic_cp:
@@ -2515,8 +2674,7 @@ def get_batch_on_this_tp_rank(
             if has_cu_seqlens or dynamic_cp:
                 cu_seqlens = _broadcast_cu_seqlens()
                 _broadcast(max_seqlen)
-                if cp_size > 1:
-                    cu_seqlens_padded = _broadcast_cu_seqlens()
+                cu_seqlens_padded = _broadcast_cu_seqlens()
             if create_attention_mask_in_dataloader:
                 _broadcast(attention_mask)
             if dynamic_cp:
@@ -2531,8 +2689,7 @@ def get_batch_on_this_tp_rank(
             if has_cu_seqlens:
                 cu_seqlens = _broadcast_cu_seqlens()
                 _broadcast(max_seqlen)
-                if cp_size > 1:
-                    cu_seqlens_padded = _broadcast_cu_seqlens()
+                cu_seqlens_padded = _broadcast_cu_seqlens()
             if create_attention_mask_in_dataloader:
                 _broadcast(attention_mask)
 
@@ -2545,8 +2702,7 @@ def get_batch_on_this_tp_rank(
             if has_cu_seqlens:
                 cu_seqlens = _broadcast_cu_seqlens()
                 _broadcast(max_seqlen)
-                if cp_size > 1:
-                    cu_seqlens_padded = _broadcast_cu_seqlens()
+                cu_seqlens_padded = _broadcast_cu_seqlens()
             if create_attention_mask_in_dataloader:
                 _broadcast(attention_mask)
 
@@ -2559,8 +2715,7 @@ def get_batch_on_this_tp_rank(
 
             cu_seqlens = _broadcast_cu_seqlens()
             _broadcast(max_seqlen)
-            if cp_size > 1:
-                cu_seqlens_padded = _broadcast_cu_seqlens()
+            cu_seqlens_padded = _broadcast_cu_seqlens()
 
         batch = {
             'tokens': tokens,
@@ -2574,6 +2729,29 @@ def get_batch_on_this_tp_rank(
             'local_cp_size': local_cp_size,
             'dynamic_cp_group': None,
         }
+
+    if has_cu_seqlens or dynamic_cp:
+        # Every TP rank must enter the same collectives, including when the source
+        # has no mask. Send its size first; dynamic CP may change the row width.
+        padding_mask = batch.get('padding_mask') if tp_rank == 0 else None
+        device = torch.cuda.current_device()
+        if padding_mask is not None:
+            assert isinstance(padding_mask, torch.Tensor) and padding_mask.dtype == torch.bool
+            assert padding_mask.ndim == 2 and padding_mask.shape[0] == micro_batch_size
+            # Some callers pass the mask straight from the CPU dataloader.
+            padding_mask = padding_mask.to(device=device, non_blocking=True).contiguous()
+        n = 0 if padding_mask is None else padding_mask.numel()
+        mask_numel = torch.tensor(n, dtype=torch.int64, device=device)
+        _broadcast(mask_numel)
+        if tp_rank != 0:
+            n = int(mask_numel.item())
+        if n > 0:
+            if tp_rank != 0:
+                padding_mask = torch.empty(
+                    (micro_batch_size, n // micro_batch_size), dtype=torch.bool, device=device
+                )
+            _broadcast(padding_mask)
+        batch['padding_mask'] = padding_mask
 
     return batch
 
@@ -2676,6 +2854,7 @@ def _get_batch_on_this_cp_rank_per_sequence_balancing(
     METADATA_KEYS = (
         'cu_seqlens',
         'cu_seqlens_padded',
+        'packed_seqlen_stats',
         'dataset_id',
         'max_seqlen',
         'local_cp_size',
@@ -2835,16 +3014,15 @@ def get_batch_on_this_cp_rank(
     dynamic_cp_group_func: Optional[Callable[[int], torch.distributed.ProcessGroup]] = None,
     use_per_sequence_balancing: bool = False,
     use_contiguous_cp: bool = False,
+    cp_partition_mode: Optional[str] = None,
 ):
     """Dispatch batch partitioning across context-parallel ranks.
 
     Routes to the appropriate CP partitioning strategy based on the batch
     contents and parallelism mode:
-      - **Per-sequence zigzag**: When ``cu_seqlens`` is None, or when
-        ``use_per_sequence_balancing`` is True, delegates to
+      - **Dense zigzag**: When ``cu_seqlens`` is None, delegates to
         ``_get_batch_on_this_cp_rank_per_sequence_balancing``.
-      - **Per-document zigzag**: When ``cu_seqlens`` is present and
-        ``dynamic_cp`` is False, delegates to
+      - **Packed zigzag**: When ``cu_seqlens`` is present, delegates to
         ``_get_batch_on_this_cp_rank_per_document_balancing``.
       - **Dynamic CP**: Resolves the runtime CP group before selecting either
         sharding strategy. The singleton group is retained as batch metadata.
@@ -2859,25 +3037,43 @@ def get_batch_on_this_cp_rank(
         dynamic_cp_group_func (Optional[Callable[[int], torch.distributed.ProcessGroup]]):
             Factory function that returns a dynamic CP process group for a given
             ``group_size``. Required when ``dynamic_cp`` is True.
-        use_per_sequence_balancing (bool): When True, use per-sequence zigzag
-            even when ``cu_seqlens`` is present (e.g., for inter-document
-            masking where document lengths are not divisible by
-            ``2 * cp_size``).
+        use_per_sequence_balancing (bool): Legacy dense hint. Packed callers using
+            this old override must migrate to ``get_batches_on_this_cp_rank`` so
+            padded tensors and consumer metadata are prepared together.
         use_contiguous_cp (bool): Use contiguous sequence shards for the linear CP layout.
+        cp_partition_mode (Optional[str]): Concrete layout spelling for adapters. When given,
+            selects the same sharder as use_contiguous_cp; conflicting arguments are rejected.
 
     Returns:
         Dict[str, Any]: The batch with sequence-dimension tensors partitioned
         to this CP rank.
     """
 
+    if cp_partition_mode is not None:
+        if cp_partition_mode not in ("zigzag", "contiguous"):
+            raise ValueError(f"Expected a concrete CP partition mode, got {cp_partition_mode!r}")
+        if use_contiguous_cp and cp_partition_mode != "contiguous":
+            raise ValueError("use_contiguous_cp=True conflicts with cp_partition_mode='zigzag'")
+        use_contiguous_cp = cp_partition_mode == "contiguous"
+
     if dynamic_cp:
         cp_group = _resolve_dynamic_cp_group_for_batch(batch, dynamic_cp_group_func)
 
+    if (
+        use_per_sequence_balancing
+        and not use_contiguous_cp
+        and batch.get("cu_seqlens") is not None
+        and torch.distributed.get_world_size(cp_group) > 1
+    ):
+        raise ValueError(
+            "Packed CP requires get_batches_on_this_cp_rank and its matching metadata; "
+            "the legacy whole-pack zigzag override is no longer supported."
+        )
     if use_contiguous_cp:
         from megatron.core.context_parallel.utils import _get_batch_on_this_cp_rank_contiguous
 
         batch = _get_batch_on_this_cp_rank_contiguous(batch, cp_group=cp_group)
-    elif dynamic_cp or use_per_sequence_balancing or batch.get("cu_seqlens") is None:
+    elif batch.get("cu_seqlens") is None:
         batch = _get_batch_on_this_cp_rank_per_sequence_balancing(batch, cp_group=cp_group)
     else:
         batch = _get_batch_on_this_cp_rank_per_document_balancing(batch, cp_group=cp_group)
