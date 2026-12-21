@@ -14,7 +14,14 @@ from .exchange_utils import (
     determine_main_replica_uniform_distribution,
     exchange_by_distribution,
 )
-from .mapping import ShardedObject, ShardedStateDict, ShardedTensor, StateDict, apply_factory_merges
+from .mapping import (
+    DeferredUnscaledTensor,
+    ShardedObject,
+    ShardedStateDict,
+    ShardedTensor,
+    StateDict,
+    apply_factory_merges,
+)
 from .state_dict_utils import load_preprocess, save_preprocess
 from .utils import (
     _sharded_object_id,
@@ -203,9 +210,12 @@ class MCoreTensorAwareStateDict(TensorAwareStateDict):
         assert not self.is_hollow  # TODO raise exception
         result = []
         for sh_ten in self._sharded_tensors:
-            result.append(sh_ten.data)
+            data = sh_ten.data
+            if isinstance(data, DeferredUnscaledTensor):
+                data = data.materialize()
+            result.append(data)
             # FIXME: Hacky way to store the original device, which is not included in the metadata
-            setattr(sh_ten, "orig_device", sh_ten.data.device.type)
+            setattr(sh_ten, "orig_device", data.device.type)
             sh_ten.data = None
         self._is_hollow = True
         return result

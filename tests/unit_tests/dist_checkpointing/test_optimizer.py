@@ -1274,7 +1274,14 @@ class TestDistributedOptimizer:
             (torch.float16, True, None),
             (torch.float16, False, None),
             (torch.float16, True, 'mxfp8'),
-            (torch.bfloat16, True, None),
+            pytest.param(
+                torch.bfloat16,
+                True,
+                None,
+                marks=pytest.mark.skipif(
+                    not is_te_min_version("2.3.0"), reason="BF16 optimizer moments require TE 2.3.0"
+                ),
+            ),
         ],
     )
     def test_precision_aware_deferred_unscale_checkpoint_save(
@@ -1363,9 +1370,33 @@ class TestDistributedOptimizer:
                 and isinstance(sh_ten.data, DeferredUnscaledTensor)
             ]
             assert len(deferred_moment_tensors) > 0
+            import dataclasses
+            from megatron.core.dist_checkpointing.tensor_aware_state_dict import (
+                MCoreTensorAwareStateDict,
+            )
+
             for sh_ten in deferred_moment_tensors:
                 assert sh_ten.dtype == torch.float32
                 assert sh_ten.data.dtype == torch.float32
+                expected_cpu = sh_ten.data.materialize().cpu()
+                # Local-checkpoint CPU snapshot (clone for CPU, detach().to("cpu") for GPU).
+                tasd_copy = MCoreTensorAwareStateDict(
+                    common={}, sharded_state_dict={'t': dataclasses.replace(sh_ten)}
+                )
+                tasd_copy.copy_tensors_to_cpu(non_blocking=True)
+                torch.cuda.synchronize()
+                snap = tasd_copy.sharded_state_dict['t'].data
+                assert type(snap) is torch.Tensor
+                assert snap.device.type == "cpu" and snap.dtype == torch.float32
+                assert torch.equal(snap, expected_cpu)
+                # Synchronous local-checkpoint pop_tensors() materializes deferred wrappers.
+                tasd_pop = MCoreTensorAwareStateDict(
+                    common={}, sharded_state_dict={'t': dataclasses.replace(sh_ten)}
+                )
+                popped = tasd_pop.pop_tensors()
+                assert len(popped) == 1 and type(popped[0]) is torch.Tensor
+                assert popped[0].dtype == torch.float32
+                assert torch.equal(popped[0].cpu(), expected_cpu)
 
             # Capture exact expected unscaled states before saving.
             expected_states = {}

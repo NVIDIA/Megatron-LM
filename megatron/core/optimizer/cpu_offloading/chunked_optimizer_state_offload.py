@@ -72,7 +72,8 @@ class _CudaHostBufferOwner:
         self._ptr = ptr
         self._free_fn = free_fn
 
-    def __del__(self) -> None:
+    def release(self) -> None:
+        """Release the owned CUDA host allocation at most once."""
         ptr = self._ptr
         if ptr is not None and ptr.value:
             self._ptr = None
@@ -80,6 +81,9 @@ class _CudaHostBufferOwner:
                 self._free_fn(ptr)
             except Exception:
                 pass
+
+    def __del__(self) -> None:
+        self.release()
 
 
 def _try_alloc_exact_pinned_cpu_buffer(
@@ -94,15 +98,13 @@ def _try_alloc_exact_pinned_cpu_buffer(
     ptr = ctypes.c_void_p()
     if host_alloc(ctypes.byref(ptr), nbytes, 0) != 0 or not ptr.value:
         return None
+    owner = _CudaHostBufferOwner(ptr, free_host)
     try:
         buf = (ctypes.c_uint8 * nbytes).from_address(ptr.value)
-        buf._owner = _CudaHostBufferOwner(ptr, free_host)  # pylint: disable=protected-access
+        buf._owner = owner  # pylint: disable=protected-access
         return torch.frombuffer(buf, dtype=dtype).view(shape)
     except Exception:
-        try:
-            free_host(ptr)
-        except Exception:
-            pass
+        owner.release()
         return None
 
 
