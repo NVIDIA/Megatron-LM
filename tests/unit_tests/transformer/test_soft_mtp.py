@@ -7,6 +7,7 @@ reference indexes targets itself; it calls neither the production roll nor the r
 """
 
 import copy
+from contextlib import contextmanager
 from functools import partial
 from typing import (
     Any,
@@ -991,45 +992,105 @@ def test_sequence_parallel_gradients(
 
 
 @pytest.mark.parametrize("with_context_parallel", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float64, torch.bfloat16], ids=["fp64", "bf16"])
 def test_router_alignment_across_ranks(
-    rank_groups: RankGroups, with_context_parallel: bool
+    rank_groups: RankGroups, with_context_parallel: bool, dtype: torch.dtype
 ) -> None:
-    """Sequence-parallel gather and slice, alone and with a zigzag CP2 roll.
-
-    Without CP the routed gradient may be a mean, so the router undoes its count first. With
-    CP only per-token and summed losses are supported, so the count is one.
-    """
+    """Local SP products must match slicing the full correction bit for bit, also with CP2."""
     device = rank_groups.device
     cp_rank, tp_rank = divmod(rank_groups.rank % 4, 2)
-    sequence = 16
+    sequence, batch, hidden = 16, 2, 3
     if with_context_parallel:
-        indices, cp_group, count = zigzag_indices(sequence, 1, cp_rank), rank_groups.stripe, 1.0
+        indices, cp_group, count = zigzag_indices(sequence, 1, cp_rank), rank_groups.stripe, None
     else:
-        indices, cp_group, count = torch.arange(sequence), None, 5.0
+        indices, cp_group, count = torch.arange(sequence), None, torch.tensor(5.0, device=device)
+    indices = indices.to(device)
     local = indices.chunk(2)[tp_rank]
-    values = torch.arange(48, dtype=torch.float64, device=device).view(sequence, 1, 3) / 13
-    donor = values[local.to(device)] / count
+    values = torch.arange(sequence * batch * hidden, device=device).view(sequence, batch, hidden)
+    values = values.to(dtype) / 13
+    donor = values[local]
     main = torch.zeros_like(donor, requires_grad=True)
     heads = [torch.zeros_like(main, requires_grad=True) for _ in range(3)]
-    corrections = torch.tensor([0.2, 0.4, 0.1], dtype=torch.float64, device=device)
-    corrections = corrections.view(3, 1, 1).expand(3, 1, len(indices)).contiguous()
+    # Give every batch row and SP shard distinct coefficients, including masked positions.
+    corrections = torch.arange(3 * batch * len(indices), device=device)
+    corrections = corrections.view(3, batch, len(indices)) / 100
     corrections[:, :, 2] = 0
     roll = partial(
         mtp._roll_soft_mtp_gradient, cp_group=cp_group, packed_seq_params=None, cp_layout="zigzag"
     )
-    result = SoftMTPGradientRouter.apply(
-        main,
-        corrections,
-        torch.tensor(count, dtype=torch.float64, device=device),
-        roll,
-        rank_groups.pair,
-        *heads,
-    )
+    result = SoftMTPGradientRouter.apply(main, corrections, count, roll, rank_groups.pair, *heads)
     result.backward(donor)
     torch.testing.assert_close(main.grad, donor, atol=0, rtol=0)
+    # Align in global token order, then multiply the entire CP-local sequence before slicing.
+    if dtype == torch.bfloat16:
+        values = values.float()
+    if count is not None:
+        values = values * count
     for step, head in enumerate(heads, 1):
-        expected = torch.zeros_like(values)
-        expected[:-step] = -values[step:]
-        expected = expected[indices.to(device)] * corrections[step - 1].t().unsqueeze(-1)
-        expected = expected.chunk(2)[tp_rank]
-        torch.testing.assert_close(head.grad, expected, atol=1e-14, rtol=1e-14)
+        aligned = torch.zeros_like(values)
+        aligned[:-step] = values[step:]
+        expected = aligned[indices] * (-corrections[step - 1]).t().unsqueeze(-1)
+        expected = expected.chunk(2)[tp_rank].to(dtype)
+        assert torch.equal(head.grad.view(torch.uint8), expected.view(torch.uint8))
+
+
+class _RouterMemorySample(NamedTuple):
+    """CUDA allocated bytes for one backward pass, with peak measured above resting."""
+
+    resting: int
+    peak: int
+    after_cleanup: int
+
+
+@contextmanager
+def _cuda_memory_window() -> Iterator[int]:
+    """Start at the current device's resting allocation and wait for the measured work."""
+    torch.cuda.synchronize()
+    resting = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    yield resting
+    torch.cuda.synchronize()
+
+
+def _measure_router_backward(
+    output: Tensor, states: Sequence[Tensor], donor: Tensor
+) -> _RouterMemorySample:
+    """Measure only backward. autograd.grad leaves the reused inputs' .grad fields empty."""
+    with _cuda_memory_window() as resting:
+        gradients = torch.autograd.grad(output, states, donor)
+    peak = torch.cuda.max_memory_allocated() - resting
+    del gradients
+    return _RouterMemorySample(resting, peak, torch.cuda.memory_allocated())
+
+
+def test_router_backward_peak_memory(rank_groups: RankGroups) -> None:
+    """SP2 corrections must fit locally and release each product before the next roll."""
+    group, device = rank_groups.pair, rank_groups.device
+    sequence, hidden, depth = 8192, 1024, 3
+    donor = torch.ones(sequence // group.size(), 1, hidden, dtype=torch.bfloat16, device=device)
+    states = tuple(torch.zeros_like(donor, requires_grad=True) for _ in range(depth + 1))
+    corrections = torch.full((depth, 1, sequence), 0.25, device=device, dtype=torch.float32)
+    roll = partial(
+        mtp._roll_soft_mtp_gradient, cp_group=None, packed_seq_params=None, cp_layout="zigzag"
+    )
+    route = partial(
+        SoftMTPGradientRouter.apply, states[0], corrections, None, roll, group, *states[1:]
+    )
+
+    # Warm up the real SP gather and roll. Finish all collectives before asserting on any rank.
+    for _ in range(2):
+        torch.autograd.grad(route(), states, donor)
+    samples = [_measure_router_backward(route(), states, donor) for _ in range(2)]
+
+    # The last roll overlaps two full FP32 buffers and two completed local BF16 outputs
+    # (80 MiB). Allow half an output of slack. A full product during the last copy needs
+    # 88 MiB, and retaining the previous local product across the roll needs 96 MiB.
+    roll_bytes = sequence * hidden * torch.float32.itemsize
+    output_bytes = donor.numel() * donor.element_size()
+    peak_limit = 2 * roll_bytes + (depth - 1) * output_bytes + output_bytes // 2
+    for sample in samples:
+        assert sample.resting == samples[0].resting, samples
+        assert sample.after_cleanup == sample.resting, samples
+        # All three returned corrections coexist, so an empty measurement must fail.
+        assert sample.peak >= depth * output_bytes, samples
+        assert sample.peak <= peak_limit, samples
