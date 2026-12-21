@@ -34,10 +34,7 @@ def test_init_hybrid_ep_buffer_defaults_to_cached_kernels(monkeypatch):
     monkeypatch.setattr(fused_a2a, "HybridEPBuffer", _FakeHybridEPBuffer, raising=False)
 
     fused_a2a.init_hybrid_ep_buffer(
-        group=SimpleNamespace(),
-        hidden_dim=2880,
-        num_tokens=4096,
-        num_local_experts=8,
+        group=SimpleNamespace(), hidden_dim=2880, num_tokens=4096, num_local_experts=8
     )
 
     assert recorded["load_cached_kernels"] is True
@@ -64,10 +61,7 @@ def test_init_hybrid_ep_buffer_opt_out_via_env(monkeypatch, env_value):
     monkeypatch.setattr(fused_a2a, "HybridEPBuffer", _FakeHybridEPBuffer, raising=False)
 
     fused_a2a.init_hybrid_ep_buffer(
-        group=SimpleNamespace(),
-        hidden_dim=2880,
-        num_tokens=4096,
-        num_local_experts=8,
+        group=SimpleNamespace(), hidden_dim=2880, num_tokens=4096, num_local_experts=8
     )
 
     assert recorded["load_cached_kernels"] is False
@@ -78,12 +72,7 @@ def test_init_hybrid_ep_buffer_legacy_constructor_without_cache_param(monkeypatc
 
     class _LegacyHybridEPBuffer:
         def __init__(
-            self,
-            group,
-            hidden_dim,
-            max_num_of_tokens_per_rank,
-            num_local_experts,
-            use_fp8=False,
+            self, group, hidden_dim, max_num_of_tokens_per_rank, num_local_experts, use_fp8=False
         ):
             recorded["hidden_dim"] = hidden_dim
             recorded["num_local_experts"] = num_local_experts
@@ -92,10 +81,7 @@ def test_init_hybrid_ep_buffer_legacy_constructor_without_cache_param(monkeypatc
     monkeypatch.setattr(fused_a2a, "HybridEPBuffer", _LegacyHybridEPBuffer, raising=False)
 
     fused_a2a.init_hybrid_ep_buffer(
-        group=SimpleNamespace(),
-        hidden_dim=2880,
-        num_tokens=4096,
-        num_local_experts=8,
+        group=SimpleNamespace(), hidden_dim=2880, num_tokens=4096, num_local_experts=8
     )
 
     assert recorded == {"hidden_dim": 2880, "num_local_experts": 8}
