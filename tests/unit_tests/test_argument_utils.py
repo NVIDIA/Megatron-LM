@@ -140,6 +140,25 @@ def test_megatron_fsdp_user_buffer_registration_matches_version(monkeypatch, ver
     assert not args.fsdp_double_buffer
 
 
+@pytest.mark.parametrize("arch_version, expected", [(9, False), (10, True)])
+def test_torch_fsdp2_high_priority_streams_follow_arch_guard(monkeypatch, arch_version, expected):
+    monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "4")
+    monkeypatch.setattr("megatron.training.arguments.get_device_arch_version", lambda: arch_version)
+    args = _minimal_training_args(
+        monkeypatch,
+        flags=(
+            "--use-torch-fsdp2",
+            "--untie-embeddings-and-output-weights",
+            "--no-gradient-accumulation-fusion",
+        ),
+    )
+    args.high_priority_stream_groups = []
+
+    args = validate_args(args)
+
+    assert ("dp_cp" in args.high_priority_stream_groups) is expected
+
+
 def test_moe_norm_flag_reaches_transformer_config():
     """The generated LatentMoE norm flag should populate the model config."""
     parser = ArgumentParser()
