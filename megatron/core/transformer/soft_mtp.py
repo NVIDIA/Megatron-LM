@@ -156,26 +156,31 @@ class SoftMTPGradientRouter(torch.autograd.Function):
             routed_gradient = routed_gradient * source_count
         routed_gradient = routed_gradient.movedim(0, -1).contiguous()
 
+        # Rolls can cross SP ranks. Keep the full sequence for the next roll, but
+        # multiply only the tokens owned by this rank and their matching coefficients.
+        local_sequence = slice(None)
+        if sequence_parallel_size > 1:
+            local_length = main_hidden_states_grad.size(0)
+            start = sequence_parallel_group.rank() * local_length
+            local_sequence = slice(start, start + local_length)
+            corrections = corrections[..., local_sequence]
+
         head_corrections = []
         for correction_coefficients, head_dtype in zip(corrections, ctx.head_dtypes):
             # Shift once per head depth to align matching targets in logical sequence order.
             routed_gradient = ctx.roll(routed_gradient)
             # Match [sequence, batch, hidden] with [sequence, batch, 1] coefficients.
-            # The minus sign subtracts the aligned NTP-gradient copy from the head gradient.
-            head_correction = routed_gradient.movedim(-1, 0) * (-correction_coefficients).transpose(
-                0, 1
-            ).unsqueeze(-1)
-            if sequence_parallel_size > 1:
-                # Return only the sequence slice owned by this SP rank.
-                head_correction = head_correction.chunk(sequence_parallel_size, dim=0)[
-                    sequence_parallel_group.rank()
-                ]
+            local_gradient = routed_gradient[..., local_sequence].movedim(-1, 0)
+            coefficients = correction_coefficients.transpose(0, 1).unsqueeze(-1)
+            head_correction = local_gradient * (-coefficients)
             # A contiguous copy in the head's dtype gives the local correction its own storage.
             head_corrections.append(
                 head_correction.to(
                     dtype=head_dtype, memory_format=torch.contiguous_format, copy=True
                 )
             )
+            # Release the product and the view into the full gradient before the next roll.
+            del head_correction, local_gradient
 
         # Preserve the NTP gradient; the four routing inputs receive None, followed by
         # one correction per head in the same order as the forward inputs.
