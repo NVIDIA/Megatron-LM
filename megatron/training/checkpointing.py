@@ -2169,7 +2169,15 @@ def _build_fsdp_dtensor_global_fqn_lookup(config, model_chunks, layer_prefix_map
             modules[_strip_wrapper_prefixes(name)] = module
     if config.num_moe_experts:
         # Existing SwiGLU handlers also query local expert indices.
-        parameters.update(handle_experts_in_state_dict(parameters, config.num_moe_experts))
+        ep_rank, ep_size = get_model_ep_rank_and_size(model_chunks[0])
+        parameters.update(
+            handle_experts_in_state_dict(
+                parameters,
+                config.num_moe_experts,
+                ep_rank=ep_rank,
+                ep_size=ep_size,
+            )
+        )
     return types.SimpleNamespace(
         config=config,
         # Wrapped-model helpers walk ``module`` to find the model's process-group collection.

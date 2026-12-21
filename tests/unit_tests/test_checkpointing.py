@@ -24,7 +24,7 @@ from megatron.core.num_microbatches_calculator import (
 from megatron.core.parallel_state import get_data_parallel_world_size
 from megatron.core.rerun_state_machine import RerunMode, RerunState, RerunStateMachine
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-from megatron.core.transformer import MegatronModule, WideResidualConfig
+from megatron.core.transformer import MegatronModule, WideResidualConfig, fsdp_dtensor_checkpoint
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_torch_min_version
 from megatron.training import checkpointing
@@ -140,50 +140,91 @@ def test_checkpoint_backend_uses_config(
         load_checkpoint([], None, None)
 
 
-def _fsdp_layer_chunk(layer_number):
-    """One pipeline chunk whose local ``layers.0`` has global ``layer_number``."""
-    layer = torch.nn.Module()
-    layer.layer_number = layer_number
-    layer.weight = torch.nn.Parameter(torch.ones(1))
-    chunk = torch.nn.Module()
-    chunk.decoder = torch.nn.Module()
-    chunk.decoder.layers = torch.nn.ModuleList([layer])
-    chunk.config = SimpleNamespace(num_moe_experts=None)
-    return chunk
+class _FakeGluTransformerLayer(torch.nn.Module):
+    """Minimal TransformerLayer substitute carrying a per-layer SwiGLU setting."""
+
+    def __init__(self, layer_number, gated_linear_unit):
+        super().__init__()
+        self.layer_number = layer_number
+        self.config = SimpleNamespace(gated_linear_unit=gated_linear_unit)
+        self.mlp = torch.nn.Module()
+        self.mlp.linear_fc1 = torch.nn.Module()
+        self.mlp.linear_fc1.weight = torch.nn.Parameter(torch.arange(4.0))
 
 
-def test_preprocess_fsdp_dtensor_merges_chunk_names():
-    """A VPP rank's chunks are merged under the global names used across stages."""
-    chunks = [_fsdp_layer_chunk(1), _fsdp_layer_chunk(5)]
-    names = ["module.decoder.layers.0.weight", "module.decoder.layers.4.weight"]
-    weights = [chunk.decoder.layers[0].weight for chunk in chunks]
-    exp_avg = torch.ones(1)
-    state_dict = {
-        "model0": {"decoder.layers.0.weight": weights[0]},
-        "model1": {"decoder.layers.0.weight": weights[1]},
-        "optimizer": {
-            "state": {name: {"exp_avg": exp_avg} for name in names},
-            "param_to_group_meta": {name: {"lr": 1e-4, "step": 2} for name in names},
-        },
+def _fsdp_gated_model(layers):
+    model = torch.nn.Module()
+    model.decoder = torch.nn.Module()
+    model.decoder.layers = torch.nn.ModuleList(layers)
+    model.config = SimpleNamespace(num_moe_experts=None)
+    return model
+
+
+def _fsdp_gated_state(model_chunks):
+    state_dict = {}
+    optimizer_state = {}
+    for chunk_index, chunk in enumerate(model_chunks):
+        model_key = "model" if len(model_chunks) == 1 else f"model{chunk_index}"
+        state_dict[model_key] = {
+            name: parameter.detach().clone() for name, parameter in chunk.named_parameters()
+        }
+        for name, parameter in chunk.named_parameters():
+            optimizer_state[
+                fsdp_dtensor_checkpoint.get_global_unique_param_name(model_chunks, parameter)
+            ] = {"exp_avg": torch.ones_like(parameter)}
+    state_dict["optimizer"] = {
+        "state": optimizer_state,
+        "param_to_group_meta": {name: {"lr": 1e-4, "step": 2} for name in optimizer_state},
     }
+    return state_dict
 
-    # SwiGLU config so the handler also reads the merged view's named_parameters().
+
+def test_preprocess_fsdp_dtensor_merges_chunk_names(monkeypatch):
+    """VPP chunks use global names and preserve each layer's SwiGLU configuration."""
+    monkeypatch.setattr(fsdp_dtensor_checkpoint, "TransformerLayer", _FakeGluTransformerLayer)
+    monkeypatch.setattr(fsdp_dtensor_checkpoint, "_is_mfsdp_v2_param", lambda param: True)
+    monkeypatch.setattr(
+        fsdp_dtensor_checkpoint,
+        "split_dtensor",
+        lambda data, split_size, dim, **kwargs: tuple(torch.split(data, split_size, dim=dim)),
+    )
+    monkeypatch.setattr(
+        fsdp_dtensor_checkpoint, "get_ep_layer_offset", lambda num_experts, **kwargs: 0
+    )
     config = SimpleNamespace(
         num_moe_experts=None, gated_linear_unit=True, activation_func=torch.nn.functional.silu
     )
-    processed = checkpointing.preprocess_fsdp_dtensor_state_dict(config, state_dict, chunks)
 
-    assert set(processed["model"]) == {"decoder.layers.0.weight", "decoder.layers.4.weight"}
-    assert processed["model"]["decoder.layers.0.weight"] is weights[0]
-    assert processed["model"]["decoder.layers.4.weight"] is weights[1]
-    assert set(processed["optimizer"]["state"]) == set(names)
-    assert set(processed["optimizer"]["param_to_group_meta"]) == set(names)
-    assert processed["optimizer"]["state"][names[0]]["exp_avg"] is exp_avg
-    assert "model0" in state_dict
+    pp1_model = _fsdp_gated_model(
+        [
+            _FakeGluTransformerLayer(1, gated_linear_unit=False),
+            _FakeGluTransformerLayer(5, gated_linear_unit=True),
+        ]
+    )
+    chunks = [
+        _fsdp_gated_model([_FakeGluTransformerLayer(1, gated_linear_unit=False)]),
+        _fsdp_gated_model([_FakeGluTransformerLayer(5, gated_linear_unit=True)]),
+    ]
+    pp1_state = _fsdp_gated_state([pp1_model])
+    vpp_state = _fsdp_gated_state(chunks)
+    pp1 = checkpointing.preprocess_fsdp_dtensor_state_dict(config, pp1_state, [pp1_model])
+    vpp = checkpointing.preprocess_fsdp_dtensor_state_dict(config, vpp_state, chunks)
+
+    assert set(vpp["model"]) == set(pp1["model"])
+    assert set(vpp["optimizer"]["state"]) == set(pp1["optimizer"]["state"])
+    assert set(vpp["optimizer"]["param_to_group_meta"]) == set(
+        pp1["optimizer"]["param_to_group_meta"]
+    )
+    assert "decoder.layers.0.mlp.linear_fc1.weight" in vpp["model"]
+    assert {
+        "decoder.layers.4.mlp.linear_fc1.weight_w",
+        "decoder.layers.4.mlp.linear_fc1.weight_v",
+    } <= set(vpp["model"])
+    assert "model0" in vpp_state
 
     chunks[1].decoder.layers[0].layer_number = 1
     with pytest.raises(ValueError, match="Non-unique"):
-        checkpointing.preprocess_fsdp_dtensor_state_dict(config, state_dict, chunks)
+        checkpointing.preprocess_fsdp_dtensor_state_dict(config, vpp_state, chunks)
 
 
 class MockModel(MegatronModule):
