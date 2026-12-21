@@ -1650,7 +1650,10 @@ def test_te_linear_fp8_inference_padding_sequence_parallel_replays(parallel_mode
 @pytest.mark.parametrize(
     "layout",
     ["sbhd", "thd", "thd_per_token"]
-    + ["thd_start_positions" + given for given in ("", "_strided", "_other_device")],
+    + [
+        "thd_start_positions" + given
+        for given in ("", "_strided", "_other_device", "_strided_cu_seqlens")
+    ],
 )
 @pytest.mark.parametrize("rotary_interleaved", [False, True])
 @pytest.mark.single_rank
@@ -1680,6 +1683,8 @@ def test_te_fused_rope_replays_fwd_bwd(layout, rotary_interleaved, monkeypatch):
     def on_device(t, *args, **kwargs):
         # A host pointer must not reach the kernel in the test process.
         assert kwargs.get("start_positions", t).device == t.device
+        # Nor a strided view of the boundaries: the kernel would read the buffer of the view.
+        assert kwargs.get("cu_seqlens") is None or kwargs["cu_seqlens"].is_contiguous()
         return te_kernel(t, *args, **kwargs)
 
     monkeypatch.setattr(te_ext, "apply_rotary_pos_emb", on_device)
@@ -1706,10 +1711,17 @@ def test_te_fused_rope_replays_fwd_bwd(layout, rotary_interleaved, monkeypatch):
         plain = torch.tensor([0, 500, 1500, 0], dtype=torch.int32, device="cuda")
         strided = torch.stack([plain, torch.zeros_like(plain)], dim=1).flatten()[::2]
         assert not strided.is_contiguous()
+        boundaries = cu_seqlens
+        if given == "_strided_cu_seqlens":
+            # The start positions stay plain. The buffer of the view holds every boundary twice,
+            # so it begins with [0, 0, 1000, 1000, 1500]: read that way, the kernel stays below
+            # row 1500 of the tokens and of the table.
+            boundaries, given = cu_seqlens.repeat_interleave(2)[::2], ""
+            assert not boundaries.is_contiguous()
         given = {"": plain, "_strided": strided, "_other_device": plain.cpu().long()}[given]
         grad_outputs = {"out": torch.randn_like(t)}
 
-        def fn(t, at=given if shared_prefix else None):
+        def fn(t, at=given if shared_prefix else None, cu_seqlens=boundaries):
             return rope_utils.apply_rotary_pos_emb(
                 t, freqs, config, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen, start_positions=at
             )
@@ -1728,9 +1740,10 @@ def test_te_fused_rope_replays_fwd_bwd(layout, rotary_interleaved, monkeypatch):
         assert gradients["in[0]"].shape == t.shape
         if shared_prefix:
             # The start positions must reach the kernel: without them the rotation differs. In
-            # every form they give the output and the gradient of the plain tensor.
-            assert not bytes_equal(outputs["out"], fn(t, None))
-            expected = run_once(lambda t: fn(t, plain), (t,), grad_outputs)
+            # every form they give the output and the gradient of the plain tensor, and the
+            # strided boundaries give those of the contiguous ones.
+            assert not bytes_equal(outputs["out"], fn(t, None, cu_seqlens))
+            expected = run_once(lambda t: fn(t, plain, cu_seqlens), (t,), grad_outputs)
             assert bytes_equal(outputs["out"], expected[0]["out"])
             assert bytes_equal(gradients["in[0]"], expected[1]["in[0]"])
     finally:
