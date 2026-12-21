@@ -403,6 +403,10 @@ def test_start_server_fails_loudly_when_a_replica_exits_before_listening(monkeyp
     [
         ({"max_inflight_requests": 0}, "max_inflight_requests"),
         ({"max_inflight_bytes": 2**30 - 1}, "max_inflight_bytes"),
+        (
+            {"max_engine_requests_per_http_request": 0},
+            "max_engine_requests_per_http_request must be >= 1",
+        ),
     ],
 )
 def test_start_server_rejects_invalid_inflight_limits(monkeypatch, limits, message):

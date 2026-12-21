@@ -314,6 +314,22 @@ async def test_completions_prompt_variants_are_tokenized_and_echoed(
     assert [choice["text"] for choice in payload["choices"]] == expected_texts
 
 
+@pytest.mark.asyncio
+async def test_completions_cap_counts_prompts_not_tokens():
+    """One token-id list is one prompt, however long; a list of them is a batch like any other."""
+    client = ReplyingClient()
+    app = build_app(COMPLETIONS_PATH, client, max_engine_requests_per_http_request=2)
+
+    one_prompt = await app.test_client().post(COMPLETIONS_PATH, json={"prompt": [5, 6, 7]})
+    assert one_prompt.status_code == 200, await one_prompt.get_data(as_text=True)
+    assert client.prompt_tokens == [[5, 6, 7]]
+
+    batch = await app.test_client().post(COMPLETIONS_PATH, json={"prompt": [[5], [6], [7]]})
+    assert batch.status_code == 400
+    assert await batch.get_data(as_text=True) == "'prompt' must have at most 2 prompts, got 3"
+    assert client.prompt_tokens == [[5, 6, 7]]  # the batch reached no engine
+
+
 # --- response formatting --------------------------------------------------------
 
 _LOGPROBS_WITHOUT_ECHO = {

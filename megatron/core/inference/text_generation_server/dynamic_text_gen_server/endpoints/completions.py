@@ -32,21 +32,27 @@ from .common import (
 logger = logging.getLogger(__name__)
 
 
-def parse_prompt(prompt_data, tokenizer):
+def parse_prompt(prompt_data, tokenizer, max_prompts=None):
     """Tokenize the ``prompt`` field (str, list[str], list[int] or list[list[int]]).
 
     Returns parallel ``(prompts_as_tokens, prompts_as_strings)`` lists. Raises ``ValueError`` for a
-    missing or malformed prompt; tokenizer errors propagate unchanged.
+    missing or malformed prompt, or for a list of more than ``max_prompts`` prompts (None: no
+    limit), before tokenizing anything; tokenizer errors propagate unchanged.
     """
     if not prompt_data:
         raise ValueError("Missing 'prompt' field")
     if isinstance(prompt_data, str):
         return [tokenizer.tokenize(prompt_data)], [prompt_data]
     if isinstance(prompt_data, list):
-        if all(isinstance(p, str) for p in prompt_data):
-            return [tokenizer.tokenize(p) for p in prompt_data], prompt_data
         if all(isinstance(p, int) for p in prompt_data):
             return [prompt_data], [tokenizer.detokenize(prompt_data)]
+        # Any other list is a batch, and each prompt in it becomes its own engine request.
+        if max_prompts is not None and len(prompt_data) > max_prompts:
+            raise ValueError(
+                f"'prompt' must have at most {max_prompts} prompts, got {len(prompt_data)}"
+            )
+        if all(isinstance(p, str) for p in prompt_data):
+            return [tokenizer.tokenize(p) for p in prompt_data], prompt_data
         if all(isinstance(p, list) and all(isinstance(t, int) for t in p) for p in prompt_data):
             return prompt_data, [tokenizer.detokenize(p) for p in prompt_data]
         raise ValueError(
@@ -223,7 +229,11 @@ try:
 
         # --- 1. Parse Prompt ---
         try:
-            prompts_as_tokens, prompts_as_strings = parse_prompt(req.get("prompt"), tokenizer)
+            prompts_as_tokens, prompts_as_strings = parse_prompt(
+                req.get("prompt"),
+                tokenizer,
+                current_app.config.get("max_engine_requests_per_http_request"),
+            )
         except ValueError as e:
             return str(e), 400
         except Exception as e:
