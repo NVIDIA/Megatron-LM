@@ -431,6 +431,7 @@ def _pre_shard_tree(root: Path) -> Path:
     """
     unit_tests = root / "tests/unit_tests"
     unit_tests.mkdir(parents=True)
+    shutil.copyfile(ROOT / "pyproject.toml", root / "pyproject.toml")
     for script in (
         "testmon_cache.py",
         "testmon_selector.py",
@@ -859,6 +860,7 @@ def test_action_helpers_get_the_shard_option_only_for_a_sharded_bucket(tmp_path,
     else:
         root = tmp_path / "tree"
         for relative in (
+            "pyproject.toml",
             "tests/unit_tests/testmon_cache.py",
             "tests/unit_tests/testmon_selector.py",
             "tests/unit_tests/testmon_plan.py",
@@ -934,6 +936,7 @@ def test_publisher_recomputes_the_key_with_the_landed_commits_helpers(tmp_path, 
     else:
         root = tmp_path / "tree"
         for relative in (
+            "pyproject.toml",
             "tests/unit_tests/testmon_cache.py",
             "tests/unit_tests/shard_selection.py",
             "tests/test_utils/python_scripts/download_unit_tests_dataset.py",
