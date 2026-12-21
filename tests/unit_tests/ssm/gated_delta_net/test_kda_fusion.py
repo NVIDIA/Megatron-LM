@@ -5,6 +5,7 @@ from dataclasses import replace
 import pytest
 import torch
 
+from megatron.core.fp8_utils import get_fp8_context, is_mxfp8tensor
 from megatron.core.fusions import fused_pre_kda as fused_pre_kda_module
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.packed_seq_params import PackedSeqParams
@@ -247,11 +248,22 @@ def test_kda_memory_efficient_requires_fusion():
 @pytest.mark.internal
 @pytest.mark.skipif(not HAVE_FLA_KDA or not HAVE_FUSED_PRE_KDA, reason="requires fused KDA")
 @pytest.mark.parametrize(
-    "cp_size,rank,recompute",
-    [(1, None, None), (1, 16, "gdn_norm_out"), (1, 16, "gdn"), (2, 16, None)],
+    "cp_size,rank,recompute,mxfp8",
+    [
+        (1, None, None, False),
+        (1, 16, "gdn_norm_out", False),
+        (1, 16, "gdn", False),
+        (2, 16, None, False),
+        (1, 32, None, True),
+    ],
 )
-def test_memory_efficient_pre_kda(cp_size, rank, recompute, monkeypatch):
+def test_memory_efficient_pre_kda(cp_size, rank, recompute, mxfp8, monkeypatch):
     """Check output and all gradients, alias lifetime, replay count and halo reuse."""
+    if mxfp8:
+        te = pytest.importorskip("transformer_engine.pytorch")
+        available, reason = te.is_mxfp8_available(return_reason=True)
+        if not available:
+            pytest.skip(reason)
     if Utils.world_size % cp_size:
         pytest.skip("requires a multiple of the CP size")
     Utils.initialize_model_parallel(1, 1, context_parallel_size=cp_size)
@@ -267,6 +279,15 @@ def test_memory_efficient_pre_kda(cp_size, rank, recompute, monkeypatch):
             max_seqlen_per_dp_cp_rank=256 // cp_size,
             gdn_pre_gated_delta_rule_fusion=True,
         )
+        if mxfp8:
+            # Align the duplicated beta projection for MXFP8.
+            config = replace(
+                config,
+                fp8="e4m3",
+                fp8_recipe="mxfp8",
+                linear_num_key_heads=32,
+                linear_num_value_heads=32,
+            )
         base = build_kda(config)
         efficient = build_kda(
             replace(
@@ -292,7 +313,9 @@ def test_memory_efficient_pre_kda(cp_size, rank, recompute, monkeypatch):
             256 // cp_size, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16
         )
         x = states.detach().requires_grad_()
-        expected, _ = base(x, None, packed_seq_params=packed)
+        with get_fp8_context(config):
+            expected, _ = base(x, None, packed_seq_params=packed)
+        expected = x + expected
         grad = torch.randn_like(expected)
         expected.backward(grad)
 
@@ -319,7 +342,17 @@ def test_memory_efficient_pre_kda(cp_size, rank, recompute, monkeypatch):
         monkeypatch.setattr(fused_pre_kda_module, "_triton_pre_kda_forward", record)
         monkeypatch.setattr(fused_pre_kda_module, "_start_left_boundary_exchange", count_exchange)
         y = states.detach().requires_grad_()
-        actual, _ = efficient(y, None, packed_seq_params=packed)
+        if mxfp8:
+            seen = []
+            for proj in efficient._projections_reading_hidden_states():
+                proj.register_forward_pre_hook(
+                    lambda module, args: seen.append(is_mxfp8tensor(args[0]))
+                )
+        with get_fp8_context(config):
+            actual, _ = efficient(y, None, packed_seq_params=packed)
+        actual = y + actual
+        if mxfp8:
+            assert seen == [True] * 4
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
         if recompute != "gdn":
             assert all(storage.nbytes() == 0 for storage in buffers)

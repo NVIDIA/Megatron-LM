@@ -12,7 +12,7 @@ import torch.nn.functional as F
 
 from megatron.core import tensor_parallel
 from megatron.core.context_parallel_layout import convert_module_input_tensors_cp_partition_mode
-from megatron.core.fp8_utils import get_fp8_align_size, get_fp8_disabled_context
+from megatron.core.fp8_utils import get_fp8_align_size, get_fp8_disabled_context, is_mxfp8tensor
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.jit import jit_fuser
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
@@ -54,6 +54,20 @@ try:
     from megatron.core.fusions.fused_pre_kda import KDAConvBoundary, fused_streamed_pre_kda
 except ImportError:
     fused_streamed_pre_kda = None
+
+
+class _SharedProjectionInput(torch.autograd.Function):
+    """Share MXFP8 storage without grouping projection gradients before the residual."""
+
+    @staticmethod
+    def forward(ctx, hidden_states, quantized):
+        """Give this projection a separate autograd edge to the original activation."""
+        return quantized.detach()
+
+    @staticmethod
+    def backward(ctx, grad):
+        """TE returns the gradient in the original activation dtype."""
+        return grad, None
 
 
 @dataclass
@@ -479,6 +493,42 @@ class KimiDeltaAttention(_GDNBase):
         gate = gate.reshape(-1, self.value_head_dim)
         return apply_attention_output_gate(x, gate, 'elementwise', cast_mode='none').to(x_dtype)
 
+    def _shared_projection_input(self, x: torch.Tensor) -> torch.Tensor:
+        """Quantize once for the pointwise TE projections that read the same activation."""
+        if (
+            self.config.fp8_recipe != "mxfp8"
+            or not self.config.fp8
+            or self.config.sequence_parallel
+            or _kda_fp8_disabled(self.config)
+            or x.dtype != torch.bfloat16
+            or is_mxfp8tensor(x)
+            or not x.is_contiguous()
+        ):
+            return x
+
+        from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
+
+        from megatron.core.extensions.transformer_engine import TELinear
+
+        if not FP8GlobalStateManager.is_fp8_enabled():
+            return x
+        recipe = FP8GlobalStateManager.get_fp8_recipe()
+        # Respect module-specific precision overrides and input layernorm recomputation.
+        if not recipe.mxfp8() or any(
+            not isinstance(proj, TELinear)
+            or proj.te_quant_params is not None
+            or getattr(proj, "save_original_input", False)
+            for proj in self._projections_reading_hidden_states()
+        ):
+            return x
+
+        import transformer_engine_torch as tex
+        from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+
+        quantizer = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+        quantizer.optimize_for_gemm = True
+        return quantizer(x.detach())
+
     def _proj(self, proj, x):
         """Apply a projection GEMM, forcing BF16 when kda_disable_fp8 is set.
 
@@ -758,12 +808,23 @@ class KimiDeltaAttention(_GDNBase):
             )
 
         nvtx_range_push(suffix="in_proj")
+        shared = (
+            self._shared_projection_input(hidden_states)
+            if pre_kda_checkpoint is not None
+            else hidden_states
+        )
+
+        def projection_input():
+            if shared is hidden_states:
+                return hidden_states
+            return _SharedProjectionInput.apply(hidden_states, shared)
+
         raw_g = None
         gate = None
 
         # TODO: Overlap each projection GEMM with its headwise-CP A2A.
         if self.use_legacy_fused_projections:
-            qkvfg, _ = self._proj(self.in_proj, hidden_states)
+            qkvfg, _ = self._proj(self.in_proj, projection_input())
             qkv_or_qkvfg, thd_cp_a2a_inv = a2a_cp_to_hp(
                 qkvfg,
                 self.in_proj_split_sections,
@@ -774,7 +835,7 @@ class KimiDeltaAttention(_GDNBase):
                 packed_seq_params,
             )
         else:
-            qkv, _ = self._proj(self.in_proj, hidden_states)
+            qkv, _ = self._proj(self.in_proj, projection_input())
             qkv_or_qkvfg, thd_cp_a2a_inv = a2a_cp_to_hp(
                 qkv,
                 self.in_proj_split_sections,
@@ -785,9 +846,9 @@ class KimiDeltaAttention(_GDNBase):
                 packed_seq_params,
             )
             if self.f_latent_dim is None:
-                raw_g, _ = self._proj(self.f_proj, hidden_states)
+                raw_g, _ = self._proj(self.f_proj, projection_input())
             else:
-                f_latent, _ = self._proj(self.f_a_proj, hidden_states)
+                f_latent, _ = self._proj(self.f_a_proj, projection_input())
                 if expand_f is not None:
                     raw_g = f_latent
                 else:
@@ -802,9 +863,9 @@ class KimiDeltaAttention(_GDNBase):
                 packed_seq_params,
             )
             if self.gate_latent_dim is None:
-                gate, _ = self._proj(self.g_proj, hidden_states)
+                gate, _ = self._proj(self.g_proj, projection_input())
             else:
-                gate_latent, _ = self._proj(self.g_a_proj, hidden_states)
+                gate_latent, _ = self._proj(self.g_a_proj, projection_input())
                 gate, _ = self._proj(self.g_b_proj, gate_latent)
             gate, _ = a2a_cp_to_hp(
                 gate,
@@ -815,7 +876,7 @@ class KimiDeltaAttention(_GDNBase):
                 seq_len_post_headwise,
                 packed_seq_params,
             )
-        beta, _ = self._proj(self.beta_proj, hidden_states)
+        beta, _ = self._proj(self.beta_proj, projection_input())
         if self.config.sequence_parallel:
             # The replicated projection ran on this rank's sequence shard. Exchange its
             # [S/TP, B, H_k] output for the head-parallel [S, B, H_k/TP] layout with one
