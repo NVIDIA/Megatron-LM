@@ -748,15 +748,11 @@ class TransformerConfig(ModelParallelConfig):
     gdn_pre_gated_delta_rule_fusion: bool = False
     """Whether to use streamed Triton pre-GDR preprocessing for GDN-family attention."""
 
-    kda_pre_gdr_fast: bool = False
-    """Use the rolling pre-GDR kernels for supported packed KDA training layouts.
-    Requires fused KDA preprocessing. Mutually exclusive with the memory-efficient mode.
-    """
-
-    kda_pre_gdr_memory_efficient: bool = False
-    """Discard fused KDA preprocessing outputs and rebuild them before backward.
-    Requires gdn_pre_gated_delta_rule_fusion. Independent of selective
-    kda_f_proj and gdn_norm_out recomputation. Whole-block recomputation takes precedence.
+    kda_pre_gdr_mode: Literal["regular", "fast", "memory-efficient"] = "regular"
+    """Select the fused KDA preprocessing mode. Regular uses the standard kernels.
+    Fast uses rolling kernels on supported packed layouts. Memory-efficient releases
+    preprocessing outputs and rebuilds them before backward. Non-default modes require
+    gdn_pre_gated_delta_rule_fusion. Selective kda_f_proj and gdn_norm_out remain independent.
     """
 
     gdn_conv_pad_alignment: Optional[int] = None
@@ -3555,24 +3551,17 @@ class TransformerConfig(ModelParallelConfig):
                             "build or set dsa_kernel_backend='none'."
                         )
 
-        if self.kda_pre_gdr_fast:
-            if self.kda_pre_gdr_memory_efficient:
-                raise ValueError(
-                    "kda_pre_gdr_fast and kda_pre_gdr_memory_efficient are mutually exclusive."
-                )
-            if (
-                self.experimental_attention_variant != "kda"
-                or not self.gdn_pre_gated_delta_rule_fusion
-            ):
-                raise ValueError(
-                    "kda_pre_gdr_fast requires KDA with gdn_pre_gated_delta_rule_fusion."
-                )
-        if self.kda_pre_gdr_memory_efficient and (
+        if self.kda_pre_gdr_mode not in ("regular", "fast", "memory-efficient"):
+            raise ValueError(
+                "kda_pre_gdr_mode must be 'regular', 'fast', or 'memory-efficient', "
+                f"got {self.kda_pre_gdr_mode!r}."
+            )
+        if self.kda_pre_gdr_mode != "regular" and (
             self.experimental_attention_variant != "kda" or not self.gdn_pre_gated_delta_rule_fusion
         ):
             raise ValueError(
-                "kda_pre_gdr_memory_efficient requires experimental_attention_variant='kda' "
-                "and gdn_pre_gated_delta_rule_fusion=True."
+                f"kda_pre_gdr_mode={self.kda_pre_gdr_mode!r} requires "
+                "experimental_attention_variant='kda' and gdn_pre_gated_delta_rule_fusion=True."
             )
         if self.gdn_pre_gated_delta_rule_fusion and self.experimental_attention_variant not in (
             "gdn",

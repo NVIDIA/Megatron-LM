@@ -711,7 +711,7 @@ def test_kda_pre_gdr_checkpoint_replays_inputs():
         config = replace(
             _make_config(f_lora_rank=16),
             gdn_pre_gated_delta_rule_fusion=True,
-            kda_pre_gdr_memory_efficient=True,
+            kda_pre_gdr_mode="memory-efficient",
         )
         module = _build_kda(config)
         states = torch.randn(128, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16)
@@ -756,7 +756,7 @@ def test_kda_fast_recurrence_inputs():
             gdn_pre_gated_delta_rule_fusion=True,
         )
         regular = _build_kda(config)
-        fast = _build_kda(replace(config, kda_pre_gdr_fast=True))
+        fast = _build_kda(replace(config, kda_pre_gdr_mode="fast"))
         fast.load_state_dict(regular.state_dict())
         states = torch.randn(
             128, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True

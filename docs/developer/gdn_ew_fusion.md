@@ -37,15 +37,19 @@ forward computes `RMSNorm(x) * sigmoid(gate)`; backward uses
 the layout-aware kernel and select their gate formula at compile time. Existing
 KDA head-count and head-dimension constraints still apply.
 
-## Speed-oriented KDA preprocessing
+## KDA preprocessing modes
 
-Set `kda_pre_gdr_fast=True` with `gdn_pre_gated_delta_rule_fusion=True` to
-opt in to rolling convolution kernels for packed KDA training. The CLI flags
-are `--kda-pre-gdr-fast` and `--gdn-pre-gated-delta-rule-fusion`. Leave
-`kda_pre_gdr_memory_efficient` off. The two preprocessing modes are mutually
-exclusive. The selective F and output norm checkpoints remain independent.
+Enable fused KDA preprocessing with `--gdn-pre-gated-delta-rule-fusion`.
+Use `--kda-pre-gdr-mode` on the CLI or `kda_pre_gdr_mode` in the model
+configuration to choose one mode.
 
-The optimized path expects contiguous BF16 QKV, batch size one, head
+| Mode | Behavior |
+| --- | --- |
+| `regular` (default) | Use the standard fused kernels. Leaving fusion disabled preserves unfused behavior. |
+| `fast` | Use rolling convolution on supported packed layouts and regular fusion elsewhere. |
+| `memory-efficient` | Release materialized preprocessing outputs and rebuild them before backward. |
+
+The `fast` path expects contiguous BF16 QKV, batch size one, head
 dimension 128, an even number of local heads, a width-four BF16 filter and
 a local token count divisible by 32. Other layouts use the regular fused
 kernels. Each warp moves a four-token window across two heads. Forward saves
@@ -57,12 +61,11 @@ As with regular fusion, deterministic mode is unsupported.
 
 ## KDA activation memory controls
 
-These training options are independent. Use `recompute_granularity="selective"`
+The F and output norm checkpoints work with all three modes. Use `recompute_granularity="selective"`
 for entries in `recompute_modules`.
 
 | Control | Replayed operations |
 | --- | --- |
-| `kda_pre_gdr_memory_efficient=True` | Only the local fused KDA preprocessing. Requires `gdn_pre_gated_delta_rule_fusion=True`. |
 | `"kda_f_proj"` in `recompute_modules` | The low-rank F expansion (`f_b_proj`). Keeps the narrow latent from `f_a_proj`. |
 | `"gdn_norm_out"` in `recompute_modules` | Output gating, normalization and layout restoration. Compatible MXFP8 output projections retain a reference to the original input so that its storage can be released. |
 | `"gdn"` in `recompute_modules` | The whole KDA module. Mutually exclusive with `kda_f_proj` and `gdn_norm_out`. |
@@ -71,11 +74,11 @@ For example, add both selective checkpoints to memory-efficient preprocessing
 with the following training arguments.
 
 ```bash
---gdn-pre-gated-delta-rule-fusion --kda-pre-gdr-memory-efficient \
+--gdn-pre-gated-delta-rule-fusion --kda-pre-gdr-mode memory-efficient \
 --recompute-granularity selective --recompute-modules kda_f_proj gdn_norm_out
 ```
 
-Omit `--kda-pre-gdr-memory-efficient` to use regular fused preprocessing with
+Omit `--kda-pre-gdr-mode memory-efficient` to use regular fused preprocessing with
 the same selective checkpoints. Memory-efficient preprocessing skips saving
 the convolution activations and releases materialized outputs including Q, K
 and V after the forward consumers finish. It reuses the received convolution
@@ -83,7 +86,7 @@ boundary per microbatch. When multiple checkpoints are enabled, they restore
 F, preprocessing outputs and the output norm in that order. Whole KDA or full
 layer recomputation takes precedence over the preprocessing checkpoint.
 
-Both preprocessing modes use the following optimizations automatically.
+All three preprocessing modes use the following optimizations automatically.
 
 - Compatible Transformer Engine input projections share MXFP8 storage with
   independent gradient edges to the original activation. Sequence parallelism,

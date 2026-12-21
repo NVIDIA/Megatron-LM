@@ -239,10 +239,41 @@ def test_fused_low_rank_kda_parallel_correctness(tmp_path_dist_ckpt, linear_cp_m
     )
 
 
-def test_kda_memory_efficient_requires_fusion():
-    """The memory policy must not silently select an unfused implementation."""
-    with pytest.raises(ValueError, match="kda_pre_gdr_memory_efficient"):
-        replace(_make_config(), kda_pre_gdr_memory_efficient=True)
+def test_kda_pre_gdr_mode_cli():
+    """The CLI and Python config expose the same three modes and default."""
+    from argparse import ArgumentParser
+    from dataclasses import fields
+
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    from megatron.training.argument_utils import ArgumentGroupFactory
+
+    parser = ArgumentParser()
+    excluded = [f.name for f in fields(TransformerConfig) if f.name != "kda_pre_gdr_mode"]
+    ArgumentGroupFactory(TransformerConfig, exclude=excluded).build_group(parser)
+    config = _make_config()
+    assert parser.parse_args([]).kda_pre_gdr_mode == config.kda_pre_gdr_mode == "regular"
+    for mode in ("regular", "fast", "memory-efficient"):
+        args = parser.parse_args(["--kda-pre-gdr-mode", mode])
+        fused = replace(config, gdn_pre_gated_delta_rule_fusion=True, **vars(args))
+        assert fused.kda_pre_gdr_mode == mode
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--kda-pre-gdr-mode", "unknown"])
+    with pytest.raises(ValueError, match="kda_pre_gdr_mode"):
+        replace(config, gdn_pre_gated_delta_rule_fusion=True, kda_pre_gdr_mode="unknown")
+
+
+@pytest.mark.parametrize("mode", ["fast", "memory-efficient"])
+def test_kda_pre_gdr_mode_requires_fusion(mode):
+    """Non-default modes require the fused KDA implementation."""
+    with pytest.raises(ValueError, match="gdn_pre_gated_delta_rule_fusion"):
+        replace(_make_config(), kda_pre_gdr_mode=mode)
+    with pytest.raises(ValueError, match="kda_pre_gdr_mode"):
+        replace(
+            _make_config(),
+            experimental_attention_variant="gdn",
+            gdn_pre_gated_delta_rule_fusion=True,
+            kda_pre_gdr_mode=mode,
+        )
 
 
 def test_kda_f_proj_recompute_validation():
@@ -324,7 +355,7 @@ def test_memory_efficient_pre_kda(cp_size, rank, me, modules, mxfp8, monkeypatch
         efficient = build_kda(
             replace(
                 config,
-                kda_pre_gdr_memory_efficient=me,
+                kda_pre_gdr_mode="memory-efficient" if me else "regular",
                 recompute_granularity="selective" if modules else None,
                 recompute_modules=list(modules),
             )
@@ -427,19 +458,6 @@ def test_memory_efficient_pre_kda(cp_size, rank, me, modules, mxfp8, monkeypatch
             )
     finally:
         Utils.destroy_model_parallel()
-
-
-def test_fast_kda_config():
-    """The speed policy only applies to regular fused KDA training."""
-    with pytest.raises(ValueError, match="requires KDA"):
-        replace(_make_config(), kda_pre_gdr_fast=True)
-    with pytest.raises(ValueError, match="mutually exclusive"):
-        replace(
-            _make_config(),
-            gdn_pre_gated_delta_rule_fusion=True,
-            kda_pre_gdr_fast=True,
-            kda_pre_gdr_memory_efficient=True,
-        )
 
 
 @pytest.mark.internal
