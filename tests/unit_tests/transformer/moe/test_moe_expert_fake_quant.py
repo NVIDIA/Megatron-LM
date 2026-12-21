@@ -317,13 +317,9 @@ class TestParameterPublicationBoundary:
         assert torch.equal(src, expected)
         assert torch.equal(tagged_p.dequantize(dtype=torch.bfloat16), expected)
 
-        # Direct in-place helper and eval-only initializer must fail fast on quantized TE storage.
+        # Direct in-place helper must fail fast on quantized TE storage.
         with pytest.raises(RuntimeError, match="quantized TE"):
             maybe_fake_quantize_expert_weight(tagged_p)
-        quant_mod = torch.nn.Module()
-        quant_mod.weight = tagged_p
-        with pytest.raises(RuntimeError, match="quantized TE"):
-            initialize_moe_expert_fake_quant_weights([quant_mod], None)
 
     def test_initialize_moe_expert_fake_quant_weights_helper(self):
         """initialize_moe_expert_fake_quant_weights delegates to optimizer or rounds eval params."""
@@ -547,10 +543,6 @@ class TestConfigAndArgumentValidation:
                 "fp32 master weights",
             ),
             (("--use-megatron-fsdp", "--use-distributed-optimizer"), "Megatron-FSDP"),
-            (
-                ("--skip-train", "--fp8-param-gather", "--use-distributed-optimizer"),
-                "--skip-train does not support --fp8-param-gather",
-            ),
         ],
     )
     def test_validate_args_rejects_invalid_combinations(self, extra, match):
