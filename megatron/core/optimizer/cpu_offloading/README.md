@@ -59,10 +59,9 @@ chunk; a single parameter's atomic tensor-state payload can exceed the target an
 runtime warning. Each window is one byte buffer per device shared by every state dtype, so
 chunks that mix FP32, BF16, and scaled FP16 state or masters reuse it rather than adding to the
 bound. For precision-aware TE `FusedAdam` with FP16 moments (`--exp-avg-dtype fp16`,
-`--exp-avg-sq-dtype fp16`), the tiny per-tensor FP32 scaling metadata in `optimizer._scales`
-(4 bytes per state tensor) stays resident on CUDA during training to avoid per-chunk scale transfer
-overhead and moves to CPU only across checkpoint save/load boundaries where TE reads CPU state. A
-chain
+`--exp-avg-sq-dtype fp16`), the per-tensor FP32 scaling metadata in `optimizer._scales` follows the
+exact same CPU↔CUDA chunk lifetime as its owning FP16 state tensor so state and scale always share
+a device. A chain
 of managers, such as dense and expert `DistributedOptimizer` children or the outer split Muon +
 Adam chain, steps them one after another: only the first child restores its first chunk ahead of
 the update, and each later child restores its own when its step begins.

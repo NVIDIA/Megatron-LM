@@ -1133,7 +1133,8 @@ class TestDistributedOptimizer:
                 manager_B = dist_optimizer_B._optimizer_state_offloader
                 for param in manager_B.selected_params:
                     for key in ('exp_avg', 'exp_avg_sq'):
-                        assert manager_B.optimizer._scales[param][key].is_cuda
+                        assert manager_B.optimizer._scales[param][key].device.type == 'cpu'
+                        assert manager_B.optimizer._scales[param][key].is_pinned()
                 manager_B.synchronize_for_checkpoint()
                 for param in manager_B.selected_params:
                     for key in ('exp_avg', 'exp_avg_sq'):
