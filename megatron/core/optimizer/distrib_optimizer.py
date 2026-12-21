@@ -66,6 +66,7 @@ from ..fp8_utils import (
 )
 from ..full_cuda_graph import FullIterationGradCopy
 from ..transformer.fsdp_dtensor_checkpoint import (
+    get_model_ep_rank_and_size,
     get_pp_global_layer_prefixes,
     handle_experts_in_state_dict,
     rename_pp_layer_keys,
@@ -83,7 +84,12 @@ from .optimizer import (
 )
 from .optimizer_config import OptimizerConfig
 from .param_layout import FullParamLayout, PerBufferParamLayout, pad_bucket_end, pad_param_start
-from .param_norm_constraints import ParamNormCheck, ParamNormPlan, get_param_norm_recipe
+from .param_norm_constraints import (
+    ParamNormCheck,
+    ParamNormPlan,
+    _collect_param_norm_constraints,
+    get_param_norm_recipe,
+)
 
 logger = getLogger(__name__)
 
@@ -964,12 +970,22 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
     def _configure_param_norm_constraints(self, param_norm_check: Optional[ParamNormCheck]) -> None:
         """Build the local plan and report setup errors to the factory check, if supplied."""
-        recipe = get_param_norm_recipe(self.config)
+        # The check carries any caller-supplied recipe. Direct construction uses the config.
+        recipe = (
+            param_norm_check.recipe
+            if param_norm_check is not None
+            else get_param_norm_recipe(self.config)
+        )
         if recipe is not None:
             try:
                 if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+                    selector = (
+                        "embedding_min_norm"
+                        if self.config.embedding_min_norm is not None
+                        else "param_norm_recipe"
+                    )
                     raise ValueError(
-                        "embedding_min_norm requires optimizer-managed FP32 master parameters"
+                        f"{selector} requires optimizer-managed FP32 master parameters"
                     )
                 buffered = {param for buffer in self.buffers for param in buffer.params}
                 owned = [
@@ -978,10 +994,16 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     for p in group["params"]
                     if p in buffered
                 ]
+                # The builder evaluates the recipe once per chunk. Each optimizer takes its
+                # own parameters' constraints from that list. Direct callers collect them here.
+                constraints = (
+                    param_norm_check.constraints_for(owned)
+                    if param_norm_check is not None
+                    else _collect_param_norm_constraints(self.model_chunks, recipe, owned)
+                )
                 self._param_norm_plan = ParamNormPlan.build(
-                    recipe,
+                    constraints,
                     self.model_chunks,
-                    owned,
                     local_range=self._local_param_range,
                     data_parallel_group=self.data_parallel_group,
                     report_metrics=self.distributed_optimizer_instance_id == 0,
@@ -1700,7 +1722,14 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     )
                 name_to_param.update(_name_to_param)
             num_experts = self.model_chunks[0].config.num_moe_experts if self.model_chunks else None
-            name_to_param = handle_experts_in_state_dict(name_to_param, num_experts)
+            ep_rank = ep_size = None
+            if num_experts:
+                # Name experts by the model's own expert-parallel layout, as the checkpoint
+                # handlers in fsdp_dtensor_checkpoint resolve them.
+                ep_rank, ep_size = get_model_ep_rank_and_size(self.model_chunks[0])
+            name_to_param = handle_experts_in_state_dict(
+                name_to_param, num_experts, ep_rank=ep_rank, ep_size=ep_size
+            )
             self.param_to_name = {param: name for name, param in name_to_param.items()}
         assert (
             param in self.param_to_name

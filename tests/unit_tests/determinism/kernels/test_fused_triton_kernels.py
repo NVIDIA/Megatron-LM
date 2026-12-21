@@ -4,6 +4,9 @@
 
 * ``fused_pad_routing_map`` / ``fused_indices_to_multihot``: integer routing bookkeeping with
   unique stores -- replay and agree with the torch reference.
+* ``fused_mtp_acceptance_counts``: MTP acceptance counts in one program with integer
+  accumulation -- replay (also under side-stream contention) and agree bit for bit with the
+  PyTorch reference.
 * ``fused_row_copy``: copy with unique stores -- replays and agrees bit for bit with
   ``Tensor.contiguous`` on row-strided views.
 * ``fused_float_upcast``: BF16/FP16 to FP32 conversion with unique stores -- replays and agrees
@@ -40,9 +43,13 @@ from megatron.core.fusions import fused_mhc_kernels
 from megatron.core.fusions.fused_float_upcast import upcast_storage_range_to_fp32
 from megatron.core.fusions.fused_indices_converter import fused_indices_to_multihot
 from megatron.core.fusions.fused_moe_residual_add import fused_moe_residual_add
+from megatron.core.fusions.fused_mtp_acceptance_counts import (
+    fused_mtp_acceptance_counts,
+    mtp_acceptance_counts_reference,
+)
 from megatron.core.fusions.fused_multi_read_rmsnorm import multi_read_rmsnorm
 from megatron.core.fusions.fused_pad_routing_map import fused_pad_routing_map
-from megatron.core.fusions.fused_row_copy import contiguous_rows
+from megatron.core.fusions.fused_row_copy import cat_last_dim, contiguous_rows
 from megatron.core.transformer.experimental_attention_variant.csa_utils.csa_teacher_lse import (
     fused_csa_teacher_lse,
 )
@@ -309,6 +316,29 @@ def test_fused_pad_routing_map_replays_and_matches_torch(
     assert torch.equal(fused["out"].to(torch_out["out"].dtype), torch_out["out"])
 
 
+# --- MTP acceptance counts -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("seq_len, batch", [(4096, 1), (8191, 2)])
+@pytest.mark.parametrize("mask_dtype", [torch.float32, torch.bool])
+def test_fused_mtp_acceptance_counts_replays_and_matches_torch(seq_len, batch, mask_dtype):
+    seeded()
+    preds = torch.randint(0, 129280, (seq_len, batch), device="cuda")
+    labels = torch.randint(0, 129280, (batch, seq_len), device="cuda")
+    labels[:, ::3] = preds.t()[:, ::3]
+    loss_mask = (torch.rand(batch, seq_len, device="cuda") > 0.2).to(mask_dtype)
+    fused, _ = assert_replays_bit_exact(
+        fused_mtp_acceptance_counts,
+        (preds, labels, loss_mask),
+        backward=False,
+        contention=True,
+        what="fused_mtp_acceptance_counts",
+    )
+    ref_correct, ref_total = mtp_acceptance_counts_reference(preds, labels, loss_mask)
+    assert bytes_equal(fused["out[0]"], ref_correct)
+    assert bytes_equal(fused["out[1]"], ref_total)
+
+
 # --- indices <-> multihot ----------------------------------------------------------------
 
 
@@ -345,6 +375,29 @@ def test_contiguous_rows_replays_and_matches_torch(width, start, stop, dtype):
     )
     assert outputs["out"].is_contiguous()
     assert bytes_equal(outputs["out"], view.detach().contiguous())
+
+
+@pytest.mark.parametrize("widths", [(7168, 7168), (300, 77)])
+def test_cat_last_dim_replays_and_matches_torch(widths):
+    """cat_last_dim (torch.cat forward, contiguous_rows backward) replays and agrees bit for bit
+    with torch.cat, forward and backward."""
+    seeded()
+    a = torch.randn(4096, 1, widths[0], device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    b = torch.randn(4096, 1, widths[1], device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    grad = torch.randn(4096, 1, sum(widths), device="cuda", dtype=torch.bfloat16)
+    outputs, grads = assert_replays_bit_exact(
+        cat_last_dim,
+        (a, b),
+        replays=3,
+        grad_outputs={"out": grad},
+        contention=True,
+        what="cat_last_dim",
+    )
+    assert bytes_equal(outputs["out"], torch.cat((a, b), -1).detach())
+    ref_grads = [grad[..., : widths[0]].contiguous(), grad[..., widths[0] :].contiguous()]
+    assert len(grads) == 2
+    for got, want in zip(grads.values(), ref_grads):
+        assert bytes_equal(got, want)
 
 
 # --- BF16/FP16 to FP32 upcast ----------------------------------------------------------------

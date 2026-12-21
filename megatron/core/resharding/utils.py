@@ -497,7 +497,10 @@ def extract_param_metadata(
             tensor_parallel_group_ranks = tp_ranks
             if not is_tp and len(tp_ranks) > 1:
                 is_tp = True
-        data_parallel_group_ranks = _offset_ranks(dist.get_process_group_ranks(pg_collection.dp))
+        # Dense DP groups can span ranks that own different experts.
+        expt_dp = getattr(pg_collection, "expt_dp", None)
+        dp_grp = expt_dp if expt_dp is not None else pg_collection.dp
+        data_parallel_group_ranks = _offset_ranks(dist.get_process_group_ranks(dp_grp))
     elif is_tp:
         # Non-EP: use regular TP group
         if hasattr(pg_collection, 'tp') and pg_collection.tp is not None:
