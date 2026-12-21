@@ -917,9 +917,9 @@ def _gtp_attach_attrs(
     gtp_shard.group = gtp_remat_group
     gtp_shard.gtp_remat_size = gtp_remat_group.size()
     # Whole-matrix AG packs separate buffers; asymmetric owner storage must not be registered.
-    gtp_shard.needs_nccl_mem = (
-        uses_gtp_symm_pool(gtp_remat_group, collective="ag") and not is_whole_matrix(gtp_shard)
-    )
+    gtp_shard.needs_nccl_mem = uses_gtp_symm_pool(
+        gtp_remat_group, collective="ag"
+    ) and not is_whole_matrix(gtp_shard)
     if replica_group is not None:
         gtp_shard.gtp_replica_group = replica_group
     global _GTP_PARAMS
