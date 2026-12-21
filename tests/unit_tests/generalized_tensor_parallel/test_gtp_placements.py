@@ -10,6 +10,7 @@ from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
 from megatron.core.tensor_parallel import gtp_placements
 from megatron.core.tensor_parallel.gtp_placements import (
     GTPCollectiveResult,
+    GTPPlacement,
     RowShardPlacement,
     get_gtp_placement,
 )
@@ -18,6 +19,7 @@ from megatron.core.tensor_parallel.gtp_placements import (
 def test_get_gtp_placement_defaults_to_row_shard():
     weight = SimpleNamespace()
     placement = get_gtp_placement(weight)
+    assert isinstance(placement, GTPPlacement)
     assert isinstance(placement, RowShardPlacement)
     assert placement.name == "row_shard"
 

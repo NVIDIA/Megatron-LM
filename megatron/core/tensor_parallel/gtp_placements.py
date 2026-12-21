@@ -2,6 +2,7 @@
 
 """Placement-specific transport behind the shared GTP gather/reduce-scatter lifecycle."""
 
+from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
 import torch
@@ -36,7 +37,25 @@ class GTPCollectiveResult:
     scratch_buffers: list[torch.Tensor] = field(default_factory=list)
 
 
-class RowShardPlacement:
+class GTPPlacement(ABC):
+    """Transport contract for a GTP parameter placement."""
+
+    name: str
+
+    @staticmethod
+    @abstractmethod
+    def all_gather(weights, outputs, *, fwd) -> GTPCollectiveResult:
+        """Materialize full weight matrices from their placement-specific shards."""
+
+    @staticmethod
+    @abstractmethod
+    def reduce_scatter(
+        weights, grads, outputs, *, fp32_accumulation, alloc_scratch=None
+    ) -> GTPCollectiveResult:
+        """Reduce full weight gradients into their placement-specific shards."""
+
+
+class RowShardPlacement(GTPPlacement):
     """Assemble each matrix from row shards; reduce gradients back into those shards."""
 
     name = "row_shard"
@@ -150,9 +169,9 @@ def _reduce_row_shards_fp32(grads, outputs, group, *, alloc_scratch=None):
     return GTPCollectiveResult(reduced, handle, scratch_buffers)
 
 
-_PLACEMENTS = {"row_shard": RowShardPlacement()}
+_PLACEMENTS: dict[str, GTPPlacement] = {"row_shard": RowShardPlacement()}
 
 
-def get_gtp_placement(weight):
+def get_gtp_placement(weight) -> GTPPlacement:
     """Select transport without changing scheduling or storage representation."""
     return _PLACEMENTS[getattr(weight, "gtp_storage_placement", "row_shard")]
