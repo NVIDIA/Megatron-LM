@@ -1282,7 +1282,7 @@ def process_mtp_loss(
         tp_group (Optional[ProcessGroup]): Tensor parallelism process group.
         packed_seq_params (Optional[PackedSeqParams]): Packed sequence parameters. In a
             shared-prefix pack a row weighs the number of segments that read it, in the loss
-            and in the token counts.
+            and in the token counts. A pad row of such a pack is never a target.
         scale_logits_fn (Optional[Callable[[Tensor], Tensor]]): Optional function to
             scale logits before loss computation (e.g., MuP output scaling).
         input_ids (Optional[Tensor]): Input token IDs. Used to derive labels when
@@ -1329,19 +1329,6 @@ def process_mtp_loss(
     mtp_labels = labels.clone()
     if loss_mask is None:
         loss_mask = torch.ones_like(mtp_labels)
-    if derived_labels_from_input_ids:
-        # input_ids has no real token beyond the sequence window, so the last rolled-in
-        # label is fabricated (zeroed). Roll loss_mask in lockstep with the
-        # input_ids -> labels shift so that boundary position is masked.
-        loss_mask, _ = roll_tensor(
-            loss_mask,
-            shifts=-1,
-            dims=-1,
-            cp_group=cp_group,
-            packed_seq_params=packed_seq_params,
-            return_sum=False,
-            cp_layout=config.attention_cp_layout,
-        )
 
     cp_size = cp_group.size() if cp_group is not None else 1
     # A reused prompt row of a shared-prefix pack stands for one row of every segment that
@@ -1356,6 +1343,24 @@ def process_mtp_loss(
         read_counts = get_rank_major_rows(plan, packed_seq_params, cp_size).read_counts.view(
             cp_size, -1
         )[cp_group.rank() if cp_size > 1 else 0]
+        # A pad row is no target either. Above context-parallel size 1 a roll runs inside the
+        # slots. The mask is 0 on the pad rows before its first roll, so every roll carries the
+        # zero to the rows whose target is a pad row. The mask of the caller is not written.
+        loss_mask = loss_mask * (read_counts > 0)
+
+    if derived_labels_from_input_ids:
+        # input_ids has no real token beyond the sequence window, so the last rolled-in
+        # label is fabricated (zeroed). Roll loss_mask in lockstep with the
+        # input_ids -> labels shift so that boundary position is masked.
+        loss_mask, _ = roll_tensor(
+            loss_mask,
+            shifts=-1,
+            dims=-1,
+            cp_group=cp_group,
+            packed_seq_params=packed_seq_params,
+            return_sum=False,
+            cp_layout=config.attention_cp_layout,
+        )
 
     # Store the original number of tokens before rolling for proper normalization
     # when calculate_per_token_loss is enabled. This ensures MTP gradients are
