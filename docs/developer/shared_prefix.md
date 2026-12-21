@@ -231,10 +231,10 @@ It needs `--rl-use-sequence-packing`.
 - A bin ends in a segment of pad tokens. The router and the MTP loss count its rows, in a
   bin with the fields and in a bin without them.
 - Under context parallelism the packer pads every sequence to a slot. In a bin with the
-  fields the pad rows of the slots weigh 0 in the router statistics and in the MTP loss; a
-  stored row whose MTP target is a pad token still counts. In a bin without the fields the
-  router and the MTP loss count the pad rows of the slots, as they do without the option:
-  `megatron/rl` passes no padding mask.
+  fields the pad rows of the slots weigh 0 in the router statistics and in the MTP loss, and
+  no row takes one as an MTP target. In a bin without the fields the router and the MTP loss
+  count the pad rows of the slots, as they do without the option: `megatron/rl` passes no
+  padding mask.
 - `global_aux_loss` reduces over the data-parallel ranks. A bin without the fields takes its
   rows times the ranks as the token count of the step. A bin with the fields takes the
   tokens of the ranks. `check_share_prefixes_model` therefore refuses this loss at launch.
