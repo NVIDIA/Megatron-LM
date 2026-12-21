@@ -83,6 +83,8 @@ def _pool_and_select(keys: torch.Tensor, queries: torch.Tensor, packed: bool):
         positions,
         compress_ratio=RATIO,
         block_topk=BUDGET // RATIO,
+        # Force multiple query chunks per long document in both layouts.
+        workspace_bytes=16 << 20,
         unpacked_sequence_length=None if packed else seq,
     )
     return pooled, bits, all_selected

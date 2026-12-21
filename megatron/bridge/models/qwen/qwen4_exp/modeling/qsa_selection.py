@@ -102,6 +102,8 @@ def select_document_blocks(
             ]
             scores.masked_fill_(~valid, float("-inf"))
             values, selected = scores.topk(min(block_topk, blocks), dim=-1)
+            # Loop locals otherwise stay live while the next chunk's scores are computed.
+            del scores, valid
             keep = torch.isfinite(values)
             selected = selected.masked_fill(~keep, 0)
             bit_values = ((torch.ones_like(selected) << (selected & 7)) * keep).to(torch.int32)
@@ -110,4 +112,5 @@ def select_document_blocks(
             )
             row_bits.scatter_add_(1, selected >> 3, bit_values)
             bits[selected_rows] = row_bits
+            del values, selected, keep, bit_values, row_bits
     return bits.to(torch.uint8), False
