@@ -37,38 +37,45 @@ forward computes `RMSNorm(x) * sigmoid(gate)`; backward uses
 the layout-aware kernel and select their gate formula at compile time. Existing
 KDA head-count and head-dimension constraints still apply.
 
-## Memory-efficient KDA preprocessing
+## KDA activation memory controls
 
-For training with fused KDA preprocessing, enable
-`kda_pre_gdr_memory_efficient=True` (`--kda-pre-gdr-memory-efficient`).
-The default is off. This option requires the KDA variant and
-`gdn_pre_gated_delta_rule_fusion=True`.
+These training options are independent. Use `recompute_granularity="selective"`
+for entries in `recompute_modules`.
 
-The checkpoint retains the inputs to preprocessing and the received convolution
-boundary per microbatch. After the last forward consumer finishes, it releases
-the storage of the materialized outputs, including Q, K and V saved by the
-recurrence. It restores those tensors and the SiLU intermediates before
-backward. The recurrence and context-parallel boundary exchange run only once.
+| Control | Replayed operations |
+| --- | --- |
+| `kda_pre_gdr_memory_efficient=True` | Only the local fused KDA preprocessing. Requires `gdn_pre_gated_delta_rule_fusion=True`. |
+| `"kda_f_proj"` in `recompute_modules` | The low-rank F expansion (`f_b_proj`). Keeps the narrow latent from `f_a_proj`. |
+| `"gdn_norm_out"` in `recompute_modules` | Output gating, normalization and layout restoration. Compatible MXFP8 output projections retain a reference to the original input so that its storage can be released. |
+| `"gdn"` in `recompute_modules` | The whole KDA module. Mutually exclusive with `kda_f_proj` and `gdn_norm_out`. |
 
-The memory policy also applies the following optimizations where supported.
+For example, add both selective checkpoints to memory-efficient preprocessing
+with the following training arguments.
 
-- For a narrow F projection, save the low-rank activation and replay its
-  expansion. Skip this optimization with headwise CP across ranks, sequence
-  parallelism or FP4 to avoid repeating collectives or changing precision.
-- Under MXFP8 autocast, compatible Transformer Engine linears can share one
-  quantized BF16 input. Each projection still contributes its own gradient
-  to the residual stream. Sequence parallelism, precision overrides and
-  linears configured to save their original input retain the normal path.
-- With chunkwise CP, fused output norm and MXFP8, recompute the gated output
-  norm and have the output projection save a reference to its original input.
-  This lets the checkpoint release the input without a separate quantized
-  copy staying live. The gate is restored before the norm.
-- With contiguous, separate projections at batch size one, view the decay
-  and output gate in the recurrence layout. Only beta needs an elementwise
-  kernel. A view that aliases a checkpoint input retains its storage.
+```bash
+--gdn-pre-gated-delta-rule-fusion --kda-pre-gdr-memory-efficient \
+--recompute-granularity selective --recompute-modules kda_f_proj gdn_norm_out
+```
 
-Whole-module selective `gdn` or full-layer recomputation takes precedence.
-Evaluation and no-grad execution do not create a preprocessing checkpoint.
+Omit `--kda-pre-gdr-memory-efficient` to use regular fused preprocessing with
+the same selective checkpoints. Memory-efficient preprocessing skips saving
+the convolution activations and releases materialized outputs including Q, K
+and V after the forward consumers finish. It reuses the received convolution
+boundary per microbatch. When multiple checkpoints are enabled, they restore
+F, preprocessing outputs and the output norm in that order. Whole KDA or full
+layer recomputation takes precedence over the preprocessing checkpoint.
+
+Both preprocessing modes use the following optimizations automatically.
+
+- Compatible Transformer Engine input projections share MXFP8 storage with
+  independent gradient edges to the original activation. Sequence parallelism,
+  precision overrides and linears configured to save the original input use
+  the regular projection path.
+- At batch size one, contiguous standalone decay and gate projections can
+  use views in the recurrence layout. Only beta needs an elementwise kernel.
+  The preprocessing checkpoint preserves aliased inputs. Savings from F
+  recomputation depend on whether downstream operations keep the expanded
+  projection storage or make a separate copy.
 
 ## Post-GDR requirements
 

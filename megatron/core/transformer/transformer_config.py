@@ -750,9 +750,8 @@ class TransformerConfig(ModelParallelConfig):
 
     kda_pre_gdr_memory_efficient: bool = False
     """Discard fused KDA preprocessing outputs and rebuild them before backward.
-    Also enables compatible low-rank decay replay, input sharing, projection views
-    and fused output norm replay. Requires gdn_pre_gated_delta_rule_fusion.
-    Whole-block recomputation takes precedence.
+    Requires gdn_pre_gated_delta_rule_fusion. Independent of selective
+    kda_f_proj and gdn_norm_out recomputation. Whole-block recomputation takes precedence.
     """
 
     gdn_conv_pad_alignment: Optional[int] = None
@@ -946,7 +945,7 @@ class TransformerConfig(ModelParallelConfig):
     recompute_modules: Optional[List[str]] = None
     """The submodules to recompute.
     choices: "core_attn", "moe_act", "layernorm", "mla_up_proj", "mlp", "moe",
-    "shared_experts", "mhc", "gdn", "gdn_norm_out", "gdp_in_proj", "gdp_qkv",
+    "shared_experts", "mhc", "gdn", "gdn_norm_out", "kda_f_proj", "gdp_in_proj", "gdp_qkv",
     "shortcut_pre_mlp_layernorm", "residual_stream", "dsa_simple_routing",
     "dsa_indexer_k", "dsa_selected_scores", "attn_res".
     default: ["core_attn"].
@@ -970,15 +969,9 @@ class TransformerConfig(ModelParallelConfig):
     "gdn": recompute the entire GDN-family layer, including GatedDeltaNet and KDA
             (input projections, conv1d, gated delta rule, gated norm, CP all-to-all, and
             out_proj). Requires a GDN-family experimental attention variant or a hybrid model.
+    "kda_f_proj": recompute the expansion of the low-rank KDA decay projection.
     "gdn_norm_out": recompute gated output normalization and layout restoration for
             Gated DeltaNet-family layers, including GatedDeltaNet and KDA.
-    "gdp_in_proj": recompute the GatedDeltaProduct input projection and its CP gather/split
-    preprocessing.
-    "gdp_qkv": recompute the GatedDeltaProduct causal conv and QKV preparation.
-    "moe_act", "layernorm", "mla_up_proj", "mhc", "gdn_norm_out", "gdp_in_proj", and
-    "gdp_qkv" use output-discarding checkpointing,
-    "core_attn", "mlp", "moe", "shared_experts", and "gdn" use normal checkpointing.
-    "gdn_norm_out": recompute the GatedDeltaNet output norm and HP-to-CP all-to-all.
     "gdp_in_proj": recompute the GatedDeltaProduct input projection and its CP gather/split
     preprocessing.
     "gdp_qkv": recompute the GatedDeltaProduct causal conv and QKV preparation.
@@ -1000,8 +993,9 @@ class TransformerConfig(ModelParallelConfig):
             instead of saving roughly O(batch * seq_len * dsa_indexer_topk) of them. Only the
             sparse KL objective materializes these, so this has no effect without
             dsa_indexer_use_sparse_loss.
-    "moe_act", "layernorm", "mla_up_proj", "gdn_norm_out", "gdp_in_proj", "gdp_qkv", "mhc",
-    "shortcut_pre_mlp_layernorm", and "residual_stream" use output-discarding checkpointing;
+    "moe_act", "layernorm", "mla_up_proj", "gdn_norm_out", "kda_f_proj", "gdp_in_proj",
+    "gdp_qkv", "mhc", "shortcut_pre_mlp_layernorm", and "residual_stream" use
+    output-discarding checkpointing.
     "core_attn", "mlp", "moe", "shared_experts", and "gdn" use normal checkpointing.
     """
 
@@ -4568,6 +4562,7 @@ class TransformerConfig(ModelParallelConfig):
                     "shared_experts",
                     "gdn",
                     "gdn_norm_out",
+                    "kda_f_proj",
                     "gdp_in_proj",
                     "gdp_qkv",
                     "mhc",
@@ -4616,6 +4611,18 @@ class TransformerConfig(ModelParallelConfig):
                     "gdn in recompute_modules is only supported with GDN-family layers, but got "
                     f"{self.experimental_attention_variant=} and {self.is_hybrid_model=}."
                 )
+
+            if "kda_f_proj" in self.recompute_modules:
+                if not is_kda_variant and not self.is_hybrid_model:
+                    raise ValueError("kda_f_proj in recompute_modules requires KDA.")
+                if "gdn" in self.recompute_modules:
+                    raise ValueError("gdn already includes kda_f_proj recomputation.")
+                if (
+                    is_kda_variant
+                    and self.kda_f_lora_rank is None
+                    and not getattr(self, "kda_two_stage_gates", False)
+                ):
+                    raise ValueError("kda_f_proj requires a low-rank KDA F projection.")
 
             if "gdn" in self.recompute_modules and "gdn_norm_out" in self.recompute_modules:
                 raise ValueError(

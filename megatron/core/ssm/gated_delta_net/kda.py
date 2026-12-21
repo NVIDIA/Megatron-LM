@@ -328,14 +328,21 @@ class KimiDeltaAttention(_GDNBase):
         # Pass raw g to FLA and let the KDA kernel apply A_log and dt_bias.
         self.use_gate_in_kernel = True
 
-        # Rebuild the fused norm locally. TE must retain the original input so the
-        # norm checkpoint can also release the projection's saved activation.
-        if (
+        self.recompute_pre_kda = (
             config.kda_pre_gdr_memory_efficient
-            and config.gdn_gated_output_norm_fusion
-            and not self.recompute_gdn
             and config.recompute_granularity != "full"
-            and config.linear_cp_mode == "chunkwise"
+            and not self.recompute_gdn
+        )
+        self.recompute_f_proj = config.recompute_granularity == "selective" and "kda_f_proj" in (
+            config.recompute_modules or ()
+        )
+        if self.recompute_f_proj and self.f_latent_dim is None:
+            raise ValueError("kda_f_proj requires a low-rank KDA F projection.")
+
+        # The norm checkpoint can release the projection input only if TE retains
+        # the original tensor instead of a separate quantized copy.
+        if (
+            self.recompute_norm_out
             and config.fp8
             and config.fp8_recipe == "mxfp8"
             and not _kda_fp8_disabled(config)
@@ -344,7 +351,6 @@ class KimiDeltaAttention(_GDNBase):
             from megatron.core.extensions.transformer_engine import set_save_original_input
 
             set_save_original_input(self.out_proj)
-            self.recompute_norm_out = True
 
     def _setup_variant_attrs(self) -> None:
         """Set KDA dimensions, projection checkpoint metadata, and kernel callable."""
@@ -801,37 +807,22 @@ class KimiDeltaAttention(_GDNBase):
     ):
         """Core KDA computation (projections -> conv1d -> KDA -> norm -> out_proj)."""
 
+        # F expansion and preprocessing are independent checkpoint regions.
+        # Restore them in producer order before the recurrence reads either.
+        f_checkpoint = None
         pre_kda_checkpoint = None
-        expand_f = None
-        if (
-            self.gdn_pre_gated_delta_rule_fusion
-            and self.config.kda_pre_gdr_memory_efficient
-            and self.training
-            and torch.is_grad_enabled()
-            and not self.recompute_gdn
-            and self.config.recompute_granularity != "full"
-        ):
-            # Save the narrow F latent instead of the expanded decay. Keep projection
-            # collectives outside the replay when using headwise CP or sequence parallelism.
-            if (
-                self.f_latent_dim is not None
-                and self.f_latent_dim < self.qk_dim_local_tp
-                and cp_size_headwise == 1
-                and not self.config.sequence_parallel
-                and not self.config.fp4
-            ):
-                expand_f = partial(self._proj, self.f_b_proj)
-            pre_kda_checkpoint = tensor_parallel.CheckpointWithoutOutput(
-                fp8=self.config.fp8 if expand_f is not None else None,
-                retain_input_tensors=not self.use_legacy_fused_projections,
-            )
+        if self.training and torch.is_grad_enabled():
+            if self.recompute_f_proj:
+                f_checkpoint = tensor_parallel.CheckpointWithoutOutput(
+                    fp8=self.config.fp8 or self.config.fp4
+                )
+            if self.recompute_pre_kda:
+                pre_kda_checkpoint = tensor_parallel.CheckpointWithoutOutput(
+                    fp8=None, retain_input_tensors=not self.use_legacy_fused_projections
+                )
 
         nvtx_range_push(suffix="in_proj")
-        shared = (
-            self._shared_projection_input(hidden_states)
-            if pre_kda_checkpoint is not None
-            else hidden_states
-        )
+        shared = self._shared_projection_input(hidden_states) if self.training else hidden_states
 
         def projection_input():
             if shared is hidden_states:
@@ -868,10 +859,14 @@ class KimiDeltaAttention(_GDNBase):
                 raw_g, _ = self._proj(self.f_proj, projection_input())
             else:
                 f_latent, _ = self._proj(self.f_a_proj, projection_input())
-                if expand_f is not None:
-                    raw_g = f_latent
-                else:
+                if f_checkpoint is None:
                     raw_g, _ = self._proj(self.f_b_proj, f_latent)
+                else:
+
+                    def expand_f(latent):
+                        return self._proj(self.f_b_proj, latent)[0]
+
+                    raw_g = f_checkpoint.checkpoint(expand_f, f_latent)
             raw_g, _ = a2a_cp_to_hp(
                 raw_g,
                 (self.qk_dim_local_tp,),
@@ -941,7 +936,6 @@ class KimiDeltaAttention(_GDNBase):
                 cu_seqlens_q=fused_cu_seqlens_q,
                 seq_idx=seq_idx,
                 checkpoint=pre_kda_checkpoint,
-                expand_f=expand_f,
                 cp_group=cp_group_chunkwise if cp_size_chunkwise > 1 else None,
                 cp_group_headwise=cp_group_headwise,
                 cp_size_headwise=cp_size_headwise,
@@ -1025,10 +1019,12 @@ class KimiDeltaAttention(_GDNBase):
         out, out_bias = self._proj(self.out_proj, norm_out)
         nvtx_range_pop(suffix="out_proj")
 
+        # The decay and gate may be views. F must be available to pre-GDR,
+        # and its outputs must be available before the norm checkpoint replays.
+        hook = out if self.recompute_norm_out else norm_out
+        if f_checkpoint is not None:
+            f_checkpoint.discard_output_and_register_recompute(hook)
         if pre_kda_checkpoint is not None:
-            # The gate is also consumed by output norm. Restore it before the norm
-            # checkpoint's hook, then let recurrence backward read the restored Q/K/V.
-            hook = out if self.recompute_norm_out and self.training else norm_out
             pre_kda_checkpoint.discard_output_and_register_recompute(hook)
         if self.recompute_norm_out and self.training:
             self.norm_out_checkpoint.discard_output_and_register_recompute(out)
@@ -1242,7 +1238,6 @@ class KimiDeltaAttention(_GDNBase):
         gate=None,
         strict_runtime_validation=True,
         checkpoint=None,
-        expand_f=None,
     ):
         """Call the streamed KDA fusion with legacy or standalone projection tensors."""
 
@@ -1280,13 +1275,8 @@ class KimiDeltaAttention(_GDNBase):
         )
         A_log = get_parameter_local_cp(self.A_log, dim=0, cp_group=cp_group_headwise)
         dt_bias = get_parameter_local_cp(self.dt_bias, dim=0, cp_group=cp_group_headwise)
-        # The gate can alias a checkpoint input. The expanded F projection, when
-        # replayed, aliases only a temporary and is still eligible for release.
-        replay_state = (
-            KDAReplayState(reuse_views=not self.use_legacy_fused_projections)
-            if checkpoint is not None
-            else None
-        )
+        # Both regular and checkpointed preprocessing can use projection views.
+        replay_state = KDAReplayState(reuse_views=not self.use_legacy_fused_projections)
         run_pre_kda = partial(
             fused_streamed_pre_kda,
             num_heads=A_log.numel(),
@@ -1298,8 +1288,6 @@ class KimiDeltaAttention(_GDNBase):
         )
 
         def preprocess(qkv, raw_g, gate, beta, weight, bias, cu, indices):
-            if expand_f is not None:
-                raw_g, _ = expand_f(raw_g)
             return run_pre_kda(qkv, raw_g, gate, beta, weight, bias, cu_seqlens=cu, seq_idx=indices)
 
         args = (qkv, raw_g, gate, beta, conv1d_weight, conv1d_bias, cu_seqlens_q, seq_idx)

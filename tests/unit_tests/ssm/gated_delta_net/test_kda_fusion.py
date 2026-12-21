@@ -245,20 +245,43 @@ def test_kda_memory_efficient_requires_fusion():
         replace(_make_config(), kda_pre_gdr_memory_efficient=True)
 
 
+def test_kda_f_proj_recompute_validation():
+    """Local expansion requires a low-rank F projection and excludes whole KDA replay."""
+    with pytest.raises(ValueError, match="low-rank"):
+        replace(_make_config(), recompute_granularity="selective", recompute_modules=["kda_f_proj"])
+    with pytest.raises(ValueError, match="gdn already includes"):
+        replace(
+            _make_config(f_lora_rank=16),
+            recompute_granularity="selective",
+            recompute_modules=["gdn", "kda_f_proj"],
+        )
+
+
 @pytest.mark.internal
 @pytest.mark.skipif(not HAVE_FLA_KDA or not HAVE_FUSED_PRE_KDA, reason="requires fused KDA")
 @pytest.mark.parametrize(
-    "cp_size,rank,recompute,mxfp8",
+    "cp_size,rank,me,modules,mxfp8",
     [
-        (1, None, None, False),
-        (1, 16, "gdn_norm_out", False),
-        (1, 16, "gdn", False),
-        (2, 16, None, False),
-        (1, 32, None, True),
+        (1, None, True, (), False),
+        (1, 16, True, ("gdn_norm_out",), False),
+        (1, 16, True, ("gdn",), False),
+        (2, 16, True, (), False),
+        (2, 16, True, ("kda_f_proj", "gdn_norm_out"), False),
+        (1, 32, False, (), True),
+        (1, 32, False, ("kda_f_proj",), True),
+        (1, 32, False, ("gdn_norm_out",), True),
+        (1, 32, True, (), True),
+        (1, 32, True, ("kda_f_proj",), True),
+        (1, 32, True, ("gdn_norm_out",), True),
+        (1, 32, True, ("kda_f_proj", "gdn_norm_out"), True),
+        (1, 32, False, ("gdn",), True),
     ],
 )
-def test_memory_efficient_pre_kda(cp_size, rank, recompute, mxfp8, monkeypatch):
+def test_memory_efficient_pre_kda(cp_size, rank, me, modules, mxfp8, monkeypatch):
     """Check output and all gradients, alias lifetime, replay count and halo reuse."""
+    whole = "gdn" in modules
+    replay_f = "kda_f_proj" in modules
+    replay_norm = "gdn_norm_out" in modules
     if mxfp8:
         te = pytest.importorskip("transformer_engine.pytorch")
         available, reason = te.is_mxfp8_available(return_reason=True)
@@ -294,19 +317,24 @@ def test_memory_efficient_pre_kda(cp_size, rank, recompute, mxfp8, monkeypatch):
         # that the memory policy is inactive under whole-KDA recomputation.
         reference_config = (
             replace(config, recompute_granularity="selective", recompute_modules=["gdn"])
-            if recompute == "gdn"
+            if whole
             else config
         )
         base = build_kda(reference_config)
         efficient = build_kda(
             replace(
                 config,
-                kda_pre_gdr_memory_efficient=True,
-                recompute_granularity="selective" if recompute else None,
-                recompute_modules=[recompute] if recompute else [],
+                kda_pre_gdr_memory_efficient=me,
+                recompute_granularity="selective" if modules else None,
+                recompute_modules=list(modules),
             )
         )
         efficient.load_state_dict(base.state_dict())
+        from megatron.core.distributed.fsdp.fsdp_unit_collector import FsdpUnitCollector
+
+        collector = FsdpUnitCollector()
+        collector.collect(efficient)
+        assert collector.is_partially_recomputed(efficient) == (me or bool(modules))
         # A document straddles the rank boundary with only two tokens on the left.
         cu = torch.tensor([0, 126, 256], device="cuda", dtype=torch.int32)
         packed = PackedSeqParams(
@@ -328,7 +356,14 @@ def test_memory_efficient_pre_kda(cp_size, rank, recompute, mxfp8, monkeypatch):
         grad = torch.randn_like(expected)
         expected.backward(grad)
 
-        calls, buffers, exchanges = [], [], []
+        calls, buffers, exchanges, norms = [], [], [], []
+        norm = efficient._apply_gated_norm
+
+        def record_norm(*args, **kwargs):
+            norms.append(1)
+            return norm(*args, **kwargs)
+
+        monkeypatch.setattr(efficient, "_apply_gated_norm", record_norm)
         expansions = []
         if rank is not None:
             efficient.f_b_proj.register_forward_pre_hook(
@@ -342,8 +377,8 @@ def test_memory_efficient_pre_kda(cp_size, rank, recompute, mxfp8, monkeypatch):
             calls.append(kwargs["save_silu"])
             if len(calls) == 1:
                 buffers.extend(t.untyped_storage() for t in outputs[:6])
-                if rank is not None and recompute != "gdn":
-                    # The expanded F projection is a temporary, the gate is a retained input.
+                if rank is not None:
+                    # Both paths use views for compatible projection inputs.
                     assert outputs[3].data_ptr() == args[2].data_ptr()
                     assert outputs[5].data_ptr() == args[1].data_ptr()
             return outputs
@@ -366,18 +401,20 @@ def test_memory_efficient_pre_kda(cp_size, rank, recompute, mxfp8, monkeypatch):
         actual = y + actual
         if mxfp8:
             assert seen == [True] * 4
-            assert efficient.recompute_norm_out and efficient.out_proj.save_original_input
+            assert efficient.out_proj.save_original_input == replay_norm
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-        if recompute != "gdn":
-            for index, storage in enumerate(buffers):
-                if index == 3 and rank is not None:
-                    assert storage.nbytes() > 0
-                else:
-                    assert storage.nbytes() == 0
+        if not whole:
+            released = {0, 1, 2, 4} if me else set()
+            if rank is None and me:
+                released.update((3, 5))
+            if replay_f:
+                released.add(5)
+            assert {i for i, storage in enumerate(buffers) if not storage.nbytes()} == released
         actual.backward(grad)
-        assert calls == [False, True]
+        assert calls == ([False, True] if me or whole else [True])
+        assert len(norms) == (2 if replay_norm or whole else 1)
         if rank is not None:
-            assert expansions == [rank, rank]
+            assert expansions == [rank] * (2 if replay_f or whole else 1)
         assert len(exchanges) == (1 if cp_size > 1 else 0)
         torch.testing.assert_close(y.grad, x.grad, atol=1e-3, rtol=1e-3)
         for name, param in efficient.named_parameters():
