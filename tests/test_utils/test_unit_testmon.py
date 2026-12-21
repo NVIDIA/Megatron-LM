@@ -100,7 +100,12 @@ def project(tmp_path):
     (project / "tests/test_app.py").write_text(
         "from app import active\n\ndef test_active():\n    assert active(1) == 2\n"
     )
-    (project / "tests/test_other.py").write_text("def test_other():\n    assert 1 + 1 == 2\n")
+    (project / "tests/test_other.py").write_text(
+        "import unittest\n\n"
+        "class TestOther(unittest.TestCase):\n"
+        "    def test_other(self):\n"
+        "        self.assertEqual(1 + 1, 2)\n"
+    )
     return project
 
 
