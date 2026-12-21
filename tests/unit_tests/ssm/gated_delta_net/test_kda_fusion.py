@@ -289,7 +289,15 @@ def test_memory_efficient_pre_kda(cp_size, rank, recompute, mxfp8, monkeypatch):
                 linear_num_key_heads=32,
                 linear_num_value_heads=32,
             )
-        base = build_kda(config)
+        # A whole-KDA checkpoint sums the projection gradients before adding the
+        # residual. Match this BF16 accumulation order on both sides when testing
+        # that the memory policy is inactive under whole-KDA recomputation.
+        reference_config = (
+            replace(config, recompute_granularity="selective", recompute_modules=["gdn"])
+            if recompute == "gdn"
+            else config
+        )
+        base = build_kda(reference_config)
         efficient = build_kda(
             replace(
                 config,
@@ -334,6 +342,10 @@ def test_memory_efficient_pre_kda(cp_size, rank, recompute, mxfp8, monkeypatch):
             calls.append(kwargs["save_silu"])
             if len(calls) == 1:
                 buffers.extend(t.untyped_storage() for t in outputs[:6])
+                if rank is not None and recompute != "gdn":
+                    # The expanded F projection is a temporary, the gate is a retained input.
+                    assert outputs[3].data_ptr() == args[2].data_ptr()
+                    assert outputs[5].data_ptr() == args[1].data_ptr()
             return outputs
 
         def count_exchange(*args, **kwargs):
@@ -357,7 +369,11 @@ def test_memory_efficient_pre_kda(cp_size, rank, recompute, mxfp8, monkeypatch):
             assert efficient.recompute_norm_out and efficient.out_proj.save_original_input
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
         if recompute != "gdn":
-            assert all(storage.nbytes() == 0 for storage in buffers)
+            for index, storage in enumerate(buffers):
+                if index == 3 and rank is not None:
+                    assert storage.nbytes() > 0
+                else:
+                    assert storage.nbytes() == 0
         actual.backward(grad)
         assert calls == [False, True]
         if rank is not None:

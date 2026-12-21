@@ -750,7 +750,9 @@ class TransformerConfig(ModelParallelConfig):
 
     kda_pre_gdr_memory_efficient: bool = False
     """Discard fused KDA preprocessing outputs and rebuild them before backward.
-    Requires gdn_pre_gated_delta_rule_fusion. Whole-block recomputation takes precedence.
+    Also enables compatible low-rank decay replay, input sharing, projection views
+    and fused output norm replay. Requires gdn_pre_gated_delta_rule_fusion.
+    Whole-block recomputation takes precedence.
     """
 
     gdn_conv_pad_alignment: Optional[int] = None

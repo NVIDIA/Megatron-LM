@@ -405,6 +405,18 @@ def _launch_conv_silu_project(
         )
 
 
+@triton.jit
+def _kda_beta_only_kernel(beta, grad, output, n, BACKWARD: tl.constexpr, BLOCK: tl.constexpr):
+    """Compute the beta sigmoid or its gradient when both other outputs are views."""
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < n
+    value = tl.sigmoid(tl.load(beta + offsets, mask=mask, other=0.0).to(tl.float32))
+    if BACKWARD:
+        upstream = tl.load(grad + offsets, mask=mask, other=0.0).to(tl.float32)
+        value = upstream * value * (1.0 - value)
+    tl.store(output + offsets, value, mask=mask)
+
+
 def _triton_prepare_kda_tail(
     raw_g: Tensor,
     gate: Tensor,
@@ -413,11 +425,21 @@ def _triton_prepare_kda_tail(
     num_heads: int,
     head_dim: int,
     stream: Optional["torch.cuda.Stream"] = None,
+    reuse_views: bool = False,
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """Prepare explicit KDA F-decay, output-gate, and beta tensors."""
 
     seq_len, batch, _ = raw_g.shape
     device = raw_g.device
+    if reuse_views:
+        shape = (batch, seq_len, num_heads, head_dim)
+        beta_out = torch.empty((batch, seq_len, num_heads), dtype=torch.float32, device=device)
+        with _launch_context(device, stream):
+            _kda_beta_only_kernel[(triton.cdiv(beta.numel(), 256),)](
+                beta, None, beta_out, beta.numel(), BACKWARD=False, BLOCK=256
+            )
+        return raw_g.view(shape), gate.view(shape), beta_out
+
     raw_g_out = torch.empty((batch, seq_len, num_heads, head_dim), dtype=raw_g.dtype, device=device)
     gate_out = torch.empty_like(raw_g_out, dtype=gate.dtype)
     beta_out = torch.empty((batch, seq_len, num_heads), dtype=torch.float32, device=device)
@@ -466,12 +488,28 @@ def _triton_prepare_kda_tail_backward(
     num_heads: int,
     head_dim: int,
     stream: Optional["torch.cuda.Stream"] = None,
+    reuse_views: bool = False,
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """Return gradients in the original explicit projection layouts."""
 
     batch, seq_len, _, _ = d_raw_g_out.shape
     device = beta.device
     input_shape = (seq_len, batch, num_heads * head_dim)
+    if (
+        reuse_views
+        and d_raw_g_out.is_contiguous()
+        and d_gate_out.is_contiguous()
+        and d_beta_out.is_contiguous()
+        and d_raw_g_out.dtype == raw_g_dtype
+        and d_gate_out.dtype == gate_dtype
+    ):
+        d_beta = torch.empty_like(beta)
+        with _launch_context(device, stream):
+            _kda_beta_only_kernel[(triton.cdiv(beta.numel(), 256),)](
+                beta, d_beta_out, d_beta, beta.numel(), BACKWARD=True, BLOCK=256
+            )
+        return d_raw_g_out.view(input_shape), d_gate_out.view(input_shape), d_beta
+
     d_raw_g = torch.empty(input_shape, dtype=raw_g_dtype, device=device)
     d_gate = torch.empty(input_shape, dtype=gate_dtype, device=device)
     d_beta = torch.empty_like(beta)
@@ -570,9 +608,10 @@ def _triton_finalize_kda_backward(
 
 
 @dataclass
-class KDAConvBoundary:
-    """Per-checkpoint receive buffer. Rank zero must also skip its send on replay."""
+class KDAReplayState:
+    """Layout and received halo for one checkpoint. Even send-only ranks skip replay traffic."""
 
+    reuse_views: bool = False
     received: bool = False
     left: Optional[Tensor] = None
 
@@ -590,7 +629,7 @@ def _triton_pre_kda_forward(
     cu_seqlens: Optional[Tensor] = None,
     cp_group=None,
     cp_size: int = 1,
-    boundary_cache: Optional[KDAConvBoundary] = None,
+    replay_state: Optional[KDAReplayState] = None,
 ) -> Tuple[
     Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Optional[Tensor], Optional[Tensor], int, int
 ]:
@@ -618,8 +657,8 @@ def _triton_pre_kda_forward(
     global_token_offset = 0
     global_seq_len = seq_len
     if cp_active:
-        if boundary_cache is not None and boundary_cache.received:
-            left_boundary = boundary_cache.left
+        if replay_state is not None and replay_state.received:
+            left_boundary = replay_state.left
         else:
             (
                 left_boundary,
@@ -629,10 +668,10 @@ def _triton_pre_kda_forward(
             ) = _start_left_boundary_exchange(
                 qkv, conv_dim=conv_dim, boundary=boundary, cp_group=cp_group
             )
-            if boundary_cache is not None:
+            if replay_state is not None:
                 # Keep only the received halo. The send buffer may alias the whole projection.
-                boundary_cache.left = left_boundary
-                boundary_cache.received = True
+                replay_state.left = left_boundary
+                replay_state.received = True
         if is_packed_thd:
             global_token_offset = cp_rank * seq_len
             global_seq_len = seq_len * cp_size
@@ -667,7 +706,13 @@ def _triton_pre_kda_forward(
         stream.wait_stream(main_stream)
 
     raw_g_out, gate_out, beta_out = _triton_prepare_kda_tail(
-        raw_g, gate, beta, num_heads=num_heads, head_dim=head_dim, stream=tail_stream
+        raw_g,
+        gate,
+        beta,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        stream=tail_stream,
+        reuse_views=replay_state is not None and replay_state.reuse_views,
     )
     _wait_distributed_ops(left_boundary_recv_ops)
 
@@ -749,6 +794,7 @@ def _triton_pre_kda_backward(
     gate_dtype: torch.dtype,
     num_heads: int,
     head_dim: int,
+    reuse_views: bool = False,
     seq_idx: Optional[Tensor] = None,
     left_boundary: Optional[Tensor] = None,
     cu_seqlens: Optional[Tensor] = None,
@@ -809,6 +855,7 @@ def _triton_pre_kda_backward(
             num_heads=num_heads,
             head_dim=head_dim,
             stream=tail_stream,
+            reuse_views=reuse_views,
         )
 
     if not overlap_boundary_grad_exchange:
@@ -901,12 +948,13 @@ class FusedPreKDAFunction(torch.autograd.Function):
         cp_size,
         num_heads,
         head_dim,
-        boundary_cache,
+        replay_state,
     ):
         """Run fused KDA preprocessing and save the minimum backward state."""
 
         ctx.num_heads = num_heads
         ctx.head_dim = head_dim
+        ctx.reuse_views = replay_state is not None and replay_state.reuse_views
         ctx.raw_g_dtype = raw_g.dtype
         ctx.gate_dtype = gate.dtype
         boundary = conv1d_weight.shape[-1] - 1
@@ -950,7 +998,7 @@ class FusedPreKDAFunction(torch.autograd.Function):
             num_heads=num_heads,
             head_dim=head_dim,
             save_silu=True,
-            boundary_cache=boundary_cache,
+            replay_state=replay_state,
             cu_seqlens=cu_seqlens,
             cp_group=cp_group,
             cp_size=cp_size,
@@ -1012,6 +1060,7 @@ class FusedPreKDAFunction(torch.autograd.Function):
             dbeta,
             d_raw_g_out,
             raw_g_dtype=ctx.raw_g_dtype,
+            reuse_views=ctx.reuse_views,
             gate_dtype=ctx.gate_dtype,
             num_heads=ctx.num_heads,
             head_dim=ctx.head_dim,
@@ -1132,7 +1181,7 @@ def fused_streamed_pre_kda(
     seq_idx: Optional[Tensor] = None,
     cp_group=None,
     strict_runtime_validation: bool = True,
-    boundary_cache: Optional[KDAConvBoundary] = None,
+    replay_state: Optional[KDAReplayState] = None,
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Run streamed fused preprocessing for explicit KDA projection tensors.
 
@@ -1159,6 +1208,14 @@ def fused_streamed_pre_kda(
             cp_size=cp_size,
         )
 
+    if replay_state is not None and replay_state.reuse_views:
+        replay_state.reuse_views = (
+            raw_g.shape[1] == 1
+            and raw_g.is_contiguous()
+            and gate.is_contiguous()
+            and beta.is_contiguous()
+        )
+
     needs_backward = torch.is_grad_enabled() and any(
         tensor.requires_grad for tensor in (qkv, raw_g, gate, beta, conv1d_weight)
     )
@@ -1178,7 +1235,7 @@ def fused_streamed_pre_kda(
             num_heads=num_heads,
             head_dim=head_dim,
             save_silu=False,
-            boundary_cache=boundary_cache,
+            replay_state=replay_state,
             cu_seqlens=cu_seqlens,
             cp_group=cp_group,
             cp_size=cp_size,
@@ -1197,5 +1254,5 @@ def fused_streamed_pre_kda(
         cp_size,
         num_heads,
         head_dim,
-        boundary_cache,
+        replay_state,
     )

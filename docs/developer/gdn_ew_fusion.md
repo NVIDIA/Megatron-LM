@@ -44,18 +44,31 @@ For training with fused KDA preprocessing, enable
 The default is off. This option requires the KDA variant and
 `gdn_pre_gated_delta_rule_fusion=True`.
 
-The checkpoint keeps projection outputs, convolution parameters, sequence
-metadata and the received convolution boundary for chunkwise context parallelism.
-It skips saving the convolution activations and releases the storage of all six
-preprocessing outputs after their forward consumers finish. Before backward
-reads those tensors, it restores their storage by replaying the local fusion.
-This trades extra convolution and elementwise work for lower activation memory
-across layers. It does not repeat the projection GEMMs, the recurrence or the
-context-parallel boundary exchange.
+The checkpoint retains the inputs to preprocessing and the received convolution
+boundary per microbatch. After the last forward consumer finishes, it releases
+the storage of the materialized outputs, including Q, K and V saved by the
+recurrence. It restores those tensors and the SiLU intermediates before
+backward. The recurrence and context-parallel boundary exchange run only once.
 
-With selective `gdn_norm_out` recomputation, preprocessing is restored before
-the output norm. Selective `gdn` or full layer recomputation takes precedence
-and disables this extra checkpoint. Evaluation and no-grad execution are unchanged.
+The memory policy also applies the following optimizations where supported.
+
+- For a narrow F projection, save the low-rank activation and replay its
+  expansion. Skip this optimization with headwise CP across ranks, sequence
+  parallelism or FP4 to avoid repeating collectives or changing precision.
+- Under MXFP8 autocast, compatible Transformer Engine linears can share one
+  quantized BF16 input. Each projection still contributes its own gradient
+  to the residual stream. Sequence parallelism, precision overrides and
+  linears configured to save their original input retain the normal path.
+- With chunkwise CP, fused output norm and MXFP8, recompute the gated output
+  norm and have the output projection save a reference to its original input.
+  This lets the checkpoint release the input without a separate quantized
+  copy staying live. The gate is restored before the norm.
+- With contiguous, separate projections at batch size one, view the decay
+  and output gate in the recurrence layout. Only beta needs an elementwise
+  kernel. A view that aliases a checkpoint input retains its storage.
+
+Whole-module selective `gdn` or full-layer recomputation takes precedence.
+Evaluation and no-grad execution do not create a preprocessing checkpoint.
 
 ## Post-GDR requirements
 

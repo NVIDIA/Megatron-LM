@@ -51,7 +51,7 @@ except ImportError:  # pragma: no cover
     HAVE_FLA_KDA = False
 
 try:
-    from megatron.core.fusions.fused_pre_kda import KDAConvBoundary, fused_streamed_pre_kda
+    from megatron.core.fusions.fused_pre_kda import KDAReplayState, fused_streamed_pre_kda
 except ImportError:
     fused_streamed_pre_kda = None
 
@@ -822,7 +822,8 @@ class KimiDeltaAttention(_GDNBase):
             ):
                 expand_f = partial(self._proj, self.f_b_proj)
             pre_kda_checkpoint = tensor_parallel.CheckpointWithoutOutput(
-                fp8=self.config.fp8 if expand_f is not None else None
+                fp8=self.config.fp8 if expand_f is not None else None,
+                retain_input_tensors=not self.use_legacy_fused_projections,
             )
 
         nvtx_range_push(suffix="in_proj")
@@ -1279,6 +1280,13 @@ class KimiDeltaAttention(_GDNBase):
         )
         A_log = get_parameter_local_cp(self.A_log, dim=0, cp_group=cp_group_headwise)
         dt_bias = get_parameter_local_cp(self.dt_bias, dim=0, cp_group=cp_group_headwise)
+        # The gate can alias a checkpoint input. The expanded F projection, when
+        # replayed, aliases only a temporary and is still eligible for release.
+        replay_state = (
+            KDAReplayState(reuse_views=not self.use_legacy_fused_projections)
+            if checkpoint is not None
+            else None
+        )
         run_pre_kda = partial(
             fused_streamed_pre_kda,
             num_heads=A_log.numel(),
@@ -1286,6 +1294,7 @@ class KimiDeltaAttention(_GDNBase):
             use_qk_l2norm=self.use_qk_l2norm,
             cp_group=cp_group,
             strict_runtime_validation=strict_runtime_validation,
+            replay_state=replay_state,
         )
 
         def preprocess(qkv, raw_g, gate, beta, weight, bias, cu, indices):
@@ -1297,8 +1306,6 @@ class KimiDeltaAttention(_GDNBase):
         if checkpoint is None:
             outputs = preprocess(*args)
         else:
-            # One cache per forward, including when multiple microbatches are live.
-            run_pre_kda = partial(run_pre_kda, boundary_cache=KDAConvBoundary())
             outputs = checkpoint.checkpoint(preprocess, *args)
         return (*outputs, A_log, dt_bias)
 
