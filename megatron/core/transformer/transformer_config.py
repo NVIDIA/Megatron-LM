@@ -748,8 +748,11 @@ class TransformerConfig(ModelParallelConfig):
     gdn_pre_gated_delta_rule_fusion: bool = False
     """Whether to fuse pre-GDR preprocessing for GDN-family attention."""
 
-    kda_gdr_backend: Literal["fla", "nvlink"] = "fla"
+    kda_gdr_backend: Literal["fla", "nvlink", "cudnn_nvlink"] = "fla"
     """Use the FLA recurrence or packed BF16 state scans within one NVLink domain."""
+
+    kda_gdr_save_states: bool = False
+    """Retain cuDNN's BF16 state every 16 tokens to avoid a backward recompute pass."""
 
     kda_pre_gdr_backend: Literal["triton", "cute"] = "triton"
     """Backend for fused KDA preprocessing. CuTe requires Blackwell SM10x and packed
@@ -3556,9 +3559,13 @@ class TransformerConfig(ModelParallelConfig):
                             "build or set dsa_kernel_backend='none'."
                         )
 
-        if self.kda_gdr_backend not in ("fla", "nvlink"):
+        if self.kda_gdr_backend not in ("fla", "nvlink", "cudnn_nvlink"):
             raise ValueError(f"Unknown kda_gdr_backend: {self.kda_gdr_backend!r}.")
-        if self.kda_gdr_backend == "nvlink" and not (
+        if self.kda_gdr_save_states and self.kda_gdr_backend != "cudnn_nvlink":
+            raise ValueError("kda_gdr_save_states requires cudnn_nvlink.")
+        if self.kda_gdr_backend == "cudnn_nvlink" and self.deterministic_mode:
+            raise ValueError("cuDNN KDA does not support deterministic mode.")
+        if self.kda_gdr_backend != "fla" and not (
             self.experimental_attention_variant == "kda"
             and self.bf16
             and self.linear_key_head_dim == 128
@@ -3568,8 +3575,8 @@ class TransformerConfig(ModelParallelConfig):
             and self.kda_safe_gate
         ):
             raise ValueError(
-                "kda_gdr_backend='nvlink' requires BF16 KDA, 128-d heads, contiguous chunkwise "
-                "CP > 1, safe gates, and external QK normalization."
+                f"kda_gdr_backend={self.kda_gdr_backend!r} requires BF16 KDA, 128-d heads, "
+                "contiguous chunkwise CP > 1, safe gates, and external QK normalization."
             )
         if self.kda_pre_gdr_backend not in ("triton", "cute"):
             raise ValueError(f"Unknown kda_pre_gdr_backend: {self.kda_pre_gdr_backend!r}.")

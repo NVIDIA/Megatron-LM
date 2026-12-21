@@ -63,6 +63,32 @@ T and H heads, the extra live activation storage relative to recomputing FLA
 is approximately 2048 T H bytes for full chunks. Short final chunks each
 allocate a full 128 by 128 BF16 state per head.
 
+### cuDNN recurrence on the same NVLink domain
+
+Select `--kda-gdr-backend cudnn_nvlink` for the cuDNN recurrence with the same
+input layout, hardware, stream and warmup requirements. This path needs the
+KDA summary operators in `nvidia-cudnn-frontend` (tested with 1.32.0 and
+CUTLASS DSL 4.8). Deterministic mode is unsupported.
+
+A document confined to one rank needs no transfer. A document spanning two
+ranks needs only a state in forward and its gradient in backward. A rank
+strictly inside a longer document computes a transition matrix once and
+retains it for backward. The forward state update is `S @ M + H`. Backward
+uses `dS @ M.T + G`, so cuDNN only computes G in the reverse summary.
+Peer writes and a local Triton scan replace a group-wide gather in both
+directions. Each FP32 state or transition occupies 64 KiB per head.
+
+When a shard starts with a short continuation followed by other documents,
+the default schedule evaluates the independent documents first. It can send
+the last state to the next rank before receiving the leading document's
+initial state. The two passes share the original token extent so changing
+the split position does not require a new cuDNN plan.
+
+By default cuDNN regenerates chunk states during backward. The optional
+`--kda-gdr-save-states` keeps the BF16 states from forward instead. At 96
+heads and 16,384 local tokens this retains about 3 GiB per layer per
+microbatch, plus space for partial chunks.
+
 ## CuTe DSL backend for KDA preprocessing
 
 With `--gdn-pre-gated-delta-rule-fusion` enabled, select

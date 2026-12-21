@@ -229,7 +229,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="kda_nvlink_state_scan",
-        sources=("megatron/core/fusions/kda_gdr.py",),
+        sources=("megatron/core/fusions/kda_gdr.py", "megatron/core/fusions/kda_scan.py"),
         tests=(K + "test_kda_gdr.py",),
         kind="triton",
         notes="Packed CP forward and reverse state scans, replay and tokenwise reference.",

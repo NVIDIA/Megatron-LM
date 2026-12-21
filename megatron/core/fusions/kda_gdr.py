@@ -390,6 +390,9 @@ def packed_kda(
     initial_state=None,
     output_final_state=False,
     use_qk_l2norm_in_kernel=False,
+    *,
+    cudnn=False,
+    save_states=False,
 ):
     """Run packed BF16 KDA with normalized inputs and raw decay gates."""
     if not (
@@ -428,4 +431,10 @@ def packed_kda(
             "Expected packed chunkwise CP KDA on SM10x with BF16 128-d heads and safe raw gates"
         )
     inputs = [t.contiguous() for t in (q, k, v, g, beta, A_log, dt_bias)]
+    if cudnn:
+        from .kda_scan import cudnn_scan
+
+        return cudnn_scan(*inputs, cp_context, lower_bound, save_states)
+    if save_states:
+        raise ValueError("Saved states require cuDNN KDA.")
     return _PackedKDA.apply(*inputs, lower_bound, cp_context), None
