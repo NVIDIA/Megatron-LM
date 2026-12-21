@@ -1696,6 +1696,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
         exempt_reason="bincount counts integer owner ids; table rows move through all_to_all, "
         "index_select and index_copy_ without arithmetic: exact regardless of order.",
     ),
+    KernelEntry(
+        name="moe_expert_fake_quant_mxfp4",
+        sources=("megatron/core/quantization/fake_quant.py",),
+        tests=(K + "test_fake_quant_kernels.py",),
+        kind="triton",
+        notes="OCP MXFP4 E2M1 fake-quantization kernel with per-32 power-of-two E8M0 scales "
+        "applied at the parameter-publication boundary for MoE routed expert weights. One "
+        "program handles independent 32-element blocks with no cross-CTA reductions or atomics.",
+    ),
     # ------------------------------------------------------------ DeepSeek-V4.1 (megatron.bridge)
     KernelEntry(
         name="deepseek_v41_engram_table_lookup",

@@ -2638,3 +2638,56 @@ def test_ep_invariant_tree_replays(weighted):
     assert_replays_bit_exact(
         fn, inputs, replays=3, contention=True, what=f"EP-invariant tree, weighted={weighted}"
     )
+
+
+@pytest.mark.single_rank
+def test_moe_layer_mxfp4_fake_quant_tagging_and_replay():
+    """MoELayer with moe_expert_fake_quant='mxfp4' tags routed expert weights and replays bit-exactly."""
+    from megatron.core.quantization.fake_quant import (
+        MOE_EXPERT_FAKE_QUANT_ATTR,
+        maybe_fake_quantize_expert_weight,
+    )
+
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        seeded()
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=256,
+            num_attention_heads=4,
+            ffn_hidden_size=256,
+            num_moe_experts=4,
+            moe_ffn_hidden_size=256,
+            moe_router_topk=2,
+            moe_token_dispatcher_type="alltoall",
+            moe_grouped_gemm=True,
+            moe_expert_fake_quant="mxfp4",
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            add_bias_linear=False,
+        )
+        from megatron.core.models.gpt.gpt_layer_specs import (
+            get_gpt_layer_with_transformer_engine_spec,
+        )
+        from megatron.core.transformer.moe.moe_layer import MoELayer
+
+        layer_spec = get_gpt_layer_with_transformer_engine_spec(
+            num_experts=4, moe_grouped_gemm=True
+        )
+        moe = MoELayer(config, get_submodules(layer_spec.submodules.mlp)).cuda()
+        moe.set_layer_number(0)
+        tagged = [
+            p for p in moe.parameters() if getattr(p, MOE_EXPERT_FAKE_QUANT_ATTR, None) == "mxfp4"
+        ]
+        assert len(tagged) == 8  # 4 experts * (linear_fc1 + linear_fc2)
+        with torch.no_grad():
+            for p in tagged:
+                maybe_fake_quantize_expert_weight(p)
+
+        x = torch.randn(64, 2, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        assert_module_replays_bit_exact(
+            moe, (x,), replays=3, contention=True, what="MoELayer with MXFP4 fake-quant weights"
+        )
+    finally:
+        Utils.destroy_model_parallel()

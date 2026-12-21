@@ -1271,6 +1271,20 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         # Handle main parameters.
 
         if optimizer:
+            if config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+                from ..quantization.fake_quant import MOE_EXPERT_FAKE_QUANT_ATTR
+
+                if any(
+                    getattr(p, MOE_EXPERT_FAKE_QUANT_ATTR, None) is not None
+                    for group in optimizer.param_groups
+                    for p in group['params']
+                ):
+                    raise ValueError(
+                        "moe_expert_fake_quant is not supported with "
+                        "use_precision_aware_optimizer when FusedAdam manages master "
+                        "weights in place: rounding model parameters would corrupt the "
+                        "master weights."
+                    )
             # Three groups of parameters:
             #   float16_groups: original float16 parameters
             #   fp32_from_float16_groups: fp32 copy of float16 parameters
@@ -1433,11 +1447,6 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
             )
             for model_param in copied_model_params:
                 maybe_fake_quantize_expert_weight(model_param)
-        if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
-            for param_group in self.optimizer.param_groups:
-                for model_param in param_group['params']:
-                    if not (is_mxfp8tensor(model_param) or is_grouped_mxfp8tensor(model_param)):
-                        maybe_fake_quantize_expert_weight(model_param)
 
     def _copy_main_params_to_model_params_via_bf16(self):
         """Master-to-model copy of a LayerWise child on the compact layout.

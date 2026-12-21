@@ -1014,13 +1014,20 @@ def validate_args(args, defaults={}):
             raise ValueError(
                 "--moe-expert-fake-quant requires --bf16 or --fp16 training with fp32 master weights."
             )
-        if args.use_precision_aware_optimizer and args.main_params_dtype not in (
-            'fp32',
-            torch.float32,
-        ):
-            raise ValueError(
-                "--moe-expert-fake-quant requires fp32 master weights (--main-params-dtype fp32)."
-            )
+        if args.use_precision_aware_optimizer:
+            if args.main_params_dtype not in ('fp32', torch.float32):
+                raise ValueError(
+                    "--moe-expert-fake-quant requires fp32 master weights "
+                    "(--main-params-dtype fp32)."
+                )
+            if args.fp8 is None or args.optimizer_cpu_offload:
+                raise ValueError(
+                    "--moe-expert-fake-quant is not supported with "
+                    "--use-precision-aware-optimizer when FusedAdam manages master weights "
+                    "in place (pure BF16/FP16 without --fp8-format or with "
+                    "--optimizer-cpu-offload): rounding model parameters would overwrite "
+                    "the upper 16 bits of FP32 master weights stored with param remainders."
+                )
         if args.fp4 or args.fp4_param_gather:
             raise ValueError(
                 "--moe-expert-fake-quant is not supported with --fp4-format / --fp4-param-gather."

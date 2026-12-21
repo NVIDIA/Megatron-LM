@@ -542,6 +542,10 @@ class TestConfigAndArgumentValidation:
                 ("--use-precision-aware-optimizer", "--main-params-dtype", "fp16"),
                 "fp32 master weights",
             ),
+            (
+                ("--use-precision-aware-optimizer", "--optimizer-cpu-offload"),
+                "manages master weights in place",
+            ),
             (("--use-megatron-fsdp", "--use-distributed-optimizer"), "Megatron-FSDP"),
         ],
     )
@@ -553,3 +557,152 @@ class TestConfigAndArgumentValidation:
             parsed = parse_args()
             with pytest.raises(ValueError, match=match):
                 validate_args(parsed)
+
+    def test_validate_args_precision_aware_optimizer_pure_bf16_rejected_and_mxfp8_accepted(self):
+        import sys
+        from unittest.mock import patch
+
+        # Pure BF16 + --use-precision-aware-optimizer stores master upper bits in BF16 params
+        # via param remainders, so in-place fake-quantization must be rejected.
+        pure_bf16_argv = [
+            "prog",
+            "--num-layers",
+            "2",
+            "--hidden-size",
+            "256",
+            "--num-attention-heads",
+            "4",
+            "--seq-length",
+            "64",
+            "--max-position-embeddings",
+            "64",
+            "--micro-batch-size",
+            "1",
+            "--global-batch-size",
+            "1",
+            "--train-iters",
+            "2",
+            "--lr",
+            "1e-4",
+            "--bf16",
+            "--num-experts",
+            "4",
+            "--moe-ffn-hidden-size",
+            "256",
+            "--moe-expert-fake-quant",
+            "mxfp4",
+            "--use-precision-aware-optimizer",
+        ]
+        with patch.object(sys, "argv", pure_bf16_argv):
+            parsed = parse_args()
+            with pytest.raises(ValueError, match="manages master weights in place"):
+                validate_args(parsed)
+
+        # MXFP8 + --use-precision-aware-optimizer + fp32 main params keeps separate FP32
+        # master storage in MCore, so this combination is allowed.
+        with patch.object(
+            sys,
+            "argv",
+            [
+                "prog",
+                *self._base_cli_args(
+                    "--use-precision-aware-optimizer",
+                    "--main-params-dtype",
+                    "fp32",
+                    "--exp-avg-dtype",
+                    "bf16",
+                    "--exp-avg-sq-dtype",
+                    "bf16",
+                ),
+            ],
+        ):
+            validated = validate_args(parse_args())
+            assert validated.moe_expert_fake_quant == "mxfp4"
+            assert validated.use_precision_aware_optimizer is True
+
+    def test_precision_aware_optimizer_guards_and_master_preservation(self):
+        from megatron.core.optimizer.optimizer import Float16OptimizerWithFloat16Params
+        from megatron.core.optimizer.optimizer_config import OptimizerConfig
+
+        # Programmatic guard: Float16OptimizerWithFloat16Params rejects in-place master storage
+        # (use_precision_aware_optimizer_no_fp8_or_ds_fp8=True) when a param is tagged.
+        expert_w = torch.nn.Parameter(torch.randn(8, 64, dtype=torch.bfloat16))
+        setattr(expert_w, MOE_EXPERT_FAKE_QUANT_ATTR, "mxfp4")
+        base_opt = torch.optim.SGD([expert_w], lr=1e-3)
+        cfg_bad = OptimizerConfig(
+            bf16=True,
+            use_precision_aware_optimizer=True,
+            main_params_dtype=torch.float32,
+            fp8_recipe=None,
+        )
+        assert cfg_bad.use_precision_aware_optimizer_no_fp8_or_ds_fp8 is True
+        with pytest.raises(ValueError, match="manages master weights in place"):
+            Float16OptimizerWithFloat16Params(base_opt, cfg_bad, None, lambda opt: None)
+
+        # Safe precision-aware config (MXFP8 + separate FP32 masters, BF16 optimizer states):
+        # publication rounds the BF16 model param while leaving the FP32 master bit-for-bit exact.
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        expert_w_safe = torch.nn.Parameter(
+            torch.full((4, 64), 0.875, dtype=torch.bfloat16, device=device)
+        )
+        expert_w_safe.data[0, 0] = 6.0  # force scale=1.0 so 0.875 rounds to 1.0 in MXFP4
+        setattr(expert_w_safe, MOE_EXPERT_FAKE_QUANT_ATTR, "mxfp4")
+        base_opt_safe = torch.optim.SGD([expert_w_safe], lr=1e-3)
+        cfg_ok = OptimizerConfig(
+            bf16=True,
+            use_precision_aware_optimizer=True,
+            main_params_dtype=torch.float32,
+            exp_avg_dtype=torch.bfloat16,
+            exp_avg_sq_dtype=torch.bfloat16,
+            fp8_recipe="mxfp8",
+        )
+        assert cfg_ok.use_precision_aware_optimizer_no_fp8_or_ds_fp8 is False
+        opt = Float16OptimizerWithFloat16Params(base_opt_safe, cfg_ok, None, lambda o: None)
+        master_param = opt.fp32_from_float16_groups[0][0]
+        master_before = master_param.detach().clone()
+
+        opt._copy_main_params_to_model_params()
+
+        assert torch.equal(master_param.detach(), master_before)
+        assert torch.equal(
+            expert_w_safe.detach(), fake_quant_mxfp4(master_before.to(torch.bfloat16))
+        )
+        assert expert_w_safe.detach()[0, 1].item() == 1.0
+        assert master_param.detach()[0, 1].item() == 0.875
+
+    def test_initialize_fake_quant_publishes_frozen_experts_with_active_optimizer(self):
+        """Frozen routed experts (e.g. LoRA / MTP-only) must be fake-quantized at init
+        even when another parameter is trainable and an active optimizer exists."""
+        from megatron.core.optimizer.optimizer import Float16OptimizerWithFloat16Params
+        from megatron.core.optimizer.optimizer_config import OptimizerConfig
+        from megatron.training.utils import initialize_moe_expert_fake_quant_weights
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        torch.manual_seed(7)
+
+        class _FrozenExpertWithAdapter(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.frozen_expert = torch.nn.Parameter(
+                    torch.randn(8, 64, dtype=torch.bfloat16, device=device), requires_grad=False
+                )
+                setattr(self.frozen_expert, MOE_EXPERT_FAKE_QUANT_ATTR, "mxfp4")
+                self.adapter = torch.nn.Parameter(
+                    torch.randn(8, 64, dtype=torch.bfloat16, device=device), requires_grad=True
+                )
+
+        model = _FrozenExpertWithAdapter()
+        frozen_orig = model.frozen_expert.detach().clone()
+        adapter_orig = model.adapter.detach().clone()
+        assert not torch.equal(frozen_orig, fake_quant_mxfp4(frozen_orig))
+
+        base_opt = torch.optim.SGD([model.adapter], lr=1e-3)
+        opt = Float16OptimizerWithFloat16Params(
+            base_opt, OptimizerConfig(bf16=True), None, lambda o: None
+        )
+
+        initialize_moe_expert_fake_quant_weights([model], opt)
+
+        # Frozen routed expert is now on the MXFP4 grid; trainable adapter stays unrounded.
+        assert torch.equal(model.frozen_expert.detach(), fake_quant_mxfp4(frozen_orig))
+        assert torch.equal(model.adapter.detach(), adapter_orig)

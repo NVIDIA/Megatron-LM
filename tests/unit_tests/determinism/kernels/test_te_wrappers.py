@@ -2094,3 +2094,56 @@ def test_te_row_parallel_linear_batch_invariant_replays(tp, shards, sequence_par
                     )
     finally:
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.single_rank
+@pytest.mark.launch_on_gb200
+def test_mxfp8_copy_tensors_with_mxfp4_fake_quant_replays():
+    """copy_tensors_to_quantized_params replays bit-exactly with MXFP4-tagged expert weights."""
+    from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
+
+    available, reason = FP8GlobalStateManager.is_mxfp8_available()
+    if not available:
+        pytest.skip(reason)
+
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+
+    from megatron.core.fp8_utils import copy_tensors_to_quantized_params
+    from megatron.core.quantization.fake_quant import MOE_EXPERT_FAKE_QUANT_ATTR
+
+    seeded()
+    src_a = torch.randn(512, 256, device="cuda", dtype=torch.bfloat16)
+    src_b = torch.randn(512, 256, device="cuda", dtype=torch.bfloat16)
+
+    def _zero_mxfp8_param(shape, tag):
+        quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+        param = torch.nn.Parameter(
+            quantizer.make_empty(shape, dtype=torch.bfloat16, device="cuda"), requires_grad=False
+        )
+        for attr in (
+            "_rowwise_data",
+            "_columnwise_data",
+            "_rowwise_scale_inv",
+            "_columnwise_scale_inv",
+        ):
+            buf = getattr(param.data, attr, None)
+            if buf is not None:
+                buf.zero_()
+        if tag:
+            setattr(param, MOE_EXPERT_FAKE_QUANT_ATTR, "mxfp4")
+        return param
+
+    def run(a, b):
+        params = [_zero_mxfp8_param(a.shape, True), _zero_mxfp8_param(b.shape, False)]
+        copy_tensors_to_quantized_params(params, [a, b], mutate_src_for_fake_quant=True)
+        return [p.data.dequantize().to(torch.bfloat16) for p in params]
+
+    assert_replays_bit_exact(
+        run,
+        (src_a, src_b),
+        replays=4,
+        backward=False,
+        contention=True,
+        what="MXFP8 copy_tensors_to_quantized_params with MXFP4 fake-quant",
+    )

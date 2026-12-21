@@ -57,22 +57,31 @@ def start_memory_history_recording(profiling: ProfilingConfig | None) -> None:
 def initialize_moe_expert_fake_quant_weights(model, optimizer) -> None:
     """Publish initial fake-quantized MoE expert weights before step 0 forward.
 
-    Ensures fresh runs, ``--finetune`` / ``--no-load-optim`` runs, and eval-only
-    runs all begin on the target quantization grid while keeping FP32 optimizer
-    master weights unrounded.
+    Ensures fresh runs, ``--finetune`` / ``--no-load-optim`` runs, eval-only
+    runs, and frozen-expert runs (e.g. LoRA / adapter / MTP-only training) all
+    begin on the target quantization grid while keeping FP32 optimizer master
+    weights unrounded.
     """
-    if optimizer is not None and not getattr(optimizer, 'is_stub_optimizer', False):
-        optimizer.quantize_and_sync_model_params_from_main_params()
-        return
-
     from megatron.core.quantization.fake_quant import (
         MOE_EXPERT_FAKE_QUANT_ATTR,
         maybe_fake_quantize_expert_weight,
     )
 
+    has_active_optimizer = optimizer is not None and not getattr(
+        optimizer, 'is_stub_optimizer', False
+    )
+    if has_active_optimizer:
+        optimizer.quantize_and_sync_model_params_from_main_params()
+
+    # Publish tagged expert parameters not owned by an active optimizer:
+    # all tagged experts when no active optimizer exists (eval-only / stub),
+    # or frozen (requires_grad=False) tagged experts alongside trainable params.
     chunks = [model] if isinstance(model, torch.nn.Module) else model
     with torch.no_grad():
         for chunk in chunks:
             for param in chunk.parameters():
-                if getattr(param, MOE_EXPERT_FAKE_QUANT_ATTR, None) is not None:
-                    maybe_fake_quantize_expert_weight(param)
+                if getattr(param, MOE_EXPERT_FAKE_QUANT_ATTR, None) is None:
+                    continue
+                if has_active_optimizer and param.requires_grad:
+                    continue
+                maybe_fake_quantize_expert_weight(param)

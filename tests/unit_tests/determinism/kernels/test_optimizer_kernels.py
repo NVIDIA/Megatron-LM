@@ -533,3 +533,37 @@ def test_bf16_master_copy_replays(recipe):
     assert_replays_bit_exact(
         copy, masters, replays=4, backward=False, contention=True, what=f"{recipe} master copy"
     )
+
+
+def test_mxfp4_expert_fake_quant_master_copy_replays():
+    """Master-to-model copy with tagged MXFP4 expert fake-quant replays bit-exactly."""
+    from megatron.core.optimizer.optimizer import Float16OptimizerWithFloat16Params
+    from megatron.core.quantization.fake_quant import MOE_EXPERT_FAKE_QUANT_ATTR, fake_quant_mxfp4
+
+    seeded()
+    expert_master = torch.randn(1024, 256, device="cuda", dtype=torch.float32)
+    plain_master = torch.randn(1024, 256, device="cuda", dtype=torch.float32)
+
+    def copy(em, pm):
+        expert = torch.nn.Parameter(torch.empty_like(em, dtype=torch.bfloat16))
+        setattr(expert, MOE_EXPERT_FAKE_QUANT_ATTR, "mxfp4")
+        plain = torch.nn.Parameter(torch.empty_like(pm, dtype=torch.bfloat16))
+        optimizer = Float16OptimizerWithFloat16Params.__new__(Float16OptimizerWithFloat16Params)
+        optimizer.quantize_from_bf16_master = False
+        optimizer.float16_groups = [[expert, plain]]
+        optimizer.fp32_from_float16_groups = [[em, pm]]
+        optimizer._dummy_overflow_buf = torch.zeros(1, dtype=torch.int, device="cuda")
+        optimizer._copy_main_params_to_model_params()
+        return [expert.data, plain.data]
+
+    got_expert, got_plain = copy(expert_master, plain_master)
+    assert bytes_equal(got_expert, fake_quant_mxfp4(expert_master.to(torch.bfloat16)))
+    assert bytes_equal(got_plain, plain_master.to(torch.bfloat16))
+    assert_replays_bit_exact(
+        copy,
+        (expert_master, plain_master),
+        replays=4,
+        backward=False,
+        contention=True,
+        what="MXFP4 expert fake-quant master copy",
+    )
