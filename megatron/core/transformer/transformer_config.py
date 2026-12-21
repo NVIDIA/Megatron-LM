@@ -748,6 +748,9 @@ class TransformerConfig(ModelParallelConfig):
     gdn_pre_gated_delta_rule_fusion: bool = False
     """Whether to fuse pre-GDR preprocessing for GDN-family attention."""
 
+    kda_gdr_backend: Literal["fla", "nvlink"] = "fla"
+    """Use the FLA recurrence or packed BF16 state scans within one NVLink domain."""
+
     kda_pre_gdr_backend: Literal["triton", "cute"] = "triton"
     """Backend for fused KDA preprocessing. CuTe requires Blackwell SM10x and packed
     chunkwise CP. See docs/developer/gdn_ew_fusion.md for the supported layouts."""
@@ -3553,6 +3556,21 @@ class TransformerConfig(ModelParallelConfig):
                             "build or set dsa_kernel_backend='none'."
                         )
 
+        if self.kda_gdr_backend not in ("fla", "nvlink"):
+            raise ValueError(f"Unknown kda_gdr_backend: {self.kda_gdr_backend!r}.")
+        if self.kda_gdr_backend == "nvlink" and not (
+            self.experimental_attention_variant == "kda"
+            and self.bf16
+            and self.linear_key_head_dim == 128
+            and self.context_parallel_size > 1
+            and self.linear_cp_mode == "chunkwise"
+            and self.linear_cp_layout == "contiguous"
+            and self.kda_safe_gate
+        ):
+            raise ValueError(
+                "kda_gdr_backend='nvlink' requires BF16 KDA, 128-d heads, contiguous chunkwise "
+                "CP > 1, safe gates, and external QK normalization."
+            )
         if self.kda_pre_gdr_backend not in ("triton", "cute"):
             raise ValueError(f"Unknown kda_pre_gdr_backend: {self.kda_pre_gdr_backend!r}.")
         if self.kda_pre_gdr_backend == "cute" and (

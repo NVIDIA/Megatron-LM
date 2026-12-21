@@ -370,7 +370,14 @@ class KimiDeltaAttention(_GDNBase):
         self.dt_bias_dim = self.qk_dim_local_tp
         self.a_log_dim = self.num_k_heads_local_tp
         self.gate_params_dtype = torch.float32
-        self.gated_delta_rule = chunk_kda
+        if self.config.kda_gdr_backend == "nvlink":
+            if self.two_stage_gates:
+                raise ValueError("NVLink KDA requires external QK normalization.")
+            from megatron.core.fusions.kda_gdr import packed_kda
+
+            self.gated_delta_rule = packed_kda
+        else:
+            self.gated_delta_rule = chunk_kda
 
     def _get_in_proj_qkv_layout(self) -> QKVLayout:
         """Describe KDA's rank-major packed input projection for Muon splitting."""

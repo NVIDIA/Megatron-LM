@@ -228,9 +228,16 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "rejects the atomic convolution filter gradient reduction.",
     ),
     KernelEntry(
+        name="kda_nvlink_state_scan",
+        sources=("megatron/core/fusions/kda_gdr.py",),
+        tests=(K + "test_kda_gdr.py",),
+        kind="triton",
+        notes="Packed CP forward and reverse state scans, replay and tokenwise reference.",
+    ),
+    KernelEntry(
         name="kda_recurrence",
         sources=("megatron/core/ssm/gated_delta_net/kda.py",),
-        tests=(K + "test_dev_sync_kernels.py",),
+        tests=(K + "test_kda_gdr.py", K + "test_dev_sync_kernels.py"),
         kind="dispatch",
         notes="KDA gate preparation and the selected FLA chunk_kda forward/backward at CP1, alone "
         "and feeding the fused sigmoid output norm that gdn_gated_output_norm_fusion selects in "
@@ -910,6 +917,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/ssm/gated_delta_net/kda.py",
         ),
         tests=(
+            K + "test_kda_gdr.py",
             K + "test_ssm_kernels.py",
             K + "test_gated_norm.py",
             C + "test_hybrid_model.py",

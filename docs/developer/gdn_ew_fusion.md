@@ -37,6 +37,32 @@ forward computes `RMSNorm(x) * sigmoid(gate)`; backward uses
 the layout-aware kernel and select their gate formula at compile time. Existing
 KDA head-count and head-dimension constraints still apply.
 
+## Experimental NVLink backend for KDA recurrence
+
+Use `--kda-gdr-backend nvlink` for packed BF16 KDA training with 128-dimensional
+heads on Blackwell SM10x. Use contiguous chunkwise CP across GPUs with direct
+peer access on one host. This requires PyTorch symmetric memory, Triton and
+the FLA 0.5.2 chunk APIs. Keep the default `fla` backend for inter-node CP.
+The choice of preprocessing backend is independent.
+
+Use normalized Q/K, safe gates with a lower bound in [-5, 0), and a single
+CUDA stream per CP group. Run the first call eagerly on all ranks. Each rank
+must execute the same ordered calls with the same global sequence boundaries.
+The same mailbox is reused for forward and backward. The first use allocates
+two FP32 state matrices per source rank and head, plus readiness flags.
+
+Local chunk factors still use FLA. The state scan publishes the last document's
+contribution to its consumers directly from the producing thread blocks.
+A document spanning a complete intermediate shard needs an affine map as
+well. The consumer folds those maps in sequence order, then runs its local
+recurrence. The reverse scan exchanges the roles of the two document ends.
+No state crosses a document boundary, even for sub-chunk documents.
+
+This backend keeps chunk states and WY factors for backward. For local length
+T and H heads, the extra live activation storage relative to recomputing FLA
+is approximately 2048 T H bytes for full chunks. Short final chunks each
+allocate a full 128 by 128 BF16 state per head.
+
 ## CuTe DSL backend for KDA preprocessing
 
 With `--gdn-pre-gated-delta-rule-fusion` enabled, select
