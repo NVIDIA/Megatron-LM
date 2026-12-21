@@ -13,7 +13,7 @@ if [[ ! "${MOK_REVISION}" =~ ^[0-9a-f]{40}$ ]]; then
     exit 1
 fi
 
-# ALL includes both GPU architectures supported by the pinned source.
+# ALL builds both Blackwell targets and, on newer revisions, Rubin.
 export MOK_ARCH="${MOK_ARCH:-ALL}"
 case "${MOK_ARCH}" in
     ALL) MOK_CUBINS=(sm_100a sm_103a) ;;
@@ -32,6 +32,10 @@ git init "${WORK_DIR}"
 git -C "${WORK_DIR}" remote add origin https://github.com/QiZhangNV/mixture-of-kittens.git
 git -C "${WORK_DIR}" fetch --depth 1 origin "${MOK_REVISION}"
 git -C "${WORK_DIR}" checkout --detach "${MOK_REVISION}"
+# Earlier integration snapshots implement ALL with the two Blackwell cubins only.
+if [[ "${MOK_ARCH}" == ALL ]] && grep -Fq -- '-DMOK_BUILD_SM107' "${WORK_DIR}/Makefile"; then
+    MOK_CUBINS+=(sm_107a)
+fi
 bash "${WORK_DIR}/scripts/prepare_thunderkittens.sh"
 
 export NVCC="${CUDA_HOME:-/usr/local/cuda}/bin/nvcc"
