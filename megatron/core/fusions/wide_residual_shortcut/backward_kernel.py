@@ -32,8 +32,11 @@ from .kernel_utils import (
     validate_num_streams,
 )
 
-# Triton renamed this API in 3.9; both names use the same TMA operation.
+# Triton renamed these APIs in 3.9; both names use the same TMA operations.
 _tma_load = tma.async_load if hasattr(tma, "async_load") else tma.async_copy_global_to_shared
+_tma_async_store = (
+    tma.async_store if hasattr(tma, "async_store") else tma.async_copy_shared_to_global
+)
 
 _GRADIENT_LAYOUT = gl.constexpr(BlockedLayout([1, 4], [4, 8], [1, 4], [1, 0]))
 _ROWS = gl.constexpr(SliceLayout(1, _GRADIENT_LAYOUT))  # one value per slice row
@@ -149,8 +152,8 @@ def _validate_backward_tensors(
     )
     if properties is None or not qualified_device(properties):
         raise ValueError(
-            "The backward kernel requires a GB300 GPU with compute capability 10.3 and 152 SMs. "
-            f"Got {properties or wr_input_residual.device}."
+            "The backward kernel requires a qualified GB300 (SM 10.3, 152 SMs) or Rubin (SM 10.7) "
+            f"GPU. Got {properties or wr_input_residual.device}."
         )
     if wr_output_residual_grad is None:
         wr_output_residual_grad = torch.zeros_like(wr_input_residual)
@@ -288,8 +291,16 @@ def backward(
             f"Pass grid='auto' or a positive grid size divisible by {ctas_per_group}. Got {grid!r}."
         )
     bf16 = wr_input_residual.dtype == torch.bfloat16
+    properties = torch.cuda.get_device_properties(wr_input_residual.device)
     grid, maxnreg, spare = get_backward_knobs(
-        m, h, wr_num_streams, n, grid=grid, bf16=bf16, second=second_consumer_grad is not None
+        m,
+        h,
+        wr_num_streams,
+        n,
+        grid=grid,
+        bf16=bf16,
+        second=second_consumer_grad is not None,
+        sms=properties.multi_processor_count,
     )
     # Each row tile has a 16-word header and one projection word per (reader, row, column tile).
     tiles, block = m // 16, 16 + n * 16 * ctas_per_group
@@ -640,7 +651,7 @@ def _tma_store(DESC, slot, value, row, column):
     # next, among them) before the barrier releases any thread to write it.
     tma.store_wait(0)
     gl.barrier()
-    tma.async_copy_shared_to_global(DESC, [row, column], slot)
+    _tma_async_store(DESC, [row, column], slot)
 
 
 @g.jit

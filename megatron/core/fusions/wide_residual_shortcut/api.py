@@ -215,12 +215,16 @@ def _main_grad_target(parameter):
 
 
 def _accumulated(parameter):
-    """Mark ``parameter``'s gradient as accumulated and return TE's placeholder, which DDP's hook
+    """Mark ``parameter``'s gradient as accumulated and return a placeholder, which DDP's hook
     drops (zeros when it adds it anyway, ``zero_out_wgrad``)."""
-    from transformer_engine.pytorch.module.base import get_dummy_wgrad
-
     parameter.grad_added_to_main_grad = True
     zero = getattr(parameter, "zero_out_wgrad", False)
+    try:
+        from transformer_engine.pytorch.module.base import get_dummy_wgrad
+    except ImportError:
+        if zero:
+            return torch.zeros(parameter.shape, dtype=parameter.dtype, device=parameter.device)
+        return torch.empty(parameter.shape, dtype=parameter.dtype, device=parameter.device)
     return get_dummy_wgrad(list(parameter.shape), parameter.dtype, zero=zero)
 
 
@@ -361,8 +365,8 @@ def fused_seam(
             raise ValueError("MXFP8 training readers require a ReplayInterval")
         if residual.is_cuda and not _trains_on(residual.device.index):
             raise ValueError(
-                "training through the fused shortcut seams requires a qualified GB300 (the fused "
-                f"backward is GB300-only); got {torch.cuda.get_device_name(residual.device)}"
+                "training through the fused shortcut seams requires a qualified GB300 (SM 10.3) "
+                f"or Rubin (SM 10.7) GPU; got {torch.cuda.get_device_name(residual.device)}"
             )
         flat = _Boundary.apply(options, *write_inputs, *wr_read_logits, *rmsnorm_gammas)
         for fmt, tensor in zip((fmt for use in uses for fmt in use), flat[1:]):

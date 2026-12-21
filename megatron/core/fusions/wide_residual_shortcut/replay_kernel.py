@@ -36,12 +36,13 @@ def bwd_wr_writeread_recompute_bf16(
     WR_NUM_STREAMS: gl.constexpr,
     HAS_RETENTION: gl.constexpr,
     BLOCK_COLS: gl.constexpr,
+    VEC: gl.constexpr = 1,
 ):
     """Replay the writes for one token row and one block of hidden features."""
     pid = gl.program_id(0)
     row = pid // gl.cdiv(H, BLOCK_COLS)
     col = (pid % gl.cdiv(H, BLOCK_COLS)) * BLOCK_COLS + gl.arange(
-        0, BLOCK_COLS, layout=gl.constexpr(BlockedLayout([1], [32], [4], [0]))
+        0, BLOCK_COLS, layout=gl.constexpr(BlockedLayout([VEC], [32], [gl.num_warps()], [0]))
     )
     mask = col < H
     wr_stream_values = ()
@@ -454,16 +455,22 @@ def replay_interval(
     if any(any(needs) for needs in requested):
         _launch_column_replay(checkpoint, tapes, targets, columns)
     elif transitions := (tapes if terminal_output is not None else tapes[:-1]):
-        bwd_wr_writeread_recompute_bf16[(m * cdiv(h, 512),)](
+        if h >= 1024:
+            block_cols, num_warps = 1024, 2
+            vec = 8 if checkpoint.dtype == torch.bfloat16 else 4
+        else:
+            block_cols, num_warps, vec = 512, 4, 1
+        bwd_wr_writeread_recompute_bf16[(m * cdiv(h, block_cols),)](
             wr_checkpoint_residual=checkpoint,
             wr_updates_for_bwd=tuple(saved.update for saved in transitions),
             wr_coefficients_for_bwd=tuple(saved.coefficients for saved in transitions),
             wr_output_residuals=targets,
             enable_fp_fusion=False,
-            num_warps=4,
+            num_warps=num_warps,
             H=h,
             WR_NUM_STREAMS=streams,
             HAS_RETENTION=tuple(saved.has_retention for saved in transitions),
-            BLOCK_COLS=512,
+            BLOCK_COLS=block_cols,
+            VEC=vec,
         )
     return (checkpoint, *scratch), columns

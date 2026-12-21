@@ -41,7 +41,10 @@ try:
     import transformer_engine.pytorch as te
     from transformer_engine.common.recipe import MXFP8BlockScaling
     from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer, MXFP8Tensor
-    from transformer_engine_torch import DType
+
+    DType = getattr(te, "DType", None)
+    if DType is None or not hasattr(DType, "kFloat8E4M3"):
+        from transformer_engine_torch import DType
 
     from megatron.core.extensions.transformer_engine import TELinear
 except ImportError:  # BF16-only tests do not need Transformer Engine.
