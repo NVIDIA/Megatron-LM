@@ -1219,6 +1219,14 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         assert len(steps) <= 1, f"steps: {steps}"
         return next(iter(steps), None)
 
+    def _is_te_precision_aware_adam(self) -> bool:
+        """Return whether the inner optimizer is precision-aware TE FusedAdam."""
+        return (
+            self.config.use_precision_aware_optimizer
+            and USING_TE_OPTIMIZER
+            and isinstance(self.optimizer, Adam)
+        )
+
     def state_dict(self):
         """
         The state dict contains all non-DP-rank-dependent (i.e., non-parameter-
@@ -1227,11 +1235,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         optimizer state (e.g., exp_avg, exp_avg_sq) are stored in a separate
         checkpoint file by calling 'save_parameter_state()'.
         """
-        if (
-            self._optimizer_state_offloader is not None
-            and USING_TE_OPTIMIZER
-            and isinstance(self.optimizer, Adam)
-        ):
+        if self._optimizer_state_offloader is not None and self._is_te_precision_aware_adam():
             # DistributedOptimizer.state_dict() discards inner_state_dict["state"] and only
             # needs param_groups; skip TE FusedAdam.state_dict() which would unscale every
             # offloaded FP16/BF16 state tensor into temporary FP32 CPU buffers just to drop them.
@@ -1355,7 +1359,18 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             param_groups_map[needed_groups] = param_group
         if self._optimizer_state_offloader is not None:
             self._optimizer_state_offloader.synchronize_for_checkpoint()
-        inner_state_dict = self.optimizer.state_dict()
+        skip_te_inner_unscale = (
+            self._optimizer_state_offloader is not None and self._is_te_precision_aware_adam()
+        )
+        if skip_te_inner_unscale:
+            # DistributedOptimizer.load_state_dict() only reads param_groups from
+            # inner_state_dict; when state is already populated on CPU,
+            # load_state_dict_without_device_cast() preserves self.optimizer.state in place,
+            # so skip TE FusedAdam.state_dict() which would otherwise allocate temporary FP32
+            # unscaled CPU copies of every offloaded FP16/BF16 moment tensor.
+            inner_state_dict = torch.optim.Optimizer.state_dict(self.optimizer)
+        else:
+            inner_state_dict = self.optimizer.state_dict()
         state_dict_param_groups = []
         for inner_param_group in inner_state_dict["param_groups"]:
             needed_groups = make_needed_groups(inner_param_group)
@@ -1418,8 +1433,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             state_dict_state = {s[0]: s[1] for s in state_dict_state}
 
         else:
-            # Retrieve existing optimizer state.
-            state_dict_state = inner_state_dict["state"]
+            # Retrieve existing optimizer state. When skipping TE inner unscale under chunked
+            # offload, load_state_dict_without_device_cast() preserves self.optimizer.state in
+            # place, so pass an empty state map instead of unscaling and re-staging existing
+            # CPU states right before load_parameter_state_* overwrites them.
+            state_dict_state = {} if skip_te_inner_unscale else inner_state_dict["state"]
 
         # Extract 'step', for non-Apex/TE support.
         if not HAVE_APEX_OR_TE:
@@ -1523,11 +1541,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             main_param = self.optimizer.param_groups[group_index]["params"][group_order]
             optim_state = self.optimizer.state[main_param]
             tensors = {"param": main_param}
-            use_te_scaled_state = (
-                self.config.use_precision_aware_optimizer
-                and USING_TE_OPTIMIZER
-                and isinstance(self.optimizer, Adam)
-            )
+            use_te_scaled_state = self._is_te_precision_aware_adam()
             for k, v in optim_state.items():
                 if isinstance(v, torch.Tensor):
                     if (
@@ -1658,11 +1672,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             for k, v in optim_state.items():
                 if isinstance(v, torch.Tensor):
                     dst_tensors[k] = v
-            use_te_scaled_state = (
-                self.config.use_precision_aware_optimizer
-                and USING_TE_OPTIMIZER
-                and isinstance(self.optimizer, Adam)
-            )
+            use_te_scaled_state = self._is_te_precision_aware_adam()
             # For fp32 model params, main_param is an autograd-tracked view of
             # the model param (built without detach() in
             # _build_model_and_main_param_groups), so the in-place copy must

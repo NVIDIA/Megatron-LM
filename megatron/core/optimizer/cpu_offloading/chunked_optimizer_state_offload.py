@@ -415,6 +415,13 @@ class ChunkedOptimizerStateOffloader:
         scales = getattr(self.optimizer, "_scales", None)
         return scales if isinstance(scales, dict) and scales else None
 
+    def _drain_pending_prefetch(self) -> None:
+        """Return any prefetched first-chunk state to CPU before rebinding optimizer state."""
+
+        if self._first_prefetch is not None:
+            self.offload_for_forward(offload_master=False)
+            self._d2h_stream.synchronize()
+
     def _move_scales_to_cpu(self) -> None:
         """Move tiny per-tensor sidecar scales for scaled CPU-offloaded states to CPU."""
 
@@ -570,9 +577,7 @@ class ChunkedOptimizerStateOffloader:
                 "when preparing a distributed-checkpoint load"
             )
 
-        if self._first_prefetch is not None:
-            self.offload_for_forward(offload_master=False)
-            self._d2h_stream.synchronize()
+        self._drain_pending_prefetch()
 
         # Checkpoint preparation may have put explicit MCore masters on CPU. Restore the
         # selected master window so third-party initializers always observe CUDA parameters.
@@ -648,9 +653,7 @@ class ChunkedOptimizerStateOffloader:
             restored_group["params"] = current_group["params"]
             restored_groups.append(restored_group)
 
-        if self._first_prefetch is not None:
-            self.offload_for_forward(offload_master=False)
-            self._d2h_stream.synchronize()
+        self._drain_pending_prefetch()
 
         set_scaled_state = getattr(self.optimizer, "set_scaled_state", None)
         state_dtype_map = getattr(self.optimizer, "name_to_dtype_map", None)
@@ -703,42 +706,52 @@ class ChunkedOptimizerStateOffloader:
                     else:
                         self.optimizer.state[param][state_name] = value
 
-            for param, saved_state in mapped_states.items():
-                if not self.is_param_offloaded(param):
-                    restore_scaled_state(param, saved_state)
+            if mapped_states:
+                for param, saved_state in mapped_states.items():
+                    if not self.is_param_offloaded(param):
+                        restore_scaled_state(param, saved_state)
 
-            uses_scaled_state = any(dt in _SCALED_STATE_DTYPES for dt in state_dtype_map.values())
-            if uses_scaled_state:
-                self.adopt_cpu_optimizer_state()
-                self._restore_scales_to_cuda(force=True)
-            self._schedule_master_h2d()
-            self._wait_master_h2d()
-            try:
-                for chunk in self._chunks:
-                    if uses_scaled_state:
-                        # Scaled dtypes (fp16) require GPU state alongside CUDA _scales; bind
-                        # staging views (copying CPU state only for keys absent from saved_state),
-                        # then D2H the chunk back to pinned CPU. Unscaled fp32/bf16 writes
-                        # directly into the existing CPU destinations without staging.
-                        for param, key, cpu_tensor, gpu_tensor in self._state_staging_views(chunk):
-                            saved_param_state = mapped_states.get(param)
-                            if saved_param_state is None or saved_param_state.get(key) is None:
-                                gpu_tensor.copy_(cpu_tensor, non_blocking=cpu_tensor.is_pinned())
-                            self.optimizer.state[param][key] = gpu_tensor
-                    for param in chunk.params:
-                        saved_state = mapped_states.get(param)
-                        if saved_state is not None:
-                            restore_scaled_state(param, saved_state)
-                    if uses_scaled_state:
-                        self._schedule_state_d2h(chunk.params)
-                        self._d2h_stream.synchronize()
-            finally:
-                self._release_state_staging_slots()
-            self._schedule_master_d2h()
-            # The TE setter's CUDA-to-CPU copies run on the current stream. This explicit edge
-            # also covers precision-aware optimizers without an MCore-owned master D2H transfer.
-            self._d2h_stream.wait_stream(torch.cuda.current_stream())
-            self._d2h_stream.synchronize()
+                uses_scaled_state = any(
+                    dt in _SCALED_STATE_DTYPES for dt in state_dtype_map.values()
+                )
+                if uses_scaled_state:
+                    self.adopt_cpu_optimizer_state()
+                    self._restore_scales_to_cuda(force=True)
+                self._schedule_master_h2d()
+                self._wait_master_h2d()
+                try:
+                    for chunk in self._chunks:
+                        if not any(param in mapped_states for param in chunk.params):
+                            continue
+                        if uses_scaled_state:
+                            # Scaled dtypes (fp16) require GPU state alongside CUDA _scales; bind
+                            # staging views (copying CPU state only for keys absent from
+                            # saved_state), then D2H the chunk back to pinned CPU. Unscaled
+                            # fp32/bf16 writes directly into the existing CPU destinations without
+                            # staging.
+                            for param, key, cpu_tensor, gpu_tensor in self._state_staging_views(
+                                chunk
+                            ):
+                                saved_param_state = mapped_states.get(param)
+                                if saved_param_state is None or saved_param_state.get(key) is None:
+                                    gpu_tensor.copy_(
+                                        cpu_tensor, non_blocking=cpu_tensor.is_pinned()
+                                    )
+                                self.optimizer.state[param][key] = gpu_tensor
+                        for param in chunk.params:
+                            saved_state = mapped_states.get(param)
+                            if saved_state is not None:
+                                restore_scaled_state(param, saved_state)
+                        if uses_scaled_state:
+                            self._schedule_state_d2h(chunk.params)
+                            self._d2h_stream.synchronize()
+                finally:
+                    self._release_state_staging_slots()
+                self._schedule_master_d2h()
+                # The TE setter's CUDA-to-CPU copies run on the current stream. This explicit edge
+                # also covers precision-aware optimizers without an MCore-owned master D2H transfer.
+                self._d2h_stream.wait_stream(torch.cuda.current_stream())
+                self._d2h_stream.synchronize()
         else:
             restored_state = collections.defaultdict(dict)
             for key, value in state_dict["state"].items():
