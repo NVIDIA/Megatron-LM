@@ -22,11 +22,17 @@ end-of-turn token, ``<|content_model_end_sampling|>``, as EOS and assigns no BOS
 datasets end every document with the tokenizer's EOS, so ``Inkling2MegatronTokenizer`` loads the
 release's Hugging Face tokenizer with ``<|begin_of_text|>`` as BOS and ``<|endoftext|>`` as EOS,
 the roles Megatron Bridge's Inkling2 tokenizer assigns. Recipes select it through Megatron-Core's
-tokenizer metadata: ``cfg.tokenizer.metadata_path = inkling2_tokenizer_metadata()``.
+tokenizer metadata: ``cfg.tokenizer.metadata_path = inkling2_tokenizer_metadata()``. For SFT it
+also supplies the chat template's assistant-turn boundaries, which the template does not mark.
 """
 
 from typing import Any
 
+from megatron.bridge.data.conversation_processing import (
+    CHATML_ASSISTANT_ROLE,
+    AssistantMaskBoundaryConfig,
+    assistant_mask_boundary_config_from_markers,
+)
 from megatron.core.tokenizers.text.libraries.abstract_tokenizer import MegatronTokenizerTextAbstract
 from megatron.core.tokenizers.text.text_tokenizer import MegatronTokenizerText
 
@@ -36,7 +42,7 @@ INKLING2_EOS_TOKEN = "<|endoftext|>"
 
 
 class Inkling2MegatronTokenizer(MegatronTokenizerText):
-    """Inkling2's Hugging Face tokenizer with <|begin_of_text|> as BOS and <|endoftext|> as EOS."""
+    """Inkling2's Hugging Face tokenizer with BOS and EOS roles and its assistant-turn boundaries."""
 
     def _restore_model(self, **kwargs: Any) -> MegatronTokenizerTextAbstract:
         """Load the Hugging Face tokenizer with the BOS and EOS roles.
@@ -60,6 +66,27 @@ class Inkling2MegatronTokenizer(MegatronTokenizerText):
                 f"vocabulary; assigning their roles added {added} tokens."
             )
         return tokenizer
+
+    def assistant_mask_boundary_config(self) -> AssistantMaskBoundaryConfig:
+        """Return the chat template's assistant-turn boundaries for the SFT loss mask.
+
+        The release's chat template renders every message as role-tagged blocks such as
+        ``<|message_model|><|content_text|>...<|end_message|>`` and ends an assistant turn with
+        ``<|content_model_end_sampling|>``, without a ``{% generation %}`` block. The model writes
+        its own ``<|message_model|>`` headers, so the loss covers the whole turn, from its first
+        header through the end-of-sampling token, as in Megatron Bridge.
+        """
+        return assistant_mask_boundary_config_from_markers(
+            self,
+            assistant_start="<|message_model|>",
+            assistant_end="<|content_model_end_sampling|>",
+            role_start_markers={
+                "system": "<|message_system|>",
+                "user": "<|message_user|>",
+                "tool": "<|message_tool|>",
+            },
+            include_start_tokens_for_roles=(CHATML_ASSISTANT_ROLE,),
+        )
 
 
 def inkling2_tokenizer_metadata() -> dict[str, str]:
