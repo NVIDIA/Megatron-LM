@@ -67,7 +67,7 @@ class RotaryEmbedding(nn.Module):
 
     # Maximum number of ordinary cached entries in the shared constant cache.
     CACHE_CAPACITY_FOR_NON_CG_EMBS = DEFAULT_CONSTANT_CACHE_CAPACITY
-    _FREQ_TENSOR_ATTRS: tuple[str, ...] = ("inv_freq",)
+    _INITIALIZED_TENSORS: tuple[str, ...] = ("inv_freq",)
 
     def __init_subclass__(cls, **kwargs) -> None:
         super().__init_subclass__(**kwargs)
@@ -190,7 +190,7 @@ class RotaryEmbedding(nn.Module):
         if cp_group is None:
             cp_group = self.cp_group
 
-        self._move_freq_tensors_to_cuda()
+        self.move_initialized_tensors_to_gpu()
         device, emb_dtype = self._cache_device_and_dtype()
         key = ConstantCacheKey.from_params(
             self._get_cache_owner(),
@@ -261,8 +261,9 @@ class RotaryEmbedding(nn.Module):
 
         return freqs
 
-    def _move_freq_tensors_to_cuda(self, attr: str | None = None) -> None:
-        attrs = (attr,) if attr is not None else self._FREQ_TENSOR_ATTRS
+    def move_initialized_tensors_to_gpu(self, attr: str | None = None) -> None:
+        """Move CPU-initialized frequency tensors to the current CUDA device."""
+        attrs = (attr,) if attr is not None else self._INITIALIZED_TENSORS
         for name in attrs:
             tensor = getattr(self, name, None)
             if isinstance(tensor, Tensor) and tensor.device.type == 'cpu':
@@ -279,7 +280,7 @@ class RotaryEmbedding(nn.Module):
         sequence length"""
         # Match get_emb(): CPU initialization defers this persistent tensor's
         # device transfer until its first inference forward.
-        self._move_freq_tensors_to_cuda("inv_freq")
+        self.move_initialized_tensors_to_gpu("inv_freq")
         freqs = self.get_freqs_non_repeated(max_seq_len, offset)
         cos = torch.cos(freqs)
         sin = torch.sin(freqs)
@@ -295,7 +296,7 @@ class RotaryEmbedding(nn.Module):
         Returns:
             Tensor: Embeddings after applying RoPE.
         """
-        self._move_freq_tensors_to_cuda("inv_freq")
+        self.move_initialized_tensors_to_gpu("inv_freq")
 
         freqs = self.get_freqs_non_repeated(max_seq_len, offset)
         # first part even vector components, second part odd vector components,
@@ -360,7 +361,7 @@ class RotaryEmbedding(nn.Module):
         if cp_group is None:
             cp_group = self.cp_group
 
-        self._move_freq_tensors_to_cuda()
+        self.move_initialized_tensors_to_gpu()
         device, emb_dtype = self._cache_device_and_dtype()
         owner = self._get_cache_owner()
         cp_sharded = cp_group is not None and cp_group.size() > 1 and not packed_seq
