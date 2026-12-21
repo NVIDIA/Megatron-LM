@@ -208,11 +208,3 @@ def _reduce_row_shards_fp32(grads, outputs, group, *, alloc_scratch=None):
         issue(grads[0], outputs[0])
         handle = sum_handles[0]
     return GTPCollectiveResult(reduced, handle, scratch_buffers)
-
-
-_PLACEMENTS: dict[str, GTPPlacement] = {"row_shard": RowShardPlacement()}
-
-
-def get_gtp_placement(weight) -> GTPPlacement:
-    """Select transport without changing scheduling or storage representation."""
-    return _PLACEMENTS[getattr(weight, "gtp_storage_placement", "row_shard")]

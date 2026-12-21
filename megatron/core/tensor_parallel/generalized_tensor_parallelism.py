@@ -53,7 +53,7 @@ from megatron.core.tensor_parallel.gtp_eager_wgrad import (
     bind_eager_wgrad_ring_slot,
     clear_eager_wgrad_rings,
 )
-from megatron.core.tensor_parallel.gtp_placements import get_gtp_placement
+from megatron.core.tensor_parallel.gtp_placements import GTPPlacement, RowShardPlacement
 from megatron.core.tensor_parallel.gtp_symmetric_memory import (
     gtp_symm_pool_ctx,
     register_external_pool,
@@ -1476,6 +1476,9 @@ class GTPShardedParam(torch.nn.Parameter):
     # GTP-specific state leaks to TE.
     is_distributed_weight: bool = True
 
+    # Collective transport strategy used by _all_gather_weight and wgrad_reduce_scatter.
+    gtp_placement: GTPPlacement = RowShardPlacement()
+
     # Per-chain linked-list state, keyed by chain_id; chains never cross-link (prev_w/next_w join
     # only same-chain params). Call reset_gtp_state() before rebuilding a GTP model in-process.
     _chain_state: Dict[str, dict] = {}
@@ -1937,7 +1940,7 @@ class GTPShardedParam(torch.nn.Parameter):
         with ag_ctx:
             # Enqueue directly on the active stream (ag_stream for async prefetch, caller for
             # on-demand); overlap with compute comes from ag_stream + ag_event, not c10d async_op.
-            placement = get_gtp_placement(self)
+            placement = self.gtp_placement
             nvtx_range_push(f"{nvtx_label}.{placement.name}_ag")
             results = placement.all_gather(weights, out_buffers, fwd=fwd).outputs
             nvtx_range_pop(f"{nvtx_label}.{placement.name}_ag")
@@ -2627,7 +2630,7 @@ class GTPShardedParam(torch.nn.Parameter):
             # Deferred FP32 sums still need their asynchronous Work lifecycle. Ordinary RS
             # always dispatches directly on the active stream (rs_stream when async, caller
             # stream when sync) while preserving asynchronous finalization.
-            placement = get_gtp_placement(self)
+            placement = self.gtp_placement
             nvtx_range_push(f"{nvtx_label}.{placement.name}_rs")
             collective = placement.reduce_scatter(
                 self._weights,

@@ -3,7 +3,6 @@
 from contextlib import nullcontext
 from types import SimpleNamespace
 
-import pytest
 import torch
 
 from megatron.core.tensor_parallel import gtp_placements
@@ -11,22 +10,13 @@ from megatron.core.tensor_parallel.gtp_placements import (
     GTPCollectiveResult,
     GTPPlacement,
     RowShardPlacement,
-    get_gtp_placement,
 )
 
 
-def test_get_gtp_placement_defaults_to_row_shard():
-    weight = SimpleNamespace()
-    placement = get_gtp_placement(weight)
+def test_row_shard_placement_implements_gtp_placement():
+    placement = RowShardPlacement()
     assert isinstance(placement, GTPPlacement)
-    assert isinstance(placement, RowShardPlacement)
     assert placement.name == "row_shard"
-
-    explicit = SimpleNamespace(gtp_storage_placement="row_shard")
-    assert get_gtp_placement(explicit) is placement
-
-    with pytest.raises(KeyError):
-        get_gtp_placement(SimpleNamespace(gtp_storage_placement="unknown"))
 
 
 def test_row_shard_gather_single_and_batched(monkeypatch):
