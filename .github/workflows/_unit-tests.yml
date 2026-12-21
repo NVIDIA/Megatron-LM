@@ -195,6 +195,8 @@ jobs:
       # again itself, so sha stays the original commit and the artifact is still passed.
       - name: Run unit-test bucket
         uses: ./.github/actions
+        env:
+          UNIT_TEST_RECIPE_BUCKET: ${{ matrix.recipe_bucket }}
         with:
           script: ""
           test_case: ${{ matrix.bucket }}

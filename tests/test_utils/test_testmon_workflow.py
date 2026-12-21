@@ -1322,6 +1322,7 @@ def configure_environment(
         "REF": "refs/heads/pull-request/6934",
         "FORCE_RUN_ALL": "false",
         "TEST_PR_LABEL_LOOKUP_EXIT": "0",
+        "UNIT_TEST_DIR": "",
         "H100_TRAFFIC_MODE": "aws",
         "PREFLIGHT_IS_MEMBER": "true",
         "IS_MAINTAINER": "true",
@@ -1351,6 +1352,133 @@ def _run_configure(
         # coverage of each 50-50 routing outcome.
         script = f"RANDOM={random_seed}\n{script}"
     return _run(script, tmp_path, {**effective_environment, "TEST_PR_LABELS": json.dumps(labels)})
+
+
+def _unit_test_scope(tmp_path, pr_files_environment, paths):
+    """Feed the existing validated PR file list to the scope check."""
+    records = [{"filename": path} for path in paths]
+    Path(pr_files_environment["TEST_PR_RESPONSE"]).write_text(json.dumps(records))
+    pr_files_environment["PR_CHANGED_FILES"] = str(len(records))
+    files = _step("cicd-main.yml", "configure", "unit-test-pr-files")
+    result, outputs = _run(files["run"], tmp_path, pr_files_environment)
+    assert result.returncode == 0 and outputs["ready"] == "true", result.stderr
+
+    step = _step("cicd-main.yml", "configure", "test-scope")
+    rules = ROOT / ".github/workflows/config/unit-test-scopes.yml"
+    script = 'gh() { cat "$RULES"; }\n' + step["run"]
+    env = {
+        **pr_files_environment,
+        "GITHUB_EVENT_NAME": "push",
+        "RULES": str(rules),
+        "BASE_SHA": "base",
+    }
+    result, outputs = _run(script, tmp_path, env)
+    assert result.returncode == 0, result.stderr
+    return outputs
+
+
+@pytest.mark.parametrize(
+    "paths,scoped",
+    [
+        ([], False),
+        (["megatron/bridge/model.py", "examples/bridge/run.py"], True),
+        (["examples/bridge/run.py", "megatron/core/model.py"], False),
+        (["megatron/bridge_extra/model.py"], False),
+        (["megatron/bridge/model.py", "tests/unit_tests/bridge/test_model.py"], True),
+    ],
+)
+def test_unit_test_scope_requires_the_whole_diff(tmp_path, pr_files_environment, paths, scoped):
+    outputs = _unit_test_scope(tmp_path, pr_files_environment, paths)
+    assert outputs.get("unit_test_dir") == ("tests/unit_tests/bridge" if scoped else None)
+
+
+@pytest.mark.parametrize(
+    "platform,job",
+    [("dgx_h100", "cicd-parse-unit-tests"), ("dgx_gb200", "cicd-parse-unit-tests-gb200")],
+)
+def test_bridge_model_change_keeps_its_mandatory_tests(
+    tmp_path, shell_environment, pr_files_environment, platform, job
+):
+    """A Bridge-only run still schedules every test mapped to the changed Bridge source."""
+    change = "megatron/bridge/models/qwen/qwen35/qwen35_vl_config.py"
+    scope = _unit_test_scope(tmp_path, pr_files_environment, [change])
+    env = {
+        **shell_environment,
+        "UNIT_TEST_DIR": scope["unit_test_dir"],
+        "UNIT_TEST_EXTRA_DIRS": scope["unit_test_extra_dirs"],
+    }
+    result, outputs = _run(_step("cicd-main.yml", job, "parse-unit-tests")["run"], tmp_path, env)
+    assert result.returncode == 0, result.stderr
+    (matrix,) = outputs.values()
+
+    def mandatory(bucket: str) -> set[str]:
+        """Run the real mandatory-test mapping for one bucket of this platform."""
+        selection = tmp_path / "selected-tests"
+        selection.write_text("")
+        subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "tests/unit_tests/testmon_mandatory.py"),
+                "--changed-files",
+                str(tmp_path / "runner/unit-test-pr-files/changed-files"),
+                "--bucket",
+                bucket,
+                "--platform",
+                platform,
+                "--selection",
+                str(selection),
+            ],
+            cwd=ROOT,
+            check=True,
+        )
+        return set((tmp_path / "mandatory-tests").read_text().splitlines())
+
+    required = mandatory("tests/unit_tests/**/*.py")
+    kept = set().union(*(mandatory(entry["bucket"]) for entry in json.loads(matrix)))
+    assert required and kept == required
+
+
+@pytest.mark.parametrize("event,normal_mode", [("push", "enforce"), ("merge_group", "baseline")])
+def test_scoped_runs_skip_other_suites_and_testmon(
+    tmp_path, configure_environment, event, normal_mode
+):
+    """Disallow partial Testmon baselines and always run the scoped tests."""
+    jobs = yaml.safe_load((ROOT / ".github/workflows/cicd-main.yml").read_text())["jobs"]
+    github = SimpleNamespace(
+        event_name=event,
+        event=SimpleNamespace(merge_group=SimpleNamespace(base_ref="refs/heads/main")),
+    )
+    for directory, mode in [("", normal_mode), ("tests/unit_tests/bridge", "full")]:
+        env = {
+            **configure_environment,
+            "UNIT_TEST_DIR": directory,
+            "IS_MERGE_GROUP": str(event == "merge_group").lower(),
+            "EVENT_NAME": event,
+            "ENABLE_SELECTIVE_UNIT_TESTS": "true",
+        }
+        labels = ["Run large unit tests", "Run NeMoRL tests"]
+        result, outputs = _run_configure(tmp_path, env, labels)
+        assert result.returncode == 0, result.stderr
+        steps = {"configure": outputs, "test-scope": {"unit_test_dir": directory}}
+        expression = jobs["configure"]["outputs"]["unit_testmon_mode"]
+        assert _expression(expression, steps=steps, github=github) == mode
+        if directory:
+            assert outputs["unit_testmon_eligible"] == "false"
+            assert outputs["run_h100_functional"] == outputs["run_functional"] == "false"
+            assert outputs["run_large_unit_tests"] == outputs["run_nemo_rl"] == "false"
+
+
+def test_bridge_matrix_uses_only_bridge_on_each_platform(tmp_path, shell_environment):
+    """GB200 borrows the catch-all launch settings without scheduling its other tests."""
+    env = {**shell_environment, "UNIT_TEST_DIR": "tests/unit_tests/bridge"}
+    for suffix in ("", "-gb200"):
+        step = _step("cicd-main.yml", "cicd-parse-unit-tests" + suffix, "parse-unit-tests")
+        result, matrix = _run(step["run"], tmp_path, env)
+        assert result.returncode == 0, result.stderr
+        expected = {"bucket": "tests/unit_tests/bridge/**/*.py"}
+        if suffix == "-gb200":
+            expected["recipe_bucket"] = "tests/unit_tests/**/*.py"
+        assert json.loads(matrix["unit-tests" + suffix]) == [expected]
 
 
 @pytest.mark.parametrize(
