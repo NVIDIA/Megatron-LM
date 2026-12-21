@@ -1456,6 +1456,10 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 )
             else:
                 self.mamba_metadata = MambaMetadata(
+                    protect_async_imports=(
+                        self.config.disaggregation_role == "decode"
+                        and self.config.async_sched_mode == AsyncScheduleMode.ASYNC
+                    ),
                     max_requests=self.max_requests,
                     max_tokens=self.max_tokens,
                     reserve_dummy_state_slot=self.reserve_recurrent_state_dummy_slot,

@@ -1,5 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
@@ -39,6 +41,38 @@ class TestMambaMetadata:
 
         assert metadata.mamba_state_free_slot_count == 2
         assert int(metadata.allocate_slot()) == slot
+
+    @pytest.mark.parametrize("protect, complete", [(False, False), (True, False), (True, True)])
+    def test_async_import_waits_for_last_slot_writer(self, protect: bool, complete: bool) -> None:
+        """An external write can start as soon as the allocator returns a live slot."""
+        metadata = MambaMetadata(max_requests=2, max_tokens=4, protect_async_imports=protect)
+        slots = [metadata.allocate_slot(), metadata.allocate_slot()]
+        metadata.request_to_mamba_state_idx[:2] = torch.tensor(slots)
+
+        with patch("torch.cuda.current_stream") as current_stream:
+            record = current_stream.return_value.record_event
+            done = record.return_value
+            done.query.return_value = complete
+            metadata.free_slots(torch.tensor([0, 1]))
+            done.synchronize.assert_not_called()
+
+            if protect:
+                record.assert_called_once_with()
+            else:
+                record.assert_not_called()
+
+            assert metadata.allocate_slot() == slots[1]
+            if protect and not complete:
+                done.synchronize.assert_called_once_with()
+            else:
+                done.synchronize.assert_not_called()
+
+            # The same event covers both slots and is now complete.
+            done.synchronize.reset_mock()
+            done.query.return_value = True
+            assert metadata.allocate_slot() == slots[0]
+            done.synchronize.assert_not_called()
+            assert done.query.call_count == (2 if protect else 0)
 
     def test_allocated_slots_do_not_alias_free_slot_stack(self):
         metadata = MambaMetadata(max_requests=3, max_tokens=4)
