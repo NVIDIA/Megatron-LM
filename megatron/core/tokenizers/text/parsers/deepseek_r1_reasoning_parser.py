@@ -5,6 +5,9 @@ from megatron.core.tokenizers.text.parsers.base_parser import BaseParser
 class DeepSeekR1ReasoningParser(BaseParser):
     """Parser for DeepSeek R1 style reasoning output."""
 
+    # `parse` drops any text before these, so streaming holds a reply that may still open with one.
+    reasoning_start_markers = ("<think>",)
+
     @staticmethod
     def parse(text: str, **kwargs) -> tuple[str, dict[str, str]]:
         """Extract reasoning content delimited by `<think>...</think>` tags.

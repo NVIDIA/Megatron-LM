@@ -10,8 +10,11 @@ from transformers import PreTrainedTokenizerFast
 
 from megatron.core.inference.async_stream import AsyncStream
 from megatron.core.inference.text_generation_server.dynamic_text_gen_server.endpoints.chat_completions import (
+    _ChatRequestOptions,
     _sanitize_chat_template_kwargs,
     _sanitize_messages_for_template,
+    _streaming_chat_parsers,
+    apply_parsers,
 )
 from megatron.core.inference.text_generation_server.dynamic_text_gen_server.incremental_detokenizer import (
     HuggingFaceFastIncrementalDetokenizer,
@@ -336,6 +339,53 @@ async def test_openai_stream_preserves_chat_top_logprobs_with_parser():
     ]
     assert finished["choices"][0]["finish_reason"] == "stop"
     assert records[-1] == "data: [DONE]\n\n"
+
+
+def _stream_reasoning_reply(parser_name, pieces):
+    """Stream `pieces` through the chat endpoint's parser; return the streamed and whole parses."""
+    (parser,) = _streaming_chat_parsers([parser_name], _ChatRequestOptions.from_request({}, {}), 1)
+    text, deltas = "", []
+    for piece in pieces:
+        text += piece
+        deltas.extend(parser.parse(text))
+    deltas.extend(parser.parse(text, finished=True))
+    reasoning = "".join(delta.get("reasoning_content", "") for delta in deltas)
+    content = "".join(delta.get("content", "") for delta in deltas)
+    whole_content, metadata = apply_parsers(text, None, [parser_name], False)
+    return (reasoning, content), (metadata["reasoning"], whole_content)
+
+
+@pytest.mark.parametrize("parser_name", ["deepseek-r1-reasoning", "nemotron-v3-reasoning"])
+@pytest.mark.parametrize(
+    "pieces",
+    [
+        ["\n", "<think>", "Let me think.", "</think>", "The answer."],
+        # A tokenizer without `<think>` as one token.
+        ["<", "think", ">", "Let me think.", "</think>", "The answer."],
+        [" \n", "<th", "ink>", "Let me think.", "</think>", "The answer."],
+    ],
+    ids=["newline-before-think", "split-think", "whitespace-before-split-think"],
+)
+def test_streaming_chat_parser_streams_reasoning_after_text_before_think(parser_name, pieces):
+    # The parser drops the text before `<think>`, so the stream must not send it as reasoning.
+    streamed, whole = _stream_reasoning_reply(parser_name, pieces)
+    assert streamed == whole == ("Let me think.", "The answer.")
+
+
+@pytest.mark.parametrize("parser_name", ["deepseek-r1-reasoning", "nemotron-v3-reasoning"])
+@pytest.mark.parametrize(
+    "pieces, expected",
+    [
+        # The prompt opened the reasoning block, so the leading whitespace is reasoning.
+        (["\n", "Let me think.", "</think>", "The answer."], ("\nLet me think.", "The answer.")),
+        (["<", "b> is bold.", "</think>", "The answer."], ("<b> is bold.", "The answer.")),
+        (["\n", "\n"], ("\n\n", "")),
+    ],
+    ids=["whitespace-without-think", "not-think", "whitespace-only"],
+)
+def test_streaming_chat_parser_releases_held_reasoning(parser_name, pieces, expected):
+    streamed, whole = _stream_reasoning_reply(parser_name, pieces)
+    assert streamed == whole == expected
 
 
 def test_streaming_chat_parser_emits_structured_stable_tool_call_deltas():
