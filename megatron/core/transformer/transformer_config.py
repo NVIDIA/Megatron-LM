@@ -1007,8 +1007,10 @@ class TransformerConfig(ModelParallelConfig):
     moe_megakernel_backend: Optional[str] = None
     """Optional backend that replaces MoE dispatch, expert computation, and combine.
     Supported values: None, "mok", and "te". The "te" backend composes NCCL EP dispatch,
-    grouped MLP, and combine in one Transformer Engine Sequential. When set, the backend owns
-    dispatch/combine;
+    grouped MLP, and combine in one Transformer Engine Sequential. It requires
+    moe_single_grouped_weight, moe_router_fusion, and compact top-k probabilities and
+    expert IDs without per-expert token dropping.
+    When set, the backend owns dispatch and combine. The native dispatcher settings
     moe_token_dispatcher_type and moe_flex_dispatcher_backend do not select its transport.
     """
 
@@ -2236,6 +2238,7 @@ class TransformerConfig(ModelParallelConfig):
             "moe_ncclep_zero_copy",
             "moe_pad_expert_input_to_capacity",
             "moe_router_padding_for_quantization",
+            "moe_enable_routing_replay",
             "moe_virtual_expert_load_balance",
             "moe_shortcut_connection",
             "cpu_offloading",
@@ -2251,6 +2254,35 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError("The TE MoE backend requires transformer_impl='transformer_engine'")
         if self.moe_router_dtype == "fp64":
             raise ValueError("The TE MoE backend requires FP32 router probabilities")
+        if not self.moe_single_grouped_weight:
+            raise ValueError("The TE MoE backend requires moe_single_grouped_weight=True")
+        if not self.moe_router_fusion:
+            raise ValueError("The TE MoE backend requires moe_router_fusion=True")
+        from megatron.core.transformer.moe.moe_utils import (
+            fused_topk_with_score_function_supports_topk_indices,
+        )
+
+        if not fused_topk_with_score_function_supports_topk_indices:
+            raise ValueError("The TE MoE backend requires a fused router with topk_indices support")
+        # Per-expert dropping needs the full routing map. Negative factors disable dropping.
+        capacity = self.moe_expert_capacity_factor
+        if capacity is not None and (capacity >= 0 or not math.isfinite(capacity)):
+            raise ValueError(
+                "The TE MoE backend requires moe_expert_capacity_factor=None. "
+                "Use moe_expert_rank_capacity_factor to bound receive capacity."
+            )
+        balancing = self.moe_router_load_balancing_type
+        balancing = balancing if isinstance(balancing, list) else [balancing]
+        if "sinkhorn" in balancing:
+            raise ValueError("The TE MoE backend does not support sinkhorn routing.")
+        if (
+            "quantile_balancing" in balancing
+            and self.moe_router_quantile_balancing_estimation_scope == "micro_batch"
+        ):
+            raise ValueError(
+                "The TE MoE backend does not support micro_batch quantile balancing "
+                "because it requires an unfused router."
+            )
         if self.moe_expert_rank_capacity_factor is not None and (
             not math.isfinite(self.moe_expert_rank_capacity_factor)
             or self.moe_expert_rank_capacity_factor <= 0

@@ -1094,6 +1094,7 @@ def test_partial_offload_warmup_preserves_attention_output(monkeypatch, attentio
             0.0,
             {
                 "moe_megakernel_backend": "te",
+                "moe_router_fusion": True,
                 "use_cpu_initialization": False,
                 "expert_model_parallel_size": 2,
                 "expert_tensor_parallel_size": 1,
@@ -1115,6 +1116,7 @@ def test_partial_offload_warmup_preserves_attention_output(monkeypatch, attentio
             0.0,
             {
                 "moe_megakernel_backend": "te",
+                "moe_router_fusion": True,
                 "use_cpu_initialization": False,
                 "expert_model_parallel_size": 2,
                 "expert_tensor_parallel_size": 1,

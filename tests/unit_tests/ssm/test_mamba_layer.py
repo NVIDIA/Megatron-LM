@@ -259,6 +259,7 @@ def test_mamba_te_graph_replays_two_microbatches_with_eager_moe_config(monkeypat
                 activation_func=torch.nn.functional.silu,
                 add_bias_linear=False,
                 moe_megakernel_backend="te",
+                moe_router_fusion=True,
                 moe_single_grouped_weight=True,
                 moe_expert_rank_capacity_factor=None,
             )

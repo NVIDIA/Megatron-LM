@@ -98,15 +98,6 @@ def test_dense_route_indices_dtype(
     router.config.moe_megakernel_backend = "mok"
     assert TopKRouter._dense_route_indices_dtype(router) is None
 
-    # TE bypasses native dispatchers and consumes compact int64 routes directly.
-    router.config.moe_megakernel_backend = "te"
-    assert TopKRouter._dense_route_indices_dtype(router) == (
-        torch.int64 if capacity_factor is None else None
-    )
-    assert TopKRouter._compact_route_probs(router, True)
-    router.config.moe_router_fusion = False
-    assert TopKRouter._dense_route_indices_dtype(router) is None
-
 
 @pytest.mark.parametrize("supports_topk_indices", [False, True])
 def test_fused_router_only_forwards_supported_topk_indices(monkeypatch, supports_topk_indices):
@@ -2236,6 +2227,38 @@ class TestHashRouting:
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
         RouterReplay.clear_global_router_replay_instances()
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not torch.cuda.is_available() or not HAVE_DENSE_ROUTER_FUSION,
+        reason="TE dense fused router output is not available",
+    )
+    @pytest.mark.parametrize("num_hash_layers", [0, 1], ids=["learned", "hash"])
+    def test_te_megakernel_compact_routes(self, num_hash_layers):
+        """TE consumes the same routes and gradients as all-to-all, including aux loss."""
+        config = _hash_routing_config(
+            moe_num_hash_layers=num_hash_layers,
+            moe_router_fusion=True,
+            moe_aux_loss_coeff=0.01,
+            moe_flex_dispatcher_backend="hybridep",
+        )
+        router = _make_hash_router(config, layer_number=1).cuda()
+        logits = torch.randn(4, 2, config.num_moe_experts, device="cuda", requires_grad=True)
+        input_ids = torch.arange(8, device="cuda").reshape(2, 4)
+        full_probs, mask = router.routing(logits, input_ids=input_ids)
+
+        config.moe_megakernel_backend = "te"
+        probs, indices = router.routing(logits, input_ids=input_ids)
+        assert indices.dtype == torch.int64
+        assert indices.shape == probs.shape == (8, config.moe_router_topk)
+        assert torch.equal(torch.zeros_like(mask).scatter_(1, indices, True), mask)
+        expected = full_probs.gather(1, indices)
+        torch.testing.assert_close(probs, expected)
+        grad = torch.randn_like(probs)
+        torch.testing.assert_close(
+            torch.autograd.grad(probs, logits, grad)[0],
+            torch.autograd.grad(expected, logits, grad)[0],
+        )
 
     @pytest.mark.internal
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")

@@ -15,14 +15,12 @@ from megatron.core.extensions.transformer_engine import (
     TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT,
     _get_fused_linears_quant_context,
 )
-from megatron.core.ops.moe.route_adapter import routing_map_to_indices
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.moe.megakernel.backend import MegakernelBackend
 from megatron.core.transformer.moe.moe_layer_mixins import TEMoECudaGraphPartialCaptureSignal
-from megatron.core.typed_torch import apply_module
 from megatron.core.utils import is_te_min_version
 
 if TYPE_CHECKING:
@@ -207,7 +205,7 @@ class TEFusedMoEOp(MegakernelBackend):
 
             if is_graph_capturing():
                 try:
-                    probs, routing_map = layer.route(
+                    probs, indices = layer.route(
                         hidden_states,
                         padding_mask,
                         input_ids,
@@ -215,68 +213,42 @@ class TEFusedMoEOp(MegakernelBackend):
                         replay_topk_idx=replay_topk_idx,
                     )
                 except TEMoECudaGraphPartialCaptureSignal as signal:
+                    # Router-only capture ends before padding and dtype conversion.
                     return signal.get_early_return_outputs(hidden_states, None)
-                return list(
-                    self.prepare_inputs(
-                        hidden_states,
-                        probs,
-                        routing_map,
-                        padding_mask,
-                        compact_routes=getattr(layer.router, "returns_compact_routes", False),
-                    )
-                )
+                return list(self.prepare_inputs(hidden_states, probs, indices, padding_mask))
         return super().forward_moe(
             layer, hidden_states, padding_mask, input_ids, packed_seq_params, replay_topk_idx
         )
 
-    def _forward_routed(self, layer, hidden_states, probs, routing_map, padding_mask):
-        return apply_module(self)(
-            hidden_states,
-            probs,
-            routing_map,
-            padding_mask,
-            compact_routes=getattr(layer.router, "returns_compact_routes", False),
-        )
-
-    def _routing_inputs(self, probs, routing_map, padding_mask, *, compact_routes=False):
-        """A dense integer mask and compact IDs can be identical in shape and dtype."""
-        topk = self.config.moe_router_topk
-        if compact_routes:
-            if routing_map.dtype not in (torch.int32, torch.int64) or routing_map.shape[-1] != topk:
-                raise ValueError("Compact routes must contain topk integer expert IDs per token")
-            if probs.shape != routing_map.shape:
-                raise ValueError(
-                    "Compact routing probabilities and indices must have the same shape"
-                )
-            indices = routing_map.reshape(-1, topk).contiguous()
-            weights = probs.reshape(-1, topk).float().contiguous()
-            if padding_mask is not None:
-                if padding_mask.ndim != 2 or padding_mask.numel() != indices.shape[0]:
-                    raise ValueError("padding_mask must be [batch, seq] with one entry per token")
-                if padding_mask.device != weights.device:
-                    raise ValueError("padding_mask must be on the probs device")
-                # Hidden states/router rows are sequence-first; the layer mask is batch-first.
-                mask = padding_mask.transpose(0, 1).reshape(-1, 1).bool()
-                indices = indices.masked_fill(mask, -1)
-                weights = weights.masked_fill(mask, 0)
-            return weights, indices
-        if routing_map.shape[-1] != self.config.num_moe_experts or probs.shape != routing_map.shape:
-            raise ValueError("Dense routes require one probability and mask entry per expert")
-        return routing_map_to_indices(
-            probs.reshape(-1, self.config.num_moe_experts).contiguous(),
-            routing_map.reshape(-1, self.config.num_moe_experts).contiguous(),
-            topk,
-            padding_mask,
-        )
+    def _routing_inputs(self, probs, indices, padding_mask):
+        """Prepare aligned [num_tokens, topk] weights and IDs for NCCL EP."""
+        if (
+            indices.ndim != 2
+            or indices.shape[1] != self.config.moe_router_topk
+            or indices.dtype != torch.int64
+        ):
+            raise ValueError("Compact routes must contain topk int64 expert IDs per token")
+        if probs.shape != indices.shape:
+            raise ValueError("Compact routing probabilities and indices must have the same shape")
+        indices = indices.contiguous()
+        weights = probs.float().contiguous()
+        if padding_mask is not None:
+            if padding_mask.ndim != 2 or padding_mask.numel() != indices.shape[0]:
+                raise ValueError("padding_mask must be [batch, seq] with one entry per token")
+            if padding_mask.device != weights.device:
+                raise ValueError("padding_mask must be on the probs device")
+            # Hidden states/router rows are sequence-first, the layer mask is batch-first.
+            mask = padding_mask.transpose(0, 1).reshape(-1, 1).bool()
+            indices = indices.masked_fill(mask, -1)
+            weights = weights.masked_fill(mask, 0)
+        return weights, indices
 
     def prepare_inputs(
         self,
         hidden_states: torch.Tensor,
         probs: torch.Tensor,
-        routing_map: torch.Tensor,
+        indices: torch.Tensor,
         padding_mask: torch.Tensor | None = None,
-        *,
-        compact_routes: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Prepare fixed-shape graph outputs without initializing EP or receiving tokens.
 
@@ -284,9 +256,7 @@ class TEFusedMoEOp(MegakernelBackend):
         The compact weights remain differentiable, including through padding masking.
         Receive counts, buffers, and TE operand preparation belong to ``forward``.
         """
-        weights, indices = self._routing_inputs(
-            probs, routing_map, padding_mask, compact_routes=compact_routes
-        )
+        weights, indices = self._routing_inputs(probs, indices, padding_mask)
         return hidden_states.contiguous(), weights, indices
 
     def forward(
@@ -296,10 +266,9 @@ class TEFusedMoEOp(MegakernelBackend):
         routing_map: torch.Tensor,
         padding_mask: torch.Tensor | None = None,
         *,
-        compact_routes: bool = False,
         routing_preprocessed: bool = False,
     ) -> torch.Tensor:
-        """Run NCCL EP and grouped MLP, retaining per-forward routing state for backward."""
+        """Run NCCL EP and grouped MLP with top-k expert IDs in ``routing_map``."""
         from transformer_engine.pytorch import ep
 
         if hidden_states.dtype != torch.bfloat16:
@@ -309,7 +278,7 @@ class TEFusedMoEOp(MegakernelBackend):
             weights, indices = probs, routing_map
         else:
             hidden_states, weights, indices = self.prepare_inputs(
-                hidden_states, probs, routing_map, padding_mask, compact_routes=compact_routes
+                hidden_states, probs, routing_map, padding_mask
             )
         shape = hidden_states.shape
         tokens = hidden_states.reshape(-1, shape[-1]).contiguous()

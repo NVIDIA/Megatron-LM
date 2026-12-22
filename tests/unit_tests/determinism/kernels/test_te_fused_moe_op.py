@@ -13,10 +13,8 @@ from tests.unit_tests.transformer.moe.test_te_fused_moe_op import te_config
 
 
 @pytest.mark.launch_on_gb200
-@pytest.mark.parametrize(
-    "compact_routes,routing_preprocessed", [(False, False), (True, False), (True, True)]
-)
-def test_te_fused_moe_op_replay(compact_routes, routing_preprocessed):
+@pytest.mark.parametrize("routing_preprocessed", [False, True])
+def test_te_fused_moe_op_replay(routing_preprocessed):
     """Compare output, input, router, and expert gradients byte-for-byte across replays."""
     from megatron.core.models.gpt.gpt_layer_specs import (
         get_gpt_layer_with_transformer_engine_submodules,
@@ -36,11 +34,7 @@ def test_te_fused_moe_op_replay(compact_routes, routing_preprocessed):
     Utils.initialize_model_parallel(expert_model_parallel_size=2)
     try:
         model_parallel_cuda_manual_seed(1234)
-        config = te_config(
-            deterministic_mode=True,
-            moe_expert_rank_capacity_factor=8.0,
-            moe_router_fusion=compact_routes,
-        )
+        config = te_config(deterministic_mode=True, moe_expert_rank_capacity_factor=8.0)
         groups = ProcessGroupCollection.use_mpu_process_groups()
         submodules = get_submodules(
             get_gpt_layer_with_transformer_engine_submodules(
@@ -52,9 +46,7 @@ def test_te_fused_moe_op_replay(compact_routes, routing_preprocessed):
             # Exercise the same tensor boundary consumed after partial graph replay.
             # Actual graph capture and eager equivalence are covered by the module tests.
             def prepare_inputs(module, args, kwargs):
-                return module.prepare_inputs(*args, compact_routes=kwargs["compact_routes"]), dict(
-                    kwargs, routing_preprocessed=True
-                )
+                return module.prepare_inputs(*args), dict(kwargs, routing_preprocessed=True)
 
             layer.megakernel_experts.register_forward_pre_hook(prepare_inputs, with_kwargs=True)
         seeded(1234 + Utils.rank)

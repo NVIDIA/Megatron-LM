@@ -619,13 +619,13 @@ class TopKRouter(Router):
     def _dense_route_indices_dtype(self) -> Optional[torch.dtype]:
         """Return the top-k index dtype for TE megakernel, MoonEP, or a supported Flex backend."""
         config = self.config
-        # TE consumes compact top-k pairs directly. Other megakernels still
-        # adapt the authoritative boolean routing map themselves.
-        te_megakernel = config.moe_megakernel_backend == "te"
-        if config.moe_megakernel_backend is not None and not te_megakernel:
+        # TE requires compact pairs for both learned and hash routing, independent of Flex.
+        if config.moe_megakernel_backend == "te":
+            return torch.int64
+        if config.moe_megakernel_backend is not None:
             return None
         fused_dense_routing = (
-            (config.moe_token_dispatcher_type == "flex" or te_megakernel)
+            config.moe_token_dispatcher_type == "flex"
             and config.moe_expert_capacity_factor is None
             and config.moe_router_fusion
             and fused_topk_with_score_function_supports_topk_indices
@@ -637,9 +637,7 @@ class TopKRouter(Router):
         if config.moe_virtual_expert_load_balance:
             # The MoonEP planner consumes int64 IDs for every routing mode.
             return torch.int64
-        elif fused_dense_routing and (
-            te_megakernel or backend in COMPACT_ROUTE_PROBS_FLEX_BACKENDS
-        ):
+        elif fused_dense_routing and backend in COMPACT_ROUTE_PROBS_FLEX_BACKENDS:
             return torch.int64
         elif (
             fused_dense_routing
@@ -651,11 +649,6 @@ class TopKRouter(Router):
             return torch.int16
         else:
             return None
-
-    @property
-    def returns_compact_routes(self) -> bool:
-        """Whether this router returns aligned top-k probabilities and expert IDs."""
-        return self._compact_route_probs(self._dense_route_indices_dtype() is not None)
 
     def _compact_route_probs(self, dense_output: bool) -> bool:
         """Whether dense top-k indices come with compact [num_tokens, topk] probs.
@@ -1438,9 +1431,8 @@ class TopKRouter(Router):
                 )
                 actual_routing_map = routing_map
                 if actual_routing_map.dtype != torch.bool:
-                    # Dense top-k indices [num_tokens, topk] (flex dispatcher backends): the
-                    # diagnostics need the [num_tokens, num_experts] bool map. Invalid routes
-                    # (-1, padding rows) are dropped; scatter_add keeps duplicates deterministic.
+                    # Diagnostics require a [num_tokens, num_experts] boolean map.
+                    # Drop invalid routes (-1) and use scatter_add to handle duplicates.
                     valid = actual_routing_map >= 0
                     actual_routing_map = (
                         torch.zeros_like(scores_for_aux_loss, dtype=torch.int32)
@@ -1782,11 +1774,6 @@ class InferenceTopKRouter(TopKRouter):
         # Squeezing that singleton route dimension breaks inference dispatchers
         # and fused-MoE kernels, all of which index the top-k axis explicitly.
         return probs, top_indices
-
-    @property
-    def returns_compact_routes(self) -> bool:
-        """The inference fast path always emits compact routes."""
-        return InferenceMode.is_active() or super().returns_compact_routes
 
     def forward(
         self,
