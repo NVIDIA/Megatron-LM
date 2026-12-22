@@ -10,6 +10,11 @@ import torch
 from megatron.core.full_cuda_graph import FullCudaGraphWrapper
 from megatron.core.model_parallel_config import ModelParallelConfig
 from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
+from megatron.core.tensor_parallel import gtp_placements
+from megatron.core.tensor_parallel.gtp_symmetric_memory import (
+    deregister_and_clear_gtp_symm_pools,
+    register_gtp_symm_pool,
+)
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (
     _torchrun_dist_init,
     reset_gtp_globals,
@@ -91,6 +96,107 @@ def test_full_iteration_wgrad_reduce_scatter_lag_k(monkeypatch, lag):
         wrapper.reset_cuda_graph()
 
 
+def test_full_iteration_wgrad_rs_lag_registered_symm_pool_reuse(monkeypatch):
+    """Registered-pool lag-K replay recycles one symmetric buffer behind a delayed RS."""
+    world_size = torch.distributed.get_world_size()
+    rank = torch.distributed.get_rank()
+    if not gtp.HAVE_TE or world_size < 2:
+        pytest.skip("requires TransformerEngine GTP and at least two ranks")
+
+    lag = 3
+    num_weights = lag + 2
+    group = torch.distributed.new_group(list(range(world_size)))
+    wrapper = None
+    try:
+        monkeypatch.setattr("megatron.core.full_cuda_graph.get_all_rng_states", lambda: {})
+        monkeypatch.setattr(gtp, "_FULL_ITERATION", True)
+        monkeypatch.setattr(gtp.GTP_CONFIG, "async_reduction", True)
+        monkeypatch.setattr(gtp.GTP_CONFIG, "wgrad_rs_lag", lag)
+        monkeypatch.setattr(gtp.GTP_CONFIG, "calculate_per_token_loss", True)
+        monkeypatch.setattr(gtp.GTP_CONFIG, "reduce_scatter_with_fp32_accumulation", False)
+        monkeypatch.setattr(gtp.GTP_CONFIG, "check_param_states", False)
+
+        orig_reduce_scatter = gtp_placements.reduce_scatter_along_first_dim
+        rs_calls = 0
+
+        def delayed_reduce_scatter(*args, **kwargs):
+            nonlocal rs_calls
+            rs_calls += 1
+            torch.cuda._sleep(20_000_000)
+            return orig_reduce_scatter(*args, **kwargs)
+
+        monkeypatch.setattr(
+            gtp_placements, "reduce_scatter_along_first_dim", delayed_reduce_scatter
+        )
+
+        register_gtp_symm_pool(group)
+        module = torch.nn.Module()
+        names = [f"weight{i}" for i in range(num_weights)]
+        for name in names:
+            module.register_parameter(
+                name,
+                torch.nn.Parameter(
+                    torch.zeros((64 * world_size, 64), dtype=torch.bfloat16, device="cuda")
+                ),
+            )
+        gtp.wrap_module_params_gtp(module, names, group)
+        gtp.classify_gtp_chains(module)
+        weights = [getattr(module, name) for name in names]
+        for weight in weights:
+            weight.prev_w = object()
+            weight.main_grad = torch.zeros(weight.shape, dtype=torch.float32, device="cuda")
+        sources = [torch.empty(weights[0]._unsharded_shape, device="cuda") for _ in weights]
+
+        pointers = []
+        queue_depths = []
+
+        def forward_backward_func(**_):
+            for weight in weights:
+                weight.main_grad.zero_()
+            for weight, source in zip(weights, sources):
+                buffer = weight.get_wgrad_tensor()
+                assert getattr(weight._wgrad_symm_slot, "_gtp_symm_group", None) is group
+                pointers.append(buffer.data_ptr())
+                # Overwriting the recycled buffer must wait on the prior weight's rs_event.
+                buffer.copy_(source)
+                weight.wgrad_reduce_scatter(buffer)
+                if not torch.cuda.is_current_stream_capturing():
+                    queue_depths.append(len(gtp._INFLIGHT_WGRAD_RS[weight.chain_id]))
+            gtp._collect_inflight_wgrad_reduce_scatters()
+            torch.cuda.current_stream().wait_stream(weights[0]._cached_rs_stream)
+            return [{"loss": weights[0].main_grad}]
+
+        wrapper = FullCudaGraphWrapper(forward_backward_func, cuda_graph_warmup_steps=1)
+        wrapper.reset_cuda_graph()
+        kwargs = dict(
+            model=[torch.nn.Identity()],
+            data_iterator=None,
+            num_microbatches=1,
+            seq_length=1,
+            forward_only=False,
+        )
+        for step in range(5):
+            for index, source in enumerate(sources):
+                source.fill_((rank + 1 + step) * (index + 1))
+            wrapper(**kwargs)
+            torch.cuda.synchronize()
+            ranks_sum = world_size * (world_size + 1) // 2 + world_size * step
+            for index, weight in enumerate(weights):
+                assert torch.equal(
+                    weight.main_grad, torch.full_like(weight.main_grad, (index + 1) * ranks_sum)
+                )
+        assert len(pointers) == 2 * num_weights
+        assert len(set(pointers)) == 1
+        assert rs_calls == 2 * num_weights
+        assert max(queue_depths) == lag
+    finally:
+        torch.cuda.synchronize()
+        if wrapper is not None:
+            wrapper.reset_cuda_graph()
+        deregister_and_clear_gtp_symm_pools()
+        torch.distributed.destroy_process_group(group)
+
+
 def test_recycle_matching_symm_wgrad_buf_preserves_queue_and_skips_behind_larger():
     """Buffer recycle frees matching send buffers with ready_event without draining the queue."""
     group = object()
@@ -124,25 +230,28 @@ def test_recycle_matching_symm_wgrad_buf_preserves_queue_and_skips_behind_larger
     small1 = _make_stub("small1", (64, 64))
     small2 = _make_stub("small2", (64, 64))
 
-    # Matching small weight behind an unrecycled larger RS: do NOT recycle.
-    gtp._INFLIGHT_WGRAD_RS["test_chain"] = [large1, small1]
-    gtp.GTPShardedParam._recycle_matching_symm_wgrad_buf(small2)
-    assert recycled == []
-    assert gtp._INFLIGHT_WGRAD_RS["test_chain"] == [large1, small1]
+    try:
+        # Matching small weight behind an unrecycled larger RS: do NOT recycle.
+        gtp._INFLIGHT_WGRAD_RS["test_chain"] = [large1, small1]
+        gtp.GTPShardedParam._recycle_matching_symm_wgrad_buf(small2)
+        assert recycled == []
+        assert gtp._INFLIGHT_WGRAD_RS["test_chain"] == [large1, small1]
 
-    # Matching large weight behind a smaller RS: recycle large1's send buffer, keep queue intact.
-    gtp._INFLIGHT_WGRAD_RS["test_chain"] = [small1, large1]
-    gtp.GTPShardedParam._recycle_matching_symm_wgrad_buf(large2)
-    assert recycled == ["large1"]
-    assert large1._wgrad_input_bufs is None
-    assert gtp._INFLIGHT_WGRAD_RS["test_chain"] == [small1, large1]
+        # Matching large weight behind a smaller RS: recycle large1's send buffer, keep queue intact.
+        gtp._INFLIGHT_WGRAD_RS["test_chain"] = [small1, large1]
+        gtp.GTPShardedParam._recycle_matching_symm_wgrad_buf(large2)
+        assert recycled == ["large1"]
+        assert large1._wgrad_input_bufs is None
+        assert gtp._INFLIGHT_WGRAD_RS["test_chain"] == [small1, large1]
 
-    # Once large1's send buffer is already recycled, small2 behind it CAN recycle small1.
-    gtp._INFLIGHT_WGRAD_RS["test_chain"] = [large1, small1]
-    gtp.GTPShardedParam._recycle_matching_symm_wgrad_buf(small2)
-    assert recycled == ["large1", "small1"]
-    assert small1._wgrad_input_bufs is None
-    assert gtp._INFLIGHT_WGRAD_RS["test_chain"] == [large1, small1]
+        # Once large1's send buffer is already recycled, small2 behind it CAN recycle small1.
+        gtp._INFLIGHT_WGRAD_RS["test_chain"] = [large1, small1]
+        gtp.GTPShardedParam._recycle_matching_symm_wgrad_buf(small2)
+        assert recycled == ["large1", "small1"]
+        assert small1._wgrad_input_bufs is None
+        assert gtp._INFLIGHT_WGRAD_RS["test_chain"] == [large1, small1]
+    finally:
+        gtp._INFLIGHT_WGRAD_RS.pop("test_chain", None)
 
 
 def test_gtp_remat_wgrad_rs_lag_config(monkeypatch):
