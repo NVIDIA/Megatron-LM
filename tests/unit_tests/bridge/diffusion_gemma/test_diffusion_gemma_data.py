@@ -390,6 +390,8 @@ def test_splits_are_marked_so_evaluation_uses_its_micro_batch_size(monkeypatch, 
                 pin_memory=False,
                 persistent_workers=False,
             ),
+            # DiffusionGemma brings its own datasets, so training requires data.dataset to be None.
+            dataset=None,
             yields_unpacked_samples=lambda: False,
         ),
         model=SimpleNamespace(
