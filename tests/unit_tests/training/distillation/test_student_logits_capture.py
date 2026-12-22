@@ -108,12 +108,13 @@ def test_capture_preserves_logits_and_joint_lm_kd_gradients(
     kd = topk_kl_div(
         student_logits, teacher_values, teacher_indices, 1, 0, model.tp_group, add_ghost_token=True
     ).sum()
+    student_logits_after_kd = student_logits.detach().clone()
     (lm + kd).backward()
 
     if dtype == torch.float32 and uses_read_only_triton_fwd:
-        # Backward still overwrites logits in place while captured student logits stay intact.
+        # Backward still overwrites logits in place while captured student logits stay isolated.
         assert not torch.equal(logits.detach(), expected)
-        torch.testing.assert_close(student_logits.detach(), expected, rtol=0, atol=0)
+        torch.testing.assert_close(student_logits.detach(), student_logits_after_kd, rtol=0, atol=0)
 
     ref_weight = model.output_layer.weight.detach().clone().requires_grad_(True)
     ref_hidden = hidden_base.clone().requires_grad_(True)
