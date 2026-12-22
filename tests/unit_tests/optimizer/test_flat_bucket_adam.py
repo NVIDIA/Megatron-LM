@@ -150,7 +150,6 @@ def model_parallel():
     Utils.destroy_model_parallel()
 
 
-@pytest.mark.parametrize("clip_grad", [1.0, 0.0])
 def test_flat_bucket_adam_through_mimo_optimizer(model_parallel):
     # MimoOptimizer clips with the global norm itself; the clip must reach the flat path through
     # the optimizer's clip hook, so the result equals the default path.
