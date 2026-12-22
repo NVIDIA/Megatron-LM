@@ -743,12 +743,15 @@ is not required; `moe_token_dispatcher_type` and `moe_flex_dispatcher_backend` d
 choose this backend's transport. Expert TP must be one and EP must be at least two.
 For attention TP greater than one, enable `--sequence-parallel` and explicitly set
 `--expert-tensor-parallel-size 1` because expert TP defaults to attention TP.
-Dispatch forward and combine backward default to BF16. Set both to the same precision
-as the expert GEMMs. For MXFP8, add `--fp8-format e4m3 --fp8-recipe mxfp8` and
-`--moe-dispatch-fwd-dtype mxfp8 --moe-combine-bwd-dtype mxfp8`. Hidden size must
-be divisible by 512. For native MXFP8 parameters, also use
-`--use-distributed-optimizer --fp8-param-gather`. Dispatch backward and combine
-forward retain BF16 communication.
+
+For MXFP8, add `--fp8-format e4m3 --fp8-recipe mxfp8`. The TE megakernel automatically
+sets `--moe-dispatch-fwd-dtype` and `--moe-combine-bwd-dtype` to `mxfp8` and warns
+when it changes the BF16 defaults. You can omit both flags. If you specify them,
+use the same dtype for both. MXFP8 requires a hidden size divisible by 512.
+For native MXFP8 parameters, also use `--use-distributed-optimizer --fp8-param-gather`.
+
+At runtime, dispatch forward and combine backward follow each layer's effective
+expert GEMM recipe. Dispatch backward and combine forward always use BF16.
 
 | Effective expert precision | Dispatch forward and combine backward |
 | --- | --- |
@@ -756,12 +759,11 @@ forward retain BF16 communication.
 | MXFP8 E4M3 | MXFP8 |
 | NVFP4 or other recipes | Unsupported |
 
-An explicit expert precision override changes both communication directions for that
-layer. Apply the same override to FC1 and FC2. For example, an MXFP8 backbone can
-communicate in MXFP8 while a BF16 MTP layer uses BF16 communication. The same rule
-applies to BF16 first and last layers and to evaluation overrides. BF16 compute
-requires BF16 expert weights. A layer that inherits the global precision raises an
-error if the configured communication format does not match its compute precision.
+For example, an MXFP8 backbone can use BF16 communication in the first and last
+layers or in MTP. Apply the same precision override to expert FC1 and FC2. A change
+in the effective recipe, including during evaluation, updates communication for
+that layer only. BF16 compute requires BF16 expert weights. With FP8 parameter
+gathering, use `--te-precision-config-file` to keep MTP weights and compute in BF16.
 
 Without a rank capacity factor, NCCL EP sizes receive tensors from actual token counts.
 `moe_expert_rank_capacity_factor` selects a fixed receive allocation, rounded to the

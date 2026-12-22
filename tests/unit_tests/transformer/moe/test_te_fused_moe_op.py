@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Contracts and distributed numerical checks for the NCCL EP TE backend."""
 
+import warnings
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -8,6 +9,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from megatron.core._rank_utils import safe_get_rank
 from megatron.core.activations import squared_relu
 from megatron.core.fusions.fused_bias_geglu import quick_gelu
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -52,11 +54,24 @@ def te_config(**overrides):
     return TransformerConfig(**values)
 
 
-@pytest.mark.parametrize("options", [{}, _MXFP8_CONFIG, dict(_MXFP8_CONFIG, fp8_param=True)])
-def test_te_backend_precision_config(options):
-    config = te_config(**options)
+@pytest.mark.parametrize(
+    "options, expected_dtype, adjusted",
+    [
+        ({}, "bf16", False),
+        (dict(fp8="e4m3", fp8_recipe="mxfp8"), "mxfp8", True),
+        (_MXFP8_CONFIG, "mxfp8", False),
+        (dict(_MXFP8_CONFIG, fp8_param=True), "mxfp8", False),
+    ],
+)
+def test_te_backend_precision_config(options, expected_dtype, adjusted):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        config = te_config(**options)
     assert config.moe_megakernel_backend == "te"
     assert not config.use_transformer_engine_op_fuser
+    assert config.moe_dispatch_fwd_dtype == config.moe_combine_bwd_dtype == expected_dtype
+    if safe_get_rank() == 0:
+        assert any("--moe-dispatch-fwd-dtype" in str(w.message) for w in caught) == adjusted
 
 
 @pytest.mark.parametrize("option", ["moe_dispatch_fwd_dtype", "moe_combine_bwd_dtype"])
@@ -65,11 +80,16 @@ def test_te_backend_requires_matching_communication_dtypes(option):
         te_config(**{option: "mxfp8"})
 
 
-def test_te_backend_checks_wire_alignment_independently_of_global_compute():
-    wire = dict(moe_dispatch_fwd_dtype="mxfp8", moe_combine_bwd_dtype="mxfp8")
-    te_config(**wire)
+@pytest.mark.parametrize(
+    "options",
+    [
+        dict(fp8="e4m3", fp8_recipe="mxfp8"),
+        dict(moe_dispatch_fwd_dtype="mxfp8", moe_combine_bwd_dtype="mxfp8"),
+    ],
+)
+def test_te_backend_checks_wire_alignment_independently_of_global_compute(options):
     with pytest.raises(ValueError, match="hidden_size divisible by 512"):
-        te_config(hidden_size=768, **wire)
+        te_config(hidden_size=768, **options)
 
 
 @pytest.mark.parametrize("setting", [None, "0", "true", "1"])
@@ -96,9 +116,10 @@ def test_te_backend_requires_explicit_overlap(monkeypatch, setting):
 
 
 def test_native_moe_allows_mxfp8_compute_with_default_bf16_communication():
-    te_config(
+    config = te_config(
         moe_megakernel_backend=None, moe_use_grouped_tensor=True, fp8="e4m3", fp8_recipe="mxfp8"
     )
+    assert config.moe_dispatch_fwd_dtype == config.moe_combine_bwd_dtype == "bf16"
 
 
 def test_te_backend_parallel_folding():
@@ -1135,7 +1156,7 @@ def test_te_local_cuda_graph_captures_moe():
 
 @pytest.fixture
 def te_cache_layer(request, monkeypatch):
-    """A real EP layer with BF16 weights and matching compute and communication dtypes."""
+    """A real EP layer with BF16 weights that can run under either compute recipe."""
     from tests.unit_tests.test_utilities import Utils
 
     if not torch.cuda.is_available() or Utils.world_size < 2 or Utils.world_size % 2:
@@ -1250,7 +1271,7 @@ def test_te_mega_op_refreshes_weight_quantizers(te_cache_layer):
         with torch.set_grad_enabled(train), fp8_autocast(enabled=True, fp8_recipe=outer):
             out, _ = layer(hidden)
         assert torch.isfinite(out).all()
-        op = layer.megakernel_experts._mega_op[0]
+        op = _check_ep_precision(layer, mxfp8=True)
         assert op.training == train
         for linear in (op[1], op[3]):
             assert linear.get_quantizer("forward", 1).with_2d_quantization is expected_2d
@@ -1281,9 +1302,10 @@ def test_te_mega_op_refreshes_weight_quantizers(te_cache_layer):
     bf16_op = _check_ep_precision(layer, mxfp8=False)
     assert bf16_op is not changed
     fc1.te_quant_params = fc2.te_quant_params = None
-    # Inheriting BF16 would reuse the cached BF16 op, but now violates the global settings.
-    with torch.no_grad(), pytest.raises(ValueError, match="--moe-dispatch-fwd-dtype bf16"):
+    # Removing the override keeps the same BF16 recipe outside FP8 autocast.
+    with torch.no_grad():
         layer(hidden)
+    assert _check_ep_precision(layer, mxfp8=False) is bf16_op
     assert run(True, True) is not bf16_op
 
 
@@ -1298,7 +1320,7 @@ def _check_ep_precision(layer, *, mxfp8):
         assert isinstance(owner.dispatch_fwd_quant_recipe, expected_type)
         assert isinstance(owner.combine_bwd_quant_recipe, expected_type)
     assert any(
-        isinstance(fused, FusedMoE)
+        isinstance(fused, FusedMoE) and fused._mxfp8 is mxfp8
         for group in op._module_groups
         for fused, _ in group._forward_ops
     )
@@ -1307,7 +1329,7 @@ def _check_ep_precision(layer, *, mxfp8):
 
 @pytest.mark.launch_on_gb200
 def test_te_mega_op_mxfp8_override_on_bf16_layer(te_cache_layer):
-    """An explicit override can change both directions, even with BF16 global defaults."""
+    """Inherited and explicitly requested MXFP8 use the same op under BF16 defaults."""
     _require_mxfp8()
     from transformer_engine.common.recipe import MXFP8BlockScaling
     from transformer_engine.pytorch.fp8 import fp8_autocast
@@ -1319,9 +1341,9 @@ def test_te_mega_op_mxfp8_override_on_bf16_layer(te_cache_layer):
     )
 
     layer, hidden = te_cache_layer
-    with fp8_autocast(enabled=True, fp8_recipe=MXFP8BlockScaling()):
-        with pytest.raises(ValueError, match="--moe-dispatch-fwd-dtype mxfp8"):
-            layer(hidden)
+    with torch.no_grad(), fp8_autocast(enabled=True, fp8_recipe=MXFP8BlockScaling()):
+        layer(hidden)
+    first = _check_ep_precision(layer, mxfp8=True)
     recipe = TEQuantizationRecipe(
         fp8_quantization_recipe=Fp8Recipe.mxfp8, override_nonquantized_autocast=True
     )
@@ -1329,7 +1351,7 @@ def test_te_mega_op_mxfp8_override_on_bf16_layer(te_cache_layer):
     fc1.te_quant_params = fc2.te_quant_params = TEQuantizationParams(recipe, None)
     x = hidden.clone().requires_grad_()
     out, _ = layer(x)
-    first = _check_ep_precision(layer, mxfp8=True)
+    assert _check_ep_precision(layer, mxfp8=True) is first
     fc1.te_quant_params = fc2.te_quant_params = None
     other, _ = layer(hidden)
     assert _check_ep_precision(layer, mxfp8=False) is not first
@@ -1344,9 +1366,11 @@ def test_te_mega_op_mxfp8_override_on_bf16_layer(te_cache_layer):
 
 
 @pytest.mark.launch_on_gb200
-@pytest.mark.parametrize("te_cache_layer", [_MXFP8_CONFIG], indirect=True)
-@pytest.mark.parametrize("mtp", [False, True])
-def test_te_mega_op_bf16_layer_in_mxfp8_model(te_cache_layer, mtp):
+@pytest.mark.parametrize("te_cache_layer", [dict(fp8="e4m3", fp8_recipe="mxfp8")], indirect=True)
+@pytest.mark.parametrize(
+    "layer_number, mtp", [(1, False), (3, False), (1, True)], ids=["first", "last", "mtp"]
+)
+def test_te_mega_op_bf16_layer_in_mxfp8_model(te_cache_layer, layer_number, mtp):
     """BF16 first/last and MTP layers share the MXFP8 backbone's NCCL EP bootstrap."""
     _require_mxfp8()
     from megatron.core.fp8_utils import get_fp8_context
@@ -1368,14 +1392,11 @@ def test_te_mega_op_bf16_layer_in_mxfp8_model(te_cache_layer, mtp):
         moe_combine_bwd_dtype="bf16",
     )
     kwargs = dict(
-        submodules=body.submodules, pg_collection=groups, is_mtp_layer=mtp, layer_number=1
+        submodules=body.submodules,
+        pg_collection=groups,
+        is_mtp_layer=mtp,
+        layer_number=layer_number,
     )
-    # Enabling an exception must not allow a backbone layer outside autocast.
-    middle = MoELayer(
-        config, body.submodules, layer_number=1 if mtp else 2, pg_collection=groups
-    ).cuda()
-    with pytest.raises(ValueError, match="--moe-dispatch-fwd-dtype bf16"):
-        middle(hidden)
     layer = MoELayer(config, **kwargs).cuda()
     reference = MoELayer(reference_config, **kwargs).cuda()
     reference.load_state_dict(layer.state_dict())
@@ -1390,7 +1411,7 @@ def test_te_mega_op_bf16_layer_in_mxfp8_model(te_cache_layer, mtp):
         _check_ep_precision(body, mxfp8=True)
         x = (hidden + residual).detach().requires_grad_()
         ref_x = x.detach().clone().requires_grad_()
-        with get_fp8_context(config, layer_no=0):
+        with get_fp8_context(config, layer_no=layer_number - 1):
             out, _ = layer(x)
             expected, _ = reference(ref_x)
         _check_ep_precision(layer, mxfp8=False)

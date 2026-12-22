@@ -1380,8 +1380,8 @@ class TransformerConfig(ModelParallelConfig):
     directly. With 'nvfp4' (FP4 models only), TransformerEngine packs each token to NVFP4 with
     a per-token scale for the wire and builds the NVFP4 GroupedTensor that the grouped GEMM
     consumes on the receiver. Quantized communication requires moe_grouped_gemm and the
-    op fuser for Flex. The TE megakernel accepts BF16 and MXFP8 only, requires both
-    communication settings to match, and follows per-layer precision overrides.
+    op fuser for Flex. The TE megakernel sets both communication dtypes to MXFP8 for
+    MXFP8 training. At runtime each layer follows its expert GEMM precision (BF16 or MXFP8).
     Defaults to 'bf16' (no quantization on the wire)."""
 
     moe_combine_bwd_dtype: Literal['bf16', 'mxfp8', 'nvfp4'] = 'bf16'
@@ -2336,8 +2336,6 @@ class TransformerConfig(ModelParallelConfig):
             or self.moe_expert_rank_capacity_factor <= 0
         ):
             raise ValueError("The TE MoE backend requires a positive finite rank capacity factor")
-        # A per-module recipe can change compute precision after config validation.
-        # Check the effective compute and communication pair in the TE backend.
         if self.moe_dispatch_fwd_dtype != self.moe_combine_bwd_dtype:
             raise ValueError(
                 "The TE MoE backend requires matching --moe-dispatch-fwd-dtype and "
@@ -2345,6 +2343,13 @@ class TransformerConfig(ModelParallelConfig):
             )
         if self.moe_dispatch_fwd_dtype not in ("bf16", "mxfp8"):
             raise ValueError("The TE MoE backend supports only BF16 and MXFP8 communication")
+        # Reflect the global recipe here. Each layer derives its own EP precision at runtime.
+        if self.fp8 and self.moe_dispatch_fwd_dtype == "bf16":
+            warn_single_rank(
+                "TE MoE is setting --moe-dispatch-fwd-dtype and --moe-combine-bwd-dtype "
+                "to mxfp8 for MXFP8 training. Each layer follows its expert GEMM precision."
+            )
+            self.moe_dispatch_fwd_dtype = self.moe_combine_bwd_dtype = "mxfp8"
         if self.moe_dispatch_fwd_dtype == "mxfp8" and self.hidden_size % 512:
             raise ValueError("TE MXFP8 communication requires hidden_size divisible by 512")
         options = self.moe_megakernel_backend_config

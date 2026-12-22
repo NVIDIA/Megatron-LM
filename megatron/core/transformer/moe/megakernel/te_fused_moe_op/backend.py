@@ -15,10 +15,8 @@ from torch.distributed import ProcessGroup
 from megatron.core.activation_policy.recompute.checkpointing import precision_aware_checkpoint
 from megatron.core.extensions.transformer_engine import (
     TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT,
-    _get_fp8_autocast_for_quant_recipe,
-    _get_fused_linears_quant_recipe,
+    _get_fused_linears_quant_context,
 )
-from megatron.core.fp8_utils import is_first_last_bf16_layer
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
@@ -59,7 +57,6 @@ class TEFusedMoEOp(MegakernelBackend):
             config.fine_grained_activation_offloading and "fused_moe_op" in config.offload_modules
         )
         self._native_experts = (routed_experts, shared_experts)
-        self._bf16_layer = False
         self._mega_op = None
         self._mega_op_key = None
         self._ep_config = None
@@ -100,7 +97,7 @@ class TEFusedMoEOp(MegakernelBackend):
         # EP moves activations, independently of 1D/2D quantization of the expert weights.
         return MXFP8BlockScaling() if recipe is not None else None
 
-    def _get_megamoe_op(self, tokens, has_override):
+    def _get_megamoe_op(self, tokens):
         """Reuse the operation graph, with an independent EP buffer for every invocation.
 
         TE saves the current buffer in each invocation's autograd context. Updating
@@ -135,24 +132,10 @@ class TEFusedMoEOp(MegakernelBackend):
         config = self._ep_config
         if rebuild:
             wire = self._ep_recipe(recipe, fc1_weight, fc2_weight)
-            # The EP bootstrap is process-wide. Make a new per-layer config without
-            # changing the transport of outstanding microbatches during backward.
+            # Match the active expert GEMMs without changing the EP config saved
+            # by outstanding microbatches for backward.
             config = replace(config, dispatch_fwd_quant_recipe=wire, combine_bwd_quant_recipe=wire)
 
-        # Removing an override can leave the same effective recipe on a cache hit.
-        # Only explicitly overridden layers can depart from the requested communication.
-        dtype = "bf16" if recipe is None else "mxfp8"
-        if (
-            not has_override
-            and dtype != self.config.moe_dispatch_fwd_dtype
-            and not (recipe is None and self._bf16_layer)
-        ):
-            raise ValueError(
-                f"TE MoE detected {dtype.upper()} compute with "
-                f"{self.config.moe_dispatch_fwd_dtype.upper()} EP communication. "
-                "EP overlap requires matching precision. "
-                f"Set --moe-dispatch-fwd-dtype {dtype} --moe-combine-bwd-dtype {dtype}."
-            )
         if tokens.shape[0] > config.max_tokens_per_rank:
             raise ValueError(
                 "TE MoE input exceeds max_tokens_per_rank; set "
@@ -267,15 +250,6 @@ class TEFusedMoEOp(MegakernelBackend):
         self, layer, hidden_states, padding_mask, input_ids, packed_seq_params, replay_topk_idx
     ):
         """Partial TE graphs stop at fixed-shape routes before any EP work."""
-        # MoELayer may receive its global layer number after construction. Resolve
-        # BF16 exceptions before the router can return early during partial capture.
-        if self._ep_config is None:
-            self._bf16_layer = (self.config.keep_mtp_in_bf16 and layer.is_mtp_layer) or (
-                self.config.first_last_layers_bf16
-                and not layer.is_mtp_layer
-                and layer.layer_number is not None
-                and is_first_last_bf16_layer(self.config, layer.layer_number - 1)
-            )
         if (
             self.config.cuda_graph_impl == "transformer_engine"
             and CudaGraphModule.moe_router in self.config.cuda_graph_modules
@@ -362,14 +336,10 @@ class TEFusedMoEOp(MegakernelBackend):
         tokens = hidden_states.reshape(-1, shape[-1]).contiguous()
         self._initialize_ep(tokens.shape[0])
         experts, shared_experts = self._native_experts
-        override = _get_fused_linears_quant_recipe(
+        with _get_fused_linears_quant_context(
             experts.linear_fc1, experts.linear_fc2, "The TE MoE backend"
-        )
-        context = (
-            nullcontext() if override is None else _get_fp8_autocast_for_quant_recipe(override)
-        )
-        with context:
-            mega_op, buffer = self._get_megamoe_op(tokens, override is not None)
+        ):
+            mega_op, buffer = self._get_megamoe_op(tokens)
             if self.config.moe_paged_stash:
                 from megatron.core.transformer.moe.paged_stash import (
                     get_paged_stash_context,
