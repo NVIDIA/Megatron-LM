@@ -2408,7 +2408,9 @@ def test_the_pretrained_fallback_makes_the_load_weights_only(
         return None, "", False, None  # Nothing to load: the call ends after the fallback.
 
     monkeypatch.setattr(checkpointing, "get_args", lambda: args)
-    monkeypatch.setattr(checkpointing, "checkpoint_exists", lambda path: path == "/pretrained")
+    monkeypatch.setattr(
+        checkpointing, "checkpoint_exists", lambda path, *, ckpt_step=None: path == "/pretrained"
+    )
     monkeypatch.setattr(checkpointing, "unwrap_model", lambda value: value)
     monkeypatch.setattr(
         checkpointing, "_otel_managed_span", lambda *a, **k: contextlib.nullcontext()
@@ -2445,7 +2447,9 @@ def test_the_load_directory_is_the_sections_unless_passed(
 
     monkeypatch.setattr(checkpointing, "get_args", lambda: args)
     monkeypatch.setattr(
-        checkpointing, "checkpoint_exists", lambda path: path in ("/run", "/pretrained", "/teacher")
+        checkpointing,
+        "checkpoint_exists",
+        lambda path, *, ckpt_step=None: path in ("/run", "/pretrained", "/teacher"),
     )
     monkeypatch.setattr(checkpointing, "unwrap_model", lambda value: value)
     monkeypatch.setattr(
@@ -2489,7 +2493,9 @@ def test_the_pretrained_reference_load_requests_the_llm_only_metadata(
     run_config.checkpoint.pretrained_checkpoint = "/pretrained"
     run_config.checkpoint.ckpt_format = "torch_dist"
     monkeypatch.setattr(checkpointing, "get_args", lambda: args)
-    monkeypatch.setattr(checkpointing, "checkpoint_exists", lambda path: path == "/pretrained")
+    monkeypatch.setattr(
+        checkpointing, "checkpoint_exists", lambda path, *, ckpt_step=None: path == "/pretrained"
+    )
     monkeypatch.setattr(checkpointing, "unwrap_model", lambda value: value)
     monkeypatch.setattr(
         checkpointing, "_otel_managed_span", lambda *a, **k: contextlib.nullcontext()
@@ -2552,7 +2558,9 @@ def _stub_loader_to_the_policy(monkeypatch, args, existing, loads):
         return None, "", False, None
 
     monkeypatch.setattr("megatron.training.global_vars._GLOBAL_ARGS", args)
-    monkeypatch.setattr(checkpointing, "checkpoint_exists", lambda path: path in existing)
+    monkeypatch.setattr(
+        checkpointing, "checkpoint_exists", lambda path, *, ckpt_step=None: path in existing
+    )
     monkeypatch.setattr(checkpointing, "unwrap_model", lambda value: value)
     monkeypatch.setattr(
         checkpointing, "_otel_managed_span", lambda *a, **k: contextlib.nullcontext()
@@ -2630,7 +2638,9 @@ def test_only_the_primary_load_records_the_finetune_classification(
 
     # A later primary resume of a saved run resets the classification.
     run_config.checkpoint.load = "/saved"
-    monkeypatch.setattr(checkpointing, "checkpoint_exists", lambda path: path == "/saved")
+    monkeypatch.setattr(
+        checkpointing, "checkpoint_exists", lambda path, *, ckpt_step=None: path == "/saved"
+    )
     load_checkpoint([object()], None, None, restore_training_state=True, record_finetune=True)
     assert train_state.effective_finetune is False
     assert run_config.checkpoint.finetune is False
