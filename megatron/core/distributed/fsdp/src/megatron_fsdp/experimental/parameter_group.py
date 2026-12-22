@@ -114,7 +114,7 @@ class FsdpParameterGroup:
     _model_weight_is_stale: bool
     main_grad: DBuffer | None
     # When allocated for inner reduction, partial_grad holds unscaled gradients.
-    # For fused local accumulation, it aliases main_grad.
+    # Without an inner reduction, it aliases main_grad.
     partial_grad: DBuffer | None
     # Optimizer-layout view into main_grad storage, avoiding a second allocation.
     # This is None exactly when main_grad is None.

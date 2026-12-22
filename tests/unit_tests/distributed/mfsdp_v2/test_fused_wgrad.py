@@ -302,10 +302,7 @@ def test_fused_wgrad_accumulates_across_backward_calls(distributed_setup):
 def test_fused_wgrad_buffer_is_allocated_one_module_ahead(
     distributed_setup, backward_prefetch_size
 ):
-    """Each backward allocates only the next module's buffer, whatever the prefetch budget.
-
-    A buffer is dropped once its reduce-scatter is launched, so at most two are alive.
-    """
+    """Each reduction allocates only the next module's buffer, whatever the prefetch budget."""
     if distributed_setup.world_size < 2:
         pytest.skip("On one rank no DP-inner reduction is needed, so there is no fused buffer.")
     device = distributed_setup.device
@@ -333,10 +330,11 @@ def test_fused_wgrad_buffer_is_allocated_one_module_ahead(
     # The first step records the execution order; lookahead runs from the second.
     model(torch.randn(4, 16, device=device)).sum().backward()
 
-    # Backward runs 2 -> 1 -> 0. Each layer prepares the next layer's buffer.
-    model[2].register_full_backward_pre_hook(check_buffers({2, 1}))
-    model[1].register_full_backward_pre_hook(check_buffers({1, 0}))
-    model[0].register_full_backward_pre_hook(check_buffers({0}))
+    # Backward runs 2 -> 1 -> 0. Checked before FSDP's pre_backward(), which allocates a
+    # missing buffer itself, so a live buffer must come from the previous layer's reduction.
+    model[2].register_full_backward_pre_hook(check_buffers(set()), prepend=True)
+    model[1].register_full_backward_pre_hook(check_buffers({1}), prepend=True)
+    model[0].register_full_backward_pre_hook(check_buffers({0}), prepend=True)
     model(torch.randn(4, 16, device=device)).sum().backward()
 
     assert all(group.partial_grad is None for group in groups)
