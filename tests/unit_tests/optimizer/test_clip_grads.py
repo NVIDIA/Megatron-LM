@@ -89,3 +89,36 @@ class TestCountZerosFp32GtpPadding:
             params, grad_stats_parallel_group=parallel_state.get_model_parallel_group()
         )
         assert num_zeros == 128 - 5
+
+    def test_batched_disjoint_tensors_under_cuda_graph_capture(self, monkeypatch):
+        """More than 32 disjoint FP32/BF16 grads exercise multi-batch by-value launches."""
+        params = []
+        expected = 0
+        for idx in range(70):
+            dtype = torch.float32 if idx % 3 != 0 else torch.bfloat16
+            size = 513 + (idx % 7) * 1024
+            g = torch.ones(size, device="cuda", dtype=dtype)
+            g[:: (idx % 5) + 2] = 0.0
+            if idx % 4 == 0:
+                g[0] = -0.0
+            p = torch.nn.Parameter(torch.empty_like(g))
+            p.grad = g
+            params.append(p)
+            expected += g.numel() - torch.count_nonzero(g).item()
+
+        group = parallel_state.get_model_parallel_group()
+        monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, **_: None)
+
+        eager = count_zeros_fp32(params, grad_stats_parallel_group=group)
+        assert eager == expected
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = count_zeros_fp32(params, grad_stats_parallel_group=group)
+        graph.replay()
+        assert captured.item() == expected
+
+        params[0].grad.fill_(1.0)
+        expected_after = sum(p.grad.numel() - torch.count_nonzero(p.grad).item() for p in params)
+        graph.replay()
+        assert captured.item() == expected_after

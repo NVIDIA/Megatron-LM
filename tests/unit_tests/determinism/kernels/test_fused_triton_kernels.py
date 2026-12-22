@@ -440,6 +440,32 @@ def test_count_zeros_in_tensors_replays_and_matches_torch(dtype):
     assert outputs["out"].item() == expected
 
 
+def test_count_zeros_in_tensors_batched_disjoint_replays():
+    """Exercise multi-batch (>32) disjoint tensors via _count_zeros_batch32_kernel."""
+    seeded()
+    tensors = []
+    for i in range(70):
+        t = torch.randn(4097 + (i % 5) * 1024, device="cuda", dtype=torch.float32)
+        t[torch.rand_like(t) < 0.2] = 0.0
+        tensors.append(t)
+    tensors = tuple(tensors)
+
+    def _run(*ts):
+        out = torch.zeros(1, dtype=torch.int64, device="cuda")
+        return count_zeros_in_tensors(ts, out)
+
+    outputs, _ = assert_replays_bit_exact(
+        _run,
+        tensors,
+        replays=3,
+        backward=False,
+        contention=True,
+        what="count_zeros_in_tensors batched",
+    )
+    expected = sum(t.numel() - torch.count_nonzero(t).item() for t in tensors)
+    assert outputs["out"].item() == expected
+
+
 # --- Mixed-dtype in-place addition (BF16/FP16 += FP32) ---------------------------------------
 
 
