@@ -85,17 +85,21 @@ class TEFusedMoEOp(MegakernelBackend):
             else None
         )
         experts, _ = self._native_experts
-        parameters = tuple(
-            (name, id(param), param.device, param.dtype, param.requires_grad)
-            for linear in (experts.linear_fc1, experts.linear_fc2)
-            for name, param in linear.named_parameters(recurse=False)
-        )
-        # A checkpoint loaded with assign=True, or module conversion, can replace
-        # parameters. Rebind the graph then; ordinary gathers update the same objects.
-        key = (recipe_key, parameters)
-        if key != self._mega_op_key:
+        # The two grouped weights are the only parameters. Optimizer updates and
+        # gathers preserve identity, while load_state_dict(assign=True) can replace them.
+        # Device and dtype stay fixed for the lifetime of the EP context.
+        fc1_weight = experts.linear_fc1.weight
+        fc2_weight = experts.linear_fc2.weight
+        key = self._mega_op_key
+        if (
+            key is None
+            or key[0] != recipe_key
+            or key[1] is not fc1_weight
+            or key[2] is not fc2_weight
+        ):
+            # Keep the graph and its parameters out of the module registry.
             self._mega_op = (self._make_megamoe_op(buffer),)
-            self._mega_op_key = key
+            self._mega_op_key = (recipe_key, fc1_weight, fc2_weight)
         (mega_op,) = self._mega_op
         mega_op[0].buffer = mega_op[-1].buffer = buffer
         if mega_op.training != self.training:
