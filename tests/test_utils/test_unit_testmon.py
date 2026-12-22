@@ -624,6 +624,7 @@ def test_selected_test_failure_does_not_run_full_bucket(tmp_path):
     [
         ({}, "true"),
         ({"UNIT_TESTMON_REQUESTED": "false"}, "false"),
+        ({"UNIT_TEST_DIR": "tests/unit_tests/bridge"}, "false"),
         ({"EVENT_NAME": "merge_group"}, "false"),
         ({"REF": "refs/heads/main"}, "false"),
         ({"LABELS_VALID": "false"}, "false"),
@@ -636,12 +637,14 @@ def test_selected_test_failure_does_not_run_full_bucket(tmp_path):
 def test_pr_label_gate(overrides, expected):
     workflow = _source(".github/workflows/cicd-main.yml")
     start = workflow.index("          UNIT_TESTMON_ELIGIBLE=false")
-    end = workflow.index('\n\n          echo "scope=', start)
+    end = workflow.index('\n\n          echo "merge_queue_jobs=', start)
     gate = textwrap.dedent(workflow[start:end])
     environment = {
         **os.environ,
         "LABELS_VALID": "true",
         "UNIT_TESTMON_REQUESTED": "true",
+        "MERGE_QUEUE_JOBS": "false",
+        "UNIT_TEST_DIR": "",
         "IS_CI_WORKLOAD": "false",
         "IS_MERGE_GROUP": "false",
         "EVENT_NAME": "push",

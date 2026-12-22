@@ -345,6 +345,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="triton",
     ),
     KernelEntry(
+        name="fused_mtp_acceptance_counts",
+        sources=("megatron/core/fusions/fused_mtp_acceptance_counts.py",),
+        tests=(K + "test_fused_triton_kernels.py",),
+        kind="triton",
+        notes="Single program, integer counts; bit-identical to the PyTorch reference.",
+    ),
+    KernelEntry(
         name="fused_row_copy",
         sources=("megatron/core/fusions/fused_row_copy.py",),
         tests=(K + "test_fused_triton_kernels.py",),
@@ -373,6 +380,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(K + "test_fused_triton_kernels.py",),
         kind="triton",
         notes="Elementwise with unique stores; bit-identical to the two unfused adds it replaces.",
+    ),
+    KernelEntry(
+        name="fused_multi_read_rmsnorm",
+        sources=("megatron/core/fusions/fused_multi_read_rmsnorm.py",),
+        tests=(K + "test_fused_triton_kernels.py",),
+        kind="triton",
+        notes="Per-row tl.sum reductions with unique stores; the weight gradient is summed from "
+        "per-program partials in a fixed order (moe_fuse_input_grad).",
     ),
     KernelEntry(
         name="fused_qkv_qknorm_rope",
@@ -1380,7 +1395,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="te_tp_collectives",
-        sources=("megatron/core/tensor_parallel/generalized_tensor_parallelism.py",),
+        sources=(
+            "megatron/core/tensor_parallel/generalized_tensor_parallelism.py",
+            "megatron/core/tensor_parallel/gtp_placements.py",
+        ),
         kind="dispatch",
         tests=("tests/unit_tests/determinism/kernels/test_gtp_capture_collectives.py",),
         notes="Multi-rank bit-exact CUDA graph replay of repeated single/grouped TE weight "
