@@ -6,11 +6,11 @@ Replaces the multi-pass max / exp / sum / div forward and target-scatter / scale
 backward in ``fused_cross_entropy.py`` with:
 
 - One read-only forward pass over ``[N, V]`` logits (no logits-sized writes or
-  FP32 upcast copy), computing row log-sum-exp, target logit, and optional
-  per-row argmax in FP32 registers.
+  FP32 upcast copy), computing row maximum, shifted log-sum-exp, target logit,
+  and optional per-row argmax in FP32 registers.
 - One in-place backward pass over ``[N, V]`` logits computing
-  ``(exp(x - lse) - 1_{j == target}) * grad_output`` directly into the logits
-  storage in its original dtype.
+  ``(exp((x - row_max) - log_sum) - 1_{j == target}) * grad_output`` directly
+  into the logits storage in its original dtype.
 """
 
 from typing import Optional, Tuple, Union
@@ -50,7 +50,7 @@ def _cross_entropy_fwd_kernel(  # pragma: no cover
     target_ptr,
     out_max_ptr,
     out_sum_or_loss_ptr,
-    out_target_or_lse_ptr,
+    out_target_or_log_sum_ptr,
     out_argmax_ptr,
     vocab_size,
     vocab_start,
@@ -77,8 +77,11 @@ def _cross_entropy_fwd_kernel(  # pragma: no cover
             is_better = (tile_max > row_max) | (col_start == 0)
             best_idx = tl.where(is_better, tile_argmax, best_idx)
         new_max = tl.maximum(row_max, tile_max)
-        scale = tl.where(row_sum > 0.0, tl.math.exp(row_max - new_max), 0.0)
-        tile_exp = tl.where(mask, tl.math.exp(x - new_max), 0.0)
+        # Guard all-(-inf) tiles so -inf - (-inf) never poisons row_sum with NaN.
+        has_valid_max = new_max > -float("inf")
+        safe_max = tl.where(has_valid_max, new_max, 0.0)
+        scale = tl.where(row_sum > 0.0, tl.math.exp(row_max - safe_max), 0.0)
+        tile_exp = tl.where(mask & has_valid_max, tl.math.exp(x - safe_max), 0.0)
         row_sum = row_sum * scale + tl.sum(tile_exp, axis=0)
         row_max = new_max
 
@@ -87,16 +90,16 @@ def _cross_entropy_fwd_kernel(  # pragma: no cover
     local_t = tl.where(in_bounds, t - vocab_start, 0)
     target_logit = tl.load(row_ptr + local_t, mask=in_bounds, other=0.0).to(tl.float32)
 
+    tl.store(out_max_ptr + row_id, row_max)
     if TP_SINGLE:
         log_sum = tl.math.log(row_sum)
-        lse = row_max + log_sum
-        loss = tl.where(in_bounds, lse - target_logit, log_sum)
-        tl.store(out_target_or_lse_ptr + row_id, lse)
+        shifted_target = target_logit - row_max
+        loss = tl.where(in_bounds, log_sum - shifted_target, log_sum)
+        tl.store(out_target_or_log_sum_ptr + row_id, log_sum)
         tl.store(out_sum_or_loss_ptr + row_id, loss)
     else:
-        tl.store(out_max_ptr + row_id, row_max)
         tl.store(out_sum_or_loss_ptr + row_id, row_sum)
-        tl.store(out_target_or_lse_ptr + row_id, target_logit)
+        tl.store(out_target_or_log_sum_ptr + row_id, target_logit)
 
     if COMPUTE_ARGMAX:
         tl.store(out_argmax_ptr + row_id, best_idx + vocab_start)
@@ -106,7 +109,8 @@ def _cross_entropy_fwd_kernel(  # pragma: no cover
 def _cross_entropy_bwd_kernel(  # pragma: no cover
     logits_ptr,
     grad_in_ptr,
-    lse_ptr,
+    row_max_ptr,
+    log_sum_ptr,
     grad_out_ptr,
     target_ptr,
     vocab_size,
@@ -119,7 +123,8 @@ def _cross_entropy_bwd_kernel(  # pragma: no cover
     cols = col_block * BLOCK_V + tl.arange(0, BLOCK_V)
     mask = cols < vocab_size
 
-    lse = tl.load(lse_ptr + row_id).to(tl.float32)
+    row_max = tl.load(row_max_ptr + row_id).to(tl.float32)
+    log_sum = tl.load(log_sum_ptr + row_id).to(tl.float32)
     g = tl.load(grad_out_ptr + row_id).to(tl.float32)
     t = tl.load(target_ptr + row_id).to(tl.int64)
     in_bounds = (t >= vocab_start) & (t < vocab_end)
@@ -127,7 +132,8 @@ def _cross_entropy_bwd_kernel(  # pragma: no cover
 
     offset = row_id * vocab_size + cols
     x = tl.load(logits_ptr + offset, mask=mask, other=0.0).to(tl.float32)
-    p = tl.math.exp(x - lse)
+    # Subtract row_max before log_sum so large common logit offsets cancel accurately.
+    p = tl.math.exp((x - row_max) - log_sum)
     is_target = in_bounds & (cols == local_t)
     dx = tl.where(is_target, p - 1.0, p) * g
     tl.store(grad_in_ptr + offset, dx.to(grad_in_ptr.dtype.element_ty), mask=mask)
@@ -148,7 +154,7 @@ def can_use_triton_cross_entropy(logits: torch.Tensor, target: torch.Tensor) -> 
 
 def _triton_cross_entropy_forward(
     logits: torch.Tensor, target: torch.Tensor, tp_group, return_argmax: bool
-) -> Tuple[torch.Tensor, torch.Tensor, int, int, Optional[torch.Tensor]]:
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, Optional[torch.Tensor]]:
     """Run the 1-pass online-softmax forward and any TP reductions."""
     vocab_size = logits.size(-1)
     n_rows = logits.numel() // vocab_size
@@ -163,13 +169,9 @@ def _triton_cross_entropy_forward(
     tp_single = tp_size == 1
     block_v, num_warps = _select_block_v(vocab_size)
 
+    out_max = torch.empty(n_rows, dtype=torch.float32, device=logits.device)
     out_sum_or_loss = torch.empty(n_rows, dtype=torch.float32, device=logits.device)
-    out_target_or_lse = torch.empty(n_rows, dtype=torch.float32, device=logits.device)
-    out_max = (
-        out_sum_or_loss
-        if tp_single
-        else torch.empty(n_rows, dtype=torch.float32, device=logits.device)
-    )
+    out_target_or_log_sum = torch.empty(n_rows, dtype=torch.float32, device=logits.device)
     out_argmax = (
         torch.empty(n_rows, dtype=torch.int64, device=logits.device) if return_argmax else target_1d
     )
@@ -179,7 +181,7 @@ def _triton_cross_entropy_forward(
         target_1d,
         out_max,
         out_sum_or_loss,
-        out_target_or_lse,
+        out_target_or_log_sum,
         out_argmax,
         vocab_size,
         vocab_start,
@@ -192,23 +194,23 @@ def _triton_cross_entropy_forward(
 
     if tp_single:
         loss = out_sum_or_loss.view_as(target)
-        lse = out_target_or_lse
         argmax = out_argmax.view_as(target) if return_argmax else None
-        return loss, lse, vocab_start, vocab_end, argmax
+        return loss, out_max, out_target_or_log_sum, vocab_start, vocab_end, argmax
 
     local_max = out_max
     global_max = local_max.clone()
     torch.distributed.all_reduce(global_max, op=torch.distributed.ReduceOp.MAX, group=tp_group)
 
     in_bounds = (target_1d >= vocab_start) & (target_1d < vocab_end)
-    shifted_target_logit = torch.where(in_bounds, out_target_or_lse - global_max, 0.0)
-    rescaled_sum_exp = out_sum_or_loss * torch.exp(local_max - global_max)
+    shifted_target_logit = torch.where(in_bounds, out_target_or_log_sum - global_max, 0.0)
+    rescaled_sum_exp = torch.where(
+        out_sum_or_loss > 0.0, out_sum_or_loss * torch.exp(local_max - global_max), 0.0
+    )
     packed = torch.cat((shifted_target_logit, rescaled_sum_exp))
     torch.distributed.all_reduce(packed, op=torch.distributed.ReduceOp.SUM, group=tp_group)
     global_target_logit, global_sum_exp = torch.split(packed, n_rows)
 
     log_global_sum = torch.log(global_sum_exp)
-    lse = global_max + log_global_sum
     loss = (log_global_sum - global_target_logit).view_as(target)
 
     argmax = None
@@ -222,12 +224,13 @@ def _triton_cross_entropy_forward(
         best_rank = torch.argmax(stacked_max, dim=-1, keepdim=True)
         argmax = torch.gather(stacked_idx, -1, best_rank).squeeze(-1).view_as(target)
 
-    return loss, lse, vocab_start, vocab_end, argmax
+    return loss, global_max, log_global_sum, vocab_start, vocab_end, argmax
 
 
 def _triton_cross_entropy_backward(
     logits: torch.Tensor,
-    lse: torch.Tensor,
+    row_max: torch.Tensor,
+    log_sum: torch.Tensor,
     grad_output: torch.Tensor,
     target: torch.Tensor,
     vocab_start: int,
@@ -244,7 +247,8 @@ def _triton_cross_entropy_backward(
     _cross_entropy_bwd_kernel[grid](
         logits.view(n_rows, vocab_size),
         grad_input.view(n_rows, vocab_size),
-        lse,
+        row_max,
+        log_sum,
         grad_out_1d,
         target_1d,
         vocab_size,
@@ -260,12 +264,12 @@ class _TritonVocabParallelCrossEntropy(torch.autograd.Function):
     @staticmethod
     def forward(ctx, vocab_parallel_logits, target, tp_group, return_argmax=False):
         """Compute vocab-parallel cross-entropy loss (and optional argmax) via 1-pass Triton."""
-        loss, lse, vocab_start, vocab_end, argmax = _triton_cross_entropy_forward(
+        loss, row_max, log_sum, vocab_start, vocab_end, argmax = _triton_cross_entropy_forward(
             vocab_parallel_logits, target, tp_group, return_argmax
         )
         ctx.vocab_start = vocab_start
         ctx.vocab_end = vocab_end
-        ctx.save_for_backward(vocab_parallel_logits, lse, target)
+        ctx.save_for_backward(vocab_parallel_logits, row_max, log_sum, target)
         if return_argmax:
             ctx.mark_non_differentiable(argmax)
             return loss, argmax
@@ -273,11 +277,17 @@ class _TritonVocabParallelCrossEntropy(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, *grad_outputs):
-        """Compute input logit gradients in place using the saved log-sum-exp."""
+        """Compute input logit gradients in place using the saved row maximum and log-sum-exp."""
         grad_output = grad_outputs[0]
-        vocab_parallel_logits, lse, target = ctx.saved_tensors
+        vocab_parallel_logits, row_max, log_sum, target = ctx.saved_tensors
         grad_input = _triton_cross_entropy_backward(
-            vocab_parallel_logits, lse, grad_output, target, ctx.vocab_start, ctx.vocab_end
+            vocab_parallel_logits,
+            row_max,
+            log_sum,
+            grad_output,
+            target,
+            ctx.vocab_start,
+            ctx.vocab_end,
         )
         return grad_input, None, None, None
 

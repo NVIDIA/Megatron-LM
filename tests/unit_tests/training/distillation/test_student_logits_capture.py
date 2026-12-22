@@ -8,9 +8,11 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from megatron.core.fusions.fused_cross_entropy_triton import can_use_triton_cross_entropy
 from megatron.core.models.common.language_module.language_module import LanguageModule
 from megatron.core.ops.loss.cross_entropy import unfused_cross_entropy
 from megatron.core.ops.loss.fused_cross_entropy import fused_vocab_parallel_cross_entropy
+from megatron.core.utils import is_batch_invariant_mode_enabled
 from megatron.training.distillation import cached_logits_loss
 from megatron.training.distillation.cached_logits_loss import StudentLogitsCapture, topk_kl_div
 
@@ -90,14 +92,28 @@ def test_capture_preserves_logits_and_joint_lm_kd_gradients(
 
     assert student_logits.data_ptr() != logits.data_ptr()
     torch.testing.assert_close(student_logits.detach(), expected, rtol=0, atol=0)
+    uses_read_only_triton_fwd = (
+        cross_entropy is fused_vocab_parallel_cross_entropy
+        and not is_batch_invariant_mode_enabled()
+        and can_use_triton_cross_entropy(logits, labels)
+    )
     if dtype == torch.float32:
-        # Verify the native FP32 CE kernel actually overwrote its input buffer.
-        assert not torch.equal(logits.detach(), expected)
+        if uses_read_only_triton_fwd:
+            # The 1-pass Triton fused CE keeps forward read-only over logits.
+            torch.testing.assert_close(logits.detach(), expected, rtol=0, atol=0)
+        else:
+            # Verify the native FP32 CE kernel actually overwrote its input buffer.
+            assert not torch.equal(logits.detach(), expected)
 
     kd = topk_kl_div(
         student_logits, teacher_values, teacher_indices, 1, 0, model.tp_group, add_ghost_token=True
     ).sum()
     (lm + kd).backward()
+
+    if dtype == torch.float32 and uses_read_only_triton_fwd:
+        # Backward still overwrites logits in place while captured student logits stay intact.
+        assert not torch.equal(logits.detach(), expected)
+        torch.testing.assert_close(student_logits.detach(), expected, rtol=0, atol=0)
 
     ref_weight = model.output_layer.weight.detach().clone().requires_grad_(True)
     ref_hidden = hidden_base.clone().requires_grad_(True)
