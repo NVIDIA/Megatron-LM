@@ -45,7 +45,8 @@ def set_tokens_per_adapter_slot(model, tokens_per_adapter: torch.Tensor) -> None
     """
     if tokens_per_adapter.dim() != 1:
         raise ValueError(
-            f"tokens_per_adapter must be a 1-D tensor of per-slot counts; got shape {tuple(tokens_per_adapter.shape)}"
+            "tokens_per_adapter must be a 1-D tensor of per-slot counts; "
+            f"got shape {tuple(tokens_per_adapter.shape)}"
         )
     if tokens_per_adapter.is_floating_point() or tokens_per_adapter.is_complex():
         raise ValueError(
@@ -56,8 +57,8 @@ def set_tokens_per_adapter_slot(model, tokens_per_adapter: torch.Tensor) -> None
     token_splits = tuple(int(count) for count in tokens_per_adapter.tolist())
     if any(count < 0 for count in token_splits):
         raise ValueError(
-            f"tokens_per_adapter must be nonnegative (negative counts produce non-monotonic grouped-GEMM "
-            f"offsets); got {list(token_splits)}"
+            "tokens_per_adapter must be nonnegative (negative counts produce non-monotonic "
+            f"grouped-GEMM offsets); got {list(token_splits)}"
         )
     total = sum(token_splits)
     modules = list(_iter_multi_lora_modules(model))

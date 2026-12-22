@@ -245,6 +245,7 @@ class MultiLoRALinear(AdapterWrapper):
     def forward(
         self, x: torch.Tensor, *args: Any, **kwargs: Any
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Apply the adapter assigned to each contiguous span of packed tokens."""
         linear_output, bias, layernorm_output = self.base_linear_forward(x, *args, **kwargs)
 
         if not self._adapter_enabled:
@@ -490,8 +491,9 @@ class MultiLoRAGroupedExpertLinear(MultiLoRALinear):
             )
         if config.moe_pad_expert_input_to_capacity or config.moe_use_grouped_tensor:
             raise NotImplementedError(
-                f"Multi-LoRA on MoE experts does not support capacity padding or moe_use_grouped_tensor "
-                f"for {full_name} (the drop-and-pad dispatch has no slot-routing implementation)."
+                "Multi-LoRA on MoE experts does not support capacity padding or "
+                f"moe_use_grouped_tensor for {full_name} (the drop-and-pad dispatch "
+                "has no slot-routing implementation)."
             )
 
         attrs = get_adapter_attributes_from_linear(
