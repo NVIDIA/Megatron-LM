@@ -1,33 +1,35 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Amazon Ergo training at 128K context on 128 GB300 GPUs."""
-
-from dataclasses import asdict
+"""Amazon Ergo 128K fine-tuning on 128 GB300 GPUs."""
 
 import torch
 
 from megatron.bridge import AutoBridge
-from megatron.bridge.models.common.recipes.common import _pretrain_common
+from megatron.bridge.models.common.recipes.common import _sft_fsdp_common
 from megatron.core.optimizer import OptimizerConfig
 from megatron.training.config import PretrainConfigContainer, SchedulerConfig
-from megatron.training.datasets.sft_dataset import SFTDatasetConfig
-
-_CONTEXT_LENGTH = 131072
 
 
-def _ergo_128k_config() -> PretrainConfigContainer:
-    """Shared model and training settings for 128K THD batches."""
+def ergo_128k_sft_config() -> PretrainConfigContainer:
+    """Fine-tune on CoderForge conversations packed offline into 128K rows."""
     from transformers import ErgoConfig
 
-    cfg = _pretrain_common()
-    # Build the release architecture from metadata without resolving a checkpoint.
-    source = ErgoConfig(
+    from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig
+    from megatron.bridge.data.packing.config import PackedSequenceSpecs
+    from megatron.bridge.data.sft_processing import ChatSFTPreprocessingConfig
+    from megatron.bridge.data.sources.hf import HFDatasetSourceConfig, resolve_hf_dataset_source
+    from megatron.bridge.models.ergo.modeling.tokenizer import ErgoSFTTokenizer
+
+    sequence_length = 131072
+    cfg = _sft_fsdp_common()
+    hf_config = ErgoConfig(
         architectures=["ErgoForCausalLM"],
+        dtype=torch.bfloat16,
         num_hidden_layers=64,
         head_dim=128,
         max_position_embeddings=1048576,
     )
-    cfg.model = AutoBridge.from_hf_config(source).get_model_config()
+    cfg.model = AutoBridge.from_hf_config(hf_config).get_model_config()
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 1
     transformer.pipeline_model_parallel_size = 1
@@ -35,9 +37,10 @@ def _ergo_128k_config() -> PretrainConfigContainer:
     transformer.expert_model_parallel_size = 32
     transformer.expert_tensor_parallel_size = 1
     transformer.sequence_parallel = False
-    transformer.max_seq_length_per_sample = _CONTEXT_LENGTH
+    transformer.max_seq_length_per_sample = sequence_length
     # Ulysses distributes Ergo's eight KV heads one per CP rank.
     transformer.cp_comm_type = "a2a"
+
     # NCCL EP packs aligned expert rows for the grouped GEMMs and fused output RMSNorm.
     transformer.moe_token_dispatcher_type = "flex"
     transformer.moe_flex_dispatcher_backend = "ncclep"
@@ -61,10 +64,8 @@ def _ergo_128k_config() -> PretrainConfigContainer:
     transformer.recompute_num_layers = 4
 
     cfg.train.train_iters = 25
-    cfg.train.micro_batch_size = 1
-    cfg.train.global_batch_size = 16
-    cfg.train.manual_gc = False
-    cfg.train.manual_gc_interval = 0
+    # Two offline-packed rows per DP replica on 128 GPUs with CP8.
+    cfg.train.global_batch_size = 32
     cfg.validation.eval_iters = 0
     cfg.validation.eval_interval = None
 
@@ -73,58 +74,53 @@ def _ergo_128k_config() -> PretrainConfigContainer:
         optimizer="adam", lr=1e-5, min_lr=1e-5, bf16=True, params_dtype=torch.bfloat16
     )
     cfg.scheduler = SchedulerConfig(lr_decay_style="constant")
-    cfg.ddp.use_megatron_fsdp = True
-    cfg.ddp.megatron_fsdp_version = 2
-    cfg.ddp.overlap_grad_reduce = False
-    cfg.ddp.average_in_collective = False
-    cfg.ddp.check_for_nan_in_grad = False
-    cfg.ddp.grad_reduce_in_fp32 = False
-    cfg.ddp.megatron_fsdp_grad_comm_dtype = torch.bfloat16
-    cfg.ddp.megatron_fsdp_main_grads_dtype = torch.float32
     # Prefetching a second expert bank can exhaust memory at 128K.
     cfg.ddp.suggested_communication_unit_size = 0
 
-    cfg.data.dataset.sequence_length = _CONTEXT_LENGTH
-    cfg.data.dataset.split = "1,0,0"
-    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.tokenizer_model = "Amazon-FMR/Ergo"
     cfg.tokenizer.vocab_size = cfg.model.vocab_size
     cfg.tokenizer.padded_vocab_size = cfg.model.vocab_size
-    cfg.tokenizer.null_tokenizer_pad_id = 0
-    cfg.tokenizer.null_tokenizer_eod_id = 1
-    cfg.checkpoint.ckpt_format = "fsdp_dtensor"
+    cfg.tokenizer.metadata_path = {
+        "library": "huggingface",
+        "class_path": ErgoSFTTokenizer.__module__,
+        "class_name": ErgoSFTTokenizer.__name__,
+    }
+    # MCore requires this for tokenizer classes defined outside megatron.core.
+    cfg.tokenizer.trust_remote_class = True
+
+    # Expose path_or_dataset and subset for runs using locally staged Parquet shards.
+    source = HFDatasetSourceConfig(
+        dataset_name="coderforge",
+        load_kwargs={
+            "revision": "060fca96cf723b2ebab3181e9e59fafd273df3cb",
+            "data_files": {"SWE_Rebench": "trajectories/SWE_Rebench-*.parquet"},
+            "verification_mode": "no_checks",
+        },
+    )
+    cfg.data.dataset = GPTSFTDatasetConfig(
+        seq_length=sequence_length,
+        hf_dataset=resolve_hf_dataset_source(source),
+        preprocessing=ChatSFTPreprocessingConfig(),
+        enable_offline_packing=True,
+        offline_packing_specs=PackedSequenceSpecs(
+            packed_sequence_size=sequence_length,
+            pad_seq_to_mult=2 * transformer.context_parallel_size,
+            num_tokenizer_workers=8,
+        ),
+        do_validation=False,
+        do_test=False,
+    )
+    cfg.rng.seed = 1234
+    cfg.data.dataloader.num_workers = 2
+    cfg.data.dataloader.persistent_workers = True
+
     cfg.checkpoint.save = None
     cfg.checkpoint.load = None
     cfg.checkpoint.save_interval = None
-    cfg.logger.log_interval = 1
+
     cfg.logger.log_throughput = True
     cfg.logger.enable_one_logger = False
     cfg.logger.tensorboard_dir = None
     cfg.logger.log_timers_to_tensorboard = False
     cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
-    return cfg
-
-
-def ergo_128k_pretrain_config() -> PretrainConfigContainer:
-    """Pretrain on 128K GPT samples with THD boundaries between documents."""
-    cfg = _ergo_128k_config()
-    cfg.data.dataset.inter_document_masking = True
-    # CP pads each document to a multiple of 2 * CP. Give NCCL EP a common
-    # dispatch bound across ranks, with room for padding short documents.
-    transformer = cfg.model.transformer
-    transformer.sequence_packing_scheduler = "dp_balanced"
-    transformer.variable_seq_lengths = True
-    transformer.max_seqlen_per_dp_cp_rank = (
-        _CONTEXT_LENGTH // transformer.context_parallel_size + 256
-    )
-    transformer.pad_packed_seq_alignment = 2
-    return cfg
-
-
-def ergo_128k_sft_config() -> PretrainConfigContainer:
-    """Fine-tune on packed 128K conversations, with mock SFT data by default."""
-    cfg = _ergo_128k_config()
-    # SFTDataset supplies THD boundaries for the conversations in each pack.
-    cfg.data.dataset = SFTDatasetConfig(**asdict(cfg.data.dataset))
-    # Use the model's own chat template when switching to the real SFT tokenizer.
-    cfg.tokenizer.sft_tokenizer_prompt_format = "default"
     return cfg

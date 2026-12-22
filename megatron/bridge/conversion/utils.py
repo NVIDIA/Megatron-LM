@@ -626,8 +626,33 @@ def _materialize_full_weight(param: torch.Tensor | None) -> torch.Tensor | None:
     return _gather_gtp_weight(param)
 
 
-def _reject_fsdp_v2_import(models: Iterable[torch.nn.Module]) -> None:
-    """Reject v1-only import logic before building tasks or reading HF weights."""
+def _fsdp_v2_import_targets(
+    models: Iterable[torch.nn.Module],
+) -> dict[torch.Tensor, tuple["FsdpParameterGroup", int]]:
+    """Index the main-weight buffers by parameter identity, independent of wrapper names."""
+    targets = {}
+    for model in models:
+        for param in model.parameters():
+            if param.is_meta:
+                raise ValueError("Materialize meta parameters before importing HF weights.")
+            if param in targets:
+                continue
+            group = _get_v2_parameter_group(param)
+            if group is None:
+                if isinstance(param, DTensor) and not hasattr(param, "megatron_fsdp_slice"):
+                    raise ValueError(
+                        "Cannot import into a DTensor without Megatron-FSDP ownership."
+                    )
+                continue
+            for index, binding in enumerate(group.fsdp_parameters):
+                targets[binding.sharded] = (group, index)
+            if param not in targets:
+                raise ValueError("Import requires the sharded Megatron-FSDP v2 parameters.")
+    return targets
+
+
+def _reject_fsdp_v2_streaming_import(models: Iterable[torch.nn.Module]) -> None:
+    """Only in-place import can write v2 buffers and refresh the compute weights."""
     for model in models:
         ddp_config = getattr(model, "ddp_config", None)
         if (
@@ -635,8 +660,6 @@ def _reject_fsdp_v2_import(models: Iterable[torch.nn.Module]) -> None:
             and getattr(ddp_config, "megatron_fsdp_version", 1) == 2
         ) or any(_megatron_fsdp_version(param) == 2 for param in model.parameters()):
             raise NotImplementedError(
-                "HF weight import into an already wrapped Megatron-FSDP v2 model is not supported. "
-                "Import with DDP, save torch_dist, then use MCore's checkpoint_inspector.py "
-                "convert-torch-dist-to-fsdp-dtensor; or import with Megatron-FSDP v1 and "
-                "save fsdp_dtensor."
+                "Streaming HF import does not support Megatron-FSDP v2. "
+                "Use AutoBridge.load_hf_weights() to load the wrapped model in place."
             )

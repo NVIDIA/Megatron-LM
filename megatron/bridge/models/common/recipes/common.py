@@ -19,6 +19,8 @@
 
 import os
 
+import torch
+
 from megatron.bridge.models.common.recipes.optimizer_utils import (
     distributed_fused_adam_with_cosine_annealing,
 )
@@ -175,3 +177,20 @@ def _sft_common() -> PretrainConfigContainer:
         ),
         rng=RNGConfig(seed=5678),
     )
+
+
+def _sft_fsdp_common() -> PretrainConfigContainer:
+    """Build the packed SFT template with Megatron FSDP v2 and BF16 communication."""
+    cfg = _sft_common()
+    # FSDP owns the optimizer shards and parameter gathers.
+    cfg.optimizer.use_distributed_optimizer = False
+    cfg.optimizer.overlap_param_gather = False
+    cfg.ddp = DistributedDataParallelConfig(
+        use_megatron_fsdp=True,
+        megatron_fsdp_version=2,
+        data_parallel_sharding_strategy="optim_grads_params",
+        megatron_fsdp_grad_comm_dtype=torch.bfloat16,
+        megatron_fsdp_main_grads_dtype=torch.float32,
+    )
+    cfg.checkpoint.ckpt_format = "fsdp_dtensor"
+    return cfg

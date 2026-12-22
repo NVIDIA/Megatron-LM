@@ -84,6 +84,21 @@ def _write_parquet(path: str | Path, rows: list[dict], row_group_size: int = 500
 # ---------------------------------------------------------------------------
 
 
+def test_long_packs_limit_random_read_size_and_preserve_rows(tmp_path):
+    path = tmp_path / "long.idx.parquet"
+    rows = [_make_packed_row(n_tokens=131072) for _ in range(9)]
+    for i, row in enumerate(rows):
+        row["input_ids"][0] = i
+    write_packed_parquet(rows, path)
+
+    packed = pq.ParquetFile(path)
+    assert packed.num_row_groups == 2
+    for group, offset in [(1, 8), (0, 0)]:
+        table = packed.read_row_group(group)
+        assert table.num_rows <= 8
+        assert table.slice(0, 1).to_pylist() == [rows[offset]]
+
+
 def test_write_packed_parquet_normalizes_mixed_loss_mask_types(tmp_path):
     rows = [_make_packed_row(n_tokens=4, n_seqs=1)]
     rows[0]["loss_mask"] = [True, False, 1, 0]

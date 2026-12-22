@@ -432,15 +432,6 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Fused streamwise read/write with fixed-order controller-gradient reductions; "
         "replay covers identity carry and learned retention.",
     ),
-    KernelEntry(
-        name="fused_expert_rmsnorm",
-        sources=("megatron/bridge/models/ergo/modeling/ops/expert_rmsnorm.py",),
-        kind="triton",
-        exempt_reason="Each program owns one row or a disjoint gain-gradient partial. "
-        "The final reduction uses a fixed order without atomic accumulation.",
-        notes="Bit-exact replay was checked on GB300 at widths 1024 and 8192 during development. "
-        "There is no automated replay test for this kernel.",
-    ),
     # ---------------------------------------------------------------- apex CUDA extensions and local TP layers
     KernelEntry(
         name="liger_rmsnorm",
@@ -1722,6 +1713,25 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="torch-op",
         exempt_reason="bincount counts integer owner ids; table rows move through all_to_all, "
         "index_select and index_copy_ without arithmetic: exact regardless of order.",
+    ),
+    KernelEntry(
+        name="ergo_expert_rmsnorm",
+        sources=("megatron/bridge/models/ergo/modeling/ops/expert_rmsnorm.py",),
+        tests=(K + "test_ergo_blocks.py",),
+        kind="triton",
+        notes="NCCL EP fused expert RMSNorm, BF16 combine and fixed-order gain gradient.",
+    ),
+    # ---------------------------------------------------------------- Ergo bridge blocks
+    KernelEntry(
+        name="ergo_blocks",
+        sources=("megatron/bridge/models/ergo/modeling/blocks.py",),
+        tests=(K + "test_ergo_blocks.py",),
+        kind="torch-op",
+        notes="FP32 TE and Torch RMSNorm behind ergo_norm (BF16 and FP32 inputs and outputs); "
+        "ErgoExpertNorm's per-row expert scale gathered in row chunks, whose weight gradient "
+        "accumulates each chunk's rows into experts with index_put_ (replayed with and without "
+        "deterministic algorithms); ErgoResidualGate's gate gradient reduced over every row with its "
+        "FP32 post-norm.",
     ),
     # ------------------------------------------------------------ DeepSeek-V4.1 (megatron.bridge)
     KernelEntry(

@@ -930,9 +930,24 @@ def tokenize_chat_example(
         )
 
     input_ids = torch.tensor(_chat_template_input_ids(tokenized_chat), dtype=torch.long)
+    # A tokenizer can expose assistant spans and the terminal content boundary
+    # from one complete render. Ambiguous or truncated inputs use the usual path.
+    spans = None
+    if (
+        loss_mode == "assistant"
+        and boundary_config is None
+        and max_length is None
+        and final_assistant_span == "content"
+    ):
+        from_ids = _get_explicit_attribute(selected_template_owner, "assistant_mask_from_ids")
+        if callable(from_ids):
+            spans = from_ids(conversation, input_ids)
+
     generation_assistant_start = None
     last_turn_start = None
-    if (
+    if return_final_assistant_start and spans is not None:
+        generation_assistant_start = spans[1]
+    elif (
         return_final_assistant_start
         and selected_template_owner is not None
         and selected_tokenize_kwargs is not None
@@ -986,9 +1001,13 @@ def tokenize_chat_example(
         chat_example["chat_template_kwargs"] = mask_template_kwargs
     if mask_tools is not None:
         chat_example["tools"] = mask_tools
-    effective_boundary_config = boundary_config or infer_assistant_mask_boundary_config(
-        processor, tools=template_kwargs.get("tools")
-    )
+    if spans is not None:
+        returned_mask = spans[0]
+        effective_boundary_config = None
+    else:
+        effective_boundary_config = boundary_config or infer_assistant_mask_boundary_config(
+            processor, tools=template_kwargs.get("tools")
+        )
     if returned_mask is not None and effective_boundary_config is None:
         assistant_mask = returned_mask
     else:
