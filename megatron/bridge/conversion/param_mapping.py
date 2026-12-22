@@ -259,8 +259,6 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
 
     # Class default for subclasses whose __init__ does not call this one.
     export_if_missing_from_source: bool = False
-    # Set by mappings whose native adapter cannot be represented as a single HF adapter.
-    adapter_export_error: str | None = None
 
     def __init__(
         self,

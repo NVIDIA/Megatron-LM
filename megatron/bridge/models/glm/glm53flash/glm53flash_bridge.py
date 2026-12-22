@@ -322,10 +322,6 @@ class _EhProjSplitMapping(MegatronParamMapping[torch.Tensor]):
     Export: gather both halves, concat along dim 1.
     """
 
-    adapter_export_error = (
-        "GLM MTP e_proj and h_proj form the two input halves of one HF eh_proj. "
-        "Exporting LoRA on either half is unsupported."
-    )
     _export_cache: dict = {}
 
     def __init__(self, megatron_param: str, hf_param: str, index: int):
@@ -403,6 +399,19 @@ class GLM53FlashBridge(MegatronModelBridge):
     DEQUANTIZED_SOURCE_KEY_SUFFIXES = ("_scale_inv",)
     # vLLM's GLM-5.3-Flash MLA loads K/V-cache scales only under k_proj / v_proj names.
     KV_SCALES_ON_KV_PROJECTIONS = True
+
+    def _resolve_hf_adapter_param_name(
+        self, base_mapping, megatron_adapter_suffix, base_suffix, adapter_key
+    ):
+        """Reject LoRA on either input half of the fused MTP projection."""
+        if isinstance(base_mapping, _EhProjSplitMapping):
+            raise ValueError(
+                f"Cannot export LoRA for {base_mapping.megatron_param}: "
+                "GLM MTP e_proj and h_proj form the two input halves of one HF eh_proj."
+            )
+        return super()._resolve_hf_adapter_param_name(
+            base_mapping, megatron_adapter_suffix, base_suffix, adapter_key
+        )
 
     def hf_config_to_model_config_kwargs(self, hf_config) -> dict[str, Any]:
         """Convert the Hugging Face GLM-5.3-Flash config to builder config kwargs.
