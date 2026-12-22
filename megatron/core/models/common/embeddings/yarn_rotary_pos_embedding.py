@@ -100,7 +100,7 @@ class YarnRotaryEmbedding(RotaryEmbedding):
 
         if type(self) is YarnRotaryEmbedding:
             self._register_cache_spec(
-                ConstantTensorSpec.from_params(
+                ConstantTensorSpec.create(
                     YarnRotaryEmbedding,
                     {
                         "dim": int(self.dim),

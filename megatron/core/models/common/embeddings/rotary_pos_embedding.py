@@ -117,7 +117,7 @@ class RotaryEmbedding(nn.Module):
 
         if type(self) is RotaryEmbedding:
             self._register_cache_spec(
-                ConstantTensorSpec.from_params(
+                ConstantTensorSpec.create(
                     RotaryEmbedding,
                     {
                         "dim": dim,
@@ -192,7 +192,7 @@ class RotaryEmbedding(nn.Module):
 
         self.move_initialized_tensors_to_gpu()
         device, emb_dtype = self._cache_device_and_dtype()
-        key = ConstantTensorKey.from_params(
+        key = ConstantTensorKey.create(
             self._get_cache_owner(),
             {
                 "kind": "emb",
@@ -367,7 +367,7 @@ class RotaryEmbedding(nn.Module):
         cp_sharded = cp_group is not None and cp_group.size() > 1 and not packed_seq
         normalized_mscale = self._normalize_cos_sin_mscale(mscale)
 
-        cos_sin_key = ConstantTensorKey.from_params(
+        cos_sin_key = ConstantTensorKey.create(
             owner,
             {
                 "kind": "cos_sin",
@@ -382,7 +382,7 @@ class RotaryEmbedding(nn.Module):
                 "mscale": normalized_mscale,
             },
         )
-        emb_key = ConstantTensorKey.from_params(
+        emb_key = ConstantTensorKey.create(
             owner,
             {
                 "kind": "emb",
