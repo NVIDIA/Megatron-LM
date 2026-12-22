@@ -641,10 +641,7 @@ class DBuffer:
                 width = max(chunk.numel() for chunk in chunks)
                 # For small buffers even a high padding ratio can be cheaper than one
                 # reduction per peer. Bound the entire padded input in bytes.
-                if (
-                    width
-                    and width * len(chunks) * self.local_buffer.element_size() <= 8 * 1024**2
-                ):
+                if width and width * len(chunks) * self.local_buffer.element_size() <= 8 * 1024**2:
                     packed = self.local_buffer.new_zeros((len(chunks), width))
                     rows, sources = [], []
                     for peer, chunk in enumerate(chunks):
@@ -653,9 +650,7 @@ class DBuffer:
                             sources.append(chunk)
                     torch._foreach_copy_(rows, sources)
                     reduced = self.local_buffer.new_empty(width)
-                    dist.reduce_scatter_tensor(
-                        reduced, packed.view(-1), op=reduce_op, group=group
-                    )
+                    dist.reduce_scatter_tensor(reduced, packed.view(-1), op=reduce_op, group=group)
                     out.local_buffer.copy_(reduced[: out.local_buffer.numel()])
                 else:
                     dist.reduce_scatter(out.local_buffer, chunks, op=reduce_op, group=group)
