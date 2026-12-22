@@ -141,7 +141,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         sources=("megatron/core/transformer/experimental_attention_variant/dsa_cudnn_kernels.py",),
         tests=(K + "test_fused_triton_kernels.py",),
         kind="dispatch",
-        notes="Replay BF16 scoring and chunked top-k with FP32 RoPE inputs.",
+        notes="cuDNN DSA indexer scoring choke point (_indexer_forward) dispatches BF16 or FP8 "
+        "(E4M3 operands, UE8M0 per-vector scales); replay covers both precisions and "
+        "chunked top-k with cached precision-rounded keys.",
     ),
     KernelEntry(
         name="mtp_kl_loss",

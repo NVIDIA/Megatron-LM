@@ -46,9 +46,24 @@ def test_fused_absorbed_mla_dsa_matches_native(
     )
 
 
+# Same real-kernel cuDNN/flash_mla caveat as above: disabled in dev/LTS CI, run in-container.
+@pytest.mark.flaky
+@pytest.mark.flaky_in_dev
+@pytest.mark.parametrize("rope_fp32", [False, True], ids=["bf16_preproc", "fp32_preproc"])
+def test_fused_absorbed_mla_dsa_fp8_scoring(rope_fp32: bool) -> None:
+    """FP8 indexer scoring is threaded through the full-fusion forward + backward path."""
+    run_fused_dsa_precision_integration(seqlen=128, rope_fp32=rope_fp32)
+
+
 @pytest.mark.parametrize("use_sparse_loss", [False, True], ids=["dense_loss", "sparse_loss"])
 def test_fused_fp32_rope_with_indexer_loss(use_sparse_loss: bool) -> None:
-    run_fused_dsa_precision_integration(seqlen=128, rope_fp32=True, use_sparse_loss=use_sparse_loss)
+    run_fused_dsa_precision_integration(
+        seqlen=128, rope_fp32=True, scoring_precision="bf16", use_sparse_loss=use_sparse_loss
+    )
+
+
+def test_split_fp8_scoring_with_unsupported_flashmla_value_layout() -> None:
+    run_fused_dsa_precision_integration(seqlen=128, rope_fp32=True, kv_lora_rank=256)
 
 
 # Disabled in dev (flaky_in_dev) and LTS (flaky) CI: this real-kernel cuDNN/flash_mla
@@ -1117,6 +1132,7 @@ def test_cudnn_split_topk_hook_uses_indexer_topk(monkeypatch):
         packed_max_seqlen_q=None,
         packed_max_seqlen_k=None,
         packed_cp_size=1,
+        scoring_precision="bf16",
     ):
         seen["q_shape"] = q_bshd.shape
         seen["k_shape"] = k_bsd.shape
@@ -1264,6 +1280,7 @@ def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatc
         packed_max_seqlen_q=None,
         packed_max_seqlen_k=None,
         packed_cp_size=1,
+        scoring_precision="bf16",
     ):
         seen["return_scores"] = return_scores
         seen["return_topk_scores"] = return_topk_scores
@@ -1619,6 +1636,7 @@ def test_cudnn_sparse_loss_uses_selected_topk_scores(monkeypatch):
         packed_max_seqlen_q=None,
         packed_max_seqlen_k=None,
         packed_cp_size=1,
+        scoring_precision="bf16",
     ):
         del (
             single_packed_thd_sequence,
@@ -2609,6 +2627,7 @@ def test_cudnn_full_fusion_accepts_varlen_when_indexer_loss_disabled(monkeypatch
         local_packed_cp_query_start=0,
         local_packed_cp_query_len=None,
         tp_group=None,
+        scoring_precision="bf16",
     ):
         seen["sparse_loss"] = sparse_loss
         seen["loss_coeff"] = loss_coeff
@@ -2699,6 +2718,7 @@ def test_cudnn_full_fusion_skips_varlen_dense_indexer_loss_under_no_grad(monkeyp
         local_packed_cp_query_start=0,
         local_packed_cp_query_len=None,
         tp_group=None,
+        scoring_precision="bf16",
     ):
         seen["loss_coeff"] = loss_coeff
         seen["sparse_loss"] = sparse_loss
@@ -2786,6 +2806,7 @@ def test_cudnn_full_fusion_accepts_local_varlen_for_sparse_indexer_loss(monkeypa
         local_packed_cp_query_start=0,
         local_packed_cp_query_len=None,
         tp_group=None,
+        scoring_precision="bf16",
     ):
         seen["sparse_loss"] = sparse_loss
         seen["loss_coeff"] = loss_coeff
@@ -2937,6 +2958,7 @@ def test_cudnn_full_fusion_strips_flagged_plain_causal_varlen(monkeypatch):
         local_packed_cp_query_start=0,
         local_packed_cp_query_len=None,
         tp_group=None,
+        scoring_precision="bf16",
     ):
         seen["called"] = True
         seen["varlen_starts"] = varlen_starts
@@ -3126,13 +3148,28 @@ def test_global_row_bf16_rounds_fp32_carriers():
 
     # (a) no precomputed cache
     scores = _compute_indexer_scores_chunk_with_global_rows(
-        q, k, w, row_start=0, indexer_ratio=1, sm_scale=1.0, seq_lens=seq_lens
+        q,
+        k,
+        w,
+        row_start=0,
+        indexer_ratio=1,
+        sm_scale=1.0,
+        seq_lens=seq_lens,
+        scoring_precision="bf16",
     )
     torch.testing.assert_close(scores, expected)
 
     # (b) a stale FP32 k_bdk cache built from the original (unrounded) key must be rebuilt
     k_bdk_fp32 = k[:, :, 0, :].to(torch.float32).transpose(1, 2).contiguous()
     scores_cached = _compute_indexer_scores_chunk_with_global_rows(
-        q, k, w, row_start=0, indexer_ratio=1, sm_scale=1.0, seq_lens=seq_lens, k_bdk=k_bdk_fp32
+        q,
+        k,
+        w,
+        row_start=0,
+        indexer_ratio=1,
+        sm_scale=1.0,
+        seq_lens=seq_lens,
+        k_bdk=k_bdk_fp32,
+        scoring_precision="bf16",
     )
     torch.testing.assert_close(scores_cached, expected)
