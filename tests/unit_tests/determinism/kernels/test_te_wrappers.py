@@ -508,11 +508,9 @@ class TestTEWrappers:
         assert torch.count_nonzero(grads["chunk0.head.weight"]) > 0
 
     @pytest.mark.skipif(not _IS_BLACKWELL, reason="MXFP8 output projection requires Blackwell")
-    @pytest.mark.parametrize("te_adds", [False, True], ids=["fallback", "te_adds"])
-    def test_te_lm_head_mtp_then_main_first_microbatch_replays(self, te_adds, monkeypatch):
+    def test_te_lm_head_mtp_then_main_first_microbatch_replays(self):
         """First microbatch: an MTP call (backward runs last) then the main call of the MXFP8 LM
         head, with the weight gradient of both accumulated into main_grad."""
-        monkeypatch.setattr(te_ext, "_te_adds_into_main_grad_on_first_microbatch", lambda: te_adds)
         seeded()
         config = _config(
             fp8="hybrid",
@@ -533,8 +531,7 @@ class TestTEWrappers:
 
             def forward(self, x, y):
                 self.head.is_first_microbatch = True
-                with self.head.backward_after_later_use():
-                    mtp = self.head(x)[0]
+                mtp = self.head(x)[0]
                 return self.head(y)[0] + mtp
 
         x, y = (

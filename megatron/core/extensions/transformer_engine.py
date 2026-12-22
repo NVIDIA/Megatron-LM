@@ -678,15 +678,6 @@ def _check_batch_invariant_gemm_precision(module) -> None:
         )
 
 
-def _te_adds_into_main_grad_on_first_microbatch() -> bool:
-    """True if TE always adds the fused wgrad into ``main_grad``, also on the first microbatch.
-
-    TE then uses ``is_first_microbatch`` only for the weight cache. Keep the version equal to the
-    first TE release that has this change.
-    """
-    return HAVE_TE and is_te_min_version("3.1.0")
-
-
 def _resolve_is_first_microbatch(module) -> Optional[bool]:
     """The value to pass TE, or ``None`` meaning "no opinion, just accumulate".
 
@@ -1825,22 +1816,11 @@ class TELinear(te.pytorch.Linear):
     def _te_forward(self, x: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Run TE's linear; inference padding wraps this before any caller-side TP reduction."""
         _is_first_microbatch = _resolve_is_first_microbatch(self)
-        # Older TE overwrites main_grad on the first microbatch. A call whose backward runs
-        # later passes None (adds, no cache) and leaves the flag set for the later call.
-        keep_first_microbatch = bool(
-            _is_first_microbatch
-            and getattr(self, "_backward_after_later_use", False)
-            and torch.is_grad_enabled()
-            and not _te_adds_into_main_grad_on_first_microbatch()
-        )
-        if keep_first_microbatch:
-            _is_first_microbatch = None
         quant_context = _get_fp8_autocast_for_quant_params(self.te_quant_params, self.training)
 
         with quant_context:
             out = super().forward(x, is_first_microbatch=_is_first_microbatch)
-        if not keep_first_microbatch:
-            self.is_first_microbatch = False
+        self.is_first_microbatch = False
         return out
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -2404,19 +2384,6 @@ class TELMHeadColumnParallelLinear(TEColumnParallelLinear):
     def set_extra_state(self, state):
         """No-op to match ``ColumnParallelLinear.set_extra_state`` (ignored)."""
         return
-
-    @contextmanager
-    def backward_after_later_use(self):
-        """Mark calls whose backward runs after the backward of a later call on this weight.
-
-        Only used with a TE that overwrites ``main_grad`` on the first microbatch.
-        """
-        previous = getattr(self, "_backward_after_later_use", False)
-        self._backward_after_later_use = True
-        try:
-            yield
-        finally:
-            self._backward_after_later_use = previous
 
     def forward(
         self,
