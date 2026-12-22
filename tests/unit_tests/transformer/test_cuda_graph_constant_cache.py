@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Tests for CaptureConstantCache across CUDA graph capture and RL train/rollout switches."""
+"""Tests for ConstantTensorCache across CUDA graph capture and RL train/rollout switches."""
 
 import gc
 import weakref
@@ -10,13 +10,13 @@ import torch
 
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from megatron.core.transformer.cuda_graphs import (
-    CaptureConstantCache,
-    ConstantCacheKey,
-    ConstantCacheSpec,
-    capture_constant_cache,
+    ConstantTensorCache,
+    ConstantTensorKey,
+    ConstantTensorSpec,
     capture_constants,
-    clear_all_capture_constant_caches,
-    get_capture_constant_cache,
+    clear_all_constant_tensor_caches,
+    constant_tensor_cache,
+    get_constant_tensor_cache,
     release_capture_constants,
 )
 from tests.unit_tests.test_utilities import Utils
@@ -33,8 +33,8 @@ def _overwrite_freed_cuda_memory() -> None:
 
 def test_rl_train_rollout_switch_retains_constants_without_dirty_data():
     """Rollout-populated constants survive RL cache clears without corruption or autograd errors."""
-    clear_all_capture_constant_caches()
-    cache = CaptureConstantCache(capacity=4)
+    clear_all_constant_tensor_caches()
+    cache = ConstantTensorCache(capacity=4)
     device = torch.device("cuda", torch.cuda.current_device())
 
     def _make_table(n: int) -> torch.Tensor:
@@ -55,7 +55,7 @@ def test_rl_train_rollout_switch_retains_constants_without_dirty_data():
         del captured
 
     # 2. Rollout -> training transition: clear all ordinary caches and churn GPU memory.
-    clear_all_capture_constant_caches()
+    clear_all_constant_tensor_caches()
     assert len(cache) == 0
     _overwrite_freed_cuda_memory()
     assert table_ref() is not None
@@ -70,7 +70,7 @@ def test_rl_train_rollout_switch_retains_constants_without_dirty_data():
     del train_const, x, loss
 
     # 4. Back to rollout: replay must still match bit-exact without reading dirty memory.
-    clear_all_capture_constant_caches()
+    clear_all_constant_tensor_caches()
     _overwrite_freed_cuda_memory()
     with torch.inference_mode():
         rollout_out.zero_()
@@ -88,10 +88,10 @@ def test_rl_train_rollout_switch_retains_constants_without_dirty_data():
 
 def test_cold_capture_pool_isolation_across_graphs():
     """Cold capture allocations stay in their graph's pool and never leak into subsequent graphs."""
-    clear_all_capture_constant_caches()
+    clear_all_constant_tensor_caches()
     device = torch.device("cuda", torch.cuda.current_device())
 
-    @capture_constant_cache(maxsize=4)
+    @constant_tensor_cache(maxsize=4)
     def _build_const(n: int) -> torch.Tensor:
         return torch.arange(n, dtype=torch.float32, device=device) + 3.0
 
@@ -127,20 +127,20 @@ def test_cold_capture_pool_isolation_across_graphs():
     torch.cuda.synchronize()
     graph_b.reset()
     release_capture_constants(graph_b)
-    clear_all_capture_constant_caches()
+    clear_all_constant_tensor_caches()
 
 
 @pytest.mark.parametrize("warm", [False, True])
 def test_decorator_cache_survives_capture_and_global_clear(warm):
-    """@capture_constant_cache tables survive global clear and memory churn during graph replay."""
-    clear_all_capture_constant_caches()
+    """@constant_tensor_cache tables survive global clear and memory churn during graph replay."""
+    clear_all_constant_tensor_caches()
     device = torch.device("cuda", torch.cuda.current_device())
 
-    @capture_constant_cache(maxsize=8)
+    @constant_tensor_cache(maxsize=8)
     def _build_mask_table(rows: int, cols: int, dev_str: str) -> torch.Tensor:
         return torch.tril(torch.ones((rows, cols), dtype=torch.bool, device=dev_str))
 
-    @capture_constant_cache(maxsize=8)
+    @constant_tensor_cache(maxsize=8)
     def _build_perm_table(
         sections: tuple[int, ...], factor: int, dev: torch.device
     ) -> torch.Tensor:
@@ -169,7 +169,7 @@ def test_decorator_cache_survives_capture_and_global_clear(warm):
         assert len(_build_mask_table._cache) == 0
         assert len(_build_perm_table._cache) == 0
 
-    clear_all_capture_constant_caches()
+    clear_all_constant_tensor_caches()
     _overwrite_freed_cuda_memory()
     assert all(r() is not None for r in refs)
 
@@ -191,7 +191,7 @@ def test_gpt_flash_decode_cache_capture_and_lazy_compute():
     """GPTModel flash_decode cache computes lazily, supports dict indexing, and survives capture."""
     Utils.initialize_model_parallel(1, 1)
     try:
-        clear_all_capture_constant_caches()
+        clear_all_constant_tensor_caches()
 
         rope = RotaryEmbedding(32, 1.0)
         calls = 0
@@ -201,7 +201,7 @@ def test_gpt_flash_decode_cache_capture_and_lazy_compute():
             calls += 1
             return torch.cat(rope.get_cos_sin(32), -1)
 
-        gpt_cache = CaptureConstantCache()
+        gpt_cache = ConstantTensorCache()
         first = gpt_cache.get(32, compute=_compute_cos_sin)
         second = gpt_cache.get(32, compute=_compute_cos_sin)
         assert calls == 1
@@ -217,7 +217,7 @@ def test_gpt_flash_decode_cache_capture_and_lazy_compute():
             out = cat_cs + 1.0
         del cat_cs
 
-        clear_all_capture_constant_caches()
+        clear_all_constant_tensor_caches()
         assert len(gpt_cache) == 0
         _overwrite_freed_cuda_memory()
         assert first_ref() is not None
@@ -232,14 +232,14 @@ def test_gpt_flash_decode_cache_capture_and_lazy_compute():
         gc.collect()
         assert first_ref() is None
     finally:
-        clear_all_capture_constant_caches()
+        clear_all_constant_tensor_caches()
         Utils.destroy_model_parallel()
 
 
 def test_generic_owner_spec_sharing_and_eviction():
-    """Shared cache isolates classes via ConstantCacheSpec.cls without per-class cache attrs."""
-    clear_all_capture_constant_caches()
-    cache = get_capture_constant_cache()
+    """Shared cache isolates classes via ConstantTensorSpec.cls without per-class cache attrs."""
+    clear_all_constant_tensor_caches()
+    cache = get_constant_tensor_cache()
     device = torch.device("cuda", torch.cuda.current_device())
 
     class _CustomConstantModule(torch.nn.Module):
@@ -247,11 +247,11 @@ def test_generic_owner_spec_sharing_and_eviction():
             super().__init__()
             self.scale = scale
             self.weights = torch.ones(width, dtype=torch.float32, device=device)
-            spec = ConstantCacheSpec.from_params(type(self), {"width": width, "scale": scale})
+            spec = ConstantTensorSpec.from_params(type(self), {"width": width, "scale": scale})
             self._cache_spec = cache.register_spec(self, spec)
 
         def table(self, n: int) -> torch.Tensor:
-            key = ConstantCacheKey.from_params(self._cache_spec, {"n": n, "device": device})
+            key = ConstantTensorKey.from_params(self._cache_spec, {"n": n, "device": device})
             return cache.get(
                 key,
                 compute=lambda: torch.outer(
@@ -261,7 +261,7 @@ def test_generic_owner_spec_sharing_and_eviction():
 
     class _OtherConstantModule(_CustomConstantModule):
         def table(self, n: int) -> torch.Tensor:
-            key = ConstantCacheKey.from_params(self._cache_spec, {"n": n, "device": device})
+            key = ConstantTensorKey.from_params(self._cache_spec, {"n": n, "device": device})
             return cache.get(
                 key,
                 compute=lambda: torch.outer(
@@ -314,4 +314,4 @@ def test_generic_owner_spec_sharing_and_eviction():
         gc.collect()
         assert diff_ref() is None
     finally:
-        clear_all_capture_constant_caches()
+        clear_all_constant_tensor_caches()
