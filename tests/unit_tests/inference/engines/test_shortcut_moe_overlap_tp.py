@@ -55,6 +55,9 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.wide_residual_config import WideResidualConfig
 from megatron.core.utils import is_fa_min_version
 from tests.unit_tests.inference.engines.ssm_test_helpers import HAVE_GDP_DEPS
+from tests.unit_tests.inference.engines.test_dynamic_engine_parallel_and_chunked_prefill import (
+    TestDynamicInferenceEngineParallel as _ParallelTest,
+)
 from tests.unit_tests.inference.engines.test_gdp_cuda_graph_e2e import (
     FLASH_ATTENTION_VERSION,
     MAX_SEQ_LEN,
@@ -267,6 +270,46 @@ class TestShortcutMoEOverlapTP:
                 )
         return finished, graphed
 
+    def _run_with_mtp_trace(self, engine, prompts, idle, monkeypatch):
+        """Trace real drafts and graph replays only after engine warmup and capture."""
+        controller = engine.controller
+        context = engine.context
+        sample = controller._compute_serial_mtp_and_sample
+        drafts = []
+        replays = []
+        manager = controller._unwrapped_model._mtp_cudagraph_manager
+        get_runner = manager.get_cudagraph_runner
+        wrapped = set()
+
+        def record_drafts(*args, **kwargs):
+            sample(*args, **kwargs)
+            ids = context.request_ids[context.paused_request_count : context.total_request_count]
+            # The next step overwrites this buffer, including drafts the verifier will reject.
+            tokens = controller._sampled_mtp_tokens_cuda[:, : len(ids)]
+            drafts.append((ids.tolist(), tokens.tolist()))
+
+        def trace_runner(*args, **kwargs):
+            runner = get_runner(*args, **kwargs)
+            if id(runner) not in wrapped:
+                replay = runner.replay_graph_capture
+
+                def trace_replay(*args, **kwargs):
+                    result = replay(*args, **kwargs)
+                    replays.append(context.step_count)
+                    return result
+
+                monkeypatch.setattr(runner, "replay_graph_capture", trace_replay)
+                wrapped.add(id(runner))
+            return runner
+
+        monkeypatch.setattr(controller, "_compute_serial_mtp_and_sample", record_drafts)
+        monkeypatch.setattr(manager, "get_cudagraph_runner", trace_runner)
+        finished, graphed = self._run(engine, prompts, idle=idle)
+        if not idle:
+            assert drafts and all(ids for ids, _ in drafts)
+            assert len(replays) == sum(graphed) * controller.num_speculative_tokens
+        return finished, graphed, drafts
+
     def _count_overlap_calls(self, monkeypatch):
         """Record (layer number, is MTP) for every block that takes the overlap schedule."""
         calls = []
@@ -396,10 +439,13 @@ class TestShortcutMoEOverlapTP:
             for overlap in (False, True):
                 engine = self._build_engine(model, num_cuda_graphs, overlap, num_speculative_tokens)
                 assert engine.context.enable_mtp_kv_cache == repeated
-                runs[overlap] = self._run(engine, prompts, idle=idle_rank)
+                with monkeypatch.context() as patch:
+                    runs[overlap] = self._run_with_mtp_trace(engine, prompts, idle_rank, patch)
                 if not overlap:
                     assert not overlap_calls
-            (serial, serial_graphed), (overlapped, overlap_graphed) = runs[False], runs[True]
+            serial, serial_graphed, serial_drafts = runs[False]
+            overlapped, overlap_graphed, overlap_drafts = runs[True]
+            assert serial_drafts == overlap_drafts
             # Every rank, idle or not, runs the decoder pairs with overlap; the MTP pairs take it
             # exactly when the draft forwards carry the inference context (the MTP KV cache).
             assert {is_mtp for _, is_mtp in overlap_calls} == (
@@ -410,3 +456,51 @@ class TestShortcutMoEOverlapTP:
             if not idle_rank:
                 assert any(overlap_graphed) == (num_cuda_graphs is not None), overlap_graphed
                 assert serial_graphed == overlap_graphed
+
+    @torch.inference_mode()
+    def test_overlap_with_mtp_refreshes_accepted_kv(self, monkeypatch):
+        """Force two accepted drafts, then verify that the eager commit rewrites their K and V."""
+        Utils.initialize_model_parallel(
+            tensor_model_parallel_size=2,
+            expert_model_parallel_size=2,
+            expert_tensor_parallel_size=1,
+        )
+        model_parallel_cuda_manual_seed(
+            seed=123, inference_rng_tracker=True, use_cudagraphable_rng=False, force_reset_rng=True
+        )
+        model = self._model = self._create_model(
+            1, 2, "*E*E/*E", mtp_num_layers=1, mtp_use_repeated_layer=True
+        )
+        engine = self._build_engine(model, None, overlap=True, num_speculative_tokens=2)
+        _ParallelTest._force_full_draft_acceptance(types.SimpleNamespace(engine=engine))
+        context = engine.context
+        assert context.enable_mtp_kv_cache
+        commit = engine.controller._mtp_commit_forward
+        refreshed = []
+
+        def check_refresh(ctx, unwrapped_model, **kwargs):
+            n = kwargs["num_decode_requests"]
+            if not n:
+                return commit(ctx, unwrapped_model, **kwargs)
+            # With full acceptance the first two positions of each three-token verify
+            # row must be refreshed. Depth zero will write the third position later.
+            assert kwargs["append_counts"][:n].tolist() == [2] * n
+            starts = ctx.request_kv_length_offsets[:n].long()
+            assert kwargs["request_start_positions"][:n].tolist() == starts.tolist()
+            positions = starts[:, None] + torch.arange(2)
+            rows = torch.arange(n)[:, None]
+            blocks = ctx.request_to_kv_block_ids[rows, positions // ctx.block_size_tokens]
+            offsets = positions % ctx.block_size_tokens
+            kv = ctx.memory_buffer[:, ctx.mtp_kv_layer_slot]
+            kv[:, blocks, offsets] = torch.nan
+            commit(ctx, unwrapped_model, **kwargs)
+            # Check before another draft forward can mask a missing commit.
+            assert torch.isfinite(kv[:, blocks, offsets]).all()
+            refreshed.extend(ctx.request_ids[:n].tolist())
+
+        monkeypatch.setattr(engine.controller, "_mtp_commit_forward", check_refresh)
+        prompts = [torch.arange(n, device="cuda") % VOCAB_SIZE for n in (70, 129)]
+        finished, _ = self._run(engine, prompts)
+        assert sorted(finished) == list(range(len(prompts)))
+        assert set(refreshed) == set(finished)
+        assert all(3 in accepted for _, _, accepted in finished.values())
