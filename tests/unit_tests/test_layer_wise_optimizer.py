@@ -159,6 +159,7 @@ def _create(
     optimizer_name='muon',
     clip_grad=1.0,
     loss_scale=None,
+    bf16=True,
     use_layer_wise=True,
     overlap_param_gather=False,
     optimizer_overlap_param_gather=None,
@@ -176,7 +177,9 @@ def _create(
     the DDP config stays authoritative.
     """
     torch.manual_seed(seed)
-    model = model_class().bfloat16().cuda()
+    model = model_class().cuda()
+    if bf16:
+        model = model.bfloat16()
     model.requires_grad_(not frozen)
     # overlap_param_gather needs bucketing, which DDP only keeps with overlap_grad_reduce.
     ddp_config = DistributedDataParallelConfig(
@@ -212,7 +215,7 @@ def _create(
             optimizer=optimizer_name,
             lr=0.01,
             weight_decay=0.01,
-            bf16=True,
+            bf16=bf16,
             use_distributed_optimizer=False,
             clip_grad=clip_grad,
             loss_scale=loss_scale,
@@ -321,8 +324,8 @@ class TestLayerWiseOptimizer:
         assert any(not torch.equal(p, b) for p, b in zip(model.parameters(), before))
         _assert_replicas_equal(model)
 
-    @pytest.mark.parametrize('param_layout', PARAM_LAYOUTS)
-    @pytest.mark.parametrize('optimizer_name', ['muon', 'lion', 'soap'])
+    @pytest.mark.parametrize("param_layout", PARAM_LAYOUTS)
+    @pytest.mark.parametrize("optimizer_name", ["muon", "lion", "soap"])
     def test_optimizer_specific_matrix_routing(self, param_layout, optimizer_name):
         """Muon-only exclusions must not change Lion/SOAP ownership or updates."""
         model, optimizer, _ = _create(
@@ -341,7 +344,7 @@ class TestLayerWiseOptimizer:
             copy_from=model,
         )
         excluded_weight = model.module.scalar.weight
-        assert excluded_weight.is_managed_by_layer_wise_optimizer == (optimizer_name != 'muon')
+        assert excluded_weight.is_managed_by_layer_wise_optimizer == (optimizer_name != "muon")
         initial_weight = excluded_weight.detach().clone()
         for step in range(3):
             # Exactly representable gradients and disabled clipping give SOAP identical
@@ -349,10 +352,10 @@ class TestLayerWiseOptimizer:
             grad_norms = []
             for ddp_model, opt in ((model, optimizer), (reference, reference_optimizer)):
                 ddp_model.zero_grad_buffer()
-                generator = torch.Generator(device='cuda').manual_seed(1234 + step)
+                generator = torch.Generator(device="cuda").manual_seed(1234 + step)
                 for param in ddp_model.parameters():
                     grad = torch.randint(
-                        -8, 9, param.shape, generator=generator, device='cuda'
+                        -8, 9, param.shape, generator=generator, device="cuda"
                     ).float()
                     param.main_grad.copy_(grad / 8)
                 ddp_model.finish_grad_sync()
@@ -374,17 +377,49 @@ class TestLayerWiseOptimizer:
                 )
         assert not torch.equal(excluded_weight, initial_weight)
 
-    @pytest.mark.parametrize('param_layout', PARAM_LAYOUTS)
+    @pytest.mark.parametrize("param_layout", [*PARAM_LAYOUTS, None])
+    @pytest.mark.parametrize("optimizer_name", ["lion", "soap"])
+    @pytest.mark.parametrize("bf16", [True, False])
+    def test_matrix_and_fallback_gradients(self, param_layout, optimizer_name, bf16):
+        """The matrix and its Adam bias must see the same unscaled gradients."""
+
+        class MatrixModel(TinyModel):
+            def __init__(self) -> None:
+                super().__init__()
+                self.fc1.weight.use_muon = False
+
+        model, optimizer, _ = _create(
+            MatrixModel,
+            use_layer_wise=param_layout is not None,
+            param_layout=param_layout,
+            optimizer_name=optimizer_name,
+            bf16=bf16,
+            loss_scale=8 if bf16 else None,
+        )
+        model.zero_grad_buffer()
+        weight = model.module.fc1.weight
+        if param_layout is not None:
+            assert weight.is_managed_by_layer_wise_optimizer
+        x = weight.new_ones(1, weight.shape[1])
+        optimizer.scale_loss(model(x).float().sum()).backward()
+        model.finish_grad_sync()
+        assert not optimizer.prepare_grads()
+        grads = [param.grad.clone() for param in optimizer.get_parameters()]
+        assert optimizer.step_with_ready_grads()
+        _assert_replicas_equal(model)
+        for grad in grads:
+            torch.testing.assert_close(grad, torch.ones_like(grad), rtol=0, atol=0)
+
+    @pytest.mark.parametrize("param_layout", PARAM_LAYOUTS)
     def test_all_parameters_use_fallback(self, param_layout):
-        """An empty LayerWise child must still chain and train with its fallback."""
+        """The fallback alone must train and reload when it owns every parameter."""
 
         class OutputOnlyModel(TinyModel):
-            def __init__(self):
+            def __init__(self) -> None:
                 super().__init__()
                 self.fc1.weight.is_embedding_or_output_parameter = True
 
         model, optimizer, _ = _create(OutputOnlyModel, param_layout=param_layout, loss_scale=8)
-        assert not _layer_wise(optimizer).chained_optimizers
         # Summing the outputs for one all-ones input gives unit weight and bias gradients.
         model.zero_grad_buffer()
         x = torch.ones(1, model.module.fc1.in_features, device="cuda", dtype=torch.bfloat16)
@@ -394,6 +429,15 @@ class TestLayerWiseOptimizer:
         for param in optimizer.get_parameters():
             torch.testing.assert_close(param.grad, torch.ones_like(param.grad), rtol=0, atol=0)
         _assert_trains_like_reference(model, optimizer, steps=2)
+        _, restored, _ = _create(OutputOnlyModel, param_layout=param_layout, loss_scale=8)
+        restored.load_state_dict(optimizer.state_dict())
+        assert restored.state_dict() == optimizer.state_dict()
+        # MIMO saves the common state on rank zero only. An empty child would
+        # leave a missing index when a module lives on a different rank.
+        state = optimizer.sharded_state_dict(
+            model.sharded_state_dict(), metadata={"distrib_optim_sharding_type": "dp_reshardable"}
+        )
+        assert "optimizer" in state
 
     @pytest.mark.parametrize('param_layout', PARAM_LAYOUTS)
     def test_frozen_stage_builds_an_optimizer(self, param_layout):

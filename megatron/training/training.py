@@ -2541,7 +2541,7 @@ def setup_model_and_optimizer(
 
             builder = builder_cls(model_config)
             layout_kwargs = {}
-            if wrap_with_ddp and cfg.optimizer.use_layer_wise_distributed_optimizer:
+            if cfg.optimizer.use_layer_wise_distributed_optimizer:
                 layout_kwargs["layer_wise_param_layout"] = cfg.optimizer.layer_wise_param_layout
                 layout_kwargs["optimizer_name"] = cfg.optimizer.optimizer
             return builder.build_distributed_models(

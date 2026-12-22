@@ -28,6 +28,7 @@ from megatron.core.utils import get_model_config, get_pg_rank, get_pg_size, log_
 from ..fp8_utils import is_blockwise_float8tensor, is_mxfp8tensor
 from .clip_grads import count_zeros_fp32, get_grad_norm_fp32
 from .emerging_optimizers import _is_muon_excluded, _is_nonlinear_or_embedding
+from .grad_scaler import ConstantGradScaler
 from .optimizer import (
     ChainedOptimizer,
     Float16OptimizerWithFloat16Params,
@@ -765,32 +766,32 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 optimizers
             ), "init_state_fn_list must be the same length as optimizers if provided"
 
-        # Wrap base torch optimizers with Float16 for bf16 training.
-        # Callers pass base optimizers; wrapping happens here *after*
-        # shard_params so master weights are only created for the local shard.
-        if config.bf16:
-            for i in range(len(optimizers)):
-                opt = optimizers[i]
-                if isinstance(opt, (Float16OptimizerWithFloat16Params, FP32Optimizer)):
-                    raise TypeError(
-                        'LayerWiseDistributedOptimizer expects base torch optimizers, '
-                        f'got {type(opt).__name__}. Do not pre-wrap with Megatron optimizers.'
-                    )
-                wrapper = Float16OptimizerWithFloat16Params
-                if (
-                    model_chunks
-                    and getattr(get_model_config(model_chunks[0]), "cuda_graph_impl", "none")
-                    == "full_iteration"
-                    and not config.optimizer_cuda_graph
-                    and not config.optimizer_cpu_offload
-                ):
-                    wrapper = GraphedGradCopyFloat16Optimizer
-                optimizers[i] = wrapper(
-                    opt, config, None, init_state_fn_list[i] if init_state_fn_list else None
+        # Wrap after sharding so only local parameters get master weights.
+        for i, opt in enumerate(optimizers):
+            if isinstance(opt, (Float16OptimizerWithFloat16Params, FP32Optimizer)):
+                raise TypeError(
+                    "LayerWiseDistributedOptimizer expects base torch optimizers, "
+                    f"got {type(opt).__name__}. Do not pre-wrap with Megatron optimizers."
                 )
-                # Whole-param layouts publish quantized params as Q(bf16(master)) (see
-                # allgather_params); the step's master-to-model copy matches that.
-                optimizers[i].quantize_from_bf16_master = self.param_layout != 'padded'
+            init_state_fn = init_state_fn_list[i] if init_state_fn_list else None
+            if not config.bf16:
+                optimizers[i] = FP32Optimizer(opt, config, init_state_fn)
+                continue
+
+            wrapper = Float16OptimizerWithFloat16Params
+            if (
+                model_chunks
+                and getattr(get_model_config(model_chunks[0]), "cuda_graph_impl", "none")
+                == "full_iteration"
+                and not config.optimizer_cuda_graph
+                and not config.optimizer_cpu_offload
+            ):
+                wrapper = GraphedGradCopyFloat16Optimizer
+            # Backward uses one loss scale for both the matrix and its fallback bias.
+            grad_scaler = ConstantGradScaler(config.loss_scale) if config.loss_scale else None
+            optimizers[i] = wrapper(opt, config, grad_scaler, init_state_fn)
+            # Whole-param layouts publish quantized params as Q(bf16(master)).
+            optimizers[i].quantize_from_bf16_master = self.param_layout != "padded"
 
         self.tp_group = getattr(self.pg_collection, 'tp', None)
         self.expert_tp_group = getattr(self.pg_collection, 'expt_tp', self.tp_group)
@@ -807,7 +808,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             optimizer.expert_gtp_group = self.expert_gtp_group
 
         super().__init__(optimizers)
-        # An all-fallback model has no LayerWise children from which to inherit the config.
+        # A frozen pipeline stage has no optimizer children from which to inherit the config.
         self.config = config
 
         # Assign self.model_chunks AFTER super().__init__: ChainedOptimizer.__init__
@@ -1303,7 +1304,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 torch.distributed.broadcast(p, src_global_rank, self.expt_dp)
 
     def get_grad_stats_parallel_group(self) -> torch.distributed.ProcessGroup:
-        """Return the module's group even when all parameters use the fallback optimizer."""
+        """Return the module's group even on a frozen pipeline stage."""
         return self.grad_stats_parallel_group
 
     @torch.no_grad()
