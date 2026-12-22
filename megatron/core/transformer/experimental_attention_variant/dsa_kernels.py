@@ -228,7 +228,9 @@ def run_fused_absorbed_sparse_attention(
     return result
 
 
-def supports_indexer_loss_in_backward(config: TransformerConfig, query: Tensor) -> bool:
+def supports_indexer_loss_in_backward(
+    config: TransformerConfig, query: Optional[Tensor] = None
+) -> bool:
     """Only opt in when the backend can emit an aligned teacher in backward."""
     if _get_dsa_kernel_backend(config) != "cudnn":
         return False
@@ -314,6 +316,7 @@ def run_fused_dsa_attention(
 
 
 __all__ = [
+    "supports_indexer_loss_in_backward",
     "run_fused_absorbed_sparse_attention",
     "run_fused_dsa_attention",
     "run_fused_qk_topk",
