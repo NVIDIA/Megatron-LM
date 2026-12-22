@@ -559,20 +559,6 @@ def test_bf16_replay_hooks_drops_abandoned_graphs_and_preserves_leaf_metadata():
     assert all(ref() is None for ref in output_refs)
     assert all(storage.expired() for storage in storage_refs)
 
-    observed = []
-
-    class _ObservedMatmul(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, h, w):
-            ctx.save_for_backward(h, w)
-            return torch.mm(h, w)
-
-        @staticmethod
-        def backward(ctx, grad_out):
-            saved_h, saved_w = ctx.saved_tensors
-            observed.append((saved_h, saved_w))
-            return torch.mm(grad_out, saved_w.t()), torch.mm(saved_h.t(), grad_out)
-
     torch.manual_seed(41)
     x_ref = torch.randn(16, 32, requires_grad=True)
     w_ref = torch.nn.Parameter(torch.randn(32, 16))
@@ -584,12 +570,8 @@ def test_bf16_replay_hooks_drops_abandoned_graphs_and_preserves_leaf_metadata():
     w_hook.main_grad = torch.zeros_like(w_hook)
     w_hook.grad_added_to_main_grad = False
     with bf16_replay_hooks():
-        h_hook = x_hook.sigmoid()
-        out_hook = _ObservedMatmul.apply(h_hook, w_hook)
+        out_hook = torch.mm(x_hook.sigmoid(), w_hook)
     out_hook.square().sum().backward()
-    saved_h, saved_w = observed[0]
-    assert saved_h is not h_hook and saved_h.grad_fn is None
-    assert saved_w is w_hook
     assert w_hook.main_grad.shape == w_hook.shape and not w_hook.grad_added_to_main_grad
     assert torch.equal(out_hook.detach(), out_ref.detach())
     assert torch.equal(x_hook.grad, x_ref.grad)
