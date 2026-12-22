@@ -61,6 +61,33 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.mark.single_rank
+def test_gdn_bias_replays_after_checkpoint_merge():
+    """Restoring named bias sections must preserve the projection output bit for bit."""
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from tests.unit_tests.ssm.test_gdn_bias_checkpoint import _make_gdn, _state
+
+    Utils.initialize_model_parallel()
+    try:
+        seeded()
+        model = _make_gdn(ProcessGroupCollection.use_mpu_process_groups()).cuda()
+        factory = _state(model)["in_proj.bias"]
+        inputs = torch.randn(8, model.in_proj.input_size, device="cuda")
+        weight = model.in_proj.weight.detach()
+        expected = torch.nn.functional.linear(inputs, weight, model.in_proj.bias.detach())
+
+        def replay(x):
+            bias = factory.merge_fn([part.data.clone() for part in factory.build()])
+            return torch.nn.functional.linear(x, weight, bias)
+
+        outputs, _ = assert_replays_bit_exact(
+            replay, (inputs,), replays=3, backward=False, what="GDN checkpoint bias"
+        )
+        assert torch.equal(outputs["out"], expected)
+    finally:
+        Utils.destroy_model_parallel()
+
+
 @pytest.mark.parametrize("backend", ["torch", "transformer_engine"])
 def test_gdn_chunkwise_cp_requires_supported_backend(backend):
     from megatron.core.ssm.gated_delta_net.gdn import GatedDeltaNet

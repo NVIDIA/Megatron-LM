@@ -22,7 +22,11 @@ from megatron.core.dist_checkpointing.dict_utils import nested_values
 from megatron.core.dist_checkpointing.mapping import ShardedTensor
 from megatron.core.dist_checkpointing.state_dict_utils import load_preprocess
 from megatron.core.utils import unwrap_model
-from megatron.training.checkpointing import get_checkpoint_name, get_checkpoint_tracker_filename
+from megatron.training.checkpointing import (
+    _load_gdn_bias_checkpoint_metadata,
+    get_checkpoint_name,
+    get_checkpoint_tracker_filename,
+)
 from megatron.training.config import (
     CheckpointConfig,
     InferenceConfigContainer,
@@ -71,9 +75,14 @@ def resolve_checkpoint_path(path: str | Path) -> Path:
 
 def load_model_config(path: str | Path) -> tuple[ModelConfig, None]:
     """Read native builder metadata; legacy args/provider reconstruction is not ported."""
+    config, _ = _load_model_config(resolve_checkpoint_path(path))
+    return config, None
+
+
+def _load_model_config(checkpoint: Path) -> tuple[ModelConfig, dict]:
+    """Keep the serialized model fields separate from builder defaults and overrides."""
     from megatron.training.config.instantiate_utils import _resolve_target
 
-    checkpoint = resolve_checkpoint_path(path)
     metadata = read_run_config(get_checkpoint_run_config_filename(str(checkpoint)))
     model_dict = metadata["model"]
 
@@ -95,8 +104,7 @@ def load_model_config(path: str | Path) -> tuple[ModelConfig, None]:
         raise TypeError("This conversion port requires a builder-backed model config")
     # Match Bridge's loader: model-specific from_dict restores activation callables
     # and other serialized fields before reverse HF config translation consumes them.
-    config = model_config_cls.from_dict(model_dict)
-    return config, None
+    return model_config_cls.from_dict(model_dict), model_dict
 
 
 def get_hf_source_from_model_config(config: ModelConfig) -> tuple[str | None, str | None]:
@@ -210,9 +218,10 @@ def save_megatron_model(
         cfg.to_yaml(get_checkpoint_run_config_filename(str(iteration_dir)))
 
     _rank_zero_action(prepare)
-    state = _model_state_dict(model)
+    metadata = {"gdn_in_proj_bias_split": True}
+    state = _model_state_dict(model, metadata)
     state.update(checkpoint_version=3.1, iteration=0)
-    dist_checkpointing.save(state, str(iteration_dir))
+    dist_checkpointing.save(state, str(iteration_dir), content_metadata=metadata)
     _rank_zero_action(lambda: Path(get_checkpoint_tracker_filename(str(root))).write_text("0"))
     dist.barrier()
 
@@ -226,7 +235,7 @@ def load_megatron_model(
     explicit overrides are supplied. No silent topology or precision conversion.
     """
     checkpoint = resolve_checkpoint_path(path)
-    config, _ = load_model_config(checkpoint)
+    config, checkpoint_model = _load_model_config(checkpoint)
     if hasattr(config, "trust_remote_code"):
         # Whether checkpoint code may run is the caller's decision, as in
         # AutoBridge.get_model_config, not the value saved with the checkpoint.
@@ -266,7 +275,8 @@ def load_megatron_model(
     kwargs.setdefault("wrap_with_ddp", False)
     models = bridge.get_model(config, load_weights=False, **kwargs)
     common = dist_checkpointing.load_common_state_dict(str(checkpoint))
-    metadata = dist_checkpointing.load_content_metadata(preloaded_state_dict=common)
+    metadata = dict(dist_checkpointing.load_content_metadata(preloaded_state_dict=common) or {})
+    metadata.update(_load_gdn_bias_checkpoint_metadata(common, checkpoint_model))
     template = _model_state_dict(models, metadata)
     loaded = dist_checkpointing.load(template, str(checkpoint))
     for i, model in enumerate(unwrap_model(models)):
