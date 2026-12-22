@@ -1,6 +1,6 @@
 # Copyright (c) 2025, NVIDIA CORPORATION and Alibaba PAI. All rights reserved.
 from collections import defaultdict
-from typing import Dict
+from typing import Any, Dict, Iterator, Tuple
 
 import torch
 
@@ -541,6 +541,33 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             for index, learning_rate in learning_rates.items():
                 self.param_groups[index]["lr"] = learning_rate
             self.zero_grad()
+
+    def iter_offloadable_params(self) -> Iterator[torch.Tensor]:
+        """Yield GPU-owned FP32 master parameter copies safe to offload to CPU.
+
+        CPU-owned sub-optimizer parameters stay on CPU, and native FP32 GPU
+        parameters without a separate master copy alias live model/DDP buffers.
+        """
+        if self.gpu_optimizer is None:
+            return
+        for group in self.gpu_optimizer.param_groups:
+            for param in group["params"]:
+                if param in self.fp32_param_to_orig_param:
+                    yield param
+
+    def iter_offloadable_state_entries(self) -> Iterator[Tuple[dict, Any]]:
+        """Yield ``(state_dict, key)`` entries from the GPU sub-optimizer only."""
+        if self.gpu_optimizer is None:
+            return
+        for param, state_dict in self.gpu_optimizer.state.items():
+            for k, v in state_dict.items():
+                # _sync_sub_optimizers_state_to_hdo() aliases gpu_optimizer.state[param]
+                # and inserts state_dict["master_param"] = param when param_update_in_fp32.
+                # Skip the parameter itself: cloned FP32 masters are moved in-place via
+                # iter_offloadable_params(), and native FP32 params alias live DDP buffers.
+                if v is param:
+                    continue
+                yield state_dict, k
 
     @property
     def sub_optimizers(self):

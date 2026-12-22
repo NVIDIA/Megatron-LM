@@ -19,7 +19,7 @@ from ..transformer.fsdp_dtensor_checkpoint import get_global_unique_param_name
 from ..transformer.module import MegatronModule, param_is_not_shared
 from ..utils import is_te_min_version
 from .grad_scaler import MegatronGradScaler
-from .optimizer import ChainedOptimizer, MixedPrecisionOptimizer
+from .optimizer import ChainedOptimizer, MixedPrecisionOptimizer, _check_optimizer_not_offloaded
 from .optimizer_config import OptimizerConfig
 from .param_norm_constraints import get_param_norm_recipe
 
@@ -265,6 +265,7 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
         to the current parameters, mirroring the Megatron-FSDP branch of
         :meth:`DistributedOptimizer.load_state_dict`.
         """
+        _check_optimizer_not_offloaded(self)
         param_groups = self._param_groups_from_group_meta(state_dict["param_to_group_meta"])
         # A chain shares one FQN-keyed checkpoint, so take only this optimizer's parameters.
         state = {}
@@ -306,6 +307,7 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             The optimizer state dict, in the ``fsdp_dtensor`` format described above.
         """
         if is_loading:
+            _check_optimizer_not_offloaded(self)
             init_optimizer_state(self.optimizer)
 
         state_by_fqn = {
@@ -515,6 +517,8 @@ class FullyShardedChainedOptimizer(ChainedOptimizer):
     def sharded_state_dict(
         self, model_sharded_state_dict: ShardedStateDict, is_loading: bool = False, **kwargs
     ) -> ShardedStateDict:
+        if is_loading:
+            _check_optimizer_not_offloaded(self)
         self._synchronize_steps()
         sharded_state_dict = {"state": {}, "param_to_group_meta": {}}
         for optimizer in self.chained_optimizers:
@@ -527,6 +531,7 @@ class FullyShardedChainedOptimizer(ChainedOptimizer):
 
     @override
     def load_state_dict(self, state_dict):
+        _check_optimizer_not_offloaded(self)
         for optimizer in self.chained_optimizers:
             optimizer.load_state_dict(state_dict)
         self._synchronize_steps()
