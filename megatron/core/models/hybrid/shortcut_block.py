@@ -401,13 +401,19 @@ class ShortcutMoEBlock(MegatronModule, LayerInterface):
             self.moe_layer.residual_write_mlp, DeferredWrite
         ):
             routed = self.moe_layer.mlp.postprocess(combined_output, None)
-            return self.moe_layer.residual_write_mlp(
+            output = self.moe_layer.residual_write_mlp(
                 (routed, None),
                 state=mlp_state,
                 shared=shared_expert_output,
                 dropout_probability=0.0,
                 training=self.training,
             )
+            if self.moe_layer.mlp_norm_manager is not None:
+                output = self.moe_layer.mlp_norm_manager.group_offload(
+                    output, forced_released_tensors=[]
+                )
+                self.moe_layer.mlp_norm_manager = None
+            return output
         recompute_context = aux_inputs.recompute.residual_stream_context
         output = self.moe_layer.mlp.postprocess(combined_output, shared_expert_output)
         post_norm_input = output

@@ -21,6 +21,7 @@ from megatron.core.enums import Fp8Recipe
 from megatron.core.extensions.transformer_engine import TENorm
 from megatron.core.fp4_utils import get_fp4_context
 from megatron.core.fp8_utils import get_fp8_context
+from megatron.core.fusions.wide_residual_shortcut import bf16_replay_hooks
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.hybrid_layer_allocation import (
@@ -70,6 +71,7 @@ from megatron.core.transformer.utils import (
 from megatron.core.transformer.wide_residual import (
     build_wide_residual_readout,
     expand_wide_residual_stream,
+    wide_residual_fusion_enabled,
     wide_residual_recompute_enabled,
 )
 from megatron.core.typed_torch import apply_module
@@ -856,6 +858,17 @@ class HybridStack(MegatronModule, LayerInterface):
             else ()
         )
 
+        use_fused_bf16_replay = (
+            self.training
+            and torch.is_grad_enabled()
+            and self.uses_wide_residual_stream
+            and wide_residual_fusion_enabled(self.config, is_mtp_layer=self.is_mtp_layer)
+            and self.config.recompute_granularity == 'selective'
+            and self.config.recompute_modules is not None
+            and "residual_stream" in self.config.recompute_modules
+        )
+        bf16_replay_context = bf16_replay_hooks() if use_fused_bf16_replay else nullcontext()
+
         # Rebuild AuxInputs from named arguments until HybridStack.forward can attach
         # its local CP and recompute state directly to the incoming AuxInputs.
         inputs = AuxInputs(
@@ -869,7 +882,7 @@ class HybridStack(MegatronModule, LayerInterface):
             packed_sequence_cp_metadata=packed_sequence_cp_metadata,
             recompute=RecomputeInputs(residual_stream_plan=residual_stream_plan),
         )
-        with outer_fp8_context:
+        with outer_fp8_context, bf16_replay_context:
             if self.config.recompute_granularity == "full" and self.training:
                 if inference_context is not None:
                     raise ValueError(
