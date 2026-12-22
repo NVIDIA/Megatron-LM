@@ -292,32 +292,15 @@ def _finalize_dp_transfers(
     dst_metadata: ParameterMetadata,
     my_global_rank: int,
 ) -> list[tuple[int, tuple[slice, ...], tuple[slice, ...]]]:
-    """Return receiver-side transfer for a parameter that is not TP-sharded.
+    """Copy the full replicated parameter from the selected source owner.
 
-    This is reached when we cannot build a TP sharding descriptor for the parameter
-    (i.e., it is effectively replicated with respect to sharding).  We use this when the
-    destination and source mode have no TP or the parameter is replicted on all ranks
-    such as layernorm. If the source and destination DP groups match, we return a local
-    full-tensor copy; otherwise we pick a source rank from the source DP group in a
-    deterministic round-robin manner based on the receiver's global rank for better load
-    distribution.
+    select_src_metadata_balanced already prefers a local replica when available.
+    Matching dense DP groups alone do not imply ownership of the same global expert.
     """
-    dst_dp_ranks = dst_metadata.data_parallel_group_ranks
-    src_dp_ranks = src_metadata.data_parallel_group_ranks
-    if my_global_rank not in dst_dp_ranks:
+    if my_global_rank not in dst_metadata.data_parallel_group_ranks:
         return []
 
-    dst_shape = dst_metadata.shape
-
-    # Same DP layout - local copy (only if this rank has the source parameter)
-    if src_dp_ranks == dst_dp_ranks and my_global_rank in src_dp_ranks:
-        full_slice = tuple(slice(None) for _ in range(len(dst_shape)))
-        return [(my_global_rank, full_slice, full_slice)]
-
-    # Use the owner of the metadata picked by select_src_metadata_balanced.
-    # That selection already handles DP round-robin and non-collocated cases
-    # (where some src DP ranks don't actually own the source model).
-    full_slice = tuple(slice(None) for _ in range(len(dst_shape)))
+    full_slice = tuple(slice(None) for _ in dst_metadata.shape)
     return [(src_metadata.owner_rank, full_slice, full_slice)]
 
 
