@@ -940,6 +940,8 @@ def test_te_partial_cuda_graph_matches_eager(scope, tp, precision, monkeypatch):
             warmup_inputs = inputs()
             run(reference, warmup_inputs)
             run(candidate, warmup_inputs)
+            sequence_args = inspect.signature(ops.Sequential.forward).parameters
+            expect_cache = mxfp8 and "is_first_microbatch" in sequence_args
             markers = []
             backend._mega_op[0].register_forward_pre_hook(
                 lambda _, args, kwargs: markers.append(kwargs.get("is_first_microbatch")),
@@ -960,10 +962,13 @@ def test_te_partial_cuda_graph_matches_eager(scope, tp, precision, monkeypatch):
                 expected = run(reference, batches)
                 start = len(buffers)
                 actual = run(candidate, batches)
-                if "is_first_microbatch" in inspect.signature(ops.Sequential.forward).parameters:
-                    assert markers == [True, False]
+                # BF16 has no cache marker. With MXFP8 only the first forward refreshes
+                # the weights, even when backward replays both MoE forwards.
+                calls = 4 if recompute else 2
+                if expect_cache:
+                    assert markers == [True] + [False] * (calls - 1)
                 else:
-                    assert markers == [None, None]
+                    assert markers == [None] * calls
                 markers.clear()
                 assert len(buffers) == start + 2
                 assert buffers[start] is not buffers[start + 1]
