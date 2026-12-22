@@ -220,10 +220,12 @@ class MambaReplayMetadata:
         """
         if not slots:
             return
-        idx = torch.tensor(slots, dtype=torch.long, device=self.write_pos.device)
-        self.write_pos[idx] = 0
-        self.origin[idx] = 0
-        self.is_flush[idx] = 0
+        # Sync-free (pinned staging + async copy + `index_fill_`), as `_execute_pending_mamba_ops`.
+        idx = torch.tensor(slots, dtype=torch.long, pin_memory=True)
+        idx = idx.to(self.write_pos.device, non_blocking=True)
+        self.write_pos.index_fill_(0, idx, 0)
+        self.origin.index_fill_(0, idx, 0)
+        self.is_flush.index_fill_(0, idx, 0)
 
     def assert_rings_empty(self, slots: Sequence[int]) -> None:
         """Assert that the live SSM states of the given slots are exact.
