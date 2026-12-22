@@ -81,7 +81,8 @@ def _streamwise_block_config(batch: int, stream_width: int) -> tuple[int, int, i
 
 
 def _streamwise_read_forward_block_config(batch: int, stream_width: int) -> tuple[int, int, int]:
-    """Use an 8 x 512 tile for wide streamwise reads to halve register pressure and raise occupancy."""
+    """Use an 8 x 512 tile for wide streamwise reads to lower register pressure and raise
+    occupancy."""
 
     if stream_width >= 512:
         return 8, 512, 4
