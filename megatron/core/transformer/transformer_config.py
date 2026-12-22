@@ -5106,28 +5106,16 @@ class TransformerConfig(ModelParallelConfig):
                         self.cuda_graph_impl == "full_iteration"
                     ), "full recompute is only supported with full iteration CUDA graph."
                 else:
+                    # The recompute module should be inside or outside of the graph scope.
+                    # Recompute module coverring graph scope is not allowed.
                     if (
                         self.cuda_graph_impl == "transformer_engine"
-                        and CudaGraphModule.moe_router in self.cuda_graph_modules
                         and "moe" in self.recompute_modules
                     ):
-                        # Only the TE backend can replay the entire MoE from a graphed
-                        # router input. The eager replay must reproduce the same routes.
-                        assert self.moe_megakernel_backend == "te", (
-                            "moe recompute is not supported with moe_router CUDA graph "
-                            "unless moe_megakernel_backend='te'."
-                        )
-                        if (
-                            self.moe_input_jitter_eps is not None
-                            or self.moe_router_force_load_balancing
-                            or self.moe_router_force_biased is not None
-                            or self.moe_enable_routing_replay
-                        ):
-                            raise ValueError(
-                                "Recomputing MoE with a moe_router CUDA graph requires "
-                                "deterministic routing without input jitter, forced routing "
-                                "or routing replay."
-                            )
+                        assert (
+                            CudaGraphModule.moe_router not in self.cuda_graph_modules
+                        ), "moe recompute is not supported with moe_router CUDA graph with: "
+                        "--cuda-graph-impl transformer_engine."
 
                     # Graphed recompute module doesn't accept random number.
                     # full_cudagraph means either full_iteration impl or an empty per-layer scope
