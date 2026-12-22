@@ -106,8 +106,6 @@ def test_registry_maps_every_raw_key_exactly_once(bridge_runtime, default_hf_con
 
     A toy at ``ErgoConfig``'s default depth, so the layer indices have one and two digits.
     """
-    if not et.hf_saves_on_this_rank():
-        pytest.skip("transformers writes the toy checkpoint on rank 0 only")
     config = et.toy_config_dict(num_hidden_layers=default_hf_config.num_hidden_layers)
     bridge = bridge_runtime.from_hf_config(et.hf_config_from_dict(config))
     registry = bridge._model_bridge.mapping_registry()
@@ -480,7 +478,8 @@ def _export_config(bridge_runtime, model_config, reference: dict, monkeypatch, t
     export_bridge = bridge_runtime.from_auto_config(
         str(tmp_path / "megatron"), str(tmp_path / "reference")
     )
-    export_bridge._save_hf_artifacts(tmp_path / "out", None)  # save_hf_pretrained without weights
+    with et.rank_local_save():
+        export_bridge._save_hf_artifacts(tmp_path / "out", None)
     return json.loads((tmp_path / "out" / "config.json").read_text())
 
 
