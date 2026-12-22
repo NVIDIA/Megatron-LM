@@ -19,7 +19,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from megatron.bridge.models.qwen.qwen4_exp.modeling import qsa
 from megatron.bridge.models.qwen.qwen4_exp.modeling.context_parallel import (
     build_context_parallel_layout,
 )
@@ -83,39 +82,3 @@ def test_ple_conv_taps_read_the_rows_of_the_whole_sequence(lengths):
             valid = positions[layout.local_to_global] >= offset
             expected = sequence[(layout.local_to_global - offset).clamp_min(0)]
             assert torch.equal(extended[tap_rows[tap]][valid], expected[valid])
-
-
-def test_selection_for_a_ranks_queries_masks_like_the_whole_sequence():
-    """A rank's queries over the keys of the whole sequence see that rank's rows of the mask."""
-    torch.manual_seed(0)
-    lengths, cp_size, ratio = [16, 8], 2, 2
-    total = sum(lengths)
-    doc_ids = torch.cat([torch.full((n,), i) for i, n in enumerate(lengths)])[None].int()
-    positions = torch.cat([torch.arange(n) for n in lengths])[None].int()
-    bytes_per_row = (max(lengths) // ratio + 1 + 7) // 8
-    bits = torch.randint(0, 256, (total, bytes_per_row), dtype=torch.uint8)
-
-    def selection(rows, **keys):
-        return qsa.QSASelection(
-            doc_ids=doc_ids[:, rows],
-            positions=positions[:, rows],
-            selected_bits=bits[rows].reshape(-1),
-            bits_per_row=bytes_per_row,
-            bits_per_row_t=torch.tensor(bytes_per_row),
-            compress_ratio=ratio,
-            all_selected=False,
-            **keys,
-        )
-
-    whole = qsa.build_qsa_dense_mask(selection(torch.arange(total)), total)
-    for rank in range(cp_size):
-        rows = build_context_parallel_layout(_boundaries(lengths), cp_size, rank).local_to_global
-        local = selection(rows, key_doc_ids=doc_ids, key_positions=positions)
-        assert torch.equal(qsa.build_qsa_dense_mask(local, rows.numel()), whole[:, rows])
-        flex_mask = qsa._qsa_mask_mod_factory(local)(
-            torch.tensor(0),
-            torch.tensor(0),
-            torch.arange(rows.numel())[:, None],
-            torch.arange(total),
-        )
-        assert torch.equal(flex_mask, whole[0, rows])

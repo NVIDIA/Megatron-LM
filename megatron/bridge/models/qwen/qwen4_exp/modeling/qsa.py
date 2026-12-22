@@ -35,17 +35,17 @@ the selected tokens and is differentiable w.r.t. Q, K and V.
 
 Sequences with at most ``budget + compress_ratio - 1`` tokens select every visible token, so
 plain causal attention is exact for them and the dense core attention is used. Longer sequences
-run a block-sparse FlexAttention kernel driven by the per-query block selection.
+use FlexAttention or cuDNN indexed QSA with the same per-query block selection.
 
-Under context parallelism a rank holds part of every sequence. The dense core attention handles
-that itself. For the sparse path every rank gathers the indexer keys and the attention keys and
-values of the whole sequence and attends from its own queries only; the gradients of the gathered
-keys and values are summed back to the ranks that hold them.
+Dense attention delegates context parallelism to Core. The cuDNN sparse path gathers
+the keys and values and redistributes queries into contiguous CP shards for the kernel.
+The FlexAttention and explicit-mask backends operate on a single CP rank.
 """
 
 from __future__ import annotations
 
 import functools
+import inspect
 import math
 import os
 import warnings
@@ -59,10 +59,10 @@ from torch import Tensor
 from megatron.bridge.models.qwen.qwen3.modeling.attention import Qwen3VLSelfAttention
 from megatron.bridge.models.qwen.qwen3.modeling.rope import apply_rotary_pos_emb_absolute
 from megatron.bridge.models.qwen.qwen4_exp.modeling.context_parallel import (
-    ContextParallelLayout,
     context_parallel_layout,
     gather_context_parallel,
 )
+from megatron.bridge.models.qwen.qwen4_exp.modeling.cudnn_qsa import IndexedQSASelection, cudnn_qsa
 from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa_selection import select_document_blocks
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.models.common.embeddings.rope_utils import _rotate_half, apply_rotary_pos_emb
@@ -80,6 +80,12 @@ try:
     from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
     HAVE_FLEX_ATTENTION = True
+    # Visit nonempty KV tiles in sequence order, even if some are fully visible.
+    _BLOCK_MASK_OPTIONS = (
+        {"separate_full_blocks": False}
+        if "separate_full_blocks" in inspect.signature(create_block_mask).parameters
+        else {}
+    )
 except ImportError:  # pragma: no cover
     HAVE_FLEX_ATTENTION = False
 
@@ -90,10 +96,6 @@ class QSASelection:
 
     All tensors are indexed by the flattened token position of the (full, gathered) sequence.
     Positions and block ids are relative to the start of the token's own sequence (document).
-
-    Under context parallelism the queries are the tokens this rank holds and the keys are the
-    whole sequence: ``doc_ids``, ``positions`` and ``selected_bits`` then describe the queries, and
-    ``key_doc_ids`` and ``key_positions`` the keys.
 
     Attributes:
         doc_ids: [b, s] int32 document id of every token (packed sequences) or the batch row.
@@ -107,11 +109,6 @@ class QSASelection:
         compress_ratio: Tokens per block.
         all_selected: True when every query selected all of its visible complete blocks, i.e.
             the attention pattern is plain causal attention.
-        key_doc_ids: [b, s_kv] int32 document id of every key; the queries' own when unset.
-        key_positions: [b, s_kv] int32 position of every key inside its document; the queries'
-            own when unset.
-        cp_layout: Token layout the keys were gathered with; set with ``key_positions``.
-        cp_group: Context-parallel group of the microbatch; set with ``key_positions``.
     """
 
     doc_ids: Tensor
@@ -121,10 +118,6 @@ class QSASelection:
     bits_per_row_t: Tensor
     compress_ratio: int
     all_selected: bool
-    key_doc_ids: Optional[Tensor] = None
-    key_positions: Optional[Tensor] = None
-    cp_layout: Optional[ContextParallelLayout] = None
-    cp_group: Optional[torch.distributed.ProcessGroup] = None
 
 
 @dataclass(frozen=True)
@@ -133,6 +126,7 @@ class _DenseQSASelection:
 
 
 _DENSE_QSA_SELECTION = _DenseQSASelection()
+_Selection = QSASelection | IndexedQSASelection | _DenseQSASelection
 
 
 @dataclass
@@ -193,6 +187,9 @@ class QSAIndexer(MegatronModule):
     key of the sequence. Under context parallelism it gathers the keys of the whole sequence and
     selects for the queries this rank holds.
     """
+
+    # The owner selects a representation matching its sparse attention backend.
+    return_block_ids = False
 
     def estimate_flops(
         self,
@@ -348,7 +345,7 @@ class QSAIndexer(MegatronModule):
             doc_ids / positions: [T] int32.
 
         Returns:
-            ``(selected_bits [T, nbytes] uint8, all_selected)``.
+            The selected blocks as bitsets or ordered indices, and the dense shortcut flag.
         """
         return select_document_blocks(
             q,
@@ -359,6 +356,7 @@ class QSAIndexer(MegatronModule):
             compress_ratio=self.compress_ratio,
             block_topk=self.block_topk,
             unpacked_sequence_length=unpacked_sequence_length,
+            return_block_ids=self.return_block_ids,
         )
 
     # ------------------------------------------------------------------ forward
@@ -367,7 +365,7 @@ class QSAIndexer(MegatronModule):
         hidden_states: Tensor,
         rotary_pos_emb: Optional[Tensor],
         packed_seq_params: Optional[PackedSeqParams] = None,
-    ) -> QSASelection:
+    ) -> QSASelection | IndexedQSASelection:
         """Compute the block selection.
 
         Args:
@@ -376,7 +374,7 @@ class QSAIndexer(MegatronModule):
             packed_seq_params: THD packing parameters.
 
         Returns:
-            :class:`QSASelection` for this rank's queries over the keys of the full sequence.
+            Block selection for local queries over the keys of the full sequence.
         """
         assert rotary_pos_emb is not None, "QSA requires rotary position embeddings"
         if isinstance(rotary_pos_emb, tuple):
@@ -479,7 +477,7 @@ class QSAIndexer(MegatronModule):
                         pooled, rotary_pos_emb, block_positions.reshape(-1)
                     )
                 pooled = pooled.view(n_docs, n_blocks_max, D)
-            selected_bits, all_selected = self._select_blocks(
+            selected, all_selected = self._select_blocks(
                 q_flat.detach(),
                 pooled,
                 block_valid,
@@ -492,19 +490,25 @@ class QSAIndexer(MegatronModule):
                 # rather than on the queries this rank holds. A rank whose queries all see at
                 # most block_topk blocks has selected every visible block either way.
                 all_selected = max_doc_len // self.compress_ratio <= self.block_topk
-        nbytes = selected_bits.shape[1]
+        if self.return_block_ids:
+            return IndexedQSASelection(
+                block_ids=selected,
+                key_positions=key_positions,
+                all_selected=all_selected,
+                cp_layout=layout,
+                cp_group=None if layout is None else cp_group,
+            )
+        if layout is not None and (not all_selected or self.config.qsa_force_sparse):
+            raise NotImplementedError("Sparse QSA with context parallelism requires cuDNN.")
+        nbytes = selected.shape[1]
         return QSASelection(
             doc_ids=doc_ids,
             positions=positions,
-            selected_bits=selected_bits.reshape(-1).contiguous(),
+            selected_bits=selected.reshape(-1).contiguous(),
             bits_per_row=nbytes,
-            bits_per_row_t=torch.tensor(nbytes, device=selected_bits.device, dtype=torch.int64),
+            bits_per_row_t=torch.tensor(nbytes, device=selected.device, dtype=torch.int64),
             compress_ratio=self.compress_ratio,
             all_selected=all_selected,
-            key_doc_ids=None if layout is None else key_doc_ids,
-            key_positions=None if layout is None else key_positions,
-            cp_layout=layout,
-            cp_group=None if layout is None else cp_group,
         )
 
 
@@ -516,8 +520,6 @@ def _qsa_mask_mod_factory(
 ) -> Callable[[Tensor, Tensor, Tensor, Tensor], Tensor]:
     """Build the FlexAttention ``mask_mod`` for a :class:`QSASelection`."""
     doc_ids, positions = selection.doc_ids, selection.positions
-    key_doc_ids = doc_ids if selection.key_doc_ids is None else selection.key_doc_ids
-    key_positions = positions if selection.key_positions is None else selection.key_positions
     selected_bits, nbytes_t, ratio = (
         selection.selected_bits,
         selection.bits_per_row_t,
@@ -527,9 +529,9 @@ def _qsa_mask_mod_factory(
     seq_len = torch.tensor(positions.shape[1], device=positions.device, dtype=torch.int64)
 
     def mask_mod(b: Tensor, h: Tensor, q_idx: Tensor, kv_idx: Tensor) -> Tensor:
-        same_doc = doc_ids[b, q_idx] == key_doc_ids[b, kv_idx]
+        same_doc = doc_ids[b, q_idx] == doc_ids[b, kv_idx]
         qp = positions[b, q_idx].to(torch.int64)
-        kp = key_positions[b, kv_idx].to(torch.int64)
+        kp = positions[b, kv_idx].to(torch.int64)
         causal = kp <= qp
         tail_start = ((qp + 1) // ratio) * ratio
         is_tail = kp >= tail_start
@@ -631,10 +633,18 @@ class QSACoreAttention(torch.nn.Module):
             pg_collection=pg_collection,
             **kwargs,
         )
-        self._selection: QSASelection | _DenseQSASelection | None = None
-        self.sparse_backend = os.environ.get("MCORE_QSA_SPARSE_BACKEND", "flex")
+        self._selection: _Selection | None = None
+        self.sparse_backend = os.environ.get(
+            "MCORE_QSA_SPARSE_BACKEND", getattr(config, "qsa_sparse_backend", "flex")
+        )
+        if self.sparse_backend not in ("flex", "dense_masked", "cudnn"):
+            raise ValueError(f"Unknown QSA sparse backend: {self.sparse_backend}")
+        if self.sparse_backend == "cudnn" and (
+            config.qsa_indexer_compress_ratio != 4 or config.qsa_indexer_budget != 2048
+        ):
+            raise ValueError("cuDNN QSA requires a 2048-token budget and compression ratio 4.")
 
-    def set_selection(self, selection: QSASelection | _DenseQSASelection | None) -> None:
+    def set_selection(self, selection: _Selection | None) -> None:
         """Register the block selection consumed by the next forward call."""
         self._selection = selection
 
@@ -654,7 +664,7 @@ class QSACoreAttention(torch.nn.Module):
         b, hq, s, d = q.shape
         mask_mod = _qsa_mask_mod_factory(selection)
         block_mask = create_block_mask(
-            mask_mod, b, None, s, k.shape[2], device=q.device, _compile=True
+            mask_mod, b, None, s, s, device=q.device, _compile=True, **_BLOCK_MASK_OPTIONS
         )
         try:
             out = _compiled_flex_attention()(
@@ -747,29 +757,28 @@ class QSACoreAttention(torch.nn.Module):
             )
         assert attention_bias is None, "QSA does not support attention bias"
         is_thd = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
-        if selection.cp_layout is not None:
-            # Context parallelism: this rank's queries attend to the keys and values of the
-            # whole sequence. Their gradients return to the ranks that hold them.
-            key = gather_context_parallel(key, selection.cp_layout, selection.cp_group)
-            value = gather_context_parallel(value, selection.cp_layout, selection.cp_group)
+        if isinstance(selection, IndexedQSASelection):
+            return cudnn_qsa(
+                query,
+                key,
+                value,
+                selection,
+                packed_seq_params,
+                self.softmax_scale,
+                self.config.deterministic_mode or torch.are_deterministic_algorithms_enabled(),
+            )
         if self.sparse_backend == "dense_masked":
             return self._dense_masked_forward(query, key, value, selection, is_thd)
         return self._flex_forward(query, key, value, selection, is_thd)
 
 
 def build_qsa_dense_mask(selection: QSASelection, seq_len: int) -> Tensor:
-    """Materialize the ``[b, s, s_kv]`` boolean attention mask of a selection (tests/reference).
-
-    ``seq_len`` is the number of queries. The keys are the queries' own tokens unless the
-    selection names others (context parallelism).
-    """
+    """Materialize the ``[b, s, s]`` boolean attention mask of a selection (tests/reference)."""
     doc, pos, R = selection.doc_ids, selection.positions, selection.compress_ratio
-    key_doc = doc if selection.key_doc_ids is None else selection.key_doc_ids
-    key_pos = pos if selection.key_positions is None else selection.key_positions
     bits = selection.selected_bits.view(doc.shape[0], doc.shape[1], selection.bits_per_row)
     qp = pos.long().unsqueeze(-1)  # [b, s, 1]
-    kp = key_pos.long().unsqueeze(1)  # [b, 1, s_kv]
-    same_doc = doc.unsqueeze(-1) == key_doc.unsqueeze(1)
+    kp = pos.long().unsqueeze(1)  # [b, 1, s]
+    same_doc = doc.unsqueeze(-1) == doc.unsqueeze(1)
     causal = kp <= qp
     tail_start = ((qp + 1) // R) * R
     is_tail = kp >= tail_start
@@ -852,6 +861,7 @@ class QwenSparseSelfAttention(Qwen3VLSelfAttention):
             layer_number=layer_number,
             pg_collection=self.pg_collection,
         )
+        self.indexer.return_block_ids = self.core_attention.sparse_backend == "cudnn"
 
     def _can_skip_indexer(
         self, hidden_states: Tensor, packed_seq_params: Optional[PackedSeqParams] = None

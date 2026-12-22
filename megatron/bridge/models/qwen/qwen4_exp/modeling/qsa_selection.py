@@ -35,13 +35,16 @@ def select_document_blocks(
     block_topk: int,
     workspace_bytes: int = 256 << 20,
     unpacked_sequence_length: int | None = None,
+    return_block_ids: bool = False,
 ) -> tuple[Tensor, bool]:
-    """Return document-relative block bitsets with the dense selection shortcut.
+    """Return document-relative block bitsets or ordered block IDs for indexed QSA.
 
     Each document shares its block keys across query rows. This avoids building
     ``[queries, padded_blocks, head_dim]`` replicated key tensors. Query chunks
     bound the FP32 head-score tensor. Top-k retains the padded block width and
     torch's tie behavior used by the original Megatron implementation.
+    With ``return_block_ids``, rows contain the selected blocks in increasing
+    order followed by -1 slots. This avoids constructing and decoding a bitmap.
 
     ``unpacked_sequence_length`` is trusted layout metadata from the indexer:
     each batch row is one document, flattened in batch-major order with positions
@@ -51,7 +54,6 @@ def select_document_blocks(
     tokens, heads, dim = q.shape
     blocks = pooled_keys.shape[1]
     nbytes = (blocks + 1 + 7) // 8
-    bits = torch.zeros(tokens, nbytes, dtype=torch.int32, device=q.device)
     visible = ((positions.long() + 1) // compress_ratio).clamp_max(blocks)
     if unpacked_sequence_length is None:
         all_selected = bool((visible <= block_topk).all().item())
@@ -64,16 +66,22 @@ def select_document_blocks(
         ):
             raise ValueError("Unpacked QSA metadata does not match the query and pooled-key shapes")
         all_selected = blocks <= block_topk
+    if return_block_ids and all_selected:
+        # A CP rank can have only dense queries while another rank is sparse.
+        ids = torch.arange(block_topk, device=q.device, dtype=torch.int32)
+        return torch.where(ids < visible[:, None], ids, -1), True
+    width = block_topk if return_block_ids else nbytes
+    result = torch.zeros(tokens, width, dtype=torch.int32, device=q.device)
     if blocks == 0:
-        return bits.to(torch.uint8), True
+        return result.to(torch.uint8), True
     block_ids = torch.arange(blocks, device=q.device)
     if all_selected:
         mask = block_ids.unsqueeze(0) < visible.unsqueeze(1)
         mask &= block_valid[doc_ids.long()]
         weights = (torch.ones_like(block_ids) << (block_ids & 7)).unsqueeze(0)
         byte_ids = (block_ids >> 3).unsqueeze(0).expand(tokens, -1)
-        bits.scatter_add_(1, byte_ids, (mask * weights).to(torch.int32))
-        return bits.to(torch.uint8), True
+        result.scatter_add_(1, byte_ids, (mask * weights).to(torch.int32))
+        return result.to(torch.uint8), True
     chunk = max(1, workspace_bytes // max(1, heads * blocks * 4))
     documents = (
         range(pooled_keys.shape[0])
@@ -103,11 +111,17 @@ def select_document_blocks(
             scores.masked_fill_(~valid, float("-inf"))
             values, selected = scores.topk(min(block_topk, blocks), dim=-1)
             keep = torch.isfinite(values)
+            if return_block_ids:
+                # The order is part of the online softmax reduction. Use the same
+                # chronological order as the causal prefix and FlexAttention.
+                ids = selected.int().masked_fill_(~keep, blocks).sort(dim=-1).values
+                result[selected_rows] = ids.masked_fill_(ids == blocks, -1)
+                continue
             selected = selected.masked_fill(~keep, 0)
             bit_values = ((torch.ones_like(selected) << (selected & 7)) * keep).to(torch.int32)
             row_bits = torch.zeros(
                 selected_rows.numel(), nbytes, dtype=torch.int32, device=q.device
             )
             row_bits.scatter_add_(1, selected >> 3, bit_values)
-            bits[selected_rows] = row_bits
-    return bits.to(torch.uint8), False
+            result[selected_rows] = row_bits
+    return (result if return_block_ids else result.to(torch.uint8)), False

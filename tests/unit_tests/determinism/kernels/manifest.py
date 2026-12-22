@@ -1663,10 +1663,21 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(K + "test_qwen4_exp_kernels.py",),
         kind="torch.compile",
         notes="Qwen Sparse Attention runs compiled FlexAttention over the selected key blocks; the "
-        "replay covers the output and the query, key and value gradients, batched and packed. The "
-        "detached indexer mean-pools block keys with an FP32 index_add_ and packs the top-k blocks "
-        "into bitsets with an integer scatter_add_; that replay runs under "
+        "replay covers outputs and Q/K/V gradients for batched and packed inputs. The "
+        "detached indexer mean-pools block keys with an FP32 index_add_ and returns the same "
+        "top-k selection as ordered block IDs and as bitsets packed with integer scatter_add_. "
+        "That replay runs under "
         "torch.use_deterministic_algorithms(True), as --deterministic-mode sets it.",
+    ),
+    KernelEntry(
+        name="qwen4_exp_cudnn_indexed_qsa",
+        sources=("megatron/bridge/models/qwen/qwen4_exp/modeling/cudnn_qsa.py",),
+        tests=(K + "test_qwen4_exp_kernels.py",),
+        kind="dispatch",
+        notes="cuDNN indexed QSA with deterministic backward on packed BF16, 16Q/2KV. "
+        "Replay covers outputs and Q/K/V gradients with unaligned document starts, "
+        "incomplete causal tails and the transition to sparse selection. A CP4 test checks "
+        "zigzag query redistribution and the resulting gradients against causal attention.",
     ),
     KernelEntry(
         name="qwen4_exp_frozen_ep_ngram_lookup",
