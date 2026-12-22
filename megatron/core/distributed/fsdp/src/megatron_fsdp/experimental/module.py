@@ -50,8 +50,6 @@ class FsdpModule:
 
     _parameter_groups: tuple[FsdpParameterGroup, ...]
     _context: FsdpContext
-    _trainable_parameter_countdown: Countdown
-    _num_trainable_parameters: int
     _schedule_policy: SchedulePolicy
     # Recorded after preallocating and zeroing fused partial_grad buffers.
     _partial_grad_preallocated: torch.cuda.Event
@@ -111,9 +109,6 @@ class FsdpModule:
                 )
             )
         self._parameter_groups = tuple(parameter_groups)
-        self._trainable_parameter_countdown = Countdown(
-            sum(1 for _ in self._trainable_fsdp_parameters())
-        )
         # The state-dict safety hook is registered unconditionally. It is still
         # required to keep loading a state dict safe when ``schedule_policy.register_hooks`` is
         # False (i.e. execution hooks are disabled), so it must not be turned off
@@ -196,12 +191,15 @@ class FsdpModule:
         """Register completion of owned gradients via parameter or delayed TE hooks."""
         module = cast(nn.Module, self)
         module_ref = ref(self)
+        # Each registration counts its own completions, so registering another hook doesn't
+        # make earlier ones fire early.
+        countdown = Countdown(sum(1 for _ in self._trainable_fsdp_parameters()))
 
         def post_accumulate_grad_hook_per_parameter(_: nn.Parameter) -> None:
             module = module_ref()
             if module is None:
                 return
-            if module._trainable_parameter_countdown.decrement():
+            if countdown.decrement():
                 post_accumulate_grad_hook(module)
 
         for group in self._parameter_groups:
