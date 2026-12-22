@@ -865,8 +865,22 @@ class AbsorbedMLASelfAttention(Attention):
         if attn_mask_type is None:
             attn_mask_type = self.attn_mask_type
         attn_mask_type = torch.tensor([attn_mask_type.value], dtype=torch.int)
+        checkpoint_forward = custom_forward
+        if getattr(self.config, "dsa_indexer_cross_layer_distillation", False):
+            from megatron.core.transformer.experimental_attention_variant.dsa import (
+                _CURRENT_DSA_INDEX_SHARE_CARRIER,
+                _dsa_index_share_carrier_scope,
+            )
+
+            # Backward replay runs outside the original TransformerBlock scope.
+            carrier = _CURRENT_DSA_INDEX_SHARE_CARRIER.get()
+
+            def checkpoint_forward(*inputs):
+                with _dsa_index_share_carrier_scope(carrier):
+                    return custom_forward(*inputs)
+
         hidden_states = tensor_parallel.checkpoint(
-            custom_forward,
+            checkpoint_forward,
             False,
             q_absorbed,
             k_compressed,

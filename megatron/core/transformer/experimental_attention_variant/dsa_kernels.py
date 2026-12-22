@@ -1,4 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# CLI changes adapted from https://github.com/021ai/ZJ-Megatron-LM at
+# a06c53757f6bc636db3a88f5dfca99f5b3ee6030 (BSD-3-Clause, repository LICENSE).
 
 """Backend-neutral hooks for optional fused DeepSeek sparse attention kernels."""
 
@@ -7,7 +9,7 @@ from __future__ import annotations
 import logging
 from importlib import import_module
 from types import ModuleType
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
 from torch import Tensor
 
@@ -217,15 +219,37 @@ def run_fused_absorbed_sparse_attention(
     softmax_scale: float,
     v_channels: int,
     topk_length: Optional[Tensor] = None,
+    cli_backward_callback: Optional[Callable[[Tensor], None]] = None,
 ) -> Optional[Tensor]:
     """Optional fused sparse-attention hook for backend-specific implementations."""
     fn = _resolve_fused_hook(config, "run_fused_absorbed_sparse_attention")
     if fn is None:
         return None
-    result = fn(query, key, topk_indices, softmax_scale, v_channels, topk_length)
+    if cli_backward_callback is not None:
+        result = fn(
+            query,
+            key,
+            topk_indices,
+            softmax_scale,
+            v_channels,
+            topk_length,
+            cli_backward_callback=cli_backward_callback,
+        )
+    else:
+        result = fn(query, key, topk_indices, softmax_scale, v_channels, topk_length)
     if result is None:
         _log_declined_hook(config, "run_fused_absorbed_sparse_attention", "backend returned None")
     return result
+
+
+def supports_indexer_loss_in_backward(
+    config: TransformerConfig, query: Optional[Tensor] = None
+) -> bool:
+    """Only opt in when the backend can emit an aligned teacher in backward."""
+    if _get_dsa_kernel_backend(config) != "cudnn":
+        return False
+    fn = _resolve_fused_hook(config, "supports_indexer_loss_in_backward")
+    return fn is not None and fn(query)
 
 
 def run_fused_dsa_attention(
@@ -301,6 +325,7 @@ def run_fused_dsa_attention(
 
 
 __all__ = [
+    "supports_indexer_loss_in_backward",
     "run_fused_absorbed_sparse_attention",
     "run_fused_dsa_attention",
     "run_fused_qk_topk",

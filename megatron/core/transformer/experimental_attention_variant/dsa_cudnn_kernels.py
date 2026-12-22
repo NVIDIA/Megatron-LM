@@ -1,11 +1,14 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# CLI changes adapted from https://github.com/021ai/ZJ-Megatron-LM at
+# a06c53757f6bc636db3a88f5dfca99f5b3ee6030 (BSD-3-Clause, repository LICENSE).
 
 """cuDNN/FlashMLA wrappers for fused DeepSeek sparse attention."""
 
 from __future__ import annotations
 
 import functools
-from typing import TYPE_CHECKING, Optional, Protocol, Tuple
+import inspect
+from typing import TYPE_CHECKING, Callable, Optional, Protocol, Tuple
 
 import torch
 from torch import Tensor
@@ -19,6 +22,7 @@ from megatron.core.transformer.experimental_attention_variant import (
 from megatron.core.utils import get_pg_size, round_up_to_nearest_multiple
 
 if TYPE_CHECKING:
+    from megatron.core.ops.attention.dsa.cli_target import GroupedCLITargetAccumulator
     from megatron.core.packed_seq_params import PackedSeqParams
     from megatron.core.process_groups_config import ProcessGroupCollection
     from megatron.core.transformer.transformer_config import TransformerConfig
@@ -107,6 +111,8 @@ class CudnnDsaInterface(Protocol):
         indices: Tensor,
         softmax_scale: float,
         topk_length: Tensor,
+        return_cli_target: bool = False,
+        cli_target_head_count: Optional[int] = None,
     ) -> dict:
         """Backprop FlashMLA sparse attention to query and compressed KV (``"dq"``/``"dkv"``)."""
 
@@ -174,6 +180,25 @@ def _get_multi_packed_cp_thd_metadata(
         packed_seq_params.max_seqlen_q,
         packed_seq_params.max_seqlen_kv,
     )
+
+
+def supports_indexer_loss_in_backward(query: Optional[Tensor] = None) -> bool:
+    """Check the SM90 teacher API at setup and the single head block at dispatch."""
+    if query is None:
+        if not torch.cuda.is_available():
+            return False
+    elif not query.is_cuda or query.dtype != torch.bfloat16:
+        return False
+    if _current_sm()[0] != 9 or (
+        query is not None and _flash_mla_head_padding(query.size(2)) != 64
+    ):
+        return False
+    try:
+        _ensure_dsa_namespace()
+        params = inspect.signature(_cudnn_dsa.sparse_attention_backward_wrapper).parameters
+    except (AttributeError, ImportError, OSError, TypeError, ValueError):
+        return False
+    return "return_cli_target" in params and "cli_target_head_count" in params
 
 
 def run_fused_dsa_attention(
@@ -1781,31 +1806,12 @@ def _compute_sparse_indexer_loss_and_grads(
     q_attn_bshd = query.detach().permute(1, 0, 2, 3).contiguous()
     k_attn_compressed_bsd = kv_full.detach().permute(1, 0, 2).contiguous()
     lse_bsqh = lse.reshape(sq, b, num_heads).permute(1, 0, 2)
-    indexer_loss_coeff = loss_coeff * (b * sq) if calculate_per_token_loss else loss_coeff
-    unit_grad_loss = torch.ones((), device=query.device, dtype=torch.float32)
-    if query_valid_rows is not None and not calculate_per_token_loss:
-        valid_row_count = query_valid_rows.sum().to(dtype=torch.float32).clamp_min(1.0)
-        unit_grad_loss = unit_grad_loss * ((b * sq) / valid_row_count)
-
-    q_idx_bshd_for_bwd, w_bsh_for_bwd, actual_indexer_heads = _pad_indexer_heads_for_backward(
-        q_idx_bshd, w_bsh
-    )
-
     if get_pg_size(tp_group) > 1:
         # TP ranks own the same query rows but different attention heads. Canonicalize
         # selected-key slots before the positional target all-reduce.
         topk_indices_cmp, indexer_score_payload = _sort_valid_topk_indices_and_scores_by_index(
             topk_indices_cmp, indexer_score_payload, topk_length_cmp, skv
         )
-    positions = _trailing_positions(topk_indices_cmp)
-    valid_positions = (positions < topk_length_cmp.unsqueeze(-1)) & (topk_indices_cmp >= 0)
-    if query_valid_rows is not None:
-        valid_positions = valid_positions & query_valid_rows.unsqueeze(-1)
-    predict_log_probs = dsa_masking.masked_log_softmax(
-        indexer_score_payload, valid_positions, dim=-1
-    )
-    predict = predict_log_probs.exp().masked_fill(~valid_positions, 0.0)
-
     target = _compute_attn_target(
         q_attn_bshd,
         k_attn_compressed_bsd,
@@ -1815,6 +1821,51 @@ def _compute_sparse_indexer_loss_and_grads(
         softmax_scale,
         qhead_per_kv_head=num_heads,
     )
+    return _sparse_loss_from_target(
+        q_idx_bshd,
+        k_idx_bsd,
+        w_bsh,
+        topk_indices_cmp,
+        topk_length_cmp,
+        indexer_score_payload,
+        target,
+        loss_coeff,
+        query_valid_rows,
+        calculate_per_token_loss,
+        tp_group,
+    )
+
+
+def _valid_sparse_slots(
+    indices: Tensor, lengths: Tensor, query_valid_rows: Optional[Tensor]
+) -> Tensor:
+    """Exclude padded slots and invalid packed queries from the sparse KL."""
+    valid = (_trailing_positions(indices) < lengths.unsqueeze(-1)) & (indices >= 0)
+    if query_valid_rows is not None:
+        valid &= query_valid_rows.unsqueeze(-1)
+    return valid
+
+
+def _sparse_loss_from_target(
+    q_idx_bshd: Tensor,
+    k_idx_bsd: Tensor,
+    w_bsh: Tensor,
+    topk_indices_cmp: Tensor,
+    topk_length_cmp: Tensor,
+    indexer_score_payload: Tensor,
+    target: Tensor,
+    loss_coeff: float,
+    query_valid_rows: Optional[Tensor],
+    calculate_per_token_loss: bool,
+    tp_group,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Apply the same masking, TP reduction and KL gradient to either teacher source."""
+    valid_positions = _valid_sparse_slots(topk_indices_cmp, topk_length_cmp, query_valid_rows)
+    predict_log_probs = dsa_masking.masked_log_softmax(
+        indexer_score_payload, valid_positions, dim=-1
+    )
+    predict = predict_log_probs.exp().masked_fill(~valid_positions, 0.0)
+
     target.masked_fill_(~valid_positions, 0.0)
     # Attention heads are sharded across TP ranks. Match native DSA by
     # combining each rank's attention target before final row normalization.
@@ -1825,10 +1876,50 @@ def _compute_sparse_indexer_loss_and_grads(
         target, predict_log_probs, loss_coeff, query_valid_rows, calculate_per_token_loss
     )
 
+    grads = _sparse_student_backward(
+        q_idx_bshd,
+        k_idx_bsd,
+        w_bsh,
+        topk_indices_cmp,
+        valid_positions,
+        target,
+        predict,
+        loss_coeff,
+        query_valid_rows,
+        calculate_per_token_loss,
+    )
+    return indexer_loss, *grads
+
+
+def _sparse_student_backward(
+    q_idx_bshd: Tensor,
+    k_idx_bsd: Tensor,
+    w_bsh: Tensor,
+    topk_indices_cmp: Tensor,
+    valid_positions: Tensor,
+    target: Tensor,
+    predict: Tensor,
+    loss_coeff: float,
+    query_valid_rows: Optional[Tensor],
+    calculate_per_token_loss: bool,
+) -> Tuple[Tensor, Tensor, Tensor]:
+    """Backpropagate a normalized target, with any teacher count folded into loss_coeff."""
+    b, sq = q_idx_bshd.shape[:2]
+    skv = k_idx_bsd.size(1)
+    indexer_loss_coeff = loss_coeff * (b * sq) if calculate_per_token_loss else loss_coeff
+    unit_grad_loss = torch.ones((), device=q_idx_bshd.device, dtype=torch.float32)
+    if query_valid_rows is not None and not calculate_per_token_loss:
+        valid_row_count = query_valid_rows.sum().to(dtype=torch.float32).clamp_min(1.0)
+        unit_grad_loss = unit_grad_loss * ((b * sq) / valid_row_count)
+
+    q_idx_bshd_for_bwd, w_bsh_for_bwd, actual_indexer_heads = _pad_indexer_heads_for_backward(
+        q_idx_bshd, w_bsh
+    )
+
     topk_indices_for_bwd = topk_indices_cmp
     if b > 1:
         batch_offsets = (
-            torch.arange(b, device=query.device, dtype=topk_indices_cmp.dtype)
+            torch.arange(b, device=q_idx_bshd.device, dtype=topk_indices_cmp.dtype)
             .view(b, 1, 1)
             .mul(skv)
         )
@@ -1862,12 +1953,7 @@ def _compute_sparse_indexer_loss_and_grads(
     precomputed_grad_q_indexer = grad_q_bshd.permute(1, 0, 2, 3).contiguous()
     precomputed_grad_k_indexer = grad_k_bsd.permute(1, 0, 2).contiguous()
     precomputed_grad_weights = grad_w_bsh.permute(1, 0, 2).contiguous()
-    return (
-        indexer_loss,
-        precomputed_grad_q_indexer,
-        precomputed_grad_k_indexer,
-        precomputed_grad_weights,
-    )
+    return precomputed_grad_q_indexer, precomputed_grad_k_indexer, precomputed_grad_weights
 
 
 def _compute_dense_indexer_loss_and_grads(
@@ -1996,6 +2082,11 @@ def _run_sparse_attention_forward(
     return out_flat, lse, q_flat, kv_flat, attn_sink, global_idxs_for_bwd, topk_length_flat
 
 
+def _batch_major_teacher(target: Tensor, sq: int, batch: int) -> Tensor:
+    """Restore cuDNN's flattened (sequence, batch) rows to indexer slot order."""
+    return target.reshape(sq, batch, target.size(-1)).permute(1, 0, 2).contiguous()
+
+
 def _run_sparse_attention_backward(
     *,
     q_flat: Tensor,
@@ -2013,7 +2104,8 @@ def _run_sparse_attention_backward(
     skv: int,
     grad_output: Tensor,
     all_rows_nonempty: bool = False,
-) -> Tuple[Tensor, Tensor]:
+    return_cli_target: bool = False,
+) -> Tuple[Tensor, ...]:
     """Run sparse attention backward, skipping rows that have no valid top-k entries."""
     d_v = out_flat.shape[-1]
     dO_flat = grad_output.reshape(sq * b, num_heads, d_v)
@@ -2036,13 +2128,16 @@ def _run_sparse_attention_backward(
         bwd_dO_flat = dO_flat.new_zeros((dO_flat.size(0), padded_num_heads, dO_flat.size(2)))
         bwd_dO_flat[:, :num_heads, :] = dO_flat
 
-        bwd_lse = lse.new_zeros((lse.size(0), padded_num_heads))
+        bwd_lse = lse.new_full((lse.size(0), padded_num_heads), float("inf"))
         bwd_lse[:, :num_heads] = lse
 
         bwd_attn_sink = attn_sink.new_full((padded_num_heads,), float("-inf"))
         bwd_attn_sink[:num_heads] = attn_sink
 
     _ensure_dsa_namespace()
+    cli_target_kwargs = (
+        {"return_cli_target": True, "cli_target_head_count": num_heads} if return_cli_target else {}
+    )
     if all_rows_nonempty:
         attn_bwd = _cudnn_dsa.sparse_attention_backward_wrapper(
             bwd_q_flat,
@@ -2054,6 +2149,7 @@ def _run_sparse_attention_backward(
             global_idxs,
             softmax_scale=softmax_scale,
             topk_length=topk_length,
+            **cli_target_kwargs,
         )
         grad_query_flat = attn_bwd["dq"]
         if padded_num_heads != num_heads:
@@ -2061,6 +2157,8 @@ def _run_sparse_attention_backward(
         grad_kv_flat = attn_bwd["dkv"]
         grad_query = grad_query_flat.reshape(sq, b, num_heads, d)
         grad_kv_full = grad_kv_flat.reshape(skv, b, kv_flat.size(-1))
+        if return_cli_target:
+            return grad_query, grad_kv_full, attn_bwd["cli_target"]
         return grad_query, grad_kv_full
 
     valid_row_indices = torch.nonzero(topk_length > 0, as_tuple=False).flatten()
@@ -2087,6 +2185,7 @@ def _run_sparse_attention_backward(
         global_idxs.index_select(0, compact_row_indices).contiguous(),
         softmax_scale=softmax_scale,
         topk_length=topk_length.index_select(0, compact_row_indices).contiguous(),
+        **cli_target_kwargs,
     )
     grad_query_valid = attn_bwd["dq"][:-1]
     if padded_num_heads != num_heads:
@@ -2097,6 +2196,11 @@ def _run_sparse_attention_backward(
 
     grad_query = grad_query_flat.reshape(sq, b, num_heads, d)
     grad_kv_full = grad_kv_flat.reshape(skv, b, kv_flat.size(-1))
+    if return_cli_target:
+        compact_target = attn_bwd["cli_target"][:-1]
+        cli_target = compact_target.new_zeros((q_flat.size(0), compact_target.size(-1)))
+        cli_target.index_copy_(0, valid_row_indices, compact_target)
+        return grad_query, grad_kv_full, cli_target
     return grad_query, grad_kv_full
 
 
@@ -2525,6 +2629,54 @@ class FusedQKTopKWithSparseLossFunc(torch.autograd.Function):
         )
 
 
+def grouped_cli_loss_and_grads(
+    q: Tensor,
+    k: Tensor,
+    weights: Tensor,
+    accumulator: GroupedCLITargetAccumulator,
+    lengths: Optional[Tensor],
+    query_valid_rows: Optional[Tensor],
+    loss_coeff: float,
+    calculate_per_token_loss: bool,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Score the original slots once after all attention backwards, including the owner."""
+    from megatron.core.ops.attention.dsa.cli_scores import cli_selected_indexer_logits
+
+    q_bshd, k_bsd, w_bsh = _sbhd_to_bshd_indexer_inputs(q, k, weights.to(q.dtype))
+    indices = accumulator.topk_indices
+    if lengths is None:
+        lengths = (indices >= 0).sum(dim=-1, dtype=torch.int32)
+    valid = _valid_sparse_slots(indices, lengths, query_valid_rows)
+    scores = cli_selected_indexer_logits(q_bshd, k_bsd, w_bsh, indices, lengths)
+    log_probs = dsa_masking.masked_log_softmax(scores, valid, dim=-1)
+    del scores
+    # Accumulation already masks invalid slots and normalizes each teacher separately.
+    target_sum = accumulator.target_sum
+    kl_sum = accumulator.teacher_entropy_sum - (target_sum * log_probs).sum()
+    loss = loss_coeff * dsa_indexer_loss.reduce_indexer_kl_sum(
+        kl_sum,
+        num_rows=q.size(0) * q.size(1),
+        calculate_per_token_loss=calculate_per_token_loss,
+        valid_row_count=query_valid_rows.sum() if query_valid_rows is not None else None,
+    )
+    # Reuse the FP32 log-probability buffer after the KL reduction.
+    predict = log_probs.exp_().masked_fill_(~valid, 0.0)
+    count = accumulator.reuse_count
+    grads = _sparse_student_backward(
+        q_bshd,
+        k_bsd,
+        w_bsh,
+        indices,
+        valid,
+        target_sum / count,
+        predict,
+        loss_coeff * count,
+        query_valid_rows,
+        calculate_per_token_loss,
+    )
+    return loss, *grads
+
+
 class FusedSparseAttentionFunc(torch.autograd.Function):
     """Fused sparse attention with provided top-k indices for DSA index sharing."""
 
@@ -2537,6 +2689,7 @@ class FusedSparseAttentionFunc(torch.autograd.Function):
         softmax_scale: float,
         d_v: int,
         topk_length: Optional[Tensor],
+        cli_backward_callback: Optional[Callable[[Tensor], None]] = None,
     ) -> Tensor:
         """Run fused sparse attention for precomputed top-k metadata."""
         sq, b, num_heads, d = query.shape
@@ -2555,8 +2708,10 @@ class FusedSparseAttentionFunc(torch.autograd.Function):
         ctx.num_heads = num_heads
         ctx.d = d
         ctx.skv = skv
+        ctx.cli_backward_callback = cli_backward_callback
 
-        return out_flat.reshape(sq, b, num_heads, d_v)
+        output = out_flat.reshape(sq, b, num_heads, d_v)
+        return output
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -2565,7 +2720,7 @@ class FusedSparseAttentionFunc(torch.autograd.Function):
 
         sq, b, num_heads, d = ctx.sq, ctx.b, ctx.num_heads, ctx.d
         skv = ctx.skv
-        grad_query, grad_kv_full = _run_sparse_attention_backward(
+        backward_outputs = _run_sparse_attention_backward(
             q_flat=q_flat,
             kv_flat=kv_flat,
             attn_sink=attn_sink,
@@ -2580,9 +2735,17 @@ class FusedSparseAttentionFunc(torch.autograd.Function):
             d=d,
             skv=skv,
             grad_output=grad_output,
+            return_cli_target=ctx.cli_backward_callback is not None,
         )
 
-        return grad_query, grad_kv_full, None, None, None, None
+        if ctx.cli_backward_callback is not None:
+            grad_query, grad_kv_full, cli_target_flat = backward_outputs
+            cli_target = _batch_major_teacher(cli_target_flat, sq, b)
+            ctx.cli_backward_callback(cli_target)
+        else:
+            grad_query, grad_kv_full = backward_outputs
+
+        return (grad_query, grad_kv_full, None, None, None, None, None)
 
 
 def run_fused_absorbed_sparse_attention(
@@ -2592,6 +2755,7 @@ def run_fused_absorbed_sparse_attention(
     softmax_scale: float,
     v_channels: int,
     topk_length: Optional[Tensor] = None,
+    cli_backward_callback: Optional[Callable[[Tensor], None]] = None,
 ) -> Optional[Tensor]:
     """Run cuDNN/FlashMLA sparse attention using externally supplied top-k indices."""
     if query.ndim != 4 or key.ndim != 4 or topk_indices.ndim != 3:
@@ -2609,7 +2773,7 @@ def run_fused_absorbed_sparse_attention(
 
     kv_full = key.squeeze(2).contiguous()
     return FusedSparseAttentionFunc.apply(
-        query, kv_full, topk_indices, softmax_scale, v_channels, topk_length
+        query, kv_full, topk_indices, softmax_scale, v_channels, topk_length, cli_backward_callback
     )
 
 
@@ -2693,6 +2857,7 @@ def fused_indexer_sparse_attn(
 
 
 __all__ = [
+    "supports_indexer_loss_in_backward",
     "fused_indexer_sparse_attn",
     "run_fused_absorbed_sparse_attention",
     "run_fused_dsa_attention",

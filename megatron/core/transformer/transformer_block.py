@@ -687,7 +687,18 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             else [None] * len(self.layers)
         )
 
-        with rng_context, outer_quantization_context:
+        cli_scope = nullcontext()
+        if getattr(self.config, "dsa_indexer_cross_layer_distillation", False) and (
+            self.config.recompute_granularity != 'full' or not self.training
+        ):
+            from megatron.core.transformer.experimental_attention_variant.dsa import (
+                _dsa_index_share_carrier_scope,
+                _DSAIndexShareCarrier,
+            )
+
+            cli_scope = _dsa_index_share_carrier_scope(_DSAIndexShareCarrier())
+
+        with rng_context, outer_quantization_context, cli_scope:
             # Forward pass.
             if self.config.recompute_granularity == 'full' and self.training:
                 checkpointed_result = checkpointed_forward(

@@ -1,4 +1,6 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# CLI changes adapted from https://github.com/021ai/ZJ-Megatron-LM at
+# a06c53757f6bc636db3a88f5dfca99f5b3ee6030 (BSD-3-Clause, repository LICENSE).
 
 import copy
 import functools
@@ -19,6 +21,11 @@ from megatron.core.models.common.embeddings import (
     RotaryEmbedding,
     YarnRotaryEmbedding,
     apply_rotary_pos_emb,
+)
+from megatron.core.ops.attention.dsa.cli_state import (
+    DSACrossLayerIndexerState,
+    cli_group_size,
+    get_dsa_cross_layer_state_holder,
 )
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.process_groups_config import (
@@ -51,7 +58,7 @@ except ImportError:
 
 
 class _DSAIndexShareCarrier:
-    """Per-forward DSA index-share carrier for non-packed activation recompute."""
+    """Per-forward DSA index-share carrier for activation recompute."""
 
 
 _CURRENT_DSA_INDEX_SHARE_CARRIER: ContextVar[Optional[object]] = ContextVar(
@@ -61,7 +68,7 @@ _CURRENT_DSA_INDEX_SHARE_CARRIER: ContextVar[Optional[object]] = ContextVar(
 
 @contextmanager
 def _dsa_index_share_carrier_scope(carrier: object) -> Iterator[None]:
-    """Expose one non-packed forward's index-share carrier to its checkpoint closures."""
+    """Expose one forward's index-share carrier to its checkpoint closures."""
     token = _CURRENT_DSA_INDEX_SHARE_CARRIER.set(carrier)
     try:
         yield
@@ -211,6 +218,7 @@ def _run_sparse_attention(
     varlen_ends: Optional[torch.Tensor],
     key_positions: Optional[torch.Tensor],
     topk_length: Optional[torch.Tensor] = None,
+    cli_backward_callback=None,
 ) -> torch.Tensor:
     """Run sparse attention for absorbed and non-absorbed MLA paths."""
     if absorbed_mla:
@@ -238,10 +246,15 @@ def _run_sparse_attention(
                 softmax_scale,
                 latent_v_channels,
                 topk_length=topk_length,
+                cli_backward_callback=cli_backward_callback,
             )
         # Fused backends may decline unsupported shapes or layouts by returning
         # None, so keep the absorbed PyTorch path as the authoritative fallback.
         if output is None:
+            if cli_backward_callback is not None:
+                raise RuntimeError(
+                    "The cuDNN sparse-attention path declined a required CLI backward target."
+                )
             output = _unfused_absorbed_dsa_fn(
                 query,
                 key,
@@ -2840,6 +2853,41 @@ def unfused_dsa_fn(
     return output
 
 
+class _CLIStudentBackward(torch.autograd.Function):
+    """Run the student after the owner's attention has delivered the last teacher."""
+
+    @staticmethod
+    def forward(
+        ctx, query, q, k, weights, state, group_size, valid_rows, coeff, per_token, backward_loss
+    ):
+        ctx.save_for_backward(q, k, weights, valid_rows, state.topk_length)
+        ctx.state = state
+        ctx.group_size = group_size
+        ctx.coeff = coeff
+        ctx.per_token = per_token
+        ctx.backward_loss = backward_loss
+        return query
+
+    @staticmethod
+    def backward(ctx, grad_query):
+        from megatron.core.transformer.experimental_attention_variant.dsa_cudnn_kernels import (
+            grouped_cli_loss_and_grads,
+        )
+
+        q, k, weights, valid_rows, lengths = ctx.saved_tensors
+        accumulator = ctx.state.deferred_cli_target
+        if accumulator is None or accumulator.reuse_count != ctx.group_size:
+            received = 0 if accumulator is None else accumulator.reuse_count
+            raise RuntimeError(f"DSA CLI expected {ctx.group_size} teachers, received {received}")
+        loss, dq, dk, dw = grouped_cli_loss_and_grads(
+            q, k, weights, accumulator, lengths, valid_rows, ctx.coeff, ctx.per_token
+        )
+        scale = ctx.backward_loss(loss)
+        ctx.state.release_forward_values()
+        dq, dk, dw = dq * scale, dk * scale, dw * scale
+        return grad_query, dq, dk, dw, None, None, None, None, None, None
+
+
 def dsa_attention_flops(
     config: MLATransformerConfig,
     *,
@@ -2945,6 +2993,15 @@ class DSAttention(MegatronModule):
         self.index_topk_freq = self.config.dsa_indexer_topk_freq or 1
         self.index_skip_topk_offset = self.config.dsa_indexer_skip_topk_offset or 0
         self.index_share = self.index_topk_freq > 1
+        self.cli_group_size = 1
+        if self.index_share and getattr(self.config, "dsa_indexer_cross_layer_distillation", False):
+            self.cli_group_size = cli_group_size(
+                layer_number,
+                self.config.num_layers,
+                self.index_skip_topk_offset,
+                self.index_topk_freq,
+            )
+        self.cross_layer_distillation = self.cli_group_size > 1
         self.skip_topk = self.index_share and is_dsa_skip_topk_layer(
             layer_number, self.index_skip_topk_offset, self.index_topk_freq
         )
@@ -2955,6 +3012,14 @@ class DSAttention(MegatronModule):
             if self.index_share
             else layer_number
         )
+
+        self._accumulate_cli_target = None
+        if self.cross_layer_distillation:
+            from megatron.core.ops.attention.dsa.cli_target import accumulate_cli_attention_target
+
+            if not dsa_kernels.supports_indexer_loss_in_backward(self.config):
+                raise RuntimeError("Sparse DSA CLI requires SM90 and cuDNN teacher-target output")
+            self._accumulate_cli_target = accumulate_cli_attention_target
 
         if pg_collection is None:
             warn_global_process_group_fallback(type(self).__name__)
@@ -2982,11 +3047,14 @@ class DSAttention(MegatronModule):
         self, packed_seq_params: Optional[PackedSeqParams], attention_mask: Optional[torch.Tensor]
     ) -> object:
         """Return the object that carries DSA top-k sharing state for this forward."""
+        carrier = _CURRENT_DSA_INDEX_SHARE_CARRIER.get()
+        if carrier is not None and (
+            packed_seq_params is None
+            or getattr(self.config, "dsa_indexer_cross_layer_distillation", False)
+        ):
+            return carrier
         if packed_seq_params is not None:
             return packed_seq_params
-        carrier = _CURRENT_DSA_INDEX_SHARE_CARRIER.get()
-        if carrier is not None:
-            return carrier
         return attention_mask if attention_mask is not None else self.config
 
     def _get_index_share_topk_holder(
@@ -3298,16 +3366,27 @@ class DSAttention(MegatronModule):
 
         indexer_loss_coeff = self.config.dsa_indexer_loss_coeff or 0.0
         computes_topk = not self.skip_topk
-        use_indexer_loss = (
+        cli_training = self.training and indexer_loss_coeff > 0 and self.cross_layer_distillation
+        checkpoint_attention = cli_training and (
+            self.config.recompute_granularity == "full"
+            or (
+                self.config.recompute_granularity == "selective"
+                and "core_attn" in self.config.recompute_modules
+            )
+        )
+        backward_cli = cli_training and torch.is_grad_enabled()
+        replay_owner = checkpoint_attention and backward_cli and computes_topk
+        train_student = (
             self.training and torch.is_grad_enabled() and indexer_loss_coeff > 0 and computes_topk
         )
+        use_indexer_loss = train_student and not backward_cli
         _is_kpool = self.indexer is not None and getattr(self.indexer, "index_kpool", 1) > 1
         if use_indexer_loss and _is_kpool:
             raise NotImplementedError(
                 "DSA indexer loss is not supported with kpool selection; set "
                 "dsa_indexer_loss_coeff=0 or use dsa_indexer_kpool=1."
             )
-        if use_indexer_loss and sequence_parallel_query_is_local:
+        if (use_indexer_loss or backward_cli) and sequence_parallel_query_is_local:
             raise RuntimeError(
                 "DSA indexer loss requires TP ranks to own the same query rows; "
                 "sequence-local TP query shards cannot form a global-head target."
@@ -3339,6 +3418,21 @@ class DSAttention(MegatronModule):
         )
         use_fused_kernels = dsa_kernels.use_fused_dsa_kernels(self.config)
         sparse_indexer_loss = self.config.dsa_indexer_use_sparse_loss
+        cli_chunk_rows = getattr(
+            self.config, "dsa_indexer_cross_layer_distillation_chunk_size", 512
+        )
+        if cli_training and (
+            not sparse_indexer_loss
+            or b != 1
+            or tp_size != 1
+            or getattr(self.config, "dsa_kernel_backend", "none") != "cudnn"
+            or getattr(self.config, "dsa_indexer_search_strategy", "flat") != "flat"
+        ):
+            raise RuntimeError(
+                "DSA CLI requires sparse indexer loss, batch size 1, TP size 1, "
+                "flat search, and the cuDNN backend so reuse targets can merge into the "
+                "owner backward."
+            )
         use_local_indexer_varlen = (
             packed_thd
             and cp_size > 1
@@ -3354,6 +3448,13 @@ class DSAttention(MegatronModule):
             cp_group if cp_size > 1 and not self.config.calculate_per_token_loss else None
         )
 
+        cross_layer_state_holder = None
+        if checkpoint_attention or backward_cli:
+            carrier = _CURRENT_DSA_INDEX_SHARE_CARRIER.get()
+            if carrier is None:
+                raise RuntimeError("DSA CLI training requires a per-forward IndexShare carrier.")
+            cross_layer_state_holder = get_dsa_cross_layer_state_holder(carrier)
+
         topk_holder = (
             self._get_index_share_topk_holder(packed_seq_params, attention_mask)
             if self.index_share
@@ -3367,6 +3468,7 @@ class DSAttention(MegatronModule):
         topk_indices = None
         topk_length = None
         q = k = weights = None
+        deferred_owner_state = None
         local_packed_cp_query_start = 0
         local_packed_cp_query_len = sq
         if sequence_parallel_query_is_local:
@@ -3375,7 +3477,22 @@ class DSAttention(MegatronModule):
 
         if self.skip_topk:
             assert topk_holder is not None
-            if self.source_layer not in topk_holder:
+            if backward_cli:
+                assert cross_layer_state_holder is not None
+                deferred_owner_state = cross_layer_state_holder.get(self.source_layer)
+                if deferred_owner_state is None:
+                    raise RuntimeError(
+                        "DSA CLI requires owner state from layer "
+                        f"{self.source_layer} while running layer {self.layer_number}."
+                    )
+                topk_indices = deferred_owner_state.topk_indices
+                topk_length = deferred_owner_state.topk_length
+                if topk_indices is None:
+                    raise RuntimeError(
+                        "Deferred DSA CLI owner state is missing the original forward Top-K for "
+                        f"layer {self.source_layer}."
+                    )
+            elif self.source_layer not in topk_holder:
                 raise RuntimeError(
                     "DSA index-share skip layer "
                     f"(layer_number={self.layer_number}) needs top-k indices from source "
@@ -3386,12 +3503,13 @@ class DSAttention(MegatronModule):
                     f"dsa_indexer_skip_topk_offset={self.index_skip_topk_offset}). "
                     f"Holder has layers {sorted(topk_holder)}."
                 )
-            topk_indices = topk_holder[self.source_layer]
-            if topk_length_holder is not None:
-                topk_length = topk_length_holder.get(self.source_layer)
+            else:
+                topk_indices = topk_holder[self.source_layer]
+                if topk_length_holder is not None:
+                    topk_length = topk_length_holder.get(self.source_layer)
         else:
             assert self.indexer is not None
-            with torch.enable_grad() if use_indexer_loss else torch.no_grad():
+            with torch.enable_grad() if train_student else torch.no_grad():
                 q, k, weights = self.indexer.forward_before_topk(x, qr, packed_seq_params)
                 if cp_size > 1 and k.size(0) in local_cp_kv_lens:
                     if kv_reorder_idx is None:
@@ -3431,6 +3549,22 @@ class DSAttention(MegatronModule):
                     row_end = row_start + sq
                     q = q[row_start:row_end].contiguous()
                     weights = weights[row_start:row_end].contiguous()
+            if replay_owner:
+                # Reuse backwards have already contributed their teachers. The owner
+                # must attend to exactly the same slots as the original forward.
+                deferred_owner_state = cross_layer_state_holder.get(self.layer_number)
+                if deferred_owner_state is None:
+                    raise RuntimeError("DSA CLI owner replay is missing its forward state")
+                topk_indices, topk_length = deferred_owner_state.replay_selection(
+                    self.cli_group_size
+                )
+            elif cross_layer_state_holder is not None:
+                if self.layer_number in cross_layer_state_holder:
+                    raise RuntimeError(
+                        f"DSA CLI owner layer {self.layer_number} ran twice in one forward."
+                    )
+                deferred_owner_state = DSACrossLayerIndexerState()
+                cross_layer_state_holder[self.layer_number] = deferred_owner_state
 
         def compute_indexer_loss_with_reference_path():
             key_for_loss = key.detach()
@@ -3455,6 +3589,21 @@ class DSAttention(MegatronModule):
                 self.config.calculate_per_token_loss,
                 self.config.dsa_indexer_scoring_relu,
             )
+
+        def log_indexer_loss(loss: torch.Tensor) -> None:
+            DSAIndexerLossLoggingHelper.save_loss_to_tracker(
+                loss=loss,
+                raw_loss=loss / indexer_loss_coeff,
+                layer_number=self.layer_number,
+                num_layers=self.config.num_layers,
+                reduce_group=indexer_reduce_group,
+                avg_group=indexer_avg_group,
+            )
+
+        def backward_loss(loss: torch.Tensor) -> torch.Tensor:
+            log_indexer_loss(loss)
+            scale = DSAIndexerLossAutoScaler.main_loss_backward_scale
+            return loss.new_ones(()) if scale is None else scale.to(device=loss.device)
 
         fused_output = None
         # kpool DSA indexer (GLM-5.3-Flash, index_kpool > 1): the fused cuDNN DSA
@@ -3499,19 +3648,12 @@ class DSAttention(MegatronModule):
             if use_indexer_loss:
                 if indexer_loss is None:
                     raise RuntimeError("Fused DSA attention did not produce a valid indexer loss.")
-                DSAIndexerLossLoggingHelper.save_loss_to_tracker(
-                    loss=indexer_loss,
-                    raw_loss=indexer_loss / indexer_loss_coeff,
-                    layer_number=self.layer_number,
-                    num_layers=self.config.num_layers,
-                    reduce_group=indexer_reduce_group,
-                    avg_group=indexer_avg_group,
-                )
+                log_indexer_loss(indexer_loss)
                 output = DSAIndexerLossAutoScaler.apply(output, indexer_loss)
             return _normalize_dsattention_output_rank(output, x.ndim)
 
         fused_bounds = None
-        if use_fused_kernels and computes_topk:
+        if use_fused_kernels and computes_topk and not replay_owner:
             assert q is not None
             fused_bounds = dsa_masking.build_fused_indexer_varlen_bounds(
                 sq=sq,
@@ -3587,14 +3729,7 @@ class DSAttention(MegatronModule):
 
             # Save indexer loss for logging.
             if indexer_loss_coeff > 0:
-                DSAIndexerLossLoggingHelper.save_loss_to_tracker(
-                    loss=indexer_loss,
-                    raw_loss=indexer_loss / indexer_loss_coeff,
-                    layer_number=self.layer_number,
-                    num_layers=self.config.num_layers,
-                    reduce_group=indexer_reduce_group,
-                    avg_group=indexer_avg_group,
-                )
+                log_indexer_loss(indexer_loss)
         elif topk_indices is None:
             assert q is not None and k is not None and weights is not None
             # ===================================
@@ -3629,9 +3764,9 @@ class DSAttention(MegatronModule):
                 block_size = int(getattr(self, "fused_indexer_block_size", 8192))
                 fused_topk = dsa_kernels.run_fused_qk_topk(
                     self.config,
-                    q,
-                    k,
-                    weights,
+                    q.detach(),
+                    k.detach(),
+                    weights.detach(),
                     self.index_topk,
                     starts_i32,
                     ends_i32,
@@ -3664,15 +3799,63 @@ class DSAttention(MegatronModule):
                     del index_scores
             slice_topk_to_local_sequence_parallel_rows()
 
-        if self.index_share and computes_topk:
+        if self.index_share and computes_topk and not replay_owner:
             assert topk_holder is not None and topk_indices is not None
             topk_holder[self.layer_number] = topk_indices
             if topk_length_holder is not None and topk_length is not None:
                 topk_length_holder[self.layer_number] = topk_length
+            if deferred_owner_state is not None:
+                deferred_owner_state.topk_indices = topk_indices.detach()
+                deferred_owner_state.topk_length = (
+                    topk_length.detach() if topk_length is not None else None
+                )
 
         # ===================================
         # Run sparse attention kernel
         # ===================================
+        use_backward_cli_target = (
+            backward_cli
+            and absorbed_mla
+            and dsa_kernels.supports_indexer_loss_in_backward(self.config, query)
+        )
+        if backward_cli and not use_backward_cli_target:
+            raise RuntimeError(
+                "DSA CLI requires SM90 BF16 absorbed MLA, a single padded 64-head block, "
+                "and cuDNN backward teacher output."
+            )
+
+        def consume_deferred_cli_target(attention_target: torch.Tensor) -> None:
+            if deferred_owner_state is None:
+                raise RuntimeError(
+                    "DSA CLI did not select an owner state for layer " f"{self.layer_number}."
+                )
+            if attention_target is None:
+                raise RuntimeError("Sparse-attention backward did not return a CLI target.")
+            deferred_owner_state.deferred_cli_target = self._accumulate_cli_target(
+                attention_target.detach(),
+                topk_indices,
+                topk_length,
+                query_valid_rows,
+                cli_chunk_rows,
+                accumulator=deferred_owner_state.deferred_cli_target,
+            ).detach()
+
+        if backward_cli and computes_topk:
+            # The identity edge on query makes attention backward a prerequisite of
+            # student backward, even if the main model inputs do not require gradients.
+            query = _CLIStudentBackward.apply(
+                query,
+                q,
+                k,
+                weights,
+                deferred_owner_state,
+                self.cli_group_size,
+                query_valid_rows,
+                indexer_loss_coeff,
+                self.config.calculate_per_token_loss,
+                backward_loss,
+            )
+
         output = _run_sparse_attention(
             absorbed_mla=absorbed_mla,
             query=query,
@@ -3687,11 +3870,24 @@ class DSAttention(MegatronModule):
             varlen_starts=varlen_starts,
             varlen_ends=varlen_ends,
             key_positions=key_positions,
+            cli_backward_callback=(
+                consume_deferred_cli_target if use_backward_cli_target else None
+            ),
         )
 
         if use_indexer_loss:
             if indexer_loss is None:
                 raise RuntimeError("Indexer loss path did not produce a valid loss tensor.")
             output = DSAIndexerLossAutoScaler.apply(output, indexer_loss)
+        last_live_layer = (
+            backward_cli
+            and not checkpoint_attention
+            and self.layer_number - self.source_layer + 1 == self.cli_group_size
+        )
+        if replay_owner or last_live_layer:
+            # Backward callbacks own this state until the student consumes all teachers.
+            cross_layer_state_holder.pop(self.source_layer)
+            topk_holder.pop(self.source_layer, None)
+            topk_length_holder.pop(self.source_layer, None)
 
         return _normalize_dsattention_output_rank(output, x.ndim)
