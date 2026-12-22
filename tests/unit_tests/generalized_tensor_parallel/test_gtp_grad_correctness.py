@@ -1049,37 +1049,38 @@ def _gtp_rs_phase(rank, saved, fp32_accum, moe=False, gtp_size=4):
 
 @contextlib.contextmanager
 def _fp32accum_probe():
-    """Count fp32-accum dispatches and coalesced batched composites; yields the counter dict.
+    """Count fp32-accum dispatches and device-coalesced batched regions; yields the counter dict.
 
     Both counters guard against a vacuous pass -- a flag that never switched the collective, or
-    a batched path that regressed to one launch per weight. Patching the module attribute works
-    because ``_reduce_scatter_fp32_accum`` imports the primitive at call time.
+    a batched path that regressed to one launch per weight.
     """
-    import megatron.core.distributed.reduce_scatter_with_fp32_accumulation as rs_fp32_module
     import megatron.core.tensor_parallel.gtp_placements as gtp_placements
 
     counts = {"dispatches": 0, "coalesced_composites": 0}
-    orig_rs = rs_fp32_module.reduce_scatter_with_fp32_accumulation
-    orig_init = gtp_placements.GTPCompositeWorkHandle.__init__
+    in_fp32 = [False]
+    orig_fp32 = gtp_placements.RowShardPlacement._reduce_scatter_fp32
+    orig_cm = dist._coalescing_manager
 
-    def _counting_rs(*args, **kwargs):
+    def _counting_fp32(*args, **kwargs):
         counts["dispatches"] += 1
-        return orig_rs(*args, **kwargs)
+        in_fp32[0] = True
+        try:
+            return orig_fp32(*args, **kwargs)
+        finally:
+            in_fp32[0] = False
 
-    def _counting_init(self, handles):
-        # The batched path builds GTPCompositeWorkHandle([cm, *sum_handles]): a coalescing
-        # manager first, then the deferred FP32 sums.
-        if handles and isinstance(handles[0], dist.distributed_c10d._CoalescingManager):
+    def _counting_cm(*args, **kwargs):
+        if in_fp32[0] and kwargs.get("device") is not None:
             counts["coalesced_composites"] += 1
-        orig_init(self, handles)
+        return orig_cm(*args, **kwargs)
 
-    rs_fp32_module.reduce_scatter_with_fp32_accumulation = _counting_rs
-    gtp_placements.GTPCompositeWorkHandle.__init__ = _counting_init
+    gtp_placements.RowShardPlacement._reduce_scatter_fp32 = staticmethod(_counting_fp32)
+    dist._coalescing_manager = _counting_cm
     try:
         yield counts
     finally:
-        rs_fp32_module.reduce_scatter_with_fp32_accumulation = orig_rs
-        gtp_placements.GTPCompositeWorkHandle.__init__ = orig_init
+        gtp_placements.RowShardPlacement._reduce_scatter_fp32 = staticmethod(orig_fp32)
+        dist._coalescing_manager = orig_cm
 
 
 def _saved_unsharded_weights(moe=False):

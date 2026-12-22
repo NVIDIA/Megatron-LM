@@ -112,17 +112,26 @@ class RowShardPlacement(GTPPlacement):
 
     @staticmethod
     def _reduce_scatter_fp32(grads, outputs, group, *, alloc_scratch=None) -> GTPCollectiveResult:
-        """Keep the grouped all-to-all and deferred FP32 sums under one completion handle."""
+        """Run FP32-accumulating reduce-scatter directly on the active stream.
+
+        Batched weights issue their all-to-alls inside one device-coalesced manager with
+        ``async_ops=False`` / ``async_op=False`` (matching ``grouped_gather_along_first_dim``),
+        then accumulate each scratch buffer in FP32 on the active stream after the manager exits.
+        Overlap with compute comes from ``rs_stream`` + ``rs_event``, not c10d ``async_op=True``,
+        and keeping the collectives stream-ordered avoids backend-specific coalesced handle
+        differences between ``ProcessGroupNCCL`` and ``ProcessGroupNCCL2``.
+        """
         from megatron.core.distributed.reduce_scatter_with_fp32_accumulation import (
             reduce_scatter_with_fp32_accumulation,
         )
 
-        reduced, sum_handles, scratch_buffers = [], [], []
+        world_size = group.size()
+        reduced, scratch_buffers = [], []
 
-        def issue(grad, output):
+        def prepare(grad, output):
             grad = grad.contiguous()
             if output is None:
-                shape = (grad.shape[0] // group.size(), *grad.shape[1:])
+                shape = (grad.shape[0] // world_size, *grad.shape[1:])
                 output = torch.empty(shape, dtype=torch.float32, device=grad.device)
             elif output.dtype != torch.float32:
                 raise RuntimeError(
@@ -132,32 +141,43 @@ class RowShardPlacement(GTPPlacement):
                 buffer = alloc_scratch(tuple(grad.shape), grad.dtype, grad.device)
             else:
                 buffer = torch.empty(tuple(grad.shape), dtype=grad.dtype, device=grad.device)
-            handle = reduce_scatter_with_fp32_accumulation(
+            reduced.append(output)
+            scratch_buffers.append(buffer)
+            return grad, output, buffer
+
+        if len(grads) == 1:
+            grad, output, buffer = prepare(grads[0], outputs[0])
+            reduce_scatter_with_fp32_accumulation(
                 output,
                 grad,
                 op=torch.distributed.ReduceOp.SUM,
                 group=group,
-                async_op=True,
+                async_op=False,
                 all_to_all_output_tensor=buffer,
             )
-            reduced.append(output)
-            sum_handles.append(handle)
-            scratch_buffers.append(buffer)
+            return GTPCollectiveResult(reduced, scratch_buffers=scratch_buffers)
 
-        if len(grads) > 1:
-            with torch.distributed._coalescing_manager(
-                group=group, device=grads[0].device, async_ops=True
-            ) as manager:
-                for grad, output in zip(grads, outputs):
-                    issue(grad, output)
-            # Only the coalescing manager owns real collective completion. Sums run afterward.
-            for handle in sum_handles:
-                handle.all_to_all_handle = None
-            handle = GTPCompositeWorkHandle([manager, *sum_handles])
-        else:
-            issue(grads[0], outputs[0])
-            handle = sum_handles[0]
-        return GTPCollectiveResult(reduced, handle, scratch_buffers)
+        prepared = [prepare(grad, output) for grad, output in zip(grads, outputs)]
+        if world_size == 1:
+            for grad, output, _ in prepared:
+                if output.data_ptr() != grad.data_ptr():
+                    output.copy_(grad.view(output.shape))
+            return GTPCollectiveResult(reduced)
+
+        with torch.distributed._coalescing_manager(
+            group=group, device=prepared[0][0].device, async_ops=False
+        ):
+            for grad, _, buffer in prepared:
+                assert grad.numel() % world_size == 0
+                torch.distributed.all_to_all_single(
+                    output=buffer, input=grad, group=group, async_op=False
+                )
+
+        for _, output, buffer in prepared:
+            output_fp32 = torch.sum(buffer.view((world_size, -1)), dim=0, dtype=torch.float32)
+            output.copy_(output_fp32.view(output.shape))
+
+        return GTPCollectiveResult(reduced, scratch_buffers=scratch_buffers)
 
 
 def grouped_gather_along_first_dim(
@@ -194,15 +214,3 @@ def grouped_gather_along_first_dim(
             wh.wait()
 
     return weights_all
-
-
-class GTPCompositeWorkHandle:
-    """Waits on several collective handles as one, so GTPShardHandle still sees one handle."""
-
-    def __init__(self, handles):
-        self.handles = [h for h in handles if h is not None]
-
-    def wait(self):
-        """Wait on every underlying handle, in issue order."""
-        for handle in self.handles:
-            handle.wait()
