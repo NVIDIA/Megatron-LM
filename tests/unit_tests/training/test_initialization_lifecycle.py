@@ -346,6 +346,7 @@ def test_numa_binding_uses_active_device_of_initialized_group(monkeypatch, run_c
     assert calls.mock_calls == bind
 
 
+@pytest.mark.parametrize("vp_size", [None, 2])
 @pytest.mark.parametrize(
     "separate_ag,explicit_pipeline_groups",
     [
@@ -355,7 +356,7 @@ def test_numa_binding_uses_active_device_of_initialized_group(monkeypatch, run_c
     ],
 )
 def test_pretrain_keeps_bootstrap_groups_out_of_default_pipeline_schedule(
-    monkeypatch, run_config, separate_ag, explicit_pipeline_groups
+    monkeypatch, run_config, separate_ag, explicit_pipeline_groups, vp_size
 ):
     from megatron.training import training
 
@@ -368,9 +369,19 @@ def test_pretrain_keeps_bootstrap_groups_out_of_default_pipeline_schedule(
     initialized.dp_cp_ag = object() if separate_ag else None
     initialized.expt_dp_ag = object() if separate_ag else None
     supplied = ProcessGroupCollection() if explicit_pipeline_groups else None
+    # The run loads as rank 1 of 2, while the global sampler would use rank 0 of 4.
+    groups = supplied if supplied is not None else initialized
+    groups.dp_gtp_remat = SimpleNamespace(rank=lambda: 1, size=lambda: 2)
+    monkeypatch.setattr(training.mpu, "get_data_parallel_rank", lambda: 0)
+    monkeypatch.setattr(training.mpu, "get_data_parallel_world_size", lambda: 4)
+    monkeypatch.setattr(training.mpu, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     communicator = SimpleNamespace(config=model_config) if supplied is not None else None
     run_config.dist.create_separate_param_all_gather_groups = separate_ag
     run_config.model.transformer.pipeline_model_parallel_size = 2
+    run_config.model.transformer.virtual_pipeline_model_parallel_size = vp_size
+    run_config.train.micro_batch_size = 1
+    run_config.train.global_batch_size = 8
     run_config.train.train_iters = 1
     monkeypatch.setattr(run_config, "validate", Mock())
     monkeypatch.setattr(run_config, "finalize", Mock())
@@ -380,7 +391,14 @@ def test_pretrain_keeps_bootstrap_groups_out_of_default_pipeline_schedule(
     monkeypatch.setattr(
         training,
         "get_train_state",
-        lambda: SimpleNamespace(iteration=0, do_train=True, do_valid=False, do_test=False),
+        lambda: SimpleNamespace(
+            iteration=0,
+            consumed_train_samples=0,
+            consumed_valid_samples=0,
+            do_train=True,
+            do_valid=False,
+            do_test=False,
+        ),
     )
     monkeypatch.setattr(training, "initialize_megatron", Mock(return_value=initialized))
     monkeypatch.setattr(training.ft_integration, "setup", Mock())
@@ -404,14 +422,32 @@ def test_pretrain_keeps_bootstrap_groups_out_of_default_pipeline_schedule(
     monkeypatch.setattr(training.mpu, "get_tensor_model_parallel_group", Mock())
     monkeypatch.setattr(training.torch, "tensor", Mock(return_value=Mock(item=lambda: 0)))
     monkeypatch.setattr(training.torch.distributed, "all_reduce", Mock())
+    # Exercise iterator construction and the real sampler without starting loader workers.
+    monkeypatch.setattr(training, "broadcast_data_flags", Mock())
     monkeypatch.setattr(
-        training, "build_train_valid_test_data_iterators", Mock(return_value=(None, None, None))
+        torch.utils.data, "DataLoader", lambda dataset, *, batch_sampler, **kwargs: batch_sampler
     )
-    setup_model = Mock(return_value=([Mock()], Mock(), Mock()))
+
+    def datasets(num_samples, vp_stage=None):
+        return range(8), None, None
+
+    chunks = [SimpleNamespace(pg_collection=groups) for _ in range(vp_size or 1)]
+    setup_model = Mock(return_value=(chunks, Mock(), Mock()))
     monkeypatch.setattr(training, "setup_model_and_optimizer", setup_model)
     monkeypatch.setattr(training, "get_model_config", lambda model: model_config)
 
-    def train(*args, pg_collection, p2p_communicator, run_eval, **kwargs):
+    def train(
+        forward_step_func,
+        model,
+        optimizer,
+        opt_param_scheduler,
+        train_data_iterator,
+        *args,
+        pg_collection,
+        p2p_communicator,
+        run_eval,
+        **kwargs,
+    ):
         model_groups = setup_model.call_args.kwargs["pg_collection"]
         assert model_groups is (supplied if supplied is not None else initialized)
         assert model_groups.dp_cp_ag is initialized.dp_cp_ag
@@ -420,12 +456,21 @@ def test_pretrain_keeps_bootstrap_groups_out_of_default_pipeline_schedule(
         assert p2p_communicator is communicator
         assert run_eval.keywords["pg_collection"] is supplied
         assert run_eval.keywords["p2p_communicator"] is communicator
+        iterators = train_data_iterator if vp_size else [train_data_iterator]
+        assert len(iterators) == len(chunks)
+        for iterator in iterators:
+            assert list(iterator.iterable) == [[1], [3], [5], [7]]
         raise TrainReached
 
     monkeypatch.setattr(training, "train", train)
     with pytest.raises(TrainReached):
         training.pretrain(
-            run_config, Mock(), None, Mock(), pg_collection=supplied, p2p_communicator=communicator
+            run_config,
+            datasets,
+            None,
+            Mock(),
+            pg_collection=supplied,
+            p2p_communicator=communicator,
         )
 
 
@@ -1199,7 +1244,7 @@ def test_callback_upcycling_uses_temporary_dense_config(monkeypatch, run_config)
     monkeypatch.setattr(training, "unwrap_model", lambda model: model)
     monkeypatch.setattr(training, "checkpoint_exists", lambda path: False)
     # This setup stub builds no process groups for the new startup memory reports.
-    monkeypatch.setattr(training, "_get_model_pg_collection", lambda model_chunk: None)
+    monkeypatch.setattr(training, "_get_model_pg_collection", lambda *args, **kwargs: None)
     monkeypatch.setattr(training, "report_memory", lambda *args, **kwargs: None)
     monkeypatch.setattr(torch.distributed, "barrier", Mock())
     built_configs = []
