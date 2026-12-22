@@ -11,7 +11,7 @@ classes of `megatron/core` that do not handle the fields: `_classes_without_supp
 holds a module of such a class, and such a module refuses the batch in its own training
 forward when it is called outside a checked model. `require_flat` in
 `megatron/core/packed_seq_params.py` refuses the batch at a place that takes no
-shared-prefix pack at all, such as a forward with an inference context. Four model ports
+shared-prefix pack at all, such as a forward with an inference context. Five model ports
 under `megatron/bridge` refuse the batch too.
 The other ports have no shared-prefix check of their own (see [Limits](#limits)).
 
@@ -237,11 +237,12 @@ the batch.
   `global_cp_layout="contiguous"` at the context-parallel size of the config. It refuses
   such a model also when every pack carries size 1. A pack that carries a larger size is
   refused in the forward.
-- Four model ports under `megatron/bridge` refuse every shared-prefix batch. Inkling 2
+- Five model ports under `megatron/bridge` refuse every shared-prefix batch. Inkling 2
   refuses it in its attention and in the short convolution of its MoE layer. Kimi K3 refuses
   it in its KDA layers through `require_flat` and in its MLA layers through
   `TEDotProductAttention`. Beam refuses it in every attention layer: its core attention
   module has a forward of its own, which scales the queries of SSMax layers by position.
+  DeepSeek-V4.1 refuses it at the entry of its stack.
   Qwen4-Exp refuses it at the entry of its model and of its sparse attention. The other model
   ports have no shared-prefix check of their own. Only the checks of the `megatron/core`
   modules that receive the pack run for them. No test runs a shared-prefix batch through a
