@@ -58,3 +58,7 @@ from transformers import __version__ as _transformers_version
 # Inkling 2's configuration classes ship with Transformers 5.23.
 if _Version(_transformers_version) >= _Version("5.23"):
     from megatron.bridge.models.inkling.inkling2.inkling2_bridge import Inkling2Bridge
+
+# Ergo's native configuration ships with Transformers 5.25.
+if _Version(_transformers_version) >= _Version("5.25"):
+    from megatron.bridge.models.ergo.ergo_bridge import ErgoBridge

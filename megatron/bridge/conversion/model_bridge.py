@@ -99,6 +99,10 @@ from megatron.bridge.models.common.transformer_config import (
 from megatron.bridge.utils import fusions
 from megatron.bridge.utils.activation_map import ACTIVATION_FUNC_MAP, str_to_dtype
 from megatron.core import parallel_state
+from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
+    FullyShardedDataParallelV1,
+    FullyShardedDataParallelV2,
+)
 from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
@@ -1752,11 +1756,23 @@ class MegatronModelBridge(
         if not isinstance(megatron_model, list):
             megatron_model = [megatron_model]
 
-        ddp_config = getattr(megatron_model[0], "ddp_config", None)
-        use_megatron_fsdp = ddp_config is not None and ddp_config.use_megatron_fsdp
-        _reject_fsdp_v2_import(megatron_model)
-        if use_megatron_fsdp:
-            original_megatron_model = megatron_model
+        # MFSDP v2 packs parameters into row-aligned buffers. A DTensor's
+        # nominal Shard(0) does not describe its actual (possibly empty) rows.
+        is_mfsdp_v2 = isinstance(megatron_model[0], FullyShardedDataParallelV2)
+        v2_chunks = {}
+        if is_mfsdp_v2:
+            from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.uneven_dtensor import (
+                chunk_metadata_by_fqn,
+            )
+
+            for model in megatron_model:
+                chunks = chunk_metadata_by_fqn(model)
+                # Wrapper prefixes differ from conversion task names. Join by identity.
+                v2_chunks.update(
+                    (param, chunks[name])
+                    for name, param in model.named_parameters()
+                    if name in chunks
+                )
         unwrapped_model_list = unwrap_model(megatron_model)
         # [ModelOpt]: Hide extra parameters registered in Distillation mode
         with contextlib.ExitStack() as stack:
@@ -1795,6 +1811,13 @@ class MegatronModelBridge(
             if task.megatron_module is None:
                 continue
             key = str(task.mapping.hf_param)
+            chunk = v2_chunks.get(task.param_weight)
+            if is_mfsdp_v2 and isinstance(task.param_weight, DTensor) and chunk is None:
+                raise ValueError(f"Missing MFSDP v2 shard metadata for {task.global_param_name}")
+            if chunk is not None and not chunk.sizes[0]:
+                if last_grouped_use.get(key) == i:
+                    grouped_weights.pop(key, None)
+                continue
             is_grouped = getattr(task.mapping, "is_grouped_export", False)
             if is_grouped and key in grouped_weights:
                 hf_weights = grouped_weights[key]
@@ -1815,7 +1838,7 @@ class MegatronModelBridge(
                 assert (
                     task.param_weight is not None
                 ), "param_weight is required for HF->Megatron conversion"
-                if isinstance(task.param_weight, DTensor):
+                if isinstance(task.param_weight, DTensor) and chunk is None:
                     sliced_converted_weights = converted_weights.reshape(-1)[
                         task.param_weight.megatron_fsdp_slice
                     ]
@@ -1848,6 +1871,15 @@ class MegatronModelBridge(
                         f"  Bridge type: {type(task.mapping).__name__}\n"
                         f"  HF mapping: {task.mapping.hf_param}"
                     )
+                if chunk is not None:
+                    local = task.param_weight.to_local()
+                    if local.shape != chunk.sizes:
+                        raise ValueError(
+                            f"MFSDP v2 shard shape mismatch for {task.global_param_name}"
+                        )
+                    with torch.no_grad():
+                        local.copy_(converted_weights.narrow(0, chunk.offsets[0], chunk.sizes[0]))
+                    continue
                 converted_weights = _slice_gtp_weight(converted_weights, task.param_weight)
                 if capture_unquantized_state_dict:
                     vp_stage = task.vp_stage if task.vp_stage is not None else 0
@@ -1864,10 +1896,16 @@ class MegatronModelBridge(
                 ):
                     task.param_weight.copy_(converted_weights)
         self.finalize_hf_import(megatron_model)
-        if use_megatron_fsdp:
-            for m in original_megatron_model:
+        if is_mfsdp_v2:
+            from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
+                sync_model_weights_from_main_weights,
+            )
+
+            sync_model_weights_from_main_weights(v2_chunks)
+        elif isinstance(megatron_model[0], FullyShardedDataParallelV1):
+            for m in megatron_model:
                 m.module.install_optimized_model_weights()
-            return original_megatron_model
+            return megatron_model
         if capture_unquantized_state_dict:
             # Keep Megatron's single-chunk convention: "model" instead of "model0".
             if len(megatron_model) == 1:
