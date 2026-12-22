@@ -9,12 +9,14 @@ The GPU tests skip unless CUDA_MODULE_LOADING=EAGER is set (see `check_cuda_env`
 import asyncio
 import gc
 import os
+import queue
 import subprocess
 import sys
 import threading
 import types
 import weakref
 from collections import deque
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -35,7 +37,8 @@ from megatron.core.inference.coresident.green_context import (
     sm_partitions,
     whole_device_partition,
 )
-from megatron.core.inference.coresident.prefill_executor import _prefill_only_graphs
+from megatron.core.inference.coresident.messages import Round, RoundResult, RoundStarted
+from megatron.core.inference.coresident.prefill_executor import PrefillExecutor, _prefill_only_graphs
 from megatron.core.inference.coresident.prefill_worker import (
     PREFILL_THREAD_STATE,
     check_cuda_env,
@@ -870,6 +873,41 @@ def test_worker_chunking_applies_to_both_contexts():
     decode, prefill = coresident_configs(config)
     assert decode.enable_chunked_prefill and prefill.enable_chunked_prefill
     assert not config.enable_chunked_prefill
+
+
+def test_prefill_vote_clears_peer_work_between_rounds(monkeypatch):
+    """An empty round after a remote prefill must not replay the previous vote."""
+    rounds, answers = queue.SimpleQueue(), queue.SimpleQueue()
+    rounds.put(Round([], 0, 0))
+    rounds.put(Round([], 1, 0))
+    rounds.put(None)
+    votes = []
+
+    def reduce(flags, op, group):
+        assert op == dist.ReduceOp.MAX and flags.device.type == "cpu"
+        votes.append(flags.tolist())
+        if len(votes) == 1:
+            # The peer has prompts and requests the whole GPU. Local decode
+            # still limits the joint forward to the smaller partition.
+            flags.copy_(torch.tensor([1, 1, 0, 73]))
+
+    monkeypatch.setattr(dist, "all_reduce", reduce)
+    monkeypatch.setattr(torch.cuda, "stream", nullcontext)
+    executor = types.SimpleNamespace(
+        lockstep_group=object(),
+        sm_levels=[types.SimpleNamespace(sm_count=48), types.SimpleNamespace(stream=None)],
+        controller=types.SimpleNamespace(dummy_forward=lambda: None),
+        context=types.SimpleNamespace(),
+        _reset_rows=lambda step: step(),
+        _wait_for_forward=lambda: None,
+    )
+    PrefillExecutor.run(executor, rounds, answers, None)
+    assert votes == [[0, 1, 0, 0], [0, 1, -1, 0], [0, 0, -1, 0]]
+    assert answers.get_nowait() == RoundResult()
+    assert answers.get_nowait() == RoundStarted(0)
+    assert answers.get_nowait().tokens == 73
+    assert answers.get_nowait() == RoundResult()
+    assert answers.empty()
 
 
 def test_decode_only_rank_limits_a_peers_prefill():

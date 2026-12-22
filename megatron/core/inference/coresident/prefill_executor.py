@@ -144,7 +144,11 @@ class PrefillExecutor:
         top = len(self.sm_levels) - 1
         # Each peer sends [has prompts, still running, level, tokens] and we keep the largest
         # of each. The whole GPU is sent as -1, so a peer that asks for a partition wins.
-        flags = torch.zeros(4, dtype=torch.int32)
+        if self.lockstep_group is not None:
+            # Reuse the host storage without dispatching scalar tensor operations
+            # on the prefill thread for every poll, including empty rounds.
+            flags = torch.empty(4, dtype=torch.int32, device="cpu")
+            vote = flags.numpy()
         stopped = False
         self._ready = ready
         answers.put(RoundResult())
@@ -157,12 +161,11 @@ class PrefillExecutor:
             else:
                 prompts, level, tokens = message.prompts, message.level, message.tokens
             if self.lockstep_group is not None:
-                flags[0], flags[1], flags[3] = bool(prompts), not stopped, tokens
-                flags[2] = level if level < top else -1
+                vote[:] = bool(prompts), not stopped, level if level < top else -1, tokens
                 dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=self.lockstep_group)
-                any_prompts, any_running = bool(flags[0]), bool(flags[1])
-                level = int(flags[2]) if flags[2] >= 0 else top
-                tokens = int(flags[3])
+                any_prompts, any_running, level, tokens = vote.tolist()
+                if level < 0:
+                    level = top
             else:
                 any_prompts, any_running = bool(prompts), not stopped
             if not any_running:
