@@ -179,11 +179,8 @@ class MTPControllerMixin:
             max_requests, self.num_speculative_tokens, device
         )
         self._alloc_mtp_commit_graph_inputs(self._max_mtp_commit_graph_request_count(context))
-        # Flat, so the `[num_speculative_tokens, active]` view the draft tokens are copied into is
-        # contiguous. A strided pinned destination makes torch stage the copy through pageable
-        # memory, which blocks the host until the copy stream reaches it (the end of the drafts).
         self._async_sched_sampled_mtp_tokens_cpu_buffer = torch.empty(
-            [self.num_speculative_tokens * max_requests],
+            [self.num_speculative_tokens, max_requests],
             dtype=torch.int64,
             device="cpu",
             pin_memory=True,
@@ -275,7 +272,10 @@ class MTPControllerMixin:
             " hidden rows"
         )
         return (
-            self._mtp_commit_hidden_buf[:hidden_rows],
+            # Capture can run in inference mode with a buffer allocated outside it.
+            # Give forward_single_position a viewless alias so make_viewless_tensor
+            # does not mix the two tensor types before RMSNorm. Keep the same storage.
+            self._mtp_commit_hidden_buf[:hidden_rows].detach(),
             self._mtp_commit_token_ids_buf[:, :rows],
             self._mtp_commit_position_ids_buf[:, :rows],
         )

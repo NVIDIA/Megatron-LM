@@ -11,6 +11,7 @@ from megatron.core.tensor_parallel.random import (
     get_cuda_rng_tracker,
     model_parallel_cuda_manual_seed,
 )
+from megatron.core.transformer.moe.moe_logging import destroy_moe_metrics_tracker
 from megatron.core.transformer.moe.moe_utils import (
     clear_aux_losses_tracker,
     get_default_pg_collection,
@@ -134,6 +135,45 @@ class TestAuxLoss:
         container.aux_loss_test(self.input, self.baseline_grad, "load_balancing_loss")
 
 
+@pytest.mark.internal
+def test_z_loss_uses_explicit_hybrid_mtp_depth_for_tracker_slot():
+    """Hybrid MTP routers must record z-loss in one of the configured MTP slots."""
+
+    class DummyGroup:
+        @staticmethod
+        def size():
+            return 1
+
+    class DummyConfig:
+        moe_z_loss_coeff = 1.0
+        mtp_num_layers = 2
+        mtp_use_repeated_layer = False
+        num_layers = 8
+
+    class DummyRouter:
+        config = DummyConfig()
+        tp_cp_group = DummyGroup()
+        tp_dp_cp_group = DummyGroup()
+        training = True
+        calculate_per_token_loss = False
+        is_mtp_layer = True
+        layer_number = 5
+        mtp_layer_number = 1
+        _get_metric_layer_number = TopKRouter._get_metric_layer_number
+
+    destroy_moe_metrics_tracker()
+    try:
+        logits = torch.randn(4, 3, requires_grad=True)
+        TopKRouter.apply_z_loss(DummyRouter(), logits)
+
+        values = get_moe_layer_wise_logging_tracker()["z_loss"]["values"]
+        assert values.shape == (10,)
+        assert values[8] > 0
+        assert torch.count_nonzero(values) == 1
+    finally:
+        destroy_moe_metrics_tracker()
+
+
 class TestSeqAuxLoss:
     def setup_method(self, method):
         baseline_container = AuxlossTestContainer(
@@ -250,6 +290,7 @@ class TestRouterAuxLoss:
             moe_router_load_balancing_type="aux_loss",
             moe_router_topk=8,
             moe_aux_loss_coeff=0,
+            moe_token_dispatcher_type="alltoall",
             bf16=True,
             params_dtype=torch.bfloat16,
             add_bias_linear=False,
@@ -916,6 +957,7 @@ class TestRouterAuxLoss:
             moe_router_topk=2,
             moe_aux_loss_coeff=1.0,
             moe_ffn_hidden_size=64,
+            moe_token_dispatcher_type="alltoall",
             add_bias_linear=False,
             bf16=True,
             params_dtype=torch.bfloat16,
@@ -984,6 +1026,7 @@ class TestPaddingMaskAuxLoss:
             moe_router_load_balancing_type="aux_loss",
             moe_router_topk=8,
             moe_aux_loss_coeff=1.0,
+            moe_token_dispatcher_type="alltoall",
             bf16=True,
             params_dtype=torch.bfloat16,
             add_bias_linear=False,

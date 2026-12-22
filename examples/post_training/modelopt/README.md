@@ -144,7 +144,7 @@ the resumable Megatron-LM distributed checkpoint to create.
 
 For KV cache quantization, add a flag like `MLM_EXTRA_ARGS="--export-kv-cache-quant fp8"` while specifying your desired KV cache precision (see `KV_QUANT_CFG_CHOICES` in `quantize.py`).
 
-For QAT exports, set `MLM_EXTRA_ARGS=--no-clamp-kv-scales` to disable KV-cache scale clamping and preserve the learned scales. Megatron-Bridge always clamps them, so these exports use ModelOpt's exporter at `TP=1` (see [Megatron Checkpoint Export](#-megatron-checkpoint-export)).
+For QAT exports, set `MLM_EXTRA_ARGS=--no-clamp-kv-scales` to disable KV-cache scale clamping and preserve the learned scales.
 
 ### ⭐ Auto Quantize (Mixed-Precision Search)
 
@@ -246,11 +246,11 @@ ran on CPU.
 Until Megatron-Bridge supports them, these checkpoints are exported with ModelOpt's
 deprecated `export_mcore_gpt_to_hf` instead, which needs `TP=1`:
 
-- EAGLE / Medusa checkpoints (the draft module is exported).
-- GGML / IQ formats, which also need `PP=1`.
-- Quantizers or weight formats Megatron-Bridge can't pack.
-- KV-cache quantization exported with `--no-clamp-kv-scales`, since Megatron-Bridge
-  clamps FP8 KV-cache scales to 1.0.
+- Medusa checkpoints, and EAGLE checkpoints with a ModelOpt that lacks
+  `export_megatron_speculative_draft` (only the draft module is exported). With it, EAGLE-3
+  drafts are exported at any `TP` / `PP`.
+- Quantizers or weight formats Megatron-Bridge can't pack, e.g. GGML / IQ formats with a
+  ModelOpt older than 0.50 or whose `TP` shards split blocks. GGML / IQ also need `PP=1` there.
 - Architectures `megatron/bridge` has no bridge for, e.g. Qwen3 and Llama 4.
 - ModelOpt older than 0.49, e.g. the one in `nvcr.io/nvidia/nemo:26.10`.
 - `MLM_EXTRA_ARGS=--modelopt-megatron-exporter`, which selects it explicitly.

@@ -34,13 +34,10 @@ repos=(
     "Megatron-LM,/opt/Megatron-LM"
     "NeMo,/opt/NeMo"
     "DeepEP,/opt/DeepEP"
-    "Export-Deploy,/opt/Export-Deploy"
-    "Evaluator,/opt/Evaluator"
     "Run,/opt/Run"
 )
 
 OUTPUT_JSON="${1:-repo_status.json}"
-python /opt/NeMo-FW/bridge_source.py --output "${OUTPUT_JSON%.json}.bridge_source.json" || exit $?
 echo "[]" > "$OUTPUT_JSON"
 
 print_row() {
@@ -115,3 +112,6 @@ done
 
 echo ""
 echo -e "${BOLD}JSON report saved to: ${RESET}${OUTPUT_JSON}"
+
+# Preserve repository metadata even when runtime source verification fails.
+python /opt/NeMo-FW/bridge_source.py --output "${OUTPUT_JSON%.json}.bridge_source.json" || exit $?

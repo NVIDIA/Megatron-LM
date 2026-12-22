@@ -192,6 +192,22 @@ both full and chunked prefill admissions. Decode workers automatically disable
 this admission gate so eviction recovery need not wait for a matching graph;
 their captured CUDA graphs remain usable.
 
+## Embedding the adapter
+
+A host that serves its own engine through this adapter (for example an RL
+framework) can subclass `MegatronLLMEngine` and override
+`build_sampling_params(request)` to build each request's `SamplingParams` from
+its own request metadata instead of Dynamo's sampling options. The adapter
+keeps owning admission, streaming, cancellation and the KV handoff. Role
+fields are applied after the hook, so a prefill engine always runs a
+prefill-only handoff request, and `Config.streaming_interval` is applied after
+it too.
+
+Dynamo's health probes also reach the hook and carry none of the host's
+metadata. An override that only understands the host's requests passes probes
+(`is_probe(request)` from `dynamo.common.backend.health_check`) to `super()`;
+alternatively, return `None` from `health_check_payload()` to disable probing.
+
 ## Tests
 
 Adapter tests require an environment containing both Megatron and Dynamo:

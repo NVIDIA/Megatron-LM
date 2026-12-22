@@ -1,9 +1,14 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
 
 import torch
 import torch.distributed as dist
 from torch import Tensor
+
+if TYPE_CHECKING:
+    from megatron.core.context_parallel.module import CPLayoutViews
+    from megatron.core.ssm.ops.gdp.batch_invariant_mixer import GDPPackedTrainingPlan
 
 
 @dataclass
@@ -35,6 +40,10 @@ class PackedSeqParams:
     tokens_per_sample: int = None
     pad_between_seqs: bool = None
     cp_scatter_cache: object = None
+    # Concrete physical ordering. None is retained for callers that do not use layout conversion.
+    cp_partition_mode: Literal["zigzag", "contiguous"] | None = None
+    # Producer-owned acyclic route/metadata context; filtered before calling TE.
+    cp_layout_views: "CPLayoutViews | None" = None
 
     def __post_init__(self):
         """Pre-compute seq_idx for Mamba mixer CUDA graph compatibility.
@@ -49,6 +58,9 @@ class PackedSeqParams:
         cu_seqlens_q_padded[-1] == max_seqlen then this additional sequence index will not be
         included.
         """
+        # Ordinary copies start with a fresh plan. Local graph capture explicitly
+        # binds the recorded fixed layout to its own offset buffer.
+        self._gdp_packed_plan: "GDPPackedTrainingPlan | None" = None
         if self.local_cp_size is not None:
             resolve_cp_group(None, self)
         cu_seqlens = (

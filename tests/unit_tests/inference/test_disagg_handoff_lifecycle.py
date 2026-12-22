@@ -248,6 +248,9 @@ class _HandoffHarness(InferenceStateHandoffMixin, _SchedulerHarness):
     def get_request(self, request_id):
         return self.requests[request_id]
 
+    _accept_prefilled_token = DynamicInferenceEngine._accept_prefilled_token
+    _complete_without_forward = DynamicInferenceEngine._complete_without_forward
+
     def _terminating_token_ids(self, request):
         termination_id = request.sampling_params.termination_id
         explicit = frozenset(request.sampling_params.stop_token_ids or ())
@@ -823,7 +826,7 @@ def test_handoff_records_rl_metadata_only_on_final_decode(
 
     decode = _HandoffHarness(handoff_loop)
     decode._generation_epoch = decode_epoch
-    decode._complete_handoff_request_without_forward = mock.Mock()
+    decode._complete_without_forward = mock.Mock()
     decode.add_request_with_kv_handoff(
         70,
         [1, 2, 3, 4],
@@ -1476,7 +1479,7 @@ def test_handoff_finishes_without_an_extra_decode_step(
         engine.requests[request_id] = RequestEntry(
             record=DynamicInferenceRequestRecord.from_request(request), future=request_future
         )
-        InferenceStateHandoffMixin._complete_handoff_request_without_forward(engine, request_id)
+        DynamicInferenceEngine._complete_without_forward(engine, request_id)
 
     def add_request(
         request_id, _prompt, _sampling_params, precomputed_block_hashes=None, offload_params=None
@@ -1506,7 +1509,7 @@ def test_handoff_finishes_without_an_extra_decode_step(
             "admit_prefilled_decode"
         ) as admit,
         mock.patch.object(
-            engine, "_complete_handoff_request_without_forward", side_effect=complete_request
+            engine, "_complete_without_forward", side_effect=complete_request
         ) as complete,
     ):
         engine._finalize_kv_handoff_import(pending)
@@ -1555,7 +1558,7 @@ def test_immediate_handoff_completion_resolves_request_future(handoff_loop, use_
     engine.context = mock.Mock()
     tokenizer = SimpleNamespace(eod=None, detokenize=mock.Mock(return_value="answer"))
 
-    engine._complete_handoff_request_without_forward(7)
+    engine._complete_without_forward(7)
 
     assert request.status == Status.COMPLETED
     assert request.generated_length == 1
@@ -2284,9 +2287,7 @@ def test_decode_role_rejects_prompt_scheduling(handoff_loop):
             "requires kv_cache_management_mode='persist'",
         ),
         (KVCacheManagementMode.PERSIST, True, False, "does not support MoE routing replay"),
-        # DSA (with or without MTP) is supported, but not with an unsupported cache state.
-        (KVCacheManagementMode.OFFLOAD, False, True, "requires kv_cache_management_mode='persist'"),
-        (KVCacheManagementMode.PERSIST, True, True, "does not support MoE routing replay"),
+        (KVCacheManagementMode.PERSIST, False, True, "does not support DSA models with MTP"),
     ],
 )
 @pytest.mark.parametrize("role", ["prefill", "decode"])
@@ -2299,87 +2300,12 @@ def test_transfer_rejects_unsupported_cache_state(mode, routing_replay, dsa, err
         kv_cache_management_mode=mode,
         moe_enable_routing_replay=routing_replay,
         cache_dsa_indexer_keys=dsa,
-        num_speculative_tokens=2 if dsa else 0,
-        enable_mtp_kv_cache=dsa,
+        num_speculative_tokens=1 if dsa else 0,  # DSA itself is supported; DSA + MTP is not.
     )
     with pytest.raises(ValueError, match=error):
         engine.setup_kv_transfer(role)
     assert engine._kv_transfer_agent is None
     assert engine._kv_transfer_role is None
-
-
-@pytest.mark.parametrize("mtp", [False, True], ids=["dsa", "dsa-mtp"])
-@pytest.mark.parametrize("role", ["prefill", "decode"])
-def test_transfer_accepts_dsa_with_and_without_mtp(mtp, role):
-    """DSA models (with MTP speculative decoding too) pass validation and register an index-key
-    transfer buffer next to the KV buffer; with the MTP KV cache both include its draft plane."""
-    engine = object.__new__(InferenceStateHandoffMixin)
-    engine._initialize_disaggregation_state()
-    layers, blocks, tokens = 3, 6, 4  # The last layer plane is the MTP draft plane with MTP.
-    allocator = SimpleNamespace(enable_prefix_caching=True, pool_size=blocks)
-    engine.context = SimpleNamespace(
-        config=SimpleNamespace(cuda_graph_all_prefills=False, kv_transport_backend="nccl"),
-        is_hybrid_model=False,
-        kv_cache_management_mode=KVCacheManagementMode.PERSIST,
-        moe_enable_routing_replay=False,
-        cache_dsa_indexer_keys=True,
-        num_speculative_tokens=2 if mtp else 0,
-        enable_mtp_kv_cache=mtp,
-        mtp_kv_layer_slot=layers - 1 if mtp else None,
-        kv_block_allocator=allocator,
-        num_attention_layers=layers,
-        num_mamba_layers=0,
-        num_attention_heads_per_partition=1,
-        hidden_size_per_attention_head=8,
-        block_size_tokens=tokens,
-        memory_buffer=torch.zeros(2, layers, blocks, tokens, 1, 8),
-        dsa_memory_buffer=torch.zeros(layers, blocks, tokens, 16),
-    )
-    engine.controller = SimpleNamespace(
-        inference_wrapped_model=SimpleNamespace(
-            model=SimpleNamespace(config=SimpleNamespace(num_query_groups=1))
-        )
-    )
-    engine.pg_collection = SimpleNamespace(tp=None, pp=None)
-    agents = []
-
-    class _Backend:
-        is_push = True
-
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-            agents.append(self)
-
-        def new_registered_buffer(self, **kwargs):
-            return _Backend(**kwargs)
-
-        def export_meta(self):
-            return {"agent": self.kwargs["agent_name"], "element_size": 2}
-
-    with (
-        mock.patch(
-            "megatron.core.inference.disaggregation.inference_state_handoff."
-            "construct_kv_transfer_backend_class",
-            return_value=_Backend,
-        ),
-        mock.patch(
-            "megatron.core.inference.disaggregation.inference_state_handoff.get_pg_size",
-            return_value=1,
-        ),
-        mock.patch(
-            "megatron.core.inference.disaggregation.inference_state_handoff.get_pg_rank",
-            return_value=0,
-        ),
-    ):
-        engine.setup_kv_transfer(role)
-    kv_agent, dsa_agent = agents
-    assert engine._dsa_transfer_agent is dsa_agent
-    # Both buffers span every layer plane, including the MTP draft plane, over the same blocks.
-    assert kv_agent.kwargs["memory_buffer"].shape[1] == layers
-    assert dsa_agent.kwargs["memory_buffer"].shape[:4] == (1, layers, blocks, tokens)
-    for key in ("num_layers_global", "layer_start", "layer_end", "expected_num_blocks"):
-        assert dsa_agent.kwargs[key] == kv_agent.kwargs[key]
-    assert dsa_agent.kwargs["layer_end"] == layers
 
 
 def _mtp_import_harness(handoff_loop):
@@ -2718,7 +2644,6 @@ class _CoordinatorLoopPrefillEngine(DisaggDynamicInferenceEngine):
         self.controller = SimpleNamespace(dummy_forward=dummy_forward)
         self.step_start_event = mock.Mock()
         self.step_end_event = mock.Mock()
-        self._step_timing_events = [(mock.Mock(), mock.Mock()) for _ in range(2)]
         self.step_calls = 0
         self.all_reduce_inputs = []
         self._peer_work = peer_work

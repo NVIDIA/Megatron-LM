@@ -5,13 +5,16 @@
 import json
 from types import SimpleNamespace
 
+import modelopt.torch.quantization as mtq
 import pytest
 import torch
+from modelopt.torch.export import quantized_weight_export
 from modelopt.torch.quantization.nn import TensorQuantizer
 from safetensors import safe_open
 from tokenizers import Tokenizer, models
 from transformers import LlamaConfig, PreTrainedTokenizerFast
 
+from examples.post_training.modelopt import convert_speculative
 from examples.post_training.modelopt import export as export_example
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
@@ -27,15 +30,29 @@ class TestModelOptExportExample:
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
 
-    def test_speculative_module_on_last_rank_routes_every_rank(self):
-        # Only the last pipeline stage holds the EAGLE module; every rank must pick ModelOpt.
+    @pytest.mark.parametrize(
+        "module, draft_export, vllm_fq, draft",
+        [
+            ("eagle_module", True, False, True),
+            # Without export_megatron_speculative_draft, export_mcore_gpt_to_hf exports it at TP=1.
+            ("eagle_module", False, False, False),
+            ("eagle_module", True, True, False),
+            # Medusa heads only export with export_mcore_gpt_to_hf.
+            ("medusa_heads", True, False, False),
+        ],
+    )
+    def test_speculative_module_on_last_rank_routes_every_rank(
+        self, monkeypatch, module, draft_export, vllm_fq, draft
+    ):
+        # Only the last pipeline stage holds the module; every rank must pick the same exporter.
+        monkeypatch.setattr(export_example, "MODELOPT_SUPPORTS_DRAFT_EXPORT", draft_export)
         chunk = torch.nn.Linear(4, 4)
         if Utils.rank == Utils.world_size - 1:
-            chunk.eagle_module = torch.nn.Linear(4, 4)
+            setattr(chunk, module, torch.nn.Linear(4, 4))
         args = SimpleNamespace(
             modelopt_megatron_exporter=False,
             export_extra_modules=False,
-            export_vllm_fq=False,
+            export_vllm_fq=vllm_fq,
             pretrained_model_name="unused",
         )
 
@@ -43,12 +60,10 @@ class TestModelOptExportExample:
 
         assert route.reason == "the checkpoint has a speculative-decoding module"
         assert route.speculative
+        assert route.draft == draft
         assert not route.quantized
 
-    @pytest.mark.parametrize("clamp_kv_scales", [True, False])
-    def test_kv_cache_quantized_model_routes_to_bridge_unless_unclamped(
-        self, tmp_path, clamp_kv_scales
-    ):
+    def test_kv_cache_quantized_model_routes_to_bridge(self, tmp_path):
         LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
         attention = torch.nn.Module()
         attention.k_bmm_quantizer = TensorQuantizer()
@@ -59,19 +74,38 @@ class TestModelOptExportExample:
             modelopt_megatron_exporter=False,
             export_extra_modules=False,
             export_vllm_fq=False,
-            clamp_kv_scales=clamp_kv_scales,
             pretrained_model_name=str(tmp_path),
         )
 
         route = export_example.export_route([chunk], args, trust_remote_code=False)
 
+        # Megatron-Bridge exports the KV-cache scales, with or without --no-clamp-kv-scales.
         assert route.quantized
-        if clamp_kv_scales:
-            # Megatron-Bridge exports the KV-cache scales.
-            assert route.reason is None
-        else:
-            # It always clamps FP8 KV-cache scales, so ModelOpt's exporter keeps them.
-            assert route.reason.startswith("--no-clamp-kv-scales")
+        assert route.reason is None
+
+    @pytest.mark.parametrize("in_features", [64, 48])
+    def test_ggml_routes_to_bridge_when_it_packs_the_weights(self, tmp_path, in_features):
+        LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
+        chunk = torch.nn.Sequential(torch.nn.Linear(in_features, 8))
+        q8_0 = {"num_bits": "q8_0", "block_sizes": {-1: 32}, "backend": "ggml"}
+        quant_cfg = [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*weight_quantizer", "cfg": q8_0},
+        ]
+        mtq.quantize(chunk, {"quant_cfg": quant_cfg, "algorithm": "max"})
+        args = SimpleNamespace(
+            modelopt_megatron_exporter=False,
+            export_extra_modules=False,
+            export_vllm_fq=False,
+            pretrained_model_name=str(tmp_path),
+        )
+
+        route = export_example.export_route([chunk], args, trust_remote_code=False)
+
+        assert route.ggml and route.quantized
+        # Megatron-Bridge packs whole 32-weight blocks, with a ModelOpt that exports GGML.
+        packs = in_features % 32 == 0 and hasattr(quantized_weight_export, "GGML_FORMATS")
+        assert (route.reason is None) == packs, route.reason
 
     def test_bf16_export_drops_quant_config_and_keeps_quantizer_files(self, tmp_path):
         class FakeBridge:
@@ -164,3 +198,24 @@ class TestModelOptExportExample:
             assert shapes["model.layers.0.self_attn.q_proj.weight"] == (64, 64)
             assert shapes["model.layers.0.self_attn.k_proj.weight"] == (32, 64)
             assert shapes["model.layers.0.mlp.gate_proj.weight"] == (96, 64)
+
+
+@pytest.mark.parametrize("source", ["model", "tokenizer_only", "override"])
+def test_draft_max_position_embeddings_source(tmp_path, source):
+    if source == "tokenizer_only":
+        tokenizer = Tokenizer(models.WordLevel({"<unk>": 0}, unk_token="<unk>"))
+        PreTrainedTokenizerFast(tokenizer_object=tokenizer, unk_token="<unk>").save_pretrained(
+            tmp_path
+        )
+    else:
+        LlamaConfig(max_position_embeddings=1234).save_pretrained(tmp_path)
+    arch_config = {"max_position_embeddings": 77} if source == "override" else {}
+
+    if source == "tokenizer_only":
+        # No model config: keep ModelOpt's default rather than fail the conversion.
+        with pytest.warns(UserWarning, match="falls back to the max sequence length"):
+            convert_speculative.set_draft_max_position_embeddings(arch_config, str(tmp_path), False)
+        assert arch_config == {}
+    else:
+        convert_speculative.set_draft_max_position_embeddings(arch_config, str(tmp_path), False)
+        assert arch_config == {"max_position_embeddings": 77 if source == "override" else 1234}
