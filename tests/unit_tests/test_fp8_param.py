@@ -519,6 +519,24 @@ class TestFP8Param:
                 )
                 torch.testing.assert_close(loss_list, loss_list_ref, atol=1e-4, rtol=1e-4)
 
+    def run_test_with_cpu_offload(self, tp_size, recipe, offload_fraction, **kwargs):
+        """Compare optimizer CPU offload with the GPU optimizer, both with FP8 params.
+
+        With a recipe other than delayed, the distributed optimizer gives the offloaded
+        optimizer FP32 main params for the FP8 params, and quantizes the FP8 params from them.
+        """
+        loss_list = self._run_test_helper(
+            tp_size,
+            recipe,
+            fp8_param_gather=True,
+            use_precision_aware_optimizer=True,
+            optimizer_cpu_offload=True,
+            optimizer_offload_fraction=offload_fraction,
+            **kwargs,
+        )
+        loss_list_ref = self._run_test_helper(tp_size, recipe, fp8_param_gather=True, **kwargs)
+        torch.testing.assert_close(loss_list, loss_list_ref, atol=1e-4, rtol=1e-4)
+
     def run_test_with_cuda_graph(self, tp_size, recipe, **kwargs):
         loss = self._run_test_helper(
             tp_size, recipe, fp8_param_gather=True, use_cuda_graph=True, **kwargs
@@ -624,6 +642,24 @@ class TestFP8Param:
         """
         kwargs = {"overlap_param_gather": dp_overlap[0], "overlap_grad_reduce": dp_overlap[1]}
         self.run_test(tp_size=tp_size, recipe="mxfp8", **kwargs)
+
+    @pytest.mark.launch_on_gb200
+    @pytest.mark.skipif(
+        get_device_arch_version() < 10, reason="MXFP8 is supported since Blackwell architecture"
+    )
+    @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+    @pytest.mark.skipif(not is_te_min_version("2.3.0.dev0"), reason="TE 2.3.0.dev0 is required")
+    @pytest.mark.parametrize("tp_size", [2])
+    @pytest.mark.parametrize("offload_fraction", [1.0, 0.5])
+    def test_mxfp8_with_cpu_offload(self, tp_size, offload_fraction):
+        self.run_test_with_cpu_offload(tp_size, "mxfp8", offload_fraction)
+
+    @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+    @pytest.mark.skipif(not is_te_min_version("2.2.0"), reason="TE 2.2.0 is required")
+    @pytest.mark.parametrize("tp_size", [2])
+    @pytest.mark.parametrize("offload_fraction", [1.0, 0.5])
+    def test_tensorwise_scaling_with_cpu_offload(self, tp_size, offload_fraction):
+        self.run_test_with_cpu_offload(tp_size, "tensorwise", offload_fraction)
 
     @pytest.mark.launch_on_gb200
     @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
