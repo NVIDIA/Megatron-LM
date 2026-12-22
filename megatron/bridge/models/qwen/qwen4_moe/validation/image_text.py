@@ -123,6 +123,9 @@ def configure_model(cfg: Any, args: argparse.Namespace) -> None:
     if precision not in ("bf16", "fp32"):
         raise ValueError(f"{PRECISION_ENV} must be 'bf16' or 'fp32', got {precision!r}")
     if precision == "fp32":
+        # cuDNN indexed QSA only supports BF16/FP16. The FP32 reference uses
+        # the same selection with an explicit attention mask.
+        transformer.qsa_sparse_backend = "dense_masked"
         transformer.params_dtype = transformer.pipeline_dtype = torch.float32
         transformer.bf16 = False
         _require_fp32_arithmetic()

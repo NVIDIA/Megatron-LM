@@ -58,8 +58,7 @@ def launch_size(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("model_config", "text_only"),
-    [(Qwen4ExpModelConfig, True), (Qwen4ExpVLModelConfig, False)],
+    ("model_config", "text_only"), [(Qwen4ExpModelConfig, True), (Qwen4ExpVLModelConfig, False)]
 )
 def test_recipe_layout_validates_serializes_and_finalizes(
     model_config, text_only, hf_config_reads, launch_size, tmp_path, monkeypatch
@@ -72,6 +71,9 @@ def test_recipe_layout_validates_serializes_and_finalizes(
     # The text layout trains the text-only conversion config of the image+text release.
     assert type(cfg.model) is model_config
     assert bool(cfg.model.hf_model_text_only) is text_only
+    assert cfg.model.transformer.qsa_sparse_backend == "cudnn"
+    # The MoE bridge must not inherit Qwen4-Exp's alltoall override.
+    assert cfg.model.transformer.moe_token_dispatcher_type is None
     before = deepcopy(cfg.to_dict())
     cfg.validate()
     assert cfg.to_dict() == before
@@ -79,6 +81,8 @@ def test_recipe_layout_validates_serializes_and_finalizes(
     restored = PretrainConfigContainer.from_dict(cfg.to_dict())
     assert restored.to_dict() == before
     restored.finalize()
+    assert restored.model.transformer.moe_token_dispatcher_type == "flex"
+    assert restored.model.transformer.moe_flex_dispatcher_backend == "ncclep"
     assert restored.data.dataset_type is MockGPTDataset
     assert restored.get_data_parallel_size() == WORLD_SIZE
     assert not (tmp_path / "megatron_experiments").exists()

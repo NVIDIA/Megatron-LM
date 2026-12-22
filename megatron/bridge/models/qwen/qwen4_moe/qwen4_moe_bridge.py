@@ -18,7 +18,7 @@ Qwen4-MoE is the Qwen4-Exp architecture released under its own Hugging Face type
 (``qwen4_moe``, ``Qwen4MoeForConditionalGeneration``). Transformers implements it as
 subclasses of Qwen4-Exp that change no computation, and the checkpoint uses the same
 tensor names. These bridges therefore reuse the Qwen4-Exp config conversion, weight
-mappings and Megatron models, and differ only in the architectures they register.
+mappings and Megatron models. Qwen4-MoE selects cuDNN indexed QSA for sparse attention.
 
 Qwen4-35B-A3B is 10 x (3 x Gated DeltaNet + 1 x Qwen Sparse Attention) decoder layers of
 width 2048, each followed by a 256-expert MoE (8 routed plus a gated shared expert), on 4
@@ -32,6 +32,12 @@ Both input modes are bridged:
 * text only: ``text_only=True`` selects a standalone language checkpoint view and builds
   ``Qwen4ExpHybridModel`` without the vision tower.
 
+For a right-padded text batch, pass a boolean ``padding_mask[B, S]`` (True for padding)
+and exclude shifted padding targets from the loss. With zigzag CP, the physical row
+width must be divisible by twice the CP size. MCore's default flex dispatcher with
+NCCL EP keeps padding out of expert GEMMs. Explicitly selecting ``alltoall`` routes
+padded rows, so their values can affect BF16 rounding for valid tokens.
+
 The checkpoint's one-layer MTP head (``mtp.*``) is not bridged, as for Qwen4-Exp.
 
 The release's own tokenizer is repository code built on ``tiktoken``. Transformers < 5.26
@@ -40,6 +46,8 @@ release ships in ``tokenizer-compat/`` instead, and exports keep that directory.
 Face export still saves the release tokenizer, so there it needs ``--trust-remote-code``
 and the packages that code imports (``tiktoken``, ``xgrammar``).
 """
+
+from transformers import PretrainedConfig
 
 import megatron.bridge.models.qwen.qwen4_moe.hf_config  # noqa: F401  (registers the configs)
 from megatron.bridge.conversion.model_bridge import MegatronModelBridge
@@ -63,8 +71,16 @@ class Qwen4MoeBridge(Qwen4ExpBridge):
     """
 
     TEXT_ONLY_ARCHITECTURE = "Qwen4MoeForCausalLM"
+    QSA_SPARSE_BACKEND = "cudnn"
     # Exports stay importable: they keep the tokenizer get_hf_tokenizer_kwargs() selects.
     ADDITIONAL_FILE_PATTERNS = ["tokenizer-compat/*"]
+
+    def hf_config_to_model_config(self, hf_config: PretrainedConfig) -> Qwen4ExpModelConfig:
+        """Leave dispatch selection to MCore and recipe overrides for both MoE entry points."""
+        config = super().hf_config_to_model_config(hf_config)
+        # Qwen4-Exp pins alltoall. Clear that override before MCore finalizes the MoE config.
+        config.transformer.moe_token_dispatcher_type = None
+        return config
 
     @classmethod
     def get_hf_tokenizer_kwargs(cls) -> dict:
