@@ -668,6 +668,9 @@ class PrefillWorker:
                 needed = torch.cuda.max_memory_reserved() - reserved
             captured = [levels[-1]]
             for level in reversed(levels[:-1]):
+                # The next stream's warmups reuse the previous replay's buffers.
+                # Drain before the CPU vote so every peer has finished using them.
+                captured[-1].stream.synchronize()
                 if not _all_ranks_have(needed, self._lockstep):
                     break
                 CudaGraphManager.global_capture_stream = level.stream
