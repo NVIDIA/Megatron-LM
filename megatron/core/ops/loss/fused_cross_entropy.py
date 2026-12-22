@@ -4,6 +4,10 @@ from typing import Tuple
 
 import torch
 
+from megatron.core.fusions.fused_cross_entropy_triton import (
+    can_use_triton_cross_entropy,
+    triton_vocab_parallel_cross_entropy,
+)
 from megatron.core.jit import jit_fuser
 from megatron.core.ops.loss.cross_entropy import VocabParallelCrossEntropy
 from megatron.core.tensor_parallel.utils import VocabUtility
@@ -181,7 +185,11 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
 
 
 def fused_vocab_parallel_cross_entropy(
-    vocab_parallel_logits, target, tp_group, batch_invariant_tp_shards=None
+    vocab_parallel_logits,
+    target,
+    tp_group,
+    batch_invariant_tp_shards=None,
+    return_argmax: bool = False,
 ):
     """
     Performs cross entropy loss when logits are split across tensor parallel ranks
@@ -196,8 +204,20 @@ def fused_vocab_parallel_cross_entropy(
         batch_invariant_tp_shards: under batch-invariant mode, the fixed vocab shard count
             of the softmax denominator (TransformerConfig.batch_invariant_tp_shards), else one
             shard per rank
+        return_argmax: when True, return ``(loss, argmax)`` where ``argmax`` is the
+            full-vocabulary argmax over the last dimension of ``vocab_parallel_logits``
+            (or ``None`` if the fallback path is taken).
 
     """
-    return _VocabParallelCrossEntropy.apply(
+    if not is_batch_invariant_mode_enabled() and can_use_triton_cross_entropy(
+        vocab_parallel_logits, target
+    ):
+        return triton_vocab_parallel_cross_entropy(
+            vocab_parallel_logits, target, tp_group, return_argmax=return_argmax
+        )
+    loss = _VocabParallelCrossEntropy.apply(
         vocab_parallel_logits, target, tp_group, batch_invariant_tp_shards
     )
+    if return_argmax:
+        return loss, None
+    return loss
