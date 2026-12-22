@@ -354,6 +354,7 @@ class TestInferenceConfig:
             inference_dynamic_batching_async_sched_mode="async",
             inference_shards=shards,
             disagg_kv_transport_backend="nccl",
+            disagg_kv_transfer_fabric_memory=False,
         )
 
         inference_config = setup_config.to_inference_config(model=model, verbose=False)
@@ -361,6 +362,7 @@ class TestInferenceConfig:
         assert inference_config.async_sched_mode == AsyncScheduleMode.ASYNC
         assert inference_config.disaggregation_shards == shards
         assert inference_config.kv_transport_backend == "nccl"
+        assert inference_config.kv_transfer_fabric_memory is False
 
     def test_inference_setup_config_maps_hybrid_layer_types(self):
         """A hybrid model without recurrent layers still passes its layer types to the context."""
@@ -739,11 +741,14 @@ def test_shortcut_overlap_setup_validation():
     InferenceSetupConfig(
         inference_shortcut_moe_overlap=True, inference_dynamic_batching=True
     ).validate()
-    for overrides in (
-        {"inference_dynamic_batching": False},
-        {"use_legacy_static_engine": True},
-        {"num_speculative_tokens": 1},
-    ):
+    # Speculative decoding (MTP) composes with the overlap.
+    InferenceSetupConfig(
+        inference_shortcut_moe_overlap=True,
+        inference_dynamic_batching=True,
+        num_speculative_tokens=2,
+    ).validate()
+    InferenceConfig(inference_shortcut_moe_overlap=True, num_speculative_tokens=2, verbose=False)
+    for overrides in ({"inference_dynamic_batching": False}, {"use_legacy_static_engine": True}):
         settings = dict(inference_shortcut_moe_overlap=True, inference_dynamic_batching=True)
         settings.update(overrides)
         with pytest.raises(ValueError, match="Shortcut MoE overlap"):

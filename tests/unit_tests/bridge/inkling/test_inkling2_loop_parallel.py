@@ -78,7 +78,7 @@ def test_tensor_parallel_weights_logits_and_gradients(tmp_path_dist_ckpt, sequen
         pg_collection=module.pg_collection,
     )
     native = Inkling2LoopForConditionalGeneration.from_pretrained(
-        source, dtype=torch.float32
+        source, dtype=torch.float32, use_kernels=False
     ).cuda()
     # Core MoE requires SP for TP training. TP without SP is checked in eval mode.
     model.train(sequence_parallel)
