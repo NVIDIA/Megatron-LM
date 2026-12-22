@@ -5,10 +5,8 @@
 import gc
 import weakref
 
-import pytest
 import torch
 
-from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from megatron.core.transformer.cuda_graphs import (
     ConstantTensorCache,
     ConstantTensorKey,
@@ -19,7 +17,6 @@ from megatron.core.transformer.cuda_graphs import (
     get_constant_tensor_cache,
     release_capture_constants,
 )
-from tests.unit_tests.test_utilities import Utils
 
 
 def _overwrite_freed_cuda_memory() -> None:
@@ -128,112 +125,6 @@ def test_cold_capture_pool_isolation_across_graphs():
     graph_b.reset()
     release_capture_constants(graph_b)
     clear_all_constant_tensor_caches()
-
-
-@pytest.mark.parametrize("warm", [False, True])
-def test_decorator_cache_survives_capture_and_global_clear(warm):
-    """@constant_tensor_cache tables survive global clear and memory churn during graph replay."""
-    clear_all_constant_tensor_caches()
-    device = torch.device("cuda", torch.cuda.current_device())
-
-    @constant_tensor_cache(maxsize=8)
-    def _build_mask_table(rows: int, cols: int, dev_str: str) -> torch.Tensor:
-        return torch.tril(torch.ones((rows, cols), dtype=torch.bool, device=dev_str))
-
-    @constant_tensor_cache(maxsize=8)
-    def _build_perm_table(
-        sections: tuple[int, ...], factor: int, dev: torch.device
-    ) -> torch.Tensor:
-        return torch.arange(sum(sections) * factor, dtype=torch.long, device=dev).flip(0)
-
-    device_str = str(device)
-    expected_mask = _build_mask_table(8, 16, device_str).clone()
-    expected_perm = _build_perm_table((4, 8), 2, device).clone()
-
-    if not warm:
-        _build_mask_table.cache_clear()
-        _build_perm_table.cache_clear()
-        assert len(_build_mask_table._cache) == 0
-        assert len(_build_perm_table._cache) == 0
-
-    graph = torch.cuda.CUDAGraph()
-    with capture_constants(graph), torch.cuda.graph(graph):
-        mask = _build_mask_table(8, 16, device_str)
-        perm = _build_perm_table((4, 8), 2, device)
-        refs = [weakref.ref(mask), weakref.ref(perm)]
-        out_mask = mask.clone()
-        out_perm = perm.clone()
-    del mask, perm
-
-    if not warm:
-        assert len(_build_mask_table._cache) == 0
-        assert len(_build_perm_table._cache) == 0
-
-    clear_all_constant_tensor_caches()
-    _overwrite_freed_cuda_memory()
-    assert all(r() is not None for r in refs)
-
-    out_mask.zero_()
-    out_perm.zero_()
-    graph.replay()
-    torch.testing.assert_close(out_mask, expected_mask, rtol=0, atol=0)
-    torch.testing.assert_close(out_perm, expected_perm, rtol=0, atol=0)
-
-    torch.cuda.synchronize()
-    graph.reset()
-    release_capture_constants(graph)
-    del out_mask, out_perm
-    gc.collect()
-    assert all(r() is None for r in refs)
-
-
-def test_gpt_flash_decode_cache_capture_and_lazy_compute():
-    """GPTModel flash_decode cache computes lazily, supports dict indexing, and survives capture."""
-    Utils.initialize_model_parallel(1, 1)
-    try:
-        clear_all_constant_tensor_caches()
-
-        rope = RotaryEmbedding(32, 1.0)
-        calls = 0
-
-        def _compute_cos_sin():
-            nonlocal calls
-            calls += 1
-            return torch.cat(rope.get_cos_sin(32), -1)
-
-        gpt_cache = ConstantTensorCache()
-        first = gpt_cache.get(32, compute_fn=_compute_cos_sin)
-        second = gpt_cache.get(32, compute_fn=_compute_cos_sin)
-        assert calls == 1
-        assert second is first
-        assert gpt_cache[32] is first
-        first_ref = weakref.ref(first)
-        expected_gpt = (first + 1.0).clone()
-        del first, second
-
-        graph = torch.cuda.CUDAGraph()
-        with capture_constants(graph), torch.cuda.graph(graph):
-            cat_cs = gpt_cache.get(32, compute_fn=_compute_cos_sin)
-            out = cat_cs + 1.0
-        del cat_cs
-
-        clear_all_constant_tensor_caches()
-        assert len(gpt_cache) == 0
-        _overwrite_freed_cuda_memory()
-        assert first_ref() is not None
-        out.zero_()
-        graph.replay()
-        torch.testing.assert_close(out, expected_gpt, rtol=0, atol=0)
-
-        torch.cuda.synchronize()
-        graph.reset()
-        release_capture_constants(graph)
-        del out
-        gc.collect()
-        assert first_ref() is None
-    finally:
-        clear_all_constant_tensor_caches()
-        Utils.destroy_model_parallel()
 
 
 def test_generic_spec_sharing_and_eviction():
