@@ -103,6 +103,12 @@ class ModelParallelConfig:
     )
     """Like gtp_remat_nccl_ub but for the routed-expert (EGTP) groups."""
 
+    gtp_remat_wgrad_rs_lag: int = 1
+    """Maximum number of in-flight async wgrad reduce-scatters per non-grouped dense GTP chain
+    under eager execution or full-iteration CUDA graphs. Values > 1 overlap large wgrad
+    reduce-scatters across subsequent layers instead of draining on the immediately following
+    weight (lag 1). Grouped routed-expert chains and partial CUDA graphs stay at lag 1."""
+
     tensor_parallel_num_sequence_shards: Optional[int] = None
     """Number of sequence partitions within a TP x GTP_remat weight-sharding group.
 
@@ -682,6 +688,11 @@ class ModelParallelConfig:
 
         for name in ("gtp_remat_nccl_ub", "gtp_expert_remat_nccl_ub"):
             setattr(self, name, normalize_gtp_nccl_ub(getattr(self, name)))
+
+        if self.gtp_remat_wgrad_rs_lag < 1:
+            raise ValueError(
+                f"gtp_remat_wgrad_rs_lag must be >= 1, got {self.gtp_remat_wgrad_rs_lag}"
+            )
 
         if self.pipeline_model_parallel_size > 1:
             if self.pipeline_dtype is None:
