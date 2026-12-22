@@ -363,7 +363,11 @@ def _collect_backward_order(
     for child in reversed(list(module.children())):
         _collect_backward_order(child, registered_modules, order)
 
-    if module in registered_modules:
+    # A module without trainable parameters of its own, such as a container, never
+    # completes gradients.
+    if module in registered_modules and any(
+        group.requires_grad for group in module.parameter_groups
+    ):
         order.append(ExecutionEvent(module, ExecutionEvent.Kind.POST_ACCUMULATE_GRAD))
 
 

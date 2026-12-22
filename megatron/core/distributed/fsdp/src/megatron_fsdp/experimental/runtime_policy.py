@@ -50,6 +50,10 @@ class RuntimePolicy:
     hooks on every data-parallel rank, and may stop early or wrap past the end, as with
     a varying number of non-pipelined microbatches. Evaluation does not replay the trace.
     Discard the context if recording fails.
+
+    The registration order assumes that forward calls modules in registration order and
+    that a module's own parameters get their gradients after its children's. A model that
+    breaks either, e.g. by adding a parent's bias after its children, must use RECORDED.
     """
 
     autograd_completes_execution: bool = True
