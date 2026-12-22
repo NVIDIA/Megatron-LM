@@ -413,11 +413,13 @@ class RotaryEmbedding(nn.Module):
                     emb, scale = self._compute_sharded_emb(seq_len, offset, packed_seq, cp_group)
             return self._compute_cos_sin(emb, scale, dtype, mscale=normalized_mscale)
 
-        cos, sin = get_constant_tensor_cache().get(
-            cos_sin_key,
-            compute_fn=_compute_cos_sin,
-            can_reuse=None if cp_sharded else (lambda pair: pair[0].shape[0] >= seq_len),
-        )
+        cache = get_constant_tensor_cache()
+        if not cp_sharded:
+            cached = cache.peek(cos_sin_key)
+            if cached is not None and cached[0].shape[0] < seq_len:
+                cache.pop(cos_sin_key)
+
+        cos, sin = cache.get(cos_sin_key, compute_fn=_compute_cos_sin)
         if not cp_sharded and cos.shape[0] > seq_len:
             return cos[:seq_len, ...], sin[:seq_len, ...]
         return cos, sin

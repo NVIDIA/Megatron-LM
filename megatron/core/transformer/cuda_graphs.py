@@ -1103,6 +1103,10 @@ class ConstantTensorCache:
         """Return a cached value without modifying LRU order, or ``None`` if absent."""
         return self.entries.get(key)
 
+    def pop(self, key: Hashable, default: Any = None) -> Any:
+        """Remove and return a cached value if present, otherwise return ``default``."""
+        return self.entries.pop(key, default)
+
     def __getitem__(self, key: Hashable) -> Any:
         return self.entries[key]
 
@@ -1112,23 +1116,12 @@ class ConstantTensorCache:
     def __len__(self) -> int:
         return len(self.entries)
 
-    def get(
-        self,
-        key: Hashable,
-        *,
-        compute_fn: Callable[[], _CacheValue],
-        can_reuse: Callable[[_CacheValue], bool] | None = None,
-    ) -> _CacheValue:
-        """Look up or compute a cached constant payload with LRU eviction and CUDA-graph safety.
-
-        When ``can_reuse`` is provided, a cached entry is reused only if ``can_reuse(cached)``
-        returns ``True``; otherwise ``compute_fn()`` is invoked to compute a replacement value.
-        """
+    def get(self, key: Hashable, *, compute_fn: Callable[[], _CacheValue]) -> _CacheValue:
+        """Look up or compute a cached constant payload with LRU eviction and CUDA-graph safety."""
         capturing = torch.cuda.is_current_stream_capturing()
 
-        cached = self.entries.get(key)
-        if cached is not None and (can_reuse is None or can_reuse(cached)):
-            value = cached
+        if key in self.entries:
+            value = self.entries[key]
             self.entries.move_to_end(key)
         else:
             # Constants may be populated in inference mode (e.g. RL rollout) and later
