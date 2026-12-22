@@ -14,16 +14,14 @@
 
 """Forward step that puts one synthetic image into every text sample.
 
-MLM's native pretraining entrypoint builds text datasets only. A recipe that selects
-this step still trains the image + text model through that entrypoint: every microbatch
-of the text dataset has a fixed span overwritten with an image block, gets the pixels of
-a synthetic image, and goes through the shared vision-language step. The vision tower,
+This step replaces a fixed span of every text sample with an image block, adds the
+pixels of a synthetic image, and calls the shared vision-language step. The vision tower,
 the merge of image features into the text embeddings and the multimodal positions then
 take part in the forward and backward pass.
 
 The images are synthetic and unrelated to the text, and the loss covers text targets
-only. This shows that image + text training runs; it teaches the model nothing about
-images. Train on real images with a loader that yields ``visual_inputs`` and
+only. This exercises the image and text training path. Train on real images with a
+loader that yields ``visual_inputs`` and
 ``megatron.training.forward_steps.vlm_step:forward_step``.
 """
 
