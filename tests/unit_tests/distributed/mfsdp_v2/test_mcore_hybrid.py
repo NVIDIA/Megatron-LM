@@ -212,13 +212,6 @@ def _build_moe_model_and_optimizer(
     optimizer_name="sgd",
     calculate_per_token_loss=False,
 ):
-    Utils.initialize_model_parallel(
-        1,
-        1,
-        expert_model_parallel_size=ep_size,
-        num_distributed_optimizer_instances=dense_outer_size,
-        expert_num_distributed_optimizer_instances=expert_outer_size,
-    )
     process_group_collection = ProcessGroupCollection.use_mpu_process_groups()
     torch.manual_seed(123)
     model_parallel_cuda_manual_seed(1234)
@@ -303,6 +296,13 @@ def test_moe_with_independent_hybrid_placements(
     ):
         pytest.skip("An outer sharding strategy other than no_shard needs an outer DP axis.")
 
+    Utils.initialize_model_parallel(
+        1,
+        1,
+        expert_model_parallel_size=ep_size,
+        num_distributed_optimizer_instances=dense_outer_size,
+        expert_num_distributed_optimizer_instances=expert_outer_size,
+    )
     model, optimizer = _build_moe_model_and_optimizer(
         ep_size,
         dense_outer_size,
@@ -356,32 +356,55 @@ def test_moe_with_independent_hybrid_placements(
     assert seen_expert == {False, True}
 
 
+def _train_moe(model, optimizer):
+    rank = torch.distributed.get_rank()
+    base = torch.arange(16, device="cuda").view(2, 8)
+    pos_ids = torch.arange(8, device="cuda").repeat(2, 1)
+    losses = []
+    for step in range(3):
+        optimizer.zero_grad(set_to_none=True)
+        batches = iter((base + rank * 7 + step * 13 + idx * 19) % 128 for idx in range(2))
+
+        def forward(batch_it=batches):
+            out = model(input_ids=next(batch_it), position_ids=pos_ids, attention_mask=None)
+            return torch.nn.functional.mse_loss(out.float(), torch.zeros_like(out).float())
+
+        step_losses = run_forward_backward_on_microbatches(model, forward, num_microbatches=2)
+        assert optimizer.step()[0]
+        losses.append(torch.stack(step_losses).float().mean())
+    return torch.stack(losses)
+
+
 @pytest.mark.parametrize("outer_strategy", ["no_shard", "optim"], ids=["hsdp", "hfsdp"])
 def test_hybrid_per_token_loss_matches_zero3_reference(model_parallel_cleanup, outer_strategy):
     """Per-token loss scales dense and expert gradients by the whole hybrid mesh."""
     if int(os.environ.get("WORLD_SIZE", "1")) % 4:
         pytest.skip("MoE + hybrid needs a world size divisible by EP * outer DP size.")
 
-    base = torch.arange(16, device="cuda").view(2, 8)
-    pos_ids = torch.arange(8, device="cuda").repeat(2, 1)
-    runs = []
-    for outer, strat in ((1, "no_shard"), (2, outer_strategy)):
-        model, opt = _build_moe_model_and_optimizer(2, outer, outer, strat, strat, "sgd", True)
-        rank = torch.distributed.get_rank()
-        losses = []
-        for step in range(3):
-            opt.zero_grad(set_to_none=True)
-            it = iter((base + rank * 7 + step * 13 + idx * 19) % 128 for idx in range(2))
+    Utils.initialize_model_parallel(
+        1,
+        1,
+        expert_model_parallel_size=2,
+        num_distributed_optimizer_instances=1,
+        expert_num_distributed_optimizer_instances=1,
+    )
+    model, optimizer = _build_moe_model_and_optimizer(
+        2, 1, 1, "no_shard", "no_shard", "sgd", calculate_per_token_loss=True
+    )
+    reference = _train_moe(model, optimizer)
+    del model, optimizer
+    destroy_model_parallel()
 
-            def forward(batch_it=it):
-                out = model(input_ids=next(batch_it), position_ids=pos_ids, attention_mask=None)
-                return torch.nn.functional.mse_loss(out.float(), torch.zeros_like(out).float())
-
-            step_losses = run_forward_backward_on_microbatches(model, forward, num_microbatches=2)
-            assert opt.step()[0]
-            losses.append(torch.stack(step_losses).float().mean())
-        runs.append(torch.stack(losses))
-        del model, opt
-        destroy_model_parallel()
-    assert torch.isfinite(runs[0]).all()
-    torch.testing.assert_close(runs[1], runs[0], rtol=1e-3, atol=0)
+    Utils.initialize_model_parallel(
+        1,
+        1,
+        expert_model_parallel_size=2,
+        num_distributed_optimizer_instances=2,
+        expert_num_distributed_optimizer_instances=2,
+    )
+    model, optimizer = _build_moe_model_and_optimizer(
+        2, 2, 2, outer_strategy, outer_strategy, "sgd", calculate_per_token_loss=True
+    )
+    actual = _train_moe(model, optimizer)
+    assert torch.isfinite(reference).all()
+    torch.testing.assert_close(actual, reference, rtol=1e-3, atol=0)
