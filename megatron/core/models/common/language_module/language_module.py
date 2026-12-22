@@ -241,7 +241,7 @@ class LanguageModule(MegatronModule):
             reason = "the model was called without a loss mask"
         elif supports is None or not supports(output_weight, runtime_gather_output):
             reason = (
-                "the output layer does not support it here (frozen or detached weight, output "
+                "the output layer does not support it here (biased or GTP frozen weight, output "
                 "gathered across tensor-parallel ranks, deferred embedding wgrad, CPU "
                 "offloading or a forward hook that is given the logits)"
             )
