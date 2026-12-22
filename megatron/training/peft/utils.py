@@ -27,8 +27,8 @@ def selected_components(config: LoRAConfig, path: str) -> tuple[set[str], set[st
     for component in components:
         component_path = f"{parent}.{component}" if parent else component
         paths = (path,) if component_path == path else (path, component_path)
-        patterns = matching_patterns(paths, config.target_modules, config.exclude_modules)
-        if patterns:
+        patterns, excluded = matching_patterns(paths, config.target_modules, config.exclude_modules)
+        if patterns and not excluded:
             selected.add(component)
             matched.update(patterns)
     return selected, matched

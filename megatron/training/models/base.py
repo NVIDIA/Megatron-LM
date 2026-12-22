@@ -92,7 +92,7 @@ class ModelConfig:
     def validate(self) -> None:
         """Check base and adapter settings without changing them or requiring a runtime."""
         if self.freeze is not None:
-            self.freeze.validate()
+            self.freeze.validate(self.peft)
             if getattr(getattr(self, "transformer", None), "freeze_base_model_for_mtp", False):
                 raise ValueError(
                     "freeze_base_model_for_mtp already controls backbone gradients and router "

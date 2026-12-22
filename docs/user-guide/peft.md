@@ -181,19 +181,33 @@ from megatron.training.peft import LoRAConfig
 
 cfg.model.freeze = FreezeConfig(
     target_modules=["vision_model"],
-    train_only=["vision_projection"],
+    exclude_modules=["vision_projection"],
 )
 cfg.model.peft = LoRAConfig(target_modules=["language_model.*.linear_qkv"])
 ```
 
 Both configs use the same matcher for `target_modules` and `exclude_modules`.
 An unqualified name matches a leaf anywhere in the model. Dotted globs match
-full paths. Exclusions take precedence within each config.
+full paths. Within each config, exclusions take precedence over targets.
+
+- `FreezeConfig.target_modules` freezes matching base weights.
+- `FreezeConfig.exclude_modules` keeps matching weights eligible for full
+  updates, including alongside LoRA. With LoRA, all other base weights stay
+  frozen. Without LoRA, setting only `exclude_modules=["vision_projection"]`
+  trains just the projector. If you specify freeze targets, unrelated weights
+  retain their existing gradient settings.
+- `LoRAConfig.exclude_modules` skips adapter insertion for matching modules.
+
+Keep the two configs disjoint. Repeating a name or glob across configs raises
+an error, even if the key appears in both exclusion lists. Different patterns
+can also select the same weights. For example, a bare `linear_qkv` could match
+vision attention as well as language attention. Training rejects any adapter
+that would touch a weight selected by either freeze list. Scope LoRA targets
+to the intended tower as shown above.
 
 For freezing, use native names before wrapping. A module selects its entire
 subtree. A parameter name such as `vision_projection.weight` selects just that
-weight. Each `target_modules` and `train_only` pattern must match somewhere
-across the pipeline before exclusions.
+weight. Each freeze pattern must match somewhere across the pipeline.
 
 For instance, Qwen 3.5 VL nests its mergers inside the vision encoder. To
 freeze the encoder while keeping the mergers and language model trainable
@@ -207,17 +221,7 @@ cfg.model.freeze = FreezeConfig(
 cfg.model.peft = None
 ```
 
-- `exclude_modules` removes weights from the freeze selection. It leaves
-  their existing gradient settings intact when training without LoRA.
-- `train_only` restricts full-weight updates to the named weights. With LoRA,
-  all other base weights stay frozen, including those excluded from freezing.
-  To train the projector in the first example without adapters, set
-  `cfg.model.peft = None`. Freeze-only training saves ordinary full checkpoints.
-- After exclusions, an adapter that overlaps frozen or explicitly trained
-  weights raises an error before wrapping. A bare `linear_qkv` may select
-  both towers. Scope it to language as above or set
-  `exclude_modules=["vision_model"]` on `LoRAConfig`.
-
+Freeze-only training saves ordinary full checkpoints.
 Native LoRA checkpoints include any fully trained weights alongside adapters.
 Restore with the same base and selection. HF adapter-only export rejects a
 mixed checkpoint because it would omit those weights. Export the full restored

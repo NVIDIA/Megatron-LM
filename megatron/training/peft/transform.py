@@ -277,7 +277,7 @@ def apply_lora(
     """Freeze a built model and attach fresh adapters, respecting current recipe settings."""
     config.validate()
     if freeze is not None:
-        freeze.validate()
+        freeze.validate(config)
     chunks = model if isinstance(model, list) else [model]
     targets = []
     for chunk in chunks:
@@ -310,7 +310,7 @@ def apply_lora(
             },
         )
 
-        if freeze.train_only:
+        if freeze.exclude_modules:
             # Capture pre-wrap keys for frozen restore and mark even adapter-only PP
             # stages so all ranks agree on whether HF adapter export is safe.
             for chunk in chunks:

@@ -9,6 +9,7 @@ from torch import nn
 
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.training.models.module_matching import matching_patterns
+from megatron.training.peft import LoRAConfig
 
 
 @dataclass(kw_only=True)
@@ -19,27 +20,32 @@ class FreezeConfig:
     """Freeze these base parameters and forbid adapters on the selected modules."""
 
     exclude_modules: list[str] = field(default_factory=list)
-    """Skip matching modules or parameters when freezing, including nested children."""
+    """Keep these weights trainable, including alongside LoRA adapters.
 
-    train_only: list[str] = field(default_factory=list)
-    """Restrict full-weight updates to these parameters. LoRA targets must be disjoint."""
+    With no target_modules, freeze all other base weights. Exclusions take
+    precedence over target_modules within the freeze policy.
+    """
 
     freeze_all: bool = False
     """Run forward-only, including any adapters, as with train.freeze_all_layers."""
 
-    def validate(self) -> None:
+    def validate(self, lora: LoRAConfig | None = None) -> None:
         """Reject ambiguous settings without needing a materialized model."""
-        for patterns in (self.target_modules, self.exclude_modules, self.train_only):
+        for patterns in (self.target_modules, self.exclude_modules):
             if not isinstance(patterns, list) or any(
                 not isinstance(pattern, str) or not pattern.strip() for pattern in patterns
             ):
                 raise ValueError("FreezeConfig selectors must be lists of nonempty names")
-        if self.freeze_all and (self.target_modules or self.exclude_modules or self.train_only):
+        if self.freeze_all and (self.target_modules or self.exclude_modules):
             raise ValueError("FreezeConfig.freeze_all cannot be combined with named selectors")
-        if self.exclude_modules and not self.target_modules:
-            raise ValueError("FreezeConfig.exclude_modules requires target_modules")
-        if not self.exclude_modules and set(self.target_modules).intersection(self.train_only):
-            raise ValueError("FreezeConfig cannot freeze and train the same target")
+        if lora is not None:
+            freeze_keys = set(self.target_modules).union(self.exclude_modules)
+            lora_keys = set(lora.target_modules).union(lora.exclude_modules)
+            if duplicate := freeze_keys & lora_keys:
+                raise ValueError(
+                    f"FreezeConfig and LoRAConfig share selectors {sorted(duplicate)}. "
+                    "Keep target_modules and exclude_modules disjoint across configs."
+                )
 
     def _resolve(self, chunks, adapter_targets):
         """Select once per parameter identity, checking every alias for conflicts."""
@@ -50,28 +56,33 @@ class FreezeConfig:
                 # Matching an ancestor selects its entire subtree.
                 parts = name.split(".")
                 paths = [".".join(parts[:i]) for i in range(1, len(parts) + 1)]
-                frozen = matching_patterns(
-                    paths, self.target_modules, self.exclude_modules, seen=hits
+                frozen, excluded = matching_patterns(
+                    paths, self.target_modules, self.exclude_modules
                 )
-                trained = matching_patterns(paths, self.train_only, seen=hits)
-                if not frozen and not trained:
+                if not frozen and not excluded:
                     continue
+                hits.update(frozen)
+                hits.update(excluded)
                 if adapter_targets is not None and param in adapter_targets:
                     raise ValueError(
-                        f"FreezeConfig pattern {min(frozen or trained)!r} overlaps LoRA target "
-                        f"{adapter_targets[param]!r} at {name!r}. Scope target_modules "
-                        "to the intended tower or use exclude_modules."
+                        f"FreezeConfig pattern {min(excluded or frozen)!r} overlaps LoRA target "
+                        f"{adapter_targets[param]!r} at {name!r}. Scope LoRA target_modules "
+                        "to the intended tower."
                     )
-                train = bool(trained)
-                if (frozen and trained) or selected.setdefault(param, train) != train:
+                train = bool(excluded)
+                if selected.setdefault(param, train) != train:
                     raise ValueError(
                         f"FreezeConfig selects {name!r} for both freezing and training"
                     )
-                if train and not param.requires_grad:
-                    raise ValueError(f"FreezeConfig.train_only matched already frozen {name!r}")
+                if train and adapter_targets is not None and not param.requires_grad:
+                    raise ValueError(
+                        f"FreezeConfig.exclude_modules matched already frozen {name!r}"
+                    )
 
-        # Without LoRA or a positive selection, preserve existing gradient flags.
-        default = adapter_targets is None and not self.train_only and not self.freeze_all
+        # An exclusion-only policy selects the full weights to train. Explicit
+        # targets leave unrelated weights untouched unless LoRA freezes the base.
+        only_exclusions = bool(self.exclude_modules) and not self.target_modules
+        default = adapter_targets is None and not only_exclusions and not self.freeze_all
         trainable = {
             p
             for chunk in chunks
@@ -112,7 +123,7 @@ class FreezeConfig:
             if problem:
                 raise ValueError(problem)
             hits.update(found)
-        missing = set(self.target_modules + self.train_only) - hits
+        missing = set(self.target_modules + self.exclude_modules) - hits
         if missing:
             raise ValueError(f"FreezeConfig matched no parameters for {sorted(missing)}")
         if adapter_targets is None and not self.freeze_all and not any(r[2] for r in reports):

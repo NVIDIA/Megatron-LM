@@ -14,21 +14,13 @@ def matches(pattern: str, path: str) -> bool:
 
 
 def matching_patterns(
-    paths: Sequence[str],
-    target_modules: Sequence[str],
-    exclude_modules: Sequence[str] = (),
-    *,
-    seen: set[str] | None = None,
-) -> set[str]:
-    """Match a candidate's native paths and aliases, giving exclusions precedence.
+    paths: Sequence[str], target_modules: Sequence[str], exclude_modules: Sequence[str]
+) -> tuple[set[str], set[str]]:
+    """Return the matching targets and exclusions for one candidate.
 
-    A freeze candidate includes the parameter and its ancestors. A LoRA candidate
-    includes the physical projection and, if applicable, its logical component.
-    Track targets before exclusions so intentional exclusions aren't reported as typos.
+    Freezing checks the parameter and its ancestors. LoRA checks the physical
+    projection and, when applicable, its logical component.
     """
-    matched = {p for p in target_modules if any(matches(p, path) for path in paths)}
-    if seen is not None:
-        seen.update(matched)
-    if matched and any(matches(p, path) for p in exclude_modules for path in paths):
-        return set()
-    return matched
+    targets = {p for p in target_modules if any(matches(p, path) for path in paths)}
+    excluded = {p for p in exclude_modules if any(matches(p, path) for path in paths)}
+    return targets, excluded

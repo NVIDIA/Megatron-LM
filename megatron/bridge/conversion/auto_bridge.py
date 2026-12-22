@@ -2298,7 +2298,7 @@ class AutoBridge(Generic[MegatronModelT]):
         peft = saved_model.peft
         if peft is None:
             raise ValueError(f"No PEFT config in {checkpoint}/run_config.yaml")
-        if saved_model.freeze is not None and saved_model.freeze.train_only:
+        if saved_model.freeze is not None and saved_model.freeze.exclude_modules:
             raise ValueError(
                 "HF adapter export would omit fully trained base weights. Export the full model."
             )

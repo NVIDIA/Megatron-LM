@@ -539,14 +539,14 @@ class PretrainConfigContainer(ConfigContainerBase):
             raise ValueError("Training requires model.transformer to be configured")
 
         freeze = getattr(self.model, "freeze", None)
-        # A frozen PEFT restore still needs train_only to identify its checkpoint keys.
+        # A frozen PEFT restore still needs exclude_modules to identify its checkpoint keys.
         if (
             self.train.freeze_all_layers
             and freeze is not None
-            and freeze.train_only
+            and freeze.exclude_modules
             and self.model.peft is None
         ):
-            raise ValueError("train.freeze_all_layers conflicts with model.freeze.train_only")
+            raise ValueError("train.freeze_all_layers conflicts with model.freeze.exclude_modules")
         freeze_all = self.train.freeze_all_layers or (freeze is not None and freeze.freeze_all)
         effective = self
         transformer = self.model.transformer

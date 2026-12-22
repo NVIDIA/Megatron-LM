@@ -115,7 +115,7 @@ def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config, layout):
         if layout == "mixed":
             from megatron.training.models import FreezeConfig
 
-            config.freeze = FreezeConfig(train_only=["decoder.final_layernorm"])
+            config.freeze = FreezeConfig(exclude_modules=["decoder.final_layernorm"])
         models = bridge.get_model(config, wrap_with_ddp=False)
         apply_lora(
             models,
