@@ -24,3 +24,10 @@ def test_load_yaml_rejects_missing_environment_variable(tmp_path, monkeypatch):
 
     with pytest.raises(AssertionError, match="MEGATRON_TEST_YAML_MISSING"):
         load_yaml(str(config_path))
+
+
+def test_safe_load_keeps_omega_conf_interpolations(monkeypatch):
+    monkeypatch.delenv("MEGATRON_TEST_LR", raising=False)
+    assert yaml.safe_load("value: ${oc.env:MEGATRON_TEST_LR}\n") == {
+        "value": "${oc.env:MEGATRON_TEST_LR}"
+    }
