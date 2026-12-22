@@ -42,28 +42,45 @@ def modelopt_checkpointing(monkeypatch):
 
 
 @pytest.mark.parametrize("modes,expected", [([("quantize", {})], True), ([("kd_loss", {})], False)])
-def test_modelopt_state_selects_reconstruction_config(tmp_path, monkeypatch, modes, expected):
-    (tmp_path / "modelopt_state").mkdir()
+def test_modelopt_state_selects_reconstruction_config(
+    tmp_path, monkeypatch, modelopt_checkpointing, modes, expected
+):
+    sidecar = tmp_path / "modelopt_state"
+    sidecar.mkdir()
+    saved = _config(
+        restore_modelopt_state=not expected, extra_checkpoint_metadata={"hf_model_id": "org/model"}
+    ).as_dict()
     monkeypatch.setattr(checkpoint, "resolve_checkpoint_path", lambda path: tmp_path)
-    monkeypatch.setattr(checkpoint, "read_run_config", lambda path: {"model": _config().as_dict()})
-    monkeypatch.setattr(
-        checkpoint.dist_checkpointing,
-        "load_common_state_dict",
-        lambda path: {"modelopt_state_dict": modes},
-    )
-    config, _ = checkpoint.load_model_config(tmp_path)
-    assert config.restore_modelopt_state is expected
+    monkeypatch.setattr(checkpoint, "read_run_config", lambda path: {"model": saved})
+    read_state = Mock(return_value={"modelopt_state_dict": modes})
+    monkeypatch.setattr(checkpoint.dist_checkpointing, "load_common_state_dict", read_state)
+
+    assert checkpoint.get_hf_model_id_from_checkpoint(tmp_path) == "org/model"
+    read_state.assert_not_called()
+
+    class StopBeforeBuild(Exception):
+        pass
+
+    bridge = Mock()
+    bridge.get_model.side_effect = StopBeforeBuild
+    with pytest.raises(StopBeforeBuild):
+        checkpoint.load_megatron_model(bridge, tmp_path)
+    read_state.assert_called_once_with(str(sidecar))
+    assert bridge.get_model.call_args.args[0].restore_modelopt_state is expected
 
 
-def test_missing_required_modelopt_state_fails_early(tmp_path, monkeypatch):
+def test_missing_required_modelopt_state_fails_only_on_reconstruction(tmp_path, monkeypatch):
+    saved = _config(
+        restore_modelopt_state=True, extra_checkpoint_metadata={"hf_model_id": "org/model"}
+    ).as_dict()
     monkeypatch.setattr(checkpoint, "resolve_checkpoint_path", lambda path: tmp_path)
-    monkeypatch.setattr(
-        checkpoint,
-        "read_run_config",
-        lambda path: {"model": _config(restore_modelopt_state=True).as_dict()},
-    )
+    monkeypatch.setattr(checkpoint, "read_run_config", lambda path: {"model": saved})
+
+    assert checkpoint.get_hf_model_id_from_checkpoint(tmp_path) == "org/model"
+    bridge = Mock()
     with pytest.raises(FileNotFoundError, match="ModelOpt reconstruction state is missing"):
-        checkpoint.load_model_config(tmp_path)
+        checkpoint.load_megatron_model(bridge, tmp_path)
+    bridge.get_model.assert_not_called()
 
 
 @pytest.mark.parametrize("failure", [None, "restore", "template", "load", "apply"])
@@ -76,7 +93,13 @@ def test_restore_precedes_template_and_preserves_hooks(
     original_hooks = list(config.pre_wrap_hooks)
     monkeypatch.setattr(checkpoint, "resolve_checkpoint_path", lambda path: tmp_path)
     monkeypatch.setattr(checkpoint, "load_model_config", lambda path: (config, None))
-    monkeypatch.setattr(checkpoint.dist_checkpointing, "load_common_state_dict", lambda path: {})
+    sidecar = tmp_path / "modelopt_state"
+    sidecar.mkdir()
+    monkeypatch.setattr(
+        checkpoint.dist_checkpointing,
+        "load_common_state_dict",
+        lambda path: {"modelopt_state_dict": [("quantize", {})]} if path == str(sidecar) else {},
+    )
     metadata = {"singleton_local_shards": True}
     monkeypatch.setattr(
         checkpoint.dist_checkpointing, "load_content_metadata", lambda **kwargs: metadata

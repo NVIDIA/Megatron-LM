@@ -94,17 +94,7 @@ def load_model_config(path: str | Path) -> tuple[ModelConfig, None]:
         raise TypeError("This conversion port requires a builder-backed model config")
     # Match Bridge's loader: model-specific from_dict restores activation callables
     # and other serialized fields before reverse HF config translation consumes them.
-    config = model_config_cls.from_dict(model_dict)
-    modelopt_path = checkpoint / "modelopt_state"
-    if modelopt_path.is_dir():
-        modelopt_state = dist_checkpointing.load_common_state_dict(str(modelopt_path))
-        # KD-only state is deprecated and does not change the student architecture.
-        config.restore_modelopt_state = any(
-            mode != "kd_loss" for mode, _ in modelopt_state["modelopt_state_dict"]
-        )
-    elif config.restore_modelopt_state:
-        raise FileNotFoundError(f"ModelOpt reconstruction state is missing: {modelopt_path}")
-    return config, None
+    return model_config_cls.from_dict(model_dict), None
 
 
 def get_hf_source_from_model_config(config: ModelConfig) -> tuple[str | None, str | None]:
@@ -238,6 +228,16 @@ def load_megatron_model(
     """
     checkpoint = resolve_checkpoint_path(path)
     config, _ = load_model_config(checkpoint)
+    modelopt_path = checkpoint / "modelopt_state"
+    if modelopt_path.is_dir():
+        modelopt_state = dist_checkpointing.load_common_state_dict(str(modelopt_path))
+        # KD-only state is deprecated and does not change the student architecture.
+        config.restore_modelopt_state = any(
+            mode != "kd_loss" for mode, _ in modelopt_state["modelopt_state_dict"]
+        )
+    elif config.restore_modelopt_state:
+        raise FileNotFoundError(f"ModelOpt reconstruction state is missing: {modelopt_path}")
+
     if hasattr(config, "trust_remote_code"):
         # Whether checkpoint code may run is the caller's decision, as in
         # AutoBridge.get_model_config, not the value saved with the checkpoint.
