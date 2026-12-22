@@ -60,6 +60,64 @@ FORWARD = [
 ]
 
 
+@pytest.mark.skipif(seam.te is None, reason="requires Transformer Engine")
+def test_mm_mxfp8_te_dtype_dispatch(monkeypatch):
+    """TE MXFP8 input dispatch resolves kFloat8E4M3 across TE versions and rejects E5M2."""
+    import transformer_engine.pytorch as te
+    import transformer_engine_torch as tex
+
+    from megatron.core.fusions.wide_residual_shortcut.kernel_utils import allocate_operand
+    from megatron.core.inference.quantization import utils as qutils
+    from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
+
+    rows, hidden = 32, 128
+    operand = allocate_operand((rows, hidden), device="cuda", rowwise=True, columnwise=False)
+    operand._rowwise_data.fill_(0x3C)
+    operand._rowwise_scale_inv.fill_(127)
+    scale_dtype = getattr(torch, "float8_e8m0fnu", torch.uint8)
+    weight = MXFP8Tensor(
+        torch.empty((rows, hidden), device="cuda", dtype=torch.float8_e4m3fn),
+        torch.empty((rows * (hidden // 32),), device="cuda", dtype=scale_dtype),
+        backend="triton",
+    )
+
+    captured = []
+
+    def fake_mm(x_mxfp8, w, out=None):
+        captured.append((x_mxfp8.data, x_mxfp8.scale, w))
+        return torch.zeros((rows, rows), device="cuda", dtype=BF16)
+
+    monkeypatch.setattr(qutils, "HAVE_TORCH_SCALED_MM", True)
+    monkeypatch.setattr(qutils, "_mm_mxfp8_torch", fake_mm)
+    monkeypatch.setattr(
+        MXFP8Tensor, "from_bf16", lambda *a, **k: pytest.fail("unexpected BF16 cast")
+    )
+
+    modes = [False, True] if hasattr(tex, "DType") else [False]
+    for drop_te_dtype in modes:
+        captured.clear()
+        ctx = (
+            patch.object(te, "DType", None, create=True)
+            if drop_te_dtype
+            else patch.object(qutils, "HAVE_TE", True)
+        )
+        with ctx:
+            out = qutils.mm_mxfp8(operand.view(rows, 1, hidden), weight)
+        assert out.shape == (rows, 1, rows)
+        assert len(captured) == 1
+        assert torch.equal(
+            captured[0][0].view(torch.uint8), operand._rowwise_data.view(rows, hidden)
+        )
+        assert torch.equal(captured[0][1].view(torch.uint8), operand._rowwise_scale_inv.view(-1))
+
+    e5m2 = getattr(getattr(te, "DType", None), "kFloat8E5M2", None)
+    if e5m2 is None:
+        e5m2 = tex.DType.kFloat8E5M2
+    operand._fp8_dtype = e5m2
+    with pytest.raises(ValueError, match="rowwise E4M3"):
+        qutils.mm_mxfp8(operand.view(rows, 1, hidden), weight)
+
+
 @QUALIFIED
 @pytest.mark.parametrize("rows,hidden", [(1, 2048), (16, 3072), (33, 160), (128, 96), (129, 256)])
 def test_inference_mxfp8_matches_fp32_cast(rows, hidden):
@@ -211,19 +269,26 @@ def test_backward_graph_replay(rows, hidden, streams, routes, updates, dtype, gr
 
 
 @pytest.mark.parametrize(
-    "depth,streams,columns",
-    [(3, 3, F), (16, 1, F)]
-    + [pytest.param(d, s, T, marks=QUALIFIED) for d, s in [(1, 3), (3, 6), (16, 6)]],
+    "depth,streams,columns,hidden,dtype",
+    [(3, 3, F, 96, F32), (16, 1, F, 96, F32), (3, 3, F, 1536, BF16), (3, 3, F, 1536, F32)]
+    + [pytest.param(d, s, T, 96, F32, marks=QUALIFIED) for d, s in [(1, 3), (3, 6), (16, 6)]],
 )
-def test_interval_replay_matches_forward_bits(depth, streams, columns):
+def test_interval_replay_matches_forward_bits(depth, streams, columns, hidden, dtype):
     """Mixed one-/two-reader intervals replay original states and, with ``columns``, every
     reader's MXFP8 columns from one launch, overwriting all MX padding."""
     seeded()
-    checkpoint = torch.randn(128, streams * 96, device="cuda")
+    checkpoint = torch.randn(128, streams * hidden, device="cuda", dtype=dtype)
     current, states, tapes, references = checkpoint, [checkpoint], [], []
     for step in range(depth):
         _, updates, controllers, gammas = seam.inputs(
-            streams, 1 + step % 2, 96, 128, retention=step % 3 != 0, seed=917 + step
+            streams,
+            1 + step % 2,
+            hidden,
+            128,
+            retention=step % 3 != 0,
+            seed=917 + step,
+            residual_dtype=dtype,
+            logit_dtype=dtype,
         )
         compact = tuple(columns and (step + r) % 2 == 0 for r in range(len(gammas)))
         current, saved, readers = seam.fwd(
