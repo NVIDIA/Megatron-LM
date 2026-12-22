@@ -4,9 +4,6 @@ from typing import List, Optional, Set, Tuple, Union
 
 from torch import Tensor
 
-from megatron.core.activation_policy.offload.fine_grained_activation_offload import (
-    without_activation_offloading,
-)
 from megatron.core.fp4_utils import get_fp4_context
 from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.models.hybrid.layers import utils as hybrid_layer_utils
@@ -225,11 +222,6 @@ def checkpointed_forward(
             input_ids,
         )
         if use_checkpoint:
-            if getattr(self.config, "fine_grained_activation_offloading", False):
-                # The initial forward saves no internal activations. During replay the
-                # active forward chunk may already belong to a later microbatch.
-                # Wrap the callable so both passes skip the same offload groups.
-                cf = without_activation_offloading(cf)
             hidden_states, context = precision_aware_checkpoint(
                 cf,
                 self.config,

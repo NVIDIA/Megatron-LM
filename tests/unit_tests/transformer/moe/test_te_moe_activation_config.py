@@ -116,23 +116,17 @@ def test_te_moe_expert_offload_outside_per_layer_graph():
         te_config(moe_layer_recompute=True, **_EXPERT_OFFLOAD)
 
 
+@pytest.mark.parametrize("method", ["uniform", "block"])
 @pytest.mark.parametrize("module", ["fused_moe_op", "core_attn"])
-def test_te_moe_full_recompute_offload(module):
-    options = dict(
-        num_layers=6,
-        pipeline_model_parallel_size=2,
-        pipeline_dtype=torch.bfloat16,
-        recompute_granularity="full",
-        recompute_num_layers=1,
-        fine_grained_activation_offloading=True,
-        offload_modules=[module],
-    )
-    with pytest.raises(ValueError, match="Uniform full recompute leaves no layers"):
-        te_config(**options, recompute_method="uniform")
-    te_config(**options, recompute_method="block")
-    te_config(
-        **options,
-        **_FULL_GRAPH,
-        recompute_method="block",
-        fine_grained_offloading_max_inflight_offloads=0,
-    )
+def test_te_moe_full_recompute_rejects_offload(method, module):
+    with pytest.raises(ValueError, match="full recompute with fine-grained activation offloading"):
+        te_config(
+            num_layers=6,
+            pipeline_model_parallel_size=2,
+            pipeline_dtype=torch.bfloat16,
+            recompute_granularity="full",
+            recompute_method=method,
+            recompute_num_layers=1,
+            fine_grained_activation_offloading=True,
+            offload_modules=[module],
+        )

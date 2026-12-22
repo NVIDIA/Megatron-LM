@@ -1942,7 +1942,8 @@ class TransformerConfig(ModelParallelConfig):
     fine_grained_activation_offloading: bool = False
     """If True, offload the input of the specified modules to the CPU.
     Fine-grained activation offloading is a module-level offloading method
-    instead of a layer-level offloading method like cpu_offloading."""
+    instead of a layer-level offloading method like cpu_offloading.
+    The TE MoE megakernel does not support this option with full activation recomputation."""
 
     offload_modules: Optional[list[str]] = field(default_factory=list)
     """The submodules to offload its input.
@@ -4016,12 +4017,10 @@ class TransformerConfig(ModelParallelConfig):
                         "The TE MoE backend requires offload_modules=['fused_moe_op'] "
                         f"for expert activations instead of {sorted(expert_offload_modules)}."
                     )
-                if self.recompute_granularity == "full" and self.recompute_method == "uniform":
-                    # Checkpointed layers skip offloading both during forward and replay.
-                    # Only block recompute can leave layers available for offloading.
+                if self.recompute_granularity == "full":
                     raise ValueError(
-                        "Uniform full recompute leaves no layers for fine-grained activation "
-                        "offloading. Use block recompute or disable offloading."
+                        "The TE MoE backend does not support full recompute with "
+                        "fine-grained activation offloading."
                     )
             if "attn_proj" in self.offload_modules and "core_attn" not in self.offload_modules:
                 raise ValueError(
