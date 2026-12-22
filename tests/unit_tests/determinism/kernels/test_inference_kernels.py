@@ -955,6 +955,108 @@ def test_batch_invariant_kernels_replay():
     )
 
 
+def test_batch_invariant_matmul_persistent_honors_allow_tf32():
+    """FP32 batch-invariant Triton matmul must use IEEE precision when TF32 is disabled."""
+    import importlib.util
+
+    from megatron.core.transformer.custom_layers import batch_invariant_kernels as bik
+    from tests.unit_tests.determinism.kernels.harness import bytes_equal
+
+    seeded()
+    m, n, k = 128, 128, 128
+    # 1 + 2**-12 survives IEEE FP32 exactly but rounds away under 10-bit TF32 mantissa.
+    a_exact = torch.zeros(m, k, device="cuda", dtype=torch.float32)
+    b_exact = torch.zeros(k, n, device="cuda", dtype=torch.float32)
+    a_exact[:, 0] = 1.0 + 2.0**-12
+    b_exact[0, :] = 1.0
+    bias_exact = torch.linspace(-0.25, 0.25, n, device="cuda", dtype=torch.float32)
+
+    a_rand = torch.randn(256, 256, device="cuda", dtype=torch.float32)
+    b_rand = torch.randn(256, 256, device="cuda", dtype=torch.float32)
+    bias_rand = torch.randn(256, device="cuda", dtype=torch.float32)
+    ref_mm = (a_rand.double() @ b_rand.double()).float()
+    ref_addmm = (a_rand.double() @ b_rand.double() + bias_rand.double()).float()
+
+    # Non-FP32 operands keep the backend default (None) regardless of TF32 settings.
+    assert bik._matmul_input_precision(torch.empty(1, device="cuda", dtype=torch.bfloat16)) is None
+    assert bik._matmul_input_precision(torch.empty(1, device="cuda", dtype=torch.float16)) is None
+    assert bik._matmul_input_precision(torch.empty(1, device="cpu", dtype=torch.float32)) is None
+
+    prev_fp32_precision = getattr(torch.backends.cuda.matmul, "fp32_precision", None)
+    prev_matmul_precision = None
+    prev_allow_tf32 = None
+    try:
+        prev_matmul_precision = torch.get_float32_matmul_precision()
+        prev_allow_tf32 = torch.backends.cuda.matmul.allow_tf32
+    except RuntimeError:
+        pass
+    use_new_api = prev_allow_tf32 is None and prev_fp32_precision in ("ieee", "tf32")
+
+    try:
+        with torch.backends.__allow_nonbracketed_mutation():
+            if use_new_api:
+                torch.backends.cuda.matmul.fp32_precision = "ieee"
+            else:
+                torch.backends.cuda.matmul.allow_tf32 = False
+        assert bik._matmul_input_precision(a_exact) == "ieee"
+
+        out_exact_mm = bik.mm_batch_invariant(a_exact, b_exact)
+        out_exact_addmm = bik.addmm_batch_invariant(bias_exact, a_exact, b_exact)
+        out_rand_mm = bik.mm_batch_invariant(a_rand, b_rand)
+        out_rand_addmm = bik.addmm_batch_invariant(bias_rand, a_rand, b_rand)
+        out_slice = bik.mm_batch_invariant(a_rand[:37], b_rand)
+
+        torch.testing.assert_close(
+            out_exact_mm, torch.full_like(out_exact_mm, 1.0 + 2.0**-12), atol=0.0, rtol=0.0
+        )
+        torch.testing.assert_close(
+            out_exact_addmm,
+            (1.0 + 2.0**-12) + bias_exact[None, :].expand_as(out_exact_addmm),
+            atol=0.0,
+            rtol=0.0,
+        )
+        torch.testing.assert_close(out_rand_mm, ref_mm, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(out_rand_addmm, ref_addmm, atol=1e-4, rtol=1e-4)
+        assert bytes_equal(out_slice, out_rand_mm[:37])
+
+        if importlib.util.find_spec("transformer_engine") is not None:
+            with bik.set_batch_invariant_mode(True, backend="triton"):
+                assert bytes_equal(torch.mm(a_exact, b_exact), out_exact_mm)
+                assert bytes_equal(torch.addmm(bias_exact, a_exact, b_exact), out_exact_addmm)
+
+        assert_replays_bit_exact(
+            lambda x, y: bik.matmul_persistent(x, y, bias_rand),
+            (a_rand, b_rand),
+            replays=3,
+            backward=False,
+            what="matmul_persistent[fp32,ieee]",
+        )
+
+        if not use_new_api:
+            # set_float32_matmul_precision("highest") must also resolve to IEEE.
+            with torch.backends.__allow_nonbracketed_mutation():
+                torch.set_float32_matmul_precision("highest")
+            assert bik._matmul_input_precision(a_exact) == "ieee"
+
+        # Enabling TF32 selects "tf32" and runs cleanly.
+        with torch.backends.__allow_nonbracketed_mutation():
+            if use_new_api:
+                torch.backends.cuda.matmul.fp32_precision = "tf32"
+            else:
+                torch.backends.cuda.matmul.allow_tf32 = True
+        assert bik._matmul_input_precision(a_exact) == "tf32"
+        out_tf32 = bik.matmul_persistent(a_rand, b_rand, bias_rand)
+        assert out_tf32.shape == ref_addmm.shape and torch.isfinite(out_tf32).all()
+    finally:
+        with torch.backends.__allow_nonbracketed_mutation():
+            if use_new_api:
+                torch.backends.cuda.matmul.fp32_precision = prev_fp32_precision
+            else:
+                torch.set_float32_matmul_precision(prev_matmul_precision)
+                if torch.backends.cuda.matmul.allow_tf32 != prev_allow_tf32:
+                    torch.backends.cuda.matmul.allow_tf32 = prev_allow_tf32
+
+
 @pytest.mark.parametrize("zero_centered_gamma", [False, True], ids=["gamma", "zero_centered_gamma"])
 def test_batch_invariant_rmsnorm_replays_and_matches_reference(zero_centered_gamma):
     """Replay the batch-invariant RMSNorm autograd function and check it against fp32 torch.
