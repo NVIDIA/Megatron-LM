@@ -12,7 +12,7 @@ import torch.nn.functional as F
 
 from megatron.core import tensor_parallel
 from megatron.core.context_parallel_layout import convert_module_input_tensors_cp_partition_mode
-from megatron.core.fp8_utils import get_fp8_align_size, get_fp8_disabled_context
+from megatron.core.fp8_utils import get_fp8_align_size, get_fp8_disabled_context, is_mxfp8tensor
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.jit import jit_fuser
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
@@ -928,6 +928,11 @@ class KimiDeltaAttention(_GDNBase):
         # Output projection.
         nvtx_range_push(suffix="out_proj")
         out, out_bias = self._proj(self.out_proj, norm_out)
+        if self.config.kda_gdr_backend == "persistent" and is_mxfp8tensor(norm_out):
+            # TE only drops the forward operand for tensors it quantizes
+            # itself. Our private output needs just the columnwise weight
+            # gradient operand once the projection has consumed the rows.
+            norm_out.update_usage(rowwise_usage=False)
         nvtx_range_pop(suffix="out_proj")
 
         if self.recompute_norm_out and self.training:
@@ -950,6 +955,27 @@ class KimiDeltaAttention(_GDNBase):
         cu_seqlens_q: torch.Tensor | None,
     ) -> torch.Tensor:
         """Apply KDA's gated output norm and restore its context-parallel layout."""
+
+        if (
+            self.config.kda_gdr_backend == "persistent"
+            and self.config.gdn_gated_output_norm_fusion
+            and cp_size_headwise == 1
+            and self.config.fp8
+            and not _kda_fp8_disabled(self.config)
+        ):
+            from megatron.core.fusions.kda_output import can_fuse_output, fused_output
+
+            if can_fuse_output(self, core_attn_out, gate):
+                from megatron.core.fusions.fused_gated_norm import validate_gated_norm
+
+                validate_gated_norm(self, core_attn_out, gate, gate_activation="sigmoid")
+                return fused_output(
+                    core_attn_out,
+                    gate,
+                    self.out_norm.weight,
+                    self.out_norm.eps,
+                    self.out_norm.zero_centered_gamma,
+                )
 
         nvtx_range_push(suffix="gated_norm")
         norm_out = self._apply_gated_norm(core_attn_out, gate)

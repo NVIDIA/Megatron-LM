@@ -961,7 +961,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="gdn_gated_output_norm_fusion",
-        sources=("megatron/core/fusions/fused_gated_norm.py",),
+        sources=(
+            "megatron/core/fusions/fused_gated_norm.py",
+            "megatron/core/fusions/kda_output.py",
+        ),
         tests=(K + "test_gated_norm.py",),
         kind="triton",
         notes="GatedDeltaNet._apply_gated_norm (SiLU) and KimiDeltaAttention._apply_gated_norm "

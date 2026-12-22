@@ -48,7 +48,6 @@ from cudnn.linear_attention.frost.kernel.kda_bprop_summary_f16 import (
     opaque_f32_zero,
     register_mma_warp,
     scheduler_next_tile,
-    sigmoid,
     swizzle_xor_128b,
     tcgen05_mma_warp,
     tmaldg_warp,

@@ -204,3 +204,31 @@ def test_packed_kda_scan(cp_size, mode):
                 assert (got.float() - want.float()).norm() <= 0.03 * want.float().norm() + 1e-6
     finally:
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("tokens,recompute", [(129, False), (128, True)])
+def test_persistent_kda_output_fallback(tokens, recompute):
+    """Partial scale tiles and output recomputation must keep the dense layout."""
+    from types import SimpleNamespace
+
+    from megatron.core.ssm.gated_delta_net import KimiDeltaAttention
+
+    config = SimpleNamespace(
+        kda_gdr_backend="persistent",
+        gdn_gated_output_norm_fusion=True,
+        fp8="e4m3",
+        tensor_model_parallel_size=1,
+        sequence_parallel=False,
+    )
+    layer = SimpleNamespace(
+        training=True,
+        config=config,
+        recompute_norm_out=recompute,
+        _apply_gated_norm=lambda x, gate: x * gate,
+    )
+    x = torch.ones((1, tokens, 2, 128), dtype=torch.bfloat16)
+    gate = torch.arange(x.numel(), dtype=torch.float32).reshape_as(x).bfloat16()
+    actual = KimiDeltaAttention._gated_norm_and_layout_restore(
+        layer, x, gate, None, 1, tokens, None, 1, None, 4, None, None
+    )
+    assert torch.equal(actual, gate.view(tokens, 1, -1))
