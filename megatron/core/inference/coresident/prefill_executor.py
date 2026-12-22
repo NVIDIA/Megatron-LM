@@ -114,7 +114,8 @@ class PrefillExecutor:
         self.sm_levels = sm_levels
         self.lockstep_group = lockstep_group
         self._ready = None  # recorded by the engine after its writes for the current round
-        self._forward_done = torch.cuda.Event()
+        # Sleep during the host wait so prefill does not spin alongside decode.
+        self._forward_done = torch.cuda.Event(blocking=True)
         self._ready_wait = 0.0  # seconds the current round waited for the engine's writes
         self._boundary = None
         self.max_wave_tokens = self.context.max_tokens
