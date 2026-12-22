@@ -1409,8 +1409,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         notes="Multi-rank bit-exact CUDA graph replay of repeated single/grouped TE weight "
         "gathers and gradient reduce-scatters, including automatic full-iteration GTP-stream dispatch. "
-        "Native NVFP4 shards that keep only their rowwise half are gathered rowwise into scratch and "
-        "transposed: eager sync/async gathers and a 4-rank CUDA graph replay with changing shard "
+        "Native NVFP4 shards that keep only their rowwise half are gathered rowwise into pooled "
+        "symmetric scratch and transposed locally into columnwise output buffers: eager sync/async "
+        "gathers, userbuffer pool placement, and a 4-rank CUDA graph replay with changing shard "
         "values match the stored-columnwise gather bit-exactly, into stable data/scale buffers.",
     ),
     KernelEntry(
