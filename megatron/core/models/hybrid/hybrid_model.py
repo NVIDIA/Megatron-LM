@@ -988,7 +988,6 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         #   be None, so this assert will succeed.
         # assert attention_mask is None, "The attention mask is ignored and should be set to None"
 
-        cp_layout = CPLayoutInputs()
         if cp_batch is not None:
             padding_mask_by_layout = {}
             for layout, layout_batch in cp_batch.batches_by_layout.items():
@@ -1010,6 +1009,8 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 plan=cp_batch.thd_plan,
                 padding_mask_by_layout=padding_mask_by_layout,
             )
+        else:
+            cp_layout = CPLayoutInputs()
 
         decoder_rotary_pos_emb = (
             None
