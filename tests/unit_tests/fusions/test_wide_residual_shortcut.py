@@ -5,6 +5,7 @@ Run the GTP cases with two torchrun ranks. CUDA graph tests live in determinism/
 """
 
 import gc
+import weakref
 from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
@@ -21,7 +22,11 @@ from megatron.core.fusions.wide_residual_shortcut import (
     forward_kernel,
     fused_seam,
 )
-from megatron.core.fusions.wide_residual_shortcut.residual_replay import ReplayInterval, column_slot
+from megatron.core.fusions.wide_residual_shortcut.residual_replay import (
+    ReplayInterval,
+    bf16_replay_hooks,
+    column_slot,
+)
 from megatron.core.tensor_parallel.random import (
     CheckpointWithoutOutput,
     model_parallel_cuda_manual_seed,
@@ -536,6 +541,165 @@ def test_replay_matches_saved_states(dtype):
         with pytest.raises(RuntimeError, match="retained graph"):
             torch.autograd.grad(loss, leaves)
         return (*states, current, *grads)
+
+    all_bytes_equal(execute(False), execute(True))
+
+
+def test_bf16_replay_hooks_drops_abandoned_graphs_and_preserves_leaf_metadata():
+    """Unmatched non-leaf tensors must not cycle-leak, while leaf parameters keep metadata."""
+    output_refs, storage_refs = [], []
+    with bf16_replay_hooks():
+        for _ in range(10):
+            x = torch.randn(32, 32, requires_grad=True)
+            y = x.sigmoid()
+            output_refs.append(weakref.ref(y))
+            storage_refs.append(StorageWeakRef(y.untyped_storage()))
+            del x, y
+    gc.collect()
+    assert all(ref() is None for ref in output_refs)
+    assert all(storage.expired() for storage in storage_refs)
+
+    torch.manual_seed(41)
+    x_ref = torch.randn(16, 32, requires_grad=True)
+    w_ref = torch.nn.Parameter(torch.randn(32, 16))
+    out_ref = torch.mm(x_ref.sigmoid(), w_ref)
+    out_ref.square().sum().backward()
+
+    x_hook = x_ref.detach().clone().requires_grad_(True)
+    w_hook = torch.nn.Parameter(w_ref.detach().clone())
+    w_hook.main_grad = torch.zeros_like(w_hook)
+    w_hook.grad_added_to_main_grad = False
+    with bf16_replay_hooks():
+        h_hook = x_hook.sigmoid()
+        out_hook = torch.mm(h_hook, w_hook)
+    saved_h, saved_w = out_hook.grad_fn.saved_tensors
+    assert saved_h is not h_hook and saved_h.grad_fn is None
+    assert saved_w is w_hook
+    assert w_hook.main_grad.shape == w_hook.shape and not w_hook.grad_added_to_main_grad
+    out_hook.square().sum().backward()
+    assert torch.equal(out_hook.detach(), out_ref.detach())
+    assert torch.equal(x_hook.grad, x_ref.grad)
+    assert torch.equal(w_hook.grad, w_ref.grad)
+
+
+@REQUIRES_FUSED_BACKWARD
+@pytest.mark.parametrize("dtype,hidden", [(F32, 96), (BF16, 1536)])
+def test_bf16_replay_hooks_end_to_end_and_activation_lifetime(dtype, hidden):
+    """BF16 replay discards forward activations and reproduces outputs and gradients exactly."""
+
+    def execute(use_hooks):
+        torch.manual_seed(613)
+        current = torch.randn(1024, 3 * hidden, device="cuda", dtype=dtype, requires_grad=True)
+        leaves = [current]
+        consumers = [
+            torch.nn.Linear(hidden, hidden, bias=False, device="cuda", dtype=BF16) for _ in range(4)
+        ]
+        for layer in consumers:
+            leaves.append(layer.weight)
+        interval = ReplayInterval() if use_hooks else None
+        hook_ctx = bf16_replay_hooks() if use_hooks else nullcontext()
+        saved_storages, forward_outputs = [], []
+        consumer_idx = 0
+        loss = 0
+        for step in range(3):
+            readers, updates = SEAMS[step]
+            _, us, cs, gs = inputs(
+                3,
+                readers,
+                hidden,
+                1024,
+                updates=updates,
+                seed=700 + step,
+                retention=step != 1,
+                residual_dtype=dtype,
+                logit_dtype=dtype,
+            )
+            leaves.extend(t for t in (*us, *cs, *gs) if t is not None)
+            with hook_ctx:
+                current, *ys = run((current, us, cs, gs), replay_interval=interval)
+                for idx, y in enumerate(ys):
+                    forward_outputs.append(y.detach().clone())
+                    # Leave the second reader on step 1 unsaved to verify ActivationSlot.used.
+                    if step == 1 and idx == 1:
+                        loss = loss + y.float().sum()
+                    else:
+                        saved_storages.append(StorageWeakRef(y.untyped_storage()))
+                        out = consumers[consumer_idx](y)
+                        consumer_idx += 1
+                        forward_outputs.append(out.detach().clone())
+                        loss = loss + out.float().square().mean()
+            del ys
+        del y, out
+        gc.collect()
+        if use_hooks:
+            assert all(storage.expired() for storage in saved_storages)
+        else:
+            assert not any(storage.expired() for storage in saved_storages)
+        loss = loss + current.float().square().mean()
+        if interval is not None:
+            interval.close_on(loss)
+        grads = torch.autograd.grad(loss, leaves)
+        return (*forward_outputs, current.detach(), *grads)
+
+    all_bytes_equal(execute(False), execute(True))
+
+
+@QUALIFIED
+def test_mixed_mxfp8_and_bf16_replay_hooks_matches_reference():
+    """Mixed MXFP8 and BF16 readers cooperate under bf16_replay_hooks and match reference grads."""
+
+    def execute(use_hooks):
+        torch.manual_seed(911)
+        m, h = 2048, 2048
+        raw0 = mx_inputs(m, h, 2)
+        _, us1, cs1, gs1 = inputs(3, 1, h, m, seed=320, pad=0)
+        te_layers = [linear(h, mcore=False) for _ in range(2)]
+        bf16_layers = [
+            torch.nn.Linear(h, 128, bias=False, device="cuda", dtype=BF16) for _ in range(2)
+        ]
+        interval = ReplayInterval()
+        hook_ctx = bf16_replay_hooks() if use_hooks else nullcontext()
+        bf16_storages = []
+        with hook_ctx:
+            current, mx0, bf0 = run(
+                raw0, reader_output_formats=("mxfp8", "bf16"), replay_interval=interval
+            )
+            bf16_storages.append(StorageWeakRef(bf0.untyped_storage()))
+            y_mx0 = consume(te_layers[0], mx0.view(1, m, h))
+            y_bf0 = bf16_layers[0](bf0)
+            current, (bf1, mx1) = run(
+                (current, us1, cs1, gs1), reader_output_formats=("both",), replay_interval=interval
+            )
+            bf16_storages.append(StorageWeakRef(bf1.untyped_storage()))
+            y_bf1 = bf16_layers[1](bf1)
+            y_mx1 = consume(te_layers[1], mx1.view(1, m, h))
+        del mx0, bf0, bf1, mx1
+        gc.collect()
+        if use_hooks:
+            assert all(storage.expired() for storage in bf16_storages)
+        else:
+            assert not any(storage.expired() for storage in bf16_storages)
+        loss = (
+            current.float().square().mean()
+            + y_mx0.float().square().mean()
+            + y_bf0.float().square().mean()
+            + y_bf1.float().square().mean()
+            + y_mx1.float().square().mean()
+        )
+        backward_at_exit(interval, loss)
+        grads = [
+            *(t.grad for t in (raw0[0], *raw0[1], *raw0[2], *raw0[3], *us1, *cs1, *gs1)),
+            *(layer.weight.main_grad.clone() for layer in te_layers),
+            *(layer.weight.grad.clone() for layer in bf16_layers),
+        ]
+        return (
+            current.detach(),
+            y_mx0.detach(),
+            y_bf0.detach(),
+            y_bf1.detach(),
+            y_mx1.detach(),
+            *grads,
+        )
 
     all_bytes_equal(execute(False), execute(True))
 
