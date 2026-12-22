@@ -148,7 +148,12 @@ def test_multi_lora_tp_gradients_match_independent_adapters(row):
         Utils.destroy_model_parallel()
 
 
-def test_multi_lora_grouped_experts_route_packed_tokens():
+@pytest.mark.parametrize(
+    "dtype,rank", [(torch.float32, 3), (torch.bfloat16, 8)], ids=["fallback", "grouped-mm"]
+)
+def test_multi_lora_grouped_experts_route_packed_tokens(dtype, rank):
+    from unittest.mock import patch
+
     from megatron.core.models.gpt.gpt_layer_specs import (
         get_gpt_layer_with_transformer_engine_submodules,
     )
@@ -161,6 +166,8 @@ def test_multi_lora_grouped_experts_route_packed_tokens():
         model_parallel_cuda_manual_seed(123)
         groups = ProcessGroupCollection.use_mpu_process_groups()
         cfg = TransformerConfig(
+            bf16=dtype == torch.bfloat16,
+            params_dtype=dtype,
             num_layers=1,
             hidden_size=32,
             num_attention_heads=4,
@@ -175,13 +182,30 @@ def test_multi_lora_grouped_experts_route_packed_tokens():
         )
         chunk = nn.Module()
         chunk.mlp = MoELayer(cfg, submodules, layer_number=1, pg_collection=groups).cuda()
-        policy = MultiLoRAConfig(target_modules=["linear_fc1"], dim=3, lora_B_init_method="normal")
+        policy = MultiLoRAConfig(
+            target_modules=["linear_fc1"], dim=rank, lora_B_init_method="normal"
+        )
         apply_lora(chunk, policy, pg_collection=groups)
         chunk.cuda()
-        x = torch.randn(8, 1, 32, device="cuda")
-        with torch.no_grad():
-            set_tokens_per_adapter_slot(chunk, torch.tensor([8, 0]))
+        x = torch.randn(8, 1, 32, device="cuda", dtype=dtype, requires_grad=True)
+        set_tokens_per_adapter_slot(chunk, torch.tensor([8, 0]))
+        # Slot 1 is empty. Aligned BF16 still uses the GPU offsets for both projections.
+        with patch.object(torch, "_grouped_mm", wraps=torch._grouped_mm) as grouped_mm:
             first = chunk.mlp(x)[0]
+        assert grouped_mm.call_count == (2 if dtype == torch.bfloat16 else 0)
+        if dtype == torch.bfloat16:
+            params = (x, *chunk.mlp.experts.linear_fc1.adapter.parameters())
+            grad = torch.randn_like(first)
+            actual_grads = torch.autograd.grad(first, params, grad)
+            with patch(
+                "megatron.core.transformer.peft.multi_lora._can_use_grouped_mm", return_value=False
+            ):
+                reference = chunk.mlp(x)[0]
+            torch.testing.assert_close(first, reference)
+            for actual, expected in zip(actual_grads, torch.autograd.grad(reference, params, grad)):
+                torch.testing.assert_close(actual, expected)
+
+        with torch.no_grad():
             set_tokens_per_adapter_slot(chunk, torch.tensor([0, 8]))
             second = chunk.mlp(x)[0]
         set_tokens_per_adapter_slot(chunk, torch.tensor([3, 5]))

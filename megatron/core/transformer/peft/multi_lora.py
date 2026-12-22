@@ -606,15 +606,24 @@ class MultiLoRAGroupedExpertLinear(MultiLoRALinear):
         grouped_B = stacked_B.reshape(num_groups, *stacked_B.shape[2:])
 
         x_sorted = x_flat.index_select(0, routing.sort_idx)
-        splits = tuple(
-            routing.group_offsets.diff(prepend=routing.group_offsets.new_zeros(1)).tolist()
-        )
-        mid = _dense_multi_lora_mm(
-            x_sorted, grouped_A, token_splits=splits, offsets=routing.group_offsets
-        )
-        out = _dense_multi_lora_mm(
-            mid, grouped_B, token_splits=splits, offsets=routing.group_offsets
-        )
+        a_t = grouped_A.transpose(-2, -1)
+        b_t = grouped_B.transpose(-2, -1)
+        # A produces a contiguous intermediate with an aligned row width, so it
+        # satisfies B's input layout once both projections pass the layout checks.
+        if _can_use_grouped_mm(x_sorted, a_t) and _can_use_grouped_mm(x_sorted, b_t):
+            mid = torch._grouped_mm(x_sorted, a_t, routing.group_offsets)
+            out = torch._grouped_mm(mid, b_t, routing.group_offsets)
+        else:
+            # Only the per-group linear fallback needs the split sizes on the host.
+            splits = tuple(
+                routing.group_offsets.diff(prepend=routing.group_offsets.new_zeros(1)).tolist()
+            )
+            mid = _dense_multi_lora_mm(
+                x_sorted, grouped_A, token_splits=splits, offsets=routing.group_offsets
+            )
+            out = _dense_multi_lora_mm(
+                mid, grouped_B, token_splits=splits, offsets=routing.group_offsets
+            )
 
         # Scaling is applied in sorted (slot-major) order, before unsorting.
         # Same dtype caveat as the dense layer: the ratio is rounded to the
