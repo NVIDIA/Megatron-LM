@@ -8,6 +8,8 @@ import torch
 from megatron.core.transformer.experimental_attention_variant.ops import tilelang_dsa
 from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact
 
+pytestmark = pytest.mark.single_rank
+
 
 @pytest.mark.parametrize("dim", [512, 576])
 @pytest.mark.parametrize("topk", [64, 65])

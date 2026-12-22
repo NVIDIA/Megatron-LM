@@ -1,6 +1,5 @@
 # Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
 
-import warnings
 from typing import List, Literal, Optional, Tuple
 
 import torch
@@ -22,7 +21,7 @@ from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_block import TransformerBlock
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.utils import deprecate_inference_params, get_tensor_model_parallel_group_if_none
+from megatron.core.utils import deprecate_inference_params
 
 
 class T5LMHead(MegatronModule):
@@ -135,6 +134,11 @@ class T5Model(LanguageModule):
         add_decoder (bool): Include an output layer (used with pipeline parallelism).
             As with `add_encoder`, when using this model and pipelining,
             the decoder will only be created on a subset of the pipeline ranks.
+
+        pg_collection (ProcessGroupCollection, optional): Process groups for the model and
+            its submodules. Omitting it emits a FutureWarning and uses the global parallel_state
+            groups. When embeddings are tied across pipeline stages, the embedding and output
+            stages must participate in the resolved `embd` group.
     """
 
     def __init__(
@@ -162,25 +166,24 @@ class T5Model(LanguageModule):
         pg_collection: ProcessGroupCollection = None,
     ):
 
-        if pg_collection is not None:
-            if 'embd' not in vars(pg_collection):
-                warnings.warn(
-                    "T5Model was given a pg_collection without an embd field and treats it as "
-                    "embd=None. Set embd explicitly, to None when it is unused; a missing embd "
-                    "becomes an error in Megatron Core 0.23.",
-                    FutureWarning,
-                    stacklevel=2,
-                )
-            if (
+        super().__init__(
+            config=config,
+            pg_collection=pg_collection,
+            require_embedding_group=(
                 share_embeddings_and_output_weights
                 and config.pipeline_model_parallel_size > 1
                 and (pre_process or post_process)
-                and pg_collection.embd in (None, torch.distributed.GroupMember.NON_GROUP_MEMBER)
-            ):
-                raise ValueError(
-                    "T5Model tied pipeline embedding/output stages require a usable embd group"
-                )
-        super(T5Model, self).__init__(config=config, pg_collection=pg_collection)
+            ),
+        )
+        # LanguageModule resolves an omitted collection; build the submodules on the same groups.
+        pg_collection = self.pg_collection
+
+        if self.config.cross_entropy_mxfp8_grad:
+            # Only GPTModel builds the MXFP8 LM head that takes an MXFP8 logits gradient.
+            raise ValueError(
+                "cross_entropy_mxfp8_grad requires GPTModel's MXFP8 LM head; "
+                "T5Model builds a BF16 LM head."
+            )
 
         self.config: TransformerConfig = config
         self.encoder_config: TransformerConfig = encoder_config
@@ -197,11 +200,6 @@ class T5Model(LanguageModule):
         self.share_embeddings_and_output_weights = share_embeddings_and_output_weights
         self.position_embedding_type = position_embedding_type
         self.encoder_hidden_state = None
-        if pg_collection is None:
-            pg_collection = ProcessGroupCollection.use_mpu_process_groups(
-                required_pgs=['tp', 'cp', 'pp']
-            )
-        self.tp_group = get_tensor_model_parallel_group_if_none(pg_collection.tp)
 
         self.model_type = ModelType.encoder_or_decoder
 

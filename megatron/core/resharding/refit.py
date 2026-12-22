@@ -32,7 +32,6 @@ from .copy_services.nixl_copy_service import NixlCopyService
 from .copy_services.nvshmem_copy_service import NVSHMEMCopyService
 from .planner import _extract_module_metadata
 from .transforms import MXFP8ReshardTransform, ReshardTransform
-from .utils import invalidate_refit_tensor_cache, named_persistent_buffers
 
 # Supported refit backend names
 RefitBackendName = Literal["nccl", "nccl_m2n", "gloo", "nvshmem", "nixl"]
@@ -318,11 +317,14 @@ def _setup_mxfp8_transform_on_plan(plan, target_model) -> None:
 
     If the *target_model* uses an inference-optimized layer spec with MXFP8,
     this function:
-      1. Quantizes eligible target decoder weights to MXFP8Tensor
+      1. Quantizes every target weight that has MXFP8 storage to MXFP8Tensor
          (creating persistent buffers whose addresses are later captured by
          CUDA graphs).
       2. Derives the converted parameter set from those buffers.
       3. Attaches an ``MXFP8ReshardTransform`` to ``plan.transform``.
+
+    Quantization starts at the unwrapped model root, the same scope as the
+    initial MXFP8 load, so buffer names are the plan's parameter names.
 
     Idempotent: skips re-setup if ``plan.transform`` is already populated.
     """
@@ -334,23 +336,20 @@ def _setup_mxfp8_transform_on_plan(plan, target_model) -> None:
 
     lm = target_model[0] if isinstance(target_model, (list, tuple)) else target_model
     core = unwrap_model(lm)
-    decoder = core.decoder if hasattr(core, 'decoder') else core
 
-    # 1. Quantize selected decoder weights -> persistent MXFP8Tensor buffers.
-    # Once built, routed FlashInfer MoE weights are written through from these canonical
-    # buffers (attach_routed_mxfp8_writeback), so the transform updates them directly.
+    # 1. Quantize MXFP8-stored weights -> persistent MXFP8Tensor buffers. BF16 weights
+    # are left untouched. Once built, routed FlashInfer MoE weights are written through
+    # from these canonical buffers (attach_routed_mxfp8_writeback), so the transform
+    # updates them directly.
     backend = resolve_mxfp8_backend(lm.config.inference_grouped_gemm_backend)
-    persistent_buffers = quantize_params_to_mxfp8(decoder, backend=backend)
+    persistent_buffers = quantize_params_to_mxfp8(core, backend=backend)
 
     # 2. Derive the transform set from the buffers that were actually quantized.
-    convertible = {f"decoder.{name}" for name in persistent_buffers}
+    convertible = set(persistent_buffers)
 
     # 3. Build the transform and attach it to the plan.
     plan.transform = MXFP8ReshardTransform(
-        convertible_params=convertible,
-        persistent_buffers=persistent_buffers,
-        buffer_key_prefix="decoder.",
-        backend=backend,
+        convertible_params=convertible, persistent_buffers=persistent_buffers, backend=backend
     )
 
 
@@ -382,7 +381,7 @@ def prepare_swap_model_weights(
     If the target_model uses an inference-optimized layer spec with MXFP8
     (config.transformer_impl == 'inference_optimized' and
     config.fp8 is not None and config.fp8_recipe == 'mxfp8'), this function also:
-      - quantizes eligible target decoder weights to persistent MXFP8Tensor buffers
+      - quantizes the target's MXFP8-stored weights to persistent MXFP8Tensor buffers
         (whose addresses are later baked into CUDA graphs),
       - derives the converted parameter set from those buffers,
       - creates an MXFP8ReshardTransform that subsequent
@@ -440,6 +439,14 @@ def swap_model_weights(
 ) -> None:
     """
     Orchestrate weight swap/refit.
+
+    The destination must be quiesced for the entire call. Transfer execution is
+    not transactional: if a backend fails after writes begin, earlier batches
+    may already be visible. The exception is propagated; callers must discard
+    that partial weight generation, recover/close the backend, and retry from a
+    known-good generation rather than serving from the destination. When using
+    a backend name, call ``clear_service_cache()`` before retrying so the failed
+    cached service is closed and not reused.
 
     If *transform* is not explicitly provided, the function automatically uses
     any ``MXFP8ReshardTransform`` that was created and cached by a prior
@@ -527,87 +534,6 @@ def swap_model_weights(
         )
 
 
-def _harmonize_buffer_dtypes(plan, src_core, tgt_core, group=None):
-    """Bring destination persistent-buffer dtypes into agreement with source.
-
-    Some buffers (notably the MoE router ``expert_bias``) are upcast to fp32
-    inside the trainer on first forward by ``_maintain_float32_expert_bias``,
-    while the freshly-built inference model still holds them in bf16 from the
-    ``Float16Module`` wrap.  The reshard send/recv path is dtype-strict —
-    sending fp32 bytes into a bf16 receive buffer corrupts the data — so dst's
-    buffer must match src's dtype before the transfer.
-
-    Source dtypes are collected once via ``all_gather_object``, matched by
-    transfer ID, and cached under local destination buffer names on the plan.
-    Subsequent refits reuse the cached map and only do the per-buffer dtype
-    check / replacement (no collective).
-    """
-    if plan.buffer_dtypes is None:
-        source_buffers = {}
-        if src_core is not None:
-            source_buffers = {
-                name: buf.dtype for name, _, _, buf in named_persistent_buffers(src_core)
-            }
-        # Transfer IDs already pair source and destination tensors, even when
-        # their storage names or local pipeline indices differ.
-        local_src_dtypes = {
-            op.task_id: source_buffers[op.param_name]
-            for op in plan.send_ops
-            if op.param_name in source_buffers
-        }
-        destination_buffers = (
-            {name for name, _, _, _ in named_persistent_buffers(tgt_core)}
-            if tgt_core is not None
-            else set()
-        )
-        local_dst_names = {
-            op.task_id: op.param_name
-            for op in plan.recv_ops
-            if op.param_name in destination_buffers
-        }
-        world_size = group.size() if group is not None else torch.distributed.get_world_size()
-        gathered: list = [None] * world_size
-        torch.distributed.all_gather_object(
-            gathered, (local_src_dtypes, local_dst_names), group=group
-        )
-        transfer_dtypes = {
-            task_id: dtype for src_dtypes, _ in gathered for task_id, dtype in src_dtypes.items()
-        }
-        # Every rank validates every destination before any rank enters transfers.
-        # Different task IDs may contribute shards to the same destination buffer.
-        destination_dtypes = []
-        for rank, (_, dst_names) in enumerate(gathered):
-            dtypes = {}
-            for task_id, name in dst_names.items():
-                if task_id not in transfer_dtypes:
-                    continue
-                dtype = transfer_dtypes[task_id]
-                previous = dtypes.setdefault(name, dtype)
-                if previous != dtype:
-                    raise ValueError(
-                        f"Source shards disagree on buffer dtype for {name} on rank {rank}"
-                    )
-            destination_dtypes.append(dtypes)
-        rank = group.rank() if group is not None else torch.distributed.get_rank()
-        plan.buffer_dtypes = destination_dtypes[rank]
-
-    if tgt_core is None:
-        return
-
-    canonical = plan.buffer_dtypes
-    invalidated = False
-    for full_name, sub, buf_name, dst_buf in named_persistent_buffers(tgt_core):
-        expected = canonical.get(full_name)
-        if expected is not None and dst_buf.dtype != expected:
-            # Replace the tensor in-place on the parent module so subsequent
-            # recvs write the right number of bytes and the in-model lookup
-            # (``self.expert_bias``) sees the new storage.
-            sub._buffers[buf_name] = dst_buf.to(expected)
-            invalidated = True
-    if invalidated:
-        invalidate_refit_tensor_cache(tgt_core)
-
-
 def reshard_model_weights(
     src_model: LanguageModule | None,
     target_model: LanguageModule | None,
@@ -647,7 +573,6 @@ def reshard_model_weights(
         pool_index=pool_index,
         execution_batch_bytes=execution_batch_bytes,
     )
-    _harmonize_buffer_dtypes(plan, src_core, tgt_core, group=group)
     service.set_model_roles(is_source=src_core is not None, is_destination=tgt_core is not None)
     execute_reshard_plan(
         plan, src_core, tgt_core, service=service, group=group, transform=transform

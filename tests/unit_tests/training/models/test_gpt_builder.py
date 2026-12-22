@@ -22,6 +22,7 @@ from megatron.training.models.gpt import (
     default_layer_spec,
     mtp_block_spec,
 )
+from megatron.training.models.transforms import ModelTransformConfig
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -48,6 +49,7 @@ def _make_dispatch_config(**transformer_kwargs):
     """
     config = Mock()
     config.restore_modelopt_state = False
+    config.transformations = None
     config.use_transformer_engine_op_fuser = False
     config.use_arbitrary_attention_mask = None
 
@@ -65,6 +67,8 @@ def _make_dispatch_config(**transformer_kwargs):
     transformer.kitchen_attention_backend = None
     transformer.use_te_activation_func = False
     transformer.mla_down_proj_fusion = False
+    transformer.heterogeneous_block_specs = None
+    transformer.context_parallel_size = 1
     for k, v in transformer_kwargs.items():
         setattr(transformer, k, v)
     config.transformer = transformer
@@ -79,6 +83,29 @@ def _make_dispatch_config(**transformer_kwargs):
 class TestDefaultLayerSpecDispatch:
     """Tests for ``default_layer_spec`` — branch dispatch on config flags."""
 
+    @patch("megatron.training.models.gpt.get_gpt_modelopt_layer_spec")
+    def test_transform_config_selects_modelopt_spec(self, mock_get_spec):
+        spec = Mock(spec=ModuleSpec)
+        mock_get_spec.return_value = spec
+        config = _make_dispatch_config()
+        config.transformations = ModelTransformConfig(
+            force_local_attention=True, real_quant_cfg="fp8_real_quant", moe_grouped_gemm=False
+        )
+
+        result = default_layer_spec(config, vp_stage=2, pp_rank=1)
+
+        mock_get_spec.assert_called_once_with(
+            config=config.transformer,
+            local_core_attention=True,
+            remap_te_layernorm=True,
+            real_quant_cfg="fp8_real_quant",
+            use_default_te_spec=False,
+            moe_grouped_gemm=False,
+            vp_stage=2,
+            pp_rank=1,
+        )
+        assert result is spec
+
     @patch("megatron.training.models.gpt.get_gpt_modelopt_spec")
     @patch("megatron.core.parallel_state")
     def test_returns_modelopt_spec_when_restore_modelopt_state_true(self, mock_ps, mock_get_spec):
@@ -88,7 +115,7 @@ class TestDefaultLayerSpecDispatch:
         config = _make_dispatch_config()
         config.restore_modelopt_state = True
 
-        result = default_layer_spec(config, vp_stage=None)
+        result = default_layer_spec(config, vp_stage=2, pp_rank=1)
 
         mock_get_spec.assert_called_once_with(
             config=config.transformer,
@@ -96,6 +123,8 @@ class TestDefaultLayerSpecDispatch:
             remap_te_layernorm=True,
             real_quant_cfg="None",
             use_arbitrary_attention_mask=True,
+            vp_stage=2,
+            pp_rank=1,
         )
         assert result is spec
 
@@ -136,9 +165,9 @@ class TestDefaultLayerSpecDispatch:
         mock_get_spec.return_value = spec
         config = _make_dispatch_config(experimental_attention_variant="variant_x")
 
-        result = default_layer_spec(config, vp_stage=2)
+        result = default_layer_spec(config, vp_stage=2, pp_rank=1)
 
-        mock_get_spec.assert_called_once_with(config=config.transformer, vp_stage=2)
+        mock_get_spec.assert_called_once_with(config=config.transformer, vp_stage=2, pp_rank=1)
         assert result is spec
 
     @patch("megatron.training.models.gpt.get_gpt_decoder_block_spec")
@@ -150,7 +179,7 @@ class TestDefaultLayerSpecDispatch:
         # use_te flag depends on transformer_impl
         config.transformer.transformer_impl = "transformer_engine"
 
-        result = default_layer_spec(config, vp_stage=1)
+        result = default_layer_spec(config, vp_stage=1, pp_rank=1)
 
         mock_get_spec.assert_called_once_with(
             config.transformer,
@@ -158,6 +187,7 @@ class TestDefaultLayerSpecDispatch:
             normalization=config.transformer.normalization,
             qk_l2_norm=config.transformer.qk_l2_norm,
             vp_stage=1,
+            pp_rank=1,
         )
         assert result is spec
 
@@ -172,11 +202,12 @@ class TestDefaultLayerSpecDispatch:
         transformer.num_moe_experts = None
         config = Mock()
         config.restore_modelopt_state = False
+        config.transformations = None
         config.transformer = transformer
 
-        result = default_layer_spec(config, vp_stage=None)
+        result = default_layer_spec(config, vp_stage=2, pp_rank=1)
 
-        mock_get_spec.assert_called_once_with(transformer, True)
+        mock_get_spec.assert_called_once_with(transformer, True, vp_stage=2, pp_rank=1)
         assert result is spec
 
     @patch("megatron.training.models.gpt.get_gpt_layer_with_transformer_engine_spec")
@@ -529,10 +560,11 @@ class TestGPTModelBuilderBuildModel:
         default_spec = ModuleSpec(module=object)
         mock_default.return_value = default_spec
         self.config.__dict__["transformer_layer_spec"] = None
+        self.pg.pp.rank.return_value = 1
 
         self.builder.build_model(self.pg, pre_process=True, post_process=True, vp_stage=3)
 
-        mock_default.assert_called_once_with(self.config, 3)
+        mock_default.assert_called_once_with(self.config, 3, 1)
         assert mock_model.call_args.kwargs["transformer_layer_spec"] is default_spec
 
     @patch("megatron.training.models.gpt.mtp_block_spec", return_value=None)
@@ -774,38 +806,25 @@ class TestGPTModelBuilderBuildDistributedModels:
 
         assert result is model_list
 
-    @patch("megatron.training.models.gpt.compose_hooks")
     @patch("megatron.training.models.gpt.unimodal_build_distributed_models")
-    def test_pre_wrap_hooks_composed_and_passed(self, mock_unimodal, mock_compose):
-        mock_unimodal.return_value = [Mock()]
-        composed_pre = Mock()
-        composed_post = Mock(return_value=None)
-        mock_compose.side_effect = [composed_pre, composed_post]
-
-        hook1 = Mock()
-        self.config.pre_wrap_hooks = [hook1]
+    def test_pre_wrap_hooks_composed_and_passed(self, mock_unimodal):
+        stages = [Mock()]
+        mock_unimodal.return_value = stages
+        hook = Mock(return_value=stages)
+        self.config.pre_wrap_hooks = [hook]
         self.builder.build_distributed_models(self.pg)
+        composed = mock_unimodal.call_args.args[10]
+        assert composed(stages) is stages
+        hook.assert_called_once_with(stages)
 
-        # First compose_hooks call must be with the pre_wrap_hooks list
-        assert mock_compose.call_args_list[0] == call([hook1])
-        # The composed pre-wrap hook is the 11th positional arg (index 10)
-        unimodal_args = mock_unimodal.call_args.args
-        assert unimodal_args[10] is composed_pre
-
-    @patch("megatron.training.models.gpt.compose_hooks")
     @patch("megatron.training.models.gpt.unimodal_build_distributed_models")
-    def test_post_wrap_hook_applied_to_results(self, mock_unimodal, mock_compose):
-        model_list = [Mock()]
-        wrapped_list = [Mock(), Mock()]
-        mock_unimodal.return_value = model_list
-        composed_pre = Mock()
-        composed_post = Mock(return_value=wrapped_list)
-        mock_compose.side_effect = [composed_pre, composed_post]
-
-        result = self.builder.build_distributed_models(self.pg)
-
-        composed_post.assert_called_once_with(model_list)
-        assert result is wrapped_list
+    def test_post_wrap_hook_applied_to_results(self, mock_unimodal):
+        stages, wrapped = [Mock()], [Mock(), Mock()]
+        mock_unimodal.return_value = stages
+        hook = Mock(return_value=wrapped)
+        self.config.post_wrap_hooks = [hook]
+        assert self.builder.build_distributed_models(self.pg) is wrapped
+        hook.assert_called_once_with(stages)
 
     @patch("megatron.training.models.gpt.compose_hooks")
     @patch("megatron.training.models.gpt.unimodal_build_distributed_models")
@@ -850,6 +869,8 @@ class TestMtpBlockSpec:
 
     def _make_config(self, mtp_num_layers=None, transformer_impl="transformer_engine"):
         config = Mock()
+        config.mtp_layer_spec = None
+        config.transformations = None
         config.transformer.mtp_num_layers = mtp_num_layers
         config.transformer.transformer_impl = transformer_impl
         config.transformer.normalization = "LayerNorm"
@@ -878,6 +899,20 @@ class TestMtpBlockSpec:
         )
         assert mock_get_mtp.call_args.args[1] is layer_specs[-1]
         assert result is mock_get_mtp.return_value
+
+    @patch("megatron.training.models.gpt.get_gpt_modelopt_mtp_layer_spec")
+    @patch("megatron.core.models.gpt.gpt_layer_specs.get_gpt_mtp_block_spec")
+    def test_transform_config_selects_standard_mtp_spec(self, mock_get_mtp, mock_modelopt_mtp):
+        config = self._make_config(mtp_num_layers=1)
+        config.transformations = ModelTransformConfig(real_quant_cfg="fp8_real_quant")
+        decoder_spec = ModuleSpec(module=object)
+        standard_mtp_spec = ModuleSpec(module=object)
+        mock_modelopt_mtp.return_value = standard_mtp_spec
+
+        mtp_block_spec(config, decoder_spec)
+
+        mock_modelopt_mtp.assert_called_once_with(config.transformer)
+        assert mock_get_mtp.call_args.args[1] is standard_mtp_spec
 
     @patch("megatron.training.models.gpt._te_or_local_layer_spec")
     @patch("megatron.core.models.gpt.gpt_layer_specs.get_gpt_mtp_block_spec")

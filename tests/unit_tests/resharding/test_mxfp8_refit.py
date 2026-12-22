@@ -8,6 +8,7 @@ from megatron.core.resharding.copy_services.base import CopyService
 from megatron.core.resharding.execution import execute_reshard_plan
 from megatron.core.resharding.transforms import MXFP8ReshardTransform
 from megatron.core.resharding.utils import ReshardPlan, TransferOp
+from tests.unit_tests.test_utilities import te_reads_legacy_grouped_env
 
 _IS_BLACKWELL = torch.cuda.is_available() and (torch.cuda.get_device_properties(0).major >= 10)
 
@@ -57,8 +58,7 @@ class TestMXFP8ReshardTransform:
 
         t = MXFP8ReshardTransform(
             convertible_params={"decoder.weight"},
-            persistent_buffers={"weight": buf},
-            buffer_key_prefix="decoder.",
+            persistent_buffers={"decoder.weight": buf},
             convert_on_send=False,
         )
 
@@ -83,8 +83,7 @@ class TestMXFP8ReshardTransform:
 
         t = MXFP8ReshardTransform(
             convertible_params={"decoder.weight"},
-            persistent_buffers={"weight": buf},
-            buffer_key_prefix="decoder.",
+            persistent_buffers={"decoder.weight": buf},
             convert_on_send=False,
         )
 
@@ -93,11 +92,11 @@ class TestMXFP8ReshardTransform:
 
         # First slice: should accumulate (not finalize yet)
         t.finalize_recv("decoder.weight", (slice(0, half), slice(None)), [full_data[:half]])
-        assert "weight" in t._pending_1d, "Should be pending after partial slice"
+        assert "decoder.weight" in t._pending_1d, "Should be pending after partial slice"
 
         # Second slice: should trigger final quantization
         t.finalize_recv("decoder.weight", (slice(half, M), slice(None)), [full_data[half:]])
-        assert "weight" not in t._pending_1d, "Should be finalized after all slices"
+        assert "decoder.weight" not in t._pending_1d, "Should be finalized after all slices"
 
         expected = MXFP8Tensor.from_bf16(full_data)
         assert torch.equal(buf.data, expected.data)
@@ -116,8 +115,7 @@ class TestMXFP8ReshardTransform:
 
         t = MXFP8ReshardTransform(
             convertible_params={"decoder.weight"},
-            persistent_buffers={"weight": buf},
-            buffer_key_prefix="decoder.",
+            persistent_buffers={"decoder.weight": buf},
             convert_on_send=False,
         )
 
@@ -143,11 +141,7 @@ class TestMXFP8ReshardTransform:
         assert not torch.is_inference(buf.data)
         assert not torch.is_inference(buf.scale)
 
-        transform = MXFP8ReshardTransform(
-            convertible_params={"decoder.weight"},
-            persistent_buffers=buffers,
-            buffer_key_prefix="decoder.",
-        )
+        transform = MXFP8ReshardTransform(convertible_params={"weight"}, persistent_buffers=buffers)
         data_ptr = buf.data.data_ptr()
         scale_ptr = buf.scale.data_ptr()
 
@@ -155,7 +149,7 @@ class TestMXFP8ReshardTransform:
             assert torch.is_grad_enabled()
             assert not torch.is_inference_mode_enabled()
             new_data = torch.randn(M, K, dtype=torch.bfloat16, device="cuda")
-            transform.finalize_recv("decoder.weight", (slice(None), slice(None)), [new_data])
+            transform.finalize_recv("weight", (slice(None), slice(None)), [new_data])
             expected = MXFP8Tensor.from_bf16(new_data, backend="triton")
             assert torch.equal(buf.data, expected.data)
             assert torch.equal(buf.scale.view(torch.uint8), expected.scale.view(torch.uint8))
@@ -170,9 +164,7 @@ class TestMXFP8ReshardTransform:
             torch.randn(64, 128, dtype=torch.bfloat16, device="cuda"), backend="triton"
         )
         transform = MXFP8ReshardTransform(
-            convertible_params={"decoder.weight"},
-            persistent_buffers={"weight": buf},
-            buffer_key_prefix="decoder.",
+            convertible_params={"decoder.weight"}, persistent_buffers={"decoder.weight": buf}
         )
 
         def fail_zeros(*args, **kwargs):
@@ -285,11 +277,11 @@ class TestMXFP8ReshardTransform:
             assert buf.backend == "triton"
 
     @pytest.mark.parametrize(
-        ("clamp_scale", "rows", "prepare_weights"),
+        ("backend", "rows", "prepare_weights"),
         [
             pytest.param(
-                None,
-                96,
+                "trtllm",
+                256,
                 prepare_routed_mxfp8_weights,
                 marks=pytest.mark.skipif(
                     not HAVE_FLASHINFER_ROUTED_MXFP8, reason="test requires FlashInfer routed MXFP8"
@@ -297,22 +289,23 @@ class TestMXFP8ReshardTransform:
                 id="routed",
             ),
             pytest.param(
-                16.0,
+                "cutlass",
                 128,
                 prepare_cutlass_mxfp8_weights,
                 marks=pytest.mark.skipif(
                     not HAVE_FLASHINFER_CUTLASS_MXFP8,
                     reason="test requires FlashInfer CUTLASS MXFP8",
                 ),
-                id="cutlass-clamped",
+                id="cutlass",
             ),
         ],
     )
     def test_flashinfer_moe_buffers_refresh_in_place(
-        self, clamp_scale, rows, prepare_weights, monkeypatch
+        self, backend, rows, prepare_weights, monkeypatch
     ):
         """Refit updates FlashInfer weights in place without changing graph addresses."""
         from megatron.core.inference.moe import InferenceGroupedGemmBackend
+        from megatron.core.inference.moe.flashinfer_mxfp8 import flashinfer_routed_mxfp8_moe
         from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
         from megatron.core.resharding.transforms import MXFP8ReshardTransform
         from megatron.core.transformer.moe.experts import InferenceGroupedMLP
@@ -320,19 +313,24 @@ class TestMXFP8ReshardTransform:
         class Namespace:
             _stack_mxfp8_linear_weight = InferenceGroupedMLP._stack_mxfp8_linear_weight
 
-        num_experts, cols = 2, 128
+        # Match a production-supported FlashInfer configuration: the global
+        # expert count is divisible by four and this rank owns two experts.
+        # The SM100 runner has no tuning configuration for the earlier compact
+        # 96x128/16-token synthetic shape.
+        num_experts, num_local_experts = 8, 2
         grouped_mlp = Namespace()
-        grouped_mlp.num_local_experts = num_experts
+        grouped_mlp.num_local_experts = num_local_experts
         grouped_mlp.inference_grouped_gemm_backend = InferenceGroupedGemmBackend.FLASHINFER
-        grouped_mlp._activation_clamp_scale = clamp_scale
+        grouped_mlp.config = Namespace()
+        grouped_mlp.config.inference_flashinfer_backend = backend
         grouped_mlp._concatenated_weights_built = False
         buffers = {}
         for linear_name in ("linear_fc1", "linear_fc2"):
             linear = Namespace()
             setattr(grouped_mlp, linear_name, linear)
-            for expert_idx in range(num_experts):
+            for expert_idx in range(num_local_experts):
                 tensor = MXFP8Tensor.from_bf16(
-                    torch.randn(rows, cols, dtype=torch.bfloat16, device="cuda"), backend="triton"
+                    torch.randn(rows, rows, dtype=torch.bfloat16, device="cuda"), backend="triton"
                 )
                 setattr(linear, f"weight{expert_idx}", tensor)
                 buffers[f"{linear_name}.weight{expert_idx}"] = tensor
@@ -347,11 +345,24 @@ class TestMXFP8ReshardTransform:
             grouped_mlp._fc1_weight.scale.data_ptr(),
             grouped_mlp._fc2_weight.scale.data_ptr(),
         )
-
-        if clamp_scale is not None:
+        if backend == "trtllm":
+            hidden = torch.randn(512, rows, dtype=torch.bfloat16, device="cuda")
+            routing_map = torch.tensor([0, 1], device="cuda").expand(512, -1)
+            probs = torch.full((512, 2), 0.5, dtype=torch.float32, device="cuda")
+            before = flashinfer_routed_mxfp8_moe(
+                hidden,
+                routing_map,
+                probs,
+                grouped_mlp._fc1_weight,
+                grouped_mlp._fc2_weight,
+                num_experts=num_experts,
+                local_expert_offset=0,
+                activation_type=6,
+            )
+        else:
             for linear_name, buf_name in InferenceGroupedMLP._EXPERT_WEIGHT_GROUPS:
                 stack = getattr(grouped_mlp, buf_name)
-                for i in range(num_experts):
+                for i in range(num_local_experts):
                     canonical = buffers[f"{linear_name}.weight{i}"]
                     assert getattr(getattr(grouped_mlp, linear_name), f"weight{i}") is canonical
                     assert canonical.data.data_ptr() == stack.data[i].data_ptr()
@@ -360,22 +371,55 @@ class TestMXFP8ReshardTransform:
         transform = MXFP8ReshardTransform(
             convertible_params=set(buffers), persistent_buffers=buffers, backend="triton"
         )
-        new_values = {}
-        for name in buffers:
-            new_data = torch.randn(rows, cols, dtype=torch.bfloat16, device="cuda")
-            new_values[name] = new_data
-            transform.finalize_recv(name, (slice(None), slice(None)), [new_data])
-            if clamp_scale is not None:
+
+        class LoopbackCopyService(CopyService):
+            requires_process_group_barrier = False
+
+            def __init__(self) -> None:
+                self.sends, self.recvs = {}, []
+
+            def submit_send(self, src_tensor, dest_rank, task_id=None):
+                self.sends[task_id] = src_tensor.clone()
+
+            def submit_recv(self, dest_tensor, src_rank, task_id=None):
+                self.recvs.append((dest_tensor, task_id))
+
+            def run(self):
+                for destination, task_id in self.recvs:
+                    destination.copy_(self.sends[task_id])
+
+        source = torch.nn.Module()
+        source.linear_fc1 = torch.nn.Module()
+        source.linear_fc2 = torch.nn.Module()
+        ops = []
+        for task_id, (name, buffer) in enumerate(buffers.items()):
+            linear_name, weight_name = name.split(".")
+            value = torch.randn(*buffer.shape, dtype=torch.bfloat16, device="cuda")
+            getattr(source, linear_name).register_parameter(weight_name, torch.nn.Parameter(value))
+            full_slice = (slice(None), slice(None))
+            ops.append((name, task_id, full_slice))
+        plan = ReshardPlan(
+            send_ops=[TransferOp(name, 0, True, slc, slc, task_id) for name, task_id, slc in ops],
+            recv_ops=[TransferOp(name, 0, False, slc, slc, task_id) for name, task_id, slc in ops],
+        )
+        execute_reshard_plan(
+            plan, source, torch.nn.Module(), LoopbackCopyService(), transform=transform
+        )
+        new_values = dict(source.named_parameters())
+        if backend == "cutlass":
+            for name, buffer in buffers.items():
+                reference = MXFP8Tensor.from_bf16(new_values[name], backend="triton")
+                assert torch.equal(buffer.data, reference.data)
+                assert torch.equal(buffer.scale, reference.scale)
                 linear_name, expert_name = name.split(".")
                 stack = getattr(
                     grouped_mlp, "_fc1_weight" if linear_name == "linear_fc1" else "_fc2_weight"
                 )
                 expert_idx = int(expert_name.removeprefix("weight"))
-                quantized = MXFP8Tensor.from_bf16(new_data, backend="triton")
-                assert torch.equal(stack.data[expert_idx], quantized.data)
+                assert torch.equal(stack.data[expert_idx], reference.data)
                 assert torch.equal(
                     stack.scale[expert_idx].view(torch.uint8).reshape(-1),
-                    quantized.scale.view(torch.uint8),
+                    reference.scale.view(torch.uint8),
                 )
 
         # Refits must be visible immediately, without restacking or refresh copies: CUTLASS
@@ -387,19 +431,20 @@ class TestMXFP8ReshardTransform:
 
             patch.setattr(grouped_mlp, "_stack_mxfp8_linear_weight", forbidden_stack)
             assert InferenceGroupedMLP.refresh_flashinfer_mxfp8_weights(grouped_mlp) is (
-                clamp_scale is None
+                backend == "trtllm"
             )
 
+        references = {}
         for linear_name, flashinfer_weight in (
             ("linear_fc1", grouped_mlp._fc1_weight),
             ("linear_fc2", grouped_mlp._fc2_weight),
         ):
-            if clamp_scale is None:
+            if backend == "trtllm":
                 # Canonical storage is released; only the routed copy holds the weights.
                 assert buffers[f"{linear_name}.weight0"].data.untyped_storage().nbytes() == 1
             canonical = [
                 MXFP8Tensor.from_bf16(new_values[f"{linear_name}.weight{i}"], backend="triton")
-                for i in range(num_experts)
+                for i in range(num_local_experts)
             ]
             expected = prepare_weights(
                 MXFP8Tensor(
@@ -408,8 +453,33 @@ class TestMXFP8ReshardTransform:
                     backend="triton",
                 )
             )
+            references[linear_name] = expected
             assert torch.equal(flashinfer_weight.data, expected.data)
             assert torch.equal(flashinfer_weight.scale, expected.scale)
+
+        if backend == "trtllm":
+            actual = flashinfer_routed_mxfp8_moe(
+                hidden,
+                routing_map,
+                probs,
+                grouped_mlp._fc1_weight,
+                grouped_mlp._fc2_weight,
+                num_experts=num_experts,
+                local_expert_offset=0,
+                activation_type=6,
+            )
+            expected = flashinfer_routed_mxfp8_moe(
+                hidden,
+                routing_map,
+                probs,
+                references["linear_fc1"],
+                references["linear_fc2"],
+                num_experts=num_experts,
+                local_expert_offset=0,
+                activation_type=6,
+            )
+            assert not torch.equal(actual, before)
+            assert torch.equal(actual, expected)
 
         assert data_ptrs == (
             grouped_mlp._fc1_weight.data.data_ptr(),
@@ -433,10 +503,10 @@ def _pre_quantize_linear(model: torch.nn.Module) -> None:
     ``nn.Parameter`` (production callers wrap weights via TE's ``fp8_param``
     machinery before calling this function).
     """
-    import transformer_engine_torch as tex
+    import transformer_engine.pytorch as te
     from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
 
-    quantizer = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=True, columnwise=False)
+    quantizer = MXFP8Quantizer(fp8_dtype=te.DType.kFloat8E4M3, rowwise=True, columnwise=False)
     for submodule in model.modules():
         if isinstance(submodule, torch.nn.Linear):
             te_mxfp8 = quantizer(submodule.weight.data)
@@ -557,8 +627,7 @@ class TestMXFP8RefitIntegration:
         dst_buf = MXFP8Tensor.from_bf16(torch.randn(M, K, dtype=torch.bfloat16, device="cuda"))
         t = MXFP8ReshardTransform(
             convertible_params={"decoder.weight"},
-            persistent_buffers={"weight": dst_buf},
-            buffer_key_prefix="decoder.",
+            persistent_buffers={"decoder.weight": dst_buf},
             convert_on_send=False,
         )
 
@@ -583,8 +652,7 @@ class TestMXFP8RefitIntegration:
 
         t = MXFP8ReshardTransform(
             convertible_params={"decoder.weight"},
-            persistent_buffers={"weight": dst_buf},
-            buffer_key_prefix="decoder.",
+            persistent_buffers={"decoder.weight": dst_buf},
             convert_on_send=False,
         )
 
@@ -643,13 +711,12 @@ class TestMXFP8RefitIntegration:
             )
 
         persistent_buffers = {
-            name.removeprefix("decoder."): MXFP8Tensor.from_bf16(torch.zeros_like(weight))
+            name: MXFP8Tensor.from_bf16(torch.zeros_like(weight))
             for name, weight in source_weights.items()
         }
         transform = MXFP8ReshardTransform(
             convertible_params=set(source_weights),
             persistent_buffers=persistent_buffers,
-            buffer_key_prefix="decoder.",
             convert_on_send=False,
         )
 
@@ -697,7 +764,7 @@ class TestMXFP8RefitIntegration:
         assert service.runs == [[0, 1], [2, 3]]
         assert not transform._pending_1d
         for name, source_weight in source_weights.items():
-            actual = persistent_buffers[name.removeprefix("decoder.")]
+            actual = persistent_buffers[name]
             expected = MXFP8Tensor.from_bf16(source_weight)
             assert torch.equal(actual.data, expected.data)
             assert torch.equal(actual.scale, expected.scale)
@@ -761,7 +828,8 @@ class TestTEGroupedParameterRefit:
                     single_grouped_weight=single_grouped_weight,
                 )
 
-        monkeypatch.setenv("NVTE_GROUPED_LINEAR_SINGLE_PARAM", "1")
+        if te_reads_legacy_grouped_env():
+            monkeypatch.setenv("NVTE_GROUPED_LINEAR_SINGLE_PARAM", "1")
         source = make_grouped_linear(source_single_grouped, seed=123)
         destination = make_grouped_linear(destination_single_grouped, seed=456)
         torch.cuda.synchronize()
@@ -823,3 +891,134 @@ class TestTEGroupedParameterRefit:
             assert {name: tensor.data_ptr() for name, tensor in actual.items()} == pointers_before
             for name, tensor in actual.items():
                 assert torch.equal(tensor, expected[name])
+
+
+# ===========================================================================
+# Refit transform scope on a real MXFP8 inference model
+# ===========================================================================
+
+
+def _te_mxfp8_storage_names(module: torch.nn.Module) -> set[str]:
+    """Names of the refit tensors stored as Transformer Engine MXFP8."""
+    from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Tensor as TEMXFP8Tensor
+
+    from megatron.core.resharding.utils import named_refit_tensors
+
+    return {
+        name
+        for name, tensor in named_refit_tensors(module)
+        if isinstance(tensor, TEMXFP8Tensor) or isinstance(tensor.data, TEMXFP8Tensor)
+    }
+
+
+@pytest.mark.launch_on_gb200
+class TestMXFP8RefitTransformScope:
+    """Refit converts every MXFP8 weight the plan names, wherever it sits in the model."""
+
+    @pytest.mark.parametrize("wrapped", [False, True], ids=["root_model", "wrapped_model"])
+    def test_refit_converts_all_mxfp8_weights(self, wrapped):
+        """The MTP block's MXFP8 weights are refit like the decoder's, and a model whose
+        language model is not the root ``decoder`` owner gets the plan's parameter names."""
+        from megatron.core.fp8_utils import get_fp8_context
+        from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_inference_stack_spec
+        from megatron.core.models.hybrid.hybrid_model import HybridModel
+        from megatron.core.resharding import refit
+        from megatron.core.resharding.utils import named_refit_tensors
+        from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+        from megatron.core.transformer.module import MegatronModule
+        from megatron.core.transformer.transformer_config import TransformerConfig
+        from tests.unit_tests.test_utilities import Utils
+
+        class LanguageModelWrapper(MegatronModule):
+            """Holds the language model below the root, as a multimodal model does."""
+
+            def __init__(self, language_model):
+                super().__init__(config=language_model.config)
+                self.language_model = language_model
+                self.pg_collection = language_model.pg_collection
+
+        def build(seed, mxfp8):
+            config = TransformerConfig(
+                num_layers=2,
+                hidden_size=256,
+                ffn_hidden_size=512,
+                num_attention_heads=4,
+                num_query_groups=2,
+                kv_channels=64,
+                params_dtype=torch.bfloat16,
+                pipeline_dtype=torch.bfloat16,
+                bf16=True,
+                normalization="RMSNorm",
+                add_bias_linear=False,
+                attention_dropout=0.0,
+                hidden_dropout=0.0,
+                is_hybrid_model=True,
+                use_cpu_initialization=True,
+                inference_rng_tracker=True,
+                transformer_impl="inference_optimized",
+                mtp_num_layers=1,
+                mtp_use_repeated_layer=True,
+                **(dict(fp8="e4m3", fp8_recipe="mxfp8", fp8_param=True) if mxfp8 else {}),
+            )
+            model_parallel_cuda_manual_seed(seed, inference_rng_tracker=True, force_reset_rng=True)
+            torch.manual_seed(seed)
+            with get_fp8_context(config, is_init=True):
+                model = HybridModel(
+                    config=config,
+                    hybrid_stack_spec=hybrid_inference_stack_spec,
+                    vocab_size=512,
+                    max_sequence_length=128,
+                    hybrid_layer_pattern="*-/*-",
+                    position_embedding_type="none",
+                ).cuda()
+            model.eval()
+            return LanguageModelWrapper(model) if wrapped else model
+
+        Utils.initialize_model_parallel(1, 1)
+        try:
+            source = build(seed=11, mxfp8=False)
+            target = build(seed=22, mxfp8=True)
+
+            expected = _te_mxfp8_storage_names(target)
+            prefix = "language_model." if wrapped else ""
+            # The MTP block has MXFP8 storage, as do the decoder's GEMMs.
+            assert any(name.startswith(f"{prefix}mtp.") for name in expected), expected
+            assert any(name.startswith(f"{prefix}decoder.") for name in expected), expected
+
+            refit.clear_all_caches()
+            refit.prepare_swap_model_weights([source], [target])
+            (plan,) = refit._plan_cache.values()
+            transform = plan.transform
+            assert transform.convertible_params == expected
+            assert expected <= {op.param_name for op in plan.recv_ops}
+
+            # Each persistent buffer is the target's live weight, so CUDA graphs that
+            # captured it see every refit.
+            pointers = {}
+            for name in expected:
+                module_name, _, attribute = name.rpartition(".")
+                buffer = transform.persistent_buffers[name]
+                assert getattr(target.get_submodule(module_name), attribute) is buffer
+                pointers[name] = (buffer.data.data_ptr(), buffer.scale.data_ptr())
+
+            refit.swap_model_weights([source], [target], refit_method="nccl")
+            torch.cuda.synchronize()
+
+            source_tensors = dict(named_refit_tensors(source))
+            for name in expected:
+                buffer = transform.persistent_buffers[name]
+                reference = MXFP8Tensor.from_bf16(
+                    source_tensors[name].detach().to(torch.bfloat16), backend=buffer.backend
+                )
+                assert torch.equal(buffer.data, reference.data), name
+                assert torch.equal(
+                    buffer.scale.view(torch.uint8), reference.scale.view(torch.uint8)
+                ), name
+                assert (buffer.data.data_ptr(), buffer.scale.data_ptr()) == pointers[name]
+            target_tensors = dict(named_refit_tensors(target))
+            assert target_tensors.keys() == source_tensors.keys() - expected
+            for name, tensor in target_tensors.items():
+                assert torch.equal(tensor, source_tensors[name]), name
+        finally:
+            refit.clear_all_caches()
+            Utils.destroy_model_parallel()

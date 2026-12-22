@@ -19,6 +19,7 @@ from megatron.core.num_microbatches_calculator import (
     init_num_microbatches_calculator,
     unset_num_microbatches_calculator,
 )
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import ModelType
 from megatron.core.transformer.multi_token_prediction import mtp_on_this_rank
@@ -65,6 +66,7 @@ def initialize_gpt_model(
         transformer_config.moe_layer_freq = [0, 1, 1, 1, 1, 0, 1, 0]
         transformer_config.moe_ffn_hidden_size = 128
         transformer_config.num_moe_experts = 4
+        transformer_config.moe_token_dispatcher_type = "alltoall"
         transformer_config.add_bias_linear = False
     model = []
     for i in range(virtual_pipeline_model_parallel_size or 1):
@@ -78,6 +80,7 @@ def initialize_gpt_model(
             mtp_num_layers=transformer_config.mtp_num_layers,
             ignore_virtual=False,
             vp_stage=i,
+            pp_group=parallel_state.get_pipeline_model_parallel_group(),
         ):
             if is_moe:
                 transformer_layer_spec_for_mtp = gpt_te_spec(transformer_config)
@@ -106,6 +109,7 @@ def initialize_gpt_model(
                 vp_stage=i,
                 mtp_block_spec=mtp_block_spec,
                 share_embeddings_and_output_weights=False,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             )
             .bfloat16()
             .cuda()

@@ -107,7 +107,6 @@ def test_real_mok_ddp_numerics(gated, main_grad_dtype):
     )
     from megatron.core.process_groups_config import ProcessGroupCollection
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-    from megatron.core.transformer.moe.megakernel.mok import runtime
     from megatron.core.transformer.moe.moe_layer import MoELayer
     from megatron.core.transformer.spec_utils import get_submodules
     from megatron.core.transformer.transformer_config import TransformerConfig
@@ -123,6 +122,7 @@ def test_real_mok_ddp_numerics(gated, main_grad_dtype):
             hidden_size=256,
             num_attention_heads=4,
             num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
             moe_ffn_hidden_size=256,
             moe_shared_expert_intermediate_size=256,
             moe_router_topk=2,
@@ -240,13 +240,10 @@ def test_real_mok_ddp_numerics(gated, main_grad_dtype):
         if gated and main_grad_dtype == torch.float32:
             # Mutation controls use the real backend. They must fail the same
             # oracle, rather than passing just because a mocked hook was called.
-            original_arguments = runtime._gate_up_weight_arguments
-
-            def swapped(*args):
-                sg, su, rg, ru = original_arguments(*args)
-                return su, sg, rg, ru
-
-            with patch.object(runtime, "_gate_up_weight_arguments", swapped), torch.no_grad():
+            # MoK receives the backend's cached shared FC1 gate/up views; swap them.
+            shared_gate, shared_up = backend.shared_fc1_gate_up()
+            swapped = (shared_up, shared_gate)
+            with patch.object(backend, "shared_fc1_gate_up", lambda: swapped), torch.no_grad():
                 wrong = ddp(x, probs)
             with pytest.raises(AssertionError, match="swapped gate/up"):
                 _assert_numerics(wrong, reference_updated, "swapped gate/up")

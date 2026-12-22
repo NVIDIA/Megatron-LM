@@ -42,11 +42,19 @@ class RuntimePolicy:
     overlap_outer_communication: bool = False
     """Run DP-outer reduction on a separate stream, independently of all-gather overlap."""
 
-    prefetch_order: PrefetchOrder = PrefetchOrder.REGISTRATION
-    """``REGISTRATION`` expects a forward/backward pass matching module
-    registration order. ``RECORDED`` gathers parameters on demand and records
-    module calls until the first ``post_backward()``. Subsequent passes must
-    repeat the complete sequence consistently across data-parallel ranks.
-    Recording currently requires the ordinary module hooks; combined 1F1B
-    bypasses them. Discard the context if the recorded pass raises.
+    prefetch_order: PrefetchOrder = PrefetchOrder.RECORDED
+    """Record execution until context.post_backward() and replay it, or use registration order.
+
+    Schedules call post_backward() once after all microbatch backwards. The first,
+    recorded iteration must be a training forward/backward pass. Later ones replay its
+    hooks on every data-parallel rank, and may stop early or wrap past the end, as with
+    a varying number of non-pipelined microbatches. Evaluation does not replay the trace.
+    Discard the context if recording fails.
+    """
+
+    autograd_completes_execution: bool = True
+    """Complete the execution order after each autograd backward.
+
+    Pipeline schedulers disable this and call context.post_backward()
+    explicitly after the complete schedule. Deferred cleanup still runs per backward.
     """

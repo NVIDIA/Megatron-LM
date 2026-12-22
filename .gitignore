@@ -19,10 +19,11 @@ runs/
 **/dist/
 .mypy_cache/
 
-# Sphinx documentation
-docs/_build
-docs/apidocs
 
 # Git worktrees
 .worktrees/
 .claude/worktrees/
+
+# Personal agent instruction overrides
+CLAUDE.local.md
+AGENTS.override.md

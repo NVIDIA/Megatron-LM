@@ -4,6 +4,8 @@ from typing import Dict
 
 import torch
 
+from .. import rounding
+
 
 def _param_generator(cpu_optimizer):
     for group in cpu_optimizer.param_groups:
@@ -52,6 +54,8 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         pin_cpu_grads: bool = True,
         pin_cpu_params: bool = True,
         overlap_cpu_optimizer_d2h_h2d: bool = True,
+        main_params_rounding: rounding.RoundingMode = "nearest",
+        main_params_rounding_seed: int = 0,
         **kwargs,
     ):
         super(HybridDeviceOptimizer, self).__init__(
@@ -64,6 +68,8 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                 "pin_cpu_grads": pin_cpu_grads,
                 "pin_cpu_params": pin_cpu_params,
                 "overlap_cpu_optimizer_d2h_h2d": overlap_cpu_optimizer_d2h_h2d,
+                "main_params_rounding": main_params_rounding,
+                "main_params_rounding_seed": main_params_rounding_seed,
                 **kwargs,
             },
         )
@@ -75,28 +81,28 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         self.pin_cpu_params = pin_cpu_params
         self.overlap_cpu_optimizer_d2h_h2d = overlap_cpu_optimizer_d2h_h2d
         self.param_update_in_fp32 = param_update_in_fp32
+        self.main_params_rounding = main_params_rounding
+        self.main_params_rounding_seed = main_params_rounding_seed
         self.sub_optimizer_kwargs = kwargs
 
         self._init_sub_optimizers()
         self._register_load_state_dict_hooks()
 
-    def _set_sub_optimizer_grads(self):
+    def _set_gpu_optimizer_grads(self):
         if self.param_update_in_fp32:
-            for param in self.param_to_fp32_param:
+            for param, inner_param in self.param_to_inner_param.items():
                 if param in self.gpu_params_map_cpu_copy:
                     # Skip if the param is offloaded to CPU, it should be handled
                     # in the following part.
                     continue
-                fp32_param = self.param_to_fp32_param[param]
                 grad = getattr(param, "decoupled_grad", param.grad)
-                if grad is not None:
-                    fp32_param.grad = grad.to(fp32_param.dtype)
-                    fp32_param.requires_grad = True
-                else:
-                    fp32_param.grad = None
-                    fp32_param.requires_grad = False
+                inner_param.grad = grad.to(inner_param.dtype) if grad is not None else None
+                if inner_param is not param:
+                    inner_param.requires_grad = grad is not None
 
-        # Sync the grads from GPU to CPU.
+    def _set_sub_optimizer_grads(self):
+        # Sync only CPU-owned grads on the D2H stream. GPU casts must remain
+        # on the GPU optimizer's stream, including their allocator lifetime.
         for optimizer in self.cpu_optimizers:
             for param in _param_generator(optimizer):
                 gpu_param = self.cpu_copys_map_gpu_param[param]
@@ -123,7 +129,12 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                 with torch.cuda.stream(self._h2d_stream):
                     for param in _param_generator(optimizer):
                         gpu_param = self.cpu_copys_map_gpu_param[param]
-                        gpu_param.data.copy_(param.data, non_blocking=True)
+                        rounding.round(
+                            gpu_param.data,
+                            param.data,
+                            self.main_params_rounding,
+                            self.main_params_rounding_seed,
+                        )
                 self._h2d_stream.record_event().wait(torch.cuda.current_stream())
 
             return param_copy_back_gpu_hook
@@ -139,7 +150,12 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
 
                         if param in self.param_to_fp32_param:
                             fp32_param = self.param_to_fp32_param[param]
-                            param.data.copy_(fp32_param.data)
+                            rounding.round(
+                                param.data,
+                                fp32_param.data,
+                                self.main_params_rounding,
+                                self.main_params_rounding_seed,
+                            )
 
             return fp32_param_copy_back_gpu_hook
 
@@ -161,6 +177,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         # the lr, wd, etc. are up-to-date.
         self._sync_hdo_param_groups_to_sub_optimizers()
 
+        self._set_gpu_optimizer_grads()
         self._d2h_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self._d2h_stream):
             self._set_sub_optimizer_grads()
@@ -324,6 +341,37 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                     new_state[orig_param]["master_param"] = param
         self.state = new_state
 
+        # FusedAdam keeps its counter in GPU parameter groups, whereas Torch
+        # AdamW keeps per-parameter counters in state. Mirror the counters into
+        # every outer group, including groups owned only by the CPU, so that
+        # checkpoints and ChainedOptimizer step alignment see one current value.
+        param_to_group = {p: group for group in self.param_groups for p in group["params"]}
+        updated_groups = set()
+        if self.gpu_optimizer is not None:
+            for group in self.gpu_optimizer.param_groups:
+                # Torch Adam/AdamW advance per-parameter counters; their group
+                # step is only the stale value copied from HDO before the update.
+                # FusedAdam instead advances the group counter itself.
+                step = next(
+                    (
+                        int(self.gpu_optimizer.state[param]["step"])
+                        for param in group["params"]
+                        if "step" in self.gpu_optimizer.state.get(param, {})
+                    ),
+                    group.get("step"),
+                )
+                if step is not None:
+                    orig_param = self.inner_param_to_orig_param[group["params"][0]]
+                    outer_group = param_to_group[orig_param]
+                    outer_group["step"] = step
+                    updated_groups.add(id(outer_group))
+        for optimizer in self.cpu_optimizers:
+            for param, state in optimizer.state.items():
+                outer_group = param_to_group[self.inner_param_to_orig_param[param]]
+                if "step" in state and id(outer_group) not in updated_groups:
+                    outer_group["step"] = int(state["step"])
+                    updated_groups.add(id(outer_group))
+
     def _sync_hdo_state_to_sub_optimizers(self):
         for optimizer in self.sub_optimizers:
             new_state = defaultdict(dict)
@@ -365,7 +413,8 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                     if not isinstance(v, torch.Tensor):
                         continue
                     orig_param = self.inner_param_to_orig_param.get(param, param)
-                    if isinstance(optimizer, self.defaults["cpu_optimizer_cls"]):
+                    # Both owners may use the same Torch optimizer class.
+                    if optimizer is not self.gpu_optimizer:
                         self.state[orig_param][k] = state[k] = v.to("cpu")
                     else:
                         self.state[orig_param][k] = state[k] = v.to("cuda")
@@ -374,11 +423,14 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         if not self.param_update_in_fp32:
             return
         for param, v in self.state.items():
-            # Native FP32 params do not need a separate master parameter and are
-            # intentionally absent from param_to_fp32_param.
-            fp32_param = self.param_to_fp32_param.get(param)
-            if fp32_param is not None:
-                fp32_param.data.copy_(v["master_param"])
+            # Refresh every owner from the restored master, including CPU copies
+            # of native FP32 parameters and GPU-owned native FP32 parameters,
+            # whose inner copy is the parameter itself. The result must not
+            # depend on whether the model weights were loaded first.
+            inner_param = self.param_to_inner_param[param]
+            master_param = v.get("master_param")
+            if master_param is not None and master_param is not inner_param:
+                inner_param.data.copy_(master_param)
 
     @torch.no_grad()
     def update_fp32_param_by_new_param(self):
@@ -468,12 +520,27 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         The dummy step can be used to initialize the potential optimizer.state,
         which can solve the problem of checkpoint loading for an inplace operation
         such as loading a torch distributed checkpoint, for example.
+
+        A legacy Torch-format resume calls it after the model weights have been
+        loaded, so it must leave the parameters unchanged: the optimizer copies
+        are first refreshed from the current parameters, because the step copies
+        them back, and the step runs at a zero learning rate.
         """
-        for group in self.param_groups:
+        self.update_fp32_param_by_new_param()
+        # Groups without an "lr" key keep the sub-optimizer default, as before.
+        learning_rates = {}
+        for index, group in enumerate(self.param_groups):
+            if "lr" in group:
+                learning_rates[index] = group["lr"]
+                group["lr"] = 0.0
             for param in group["params"]:
                 param.grad = torch.randn_like(param)
-        self.step()
-        self.zero_grad()
+        try:
+            self.step()
+        finally:
+            for index, learning_rate in learning_rates.items():
+                self.param_groups[index]["lr"] = learning_rate
+            self.zero_grad()
 
     @property
     def sub_optimizers(self):

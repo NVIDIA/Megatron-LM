@@ -1,4 +1,4 @@
-# Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Dataloaders."""
 
@@ -14,7 +14,7 @@ from torch.utils.data import Dataset
 
 from megatron.core import mpu
 from megatron.core.datasets.utils import Split
-from megatron.training import get_args
+from megatron.training.datasets.base import CustomDatasetConfig
 from megatron.training.dist_signal_handler import DistributedSignalHandler
 from megatron.training.global_vars import get_run_config
 
@@ -54,16 +54,19 @@ def build_pretraining_data_loader(dataset, consumed_samples):
     except TypeError:
         pass
     cfg = get_run_config()
-    args = get_args()
+    dataloader_cfg = cfg.data.dataloader
+    # Unset selects 'single', as DataloaderConfig.finalize() and validate_args do (a section can be
+    # registered unfinalized by tests and direct callers).
+    dataloader_type = dataloader_cfg.dataloader_type or 'single'
 
-    if hasattr(dataset, 'split'):
-        split = dataset.split
-    elif hasattr(dataset, 'index_split'):
+    if hasattr(dataset, 'index_split'):
         split = dataset.index_split
+    elif hasattr(dataset, 'split'):
+        split = dataset.split
     else:
         split = None
 
-    if args.dataloader_type == "external":
+    if dataloader_type == "external":
         # External dataloaders are passed through. User is expected to provide a
         # torch-compatible dataloader and define samplers, if needed.
         return dataset
@@ -77,7 +80,7 @@ def build_pretraining_data_loader(dataset, consumed_samples):
             total_samples=len(dataset),
             data_parallel_rank=mpu.get_data_parallel_rank(),
             data_parallel_size=mpu.get_data_parallel_world_size())
-    elif args.dataloader_type == 'single':
+    elif dataloader_type == 'single':
         # Packing schedulers consume one microbatch at a time and form
         # global/DCP batches themselves.
         batch_sampler = MegatronPretrainingSampler(
@@ -85,8 +88,10 @@ def build_pretraining_data_loader(dataset, consumed_samples):
             consumed_samples=consumed_samples,
             micro_batch_size=micro_batch_size,
             data_parallel_rank=mpu.get_data_parallel_rank(),
-            data_parallel_size=mpu.get_data_parallel_world_size())
-    elif args.dataloader_type == 'cyclic':
+            data_parallel_size=mpu.get_data_parallel_world_size(),
+            drop_last=dataloader_cfg.drop_last,
+        )
+    elif dataloader_type == 'cyclic':
         batch_sampler = MegatronPretrainingRandomSampler(
             dataset,
             total_samples=len(dataset),
@@ -94,31 +99,36 @@ def build_pretraining_data_loader(dataset, consumed_samples):
             micro_batch_size=micro_batch_size,
             data_parallel_rank=mpu.get_data_parallel_rank(),
             data_parallel_size=mpu.get_data_parallel_world_size(),
-            data_sharding=args.data_sharding,
+            data_sharding=dataloader_cfg.data_sharding,
         )
     else:
-        raise Exception('{} dataloader type is not supported.'.format(args.dataloader_type))
+        raise Exception('{} dataloader type is not supported.'.format(dataloader_type))
 
     maybe_worker_init_fn = (
         partial(
             _worker_init_fn,
             exit_signal_handler=cfg.train.exit_signal_handler,
             exit_signal=cfg.train.exit_signal,
-        ) if args.num_workers > 0 else None
+        ) if dataloader_cfg.num_workers > 0 else None
     )
-    # Identity collate for VarlenDataset and packing-scheduler paths; they emit
-    # one variable-length dict per sample, not stack-able by the default
-    # collate. --varlen-sbhd-validation is excluded: it bypasses packing and
-    # emits fixed-length [seq_length] samples that the default collate stacks
-    # normally.
-    if (
-        (args.use_varlen_dataset and not args.varlen_sbhd_validation)
+    # Identity collate for the datasets that emit one variable-length dict per sample for an
+    # upstream packing scheduler (the varlen family without SBHD validation: the section's
+    # yields_unpacked_samples) and for the dynamic-CP and packing-scheduler paths. SFT samples
+    # are packed but fixed-width and take the default collate. The model-owned half comes from
+    # the model section.
+    if not isinstance(cfg.data.dataset, CustomDatasetConfig) and (
+        cfg.data.yields_unpacked_samples()
         or cfg.model.transformer.dynamic_context_parallel
         or cfg.model.transformer.sequence_packing_scheduler is not None
     ):
         extra_kwargs = {"collate_fn": _identity_collate}
     else:
-        extra_kwargs = {}
+        extra_kwargs = {"collate_fn": getattr(dataset, "collate_fn", None)}
+    if dataloader_cfg.num_workers > 0:
+        if dataloader_cfg.prefetch_factor is not None:
+            extra_kwargs["prefetch_factor"] = dataloader_cfg.prefetch_factor
+        if dataloader_cfg.multiprocessing_context is not None:
+            extra_kwargs["multiprocessing_context"] = dataloader_cfg.multiprocessing_context
     # Own generator: otherwise _BaseDataLoaderIter draws _base_seed from the default CPU generator
     # on ITERATOR creation, after load_checkpoint has restored it. initial_seed() reads the seed
     # without consuming a draw.
@@ -127,9 +137,9 @@ def build_pretraining_data_loader(dataset, consumed_samples):
     return torch.utils.data.DataLoader(
         dataset,
         batch_sampler=batch_sampler,
-        num_workers=args.num_workers,
-        pin_memory=True,
-        persistent_workers=True if args.num_workers > 0 else False,
+        num_workers=dataloader_cfg.num_workers,
+        pin_memory=dataloader_cfg.pin_memory,
+        persistent_workers=dataloader_cfg.persistent_workers if dataloader_cfg.num_workers > 0 else False,
         worker_init_fn=maybe_worker_init_fn,
         generator=loader_generator,
         **extra_kwargs,
@@ -190,6 +200,15 @@ class MegatronPretrainingSampler:
         return start_idx, end_idx
 
     def __iter__(self):
+        remaining = self.total_samples - self.consumed_samples
+        if (
+            not self.drop_last
+            and self.micro_batch_times_data_parallel_size > self.micro_batch_size
+            and remaining % self.micro_batch_times_data_parallel_size
+        ):
+            raise ValueError(
+                "drop_last=False requires complete distributed batches with the single sampler."
+            )
         batch = []
         # Last batch will be dropped if drop_last is not set False
         for idx in range(self.consumed_samples, self.total_samples):
@@ -333,6 +352,12 @@ class MegatronPretrainingRandomSampler:
 
     def __iter__(self):
         active_total_samples = self.total_samples - self.last_batch_size
+        if active_total_samples == 0:
+            raise ValueError(
+                "The cyclic sampler requires at least one complete distributed microbatch: "
+                f"got {self.total_samples} samples for micro_batch_size * data_parallel_size = "
+                f"{self.micro_batch_times_data_parallel_size}."
+            )
         self.epoch = self.consumed_samples // active_total_samples
         current_epoch_samples = self.consumed_samples % active_total_samples
         assert current_epoch_samples % self.micro_batch_times_data_parallel_size == 0
@@ -358,7 +383,8 @@ class MegatronPretrainingRandomSampler:
             g = torch.Generator()
             g.manual_seed(self.epoch)
             idx_range_total = torch.randperm(full_bucket_size, generator=g).tolist()
-            idx_range_active = idx_range_total[full_bucket_offset:]
+            # All ranks must consume the same number of complete microbatches.
+            idx_range_active = idx_range_total[full_bucket_offset:active_total_samples]
             idx_range = idx_range_active[self.data_parallel_rank :: self.data_parallel_size]
 
         batch = []

@@ -113,6 +113,18 @@ def inline_profiler(monkeypatch, run_config):
     return start
 
 
+def test_cuda_graph_helper_uses_the_model_collection(monkeypatch, run_config, inline_profiler):
+    """CUDA graph reuse follows the graphed model's pipeline group, not the global grid."""
+    run_config.model.transformer.cuda_graph_impl = "transformer_engine"
+    helper = Mock()
+    monkeypatch.setattr(training, "TECudaGraphHelper", helper)
+
+    inline_profiler(ProfilingConfig())
+
+    model_pg_collection = training.get_attr_wrapped_model.return_value
+    assert helper.call_args.kwargs["pg_collection"] is model_pg_collection
+
+
 @pytest.mark.parametrize(
     "enabled,start_disabled", [(None, False), (False, False), (True, False), (True, True)]
 )
@@ -121,7 +133,7 @@ def test_straggler_setup_uses_native_config(
 ):
     args = training.get_args()
     for config_field in fields(StragglerDetectionConfig):
-        delattr(args, config_field.name)
+        monkeypatch.delattr(args, config_field.name, raising=False)
     run_config.straggler = (
         None
         if enabled is None
