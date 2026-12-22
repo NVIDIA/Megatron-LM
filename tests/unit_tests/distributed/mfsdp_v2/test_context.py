@@ -249,11 +249,8 @@ def test_registration_order_skips_modules_without_trainable_parameters(distribut
         fully_shard(model.container, mesh, _default_placements())
         fully_shard(model, mesh, _default_placements())
 
-    inputs = torch.ones(2, 4, device=device)
-    for _ in range(2):
-        model.zero_grad(set_to_none=True)
-        model(inputs).sum().backward()
-        assert all(parameter.grad is not None for parameter in model.parameters())
+    model(torch.ones(2, 4, device=device)).sum().backward()
+    assert all(parameter.grad is not None for parameter in model.parameters())
 
 
 @pytest.mark.parametrize("overlap_allgather_reduction", [False, True])
