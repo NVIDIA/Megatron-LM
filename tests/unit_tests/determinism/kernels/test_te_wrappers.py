@@ -422,6 +422,9 @@ class TestTEWrappers:
         module = Block()
         inputs = torch.randn(1792, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         probs = torch.rand(1792, device="cuda", requires_grad=True)
+        # Compare the first microbatch with two replays using the same prepared
+        # weights. The harness clears gradients between calls, keeping weights live.
+        experts.set_is_first_microbatch()
         assert_module_replays_bit_exact(
             module,
             (inputs, probs),
@@ -430,6 +433,9 @@ class TestTEWrappers:
             contention=True,
             what=f"canonical cuDNN grouped MLP[{precision}]",
         )
+        if recipe is not None and te_ext._TE_SEQUENTIAL_SUPPORTS_FIRST_MICROBATCH:
+            assert experts.linear_fc1.is_first_microbatch is False
+            assert experts.linear_fc2.is_first_microbatch is False
         if precision == "bf16":
             with pytest.raises(RuntimeError, match="BF16 fused grouped MLP.*nondeterministic"):
                 module(inputs, probs).sum().backward()
