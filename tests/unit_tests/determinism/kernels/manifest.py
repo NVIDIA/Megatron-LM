@@ -1686,6 +1686,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "FP32 gains with the input and gain gradients.",
     ),
     KernelEntry(
+        name="qwen4_exp_ple_context_parallel_conv",
+        sources=("megatron/bridge/models/qwen/qwen4_exp/modeling/per_layer_embedding.py",),
+        tests=(K + "test_qwen4_exp_kernels.py",),
+        kind="torch-op",
+        notes="Replay the indexed causal PLE convolution across CP2 chunk boundaries, including "
+        "the differentiable tail gather, input gradients and convolution weight gradients.",
+    ),
+    KernelEntry(
         name="qwen4_exp_sparse_attention",
         sources=(
             "megatron/bridge/models/qwen/qwen4_exp/modeling/qsa.py",

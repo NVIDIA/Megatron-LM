@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Bit-exact replay of Qwen4-Exp's grouped RMSNorm kernels and its sparse attention.
+"""Bit-exact replay of Qwen4-Exp's grouped RMSNorm, PLE convolution and sparse attention.
 
 ``modeling_qwen4_exp/norms.py`` normalizes each residual stream with Triton forward and backward
 kernels; the norm-gain gradient reduces per-partition FP32 partials in a fixed order. In
@@ -24,6 +24,7 @@ from megatron.bridge.models.qwen.qwen4_exp.modeling.context_parallel import (
     build_context_parallel_layout,
 )
 from megatron.bridge.models.qwen.qwen4_exp.modeling.cudnn_qsa import IndexedQSASelection, cudnn_qsa
+from megatron.bridge.models.qwen.qwen4_exp.modeling.per_layer_embedding import PerLayerEmbedding
 from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa_selection import select_document_blocks
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -136,6 +137,69 @@ def test_grouped_rmsnorm_replay(weight_dtype):
         what=f"Qwen4-Exp grouped RMSNorm with {weight_dtype} gains",
     )
     assert set(grads) == {"in.x", "in.weight"}
+
+
+def test_ple_conv_context_parallel_replay():
+    """Replay the indexed PLE convolution and its cross-rank input and weight gradients."""
+    if Utils.world_size % 2:
+        pytest.skip("PLE tail exchange needs a CP2 group")
+    Utils.initialize_model_parallel(context_parallel_size=2)
+    try:
+        group = ProcessGroupCollection.use_mpu_process_groups().cp
+        seeded()
+        # The two documents have 2- and 12-token zigzag chunks, straddling the 9-token halo.
+        lengths = (8, 48)
+        channels, taps, dilation = 64, 4, 3
+        cu = torch.tensor([0, lengths[0], sum(lengths)], dtype=torch.int32, device="cuda")
+        layout = build_context_parallel_layout(cu, group.size(), group.rank())
+        rows = layout.local_to_global
+        positions = torch.cat([torch.arange(n, device="cuda") for n in lengths])
+        # Exercise the production row planner and convolution without the n-gram table.
+        ple = PerLayerEmbedding.__new__(PerLayerEmbedding)
+        torch.nn.Module.__init__(ple)
+        ple.conv1d = torch.nn.Module()
+        ple.conv_kernel_size, ple.conv_dilation = taps, dilation
+        ple.halo = (taps - 1) * dilation
+        ple._cp_batch_group = group
+        ple._cp_tail_rows, ple._cp_tap_rows = ple._context_parallel_conv_rows(
+            layout, positions, group.rank()
+        )
+
+        def convolve(x, weight):
+            ple.conv1d.weight = weight
+            return ple._causal_dilated_conv(x, positions[rows, None])
+
+        x = torch.randn(sum(lengths), 1, channels, device="cuda", dtype=torch.bfloat16)
+        weight = torch.randn(channels, 1, taps, device="cuda", dtype=x.dtype)
+        grad = torch.randn_like(x)
+        with _deterministic_mode():
+            outputs, grads = assert_replays_bit_exact(
+                convolve,
+                {"x": x[rows].requires_grad_(), "weight": weight.requires_grad_()},
+                grad_outputs={"out": grad[rows]},
+                what="Qwen4-Exp packed PLE convolution with CP2",
+            )
+        # The gather backward returns remote contributions to the input owner.
+        # Replicated weights still need the sum of both ranks' contributions.
+        torch.distributed.all_reduce(grads["in.weight"], group=group)
+        full = x.float().requires_grad_()
+        kernel = weight.detach().float().requires_grad_()
+        docs = []
+        for doc in full.split(lengths):
+            padded = torch.nn.functional.pad(doc.permute(1, 2, 0), (ple.halo, 0))
+            docs.append(
+                torch.nn.functional.conv1d(padded, kernel, dilation=dilation, groups=channels)
+            )
+        ref = torch.cat(docs, dim=-1).permute(2, 0, 1)
+        dx, dw = torch.autograd.grad(ref, (full, kernel), grad.float())
+        for actual, expected in (
+            (outputs["out"], ref[rows]),
+            (grads["in.x"], dx[rows]),
+            (grads["in.weight"], dw),
+        ):
+            assert (actual.float() - expected).norm() < 0.01 * expected.norm()
+    finally:
+        Utils.destroy_model_parallel()
 
 
 @pytest.mark.parametrize("packed", [False, True], ids=("batched", "packed"))
