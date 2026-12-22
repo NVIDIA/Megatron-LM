@@ -198,33 +198,30 @@ def build_for_row_atomic_unpadding(
     alignments = _row_atomic_alignments(tensor_shapes, block_size)
 
     tensor_to_offset: list[int] = []
-    # (start, end, alignment) of every nonempty tensor, in ascending start order.
-    aligned_spans: list[tuple[int, int, int]] = []
-    # Balance ranks by data size, excluding gaps between aligned tensors.
-    data_starts: list[int] = []
-    data_size = 0
-    next_offset = 0
+    # (data_start, buffer_start, numel, alignment) of each nonempty tensor.
+    tensor_anchors: list[tuple[int, int, int, int]] = []
+    data_size = next_offset = 0
     for shape, alignment in zip(tensor_shapes, alignments):
         next_offset = _pad_to_multiple(next_offset, TENSOR_ALIGNMENT)
         tensor_to_offset.append(next_offset)
-        if shape.numel() > 0:
-            data_starts.append(data_size)
-            data_size += shape.numel()
-            aligned_spans.append((next_offset, next_offset + shape.numel(), alignment))
-        next_offset += shape.numel()
+        numel = shape.numel()
+        if numel > 0:
+            tensor_anchors.append((data_size, next_offset, numel, alignment))
+            data_size += numel
+        next_offset += numel
     size = next_offset
 
-    def nearest_aligned_boundary(target: int) -> int:
-        # Snap ``target`` to the closest row/block boundary of the tensor containing it.
-        span_index = bisect.bisect_right(data_starts, target) - 1
-        start, end, alignment = aligned_spans[span_index]
-        target += start - data_starts[span_index]
-        lower = start + ((target - start) // alignment) * alignment
-        upper = min(lower + alignment, end)
-        return lower if target - lower <= upper - target else upper
+    def nearest_aligned_boundary(data_target: int) -> int:
+        # Snap ``data_target`` to the closest row/block boundary of its tensor.
+        idx = bisect.bisect_right(tensor_anchors, data_target, key=lambda anchor: anchor[0]) - 1
+        data_start, buffer_start, numel, alignment = tensor_anchors[idx]
+        offset = data_target - data_start
+        lower = (offset // alignment) * alignment
+        upper = min(lower + alignment, numel)
+        return buffer_start + (lower if offset - lower <= upper - offset else upper)
 
     rank_to_offset = [0]
-    if size > 0:
+    if tensor_anchors:
         for rank in range(1, dp_size):
             # Round the even split to the nearest element before snapping.
             target = (data_size * rank + dp_size // 2) // dp_size
