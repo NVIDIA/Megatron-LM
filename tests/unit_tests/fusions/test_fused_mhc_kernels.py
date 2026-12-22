@@ -420,7 +420,10 @@ class TestTritonHPostBDA:
 
     @_require_triton
     @pytest.mark.parametrize("with_bias", [True, False])
-    @pytest.mark.parametrize("s,b,n,C", [(2, 4, 4, 1024), (1, 2, 2, 256), (64, 8, 4, 4096)])
+    @pytest.mark.parametrize(
+        "s,b,n,C",
+        [(2, 4, 4, 1024), (1, 2, 2, 256), (3, 5, 3, 256), (2, 3, 5, 256), (64, 8, 4, 4096)],
+    )
     def test_fwd_vs_reference(self, s, b, n, C, with_bias):
         """Triton hpb forward output must match the PyTorch reference."""
         from megatron.core.fusions.fused_mhc_kernels import _triton_h_post_bda_fwd
@@ -440,7 +443,15 @@ class TestTritonHPostBDA:
     @_require_triton
     @pytest.mark.parametrize("with_bias", [True, False])
     @pytest.mark.parametrize(
-        "s,b,n,C", [(2, 4, 4, 1024), (1, 2, 2, 256), (64, 8, 4, 4096), (128, 1, 8, 7168)]
+        "s,b,n,C",
+        [
+            (2, 4, 4, 1024),
+            (1, 2, 2, 256),
+            (3, 5, 3, 256),
+            (2, 3, 5, 256),
+            (64, 8, 4, 4096),
+            (128, 1, 8, 7168),
+        ],
     )
     def test_bwd_vs_reference(self, s, b, n, C, with_bias):
         """Triton hpb backward grads must match the PyTorch reference."""
@@ -660,7 +671,10 @@ class TestTritonSinkhorn:
             )
 
     @_require_triton
-    @pytest.mark.parametrize("s,b,n,iters", [(2, 4, 4, 5), (1, 1, 2, 10), (8, 4, 4, 20)])
+    @pytest.mark.parametrize(
+        "s,b,n,iters",
+        [(2, 4, 4, 5), (1, 1, 2, 10), (8, 4, 4, 20), (3, 5, 3, 20), (2, 3, 5, 10), (2, 2, 1, 5)],
+    )
     def test_fwd_bwd_vs_reference(self, s, b, n, iters):
         from megatron.core.fusions.fused_mhc_kernels import triton_fused_sinkhorn
 

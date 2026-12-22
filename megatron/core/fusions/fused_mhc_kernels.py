@@ -188,7 +188,14 @@ if _TRITON_AVAILABLE:
     )
     @triton.jit
     def _triton_sinkhorn_fwd_kernel(
-        inp_ptr, out_ptr, M_init_ptr, N_batch, eps, HC: tl.constexpr, NUM_ITERS: tl.constexpr
+        inp_ptr,
+        out_ptr,
+        M_init_ptr,
+        N_batch,
+        eps,
+        HC: tl.constexpr,
+        NUM_ITERS: tl.constexpr,
+        HC_PAD: tl.constexpr,
     ):
         """Grid: (N_batch,). Each program handles one [HC, HC] matrix."""
         pid = tl.program_id(0)
@@ -196,27 +203,50 @@ if _TRITON_AVAILABLE:
             return
 
         base = pid * HC * HC
-        offs_r = tl.arange(0, HC)
-        offs_c = tl.arange(0, HC)
+        offs_r = tl.arange(0, HC_PAD)
+        offs_c = tl.arange(0, HC_PAD)
         mat_ptrs = base + offs_r[:, None] * HC + offs_c[None, :]
+        mask_r = offs_r < HC
+        mask_c = offs_c < HC
+        mask_2d = mask_r[:, None] & mask_c[None, :]
 
-        logits = tl.load(inp_ptr + mat_ptrs).to(tl.float32)
+        logits = tl.load(inp_ptr + mat_ptrs, mask=mask_2d, other=-float("inf")).to(tl.float32)
         row_max = tl.max(logits, axis=1)
+        if HC != HC_PAD:
+            row_max = tl.where(mask_r, row_max, 0.0)
         # Subtract row_max before exp to keep the exponent numerically stable.
         M = tl.exp2((logits - row_max[:, None]) * TLOG2E)
-        tl.store(M_init_ptr + mat_ptrs, M.to(M_init_ptr.dtype.element_ty))
+        if HC != HC_PAD:
+            M = tl.where(mask_2d, M, 0.0)
+        tl.store(M_init_ptr + mat_ptrs, M.to(M_init_ptr.dtype.element_ty), mask=mask_2d)
 
         row_sum = tl.sum(M, axis=1)
+        if HC != HC_PAD:
+            row_sum = tl.where(mask_r, row_sum, 1.0)
         M = M / row_sum[:, None] + eps
+        if HC != HC_PAD:
+            M = tl.where(mask_2d, M, 0.0)
         col_sum = tl.sum(M, axis=0)
+        if HC != HC_PAD:
+            col_sum = tl.where(mask_c, col_sum, 1.0)
         M = M / (col_sum[None, :] + eps)
+        if HC != HC_PAD:
+            M = tl.where(mask_2d, M, 0.0)
         for _ in range(NUM_ITERS - 1):
             row_sum = tl.sum(M, axis=1)
+            if HC != HC_PAD:
+                row_sum = tl.where(mask_r, row_sum, 1.0)
             M = M / (row_sum[:, None] + eps)
+            if HC != HC_PAD:
+                M = tl.where(mask_2d, M, 0.0)
             col_sum = tl.sum(M, axis=0)
+            if HC != HC_PAD:
+                col_sum = tl.where(mask_c, col_sum, 1.0)
             M = M / (col_sum[None, :] + eps)
+            if HC != HC_PAD:
+                M = tl.where(mask_2d, M, 0.0)
 
-        tl.store(out_ptr + mat_ptrs, M.to(out_ptr.dtype.element_ty))
+        tl.store(out_ptr + mat_ptrs, M.to(out_ptr.dtype.element_ty), mask=mask_2d)
 
     @triton.autotune(
         configs=[triton.Config({}, num_warps=nw) for nw in (1, 2, 4, 8)], key=["HC", "NUM_ITERS"]
@@ -233,6 +263,7 @@ if _TRITON_AVAILABLE:
         eps,
         HC: tl.constexpr,
         NUM_ITERS: tl.constexpr,
+        HC_PAD: tl.constexpr,
     ):
         """Grid: (N_batch,). Each program handles one [HC, HC] backward."""
         pid = tl.program_id(0)
@@ -242,28 +273,39 @@ if _TRITON_AVAILABLE:
         base = pid * HC * HC
         M_ws_base = pid * 2 * NUM_ITERS * HC * HC
         v_ws_base = pid * NUM_ITERS
-        offs_r = tl.arange(0, HC)
-        offs_c = tl.arange(0, HC)
+        offs_r = tl.arange(0, HC_PAD)
+        offs_c = tl.arange(0, HC_PAD)
         mat_ptrs = base + offs_r[:, None] * HC + offs_c[None, :]
+        mask_r = offs_r < HC
+        mask_c = offs_c < HC
+        mask_2d = mask_r[:, None] & mask_c[None, :]
 
-        M = tl.load(M_init_ptr + mat_ptrs).to(tl.float32)
+        M = tl.load(M_init_ptr + mat_ptrs, mask=mask_2d, other=0.0).to(tl.float32)
         for t in range(NUM_ITERS):
             ws_off = M_ws_base + (2 * t) * HC * HC
-            tl.store(ws_M_ptr + ws_off + offs_r[:, None] * HC + offs_c[None, :], M)
+            tl.store(ws_M_ptr + ws_off + offs_r[:, None] * HC + offs_c[None, :], M, mask=mask_2d)
 
             row_sum = tl.sum(M, axis=1)
-            tl.store(ws_rs_ptr + (v_ws_base + t) * HC + offs_r, row_sum)
+            tl.store(ws_rs_ptr + (v_ws_base + t) * HC + offs_r, row_sum, mask=mask_r)
+            if HC != HC_PAD:
+                row_sum = tl.where(mask_r, row_sum, 1.0)
             if t == 0:
                 M = M / row_sum[:, None] + eps
             else:
                 M = M / (row_sum[:, None] + eps)
+            if HC != HC_PAD:
+                M = tl.where(mask_2d, M, 0.0)
 
             ws_off = M_ws_base + (2 * t + 1) * HC * HC
-            tl.store(ws_M_ptr + ws_off + offs_r[:, None] * HC + offs_c[None, :], M)
+            tl.store(ws_M_ptr + ws_off + offs_r[:, None] * HC + offs_c[None, :], M, mask=mask_2d)
 
             col_sum = tl.sum(M, axis=0)
-            tl.store(ws_cs_ptr + (v_ws_base + t) * HC + offs_c, col_sum)
+            tl.store(ws_cs_ptr + (v_ws_base + t) * HC + offs_c, col_sum, mask=mask_c)
+            if HC != HC_PAD:
+                col_sum = tl.where(mask_c, col_sum, 1.0)
             M = M / (col_sum[None, :] + eps)
+            if HC != HC_PAD:
+                M = tl.where(mask_2d, M, 0.0)
 
         # The reverse pass can read scratch written by another warp after layout
         # conversion. Publish all matrix and normalization stores before those reads.
@@ -271,23 +313,31 @@ if _TRITON_AVAILABLE:
 
         # M is the final forward output. It is the right value for the first VJP
         # through the last column-normalization step.
-        grad = tl.load(grad_out_ptr + mat_ptrs).to(tl.float32)
+        grad = tl.load(grad_out_ptr + mat_ptrs, mask=mask_2d, other=0.0).to(tl.float32)
         for t_rev in range(NUM_ITERS):
             t = NUM_ITERS - 1 - t_rev
 
-            col_s = tl.load(ws_cs_ptr + (v_ws_base + t) * HC + offs_c).to(tl.float32)
+            col_s = tl.load(ws_cs_ptr + (v_ws_base + t) * HC + offs_c, mask=mask_c, other=1.0).to(
+                tl.float32
+            )
             grad = grad / (col_s[None, :] + eps)
             col_corr = tl.sum(grad * M, axis=0)
             grad = grad - col_corr[None, :]
+            if HC != HC_PAD:
+                grad = tl.where(mask_2d, grad, 0.0)
             M = tl.load(
                 ws_M_ptr
                 + M_ws_base
                 + (2 * t + 1) * HC * HC
                 + offs_r[:, None] * HC
-                + offs_c[None, :]
+                + offs_c[None, :],
+                mask=mask_2d,
+                other=0.0,
             ).to(tl.float32)
 
-            row_s = tl.load(ws_rs_ptr + (v_ws_base + t) * HC + offs_r).to(tl.float32)
+            row_s = tl.load(ws_rs_ptr + (v_ws_base + t) * HC + offs_r, mask=mask_r, other=1.0).to(
+                tl.float32
+            )
             if t == 0:
                 grad = grad / row_s[:, None]
                 row_corr = tl.sum(grad * (M - eps), axis=1)
@@ -295,25 +345,32 @@ if _TRITON_AVAILABLE:
                 grad = grad / (row_s[:, None] + eps)
                 row_corr = tl.sum(grad * M, axis=1)
             grad = grad - row_corr[:, None]
+            if HC != HC_PAD:
+                grad = tl.where(mask_2d, grad, 0.0)
             M = tl.load(
-                ws_M_ptr + M_ws_base + (2 * t) * HC * HC + offs_r[:, None] * HC + offs_c[None, :]
+                ws_M_ptr + M_ws_base + (2 * t) * HC * HC + offs_r[:, None] * HC + offs_c[None, :],
+                mask=mask_2d,
+                other=0.0,
             ).to(tl.float32)
 
-        M_init = tl.load(M_init_ptr + mat_ptrs).to(tl.float32)
+        M_init = tl.load(M_init_ptr + mat_ptrs, mask=mask_2d, other=0.0).to(tl.float32)
         grad = grad * M_init
-        tl.store(grad_inp_ptr + mat_ptrs, grad.to(grad_inp_ptr.dtype.element_ty))
+        tl.store(grad_inp_ptr + mat_ptrs, grad.to(grad_inp_ptr.dtype.element_ty), mask=mask_2d)
 
     def _triton_sinkhorn_fwd(
         input_logits: Tensor, num_iterations: int, eps: float = 1e-6
     ) -> Tuple[Tensor, Tensor]:
         original_shape = input_logits.shape
         hc = original_shape[-1]
+        hc_pad = triton.next_power_of_2(hc)
         N_batch = input_logits.numel() // (hc * hc)
         dev = input_logits.device
         out = torch.empty(N_batch, hc, hc, dtype=input_logits.dtype, device=dev)
         M_init = torch.empty(N_batch, hc, hc, dtype=input_logits.dtype, device=dev)
         inp = input_logits.contiguous().view(N_batch, hc, hc)
-        _triton_sinkhorn_fwd_kernel[(N_batch,)](inp, out, M_init, N_batch, eps, hc, num_iterations)
+        _triton_sinkhorn_fwd_kernel[(N_batch,)](
+            inp, out, M_init, N_batch, eps, hc, num_iterations, hc_pad
+        )
         return out.view(original_shape), M_init.view(original_shape)
 
     def _triton_sinkhorn_bwd(
@@ -321,6 +378,7 @@ if _TRITON_AVAILABLE:
     ) -> Tensor:
         original_shape = grad_output.shape
         hc = original_shape[-1]
+        hc_pad = triton.next_power_of_2(hc)
         N_batch = grad_output.numel() // (hc * hc)
         dev = grad_output.device
         grad_input = torch.empty(N_batch, hc, hc, dtype=grad_output.dtype, device=dev)
@@ -330,7 +388,7 @@ if _TRITON_AVAILABLE:
         ws_rs = torch.empty(N_batch * num_iterations * hc, dtype=torch.float32, device=dev)
         ws_cs = torch.empty(N_batch * num_iterations * hc, dtype=torch.float32, device=dev)
         _triton_sinkhorn_bwd_kernel[(N_batch,)](
-            go, mi, grad_input, ws_M, ws_rs, ws_cs, N_batch, eps, hc, num_iterations
+            go, mi, grad_input, ws_M, ws_rs, ws_cs, N_batch, eps, hc, num_iterations, hc_pad
         )
         return grad_input.view(original_shape)
 
@@ -643,6 +701,8 @@ if _TRITON_AVAILABLE:
         stride_hr_i,
         stride_hr_j,
         HAS_BIAS: tl.constexpr,
+        N_PAD: tl.constexpr,
+        NN_PAD: tl.constexpr,
         BLOCK_C: tl.constexpr,
         BLOCK_S: tl.constexpr,
     ):
@@ -650,9 +710,11 @@ if _TRITON_AVAILABLE:
         pid_s = tl.program_id(0)
         offs_s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
         mask_s = offs_s < sb
+        offs_n = tl.arange(0, N_PAD)
+        nn_offs = tl.arange(0, NN_PAD)
 
-        g_hp_acc = tl.zeros((BLOCK_S, N), dtype=tl.float32)
-        g_hr_acc = tl.zeros((BLOCK_S, N * N), dtype=tl.float32)
+        g_hp_acc = tl.zeros((BLOCK_S, N_PAD), dtype=tl.float32)
+        g_hr_acc = tl.zeros((BLOCK_S, NN_PAD), dtype=tl.float32)
 
         for c_start in range(0, C, BLOCK_C):
             offs_c = c_start + tl.arange(0, BLOCK_C)
@@ -673,11 +735,7 @@ if _TRITON_AVAILABLE:
                     other=0.0,
                 ).to(tl.float32)
                 dot_hp = tl.sum(go_i * x_tile, axis=1)
-                g_hp_acc += tl.where(
-                    tl.arange(0, N)[None, :] == i,
-                    dot_hp[:, None],
-                    tl.zeros((BLOCK_S, N), dtype=tl.float32),
-                )
+                g_hp_acc += tl.where(offs_n[None, :] == i, dot_hp[:, None], 0.0)
                 for j in tl.static_range(N):
                     orig_j = tl.load(
                         orig_ptr
@@ -688,21 +746,15 @@ if _TRITON_AVAILABLE:
                         other=0.0,
                     ).to(tl.float32)
                     dot_hr = tl.sum(go_i * orig_j, axis=1)
-                    g_hr_acc += tl.where(
-                        tl.arange(0, N * N)[None, :] == j * N + i,
-                        dot_hr[:, None],
-                        tl.zeros((BLOCK_S, N * N), dtype=tl.float32),
-                    )
+                    g_hr_acc += tl.where(nn_offs[None, :] == j * N + i, dot_hr[:, None], 0.0)
 
-        offs_n = tl.arange(0, N)
         tl.store(
             g_hp_ptr + offs_s[:, None] * N + offs_n[None, :],
             g_hp_acc.to(g_hp_ptr.dtype.element_ty),
-            mask=mask_s[:, None],
+            mask=mask_s[:, None] & (offs_n[None, :] < N),
         )
 
         # N is expected to stay small for mHC, so this simple extraction is acceptable.
-        nn_offs = tl.arange(0, N * N)
         for i in tl.static_range(N):
             for j in tl.static_range(N):
                 col_mask = (nn_offs == (i * N + j)).to(tl.float32)
@@ -778,6 +830,8 @@ if _TRITON_AVAILABLE:
             g_hr.stride(1),
             g_hr.stride(2),
             HAS_BIAS=(bias is not None),
+            N_PAD=triton.next_power_of_2(n),
+            NN_PAD=triton.next_power_of_2(n * n),
         )
 
         g_bias = g_x.sum(dim=0).to(dtype=bias.dtype) if bias is not None else None
