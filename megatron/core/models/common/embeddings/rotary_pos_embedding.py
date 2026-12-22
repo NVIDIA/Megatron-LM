@@ -41,6 +41,24 @@ logger = logging.getLogger(__name__)
 __all__ = ['RotaryEmbedding', 'MultimodalRotaryEmbedding']
 
 
+def _move_tensors_to_gpu(module: nn.Module, *attr_names: str) -> None:
+    """Move CPU-initialized tensor attributes on ``module`` to the current CUDA device.
+
+    Raises RuntimeError if a tensor is still on CPU during CUDA graph capture, which
+    prevents a blocking H2D copy inside stream capture.
+    """
+    for name in attr_names:
+        tensor = getattr(module, name, None)
+        if isinstance(tensor, Tensor) and tensor.device.type == 'cpu':
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    f"{type(module).__name__}.{name} is still on CPU during CUDA graph capture; "
+                    "run at least one eager warmup step before capture or disable "
+                    "use_cpu_initialization."
+                )
+            setattr(module, name, tensor.to(device=torch.cuda.current_device()))
+
+
 class RotaryEmbedding(nn.Module):
     """Rotary Embedding for language model.
 
@@ -66,7 +84,6 @@ class RotaryEmbedding(nn.Module):
 
     # Maximum number of ordinary cached entries in the shared constant cache.
     CACHE_CAPACITY_FOR_NON_CG_EMBS = DEFAULT_CONSTANT_TENSOR_CACHE_CAPACITY
-    _INITIALIZED_TENSORS: tuple[str, ...] = ("inv_freq",)
 
     def __init_subclass__(cls, **kwargs) -> None:
         super().__init_subclass__(**kwargs)
@@ -178,7 +195,8 @@ class RotaryEmbedding(nn.Module):
         if cp_group is None:
             cp_group = self.cp_group
 
-        self.move_initialized_tensors_to_gpu()
+        if not torch.cuda.is_current_stream_capturing():
+            self.move_initialized_tensors_to_gpu()
         device, emb_dtype = self._cache_device_and_dtype()
         cache = get_constant_tensor_cache()
         key = ConstantTensorKey.create(
@@ -248,26 +266,16 @@ class RotaryEmbedding(nn.Module):
 
         return freqs
 
-    def move_initialized_tensors_to_gpu(self, attr: str | None = None) -> None:
+    def move_initialized_tensors_to_gpu(self) -> None:
         """Move CPU-initialized frequency tensors to the current CUDA device."""
-        attrs = (attr,) if attr is not None else self._INITIALIZED_TENSORS
-        for name in attrs:
-            tensor = getattr(self, name, None)
-            if isinstance(tensor, Tensor) and tensor.device.type == 'cpu':
-                if torch.cuda.is_current_stream_capturing():
-                    raise RuntimeError(
-                        f"{type(self).__name__}.{name} is still on CPU during CUDA graph capture; "
-                        "run at least one eager warmup step before capture or disable "
-                        "use_cpu_initialization."
-                    )
-                setattr(self, name, tensor.to(device=torch.cuda.current_device()))
+        _move_tensors_to_gpu(self, "inv_freq")
 
     def get_cos_sin(self, max_seq_len: int, offset: int = 0) -> tuple[Tensor, Tensor]:
         """Cosine and sine values for RoPE are precomputed for all positions up to the maximum
         sequence length"""
         # Match get_emb(): CPU initialization defers this persistent tensor's
         # device transfer until its first inference forward.
-        self.move_initialized_tensors_to_gpu("inv_freq")
+        _move_tensors_to_gpu(self, "inv_freq")
         freqs = self.get_freqs_non_repeated(max_seq_len, offset)
         cos = torch.cos(freqs)
         sin = torch.sin(freqs)
@@ -283,7 +291,7 @@ class RotaryEmbedding(nn.Module):
         Returns:
             Tensor: Embeddings after applying RoPE.
         """
-        self.move_initialized_tensors_to_gpu("inv_freq")
+        _move_tensors_to_gpu(self, "inv_freq")
 
         freqs = self.get_freqs_non_repeated(max_seq_len, offset)
         # first part even vector components, second part odd vector components,
@@ -348,7 +356,8 @@ class RotaryEmbedding(nn.Module):
         if cp_group is None:
             cp_group = self.cp_group
 
-        self.move_initialized_tensors_to_gpu()
+        if not torch.cuda.is_current_stream_capturing():
+            self.move_initialized_tensors_to_gpu()
         device, emb_dtype = self._cache_device_and_dtype()
         cache = get_constant_tensor_cache()
         spec = cache.get_instance_spec(self)
@@ -370,37 +379,11 @@ class RotaryEmbedding(nn.Module):
                 "mscale": normalized_mscale,
             },
         )
-        emb_key = ConstantTensorKey.create(
-            spec,
-            {
-                "kind": "emb",
-                "seq_len": seq_len,
-                "offset": offset,
-                "packed_seq": packed_seq,
-                "cp_group": cp_group,
-                "device": device,
-                "dtype": emb_dtype,
-            },
-        )
-
-        uses_default_forward = getattr(type(self).forward, "_is_default_rotary_forward", False)
 
         def _compute_cos_sin() -> tuple[Tensor, Tensor]:
-            if not uses_default_forward:
-                # Preserve subclass forward() overrides (e.g. phase adjustments).
-                result = self.forward(seq_len, offset, packed_seq=packed_seq, cp_group=cp_group)
-                if isinstance(result, tuple):
-                    emb, scale = result
-                else:
-                    emb, scale = result, 1.0
-                register_capture_constant(emb)
-            else:
-                cached_emb = cache.peek(emb_key)
-                if cached_emb is not None:
-                    emb, scale = cached_emb
-                    register_capture_constant(emb)
-                else:
-                    emb, scale = self._compute_sharded_emb(seq_len, offset, packed_seq, cp_group)
+            result = self.forward(seq_len, offset, packed_seq=packed_seq, cp_group=cp_group)
+            emb, scale = result if isinstance(result, tuple) else (result, 1.0)
+            register_capture_constant(emb)
             return self._compute_cos_sin(emb, scale, dtype, mscale=normalized_mscale)
 
         if not cp_sharded:
@@ -484,7 +467,6 @@ class RotaryEmbedding(nn.Module):
 # scope while protecting captured constants.
 setattr(RotaryEmbedding.forward, "cache_clear", RotaryEmbedding.clear_cache)
 setattr(RotaryEmbedding.forward, "cache_parameters", RotaryEmbedding.cache_parameters)
-setattr(RotaryEmbedding.forward, "_is_default_rotary_forward", True)
 
 
 class MultimodalRotaryEmbedding(nn.Module):
