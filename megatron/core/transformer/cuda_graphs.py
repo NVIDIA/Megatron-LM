@@ -16,7 +16,7 @@ from enum import Enum
 from functools import partial, wraps
 from itertools import chain, zip_longest
 from math import ceil
-from typing import Any, Dict, List, TypeVar
+from typing import Any, Dict, List, Self, TypeVar
 from weakref import ReferenceType, WeakKeyDictionary, WeakSet, ref
 
 import torch
@@ -966,17 +966,8 @@ def _register_capture_constants(value: Any) -> None:
                 _register_capture_constants(getattr(leaf, field.name))
 
 
-def _key_owner_cls(key: Hashable) -> type | None:
-    if not isinstance(key, ConstantTensorKey):
-        return None
-    if isinstance(key.owner, ConstantTensorSpec):
-        return key.owner.cls
-    if isinstance(key.owner, type):
-        return key.owner
-    if isinstance(key.owner, ReferenceType):
-        instance = key.owner()
-        return None if instance is None else type(instance)
-    return None
+def _key_spec_cls(key: Hashable) -> type | None:
+    return key.spec.cls if isinstance(key, ConstantTensorKey) else None
 
 
 def clear_all_constant_tensor_caches() -> None:
@@ -993,26 +984,26 @@ class ConstantTensorSpec:
     params: tuple[tuple[str, Hashable], ...]
 
     @classmethod
-    def create(cls, owner_cls: type, params: Mapping[str, Hashable]) -> "ConstantTensorSpec":
+    def create(cls, spec_cls: type, params: Mapping[str, Hashable]) -> "ConstantTensorSpec":
         """Build an immutable, order-independent cache spec from config parameters."""
-        return cls(owner_cls, tuple(sorted(params.items())))
+        return cls(spec_cls, tuple(sorted(params.items())))
 
 
 @dataclass(frozen=True)
 class ConstantTensorKey:
     """Unified lookup key for CUDA-graph-safe constant tensor caches.
 
-    One ``ConstantTensorSpec`` owner can own multiple ``ConstantTensorKey`` entries
+    One ``ConstantTensorSpec`` can be associated with multiple ``ConstantTensorKey`` entries
     (for example different sequence lengths, dtypes, or payload kinds).
     """
 
-    owner: Hashable
+    spec: ConstantTensorSpec
     params: tuple[tuple[str, Hashable], ...]
 
     @classmethod
-    def create(cls, owner: Hashable, params: Mapping[str, Hashable]) -> "ConstantTensorKey":
+    def create(cls, spec: ConstantTensorSpec, params: Mapping[str, Hashable]) -> Self:
         """Build an immutable, order-independent cache key from runtime lookup parameters."""
-        return cls(owner, tuple(sorted(params.items())))
+        return cls(spec, tuple(sorted(params.items())))
 
 
 class ConstantTensorCache:
@@ -1026,24 +1017,21 @@ class ConstantTensorCache:
       - Registers every returned tensor with ``register_capture_constant()`` so live CUDA
         graphs retain their inputs across ``clear()`` / ``clear_all_constant_tensor_caches()``
         and LRU eviction until graph teardown.
-      - Supports optional config-shared ownership via ``ConstantTensorSpec`` with automatic GC
+      - Supports optional config-shared scoping via ``ConstantTensorSpec`` with automatic GC
         eviction when the last live instance sharing a spec is collected. Callers registering
         a spec assume its backing configuration and constant tensors are immutable after init;
-        call ``clear(owner_cls=...)`` or ``evict_owner(spec)`` if modified externally.
+        call ``clear(spec_cls=...)`` or ``evict_spec(spec)`` if modified externally.
     """
 
     def __init__(self, capacity: int = DEFAULT_CONSTANT_TENSOR_CACHE_CAPACITY) -> None:
         self.capacity = capacity
         self.entries: OrderedDict[Hashable, Any] = OrderedDict()
-        self._spec_to_instance_refs: dict[Hashable, set[ReferenceType[object]]] = {}
+        self._spec_to_instance_refs: dict[ConstantTensorSpec, set[ReferenceType[object]]] = {}
         _REGISTERED_CONSTANT_TENSOR_CACHES.add(self)
 
-    def register_spec(self, instance: object, spec: ConstantTensorSpec) -> ConstantTensorSpec:
-        """Track a live instance sharing ``spec`` and evict entries when the last instance dies.
-
-        Idempotent for repeated calls on the same ``(instance, spec)`` pair, so deserialized
-        or deep-copied modules can lazily re-register on first use.
-        """
+    def _track_spec_instance(
+        self, instance: object, spec: ConstantTensorSpec
+    ) -> ConstantTensorSpec:
         instance_refs = self._spec_to_instance_refs.setdefault(spec, set())
         if ref(instance) in instance_refs:
             return spec
@@ -1055,44 +1043,53 @@ class ConstantTensorCache:
             refs.discard(expired_ref)
             if not refs:
                 self._spec_to_instance_refs.pop(spec, None)
-                self.evict_owner(spec)
+                self.evict_spec(spec)
 
         instance_refs.add(ref(instance, _on_instance_gc))
         return spec
 
-    def instance_owner_key(self, instance: object) -> ReferenceType[object]:
-        """Return a per-instance weakref key for unshared modules."""
-        return ref(instance, self._remove_expired_entries)
+    def register_spec(self, instance: object, spec: ConstantTensorSpec) -> ConstantTensorSpec:
+        """Attach ``spec`` to ``instance`` and evict entries when the last instance dies.
 
-    def evict_owner(self, owner: Hashable) -> None:
-        """Remove all ordinary cache entries owned by ``owner``."""
+        Idempotent for repeated calls on the same ``(instance, spec)`` pair, so deserialized
+        or deep-copied modules can lazily re-register on first use.
+        """
+        setattr(instance, "_const_cache_spec", spec)
+        return self._track_spec_instance(instance, spec)
+
+    def get_instance_spec(self, instance: object) -> ConstantTensorSpec:
+        """Return ``instance``'s registered class-level ``ConstantTensorSpec``,
+        or an instance-level spec if that object does not register a class-level spec.
+
+        For example, RotaryEmbedding and YarnRotaryEmbedding both register a spec in their
+        __init__ method, but _Gemma4ProportionalRotaryEmbedding does not.
+        """
+        spec = getattr(instance, "_const_cache_spec", None)
+        if isinstance(spec, ConstantTensorSpec) and spec.cls is type(instance):
+            return self._track_spec_instance(instance, spec)
+        fallback_spec = ConstantTensorSpec.create(type(instance), {"_instance_id": id(instance)})
+        return self._track_spec_instance(instance, fallback_spec)
+
+    def evict_spec(self, spec: ConstantTensorSpec) -> None:
+        """Remove all ordinary cache entries associated with ``spec``."""
         for key in list(self.entries):
-            if isinstance(key, ConstantTensorKey) and key.owner == owner:
+            if isinstance(key, ConstantTensorKey) and key.spec == spec:
                 self.entries.pop(key, None)
 
-    def _remove_expired_entries(self, _expired_ref: ReferenceType[object]) -> None:
-        for key in list(self.entries):
-            if (
-                isinstance(key, ConstantTensorKey)
-                and isinstance(key.owner, ReferenceType)
-                and key.owner() is None
-            ):
-                self.entries.pop(key, None)
+    def entries_for(self, spec_cls: type) -> list[Hashable]:
+        """Return cached keys currently associated with ``spec_cls``."""
+        return [key for key in self.entries if _key_spec_cls(key) is spec_cls]
 
-    def entries_for(self, owner_cls: type) -> list[Hashable]:
-        """Return cached keys currently owned by ``owner_cls``."""
-        return [key for key in self.entries if _key_owner_cls(key) is owner_cls]
-
-    def clear(self, owner_cls: type | None = None) -> None:
-        """Clear ordinary cached entries (all, or only those owned by ``owner_cls``).
+    def clear(self, spec_cls: type | None = None) -> None:
+        """Clear ordinary cached entries (all, or only those associated with ``spec_cls``).
 
         Live CUDA graphs retain their registered capture constants until teardown.
         """
-        if owner_cls is None:
+        if spec_cls is None:
             self.entries.clear()
             return
         for key in list(self.entries):
-            if _key_owner_cls(key) is owner_cls:
+            if _key_spec_cls(key) is spec_cls:
                 self.entries.pop(key, None)
 
     def parameters(self) -> dict[str, int | bool]:

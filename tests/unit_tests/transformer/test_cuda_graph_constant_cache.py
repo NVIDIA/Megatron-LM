@@ -236,7 +236,7 @@ def test_gpt_flash_decode_cache_capture_and_lazy_compute():
         Utils.destroy_model_parallel()
 
 
-def test_generic_owner_spec_sharing_and_eviction():
+def test_generic_spec_sharing_and_eviction():
     """Shared cache isolates classes via ConstantTensorSpec.cls without per-class cache attrs."""
     clear_all_constant_tensor_caches()
     cache = get_constant_tensor_cache()
@@ -248,10 +248,12 @@ def test_generic_owner_spec_sharing_and_eviction():
             self.scale = scale
             self.weights = torch.ones(width, dtype=torch.float32, device=device)
             spec = ConstantTensorSpec.create(type(self), {"width": width, "scale": scale})
-            self._cache_spec = cache.register_spec(self, spec)
+            cache.register_spec(self, spec)
 
         def table(self, n: int) -> torch.Tensor:
-            key = ConstantTensorKey.create(self._cache_spec, {"n": n, "device": device})
+            key = ConstantTensorKey.create(
+                cache.get_instance_spec(self), {"n": n, "device": device}
+            )
             return cache.get(
                 key,
                 compute_fn=lambda: torch.outer(
@@ -261,7 +263,9 @@ def test_generic_owner_spec_sharing_and_eviction():
 
     class _OtherConstantModule(_CustomConstantModule):
         def table(self, n: int) -> torch.Tensor:
-            key = ConstantTensorKey.create(self._cache_spec, {"n": n, "device": device})
+            key = ConstantTensorKey.create(
+                cache.get_instance_spec(self), {"n": n, "device": device}
+            )
             return cache.get(
                 key,
                 compute_fn=lambda: torch.outer(
@@ -288,7 +292,7 @@ def test_generic_owner_spec_sharing_and_eviction():
         # Class-scoped clear only evicts _CustomConstantModule entries.
         other_ref = weakref.ref(other_val)
         del shared, diff_val, other_val
-        cache.clear(owner_cls=_CustomConstantModule)
+        cache.clear(spec_cls=_CustomConstantModule)
         assert len(cache.entries_for(_CustomConstantModule)) == 0
         assert len(cache.entries_for(_OtherConstantModule)) == 1
         assert other_ref() is not None
