@@ -2015,7 +2015,21 @@ class MegatronModelBridge(
         filenames: Mapping[str, str],
         tied_registry: MegatronMappingRegistry | None,
     ) -> list[WeightConversionTask]:
-        """Schedule whole conversion tasks from shared checkpoint metadata, without tensor reads."""
+        """Order export tasks by destination HF shard to reduce peak CPU memory.
+
+        The streaming writer buffers a shard's tensors in CPU memory until it can
+        write the complete file. Megatron parameter order can interleave tensors
+        from many HF shards, leaving several partial files in memory at once.
+        Grouping tasks by filename from the HF checkpoint index lets the writer
+        finish and release one shard before starting the next when each task
+        writes to a single known file. Scheduling reads only the index metadata.
+
+        A task that writes to multiple files (including a tied weight's alias)
+        runs once at its earliest filename, so shard buffers can still overlap.
+        Tasks whose destinations are unknown or rank-dependent run last in their
+        original relative order to keep distributed collectives aligned. Without
+        a shard index, the only reordering is to put grouped expert tasks last.
+        """
         # Without placement information, release small tensors before packed experts.
         if not filenames:
             return sorted(
