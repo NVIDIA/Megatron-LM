@@ -93,35 +93,3 @@ def test_param_sync_refreshes_relocated_storage(sync_mode):
             )
     finally:
         Utils.destroy_model_parallel()
-
-
-@pytest.mark.parametrize('fp32_local_accumulation', [False, True])
-def test_main_grad_marked_zeroed_by_owner(fp32_local_accumulation):
-    """DDP marks the parameters whose main_grad it sets to zero at the start of each step.
-
-    Transformer Engine reads the mark: it then adds each weight gradient into main_grad also on
-    the first microbatch, so more than one module can use one weight.
-    """
-    from megatron.core.distributed.param_and_grad_buffer import MAIN_GRAD_ZEROED_BY_OWNER
-
-    Utils.initialize_model_parallel()
-    try:
-        config = DistributedDataParallelConfig(
-            bucket_size=None,
-            param_name_patterns_for_fp32_local_accumulation=(
-                ('all',) if fp32_local_accumulation else ()
-            ),
-        )
-        module = TestModel(129, 128, num_layers=2, bias=False).bfloat16().cuda()
-        model = DistributedDataParallel(
-            TransformerConfig(num_layers=1, num_attention_heads=1), config, module
-        )
-        params = list(module.parameters())
-        for param in params:
-            assert getattr(param, MAIN_GRAD_ZEROED_BY_OWNER) is True
-            param.main_grad.fill_(1.0)
-        model.zero_grad_buffer()
-        for param in params:
-            assert torch.count_nonzero(param.main_grad) == 0
-    finally:
-        Utils.destroy_model_parallel()

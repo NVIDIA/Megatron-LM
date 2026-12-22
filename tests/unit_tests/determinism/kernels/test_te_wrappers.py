@@ -508,12 +508,11 @@ class TestTEWrappers:
         assert torch.count_nonzero(grads["chunk0.head.weight"]) > 0
 
     @pytest.mark.skipif(not _IS_BLACKWELL, reason="MXFP8 output projection requires Blackwell")
-    @pytest.mark.parametrize("zeroed_by_owner", [False, True], ids=["manual", "owner-zeroed"])
-    def test_te_lm_head_mtp_then_main_first_microbatch_replays(self, zeroed_by_owner):
+    @pytest.mark.parametrize("te_adds", [False, True], ids=["fallback", "te_adds"])
+    def test_te_lm_head_mtp_then_main_first_microbatch_replays(self, te_adds, monkeypatch):
         """First microbatch: an MTP call (backward runs last) then the main call of the MXFP8 LM
         head, with the weight gradient of both accumulated into main_grad."""
-        from megatron.core.distributed.param_and_grad_buffer import MAIN_GRAD_ZEROED_BY_OWNER
-
+        monkeypatch.setattr(te_ext, "_te_adds_into_main_grad_on_first_microbatch", lambda: te_adds)
         seeded()
         config = _config(
             fp8="hybrid",
@@ -526,7 +525,6 @@ class TestTEWrappers:
         ).cuda()
         head.weight.main_grad = torch.zeros_like(head.weight, dtype=torch.float32)
         head.weight.grad_added_to_main_grad = False
-        setattr(head.weight, MAIN_GRAD_ZEROED_BY_OWNER, zeroed_by_owner)
 
         class MtpThenMain(torch.nn.Module):
             def __init__(self):

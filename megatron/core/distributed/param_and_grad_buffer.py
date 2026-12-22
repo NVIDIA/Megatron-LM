@@ -50,12 +50,6 @@ from .reduce_scatter_with_fp32_accumulation import reduce_scatter_with_fp32_accu
 
 logger = logging.getLogger(__name__)
 
-# Weight attribute read by Transformer Engine (``transformer_engine.pytorch.constants``). True
-# tells TE that the owner of ``main_grad`` sets it to zero before each step, so TE always adds
-# the weight gradient into ``main_grad``, also on the first microbatch. Then more than one
-# module can use one weight (for example the LM head, used by the main head and the MTP heads).
-MAIN_GRAD_ZEROED_BY_OWNER = "main_grad_zeroed_by_owner"
-
 try:
     if is_torch_min_version("1.13.0"):
         dist_all_gather_func = torch.distributed.all_gather_into_tensor
@@ -1557,9 +1551,6 @@ class _ParamAndGradBuffer:
                 )  # Slice into .grad_data buffer.
                 param.main_grad = torch.empty_like(param.main_grad, dtype=torch.float32)
                 self.extra_main_grads.append(param.main_grad)
-            # reset() sets this main_grad to zero, and DistributedDataParallel.zero_grad_buffer()
-            # calls it at the start of each step.
-            setattr(param, MAIN_GRAD_ZEROED_BY_OWNER, True)
 
             if bucket_id != cur_bucket_id:
                 self.buckets.append(

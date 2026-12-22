@@ -1317,7 +1317,7 @@ def process_mtp_loss(
         ``correct``/``total`` are None when not training. All [s, b, v] allocations for
         one head lives here so ``mtp_loss_early_backward`` can run and release it as a unit.
         """
-        # Without early backward, this head's backward runs after the main head's backward.
+        # Without early backward, this backward runs after the main head's backward.
         later_backward = getattr(output_layer, "backward_after_later_use", None)
         with (
             later_backward() if later_backward is not None and not early_backward else nullcontext()

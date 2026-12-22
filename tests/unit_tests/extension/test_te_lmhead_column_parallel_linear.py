@@ -646,6 +646,24 @@ def _shared_head_gpt(mtp_num_layers, **overrides):
     ).cuda()
 
 
+def _te_adds_on_first_microbatch():
+    """Probe the installed TE: does is_first_microbatch=True add into main_grad?"""
+    import transformer_engine as te
+
+    linear = te.pytorch.Linear(
+        32, 32, bias=False, params_dtype=torch.bfloat16, fuse_wgrad_accumulation=True
+    )
+    x = torch.randn(16, 32, dtype=torch.bfloat16, device="cuda")
+    dy = torch.randn(16, 32, dtype=torch.bfloat16, device="cuda")
+    result = []
+    for fill in (0.0, 1.0):
+        linear.weight.main_grad = torch.full((32, 32), fill, device="cuda")
+        linear.weight.grad_added_to_main_grad = False
+        linear(x.clone().requires_grad_(True), is_first_microbatch=True).backward(dy)
+        result.append(linear.weight.main_grad.clone())
+    return torch.allclose(result[1], result[0] + 1.0, atol=1e-3)
+
+
 @pytest.mark.internal
 @pytest.mark.skipif(
     not _IS_BLACKWELL, reason="MXFP8 output projection requires Blackwell (SM >= 10)"
@@ -692,11 +710,19 @@ class TestSharedLMHeadMainGrad:
             loss.float().sum().backward()
         return model.output_layer.weight.main_grad.detach().clone()
 
+    @pytest.mark.parametrize("te_adds", [False, True], ids=["fallback", "te_adds"])
     @pytest.mark.parametrize("use_ddp", [True, False], ids=["ddp", "manual_main_grad"])
     @pytest.mark.parametrize("mtp_num_layers", [1, 2])
     @pytest.mark.parametrize("quant", ["mxfp8", "fp4"])
-    def test_first_microbatch_keeps_both_heads_gradients(self, use_ddp, mtp_num_layers, quant):
+    def test_first_microbatch_keeps_both_heads_gradients(
+        self, use_ddp, mtp_num_layers, quant, te_adds, monkeypatch
+    ):
         from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+        from megatron.core.extensions import transformer_engine as te_ext
+
+        if te_adds and not _te_adds_on_first_microbatch():
+            pytest.skip("the installed TE overwrites main_grad on the first microbatch")
+        monkeypatch.setattr(te_ext, "_te_adds_into_main_grad_on_first_microbatch", lambda: te_adds)
 
         overrides = {"fp8": None, "fp4": "e2m1"} if quant == "fp4" else {}
         model = _shared_head_gpt(mtp_num_layers, **overrides)
@@ -720,31 +746,27 @@ class TestSharedLMHeadMainGrad:
         rel_err = ((actual - expected).norm() / expected.norm()).item()
         assert rel_err < 1e-3, f"LM-head main_grad lost a contribution (rel. error {rel_err:.3f})"
 
-    def test_mtp_call_keeps_flag_only_without_te_support(self):
-        from megatron.core.distributed.param_and_grad_buffer import MAIN_GRAD_ZEROED_BY_OWNER
-        from megatron.core.extensions.transformer_engine import (
-            _te_adds_into_main_grad_on_first_microbatch,
-        )
+    @pytest.mark.parametrize("te_adds", [False, True], ids=["fallback", "te_adds"])
+    def test_mtp_call_keeps_flag_only_without_te_support(self, te_adds, monkeypatch):
+        from megatron.core.extensions import transformer_engine as te_ext
 
+        monkeypatch.setattr(te_ext, "_te_adds_into_main_grad_on_first_microbatch", lambda: te_adds)
         model_parallel_cuda_manual_seed(123)
-        for owner_zeroed in (False, True):
-            head = TELMHeadColumnParallelLinear(
-                128,
-                256,
-                config=_lm_head_config(
-                    fp8="e4m3", fp8_recipe="mxfp8", gradient_accumulation_fusion=True
-                ),
-                init_method=torch.nn.init.normal_,
-                bias=False,
-            )
-            head.weight.main_grad = torch.zeros_like(head.weight, dtype=torch.float32)
-            setattr(head.weight, MAIN_GRAD_ZEROED_BY_OWNER, owner_zeroed)
-            x = torch.randn(64, 2, 128, dtype=torch.bfloat16, device="cuda")
-            head.is_first_microbatch = True
-            with head.backward_after_later_use():
-                head(x)
-            # With TE support the MTP call refreshes the weight cache and clears the flag.
-            te_adds = _te_adds_into_main_grad_on_first_microbatch(head.weight)
-            assert head.is_first_microbatch is (not te_adds)
+        head = TELMHeadColumnParallelLinear(
+            128,
+            256,
+            config=_lm_head_config(
+                fp8="e4m3", fp8_recipe="mxfp8", gradient_accumulation_fusion=True
+            ),
+            init_method=torch.nn.init.normal_,
+            bias=False,
+        )
+        head.weight.main_grad = torch.zeros_like(head.weight, dtype=torch.float32)
+        x = torch.randn(64, 2, 128, dtype=torch.bfloat16, device="cuda")
+        head.is_first_microbatch = True
+        with head.backward_after_later_use():
             head(x)
-            assert head.is_first_microbatch is False
+        # With TE support the MTP call refreshes the weight cache and clears the flag.
+        assert head.is_first_microbatch is (not te_adds)
+        head(x)
+        assert head.is_first_microbatch is False
