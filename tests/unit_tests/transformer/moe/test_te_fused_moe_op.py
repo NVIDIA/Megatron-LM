@@ -8,6 +8,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from megatron.core.activations import squared_relu
+from megatron.core.fusions.fused_bias_geglu import quick_gelu
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 _MXFP8_CONFIG = dict(
@@ -125,7 +127,38 @@ def test_te_backend_parallel_folding():
             "quantile",
         ),
         ({"moe_single_grouped_weight": False}, "moe_single_grouped_weight"),
-        ({"activation_func_clamp_value": 7.0}, "modified SwiGLU"),
+        ({"activation_func": F.gelu}, "gate"),
+        ({"gated_linear_unit": False}, "squared_relu"),
+        ({"activation_func": squared_relu}, "gate"),
+        ({"glu_linear_offset": 1.0}, "glu_linear_offset"),
+        ({"activation_func_tanh_clamp_scale": 4.0}, "activation_func_tanh_clamp_scale_linear"),
+        (
+            dict(
+                activation_func_tanh_clamp_scale=4.0,
+                activation_func_tanh_clamp_scale_linear=25.0,
+                glu_linear_offset=0.5,
+            ),
+            "glu_linear_offset",
+        ),
+        (
+            dict(
+                activation_func_tanh_clamp_scale=4.0,
+                activation_func_tanh_clamp_scale_linear=25.0,
+                moe_shared_expert_intermediate_size=512,
+                use_grouped_gemm_for_shared_expert=True,
+            ),
+            "use_grouped_gemm_for_shared_expert",
+        ),
+        ({"activation_func": quick_gelu, "glu_linear_offset": float("nan")}, "finite"),
+        ({"activation_func": quick_gelu, "activation_func_clamp_value": -1.0}, "positive"),
+        (
+            {
+                "activation_func": squared_relu,
+                "gated_linear_unit": False,
+                "activation_func_clamp_value": 7,
+            },
+            "hard clamping",
+        ),
         ({"moe_expert_capacity_factor": 1.0}, "moe_expert_capacity_factor"),
         ({"moe_router_load_balancing_type": "sinkhorn"}, "sinkhorn"),
         ({"delay_wgrad_compute": True}, "delay_wgrad"),
@@ -361,8 +394,85 @@ def test_te_mega_op_default_glu_layout(monkeypatch):
     )
 
 
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize("precision", ["bf16", "mxfp8_wire"])
+@pytest.mark.parametrize(
+    "activation,input_scale",
+    [
+        pytest.param(dict(activation_func_clamp_value=0.9), 1, id="clamped-swiglu"),
+        pytest.param(
+            dict(
+                activation_func=quick_gelu, glu_linear_offset=0.5, activation_func_clamp_value=0.9
+            ),
+            1,
+            id="clamped-quick-geglu",
+        ),
+        # Exercise values beyond TE's default clamp, even with small initial weights.
+        pytest.param(dict(activation_func=quick_gelu, glu_linear_offset=0.5), 16, id="quick-geglu"),
+        pytest.param(
+            dict(
+                activation_func_tanh_clamp_scale=4.0, activation_func_tanh_clamp_scale_linear=25.0
+            ),
+            16,
+            id="situ-glu",
+        ),
+        pytest.param(
+            dict(
+                activation_func_tanh_clamp_scale=2.5,
+                activation_func_tanh_clamp_scale_linear=11.0,
+                use_transformer_engine_op_fuser=True,
+            ),
+            16,
+            id="situ-glu-custom",
+        ),
+        pytest.param(
+            dict(
+                activation_func=squared_relu,
+                gated_linear_unit=False,
+                use_transformer_engine_op_fuser=True,
+            ),
+            1,
+            id="srelu",
+        ),
+        pytest.param(
+            dict(
+                activation_func=squared_relu,
+                gated_linear_unit=False,
+                use_fused_weighted_squared_relu=True,
+                activation_func_tanh_clamp_scale=0.75,
+            ),
+            1,
+            id="tanh-srelu",
+        ),
+    ],
+)
+def test_te_mega_op_activations(precision, activation, input_scale, monkeypatch):
+    """Compare activation semantics and routing gradients independently of TE fusion choices."""
+    _check_te_mega_op_matches_native_moe(
+        precision=precision,
+        static_capacity=False,
+        accumulate_main_grad=False,
+        monkeypatch=monkeypatch,
+        tp=1,
+        # Exercise both contiguous and block-interleaved GLU weights.
+        interleave_size=(
+            32 if precision == "mxfp8_wire" and activation.get("gated_linear_unit", True) else None
+        ),
+        activation=activation,
+        input_scale=input_scale,
+    )
+
+
 def _check_te_mega_op_matches_native_moe(
-    precision, static_capacity, accumulate_main_grad, monkeypatch, tp, *, interleave_size=32
+    precision,
+    static_capacity,
+    accumulate_main_grad,
+    monkeypatch,
+    tp,
+    *,
+    interleave_size=32,
+    activation=None,
+    input_scale=1,
 ):
     """Compare two in-flight microbatches against separately computed native gradients."""
     from tests.unit_tests.test_utilities import Utils
@@ -393,6 +503,8 @@ def _check_te_mega_op_matches_native_moe(
         "gradient_accumulation_fusion": accumulate_main_grad,
         "moe_use_grouped_tensor": True,
     }
+    if activation is not None:
+        options.update(activation)
     if interleave_size is not None:
         options["moe_mlp_glu_interleave_size"] = interleave_size
     if precision != "bf16":
@@ -407,7 +519,9 @@ def _check_te_mega_op_matches_native_moe(
         moe_megakernel_backend=None,
         moe_expert_capacity_factor=1.0,
         moe_expert_rank_capacity_factor=None,
-        use_transformer_engine_op_fuser=True,
+        # Use the native activation as an independent oracle for the TE op mapping.
+        use_transformer_engine_op_fuser=activation is None,
+        use_fused_weighted_squared_relu=False,
         moe_dispatch_fwd_dtype="bf16",
         moe_combine_bwd_dtype="bf16",
         moe_token_dispatcher_type="alltoall",
@@ -447,6 +561,8 @@ def _check_te_mega_op_matches_native_moe(
         mega_ops = []
         for batch in range(2):
             hidden = torch.randn(32, 1, 512, device="cuda", dtype=torch.bfloat16)
+            if input_scale != 1:
+                hidden.mul_(input_scale)
             reference_hidden = hidden.clone().requires_grad_()
             candidate_hidden = hidden.clone().requires_grad_()
             indices = torch.rand(32, 4, device="cuda").topk(2, dim=-1).indices

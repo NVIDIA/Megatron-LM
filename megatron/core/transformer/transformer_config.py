@@ -294,7 +294,7 @@ class TransformerConfig(ModelParallelConfig):
     activation_func_tanh_clamp_scale: Optional[float] = None
     """If set, precondition the input of the activation function with `s * tanh(x / s)`, where `s`
     is this value. For a gated activation (silu only) this instead selects SiTU-GLU. The fused MoE
-    path (use_transformer_engine_op_fuser) requires a Transformer Engine with ScaledTanhSReLU."""
+    path requires ScaledSiTUGLU for SiTU-GLU or ScaledTanhSReLU for squared ReLU."""
 
     activation_func_tanh_clamp_scale_linear: Optional[float] = None
     """Soft clamp scale for the linear (up) half of a gated activation, decoupled from the gate
@@ -1010,6 +1010,7 @@ class TransformerConfig(ModelParallelConfig):
     grouped MLP, and combine in one Transformer Engine Sequential. It requires
     moe_single_grouped_weight, NVTE_MOE_OVERLAP=1 and compact top-k probabilities
     and expert IDs without per-expert token dropping. Router fusion is optional.
+    TE chooses whether the scaled expert activation can fuse with EP communication.
     When set, the backend owns dispatch and combine. The native dispatcher settings
     moe_token_dispatcher_type and moe_flex_dispatcher_backend do not select its transport.
     """
@@ -2229,14 +2230,41 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError("The TE MoE backend requires MXFP8 compute with FP8 parameters")
         if self.params_dtype != torch.bfloat16:
             raise ValueError("The TE MoE backend requires params_dtype=torch.bfloat16")
-        if not self.gated_linear_unit or self.activation_func != F.silu:
-            raise ValueError("The TE MoE backend currently requires SwiGLU")
-        if (
-            self.glu_linear_offset != 0
-            or self.activation_func_clamp_value is not None
-            or self.activation_func_tanh_clamp_scale is not None
+        # Validate the math of the scaled activation. TE chooses which operations to fuse.
+        if self.gated_linear_unit:
+            if self.activation_func not in (F.silu, quick_gelu):
+                raise ValueError("The TE MoE backend requires a silu or quick_gelu gate")
+            if self.activation_func == F.silu and self.glu_linear_offset != 0:
+                raise ValueError("TE MoE SwiGLU and SiTU-GLU require glu_linear_offset=0")
+            if (
+                self.activation_func_tanh_clamp_scale is not None
+                and self.activation_func_tanh_clamp_scale_linear is None
+            ):
+                raise ValueError(
+                    "TE MoE SiTU-GLU requires activation_func_tanh_clamp_scale_linear "
+                    "because ScaledSiTUGLU always clamps both branches"
+                )
+            if (
+                self.activation_func_tanh_clamp_scale is not None
+                and self.moe_shared_expert_intermediate_size is not None
+                and self.use_grouped_gemm_for_shared_expert
+            ):
+                # The separate grouped shared expert would silently run plain SwiGLU.
+                raise ValueError("Disable use_grouped_gemm_for_shared_expert for SiTU-GLU")
+        elif self.activation_func != squared_relu:
+            raise ValueError("The TE MoE backend requires squared_relu for non-gated experts")
+        elif self.activation_func_clamp_value is not None or self.glu_linear_offset != 0:
+            raise ValueError("TE MoE squared_relu does not support hard clamping or a GLU offset")
+        for name in (
+            "activation_func_clamp_value",
+            "activation_func_tanh_clamp_scale",
+            "activation_func_tanh_clamp_scale_linear",
         ):
-            raise ValueError("The TE MoE backend does not support modified SwiGLU")
+            scale = getattr(self, name)
+            if scale is not None and (not math.isfinite(scale) or scale <= 0):
+                raise ValueError(f"TE MoE requires a finite positive {name}")
+        if not math.isfinite(self.glu_linear_offset):
+            raise ValueError("TE MoE requires a finite glu_linear_offset")
         unsupported = (
             "add_bias_linear",
             "moe_apply_probs_on_input",
@@ -3884,7 +3912,7 @@ class TransformerConfig(ModelParallelConfig):
             and "moe_act" in self.recompute_modules
         ):
             raise ValueError(
-                "The TE MoE backend manages its fused SwiGLU activation internally. "
+                "The TE MoE backend manages its expert activation internally. "
                 "Use 'moe' instead of 'moe_act' in recompute_modules."
             )
 

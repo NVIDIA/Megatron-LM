@@ -671,7 +671,8 @@ FP8 training provides benefits across all three performance walls:
 #### Transformer Engine fused MoE op with NCCL EP
 
 Select `moe_megakernel_backend="te"` to execute routed experts through `TEFusedMoEOp`,
-currently composed as a TE `Sequential`: `MoeDispatch -> GroupedLinear -> ScaledSwiGLU -> GroupedLinear -> MoeCombine`.
+a TE `Sequential` that computes
+`MoeDispatch -> GroupedLinear -> scaled activation -> GroupedLinear -> MoeCombine`.
 MCore retains routing, expert parameters, optimizer state, DDP hooks, and checkpoint keys.
 The backend passes the same NCCL EP `EpBuffer` to dispatch and combine, and allocates a
 new buffer for each forward so pending microbatches retain their own backward routing state.
@@ -679,7 +680,30 @@ Token counts and dispatched routing probabilities stay inside the MegaMoE op thr
 This path uses NCCL EP communication and TE grouped MLP operations; it does not require
 cuDNN MegaMoE or selection of a whole-MoE fused kernel.
 
-The TE backend requires SwiGLU without activation clamping or a linear offset.
+The expert activation must be expressible by the installed TE basic operation. The
+scaled operation multiplies its output by the router probability before FC2.
+
+| Expert activation | TE operation | MCore settings |
+| --- | --- | --- |
+| SwiGLU | `ScaledSwiGLU` | Gated `silu` |
+| Clamped SwiGLU | `ScaledClampedQGeGLU` | Gated `silu` with `activation_func_clamp_value` |
+| Quick-GeGLU | `ScaledClampedQGeGLU` | Gated `quick_gelu` with `glu_linear_offset` and optional `activation_func_clamp_value` |
+| SiTU-GLU | `ScaledSiTUGLU` | Gated `silu` with both `activation_func_tanh_clamp_scale` and `activation_func_tanh_clamp_scale_linear` |
+| Squared ReLU | `ScaledSReLU` | Non-gated `squared_relu` |
+| Tanh Squared ReLU | `ScaledTanhSReLU` | Non-gated `squared_relu` with `activation_func_tanh_clamp_scale` |
+
+Only Quick-GeGLU accepts a nonzero linear offset. Omitting its clamp leaves both
+branches unclamped. SiTU-GLU requires a positive scale for each branch. Leave
+`use_grouped_gemm_for_shared_expert` disabled for SiTU-GLU because that separate
+shared expert path only implements SwiGLU. MCore raises an error if the requested
+routed expert operation is missing.
+
+TE selects the fusion plan for the activation, precision, layout and hardware.
+Only `FusedMoE` overlaps expert computation with EP communication. TE can also
+run separate dispatch and combine around a fused grouped MLP or individual
+operations. A compatible TE update can enable overlap for more activations
+without changing the MCore configuration. Kernel execution errors propagate.
+
 Set `NVTE_MOE_OVERLAP=1` before constructing the model. The backend checks this setting
 at initialization. Overlap also requires a compatible TE build, registered EP GEMM kernels
 and supported shapes on Blackwell (SM100/SM103) or Rubin (SM107). Check that TE selected
@@ -771,7 +795,7 @@ specified `attn`. Use `transformer_engine` for partial capture.
 | Activation recomputation | Supported execution |
 | --- | --- |
 | Selective `moe` | Eager, TE attention only, TE whole MoE or whole layer, and full iteration. Existing dropout and input jitter constraints apply. |
-| Selective `moe_act` | Unsupported. TE manages the SwiGLU intermediates internally. |
+| Selective `moe_act` | Unsupported. TE manages expert activation intermediates internally. |
 | Full (`uniform` or `block`) | Eager and full iteration, with fine-grained activation offloading disabled. |
 
 A graph ending at `moe_router` or `moe_preprocess` splits the MoE checkpoint region.
