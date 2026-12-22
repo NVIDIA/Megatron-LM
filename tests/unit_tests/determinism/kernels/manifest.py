@@ -368,14 +368,6 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "bit-identical to (tensor.float() * scale).to(tensor.dtype).",
     ),
     KernelEntry(
-        name="fused_count_zeros",
-        sources=("megatron/core/fusions/fused_count_zeros.py",),
-        tests=(K + "test_fused_triton_kernels.py",),
-        kind="triton",
-        notes="Exact int64 zero-element count via grid-strided atomic_add; integer addition is "
-        "commutative and associative, so the count is bit-identical to torch.count_nonzero.",
-    ),
-    KernelEntry(
         name="fused_mixed_add",
         sources=("megatron/core/fusions/fused_mixed_add.py",),
         tests=(K + "test_fused_triton_kernels.py",),

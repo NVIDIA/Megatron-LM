@@ -2,7 +2,7 @@
 
 """Gradient clipping."""
 
-from typing import List, Optional, Union
+from typing import Dict, List, Optional, Union
 
 import torch
 from torch import inf
@@ -46,15 +46,26 @@ except ImportError:
         multi_tensor_scale_impl = local_multi_tensor_scale
         multi_tensor_scale_tensor_impl = None
 
-
-from ..fusions.fused_count_zeros import count_zeros_in_tensors
 from ..tensor_parallel import (
     gtp_local_pad_zero_count,
     param_is_not_gtp_duplicate,
     param_is_not_tensor_parallel_duplicate,
 )
 from ..transformer.module import param_is_not_shared
-from ..utils import get_data_parallel_group_if_dtensor, to_local_if_dtensor
+from ..utils import (
+    get_data_parallel_group_if_dtensor,
+    local_multi_tensor_count_zeros,
+    to_local_if_dtensor,
+)
+
+try:
+    from transformer_engine.pytorch.optimizers import multi_tensor_count_zeros
+
+    multi_tensor_count_zeros_impl = multi_tensor_count_zeros
+except ImportError:
+    multi_tensor_count_zeros_impl = local_multi_tensor_count_zeros
+
+_TE_COUNT_ZEROS_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 
 def get_grad_norm_fp32(
@@ -233,6 +244,32 @@ def _gtp_pad_zero_count(param: torch.Tensor, grad: torch.Tensor) -> int:
     return pad_zeros or 0
 
 
+def _count_zeros_in_grads(grads: List[torch.Tensor], total_num_zeros: torch.Tensor) -> None:
+    if not grads:
+        return
+    dummy_overflow_buf = torch.zeros(1, dtype=torch.int, device=total_num_zeros.device)
+    if multi_tensor_count_zeros_impl is local_multi_tensor_count_zeros:
+        count = multi_tensor_applier(multi_tensor_count_zeros_impl, dummy_overflow_buf, [grads])
+        if count is not None:
+            total_num_zeros.add_(count)
+        return
+
+    by_dtype: Dict[torch.dtype, List[torch.Tensor]] = {}
+    fallback: List[torch.Tensor] = []
+    for grad in grads:
+        if grad.is_cuda and grad.is_contiguous() and grad.dtype in _TE_COUNT_ZEROS_DTYPES:
+            by_dtype.setdefault(grad.dtype, []).append(grad)
+        else:
+            fallback.append(grad)
+
+    for group in by_dtype.values():
+        count = multi_tensor_applier(multi_tensor_count_zeros_impl, dummy_overflow_buf, [group])
+        if count is not None:
+            total_num_zeros.add_(count)
+    for grad in fallback:
+        total_num_zeros.add_(torch.sum(grad == 0))
+
+
 def count_zeros_fp32(
     parameters: Union[List[torch.Tensor], torch.Tensor],
     grad_stats_parallel_group: torch.distributed.ProcessGroup,
@@ -299,7 +336,7 @@ def count_zeros_fp32(
             grads.append(grad)
             total_pad_zeros += _gtp_pad_zero_count(param, grad)  # exclude structural GTP padding
 
-    count_zeros_in_tensors(grads, total_num_zeros)
+    _count_zeros_in_grads(grads, total_num_zeros)
     if total_pad_zeros:
         total_num_zeros.sub_(total_pad_zeros)
 

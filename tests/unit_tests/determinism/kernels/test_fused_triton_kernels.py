@@ -34,7 +34,6 @@ from torch.utils.checkpoint import checkpoint
 
 from megatron.core import config as mcore_config
 from megatron.core.fusions import fused_mhc_kernels
-from megatron.core.fusions.fused_count_zeros import count_zeros_in_tensors
 from megatron.core.fusions.fused_float_upcast import upcast_storage_range_to_fp32
 from megatron.core.fusions.fused_grad_scale import scale_inplace_with_fp32_precision
 from megatron.core.fusions.fused_indices_converter import fused_indices_to_multihot
@@ -411,59 +410,6 @@ def test_scale_inplace_with_fp32_precision_replays_and_matches_torch(dtype):
         what="scale_inplace_with_fp32_precision",
     )
     assert bytes_equal(outputs["out"], (src.float() * scale).to(dtype))
-
-
-# --- Vectorized zero-element counting --------------------------------------------------------
-
-
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
-def test_count_zeros_in_tensors_replays_and_matches_torch(dtype):
-    seeded()
-    backing = torch.randn(500_000, device="cuda", dtype=dtype)
-    backing[torch.rand_like(backing, dtype=torch.float32) < 0.25] = 0.0
-    backing[0] = -0.0
-    backing[1] = float("nan")
-    backing[2] = float("inf")
-    # Mix adjacent slices sharing storage, a gapped slice, and a disjoint tensor.
-    disjoint = torch.zeros(12_345, device="cuda", dtype=dtype)
-    disjoint[::7] = 1.0
-    tensors = (backing[:100_003], backing[100_003:300_000], backing[350_000:499_999], disjoint)
-
-    def _run(*ts):
-        out = torch.zeros(1, dtype=torch.int64, device="cuda")
-        return count_zeros_in_tensors(ts, out)
-
-    outputs, _ = assert_replays_bit_exact(
-        _run, tensors, replays=3, backward=False, contention=True, what="count_zeros_in_tensors"
-    )
-    expected = sum(t.numel() - torch.count_nonzero(t).item() for t in tensors)
-    assert outputs["out"].item() == expected
-
-
-def test_count_zeros_in_tensors_batched_disjoint_replays():
-    """Exercise multi-batch (>32) disjoint tensors via _count_zeros_batch32_kernel."""
-    seeded()
-    tensors = []
-    for i in range(70):
-        t = torch.randn(4097 + (i % 5) * 1024, device="cuda", dtype=torch.float32)
-        t[torch.rand_like(t) < 0.2] = 0.0
-        tensors.append(t)
-    tensors = tuple(tensors)
-
-    def _run(*ts):
-        out = torch.zeros(1, dtype=torch.int64, device="cuda")
-        return count_zeros_in_tensors(ts, out)
-
-    outputs, _ = assert_replays_bit_exact(
-        _run,
-        tensors,
-        replays=3,
-        backward=False,
-        contention=True,
-        what="count_zeros_in_tensors batched",
-    )
-    expected = sum(t.numel() - torch.count_nonzero(t).item() for t in tensors)
-    assert outputs["out"].item() == expected
 
 
 # --- Mixed-dtype in-place addition (BF16/FP16 += FP32) ---------------------------------------
