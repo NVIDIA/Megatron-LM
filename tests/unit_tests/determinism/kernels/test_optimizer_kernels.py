@@ -25,7 +25,11 @@ from megatron.core.optimizer.clip_grads import clip_grad_by_total_norm_fp32, get
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
-from megatron.core.optimizer.param_norm_constraints import EmbeddingMinNormRecipe, ParamNormPlan
+from megatron.core.optimizer.param_norm_constraints import (
+    EmbeddingMinNorm,
+    ParamNormConstraint,
+    ParamNormPlan,
+)
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.training.tensor_metrics.definitions import L2NormMetric, _fused_l2_norm_impl
 from megatron.training.utils.common_utils import _get_param_data
@@ -55,9 +59,10 @@ class TestGradNormAndClip:
 
     @pytest.mark.parametrize("bf16", [False, True])
     @pytest.mark.parametrize("expert", [False, True])
+    @pytest.mark.parametrize("duplicate", [False, True])
     @pytest.mark.single_rank
-    def test_param_norm_uses_model_precision(self, run_config, bf16, expert):
-        """Config-owned precision selects the same weights as the legacy norm path."""
+    def test_param_norm_uses_model_precision(self, run_config, bf16, expert, duplicate):
+        """Precision selects the weights; replicas contribute only on their owning rank."""
         from megatron.training.utils import common_utils
 
         run_config.model.transformer.bf16 = bf16
@@ -65,7 +70,8 @@ class TestGradNormAndClip:
         model.weight.data.fill_(3)
         model.weight.main_param = torch.full_like(model.weight, 4, dtype=torch.float32)
         model.weight.allreduce = not expert
-        expected = (2 * (4 if bf16 else 3) ** 2) ** 0.5
+        model.weight.shared = duplicate
+        expected = 0 if duplicate else (2 * (4 if bf16 else 3) ** 2) ** 0.5
         norms = [common_utils.calc_params_l2_norm(model) for _ in range(3)]
         assert norms == [norms[0]] * 3
         assert norms[0] == pytest.approx(expected)
@@ -365,11 +371,12 @@ def test_embedding_min_norm_projection_replays(monkeypatch, end_in_padding):
     chunk = torch.nn.ParameterList([embedding])
     chunk.config = SimpleNamespace(tensor_model_parallel_size=1, gtp_weight_remat_size=2)
     plan = ParamNormPlan.build(
-        EmbeddingMinNormRecipe(min_norm),
+        [ParamNormConstraint.rows(embedding, EmbeddingMinNorm(min_norm))],
         [chunk],
-        [embedding],
         local_range=lambda _: (start, end),
-        data_parallel_group=Mock(spec=torch.distributed.ProcessGroup, rank=lambda: 0),
+        data_parallel_group=Mock(
+            spec=torch.distributed.ProcessGroup, rank=lambda: 0, size=lambda: 2
+        ),
         report_metrics=True,
     )
     optimizer = SimpleNamespace(_param_norm_plan=plan)

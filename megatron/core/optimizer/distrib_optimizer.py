@@ -66,6 +66,7 @@ from ..fp8_utils import (
 )
 from ..full_cuda_graph import FullIterationGradCopy
 from ..transformer.fsdp_dtensor_checkpoint import (
+    get_model_ep_rank_and_size,
     get_pp_global_layer_prefixes,
     handle_experts_in_state_dict,
     rename_pp_layer_keys,
@@ -83,7 +84,12 @@ from .optimizer import (
 )
 from .optimizer_config import OptimizerConfig
 from .param_layout import FullParamLayout, PerBufferParamLayout, pad_bucket_end, pad_param_start
-from .param_norm_constraints import ParamNormCheck, ParamNormPlan, get_param_norm_recipe
+from .param_norm_constraints import (
+    ParamNormCheck,
+    ParamNormPlan,
+    _collect_param_norm_constraints,
+    get_param_norm_recipe,
+)
 
 logger = getLogger(__name__)
 
@@ -337,10 +343,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         Build mapping between params and their grad buffers.
 
         This method does the initial setup for the method above. This setup
-        includes determining the shard ranges into the param_and_grad_buffer
-        for each data-parallel (DP) rank. Each DP rank keeps range info for
-        all other DP ranks, for the purpose of creating args for
-        reduce-scatter and all-gather.
+        includes determining this data-parallel (DP) rank's shard range into
+        the param_and_grad_buffer. The range comes from
+        _ParamAndGradBucket.get_shard_range, which also gives the local views
+        for the reduce-scatter and all-gather.
         """
 
         data_parallel_rank = param_and_grad_buffer.data_parallel_group.rank()
@@ -358,27 +364,13 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             f"by the group the optimizer shards over."
         )
 
+        # Local DP rank's shard of this bucket; the reduce-scatter and all-gather use the same one.
         bucket = param_and_grad_buffer.buckets[bucket_index]
-        gbuf_size = bucket.grad_data.numel()
-        assert (
-            gbuf_size % data_parallel_world_size == 0
-        ), f"Each bucket's buffer size should be divisible by {data_parallel_world_size}"
-        max_gbuf_range_size = gbuf_size // data_parallel_world_size
-
-        # All world ranges (i.e., across all data parallel ranks).
-        gbuf_world_all_ranges = []
-        for r in range(data_parallel_world_size):
-            # Compute start of chunk in this bucket.
-            gbuf_world_start = r * max_gbuf_range_size
-            gbuf_world_end = min(gbuf_size, gbuf_world_start + max_gbuf_range_size)
-            # Add bucket's offset in grad buffer.
-            gbuf_world_range = Range(
-                gbuf_world_start + bucket.offset, gbuf_world_end + bucket.offset
-            )
-            gbuf_world_all_ranges.append(gbuf_world_range)
-
-        # Local DP's ranges.
-        gbuf_world_range = gbuf_world_all_ranges[data_parallel_rank]
+        gbuf_world_start, gbuf_world_end = bucket.get_shard_range(
+            data_parallel_rank, data_parallel_world_size
+        )
+        # Add bucket's offset in grad buffer.
+        gbuf_world_range = Range(gbuf_world_start + bucket.offset, gbuf_world_end + bucket.offset)
 
         # Get each param's ranges.
         param_range_map = cls._build_model_gbuf_param_range_map(
@@ -978,12 +970,22 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
     def _configure_param_norm_constraints(self, param_norm_check: Optional[ParamNormCheck]) -> None:
         """Build the local plan and report setup errors to the factory check, if supplied."""
-        recipe = get_param_norm_recipe(self.config)
+        # The check carries any caller-supplied recipe. Direct construction uses the config.
+        recipe = (
+            param_norm_check.recipe
+            if param_norm_check is not None
+            else get_param_norm_recipe(self.config)
+        )
         if recipe is not None:
             try:
                 if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+                    selector = (
+                        "embedding_min_norm"
+                        if self.config.embedding_min_norm is not None
+                        else "param_norm_recipe"
+                    )
                     raise ValueError(
-                        "embedding_min_norm requires optimizer-managed FP32 master parameters"
+                        f"{selector} requires optimizer-managed FP32 master parameters"
                     )
                 buffered = {param for buffer in self.buffers for param in buffer.params}
                 owned = [
@@ -992,10 +994,16 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     for p in group["params"]
                     if p in buffered
                 ]
+                # The builder evaluates the recipe once per chunk. Each optimizer takes its
+                # own parameters' constraints from that list. Direct callers collect them here.
+                constraints = (
+                    param_norm_check.constraints_for(owned)
+                    if param_norm_check is not None
+                    else _collect_param_norm_constraints(self.model_chunks, recipe, owned)
+                )
                 self._param_norm_plan = ParamNormPlan.build(
-                    recipe,
+                    constraints,
                     self.model_chunks,
-                    owned,
                     local_range=self._local_param_range,
                     data_parallel_group=self.data_parallel_group,
                     report_metrics=self.distributed_optimizer_instance_id == 0,
@@ -1714,7 +1722,14 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     )
                 name_to_param.update(_name_to_param)
             num_experts = self.model_chunks[0].config.num_moe_experts if self.model_chunks else None
-            name_to_param = handle_experts_in_state_dict(name_to_param, num_experts)
+            ep_rank = ep_size = None
+            if num_experts:
+                # Name experts by the model's own expert-parallel layout, as the checkpoint
+                # handlers in fsdp_dtensor_checkpoint resolve them.
+                ep_rank, ep_size = get_model_ep_rank_and_size(self.model_chunks[0])
+            name_to_param = handle_experts_in_state_dict(
+                name_to_param, num_experts, ep_rank=ep_rank, ep_size=ep_size
+            )
             self.param_to_name = {param: name for name, param in name_to_param.items()}
         assert (
             param in self.param_to_name
@@ -3694,9 +3709,15 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         from .layer_wise_optimizer import _bucket_is_managed_by_layer_wise_optimizer
 
         for model_chunk in self.model_chunks:
-            for bucket_group in (
-                model_chunk.bucket_groups + model_chunk.expert_parallel_bucket_groups
-            ):
+            # The same dispatch order as DistributedDataParallel.start_param_sync.
+            dispatch_order = getattr(model_chunk, "param_gather_bucket_groups", None)
+            if dispatch_order is not None:
+                bucket_groups = dispatch_order()
+            else:
+                bucket_groups = (
+                    model_chunk.bucket_groups + model_chunk.expert_parallel_bucket_groups
+                )
+            for bucket_group in bucket_groups:
                 if not bucket_group.buckets:
                     continue
                 if _bucket_is_managed_by_layer_wise_optimizer(bucket_group.buckets[0]):

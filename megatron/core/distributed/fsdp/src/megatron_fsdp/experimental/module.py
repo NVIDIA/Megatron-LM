@@ -311,12 +311,11 @@ class FsdpModule:
             # prefetches its forward weight planes.
             order.append(event)
         elif prefetch:
-            order.expect(event)
+            order.consume(event)
 
         self.unshard(Phase.FORWARD, wait=True)
         if prefetch:
             self._prefetch_parameter_groups(order, self._schedule_policy.forward_prefetch_size)
-            order.advance()
 
     def unshard(self, phase: Phase | None = None, *, wait: bool = True) -> None:
         """Enqueue this module's all-gather and optionally make compute wait for it.
@@ -353,7 +352,7 @@ class FsdpModule:
         """Prefetch weights for future hooks in this pass."""
 
         def weight_successors() -> Iterator[tuple[FsdpModule, Phase]]:
-            for event in order.successors():
+            for event in order.remaining():
                 phase = _weight_prefetch_phase(event.kind)
                 if phase is not None:
                     yield cast(FsdpModule, event.module), phase
@@ -462,6 +461,12 @@ class FsdpModule:
                 "around backward and backward_dw(), then finish_grad_sync() before "
                 "the optimizer step. Use REDUCE_INNER_ONLY for earlier accumulation calls."
             )
+        if self.context.autograd_completes_execution and self._has_delayed_weight_gradients:
+            raise RuntimeError(
+                "Delayed weight gradients require "
+                "RuntimePolicy(autograd_completes_execution=False) and context.post_backward() "
+                "after backward_dw(): backward_dw() produces gradients after autograd completes."
+            )
         context = self.context
         event = ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.PRE_BACKWARD)
         order = context.execution_order
@@ -469,7 +474,7 @@ class FsdpModule:
         if recording:
             order.append(event)
         else:
-            order.expect(event)
+            order.consume(event)
 
         self.phase = Phase.BACKWARD
         torch.cuda.nvtx.range_push(self._nvtx_label("backward"))
@@ -496,14 +501,13 @@ class FsdpModule:
             # https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/distributed/fsdp/src/docs/runtime_schedule.md#fused-weight-gradients
             # Keep using backward order here. A follow-up could use the next
             # post_accumulate_grad event to choose which module's buffer to allocate early.
-            for next_event in order.successors():
+            for next_event in order.remaining():
                 phase = _weight_prefetch_phase(next_event.kind)
                 if phase is None:
                     continue
                 if phase is Phase.BACKWARD:
                     cast(FsdpModule, next_event.module)._preallocate_partial_gradients()
                 break
-            order.advance()
 
     def post_backward(self) -> None:
         """Finish this module's backward and release weights when safe."""
@@ -524,9 +528,7 @@ class FsdpModule:
         if context.is_recording_execution_order:
             context.execution_order.append(event)
         elif context.prefetch_order is PrefetchOrder.RECORDED:
-            order = context.execution_order
-            order.expect(event)
-            order.advance()
+            context.execution_order.consume(event)
         context.validate_grad_sync()
         self._reduce_gradient_groups()
         if self._has_delayed_weight_gradients:

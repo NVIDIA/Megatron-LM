@@ -133,13 +133,13 @@ class RevisionReportTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("JSON report saved", result.stdout)
 
-    def test_source_verifier_failure_stops_reporting(self):
-        """The revision report cannot mask the existing source-verification gate."""
+    def test_source_verifier_failure_preserves_revision_report(self):
+        """Write repository rows while preserving the source-verification failure."""
         result, rows, provenance, moved = self.run_report(failure="verifier")
         self.assertEqual(result.returncode, 42)
-        self.assertIsNone(rows)
+        self.assertEqual({row["repo_name"] for row in rows}, set(REPOSITORIES))
         self.assertFalse(provenance)
-        self.assertFalse(moved)
+        self.assertTrue(moved)
 
     def test_nonzero_rank_does_not_write_reports(self):
         """Only the reporting rank writes provenance or repository rows."""
