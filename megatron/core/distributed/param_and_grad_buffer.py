@@ -157,12 +157,19 @@ class _ParamAndGradBucket:
         self.params_with_extra_main_grads = params_with_extra_main_grads
         # Cache high-precision (BF16/FP16) routed expert weights tagged for QAT so
         # _post_param_sync has zero loop overhead when QAT is off or when expert
-        # weights use quantized TE storage.
+        # weights use quantized TE storage. BF16 params managed by
+        # LayerWiseDistributedOptimizer are owned whole by one rank and already
+        # fake-quantized in Float16OptimizerWithFloat16Params before the bucket
+        # all-gather, so skip a redundant post-gather pass for them.
         self.fake_quant_high_precision_params = [
             param
             for param in params
             if getattr(param, MOE_EXPERT_FAKE_QUANT_ATTR, None) is not None
             and not _param_uses_quantized_storage(param)
+            and not (
+                param.dtype == torch.bfloat16
+                and getattr(param, 'is_managed_by_layer_wise_optimizer', False)
+            )
         ]
 
         # Layer-wise optimizer attributes for async param gather.

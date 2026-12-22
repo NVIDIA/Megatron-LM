@@ -55,9 +55,9 @@ if HAVE_TRITON:
         BLOCK: tl.constexpr,
         ROWS: tl.constexpr,
     ):
-        pid = tl.program_id(0)
-        rows = pid * ROWS + tl.arange(0, ROWS)
-        cols = tl.arange(0, BLOCK)
+        pid = tl.program_id(0).to(tl.int64)
+        rows = pid * ROWS + tl.arange(0, ROWS).to(tl.int64)
+        cols = tl.arange(0, BLOCK).to(tl.int64)
         mask = (rows < n_rows)[:, None]
         offs = rows[:, None] * BLOCK + cols[None, :]
         x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)

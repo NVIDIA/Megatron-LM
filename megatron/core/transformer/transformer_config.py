@@ -3095,6 +3095,13 @@ class TransformerConfig(ModelParallelConfig):
                     "moe_expert_fake_quant requires bf16 or fp16 training with separate "
                     "fp32 master weights."
                 )
+            if self.freeze_base_model_for_mtp and self.fp8_param:
+                raise ValueError(
+                    "moe_expert_fake_quant with freeze_base_model_for_mtp does not support "
+                    "fp8_param (frozen routed experts have no fp32 master weights to "
+                    "fake-quantize from; disable fp8_param / --fp8-param-gather so frozen "
+                    "experts stay in bf16/fp16)."
+                )
 
         if self.moe_single_grouped_weight or self.moe_single_grouped_bias:
             if not self.moe_grouped_gemm:

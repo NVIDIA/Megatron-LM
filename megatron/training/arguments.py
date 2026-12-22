@@ -1037,11 +1037,14 @@ def validate_args(args, defaults={}):
                 "--moe-expert-fake-quant with --fp8-format requires --fp8-recipe mxfp8, "
                 f"got --fp8-recipe {args.fp8_recipe!r}."
             )
-        if args.skip_train and args.fp8_param_gather:
+        if args.fp8_param_gather and (
+            args.skip_train or args.freeze_all_layers or args.freeze_base_model_for_mtp
+        ):
             raise ValueError(
-                "--moe-expert-fake-quant with --skip-train does not support "
-                "--fp8-param-gather (no fp32 master weights to fake-quantize from; "
-                "omit --fp8-param-gather to keep high-precision weights)."
+                "--moe-expert-fake-quant with --skip-train, --freeze-all-layers, or "
+                "--freeze-base-model-for-mtp does not support --fp8-param-gather "
+                "(frozen or eval-only routed experts have no fp32 master weights to "
+                "fake-quantize from; omit --fp8-param-gather to keep high-precision weights)."
             )
         if not args.num_experts:
             raise ValueError("--moe-expert-fake-quant requires --num-experts.")

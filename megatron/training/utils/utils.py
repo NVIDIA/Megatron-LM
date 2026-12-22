@@ -62,6 +62,11 @@ def initialize_moe_expert_fake_quant_weights(model, optimizer) -> None:
     begin on the target quantization grid while keeping FP32 optimizer master
     weights unrounded.
     """
+    from megatron.core.fp4_utils import is_nvfp4tensor
+    from megatron.core.fp8_utils import (
+        is_float8tensor,
+        is_grouped_tensor_with_quantized_storage,
+    )
     from megatron.core.quantization.fake_quant import (
         MOE_EXPERT_FAKE_QUANT_ATTR,
         maybe_fake_quantize_expert_weight,
@@ -79,9 +84,21 @@ def initialize_moe_expert_fake_quant_weights(model, optimizer) -> None:
     chunks = [model] if isinstance(model, torch.nn.Module) else model
     with torch.no_grad():
         for chunk in chunks:
-            for param in chunk.parameters():
+            for name, param in chunk.named_parameters():
                 if getattr(param, MOE_EXPERT_FAKE_QUANT_ATTR, None) is None:
                     continue
                 if has_active_optimizer and param.requires_grad:
                     continue
+                if (
+                    is_float8tensor(param)
+                    or is_nvfp4tensor(param)
+                    or is_grouped_tensor_with_quantized_storage(param)
+                ):
+                    raise ValueError(
+                        f"Frozen or optimizer-less routed expert parameter '{name}' uses "
+                        f"quantized primary storage ({type(param.data).__name__}) and has no "
+                        "high-precision master weight to fake-quantize from. Omit "
+                        "--fp8-param-gather so frozen experts stay in BF16/FP16, or unfreeze "
+                        "the routed experts."
+                    )
                 maybe_fake_quantize_expert_weight(param)

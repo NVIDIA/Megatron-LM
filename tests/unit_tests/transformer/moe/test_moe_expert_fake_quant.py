@@ -151,8 +151,12 @@ class TestMXFP4FakeQuantKernel:
         not (torch.cuda.is_available() and HAVE_TE_MXFP8),
         reason="CUDA and Transformer Engine MXFP8Quantizer required",
     )
-    def test_mxfp4_is_bit_exact_subset_of_mxfp8(self):
-        """Every OCP MXFP4 value must survive MXFP8 quantization without any rounding error."""
+    def test_mxfp4_is_bit_exact_subset_of_rowwise_mxfp8(self):
+        """Every OCP MXFP4 value survives rowwise (1x32) MXFP8 quantization bit-exactly.
+
+        Columnwise (32x1, used for dgrad) scaling groups across rows, so small values in
+        a column dominated by a larger value in another row can still lose precision.
+        """
         torch.manual_seed(2026)
         w = torch.randn(64, 128, dtype=torch.bfloat16, device="cuda") * 0.5
         w_mxfp4 = fake_quant_mxfp4(w)
@@ -160,6 +164,63 @@ class TestMXFP4FakeQuantKernel:
         w_mxfp8 = quantizer.quantize(w_mxfp4)
         w_deq = w_mxfp8.dequantize(dtype=torch.bfloat16)
         assert torch.equal(w_deq, w_mxfp4)
+
+        # Counterexample showing rowwise exactness vs. columnwise cross-row scaling:
+        # row 1 has scale 2^-16 so W[1, 0] = 2^-17 survives rowwise MXFP8, whereas
+        # col 0 is dominated by W[0, 0] = 6.0 (scale 1.0) and rounds W[1, 0] to 0.
+        w_ce = torch.zeros(32, 32, dtype=torch.bfloat16, device="cuda")
+        w_ce[0, 0] = 6.0
+        w_ce[1, 0] = 2.0**-17
+        w_ce[1, 1] = 6.0 * (2.0**-16)
+        assert torch.equal(fake_quant_mxfp4(w_ce), w_ce)
+
+        q_row = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=True, columnwise=False)
+        assert torch.equal(q_row.quantize(w_ce).dequantize(dtype=torch.bfloat16), w_ce)
+
+        q_col = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=False, columnwise=True)
+        w_col_deq = q_col.quantize(w_ce).dequantize(dtype=torch.bfloat16)
+        assert w_col_deq[1, 0].item() == 0.0
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton kernel")
+    def test_large_tensor_int64_indexing_no_oob(self):
+        """Tensors exceeding 2**31 elements must use 64-bit offsets with no OOB writes.
+
+        Single grouped MoE expert weights (--moe-single-grouped-weight) can exceed
+        2**31 elements (e.g. [128, 4096, 7168]). Allocate a guard region immediately
+        before a 2**31 + 2048 element BF16 view and verify both that the guard is
+        untouched and that the tail past 2**31 is properly fake-quantized.
+        """
+        free_bytes, _ = torch.cuda.mem_get_info()
+        # Need ~4.0 GiB for the backing BF16 buffer plus headroom.
+        if free_bytes < 8 * (1024**3):
+            pytest.skip(f"Need >= 8 GiB free VRAM for >2**31-element test, got {free_bytes}")
+
+        guard_elems = 2048
+        tail_elems = 2048
+        view_elems = (1 << 31) + tail_elems
+        sentinel = torch.tensor(1.25, dtype=torch.bfloat16, device="cuda")
+
+        backing = torch.zeros(guard_elems + view_elems, dtype=torch.bfloat16, device="cuda")
+        backing[:guard_elems].fill_(sentinel)
+        view = backing[guard_elems:].view(-1, 32)
+
+        # Populate the tail rows past index 2**31 with values that must round under MXFP4
+        # (amax=6.0 -> scale=1.0, so 0.875 rounds to 1.0).
+        tail_rows = view[-tail_elems // 32 :]
+        tail_rows.fill_(0.875)
+        tail_rows[:, 0] = 6.0
+        expected_tail = fake_quant_mxfp4(tail_rows.clone())
+
+        fake_quant_mxfp4(view, out=view)
+
+        # Guard region before the view must remain completely untouched.
+        assert torch.all(backing[:guard_elems] == sentinel)
+        # Tail rows past 2**31 must be rounded onto the MXFP4 grid.
+        assert torch.equal(view[-tail_elems // 32 :], expected_tail)
+        assert view[-1, 1].item() == 1.0
+
+        del view, backing
+        torch.cuda.empty_cache()
 
 
 class TestExpertParameterTagging:
@@ -706,3 +767,142 @@ class TestConfigAndArgumentValidation:
         # Frozen routed expert is now on the MXFP4 grid; trainable adapter stays unrounded.
         assert torch.equal(model.frozen_expert.detach(), fake_quant_mxfp4(frozen_orig))
         assert torch.equal(model.adapter.detach(), adapter_orig)
+
+    def test_frozen_quantized_expert_rejected_at_config_and_init(self):
+        """Frozen experts with --fp8-param-gather have no FP32 master and must be rejected
+        both during config/CLI validation and at initialization with an actionable error."""
+        import sys
+        from unittest.mock import patch
+
+        from megatron.core.enums import Fp8Recipe
+        from megatron.core.transformer.transformer_config import TransformerConfig
+        from megatron.training.utils import initialize_moe_expert_fake_quant_weights
+
+        # 1. TransformerConfig rejects freeze_base_model_for_mtp + fp8_param.
+        with pytest.raises(ValueError, match="freeze_base_model_for_mtp"):
+            TransformerConfig(
+                num_layers=2,
+                hidden_size=256,
+                num_attention_heads=4,
+                bf16=True,
+                num_moe_experts=4,
+                moe_ffn_hidden_size=256,
+                fp8="e4m3",
+                fp8_recipe=Fp8Recipe.mxfp8,
+                fp8_param=True,
+                mtp_num_layers=1,
+                freeze_base_model_for_mtp=True,
+                moe_expert_fake_quant="mxfp4",
+            )
+
+        # 2. CLI validate_args rejects --freeze-base-model-for-mtp and --freeze-all-layers
+        #    when combined with --fp8-param-gather.
+        for extra in (
+            (
+                "--use-distributed-optimizer",
+                "--fp8-param-gather",
+                "--position-embedding-type",
+                "rope",
+                "--mtp-num-layers",
+                "1",
+                "--freeze-base-model-for-mtp",
+            ),
+            ("--use-distributed-optimizer", "--fp8-param-gather", "--freeze-all-layers"),
+        ):
+            with patch.object(sys, "argv", ["prog", *self._base_cli_args(*extra)]):
+                parsed = parse_args()
+                with pytest.raises(ValueError, match="does not support --fp8-param-gather"):
+                    validate_args(parsed)
+
+        # 3. Runtime guard catches custom-frozen quantized TE parameters (e.g. LoRA).
+        if torch.cuda.is_available() and HAVE_TE_MXFP8:
+            w = torch.randn(32, 64, dtype=torch.bfloat16, device="cuda")
+            quantizer = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+            q_param = torch.nn.Parameter(quantizer.quantize(w), requires_grad=False)
+            setattr(q_param, MOE_EXPERT_FAKE_QUANT_ATTR, "mxfp4")
+
+            class _FrozenMXFP8Expert(torch.nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.frozen_expert = q_param
+
+            with pytest.raises(ValueError, match="Omit --fp8-param-gather"):
+                initialize_moe_expert_fake_quant_weights([_FrozenMXFP8Expert()], None)
+
+    def test_setup_model_and_optimizer_config_only_initializes_fake_quant(self):
+        """Config-only Python API runs (get_args() is None) must still run step-0
+        fake-quant initialization when cfg.model.transformer.moe_expert_fake_quant is set."""
+        import inspect
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from megatron.training import training as training_mod
+
+        # Verify the guard checks cfg.model.transformer even when get_args() returns None.
+        src = inspect.getsource(training_mod.setup_model_and_optimizer)
+        assert "cfg.model.transformer, 'moe_expert_fake_quant'" in src
+
+        # Directly exercise the exact predicate with args=None.
+        cfg = SimpleNamespace(
+            model=SimpleNamespace(transformer=SimpleNamespace(moe_expert_fake_quant="mxfp4"))
+        )
+        args = None
+        should_init = (
+            getattr(cfg.model.transformer, "moe_expert_fake_quant", None) is not None
+            or getattr(args, "moe_expert_fake_quant", None) is not None
+        )
+        assert should_init is True
+
+        # Also verify initialize_moe_expert_fake_quant_weights works with get_args() == None.
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        expert_w = torch.nn.Parameter(
+            torch.randn(8, 64, dtype=torch.bfloat16, device=device), requires_grad=True
+        )
+        setattr(expert_w, MOE_EXPERT_FAKE_QUANT_ATTR, "mxfp4")
+        orig = expert_w.detach().clone()
+
+        class _M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = expert_w
+
+        with patch("megatron.training.global_vars.get_args", return_value=None):
+            from megatron.training.utils import initialize_moe_expert_fake_quant_weights
+
+            initialize_moe_expert_fake_quant_weights([_M()], None)
+        assert torch.equal(expert_w.detach(), fake_quant_mxfp4(orig))
+
+    def test_layerwise_bf16_param_skipped_in_bucket_post_sync_cache(self):
+        """BF16 routed experts managed by LayerWiseDistributedOptimizer are rounded once on
+        the owner before all-gather and must not be cached for a second post-sync pass."""
+        from megatron.core.distributed.param_and_grad_buffer import _ParamAndGradBucket
+
+        p_distopt = torch.nn.Parameter(torch.randn(4, 32, dtype=torch.bfloat16))
+        setattr(p_distopt, MOE_EXPERT_FAKE_QUANT_ATTR, "mxfp4")
+        p_distopt.is_managed_by_layer_wise_optimizer = False
+
+        p_layerwise = torch.nn.Parameter(torch.randn(4, 32, dtype=torch.bfloat16))
+        setattr(p_layerwise, MOE_EXPERT_FAKE_QUANT_ATTR, "mxfp4")
+        p_layerwise.is_managed_by_layer_wise_optimizer = True
+
+        total = p_distopt.numel() + p_layerwise.numel()
+        buf = torch.zeros(total, dtype=torch.bfloat16)
+        grad_buf = torch.zeros(total, dtype=torch.float32)
+        index_map = {
+            p_distopt: (0, p_distopt.numel(), 0),
+            p_layerwise: (p_distopt.numel(), total, 0),
+        }
+        bucket = _ParamAndGradBucket(
+            params=[p_distopt, p_layerwise],
+            param_data=buf,
+            grad_data=grad_buf,
+            offset=0,
+            numel_unpadded=total,
+            gradient_scaling_factor=1.0,
+            bucket_id=0,
+            param_index_map=index_map,
+            params_with_extra_main_grads=[],
+        )
+
+        cached_ids = [id(p) for p in bucket.fake_quant_high_precision_params]
+        assert cached_ids == [id(p_distopt)]

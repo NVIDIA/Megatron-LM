@@ -3004,9 +3004,13 @@ def setup_model_and_optimizer(
         exit()
 
     # Publish initial fake-quantized MoE expert weights before step 0 forward so
-    # fresh runs, --finetune / --no-load-optim, and eval-only runs all begin on the
-    # target quantization grid while keeping FP32 optimizer master weights unrounded.
-    if getattr(args, 'moe_expert_fake_quant', None) is not None:
+    # fresh runs, --finetune / --no-load-optim, eval-only runs, and config-only
+    # Python API runs (where get_args() is None) all begin on the target
+    # quantization grid while keeping FP32 optimizer master weights unrounded.
+    if (
+        getattr(cfg.model.transformer, 'moe_expert_fake_quant', None) is not None
+        or getattr(args, 'moe_expert_fake_quant', None) is not None
+    ):
         from megatron.training.utils import initialize_moe_expert_fake_quant_weights
 
         initialize_moe_expert_fake_quant_weights(model, optimizer)
