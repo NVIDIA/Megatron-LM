@@ -23,6 +23,17 @@ class DSACrossLayerIndexerState:
     topk_indices: Tensor | None = None
     topk_length: Tensor | None = None
 
+    def replay_selection(self, group_size: int) -> tuple[Tensor, Tensor | None]:
+        """Validate reuse delivery before replaying the owner on its original slots."""
+        if self.topk_indices is None:
+            raise RuntimeError("DSA CLI owner replay is missing the original Top-K")
+        received = self.deferred_cli_target.reuse_count if self.deferred_cli_target else 0
+        if received != group_size - 1:
+            raise RuntimeError(
+                f"DSA CLI owner replay expected {group_size - 1} reuse teachers, received {received}"
+            )
+        return self.topk_indices, self.topk_length
+
     def release_forward_values(self) -> None:
         """Drop temporary tensors after the owner has consumed all teacher targets."""
         self.deferred_cli_target = None

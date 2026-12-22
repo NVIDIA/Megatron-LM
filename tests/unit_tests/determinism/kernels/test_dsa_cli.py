@@ -69,7 +69,7 @@ def test_cli_attention_teacher_replays():
     pytest.importorskip("flash_mla")
     from megatron.core.transformer.experimental_attention_variant import dsa_cudnn_kernels
 
-    if not dsa_cudnn_kernels.supports_fused_cli_target_in_attention_backward():
+    if not dsa_cudnn_kernels.supports_indexer_loss_in_backward():
         pytest.skip("SM90 and the cuDNN CLI teacher-target extension are required")
     torch.manual_seed(31)
     query = torch.randn(4, 1, 64, 576, device="cuda", dtype=torch.bfloat16)

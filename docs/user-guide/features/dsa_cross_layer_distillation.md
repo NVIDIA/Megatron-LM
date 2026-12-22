@@ -69,12 +69,12 @@ for its gradients. The optional teacher output from
 [cuDNN Frontend PR #2556](https://github.com/NVIDIA/cudnn-frontend/pull/2556)
 exports their head-reduced FP32 mass in the original Top-K slot order. Collecting
 this output avoids a separate teacher attention-score recomputation pass for
-each reuse layer. The attention forward computation is unchanged; no CLI-specific
+each layer, including the owner. The attention forward computation is unchanged; no CLI-specific
 FlashMLA forward modification is required.
 
 ### Keep sufficient statistics instead of per-layer loss graphs
 
-For reuse-layer teachers define $T = \sum_i p_i$ and
+For all teachers in a group define $T = \sum_i p_i$ and
 $E = \sum_i \sum_k p_{i,k}\log p_{i,k}$. Their loss contribution is
 
 $$
@@ -87,37 +87,32 @@ The group retains one target sum and one entropy sum; chunking bounds temporary
 per-call work. It does not retain a separate teacher target or student loss graph
 for every reuse layer. Invalid slots and empty rows contribute zero.
 
-When the owner is recomputed, its own teacher is combined with these statistics.
+The owner's attention backward contributes the last teacher.
 One grouped indexer backward uses the averaged target with the coefficient
 multiplied by the actual group size. On a valid row this gives the summed
 student-logit gradient $Nq - \sum_i p_i$. The entropy sum also preserves the
 reported scalar KL loss. Averaging teachers and scaling the gradient alone
 would not reconstruct that scalar loss without the individual entropy terms.
 
-### Match the schedule to full activation recomputation
+### Match the schedule to attention recomputation
 
-1. The original no-grad forward stores the owner's Top-K selection on the
-   existing per-forward IndexShare carrier.
-2. During backward, each reuse layer is recomputed and its attention backward
-   contributes a detached teacher to that owner's accumulator.
-3. After the reuse-layer backwards complete, owner recomputation consumes the
-   statistics, performs the grouped indexer backward, and releases the saved
-   selection and accumulation state.
+The original forward records the owner's Top-K selection on a per-forward
+IndexShare carrier. Each reuse layer contributes its detached teacher during
+attention backward. The owner's attention backward emits the last teacher.
+An autograd edge on the owner query then applies one grouped indexer backward
+and releases the selection and statistics. The group size includes the owner.
 
-Each checkpoint closure retains its forward's carrier, even when multiple
-forwards receive the same packed sequence metadata. This allows backward in
-either order. The owner checks that exactly the expected number of reuse
-teachers has arrived.
-
-The initial implementation requires full uniform recomputation with **one layer
-per chunk**. That order makes reuse teachers available before owner recomputation.
-Recomputing multiple layers together can run the owner's forward before the
-reuse-layer backwards have supplied their teachers. Supporting it requires a
-different state/gradient schedule, not just relaxing the configuration guard.
+- Full recomputation requires uniform one-layer chunks. Selective recomputation
+  of `core_attn` follows the same schedule. Each checkpoint captures its own
+  carrier, even when multiple forwards share packed metadata. Owner replay
+  checks the reuse count and restores the original slots without reselecting.
+- With recomputation disabled or selective recomputation excluding `core_attn`,
+  the original forward saves the indexer inputs until backward. Omit the three
+  recompute arguments below or use `--recompute-granularity selective --recompute-modules mlp`.
 
 ### Re-score the original selection
 
-Owner recomputation scores only the saved Top-K slots. This preserves the
+Grouped indexer backward scores only the saved Top-K slots. This preserves the
 teacher's token order, including ties, and avoids another global selection.
 A Triton kernel gathers selected keys and produces FP32 logits in that order.
 Masked log-softmax then preserves the KL contribution
@@ -173,7 +168,7 @@ CLI requires TileLang, Triton, and the teacher output in cuDNN Frontend
 
 ## When not to enable this path
 
-- The initial implementation supports SM90 cuDNN sparse backward with one
+- The initial implementation supports BF16 SM90 cuDNN sparse backward with one
   physical 64-head block. Fewer real heads use the existing padding, with padded
   LSE set to positive infinity so they contribute zero probability.
 - TP=1 and microbatch size 1 are required. Absorbed latent V dimension is 512 and
@@ -182,7 +177,7 @@ CLI requires TileLang, Triton, and the teacher output in cuDNN Frontend
   sparse attention score recompute limit is 2176 physical slots.
 - CLI supports the GPT DSA stack. Hybrid layer layouts, MTP, dense warm-up,
   and pooled selection are unsupported.
-- Recompute must be full/uniform with one layer per chunk. Each pipeline stage
+- Full recomputation requires uniform one-layer chunks. Each pipeline stage
   must begin on a computing layer, and groups cannot cross stage boundaries.
 - `deterministic_mode` is unsupported: target replay checks do not establish
   deterministic model gradients for the existing atomic backward operations.

@@ -53,6 +53,7 @@ def _config(**overrides):
         moe_router_load_balancing_type="quantile_balancing",
         moe_router_quantile_balancing_estimation_scope="global_batch",
         moe_aux_loss_coeff=0.0,
+        moe_token_dispatcher_type="alltoall",
     )
     kwargs.update(overrides)
     return TransformerConfig(**kwargs)
@@ -197,6 +198,7 @@ def test_qb_main_defaults_to_micro_batch_scope():
         moe_router_score_function="sigmoid",
         moe_router_load_balancing_type="quantile_balancing",
         moe_aux_loss_coeff=0.0,
+        moe_token_dispatcher_type="alltoall",
     )
     assert config.moe_router_quantile_balancing_estimation_scope == "micro_batch"
 
@@ -456,13 +458,18 @@ def test_qb_router_maintains_float32_bias_and_bounds():
     assert router.qb_bin_bounds.dtype == torch.float32
 
 
-def test_qb_paged_stash_retry_discards_failed_attempt_histogram():
+@pytest.mark.parametrize("layer_list", ["moe_layers", "megakernel_moe_layers"])
+def test_qb_paged_stash_retry_discards_failed_attempt_histogram(layer_list):
     from megatron.core.transformer.moe.paged_stash import PagedStashRunner
 
     histogram = torch.ones(3, 7, dtype=torch.int32)
     histogram_ptr = histogram.data_ptr()
     runner = PagedStashRunner.__new__(PagedStashRunner)
-    runner.moe_layers = [SimpleNamespace(router=SimpleNamespace(qb_histogram=histogram))]
+    runner.moe_layers = []
+    runner.megakernel_moe_layers = []
+    getattr(runner, layer_list).append(
+        SimpleNamespace(router=SimpleNamespace(qb_histogram=histogram))
+    )
 
     runner._reset_qb_histograms()
 

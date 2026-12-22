@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import functools
 import inspect
-from typing import TYPE_CHECKING, Optional, Protocol, Tuple
+from typing import TYPE_CHECKING, Callable, Optional, Protocol, Tuple
 
 import torch
 from torch import Tensor
@@ -22,6 +22,7 @@ from megatron.core.transformer.experimental_attention_variant import (
 from megatron.core.utils import get_pg_size, round_up_to_nearest_multiple
 
 if TYPE_CHECKING:
+    from megatron.core.ops.attention.dsa.cli_target import GroupedCLITargetAccumulator
     from megatron.core.packed_seq_params import PackedSeqParams
     from megatron.core.process_groups_config import ProcessGroupCollection
     from megatron.core.transformer.transformer_config import TransformerConfig
@@ -179,6 +180,25 @@ def _get_multi_packed_cp_thd_metadata(
         packed_seq_params.max_seqlen_q,
         packed_seq_params.max_seqlen_kv,
     )
+
+
+def supports_indexer_loss_in_backward(query: Optional[Tensor] = None) -> bool:
+    """Check the SM90 teacher API at setup and the single head block at dispatch."""
+    if query is None:
+        if not torch.cuda.is_available():
+            return False
+    elif not query.is_cuda or query.dtype != torch.bfloat16:
+        return False
+    if _current_sm()[0] != 9 or (
+        query is not None and _flash_mla_head_padding(query.size(2)) != 64
+    ):
+        return False
+    try:
+        _ensure_dsa_namespace()
+        params = inspect.signature(_cudnn_dsa.sparse_attention_backward_wrapper).parameters
+    except (AttributeError, ImportError, OSError, TypeError, ValueError):
+        return False
+    return "return_cli_target" in params and "cli_target_head_count" in params
 
 
 def run_fused_dsa_attention(
@@ -1402,7 +1422,6 @@ def run_fused_qk_topk_with_loss(
     local_packed_cp_query_len: Optional[int] = None,
     packed_seq_params: Optional["PackedSeqParams"] = None,
     cp_size: int = 1,
-    cli_target_accumulator=None,
 ) -> Optional[Tuple[Tensor, Tensor, Tensor]]:
     """Run cuDNN fused indexer and sparse indexer loss for split DSA."""
     del block_size
@@ -1466,7 +1485,6 @@ def run_fused_qk_topk_with_loss(
         packed_max_seqlen_k,
         cp_size,
         tp_group,
-        cli_target_accumulator,
     )
 
 
@@ -1475,18 +1493,6 @@ def _all_reduce_tp_target(target: Tensor, tp_group) -> Tensor:
     if get_pg_size(tp_group) > 1:
         torch.distributed.all_reduce(target, group=tp_group)
     return target
-
-
-def supports_fused_cli_target_in_attention_backward() -> bool:
-    """Return whether the installed SM90 cuDNN DSA wrapper exposes CLI target output."""
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
-        return False
-    try:
-        _ensure_dsa_namespace()
-        parameters = inspect.signature(_cudnn_dsa.sparse_attention_backward_wrapper).parameters
-    except (AttributeError, ImportError, OSError, TypeError, ValueError):
-        return False
-    return "return_cli_target" in parameters and "cli_target_head_count" in parameters
 
 
 def _pad_indexer_heads_for_backward(q_bshd: Tensor, w_bsh: Tensor) -> Tuple[Tensor, Tensor, int]:
@@ -1792,7 +1798,6 @@ def _compute_sparse_indexer_loss_and_grads(
     query_valid_rows: Optional[Tensor],
     calculate_per_token_loss: bool,
     tp_group,
-    cli_target_accumulator=None,
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
     """Compute sparse indexer KL loss and precomputed indexer gradients."""
     sq, b, num_heads, _d = query.shape
@@ -1801,31 +1806,12 @@ def _compute_sparse_indexer_loss_and_grads(
     q_attn_bshd = query.detach().permute(1, 0, 2, 3).contiguous()
     k_attn_compressed_bsd = kv_full.detach().permute(1, 0, 2).contiguous()
     lse_bsqh = lse.reshape(sq, b, num_heads).permute(1, 0, 2)
-    indexer_loss_coeff = loss_coeff * (b * sq) if calculate_per_token_loss else loss_coeff
-    unit_grad_loss = torch.ones((), device=query.device, dtype=torch.float32)
-    if query_valid_rows is not None and not calculate_per_token_loss:
-        valid_row_count = query_valid_rows.sum().to(dtype=torch.float32).clamp_min(1.0)
-        unit_grad_loss = unit_grad_loss * ((b * sq) / valid_row_count)
-
-    q_idx_bshd_for_bwd, w_bsh_for_bwd, actual_indexer_heads = _pad_indexer_heads_for_backward(
-        q_idx_bshd, w_bsh
-    )
-
     if get_pg_size(tp_group) > 1:
         # TP ranks own the same query rows but different attention heads. Canonicalize
         # selected-key slots before the positional target all-reduce.
         topk_indices_cmp, indexer_score_payload = _sort_valid_topk_indices_and_scores_by_index(
             topk_indices_cmp, indexer_score_payload, topk_length_cmp, skv
         )
-    positions = _trailing_positions(topk_indices_cmp)
-    valid_positions = (positions < topk_length_cmp.unsqueeze(-1)) & (topk_indices_cmp >= 0)
-    if query_valid_rows is not None:
-        valid_positions = valid_positions & query_valid_rows.unsqueeze(-1)
-    predict_log_probs = dsa_masking.masked_log_softmax(
-        indexer_score_payload, valid_positions, dim=-1
-    )
-    predict = predict_log_probs.exp().masked_fill(~valid_positions, 0.0)
-
     target = _compute_attn_target(
         q_attn_bshd,
         k_attn_compressed_bsd,
@@ -1835,6 +1821,51 @@ def _compute_sparse_indexer_loss_and_grads(
         softmax_scale,
         qhead_per_kv_head=num_heads,
     )
+    return _sparse_loss_from_target(
+        q_idx_bshd,
+        k_idx_bsd,
+        w_bsh,
+        topk_indices_cmp,
+        topk_length_cmp,
+        indexer_score_payload,
+        target,
+        loss_coeff,
+        query_valid_rows,
+        calculate_per_token_loss,
+        tp_group,
+    )
+
+
+def _valid_sparse_slots(
+    indices: Tensor, lengths: Tensor, query_valid_rows: Optional[Tensor]
+) -> Tensor:
+    """Exclude padded slots and invalid packed queries from the sparse KL."""
+    valid = (_trailing_positions(indices) < lengths.unsqueeze(-1)) & (indices >= 0)
+    if query_valid_rows is not None:
+        valid &= query_valid_rows.unsqueeze(-1)
+    return valid
+
+
+def _sparse_loss_from_target(
+    q_idx_bshd: Tensor,
+    k_idx_bsd: Tensor,
+    w_bsh: Tensor,
+    topk_indices_cmp: Tensor,
+    topk_length_cmp: Tensor,
+    indexer_score_payload: Tensor,
+    target: Tensor,
+    loss_coeff: float,
+    query_valid_rows: Optional[Tensor],
+    calculate_per_token_loss: bool,
+    tp_group,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Apply the same masking, TP reduction and KL gradient to either teacher source."""
+    valid_positions = _valid_sparse_slots(topk_indices_cmp, topk_length_cmp, query_valid_rows)
+    predict_log_probs = dsa_masking.masked_log_softmax(
+        indexer_score_payload, valid_positions, dim=-1
+    )
+    predict = predict_log_probs.exp().masked_fill(~valid_positions, 0.0)
+
     target.masked_fill_(~valid_positions, 0.0)
     # Attention heads are sharded across TP ranks. Match native DSA by
     # combining each rank's attention target before final row normalization.
@@ -1845,38 +1876,50 @@ def _compute_sparse_indexer_loss_and_grads(
         target, predict_log_probs, loss_coeff, query_valid_rows, calculate_per_token_loss
     )
 
-    grouped_target_mass = 1
-    if cli_target_accumulator is not None:
-        if get_pg_size(tp_group) > 1:
-            raise RuntimeError("CLI owner-backward fusion currently requires TP=1")
-        cli_target_sum = cli_target_accumulator.target_sum
-        if (
-            cli_target_sum.shape != target.shape
-            or cli_target_sum.dtype != torch.float32
-            or not cli_target_sum.is_contiguous()
-        ):
-            raise RuntimeError(
-                "CLI owner target accumulator must be contiguous FP32 and match owner Top-K"
-            )
-        if cli_target_accumulator.reuse_count <= 0:
-            raise RuntimeError("CLI owner target accumulator has no reuse-layer targets")
-        cli_target_sum = cli_target_sum.masked_fill(~valid_positions, 0.0)
-        cli_cross_entropy_sum = -(cli_target_sum * predict_log_probs).sum()
-        cli_kl_sum = cli_target_accumulator.teacher_entropy_sum + cli_cross_entropy_sum
-        cli_loss = dsa_indexer_loss.reduce_indexer_kl_sum(
-            cli_kl_sum,
-            num_rows=b * sq,
-            calculate_per_token_loss=calculate_per_token_loss,
-            valid_row_count=(query_valid_rows.sum() if query_valid_rows is not None else None),
-        )
-        indexer_loss = indexer_loss + cli_loss * loss_coeff
-        grouped_target_mass += int(cli_target_accumulator.reuse_count)
-        target = (target + cli_target_sum) / float(grouped_target_mass)
+    grads = _sparse_student_backward(
+        q_idx_bshd,
+        k_idx_bsd,
+        w_bsh,
+        topk_indices_cmp,
+        valid_positions,
+        target,
+        predict,
+        loss_coeff,
+        query_valid_rows,
+        calculate_per_token_loss,
+    )
+    return indexer_loss, *grads
+
+
+def _sparse_student_backward(
+    q_idx_bshd: Tensor,
+    k_idx_bsd: Tensor,
+    w_bsh: Tensor,
+    topk_indices_cmp: Tensor,
+    valid_positions: Tensor,
+    target: Tensor,
+    predict: Tensor,
+    loss_coeff: float,
+    query_valid_rows: Optional[Tensor],
+    calculate_per_token_loss: bool,
+) -> Tuple[Tensor, Tensor, Tensor]:
+    """Backpropagate a normalized target, with any teacher count folded into loss_coeff."""
+    b, sq = q_idx_bshd.shape[:2]
+    skv = k_idx_bsd.size(1)
+    indexer_loss_coeff = loss_coeff * (b * sq) if calculate_per_token_loss else loss_coeff
+    unit_grad_loss = torch.ones((), device=q_idx_bshd.device, dtype=torch.float32)
+    if query_valid_rows is not None and not calculate_per_token_loss:
+        valid_row_count = query_valid_rows.sum().to(dtype=torch.float32).clamp_min(1.0)
+        unit_grad_loss = unit_grad_loss * ((b * sq) / valid_row_count)
+
+    q_idx_bshd_for_bwd, w_bsh_for_bwd, actual_indexer_heads = _pad_indexer_heads_for_backward(
+        q_idx_bshd, w_bsh
+    )
 
     topk_indices_for_bwd = topk_indices_cmp
     if b > 1:
         batch_offsets = (
-            torch.arange(b, device=query.device, dtype=topk_indices_cmp.dtype)
+            torch.arange(b, device=q_idx_bshd.device, dtype=topk_indices_cmp.dtype)
             .view(b, 1, 1)
             .mul(skv)
         )
@@ -1899,7 +1942,7 @@ def _compute_sparse_indexer_loss_and_grads(
         attn_score_for_bwd,
         index_score_for_bwd,
         topk_indices_for_bwd,
-        loss_coeff=indexer_loss_coeff * grouped_target_mass,
+        loss_coeff=indexer_loss_coeff,
         grad_loss=unit_grad_loss,
         block_i=block_i,
     )
@@ -1910,12 +1953,7 @@ def _compute_sparse_indexer_loss_and_grads(
     precomputed_grad_q_indexer = grad_q_bshd.permute(1, 0, 2, 3).contiguous()
     precomputed_grad_k_indexer = grad_k_bsd.permute(1, 0, 2).contiguous()
     precomputed_grad_weights = grad_w_bsh.permute(1, 0, 2).contiguous()
-    return (
-        indexer_loss,
-        precomputed_grad_q_indexer,
-        precomputed_grad_k_indexer,
-        precomputed_grad_weights,
-    )
+    return precomputed_grad_q_indexer, precomputed_grad_k_indexer, precomputed_grad_weights
 
 
 def _compute_dense_indexer_loss_and_grads(
@@ -2042,6 +2080,11 @@ def _run_sparse_attention_forward(
     else:
         global_idxs_for_bwd = global_idxs.clamp_min(0).contiguous()
     return out_flat, lse, q_flat, kv_flat, attn_sink, global_idxs_for_bwd, topk_length_flat
+
+
+def _batch_major_teacher(target: Tensor, sq: int, batch: int) -> Tensor:
+    """Restore cuDNN's flattened (sequence, batch) rows to indexer slot order."""
+    return target.reshape(sq, batch, target.size(-1)).permute(1, 0, 2).contiguous()
 
 
 def _run_sparse_attention_backward(
@@ -2467,7 +2510,6 @@ class FusedQKTopKWithSparseLossFunc(torch.autograd.Function):
         packed_max_seqlen_k: Optional[int],
         packed_cp_size: int,
         tp_group,
-        cli_target_accumulator,
     ) -> Tuple[Tensor, Tensor, Tensor]:
         """Compute shared attention top-k metadata and sparse indexer loss."""
         _ensure_dsa_namespace()
@@ -2478,36 +2520,28 @@ class FusedQKTopKWithSparseLossFunc(torch.autograd.Function):
         )
 
         q_idx_bshd, k_idx_bsd, w_bsh = _sbhd_to_bshd_indexer_inputs(q_indexer, k_indexer, weights)
-        if cli_target_accumulator is not None:
-            from megatron.core.ops.attention.dsa.cli_scores import cli_selected_indexer_logits
+        topk_indices_cmp, topk_length_cmp, indexer_score_payload = _indexer_topk_bshd(
+            q_idx_bshd,
+            k_idx_bsd,
+            w_bsh,
+            indexer_topk,
+            varlen_starts=varlen_starts,
+            varlen_ends=varlen_ends,
+            key_positions=None,
+            return_scores=False,
+            return_topk_scores=True,
+            use_local_indexer_varlen=use_local_indexer_varlen,
+            single_packed_thd_sequence=single_packed_thd_sequence,
+            local_packed_cp_rank=local_packed_cp_rank,
+            local_packed_cp_query_start=local_packed_cp_query_start,
+            local_packed_cp_query_len=local_packed_cp_query_len,
+            packed_cu_seqlens_q=packed_cu_seqlens_q,
+            packed_cu_seqlens_k=packed_cu_seqlens_k,
+            packed_max_seqlen_q=packed_max_seqlen_q,
+            packed_max_seqlen_k=packed_max_seqlen_k,
+            packed_cp_size=packed_cp_size,
+        )
 
-            topk_indices_cmp = cli_target_accumulator.topk_indices
-            topk_length_cmp = (topk_indices_cmp >= 0).sum(dim=-1, dtype=torch.int32)
-            indexer_score_payload = cli_selected_indexer_logits(
-                q_idx_bshd, k_idx_bsd, w_bsh, topk_indices_cmp, topk_length_cmp
-            )
-        else:
-            topk_indices_cmp, topk_length_cmp, indexer_score_payload = _indexer_topk_bshd(
-                q_idx_bshd,
-                k_idx_bsd,
-                w_bsh,
-                indexer_topk,
-                varlen_starts=varlen_starts,
-                varlen_ends=varlen_ends,
-                key_positions=None,
-                return_scores=False,
-                return_topk_scores=True,
-                use_local_indexer_varlen=use_local_indexer_varlen,
-                single_packed_thd_sequence=single_packed_thd_sequence,
-                local_packed_cp_rank=local_packed_cp_rank,
-                local_packed_cp_query_start=local_packed_cp_query_start,
-                local_packed_cp_query_len=local_packed_cp_query_len,
-                packed_cu_seqlens_q=packed_cu_seqlens_q,
-                packed_cu_seqlens_k=packed_cu_seqlens_k,
-                packed_max_seqlen_q=packed_max_seqlen_q,
-                packed_max_seqlen_k=packed_max_seqlen_k,
-                packed_cp_size=packed_cp_size,
-            )
         if indexer_score_payload is None:
             raise RuntimeError("cuDNN sparse indexer loss requires selected top-k scores.")
         topk_indices_attn, topk_length_attn = _prepare_attention_topk_indices(
@@ -2536,7 +2570,6 @@ class FusedQKTopKWithSparseLossFunc(torch.autograd.Function):
             query_valid_rows=query_valid_rows,
             calculate_per_token_loss=calculate_per_token_loss,
             tp_group=tp_group,
-            cli_target_accumulator=cli_target_accumulator,
         )
 
         ctx.save_for_backward(
@@ -2567,9 +2600,81 @@ class FusedQKTopKWithSparseLossFunc(torch.autograd.Function):
         #   single_packed_thd_sequence, local_packed_cp_rank,
         #   local_packed_cp_query_start, local_packed_cp_query_len,
         #   packed_cu_seqlens_q, packed_cu_seqlens_k, packed_max_seqlen_q,
-        #   packed_max_seqlen_k, packed_cp_size, tp_group,
-        #   cli_target_accumulator.
-        return (grad_q_indexer, grad_k_indexer, grad_weights) + (None,) * 22
+        #   packed_max_seqlen_k, packed_cp_size, tp_group.
+        return (
+            grad_q_indexer,
+            grad_k_indexer,
+            grad_weights,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def grouped_cli_loss_and_grads(
+    q: Tensor,
+    k: Tensor,
+    weights: Tensor,
+    accumulator: GroupedCLITargetAccumulator,
+    lengths: Optional[Tensor],
+    query_valid_rows: Optional[Tensor],
+    loss_coeff: float,
+    calculate_per_token_loss: bool,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Score the original slots once after all attention backwards, including the owner."""
+    from megatron.core.ops.attention.dsa.cli_scores import cli_selected_indexer_logits
+
+    q_bshd, k_bsd, w_bsh = _sbhd_to_bshd_indexer_inputs(q, k, weights.to(q.dtype))
+    indices = accumulator.topk_indices
+    if lengths is None:
+        lengths = (indices >= 0).sum(dim=-1, dtype=torch.int32)
+    valid = _valid_sparse_slots(indices, lengths, query_valid_rows)
+    scores = cli_selected_indexer_logits(q_bshd, k_bsd, w_bsh, indices, lengths)
+    log_probs = dsa_masking.masked_log_softmax(scores, valid, dim=-1)
+    del scores
+    # Accumulation already masks invalid slots and normalizes each teacher separately.
+    target_sum = accumulator.target_sum
+    kl_sum = accumulator.teacher_entropy_sum - (target_sum * log_probs).sum()
+    loss = loss_coeff * dsa_indexer_loss.reduce_indexer_kl_sum(
+        kl_sum,
+        num_rows=q.size(0) * q.size(1),
+        calculate_per_token_loss=calculate_per_token_loss,
+        valid_row_count=query_valid_rows.sum() if query_valid_rows is not None else None,
+    )
+    # Reuse the FP32 log-probability buffer after the KL reduction.
+    predict = log_probs.exp_().masked_fill_(~valid, 0.0)
+    count = accumulator.reuse_count
+    grads = _sparse_student_backward(
+        q_bshd,
+        k_bsd,
+        w_bsh,
+        indices,
+        valid,
+        target_sum / count,
+        predict,
+        loss_coeff * count,
+        query_valid_rows,
+        calculate_per_token_loss,
+    )
+    return loss, *grads
 
 
 class FusedSparseAttentionFunc(torch.autograd.Function):
@@ -2584,7 +2689,7 @@ class FusedSparseAttentionFunc(torch.autograd.Function):
         softmax_scale: float,
         d_v: int,
         topk_length: Optional[Tensor],
-        cli_backward_callback=None,
+        cli_backward_callback: Optional[Callable[[Tensor], None]] = None,
     ) -> Tensor:
         """Run fused sparse attention for precomputed top-k metadata."""
         sq, b, num_heads, d = query.shape
@@ -2635,11 +2740,7 @@ class FusedSparseAttentionFunc(torch.autograd.Function):
 
         if ctx.cli_backward_callback is not None:
             grad_query, grad_kv_full, cli_target_flat = backward_outputs
-            cli_target = (
-                cli_target_flat.reshape(sq, b, cli_target_flat.size(-1))
-                .permute(1, 0, 2)
-                .contiguous()
-            )
+            cli_target = _batch_major_teacher(cli_target_flat, sq, b)
             ctx.cli_backward_callback(cli_target)
         else:
             grad_query, grad_kv_full = backward_outputs
@@ -2654,7 +2755,7 @@ def run_fused_absorbed_sparse_attention(
     softmax_scale: float,
     v_channels: int,
     topk_length: Optional[Tensor] = None,
-    cli_backward_callback=None,
+    cli_backward_callback: Optional[Callable[[Tensor], None]] = None,
 ) -> Optional[Tensor]:
     """Run cuDNN/FlashMLA sparse attention using externally supplied top-k indices."""
     if query.ndim != 4 or key.ndim != 4 or topk_indices.ndim != 3:
@@ -2756,9 +2857,9 @@ def fused_indexer_sparse_attn(
 
 
 __all__ = [
+    "supports_indexer_loss_in_backward",
     "fused_indexer_sparse_attn",
     "run_fused_absorbed_sparse_attention",
-    "supports_fused_cli_target_in_attention_backward",
     "run_fused_dsa_attention",
     "run_fused_qk_topk",
     "run_fused_qk_topk_with_loss",

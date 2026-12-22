@@ -22,6 +22,8 @@ from tests.unit_tests.transformer.experimental_attention_variant.dsa_native_pari
     run_absorbed_mla_dsa_parity,
 )
 
+pytestmark = pytest.mark.single_rank
+
 
 # Disabled in dev (flaky_in_dev) and LTS (flaky) CI: this real-kernel cuDNN/flash_mla
 # case fails with a CUDA error in CI (deterministic, not truly flaky). Re-enable once the
@@ -1230,6 +1232,22 @@ def test_cudnn_fused_hooks_reject_non_relu_scoring(hook):
                 query_valid_rows=None,
                 use_relu=False,
             )
+
+
+def test_cudnn_backward_teacher_preserves_batch_and_slot_order():
+    """The cuDNN row offset is sequence * batch_size + batch, not batch * sequence + row."""
+    flat = torch.arange(24, dtype=torch.float32).reshape(6, 4)
+    teacher = dsa_cudnn_kernels._batch_major_teacher(flat, sq=3, batch=2)
+    assert teacher.is_contiguous()
+    torch.testing.assert_close(teacher, torch.stack((flat[::2], flat[1::2])))
+    slots = torch.tensor([[[1, -1, 2], [0, 1, 2]], [[2, 1, 0], [2, 0, -1]]])
+    lengths = torch.tensor([[3, 2], [0, 1]])
+    rows = torch.tensor([[True, False], [True, True]])
+    valid = dsa_cudnn_kernels._valid_sparse_slots(slots, lengths, rows)
+    assert valid.tolist() == [
+        [[True, False, True], [False, False, False]],
+        [[False, False, False], [True, False, False]],
+    ]
 
 
 def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatch):

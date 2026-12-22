@@ -3,6 +3,7 @@
 import asyncio
 import gc
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -55,6 +56,16 @@ from tests.unit_tests.inference.engines.test_dynamic_engine import (
     reset_rounder,
 )
 from tests.unit_tests.test_utilities import Utils
+
+
+@contextmanager
+def _labeled(label):
+    """Name the case in any failure inside it, for cases that share one test item."""
+    try:
+        yield
+    except BaseException as error:
+        error.add_note(f"case: {label}")
+        raise
 
 
 class PrefixCachingTestBase:
@@ -222,6 +233,7 @@ class _StubEngine(DynamicInferenceEngine):
 
 class TestPrefixCachingCore(PrefixCachingTestBase):
 
+    @pytest.mark.single_rank
     @pytest.mark.internal
     def test_hash_computation(self):
         # determinism and range
@@ -566,6 +578,8 @@ class TestPrefixCachingCore(PrefixCachingTestBase):
         assert alloc.pc_state.block_ref_counts[s1].item() == 0
         assert alloc.pc_state.block_ref_counts[sx].item() == 0
         untouched_block_id = next(iter(set(range(alloc.pool_size - 1)) - {s0, s1, sx}))
+        # Publish, as ahead of the forward that wrote these pages, then stand in for its writes.
+        ctx.transfer_bookkeeping_to_gpu()
         ctx.memory_buffer[1, :, s0] = 1
         ctx.memory_buffer[1, :, s1] = 2
         ctx.memory_buffer[1, :, sx] = float("nan")
@@ -595,6 +609,8 @@ class TestPrefixCachingCore(PrefixCachingTestBase):
         assert alloc.pc_state.block_hashes[s0].item() == h0
         assert alloc.pc_state.block_hashes[s1].item() == h1
         assert alloc.pc_state.block_hashes[sx].item() == h2
+        # The publish ahead of the next forward zeroes only the newly acquired page.
+        ctx.transfer_bookkeeping_to_gpu()
         assert torch.all(ctx.memory_buffer[1, :, s0] == 1)
         assert torch.all(ctx.memory_buffer[1, :, s1] == 2)
         assert torch.count_nonzero(ctx.memory_buffer[1, :, sx]) == 0
@@ -708,6 +724,8 @@ class TestPrefixCachingCore(PrefixCachingTestBase):
         untouched_block_id = next(
             iter(set(range(alloc.pool_size - 1)) - {original_block_id, cached_block_id})
         )
+        # Publish, as ahead of the forward that wrote these pages, then stand in for its writes.
+        ctx.transfer_bookkeeping_to_gpu()
         ctx.memory_buffer[1, :, original_block_id] = 2
         ctx.memory_buffer[1, :, cached_block_id] = float("nan")
         ctx.memory_buffer[1, :, untouched_block_id] = 4
@@ -727,6 +745,8 @@ class TestPrefixCachingCore(PrefixCachingTestBase):
         assert new_block_id != original_block_id
         assert cached_hash not in alloc.registry.kv_hash_to_block_id
         assert alloc.pc_state.block_hashes[new_block_id].item() == -1
+        # The publish ahead of the next forward zeroes only the newly acquired page.
+        ctx.transfer_bookkeeping_to_gpu()
         assert torch.all(ctx.memory_buffer[1, :, original_block_id] == 2)
         assert torch.count_nonzero(ctx.memory_buffer[1, :, new_block_id]) == 0
         assert torch.all(ctx.memory_buffer[1, :, untouched_block_id] == 4)
@@ -3209,6 +3229,9 @@ class TestPrefixCachePolicyStressMatrix(PrefixCachingTestBase):
         self._run_feature_probe(feature, policy)
 
 
+# The TP=PP=EP=1 rows build one full model and need no other rank. The optimized-MoE row runs
+# at one expert-parallel pair in
+# tests/unit_tests/inference/isolated/two_rank/test_prefix_cache_ep2_pairwise.py.
 PREFIX_CACHE_ENGINE_CASES = [
     pytest.param(
         dict(name="tp4-ref-zero", feature="tp", tp=4, policy=PrefixCachingEvictionPolicy.REF_ZERO),
@@ -3225,6 +3248,7 @@ PREFIX_CACHE_ENGINE_CASES = [
     pytest.param(
         dict(name="gpt-chunked-lru", feature="chunked", policy=PrefixCachingEvictionPolicy.LRU),
         id="gpt-chunked-lru",
+        marks=pytest.mark.single_rank,
     ),
     pytest.param(
         dict(
@@ -3233,10 +3257,12 @@ PREFIX_CACHE_ENGINE_CASES = [
             policy=PrefixCachingEvictionPolicy.REF_ZERO,
         ),
         id="gpt-fused-rope-ref-zero",
+        marks=pytest.mark.single_rank,
     ),
     pytest.param(
         dict(name="mtp2-ref-zero", feature="mtp", policy=PrefixCachingEvictionPolicy.REF_ZERO),
         id="mtp2-ref-zero",
+        marks=pytest.mark.single_rank,
     ),
     pytest.param(
         dict(
@@ -3246,6 +3272,7 @@ PREFIX_CACHE_ENGINE_CASES = [
             policy=PrefixCachingEvictionPolicy.REF_ZERO,
         ),
         id="hybrid-mamba-ref-zero",
+        marks=pytest.mark.single_rank,
     ),
     pytest.param(
         dict(
@@ -3256,6 +3283,7 @@ PREFIX_CACHE_ENGINE_CASES = [
             policy=PrefixCachingEvictionPolicy.LRU,
         ),
         id="hybrid-gdp-lru",
+        marks=pytest.mark.single_rank,
     ),
 ]
 
@@ -3323,6 +3351,7 @@ class TestPrefixCacheRealEngineMatrix(DynamicInferenceEngineTestBase):
             pipeline_model_parallel_size=case.get("pp", 1),
             expert_model_parallel_size=case.get("ep", 1),
             use_moe_layer_spec=feature == "moe",
+            transformer_impl="inference_optimized" if case.get("optimized") else "local",
             model_provider=case.get("model_provider", "gpt"),
             ssm_mixer=case.get("ssm_mixer", "mamba"),
             enable_prefix_caching=enable_prefix_caching,
@@ -3364,13 +3393,19 @@ class TestPrefixCacheRealEngineMatrix(DynamicInferenceEngineTestBase):
         )
 
     @staticmethod
-    def _install_runtime_witnesses(engine, feature):
+    def _install_runtime_witnesses(engine, feature, optimized=False):
         """Count calls on the feature path during the stressed engine run."""
         evidence = {
             "tp_reducing_forwards": 0,
             "pipeline_forwards": 0,
+            "current_step": 0,
             "moe_dispatches": 0,
             "moe_request_ids": set(),
+            "moe_dispatch_request_steps": set(),
+            "moe_expert_steps": set(),
+            "moe_combine_steps": set(),
+            "moe_expert_backends": set(),
+            "prefix_hit_steps": set(),
             "mtp_decode_request_batches": [],
             "fused_rope_calls": 0,
             "mamba_restores": 0,
@@ -3434,10 +3469,39 @@ class TestPrefixCacheRealEngineMatrix(DynamicInferenceEngineTestBase):
                     evidence["moe_request_ids"].update(
                         request_id for request_id in active_request_ids.tolist() if request_id >= 0
                     )
+                    evidence["moe_dispatch_request_steps"].update(
+                        (evidence["current_step"], request_id)
+                        for request_id in active_request_ids.tolist()
+                        if request_id >= 0
+                    )
                     return _original(*args, **kwargs)
 
                 module.dispatch = traced_moe_dispatch
                 instrumented_layers += 1
+                if not optimized:
+                    continue
+                experts = module.experts
+                original_expert = experts.forward
+
+                def traced_expert(*args, _experts=experts, _original=original_expert, **kwargs):
+                    routing_map = kwargs["routing_map"]
+                    assert routing_map.shape[0] == args[0].shape[0]
+                    evidence["moe_expert_steps"].add(evidence["current_step"])
+                    evidence["moe_expert_backends"].add(
+                        _experts.inference_grouped_gemm_backend.value
+                    )
+                    return _original(*args, **kwargs)
+
+                experts.forward = traced_expert
+                inference_dispatcher = module._inference_token_dispatcher
+                original_combine = inference_dispatcher.token_combine
+
+                def traced_combine(*args, _original=original_combine, **kwargs):
+                    result = _original(*args, **kwargs)
+                    evidence["moe_combine_steps"].add(evidence["current_step"])
+                    return result
+
+                inference_dispatcher.token_combine = traced_combine
             assert instrumented_layers > 0
 
         if feature == "fused-rope":
@@ -3496,15 +3560,15 @@ class TestPrefixCacheRealEngineMatrix(DynamicInferenceEngineTestBase):
         context = engine.context
         allocator = context.kv_block_allocator
         engine.controller.tokenizer.detokenize = lambda tokens, **_: f"tok_{tokens[0]}"
+        model = engine.controller.inference_wrapped_model.model
         if case["feature"] == "fused-rope":
             # The shared test model is CPU-initialized, while FlashInfer requires
             # its cos/sin cache on CUDA. Establish that kernel precondition here;
             # lazy cache migration is owned by the separate fused-RoPE fix.
-            model = engine.controller.inference_wrapped_model.model
             model.rotary_pos_emb.inv_freq = model.rotary_pos_emb.inv_freq.cuda()
             model.rotary_pos_emb_cache.clear()
             assert model.config.hidden_size // model.config.num_attention_heads == 64
-        evidence = self._install_runtime_witnesses(engine, case["feature"])
+        evidence = self._install_runtime_witnesses(engine, case["feature"], case.get("optimized"))
         pool_size = allocator.pool_size
         storage_size = context.memory_buffer.untyped_storage().nbytes()
         finished = {}
@@ -3586,6 +3650,7 @@ class TestPrefixCacheRealEngineMatrix(DynamicInferenceEngineTestBase):
                 feature_before = evidence[feature_key] if feature_key is not None else None
                 mamba_restores_before = evidence["mamba_restores"]
                 mtp_before = int(engine._spec_tokens_proposed_per_pos.sum())
+                evidence["current_step"] = step_count + 1
                 mtp_batch_count_before = len(evidence["mtp_decode_request_batches"])
                 result = engine.step_modern()
                 step_count += 1
@@ -3597,6 +3662,7 @@ class TestPrefixCacheRealEngineMatrix(DynamicInferenceEngineTestBase):
                 if engine._prefix_cache_hits > step_hits_before:
                     assert newly_cached_ids
                     cached_request_ids.update(newly_cached_ids)
+                    evidence["prefix_hit_steps"].add(step_count)
                     if feature_key is not None:
                         assert evidence[feature_key] > feature_before
                         if case["feature"] == "gdp":
@@ -3685,6 +3751,24 @@ class TestPrefixCacheRealEngineMatrix(DynamicInferenceEngineTestBase):
             # Correlate live dispatcher request IDs with the cached follower.
             assert cached_request_ids & evidence["moe_request_ids"]
             feature_seen_for_cached_request = True
+
+        if enable_prefix_caching and case.get("optimized"):
+            # The optimized path must run dispatch, experts, and combine on a cache-hit step.
+            cached_dispatch_steps = {
+                step
+                for step, request_id in evidence["moe_dispatch_request_steps"]
+                if request_id in cached_request_ids
+            }
+            stressed_steps = (
+                evidence["prefix_hit_steps"]
+                & cached_dispatch_steps
+                & evidence["moe_expert_steps"]
+                & evidence["moe_combine_steps"]
+            )
+            assert stressed_steps
+            assert evidence["moe_expert_backends"] == {
+                model.config.inference_grouped_gemm_backend.value
+            }
 
         for request in finished.values():
             request.finalize_text(engine.controller.tokenizer)
@@ -3858,19 +3942,120 @@ class TestPrefixCacheRealEngineMatrix(DynamicInferenceEngineTestBase):
         for actual_row, expected_row in zip(actual_rows, expected_rows):
             cls._assert_top_n_logprobs_close(actual_row, expected_row)
 
+    @classmethod
+    def _check_prompt_logprob_cache(cls, case, prompt, oracle, chunked_donor, async_sched_mode):
+        """Drive one cache engine through every reuse path against the cache-off oracle."""
+        block_size = 256
+        prompt_length = prompt.numel()
+        run = cls._run_prompt_logprob_request
+
+        cache_config = cls._case_config(case, enable_prefix_caching=True)
+        cache_config.materialize_only_last_token_logits = False
+        cache_config.enable_chunked_prefill = True
+        cache_config.async_sched_mode = async_sched_mode
+        if chunked_donor:
+            cache_config.context_max_tokens = block_size + 8
+        cache_env = cls._build_test_env(cache_config)
+        engine = cache_env.engine
+        assert engine.context.config.async_sched_mode == async_sched_mode
+        engine.controller.tokenizer.detokenize = lambda tokens, **_: f"tok_{tokens[0]}"
+        allocator = engine.context.kv_block_allocator
+
+        donor, donor_cost, donor_request = run(engine, 10, prompt, 5)
+        assert donor_cost == prompt_length
+        assert (donor_request.finished_chunk_token_count > 0) == chunked_donor
+        cls._assert_prompt_logprob_parity(donor, oracle[5])
+        block_ids = [
+            allocator.registry.kv_hash_to_block_id[block_hash]
+            for block_hash in donor_request.precomputed_block_hashes
+        ]
+        entries = [allocator.pc_state.block_prompt_logprobs[block_id] for block_id in block_ids]
+        assert len(entries) == 2
+        assert all(entry.valid.all() and entry.top_n == 5 for entry in entries)
+        assert [entry.next_token_id for entry in entries] == [
+            int(prompt[block_size]),
+            int(prompt[2 * block_size]),
+        ]
+
+        # Every prompt token but the last is cached, for hybrid models too: the
+        # final cached row's target is recorded, so the Mamba state restores at
+        # the block boundary instead of replaying the final block.
+        expected_skipped = prompt_length - 1
+        exact, exact_cost, _ = run(engine, 11, prompt, 5)
+        cls._assert_prompt_logprob_parity(exact, oracle[5])
+        assert (exact.num_cached_tokens, exact_cost) == (expected_skipped, 1)
+
+        # Stage as the engine does: the payload keeps every prompt score, and the
+        # offloaded reply omits them.
+        payload = OffloadedRequestPayload.from_request(exact)
+        assert payload.prompt_log_probs == exact.prompt_log_probs
+        assert len(payload.prompt_log_probs) == prompt_length - 1
+        stage_result = RequestPayloadStageResult({"prompt_logprob_test": True})
+        reply = engine._serialize_finished_request(exact, stage_result)
+        assert reply["payload_offloaded"] and reply["prompt_log_probs"] is None
+
+        # A narrower top-N reuses the cached rows.
+        narrower, narrower_cost, _ = run(engine, 12, prompt, 4)
+        cls._assert_prompt_logprob_parity(narrower, oracle[4])
+        assert (narrower.num_cached_tokens, narrower_cost) == (expected_skipped, 1)
+
+        # Reuse survives memory pressure: pin the cached blocks and leave one free block.
+        pinned = torch.tensor(block_ids, dtype=torch.int32)
+        allocator.pc_state.block_ref_counts[pinned] += 1
+        filler = None
+        try:
+            filler = allocator.allocate_memory_blocks(allocator.get_allocatable_count() - 1).clone()
+            assert allocator.get_allocatable_count() == 1
+            pressure, pressure_cost, _ = run(engine, 13, prompt, 4)
+            cls._assert_prompt_logprob_parity(pressure, oracle[4])
+            assert (pressure.num_cached_tokens, pressure_cost) == (expected_skipped, 1)
+        finally:
+            if filler is not None:
+                allocator.release_memory_blocks(filler)
+            allocator.release_memory_blocks(pinned)
+
+        # Concurrent requests with different widths both match the cache-off run.
+        for request in (
+            cls._make_prompt_logprob_request(engine, 20, prompt, 5),
+            cls._make_prompt_logprob_request(engine, 21, prompt, 4),
+        ):
+            engine._add_request(request)
+        outputs = {}
+        for _ in range(32):
+            for output in engine.step_modern()["finished_requests"]:
+                outputs[output.request_id] = output
+            if outputs.keys() >= {20, 21}:
+                break
+        cls._assert_prompt_logprob_parity(outputs[20], oracle[5])
+        cls._assert_prompt_logprob_parity(outputs[21], oracle[4])
+
+        # A wider top-N recomputes the prompt and widens the cached rows.
+        wider, wider_cost, _ = run(engine, 14, prompt, 6)
+        cls._assert_prompt_logprob_parity(wider, oracle[6])
+        assert (wider.num_cached_tokens, wider_cost) == (0, prompt_length)
+        assert all(
+            allocator.pc_state.block_prompt_logprobs[block_id].top_n == 6 for block_id in block_ids
+        )
+        rerun, rerun_cost, _ = run(engine, 15, prompt, 6)
+        cls._assert_prompt_logprob_parity(rerun, oracle[6])
+        assert (rerun.num_cached_tokens, rerun_cost) == (expected_skipped, 1)
+
+    @pytest.mark.single_rank
     @pytest.mark.internal
     @pytest.mark.parametrize(
-        ("model_provider", "chunked_donor"),
+        ("model_provider", "chunked_donors"),
         [
-            pytest.param("gpt", True, id="gpt-chunked"),
-            pytest.param("hybrid", True, id="hybrid-chunked"),
-            pytest.param("hybrid", False, id="hybrid-unchunked"),
+            pytest.param("gpt", (True,), id="gpt"),
+            pytest.param("hybrid", (True, False), id="hybrid"),
         ],
     )
-    @pytest.mark.parametrize("async_sched_mode", list(AsyncScheduleMode))
     @torch.inference_mode()
-    def test_prompt_logprob_reuse(self, model_provider, chunked_donor, async_sched_mode):
-        """Cached prompt scores match a cache-off run while skipping the cached prefill."""
+    def test_prompt_logprob_reuse(self, model_provider, chunked_donors):
+        """Cached prompt scores match a cache-off run while skipping the cached prefill.
+
+        The cache-off oracle depends only on the model, so one oracle serves every donor
+        shape and scheduling mode; each of those still builds its own cache engine.
+        """
         if model_provider == "hybrid":
             skip_if_sequence_packing_not_available("mamba")
         Utils.initialize_model_parallel()
@@ -3882,8 +4067,7 @@ class TestPrefixCacheRealEngineMatrix(DynamicInferenceEngineTestBase):
                 "model_provider": model_provider,
                 "policy": PrefixCachingEvictionPolicy.LRU,
             }
-            block_size = 256
-            prompt_length = 2 * block_size + 1
+            prompt_length = 2 * 256 + 1
             prompt = torch.arange(prompt_length, device=torch.cuda.current_device()) % 99
             run = self._run_prompt_logprob_request
 
@@ -3901,99 +4085,15 @@ class TestPrefixCacheRealEngineMatrix(DynamicInferenceEngineTestBase):
             del oracle_env
             self._clear_engine_runtime()
 
-            cache_config = self._case_config(case, enable_prefix_caching=True)
-            cache_config.materialize_only_last_token_logits = False
-            cache_config.enable_chunked_prefill = True
-            cache_config.async_sched_mode = async_sched_mode
-            if chunked_donor:
-                cache_config.context_max_tokens = block_size + 8
-            cache_env = self._build_test_env(cache_config)
-            engine = cache_env.engine
-            assert engine.context.config.async_sched_mode == async_sched_mode
-            engine.controller.tokenizer.detokenize = lambda tokens, **_: f"tok_{tokens[0]}"
-            allocator = engine.context.kv_block_allocator
-
-            donor, donor_cost, donor_request = run(engine, 10, prompt, 5)
-            assert donor_cost == prompt_length
-            assert (donor_request.finished_chunk_token_count > 0) == chunked_donor
-            self._assert_prompt_logprob_parity(donor, oracle_top5)
-            block_ids = [
-                allocator.registry.kv_hash_to_block_id[block_hash]
-                for block_hash in donor_request.precomputed_block_hashes
-            ]
-            entries = [allocator.pc_state.block_prompt_logprobs[block_id] for block_id in block_ids]
-            assert len(entries) == 2
-            assert all(entry.valid.all() and entry.top_n == 5 for entry in entries)
-            assert [entry.next_token_id for entry in entries] == [
-                int(prompt[block_size]),
-                int(prompt[2 * block_size]),
-            ]
-
-            # Every prompt token but the last is cached, for hybrid models too: the
-            # final cached row's target is recorded, so the Mamba state restores at
-            # the block boundary instead of replaying the final block.
-            expected_skipped = prompt_length - 1
-            exact, exact_cost, _ = run(engine, 11, prompt, 5)
-            self._assert_prompt_logprob_parity(exact, oracle_top5)
-            assert (exact.num_cached_tokens, exact_cost) == (expected_skipped, 1)
-
-            # Stage as the engine does: the payload keeps every prompt score, and the
-            # offloaded reply omits them.
-            payload = OffloadedRequestPayload.from_request(exact)
-            assert payload.prompt_log_probs == exact.prompt_log_probs
-            assert len(payload.prompt_log_probs) == prompt_length - 1
-            stage_result = RequestPayloadStageResult({"prompt_logprob_test": True})
-            reply = engine._serialize_finished_request(exact, stage_result)
-            assert reply["payload_offloaded"] and reply["prompt_log_probs"] is None
-
-            # A narrower top-N reuses the cached rows.
-            narrower, narrower_cost, _ = run(engine, 12, prompt, 4)
-            self._assert_prompt_logprob_parity(narrower, oracle_top4)
-            assert (narrower.num_cached_tokens, narrower_cost) == (expected_skipped, 1)
-
-            # Reuse survives memory pressure: pin the cached blocks and leave one free block.
-            pinned = torch.tensor(block_ids, dtype=torch.int32)
-            allocator.pc_state.block_ref_counts[pinned] += 1
-            filler = None
-            try:
-                filler = allocator.allocate_memory_blocks(
-                    allocator.get_allocatable_count() - 1
-                ).clone()
-                assert allocator.get_allocatable_count() == 1
-                pressure, pressure_cost, _ = run(engine, 13, prompt, 4)
-                self._assert_prompt_logprob_parity(pressure, oracle_top4)
-                assert (pressure.num_cached_tokens, pressure_cost) == (expected_skipped, 1)
-            finally:
-                if filler is not None:
-                    allocator.release_memory_blocks(filler)
-                allocator.release_memory_blocks(pinned)
-
-            # Concurrent requests with different widths both match the cache-off run.
-            for request in (
-                self._make_prompt_logprob_request(engine, 20, prompt, 5),
-                self._make_prompt_logprob_request(engine, 21, prompt, 4),
-            ):
-                engine._add_request(request)
-            outputs = {}
-            for _ in range(32):
-                for output in engine.step_modern()["finished_requests"]:
-                    outputs[output.request_id] = output
-                if outputs.keys() >= {20, 21}:
-                    break
-            self._assert_prompt_logprob_parity(outputs[20], oracle_top5)
-            self._assert_prompt_logprob_parity(outputs[21], oracle_top4)
-
-            # A wider top-N recomputes the prompt and widens the cached rows.
-            wider, wider_cost, _ = run(engine, 14, prompt, 6)
-            self._assert_prompt_logprob_parity(wider, oracle_top6)
-            assert (wider.num_cached_tokens, wider_cost) == (0, prompt_length)
-            assert all(
-                allocator.pc_state.block_prompt_logprobs[block_id].top_n == 6
-                for block_id in block_ids
-            )
-            rerun, rerun_cost, _ = run(engine, 15, prompt, 6)
-            self._assert_prompt_logprob_parity(rerun, oracle_top6)
-            assert (rerun.num_cached_tokens, rerun_cost) == (expected_skipped, 1)
+            oracle = {5: oracle_top5, 4: oracle_top4, 6: oracle_top6}
+            for chunked_donor in chunked_donors:
+                for async_sched_mode in AsyncScheduleMode:
+                    donor = "chunked" if chunked_donor else "unchunked"
+                    with _labeled(f"{model_provider}-{donor}-{async_sched_mode.value}"):
+                        self._check_prompt_logprob_cache(
+                            case, prompt, oracle, chunked_donor, async_sched_mode
+                        )
+                    self._clear_engine_runtime()
         finally:
             DynamicInferenceContext.ROUNDER = 64
             DynamicInferenceContext.TOKEN_ROUNDER = 64
@@ -4001,6 +4101,7 @@ class TestPrefixCacheRealEngineMatrix(DynamicInferenceEngineTestBase):
             Utils.destroy_model_parallel()
             self._clear_engine_runtime()
 
+    @pytest.mark.single_rank
     @pytest.mark.internal
     @torch.inference_mode()
     def test_uncacheable_prompt_top_n_recomputes(self):

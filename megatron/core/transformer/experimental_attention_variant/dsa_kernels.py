@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 from importlib import import_module
 from types import ModuleType
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
 from torch import Tensor
 
@@ -176,7 +176,6 @@ def run_fused_qk_topk_with_loss(
     local_packed_cp_query_len: Optional[int] = None,
     packed_seq_params: Optional[PackedSeqParams] = None,
     cp_size: int = 1,
-    cli_target_accumulator=None,
 ) -> Optional[Tuple[Tensor, Optional[Tensor], Tensor]]:
     """Optional fused indexer+loss hook for backend-specific implementations."""
     fn = _resolve_fused_hook(config, "run_fused_qk_topk_with_loss")
@@ -206,7 +205,6 @@ def run_fused_qk_topk_with_loss(
         local_packed_cp_query_len=local_packed_cp_query_len,
         packed_seq_params=packed_seq_params,
         cp_size=cp_size,
-        cli_target_accumulator=cli_target_accumulator,
     )
     if result is None:
         _log_declined_hook(config, "run_fused_qk_topk_with_loss", "backend returned None")
@@ -221,7 +219,7 @@ def run_fused_absorbed_sparse_attention(
     softmax_scale: float,
     v_channels: int,
     topk_length: Optional[Tensor] = None,
-    cli_backward_callback=None,
+    cli_backward_callback: Optional[Callable[[Tensor], None]] = None,
 ) -> Optional[Tensor]:
     """Optional fused sparse-attention hook for backend-specific implementations."""
     fn = _resolve_fused_hook(config, "run_fused_absorbed_sparse_attention")
@@ -244,10 +242,14 @@ def run_fused_absorbed_sparse_attention(
     return result
 
 
-def supports_fused_cli_target_in_attention_backward(config: TransformerConfig) -> bool:
-    """Return whether the selected backend can emit the CLI target during attention backward."""
-    fn = _resolve_fused_hook(config, "supports_fused_cli_target_in_attention_backward")
-    return bool(fn is not None and fn())
+def supports_indexer_loss_in_backward(
+    config: TransformerConfig, query: Optional[Tensor] = None
+) -> bool:
+    """Only opt in when the backend can emit an aligned teacher in backward."""
+    if _get_dsa_kernel_backend(config) != "cudnn":
+        return False
+    fn = _resolve_fused_hook(config, "supports_indexer_loss_in_backward")
+    return fn is not None and fn(query)
 
 
 def run_fused_dsa_attention(
@@ -323,10 +325,10 @@ def run_fused_dsa_attention(
 
 
 __all__ = [
+    "supports_indexer_loss_in_backward",
     "run_fused_absorbed_sparse_attention",
     "run_fused_dsa_attention",
     "run_fused_qk_topk",
     "run_fused_qk_topk_with_loss",
-    "supports_fused_cli_target_in_attention_backward",
     "use_fused_dsa_kernels",
 ]

@@ -65,6 +65,26 @@ def _make_cli_config(monkeypatch, **overrides):
     return transformer_config.MLATransformerConfig(**(kwargs | overrides))
 
 
+@pytest.mark.parametrize(
+    "granularity,modules", [(None, None), ("selective", ["core_attn"]), ("selective", ["mlp"])]
+)
+def test_cli_without_full_recompute(monkeypatch, granularity, modules):
+    config = _make_cli_config(
+        monkeypatch,
+        recompute_granularity=granularity,
+        recompute_modules=modules,
+        recompute_method=None,
+        recompute_num_layers=None,
+    )
+    assert config.recompute_granularity == granularity
+
+
+@pytest.mark.parametrize("method,layers", [("block", 1), ("uniform", 2)])
+def test_cli_requires_one_layer_full_replay(monkeypatch, method, layers):
+    with pytest.raises(ValueError, match="uniform one-layer"):
+        _make_cli_config(monkeypatch, recompute_method=method, recompute_num_layers=layers)
+
+
 def test_cli_rejects_gpt_mtp(monkeypatch):
     with pytest.raises(ValueError, match="does not support MTP"):
         _make_cli_config(monkeypatch, mtp_num_layers=1)
@@ -235,7 +255,8 @@ def test_cli_packed_forwards_allow_reverse_backward(monkeypatch):
         torch.testing.assert_close(x.grad, expected)
 
 
-def test_cli_owner_recompute_uses_original_indices(monkeypatch):
+@pytest.mark.parametrize("replay", [True, False])
+def test_cli_owner_recompute_uses_original_indices(monkeypatch, replay):
     """Tied scores must never cause another selection during owner recomputation."""
     from megatron.core.ops.attention.dsa import cli_scores
     from megatron.core.transformer.experimental_attention_variant import (
@@ -243,65 +264,43 @@ def test_cli_owner_recompute_uses_original_indices(monkeypatch):
     )
 
     original = torch.arange(256, dtype=torch.int32).expand(1, 2, -1).contiguous()
-    seen = {}
+    lengths = torch.full((1, 2), 256, dtype=torch.int32)
+    state = DSACrossLayerIndexerState(topk_indices=original, topk_length=lengths)
+    accumulator = SimpleNamespace(
+        topk_indices=original,
+        target_sum=torch.full((1, 2, 256), 2.0 / 256),
+        teacher_entropy_sum=torch.zeros(()),
+        reuse_count=1,
+    )
+    state.deferred_cli_target = accumulator
+    if replay:
+        slots, lengths = state.replay_selection(2)
+        assert slots is original
+    accumulator.reuse_count += 1
+    seen = []
 
     def fail_selection(*args, **kwargs):
-        raise AssertionError("CLI must not select another Top-K during owner recomputation")
+        raise AssertionError("CLI must not select another Top-K in backward")
 
-    logits = torch.zeros(original.shape)
-    logits[..., 0] = 120.0
+    def selected_scores(q, k, weights, indices, slot_lengths):
+        assert indices is original and slot_lengths is lengths
+        seen.append(indices)
+        return torch.zeros_like(indices, dtype=torch.float32)
 
-    def selected_scores(q, k, weights, indices, lengths):
-        del q, k, weights, lengths
-        assert indices is original
-        return logits
-
-    def loss(**kwargs):
-        seen["indices"] = kwargs["topk_indices_cmp"]
-        assert kwargs["indexer_score_payload"] is logits
-        return torch.zeros(()), torch.zeros(1), torch.zeros(1), torch.zeros(1)
-
-    monkeypatch.setattr(kernels, "_ensure_dsa_namespace", lambda: None)
     monkeypatch.setattr(kernels, "_indexer_topk_bshd", fail_selection)
     monkeypatch.setattr(cli_scores, "cli_selected_indexer_logits", selected_scores)
-    monkeypatch.setattr(kernels, "_compute_sparse_indexer_loss_and_grads", loss)
-    monkeypatch.setattr(
-        kernels,
-        "_run_sparse_attention_forward",
-        lambda *args, **kw: (torch.zeros(2, 32, 512), torch.zeros(2, 32)),
-    )
-    context = SimpleNamespace(
-        save_for_backward=lambda *a: None, mark_non_differentiable=lambda *a: None
-    )
-    kernels.FusedQKTopKWithSparseLossFunc.forward(
-        context,
+    monkeypatch.setattr(kernels, "_sparse_student_backward", lambda *args: (None, None, None))
+    kernels.grouped_cli_loss_and_grads(
         torch.zeros(2, 1, 32, 128),
         torch.zeros(256, 1, 128),
         torch.zeros(2, 1, 32),
-        torch.zeros(2, 1, 32, 576),
-        torch.zeros(256, 1, 576),
-        256,
-        0.1,
+        accumulator,
+        lengths,
+        None,
         0.001,
         False,
-        512,
-        torch.zeros(2, dtype=torch.int32),
-        torch.full((2,), 256, dtype=torch.int32),
-        None,
-        False,
-        False,
-        0,
-        0,
-        None,
-        None,
-        None,
-        None,
-        None,
-        1,
-        None,
-        SimpleNamespace(topk_indices=original),
     )
-    assert seen["indices"] is original
+    assert len(seen) == 1
 
 
 @pytest.mark.parametrize("chunk_rows", [1, 2, 4])
@@ -364,7 +363,9 @@ def test_cli_merged_loss_and_score_gradient_match_sum_of_kl(monkeypatch, group_s
     (reference_gradient,) = torch.autograd.grad(reference, logits)
     captured = {}
 
-    monkeypatch.setattr(kernels, "_compute_attn_target", lambda *a, **kw: teachers[0].clone())
+    from megatron.core.ops.attention.dsa import cli_scores
+
+    monkeypatch.setattr(cli_scores, "cli_selected_indexer_logits", lambda *a: logits.detach())
     monkeypatch.setattr(kernels, "_pad_indexer_heads_for_backward", lambda q, w: (q, w, q.size(2)))
     monkeypatch.setattr(kernels, "_slice_indexer_backward_head_grads", lambda q, w, _: (q, w))
 
@@ -375,28 +376,176 @@ def test_cli_merged_loss_and_score_gradient_match_sum_of_kl(monkeypatch, group_s
 
     monkeypatch.setattr(kernels, "_run_sparse_indexer_backward", backward)
     accumulator = SimpleNamespace(
-        target_sum=teachers[1:].sum(0),
-        teacher_entropy_sum=torch.xlogy(teachers[1:], teachers[1:]).sum(),
-        reuse_count=group_size - 1,
+        topk_indices=torch.arange(topk, dtype=torch.int32).expand(1, rows, -1),
+        target_sum=teachers.sum(0),
+        teacher_entropy_sum=torch.xlogy(teachers, teachers).sum(),
+        reuse_count=group_size,
     )
-    loss, *_ = kernels._compute_sparse_indexer_loss_and_grads(
-        q_idx_bshd=torch.zeros(1, rows, 32, 128),
-        k_idx_bsd=torch.zeros(1, topk, 128),
-        w_bsh=torch.zeros(1, rows, 32),
-        topk_indices_cmp=torch.arange(topk, dtype=torch.int32).expand(1, rows, -1),
-        topk_length_cmp=lengths,
-        indexer_score_payload=logits.detach(),
-        query=torch.zeros(rows, 1, 32, 576),
-        kv_full=torch.zeros(topk, 1, 576),
-        lse=torch.zeros(rows, 32),
-        softmax_scale=0.1,
-        loss_coeff=coefficient,
-        query_valid_rows=None,
-        calculate_per_token_loss=False,
-        tp_group=None,
-        cli_target_accumulator=accumulator,
+    loss, *_ = kernels.grouped_cli_loss_and_grads(
+        torch.zeros(rows, 1, 32, 128),
+        torch.zeros(topk, 1, 128),
+        torch.zeros(rows, 1, 32),
+        accumulator,
+        lengths,
+        None,
+        coefficient,
+        False,
     )
     torch.testing.assert_close(loss, reference)
     torch.testing.assert_close(captured["gradient"], reference_gradient)
     if large_gap:
         torch.testing.assert_close(loss / coefficient, torch.tensor(120.0))
+
+
+@pytest.mark.parametrize("group_size", [2, 4])
+def test_cli_grouped_student_gradients(monkeypatch, group_size):
+    """Every teacher must reach the same three student inputs with the loss scale applied once."""
+    from megatron.core.ops.attention.dsa import cli_scores
+    from megatron.core.transformer.experimental_attention_variant import (
+        dsa_cudnn_kernels as kernels,
+    )
+    from megatron.core.transformer.experimental_attention_variant.dsa import _CLIStudentBackward
+
+    torch.manual_seed(23)
+    slots = torch.tensor([[[0, 1, -1], [0, 1, 2]]], dtype=torch.int32)
+    q = torch.randn(2, 1, 1, 1, requires_grad=True)
+    k = torch.randn(3, 1, 1, requires_grad=True)
+    w = torch.randn(2, 1, 1, requires_grad=True)
+    teachers = torch.randn(group_size, 2, 3).masked_fill(slots[0] < 0, -torch.inf).softmax(-1)
+    scale = torch.tensor(2.5)
+
+    def scores(qb, kb, wb, indices, lengths):
+        assert indices is slots
+        return (qb.flatten() * wb.flatten())[:, None].mul(kb.flatten()).unsqueeze(0)
+
+    def backward(qb, wb, kb, target, predict, indices, *, loss_coeff, grad_loss, block_i):
+        diff = (predict - target)[0, :, : slots.size(-1)] * (loss_coeff * grad_loss / 2)
+        dq = (diff @ kb.flatten()) * wb.flatten()
+        dk = diff.T @ (qb.flatten() * wb.flatten())
+        dw = (diff @ kb.flatten()) * qb.flatten()
+        return dq.view_as(qb), dw.view_as(wb), dk.view_as(kb)
+
+    def backward_loss(loss):
+        losses.append(loss)
+        return scale
+
+    monkeypatch.setattr(cli_scores, "cli_selected_indexer_logits", scores)
+    monkeypatch.setattr(kernels, "_run_sparse_indexer_backward", backward)
+    monkeypatch.setattr(kernels, "_pad_indexer_heads_for_backward", lambda a, b: (a, b, 1))
+    monkeypatch.setattr(kernels, "_slice_indexer_backward_head_grads", lambda a, b, _: (a, b))
+    original = torch.randn(2, requires_grad=True)
+    losses = []
+    state = DSACrossLayerIndexerState(
+        topk_indices=slots,
+        topk_length=torch.tensor([[2, 3]], dtype=torch.int32),
+        deferred_cli_target=SimpleNamespace(
+            topk_indices=slots,
+            reuse_count=group_size,
+            target_sum=teachers.sum(0, keepdim=True),
+            teacher_entropy_sum=torch.xlogy(teachers, teachers).sum(),
+        ),
+    )
+    out = _CLIStudentBackward.apply(
+        original, q, k, w, state, group_size, None, 1.0, True, backward_loss
+    )
+    out.sum().backward()
+    logits = (q.flatten() * w.flatten())[:, None] * k.flatten()
+    logp = logits.masked_fill(slots[0] < 0, -torch.inf).log_softmax(-1).masked_fill(slots[0] < 0, 0)
+    reference = (torch.xlogy(teachers, teachers) - teachers * logp).sum()
+    assert len(losses) == 1
+    torch.testing.assert_close(losses[0], reference)
+    for student, expected in zip((q, k, w), torch.autograd.grad(reference * scale, (q, k, w))):
+        torch.testing.assert_close(student.grad, expected)
+    torch.testing.assert_close(original.grad, torch.ones_like(original))
+
+
+@pytest.mark.parametrize("per_token", [False, True])
+def test_cli_backward_only_group(monkeypatch, per_token):
+    """Compare all-teacher statistics against explicit KL, including padding and scaling."""
+    from megatron.core.ops.attention.dsa import cli_scores
+    from megatron.core.transformer.experimental_attention_variant import (
+        dsa_cudnn_kernels as kernels,
+    )
+    from megatron.core.transformer.experimental_attention_variant.dsa import _CLIStudentBackward
+
+    torch.manual_seed(73)
+    logits = torch.randn(1, 3, 256, requires_grad=True)
+    slots = torch.arange(256, dtype=torch.int32).expand(1, 3, -1).clone()
+    slots[:, 1, 32:] = -1
+    lengths = (slots >= 0).sum(-1, dtype=torch.int32)
+    rows = torch.tensor([[True, True, False]])
+    valid = (slots >= 0) & rows.unsqueeze(-1)
+    teachers = torch.rand(4, 1, 3, 256).masked_fill(~valid, 0)
+    teachers /= teachers.sum(-1, keepdim=True).clamp_min(1e-10)
+    logp = logits.masked_fill(slots < 0, -torch.inf).log_softmax(-1).masked_fill(~valid, 0)
+    reference = (torch.xlogy(teachers, teachers) - teachers * logp).sum() * 0.02
+    if not per_token:
+        reference = reference / rows.sum()
+    expected = torch.autograd.grad(reference, logits)[0]
+    state = DSACrossLayerIndexerState(topk_indices=slots, topk_length=lengths)
+    captured = []
+    monkeypatch.setattr(cli_scores, "cli_selected_indexer_logits", lambda *args: logits.detach())
+
+    def backward_loss(loss):
+        losses.append(loss)
+        return loss.new_tensor(2.0)
+
+    def backward(q, w, k, target, predict, indices, *, loss_coeff, grad_loss, block_i):
+        captured.append((predict - target) * loss_coeff * grad_loss / 3)
+        return torch.ones_like(q), torch.ones_like(w), torch.ones_like(k)
+
+    monkeypatch.setattr(kernels, "_run_sparse_indexer_backward", backward)
+    query = torch.randn(3, 1, 2, 4, requires_grad=True)
+    student = [
+        torch.randn(*shape, requires_grad=True)
+        for shape in [(3, 1, 32, 128), (256, 1, 128), (3, 1, 32)]
+    ]
+    losses = []
+    output = _CLIStudentBackward.apply(
+        query, *student, state, 4, rows, 0.02, per_token, backward_loss
+    )
+    # The final teacher arrives only after the original owner forward.
+    state.deferred_cli_target = SimpleNamespace(
+        topk_indices=slots,
+        reuse_count=4,
+        target_sum=teachers.sum(0),
+        teacher_entropy_sum=torch.xlogy(teachers, teachers).sum(),
+    )
+    output.sum().backward()
+    assert len(losses) == len(captured) == 1
+    torch.testing.assert_close(losses[0], reference)
+    torch.testing.assert_close(captured[0], expected)
+    torch.testing.assert_close(query.grad, torch.ones_like(query))
+    for tensor in student:
+        torch.testing.assert_close(tensor.grad, torch.full_like(tensor, 2.0))
+    assert state.deferred_cli_target is None and state.topk_indices is None
+
+
+def test_cli_backward_requires_owner_teacher():
+    from megatron.core.transformer.experimental_attention_variant.dsa import _CLIStudentBackward
+
+    query = torch.ones(1, requires_grad=True)
+    state = DSACrossLayerIndexerState(deferred_cli_target=SimpleNamespace(reuse_count=3))
+    output = _CLIStudentBackward.apply(
+        query, query, query, query, state, 4, None, 0.01, False, None
+    )
+    with pytest.raises(RuntimeError, match="expected 4 teachers, received 3"):
+        output.sum().backward()
+
+
+@pytest.mark.parametrize("group_size", [2, 3, 4])
+def test_cli_replay_keeps_selection_until_owner_backward(group_size):
+    slots = torch.tensor([[[3, 5, -1]]], dtype=torch.int32)
+    lengths = torch.tensor([[2]], dtype=torch.int32)
+    state = DSACrossLayerIndexerState(topk_indices=slots, topk_length=lengths)
+    with pytest.raises(RuntimeError, match="reuse teachers"):
+        state.replay_selection(group_size)
+    state.deferred_cli_target = SimpleNamespace(reuse_count=group_size - 1)
+    indices, count = state.replay_selection(group_size)
+    assert indices is slots and count is lengths
+    state.deferred_cli_target.reuse_count += 1
+    with pytest.raises(RuntimeError, match="reuse teachers"):
+        state.replay_selection(group_size)
+    state.release_forward_values()
+    with pytest.raises(RuntimeError, match="original Top-K"):
+        state.replay_selection(group_size)
