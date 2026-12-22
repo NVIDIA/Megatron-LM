@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Llama H100 pretraining and SFT recipes build, serialize and finalize as native MLM configs."""
+"""Llama H100 pretraining, SFT and PEFT recipes build, serialize and finalize as native MLM
+configs."""
 
 from copy import deepcopy
 
@@ -15,6 +16,7 @@ from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.training.config import PretrainConfigContainer, container
 from megatron.training.datasets.utils import get_training_data_sequence_length
 from megatron.training.models.gpt import GPTModelConfig
+from megatron.training.peft import LoRAConfig
 
 # Recipe name, launch size, sequence length, (TP, PP, VPP, CP), data-parallel size.
 RECIPES = {
@@ -42,6 +44,17 @@ SFT_RECIPES = {
     "llama3_70b_sft_32gpu_h100_bf16_config": (32, 4096),
     "llama31_70b_sft_32gpu_h100_bf16_config": (32, 4096),
     "llama31_405b_sft_128gpu_h100_bf16_config": (128, 2048),
+}
+_ALL_PROJECTIONS = ["linear_qkv", "linear_proj", "linear_fc1", "linear_fc2"]
+# PEFT recipe name -> launch size, packed row width, (TP, PP, VPP), LoRA (targets, rank, alpha).
+PEFT_RECIPES = {
+    "llama32_1b_peft_1gpu_h100_bf16_config": (1, 4096, (1, 1, None), (_ALL_PROJECTIONS, 32, 32)),
+    "llama32_3b_peft_1gpu_h100_bf16_config": (1, 4096, (1, 1, None), (_ALL_PROJECTIONS, 32, 32)),
+    "llama3_8b_peft_1gpu_h100_bf16_config": (1, 4096, (1, 1, None), (_ALL_PROJECTIONS, 8, 16)),
+    "llama31_8b_peft_1gpu_h100_bf16_config": (1, 4096, (1, 1, None), (_ALL_PROJECTIONS, 8, 16)),
+    "llama3_70b_peft_8gpu_h100_bf16_config": (8, 4096, (8, 1, None), (_ALL_PROJECTIONS, 16, 32)),
+    "llama31_70b_peft_8gpu_h100_bf16_config": (8, 4096, (8, 1, None), (_ALL_PROJECTIONS, 16, 32)),
+    "llama31_405b_peft_32gpu_h100_bf16_config": (32, 2048, (4, 8, 8), (["linear_qkv"], 16, 32)),
 }
 # Architecture prefix -> (layers, hidden, FFN, heads, RoPE scaling factor or None, tied embeddings).
 ARCHITECTURES = {
@@ -141,7 +154,7 @@ def launch_size(monkeypatch):
 
 
 def build(name, launch_size, finalize=True):
-    launch_size({**RECIPES, **SFT_RECIPES}[name][0])
+    launch_size({**RECIPES, **SFT_RECIPES, **PEFT_RECIPES}[name][0])
     cfg = getattr(llama, name)()
     if finalize:
         cfg.finalize()
@@ -325,13 +338,15 @@ def test_fp8cs_recipe_sets_bridge_fp8_current_scaling(launch_size):
     assert (cfg.optimizer.lr, cfg.optimizer.min_lr) == (6e-4, 6e-6)
 
 
-@pytest.mark.parametrize("name", [*RECIPES, *SFT_RECIPES])
-def test_runner_dry_run_with_text_step(name, monkeypatch, capsys):
+@pytest.mark.parametrize("name", [*RECIPES, *SFT_RECIPES, *PEFT_RECIPES])
+def test_runner_dry_run_with_text_step(name, monkeypatch, capsys, tmp_path):
     from examples.bridge.recipes import run_recipe
 
     monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: 0)
+    # LoRA recipes take their frozen base from the command line.
+    base = [f"checkpoint.pretrained_checkpoint={tmp_path}"] if name in PEFT_RECIPES else []
     run_recipe.main(
-        ["--recipe", f"megatron.bridge.models.llama.recipes.h100.llama:{name}", "--dry-run"]
+        ["--recipe", f"megatron.bridge.models.llama.recipes.h100.llama:{name}", "--dry-run", *base]
     )
     assert "Recipe config (not finalized)" in capsys.readouterr().out
 
@@ -366,3 +381,63 @@ def test_offline_packed_sft_recipe_feeds_one_pack_per_micro_batch(name, launch_s
     cfg = build(name, launch_size)
     assert cfg.data.dataset.enable_offline_packing
     assert cfg.train.micro_batch_size == 1
+
+
+@pytest.mark.parametrize("name", PEFT_RECIPES)
+def test_peft_recipe_needs_the_frozen_base(name, launch_size):
+    """LoRA trains adapters on a base the user supplies; native PEFT rejects a run without it."""
+    cfg = build(name, launch_size, finalize=False)
+    assert cfg.checkpoint.pretrained_checkpoint is None
+    with pytest.raises(ValueError, match="pretrained_checkpoint"):
+        cfg.validate()
+
+
+@pytest.mark.parametrize("name", PEFT_RECIPES)
+def test_peft_recipe_validates_serializes_and_finalizes(name, launch_size, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    cfg = build(name, launch_size, finalize=False)
+    base = str(tmp_path / "base")
+    cfg.checkpoint.pretrained_checkpoint = base
+    before = deepcopy(cfg.to_dict())
+    assert before["forward_step"] == "megatron.training.forward_steps.llm_step:forward_step"
+    cfg.validate()
+    assert cfg.to_dict() == before
+    fresh = getattr(llama, name)()  # Every call builds fresh config sections.
+    fresh.checkpoint.pretrained_checkpoint = base
+    assert fresh.to_dict() == before
+
+    restored = PretrainConfigContainer.from_dict(before)
+    restored.finalize()
+    # The saved run config restores the adapters: Bridge's targets, rank and alpha, with its
+    # dropout-free, xavier/zero-initialized adapters in the base layer's dtype.
+    peft = restored.model.peft
+    assert isinstance(peft, LoRAConfig) and peft == cfg.model.peft
+    width, (tp, pp, vpp), (targets, dim, alpha) = PEFT_RECIPES[name][1:]
+    assert (peft.target_modules, peft.dim, peft.alpha) == (targets, dim, alpha)
+    assert (peft.dropout, peft.lora_A_init_method, peft.lora_B_init_method) == (0, "xavier", "zero")
+    assert peft.lora_dtype is None and not peft.sequence_parallel_input_regather
+    assert restored.checkpoint.pretrained_checkpoint == base and not restored.checkpoint.finetune
+
+    model = restored.model.transformer
+    is_405b = name.startswith("llama31_405b")
+    layout = (
+        model.tensor_model_parallel_size,
+        model.pipeline_model_parallel_size,
+        model.virtual_pipeline_model_parallel_size,
+    )
+    assert layout == (tp, pp, vpp) and model.sequence_parallel is is_405b
+    assert model.account_for_embedding_in_pipeline_split is is_405b
+    assert model.account_for_loss_in_pipeline_split is is_405b
+    assert isinstance(restored.data.dataset, GPTSFTDatasetConfig) and restored.data.has_cu_seqlens()
+    assert get_training_data_sequence_length(restored) == model.max_seq_length_per_sample == width
+    # One offline pack per micro batch, as for the SFT recipes.
+    assert restored.data.dataset.enable_offline_packing and restored.train.micro_batch_size == 1
+    # Only the adapters train: Bridge's PEFT recipes use the replicated optimizer, and the
+    # finalized DDP config follows it.
+    assert not restored.optimizer.use_distributed_optimizer
+    assert not restored.ddp.use_distributed_optimizer
+    # bf16_mixed reduces gradients in FP32, as Bridge runs these recipes; only the 405B recipe
+    # turns that off on the preset itself.
+    assert restored.ddp.grad_reduce_in_fp32 is not is_405b
+    assert not model.cross_entropy_loss_fusion
+    assert not (tmp_path / "megatron_experiments").exists()
