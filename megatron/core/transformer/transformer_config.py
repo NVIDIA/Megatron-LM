@@ -117,7 +117,7 @@ class TransformerConfig(ModelParallelConfig):
     """Freeze every non-MTP parameter and avoid recording backbone activations."""
 
     keep_mtp_in_bf16: bool = False
-    """Keep MTP layers out of FP8 and FP4 quantization contexts."""
+    """Keep MTP layers in BF16. Incompatible with FP8 or FP4 parameter gathering."""
 
     mtp_detach_heads: bool = False
     """If True, detach MTP head inputs from the main model graph.
@@ -2833,6 +2833,13 @@ class TransformerConfig(ModelParallelConfig):
 
         if self.fp4 and self.fp8:
             raise ValueError("fp4 and fp8 cannot be used simultaneously. Please choose one.")
+
+        if self.keep_mtp_in_bf16 and (self.fp8_param or self.fp4_param):
+            raise ValueError(
+                "--keep-mtp-in-bf16 cannot be combined with --fp8-param-gather or "
+                "--fp4-param-gather because MTP weights would still be quantized. "
+                "Use --te-precision-config-file to keep MTP weights and compute in BF16."
+            )
 
         if self.fp4 and self.fp4_recipe == Fp4Recipe.custom:
             if not self.fp4_quantizer_factory:
