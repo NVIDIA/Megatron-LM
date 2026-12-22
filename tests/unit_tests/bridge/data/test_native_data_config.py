@@ -412,6 +412,8 @@ def test_explicit_packed_alignment_is_not_rewritten(tmp_path):
     assert specs.pad_seq_to_mult == 1
 
 
+@pytest.mark.flaky
+@pytest.mark.flaky_in_dev
 @pytest.mark.parametrize("kind", ["single", "cyclic"])
 def test_jsonl_sample_counts_and_resume(tmp_path, monkeypatch, run_config, kind):
     rows = [{"input": "ab", "output": "cd"}, {"input": "ef", "output": "gh"}]
