@@ -2344,7 +2344,8 @@ class TransformerConfig(ModelParallelConfig):
         if self.moe_dispatch_fwd_dtype not in ("bf16", "mxfp8"):
             raise ValueError("The TE MoE backend supports only BF16 and MXFP8 communication")
         # Reflect the global recipe here. Each layer derives its own EP precision at runtime.
-        if self.fp8 and self.moe_dispatch_fwd_dtype == "bf16":
+        mxfp8_enabled = bool(self.fp8) and self.fp8_recipe == Fp8Recipe.mxfp8
+        if mxfp8_enabled and self.moe_dispatch_fwd_dtype == "bf16":
             warn_single_rank(
                 "TE MoE is setting --moe-dispatch-fwd-dtype and --moe-combine-bwd-dtype "
                 "to mxfp8 for MXFP8 training. Each layer follows its expert GEMM precision."

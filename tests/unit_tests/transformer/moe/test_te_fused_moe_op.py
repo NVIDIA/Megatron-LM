@@ -58,6 +58,7 @@ def te_config(**overrides):
     "options, expected_dtype, adjusted",
     [
         ({}, "bf16", False),
+        (dict(fp8=None, fp8_recipe="mxfp8"), "bf16", False),
         (dict(fp8="e4m3", fp8_recipe="mxfp8"), "mxfp8", True),
         (_MXFP8_CONFIG, "mxfp8", False),
         (dict(_MXFP8_CONFIG, fp8_param=True), "mxfp8", False),
