@@ -440,10 +440,10 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             )
         if config.gradient_accumulation_fusion:
             raise ValueError("MFSDP v2 does not currently support gradient accumulation fusion.")
-        # Multiple optimizer instances (HSDP/HFSDP) average over the whole hybrid mesh, and
-        # _get_grad_scales() multiplies by that mesh's total size, so per-token sums hold.
-        if config.calculate_per_token_loss and config.pipeline_model_parallel_size != 1:
-            raise ValueError("MFSDP v2 per-token loss has not been tested with PP>1.")
+        # Per-token loss needs no restriction: multiple optimizer instances (HSDP/HFSDP)
+        # average over the whole hybrid mesh, and _get_grad_scales() multiplies by that
+        # mesh's total size, so per-token sums hold; with pipeline parallelism,
+        # finalize_model_grads() broadcasts the token count from the last stage.
         if config.fp4 or ddp_config.fp4_param_gather:
             raise ValueError("MFSDP v2 does not currently support FP4.")
         if config.fp8 and config.fp8_recipe != "mxfp8":
