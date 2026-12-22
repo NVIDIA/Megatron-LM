@@ -247,11 +247,11 @@ def test_generic_owner_spec_sharing_and_eviction():
             super().__init__()
             self.scale = scale
             self.weights = torch.ones(width, dtype=torch.float32, device=device)
-            spec = ConstantTensorSpec.from_params(type(self), {"width": width, "scale": scale})
+            spec = ConstantTensorSpec.create(type(self), {"width": width, "scale": scale})
             self._cache_spec = cache.register_spec(self, spec)
 
         def table(self, n: int) -> torch.Tensor:
-            key = ConstantTensorKey.from_params(self._cache_spec, {"n": n, "device": device})
+            key = ConstantTensorKey.create(self._cache_spec, {"n": n, "device": device})
             return cache.get(
                 key,
                 compute=lambda: torch.outer(
@@ -261,7 +261,7 @@ def test_generic_owner_spec_sharing_and_eviction():
 
     class _OtherConstantModule(_CustomConstantModule):
         def table(self, n: int) -> torch.Tensor:
-            key = ConstantTensorKey.from_params(self._cache_spec, {"n": n, "device": device})
+            key = ConstantTensorKey.create(self._cache_spec, {"n": n, "device": device})
             return cache.get(
                 key,
                 compute=lambda: torch.outer(

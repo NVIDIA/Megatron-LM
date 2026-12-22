@@ -698,11 +698,11 @@ class _StandaloneRotaryModule(torch.nn.Module):
             base ** (torch.arange(0, dim, 2, dtype=torch.float32, device=device) / dim)
         )
         self.freq_scale = torch.ones(dim // 2, dtype=torch.float32, device=device)
-        spec = ConstantTensorSpec.from_params(type(self), {"dim": dim, "base": float(base)})
+        spec = ConstantTensorSpec.create(type(self), {"dim": dim, "base": float(base)})
         self._cache_spec = get_constant_tensor_cache().register_spec(self, spec)
 
     def forward(self, seq_len: int) -> torch.Tensor:
-        key = ConstantTensorKey.from_params(
+        key = ConstantTensorKey.create(
             self._cache_spec, {"seq_len": seq_len, "device": self.inv_freq.device}
         )
         return get_constant_tensor_cache().get(

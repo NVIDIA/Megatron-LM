@@ -989,7 +989,7 @@ class ConstantTensorSpec:
     params: tuple[tuple[str, Hashable], ...]
 
     @classmethod
-    def from_params(cls, owner_cls: type, params: Mapping[str, Hashable]) -> "ConstantTensorSpec":
+    def create(cls, owner_cls: type, params: Mapping[str, Hashable]) -> "ConstantTensorSpec":
         """Build an immutable, order-independent cache spec from config parameters."""
         return cls(owner_cls, tuple(sorted(params.items())))
 
@@ -1006,7 +1006,7 @@ class ConstantTensorKey:
     params: tuple[tuple[str, Hashable], ...]
 
     @classmethod
-    def from_params(cls, owner: Hashable, params: Mapping[str, Hashable]) -> "ConstantTensorKey":
+    def create(cls, owner: Hashable, params: Mapping[str, Hashable]) -> "ConstantTensorKey":
         """Build an immutable, order-independent cache key from runtime lookup parameters."""
         return cls(owner, tuple(sorted(params.items())))
 
