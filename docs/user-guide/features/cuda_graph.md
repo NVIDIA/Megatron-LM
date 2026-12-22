@@ -147,10 +147,17 @@ These partial scopes allow dropless MoE without `--moe-expert-rank-capacity-fact
 EP buffer creation, dynamic receive-count exchange and synchronization, receive
 allocation, weight-scale preparation, activation quantization, and expert execution
 remain outside the graph. Capturing `moe`, the whole layer, or the full iteration
-still requires fixed receive capacity. The `local` implementation does not support
-partial MoE capture with this backend. Pre-MLP normalization recompute is disabled
-for these TE partial scopes because its output remains a graph output consumed by
-the eager experts.
+still requires fixed receive capacity. With this backend, `local` requires an empty
+scope. Omit `--cuda-graph-modules` to capture the whole layer, or switch to
+`transformer_engine` to capture attention alone.
+
+Enable `--moe-router-fusion` and `--moe-single-grouped-weight` for the TE MoE backend.
+To use selective `moe` recomputation with a partial graph, capture only attention.
+Capturing `moe_router` with or without `moe_preprocess` would split the checkpoint
+region. These router scopes also keep the pre-MLP normalization output live for
+the eager experts, so pre-MLP normalization recompute is disabled. See the
+[TE MoE guide](../../../megatron/core/transformer/moe/README.md#transformer-engine-fused-moe-op-with-nccl-ep)
+for capacity, paged stashing and activation offload constraints.
 
 The `mamba` scope is independent of MoE capture. Selecting it (alone or together
 with `attn` and partial MoE scopes) does not require fixed MoE receive capacity.

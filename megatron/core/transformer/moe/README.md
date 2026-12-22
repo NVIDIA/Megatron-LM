@@ -682,18 +682,27 @@ cuDNN MegaMoE or selection of a whole-MoE fused kernel.
 Set `NVTE_MOE_OVERLAP=1` to request overlap of NCCL EP communication with the expert GEMMs.
 TE can fuse standard SwiGLU experts on Blackwell (SM100/SM103) and Rubin (SM107) with
 BF16 or MXFP8 when the installed TE build provides the corresponding EP GEMM kernels.
-Use `--moe-single-grouped-weight` and, for MXFP8 compute, enable MXFP8 communication in
-both directions shown below. TE checks fusion eligibility and can fall back to separate
-operations. Verify that TE selected `FusedMoE` when measuring overlap. MCore retains
-routing and can pass compact top-k probabilities and expert IDs directly. A custom router
-that returns these tensors must declare `returns_compact_routes = True`. The default
-is a dense probability tensor and a token-to-expert mask.
+MXFP8 overlap requires MXFP8 communication in both directions shown below. Check that
+TE selected `FusedMoE` when measuring overlap. TE can fall back to separate operations.
+
+Enable both `--moe-single-grouped-weight` and `--moe-router-fusion`. The fused router
+must support `topk_indices`. Learned, hash and custom routers must return aligned
+`[num_tokens, topk]` probabilities and int64 expert IDs. The backend converts the
+probabilities to FP32 and masks padded routes before dispatch. Per-expert token dropping,
+Sinkhorn, micro-batch quantile balancing and routing replay are unsupported.
+
+Each layer reuses one TE Sequential across microbatches, in-place optimizer updates
+and train/eval transitions. It rebuilds the sequence if the effective quantization
+recipe changes, either grouped weight is replaced, or the EP context is reset.
+Keep parameter devices and dtypes fixed while the EP context is active. Each forward
+still binds a separate EP buffer for its backward pass. TE owns the fusion plans
+and the quantized weight buffers.
 
 ```bash
 --moe-megakernel-backend te \
 --bf16 --swiglu --disable-bias-linear \
 --expert-model-parallel-size 2 --expert-tensor-parallel-size 1 \
---moe-router-dtype fp32 --moe-grouped-gemm --moe-single-grouped-weight \
+--moe-router-dtype fp32 --moe-router-fusion --moe-grouped-gemm --moe-single-grouped-weight \
 --moe-megakernel-backend-config '{"max_tokens_per_rank": 4096}'
 ```
 
@@ -727,19 +736,25 @@ so use `--moe-expert-rank-capacity-factor` whenever the graph includes the exper
 | --- | --- |
 | TE attention only, or `moe_router` with optional `moe_preprocess` | Dynamic or fixed. Dispatch, experts, combine and shared experts run outside the graph. |
 | TE whole layer (empty scope) or `moe` | Fixed |
-| `local` (including `attn` and `mlp`) or `full_iteration` | Fixed |
+| `local` (empty scope only) or `full_iteration` | Fixed |
 
 For example, `--cuda-graph-impl transformer_engine --cuda-graph-modules attn moe_router moe_preprocess`
 captures attention, routing and fixed-shape route preparation. The graph returns hidden
 states, probabilities and expert IDs to the eager expert backend.
 
-Use `--recompute-granularity selective --recompute-modules moe` to checkpoint the
-whole MoE in eager training or with a partial TE graph. In the latter case, backward
-replays routing from the saved MoE input and recomputes dispatch, experts and combine
-without rerunning attention. The graphed router must use reproducible routing. Disable
-input jitter, forced routing and routing replay for this combination. Local graphs do
-not support this checkpoint. The TE backend manages its SwiGLU intermediates internally
-and rejects `moe_act` recomputation.
+For whole-layer `local` capture, omit `--cuda-graph-modules` even if you previously
+specified `attn`. Use `transformer_engine` for partial capture.
+
+| Activation recomputation | Supported execution |
+| --- | --- |
+| Selective `moe` | Eager, TE attention only, TE whole MoE or whole layer, and full iteration. Existing dropout and input jitter constraints apply. |
+| Selective `moe_act` | Unsupported. TE manages the SwiGLU intermediates internally. |
+| Full (`uniform` or `block`) | Eager and full iteration, with fine-grained activation offloading disabled. |
+
+A graph ending at `moe_router` or `moe_preprocess` splits the MoE checkpoint region.
+To recompute the entire MoE and capture attention, use
+`--cuda-graph-impl transformer_engine --cuda-graph-modules attn`
+with `--recompute-granularity selective --recompute-modules moe`.
 
 With fixed receive capacity, `--moe-paged-stash` packs marked expert activations into
 the existing paged CUDA pool. Set `--moe-paged-stash-buffer-size-factor-cpu` above
@@ -764,9 +779,10 @@ paths and are not accepted for TE MegaMoE expert offloading.
 `--use-transformer-engine-op-fuser` is not required for this backend.
 Routing and optional shared experts remain outside this offload group. Do not combine
 expert activation offloading with `--moe-paged-stash` or selective MoE recomputation.
-With full block recomputation, only layers outside the checkpointed region offload
-activations. Uniform full recomputation leaves no layers to offload. When using per-layer
-graphs, keep the offloaded experts outside the graph.
+Selective MoE recomputation can still be used with offloading outside the MoE,
+such as `core_attn`. Full recomputation excludes all fine-grained offloading for
+this backend. Paged stashing remains available with full recomputation. When
+using per-layer graphs, keep the offloaded experts outside the graph.
 
 The distributed numerical suite compares the MegaMoE op with native all-to-all plus TE grouped
 MLP, including two outstanding forwards before backward, masked routes, empty experts,
