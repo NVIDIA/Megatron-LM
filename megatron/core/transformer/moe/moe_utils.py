@@ -16,6 +16,7 @@ from megatron.core.fp4_utils import get_fp4_align_size
 from megatron.core.fp8_utils import get_fp8_align_size
 from megatron.core.inference.moe.sigmoid_topk import HAVE_TRITON as HAVE_SIGMOID_TOPK_KERNEL
 from megatron.core.inference.moe.sigmoid_topk import is_sigmoid_topk_supported, sigmoid_topk_routing
+from megatron.core.inference.utils import InferenceMode
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import (
     get_cuda_rng_tracker,
@@ -1139,12 +1140,18 @@ def topk_routing_with_score_function(
                 group_topk=group_topk,
             )
         else:
-            # Sorting top-k turned off during inference
+            # Sorting top-k turned off during inference (unless batch-invariant mode is active).
+            # Training activation recomputation runs forward under torch.no_grad(), so check
+            # InferenceMode.is_active() rather than relying on torch.is_grad_enabled() alone.
             return torch.topk(
                 scores,
                 k=topk,
                 dim=1,
-                sorted=torch.is_grad_enabled() or is_batch_invariant_mode_enabled(),
+                sorted=(
+                    torch.is_grad_enabled()
+                    or is_batch_invariant_mode_enabled()
+                    or not InferenceMode.is_active()
+                ),
             )
 
     def compute_topk(scores, topk, num_groups=None, group_topk=None):

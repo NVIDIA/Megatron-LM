@@ -2177,6 +2177,181 @@ def test_topk_routing_precomputed_indices_equivalence(score_function, use_pre_so
     assert torch.equal(map_alt, expected_map)
 
 
+@pytest.mark.parametrize("score_function", ["softmax", "sigmoid"])
+def test_topk_routing_sorted_policy_matches_inference_mode(monkeypatch, score_function):
+    """Training no-grad forward (e.g. activation checkpointing) must keep sorted=True,
+    while active InferenceMode retains the unsorted optimization unless batch-invariant."""
+    from megatron.core.transformer.moe import moe_utils
+
+    torch.manual_seed(42)
+    logits = torch.randn(32, 16, dtype=torch.float32)
+    expert_bias = (
+        torch.linspace(-0.05, 0.05, 16, dtype=torch.float32)
+        if score_function == "sigmoid"
+        else None
+    )
+
+    recorded_sorted = []
+    orig_topk = torch.topk
+
+    def spy_topk(*args, **kwargs):
+        recorded_sorted.append(kwargs.get("sorted", True))
+        return orig_topk(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "topk", spy_topk)
+
+    def run_once():
+        topk_routing_with_score_function(
+            logits,
+            topk=4,
+            use_pre_softmax=False,
+            score_function=score_function,
+            expert_bias=expert_bias,
+            fused=False,
+        )
+
+    # 1) Normal grad-enabled training -> sorted=True
+    with torch.enable_grad():
+        run_once()
+    # 2) Training no-grad forward (CheckpointFunction / te_checkpoint) -> sorted=True
+    with torch.no_grad():
+        run_once()
+    # 3) Active inference without batch-invariant mode -> sorted=False
+    with InferenceMode.active(), torch.no_grad():
+        run_once()
+    # 4) Active inference with batch-invariant mode -> sorted=True
+    monkeypatch.setattr(moe_utils, "is_batch_invariant_mode_enabled", lambda: True)
+    with InferenceMode.active(), torch.no_grad():
+        run_once()
+
+    assert recorded_sorted == [True, True, False, True]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("score_function", ["softmax", "sigmoid"])
+def test_topk_routing_no_grad_matches_grad_enabled_on_cuda(score_function):
+    """Outside InferenceMode, no-grad forward and grad-enabled recomputation must produce
+    bit-identical routing probabilities and expert maps."""
+    torch.manual_seed(123)
+    logits = torch.randn(4096, 256, device="cuda", dtype=torch.float32)
+    expert_bias = (
+        torch.linspace(-0.05, 0.05, 256, device="cuda", dtype=torch.float32)
+        if score_function == "sigmoid"
+        else None
+    )
+    kwargs = dict(
+        topk=8,
+        use_pre_softmax=False,
+        score_function=score_function,
+        expert_bias=expert_bias,
+        scaling_factor=2.5 if score_function == "sigmoid" else None,
+        fused=False,
+    )
+
+    with torch.no_grad():
+        probs_no_grad, map_no_grad = topk_routing_with_score_function(logits, **kwargs)
+    with torch.enable_grad():
+        probs_grad, map_grad = topk_routing_with_score_function(
+            logits.detach().requires_grad_(True), **kwargs
+        )
+
+    assert torch.equal(map_no_grad, map_grad)
+    assert torch.equal(probs_no_grad, probs_grad.detach())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("use_fp8", [False, True], ids=["bf16", "fp8_delayed"])
+def test_full_recompute_transformer_block_routing_parity(use_fp8):
+    """Native full recomputation (BF16 CheckpointFunction and FP8 te_checkpoint) must produce
+    identical router probabilities and expert assignments across forward and recomputation."""
+    from contextlib import ExitStack
+    from functools import partial
+
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from megatron.core.transformer.transformer_block import TransformerBlock
+
+    if use_fp8 and torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("FP8 delayed scaling requires Hopper+ GPU")
+
+    with ExitStack() as stack:
+        Utils.initialize_model_parallel(1, 1)
+        stack.callback(Utils.destroy_model_parallel)
+
+        torch.manual_seed(42)
+        model_parallel_cuda_manual_seed(42)
+
+        cfg_kwargs = dict(
+            num_layers=2,
+            hidden_size=256,
+            ffn_hidden_size=256,
+            num_attention_heads=4,
+            num_moe_experts=64,
+            moe_ffn_hidden_size=256,
+            moe_router_topk=8,
+            moe_router_score_function="sigmoid" if use_fp8 else "softmax",
+            moe_router_topk_scaling_factor=2.5 if use_fp8 else None,
+            moe_router_enable_expert_bias=use_fp8,
+            moe_router_load_balancing_type="none",
+            moe_aux_loss_coeff=0.0,
+            moe_router_dtype="fp32",
+            moe_token_dispatcher_type="alltoall",
+            moe_grouped_gemm=True,
+            moe_permute_fusion=True,
+            add_bias_linear=False,
+            gated_linear_unit=True,
+            activation_func=torch.nn.functional.silu,
+            normalization="RMSNorm",
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            recompute_granularity="full",
+            recompute_method="uniform",
+            recompute_num_layers=2,
+        )
+        if use_fp8:
+            cfg_kwargs["fp8"] = "hybrid"
+            cfg_kwargs["fp8_recipe"] = "delayed"
+
+        cfg = TransformerConfig(**cfg_kwargs)
+        spec = get_gpt_layer_with_transformer_engine_spec(num_experts=64, moe_grouped_gemm=True)
+        block = TransformerBlock(cfg, spec, post_layer_norm=False).cuda().train()
+        if use_fp8:
+            for i, layer in enumerate(block.layers):
+                with torch.no_grad():
+                    layer.mlp.router.expert_bias.copy_(
+                        torch.linspace(-0.05, 0.05, 64, device="cuda") * (1.0 + 0.1 * i)
+                    )
+
+        records = [[] for _ in block.layers]
+
+        def observe(_module, _args, result, *, rows):
+            probs, routing_map = result
+            rows.append(
+                (torch.is_grad_enabled(), probs.detach().clone(), routing_map.detach().clone())
+            )
+
+        for layer, rows in zip(block.layers, records):
+            hook = layer.mlp.router.register_forward_hook(partial(observe, rows=rows))
+            stack.callback(hook.remove)
+
+        gen = torch.Generator(device="cuda").manual_seed(123)
+        x = torch.randn(512, 1, 256, device="cuda", dtype=torch.bfloat16, generator=gen)
+        x.requires_grad_(True)
+        target = torch.randn(x.shape, device="cuda", dtype=torch.bfloat16, generator=gen)
+
+        y = block(hidden_states=x, attention_mask=None)
+        ((y.float() - target.float()).square().mean() * 1e4).backward()
+
+        for i, rows in enumerate(records):
+            assert [r[0] for r in rows] == [False, True], (i, [r[0] for r in rows])
+            (_, p_fwd, m_fwd), (_, p_rec, m_rec) = rows
+            assert m_fwd.dtype == m_rec.dtype == torch.bool
+            assert torch.equal(m_fwd, m_rec), f"Layer {i} routing mismatch between fwd & recompute"
+            assert torch.equal(p_fwd, p_rec), f"Layer {i} prob mismatch between fwd & recompute"
+
+
 def _hash_routing_config(**overrides):
     """Create a small TransformerConfig for hash-routing tests."""
     defaults = dict(
