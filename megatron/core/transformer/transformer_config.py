@@ -748,14 +748,11 @@ class TransformerConfig(ModelParallelConfig):
     gdn_pre_gated_delta_rule_fusion: bool = False
     """Whether to fuse pre-GDR preprocessing for GDN-family attention."""
 
-    kda_gdr_backend: Literal["fla", "nvlink", "cudnn_nvlink", "persistent"] = "fla"
+    kda_gdr_backend: Literal["fla", "persistent"] = "fla"
     """Use the FLA recurrence or packed BF16 state scans within one NVLink domain."""
 
     kda_gdr_qk_l2norm: bool = False
     """Normalize Q and K in the persistent KDA recurrence instead of the CuTe convolution."""
-
-    kda_gdr_save_states: bool = False
-    """Retain cuDNN's BF16 state every 16 tokens to avoid a backward recompute pass."""
 
     kda_pre_gdr_backend: Literal["triton", "cute"] = "triton"
     """Backend for fused KDA preprocessing. CuTe requires Blackwell SM10x and packed
@@ -3562,17 +3559,15 @@ class TransformerConfig(ModelParallelConfig):
                             "build or set dsa_kernel_backend='none'."
                         )
 
-        if self.kda_gdr_backend not in ("fla", "nvlink", "cudnn_nvlink", "persistent"):
+        if self.kda_gdr_backend not in ("fla", "persistent"):
             raise ValueError(f"Unknown kda_gdr_backend: {self.kda_gdr_backend!r}.")
         if self.kda_gdr_qk_l2norm and (
             self.kda_gdr_backend != "persistent" or self.kda_pre_gdr_backend != "cute"
         ):
             raise ValueError("kda_gdr_qk_l2norm requires persistent KDA with CuTe preprocessing.")
-        if self.kda_gdr_save_states and self.kda_gdr_backend != "cudnn_nvlink":
-            raise ValueError("kda_gdr_save_states requires cudnn_nvlink.")
-        if self.kda_gdr_backend in ("cudnn_nvlink", "persistent") and self.deterministic_mode:
-            raise ValueError("cuDNN KDA does not support deterministic mode.")
-        if self.kda_gdr_backend != "fla" and not (
+        if self.kda_gdr_backend == "persistent" and self.deterministic_mode:
+            raise ValueError("Persistent KDA does not support deterministic mode.")
+        if self.kda_gdr_backend == "persistent" and not (
             self.experimental_attention_variant == "kda"
             and self.bf16
             and self.linear_key_head_dim == 128

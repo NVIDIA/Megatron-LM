@@ -16,6 +16,7 @@
 # limitations under the License.
 
 # Adapted from nvidia-cudnn-frontend 1.32.0, kda_bprop_summary_f16.py.
+# https://pypi.org/project/nvidia-cudnn-frontend/1.32.0/ (Apache-2.0)
 # Split the gate prefix scan from Q/K preparation for the CP boundary.
 
 """Reverse KDA state propagation for 128-channel BF16 CP boundaries.

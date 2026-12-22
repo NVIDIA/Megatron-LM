@@ -370,18 +370,12 @@ class KimiDeltaAttention(_GDNBase):
         self.dt_bias_dim = self.qk_dim_local_tp
         self.a_log_dim = self.num_k_heads_local_tp
         self.gate_params_dtype = torch.float32
-        if self.config.kda_gdr_backend in ("nvlink", "cudnn_nvlink", "persistent"):
+        if self.config.kda_gdr_backend == "persistent":
             if self.two_stage_gates:
-                raise ValueError("NVLink KDA requires external QK normalization.")
-            from megatron.core.fusions.kda_gdr import packed_kda
+                raise ValueError("Persistent KDA does not support two-stage gates.")
+            from megatron.core.fusions.kda.gdr import persistent_kda
 
-            self.gated_delta_rule = packed_kda
-            if self.config.kda_gdr_backend == "persistent":
-                self.gated_delta_rule = partial(packed_kda, persistent=True)
-            elif self.config.kda_gdr_backend == "cudnn_nvlink":
-                self.gated_delta_rule = partial(
-                    packed_kda, cudnn=True, save_states=self.config.kda_gdr_save_states
-                )
+            self.gated_delta_rule = persistent_kda
         else:
             self.gated_delta_rule = chunk_kda
 
@@ -956,6 +950,7 @@ class KimiDeltaAttention(_GDNBase):
     ) -> torch.Tensor:
         """Apply KDA's gated output norm and restore its context-parallel layout."""
 
+        nvtx_range_push(suffix="gated_norm")
         if (
             self.config.kda_gdr_backend == "persistent"
             and self.config.gdn_gated_output_norm_fusion
@@ -963,21 +958,13 @@ class KimiDeltaAttention(_GDNBase):
             and self.config.fp8
             and not _kda_fp8_disabled(self.config)
         ):
-            from megatron.core.fusions.kda_output import can_fuse_output, fused_output
+            from megatron.core.fusions.kda.output import quantized_output
 
-            if can_fuse_output(self, core_attn_out, gate):
-                from megatron.core.fusions.fused_gated_norm import validate_gated_norm
+            norm_out = quantized_output(self, core_attn_out, gate)
+            if norm_out is not None:
+                nvtx_range_pop(suffix="gated_norm")
+                return norm_out
 
-                validate_gated_norm(self, core_attn_out, gate, gate_activation="sigmoid")
-                return fused_output(
-                    core_attn_out,
-                    gate,
-                    self.out_norm.weight,
-                    self.out_norm.eps,
-                    self.out_norm.zero_centered_gamma,
-                )
-
-        nvtx_range_push(suffix="gated_norm")
         norm_out = self._apply_gated_norm(core_attn_out, gate)
         nvtx_range_pop(suffix="gated_norm")
 

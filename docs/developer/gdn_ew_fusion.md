@@ -9,11 +9,12 @@ GDN-family layers have two independent, opt-in `TransformerConfig` options:
 
 Both options support the `gdn` attention variant, including the deprecated
 `gated_delta_net` alias, and the `kda` variant. They can be enabled independently or
-together. KDA's pre-GDR fusion runs the same streamed kernels through its own wrapper
-(`megatron/core/fusions/fused_pre_kda.py`); it is rejected under `deterministic_mode`
-and with `kda_two_stage_gates`, which normalize Q/K inside the recurrence kernel. The
-linear-attention recurrence and output projection retain their existing
-implementations. The post-GDR implementation is adapted from Layali Rashid's
+together. By default KDA uses the streamed preprocessing kernels through
+`megatron/core/fusions/fused_pre_kda.py`. KDA preprocessing fusion is incompatible
+with `deterministic_mode` and `kda_two_stage_gates`. The fusion flags alone
+leave the recurrence and output projection unchanged.
+
+The post-GDR implementation is adapted from Layali Rashid's
 [output-gating fusion in PR #7368](https://github.com/NVIDIA/Megatron-LM/pull/7368).
 Its post-GDR kernels operate on local tensor shapes and strides, including
 multi-batch projection views and heads redistributed by context parallelism.
@@ -37,109 +38,38 @@ forward computes `RMSNorm(x) * sigmoid(gate)`; backward uses
 the layout-aware kernel and select their gate formula at compile time. Existing
 KDA head-count and head-dimension constraints still apply.
 
-## Experimental NVLink backend for KDA recurrence
+## Persistent KDA recurrence (experimental)
 
-Use `--kda-gdr-backend nvlink` for packed BF16 KDA training with 128-dimensional
-heads on Blackwell SM10x. Use contiguous chunkwise CP across GPUs with direct
-peer access on one host. This requires PyTorch symmetric memory, Triton and
-the FLA 0.5.2 chunk APIs. Keep the default `fla` backend for inter-node CP.
-The choice of preprocessing backend is independent.
+The default recurrence is FLA. For packed THD training on a single Blackwell
+SM100/SM103 NVLink domain, select `--kda-gdr-backend persistent`. Use BF16,
+128-wide heads, contiguous chunkwise CP > 1, and safe gates with a lower bound
+in [-5, 0). Two-stage gates and deterministic mode are unsupported. Use FLA
+for inter-node CP.
 
-Use normalized Q/K, safe gates with a lower bound in [-5, 0), and a single
-CUDA stream per CP group. Run the first call eagerly on all ranks. Each rank
-must execute the same ordered calls with the same global sequence boundaries.
-The same mailbox is reused for forward and backward. The first use allocates
-two FP32 state matrices per source rank and head, plus readiness flags.
+This backend uses PyTorch symmetric memory and internal FROST functions from
+`nvidia-cudnn-frontend==1.32.0` with CUTLASS DSL 4.8.0 and TVM FFI. Warm up
+eagerly on all ranks before graph capture. Use one CUDA stream per CP group.
+Ranks must agree on sequence boundaries and the order of calls.
 
-Local chunk factors still use FLA. The state scan publishes the last document's
-contribution to its consumers directly from the producing thread blocks.
-A document spanning a complete intermediate shard needs an affine map as
-well. The consumer folds those maps in sequence order, then runs its local
-recurrence. The reverse scan exchanges the roles of the two document ends.
-No state crosses a document boundary, even for sub-chunk documents.
+For contiguous inputs and output gradients, the steady-state recurrence
+launches one grid per direction. Each block processes a document and a head.
+An interior rank overlaps the boundary transition with its incoming state
+transfer. Backward reuses the transposed transition. The two private FROST
+modules in `megatron/core/fusions/kda/` are inlined into the backward grid.
+BF16 state checkpoints every 16 tokens take about 3 GiB per layer for 96 heads
+and 16,384 local tokens, plus padding for partial chunks.
 
-This backend keeps chunk states and WY factors for backward. For local length
-T and H heads, the extra live activation storage relative to recomputing FLA
-is approximately 2048 T H bytes for full chunks. Short final chunks each
-allocate a full 128 by 128 BF16 state per head.
+With CuTe preprocessing, `--kda-gdr-qk-l2norm` moves Q/K normalization into
+the recurrence and skips the saved Q/K boundary rows. Both modes use epsilon
+1e-6. The default rounds normalized Q/K to BF16 before decay. The opt-in
+path keeps them in FP32 through decay. Keep the setting fixed when comparing
+training runs.
 
-### cuDNN recurrence on the same NVLink domain
-
-Select `--kda-gdr-backend cudnn_nvlink` for the cuDNN recurrence with the same
-input layout, hardware, stream and warmup requirements. This path needs the
-KDA summary operators in `nvidia-cudnn-frontend` (tested with 1.32.0 and
-CUTLASS DSL 4.8). Deterministic mode is unsupported.
-
-A document confined to one rank needs no transfer. A document spanning two
-ranks needs only a state in forward and its gradient in backward. A rank
-strictly inside a longer document computes a transition matrix once and
-retains it for backward. The forward state update is `S @ M + H`. Backward
-uses `dS @ M.T + G`, so cuDNN only computes G in the reverse summary.
-Peer writes and a local Triton scan replace a group-wide gather in both
-directions. Each FP32 state or transition occupies 64 KiB per head.
-
-When a shard starts with a short continuation followed by other documents,
-the default schedule evaluates the independent documents first. It can send
-the last state to the next rank before receiving the leading document's
-initial state. The two passes share the original token extent so changing
-the split position does not require a new cuDNN plan.
-
-By default cuDNN regenerates chunk states during backward. The optional
-`--kda-gdr-save-states` keeps the BF16 states from forward instead. At 96
-heads and 16,384 local tokens this retains about 3 GiB per layer per
-microbatch, plus space for partial chunks.
-
-### Single-launch packed KDA (experimental)
-
-Select `--kda-gdr-backend persistent` with the contiguous chunkwise CP layout
-described above. This explicitly opts into BF16 state checkpoints every 16
-tokens. Leave `--kda-gdr-save-states` unset. At 96 heads and 16,384 tokens per
-rank the state tape alone takes about 3 GiB per layer. The tape includes
-padding to keep partial chunks of different documents disjoint.
-
-This prototype targets SM100/SM103 GPUs in the same NVLink domain. It uses
-internal FROST device functions from `nvidia-cudnn-frontend==1.32.0` and
-CUTLASS DSL 4.8.0 with TVM FFI. Warm up all ranks on the same stream before
-timing. Each new local document count or communication pattern may trigger
-compilation. Use the same CP group, head count and stream across calls.
-Every rank must run the same sequence of forward and backward calls.
-
-For contiguous inputs and output gradients the steady-state recurrence
-launches one grid per direction. Document offsets stay on the GPU. A CTA
-handles one document and head, constructs its tensor maps, and exchanges
-FP32 boundary states through symmetric memory. For a document spanning
-three or more ranks, interior ranks also compute affine maps while waiting
-for their incoming state. Backward reuses the forward transition transposed.
-The forward scan uses four shared-memory input slots and four tensor-memory
-output slots. Backward alternates between two shared-memory checkpoints.
-The load warp can fetch the next checkpoint while the matrix and copy
-warps consume the current one. Both must release the slot before reuse.
-
-The backward gate epilogue prefetches the next 16-channel
-slice of both the gate and its gradient in BF16 registers. It overwrites
-the gradient in place after reading it. These buffers are local to the
-kernel and do not add saved activations.
-
-The last CTA for each head reduces gate gradients in fixed document order.
-This changes the FP32 summation order relative to standalone cuDNN.
-
-The launch count excludes initial rendezvous, layout conversions, and the
-separate pre-GDR and post-GDR operations.
-
-#### Q/K normalization in the recurrence
-
-With both `--kda-pre-gdr-backend cute` and `--kda-gdr-backend persistent`,
-set `--kda-gdr-qk-l2norm` to pass BF16 SiLU outputs to the recurrence.
-The recurrence normalizes Q and K in its main and CP summary tiles, including
-the reverse scan. It reuses the existing Q/K buffers and state tape. There
-is no extra global inverse-norm buffer. The pre-GDR kernel omits both the
-Q/K reconstruction and the three saved Q/K SiLU rows.
-
-Both modes use epsilon 1e-6. The default rounds normalized Q/K to BF16
-before applying decay. The opt-in path uses cuDNN's internal L2 normalization
-and keeps the normalized values in FP32 through the decay multiplication.
-These rounding differences can accumulate over layers. Use the same setting
-for both runs of a reproducibility check.
+With fused output norm and a local TE MXFP8 projection, the persistent path
+can produce both GEMM operands and their scales directly from gated RMSNorm.
+This requires contiguous BF16 activations, batch size one, TP1, local lengths
+divisible by 128, and no sequence parallelism or output-norm recomputation.
+Other supported layouts use the ordinary gated norm and projection.
 
 ## CuTe DSL backend for KDA preprocessing
 

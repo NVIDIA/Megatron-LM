@@ -221,23 +221,21 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="kda_cute_preprocessing",
-        sources=("megatron/core/fusions/kda_cute.py",),
+        sources=("megatron/core/fusions/kda/pre_gdr.py",),
         tests=(K + "test_dev_sync_kernels.py",),
         kind="cute",
         notes="Check recurrence inputs and CP gradients against Triton. Deterministic mode "
         "rejects the atomic convolution filter gradient reduction.",
     ),
     KernelEntry(
-        name="kda_nvlink_state_scan",
+        name="kda_persistent_scan",
         sources=(
-            "megatron/core/fusions/kda_gdr.py",
-            "megatron/core/fusions/kda_scan.py",
-            "megatron/core/fusions/kda_persistent.py",
-            "megatron/core/fusions/kda_frost.py",
-            "megatron/core/fusions/kda_reverse.py",
+            "megatron/core/fusions/kda/gdr.py",
+            "megatron/core/fusions/kda/_frost_bwd.py",
+            "megatron/core/fusions/kda/_frost_summary.py",
         ),
         tests=(K + "test_kda_gdr.py",),
-        kind="triton",
+        kind="cute",
         notes="Packed CP forward and reverse state scans, replay and tokenwise reference.",
     ),
     KernelEntry(
@@ -963,7 +961,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="gdn_gated_output_norm_fusion",
         sources=(
             "megatron/core/fusions/fused_gated_norm.py",
-            "megatron/core/fusions/kda_output.py",
+            "megatron/core/fusions/kda/output.py",
         ),
         tests=(K + "test_gated_norm.py",),
         kind="triton",

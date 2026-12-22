@@ -1148,7 +1148,7 @@ def fused_streamed_pre_kda(
         )
 
     if backend == "cute":
-        from megatron.core.fusions.kda_cute import cute_pre_kda
+        from megatron.core.fusions.kda.pre_gdr import cute_pre_kda
 
         return cute_pre_kda(
             qkv,

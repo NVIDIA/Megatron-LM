@@ -39,8 +39,8 @@ from cutlass.cute.arch.nvvm_wrappers import inline_ptx
 from cutlass.cute.runtime import from_dlpack, make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from megatron.core.fusions.kda_frost import frost_kda_bprop as _adjoint
-from megatron.core.fusions.kda_reverse import frost_kda_bprop_summary as _back_map
+from ._frost_bwd import frost_kda_bprop as _adjoint
+from ._frost_summary import frost_kda_bprop_summary as _back_map
 
 # Inline the device bodies. Neither FROST host launcher is invoked.
 _prefill = cute.jit(inspect.unwrap(fwd.frost_kda_prefill))
@@ -888,10 +888,72 @@ class _Persistent(torch.autograd.Function):
         return (*_run(xs, *ctx.params, tape, transition, do.contiguous()), None, None, None)
 
 
-def persistent_scan(q, k, v, g, beta, a, dt, cp, bound, l2norm=False):
-    """Run the packed BF16 recurrence with dense 16-token state checkpoints."""
-    xs = [x.squeeze(0) for x in (q, k, v, g, beta)]
-    return (
-        _Persistent.apply(*xs, a.view(-1), dt.view(-1, 128), cp, bound, l2norm).unsqueeze(0),
-        None,
+def persistent_kda(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    A_log,
+    dt_bias,
+    cu_seqlens,
+    cp_context,
+    lower_bound,
+    use_gate_in_kernel,
+    safe_gate,
+    initial_state=None,
+    output_final_state=False,
+    use_qk_l2norm_in_kernel=False,
+):
+    """Run a packed CP shard with the same call signature as FLA's chunk_kda."""
+    cp = cp_context
+    if not (
+        safe_gate
+        and use_gate_in_kernel
+        and lower_bound is not None
+        and -5 <= lower_bound < 0
+        and initial_state is None
+        and not output_final_state
+    ):
+        raise ValueError(
+            "Persistent KDA requires safe raw gates and manages its own boundary states."
+        )
+    if not (
+        q.ndim == 4
+        and q.shape[0] == 1
+        and q.shape[-1] == 128
+        and q.shape[1] > 0
+        and q.shape[2] > 0
+        and cu_seqlens is not None
+        and cp is not None
+        and cp.group is not None
+        and cp.group.size() > 1
+        and cp.cu_seqlens_cpu is not None
+        and int(cp.cu_seqlens_cpu[-1]) == q.shape[1]
+    ):
+        raise ValueError("Persistent KDA requires packed chunkwise CP with 128-wide heads.")
+    if not (
+        q.is_cuda
+        and torch.cuda.get_device_capability(q.device)[0] == 10
+        and all(
+            t is not None and t.device == q.device
+            for t in (k, v, g, beta, A_log, dt_bias, cp.cu_seqlens)
+        )
+        and all(t.shape == q.shape and t.dtype == torch.bfloat16 for t in (q, k, v, g))
+        and beta.shape == q.shape[:-1]
+        and beta.dtype in (torch.float32, torch.bfloat16)
+        and A_log.dtype == dt_bias.dtype == torch.float32
+        and A_log.numel() == q.shape[2]
+        and dt_bias.numel() == q.shape[2] * 128
+    ):
+        raise ValueError("Expected BF16 Q/K/V and raw gates with FP32 gate parameters on SM10x.")
+    xs = [t.squeeze(0).contiguous() for t in (q, k, v, g, beta)]
+    out = _Persistent.apply(
+        *xs,
+        A_log.contiguous().view(-1),
+        dt_bias.contiguous().view(-1, 128),
+        cp,
+        lower_bound,
+        use_qk_l2norm_in_kernel,
     )
+    return out.unsqueeze(0), None

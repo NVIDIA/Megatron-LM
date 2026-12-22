@@ -14,7 +14,7 @@ import torch
 import triton
 import triton.language as tl
 
-from megatron.core.fusions.fused_gated_norm import backward_impl
+from megatron.core.fusions.fused_gated_norm import backward_impl, validate_gated_norm
 
 
 @triton.jit
@@ -37,7 +37,7 @@ def _has_swizzled_scales():
     return "with_gemm_swizzled_scales" in inspect.signature(MXFP8Tensor.__new__).parameters
 
 
-def can_fuse_output(module, x, gate):
+def _can_fuse_output(module, x, gate):
     """Only pre-quantize for a local, E4M3 MXFP8 projection with no layout conversion."""
     if (
         not module.training
@@ -245,3 +245,12 @@ class _Output(torch.autograd.Function):
 def fused_output(x, gate, weight, eps, zero):
     """Return the MXFP8 projection input in [sequence, 1, heads * 128] layout."""
     return _Output.apply(x, gate, weight, eps, zero)
+
+
+def quantized_output(module, x, gate):
+    """Return a projection-ready activation, or None when the dense path is required."""
+    if not _can_fuse_output(module, x, gate):
+        return None
+    validate_gated_norm(module, x, gate, gate_activation="sigmoid")
+    norm = module.out_norm
+    return fused_output(x, gate, norm.weight, norm.eps, norm.zero_centered_gamma)

@@ -30,25 +30,19 @@ def test_kda_pre_gdr_backend():
     from megatron.training.argument_utils import ArgumentGroupFactory
 
     parser = ArgumentParser()
-    included = {
-        "kda_pre_gdr_backend",
-        "kda_gdr_backend",
-        "kda_gdr_save_states",
-        "kda_gdr_qk_l2norm",
-    }
+    included = {"kda_pre_gdr_backend", "kda_gdr_backend", "kda_gdr_qk_l2norm"}
     excluded = [f.name for f in fields(TransformerConfig) if f.name not in included]
     ArgumentGroupFactory(TransformerConfig, exclude=excluded).build_group(parser)
     config = _make_config()
     assert parser.parse_args([]).kda_pre_gdr_backend == config.kda_pre_gdr_backend == "triton"
     assert parser.parse_args([]).kda_gdr_backend == "fla"
-    assert not parser.parse_args([]).kda_gdr_save_states
-    gdr = parser.parse_args(["--kda-gdr-backend", "cudnn_nvlink", "--kda-gdr-save-states"])
-    assert gdr.kda_gdr_backend == "cudnn_nvlink" and gdr.kda_gdr_save_states
+    with pytest.raises(ValueError, match="Unknown kda_gdr_backend"):
+        replace(config, kda_gdr_backend="unknown")
     persistent = parser.parse_args(["--kda-gdr-backend", "persistent", "--kda-gdr-qk-l2norm"])
     assert persistent.kda_gdr_qk_l2norm
     with pytest.raises(ValueError, match="kda_gdr_qk_l2norm"):
         replace(config, kda_gdr_qk_l2norm=True)
-    assert persistent.kda_gdr_backend == "persistent" and not persistent.kda_gdr_save_states
+    assert persistent.kda_gdr_backend == "persistent"
     args = parser.parse_args(["--kda-pre-gdr-backend", "cute"])
     with pytest.raises(ValueError, match="gdn_pre_gated_delta_rule_fusion"):
         replace(config, **vars(args))

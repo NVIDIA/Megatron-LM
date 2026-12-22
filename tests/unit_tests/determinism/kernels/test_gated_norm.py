@@ -141,7 +141,7 @@ def test_kda_mxfp8_output(zero_centered):
     from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
 
     from megatron.core.fusions.fused_gated_norm import fused_gated_norm
-    from megatron.core.fusions.kda_output import _has_swizzled_scales, fused_output
+    from megatron.core.fusions.kda.output import _has_swizzled_scales, fused_output
 
     if not _has_swizzled_scales():
         pytest.skip("requires TE with pre-swizzled scales")
@@ -191,7 +191,7 @@ def test_kda_mxfp8_output(zero_centered):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_kda_output_weight_gradient():
     """Check the production reduction order and the nonaligned fallback."""
-    from megatron.core.fusions.kda_output import _weight_grad
+    from megatron.core.fusions.kda.output import _weight_grad
 
     gen = torch.Generator(device="cuda").manual_seed(190)
     partial = torch.randn((98304, 128), device="cuda", generator=gen)
