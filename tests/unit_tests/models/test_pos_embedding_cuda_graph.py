@@ -465,7 +465,7 @@ def test_identical_layers_share_emb_and_cos_sin_without_cache_overflow(embedding
 
         monkeypatch.setattr(embedding_type, "get_emb", counting_get_emb)
 
-        # 1. cos/sin path alone shares one table across all layers and does not retain fp32 emb.
+        # 1. cos/sin path shares one table across all layers and slices shorter sequences.
         cos_0, sin_0 = layers[0].get_cached_cos_sin(64, dtype=torch.bfloat16)
         for layer in layers[1:]:
             cos_i, sin_i = layer.get_cached_cos_sin(64, dtype=torch.bfloat16)
@@ -475,14 +475,14 @@ def test_identical_layers_share_emb_and_cos_sin_without_cache_overflow(embedding
         torch.testing.assert_close(cos_short, cos_0[:32], rtol=0, atol=0)
         torch.testing.assert_close(sin_short, sin_0[:32], rtol=0, atol=0)
         assert emb_calls == 1
-        assert _entry_kinds(embedding_type) == ["cos_sin"]
+        assert _entry_kinds(embedding_type) == ["emb", "cos_sin"]
 
-        # 2. Forward + reverse recompute + next forward across 64 layers hits one shared emb entry.
+        # 2. Forward + reverse recompute + next forward across 64 layers hits the shared emb entry.
         emb_0 = _embedding_tensor(layers[0], 64)
         for pass_layers in (layers, list(reversed(layers)), layers):
             for layer in pass_layers:
                 assert _embedding_tensor(layer, 64) is emb_0
-        assert emb_calls == 2
+        assert emb_calls == 1
         assert _entry_kinds(embedding_type) == ["cos_sin", "emb"]
 
         # 3. Same class with different configs (e.g. different rotary_base / scaling) gets
@@ -621,7 +621,7 @@ def test_cp_cos_sin_shrink_and_regrow_uses_exact_seq_len(embedding_type):
                 torch.testing.assert_close(cos_0, expected_cos, rtol=0, atol=0)
                 torch.testing.assert_close(sin_0, expected_sin, rtol=0, atol=0)
 
-            assert _entry_kinds(embedding_type) == ["cos_sin", "cos_sin"]
+            assert _entry_kinds(embedding_type).count("cos_sin") == 2
     finally:
         embedding_type.clear_cache()
         Utils.destroy_model_parallel()

@@ -10,7 +10,10 @@ from typing import Optional
 import torch
 from torch import Tensor
 
-from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
+from megatron.core.models.common.embeddings.rotary_pos_embedding import (
+    RotaryEmbedding,
+    _move_tensors_to_gpu,
+)
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.cuda_graphs import ConstantTensorSpec, get_constant_tensor_cache
 from megatron.core.utils import internal_api
@@ -46,8 +49,6 @@ class YarnRotaryEmbedding(RotaryEmbedding):
             Omitting it is deprecated: the global context-parallel group is used and a
             FutureWarning is emitted. It becomes required when the fallback is removed.
     """
-
-    _INITIALIZED_TENSORS: tuple[str, ...] = ("inv_freq_extra", "inv_freq_inter")
 
     def __init__(
         self,
@@ -123,6 +124,10 @@ class YarnRotaryEmbedding(RotaryEmbedding):
         if device.type == "cpu":
             device = torch.device("cuda", torch.cuda.current_device())
         return device, self.inv_freq_extra.dtype
+
+    def move_initialized_tensors_to_gpu(self) -> None:
+        """Move CPU-initialized YaRN frequency tensors to the current CUDA device."""
+        _move_tensors_to_gpu(self, "inv_freq_extra", "inv_freq_inter")
 
     def get_emb(self, max_seq_len: int, offset: int = 0) -> tuple[Tensor, float]:
         """Forward pass of Yarn Rotary Embedding.
@@ -215,9 +220,6 @@ class YarnRotaryEmbedding(RotaryEmbedding):
             (emb.cos() * scale).to(dtype).contiguous(),
             (emb.sin() * scale).to(dtype).contiguous(),
         )
-
-
-setattr(YarnRotaryEmbedding.forward, "_is_default_rotary_forward", True)
 
 
 # Inverse dim formula to find dim based on number of rotations
