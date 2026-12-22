@@ -139,7 +139,10 @@ def test_external_config_parser_preserves_pipeline_and_mtp_identity():
 @pytest.mark.parametrize("shortcut", [False, True])
 def test_external_layer_cpu_stack_forward_backward_and_context(shortcut):
     root = _root_config(
-        num_layers=2, moe_shortcut_connection=shortcut, num_moe_experts=2 if shortcut else None
+        num_layers=2,
+        moe_shortcut_connection=shortcut,
+        num_moe_experts=2 if shortcut else None,
+        moe_token_dispatcher_type="alltoall",
     )
     source = ExternalGainConfig.from_config(root)
     physical_configs = clone_hybrid_layer_config_list([source, source])

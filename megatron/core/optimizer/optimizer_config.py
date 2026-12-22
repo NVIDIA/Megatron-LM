@@ -512,6 +512,13 @@ class OptimizerConfig:
     overlap_param_gather_with_optimizer_step: bool = False
     """If true, overlap param all-gather of first bucket with optimizer step."""
 
+    fused_main_grad_copy: bool = False
+    """Distributed optimizer only: build the FP32 main grads from the BF16/FP16 grad buffer with
+    one vectorized conversion per run of adjacent gradient shards (normally one per bucket)
+    instead of one ``.float()`` per parameter. The main grads are views of the run's FP32
+    tensor and have the same values. Not used with the precision-aware optimizer, which reads
+    the grad buffer directly."""
+
     #######################
     # Optimizer Offload
     #######################
@@ -586,22 +593,25 @@ class OptimizerConfig:
     optimizer_cuda_graph: bool = False
     """If true, enables CUDA graph for optimizer step."""
 
-    def validate(self) -> None:
-        """Check optimizer-local settings without modifying the config."""
-
-        if self.embedding_min_norm is not None and (
-            not math.isfinite(self.embedding_min_norm) or self.embedding_min_norm <= 0.0
-        ):
+    def validate_embedding_min_norm(self) -> None:
+        """Check the embedding floor even on stages without a trainable embedding."""
+        if self.embedding_min_norm is None:
+            return
+        if not math.isfinite(self.embedding_min_norm) or self.embedding_min_norm <= 0.0:
             raise ValueError("embedding_min_norm must be a finite positive value")
 
-        if self.embedding_min_norm is not None and self.optimizer_cuda_graph:
+        if self.optimizer_cuda_graph:
             raise ValueError("embedding_min_norm is not supported with optimizer_cuda_graph")
 
         # HybridDeviceOptimizer keeps the authoritative master copy of offloaded parameters
         # on the CPU and overwrites the GPU copy from it, which would undo the projection.
         # Offload also requires the precision-aware optimizer, which has no FP32 master here.
-        if self.embedding_min_norm is not None and self.optimizer_cpu_offload:
+        if self.optimizer_cpu_offload:
             raise ValueError("embedding_min_norm is not supported with optimizer CPU offload")
+
+    def validate(self) -> None:
+        """Check optimizer-local settings without modifying the config."""
+        self.validate_embedding_min_norm()
 
         if self.rmsnorm_weight_decay_mult is not None and (
             not math.isfinite(self.rmsnorm_weight_decay_mult)

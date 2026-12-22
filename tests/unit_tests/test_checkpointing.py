@@ -12,6 +12,7 @@ import torch
 import torch.distributed.checkpoint
 import yaml
 
+from megatron.core import dist_checkpointing
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
 from megatron.core.models.gpt import GPTModel
@@ -27,6 +28,7 @@ from megatron.core.transformer import MegatronModule, WideResidualConfig
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_torch_min_version
 from megatron.training import checkpointing
+from megatron.training.checkpoint_manager import CheckpointLoadContext, DefaultCheckpointManager
 from megatron.training.checkpointing import (
     CheckpointType,
     _build_sharded_state_dict_metadata,
@@ -62,6 +64,7 @@ from megatron.training.models import (
     MimoBuildConfig,
     T5ModelConfig,
 )
+from megatron.training.peft.utils import adapter_checkpoint_exists
 from megatron.training.state import TrainState
 from megatron.training.utils.checkpoint_utils import (
     get_checkpoint_run_config_filename,
@@ -504,6 +507,30 @@ def test_load_args_restores_gdp_num_householder_from_checkpoint(
     assert restored_args.gdp_num_householder == expected_num_householder
 
 
+@pytest.mark.parametrize(
+    ("checkpoint_args", "expected_block_size"),
+    [(SimpleNamespace(gdp_batch_invariant_block_size=32), 32), (SimpleNamespace(), 16)],
+)
+def test_load_args_restores_gdp_batch_invariant_block_size(checkpoint_args, expected_block_size):
+    """Serving a batch-invariant GDP checkpoint keeps its trained block size."""
+    args = SimpleNamespace(
+        load="checkpoint",
+        iteration=0,
+        gdp_batch_invariant_block_size=16,
+        use_tokenizer_model_from_checkpoint_args=False,
+        use_mp_args_from_checkpoint_args=False,
+    )
+    state_dict = {"args": checkpoint_args, "iteration": 12}
+
+    with mock.patch(
+        "megatron.training.checkpointing._load_base_checkpoint",
+        return_value=(state_dict, "checkpoint", False, CheckpointType.LEGACY),
+    ):
+        restored_args, _ = load_args_from_checkpoint(args)
+
+    assert restored_args.gdp_batch_invariant_block_size == expected_block_size
+
+
 def test_load_args_restores_quantile_balancing_from_checkpoint():
     """QB mode and histogram shape are reconstructed before the router is built."""
     checkpoint_args = SimpleNamespace(
@@ -600,6 +627,93 @@ def test_load_args_restores_wide_residual_config_from_checkpoint():
     assert restored_args.wide_residual_learned_retention
     assert restored_args.wide_residual_retention_init == 0.998
     assert restored_args.wide_residual_retention_max_forget == 0.2
+
+
+# Pipeline splits that validate_args accepts: a layout, and an uneven split with virtual stages.
+PIPELINE_SPLITS = [
+    pytest.param(
+        dict(
+            pipeline_model_parallel_layout="Ettt|tL",
+            account_for_embedding_in_pipeline_split=False,
+            account_for_loss_in_pipeline_split=False,
+        ),
+        id="layout",
+    ),
+    pytest.param(
+        dict(
+            virtual_pipeline_model_parallel_size=2,
+            num_virtual_stages_per_pipeline_rank=2,
+            decoder_first_pipeline_num_layers=3,
+            decoder_last_pipeline_num_layers=1,
+            account_for_embedding_in_pipeline_split=False,
+            account_for_loss_in_pipeline_split=False,
+        ),
+        id="uneven_virtual_stages",
+    ),
+    pytest.param(
+        dict(account_for_embedding_in_pipeline_split=True, account_for_loss_in_pipeline_split=True),
+        id="embedding_and_loss",
+    ),
+]
+
+
+def _load_parallelism_args(checkpoint_args, **runtime_args):
+    """Run load_args_from_checkpoint on a version 3.0 checkpoint with its parallelism args."""
+    args = SimpleNamespace(
+        load='checkpoint',
+        iteration=0,
+        use_tokenizer_model_from_checkpoint_args=False,
+        use_mp_args_from_checkpoint_args=True,
+        **runtime_args,
+    )
+    state_dict = {'args': checkpoint_args, 'iteration': 12, 'checkpoint_version': 3.0}
+
+    with mock.patch(
+        'megatron.training.checkpointing._load_base_checkpoint',
+        return_value=(state_dict, 'checkpoint', False, CheckpointType.LEGACY),
+    ):
+        restored_args, _ = load_args_from_checkpoint(args)
+    return restored_args
+
+
+@pytest.mark.parametrize("split", PIPELINE_SPLITS)
+def test_load_args_restores_the_pipeline_split_from_checkpoint(split):
+    """The checkpoint's parallelism args bring its layer split, so each stage gets its layers."""
+    checkpoint_args = SimpleNamespace(
+        tensor_model_parallel_size=1, pipeline_model_parallel_size=2, **split
+    )
+
+    restored_args = _load_parallelism_args(
+        checkpoint_args,
+        pipeline_model_parallel_size=1,
+        account_for_embedding_in_pipeline_split=False,
+        account_for_loss_in_pipeline_split=False,
+    )
+
+    assert restored_args.pipeline_model_parallel_size == 2
+    for name, value in split.items():
+        assert getattr(restored_args, name) == value, name
+
+
+def test_load_args_keeps_the_split_of_a_hybrid_layer_pattern():
+    """A hybrid run takes its split from its layer pattern, not from a GPT checkpoint's layout."""
+    checkpoint_args = SimpleNamespace(
+        tensor_model_parallel_size=1,
+        pipeline_model_parallel_size=2,
+        pipeline_model_parallel_layout="Ettt|tL",
+        account_for_embedding_in_pipeline_split=True,
+    )
+
+    restored_args = _load_parallelism_args(
+        checkpoint_args,
+        hybrid_layer_pattern="M*|M*",
+        pipeline_model_parallel_layout=None,
+        account_for_embedding_in_pipeline_split=False,
+    )
+
+    assert restored_args.pipeline_model_parallel_size == 2
+    assert restored_args.pipeline_model_parallel_layout is None
+    assert not restored_args.account_for_embedding_in_pipeline_split
 
 
 def test_check_checkpoint_args_rejects_wide_residual_mismatch(run_config):
@@ -1293,23 +1407,33 @@ def test_disabled_rng_is_not_collected_on_save_or_load(
         assert iteration == 3
 
 
+@pytest.mark.parametrize(
+    "resume_source", ["persistent", "non_persistent", "explicit_step", "fully_frozen"]
+)
 def test_adapter_only_save_and_resume(
-    init_model_parallel, create_ckpt_load_args, tmp_path_dist_ckpt, run_config
+    init_model_parallel, create_ckpt_load_args, tmp_path_dist_ckpt, run_config, resume_source
 ):
     """With an adapter filter, a save keeps only the adapter weights and a resume restores only
     those, leaving the rest of the model untouched."""
     args = create_ckpt_load_args
+    non_persistent = resume_source == "non_persistent"
+    fully_frozen = resume_source == "fully_frozen"
     args.padded_vocab_size = None
     run_config.tokenizer.padded_vocab_size = 128
-    args.ckpt_format = "torch"
+    args.ckpt_format = "torch_dist" if non_persistent or fully_frozen else "torch"
     args.use_distributed_optimizer = True
-    args.use_dist_ckpt = False
+    args.use_dist_ckpt = non_persistent or fully_frozen
     args.fp16 = False
     args.bf16 = False
 
     def is_adapter(key):
         return key == "l.bias"
 
+    class ShardedModel(MockModel):
+        # Real tensor shards make the loader reject a missing base-weight template.
+        sharded_state_dict = MegatronModule.sharded_state_dict
+
+    model_type = ShardedModel if fully_frozen else MockModel
     with TempNamedDir(
         tmp_path_dist_ckpt / "test_adapter_only_save_and_resume", sync=True
     ) as ckpt_dir:
@@ -1319,36 +1443,72 @@ def test_adapter_only_save_and_resume(
         set_args(args)
 
         config = TransformerConfig(num_layers=1, kv_channels=1)
-        model = MockModel(config)  # weight = ones, bias = zeros
+        model = model_type(config)  # weight = ones, bias = zeros
         with torch.no_grad():
             model.l.bias.fill_(5)
         optimizer = MockState({"optimizer": "optimizer_state"})
         opt_param_scheduler = MockState({"opt_param_scheduler": "scheduler_state"})
 
         sync_checkpoint_config(args)
+        if non_persistent:
+            run_config.checkpoint.non_persistent_ckpt_type = "global"
         save_checkpoint(
-            123, [model], optimizer, opt_param_scheduler, 456, adapter_key_filter=is_adapter
+            123,
+            [model],
+            optimizer,
+            opt_param_scheduler,
+            456,
+            adapter_key_filter=is_adapter,
+            non_persistent_ckpt=non_persistent,
         )
 
-        sync_checkpoint_config(args)
-        saved, _, _, _ = _load_base_checkpoint(args.save, args, rank0=True)
-        assert set(saved["model"]) == {"l.bias"}
+        assert adapter_checkpoint_exists(run_config.checkpoint, {})
+        if non_persistent:
+            assert not checkpointing.checkpoint_exists(args.load)
+        if fully_frozen:
+            metadata = dist_checkpointing.load_tensors_metadata(ckpt_dir / "iter_0000123")
+            assert set(metadata) == {"l.bias"}
+        else:
+            saved, _, _, _ = _load_base_checkpoint(args.save, args, rank0=True)
+            assert set(saved["model"]) == {"l.bias"}
+
+        if resume_source == "explicit_step":
+            # An explicitly selected checkpoint does not require a latest tracker.
+            if torch.distributed.get_rank() == 0:
+                for tracker in ("latest_train_state.pt", "latest_checkpointed_iteration.txt"):
+                    (ckpt_dir / tracker).unlink(missing_ok=True)
+            torch.distributed.barrier()
+            run_config.checkpoint.ckpt_step = 123
+            assert not checkpointing.checkpoint_exists(args.load)
+            assert adapter_checkpoint_exists(run_config.checkpoint, {})
 
         # Resume into a model whose adapter and base weights both differ from the saved ones.
-        new_model = MockModel(config)
+        new_model = model_type(config)
         with torch.no_grad():
             new_model.l.weight.zero_()
             new_model.l.bias.zero_()
-        sync_checkpoint_config(args)
-        loaded_iter, loaded_flops = load_checkpoint(
-            [new_model],
-            MockState({"optimizer": "dummy1"}),
-            MockState({"opt_param_scheduler": "dummy2"}),
-            strict=True,
+        # PEFT already loaded the base before creating adapters. Do not fall back to it
+        # when only a non-persistent adapter checkpoint exists.
+        run_config.checkpoint.pretrained_checkpoint = str(ckpt_dir / "unused_base")
+        if fully_frozen:
+            new_model.requires_grad_(False)
+            run_config.train.freeze_all_layers = True
+            run_config.checkpoint.save = str(ckpt_dir / "frozen_output")
+        ctx = CheckpointLoadContext(
+            model=[new_model],
+            optimizer=None if fully_frozen else MockState({"optimizer": "dummy1"}),
+            opt_param_scheduler=(
+                None if fully_frozen else MockState({"opt_param_scheduler": "dummy2"})
+            ),
+            restore_training_state=fully_frozen,
             adapter_key_filter=is_adapter,
         )
+        with mock.patch(
+            "megatron.training.checkpointing.get_train_state", return_value=TrainState()
+        ):
+            loaded_iter, loaded_flops = DefaultCheckpointManager(run_config.checkpoint).load(ctx)
 
-        assert (loaded_iter, loaded_flops) == (123, 456)
+        assert (loaded_iter, loaded_flops) == (0 if fully_frozen else 123, 456)
         assert torch.equal(new_model.l.bias, model.l.bias)  # the adapter weight is restored
         assert torch.equal(new_model.l.weight, torch.zeros_like(new_model.l.weight))  # base is not
 

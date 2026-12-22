@@ -87,7 +87,7 @@ def test_expert_weight_build_protects_source_storage(precision, monkeypatch):
     assert len(recorded) == len(sources)
 
 
-@pytest.mark.parametrize("precision", ["bf16", "mxfp8"])
+@pytest.mark.parametrize("precision", ["bf16", "mxfp8_trtllm", "mxfp8_cutlass"])
 @pytest.mark.parametrize("ep_rank", [0, 1])
 def test_flashinfer_clamped_relu2_replays(precision, ep_rank):
     """Replay the MCore adapter, including graph capture and local-EP expert offsets.
@@ -105,7 +105,10 @@ def test_flashinfer_clamped_relu2_replays(precision, ep_rank):
     ):
         pytest.skip("requires FlashInfer #5696")
 
-    from megatron.core.inference.moe.flashinfer_mxfp8 import prepare_cutlass_mxfp8_weights
+    from megatron.core.inference.moe.flashinfer_mxfp8 import (
+        prepare_cutlass_mxfp8_weights,
+        prepare_routed_mxfp8_weights,
+    )
     from megatron.core.inference.moe.fused_moe import ActivationType as MCoreActivationType
     from megatron.core.inference.moe.fused_moe import mcore_fused_moe
     from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
@@ -123,7 +126,7 @@ def test_flashinfer_clamped_relu2_replays(precision, ep_rank):
             -2, 2, (local_experts, hidden, hidden // 32), device="cuda"
         )
         weights = (weights * block_scales.repeat_interleave(32, dim=-1)).to(torch.bfloat16)
-        if precision == "mxfp8":
+        if precision != "bf16":
             parts = [MXFP8Tensor.from_bf16(w, backend="triton") for w in weights]
             weights = MXFP8Tensor(
                 data=torch.stack([w.data for w in parts]),
@@ -132,18 +135,27 @@ def test_flashinfer_clamped_relu2_replays(precision, ep_rank):
                 dtype=torch.bfloat16,
             )
         canonical_weights.append(weights)
-        execution_weights.append(
-            prepare_cutlass_mxfp8_weights(weights) if precision == "mxfp8" else weights
-        )
+        if precision == "mxfp8_trtllm":
+            weights = prepare_routed_mxfp8_weights(weights)
+        elif precision == "mxfp8_cutlass":
+            weights = prepare_cutlass_mxfp8_weights(weights)
+        execution_weights.append(weights)
     clamp_scale = 0.5
     module = SimpleNamespace(
-        _uses_mxfp8_weights=precision == "mxfp8",
+        _uses_mxfp8_weights=precision != "bf16",
         _nvfp4_weights=None,
         _fc1_weight=execution_weights[0],
         _fc2_weight=execution_weights[1],
         _flashinfer_activation_type=ActivationType.ClampedRelu2,
         _activation_clamp_scale=clamp_scale,
-        _flashinfer_clamp_limit=torch.full((1,), clamp_scale, device="cuda", dtype=torch.float32),
+        _flashinfer_clamp_limit=torch.full(
+            (local_experts if precision == "mxfp8_trtllm" else 1,),
+            clamp_scale,
+            device="cuda",
+            dtype=torch.float32,
+        ),
+        num_local_experts=local_experts,
+        _flashinfer_mxfp8_token_capacity=None,
         _nvls_dispatcher=False,
         ep_group=SimpleNamespace(size=lambda: 2, rank=lambda: ep_rank),
     )
@@ -175,13 +187,13 @@ def test_flashinfer_clamped_relu2_replays(precision, ep_rank):
         routing_map=routing,
         activation_clamp_scale=clamp_scale,
     )
-    # MCore materializes BF16 FC1 output; CUTLASS applies the activation to FP32
+    # MCore materializes BF16 FC1 output; FlashInfer applies the activation to FP32
     # accumulators. MXFP8 additionally rounds/requantizes the activated values.
     # Check aggregate relative error as well as elementwise error near zero.
-    rtol, atol, relative_l2 = (0.1, 0.03, 0.06) if precision == "mxfp8" else (0.02, 0.01, 0.02)
+    rtol, atol, relative_l2 = (0.1, 0.03, 0.06) if precision != "bf16" else (0.02, 0.01, 0.02)
     difference = expected.float() - reference.float()
     error_l2 = torch.linalg.vector_norm(difference) / torch.linalg.vector_norm(reference.float())
-    # CUTLASS returns BF16; MCore's unpermute returns FP32. Compare values in
+    # FlashInfer returns BF16; MCore's unpermute returns FP32. Compare values in
     # FP32 without rounding the reference down or relaxing numerical tolerances.
     assert expected.dtype == torch.bfloat16
     torch.testing.assert_close(expected.float(), reference.float(), rtol=rtol, atol=atol)
@@ -285,11 +297,11 @@ def _padded_layout(rows, ffn, n_used):
     return perm, _dev_scalar(n_used)
 
 
-def test_inference_moe_activations_replay():
+@pytest.mark.parametrize("rows,ffn,n_used", [(8192, 2688, 6000), (4096, 96, 37)])
+def test_inference_moe_activations_replay(rows, ffn, n_used):
     from megatron.core.inference.moe import activations
 
     seeded()
-    rows, ffn, n_used = 8192, 2688, 6000
     perm, n_used_t = _padded_layout(rows, ffn, n_used)
     x2 = torch.randn(rows, 2 * ffn, device="cuda", dtype=torch.bfloat16)
     x1 = torch.randn(rows, ffn, device="cuda", dtype=torch.bfloat16) * 5
@@ -496,7 +508,7 @@ def test_mxfp8_quantize_rows_replays():
 )
 def test_mixed_precision_parameter_conversion_replays():
     """Converting MXFP8 storage replays exactly while BF16 parameters remain unchanged."""
-    import transformer_engine_torch as tex
+    import transformer_engine.pytorch as te
     from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
 
     from megatron.core.inference.quantization.utils import quantize_model_to_mxfp8
@@ -504,7 +516,7 @@ def test_mixed_precision_parameter_conversion_replays():
     seeded()
     attention = torch.randn(64, 128, device="cuda", dtype=torch.bfloat16)
     expert = torch.randn(64, 128, device="cuda", dtype=torch.bfloat16)
-    quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=False)
+    quantizer = MXFP8Quantizer(te.DType.kFloat8E4M3, rowwise=True, columnwise=False)
 
     def convert(attention, expert):
         root = torch.nn.Module()
@@ -1589,3 +1601,100 @@ def test_dsa_gqa_deterministic_rows_replay(query_lengths, kv_lengths, num_decode
     assert_replays_bit_exact(replay, (), backward=False, what="DSA rows graph")
     # Native decode's FlashInfer scratch is never allocated.
     assert metadata.topk_workspace is None
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize(
+    "query_lengths,kv_lengths,num_decode",
+    [
+        ([1, 1, 1, 1], [700, 4096, 33, 1], 4),
+        ([300, 45], [300, 900], 0),
+        ([1, 1, 300], [2600, 9, 900], 2),
+    ],
+    ids=["decode", "prefill", "mixed"],
+)
+def test_dsa_gqa_batch_invariant_rows_replay(query_lengths, kv_lengths, num_decode, monkeypatch):
+    """Batch-invariant DSA inference routes every row through Gluon scores, FlashInfer GVR2
+    top-k and the canonical tie order, then attends with a fixed slice count.
+
+    The indexer keys take four distinct values, so most scores tie at the top-k cutoff and
+    GVR2 alone may pick different tied keys. Eager calls and CUDA-graph replays, with the score
+    buffer split into windows, must be bit-exact.
+    """
+    from megatron.core.inference.contexts.attention_context.dsa_metadata import DSAMetadata
+    from megatron.core.transformer.experimental_attention_variant import (
+        dsa_gqa_batch_invariant,
+        dsa_gqa_inference,
+        dsa_gqa_inference_kernels,
+    )
+
+    if not dsa_gqa_inference_kernels.HAVE_GLUON or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("Batch-invariant DSA requires Gluon on SM100 or SM103")
+    pytest.importorskip("flashinfer")
+    monkeypatch.setattr(dsa_gqa_inference, "is_batch_invariant_mode_enabled", lambda: True)
+    seeded()
+    heads, groups, head_dim, index_dim, topk = 16, 2, 128, 128, 512
+    page_size, bound = 256, 4096
+    # About 100 score rows per window at the graph bound, so prefill windows split requests.
+    monkeypatch.setattr(dsa_gqa_batch_invariant, "SCORE_BUFFER_BYTES", 100 * bound * 4)
+    requests, tokens = len(query_lengths) + 1, sum(query_lengths) + 3
+    max_pages = bound // page_size
+    num_pages = requests * max_pages
+    table = torch.randperm(num_pages, device="cuda").view(requests, max_pages).to(torch.int32)
+    keys = torch.randn(num_pages, page_size, groups, head_dim, device="cuda", dtype=torch.bfloat16)
+    values = torch.randn_like(keys)
+    distinct = torch.randn(4, index_dim, device="cuda", dtype=torch.bfloat16)
+    index_keys = distinct[torch.randint(0, 4, (num_pages, page_size), device="cuda")]
+    query = torch.randn(tokens, heads, head_dim, device="cuda", dtype=torch.bfloat16)
+    index_query = torch.randn(tokens, 1, 1, index_dim, device="cuda", dtype=torch.bfloat16)
+
+    metadata = DSAMetadata(max_requests=requests, max_tokens=tokens)
+    metadata.update(
+        query_lengths,
+        kv_lengths,
+        num_decode_requests=num_decode,
+        padded_tokens=tokens,
+        padded_requests=requests,
+        decode_only=num_decode == len(query_lengths),
+    )
+    metadata.transfer(table, non_blocking=False)
+    graphed = [False]
+    context = SimpleNamespace(
+        num_speculative_tokens=0,
+        dsa_metadata=metadata,
+        max_sequence_length=bound,
+        using_cuda_graph_this_step=lambda: graphed[0],
+    )
+
+    def attend():
+        return dsa_gqa_inference.dynamic_sparse_attention(
+            query=query,
+            key_cache=keys,
+            value_cache=values,
+            index_query=index_query,
+            index_key_cache=index_keys,
+            inference_context=context,
+            index_topk=topk,
+            softmax_scale=head_dim**-0.5,
+        )
+
+    assert_replays_bit_exact(attend, (), backward=False, contention=True, what="BI DSA eager")
+
+    graphed[0] = True
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        attend()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = attend()
+
+    def replay():
+        graph.replay()
+        return captured
+
+    assert_replays_bit_exact(replay, (), backward=False, what="BI DSA graph")
