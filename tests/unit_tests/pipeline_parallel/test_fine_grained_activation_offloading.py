@@ -1130,6 +1130,9 @@ def test_partial_offload_warmup_preserves_attention_output(monkeypatch, attentio
                 "recompute_modules": ["layernorm"],
                 "fp8": "e4m3",
                 "fp8_recipe": "mxfp8",
+                # With BF16 transport TE falls back to separate dispatch and grouped MLP.
+                "moe_dispatch_fwd_dtype": "mxfp8",
+                "moe_combine_bwd_dtype": "mxfp8",
             },
         ),
     ],
