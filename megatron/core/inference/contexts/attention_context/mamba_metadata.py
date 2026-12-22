@@ -768,7 +768,16 @@ class MambaMetadata:
             done = torch.cuda.current_stream().record_event()
             for slot in mamba_indices.tolist():
                 self._slot_last_use[slot] = done
-        self.mamba_state_free_slots[start:end] = mamba_indices.to(torch.int32)
+
+            # Allocate from the top of the stack as usual, but put this batch
+            # below older free slots to avoid waiting on the newest forward.
+            # Keep the order independent of event completion on each rank.
+            count = mamba_indices.numel()
+            slots = self.mamba_state_free_slots
+            slots[count:end] = slots[:start].clone()
+            slots[:count] = mamba_indices
+        else:
+            self.mamba_state_free_slots[start:end] = mamba_indices.to(torch.int32)
         self.mamba_state_free_slot_count = end
 
     def free_slots(self, request_indices: torch.Tensor) -> None:

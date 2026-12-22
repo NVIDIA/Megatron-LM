@@ -74,6 +74,32 @@ class TestMambaMetadata:
             done.synchronize.assert_not_called()
             assert done.query.call_count == (2 if protect else 0)
 
+    @pytest.mark.parametrize("protect", [False, True])
+    def test_async_import_prefers_older_free_slots(self, protect: bool) -> None:
+        """Only protected handoffs defer reuse of a newly retired batch."""
+        metadata = MambaMetadata(max_requests=5, max_tokens=8, protect_async_imports=protect)
+        retired = [metadata.allocate_slot(), metadata.allocate_slot()]
+        metadata.request_to_mamba_state_idx[:2] = torch.tensor(retired)
+
+        with patch("torch.cuda.current_stream") as current_stream:
+            done = current_stream.return_value.record_event.return_value
+            done.query.return_value = False
+            metadata.free_slots(torch.tensor([0, 1]))
+
+            if protect:
+                # Three older slots remain. No need to check the writer yet.
+                assert [metadata.allocate_slot() for _ in range(3)] == [2, 1, 0]
+                done.query.assert_not_called()
+                assert metadata.allocate_slot() == retired[1]
+                done.synchronize.assert_called_once_with()
+                done.query.return_value = True
+                assert metadata.allocate_slot() == retired[0]
+                done.synchronize.assert_called_once_with()
+            else:
+                assert [metadata.allocate_slot() for _ in range(5)] == [3, 4, 2, 1, 0]
+                current_stream.assert_not_called()
+            assert metadata.allocate_slot() is None
+
     def test_allocated_slots_do_not_alias_free_slot_stack(self):
         metadata = MambaMetadata(max_requests=3, max_tokens=4)
 
