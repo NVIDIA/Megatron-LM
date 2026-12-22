@@ -405,6 +405,30 @@ def test_export_completes_interleaved_hf_shards(bridge_type, tmp_path):
     assert bridge._order_tasks_by_hf_shard(tasks, {}, None) == grouped_last
 
 
+def test_shard_scheduler_keeps_per_expert_collectives_in_the_same_order_on_ep_ranks():
+    bridge = MuseSparkBridge()
+    shared = "mlp.shared_experts.linear_fc2.weight"
+    files = {shared: "shard-b"}
+    files.update({f"experts.{i}.down_proj": "shard-a" if i < 2 else "shard-c" for i in range(4)})
+
+    for ep_rank in range(2):
+        tasks = []
+        for local_id in range(2):
+            expert_id = 2 * ep_rank + local_id
+            local = f"mlp.experts.linear_fc2.weight{local_id}"
+            name = f"mlp.experts.linear_fc2.weight{expert_id}"
+            mapping = ReplicatedMapping(name, f"experts.{expert_id}.down_proj")
+            tasks.append(WeightConversionTask(local, name, mapping))
+        tasks.append(WeightConversionTask(shared, shared, ReplicatedMapping(shared, shared)))
+
+        ordered = bridge._order_tasks_by_hf_shard(tasks, files, None)
+        assert [t.param_name for t in ordered] == [
+            shared,
+            "mlp.experts.linear_fc2.weight0",
+            "mlp.experts.linear_fc2.weight1",
+        ]
+
+
 def test_shard_scheduler_cross_file_unknown_and_tied_outputs():
     bridge = MuseSparkBridge()
 

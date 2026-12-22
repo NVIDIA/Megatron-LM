@@ -1993,7 +1993,13 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
             # Keep unknown destinations stable at the end. Import companions and
             # rank-local tensors cannot tell us which files an export will write.
             unknown = (True, "", False, False, ())
-            if type(mapping) not in self.HF_SHARD_ORDERED_MAPPINGS or task.export_hook is not None:
+            # Per-expert HF names vary across EP ranks for the same collective.
+            # Only packed experts have a shared destination key on every rank.
+            if (
+                type(mapping) not in self.HF_SHARD_ORDERED_MAPPINGS
+                or task.export_hook is not None
+                or (mapping.is_expert and not grouped)
+            ):
                 return unknown
             names = (
                 (mapping.hf_param,)
