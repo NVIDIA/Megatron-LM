@@ -25,6 +25,8 @@ from megatron.core.dist_checkpointing.utils import apply_prefix_mapping, replace
 from megatron.core.enums import Fp8Recipe
 from megatron.core.fp4_utils import get_fp4_context
 from megatron.core.fp8_utils import get_fp8_context
+from megatron.core.fusions.fused_mtp_acceptance_counts import fused_mtp_acceptance_counts
+from megatron.core.fusions.fused_row_copy import cat_last_dim
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.inference_params import InferenceParams
 from megatron.core.models.backends import BackendSpecProvider, get_backend
@@ -933,16 +935,19 @@ def _compute_mtp_acceptance_counts(
             else:
                 preds = torch.argmax(mtp_logits, dim=-1)  # [s, b]
 
-        labels_match = mtp_labels.transpose(0, 1).contiguous()  # [b, s] => [s, b]
-        mask_match = loss_mask.transpose(0, 1).contiguous()  # [b, s] => [s, b]
-        valid_positions = mask_match.bool()
-        matches = (preds == labels_match) & valid_positions
-        if row_weights is not None:
-            # A reused prompt row counts once per segment that reads it.
-            matches = matches * row_weights[:, None]
-            valid_positions = valid_positions * row_weights[:, None]
-        correct = matches.sum().float()
-        total = valid_positions.sum().float()
+        if row_weights is None:
+            # One kernel for the [s, b] preds against the [b, s] labels and mask; falls back to
+            # PyTorch for inputs the kernel does not handle.
+            correct, total = fused_mtp_acceptance_counts(preds, mtp_labels, loss_mask)
+        else:
+            # A reused prompt row counts once per segment that reads it. The kernel counts a
+            # position once, so these counts stay in PyTorch.
+            labels_match = mtp_labels.transpose(0, 1).contiguous()  # [b, s] => [s, b]
+            mask_match = loss_mask.transpose(0, 1).contiguous()  # [b, s] => [s, b]
+            valid_positions = mask_match.bool()
+            matches = (preds == labels_match) & valid_positions
+            correct = (matches * row_weights[:, None]).sum().float()
+            total = (valid_positions * row_weights[:, None]).sum().float()
 
     return correct, total
 
@@ -2176,7 +2181,7 @@ class MultiTokenPredictionLayer(MegatronModule):
             hidden_states = make_viewless_tensor(
                 inp=hidden_states, requires_grad=True, keep_graph=True
             )
-            hidden_states = torch.cat((decoder_input, hidden_states), -1)
+            hidden_states = cat_last_dim(decoder_input, hidden_states)
             hidden_states, _ = self.eh_proj(hidden_states)
             if InferenceMode.is_active():
                 hidden_states = inference_all_gather_from_tensor_model_parallel_region(
