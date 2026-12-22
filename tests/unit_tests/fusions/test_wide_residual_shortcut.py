@@ -559,6 +559,20 @@ def test_bf16_replay_hooks_drops_abandoned_graphs_and_preserves_leaf_metadata():
     assert all(ref() is None for ref in output_refs)
     assert all(storage.expired() for storage in storage_refs)
 
+    observed = []
+
+    class _ObservedMatmul(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, h, w):
+            ctx.save_for_backward(h, w)
+            return torch.mm(h, w)
+
+        @staticmethod
+        def backward(ctx, grad_out):
+            saved_h, saved_w = ctx.saved_tensors
+            observed.append((saved_h, saved_w))
+            return torch.mm(grad_out, saved_w.t()), torch.mm(saved_h.t(), grad_out)
+
     torch.manual_seed(41)
     x_ref = torch.randn(16, 32, requires_grad=True)
     w_ref = torch.nn.Parameter(torch.randn(32, 16))
@@ -571,12 +585,12 @@ def test_bf16_replay_hooks_drops_abandoned_graphs_and_preserves_leaf_metadata():
     w_hook.grad_added_to_main_grad = False
     with bf16_replay_hooks():
         h_hook = x_hook.sigmoid()
-        out_hook = torch.mm(h_hook, w_hook)
-    saved_h, saved_w = out_hook.grad_fn.saved_tensors
+        out_hook = _ObservedMatmul.apply(h_hook, w_hook)
+    out_hook.square().sum().backward()
+    saved_h, saved_w = observed[0]
     assert saved_h is not h_hook and saved_h.grad_fn is None
     assert saved_w is w_hook
     assert w_hook.main_grad.shape == w_hook.shape and not w_hook.grad_added_to_main_grad
-    out_hook.square().sum().backward()
     assert torch.equal(out_hook.detach(), out_ref.detach())
     assert torch.equal(x_hook.grad, x_ref.grad)
     assert torch.equal(w_hook.grad, w_ref.grad)
@@ -597,7 +611,6 @@ def test_bf16_replay_hooks_end_to_end_and_activation_lifetime(dtype, hidden):
         for layer in consumers:
             leaves.append(layer.weight)
         interval = ReplayInterval() if use_hooks else None
-        hook_ctx = bf16_replay_hooks() if use_hooks else nullcontext()
         saved_storages, forward_outputs = [], []
         consumer_idx = 0
         loss = 0
@@ -615,7 +628,7 @@ def test_bf16_replay_hooks_end_to_end_and_activation_lifetime(dtype, hidden):
                 logit_dtype=dtype,
             )
             leaves.extend(t for t in (*us, *cs, *gs) if t is not None)
-            with hook_ctx:
+            with bf16_replay_hooks() if use_hooks else nullcontext():
                 current, *ys = run((current, us, cs, gs), replay_interval=interval)
                 for idx, y in enumerate(ys):
                     forward_outputs.append(y.detach().clone())
