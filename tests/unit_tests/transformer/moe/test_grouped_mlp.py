@@ -57,6 +57,7 @@ def test_op_fuser_enables_grouped_tensor():
         num_attention_heads=4,
         num_moe_experts=2,
         moe_grouped_gemm=True,
+        moe_token_dispatcher_type="alltoall",
         use_transformer_engine_op_fuser=True,
     )
 
@@ -72,6 +73,7 @@ def test_grouped_tensor_requires_grouped_gemm():
             num_moe_experts=2,
             moe_grouped_gemm=False,
             moe_use_grouped_tensor=True,
+            moe_token_dispatcher_type="alltoall",
         )
 
 
@@ -287,6 +289,7 @@ def test_clamped_swiglu_allows_te_op_fuser():
         num_attention_heads=4,
         num_moe_experts=4,
         moe_grouped_gemm=True,
+        moe_token_dispatcher_type="alltoall",
         gated_linear_unit=True,
         activation_func=F.silu,
         activation_func_clamp_value=10.0,
@@ -918,7 +921,10 @@ def test_make_fused_impl_pre_forward_hook_rejects_input_modifying_hook():
         hook(object())
 
 
-def test_make_fused_impl_pre_forward_hook_exposes_fsdp_main_grad_for_fused_wgrad():
+@pytest.mark.parametrize("overwrite_main_grad", [None, False, True])
+def test_make_fused_impl_pre_forward_hook_exposes_fsdp_main_grad_for_fused_wgrad(
+    overwrite_main_grad,
+):
     class FakeGroupedLinear(torch.nn.Module):
         def __init__(self, *, fuse_wgrad_accumulation):
             super().__init__()
@@ -933,12 +939,14 @@ def test_make_fused_impl_pre_forward_hook_exposes_fsdp_main_grad_for_fused_wgrad
 
     fc1_main_grad = torch.empty_like(module.linear_fc1.weight)
     module.linear_fc1.weight.get_main_grad = lambda: fc1_main_grad
-    module.linear_fc1.weight.overwrite_main_grad = False
+    if overwrite_main_grad is not None:
+        module.linear_fc1.weight.overwrite_main_grad = overwrite_main_grad
 
     existing_main_grad = torch.empty_like(module.linear_fc1.bias)
     module.linear_fc1.bias.main_grad = existing_main_grad
     module.linear_fc1.bias.get_main_grad = pytest.fail
-    module.linear_fc1.bias.overwrite_main_grad = False
+    if overwrite_main_grad is not None:
+        module.linear_fc1.bias.overwrite_main_grad = overwrite_main_grad
 
     fc2_main_grad = torch.empty_like(module.linear_fc2.weight)
     module.linear_fc2.weight.get_main_grad = lambda: fc2_main_grad
@@ -948,11 +956,18 @@ def test_make_fused_impl_pre_forward_hook_exposes_fsdp_main_grad_for_fused_wgrad
     hook(object())
 
     assert module.linear_fc1.weight.main_grad is fc1_main_grad
-    assert module.linear_fc1.weight.overwrite_main_grad is True
+    assert getattr(module.linear_fc1.weight, "overwrite_main_grad", None) is overwrite_main_grad
     assert module.linear_fc1.bias.main_grad is existing_main_grad
-    assert module.linear_fc1.bias.overwrite_main_grad is True
+    assert getattr(module.linear_fc1.bias, "overwrite_main_grad", None) is overwrite_main_grad
     assert getattr(module.linear_fc2.weight, "main_grad", None) is None
     assert module.linear_fc2.weight.overwrite_main_grad is False
+
+    module.linear_fc1.weight.get_main_grad = pytest.fail
+    fc1_main_grad.fill_(5)
+    hook(object())
+    assert module.linear_fc1.weight.main_grad is fc1_main_grad
+    torch.testing.assert_close(fc1_main_grad, torch.full_like(fc1_main_grad, 5))
+    assert getattr(module.linear_fc1.weight, "overwrite_main_grad", None) is overwrite_main_grad
 
 
 def test_make_fused_ops_handles_single_grouped_weight_for_fc1(monkeypatch):
@@ -1702,6 +1717,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
         )
 
         self.fc1_ffn_hidden_size = tf_config.ffn_hidden_size
@@ -1879,6 +1895,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
             use_transformer_engine_op_fuser=True,
         )
@@ -1953,6 +1970,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
             use_transformer_engine_op_fuser=True,
             moe_mlp_glu_interleave_size=32,
@@ -2044,6 +2062,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
             use_transformer_engine_op_fuser=True,
             quant_recipe=quant_recipe,
@@ -2109,6 +2128,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
             use_transformer_engine_op_fuser=True,
             quant_recipe=quant_recipe,
@@ -2306,6 +2326,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
             use_transformer_engine_op_fuser=use_op_fuser,
             quant_recipe=quant_recipe,
@@ -2378,6 +2399,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
             use_transformer_engine_op_fuser=True,
             moe_single_grouped_bias=single_grouped_bias,
@@ -2513,6 +2535,7 @@ class TestTEGroupedMLP:
                 params_dtype=torch.bfloat16,
                 moe_router_load_balancing_type="sinkhorn",
                 moe_router_topk=1,
+                moe_token_dispatcher_type="alltoall",
                 moe_grouped_gemm=True,
                 moe_use_grouped_tensor=True,
                 use_transformer_engine_op_fuser=use_op_fuser,
@@ -2680,6 +2703,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
             use_transformer_engine_op_fuser=True,
         )
@@ -2775,6 +2799,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
             fp8="e4m3",
             fp8_recipe="mxfp8",
         )

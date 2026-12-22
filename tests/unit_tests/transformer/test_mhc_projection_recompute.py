@@ -9,6 +9,8 @@ from torch.utils.checkpoint import checkpoint
 from megatron.core.transformer.hyper_connection import HyperConnectionModule, _proj_rms_impl
 from megatron.core.transformer.transformer_config import TransformerConfig
 
+pytestmark = pytest.mark.single_rank
+
 
 @pytest.fixture(autouse=True)
 def fresh_mhc_compile_cache():

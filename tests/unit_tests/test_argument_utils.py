@@ -24,11 +24,12 @@ from megatron.training.argument_utils import (
     core_transformer_config_from_args,
     gpt_data_config_from_args,
     hybrid_config_from_args,
+    model_config_from_args,
     pretrain_cfg_container_from_args,
 )
 from megatron.training.arguments import add_megatron_arguments, parse_args, validate_args
 from megatron.training.config import PretrainConfigContainer
-from megatron.training.models import BertModelConfig
+from megatron.training.models import BertModelConfig, HybridModelConfig
 from megatron.training.models.deepseek_v4 import normalize_dsv4_hybrid_csa_compress_ratios
 from megatron.training.yaml_arguments import core_transformer_config_from_yaml
 
@@ -68,8 +69,8 @@ class CapturingTransformerConfig:
         self.__dict__.update(kwargs)
 
 
-def _minimal_training_args(monkeypatch):
-    monkeypatch.setattr(sys, 'argv', ['test_argument_utils.py', '--freeze-base-model-for-mtp'])
+def _minimal_training_args(monkeypatch, flags=("--freeze-base-model-for-mtp",)):
+    monkeypatch.setattr(sys, 'argv', ['test_argument_utils.py', *flags])
     args = parse_args()
     args.num_layers = 2
     args.hidden_size = 128
@@ -102,6 +103,30 @@ def test_sft_context_parallel_checks_pack_width_not_truncation_limit(monkeypatch
     assert cfg.model.transformer.max_seq_length_per_sample == 64
 
 
+@pytest.mark.parametrize("is_hybrid", [False, True], ids=["uniform", "hybrid-config-list"])
+def test_uneven_pipeline_split_requires_hybrid_model(monkeypatch, is_hybrid):
+    args = _minimal_training_args(monkeypatch)
+    args.world_size = 2
+    args.rank = 0
+    args.pipeline_model_parallel_size = 2
+    args.num_layers = 3
+    args.is_hybrid_model = is_hybrid
+
+    with nullcontext() if is_hybrid else pytest.raises(AssertionError, match="divisible by"):
+        validate_args(args)
+
+    if is_hybrid:
+        assert isinstance(model_config_from_args(args), HybridModelConfig)
+
+
+def test_hybrid_cli_rejects_inferring_virtual_stages_from_layer_count(monkeypatch):
+    args = _minimal_training_args(monkeypatch)
+    args.is_hybrid_model = True
+    args.num_layers_per_virtual_pipeline_stage = 1
+    with pytest.raises(ValueError, match="--num-virtual-stages-per-pipeline-rank"):
+        validate_args(args)
+
+
 @pytest.mark.parametrize("version", [1, 2])
 def test_megatron_fsdp_user_buffer_registration_matches_version(monkeypatch, version):
     monkeypatch.delenv("CUDA_DEVICE_MAX_CONNECTIONS", raising=False)
@@ -113,6 +138,25 @@ def test_megatron_fsdp_user_buffer_registration_matches_version(monkeypatch, ver
     args = validate_args(args)
     assert args.fsdp_manual_registration is (version == 1)
     assert not args.fsdp_double_buffer
+
+
+@pytest.mark.parametrize("arch_version, expected", [(9, False), (10, True)])
+def test_torch_fsdp2_high_priority_streams_follow_arch_guard(monkeypatch, arch_version, expected):
+    monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "4")
+    monkeypatch.setattr("megatron.training.arguments.get_device_arch_version", lambda: arch_version)
+    args = _minimal_training_args(
+        monkeypatch,
+        flags=(
+            "--use-torch-fsdp2",
+            "--untie-embeddings-and-output-weights",
+            "--no-gradient-accumulation-fusion",
+        ),
+    )
+    args.high_priority_stream_groups = []
+
+    args = validate_args(args)
+
+    assert ("dp_cp" in args.high_priority_stream_groups) is expected
 
 
 def test_moe_norm_flag_reaches_transformer_config():
@@ -150,7 +194,8 @@ def test_moe_backend_arguments():
     parser = ArgumentParser()
     add_megatron_arguments(parser)
     args = parser.parse_args([])
-    assert args.moe_token_dispatcher_type == "alltoall"
+    # Unset on the CLI; TransformerConfig picks flex for MoE models.
+    assert args.moe_token_dispatcher_type is None
     assert args.moe_grouped_gemm is True
     assert parser.parse_args(["--moe-grouped-gemm"]).moe_grouped_gemm is True
     assert parser.parse_args(["--no-moe-grouped-gemm"]).moe_grouped_gemm is False
@@ -396,6 +441,20 @@ def test_shortcut_connection_rejects_fsdp(monkeypatch, fsdp_flag):
         validate_args(args)
 
 
+@pytest.mark.parametrize(
+    "metric", ["layer-residual-accumulator-l2:10", "layer-residual-contribution-l2:5"]
+)
+def test_shortcut_fusion_rejects_residual_tensor_metrics(monkeypatch, metric):
+    """A fused layer returns its unwritten input residual, so its residual metrics are rejected."""
+    args = _minimal_training_args(
+        monkeypatch, ("--moe-shortcut-connection", "--moe-shortcut-wide-residual-norm-fusion")
+    )
+    args.tensor_metrics = ["global-param-l2:10", metric]
+
+    with pytest.raises(ValueError, match="does not support the tensor metrics"):
+        validate_args(args)
+
+
 @dataclass
 class ConfigWithOptional:
     """Config with optional fields."""
@@ -457,6 +516,17 @@ class TestDsv4HybridCsaCompressRatioNormalization:
 
         assert args.csa_compress_ratios == expected_config_ratios
         assert config_kwargs['csa_compress_ratios'] == expected_config_ratios
+
+    @pytest.mark.parametrize("provided", [None, [0, 4, 128], [0, 0, 4, 0, 128, 0]])
+    def test_layer_group_brackets_are_not_layers(self, provided):
+        """EP-overlap group brackets neither consume nor pad a ratio slot."""
+        args = Namespace(experimental_attention_variant='dsv4_hybrid', csa_compress_ratios=provided)
+        config_kwargs = {}
+
+        normalize_dsv4_hybrid_csa_compress_ratios(args, config_kwargs, "[WE]|[CE]/H-")
+
+        assert args.csa_compress_ratios == [0, 0, 4, 0, 128, 0]
+        assert config_kwargs['csa_compress_ratios'] == [0, 0, 4, 0, 128, 0]
 
     def test_normalizes_repeated_mtp_patterns(self):
         args = Namespace(experimental_attention_variant='dsv4_hybrid', csa_compress_ratios=None)

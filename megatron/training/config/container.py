@@ -1,12 +1,15 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 import copy
 import logging
+import math
 import os
 from dataclasses import dataclass, field
 from dataclasses import fields as dataclass_fields
 from dataclasses import is_dataclass, replace
 from typing import Any, Mapping, Type, TypeVar
 
+from megatron.training.config.comm_overlap import CommOverlapConfig
+from megatron.training.config.mixed_precision import MixedPrecisionConfig, get_mixed_precision_config
 import torch
 
 try:
@@ -17,6 +20,7 @@ except ImportError:
     HAVE_YAML = False
 
 from megatron.core._rank_utils import safe_get_world_size
+from megatron.core.context_parallel.module import validate_idm_cp_boundary
 from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
 from megatron.core.distributed.torch_fully_sharded_data_parallel_config import (
     TorchFullyShardedDataParallelConfig,
@@ -60,6 +64,7 @@ from megatron.training.config.utils import (
     serialize_value,
 )
 from megatron.training.config.yaml_utils import safe_yaml_representers
+from megatron.training.datasets.base import CustomDatasetConfig
 from megatron.training.datasets.sft_dataset import SFTDatasetConfig
 from megatron.training.datasets.utils import get_training_data_sequence_length
 from megatron.training.models import (
@@ -324,6 +329,19 @@ class PretrainConfigContainer(ConfigContainerBase):
     offline_distillation: OfflineDistillationConfig | None = None
     """Offline logits KD: exactly one of teacher_save or student_load. None disables it."""
 
+    mixed_precision: MixedPrecisionConfig | str | None = None
+    """Convenience config coordinating model, optimizer, and DDP precision, or a registered recipe name."""
+
+    comm_overlap: CommOverlapConfig | None = None
+    """Convenience config coordinating communication overlap across model, optimizer, and DDP configs."""
+
+    forward_step: str | None = None
+    """The forward step to train with, as a ``module:function`` reference; recipes set it.
+
+    The recipe runner, ``run_recipe.py``, loads it through the config target allowlist, which
+    allows ``megatron.training.`` targets by default.
+    """
+
     def get_model_world_size(self) -> int:
         """Return ranks in the model grid, which may be a subset of the launch."""
         launch_world_size = safe_get_world_size()
@@ -383,6 +401,9 @@ class PretrainConfigContainer(ConfigContainerBase):
             name: getattr(self.model.transformer, name)
             for name in ("fp16", "bf16", "params_dtype", "fp8_recipe")
         }
+        # An inactive model recipe must not select the optimizer's quantized path.
+        if not self.model.transformer.fp8 and not self.model.transformer.fp4:
+            precision["fp8_recipe"] = None
         return replace(self.optimizer, **precision)
 
     def _resolve_batch_sizes(
@@ -447,10 +468,10 @@ class PretrainConfigContainer(ConfigContainerBase):
             horizon = self.scheduler.max_steps
             if horizon is not None:
                 self.scheduler.lr_decay_iters = horizon
-                if self.scheduler.lr_decay_style == "WSD" and self.scheduler.lr_wsd_decay_iters is None:
-                    self.scheduler.lr_wsd_decay_iters = horizon
             elif self.scheduler.lr_decay_iters is None:
                 self.scheduler.lr_decay_iters = self.train.train_iters
+            if self.scheduler.lr_decay_style == "WSD" and self.scheduler.lr_wsd_decay_iters is None:
+                self.scheduler.lr_wsd_decay_iters = self.scheduler.lr_decay_iters
             if self.train.step_batch_size_schedule is not None:
                 # Each step advances the scheduler by the scheduled global batch size, so convert
                 # iteration counts into the samples the schedule consumes over those iterations.
@@ -515,18 +536,32 @@ class PretrainConfigContainer(ConfigContainerBase):
             raise ValueError("Training requires a model config")
         if getattr(self.model, "transformer", None) is None:
             raise ValueError("Training requires model.transformer to be configured")
+
         effective = self
         transformer = self.model.transformer
-        if not self._finalized and callable(getattr(transformer, "finalize", None)):
-            # Deferred recipes have not derived topology or initialization settings yet.
-            # Validate their resolved values without changing the user's editable config.
-            # Copy the outer dataclass explicitly: its attribute forwarding can delegate
-            # __deepcopy__ to the nested transformer and return the wrong config type.
+        finalize_model = not self._finalized and callable(getattr(transformer, "finalize", None))
+        if self.mixed_precision is not None or self.comm_overlap is not None or finalize_model:
+            # Copy the outer dataclass explicitly: attribute forwarding can delegate
+            # __deepcopy__ to the transformer and return the wrong config type.
             effective = replace(
                 self,
                 model=replace(self.model, transformer=copy.deepcopy(transformer)),
+                optimizer=copy.deepcopy(self.optimizer),
+                ddp=copy.deepcopy(self.ddp),
                 rng=replace(self.rng),
             )
+
+        # Apply convenience overrides before resolving deferred model settings.
+        if self.mixed_precision is not None:
+            effective_mp = copy.copy(get_mixed_precision_config(self.mixed_precision))
+            effective_mp.validate()
+            effective_mp.setup(effective.model, effective.optimizer, effective.ddp)
+        if self.comm_overlap is not None:
+            effective_comm = copy.deepcopy(self.comm_overlap)
+            effective_comm.finalize()
+            effective_comm.setup(effective.model, effective.optimizer, effective.ddp)
+
+        if finalize_model:
             # Core post-init also sets this process-wide precision flag. Validation
             # must leave it alone, including when a config check raises.
             matmul = torch.backends.cuda.matmul
@@ -535,20 +570,88 @@ class PretrainConfigContainer(ConfigContainerBase):
                 ConfigContainerBase._finalize(effective)
             finally:
                 matmul.allow_bf16_reduced_precision_reduction = allow_bf16_reduction
-        optimizer = effective._optimizer_with_model_precision()
+        effective_optim = effective._optimizer_with_model_precision()
         if self.train.freeze_all_layers:
             # Resolve aliases on the private copy first: Muon derives its layer-wise path
             # from use_distributed_optimizer, which the frozen policy then disables.
-            optimizer.finalize_optimizer_config()
-            optimizer = replace(optimizer, **dict.fromkeys(_FROZEN_OPTIMIZER_FLAGS, False))
+            effective_optim.finalize_optimizer_config()
+            effective_optim = replace(effective_optim, **dict.fromkeys(_FROZEN_OPTIMIZER_FLAGS, False))
         # Every optimizer check sees the policy that will run; the live config stays unchanged.
-        effective = replace(effective, optimizer=optimizer)
+        effective = replace(effective, optimizer=effective_optim)
         if not self.builds_optimizer():
             effective.checkpoint = replace(self.checkpoint, load_optim=False)
         ConfigContainerBase.validate(effective)
         # Config-only topology checks also run when validating a recipe off-cluster.
         # Launch world-size checks remain in the runtime parallel-size helpers.
         transformer = effective.model.transformer
+        if isinstance(self.model, ModelConfig) and self.model.peft is not None:
+            if self.checkpoint.pretrained_checkpoint is None:
+                raise ValueError("PEFT requires checkpoint.pretrained_checkpoint for the frozen base")
+            if self.checkpoint.ckpt_format != "torch_dist":
+                raise ValueError("Native PEFT currently supports torch_dist checkpoints")
+            if self.checkpoint.finetune:
+                raise ValueError(
+                    "PEFT loads the base with weights-only semantics; "
+                    "leave checkpoint.finetune=False for adapter resume"
+                )
+            if self.distillation is not None or getattr(self.model, "transformations", None):
+                raise ValueError(
+                    "Combining native PEFT with ModelOpt transformations is not supported yet"
+                )
+            if (
+                isinstance(effective.ddp, TorchFullyShardedDataParallelConfig)
+                or effective.ddp.use_megatron_fsdp
+            ):
+                raise ValueError("PEFT with torch FSDP or Megatron FSDP is not compatible yet.")
+            if transformer.fp4 or transformer.gtp_weight_remat_size > 1:
+                raise ValueError("Native PEFT does not support FP4 or GTP weight rematerialization")
+            if transformer.init_model_with_meta_device:
+                raise ValueError("Native PEFT requires materialized base parameters before loading")
+            if transformer.qk_clip:
+                raise ValueError(
+                    "QK clipping modifies frozen base weights and is incompatible with PEFT"
+                )
+            if transformer.moe_virtual_expert_load_balance or any(
+                getattr(layer, "moe_virtual_expert_load_balance", False)
+                for layer in (getattr(self.model, "hybrid_layer_config_list", None) or ())
+            ):
+                raise ValueError(
+                    "Native PEFT does not support MoonEP: frozen expert weights have no main_grad"
+                )
+            if (
+                transformer.delay_wgrad_compute
+                or transformer.overlap_dispatch_backward_with_experts_wgrad
+                or any(
+                    getattr(layer, "delay_wgrad_compute", False)
+                    or getattr(layer, "overlap_dispatch_backward_with_experts_wgrad", False)
+                    for layer in (getattr(self.model, "hybrid_layer_config_list", None) or ())
+                )
+            ):
+                raise ValueError("Native PEFT does not support deferred weight-gradient computation")
+            if transformer.defer_embedding_wgrad_compute:
+                raise ValueError(
+                    "Native PEFT does not support embedding-gradient deferral; "
+                    "set defer_embedding_wgrad_compute=False"
+                )
+            if transformer.freeze_base_model_for_mtp:
+                raise ValueError(
+                    "Native PEFT does not support freeze_base_model_for_mtp; "
+                    "the backbone would run without adapter gradients"
+                )
+            model_dtype = (
+                torch.float16 if transformer.fp16
+                else torch.bfloat16 if transformer.bf16
+                else transformer.params_dtype
+            )
+            if self.model.peft.lora_dtype not in (None, torch.float32, model_dtype):
+                raise ValueError("LoRA dtype must match model precision or be float32")
+        validate_idm_cp_boundary(
+            transformer,
+            ordinary_idm=effective.data.use_per_sequence_balancing(),
+            micro_batch_size=effective.train.micro_batch_size,
+        )
+        if transformer.moe_shortcut_wide_residual_norm_fusion:
+            effective.logger.validate_shortcut_fusion_metrics()
         if (
             transformer.max_seq_length_per_sample is not None
             and transformer.max_seq_length_per_sample <= 0
@@ -588,8 +691,8 @@ class PretrainConfigContainer(ConfigContainerBase):
         global_batch_size, _, _ = effective._resolve_batch_sizes()
         effective._validate_ddp_config()
         effective._validate_rl_config(global_batch_size)
-        optimizer.validate_run(
-            ddp_config=self.ddp,
+        effective_optim.validate_run(
+            ddp_config=effective.ddp,
             use_torch_fsdp2=isinstance(self.ddp, TorchFullyShardedDataParallelConfig),
             ckpt_format=self.checkpoint.ckpt_format,
         )
@@ -599,14 +702,14 @@ class PretrainConfigContainer(ConfigContainerBase):
             self.checkpoint.ckpt_convert_format == "torch"
             and self.checkpoint.save_optim
             and not self.validation.skip_train
-            and optimizer.uses_layer_wise_distributed_optimizer()
+            and effective_optim.uses_layer_wise_distributed_optimizer()
         ):
             raise ValueError(
                 "--ckpt-convert-format torch does not save the state of the DistributedOptimizer "
                 "that the LayerWise layouts chain next to the layer-wise optimizer. Use "
                 "--ckpt-convert-format torch_dist, or --no-save-optim to convert the model only."
             )
-        optimizer.validate_model(
+        effective_optim.validate_model(
             moe_single_grouped_weight=transformer.moe_single_grouped_weight,
             virtual_pipeline_model_parallel_size=transformer.virtual_pipeline_model_parallel_size,
         )
@@ -849,6 +952,74 @@ class PretrainConfigContainer(ConfigContainerBase):
         if dataset is None:
             return
         execution_bound = self.model.transformer.max_seq_length_per_sample
+        if isinstance(dataset, CustomDatasetConfig):
+            required_mbs = dataset.required_micro_batch_size
+            if required_mbs is not None:
+                for name, value in (
+                    ("train.micro_batch_size", self.train.micro_batch_size),
+                    ("validation.eval_micro_batch_size", self.validation.eval_micro_batch_size),
+                ):
+                    if value is not None and value != required_mbs:
+                        raise ValueError(
+                            f"{type(dataset).__name__} requires micro_batch_size={required_mbs}; "
+                            f"got {name}={value}."
+                        )
+            width = dataset.output_sequence_length
+            if self.data.dataloader.dataloader_type == "external":
+                if self.validation.full_validation:
+                    raise ValueError(
+                        "External SFT loaders do not expose a finite full-validation split; "
+                        "use validation.eval_iters."
+                    )
+                if self.validation.eval_micro_batch_size not in (None, self.train.micro_batch_size):
+                    raise ValueError(
+                        "External SFT loaders require matching training and evaluation microbatch sizes."
+                    )
+            if execution_bound is not None and execution_bound < width:
+                raise ValueError("The model execution width must cover the dataset output width.")
+            if (
+                self.data.dataloader.dataloader_type in (None, "single", "cyclic")
+                and not transformer.variable_seq_lengths
+                and execution_bound is not None
+                and execution_bound != width
+            ):
+                raise ValueError(
+                    "Fixed-shape native datasets require model.transformer.max_seq_length_per_sample "
+                    "to equal dataset.output_sequence_length."
+                )
+            if (
+                getattr(self.model, "position_embedding_type", "learned_absolute") == "learned_absolute"
+                and self.model.seq_length < width
+            ):
+                raise ValueError("Learned position capacity must cover the dataset output width.")
+            if (
+                self.data.yields_unpacked_samples()
+                and transformer.sequence_packing_scheduler is None
+            ):
+                raise ValueError("Unpacked samples require a model sequence_packing_scheduler.")
+            if (
+                transformer.sequence_packing_scheduler is not None
+                and not self.data.yields_unpacked_samples()
+            ):
+                raise ValueError(
+                    "A sequence_packing_scheduler requires a dataset that yields unpacked samples."
+                )
+            cp = transformer.context_parallel_size
+            if dataset.is_sft and cp > 1:
+                # CP shards can contain different numbers of supervised tokens.
+                if not transformer.calculate_per_token_loss:
+                    raise ValueError(
+                        "SFT with CP > 1 requires model.transformer.calculate_per_token_loss=True."
+                    )
+                if self.ddp.average_in_collective:
+                    raise ValueError("SFT with CP > 1 requires ddp.average_in_collective=False.")
+            tp = transformer.tensor_model_parallel_size if transformer.sequence_parallel else 1
+            pool = self.get_data_parallel_size() if transformer.dynamic_context_parallel else 1
+            alignment = math.lcm(2 * cp * pool if cp * pool > 1 else 1, cp * pool * tp)
+            dataset.validate_alignment(alignment)
+            if not self.data.yields_unpacked_samples() and width % alignment:
+                raise ValueError("The dataset output width must satisfy CP/SP padding alignment.")
+            return
         if isinstance(dataset, SFTDatasetConfig) and dataset.packed_sequence_length not in (
             None,
             execution_bound,
@@ -1008,6 +1179,19 @@ class PretrainConfigContainer(ConfigContainerBase):
             )
 
     def _finalize(self) -> None:
+        # Apply convenience configs, if provided, as firstmost step so that model, ddp, 
+        # and optimizer precision settings are accurate for the rest of finalization.
+        if self.mixed_precision is not None:
+            self.mixed_precision = get_mixed_precision_config(self.mixed_precision)
+            self.mixed_precision.validate()
+            self.mixed_precision.setup(self.model, self.optimizer, self.ddp)
+        if self.comm_overlap is not None:
+            self.comm_overlap.data_parallel_size = self.get_data_parallel_size()
+            self.comm_overlap.finalize()
+            self.comm_overlap.setup(self.model, self.optimizer, self.ddp)
+            # DP-dependent defaults and overrides are now available to validators.
+            self.validate()
+
         # Checkpoint derivations. The conditions are validate_args', and the warning fires only
         # when a value changes, so a CLI run, whose arguments validate_args already normalized,
         # stays silent.
@@ -1025,7 +1209,7 @@ class PretrainConfigContainer(ConfigContainerBase):
         dataset = self.data.dataset
         transformer = self.model.transformer
         data_parallel_size = None
-        if dataset is not None:
+        if dataset is not None and not isinstance(dataset, CustomDatasetConfig):
             # The world size is known here: data_parallel_size gets the agreement check the other
             # fields got at validation, before anything is written.
             data_parallel_size = self.get_data_parallel_size()
@@ -1157,6 +1341,13 @@ class PretrainConfigContainer(ConfigContainerBase):
         if transformer is not None:
             transformer.fp8_param = self.ddp.fp8_param_gather
             transformer.fp4_param = self.ddp.fp4_param_gather
+            # Capture eval-mode local CUDA graphs only for runs that replay them: periodic
+            # validation, or RL logprobs computed with training graphs.
+            validation = self.validation
+            if (
+                validation.eval_interval and (validation.eval_iters or validation.full_validation)
+            ) or self.rl.rl_training_cuda_graphs:
+                transformer.cuda_graph_capture_eval = True
             if transformer.virtual_pipeline_model_parallel_size is None:
                 self.ddp.align_param_gather = False
             if self.ddp.use_megatron_fsdp:
@@ -1192,7 +1383,16 @@ class PretrainConfigContainer(ConfigContainerBase):
                 iteration for iteration in skipped if iteration not in self.train.iterations_to_skip
             ]
         self.scheduler.finalize_scheduler_config(self.optimizer.weight_decay)
-        if dataset is not None:
+        if isinstance(dataset, CustomDatasetConfig):
+            if transformer.max_seq_length_per_sample is None:
+                transformer.max_seq_length_per_sample = dataset.output_sequence_length
+            # Dataset implementations own how the run's CP/SP alignment is applied.
+            cp = transformer.context_parallel_size
+            tp = transformer.tensor_model_parallel_size if transformer.sequence_parallel else 1
+            pool = self.get_data_parallel_size() if transformer.dynamic_context_parallel else 1
+            alignment = math.lcm(2 * cp * pool if cp * pool > 1 else 1, cp * pool * tp)
+            dataset.finalize_alignment(alignment)
+        elif dataset is not None:
             # Fields other sections own (CONTAINER_WRITTEN_FIELDS): the validation flags
             # from the validation config, the layout from the required model config.
             if transformer.max_seq_length_per_sample is None:

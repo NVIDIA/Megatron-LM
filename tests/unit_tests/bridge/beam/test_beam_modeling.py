@@ -20,6 +20,7 @@
 
 import math
 import os
+import weakref
 from types import SimpleNamespace
 from unittest import mock
 
@@ -27,8 +28,8 @@ import pytest
 import torch
 
 from megatron.bridge.models.beam.beam_config import BeamTransformerConfig
-from megatron.bridge.models.beam.modeling_beam import model as modeling_beam
-from megatron.bridge.models.beam.modeling_beam.model import (
+from megatron.bridge.models.beam.modeling import model as modeling_beam
+from megatron.bridge.models.beam.modeling.model import (
     AttentionOutputGateBias,
     BeamMLPLayer,
     BeamMoETransformerLayer,
@@ -46,6 +47,7 @@ from megatron.bridge.models.beam.modeling_beam.model import (
     ssmax_packed_positions,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.layer_interface import LayerAuxOutputs
 from megatron.core.transformer.module import Float16Module
 
 
@@ -506,6 +508,10 @@ class _Branch(torch.nn.Module):
     def forward(self, x, **kwargs):
         return torch.nn.functional.linear(x, self.weight), self.bias
 
+    def forward_interface(self, hidden_states, aux_inputs):
+        output, bias = self(hidden_states)
+        return output, LayerAuxOutputs(bias=bias)
+
 
 class _PostNorm(torch.nn.RMSNorm):
     def __init__(self, config, hidden_size, eps):
@@ -604,6 +610,15 @@ def test_split_layers_forward_backward(beam_layer, post_norm, depth_scaling):
         assert torch.isfinite(actual_grad).all() and actual_grad.count_nonzero() > 0
 
 
+@pytest.mark.parametrize("factory", [_attention_layer, _mlp_layer])
+def test_beam_layer_released_without_cyclic_gc(factory):
+    """A forked worker must not inherit a dead layer still holding process groups."""
+    layer = factory(_layer_config(post_norm=True, depth_scaling=True), 1)
+    ref = weakref.ref(layer)
+    del layer
+    assert ref() is None
+
+
 def test_absent_sublayer_keeps_its_identity_bda():
     from megatron.core.transformer.identity_op import IdentityFuncOp
 
@@ -619,7 +634,7 @@ def test_absent_sublayer_keeps_its_identity_bda():
 @pytest.mark.parametrize("post_norm", [False, True])
 @pytest.mark.parametrize("whole_layer", [False, True])
 def test_graph_replay_hooks_cover_captured_parameters(factory, scope, post_norm, whole_layer):
-    from megatron.bridge.utils.cuda_graph import set_cuda_graph_modules
+    from megatron.training.utils.cuda_graph import set_cuda_graph_modules
 
     layer = factory(_layer_config(post_norm, True), 1)
     if scope == "moe":
@@ -641,7 +656,7 @@ def test_graph_replay_hooks_cover_captured_parameters(factory, scope, post_norm,
 @pytest.mark.unit
 @pytest.mark.parametrize("scopes", [["moe_router"], ["moe_router", "moe_preprocess"]])
 def test_router_graph_hooks_leave_eager_post_norm_outside_capture(scopes):
-    from megatron.bridge.utils.cuda_graph import set_cuda_graph_modules
+    from megatron.training.utils.cuda_graph import set_cuda_graph_modules
 
     layer = _mlp_layer(_layer_config(True, True), 2)
     # Use the inherited MoE hook selection with real parameter-owning modules.
@@ -712,6 +727,7 @@ ROUTER = dict(
     moe_router_topk=2,
     moe_router_load_balancing_type="aux_loss",
     moe_aux_loss_coeff=0,
+    moe_token_dispatcher_type="alltoall",
     use_cpu_initialization=True,
     bf16=True,
     params_dtype=torch.bfloat16,
@@ -1161,6 +1177,7 @@ def _spec_config(**kw):
         num_query_groups=2,
         num_moe_experts=8,
         moe_grouped_gemm=True,
+        moe_token_dispatcher_type="alltoall",
         qk_layernorm=True,
         normalization="RMSNorm",
         attention_output_gate=True,

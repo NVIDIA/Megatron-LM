@@ -2,6 +2,7 @@
 
 import logging
 from contextlib import nullcontext
+from dataclasses import replace
 from typing import Any, Callable, Literal, Optional, Sequence
 
 import torch
@@ -10,6 +11,7 @@ from torch import Tensor
 from megatron.core import tensor_parallel
 from megatron.core.config_logger import has_config_logger_enabled, log_config_to_disk
 from megatron.core.context_parallel import ContextParallelBatch
+from megatron.core.context_parallel.module import get_cp_boundary_layout
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.common.embeddings.language_model_embedding import LanguageModelEmbedding
@@ -28,6 +30,7 @@ from megatron.core.tensor_observation import observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
+from megatron.core.transformer.layer_interface import AuxInputs, CPLayoutInputs, RotaryInputs
 from megatron.core.transformer.module import GraphableMegatronModule, estimate_layer_flops
 from megatron.core.transformer.moe.paged_stash import paged_stash_init_chunk_handler
 from megatron.core.transformer.multi_token_prediction import (
@@ -66,11 +69,17 @@ def _get_hash_moe_layer_threshold(
     if n_hash_layers <= 0:
         return 0
 
-    from megatron.core.models.hybrid.hybrid_layer_allocation import PipelineSplit, Symbols
+    from megatron.core.models.hybrid.hybrid_layer_allocation import (
+        HybridLayerPattern,
+        PipelineSplit,
+        Symbols,
+    )
     from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
 
     if isinstance(main_pattern, str) or main_pattern is None:
-        global_layers = (main_pattern or '').replace(Symbols.PIPE, '')
+        global_layers = HybridLayerPattern.parse(
+            (main_pattern or '').replace(Symbols.PIPE, '')
+        ).layers
     else:
         global_layers = [entry for entry in main_pattern if entry is not PipelineSplit]
     moe_layer_numbers = [
@@ -126,11 +135,14 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         hybrid_layer_pattern (str): Unified hybrid layer pattern with optional MTP and
             pipeline stage boundaries.
             Format: "<main_pattern>/<mtp_pattern>/<mtp_pattern>/..."
-            The main pattern may contain "|" to define pipeline stage boundaries.
+            The main pattern may contain "|" to define pipeline stage boundaries and
+            "[...]" to group layers for the EP-overlap scheduler (see "Bracketed layer groups"
+            in docs/user-guide/hybrid-model-migration.md).
             Examples:
                 - "M*M*" -> main decoder only, no MTP
                 - "M*M*/MM/MM" -> main="M*M*", mtp="MM", 2 depths
                 - "M-M-|M-M*-|M-M-|M-M*-" -> 4 pipeline segments
+                - "[M*E][M*E]" -> 6 physical layers in 2 EP-overlap schedule entries
         hybrid_attention_ratio (float, optional): Deprecated. Use hybrid_layer_pattern instead.
             If set to a value > 0.0 and hybrid_layer_pattern is None, a pattern will be
             generated from the ratio with a deprecation warning.
@@ -310,8 +322,8 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             PipelineSplit,
             parse_hybrid_layer_config_list,
             parse_hybrid_pattern,
-            select_pipeline_segment,
             select_pipeline_segment_from_config_list,
+            select_pipeline_segment_pattern,
         )
 
         self.mtp_pattern = None
@@ -320,6 +332,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         self._mtp_uses_mla = self.config.multi_latent_attention
         logging_pg_kwargs = _hybrid_logging_pg_kwargs(self.pg_collection)
         mtp_overlap_configs = (self.config,)
+        schedule_group_sizes = None
         if self.hybrid_layer_config_list is not None:
             if self.config.pipeline_model_parallel_layout is not None:
                 raise ValueError(
@@ -415,15 +428,19 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                     "Use hybrid_layer_pattern with '/' separators (e.g., 'M*M*/MM/MM') "
                     "or hybrid_layer_config_list with MTPSplit markers."
                 )
-            layer_config_list, layer_offset = select_pipeline_segment(
+            segment_pattern, layer_offset = select_pipeline_segment_pattern(
                 parsed_pattern.main_pattern or '',
-                self.config,
                 self.pg_collection.pp,
                 vp_stage,
                 first_stage_layers=self.config.num_layers_in_first_pipeline_stage,
                 last_stage_layers=self.config.num_layers_in_last_pipeline_stage,
                 **logging_pg_kwargs,
             )
+            layer_utils.validate_tp_comm_overlap(self.config, "".join(segment_pattern.layers))
+            layer_config_list = segment_pattern.layer_configs(self.config)
+            # Brackets only group EP-overlap schedule entries.
+            if segment_pattern.has_groups:
+                schedule_group_sizes = segment_pattern.schedule_group_sizes
 
         # Validate the full architecture, including MTP heads on other pipeline stages.
         if self.config.mtp_kl_loss_weight > 0 and (
@@ -436,7 +453,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         ):
             raise ValueError(
                 "Hybrid MTP does not support overlap_moe_expert_parallel_comm because the "
-                "overlap scheduler does not expand the nested HybridStack."
+                "overlap schedule supports decoder layers only."
             )
         if self.config.freeze_base_model_for_mtp and self.mtp_num_depths < 1:
             raise ValueError(
@@ -549,6 +566,10 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 use_cpu_initialization=self.config.use_cpu_initialization,
                 cp_group=self.pg_collection.cp,
             )
+        # Only grouped patterns pass schedule_group_sizes, so other stack specs see main's kwargs.
+        schedule_kwargs = (
+            {} if schedule_group_sizes is None else {"schedule_group_sizes": schedule_group_sizes}
+        )
         self.decoder = build_module(
             hybrid_stack_spec,
             self.config,
@@ -560,6 +581,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             pg_collection=self.pg_collection,
             hash_moe_layer_threshold=hash_moe_layer_threshold or None,
             name="decoder",
+            **schedule_kwargs,
         )
 
         # MTP block - uses mtp_block_spec from hybrid_stack_spec.submodules
@@ -615,10 +637,26 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         if self.pre_process or self.post_process or self.mtp_process:
             self.setup_embeddings_and_output_layer()
 
+        if self.config.overlap_moe_expert_parallel_comm:
+            from .fine_grained_callables import validate_overlap_schedule
+
+            validate_overlap_schedule(self)
+
         for name, module in self.named_modules():
             if hasattr(module, 'finish_init'):
                 quant_config = get_quant_config_or_none(name, self.config.quant_recipe)
                 module.finish_init(quant_config)
+
+    @property
+    def cp_required_layouts(self):
+        """Consumer requirements for producers, including heterogeneous MTP stacks."""
+        if not hasattr(self, "_cp_required_layouts"):
+            self._cp_required_layouts = frozenset(
+                layout
+                for module in self.modules()
+                for layout in getattr(module, "required_cp_layouts", ())
+            )
+        return self._cp_required_layouts
 
     def estimate_flops(
         self,
@@ -780,6 +818,51 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
 
             self.cudagraph_manager = CudaGraphManager(config)
 
+    def build_schedule_plan(
+        self,
+        input_ids: Tensor,
+        position_ids: Tensor,
+        attention_mask: Tensor,
+        decoder_input: Tensor = None,
+        labels: Tensor = None,
+        *,
+        packed_seq_params: PackedSeqParams = None,
+        extra_block_kwargs: dict = None,
+        runtime_gather_output: Optional[bool] = None,
+        loss_mask: Optional[Tensor] = None,
+        padding_mask: Optional[Tensor] = None,
+        mtp_input_mask: Optional[Tensor] = None,
+        output_processor: Optional[Callable[..., Any]] = None,
+        output_processor_context: Optional[Any] = None,
+    ):
+        """Build a combined-1F1B training plan with one entry per logical decoder layer.
+
+        For compatibility with other schedule builders, ``extra_block_kwargs`` accepts
+        ``None`` or an empty mapping.
+        """
+        from .fine_grained_callables import build_hybrid_schedule_plan
+
+        # TODO: Support block kwargs once the Hybrid layer callables can consume them.
+        if extra_block_kwargs:
+            raise ValueError(
+                "HybridModel.build_schedule_plan does not support nonempty extra_block_kwargs."
+            )
+        return build_hybrid_schedule_plan(
+            self,
+            input_ids,
+            position_ids,
+            attention_mask,
+            decoder_input,
+            labels,
+            packed_seq_params,
+            runtime_gather_output=runtime_gather_output,
+            loss_mask=loss_mask,
+            padding_mask=padding_mask,
+            mtp_input_mask=mtp_input_mask,
+            output_processor=output_processor,
+            output_processor_context=output_processor_context,
+        )
+
     def forward(
         self,
         input_ids: Tensor,
@@ -823,6 +906,12 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         # If decoder_input is provided (not None), then input_ids and position_ids are ignored.
         # Otherwise, apply embedding layer on input_ids and position_ids to get decoder_input.
 
+        if cp_batch is not None:
+            if cp_batch.boundary_layout != get_cp_boundary_layout(self.config):
+                raise ValueError("The producer CP boundary layout does not match the model policy")
+            cp_batch.prepare_module_layouts()
+            packed_seq_params = cp_batch.get_packed_seq_params()
+
         if self.config.fine_grained_activation_offloading:
             self.preprocess_for_fine_grained_offloading()
 
@@ -838,20 +927,10 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         if in_inference_mode:
             assert runtime_gather_output, "Inference must always gather TP logits"
 
-        use_precomputed_mtp_embeddings = decoder_input is not None
+        mtp_decoder_input = decoder_input
 
-        # Decoder embedding.
-        if decoder_input is not None:
-            pass
-        elif self.pre_process:
-            decoder_input = self.embedding(input_ids=input_ids, position_ids=position_ids)
-
-            if self.config.sequence_parallel and not self.embedding.scatter_to_sequence_parallel:
-                # The embedding skips SP scatter for models whose outer wrapper scatters instead
-                # (e.g. VLM LMs); scatter here so a standalone LM forward isn't double-gathered.
-                decoder_input = tensor_parallel.scatter_to_sequence_parallel_region(
-                    decoder_input, group=self.pg_collection.tp
-                )
+        if decoder_input is None and self.pre_process:
+            decoder_input = _embed_tokens(self, input_ids, position_ids)
 
             # Clear the outputs for padding tokens when using dynamic batching with
             # quantization scales to avoid corrupting amax calculations. Under sequence
@@ -868,10 +947,6 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                         get_pg_rank(self.pg_collection.tp) if self.config.sequence_parallel else 0
                     ),
                 )
-        else:
-            # intermediate stage of pipeline
-            # decoder will get hidden_states from encoder.input_tensor
-            decoder_input = None
 
         # Hash routing consumes batch-major token IDs. Under sequence parallelism,
         # shard them with decoder activations so each TP rank hashes its local tokens.
@@ -892,45 +967,10 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 .contiguous()
             )
 
-        # TODO: Apply the same later-stage SP mask alignment in GPTModel.
-        # Later pipeline stages receive activations through set_input_tensor.
-        decoder_reference = decoder_input
-        if padding_mask is not None and self.config.sequence_parallel and decoder_reference is None:
-            decoder_reference = self.decoder.input_tensor
-        if (
-            padding_mask is not None
-            and self.config.sequence_parallel
-            and decoder_reference is not None
-            and padding_mask.shape[1] != decoder_reference.shape[0]
-        ):
-            padding_mask = (
-                tensor_parallel.scatter_to_sequence_parallel_region(
-                    padding_mask.transpose(0, 1).contiguous(), group=self.pg_collection.tp
-                )
-                .transpose(0, 1)
-                .contiguous()
-            )
-
-        rotary_pos_emb = None
-        if self.position_embedding_type == 'rope' and hasattr(self, 'rotary_pos_emb'):
-            rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(
-                inference_context, self.decoder, decoder_input, self.config, packed_seq_params
-            )
-            rotary_pos_emb = self.rotary_pos_emb(
-                rotary_seq_len,
-                packed_seq=packed_seq_params is not None and packed_seq_params.qkv_format == 'thd',
-                cp_group=packed_seq_params.cp_group if packed_seq_params is not None else None,
-            )
-        elif self.position_embedding_type == 'yarn' and hasattr(self, 'rotary_pos_emb'):
-            rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(
-                inference_context, self.decoder, decoder_input, self.config, packed_seq_params
-            )
-            # YarnRotaryEmbedding.forward returns (emb, mscale); discard mscale here
-            rotary_pos_emb, _ = self.rotary_pos_emb(
-                rotary_seq_len,
-                packed_seq=packed_seq_params is not None and packed_seq_params.qkv_format == 'thd',
-                cp_group=packed_seq_params.cp_group if packed_seq_params is not None else None,
-            )
+        padding_mask = _align_padding_mask(self, decoder_input, padding_mask)
+        rotary_pos_emb = _rotary_embedding(
+            self, decoder_input, packed_seq_params, inference_context
+        )
 
         # Wrap decoder_input to allow the decoder (HybridStack) to delete the
         # reference held by this caller function, enabling early garbage collection
@@ -948,10 +988,6 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         #   be None, so this assert will succeed.
         # assert attention_mask is None, "The attention mask is ignored and should be set to None"
 
-        packed_seq_params_by_layout = (
-            cp_batch.packed_seq_params_by_layout if cp_batch is not None else None
-        )
-        padding_mask_by_layout = None
         if cp_batch is not None:
             padding_mask_by_layout = {}
             for layout, layout_batch in cp_batch.batches_by_layout.items():
@@ -968,7 +1004,13 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                         .contiguous()
                     )
                 padding_mask_by_layout[layout] = layout_mask
-        cp_layout_plan = cp_batch.thd_plan if cp_batch is not None else None
+            cp_layout = CPLayoutInputs(
+                packed_seq_params_by_layout=cp_batch.packed_seq_params_by_layout,
+                plan=cp_batch.thd_plan,
+                padding_mask_by_layout=padding_mask_by_layout,
+            )
+        else:
+            cp_layout = CPLayoutInputs()
 
         decoder_rotary_pos_emb = (
             None
@@ -982,24 +1024,19 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             if self.config.freeze_base_model_for_mtp and self.training
             else nullcontext()
         )
+        decoder_aux_inputs = AuxInputs(
+            attention_mask=attention_mask,
+            inference_context=inference_context,
+            rotary=RotaryInputs(pos_emb=decoder_rotary_pos_emb),
+            packed_seq_params=packed_seq_params,
+            padding_mask=padding_mask,
+            cp_layout=cp_layout,
+            input_ids=hash_input_ids,
+        )
         with backbone_context:
-            decoder_output = self.decoder(
-                hidden_states=decoder_input,
-                attention_mask=attention_mask,
-                inference_context=inference_context,
-                rotary_pos_emb=decoder_rotary_pos_emb,
-                packed_seq_params=packed_seq_params,
-                padding_mask=padding_mask,
-                padding_mask_by_layout=padding_mask_by_layout,
-                packed_seq_params_by_layout=packed_seq_params_by_layout,
-                cp_layout_plan=cp_layout_plan,
-                input_ids=hash_input_ids,
+            hidden_states, decoder_outputs = self.decoder.forward_interface(
+                decoder_input, decoder_aux_inputs
             )
-        if isinstance(decoder_output, tuple):
-            hidden_states, mhc_multistream = decoder_output
-        else:
-            hidden_states = decoder_output
-            mhc_multistream = None
 
         output_weight = None
         if self.share_embeddings_and_output_weights:
@@ -1019,45 +1056,35 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             self.mtp_process and not (in_inference_mode or is_spec_decode) and compute_mtp_loss
         )
         mtp_hidden_states = hidden_states
-        mtp_inputs = None
+        mtp_loss_inputs = None
         if mtp_forward_ran:
-            mtp_inputs = self.mtp.prepare_cp_layout(
+            mtp_rotary_pos_emb = (
+                None
+                if self.hybrid_layer_config_list is not None and self._mtp_uses_mla
+                else rotary_pos_emb
+            )
+            # MTP shifts its inputs and padding mask at each depth, so the decoder's
+            # routing IDs and per-layout padding masks would be misaligned.
+            layer_inputs = replace(
+                decoder_aux_inputs,
+                input_ids=None,
+                cp_layout=replace(cp_layout, padding_mask_by_layout=None),
+                rotary=RotaryInputs(pos_emb=mtp_rotary_pos_emb),
+            )
+            mtp_hidden_states, layer_inputs, mtp_kwargs, mtp_loss_inputs = self.mtp.prepare_inputs(
+                hidden_states,
+                layer_inputs,
                 input_ids=input_ids,
                 position_ids=position_ids,
-                hidden_states=hidden_states,
-                decoder_input=decoder_input if use_precomputed_mtp_embeddings else None,
-                mhc_multistream=mhc_multistream,
+                decoder_input=mtp_decoder_input,
+                mhc_multistream=decoder_outputs.mhc_multistream,
+                mtp_input_mask=mtp_input_mask,
                 labels=labels,
                 loss_mask=loss_mask,
-                padding_mask=padding_mask,
-                mtp_input_mask=mtp_input_mask,
-                packed_seq_params=packed_seq_params,
                 cp_batch=cp_batch,
             )
-            if mtp_inputs.decoder_input is None:
-                assert mtp_inputs.input_ids is not None and mtp_inputs.position_ids is not None, (
-                    "MTP requires both input_ids and position_ids when precomputed "
-                    "decoder_input embeddings are not provided."
-                )
             mtp_hidden_states = self.mtp(
-                input_ids=mtp_inputs.input_ids,
-                position_ids=mtp_inputs.position_ids,
-                hidden_states=mtp_inputs.hidden_states,
-                mhc_multistream=mtp_inputs.mhc_multistream,
-                attention_mask=attention_mask,
-                inference_params=inference_params,
-                rotary_pos_emb=(
-                    None
-                    if self.hybrid_layer_config_list is not None and self._mtp_uses_mla
-                    else rotary_pos_emb
-                ),
-                packed_seq_params=mtp_inputs.packed_seq_params,
-                embedding=self.embedding,
-                decoder_input=mtp_inputs.decoder_input,
-                padding_mask=mtp_inputs.padding_mask,
-                mtp_input_mask=mtp_inputs.mtp_input_mask,
-                packed_seq_params_by_layout=packed_seq_params_by_layout,
-                cp_layout_plan=cp_layout_plan,
+                mtp_hidden_states, layer_inputs, embedding=self.embedding, **mtp_kwargs
             )
 
         if not self.post_process:
@@ -1080,13 +1107,11 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                     # this back to None after reading to allow GC.
                     inference_context.mtp_decoder_hidden_states = hidden_states
             elif mtp_forward_ran:
-                assert mtp_inputs is not None
+                assert mtp_loss_inputs is not None
                 # For RL (labels is None), process_mtp_loss derives labels from
                 # input_ids to match the SFT label format.
                 hidden_states = process_mtp_loss(
                     hidden_states=mtp_hidden_states,
-                    labels=mtp_inputs.labels,
-                    loss_mask=mtp_inputs.loss_mask,
                     output_layer=self.output_layer,
                     output_weight=output_weight,
                     is_training=self.training,
@@ -1094,21 +1119,21 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                     config=self.config,
                     cp_group=self.pg_collection.cp,
                     tp_group=self.tp_group,
-                    packed_seq_params=mtp_inputs.packed_seq_params,
                     scale_logits_fn=self._scale_logits if self.config.use_mup else None,
-                    input_ids=mtp_inputs.input_ids,
-                    mtp_input_mask=mtp_inputs.mtp_input_mask,
                     metric_avg_group=(
                         getattr(self.pg_collection, 'dp_cp_gtp_remat', None)
                         or self.pg_collection.dp_cp
                     ),
                     main_hidden_states=hidden_states,
+                    **mtp_loss_inputs,
                 )
+
         # Give callers a post-decoder hook before the default output projection and loss path.
         if output_processor is not None:
-            return output_processor(
+            return _run_output_processor(
+                self,
+                output_processor,
                 hidden_states=hidden_states,
-                output_layer=self.output_layer,
                 output_weight=output_weight,
                 labels=labels,
                 loss_mask=loss_mask,
@@ -1120,9 +1145,6 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 packed_seq_params=packed_seq_params,
                 runtime_gather_output=runtime_gather_output,
                 context=output_processor_context,
-                compute_language_model_loss=self.compute_language_model_loss,
-                scale_logits=self._scale_logits,
-                config=self.config,
             )
         sequence_parallel_override = False
         if (
@@ -1148,38 +1170,8 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 reshaped = hidden_states.squeeze(1).unsqueeze(0)
                 hidden_states = inference_context.last_token_logits(reshaped).unsqueeze(1)
 
-        # Inference consumes logits in fp32: emit them so when the head can, upcast otherwise.
-        emit_fp32 = in_inference_mode and self.lm_head_can_emit_fp32
-        logits, _ = self.output_layer(
-            hidden_states,
-            weight=output_weight,
-            runtime_gather_output=runtime_gather_output,
-            output_dtype=torch.float32 if emit_fp32 else None,
-        )
-        # Apply MuP output scaling to logits
-        logits = self._scale_logits(logits)
-        if in_inference_mode:
-            logits = logits.float()
-        # Dynamic inference under CUDA graphs: write the logits into the controller's
-        # persistent buffer and return a view of it, so no graph pins its own copy.
-        logits_buffer = getattr(inference_context, "logits_output_buffer", None)
-        if logits_buffer is not None:
-            buffer_rows = logits_buffer[0, : logits.shape[0]]
-            buffer_rows.copy_(logits.squeeze(1))
-            logits = buffer_rows.unsqueeze(1)
-        gather_output = (
-            self.output_layer.gather_output
-            if runtime_gather_output is None
-            else runtime_gather_output
-        )
-        observe_tensor(
-            self.output_layer,
-            "output_logits",
-            "output_logits",
-            logits,
-            tp_shard_dim=None if gather_output else -1,
-            sequence_dim=0,
-            batch_dim=1,
+        logits = _project_logits(
+            self, hidden_states, output_weight, runtime_gather_output, inference_context
         )
 
         # Restore sequence parallel execution to the output layer if necessary.
@@ -1198,3 +1190,97 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         loss = self.compute_language_model_loss(labels, logits)
 
         return loss
+
+
+def _embed_tokens(model, input_ids, position_ids):
+    """Embed tokens in the sequence layout consumed by the decoder."""
+    embeddings = model.embedding(input_ids=input_ids, position_ids=position_ids)
+    if model.config.sequence_parallel and not model.embedding.scatter_to_sequence_parallel:
+        embeddings = tensor_parallel.scatter_to_sequence_parallel_region(
+            embeddings, group=model.pg_collection.tp
+        )
+    return embeddings
+
+
+def _align_padding_mask(model, decoder_input, padding_mask):
+    """Shard the batch-major mask to match embeddings or incoming pipeline activations."""
+    if padding_mask is None or not model.config.sequence_parallel:
+        return padding_mask
+    reference = decoder_input if decoder_input is not None else model.decoder.input_tensor
+    if reference is None or padding_mask.shape[1] == reference.shape[0]:
+        return padding_mask
+    return (
+        tensor_parallel.scatter_to_sequence_parallel_region(
+            padding_mask.transpose(0, 1).contiguous(), group=model.pg_collection.tp
+        )
+        .transpose(0, 1)
+        .contiguous()
+    )
+
+
+def _rotary_embedding(model, decoder_input, packed_seq_params, inference_context=None):
+    """Build the shared rotary embedding when this model owns one."""
+    if model.position_embedding_type not in ("rope", "yarn") or not hasattr(
+        model, "rotary_pos_emb"
+    ):
+        return None
+    seq_len = model.rotary_pos_emb.get_rotary_seq_len(
+        inference_context, model.decoder, decoder_input, model.config, packed_seq_params
+    )
+    embedding = model.rotary_pos_emb(
+        seq_len,
+        packed_seq=packed_seq_params is not None and packed_seq_params.qkv_format == "thd",
+        cp_group=packed_seq_params.cp_group if packed_seq_params is not None else None,
+    )
+    return embedding[0] if model.position_embedding_type == "yarn" else embedding
+
+
+def _run_output_processor(model, output_processor, **inputs):
+    """Bind the model's output layer and loss functions to the caller's hook."""
+    return output_processor(
+        output_layer=model.output_layer,
+        compute_language_model_loss=model.compute_language_model_loss,
+        scale_logits=model._scale_logits,
+        config=model.config,
+        **inputs,
+    )
+
+
+def _project_logits(
+    model, hidden_states, output_weight, runtime_gather_output, inference_context=None
+):
+    """Project decoder outputs, apply MuP scaling and publish the logits observation."""
+    in_inference_mode = InferenceMode.is_active()
+    # Inference consumes logits in fp32: emit them so when the head can, upcast otherwise.
+    emit_fp32 = in_inference_mode and model.lm_head_can_emit_fp32
+    logits, _ = model.output_layer(
+        hidden_states,
+        weight=output_weight,
+        runtime_gather_output=runtime_gather_output,
+        output_dtype=torch.float32 if emit_fp32 else None,
+    )
+    # Apply MuP output scaling to logits
+    logits = model._scale_logits(logits)
+    if in_inference_mode:
+        logits = logits.float()
+    # Dynamic inference under CUDA graphs: write the logits into the controller's
+    # persistent buffer and return a view of it, so no graph pins its own copy.
+    logits_buffer = getattr(inference_context, "logits_output_buffer", None)
+    if logits_buffer is not None:
+        buffer_rows = logits_buffer[0, : logits.shape[0]]
+        buffer_rows.copy_(logits.squeeze(1))
+        logits = buffer_rows.unsqueeze(1)
+    gather_output = (
+        model.output_layer.gather_output if runtime_gather_output is None else runtime_gather_output
+    )
+    observe_tensor(
+        model.output_layer,
+        "output_logits",
+        "output_logits",
+        logits,
+        tp_shard_dim=None if gather_output else -1,
+        sequence_dim=0,
+        batch_dim=1,
+    )
+
+    return logits

@@ -14,22 +14,22 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from megatron.bridge.models.conversion import checkpoint as checkpoint_module
-from megatron.bridge.models.conversion.auto_bridge import AutoBridge
-from megatron.bridge.models.glm5next import glm53flash_builder
-from megatron.bridge.models.glm5next.glm53flash_bridge import GLM53FlashBridge
-from megatron.bridge.models.glm5next.glm53flash_builder import GLM53FlashModelBuilder
-from megatron.bridge.models.glm5next.glm53flash_config import (
+from megatron.bridge.conversion import checkpoint as checkpoint_module
+from megatron.bridge.conversion.auto_bridge import AutoBridge
+from megatron.bridge.models.common.hybrid.model_config import BridgeHybridModelConfig
+from megatron.bridge.models.glm.glm53flash import glm53flash_builder
+from megatron.bridge.models.glm.glm53flash.glm53flash_bridge import GLM53FlashBridge
+from megatron.bridge.models.glm.glm53flash.glm53flash_builder import GLM53FlashModelBuilder
+from megatron.bridge.models.glm.glm53flash.glm53flash_config import (
     GLM53FlashModelConfig,
     GLM53FlashTransformerConfig,
 )
-from megatron.bridge.models.glm5next.modeling_glm53flash.model import glm5next_hybrid_stack_spec
-from megatron.bridge.models.hybrid.model_config import BridgeHybridModelConfig
+from megatron.bridge.models.glm.glm53flash.modeling.model import glm5next_hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 
 pytestmark = pytest.mark.unit
 
-_BUILDER_MODULE = "megatron.bridge.models.glm5next.glm53flash_builder"
+_BUILDER_MODULE = "megatron.bridge.models.glm.glm53flash.glm53flash_builder"
 
 
 def _hf_config(num_nextn_predict_layers: int = 0):
@@ -262,7 +262,15 @@ class TestGLM53FlashModelConfig:
             with pytest.raises(ValueError, match="dynamic context parallelism"):
                 model_config.finalize()
 
-    @pytest.mark.parametrize("field", ["attention_cp_layout", "linear_cp_layout"])
+    @pytest.mark.parametrize(
+        "field",
+        [
+            "attention_cp_layout",
+            "linear_cp_layout",
+            "linear_attention_cp_layout",
+            "global_cp_layout",
+        ],
+    )
     def test_finalize_rejects_contiguous_context_parallel_layouts(self, field):
         """The model selects each CP rank's tokens in the zigzag split."""
         model_config = _model_config()

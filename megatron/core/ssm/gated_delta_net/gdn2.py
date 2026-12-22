@@ -8,6 +8,7 @@
 import logging
 import math
 from functools import partial
+from typing import Optional
 
 import torch
 import torch.nn.functional as F
@@ -24,12 +25,7 @@ from megatron.core.ssm.gated_delta_net.common import (
     get_parameter_local_cp,
     l2norm,
 )
-from megatron.core.utils import (
-    deprecate_inference_params,
-    get_pg_size,
-    nvtx_range_pop,
-    nvtx_range_push,
-)
+from megatron.core.utils import get_pg_size, nvtx_range_pop, nvtx_range_push
 
 try:
     # The GDN2 kernel is only available in flash-linear-attention >= 0.5.1.
@@ -76,6 +72,8 @@ class GatedDeltaNet2(_GDNBase):
 
     def _setup_variant_attrs(self):
         """Set the GDN2 in_proj sizing, split tables, gate parameter dims, and kernel."""
+        if self.cp_size > 1 and self.config.linear_cp_mode != "headwise":
+            raise ValueError("GDN2 context parallelism requires linear_cp_mode='headwise'")
         # f (decay pre-activation), b (erase gate), w (write gate), on top of the
         # q/k/v/z sections the base class already accounts for.
         # TODO: for now, output gate is forced for GDN2.
@@ -180,14 +178,9 @@ class GatedDeltaNet2(_GDNBase):
     def forward_pre_attn_and_core_attn(
         self,
         hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor,
-        inference_context: BaseInferenceContext | None = None,
-        packed_seq_params: PackedSeqParams | None = None,
-        sequence_len_offset: int | None = None,
         *,
-        inference_params: BaseInferenceContext | None = None,
-        packed_sequence_cp_metadata=None,
-        **kwargs,
+        inference_context: Optional[BaseInferenceContext] = None,
+        packed_seq_params: Optional[PackedSeqParams] = None,
     ) -> torch.Tensor:
         """
         Run GDN2 through its normalized recurrence output, before output projection.
@@ -195,14 +188,11 @@ class GatedDeltaNet2(_GDNBase):
         Return:
             torch.Tensor: Normalized recurrence output.
         """
-        assert (
-            packed_sequence_cp_metadata is None
-        ), "GDN2 does not support packed-sequence chunkwise CP metadata."
-
-        inference_context = deprecate_inference_params(inference_context, inference_params)
 
         cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
         cp_size = get_pg_size(cp_group)
+        if cp_size > 1 and self.config.linear_cp_mode != "headwise":
+            raise ValueError("GDN2 runtime context parallelism requires linear_cp_mode='headwise'")
 
         seq_len, batch, _ = hidden_states.shape
         seq_len = seq_len * self.sp_size * cp_size

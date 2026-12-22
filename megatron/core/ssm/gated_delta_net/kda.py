@@ -32,7 +32,7 @@ from megatron.core.ssm.kda_layer_config import KDALayerConfig
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.spec_utils import ModuleSpec
-from megatron.core.utils import deprecate_inference_params, nvtx_range_pop, nvtx_range_push
+from megatron.core.utils import nvtx_range_pop, nvtx_range_push
 
 try:
     from fla.modules.fused_norm_gate import rms_norm_gated
@@ -300,23 +300,12 @@ class KimiDeltaAttention(_GDNBase):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor,
+        *,
         inference_context: Optional[BaseInferenceContext] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
-        sequence_len_offset: Optional[int] = None,
-        *,
         pg_collection: Optional[ProcessGroupCollection] = None,
-        inference_params: Optional[BaseInferenceContext] = None,
-        **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Run KDA on inputs already arranged in ``config.linear_cp_layout``.
-
-        HybridStack owns layout conversion through ContextParallelLayoutManager,
-        including the packed metadata and output conversion at stack boundaries.
-        """
-
-        del attention_mask, sequence_len_offset, kwargs
-        inference_context = deprecate_inference_params(inference_context, inference_params)
+        """Run KDA on the compute-branch view selected by the shared CP adapter."""
 
         active_pg_collection = pg_collection if pg_collection is not None else self.pg_collection
         base_cp_group = active_pg_collection.cp
@@ -350,7 +339,7 @@ class KimiDeltaAttention(_GDNBase):
             assert not self.config.sequence_parallel
             raise NotImplementedError("KimiDeltaAttention does not support inference for now.")
 
-        if cp_size_headwise > 1 and self.config.linear_cp_layout != "zigzag":
+        if cp_size_headwise > 1 and self.config.linear_attention_cp_layout != "zigzag":
             raise ValueError(
                 "KimiDeltaAttention with headwise CP requires zigzag layout. CP partition "
                 "conversion must be handled before calling KimiDeltaAttention."
@@ -446,7 +435,10 @@ class KimiDeltaAttention(_GDNBase):
                 )
             else:
                 out, out_bias = tensor_parallel.checkpoint(
-                    _checkpointed_compute, self.config.distribute_saved_activations, hidden_states
+                    _checkpointed_compute,
+                    self.config.distribute_saved_activations,
+                    hidden_states,
+                    tp_group=self.pg_collection.tp,
                 )
         else:
             out, out_bias = self._forward_compute(
