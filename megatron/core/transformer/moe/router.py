@@ -397,6 +397,9 @@ class TopKRouter(Router):
         self.enable_expert_bias = False
         self.local_tokens_per_expert = None
         self.expert_bias = None
+        # Global QB discovers routers by their histograms. Keep checkpointed qb_bin_bounds.
+        self.qb_histogram = None
+        self.qb_logit_span = None
 
     def _maintain_float32_expert_bias(self):
         """

@@ -437,6 +437,35 @@ def test_qb_finalize_updates_once_and_reset_preserves_buffers():
     assert router.qb_bin_bounds.data_ptr() == bounds_ptr
 
 
+@pytest.mark.parametrize("bias_space", ["score", "logit"])
+def test_qb_finalize_skips_hash_layers(monkeypatch, bias_space):
+    config = _config(
+        num_layers=2,
+        moe_num_hash_layers=1,
+        hash_moe_vocab_size=8,
+        num_moe_experts=2,
+        moe_router_qb_num_bins=4,
+        moe_router_qb_bias_space=bias_space,
+        moe_router_qb_logit_initial_bound=1.0,
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
+    groups = ProcessGroupCollection(tp=None, expt_tp=None, cp=None, tp_cp=None, tp_dp_cp=None)
+    hashed = TopKRouter(config, pg_collection=groups)
+    learned = TopKRouter(config, pg_collection=groups)
+    hashed.set_layer_number(1)
+    learned.set_layer_number(2)
+    learned.qb_histogram.copy_(torch.tensor([[0, 2, 2, 0], [2, 2, 0, 0]]))
+
+    _update_router_expert_bias_with_quantile([torch.nn.ModuleList([hashed, learned])], config)
+
+    assert hashed.expert_bias is None
+    assert hashed.qb_histogram is None
+    assert hashed.qb_logit_span is None
+    bounds_key = "logit_qb_bin_bounds" if bias_space == "logit" else "qb_bin_bounds"
+    assert bounds_key in hashed.state_dict()
+    torch.testing.assert_close(learned.expert_bias, torch.tensor([0.25, -0.25]))
+
+
 def test_qb_finalize_without_active_router_is_a_noop():
     model = torch.nn.Module()
     config = SimpleNamespace(moe_router_topk=1)
