@@ -18,21 +18,27 @@
 """Muse Glimmer 30B H100 image-text recipes using MLM config types and MLM's training loop.
 
 Each recipe follows Bridge's recipe of the same name at c935cf1354b6b5e953b5fddc2d031e6237374be6,
-adapted to native MLM config ownership. No separate Bridge package is required. Both are bounded
-100-step runs on CORD-v2 receipts from the Hugging Face Hub (``naver-clova-ix/cord-v2``),
-processed into chat turns, that train the language model, the vision tower and the projection:
+adapted to native MLM config ownership. No separate Bridge package is required. All three are
+bounded 100-step runs on CORD-v2 receipts from the Hugging Face Hub (``naver-clova-ix/cord-v2``),
+processed into chat turns:
 
-- ``muse_glimmer_30b_pretrain_32gpu_h100_bf16_multimodal_config`` trains from random weights.
-- ``muse_glimmer_30b_sft_32gpu_h100_bf16_config`` fine-tunes; load the base checkpoint with
-  ``checkpoint.pretrained_checkpoint=<path>``. Without one, training starts from random weights.
+- ``muse_glimmer_30b_pretrain_32gpu_h100_bf16_multimodal_config`` trains the language model, the
+  vision tower and the projection from random weights.
+- ``muse_glimmer_30b_sft_32gpu_h100_bf16_config`` fine-tunes all three; load the base checkpoint
+  with ``checkpoint.pretrained_checkpoint=<path>``. Without one, training starts from random
+  weights.
+- ``muse_glimmer_30b_peft_8gpu_h100_bf16_config`` trains LoRA adapters on the language model's
+  attention projections and keeps the base frozen, the vision tower included. It requires the base
+  as ``checkpoint.pretrained_checkpoint=<path>`` (torch_dist). Adapter checkpoints hold the
+  adapters and the training state but not the base, so keep the base checkpoint to resume.
 
 Constructing a recipe reads the Hugging Face config of meta-models/Muse-Glimmer-30B (a gated
 repository) at the pinned revision, or its cached copy; no weights are downloaded. Training loads
 the processor from the same revision and downloads CORD-v2. As in Bridge, the recipes run MLM's VLM
 forward step, which reads its own batch on every rank.
 
-Launch with MLM's examples/bridge/recipes/run_recipe.py on 32 GPUs (four 8-GPU nodes), on each
-node, for example:
+Launch with MLM's examples/bridge/recipes/run_recipe.py on the recipe's GPU count: 32 GPUs (four
+8-GPU nodes) for pretraining and SFT, one 8-GPU node for LoRA. For SFT, on each node, for example:
 
     MODULE=megatron.bridge.models.muse.muse_glimmer.recipes.h100.muse_glimmer
     python -m torch.distributed.run --nnodes=4 --nproc-per-node=8 --node-rank=<rank> \\
@@ -56,6 +62,7 @@ from megatron.bridge.data.builders.direct_hf_sft import DirectHFSFTDatasetConfig
 from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
 from megatron.bridge.models.common.recipes.common import _sft_common
 from megatron.training.config import PretrainConfigContainer
+from megatron.training.peft import LoRAConfig
 
 _MODEL_ID = "meta-models/Muse-Glimmer-30B"
 _MODEL_REVISION = "f84ecc3a0ea984a4c04542a84269e3d065350a6e"
@@ -180,4 +187,59 @@ def muse_glimmer_30b_sft_32gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.checkpoint.save_optim = False
     cfg.checkpoint.save_rng = False
     cfg.forward_step = _VLM_STEP
+    return cfg
+
+
+def muse_glimmer_30b_peft_8gpu_h100_bf16_config() -> PretrainConfigContainer:
+    """Return a 100-step image-text LoRA recipe for Muse Glimmer 30B on 8 H100 GPUs.
+
+    Rank-8, alpha-16 adapters train on the attention projections of the frozen base; the vision
+    tower gets none. TP8 with sequence parallelism holds all 52 decoder layers on one node; GBS 8 at
+    MBS 1 on 8K sequences. Pass the base as checkpoint.pretrained_checkpoint.
+    """
+    cfg = _sft_common()
+    cfg.model = AutoBridge.from_hf_pretrained(
+        _MODEL_ID, revision=_MODEL_REVISION
+    ).get_model_config()
+    cfg.model.seq_length = 8192
+    cfg.model.recompute_vision_layers = True
+    transformer = cfg.model.transformer
+    transformer.tensor_model_parallel_size = 8
+    transformer.cp_comm_type = "p2p"
+    transformer.sequence_parallel = True
+    transformer.transformer_impl = "transformer_engine"
+    transformer.cross_entropy_loss_fusion = True
+    transformer.recompute_granularity = "selective"
+    cfg.mixed_precision = "bf16_mixed"
+    cfg.train.train_iters = 100
+    cfg.train.global_batch_size = 8
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 10
+    cfg.validation.eval_interval = 0
+    cfg.validation.eval_iters = 0
+    cfg.optimizer.lr = 1e-4
+    cfg.optimizer.adam_beta2 = 0.95
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+    cfg.scheduler.lr_warmup_iters = 10
+    # As in Bridge, overriding train_iters keeps this decay horizon.
+    cfg.scheduler.lr_decay_iters = 100
+    cfg.ddp.average_in_collective = True
+    cfg.ddp.data_parallel_sharding_strategy = "optim_grads_params"
+    cfg.data.dataset = DirectHFSFTDatasetConfig(
+        seq_length=8192,
+        source=HFDatasetSourceConfig(
+            dataset_name="cord_v2", split="train", load_kwargs={"revision": _CORD_V2_REVISION}
+        ),
+        hf_processor_path=_MODEL_ID,
+        hf_processor_kwargs={"revision": _MODEL_REVISION, "max_image_tokens": 256},
+        do_validation=False,
+        do_test=False,
+    )
+    cfg.data.dataloader.num_workers = 4
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 32000
+    cfg.logger.log_throughput = True
+    cfg.checkpoint.load = None
+    cfg.forward_step = _VLM_STEP
+    cfg.model.peft = LoRAConfig(target_modules=["linear_qkv", "linear_proj"], dim=8, alpha=16)
     return cfg

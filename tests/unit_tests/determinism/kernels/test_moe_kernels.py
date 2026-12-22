@@ -2457,6 +2457,53 @@ class TestMoEModules:
         moe_utils.get_moe_metrics_tracker().clear()
 
     @pytest.mark.single_rank
+    def test_moe_layer_separate_reads_replay(self):
+        """``MoELayer.forward(router_input=..., shared_expert_input=...)``, which
+        ``moe_fuse_input_grad`` uses to give each reader its own view of the pre-MLP norm
+        output, replays bit-exactly, and its output is bit-equal to one shared input."""
+        self._init()
+        seeded()
+        config = _moe_config(
+            moe_token_dispatcher_type="alltoall", moe_shared_expert_intermediate_size=2048
+        )
+        if not HAVE_TE:
+            config.moe_grouped_gemm = False
+            mlp_spec = get_gpt_layer_local_submodules(num_experts=8, moe_grouped_gemm=False).mlp
+        else:
+            mlp_spec = get_gpt_layer_with_transformer_engine_spec(
+                num_experts=8, moe_grouped_gemm=True
+            ).submodules.mlp
+        layer = MoELayer(config, get_submodules(mlp_spec)).cuda().train()
+        layer.set_layer_number(0)
+        hidden = torch.randn(2048, 2, 1024, device="cuda", dtype=torch.bfloat16)
+        reads = [hidden.clone().requires_grad_(True) for _ in range(3)]
+        with deterministic_algorithms(True):
+            seeded(7)  # the same RNG state for both runs
+            outputs, grads = assert_module_replays_bit_exact(
+                layer,
+                {
+                    "hidden_states": reads[0],
+                    "router_input": reads[1],
+                    "shared_expert_input": reads[2],
+                },
+                replays=3,
+                contention=True,
+                what="MoELayer[separate reads]",
+            )
+            seeded(7)
+            ref_outputs, _ = assert_module_replays_bit_exact(
+                layer,
+                {"hidden_states": hidden.clone().requires_grad_(True)},
+                replays=2,
+                what="MoELayer[one input]",
+            )
+        assert outputs.keys() == ref_outputs.keys()
+        for name in outputs:
+            assert bytes_equal(outputs[name], ref_outputs[name]), name
+        assert all(g is not None for g in grads.values())
+        moe_utils.get_moe_metrics_tracker().clear()
+
+    @pytest.mark.single_rank
     def test_alltoall_dispatcher_releases_router_probs_after_forward(self):
         """combine_preprocess drops ``self.probs`` so it does not pin the recompute graph.
 
