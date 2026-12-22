@@ -43,6 +43,38 @@ class RouterReplay:
         return [instance for instance in instances if instance.is_mtp_layer == is_mtp_layer]
 
     @staticmethod
+    def get_model_instances(model: torch.nn.Module | list[torch.nn.Module]) -> list['RouterReplay']:
+        """Find replay instances attached to a model or its local pipeline chunks.
+
+        Call after layer numbers have been assigned. Base routers are ordered by
+        one-based decoder layer number. MTP routers follow in traversal order so
+        callers can release them without treating them as decoder replay columns.
+        A stage with no replay instances returns an empty list.
+
+        Discovery neither reads nor modifies the process-wide registry.
+        """
+        chunks = [model] if isinstance(model, torch.nn.Module) else model
+        by_layer = {}
+        mtp = []
+        seen = set()
+        for chunk in chunks:
+            for module in chunk.modules():
+                replay = getattr(module, "router_replay", None)
+                if not isinstance(replay, RouterReplay) or replay in seen:
+                    continue
+                seen.add(replay)
+                if replay.is_mtp_layer:
+                    mtp.append(replay)
+                    continue
+                layer = replay.layer_number
+                if not isinstance(layer, int) or isinstance(layer, bool) or layer < 1:
+                    raise ValueError(f"Expected a positive decoder layer number, got {layer!r}")
+                if layer in by_layer:
+                    raise ValueError(f"Multiple replay routers for decoder layer {layer}")
+                by_layer[layer] = replay
+        return [by_layer[layer] for layer in sorted(by_layer)] + mtp
+
+    @staticmethod
     def set_replay_data(all_layers_topk_indices: List[torch.Tensor]):
         """
         Distributes the topk indices for all layers to their respective RouterReplay instances.

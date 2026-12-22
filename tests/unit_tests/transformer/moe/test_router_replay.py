@@ -2,8 +2,11 @@
 import pytest
 import torch
 
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.moe.moe_utils import topk_routing_with_score_function
+from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.moe.router_replay import RouterReplay, RouterReplayAction
+from megatron.core.transformer.transformer_config import TransformerConfig
 
 
 def setup_function():
@@ -125,3 +128,64 @@ def test_set_replay_data_length_mismatch():
         RouterReplay.set_replay_data(
             [torch.tensor([[0, 1]], dtype=torch.long), torch.tensor([[1, 0]], dtype=torch.long)]
         )
+
+
+def _router_module(layer_number, *, mtp=False, enabled=True):
+    config = TransformerConfig(
+        num_layers=6,
+        hidden_size=16,
+        num_attention_heads=2,
+        num_moe_experts=4,
+        moe_ffn_hidden_size=32,
+        moe_router_topk=2,
+        moe_enable_routing_replay=enabled,
+        use_cpu_initialization=True,
+        perform_initialization=False,
+        cuda_graph_modules=[],
+    )
+    groups = ProcessGroupCollection(tp=None, expt_tp=None, cp=None, tp_cp=None, tp_dp_cp=None)
+    router = TopKRouter(config, pg_collection=groups, is_mtp_layer=mtp)
+    router.set_layer_number(layer_number)
+    return router
+
+
+def test_model_instances_isolate_interleaved_models_and_order_local_chunks():
+    late = _router_module(5)
+    reference = _router_module(2)
+    mtp = _router_module(2, mtp=True)
+    early = _router_module(2)
+    stage = torch.nn.ModuleList([late, _router_module(4, enabled=False), mtp])
+    registered = RouterReplay.get_instances()
+
+    assert RouterReplay.get_model_instances([stage, early]) == [
+        early.router_replay,
+        late.router_replay,
+        mtp.router_replay,
+    ]
+    assert RouterReplay.get_model_instances(reference) == [reference.router_replay]
+    assert RouterReplay.get_instances() == registered
+
+
+def test_model_instances_follow_module_references_without_registration():
+    shared = _router_module(3)
+    dense = torch.nn.Module()
+    RouterReplay.clear_global_router_replay_instances()
+    assert RouterReplay.get_model_instances(dense) == []
+    assert RouterReplay.get_model_instances([shared, dense, shared]) == [shared.router_replay]
+    assert RouterReplay.get_instances() == []
+
+
+@pytest.mark.parametrize("number", [None, 0, -1, 1.5, True])
+def test_model_instances_require_positive_layer_numbers(number):
+    router = _router_module(1)
+    router.router_replay.layer_number = number
+    with pytest.raises(ValueError, match="positive decoder layer number"):
+        RouterReplay.get_model_instances(router)
+
+
+def test_model_instances_reject_ambiguous_layers():
+    model = torch.nn.Sequential(_router_module(3), _router_module(3))
+    registered = RouterReplay.get_instances()
+    with pytest.raises(ValueError, match="Multiple replay routers for decoder layer 3"):
+        RouterReplay.get_model_instances(model)
+    assert RouterReplay.get_instances() == registered
