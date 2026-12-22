@@ -150,14 +150,9 @@ class RowShardPlacement(GTPPlacement):
             ) as manager:
                 for grad, output in zip(grads, outputs):
                     issue(grad, output)
-            # Every FP32 sum must be ordered after its all-to-all, or it reads unwritten
-            # scratch (NaN under full-iteration CUDA graphs, stale gradients in eager
-            # mode). Which handle gives that ordering depends on the backend: keep the
-            # per-op handles only where they are the completion, and drop them where the
-            # manager's grouped work is and they must not be waited.
-            if not _coalesced_per_op_handles_complete(group):
-                for handle in sum_handles:
-                    handle.all_to_all_handle = None
+            # Only the coalescing manager owns real collective completion. Sums run afterward.
+            for handle in sum_handles:
+                handle.all_to_all_handle = None
             handle = GTPCompositeWorkHandle([manager, *sum_handles])
         else:
             issue(grads[0], outputs[0])
@@ -199,32 +194,6 @@ def grouped_gather_along_first_dim(
             wh.wait()
 
     return weights_all
-
-
-def _coalesced_per_op_handles_complete(group) -> bool:
-    """Which handle of a device-coalesced region is the completion of its collectives.
-
-    Both backends return a grouped work from the coalescing manager and a handle per collective
-    issued inside the region, but only one of the two orders the waiting stream after the
-    collectives, and it is not the same one:
-
-    * ``ProcessGroupNCCL`` records the completion event on the grouped work. The per-op
-      handles carry an event that is never recorded; waiting one orders nothing and, depending
-      on the CUDA driver, fails with "Event is not valid".
-    * ``ProcessGroupNCCL2`` records it per collective. Waiting the grouped work returns while
-      the collectives are still running.
-
-    A consumer that reads a coalesced collective's output on its own stream must wait the
-    handle that this returns ``True`` or ``False`` for, or it reads unwritten memory.
-    """
-    # Not cached: a cache keyed by id(group) would outlive the group, and a later group with the
-    # same id but another backend would inherit the wrong answer.
-    backend = group._get_backend(torch.device("cuda", torch.cuda.current_device()))
-    # TORCH_DISTRIBUTED_DEBUG=DETAIL wraps the backend in a _ProcessGroupWrapper, which
-    # forwards every collective, and returns the works, of the backend it wraps.
-    while hasattr(backend, "wrapped_pg"):
-        backend = backend.wrapped_pg
-    return type(backend).__name__ == "ProcessGroupNCCL2"
 
 
 class GTPCompositeWorkHandle:
