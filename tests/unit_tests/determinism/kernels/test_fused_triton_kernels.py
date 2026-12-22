@@ -213,9 +213,11 @@ def test_dsa_kpool_chunked_selection_replays(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("offload", [False, True], ids=["resident", "offload"])
 @pytest.mark.parametrize("with_attention_mask", [False, True])
-def test_dsa_index_share_support_replays_across_forward_scopes(with_attention_mask):
-    """Interleaved forwards must replay their own indices and optional lengths bit for bit."""
+def test_dsa_index_share_support_replays_across_forward_scopes(with_attention_mask, offload):
+    """Interleaved forwards must replay their own indices and optional lengths bit for bit,
+    also after ``dsa_indexer_offload_checkpoint_topk`` moves them to host and back."""
     from megatron.core.transformer.enums import AttnMaskType
     from megatron.core.transformer.experimental_attention_variant import dsa
 
@@ -257,14 +259,17 @@ def test_dsa_index_share_support_replays_across_forward_scopes(with_attention_ma
                 attention._get_index_share_topk_length_holder(None, attention_mask)[
                     1
                 ] = valid_length
+            if offload:
+                dsa.offload_index_share_topk(carrier)
 
         replayed = []
         for carrier, indices, valid_length in zip(carriers, supports, lengths):
             with dsa._dsa_index_share_carrier_scope(carrier):
-                actual_indices = attention._get_index_share_topk_holder(None, attention_mask)[1]
-                actual_length = attention._get_index_share_topk_length_holder(None, attention_mask)[
-                    1
-                ]
+                holder = attention._get_index_share_topk_holder(None, attention_mask)
+                length_holder = attention._get_index_share_topk_length_holder(None, attention_mask)
+                assert (holder[1].device.type == "cpu") is offload
+                actual_indices = dsa._get_shared_topk(holder, 1, indices.device)
+                actual_length = dsa._get_shared_topk(length_holder, 1, indices.device)
                 assert bytes_equal(actual_indices, indices)
                 assert bytes_equal(actual_length, valid_length)
                 replayed.extend((actual_indices.clone(), actual_length.clone()))
@@ -279,7 +284,11 @@ def test_dsa_index_share_support_replays_across_forward_scopes(with_attention_ma
         return tuple(replayed)
 
     assert_replays_bit_exact(
-        run, (), backward=False, contention=True, what="DSA per-forward index-share support"
+        run,
+        (),
+        backward=False,
+        contention=True,
+        what=f"DSA per-forward index-share support[offload={offload}]",
     )
 
 
