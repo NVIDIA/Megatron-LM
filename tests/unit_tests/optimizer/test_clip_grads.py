@@ -3,6 +3,7 @@
 import torch
 
 from megatron.core import parallel_state
+from megatron.core.fusions.fused_count_zeros import count_zeros_in_tensors
 from megatron.core.optimizer.clip_grads import count_zeros_fp32
 from megatron.core.optimizer.optimizer_config import OptimizerConfig
 from tests.unit_tests.test_utilities import Utils
@@ -90,7 +91,7 @@ class TestCountZerosFp32GtpPadding:
         )
         assert num_zeros == 128 - 5
 
-    def test_batched_disjoint_tensors_under_cuda_graph_capture(self, monkeypatch):
+    def test_batched_disjoint_tensors_under_cuda_graph_capture(self):
         """More than 32 disjoint FP32/BF16 grads exercise multi-batch by-value launches."""
         params = []
         expected = 0
@@ -107,18 +108,21 @@ class TestCountZerosFp32GtpPadding:
             expected += g.numel() - torch.count_nonzero(g).item()
 
         group = parallel_state.get_model_parallel_group()
-        monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, **_: None)
-
         eager = count_zeros_fp32(params, grad_stats_parallel_group=group)
         assert eager == expected
 
+        grads = [p.grad for p in params]
+        captured = torch.zeros(1, dtype=torch.int64, device="cuda")
+        torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            captured = count_zeros_fp32(params, grad_stats_parallel_group=group)
+            captured.zero_()
+            count_zeros_in_tensors(grads, captured)
         graph.replay()
         assert captured.item() == expected
 
         params[0].grad.fill_(1.0)
         expected_after = sum(p.grad.numel() - torch.count_nonzero(p.grad).item() for p in params)
+        assert expected_after != expected
         graph.replay()
         assert captured.item() == expected_after
