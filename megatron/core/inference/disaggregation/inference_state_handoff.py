@@ -1521,6 +1521,12 @@ class InferenceStateHandoffMixin:
         )
         owned_blocks = pending.local_blocks + pending.continuation_blocks
         if owned_blocks:
+            # A completed source read can still have staged copies queued on the
+            # decode stream. A new transport write to a recycled block is not
+            # ordered on that stream, even when a companion transfer failed.
+            wait_for_copies = getattr(pending.handle, "wait_for_destination_copies", None)
+            if wait_for_copies is not None:
+                wait_for_copies()
             block_tensor = torch.tensor(owned_blocks, dtype=torch.int32, device="cpu")
             self.context.kv_block_allocator.release_memory_blocks(block_tensor)
         pending.local_blocks = []

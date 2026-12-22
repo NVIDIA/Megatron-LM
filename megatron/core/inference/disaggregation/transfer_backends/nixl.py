@@ -334,13 +334,10 @@ class NixlPullHandle(NixlTransfers):
 
     @property
     def storage_safe(self) -> bool:
-        """Whether every operation has stopped accessing its buffers.
+        """Whether the transport has stopped accessing the source and registered buffers.
 
-        A settled pull may still have staged-to-cache copies queued on the stream. They
-        run before anything later on that stream, and ``storage_safe`` is also what tells
-        the prefill side its source blocks are free, so it must not wait for them. The
-        paths that go on to free the destination blocks of a pull that failed or was
-        cancelled (``wait`` and a failed scatter) wait for the copies first.
+        Staged copies into the cache are stream-ordered with decode. They need not delay
+        source release, but the destination must wait for them before block reuse.
         """
 
         return self.done
@@ -354,13 +351,13 @@ class NixlPullHandle(NixlTransfers):
         try:
             super().wait(poll_interval_s)
         finally:
-            self._wait_for_copies()
+            self.wait_for_destination_copies()
 
-    def _wait_for_copies(self) -> None:
+    def wait_for_destination_copies(self) -> None:
         """Block until the copies queued so far have run on the GPU."""
-        events, self.copy_events = self.copy_events, []
-        for event in events:
+        for event in self.copy_events:
             event.synchronize()
+        self.copy_events.clear()
 
     def poll(self) -> bool:
         """Return True once every transfer has settled and its staged rows are queued
@@ -410,7 +407,7 @@ class NixlPullHandle(NixlTransfers):
                 # Scatters that ran before the failure queued copies into destination
                 # blocks the caller is about to free. Let them land first, so a later pull
                 # into those blocks is not overwritten by a stale copy.
-                self._wait_for_copies()
+                self.wait_for_destination_copies()
         while self.released:
             self.released.pop().discard()
 
