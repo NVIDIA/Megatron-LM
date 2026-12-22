@@ -296,7 +296,7 @@ class _StagedScatter:
     nbytes: int
     src: torch.Tensor
     dst: torch.Tensor
-    runs: List[Tuple[int, int, int]]
+    runs: List[BlockRun]
     # Marks the queued copy done once ``run`` has queued it; None until then, and for
     # host memory.
     copy_event: Optional[torch.cuda.Event] = field(default=None, init=False)
@@ -401,9 +401,7 @@ class NixlPullHandle(NixlTransfers):
                         scatter.run()
                     except Exception as exc:  # noqa: BLE001 - reported as a failed pull
                         logger.exception("NixlTransferBackend: staged KV scatter failed")
-                        self.failed_contexts = (self.failed_contexts or []) + [
-                            f"staged scatter: {exc}"
-                        ]
+                        self.failed_contexts: Optional[List[str]] = [f"staged scatter: {exc}"]
                         self.error = f"NIXL transfer failed ({', '.join(self.failed_contexts)})"
                     finally:
                         if scatter.copy_event is not None:
@@ -941,7 +939,7 @@ class NixlTransferBackend:
             scatters=scatters,
         )
         if scatters:
-            self._staging.track(handle)
+            scatters[0].staging.track(handle)
         return handle
 
     def _reshard_staging(self) -> Optional[_ReshardStaging]:

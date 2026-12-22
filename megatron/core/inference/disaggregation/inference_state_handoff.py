@@ -357,13 +357,12 @@ class InferenceStateHandoffMixin:
         self._kv_transfer_role = role
         self.context.kv_transfer_enabled = True
         self._require_handoff_claim = require_handoff_claim
-        backend_cls = construct_kv_transfer_backend_class(self.context.config.kv_transport_backend)
+        config = self.context.config
+        backend_cls = construct_kv_transfer_backend_class(config.kv_transport_backend)
         # Only the KV buffer can be head-resharded, and only NIXL stages those pulls.
         kv_backend_options = {}
-        if self.context.config.kv_transport_backend == "nixl":
-            kv_backend_options = dict(
-                reshard_staging_bytes=self.context.config.kv_reshard_staging_bytes
-            )
+        if config.kv_transport_backend == "nixl":
+            kv_backend_options = dict(reshard_staging_bytes=config.kv_reshard_staging_bytes)
 
         # Prefill output blocks stay pinned until the peer finishes reading
         # them. Decode requests consume imports but do not produce another

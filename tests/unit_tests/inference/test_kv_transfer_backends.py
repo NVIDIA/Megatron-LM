@@ -807,6 +807,9 @@ def _install_copying_nixl_agent(monkeypatch, nixl_mod):
         def register_memory(self, tensor):
             return ("reg", tensor.data_ptr())
 
+        def deregister_memory(self, registration):
+            pass
+
         def add_remote_agent(self, metadata):
             return metadata.decode()
 
