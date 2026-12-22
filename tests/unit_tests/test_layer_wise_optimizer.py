@@ -156,7 +156,7 @@ def _create(
     model_class=SimpleModel,
     *,
     param_layout='padded',
-    optimizer_name='muon',
+    optimizer_name="muon",
     clip_grad=1.0,
     loss_scale=None,
     bf16=True,
@@ -243,10 +243,12 @@ def _set_same_main_grads(seed, *models):
 
 def _train_step(model, optimizer, step):
     """One step with per-DP-rank data; returns the grad norm after params are published."""
-    in_features = next(model.module.parameters()).shape[1]
+    weight = next(model.module.parameters())
     dp_rank = parallel_state.get_data_parallel_rank(with_context_parallel=True)
     generator = torch.Generator(device='cuda').manual_seed(100 * step + dp_rank)
-    x = torch.randn(8, in_features, generator=generator, device='cuda', dtype=torch.bfloat16)
+    x = torch.randn(
+        8, weight.shape[1], generator=generator, device=weight.device, dtype=weight.dtype
+    )
     model.zero_grad_buffer()
     optimizer.scale_loss(model(x).float().pow(2).mean()).backward()
     model.finish_grad_sync()
@@ -536,6 +538,27 @@ class TestLayerWiseOptimizer:
         torch.testing.assert_close(
             optimizer.get_grad_norm(), reference_optimizer.get_grad_norm(), rtol=1e-5, atol=1e-5
         )
+
+    @pytest.mark.parametrize("param_layout", PARAM_LAYOUTS)
+    def test_fp32_checkpoint_round_trip(self, param_layout, tmp_path_dist_ckpt):
+        """FP32 children store their optimizer state directly, without a master-weight wrapper."""
+        from megatron.core import dist_checkpointing
+        from megatron.core.dist_checkpointing.dict_utils import diff
+        from tests.unit_tests.dist_checkpointing import TempNamedDir
+
+        kwargs = dict(param_layout=param_layout, optimizer_name="lion", bf16=False)
+        model, optimizer, _ = _create(**kwargs)
+        _train_step(model, optimizer, step=0)
+        metadata = {"distrib_optim_sharding_type": "dp_reshardable", "checkpoint_version": 3.1}
+        state = optimizer.sharded_state_dict(model.sharded_state_dict(), metadata=metadata)
+        with TempNamedDir(tmp_path_dist_ckpt / "fp32_layer_wise") as path:
+            dist_checkpointing.save(state, path)
+            new_model, restored, _ = _create(**kwargs)
+            template = restored.sharded_state_dict(
+                new_model.sharded_state_dict(), is_loading=True, metadata=metadata
+            )
+            restored.load_state_dict(dist_checkpointing.load(template, path))
+        assert diff(restored.state_dict(), optimizer.state_dict()) == ([], [], [])
 
     def test_sharded_state_dict(self):
         """Test LayerWiseDistributedOptimizer sharded_state_dict method."""
