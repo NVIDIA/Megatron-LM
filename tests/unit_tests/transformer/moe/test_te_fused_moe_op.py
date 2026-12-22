@@ -1245,7 +1245,15 @@ def test_te_mega_op_bf16_layer_in_mxfp8_model(te_cache_layer, mtp):
         moe_dispatch_fwd_dtype="bf16",
         moe_combine_bwd_dtype="bf16",
     )
-    kwargs = dict(submodules=body.submodules, pg_collection=groups, is_mtp_layer=mtp)
+    kwargs = dict(
+        submodules=body.submodules, pg_collection=groups, is_mtp_layer=mtp, layer_number=1
+    )
+    # Enabling an exception must not allow a backbone layer outside autocast.
+    middle = MoELayer(
+        config, body.submodules, layer_number=1 if mtp else 2, pg_collection=groups
+    ).cuda()
+    with pytest.raises(ValueError, match="--moe-dispatch-fwd-dtype bf16"):
+        middle(hidden)
     layer = MoELayer(config, **kwargs).cuda()
     reference = MoELayer(reference_config, **kwargs).cuda()
     reference.load_state_dict(layer.state_dict())

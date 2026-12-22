@@ -18,6 +18,7 @@ from megatron.core.extensions.transformer_engine import (
     _get_fp8_autocast_for_quant_recipe,
     _get_fused_linears_quant_recipe,
 )
+from megatron.core.fp8_utils import is_first_last_bf16_layer
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
@@ -58,6 +59,7 @@ class TEFusedMoEOp(MegakernelBackend):
             config.fine_grained_activation_offloading and "fused_moe_op" in config.offload_modules
         )
         self._native_experts = (routed_experts, shared_experts)
+        self._bf16_layer = False
         self._mega_op = None
         self._mega_op_key = None
         self._ep_config = None
@@ -140,18 +142,17 @@ class TEFusedMoEOp(MegakernelBackend):
         # Removing an override can leave the same effective recipe on a cache hit.
         # Only explicitly overridden layers can depart from the requested communication.
         dtype = "bf16" if recipe is None else "mxfp8"
-        if not has_override and dtype != self.config.moe_dispatch_fwd_dtype:
-            bf16_layer = recipe is None and (
-                (self.config.first_last_layers_bf16 and self.config.fp8)
-                or (self.config.keep_mtp_in_bf16 and not self.config.fp8)
+        if (
+            not has_override
+            and dtype != self.config.moe_dispatch_fwd_dtype
+            and not (recipe is None and self._bf16_layer)
+        ):
+            raise ValueError(
+                f"TE MoE detected {dtype.upper()} compute with "
+                f"{self.config.moe_dispatch_fwd_dtype.upper()} EP communication. "
+                "EP overlap requires matching precision. "
+                f"Set --moe-dispatch-fwd-dtype {dtype} --moe-combine-bwd-dtype {dtype}."
             )
-            if not bf16_layer:
-                raise ValueError(
-                    f"TE MoE detected {dtype.upper()} compute with "
-                    f"{self.config.moe_dispatch_fwd_dtype.upper()} EP communication. "
-                    "EP overlap requires matching precision. "
-                    f"Set --moe-dispatch-fwd-dtype {dtype} --moe-combine-bwd-dtype {dtype}."
-                )
         if tokens.shape[0] > config.max_tokens_per_rank:
             raise ValueError(
                 "TE MoE input exceeds max_tokens_per_rank; set "
@@ -266,6 +267,15 @@ class TEFusedMoEOp(MegakernelBackend):
         self, layer, hidden_states, padding_mask, input_ids, packed_seq_params, replay_topk_idx
     ):
         """Partial TE graphs stop at fixed-shape routes before any EP work."""
+        # MoELayer may receive its global layer number after construction. Resolve
+        # BF16 exceptions before the router can return early during partial capture.
+        if self._ep_config is None:
+            self._bf16_layer = (self.config.keep_mtp_in_bf16 and layer.is_mtp_layer) or (
+                self.config.first_last_layers_bf16
+                and not layer.is_mtp_layer
+                and layer.layer_number is not None
+                and is_first_last_bf16_layer(self.config, layer.layer_number - 1)
+            )
         if (
             self.config.cuda_graph_impl == "transformer_engine"
             and CudaGraphModule.moe_router in self.config.cuda_graph_modules

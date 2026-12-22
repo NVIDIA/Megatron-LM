@@ -751,7 +751,8 @@ The token bound defaults to the first forward's maximum token count across EP ra
 rounded up to a multiple of 64; later layers share that bound.
 Set `max_tokens_per_rank` explicitly for variable-length workloads and consistently across layers.
 
-Warm up before CUDA graph capture. Dynamic receive sizing synchronizes with the host,
+Warm up each layer at its effective precision before CUDA graph capture. A BF16 warmup
+does not prepare the MXFP8 dispatch buffers. Dynamic receive sizing synchronizes with the host,
 so use `--moe-expert-rank-capacity-factor` whenever the graph includes the experts.
 
 | CUDA graph scope | Receive capacity |
