@@ -100,7 +100,7 @@ def test_nixl_accepts_matching_variant_with_vram_support(monkeypatch):
 
 @pytest.mark.parametrize("version", [(1, 21, 0), (1, 21, 1), (1, 18, 0)])
 def test_nixl_rejects_ucx_before_1_22(version):
-    from megatron.core.distributed import nixl_transfers
+    from megatron.core.extensions import nixl_transfers
 
     with pytest.raises(RuntimeError) as excinfo:
         nixl_transfers.validate_ucx_version_for_progress_thread(
@@ -117,13 +117,13 @@ def test_nixl_rejects_ucx_before_1_22(version):
     "versions", [[("/lib/libucp.so.0", (1, 22, 0))], [("/lib/libucp.so.0", (2, 0, 0))], []]
 )
 def test_nixl_accepts_ucx_1_22_or_unknown(versions):
-    from megatron.core.distributed import nixl_transfers
+    from megatron.core.extensions import nixl_transfers
 
     nixl_transfers.validate_ucx_version_for_progress_thread("NIXL test", versions)
 
 
 def test_nixl_reads_loaded_ucx_versions():
-    from megatron.core.distributed import nixl_transfers
+    from megatron.core.extensions import nixl_transfers
 
     for path, version in nixl_transfers.loaded_ucx_versions():
         assert "libucp" in path
@@ -131,7 +131,7 @@ def test_nixl_reads_loaded_ucx_versions():
 
 
 def test_nixl_agent_context_rejects_ucx_before_1_22(monkeypatch):
-    from megatron.core.distributed import nixl_transfers
+    from megatron.core.extensions import nixl_transfers
     from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
 
     monkeypatch.setattr(nixl_mod, "nixl_agent", lambda name, config: object())

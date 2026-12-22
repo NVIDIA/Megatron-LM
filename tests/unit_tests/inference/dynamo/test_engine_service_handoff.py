@@ -16,7 +16,7 @@ from unittest import mock
 import pytest
 import torch
 
-from megatron.core.distributed import nixl_transfers
+from megatron.core.extensions import nixl_transfers
 from megatron.core.inference.config import KVCacheManagementMode
 from megatron.core.inference.disaggregation import transfer_memory
 from megatron.core.inference.disaggregation.inference_state_handoff import (

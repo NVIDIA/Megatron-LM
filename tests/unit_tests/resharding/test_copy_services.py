@@ -500,7 +500,7 @@ def test_nixl_refit_rejects_ucx_tls_without_cuda_transport(monkeypatch):
 def test_nixl_refit_rejects_ucx_before_1_22(monkeypatch):
     """Refit's agent runs NIXL's progress thread (the nixl_agent_config default), so it
     refuses a UCX whose worker arming crashes that thread."""
-    from megatron.core.distributed import nixl_transfers
+    from megatron.core.extensions import nixl_transfers
 
     api = types.ModuleType("nixl._api")
     api.nixl_agent = lambda name, config: object()

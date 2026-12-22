@@ -22,7 +22,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
 
-from megatron.core.distributed.nixl_transfers import (
+from megatron.core.extensions.nixl_transfers import (
     NixlTransfers,
     post_xfer,
     validate_ucx_tls_for_cuda,
