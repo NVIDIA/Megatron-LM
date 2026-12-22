@@ -60,9 +60,9 @@ class SimpleModel(nn.Module):
 class TinyModel(nn.Module):
     """Tiny model with only 1 layer (2 parameters: weight and bias)."""
 
-    def __init__(self):
+    def __init__(self, output_size: int = 5) -> None:
         super().__init__()
-        self.fc1 = nn.Linear(10, 5)
+        self.fc1 = nn.Linear(10, output_size)
 
     def forward(self, x):
         return self.fc1(x)
@@ -418,7 +418,9 @@ class TestLayerWiseOptimizer:
 
         class OutputOnlyModel(TinyModel):
             def __init__(self) -> None:
-                super().__init__()
+                # Align the bias with the next parameter so no DP shard contains only
+                # inter-parameter padding when checkpointing on eight ranks.
+                super().__init__(output_size=64)
                 self.fc1.weight.is_embedding_or_output_parameter = True
 
         model, optimizer, _ = _create(OutputOnlyModel, param_layout=param_layout, loss_scale=8)
