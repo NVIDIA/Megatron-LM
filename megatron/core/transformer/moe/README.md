@@ -680,17 +680,23 @@ This path uses NCCL EP communication and TE grouped MLP operations; it does not 
 cuDNN MegaMoE or selection of a whole-MoE fused kernel.
 
 The TE backend requires SwiGLU without activation clamping or a linear offset.
-Set `NVTE_MOE_OVERLAP=1` to request overlap of NCCL EP communication with the expert GEMMs.
-TE can fuse standard SwiGLU experts on Blackwell (SM100/SM103) and Rubin (SM107) with
-BF16 or MXFP8 when the installed TE build provides the corresponding EP GEMM kernels.
-MXFP8 overlap requires MXFP8 communication in both directions shown below. Check that
-TE selected `FusedMoE` when measuring overlap. TE can fall back to separate operations.
+Set `NVTE_MOE_OVERLAP=1` before constructing the model. The backend checks this setting
+at initialization. Overlap also requires a compatible TE build, registered EP GEMM kernels
+and supported shapes on Blackwell (SM100/SM103) or Rubin (SM107). Check that TE selected
+`FusedMoE` when measuring overlap.
 
-Enable both `--moe-single-grouped-weight` and `--moe-router-fusion`. The fused router
-must support `topk_indices`. Learned, hash and custom routers must return aligned
-`[num_tokens, topk]` probabilities and int64 expert IDs. The backend converts the
-probabilities to FP32 and masks padded routes before dispatch. Per-expert token dropping,
-Sinkhorn, micro-batch quantile balancing and routing replay are unsupported.
+Enable `--moe-single-grouped-weight`. The router must return matching
+`[num_tokens, topk]` weights and int64 expert IDs. MCore converts weights to FP32
+and masks padded routes before dispatch. Router fusion is optional and independent
+of EP overlap. A fused router must support `topk_indices`.
+
+| Router | TE MoE requirements |
+| --- | --- |
+| Top-k, group-limited top-k or hash | Compact routes. Hash layers use their own expert table. |
+| Micro-batch quantile balancing | Disable router fusion, group-limited routing and replay. |
+| Global-batch quantile balancing | Use the unfused router or a TE router with histogram support. Logit-space fusion also requires logit bias support. Hash layers skip the bias update. |
+| Routing replay | Use eager mode and disable router fusion and quantile balancing. |
+| Sinkhorn, per-expert token dropping or virtual expert balancing | Unsupported. |
 
 Each layer reuses one TE Sequential across microbatches, in-place optimizer updates
 and train/eval transitions. It rebuilds the sequence if the effective quantization
@@ -713,10 +719,25 @@ is not required; `moe_token_dispatcher_type` and `moe_flex_dispatcher_backend` d
 choose this backend's transport. Expert TP must be one and EP must be at least two.
 For attention TP greater than one, enable `--sequence-parallel` and explicitly set
 `--expert-tensor-parallel-size 1` because expert TP defaults to attention TP.
-BF16 and MXFP8 compute are supported. For MXFP8 add `--fp8-format e4m3 --fp8-recipe mxfp8`;
-for native MXFP8 parameters, use `--use-distributed-optimizer --fp8-param-gather`. MXFP8 communication additionally
-uses `--moe-dispatch-fwd-dtype mxfp8 --moe-combine-bwd-dtype mxfp8`, with hidden size
-divisible by 512. Dispatch backward and combine forward retain BF16 communication.
+Dispatch forward and combine backward default to BF16. Set both to the same precision
+as the expert GEMMs. For MXFP8, add `--fp8-format e4m3 --fp8-recipe mxfp8` and
+`--moe-dispatch-fwd-dtype mxfp8 --moe-combine-bwd-dtype mxfp8`. Hidden size must
+be divisible by 512. For native MXFP8 parameters, also use
+`--use-distributed-optimizer --fp8-param-gather`. Dispatch backward and combine
+forward retain BF16 communication.
+
+| Effective expert precision | Dispatch forward and combine backward |
+| --- | --- |
+| BF16 | BF16 |
+| MXFP8 E4M3 | MXFP8 |
+| NVFP4 or other recipes | Unsupported |
+
+An explicit expert precision override changes both communication directions for that
+layer. Apply the same override to FC1 and FC2. For example, an MXFP8 backbone can
+communicate in MXFP8 while a BF16 MTP layer uses BF16 communication. The same rule
+applies to BF16 first and last layers and to evaluation overrides. BF16 compute
+requires BF16 expert weights. A layer that inherits the global precision raises an
+error if the configured communication format does not match its compute precision.
 
 Without a rank capacity factor, NCCL EP sizes receive tensors from actual token counts.
 `moe_expert_rank_capacity_factor` selects a fixed receive allocation, rounded to the
@@ -794,12 +815,14 @@ input/router/weight gradients, main-gradient accumulation, and checkpoint reload
 
 ```bash
 python -m torch.distributed.run --standalone --nproc-per-node 4 -m pytest -q \
-  tests/unit_tests/transformer/moe/test_te_fused_moe_op.py
+  tests/unit_tests/transformer/moe/test_te_fused_moe_op.py \
+  tests/unit_tests/transformer/moe/test_te_moe_routing.py
 ```
 
 #### MOK
 
 A megakernel backend replaces the native post-router dispatch, expert-compute, and combine path.
+MOK uses the global precision and does not support `--te-precision-config-file`.
 Select MOK for a SwiGLU model with the following YAML configuration:
 
 ```yaml

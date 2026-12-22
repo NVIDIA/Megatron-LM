@@ -1008,8 +1008,8 @@ class TransformerConfig(ModelParallelConfig):
     """Optional backend that replaces MoE dispatch, expert computation, and combine.
     Supported values: None, "mok", and "te". The "te" backend composes NCCL EP dispatch,
     grouped MLP, and combine in one Transformer Engine Sequential. It requires
-    moe_single_grouped_weight, moe_router_fusion, and compact top-k probabilities and
-    expert IDs without per-expert token dropping.
+    moe_single_grouped_weight, NVTE_MOE_OVERLAP=1 and compact top-k probabilities
+    and expert IDs without per-expert token dropping. Router fusion is optional.
     When set, the backend owns dispatch and combine. The native dispatcher settings
     moe_token_dispatcher_type and moe_flex_dispatcher_backend do not select its transport.
     """
@@ -1373,16 +1373,18 @@ class TransformerConfig(ModelParallelConfig):
     fused op (use_transformer_engine_op_fuser). Defaults to False."""
 
     moe_dispatch_fwd_dtype: Literal['bf16', 'mxfp8', 'nvfp4'] = 'bf16'
-    """Wire dtype of the MoE dispatch forward payload ('ncclep' flex dispatcher only). With
+    """Wire dtype of the MoE dispatch forward payload for NCCL EP. With
     'mxfp8', TransformerEngine quantizes the payload before the all-to-all and the receive
     buffer comes back as a per-expert MXFP8 GroupedTensor that the grouped GEMM consumes
     directly. With 'nvfp4' (FP4 models only), TransformerEngine packs each token to NVFP4 with
     a per-token scale for the wire and builds the NVFP4 GroupedTensor that the grouped GEMM
-    consumes on the receiver. Requires moe_grouped_gemm and use_transformer_engine_op_fuser.
+    consumes on the receiver. Quantized communication requires moe_grouped_gemm and the
+    op fuser for Flex. The TE megakernel accepts BF16 and MXFP8 only, requires both
+    communication settings to match, and follows per-layer precision overrides.
     Defaults to 'bf16' (no quantization on the wire)."""
 
     moe_combine_bwd_dtype: Literal['bf16', 'mxfp8', 'nvfp4'] = 'bf16'
-    """Wire dtype of the MoE combine backward gradient ('ncclep' flex dispatcher only). With
+    """Wire dtype of the MoE combine backward gradient for NCCL EP. With
     'mxfp8', TransformerEngine quantizes the gradient before the all-to-all and the
     expert-output gradient comes back as a per-expert MXFP8 GroupedTensor that the grouped
     GEMM backward consumes directly. With 'nvfp4' (FP4 models only), the gradient goes over the

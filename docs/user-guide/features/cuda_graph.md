@@ -151,7 +151,8 @@ still requires fixed receive capacity. With this backend, `local` requires an em
 scope. Omit `--cuda-graph-modules` to capture the whole layer, or switch to
 `transformer_engine` to capture attention alone.
 
-Enable `--moe-router-fusion` and `--moe-single-grouped-weight` for the TE MoE backend.
+Set `NVTE_MOE_OVERLAP=1` and enable `--moe-single-grouped-weight` for the TE MoE backend.
+Router fusion is optional. Routing replay requires eager execution and an unfused router.
 To use selective `moe` recomputation with a partial graph, capture only attention.
 Capturing `moe_router` with or without `moe_preprocess` would split the checkpoint
 region. These router scopes also keep the pre-MLP normalization output live for
