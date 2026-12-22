@@ -48,7 +48,7 @@ from megatron.bridge.conversion.param_mapping import (
     MegatronParamMapping,
     ReplicatedMapping,
     RowParallelMapping,
-    _module_uses_fsdp,
+    _module_uses_fsdp_v1,
 )
 from megatron.bridge.conversion.utils import get_module_and_param_from_name
 from megatron.bridge.models.glm.glm53flash.glm53flash_config import GLM53FlashModelConfig
@@ -56,6 +56,7 @@ from megatron.bridge.models.glm.glm53flash.modeling.model import (
     GLM53FlashModel,
     glm5next_hybrid_stack_spec,
 )
+from megatron.core import parallel_state
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.transformer.enums import AttnBackend
 
@@ -269,7 +270,7 @@ class _ColumnParallelConcatMapping(MegatronParamMapping[dict]):
         local_layout = None
         if owns_weights:
             config = self._get_config(megatron_module) if megatron_module is not None else None
-            local_layout = (self._section_sizes(config), _module_uses_fsdp(megatron_module))
+            local_layout = (self._section_sizes(config), _module_uses_fsdp_v1(megatron_module))
         sizes, materialized = self.broadcast_obj_from_pp_rank(
             local_layout, cache_key=f"{self.hf_param}:layout"
         )
@@ -360,7 +361,7 @@ class _EhProjSplitMapping(MegatronParamMapping[torch.Tensor]):
         if megatron_weights is None:
             return {}
         materialized = self.broadcast_obj_from_pp_rank(
-            _module_uses_fsdp(megatron_module) if owns_weights else None,
+            _module_uses_fsdp_v1(megatron_module) if owns_weights else None,
             cache_key=f"{self.hf_param}:materialized",
         )
         megatron_weights = self.maybe_dequantize(megatron_weights)
@@ -401,6 +402,19 @@ class GLM53FlashBridge(MegatronModelBridge):
     DEQUANTIZED_SOURCE_KEY_SUFFIXES = ("_scale_inv",)
     # vLLM's GLM-5.3-Flash MLA loads K/V-cache scales only under k_proj / v_proj names.
     KV_SCALES_ON_KV_PROJECTIONS = True
+
+    def _split_qkv_linear_out_weight(self, megatron_model, linear_out_weight):
+        """Gathered KDA LoRA B contains [Q_rank, K_rank, V_rank] on each TP rank."""
+        model = megatron_model[0] if isinstance(megatron_model, list) else megatron_model
+        config = model.config
+        if not config.kda_two_stage_gates:
+            return super()._split_qkv_linear_out_weight(megatron_model, linear_out_weight)
+        q_dim = config.linear_num_key_heads * config.linear_key_head_dim
+        v_dim = config.linear_num_value_heads * config.linear_value_head_dim
+        tp_size = parallel_state.get_tensor_model_parallel_world_size()
+        shards = linear_out_weight.reshape(tp_size, -1, *linear_out_weight.shape[1:])
+        q, k, v = shards.split((q_dim // tp_size, q_dim // tp_size, v_dim // tp_size), dim=1)
+        return {"q_proj": q.flatten(0, 1), "k_proj": k.flatten(0, 1), "v_proj": v.flatten(0, 1)}
 
     def hf_config_to_model_config_kwargs(self, hf_config) -> dict[str, Any]:
         """Convert the Hugging Face GLM-5.3-Flash config to builder config kwargs.
