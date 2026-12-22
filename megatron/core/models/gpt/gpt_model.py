@@ -510,13 +510,15 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                 max_seq_len = inference_context.max_sequence_length_for_model
                 if self.config.flash_decode:
                     rotary_pos_cos, rotary_pos_sin = self.rotary_pos_emb_cache.get(
-                        max_seq_len, compute=lambda: self.rotary_pos_emb.get_cos_sin(max_seq_len)
+                        max_seq_len, compute_fn=lambda: self.rotary_pos_emb.get_cos_sin(max_seq_len)
                     )
                 elif use_flash_infer_fused_rope:
                     assert not self.mtp_process, "MTP not tested with flashinfer_fused_rope"
                     rotary_pos_cos_sin = self.rotary_pos_emb_cache.get(
                         max_seq_len,
-                        compute=lambda: torch.cat(self.rotary_pos_emb.get_cos_sin(max_seq_len), -1),
+                        compute_fn=lambda: torch.cat(
+                            self.rotary_pos_emb.get_cos_sin(max_seq_len), -1
+                        ),
                     )
             else:
                 rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(

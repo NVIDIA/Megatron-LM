@@ -206,9 +206,7 @@ class RotaryEmbedding(nn.Module):
         )
         return get_constant_tensor_cache().get(
             key,
-            seq_len=max_seq_len,
-            compute=lambda: self._compute_sharded_emb(max_seq_len, offset, packed_seq, cp_group),
-            tensors_fn=lambda item: (item[0],),
+            compute_fn=lambda: self._compute_sharded_emb(max_seq_len, offset, packed_seq, cp_group),
         )
 
     def _apply_scaling(
@@ -415,14 +413,14 @@ class RotaryEmbedding(nn.Module):
                     emb, scale = self._compute_sharded_emb(seq_len, offset, packed_seq, cp_group)
             return self._compute_cos_sin(emb, scale, dtype, mscale=normalized_mscale)
 
-        slice_fn = None if cp_sharded else (lambda pair, n: (pair[0][:n, ...], pair[1][:n, ...]))
-        return get_constant_tensor_cache().get(
+        cos, sin = get_constant_tensor_cache().get(
             cos_sin_key,
-            seq_len=seq_len,
-            compute=_compute_cos_sin,
-            tensors_fn=lambda pair: pair,
-            slice_fn=slice_fn,
+            compute_fn=_compute_cos_sin,
+            can_reuse=None if cp_sharded else (lambda pair: pair[0].shape[0] >= seq_len),
         )
+        if not cp_sharded and cos.shape[0] > seq_len:
+            return cos[:seq_len, ...], sin[:seq_len, ...]
+        return cos, sin
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         state_dict.pop(f'{prefix}inv_freq', None)

@@ -707,12 +707,10 @@ class _StandaloneRotaryModule(torch.nn.Module):
         )
         return get_constant_tensor_cache().get(
             key,
-            seq_len=seq_len,
-            compute=lambda: torch.outer(
+            compute_fn=lambda: torch.outer(
                 torch.arange(seq_len, dtype=torch.float32, device=self.inv_freq.device),
                 self.inv_freq * self.freq_scale,
             ),
-            tensors_fn=lambda emb: (emb,),
         )
 
 
