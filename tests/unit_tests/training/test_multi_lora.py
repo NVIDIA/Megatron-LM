@@ -173,6 +173,7 @@ def test_multi_lora_grouped_experts_route_packed_tokens(dtype, rank):
             num_attention_heads=4,
             num_moe_experts=2,
             moe_router_topk=2,
+            moe_token_dispatcher_type="alltoall",
             moe_permute_fusion=False,
             gradient_accumulation_fusion=False,
             add_bias_linear=False,
