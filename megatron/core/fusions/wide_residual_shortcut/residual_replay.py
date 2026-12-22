@@ -6,6 +6,7 @@ that consumes the interval's final branch update replays the interval before ret
 gradients to that branch. Seam and GEMM backwards then read their own prepared activations.
 """
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -23,6 +24,120 @@ class ColumnSlot:
 
 
 @dataclass(eq=False)
+class ActivationSlot:
+    """Share a reader's replayed BF16 activation with consumers that saved it for backward.
+
+    activation [Tensor | None]: Empty until replay materializes the [M, H] BF16 activation.
+    used [bool]: Set when a consumer packs this activation through ``bf16_replay_hooks``.
+        Unused slots are skipped during replay.
+    """
+
+    activation: torch.Tensor | None = None
+    used: bool = False
+
+
+class _PackedActivation:
+    __slots__ = ("slot", "shape", "stride", "offset", "requires_grad")
+
+    def __init__(self, slot: ActivationSlot, tensor: torch.Tensor):
+        self.slot = slot
+        self.shape = tensor.shape
+        self.stride = tensor.stride()
+        self.offset = tensor.storage_offset()
+        self.requires_grad = tensor.requires_grad
+
+    def unpack(self) -> torch.Tensor:
+        activation = self.slot.activation
+        if activation is None:
+            raise RuntimeError(
+                "BF16 shortcut activation unpacked before the closing residual write's backward"
+            )
+        out = activation.as_strided(self.shape, self.stride, self.offset)
+        if self.requires_grad:
+            out = out.detach().requires_grad_(True)
+        return out
+
+
+class _DeferredColumnPack:
+    __slots__ = ("tensor", "row_storage", "slot", "size")
+
+    def __init__(self, tensor):
+        self.tensor = tensor
+        self.row_storage = tensor._rowwise_data.untyped_storage()._cdata
+        self.slot = None
+        self.size = None
+
+    def install(self, slot: ColumnSlot) -> None:
+        self.size = self.tensor.size()
+        self.slot = slot
+        self.tensor = None
+
+    def unpack(self):
+        if self.slot is not None:
+            if self.slot.columns is None:
+                raise RuntimeError(
+                    "MXFP8 activation unpacked before the closing residual write's backward"
+                )
+            return self.slot.columns.view(self.size)
+        return self.tensor
+
+
+_REPLAY_HOOK_DEPTH = 0
+_ACTIVE_COLUMN_INSTALL = None
+
+
+def _bf16_slot(tensor):
+    if type(tensor) is not torch.Tensor or tensor.dtype != torch.bfloat16:
+        return None
+    base = tensor if tensor._base is None else tensor._base
+    return getattr(base, "_shortcut_bf16", None)
+
+
+def _pack_bf16_activation(tensor):
+    slot = _bf16_slot(tensor)
+    if slot is not None:
+        slot.used = True
+        return _PackedActivation(slot, tensor)
+    if column_slot(tensor) is not None:
+        return _DeferredColumnPack(tensor)
+    return tensor
+
+
+def _unpack_bf16_activation(packed):
+    if _ACTIVE_COLUMN_INSTALL is not None:
+        target_storage, target_slot, target_operand, count = _ACTIVE_COLUMN_INSTALL
+        if (
+            isinstance(packed, _DeferredColumnPack)
+            and packed.row_storage == target_storage
+            and packed.slot is None
+        ):
+            packed.install(target_slot)
+            count[0] += 1
+            return target_operand
+        if isinstance(packed, _PackedActivation):
+            return target_operand
+    if isinstance(packed, _PackedActivation):
+        return packed.unpack()
+    if isinstance(packed, _DeferredColumnPack):
+        return packed.unpack()
+    return packed
+
+
+@contextmanager
+def bf16_replay_hooks():
+    """Discard fused BF16 reader activations until replay while cooperating with MXFP8 column hooks."""
+    global _REPLAY_HOOK_DEPTH
+    _REPLAY_HOOK_DEPTH += 1
+    try:
+        with torch.autograd.graph.saved_tensors_hooks(
+            _pack_bf16_activation, _unpack_bf16_activation
+        ):
+            yield
+    finally:
+        _REPLAY_HOOK_DEPTH -= 1
+
+
+@dataclass(eq=False)
 class _ResidualSlot:
     """One seam's input residual, consumed once in backward."""
 
@@ -37,14 +152,18 @@ class ReplayInterval:
         self.pending = None
         self._last_output_ptr = None
 
-    def record(self, previous, current, saved, mxfp8_columnwise_slots):
+    def record(self, previous, current, saved, mxfp8_columnwise_slots, bf16_replay_slots=None):
         """Keep one checkpoint and record where to deliver this write's backward operands."""
         if self.pending is None:
             self.pending = _ReplayRecords(previous.detach(), [])
         elif previous.data_ptr() != self._last_output_ptr:
             raise ValueError("replayed writes must form one connected chain")
+        if bf16_replay_slots is None:
+            bf16_replay_slots = (None,) * len(mxfp8_columnwise_slots)
         predecessor = _ResidualSlot()
-        self.pending.writes.append((saved, predecessor, mxfp8_columnwise_slots))
+        self.pending.writes.append(
+            (saved, predecessor, mxfp8_columnwise_slots, bf16_replay_slots)
+        )
         self._last_output_ptr = current.data_ptr()
         return predecessor
 
@@ -88,17 +207,25 @@ class _ReplayRecords:
 
         if not self.writes:
             raise RuntimeError("fused seams do not support a retained graph's second backward")
-        tapes, destinations, readers = zip(*self.writes)
+        tapes, destinations, readers, bf16_readers = zip(*self.writes)
         checkpoint = self.checkpoint.view(-1, tapes[0].num_streams * tapes[0].update.shape[-1])
         requested = tuple(tuple(slot is not None for slot in slots) for slots in readers)
-        predecessors, columns = replay_interval(checkpoint, tapes, prepare_columns=requested)
-        for destination, residual, slots, operands in zip(
-            destinations, predecessors, readers, columns, strict=True
+        requested_bf16 = tuple(
+            tuple(slot is not None and slot.used for slot in slots) for slots in bf16_readers
+        )
+        predecessors, columns, bf16_activations = replay_interval(
+            checkpoint, tapes, prepare_columns=requested, prepare_bf16=requested_bf16
+        )
+        for destination, residual, slots, operands, b_slots, b_acts in zip(
+            destinations, predecessors, readers, columns, bf16_readers, bf16_activations, strict=True
         ):
             destination.residual = residual
             for slot, operand in zip(slots, operands, strict=True):
                 if slot is not None:
                     slot.columns = operand
+            for b_slot, b_act in zip(b_slots, b_acts, strict=True):
+                if b_slot is not None and b_act is not None:
+                    b_slot.activation = b_act
         self.checkpoint = None
         self.writes.clear()
 
@@ -137,6 +264,18 @@ def install_columns(output, operand, slot) -> None:
     # TE may have saved a view. Match its storage so only the activation gets hooks and
     # saved weights keep their distributed-gradient metadata. The pack hook keeps just the shape.
     row_storage = row_data.untyped_storage()._cdata
+    global _ACTIVE_COLUMN_INSTALL
+    if _REPLAY_HOOK_DEPTH > 0:
+        count = [0]
+        prev = _ACTIVE_COLUMN_INSTALL
+        _ACTIVE_COLUMN_INSTALL = (row_storage, slot, operand, count)
+        try:
+            _ = node.saved_tensors
+        finally:
+            _ACTIVE_COLUMN_INSTALL = prev
+        if count[0] != 1:
+            raise RuntimeError("TE did not save exactly one shortcut MXFP8 activation")
+        return
     matched = 0
     for value, saved_tensor in zip(node.saved_tensors, node._raw_saved_tensors):
         saved_row_data = getattr(value, "_rowwise_data", None)
