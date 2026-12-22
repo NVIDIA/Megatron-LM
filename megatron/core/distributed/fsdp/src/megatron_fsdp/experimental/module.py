@@ -527,7 +527,7 @@ class FsdpModule:
         event = ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.POST_ACCUMULATE_GRAD)
         if context.is_recording_execution_order:
             context.execution_order.append(event)
-        elif context.prefetch_order is PrefetchOrder.RECORDED:
+        else:
             context.execution_order.consume(event)
         context.validate_grad_sync()
         self._reduce_gradient_groups()

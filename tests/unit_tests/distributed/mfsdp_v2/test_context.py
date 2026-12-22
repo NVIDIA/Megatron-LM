@@ -227,6 +227,32 @@ def test_registration_order_rejects_reordered_execution(distributed_setup):
         model(torch.ones(2, 4, device=device))
 
 
+def test_registration_order_skips_modules_without_trainable_parameters(distributed_setup):
+    """A container without parameters never completes gradients, so replay skips it."""
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.bias = nn.Parameter(torch.ones(4))
+            self.container = nn.Sequential(nn.Linear(4, 4, bias=False), nn.Linear(4, 4, bias=False))
+
+        def forward(self, x):
+            return self.container(x + self.bias)
+
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    model = Model().to(device)
+    runtime_policy = RuntimePolicy(prefetch_order=PrefetchOrder.REGISTRATION)
+    with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)):
+        for layer in model.container:
+            fully_shard(layer, mesh, _default_placements())
+        fully_shard(model.container, mesh, _default_placements())
+        fully_shard(model, mesh, _default_placements())
+
+    model(torch.ones(2, 4, device=device)).sum().backward()
+    assert all(parameter.grad is not None for parameter in model.parameters())
+
+
 @pytest.mark.parametrize("overlap_allgather_reduction", [False, True])
 def test_context_defaults_to_current_cuda_device(distributed_setup, overlap_allgather_reduction):
     """The policy controls stream sharing without changing the default device."""

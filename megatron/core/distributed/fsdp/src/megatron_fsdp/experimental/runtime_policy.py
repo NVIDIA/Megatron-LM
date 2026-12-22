@@ -50,6 +50,21 @@ class RuntimePolicy:
     hooks on every data-parallel rank, and may stop early or wrap past the end, as with
     a varying number of non-pipelined microbatches. Evaluation does not replay the trace.
     Discard the context if recording fails.
+
+    The registration order assumes two things, and a model that breaks either must use
+    RECORDED:
+
+    - Forward calls modules in registration order. This model registers ``a`` before
+      ``b`` but calls ``b`` first::
+
+          def forward(self, x):
+              return self.a(self.b(x))
+
+    - A module's own parameters get their gradients after its children's. This model
+      adds its bias after calling ``inner``, so backward reaches the bias first::
+
+          def forward(self, x):
+              return self.inner(x) + self.bias
     """
 
     autograd_completes_execution: bool = True
