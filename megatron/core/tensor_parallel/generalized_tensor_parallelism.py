@@ -1044,9 +1044,7 @@ def attach_gtp_to_presharded_module(
     if storage_placement is None:
         config = getattr(module, "config", None)
         storage_placement = (
-            config.expert_gtp_storage_placement
-            if is_grouped and config is not None
-            else "row_shard"
+            config.gtp_storage_placement if is_grouped and config is not None else "row_shard"
         )
     placement = get_gtp_placement(storage_placement)
     new_weights = []

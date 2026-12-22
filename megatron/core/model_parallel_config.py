@@ -103,6 +103,11 @@ class ModelParallelConfig:
     )
     """Like gtp_remat_nccl_ub but for the routed-expert (EGTP) groups."""
 
+    gtp_storage_placement: Literal["row_shard", "whole_matrix"] = "row_shard"
+    """GTP weight storage placement: ``row_shard`` splits every matrix by rows across
+    GTP ranks; ``whole_matrix`` stores complete matrices on a single owner rank (currently
+    applied to routed-expert grouped weights)."""
+
     tensor_parallel_num_sequence_shards: Optional[int] = None
     """Number of sequence partitions within a TP x GTP_remat weight-sharding group.
 
@@ -232,10 +237,6 @@ class ModelParallelConfig:
        ``expert_tensor_parallel_size``). Use ``expert_tensor_parallel_num_weight_shards`` to control
        expert GTP.
     """
-
-    expert_gtp_storage_placement: Literal["row_shard", "whole_matrix"] = "row_shard"
-    """Routed-expert GTP storage: ``row_shard`` splits every expert matrix by rows across
-    EGTP ranks; ``whole_matrix`` stores complete expert matrices, each on one EGTP rank."""
 
     ###################
     # Initialization
@@ -615,8 +616,8 @@ class ModelParallelConfig:
         See https://docs.python.org/3/library/dataclasses.html#post-init-processing for more
         details.
         """
-        if self.expert_gtp_storage_placement not in ("row_shard", "whole_matrix"):
-            raise ValueError("expert_gtp_storage_placement must be row_shard or whole_matrix")
+        if self.gtp_storage_placement not in ("row_shard", "whole_matrix"):
+            raise ValueError("gtp_storage_placement must be row_shard or whole_matrix")
         if self.dynamic_context_parallel:
             if self.sequence_packing_scheduler is None:
                 self.sequence_packing_scheduler = 'default_dynamic_cp'

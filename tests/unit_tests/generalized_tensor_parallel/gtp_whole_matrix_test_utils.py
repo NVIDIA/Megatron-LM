@@ -43,7 +43,7 @@ class _OwnerHarness(_FP8Harness):
             (res := orig_step(*a, **kw)),
             self.step_norms.append(res[1]),
         )[0]
-        if args.expert_gtp_storage_placement != "whole_matrix":
+        if args.gtp_storage_placement != "whole_matrix":
             return
         experts = [
             p
@@ -115,7 +115,7 @@ def _case_kwargs(placement, expert_model_parallel_size=2, *, storage="mxfp8"):
         expert_tensor_parallel_size=1,
         expert_tensor_parallel_num_weight_shards=2,
         tensor_parallel_num_weight_shards=4,
-        expert_gtp_storage_placement=placement,
+        gtp_storage_placement=placement,
         optimizer="muon",
         muon_tp_mode="layer_sharded",
         muon_split_qkv=False,

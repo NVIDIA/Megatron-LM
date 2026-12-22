@@ -2239,10 +2239,10 @@ class TransformerConfig(ModelParallelConfig):
 
     def _validate_whole_matrix_storage(self) -> None:
         """Validate whole-matrix storage before model construction allocates weights."""
-        if self.expert_gtp_storage_placement != "whole_matrix":
+        if self.gtp_storage_placement != "whole_matrix":
             return
 
-        prefix = "expert_gtp_storage_placement='whole_matrix' requires "
+        prefix = "gtp_storage_placement='whole_matrix' requires "
         if not self.moe_grouped_gemm or self.transformer_impl != "transformer_engine":
             raise ValueError(prefix + "Transformer Engine grouped experts.")
         if self.moe_single_grouped_weight or self.add_bias_linear:

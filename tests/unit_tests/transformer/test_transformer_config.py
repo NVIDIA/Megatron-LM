@@ -1008,7 +1008,7 @@ def _make_whole_matrix_config(**overrides):
         fp8_param=True,
         bf16=True,
         params_dtype=torch.bfloat16,
-        expert_gtp_storage_placement="whole_matrix",
+        gtp_storage_placement="whole_matrix",
     )
     kwargs.update(overrides)
     return TransformerConfig(**kwargs)
@@ -1036,7 +1036,7 @@ def test_whole_matrix_rejects_uneven_expert_ownership(num_experts, ep_size):
 
 def test_row_shard_allows_uneven_whole_expert_ownership():
     _make_whole_matrix_config(
-        num_moe_experts=6, expert_model_parallel_size=2, expert_gtp_storage_placement="row_shard"
+        num_moe_experts=6, expert_model_parallel_size=2, gtp_storage_placement="row_shard"
     )
 
 
