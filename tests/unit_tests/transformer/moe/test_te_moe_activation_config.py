@@ -44,7 +44,7 @@ def test_te_moe_legacy_recompute_flags():
     with pytest.raises(ValueError, match="recompute 'moe' with local"):
         te_config(
             enable_cuda_graph=True,
-            cuda_graph_modules=["attn"],
+            cuda_graph_modules=[],
             moe_expert_rank_capacity_factor=16.0,
             moe_layer_recompute=True,
         )
@@ -95,12 +95,12 @@ def test_te_moe_stash_needs_schedule_before_capture():
     te_config(moe_paged_stash=True, moe_expert_rank_capacity_factor=16.0, cuda_graph_warmup_steps=0)
 
 
-@pytest.mark.parametrize("impl,modules", [("local", ["attn"]), ("transformer_engine", [])])
-def test_te_moe_per_layer_graph_expert_offload(impl, modules):
+@pytest.mark.parametrize("impl", ["local", "transformer_engine"])
+def test_te_moe_per_layer_graph_expert_offload(impl):
     with pytest.raises(ValueError, match="fused_moe_op inside a per-layer CUDA graph"):
         te_config(
             cuda_graph_impl=impl,
-            cuda_graph_modules=modules,
+            cuda_graph_modules=[],
             moe_expert_rank_capacity_factor=16.0,
             **_EXPERT_OFFLOAD,
         )

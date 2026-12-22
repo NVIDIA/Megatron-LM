@@ -1535,7 +1535,9 @@ class TransformerConfig(ModelParallelConfig):
     "moe_preprocess": captures operations in MoELayer.preprocess(). Must be used together with
     "moe_router".
     "mamba": captures the mamba layer.
-    An empty list means capturing the whole Transformer layer.
+    An empty list means capturing the whole Transformer layer. With moe_megakernel_backend="te",
+    local graphs require this whole-layer scope. Use cuda_graph_impl="transformer_engine" for
+    partial capture. Capturing "moe_router" precludes selective recomputation of "moe".
     This field is meaningless when cuda_graph_impl="full_iteration" and must be empty.
     Backward compatibility: "full" is deprecated but kept for backward compatibility; it is
     transformed to an empty list in __post_init__. The deprecated values "full_iteration" and
@@ -4917,21 +4919,15 @@ class TransformerConfig(ModelParallelConfig):
         ), 'cuda_graph_modules must be empty when cuda_graph_impl="full_iteration".'
 
         if self.moe_megakernel_backend == "te" and self.cuda_graph_impl != "none":
-            if self.cuda_graph_impl != "transformer_engine" and {
-                CudaGraphModule.moe_router,
-                CudaGraphModule.moe_preprocess,
-            } & set(self.cuda_graph_modules):
+            if self.cuda_graph_impl == "local" and self.cuda_graph_modules:
                 raise ValueError(
-                    "The TE MoE backend supports moe_router/moe_preprocess partial capture "
-                    "only with cuda_graph_impl='transformer_engine'"
+                    "The TE MoE backend supports only whole-layer capture with local CUDA "
+                    "graphs. Use transformer_engine for partial capture."
                 )
-            # A local manager can capture the whole GPT layer even for an attn or mlp
-            # scope. Block inference also captures MoE. Only partial TE graphs can leave
-            # dynamic receive sizing (which synchronizes with the host) outside capture.
+            # Local and full-iteration capture both have empty scopes. Only a partial TE
+            # graph can leave dynamic receive sizing and its host synchronization eager.
             captures_moe = (
-                self.cuda_graph_impl in ("local", "full_iteration")
-                or not self.cuda_graph_modules
-                or CudaGraphModule.moe in self.cuda_graph_modules
+                not self.cuda_graph_modules or CudaGraphModule.moe in self.cuda_graph_modules
             )
             if captures_moe and self.moe_expert_rank_capacity_factor is None:
                 raise ValueError(
