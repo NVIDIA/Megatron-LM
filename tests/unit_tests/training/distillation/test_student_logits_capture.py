@@ -12,7 +12,9 @@ from megatron.core.fusions.fused_cross_entropy_triton import can_use_triton_cros
 from megatron.core.models.common.language_module.language_module import LanguageModule
 from megatron.core.ops.loss.cross_entropy import unfused_cross_entropy
 from megatron.core.ops.loss.fused_cross_entropy import fused_vocab_parallel_cross_entropy
-from megatron.core.utils import is_batch_invariant_mode_enabled
+from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+    is_batch_invariant_mode_enabled,
+)
 from megatron.training.distillation import cached_logits_loss
 from megatron.training.distillation.cached_logits_loss import StudentLogitsCapture, topk_kl_div
 
