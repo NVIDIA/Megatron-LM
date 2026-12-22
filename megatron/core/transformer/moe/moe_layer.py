@@ -476,7 +476,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 )
                 fp8_recipe = getattr(config.fp8_recipe, "value", config.fp8_recipe)
                 if config.fp8 and fp8_recipe == "mxfp8":
-                    if config.activation_func_tanh_clamp_scale is not None:
+                    if config.inference_flashinfer_backend == "cutlass":
                         require_flashinfer_cutlass_mxfp8()
                     else:
                         require_flashinfer_routed_mxfp8()
@@ -784,6 +784,8 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         input_ids: Optional[torch.Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
         replay_topk_idx: Optional[torch.Tensor] = None,
+        router_input: Optional[torch.Tensor] = None,
+        shared_expert_input: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Forward pass for the MoE layer.
 
@@ -804,6 +806,14 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 tokens, ``[seq_length * bsz, topk]``, replayed in place of the micro-batch's
                 (see ``ChunkedRouterReplay``). Being an argument, they are also what a
                 recompute of this call replays.
+            router_input (torch.Tensor, optional): The router's own tensor with the values of
+                ``hidden_states`` (for example one output of ``multi_read_rmsnorm``). The
+                router's input gradient then returns separately from the other consumers', so
+                the producer of the layer input can add them in its own backward. Defaults to
+                ``hidden_states``.
+            shared_expert_input (torch.Tensor, optional): The shared experts' own tensor with
+                the values of ``hidden_states``, as ``router_input``. Defaults to
+                ``hidden_states``.
         Returns:
             A tuple containing the output tensor and the MLP bias, if any.
         """
@@ -851,11 +861,14 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                     # preprocess rebinds hidden_states to the dispatch input (latent, flattened);
                     # the shared experts always consume the layer input.
                     layer_input = hidden_states
+                    shared_input = (
+                        layer_input if shared_expert_input is None else shared_expert_input
+                    )
                     if not self.run_shared_experts_after_router:
-                        shared_expert_output = self.shared_experts_compute(layer_input)
+                        shared_expert_output = self.shared_experts_compute(shared_input)
 
                     probs, routing_map = self.route(
-                        layer_input,
+                        layer_input if router_input is None else router_input,
                         padding_mask,
                         input_ids,
                         packed_seq_params=packed_seq_params,
@@ -870,7 +883,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                     )
 
                     if self.run_shared_experts_after_router:
-                        shared_expert_output = self.shared_experts_compute(layer_input)
+                        shared_expert_output = self.shared_experts_compute(shared_input)
                     if intermediate_tensors is not None:
                         return hidden_states, probs, shared_expert_output
 
@@ -907,6 +920,15 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
 
             return output, mlp_bias
 
+        if (router_input is not None or shared_expert_input is not None) and (
+            self.moe_layer_recompute
+            or self.config.moe_training_matches_inference
+            or intermediate_tensors is not None
+        ):
+            raise ValueError(
+                "router_input and shared_expert_input are not supported with MoE layer "
+                "recompute, moe_training_matches_inference or partial MoE CUDA graphs."
+            )
         if self.config.moe_training_matches_inference and not InferenceMode.is_active():
             return training_matches_inference_forward(
                 self, custom_forward, hidden_states, intermediate_tensors, padding_mask, input_ids

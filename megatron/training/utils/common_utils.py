@@ -180,7 +180,8 @@ def calc_params_l2_norm(
 
             # Route to the correct bucket.
             if is_expert:
-                assert param_is_not_shared(param)
+                if not param_is_not_shared(param):
+                    continue
                 param = to_local_if_dtensor(param)
                 data, is_sharded = _get_param_data(
                     param, force_create_fp32_copy, cfg.model.transformer.bf16

@@ -17,3 +17,19 @@ def unit_test_entries:
           range(1; $count + 1) | {bucket: $bucket, shard: "\(.)/\($count)"}
         end
     end;
+
+# Keep the whole matrix unless one directory owns the diff ($UNIT_TEST_DIR).
+# Include child buckets because find_test_cases.py excludes them from the parent.
+def unit_test_scope:
+  (env.UNIT_TEST_DIR // "") as $dir
+  | if $dir == "" then .
+    else
+      ($dir + "/**/*.py") as $bucket
+      # $UNIT_TEST_EXTRA_DIRS (a JSON list) names tests elsewhere that depend on the changed sources.
+      | ([$dir] + (env.UNIT_TEST_EXTRA_DIRS | fromjson? // [])) as $dirs
+      | map(select(any(.bucket | startswith($dirs[] + "/"); .)))
+      | if any(.bucket == $bucket) then .
+        # Platforms without a dedicated bucket use their normal catch-all launch settings.
+        else [{bucket: $bucket, recipe_bucket: "tests/unit_tests/**/*.py"}] + .
+        end
+    end;
