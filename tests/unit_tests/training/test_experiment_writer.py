@@ -600,7 +600,8 @@ def test_scalar_logging_with_independent_backend_selection(
             # Inference has its own W&B run, so its step cannot disturb the training run.
             wandb.log.assert_not_called()
             inference_run = wandb.init.return_value
-            inference_run.log.assert_called_once_with(expected, step=7)
+            # The inference counter is a custom metric and can restart between trials.
+            inference_run.log.assert_called_once_with(expected)
             assert all(type(v) is float for v in inference_run.log.call_args.args[0].values())
         elif wandb_enabled:
             if mode == "standalone_evaluation":
