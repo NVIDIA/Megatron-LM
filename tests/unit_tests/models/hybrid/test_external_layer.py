@@ -121,16 +121,29 @@ def test_external_config_rejects_invalid_layer_binding(bad_type):
         parse_hybrid_layer_config_list([InvalidGainConfig.from_config(_root_config())])
 
 
-def test_custom_layer_requires_forward_interface():
+def test_custom_layer_requires_forward_interface_at_dispatch():
     class LegacyLayer(MegatronModule):
+        def __init__(self, config, *, pg_collection, layer_number, **kwargs):
+            super().__init__(config)
+            self.tp_group = pg_collection.tp
+            self.layer_number = layer_number
+
         def forward(self, hidden_states, **kwargs):
             return hidden_states
 
     class LegacyConfig(ExternalGainConfig):
         layer_type = LegacyLayer
 
-    with pytest.raises(TypeError, match="layer_type must implement LayerInterface"):
-        parse_hybrid_layer_config_list([LegacyConfig.from_config(_root_config())])
+    config = _root_config(num_layers=1)
+    stack = HybridStack(
+        config=config,
+        submodules=HybridStackSubmodules(),
+        layer_config_list=[LegacyConfig.from_config(config)],
+        pg_collection=_single_rank_groups(),
+        post_layer_norm=False,
+    )
+    with pytest.raises(TypeError, match="LegacyLayer must implement forward_interface"):
+        stack(torch.randn(4, 1, config.hidden_size), attention_mask=None)
 
 
 def test_external_config_parser_preserves_pipeline_and_mtp_identity():

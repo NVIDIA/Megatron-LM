@@ -146,10 +146,6 @@ def get_custom_layer_type(layer_config: object) -> type[MegatronModule] | None:
         return None
     if not isinstance(layer_type, type) or not issubclass(layer_type, MegatronModule):
         raise TypeError("layer_type must be a MegatronModule subclass.")
-    if not callable(getattr(layer_type, "forward_interface", None)):
-        raise TypeError(
-            "layer_type must implement LayerInterface.forward_interface(hidden_states, aux_inputs)."
-        )
     return layer_type
 
 
@@ -164,6 +160,14 @@ def invoke_custom_layer(layer: MegatronModule, hidden_states: Tensor, inputs: Au
     ``inputs.input_ids`` may be None, including in HybridModel's MTP stacks.
     Custom layers must handle missing IDs. Token-dependent MTP execution is not supported.
     """
+    # Specialized stacks can reuse layer construction while running their own layer loop.
+    forward_interface = getattr(layer, "forward_interface", None)
+    if not callable(forward_interface):
+        raise TypeError(
+            f"{type(layer).__name__} must implement forward_interface(hidden_states, aux_inputs) "
+            "to run in HybridStack."
+        )
+
     input_ids = inputs.input_ids
     padding_mask = inputs.padding_mask
     # Compatibility boundary for external layers that declare a whole-module layout.
@@ -202,7 +206,7 @@ def invoke_custom_layer(layer: MegatronModule, hidden_states: Tensor, inputs: Au
             padding_mask=padding_mask,
             input_ids=input_ids,
         )
-    result = layer.forward_interface(hidden_states, inputs)
+    result = forward_interface(hidden_states, inputs)
     output = validate_custom_layer_output(hidden_states, result)
     return reverse.convert(output) if reverse is not None else output
 
