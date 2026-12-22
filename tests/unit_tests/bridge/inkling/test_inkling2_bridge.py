@@ -612,12 +612,19 @@ def test_saved_lora_loads_into_one_transformers_layer(hf_config, tmp_path, monke
     bridge = AutoBridge.from_hf_config(hf_config)
     native = "model.language_model.layers.1."
     release = "model.llm.layers.1."
+    # Transformers 5.23 uses a bare linear layer. Newer versions wrap it with the gate.
+    output_proj = model.get_submodule(native + "self_attn.o_proj")
+    output_weight = (
+        "self_attn.o_proj.linear.weight"
+        if hasattr(output_proj, "linear")
+        else "self_attn.o_proj.weight"
+    )
     factors = []
     expected = {}
     for old, new in (
         ("mlp.experts.w13_weight", "mlp.experts.gate_up_proj"),
         ("mlp.experts.w2_weight", "mlp.experts.down_proj"),
-        ("attn.wo_ud", "self_attn.o_proj.weight"),
+        ("attn.wo_ud", output_weight),
     ):
         base = model.get_parameter(native + new).detach()
         a = torch.ones((*base.shape[:-2], 1, base.shape[-1]))
