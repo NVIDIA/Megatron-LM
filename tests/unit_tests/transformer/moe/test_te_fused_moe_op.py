@@ -8,7 +8,6 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from megatron.core.ops.moe.route_adapter import routing_map_to_indices
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 
@@ -22,6 +21,7 @@ def te_config(**overrides):
         expert_model_parallel_size=2,
         moe_ffn_hidden_size=512,
         moe_router_topk=2,
+        moe_router_fusion=True,
         moe_router_load_balancing_type="none",
         moe_router_dtype="fp32",
         moe_token_dispatcher_type="alltoall",
@@ -58,10 +58,7 @@ def test_te_backend_precision_config(precision):
 def test_te_backend_parallel_folding():
     """Attention TP may shard tokens across ranks, but each expert must stay intact."""
     config = te_config(
-        tensor_model_parallel_size=2,
-        expert_tensor_parallel_size=1,
-        sequence_parallel=True,
-        moe_single_grouped_weight=False,
+        tensor_model_parallel_size=2, expert_tensor_parallel_size=1, sequence_parallel=True
     )
     with pytest.raises(ValueError, match="sequence parallelism"):
         replace(config, sequence_parallel=False)
@@ -75,6 +72,18 @@ def test_te_backend_parallel_folding():
 @pytest.mark.parametrize(
     "overrides,match",
     [
+        ({"moe_router_fusion": False}, "moe_router_fusion"),
+        ({"moe_enable_routing_replay": True}, "moe_enable_routing_replay"),
+        (
+            {
+                "moe_router_load_balancing_type": "quantile_balancing",
+                "moe_router_quantile_balancing_estimation_scope": "micro_batch",
+            },
+            "quantile",
+        ),
+        ({"moe_single_grouped_weight": False}, "moe_single_grouped_weight"),
+        ({"moe_expert_capacity_factor": 1.0}, "moe_expert_capacity_factor"),
+        ({"moe_router_load_balancing_type": "sinkhorn"}, "sinkhorn"),
         ({"delay_wgrad_compute": True}, "delay_wgrad"),
         ({"overlap_dispatch_backward_with_experts_wgrad": True}, "overlap_dispatch"),
         ({"moe_ncclep_zero_copy": True}, "zero_copy"),
@@ -127,6 +136,14 @@ def test_te_backend_rejects_unsupported_config(overrides, match):
         te_config(**overrides)
 
 
+def test_te_backend_requires_compact_router_api(monkeypatch):
+    from megatron.core.transformer.moe import moe_utils
+
+    monkeypatch.setattr(moe_utils, "fused_topk_with_score_function_supports_topk_indices", False)
+    with pytest.raises(ValueError, match="topk_indices"):
+        te_config()
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -156,20 +173,7 @@ def test_te_cuda_graph_leaves_moe_eager(overrides):
     "overrides",
     [
         {"cuda_graph_impl": "local", "cuda_graph_modules": []},
-        {"cuda_graph_impl": "local", "cuda_graph_modules": ["moe"]},
-        {"cuda_graph_impl": "local", "cuda_graph_modules": ["attn"]},
-        {
-            "cuda_graph_impl": "local",
-            "cuda_graph_modules": ["mlp"],
-            "num_layers": 2,
-            "moe_layer_freq": [0, 1],
-        },
-        {
-            "cuda_graph_impl": "local",
-            "cuda_graph_modules": ["attn"],
-            "inference_cuda_graph_scope": "block",
-        },
-        {"enable_cuda_graph": True, "cuda_graph_modules": ["attn"]},
+        {"enable_cuda_graph": True, "cuda_graph_modules": []},
         {"cuda_graph_impl": "transformer_engine", "cuda_graph_modules": []},
         {"cuda_graph_impl": "transformer_engine", "cuda_graph_modules": ["moe"]},
         {"cuda_graph_impl": "full_iteration", "cuda_graph_modules": []},
@@ -181,10 +185,10 @@ def test_te_cuda_graph_requires_capacity_for_moe(overrides):
     te_config(moe_expert_rank_capacity_factor=16.0, **overrides)
 
 
-@pytest.mark.parametrize("scope", ["moe_router", "moe_preprocess"])
+@pytest.mark.parametrize("scope", ["attn", "mlp", "moe", "moe_router", "moe_preprocess"])
 @pytest.mark.parametrize("capacity_factor", [None, 16.0])
-def test_te_cuda_graph_rejects_local_partial_moe_scope(scope, capacity_factor):
-    with pytest.raises(ValueError, match="transformer_engine"):
+def test_te_cuda_graph_rejects_local_partial_scope(scope, capacity_factor):
+    with pytest.raises(ValueError, match="whole-layer capture"):
         te_config(
             cuda_graph_impl="local",
             cuda_graph_modules=[scope],
@@ -195,23 +199,6 @@ def test_te_cuda_graph_rejects_local_partial_moe_scope(scope, capacity_factor):
 def test_te_cuda_graph_preprocess_requires_router():
     with pytest.raises(AssertionError, match="only supported with moe_router"):
         te_config(cuda_graph_impl="transformer_engine", cuda_graph_modules=["moe_preprocess"])
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_authoritative_routes_and_probability_gradients():
-    probs = torch.tensor(
-        [[0.0, 90.0, 0.5, 80.0], [7.0, 8.0, 9.0, 10.0]], device="cuda", requires_grad=True
-    )
-    routes = torch.tensor([[True, False, True, False], [False, False, False, False]], device="cuda")
-    weights, indices = routing_map_to_indices(probs, routes, 2)
-    torch.testing.assert_close(
-        indices, torch.tensor([[0, 2], [-1, -1]], dtype=torch.int32, device="cuda")
-    )
-    torch.testing.assert_close(weights, torch.tensor([[0.0, 0.5], [0.0, 0.0]], device="cuda"))
-    weights.backward(torch.tensor([[2.0, 3.0], [4.0, 5.0]], device="cuda"))
-    torch.testing.assert_close(
-        probs.grad, torch.tensor([[2.0, 0.0, 3.0, 0.0], [0.0] * 4], device="cuda")
-    )
 
 
 def _require_mxfp8():
@@ -237,12 +224,11 @@ def _assert_relative_error(actual, expected, tolerance, name):
 )
 @pytest.mark.parametrize("static_capacity", [False, True])
 @pytest.mark.parametrize("accumulate_main_grad", [False, True])
-@pytest.mark.parametrize("compact_routes", [False, True])
 def test_te_mega_op_matches_native_moe(
-    precision, static_capacity, accumulate_main_grad, compact_routes, monkeypatch
+    precision, static_capacity, accumulate_main_grad, monkeypatch
 ):
     _check_te_mega_op_matches_native_moe(
-        precision, static_capacity, accumulate_main_grad, compact_routes, monkeypatch, tp=1
+        precision, static_capacity, accumulate_main_grad, monkeypatch, tp=1
     )
 
 
@@ -253,7 +239,6 @@ def test_te_mega_op_matches_native_moe_with_sequence_parallelism(monkeypatch):
         precision="bf16",
         static_capacity=False,
         accumulate_main_grad=True,
-        compact_routes=True,
         monkeypatch=monkeypatch,
         tp=2,
     )
@@ -266,7 +251,6 @@ def test_te_mega_op_default_glu_layout(monkeypatch):
         precision="mxfp8_wire",
         static_capacity=False,
         accumulate_main_grad=True,
-        compact_routes=True,
         monkeypatch=monkeypatch,
         tp=1,
         interleave_size=None,
@@ -274,14 +258,7 @@ def test_te_mega_op_default_glu_layout(monkeypatch):
 
 
 def _check_te_mega_op_matches_native_moe(
-    precision,
-    static_capacity,
-    accumulate_main_grad,
-    compact_routes,
-    monkeypatch,
-    tp,
-    *,
-    interleave_size=32,
+    precision, static_capacity, accumulate_main_grad, monkeypatch, tp, *, interleave_size=32
 ):
     """Compare two in-flight microbatches against separately computed native gradients."""
     from tests.unit_tests.test_utilities import Utils
@@ -383,15 +360,10 @@ def _check_te_mega_op_matches_native_moe(
                 "route",
                 lambda *args, weights=reference_probs, mask=routes, **kwargs: (weights, mask),
             )
-            candidate_weights, candidate_routes = candidate_probs, routes
-            if compact_routes:
-                candidate_weights, candidate_routes = routing_map_to_indices(
-                    candidate_probs, routes, 2
-                )
-                # Compact router order need not match the adapter's expert-ID order.
-                candidate_weights = candidate_weights.flip(1)
-                candidate_routes = candidate_routes.flip(1).long()
-            monkeypatch.setattr(type(candidate.router), "returns_compact_routes", compact_routes)
+            # Preserve the router's top-k order, including a token with no live routes.
+            candidate_weights = candidate_probs.gather(1, indices)
+            candidate_routes = indices.clone()
+            candidate_routes[0] = -1
             monkeypatch.setattr(
                 candidate,
                 "route",
@@ -474,12 +446,13 @@ def _check_te_mega_op_matches_native_moe(
 
 @pytest.mark.launch_on_gb200
 @pytest.mark.parametrize(
-    "preprocess,compact_routes,tp",
-    [(False, True, 1), (True, True, 1), (True, False, 1), (True, True, 2)],
-    ids=["router", "router-preprocess", "dense-preprocess", "router-preprocess-tp2"],
+    "scope,tp",
+    [("attn", 1), ("moe_router", 1), ("moe_preprocess", 1), ("moe_preprocess", 2)],
+    ids=["attn-moe-recompute", "router", "router-preprocess", "router-preprocess-tp2"],
 )
-def test_te_partial_cuda_graph_matches_eager(preprocess, compact_routes, tp, monkeypatch):
-    """Replay changing routes with native MXFP8 experts, two slots and real main_grad buffers.
+@pytest.mark.parametrize("precision", ["bf16", "mxfp8"])
+def test_te_partial_cuda_graph_matches_eager(scope, tp, precision, monkeypatch):
+    """Replay changing routes with two slots and real main_grad buffers.
 
     PP2 gives the first stage two outstanding microbatches and the second stage an
     interleaved schedule. PP1 deliberately captures one slot, which cannot safely be
@@ -511,7 +484,9 @@ def test_te_partial_cuda_graph_matches_eager(preprocess, compact_routes, tp, mon
 
     if not torch.cuda.is_available() or Utils.world_size < 4 or Utils.world_size % 4:
         pytest.skip("requires a multiple of four CUDA ranks for PP2/EP2")
-    _require_mxfp8()
+    mxfp8 = precision == "mxfp8"
+    if mxfp8:
+        _require_mxfp8()
     pytest.importorskip("transformer_engine.pytorch.ep")
     from transformer_engine.pytorch import ep, ops
 
@@ -547,7 +522,10 @@ def test_te_partial_cuda_graph_matches_eager(preprocess, compact_routes, tp, mon
                 data_parallel_size=groups.dp.size(),
                 decrease_batch_size_if_needed=False,
             )
-            modules = ["moe_router"] + (["moe_preprocess"] if preprocess else [])
+            # Whole-MoE checkpointing is valid when the graph stops before the router.
+            recompute = scope == "attn"
+            preprocess = scope == "moe_preprocess"
+            modules = ["moe_router", "moe_preprocess"] if preprocess else [scope]
             config = te_config(
                 num_layers=2,
                 tensor_model_parallel_size=tp,
@@ -559,20 +537,27 @@ def test_te_partial_cuda_graph_matches_eager(preprocess, compact_routes, tp, mon
                 cuda_graph_modules=modules,
                 cuda_graph_warmup_steps=1,
                 use_te_rng_tracker=True,
-                fp8="e4m3",
+                recompute_granularity="selective" if recompute else None,
+                recompute_modules=["moe"] if recompute else [],
+                fp8="e4m3" if mxfp8 else None,
                 fp8_recipe="mxfp8",
-                fp8_param=True,
+                fp8_param=mxfp8,
                 gradient_accumulation_fusion=True,
                 moe_mlp_glu_interleave_size=32,
                 moe_use_grouped_tensor=True,
-                moe_router_fusion=compact_routes,
                 moe_router_load_balancing_type="aux_loss",
                 moe_aux_loss_coeff=1e-2,
-                moe_dispatch_fwd_dtype="mxfp8",
-                moe_combine_bwd_dtype="mxfp8",
+                moe_dispatch_fwd_dtype=precision,
+                moe_combine_bwd_dtype=precision,
                 moe_shared_expert_intermediate_size=512 if preprocess else None,
             )
-            eager_config = replace(config, cuda_graph_impl="none", cuda_graph_modules=[])
+            eager_config = replace(
+                config,
+                cuda_graph_impl="none",
+                cuda_graph_modules=[],
+                recompute_granularity=None,
+                recompute_modules=[],
+            )
 
             def build_model(model_config):
                 with get_fp8_context(model_config, is_init=True):
@@ -620,6 +605,9 @@ def test_te_partial_cuda_graph_matches_eager(preprocess, compact_routes, tp, mon
 
             def eager_body(*args, **kwargs):
                 assert not torch.cuda.is_current_stream_capturing()
+                # Compare distinct forward slots, excluding replay during backward.
+                if recompute and torch.is_grad_enabled():
+                    return native_forward(*args, **kwargs)
                 received_routes.append(args[2].detach().clone())
                 preprocessing_flags.append(kwargs.get("routing_preprocessed", False))
                 output = native_forward(*args, **kwargs)
@@ -711,7 +699,8 @@ def test_te_partial_cuda_graph_matches_eager(preprocess, compact_routes, tp, mon
                 assert buffers[start] is not buffers[start + 1]
                 assert not torch.equal(received_routes[start], received_routes[start + 1])
                 assert preprocessing_flags[start:] == [preprocess, preprocess]
-                assert len(expert_hooks) == hooks_before_capture + 4
+                # Two expert linears for each of two microbatches, plus any recomputation.
+                assert len(expert_hooks) == hooks_before_capture + (8 if recompute else 4)
                 hooks_before_capture = len(expert_hooks)
                 for kind, got, want in zip(("output", "dinput", "main_grad"), actual, expected):
                     assert got.keys() == want.keys()
@@ -741,49 +730,34 @@ def test_te_partial_cuda_graph_matches_eager(preprocess, compact_routes, tp, mon
         Utils.destroy_model_parallel()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA route adapter")
-@pytest.mark.parametrize("compact", [False, True])
-def test_te_integer_routes_when_topk_equals_expert_count(compact):
-    """An all-ones mask routes to every expert, even if it looks like repeated IDs."""
+def test_te_rejects_non_compact_routes():
+    """A boolean expert map is invalid even if its width happens to equal top-k."""
     from megatron.core.transformer.moe.megakernel.te_fused_moe_op.backend import TEFusedMoEOp
 
-    layer = SimpleNamespace(config=SimpleNamespace(moe_router_topk=4, num_moe_experts=4))
-    probs = torch.tensor(
-        [[0.0, 0.2, 0.3, 0.5], [0.1, 0.2, 0.3, 0.4]], device="cuda", requires_grad=True
-    )
-    ids = [3, 0, 1, 2] if compact else [0, 1, 2, 3]
-    routes = torch.tensor([ids if compact else [1] * 4] * 2, device="cuda", dtype=torch.int32)
-    mask = torch.tensor([[False, True]], device="cuda")
-    weights, indices = TEFusedMoEOp._routing_inputs(
-        layer, probs, routes, mask, compact_routes=compact
-    )
-    torch.testing.assert_close(indices, routes.new_tensor([ids, [-1] * 4]))
-    torch.testing.assert_close(weights, torch.stack([probs[0], torch.zeros_like(probs[1])]))
-    upstream = torch.arange(1, 9, device="cuda", dtype=torch.float32).view_as(weights)
-    weights.backward(upstream)
-    torch.testing.assert_close(
-        probs.grad, torch.stack([upstream[0], torch.zeros_like(upstream[1])])
-    )
+    layer = SimpleNamespace(config=SimpleNamespace(moe_router_topk=2))
+    probs = torch.ones(3, 2)
+    with pytest.raises(ValueError, match="int64"):
+        TEFusedMoEOp._routing_inputs(layer, probs, probs.int(), None)
+    with pytest.raises(ValueError, match="topk"):
+        TEFusedMoEOp._routing_inputs(layer, probs, probs.bool(), None)
+    with pytest.raises(ValueError, match="topk"):
+        TEFusedMoEOp._routing_inputs(layer, probs, torch.zeros(3, 4, dtype=torch.int64), None)
+    with pytest.raises(ValueError, match="same shape"):
+        TEFusedMoEOp._routing_inputs(layer, probs, torch.zeros(2, 2, dtype=torch.int64), None)
 
 
 @pytest.mark.parametrize("padding", [False, True])
-def test_te_compact_routes_preserve_zero_weights_and_padding(padding, monkeypatch):
-    """Compact routes bypass map conversion, with the same sequence-first padding semantics."""
-    from megatron.core.transformer.moe.megakernel.te_fused_moe_op import backend
+def test_te_compact_routes_preserve_zero_weights_and_padding(padding):
+    """Compact routes preserve the router order and sequence-first padding semantics."""
+    from megatron.core.transformer.moe.megakernel.te_fused_moe_op.backend import TEFusedMoEOp
 
-    def unexpected_adapter(*args, **kwargs):
-        raise AssertionError("Compact routes must not launch the dense-map adapter")
-
-    monkeypatch.setattr(backend, "routing_map_to_indices", unexpected_adapter)
-    layer = SimpleNamespace(config=SimpleNamespace(moe_router_topk=2, num_moe_experts=4))
+    layer = SimpleNamespace(config=SimpleNamespace(moe_router_topk=2))
     indices = torch.tensor([[3, 0], [1, 2], [2, 0], [0, 3], [2, 1], [3, 0]])
     probabilities = torch.tensor(
         [[0.0, 0.3], [0.2, 0.5], [0.6, 0.2], [0.1, 0.8], [0.4, 0.0], [0.7, 0.1]], requires_grad=True
     )
     mask = torch.tensor([[False, True, False], [False, False, True]]) if padding else None
-    weights, routes = backend.TEFusedMoEOp._routing_inputs(
-        layer, probabilities, indices, mask, compact_routes=True
-    )
+    weights, routes = TEFusedMoEOp._routing_inputs(layer, probabilities, indices, mask)
     expected_routes = indices.clone()
     expected_weights = probabilities.detach().clone()
     expected_gradient = torch.ones_like(probabilities)
@@ -800,8 +774,9 @@ def test_te_compact_routes_preserve_zero_weights_and_padding(padding, monkeypatc
 
 @pytest.mark.launch_on_gb200
 @pytest.mark.parametrize("precision", ["bf16", "mxfp8"])
-def test_te_shared_expert_recomputation(precision):
-    """Observe shared-expert backward recomputation and compare all gradients."""
+@pytest.mark.parametrize("module", ["shared_experts", "moe"])
+def test_te_eager_recomputation(precision, module):
+    """Compare router, shared expert and routed expert gradients with eager training."""
     from megatron.core.fp8_utils import get_fp8_context
     from megatron.core.models.gpt.gpt_layer_specs import (
         get_gpt_layer_with_transformer_engine_submodules,
@@ -824,7 +799,7 @@ def test_te_shared_expert_recomputation(precision):
         moe_shared_expert_intermediate_size=512,
         moe_expert_rank_capacity_factor=16.0,
         recompute_granularity="selective",
-        recompute_modules=["shared_experts"],
+        recompute_modules=[module],
         fp8="e4m3" if precision == "mxfp8" else None,
         fp8_recipe="mxfp8",
     )
@@ -843,10 +818,12 @@ def test_te_shared_expert_recomputation(precision):
             reference = MoELayer(reference_config, submodules, pg_collection=groups).cuda()
         reference.load_state_dict(candidate.state_dict())
         candidate_calls, reference_calls = [], []
-        candidate.shared_experts.register_forward_pre_hook(
+        # Whole-MoE replay must rerun the router as well as the experts.
+        observed = "router" if module == "moe" else "shared_experts"
+        getattr(candidate, observed).register_forward_pre_hook(
             lambda *_: candidate_calls.append(torch.is_grad_enabled())
         )
-        reference.shared_experts.register_forward_pre_hook(
+        getattr(reference, observed).register_forward_pre_hook(
             lambda *_: reference_calls.append(torch.is_grad_enabled())
         )
         hidden = torch.randn(32, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16)
@@ -874,7 +851,7 @@ def test_te_shared_expert_recomputation(precision):
 
 @pytest.mark.launch_on_gb200
 def test_te_local_cuda_graph_captures_moe():
-    """The local attn scope captures the standard GPT layer, including NCCL EP."""
+    """Local whole-layer capture includes NCCL EP."""
     from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
     from megatron.core.transformer.cuda_graphs import create_cudagraphs
@@ -890,7 +867,7 @@ def test_te_local_cuda_graph_captures_moe():
 
     config = te_config(
         cuda_graph_impl="local",
-        cuda_graph_modules=["attn"],
+        cuda_graph_modules=[],
         cuda_graph_warmup_steps=1,
         use_te_rng_tracker=True,
         moe_expert_rank_capacity_factor=16.0,
@@ -936,27 +913,18 @@ def test_te_local_cuda_graph_captures_moe():
         Utils.destroy_model_parallel()
 
 
-@pytest.mark.launch_on_gb200
-def test_te_mega_op_refreshes_weight_quantizers():
-    """Exercise train/eval overrides and inherited MXFP8 recipes on the same BF16 weights."""
+@pytest.fixture
+def te_cache_layer():
+    """A real EP layer with BF16 weights, able to run with and without MXFP8 autocast."""
     from tests.unit_tests.test_utilities import Utils
 
     if not torch.cuda.is_available() or Utils.world_size < 2 or Utils.world_size % 2:
         pytest.skip("requires an even number of CUDA ranks, at least two")
-    if torch.cuda.get_device_capability()[0] < 10:
-        pytest.skip("MXFP8 requires Blackwell or newer")
     ep = pytest.importorskip("transformer_engine.pytorch.ep")
-    from transformer_engine.common.recipe import MXFP8BlockScaling
-    from transformer_engine.pytorch.fp8 import fp8_autocast
+    ops = pytest.importorskip("transformer_engine.pytorch.ops")
+    if not all(hasattr(ops, name) for name in ("MoeDispatch", "MoeCombine")):
+        pytest.skip("requires TE with NCCL EP dispatch/combine operations")
 
-    if not hasattr(MXFP8BlockScaling, "enable_2d_quantization"):
-        pytest.skip("requires TE with 2D MXFP8 weight quantization")
-
-    from megatron.core.enums import Fp8Recipe
-    from megatron.core.extensions.transformer_engine import (
-        TEQuantizationParams,
-        TEQuantizationRecipe,
-    )
     from megatron.core.models.gpt.gpt_layer_specs import (
         get_gpt_layer_with_transformer_engine_submodules,
     )
@@ -976,36 +944,107 @@ def test_te_mega_op_refreshes_weight_quantizers():
             ).mlp
         )
         layer = MoELayer(config, submodules, pg_collection=groups).cuda()
-        fc1, fc2 = layer.experts.linear_fc1, layer.experts.linear_fc2
-        training = TEQuantizationRecipe(fp8_quantization_recipe=Fp8Recipe.mxfp8)
-        evaluation = replace(training, recipe_attrs={"enable_2d_quantization": True})
-        fc1.te_quant_params = fc2.te_quant_params = TEQuantizationParams(training, evaluation)
-        hidden = torch.randn(32, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16)
-        outer = MXFP8BlockScaling()
-
-        def run(train, expected_2d):
-            layer.train(train)
-            with torch.set_grad_enabled(train), fp8_autocast(enabled=True, fp8_recipe=outer):
-                layer(hidden)
-            op = layer.megakernel_experts._mega_op[0]
-            for linear in (op[1], op[3]):
-                assert linear.get_quantizer("forward", 1).with_2d_quantization is expected_2d
-            return op
-
-        first = run(True, False)
-        assert run(True, False) is first
-        evaluation_op = run(False, True)
-        assert evaluation_op is not first
-        restored = run(True, False)
-        assert restored is not evaluation_op
-        # Inheriting the same effective recipe should reuse the graph across a mode change.
-        fc1.te_quant_params = None
-        with pytest.raises(ValueError, match="same precision override"):
-            run(False, True)
-        fc2.te_quant_params = None
-        assert run(False, False) is restored
-        outer.enable_2d_quantization = True
-        assert run(False, True) is not restored
+        yield layer, torch.randn(32, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16)
     finally:
         ep.ep_finalize()
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.launch_on_gb200
+def test_te_mega_op_weight_bindings(te_cache_layer):
+    """Reuse live parameters through updates and rebind after either parameter is replaced."""
+    layer, hidden = te_cache_layer
+    backend = layer.megakernel_experts
+    fc1, fc2 = layer.experts.linear_fc1, layer.experts.linear_fc2
+
+    with torch.no_grad():
+        initial, _ = layer(hidden)
+        op = backend._mega_op[0]
+        # An in-place optimizer update of FC2 must be visible without rebuilding.
+        fc2.weight.mul_(0.5)
+        updated, _ = layer.eval()(hidden)
+        assert backend._mega_op[0] is op and not op.training
+        _assert_relative_error(updated, initial * 0.5, 0.02, "updated FC2")
+
+    # Changing requires_grad leaves the operation graph intact. The next backward
+    # must respect the current gradient policy even when the same op was used in eval.
+    layer.train()
+    for train_fc1 in (False, True):
+        layer.zero_grad(set_to_none=True)
+        fc1.weight.requires_grad_(train_fc1)
+        layer(hidden)[0].sum().backward()
+        assert backend._mega_op[0] is op and op.training
+        assert (fc1.weight.grad is not None) == train_fc1
+        assert fc2.weight.grad is not None
+
+    for fc, index in ((fc1, 1), (fc2, 3)):
+        # Same storage, different Parameter. Backward must target the new leaf.
+        layer.zero_grad(set_to_none=True)
+        previous = fc.weight
+        fc.weight = torch.nn.Parameter(previous.detach())
+        layer(hidden)[0].sum().backward()
+        assert backend._mega_op[0] is not op
+        op = backend._mega_op[0]
+        assert op[index].weight is fc.weight
+        assert fc.weight.grad is not None and previous.grad is None
+
+    backend.invalidate_ep_bootstrap()
+    with torch.no_grad():
+        rebuilt, _ = layer(hidden)
+    assert backend._mega_op[0] is not op
+    _assert_relative_error(rebuilt, updated, 0.02, "EP reset")
+    assert not backend.state_dict()
+
+
+@pytest.mark.launch_on_gb200
+def test_te_mega_op_refreshes_weight_quantizers(te_cache_layer):
+    """Exercise train/eval overrides and inherited MXFP8 recipes on the same BF16 weights."""
+    _require_mxfp8()
+    from transformer_engine.common.recipe import MXFP8BlockScaling
+    from transformer_engine.pytorch.fp8 import fp8_autocast
+
+    if not hasattr(MXFP8BlockScaling, "enable_2d_quantization"):
+        pytest.skip("requires TE with 2D MXFP8 weight quantization")
+
+    from megatron.core.enums import Fp8Recipe
+    from megatron.core.extensions.transformer_engine import (
+        TEQuantizationParams,
+        TEQuantizationRecipe,
+    )
+
+    layer, hidden = te_cache_layer
+    fc1, fc2 = layer.experts.linear_fc1, layer.experts.linear_fc2
+    training = TEQuantizationRecipe(fp8_quantization_recipe=Fp8Recipe.mxfp8)
+    evaluation = replace(training, recipe_attrs={"enable_2d_quantization": True})
+    fc1.te_quant_params = fc2.te_quant_params = TEQuantizationParams(training, evaluation)
+    outer = MXFP8BlockScaling()
+
+    def run(train, expected_2d):
+        layer.train(train)
+        with torch.set_grad_enabled(train), fp8_autocast(enabled=True, fp8_recipe=outer):
+            layer(hidden)
+        op = layer.megakernel_experts._mega_op[0]
+        assert op.training == train
+        for linear in (op[1], op[3]):
+            assert linear.get_quantizer("forward", 1).with_2d_quantization is expected_2d
+        return op
+
+    first = run(True, False)
+    assert run(True, False) is first
+    evaluation_op = run(False, True)
+    assert evaluation_op is not first
+    restored = run(True, False)
+    assert restored is not evaluation_op
+    # Inheriting the same effective recipe should reuse the graph across a mode change.
+    fc1.te_quant_params = None
+    with pytest.raises(ValueError, match="same precision override"):
+        run(False, True)
+    fc2.te_quant_params = None
+    assert run(False, False) is restored
+    outer.enable_2d_quantization = True
+    changed = run(False, True)
+    assert changed is not restored
+    # Leaving autocast also changes the effective recipe.
+    with torch.no_grad():
+        layer(hidden)
+    assert layer.megakernel_experts._mega_op[0] is not changed

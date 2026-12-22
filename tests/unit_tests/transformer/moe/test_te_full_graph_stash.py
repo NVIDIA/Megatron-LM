@@ -54,7 +54,8 @@ def _page_state(manager):
     ],
     ids=["gpu", "spill", "selective", "uniform1", "uniform2-spill", "block2-spill"],
 )
-def test_te_full_graph_stash(policy, spill, forwards, monkeypatch):
+@pytest.mark.parametrize("precision", ["bf16", "mxfp8"])
+def test_te_full_graph_stash(policy, spill, forwards, precision, monkeypatch):
     """Compare two changing inputs against eager execution with the same checkpoint policy."""
     if not torch.cuda.is_available() or Utils.world_size < 2 or Utils.world_size % 2:
         pytest.skip("requires an even number of CUDA ranks, at least two")
@@ -94,7 +95,8 @@ def test_te_full_graph_stash(policy, spill, forwards, monkeypatch):
             moe_aux_loss_coeff=0.0,
             test_dtype=torch.bfloat16,
             bf16=True,
-            fp8_param=True,
+            fp8="e4m3" if precision == "mxfp8" else None,
+            fp8_param=precision == "mxfp8",
             moe_megakernel_backend="te",
             moe_single_grouped_weight=True,
             moe_grouped_gemm=True,
@@ -102,8 +104,8 @@ def test_te_full_graph_stash(policy, spill, forwards, monkeypatch):
             moe_router_padding_for_fp8=False,
             gated_linear_unit=True,
             activation_func=F.silu,
-            moe_dispatch_fwd_dtype="mxfp8",
-            moe_combine_bwd_dtype="mxfp8",
+            moe_dispatch_fwd_dtype=precision,
+            moe_combine_bwd_dtype=precision,
             moe_paged_stash=True,
             moe_expert_rank_capacity_factor=4.0,
             moe_paged_stash_buffer_size_factor_cuda=0.125 if spill else 4.0,
