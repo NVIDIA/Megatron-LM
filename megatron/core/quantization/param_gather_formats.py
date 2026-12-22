@@ -68,11 +68,21 @@ class ParamGatherFormat:
         return param.data.shape
 
     def attach(self, param: torch.nn.Parameter, view: torch.Tensor) -> None:
-        """Make ``view``, this parameter's slot in param_data, back the parameter."""
+        """Store the parameter in ``view``, its slot in param_data.
+
+        ``view`` becomes ``param.data`` for plain parameters and the rowwise data for TE tensors,
+        and the parameter's current values are copied into it. The all-gather then writes straight
+        into the parameter.
+        """
         raise NotImplementedError
 
     def unpack(self, params: List[torch.nn.Parameter], views: List[torch.Tensor]) -> None:
-        """Finish the parameters after their slots, ``views``, were all-gathered."""
+        """Make ``params`` usable after the all-gather has written their slots, ``views``.
+
+        DDP calls this once per format with all of a bucket group's parameters of that format.
+        FP8 and NVFP4 rebuild the transposed or column-wise data TE keeps; MXFP8 with grad-buffer
+        reuse quantizes the gathered high-precision copies into the parameters.
+        """
 
     def __eq__(self, other) -> bool:
         return type(self) is type(other)

@@ -422,7 +422,7 @@ class _ParamAndGradBucketGroup:
                 bucket.grad_data.zero_()
             return
 
-        # Finish the parameters of each format together, across this group's buckets.
+        # Unpack the parameters of each format together, across this group's buckets.
         params_and_views_by_format = {}
         for bucket in self.buckets:
             for param in bucket.params_list:
