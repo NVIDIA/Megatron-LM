@@ -828,8 +828,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         if self.config.moe_megakernel_backend is not None:
             if intermediate_tensors is not None:
                 raise RuntimeError(
-                    "The selected MoE megakernel backend does not support partial MoE "
-                    "CUDA-graph capture; remove moe_router/moe_preprocess from cuda_graph_modules"
+                    "MoE megakernel backends do not accept dispatcher intermediate tensors"
                 )
 
             return self.megakernel_experts.forward_moe(
