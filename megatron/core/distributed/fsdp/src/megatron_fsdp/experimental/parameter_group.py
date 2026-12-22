@@ -653,17 +653,21 @@ class FsdpParameterGroup:
         """Allocate and retain the reduce-scatter input, zeroing it for fused accumulation."""
         assert self.main_grad is not None
         assert self.partial_grad is None
+        self.partial_grad = self.allocate_partial_grad_buffer()
+        if self.fuse_wgrad_accumulation:
+            # TE adds fused weight gradients into this buffer, so it must start at zero.
+            self.partial_grad.local_buffer.zero_()
+
+    def allocate_partial_grad_buffer(self) -> DBuffer:
+        """Allocate an input without binding it to a particular backward invocation."""
         with self._symmetric_memory_context():
-            self.partial_grad = DBuffer(
+            return DBuffer(
                 mesh=self.mesh,
                 placements=[Partial("avg")] * self.mesh.ndim,
                 layout=self.main_weight.layout,
                 dtype=self.grad_comm_dtype,
                 device=self.main_weight.device,
             )
-        if self.fuse_wgrad_accumulation:
-            # TE adds fused weight gradients into this buffer, so it must start at zero.
-            self.partial_grad.local_buffer.zero_()
 
     def bind_partial_gradients(self) -> None:
         """Bind TE's fused wgrad output views through each parameter's ``main_grad`` attribute.

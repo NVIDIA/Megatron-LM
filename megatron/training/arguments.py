@@ -3134,6 +3134,9 @@ def _add_distributed_args(parser):
                        'are read afterwards, instead of the whole gradient.')
     group.add_argument('--megatron-fsdp-version', type=int, default=1, choices=[1, 2],
                        help='Megatron-FSDP implementation version. Defaults to 1.')
+    group.add_argument('--fsdp-rs-prefetch-window', type=int, default=0,
+                       help="Number of upcoming Megatron-FSDP v2 reduce-scatter inputs to "
+                            "prefetch on the reduction stream. Zero disables prefetch.")
     group.add_argument('--overlap-outer-communication', action='store_true',
                        help="Overlap outer-DP and inner-DP gradient reductions "
                             "with Megatron-FSDP v2.")

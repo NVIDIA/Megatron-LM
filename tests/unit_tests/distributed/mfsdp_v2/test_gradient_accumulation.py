@@ -222,7 +222,10 @@ def test_mxfp8_partial_grad_buffer_follows_grad_comm_dtype(
         pytest.param(torch.bfloat16, 3e-3, id="bf16"),
     ],
 )
-def test_grad_comm_dtype_losses_match_baseline(distributed_setup, grad_comm_dtype, atol):
+@pytest.mark.parametrize("rs_prefetch_window", [0, 8])
+def test_grad_comm_dtype_losses_match_baseline(
+    distributed_setup, grad_comm_dtype, atol, rs_prefetch_window
+):
     """Mixed-precision FSDP Adam tracks an unsharded mixed-precision Adam baseline.
 
     The baseline keeps fp32 master weights and computes in bf16 autocast, i.e. the same
@@ -246,7 +249,8 @@ def test_grad_comm_dtype_losses_match_baseline(distributed_setup, grad_comm_dtyp
         main_grads_dtype=torch.float32,
         grad_comm_dtype=grad_comm_dtype,
     )
-    with fully_shard_context(FsdpContext(device=device)):
+    runtime = RuntimePolicy(rs_prefetch_window=rs_prefetch_window)
+    with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime)):
         for layer in (model.fc1, model.fc2):
             fully_shard(
                 layer, mesh=mesh, placements=_default_placements(), mixed_precision_policy=policy
