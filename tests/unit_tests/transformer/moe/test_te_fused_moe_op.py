@@ -1051,6 +1051,10 @@ def te_cache_layer(request, monkeypatch):
         layer = MoELayer(config, submodules, pg_collection=groups).cuda()
         yield layer, torch.randn(32, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16)
     finally:
+        if ep.is_ep_bootstrapped():
+            # No rank may release its symmetric dispatch window while a peer is using it.
+            torch.cuda.synchronize()
+            torch.distributed.barrier(group=ep.get_ep_group())
         ep.ep_finalize()
         Utils.destroy_model_parallel()
 
@@ -1128,7 +1132,8 @@ def test_te_mega_op_refreshes_weight_quantizers(te_cache_layer):
     def run(train, expected_2d):
         layer.train(train)
         with torch.set_grad_enabled(train), fp8_autocast(enabled=True, fp8_recipe=outer):
-            layer(hidden)
+            out, _ = layer(hidden)
+        assert torch.isfinite(out).all()
         op = layer.megakernel_experts._mega_op[0]
         assert op.training == train
         for linear in (op[1], op[3]):
@@ -1155,7 +1160,8 @@ def test_te_mega_op_refreshes_weight_quantizers(te_cache_layer):
     )
     layer.eval()
     with torch.no_grad(), fp8_autocast(enabled=True, fp8_recipe=outer):
-        layer(hidden)
+        out, _ = layer(hidden)
+    assert torch.isfinite(out).all()
     bf16_op = _check_ep_precision(layer, mxfp8=False)
     assert bf16_op is not changed
     fc1.te_quant_params = fc2.te_quant_params = None
