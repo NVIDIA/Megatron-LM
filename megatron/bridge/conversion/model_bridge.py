@@ -521,6 +521,17 @@ def _megatron_local_name_to_global(
 
 
 _SUPPRESS_HF_PASSTHROUGH: ContextVar[bool] = ContextVar("_suppress_hf_passthrough", default=False)
+_HF_SAVE_SHARDS: ContextVar[Mapping[str, str] | None] = ContextVar("_hf_save_shards", default=None)
+
+
+@contextlib.contextmanager
+def hf_save_shard_order(filenames: Mapping[str, str]) -> Iterator[None]:
+    """Use the writer's destination map while all ranks drain a sharded HF save."""
+    token = _HF_SAVE_SHARDS.set(filenames)
+    try:
+        yield
+    finally:
+        _HF_SAVE_SHARDS.reset(token)
 
 
 @contextlib.contextmanager
@@ -625,10 +636,9 @@ class MegatronModelBridge(
     # have no Megatron owner; mapped weights and their scale companions use mappings.
     HF_PASSTHROUGH_KEY: ClassVar[Callable[[str], bool] | None] = None
 
-    # Opt in for auto-built export tasks whose resolved hf_param names are also their
-    # destination names (the final packed key for grouped experts). Subclasses may
-    # change output names, so the scheduler matches exact mapping types.
-    HF_SHARD_ORDERED_MAPPINGS: ClassVar[tuple[type[MegatronParamMapping], ...]] = ()
+    # Preserve the flat stream order of bridges that historically emitted packed
+    # experts last. Sharded saves use the destination index for every bridge.
+    GROUPED_EXPORTS_LAST: ClassVar[bool] = False
 
     # Leave unset unless HF export must copy nonstandard files in addition to the usual artifacts,
     # for example ``["*reasoning_parser.py"]``.
@@ -2026,37 +2036,37 @@ class MegatronModelBridge(
 
         A task that writes to multiple files (including a tied weight's alias)
         runs once at its earliest filename, so shard buffers can still overlap.
-        Tasks whose destinations are unknown or rank-dependent run last in their
-        original relative order to keep distributed collectives aligned. Without
-        a shard index, the only reordering is to put grouped expert tasks last.
+        Sort only contiguous runs of tasks with known, rank-independent destinations.
+        Leave other tasks in place: moving all unknown scale outputs to the end,
+        for example, could keep every shard waiting for its scales. Per-expert
+        tasks also stay in place so EP ranks enter collectives in the same order.
+        With no placement advantage, keep the bridge's ordinary stream order.
         """
-        # Without placement information, release small tensors before packed experts.
-        if not filenames:
-            return sorted(
-                tasks, key=lambda task: bool(getattr(task.mapping, "is_grouped_export", False))
-            )
+        if len(set(filenames.values())) < 2:
+            if self.GROUPED_EXPORTS_LAST:
+                return sorted(
+                    tasks, key=lambda task: bool(getattr(task.mapping, "is_grouped_export", False))
+                )
+            return tasks
 
         def destination(task):
             mapping = task.mapping
             grouped = bool(getattr(mapping, "is_grouped_export", False))
-            # Keep unknown destinations stable at the end. Import companions and
-            # rank-local tensors cannot tell us which files an export will write.
-            unknown = (True, "", False, False, ())
             # Per-expert HF names vary across EP ranks for the same collective.
             # Only packed experts have a shared destination key on every rank.
             if (
-                type(mapping) not in self.HF_SHARD_ORDERED_MAPPINGS
+                not vars(type(mapping)).get("exports_declared_hf_keys", False)
                 or task.export_hook is not None
                 or (mapping.is_expert and not grouped)
             ):
-                return unknown
+                return None
             names = (
                 (mapping.hf_param,)
                 if isinstance(mapping.hf_param, str)
                 else tuple(mapping.hf_param.values())
             )
             if not names or any(name not in filenames for name in names):
-                return unknown
+                return None
             files = {filenames[name] for name in names}
             if tied_registry is not None:
                 alias = self._get_tied_output_hf_name(task, tied_registry)
@@ -2065,9 +2075,15 @@ class MegatronModelBridge(
             # Complete single-file work first. A task spanning files runs once, at
             # the end of its earliest file. Group contributors share a sort key,
             # preserving their order and completing one packed tensor at a time.
-            return (False, min(files), len(files) > 1, grouped, names if grouped else ())
+            return (min(files), len(files) > 1, grouped, names if grouped else ())
 
-        return sorted(tasks, key=destination)
+        keyed_tasks = ((destination(task), task) for task in tasks)
+        ordered = []
+        for known, run in itertools.groupby(keyed_tasks, key=lambda entry: entry[0] is not None):
+            if known:
+                run = sorted(run, key=lambda entry: entry[0])
+            ordered.extend(task for _, task in run)
+        return ordered
 
     @torch.no_grad()
     def _stream_weight_events_megatron_to_hf(
@@ -2091,8 +2107,8 @@ class MegatronModelBridge(
         yields only tensors owned by the current pipeline stage.
 
         Caller-supplied tasks, including prepared ModelOpt plans, run in their given order.
-        Automatically built tasks run in global Megatron parameter order unless the model
-        opts into HF shard scheduling. Without a shard map that policy runs grouped experts last.
+        Direct streams keep their bridge's ordinary order. During a sharded HF save,
+        automatically built tasks are scheduled against the writer's destination map.
 
         Args:
             megatron_model (Union[MegatronModel, List[MegatronModel]]): Megatron model instance
@@ -2150,7 +2166,7 @@ class MegatronModelBridge(
         self.hf_pretrained = hf_pretrained
         self.hf_config = hf_pretrained.config if hasattr(hf_pretrained, "config") else hf_pretrained
 
-        schedule_by_shard = conversion_tasks is None and bool(self.HF_SHARD_ORDERED_MAPPINGS)
+        auto_built = conversion_tasks is None
         if conversion_tasks is None:
             conversion_tasks = self.build_conversion_tasks(
                 hf_pretrained, unwrapped_model_list, weight_dtype=weight_dtype
@@ -2169,10 +2185,10 @@ class MegatronModelBridge(
         embeddings_are_tied = self._share_embeddings_and_output_weights(unwrapped_model)
         tied_mapping_registry = self.mapping_registry() if embeddings_are_tied else None
 
-        if schedule_by_shard:
-            source = getattr(getattr(hf_pretrained, "state", None), "source", None)
+        save_shards = _HF_SAVE_SHARDS.get()
+        if auto_built and (save_shards or self.GROUPED_EXPORTS_LAST):
             conversion_tasks = self._order_tasks_by_hf_shard(
-                conversion_tasks, getattr(source, "key_to_filename_map", {}), tied_mapping_registry
+                conversion_tasks, save_shards or {}, tied_mapping_registry
             )
 
         # Discover adapters before filtering by PP stage so all ranks participate.

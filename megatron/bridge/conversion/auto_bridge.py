@@ -1920,17 +1920,25 @@ class AutoBridge(Generic[MegatronModelT]):
                         registry = bridge.mapping_registry()
                     return registry.exports_if_missing_from_source(name)
 
-                saved_filenames = source.save_generator(
-                    generator,
-                    path,
-                    strict=strict,
-                    distributed_save=distributed_save,
-                    save_every_n_ranks=save_every_n_ranks,
-                    ignored_source_key_prefixes=ignored_source_key_prefixes,
-                    ignored_source_key_suffixes=ignored_source_key_suffixes or None,
-                    source_key_renames=source_key_renames,
-                    export_if_missing_from_source=export_if_missing_from_source,
-                )
+                # Use the common index on every rank. Writer-local ownership and MTP
+                # filtering must not affect the order of the conversion collectives.
+                filenames = source.key_to_filename_map
+                if source_key_renames:
+                    filenames = source._filter_source_keys(
+                        filenames, None, None, source_key_renames=source_key_renames
+                    )
+                with model_bridge.hf_save_shard_order(filenames):
+                    saved_filenames = source.save_generator(
+                        generator,
+                        path,
+                        strict=strict,
+                        distributed_save=distributed_save,
+                        save_every_n_ranks=save_every_n_ranks,
+                        ignored_source_key_prefixes=ignored_source_key_prefixes,
+                        ignored_source_key_suffixes=ignored_source_key_suffixes or None,
+                        source_key_renames=source_key_renames,
+                        export_if_missing_from_source=export_if_missing_from_source,
+                    )
             else:
                 # Config-only path: shard and write safetensors directly
                 import json

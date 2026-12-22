@@ -57,14 +57,7 @@ class MuseSparkBridge(MegatronModelBridge):
     """Convert the supplied multimodal HF checkpoint to a native Hybrid stack."""
 
     MODEL_CONFIG_CLASS = MuseSparkModelConfig
-    HF_SHARD_ORDERED_MAPPINGS = (
-        AutoMapping,
-        ReplicatedMapping,
-        RMSNorm2ZeroCenteredRMSNormMapping,
-        MuseGlimmerQKVGMapping,
-        FusedExpertMapping,
-        FusedGatedExpertMapping,
-    )
+    GROUPED_EXPORTS_LAST = True
 
     def text_only_pretrained(self, hf_pretrained: PreTrainedCausalLM) -> PreTrainedCausalLM:
         """Select language weights and a standalone HF text configuration."""
