@@ -259,6 +259,7 @@ def _triton_cross_entropy_backward(
 class _TritonVocabParallelCrossEntropy(torch.autograd.Function):
     @staticmethod
     def forward(ctx, vocab_parallel_logits, target, tp_group, return_argmax=False):
+        """Compute vocab-parallel cross-entropy loss (and optional argmax) via 1-pass Triton."""
         loss, lse, vocab_start, vocab_end, argmax = _triton_cross_entropy_forward(
             vocab_parallel_logits, target, tp_group, return_argmax
         )
@@ -272,6 +273,7 @@ class _TritonVocabParallelCrossEntropy(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, *grad_outputs):
+        """Compute input logit gradients in place using the saved log-sum-exp."""
         grad_output = grad_outputs[0]
         vocab_parallel_logits, lse, target = ctx.saved_tensors
         grad_input = _triton_cross_entropy_backward(
