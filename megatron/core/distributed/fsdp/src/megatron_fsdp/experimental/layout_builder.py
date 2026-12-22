@@ -262,9 +262,14 @@ def build_for_tensor_atomic(
     across ranks, ranks that own no tensors get empty segments, and no padding is
     added after the last tensor.
 
-    For example, with shapes P0=(4, 4), P1=(2, 6), P2=(1, 2) and
-    ``tensor_owners=(0, 1, 1)`` on 2 ranks, P0, P1, and P2 start at offsets 0, 64,
-    and 128, giving segments ``[0, 64)`` on rank 0 and ``[64, 130)`` on rank 1.
+    For example, with shapes P0=(4, 64), P1=(2, 96), P2=(1, 32) and
+    ``tensor_owners=(0, 1, 1)`` on 2 ranks, the diagram shows the layout in
+    units of 16 elements:
+
+    ```
+    rank 0 [ 0, 16): | P0                      |
+    rank 1 [16, 30): | P1             | P2     |
+    ```
 
     Args:
         shapes: Logical tensor shapes in tensor-id order.
@@ -295,21 +300,24 @@ def build_for_tensor_atomic(
                 f"but got {rank!r}."
             )
 
-    ordered_tensors = sorted(range(len(tensor_shapes)), key=tensor_owners.__getitem__)
+    tensors_by_owner: list[list[int]] = [[] for _ in range(dp_size)]
+    for tensor_id, owner in enumerate(tensor_owners):
+        tensors_by_owner[owner].append(tensor_id)
+
     tensor_to_offset = [0] * len(tensor_shapes)
-    first_offset_by_owner: dict[int, int] = {}
     next_offset = 0
-    for tensor_id in ordered_tensors:
-        next_offset = _pad_to_multiple(next_offset, TENSOR_ALIGNMENT)
-        tensor_to_offset[tensor_id] = next_offset
-        first_offset_by_owner.setdefault(tensor_owners[tensor_id], next_offset)
-        next_offset += tensor_shapes[tensor_id].numel()
+    for owned_tensors in tensors_by_owner:
+        for tensor_id in owned_tensors:
+            next_offset = _pad_to_multiple(next_offset, TENSOR_ALIGNMENT)
+            tensor_to_offset[tensor_id] = next_offset
+            next_offset += tensor_shapes[tensor_id].numel()
     size = next_offset
 
     rank_to_offset = [0] * dp_size
     boundary = size
     for rank in reversed(range(dp_size)):
-        boundary = first_offset_by_owner.get(rank, boundary)
+        if tensors_by_owner[rank]:
+            boundary = tensor_to_offset[tensors_by_owner[rank][0]]
         rank_to_offset[rank] = boundary
 
     layout = GlobalLayout(
