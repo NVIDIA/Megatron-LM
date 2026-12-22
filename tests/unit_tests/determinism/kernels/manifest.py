@@ -345,6 +345,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="triton",
     ),
     KernelEntry(
+        name="fused_mtp_acceptance_counts",
+        sources=("megatron/core/fusions/fused_mtp_acceptance_counts.py",),
+        tests=(K + "test_fused_triton_kernels.py",),
+        kind="triton",
+        notes="Single program, integer counts; bit-identical to the PyTorch reference.",
+    ),
+    KernelEntry(
         name="fused_row_copy",
         sources=("megatron/core/fusions/fused_row_copy.py",),
         tests=(K + "test_fused_triton_kernels.py",),
@@ -1380,7 +1387,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="te_tp_collectives",
-        sources=("megatron/core/tensor_parallel/generalized_tensor_parallelism.py",),
+        sources=(
+            "megatron/core/tensor_parallel/generalized_tensor_parallelism.py",
+            "megatron/core/tensor_parallel/gtp_placements.py",
+        ),
         kind="dispatch",
         tests=("tests/unit_tests/determinism/kernels/test_gtp_capture_collectives.py",),
         notes="Multi-rank bit-exact CUDA graph replay of repeated single/grouped TE weight "
@@ -1532,6 +1542,24 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "including empty/ragged requests, causal masks, and graph page-table refresh.",
     ),
     KernelEntry(
+        name="dsa_gqa_batch_invariant",
+        sources=(
+            "megatron/core/transformer/experimental_attention_variant/dsa_gqa_batch_invariant.py",
+        ),
+        tests=(
+            K + "test_inference_kernels.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/"
+            "test_dsa_gqa_batch_invariant.py",
+        ),
+        kind="triton",
+        notes="Batch-invariant DSA-GQA routing and attention shared by training tiles and "
+        "inference rows: Gluon scores, FlashInfer GVR2 top-k rewritten into a canonical tie "
+        "order by an integer-only Triton pass, and sparse attention with a fixed slice count. "
+        "The replay covers decode, prefill and mixed steps with tied scores, windowed score "
+        "buffers, eager and CUDA-graph replay; the transformer test pins batch invariance and "
+        "bitwise parity between SBHD training tiles and paged inference rows.",
+    ),
+    KernelEntry(
         name="dsa_flashinfer_plan",
         sources=("megatron/core/inference/contexts/attention_context/dsa_flashinfer_plan.py",),
         tests=(K + "test_dsa_flashinfer_plan.py",),
@@ -1604,12 +1632,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             "tests/unit_tests/transformer/test_dsa_min_memory_kernels.py",
             K + "test_dsa_gqa_sp_replay.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/"
+            "test_dsa_gqa_batch_invariant.py",
         ),
         kind="torch-op",
         notes="index_add_ accumulates the key, value and indexer-K gradients where top-k selects "
         "one key more than once, so the sum order follows kernel scheduling. The accumulation runs "
         "in FP32 regardless of the parameter dtype, which "
-        "test_sparse_attention_backward_torch_accumulates_repeated_keys_in_fp32 pins.",
+        "test_sparse_attention_backward_torch_accumulates_repeated_keys_in_fp32 pins; "
+        "test_dsa_gqa_batch_invariant covers BI tile routing/attention and all-gather CP parity.",
     ),
     # ---------------------------------------------------------------- Inkling 2 (megatron.bridge)
     KernelEntry(
@@ -1685,6 +1716,68 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="torch-op",
         exempt_reason="bincount counts integer owner ids; table rows move through all_to_all, "
         "index_select and index_copy_ without arithmetic: exact regardless of order.",
+    ),
+    # ------------------------------------------------------------ DeepSeek-V4.1 (megatron.bridge)
+    KernelEntry(
+        name="deepseek_v41_engram_table_lookup",
+        sources=("megatron/bridge/models/deepseek/deepseek_v41/modeling/engram.py",),
+        tests=(K + "test_deepseek_v41_engram.py",),
+        kind="torch-op",
+        notes="Engram hash-table rows are read with F.embedding on a single expert-parallel rank "
+        "and with index_select on the rank that owns the rows of a sharded table; both backward "
+        "passes add the gradients of repeated rows into the table. In fixed-size messages (used "
+        "in a full-iteration CUDA graph) a rank asks an owner for a row once and adds the "
+        "gradients of its requests for that row in FP32 with index_add_. The replay covers the "
+        "rows, the table gradients and that sum under torch.use_deterministic_algorithms(True), "
+        "as --deterministic-mode sets it. bincount, sort and scatter only place integer owner, "
+        "table and row ids, and the all_to_all exchange moves rows and row gradients without "
+        "arithmetic. With gradient accumulation fusion the owner adds its table gradients "
+        "through Megatron Core's embedding function (entry fused_embedding_wgrad).",
+    ),
+    KernelEntry(
+        name="deepseek_v41_sparse_attention_rows",
+        sources=("megatron/bridge/models/deepseek/deepseek_v41/modeling/ops.py",),
+        tests=(K + "test_deepseek_v41_attention_rows.py",),
+        kind="torch-op",
+        notes="The plain PyTorch sparse attention gathers the key/value rows that every query "
+        "attends to; its backward adds the gradients of all reads of a row with index_add_, in "
+        "FP32, and rounds once. The replay covers the attention output and the gradients of the "
+        "queries and of the rows under torch.use_deterministic_algorithms(True), as "
+        "--deterministic-mode sets it.",
+    ),
+    KernelEntry(
+        name="fused_mhc_single_pass",
+        sources=(
+            "megatron/bridge/models/deepseek/deepseek_v41/modeling/fused_mhc_single_pass.py",
+            "megatron/bridge/models/deepseek/deepseek_v41/modeling/fused_mhc_single_pass_cute.py",
+        ),
+        tests=(K + "test_fused_mhc_single_pass.py",),
+        kind="triton",
+        notes="One DeepSeek-V4.1 hyper-connection sublayer on the fused single-pass kernels of "
+        "the open DeepSeek-V4.1 kernel work: collapse with the mixing coefficients, write-back, "
+        "and the gradients of the streams summed in one pass (CuTe DSL write-back backward on "
+        "compute capability 10.x).",
+    ),
+    KernelEntry(
+        name="fused_engram_gate",
+        sources=("megatron/bridge/models/deepseek/deepseek_v41/modeling/fused_engram_gate.py",),
+        tests=(K + "test_engram_gate.py",),
+        kind="triton",
+        notes="The DeepSeek-V4.1 Engram gate of the open DeepSeek-V4.1 kernel work: one program "
+        "per (token, stream) forward; backward by token chunk and hidden block, each program "
+        "writing its own slice of FP32 partial sums of the weight gradients, which one kernel "
+        "adds in chunk order. No atomics; launch configurations depend on the shapes only.",
+    ),
+    KernelEntry(
+        name="deepseek_v41_fused_kernel_dispatch",
+        sources=("megatron/bridge/models/deepseek/deepseek_v41/modeling/kernels.py",),
+        kind="dispatch",
+        exempt_reason="Calls FlashMLA's sparse attention forward, cuDNN's default sparse-attention "
+        "and sparse-indexer backward (both accumulate with atomics) and the fused mHC operations "
+        "in their default modes, which are not bit-exact across runs. With --deterministic-mode "
+        "the DeepSeek-V4.1 layers do not use this module: an unset dsa_kernel_backend resolves to "
+        "the plain PyTorch arithmetic and an explicit 'cudnn' is rejected. Numerical parity with "
+        "that arithmetic is in tests/unit_tests/bridge/deepseek/test_deepseek_v41_kernels.py.",
     ),
 )
 

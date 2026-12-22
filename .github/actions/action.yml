@@ -453,8 +453,10 @@ runs:
         EXIT_CODE=0
         # NeMo Run asks the runner's Docker daemon to bind the checkout and job directory
         # into the test container. Keep their absolute paths identical in the launcher.
+        # The launcher reads UNIT_TEST_RECIPE_BUCKET, so pass it through when it is set.
         IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$CONTAINER_IMAGE")
         docker run --rm --init --env NVIDIA_VISIBLE_DEVICES=void --env IMAGE_ID="$IMAGE_ID" \
+          --env UNIT_TEST_RECIPE_BUCKET \
           --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock \
           --volume "$PWD:$PWD" --workdir "$PWD" \
           --entrypoint /bin/bash "$IMAGE_ID" job.sh || EXIT_CODE=$?

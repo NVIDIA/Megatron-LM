@@ -100,9 +100,8 @@ IMAGE_TOKEN_ID, VIDEO_TOKEN_ID, VISION_START_TOKEN_ID, VISION_END_TOKEN_ID = 250
 def _reference_gated_delta_rule_in_pytorch(monkeypatch):
     """Run the Transformers reference's Gated DeltaNet with its PyTorch implementation.
 
-    Transformers binds FLA's kernels when FLA is installed, and recent FLA refuses the gated
-    backward on Hopper with Triton >= 3.4 unless tilelang is installed. The PyTorch path keeps
-    the FP32 reference independent of the FLA installation.
+    Keep the FP32 reference independent of FLA, whose gated backward can reject
+    Hopper GPUs with Triton >= 3.4.
     """
     # Transformers >= 5.26 generates a second copy of the model code for qwen4_moe.
     for causal_lm in ("Qwen4ExpForCausalLM", "Qwen4MoeForCausalLM"):
@@ -110,8 +109,14 @@ def _reference_gated_delta_rule_in_pytorch(monkeypatch):
             continue
         modeling = importlib.import_module(getattr(transformers, causal_lm).__module__)
         for name in ("torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule"):
-            reference = inspect.unwrap(getattr(modeling, name))
-            assert reference.__module__ == modeling.__name__, reference
+            fn = getattr(modeling, name)
+            if isinstance(fn, torch.nn.Module):
+                # Transformers 5.25 wraps the FLA dispatcher in a kernels module.
+                # Its forward closes over the dispatcher without exposing __wrapped__.
+                fn = inspect.getclosurevars(fn.forward).nonlocals["func"]
+            reference = inspect.unwrap(fn)
+            assert inspect.isfunction(reference), reference
+            assert reference.__globals__ is vars(modeling), reference
             monkeypatch.setattr(modeling, name, reference)
 
 
@@ -250,8 +255,9 @@ class TestQwen4ExpToyConversion:
             if rank == 0:
                 _save_text_checkpoint(str(hf_path))
             torch.distributed.barrier()
+            # Transformers 5.25 enables Hub kernels by default. Keep the HF reference local.
             hf_model = transformers.Qwen4ExpForCausalLM.from_pretrained(
-                str(hf_path), dtype=torch.float32
+                str(hf_path), dtype=torch.float32, use_kernels=False
             )
             hf_model = hf_model.cuda().eval()
             source = _load_safetensors(str(hf_path))
@@ -359,6 +365,8 @@ class TestQwen4ExpToyConversion:
             bridge = AutoBridge.from_hf_pretrained(str(hf_path), text_only=text_only)
             bridge_name = type(bridge._model_bridge).__name__
             config = _fp32_model_config(bridge, tensor_parallel_size=1, force_sparse=True)
+            # This FP32 conversion test uses TP=EP=1. NCCL EP requires a multi-rank group.
+            config.moe_token_dispatcher_type = "alltoall"
             models = bridge.get_model(config, wrap_with_ddp=False)
             model = models[0]
 
@@ -387,7 +395,9 @@ class TestQwen4ExpToyConversion:
                     # same model, but selects the saved weight layout by the config model type.
                     hf_class = transformers.Qwen4ExpForConditionalGeneration
                     hf_kwargs["config"] = _vl_config()
-                hf_model = hf_class.from_pretrained(str(hf_path), dtype=torch.float32, **hf_kwargs)
+                hf_model = hf_class.from_pretrained(
+                    str(hf_path), dtype=torch.float32, use_kernels=False, **hf_kwargs
+                )
                 hf_model = hf_model.cuda().eval()
                 model.eval()
                 # Transformers builds its multimodal positions from per-token modality types
