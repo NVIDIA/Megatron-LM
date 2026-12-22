@@ -190,8 +190,8 @@ if you need a complete training resume.
 
 Use a builder-backed model configuration and `torch_dist` checkpoints. Native
 LoRA training does not support FSDP, meta-device initialization, FP4 compute,
-GTP weight rematerialization, MIMO, or ModelOpt transformations. DoRA and MultiLoRA
-are not supported. Adapter checkpoint import/export to Hugging Face and a
+GTP weight rematerialization, MIMO, or ModelOpt transformations. DoRA is
+not supported. Adapter checkpoint import/export to Hugging Face and a
 checkpoint merge workflow are not provided.
 
 Use `transformer_impl="transformer_engine"` for inference with adapters.

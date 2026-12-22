@@ -55,6 +55,7 @@ from megatron.core.transformer.peft.expert_adapters import GroupedExpertLinearAd
 from megatron.core.transformer.peft.lora import ModuleDict
 from megatron.core.transformer.peft.utils import get_adapter_attributes_from_linear
 from megatron.core.transformer.peft.wrappers import AdapterWrapper
+from megatron.core.utils import ensure_params_ready
 
 _GROUPED_MM_ALIGNMENT_BYTES = 16
 _GROUPED_MM_AUTOGRAD_DTYPES = (torch.bfloat16, torch.float16)
@@ -290,6 +291,8 @@ class MultiLoRALinear(AdapterWrapper):
             raise ValueError("Adapter slot counts must cover every token in this microbatch")
         offsets = tokens_per_adapter.cumsum(dim=0, dtype=torch.int32)
 
+        # Reading weights directly bypasses the projection modules' gather pre-hooks.
+        ensure_params_ready(self.adapter.parameters())
         stacked_A = torch.stack([a.linear_in.weight for a in self.adapter.values()])
         stacked_B = torch.stack([a.linear_out.weight for a in self.adapter.values()])
 
@@ -573,6 +576,7 @@ class MultiLoRAGroupedExpertLinear(MultiLoRALinear):
         # grad hook per trainable parameter, and a slot missing from the graph
         # would leave its bucket incomplete. torch.stack below provides that in
         # the normal path; the empty path needs an explicit zero term.
+        ensure_params_ready(self.adapter.parameters())
         if routing.num_tokens == 0:
             zero_term = (
                 sum(

@@ -192,3 +192,101 @@ def test_multi_lora_grouped_experts_route_packed_tokens():
             assert slot.linear_out.weight.grad.abs().sum() > 0
     finally:
         Utils.destroy_model_parallel()
+
+
+def test_grouped_mm_matches_independent_slot_linears(monkeypatch):
+    from unittest.mock import Mock
+
+    from megatron.core.transformer.peft.multi_lora import _can_use_grouped_mm, _dense_multi_lora_mm
+
+    counts = (16, 32)
+    x = torch.randn(sum(counts), 32, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    weights = torch.randn(2, 16, 32, dtype=x.dtype, device=x.device, requires_grad=True)
+    if not _can_use_grouped_mm(x, weights.transpose(1, 2)):
+        pytest.skip("Requires CUDA grouped MM with BF16 support")
+    grouped_mm = Mock(wraps=torch._grouped_mm)
+    monkeypatch.setattr(torch, "_grouped_mm", grouped_mm)
+    offsets = torch.tensor(counts, device=x.device).cumsum(0, dtype=torch.int32)
+    actual = _dense_multi_lora_mm(x, weights, token_splits=counts, offsets=offsets)
+    grouped_mm.assert_called_once()
+    expected = torch.cat(
+        [nn.functional.linear(rows, w) for rows, w in zip(x.split(counts), weights)]
+    )
+    upstream = torch.randn_like(expected)
+    torch.testing.assert_close(actual, expected)
+    for grad, reference in zip(
+        torch.autograd.grad(actual, (x, weights), upstream),
+        torch.autograd.grad(expected, (x, weights), upstream),
+    ):
+        torch.testing.assert_close(grad, reference)
+
+
+def test_multi_lora_reads_gathered_weights_after_optimizer_step():
+    from collections import OrderedDict
+
+    from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+    from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
+    from megatron.core.transformer.peft.multi_lora_routing import set_tokens_per_adapter_slot
+
+    if Utils.world_size < 2:
+        pytest.skip("Requires two data-parallel ranks")
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        cfg = TransformerConfig(
+            num_layers=1, hidden_size=32, num_attention_heads=2, gradient_accumulation_fusion=False
+        )
+        proj = ColumnParallelLinear(
+            32,
+            32,
+            config=cfg,
+            init_method=cfg.init_method,
+            bias=False,
+            gather_output=False,
+            tp_group=groups.tp,
+        )
+        model = nn.Sequential(OrderedDict(proj=proj))
+        apply_lora(
+            model, MultiLoRAConfig(target_modules=["proj"], dim=4, alpha=4), pg_collection=groups
+        )
+        model.cuda()
+        ddp = DistributedDataParallel(
+            cfg,
+            DistributedDataParallelConfig(
+                use_distributed_optimizer=True, overlap_param_gather=True, overlap_grad_reduce=True
+            ),
+            model,
+            pg_collection=groups,
+        )
+        optimizer = get_megatron_optimizer(
+            OptimizerConfig(optimizer="adam", lr=0.01, use_distributed_optimizer=True),
+            [ddp],
+            use_gloo_process_groups=True,
+        )
+        set_tokens_per_adapter_slot(model, torch.tensor([1, 2]))
+        x = torch.ones(3, 1, 32, device="cuda")
+        ddp.zero_grad_buffer()
+        optimizer.zero_grad()
+        before = ddp(x)[0]
+        before.sum().backward()
+        ddp.finish_grad_sync()
+        assert optimizer.step()[0]
+
+        ddp.zero_grad_buffer()
+        with torch.no_grad():
+            actual = ddp(x)[0]
+            # The independent reference reads the complete post-update parameters.
+            ddp.start_param_sync(force_sync=True)
+            base = model.proj.to_wrap(x)[0]
+            updates = [
+                nn.functional.linear(
+                    nn.functional.linear(rows, slot.linear_in.weight), slot.linear_out.weight
+                )
+                for rows, slot in zip(x.split([1, 2]), model.proj.adapter.values())
+            ]
+            expected = base + torch.cat(updates)
+        assert not torch.equal(before, expected)
+        torch.testing.assert_close(actual, expected)
+    finally:
+        Utils.destroy_model_parallel()
