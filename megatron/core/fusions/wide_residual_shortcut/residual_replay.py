@@ -63,7 +63,7 @@ class _DeferredColumnPack:
     __slots__ = ("tensor", "row_storage", "slot", "size")
 
     def __init__(self, tensor):
-        self.tensor = tensor
+        self.tensor = tensor.detach() if tensor.grad_fn is not None else tensor
         self.row_storage = tensor._rowwise_data.untyped_storage()._cdata
         self.slot = None
         self.size = None
@@ -103,7 +103,7 @@ def _pack_bf16_activation(tensor):
         return _PackedActivation(slot, tensor)
     if column_slot(tensor) is not None:
         return _DeferredColumnPack(tensor)
-    return tensor
+    return tensor.detach() if tensor.grad_fn is not None else tensor
 
 
 def _unpack_bf16_activation(packed):
