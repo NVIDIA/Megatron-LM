@@ -89,20 +89,25 @@ def test_packed_kda_scan(cp_size, mode):
         inputs = [x.requires_grad_() for x in (q, k, v, g, beta, a, bias)]
         shards = [x[:, local].detach().requires_grad_() for x in inputs[:5]] + [a, bias]
 
-        for case, bounds in enumerate(
+        layouts = [
+            [0, length],
+            # Rank one sends a short prefix gradient, but can start
+            # its longer independent suffix immediately.
             (
-                [0, length],
-                # Rank one sends a short prefix gradient, but can start
-                # its longer independent suffix immediately.
-                (
-                    [0, shard + 2, *range(2 * shard, length + 1, shard)]
-                    if normalize
-                    else [0, 1, shard - 1, shard + 2, length - 1, length]
-                ),
-                list(range(0, length + 1, shard)),
-                [0, length],
+                [0, shard + 2, *range(2 * shard, length + 1, shard)]
+                if normalize
+                else [0, 1, shard - 1, shard + 2, length - 1, length]
+            ),
+            list(range(0, length + 1, shard)),
+            [0, length],
+        ]
+        if normalize:
+            # Each 129-token shard ends a document at the 64-row prefetch
+            # boundary and starts a 65-row document with a one-row tail.
+            layouts.append(
+                [pos for start in range(0, length, shard) for pos in (start, start + 64)] + [length]
             )
-        ):
+        for case, bounds in enumerate(layouts):
             if mode == "cudnn_nvlink":
                 # Exercise the same mailbox with and without saved states.
                 backend = _build_kda(

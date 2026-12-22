@@ -233,6 +233,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/fusions/kda_gdr.py",
             "megatron/core/fusions/kda_scan.py",
             "megatron/core/fusions/kda_persistent.py",
+            "megatron/core/fusions/kda_frost.py",
         ),
         tests=(K + "test_kda_gdr.py",),
         kind="triton",

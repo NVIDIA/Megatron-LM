@@ -39,9 +39,10 @@ from cutlass.cute.arch.nvvm_wrappers import inline_ptx
 from cutlass.cute.runtime import from_dlpack, make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from megatron.core.fusions.kda_frost import frost_kda_bprop as _adjoint
+
 # Inline the device bodies. Neither FROST host launcher is invoked.
 _prefill = cute.jit(inspect.unwrap(fwd.frost_kda_prefill))
-_adjoint = cute.jit(inspect.unwrap(bwd.frost_kda_bprop))
 
 
 @dsl_user_op
@@ -169,6 +170,10 @@ class _Plan:
         )
         if reverse:
             self.cfg = bwd.build_cfg(**args, use_dstate_in=True, use_dstate0=False)
+            # Each state has two consumers, the K projection and the
+            # state copy into tensor memory. TMA can run one tile ahead.
+            self.cfg.smem_state_stages = 2
+            self.cfg.state_cosize = self.cfg.smem_state_stages * self.cfg.d_k * self.cfg.d_v
             # Register budgets for the three compute groups and the service warps.
             # Four groups of 128 threads share the 65536-register SM budget.
             self.cfg.num_regs_compute_group_0 = 144
@@ -183,6 +188,25 @@ class _Plan:
                 enable_checkpoints=True,
                 checkpoint_dtype=BFloat16,
             )
+
+            # Four slots let the two alternating producer groups use the
+            # same phase for the raw inputs, gate exchange and beta.
+            cfg = self.cfg
+            cfg.smem_raw_stages = cfg.smem_raw_bar_stages = 4
+            cfg.q_cosize = cfg.k_cosize = cfg.smem_raw_stages * cfg.d_k * cfg.b_t
+            cfg.v_cosize = cfg.smem_raw_stages * cfg.d_v * cfg.b_t
+            cfg.gate_cosize = cfg.q_cosize * cfg.gate_dtype.width // 32
+            cfg.beta_cosize = cfg.smem_raw_bar_stages * cfg.b_t
+            # Keep extra output accumulators in unused tensor memory,
+            # shifting the K and update operands past the deeper ring.
+            cfg.tmem_q_state_acc_stages = 4
+            cfg.tmem_state_k_acc_offset = (
+                cfg.tmem_q_state_acc_offset + cfg.tmem_q_state_acc_stages * cfg.b_t
+            )
+            cfg.tmem_u_acc_offset = cfg.tmem_state_k_acc_offset + cfg.b_t
+            cfg.tmem_y_input_offset = cfg.tmem_u_acc_offset + cfg.b_t
+            cfg.tmem_u_input_offset = cfg.tmem_y_input_offset + cfg.b_t // 2
+            assert cfg.tmem_u_input_offset + cfg.b_t // 2 <= 512
 
         if self.extra:
             del args["use_initial_state"]
@@ -645,21 +669,40 @@ class _Plan:
             suma[j] = Float32(0)
             sumd[j] = Float32(0)
         mult = cute.math.exp(a[head], fastmath=True)
-        for t in cutlass.range(start + tid // 8, end, 64, unroll=1):
-            offset = cute.assume((t * self.h + head) * 128 + channel, divby=16)
-            x = cute.make_tensor(g.iterator + offset, cute.make_layout(16)).load().to(Float32)
-            d = cute.make_tensor(dg.iterator + offset, cute.make_layout(16))
-            dy = d.load().to(Float32)
-            out = cute.make_rmem_tensor(16, Float32)
-            for j in cutlass.range_constexpr(16):
-                z = (x[j] + bias[j]) * mult
-                s = sigmoid(z)
-                w = (dy[j] * Float32(self.bound)) * (s * (Float32(1) - s))
-                raw = w * mult
-                out[j] = raw
-                suma[j] += w * z
-                sumd[j] += raw
-            d.store(out.load().to(BFloat16))
+        # A lane owns a fixed 16-channel slice every 64 rows. Keep the
+        # queued inputs in BF16 and consume both before overwriting dg.
+        row = start + tid // 8
+        if row < end:
+            first = cute.assume((row * self.h + head) * 128 + channel, divby=16)
+            cached_x = cute.make_rmem_tensor(16, BFloat16)
+            cached_d = cute.make_rmem_tensor(16, BFloat16)
+            cached_x.store(cute.make_tensor(g.iterator + first, cute.make_layout(16)).load())
+            cached_d.store(cute.make_tensor(dg.iterator + first, cute.make_layout(16)).load())
+            for t in cutlass.range(row, end, 64, unroll=1):
+                offset = cute.assume((t * self.h + head) * 128 + channel, divby=16)
+                d = cute.make_tensor(dg.iterator + offset, cute.make_layout(16))
+                x = cached_x.load().to(Float32)
+                dy = cached_d.load().to(Float32)
+                # Repeat the last valid load on the drain iteration to
+                # keep the prefetch in bounds without a divergent branch.
+                next_row = t + 64 if t + 64 < end else t
+                next_offset = cute.assume((next_row * self.h + head) * 128 + channel, divby=16)
+                cached_x.store(
+                    cute.make_tensor(g.iterator + next_offset, cute.make_layout(16)).load()
+                )
+                cached_d.store(
+                    cute.make_tensor(dg.iterator + next_offset, cute.make_layout(16)).load()
+                )
+                out = cute.make_rmem_tensor(16, Float32)
+                for j in cutlass.range_constexpr(16):
+                    z = (x[j] + bias[j]) * mult
+                    s = sigmoid(z)
+                    w = (dy[j] * Float32(self.bound)) * (s * (Float32(1) - s))
+                    raw = w * mult
+                    out[j] = raw
+                    suma[j] += w * z
+                    sumd[j] += raw
+                d.store(out.load().to(BFloat16))
         # Four lanes per channel contribute one partial per warp.
         for j in cutlass.range_constexpr(16):
             for step in cutlass.range_constexpr(2):

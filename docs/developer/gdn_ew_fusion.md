@@ -110,6 +110,16 @@ handles one document and head, constructs its tensor maps, and exchanges
 FP32 boundary states through symmetric memory. For a document spanning
 three or more ranks, interior ranks also compute affine maps while waiting
 for their incoming state. Backward reuses the forward transition transposed.
+The forward scan uses four shared-memory input slots and four tensor-memory
+output slots. Backward alternates between two shared-memory checkpoints.
+The load warp can fetch the next checkpoint while the matrix and copy
+warps consume the current one. Both must release the slot before reuse.
+
+The backward gate epilogue prefetches the next 16-channel
+slice of both the gate and its gradient in BF16 registers. It overwrites
+the gradient in place after reading it. These buffers are local to the
+kernel and do not add saved activations.
+
 The last CTA for each head reduces gate gradients in fixed document order.
 This changes the FP32 summation order relative to standalone cuDNN.
 
