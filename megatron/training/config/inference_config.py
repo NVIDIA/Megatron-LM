@@ -293,6 +293,11 @@ class InferenceSetupConfig:
     disagg_kv_transport_backend: Literal["nixl", "nccl"] = "nixl"
     """Backend for native disaggregated KV and recurrent-state transfers."""
 
+    disagg_kv_transfer_fabric_memory: bool | None = None
+    """Allocate the disaggregated transfer buffers as CUDA VMM memory with FABRIC handles,
+    so NIXL reads between nodes of one NVLink domain use NVLink. ``None`` enables it when
+    the GPU supports FABRIC handles and an IMEX channel is visible."""
+
     # ---------------- Mamba inference state dtypes ----------------
     # NOTE: These are provided on the CLI as strings ("bf16"/"fp16"/"fp32") but are mapped to the
     # corresponding torch dtype during argument validation (see validate_args in arguments.py).
@@ -395,6 +400,7 @@ class InferenceSetupConfig:
         Returns:
             A fully-populated runtime ``InferenceConfig``.
         """
+        from megatron.core.inference.bind_address import resolve_bind_host
         from megatron.core.inference.config import (
             AsyncScheduleMode,
             CudaGraphSizingDistribution,
@@ -407,7 +413,6 @@ class InferenceSetupConfig:
             layer_types_from_model,
             mtp_layer_types_from_model,
         )
-        from megatron.core.inference.bind_address import resolve_bind_host
         from megatron.core.inference.shards_spec import spec_declares_disaggregation
         from megatron.core.transformer.enums import InferenceCudaGraphScope
         from megatron.core.utils import get_attr_wrapped_model
@@ -509,6 +514,7 @@ class InferenceSetupConfig:
                 else None
             ),
             kv_transport_backend=self.disagg_kv_transport_backend,
+            kv_transfer_fabric_memory=self.disagg_kv_transfer_fabric_memory,
             metrics_writer=metrics_writer,
             logging_step_interval=self.inference_logging_step_interval,
             num_speculative_tokens=self.num_speculative_tokens,
