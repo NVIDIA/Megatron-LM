@@ -2206,6 +2206,9 @@ class TransformerConfig(ModelParallelConfig):
 
     def _validate_te_fused_moe_op(self) -> None:
         """Validate the NCCL EP plus TE grouped-MLP execution contract."""
+        # Import locally because moe_utils also imports TransformerConfig.
+        from megatron.core.transformer.moe import moe_utils
+
         if not self.num_moe_experts or not self.moe_grouped_gemm:
             raise ValueError("The TE MoE backend requires grouped MoE experts")
         # Sequence parallelism gives each attention TP rank distinct tokens with the
@@ -2262,11 +2265,7 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError("The TE MoE backend requires moe_single_grouped_weight=True")
         if not self.moe_router_fusion:
             raise ValueError("The TE MoE backend requires moe_router_fusion=True")
-        from megatron.core.transformer.moe.moe_utils import (
-            fused_topk_with_score_function_supports_topk_indices,
-        )
-
-        if not fused_topk_with_score_function_supports_topk_indices:
+        if not moe_utils.fused_topk_with_score_function_supports_topk_indices:
             raise ValueError("The TE MoE backend requires a fused router with topk_indices support")
         # Per-expert dropping needs the full routing map. Negative factors disable dropping.
         capacity = self.moe_expert_capacity_factor
@@ -2292,11 +2291,17 @@ class TransformerConfig(ModelParallelConfig):
             or self.moe_expert_rank_capacity_factor <= 0
         ):
             raise ValueError("The TE MoE backend requires a positive finite rank capacity factor")
-        if self.moe_dispatch_fwd_dtype == "mxfp8" or self.moe_combine_bwd_dtype == "mxfp8":
-            if not self.fp8 or self.hidden_size % 512:
-                raise ValueError(
-                    "TE MXFP8 communication requires MXFP8 compute and hidden_size%512=0"
-                )
+        # A per-module recipe can change compute precision after config validation.
+        # Check the effective compute and communication pair in the TE backend.
+        if self.moe_dispatch_fwd_dtype != self.moe_combine_bwd_dtype:
+            raise ValueError(
+                "The TE MoE backend requires matching --moe-dispatch-fwd-dtype and "
+                "--moe-combine-bwd-dtype."
+            )
+        if self.moe_dispatch_fwd_dtype not in ("bf16", "mxfp8"):
+            raise ValueError("The TE MoE backend supports only BF16 and MXFP8 communication")
+        if self.moe_dispatch_fwd_dtype == "mxfp8" and self.hidden_size % 512:
+            raise ValueError("TE MXFP8 communication requires hidden_size divisible by 512")
         options = self.moe_megakernel_backend_config
         if options is not None:
             if not isinstance(options, dict) or options.keys() - {"max_tokens_per_rank"}:
@@ -3447,6 +3452,8 @@ class TransformerConfig(ModelParallelConfig):
             self._validate_te_fused_moe_op()
 
         if self.moe_megakernel_backend == "mok":
+            if self.quant_recipe is not None:
+                raise ValueError("MOK does not support --te-precision-config-file.")
             if self.moe_router_dtype == "fp64":
                 raise ValueError("MOK does not support moe_router_dtype='fp64'; use 'fp32' instead")
             if self.use_transformer_engine_op_fuser:

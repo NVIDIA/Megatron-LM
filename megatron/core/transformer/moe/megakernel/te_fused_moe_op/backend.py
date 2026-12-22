@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
@@ -44,6 +45,8 @@ class TEFusedMoEOp(MegakernelBackend):
             raise ImportError(
                 "moe_megakernel_backend='te' requires Transformer Engine 2.21.0 or newer"
             )
+        if os.environ.get("NVTE_MOE_OVERLAP") != "1":
+            raise ValueError("Set NVTE_MOE_OVERLAP=1 to enable the TE MoE backend.")
         if ep_group.size() < 2:
             raise ValueError("The TE MoE backend requires at least two expert-parallel ranks")
         self.config = config

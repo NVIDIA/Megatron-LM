@@ -10,6 +10,15 @@ import torch.nn.functional as F
 
 from megatron.core.transformer.transformer_config import TransformerConfig
 
+_MXFP8_CONFIG = dict(
+    fp8="e4m3", fp8_recipe="mxfp8", moe_dispatch_fwd_dtype="mxfp8", moe_combine_bwd_dtype="mxfp8"
+)
+
+
+@pytest.fixture(autouse=True)
+def _enable_ep_overlap(monkeypatch):
+    monkeypatch.setenv("NVTE_MOE_OVERLAP", "1")
+
 
 def te_config(**overrides):
     """Minimal supported backend configuration without optional execution features."""
@@ -41,18 +50,51 @@ def te_config(**overrides):
     return TransformerConfig(**values)
 
 
-@pytest.mark.parametrize("precision", ["bf16", "mxfp8", "mxfp8_params", "mxfp8_wire"])
-def test_te_backend_precision_config(precision):
-    options = {}
-    if precision != "bf16":
-        options.update(fp8="e4m3", fp8_recipe="mxfp8")
-    if precision == "mxfp8_params":
-        options["fp8_param"] = True
-    if precision == "mxfp8_wire":
-        options.update(moe_dispatch_fwd_dtype="mxfp8", moe_combine_bwd_dtype="mxfp8")
+@pytest.mark.parametrize("options", [{}, _MXFP8_CONFIG, dict(_MXFP8_CONFIG, fp8_param=True)])
+def test_te_backend_precision_config(options):
     config = te_config(**options)
     assert config.moe_megakernel_backend == "te"
     assert not config.use_transformer_engine_op_fuser
+
+
+@pytest.mark.parametrize("option", ["moe_dispatch_fwd_dtype", "moe_combine_bwd_dtype"])
+def test_te_backend_requires_matching_communication_dtypes(option):
+    with pytest.raises(ValueError, match="--moe-dispatch-fwd-dtype and --moe-combine-bwd-dtype"):
+        te_config(**{option: "mxfp8"})
+
+
+def test_te_backend_checks_wire_alignment_independently_of_global_compute():
+    wire = dict(moe_dispatch_fwd_dtype="mxfp8", moe_combine_bwd_dtype="mxfp8")
+    te_config(**wire)
+    with pytest.raises(ValueError, match="hidden_size divisible by 512"):
+        te_config(hidden_size=768, **wire)
+
+
+@pytest.mark.parametrize("setting", [None, "0", "true", "1"])
+def test_te_backend_requires_explicit_overlap(monkeypatch, setting):
+    from megatron.core.transformer.moe.megakernel.te_fused_moe_op import backend
+
+    monkeypatch.setattr(backend, "is_te_min_version", lambda version: True)
+    if setting is None:
+        monkeypatch.delenv("NVTE_MOE_OVERLAP", raising=False)
+    else:
+        monkeypatch.setenv("NVTE_MOE_OVERLAP", setting)
+    kwargs = dict(
+        config=te_config(moe_router_fusion=True),
+        ep_group=SimpleNamespace(size=lambda: 2),
+        routed_experts=torch.nn.Identity(),
+        shared_experts=None,
+        num_local_experts=2,
+    )
+    if setting == "1":
+        backend.TEFusedMoEOp(**kwargs)
+    else:
+        with pytest.raises(ValueError, match="NVTE_MOE_OVERLAP=1"):
+            backend.TEFusedMoEOp(**kwargs)
+
+
+def test_native_moe_allows_mxfp8_compute_with_default_bf16_communication():
+    te_config(moe_megakernel_backend=None, fp8="e4m3", fp8_recipe="mxfp8")
 
 
 def test_te_backend_parallel_folding():

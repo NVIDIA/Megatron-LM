@@ -1266,7 +1266,9 @@ class TestNcclEpPagedStashing:
     @pytest.mark.parametrize("zero_copy", [False, True])
     @pytest.mark.parametrize("wire_dtype", ["bf16", "mxfp8"])
     @pytest.mark.parametrize("megakernel_backend", [None, "te"])
-    def test_forward_backward_4_layers(self, zero_copy, wire_dtype, megakernel_backend):
+    def test_forward_backward_4_layers(
+        self, zero_copy, wire_dtype, megakernel_backend, monkeypatch
+    ):
         """Test paged stashing with 4 MoE layers on ncclep static shape: two passes match.
 
         zero_copy=True additionally exercises the ncclEP symm-mem zero-copy IO under paged stash.
@@ -1277,6 +1279,8 @@ class TestNcclEpPagedStashing:
             pytest.skip("NCCL EP is not available")
         if zero_copy and not is_nccl_ep_zero_copy_available():
             pytest.skip("NCCL EP zero-copy TE API is not available")
+        if megakernel_backend == "te":
+            monkeypatch.setenv("NVTE_MOE_OVERLAP", "1")
         if zero_copy and megakernel_backend == "te":
             pytest.skip("The TE fused MoE op backend does not support zero-copy")
         if (
@@ -1302,6 +1306,7 @@ class TestNcclEpPagedStashing:
             moe_flex_dispatcher_backend="ncclep",
             test_dtype=torch.bfloat16,
             bf16=megakernel_backend == "te",
+            fp8=None if megakernel_backend == "te" and wire_dtype == "bf16" else "e4m3",
             fp8_param=megakernel_backend == "te" and wire_dtype == "mxfp8",
             moe_megakernel_backend=megakernel_backend,
             moe_single_grouped_weight=megakernel_backend == "te",
