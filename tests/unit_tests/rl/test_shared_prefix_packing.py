@@ -69,7 +69,9 @@ def test_share_prefixes_launch_check(balancing, coefficients, graphs, modules, r
     """The launch check of megatron/rl refuses the model, and its whole message is the option
     and the reasons of the row."""
     moe = dict(moe_router_load_balancing_type=balancing, moe_aux_loss_coeff=coefficients)
-    moe.update(num_moe_experts=8)  # a load-balancing loss and a router graph need an MoE layer
+    # A load-balancing loss and a router graph need an MoE layer. The default dispatcher of an
+    # MoE model, flex with NCCL-EP, needs TP x EP above 1.
+    moe.update(num_moe_experts=8, moe_token_dispatcher_type="alltoall")
     message = f"{OPTION} does not support {reason}."
     if graphs is None:
         row = Row(pattern="*E", config=moe)
