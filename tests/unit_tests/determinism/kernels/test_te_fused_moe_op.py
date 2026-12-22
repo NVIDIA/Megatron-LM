@@ -14,7 +14,7 @@ from tests.unit_tests.transformer.moe.test_te_fused_moe_op import te_config
 
 @pytest.mark.launch_on_gb200
 @pytest.mark.parametrize("routing_preprocessed", [False, True])
-def test_te_fused_moe_op_replay(routing_preprocessed):
+def test_te_fused_moe_op_replay(routing_preprocessed, monkeypatch):
     """Compare output, input, router, and expert gradients byte-for-byte across replays."""
     from megatron.core.models.gpt.gpt_layer_specs import (
         get_gpt_layer_with_transformer_engine_submodules,
@@ -31,6 +31,8 @@ def test_te_fused_moe_op_replay(routing_preprocessed):
     if not all(hasattr(ops, name) for name in ("MoeDispatch", "MoeCombine")):
         pytest.skip("requires TE with NCCL EP dispatch/combine operations")
 
+    # Use the EP overlap kernel for deterministic BF16 routing gradients.
+    monkeypatch.setenv("NVTE_MOE_OVERLAP", "1")
     Utils.initialize_model_parallel(expert_model_parallel_size=2)
     try:
         model_parallel_cuda_manual_seed(1234)

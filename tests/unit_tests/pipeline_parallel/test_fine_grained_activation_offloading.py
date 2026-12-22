@@ -1135,6 +1135,7 @@ def test_partial_offload_warmup_preserves_attention_output(monkeypatch, attentio
     ],
 )
 def test_gpt_fine_grained_activation_offloading_correctness_and_memory(
+    monkeypatch,
     is_moe: bool,
     is_mla: bool,
     offload_modules: List[str],
@@ -1158,6 +1159,10 @@ def test_gpt_fine_grained_activation_offloading_correctness_and_memory(
         pytest.skip("MXFP8 requires Blackwell or newer")
     expert_parallel_size = config_overrides.get("expert_model_parallel_size", 1)
     is_te_moe = config_overrides.get("moe_megakernel_backend") == "te"
+    if is_te_moe:
+        # Fix EP delivery and reduction order across the two independently built models.
+        monkeypatch.setenv("NVTE_MOE_OVERLAP", "1")
+        monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "0")
     if Utils.world_size % expert_parallel_size:
         pytest.skip(f"Requires a world size divisible by EP={expert_parallel_size}")
     Utils.initialize_model_parallel(
