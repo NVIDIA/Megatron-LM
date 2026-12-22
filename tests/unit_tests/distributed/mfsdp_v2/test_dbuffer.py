@@ -1012,13 +1012,13 @@ def test_tensor_atomic_init_normal(distributed_setup):
         device=distributed_setup.device,
     )
 
-    expected_offset_numel_by_rank = [(0, 12), (12, 16), (28, 0), (28, 24)]
+    expected_offset_numel_by_rank = [(0, 64), (64, 64), (128, 0), (128, 85)]
     offset_numel = expected_offset_numel_by_rank[mesh.get_local_rank(0)]
     assert buffer.layout.tensor_shapes == tuple(shapes)
-    assert buffer.layout.tensor_to_offset == (0, 12, 28, 31)
-    assert buffer.layout.size == 52
-    assert buffer.layout.rank_to_offset == (0, 12, 28, 28)
-    assert [buffer.layout.rank_size(rank) for rank in range(4)] == [12, 16, 0, 24]
+    assert buffer.layout.tensor_to_offset == (0, 64, 128, 192)
+    assert buffer.layout.size == 213
+    assert buffer.layout.rank_to_offset == (0, 64, 128, 128)
+    assert [buffer.layout.rank_size(rank) for rank in range(4)] == [64, 64, 0, 85]
     assert buffer.layout.dp_size == 4
     assert not buffer.layout.has_equal_shard_sizes
     assert (buffer.offset, buffer.local_buffer.numel()) == offset_numel
@@ -1139,12 +1139,12 @@ def test_replicate_placement_with_tensor_atomic_layout(distributed_setup):
     )
 
     assert buffer.layout.tensor_shapes == tuple(shapes)
-    assert buffer.layout.tensor_to_offset == (0, 12, 28, 31)
-    assert buffer.layout.size == 52
-    assert buffer.layout.rank_to_offset == (0, 12, 28, 28)
+    assert buffer.layout.tensor_to_offset == (0, 64, 128, 192)
+    assert buffer.layout.size == 213
+    assert buffer.layout.rank_to_offset == (0, 64, 128, 128)
     # The layout itself is uneven, but a Replicate buffer holds it whole on every rank.
     assert not buffer.layout.has_equal_shard_sizes
-    assert (buffer.offset, buffer.local_buffer.numel()) == (0, 52)
+    assert (buffer.offset, buffer.local_buffer.numel()) == (0, 213)
 
 
 def test_partial_placement_with_tensor_atomic_layout(distributed_setup):
@@ -1169,10 +1169,10 @@ def test_partial_placement_with_tensor_atomic_layout(distributed_setup):
     )
 
     assert buffer.layout.tensor_shapes == tuple(shapes)
-    assert buffer.layout.tensor_to_offset == (0, 12, 28, 31)
-    assert buffer.layout.rank_to_offset == (0, 12, 28, 28)
-    assert buffer.layout.size == 52
-    assert (buffer.offset, buffer.local_buffer.numel()) == (0, 52)
+    assert buffer.layout.tensor_to_offset == (0, 64, 128, 192)
+    assert buffer.layout.rank_to_offset == (0, 64, 128, 128)
+    assert buffer.layout.size == 213
+    assert (buffer.offset, buffer.local_buffer.numel()) == (0, 213)
 
 
 def test_tensor_atomic_rejects_2d_mesh(distributed_setup):
@@ -1222,7 +1222,7 @@ def test_sharded_allgather_round_trip_with_tensor_atomic(distributed_setup, tens
     replicated_buffer = sharded_buffer.allgather(0)
 
     assert replicated_buffer.layout == layout
-    assert replicated_buffer.local_buffer.numel() == sum(t.numel() for t in tensors)
+    assert replicated_buffer.local_buffer.numel() == layout.size
     _assert_dbuffer_local_tensors_close(replicated_buffer, tensors)
 
 
@@ -1417,8 +1417,9 @@ def test_replicate_view_round_trip_with_tensor_atomic(distributed_setup):
     assert redistributed_sharded_buffer is redistribute_destination
     assert redistributed_sharded_buffer.placements == (TensorAtomic(),)
 
-    # Rank 0 owns the 7-element tensor, rank 1 the 21- and 10-element tensors, the rest none.
-    expected_offsets = [0, 7] + [38] * (distributed_setup.world_size - 2)
+    # Rank 0 owns the 7-element tensor [0, 64), rank 1 owns the 21- and 10-element
+    # tensors [64, 138), and the remaining ranks own nothing.
+    expected_offsets = [0, 64] + [138] * (distributed_setup.world_size - 2)
     rank = mesh.get_local_rank(0)
     assert sharded_buffer.offset == expected_offsets[rank]
 
@@ -1433,9 +1434,13 @@ def test_replicate_view_round_trip_with_tensor_atomic(distributed_setup):
 
 
 @pytest.mark.parametrize("symmetric_memory", [False, True], ids=["regular", "symmetric"])
-@pytest.mark.parametrize("tensor_owners", [(1, 0, 1), (1, 1, 1)])
+@pytest.mark.parametrize(
+    "tensor_owners, expected_rank0_rank1",
+    [((1, 0, 1), [(0, 64), (64, 85)]), ((1, 1, 1), [(0, 0), (0, 149)])],
+    ids=["mixed_owners", "single_owner"],
+)
 def test_partial_reduce_scatter_to_tensor_atomic(
-    distributed_setup, tensor_owners, symmetric_memory
+    distributed_setup, tensor_owners, expected_rank0_rank1, symmetric_memory
 ):
     """Partial buffers reduce-scatter in place into TensorAtomic shards with SUM."""
     if distributed_setup.world_size < 2:
@@ -1474,13 +1479,7 @@ def test_partial_reduce_scatter_to_tensor_atomic(
         is partial_buffer.local_buffer.untyped_storage()
     )
 
-    tensor_numels = [t.numel() for t in tensors]
-    expected_numel = sum(
-        numel for numel, owner in zip(tensor_numels, tensor_owners) if owner == rank
-    )
-    expected_offset = sum(
-        numel for numel, owner in zip(tensor_numels, tensor_owners) if owner < rank
-    )
+    expected_offset, expected_numel = expected_rank0_rank1[rank] if rank < 2 else (149, 0)
     assert sharded_buffer.local_buffer.numel() == expected_numel
     assert sharded_buffer.offset == expected_offset
 
@@ -1538,3 +1537,41 @@ def test_partial_reduce_scatter_to_tensor_atomic_average(distributed_setup):
         torch.full((4,), scale_average * 10, dtype=torch.float32, device=distributed_setup.device),
     ]
     _assert_dbuffer_local_tensors_close(replicated_buffer, expected_tensors)
+
+
+def test_tensor_atomic_views_support_fp32_gemm_after_small_tensors(distributed_setup):
+    """Sharded and replicated TensorAtomic views stay aligned for FP32 GEMMs."""
+    if distributed_setup.world_size < 2:
+        pytest.skip("TensorAtomic GEMM alignment test requires at least 2 ranks.")
+
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    torch.manual_seed(1234)
+    weight = torch.randn((24, 96), dtype=torch.float32, device=device)
+    tensors = [
+        torch.ones((1,), dtype=torch.float32, device=device),
+        torch.ones((2,), dtype=torch.float32, device=device),
+        weight,
+    ]
+    tensor_owners = (0, 1, 1)
+    layout = layout_builder.build_for_tensor_atomic(
+        (tensor.shape for tensor in tensors), dp_size=mesh.size(), tensor_owners=tensor_owners
+    )
+    sharded_buffer = DBuffer.distribute_tensors(tensors, mesh, [TensorAtomic()], layout=layout)
+    replicated_buffer = sharded_buffer.allgather(0)
+
+    inputs = torch.randn((8, 96), dtype=torch.float32, device=device)
+    reference_weight = weight.detach().clone().requires_grad_(True)
+    replicated_weight = replicated_buffer.get_tensor_view(2).detach().requires_grad_(True)
+    expected_out = inputs @ reference_weight.t()
+    actual_out = inputs @ replicated_weight.t()
+    expected_out.sum().backward()
+    actual_out.sum().backward()
+    torch.testing.assert_close(actual_out, expected_out, rtol=0, atol=0)
+    torch.testing.assert_close(replicated_weight.grad, reference_weight.grad, rtol=0, atol=0)
+
+    if mesh.get_local_rank(0) == 1:
+        local_weight = sharded_buffer.get_tensor_view(2)
+        torch.testing.assert_close(
+            local_weight @ local_weight.t(), weight @ weight.t(), rtol=0, atol=0
+        )

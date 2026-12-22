@@ -136,15 +136,30 @@ def test_validate_for_row_atomic_checks_boundaries_not_segment_sizes():
 
 
 def test_tensor_atomic_layout_preserves_tensor_ids_with_non_monotonic_owners():
-    """Packing groups owners stably while keeping logical IDs and empty rank segments."""
+    """Packing groups owners stably with aligned starts and empty rank segments."""
     shapes = [torch.Size((4, 4)), torch.Size((3,)), torch.Size((2, 6)), torch.Size((7, 3))]
     tensor_owners = (1, 3, 0, 3)
 
     layout = layout_builder.build_for_tensor_atomic(shapes, dp_size=5, tensor_owners=tensor_owners)
     assert layout.tensor_shapes == tuple(shapes)
-    assert layout.tensor_to_offset == (12, 28, 0, 31)
-    assert layout.rank_to_offset == (0, 12, 28, 28, 52)
-    assert layout.size == 52
+    assert layout.tensor_to_offset == (64, 128, 0, 192)
+    assert layout.rank_to_offset == (0, 64, 128, 128, 213)
+    assert layout.size == 213
+
+
+def test_tensor_atomic_layout_aligns_global_and_shard_local_offsets():
+    """Every tensor starts at TENSOR_ALIGNMENT globally and within its owner's shard."""
+    shapes = [torch.Size((1,)), torch.Size((3,)), torch.Size((24, 95))]
+    tensor_owners = (1, 3, 1)
+
+    layout = layout_builder.build_for_tensor_atomic(shapes, dp_size=4, tensor_owners=tensor_owners)
+    assert layout.tensor_to_offset == (0, 2368, 64)
+    assert layout.rank_to_offset == (0, 0, 2368, 2368)
+    assert [layout.rank_size(rank) for rank in range(4)] == [0, 2368, 0, 3]
+    assert layout.size == 2371
+    for offset, owner in zip(layout.tensor_to_offset, tensor_owners, strict=True):
+        assert offset % layout_builder.TENSOR_ALIGNMENT == 0
+        assert (offset - layout.rank_to_offset[owner]) % layout_builder.TENSOR_ALIGNMENT == 0
 
 
 @pytest.mark.parametrize("tensor_owners", [(), (0,), (0, 1, 0)])
