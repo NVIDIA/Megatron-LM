@@ -2245,7 +2245,6 @@ class TransformerConfig(ModelParallelConfig):
             "moe_ncclep_zero_copy",
             "moe_pad_expert_input_to_capacity",
             "moe_router_padding_for_quantization",
-            "moe_enable_routing_replay",
             "moe_virtual_expert_load_balance",
             "moe_shortcut_connection",
             "cpu_offloading",
@@ -2263,10 +2262,15 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError("The TE MoE backend requires FP32 router probabilities")
         if not self.moe_single_grouped_weight:
             raise ValueError("The TE MoE backend requires moe_single_grouped_weight=True")
-        if not self.moe_router_fusion:
-            raise ValueError("The TE MoE backend requires moe_router_fusion=True")
-        if not moe_utils.fused_topk_with_score_function_supports_topk_indices:
-            raise ValueError("The TE MoE backend requires a fused router with topk_indices support")
+        if self.moe_router_fusion:
+            if self.moe_enable_routing_replay:
+                raise ValueError(
+                    "Disable moe_router_fusion for moe_enable_routing_replay with TE MoE."
+                )
+            if not moe_utils.fused_topk_with_score_function_supports_topk_indices:
+                raise ValueError(
+                    "TE MoE needs compact topk_indices. Upgrade TE or disable moe_router_fusion."
+                )
         # Per-expert dropping needs the full routing map. Negative factors disable dropping.
         capacity = self.moe_expert_capacity_factor
         if capacity is not None and (capacity >= 0 or not math.isfinite(capacity)):
@@ -2278,14 +2282,25 @@ class TransformerConfig(ModelParallelConfig):
         balancing = balancing if isinstance(balancing, list) else [balancing]
         if "sinkhorn" in balancing:
             raise ValueError("The TE MoE backend does not support sinkhorn routing.")
-        if (
-            "quantile_balancing" in balancing
-            and self.moe_router_quantile_balancing_estimation_scope == "micro_batch"
-        ):
-            raise ValueError(
-                "The TE MoE backend does not support micro_batch quantile balancing "
-                "because it requires an unfused router."
-            )
+        if "quantile_balancing" in balancing:
+            if self.moe_router_quantile_balancing_estimation_scope == "micro_batch":
+                if self.moe_router_fusion or self.moe_enable_routing_replay:
+                    raise ValueError(
+                        "Micro-batch quantile balancing requires an unfused router without replay."
+                    )
+                if self.moe_router_num_groups is not None or self.moe_router_group_topk is not None:
+                    raise ValueError("Micro-batch quantile balancing does not support groups.")
+            elif self.moe_router_fusion and (
+                not moe_utils.fused_topk_with_score_function_supports_qb
+                or (
+                    self.moe_router_qb_bias_space == "logit"
+                    and not moe_utils.fused_topk_with_score_function_supports_logit_bias
+                )
+            ):
+                raise ValueError(
+                    "The installed TE fused router does not support the requested quantile "
+                    "balancing mode. Upgrade TE or disable moe_router_fusion."
+                )
         if self.moe_expert_rank_capacity_factor is not None and (
             not math.isfinite(self.moe_expert_rank_capacity_factor)
             or self.moe_expert_rank_capacity_factor <= 0
@@ -4961,6 +4976,8 @@ class TransformerConfig(ModelParallelConfig):
         ), 'cuda_graph_modules must be empty when cuda_graph_impl="full_iteration".'
 
         if self.moe_megakernel_backend == "te" and self.cuda_graph_impl != "none":
+            if self.moe_enable_routing_replay:
+                raise ValueError("TE MoE requires eager execution for moe_enable_routing_replay.")
             if self.cuda_graph_impl == "local" and self.cuda_graph_modules:
                 raise ValueError(
                     "The TE MoE backend supports only whole-layer capture with local CUDA "

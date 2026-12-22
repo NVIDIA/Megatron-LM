@@ -114,7 +114,6 @@ def test_te_backend_parallel_folding():
 @pytest.mark.parametrize(
     "overrides,match",
     [
-        ({"moe_router_fusion": False}, "moe_router_fusion"),
         ({"moe_enable_routing_replay": True}, "moe_enable_routing_replay"),
         (
             {
@@ -185,6 +184,68 @@ def test_te_backend_requires_compact_router_api(monkeypatch):
     monkeypatch.setattr(moe_utils, "fused_topk_with_score_function_supports_topk_indices", False)
     with pytest.raises(ValueError, match="topk_indices"):
         te_config()
+    te_config(moe_router_fusion=False)
+    te_config(moe_router_fusion=False, moe_enable_routing_replay=True)
+
+
+@pytest.mark.parametrize(
+    "graph",
+    [
+        dict(cuda_graph_impl="local"),
+        dict(cuda_graph_impl="transformer_engine", cuda_graph_modules=["attn"]),
+        dict(cuda_graph_impl="full_iteration"),
+        dict(external_cuda_graph=True, cuda_graph_modules=["attn"]),
+    ],
+)
+def test_te_rejects_routing_replay_with_cuda_graphs(graph):
+    with pytest.raises(ValueError, match="eager execution"):
+        te_config(moe_router_fusion=False, moe_enable_routing_replay=True, **graph)
+
+
+def test_te_unfused_quantile_balancing():
+    qb = dict(
+        moe_router_load_balancing_type="quantile_balancing",
+        moe_router_fusion=False,
+        moe_router_score_function="sigmoid",
+        moe_aux_loss_coeff=0.0,
+    )
+    te_config(**qb, moe_router_quantile_balancing_estimation_scope="micro_batch")
+    with pytest.raises(ValueError, match="without replay"):
+        te_config(
+            **qb,
+            moe_router_quantile_balancing_estimation_scope="micro_batch",
+            moe_enable_routing_replay=True,
+        )
+    with pytest.raises(ValueError, match="groups"):
+        te_config(
+            **qb,
+            moe_router_quantile_balancing_estimation_scope="micro_batch",
+            moe_router_num_groups=2,
+            moe_router_group_topk=1,
+        )
+
+
+@pytest.mark.parametrize("space", ["score", "logit"])
+def test_te_global_qb_checks_only_requested_fusion_capabilities(monkeypatch, space):
+    from megatron.core.transformer.moe import moe_utils
+
+    qb = dict(
+        moe_router_load_balancing_type="quantile_balancing",
+        moe_router_quantile_balancing_estimation_scope="global_batch",
+        moe_router_score_function="sigmoid",
+        moe_router_qb_bias_space=space,
+        moe_aux_loss_coeff=0.0,
+    )
+    monkeypatch.setattr(moe_utils, "fused_topk_with_score_function_supports_qb", space == "logit")
+    monkeypatch.setattr(moe_utils, "fused_topk_with_score_function_supports_logit_bias", False)
+    te_config(**qb, moe_router_fusion=False)
+    with pytest.raises(ValueError, match="disable moe_router_fusion"):
+        te_config(**qb)
+    monkeypatch.setattr(moe_utils, "fused_topk_with_score_function_supports_qb", True)
+    monkeypatch.setattr(
+        moe_utils, "fused_topk_with_score_function_supports_logit_bias", space == "logit"
+    )
+    te_config(**qb)
 
 
 @pytest.mark.parametrize(
