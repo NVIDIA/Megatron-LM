@@ -26,7 +26,9 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-IMEX_CHANNEL_DIR = "/dev/nvidia-caps-imex-channels"
+# CUDA discovers IMEX channel device nodes at this driver-defined path. A different
+# directory would change our probe without changing which channels CUDA can use.
+_IMEX_CHANNEL_DIR = "/dev/nvidia-caps-imex-channels"
 
 
 def fabric_handles_available(device: Optional[int] = None) -> bool:
@@ -39,7 +41,7 @@ def fabric_handles_available(device: Optional[int] = None) -> bool:
     rejects it.
     """
     try:
-        if not os.listdir(IMEX_CHANNEL_DIR):
+        if not os.listdir(_IMEX_CHANNEL_DIR):
             return False
     except OSError:
         return False

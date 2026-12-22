@@ -8,7 +8,7 @@ from typing import Dict, List, Optional, Tuple
 import torch
 import torch.distributed as dist
 
-from megatron.core.nixl_transfers import (
+from megatron.core.distributed.nixl_transfers import (
     NixlTransfers,
     validate_ucx_tls_for_cuda,
     validate_ucx_version_for_progress_thread,

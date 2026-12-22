@@ -22,6 +22,12 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
 
+from megatron.core.distributed.nixl_transfers import (
+    NixlTransfers,
+    post_xfer,
+    validate_ucx_tls_for_cuda,
+    validate_ucx_version_for_progress_thread,
+)
 from megatron.core.inference.disaggregation.kv_reshard import KVShardLayout, plan_kv_reshard
 from megatron.core.inference.disaggregation.ssm_reshard import (
     SSMReshardTransfer,
@@ -33,12 +39,6 @@ from megatron.core.inference.disaggregation.transfer_backends.base import (
     compute_buffer_geometry,
 )
 from megatron.core.inference.disaggregation.utils import transfer_peer_records
-from megatron.core.nixl_transfers import (
-    NixlTransfers,
-    post_xfer,
-    validate_ucx_tls_for_cuda,
-    validate_ucx_version_for_progress_thread,
-)
 
 logger = logging.getLogger(__name__)
 
