@@ -22,15 +22,15 @@ from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.cuda_graphs import (
-    ConstantCacheKey,
-    ConstantCacheSpec,
+    ConstantTensorKey,
+    ConstantTensorSpec,
     CudaGraphManager,
     _CudagraphGlobalRecord,
     capture_constants,
-    clear_all_capture_constant_caches,
+    clear_all_constant_tensor_caches,
     create_cudagraphs,
     delete_cuda_graphs,
-    get_capture_constant_cache,
+    get_constant_tensor_cache,
     release_capture_constants,
 )
 from megatron.core.transformer.enums import InferenceCudaGraphScope
@@ -365,14 +365,14 @@ def _embedding_tensor(module, seq_len=16):
 
 
 def _entry_kinds(owner_cls):
-    return [dict(k.params)["kind"] for k in get_capture_constant_cache().entries_for(owner_cls)]
+    return [dict(k.params)["kind"] for k in get_constant_tensor_cache().entries_for(owner_cls)]
 
 
 @pytest.mark.parametrize("embedding_type", [RotaryEmbedding, YarnRotaryEmbedding])
 def test_rotary_cache_capacity_is_shared_across_instances(embedding_type):
     Utils.initialize_model_parallel(1, 1)
     try:
-        clear_all_capture_constant_caches()
+        clear_all_constant_tensor_caches()
         first = embedding_type(32, 1.0, rotary_base=10000)
         second = embedding_type(32, 1.0, rotary_base=100000)
         first_tensor = _embedding_tensor(first)
@@ -561,7 +561,7 @@ def test_cos_sin_cuda_graph_capture_constants_lifecycle(embedding_type, cache_st
         del cos, sin
 
         if cache_state == "cold":
-            assert len(get_capture_constant_cache().entries_for(embedding_type)) == 0
+            assert len(get_constant_tensor_cache().entries_for(embedding_type)) == 0
         elif cache_state == "warm_emb":
             assert _entry_kinds(embedding_type) == ["emb"]
 
@@ -698,14 +698,14 @@ class _StandaloneRotaryModule(torch.nn.Module):
             base ** (torch.arange(0, dim, 2, dtype=torch.float32, device=device) / dim)
         )
         self.freq_scale = torch.ones(dim // 2, dtype=torch.float32, device=device)
-        spec = ConstantCacheSpec.from_params(type(self), {"dim": dim, "base": float(base)})
-        self._cache_spec = get_capture_constant_cache().register_spec(self, spec)
+        spec = ConstantTensorSpec.from_params(type(self), {"dim": dim, "base": float(base)})
+        self._cache_spec = get_constant_tensor_cache().register_spec(self, spec)
 
     def forward(self, seq_len: int) -> torch.Tensor:
-        key = ConstantCacheKey.from_params(
+        key = ConstantTensorKey.from_params(
             self._cache_spec, {"seq_len": seq_len, "device": self.inv_freq.device}
         )
-        return get_capture_constant_cache().get(
+        return get_constant_tensor_cache().get(
             key,
             seq_len=seq_len,
             compute=lambda: torch.outer(
@@ -720,7 +720,7 @@ def test_standalone_rotary_cache_composition():
     """Standalone nn.Module classes support config-based sharing and global cache clearing."""
     Utils.initialize_model_parallel(1, 1)
     try:
-        clear_all_capture_constant_caches()
+        clear_all_constant_tensor_caches()
         a = _StandaloneRotaryModule(32, base=10000.0)
         b = _StandaloneRotaryModule(32, base=10000.0)
         other_base = _StandaloneRotaryModule(32, base=50000.0)
@@ -734,19 +734,19 @@ def test_standalone_rotary_cache_composition():
         emb_ref = weakref.ref(emb_a)
         del emb_a
 
-        clear_all_capture_constant_caches()
+        clear_all_constant_tensor_caches()
         gc.collect()
         assert emb_ref() is None
         assert rope_ref() is None
     finally:
-        clear_all_capture_constant_caches()
+        clear_all_constant_tensor_caches()
         Utils.destroy_model_parallel()
 
 
 def test_rotary_cache_serialization_and_subclass_contracts():
     """Verify torch.save/deepcopy, subclass forward.cache_clear(), and forward() override parity."""
     # 1. torch.save (CPU init, no process group) and deepcopy share spec and GC cleanly.
-    clear_all_capture_constant_caches()
+    clear_all_constant_tensor_caches()
     saved_pairs = []
     for cls in (RotaryEmbedding, YarnRotaryEmbedding):
         cpu_mod = cls(32, 1.0, use_cpu_initialization=True, cp_group=None)
@@ -765,7 +765,7 @@ def test_rotary_cache_serialization_and_subclass_contracts():
 
             copied = copy.deepcopy(cpu_mod)
             assert _embedding_tensor(copied, 16) is warm_emb
-            assert len(get_capture_constant_cache().entries_for(cls)) == 1
+            assert len(get_constant_tensor_cache().entries_for(cls)) == 1
 
             warm_ref = weakref.ref(warm_emb)
             del warm_emb, cpu_mod, loaded
@@ -800,5 +800,5 @@ def test_rotary_cache_serialization_and_subclass_contracts():
         torch.testing.assert_close(cos, expected_emb.cos().to(torch.bfloat16), rtol=0, atol=0)
         torch.testing.assert_close(sin, expected_emb.sin().to(torch.bfloat16), rtol=0, atol=0)
     finally:
-        clear_all_capture_constant_caches()
+        clear_all_constant_tensor_caches()
         Utils.destroy_model_parallel()

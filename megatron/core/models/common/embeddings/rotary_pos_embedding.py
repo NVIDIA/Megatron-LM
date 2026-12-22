@@ -28,10 +28,10 @@ from megatron.core.models.common.embeddings.rope_utils import (  # for backward 
 )
 from megatron.core.process_groups_config import warn_global_process_group_fallback
 from megatron.core.transformer.cuda_graphs import (
-    DEFAULT_CONSTANT_CACHE_CAPACITY,
-    ConstantCacheKey,
-    ConstantCacheSpec,
-    get_capture_constant_cache,
+    DEFAULT_CONSTANT_TENSOR_CACHE_CAPACITY,
+    ConstantTensorKey,
+    ConstantTensorSpec,
+    get_constant_tensor_cache,
     register_capture_constant,
 )
 from megatron.core.utils import deprecate_inference_params, internal_api
@@ -66,7 +66,7 @@ class RotaryEmbedding(nn.Module):
     """
 
     # Maximum number of ordinary cached entries in the shared constant cache.
-    CACHE_CAPACITY_FOR_NON_CG_EMBS = DEFAULT_CONSTANT_CACHE_CAPACITY
+    CACHE_CAPACITY_FOR_NON_CG_EMBS = DEFAULT_CONSTANT_TENSOR_CACHE_CAPACITY
     _INITIALIZED_TENSORS: tuple[str, ...] = ("inv_freq",)
 
     def __init_subclass__(cls, **kwargs) -> None:
@@ -117,7 +117,7 @@ class RotaryEmbedding(nn.Module):
 
         if type(self) is RotaryEmbedding:
             self._register_cache_spec(
-                ConstantCacheSpec.from_params(
+                ConstantTensorSpec.from_params(
                     RotaryEmbedding,
                     {
                         "dim": dim,
@@ -134,17 +134,17 @@ class RotaryEmbedding(nn.Module):
                 )
             )
 
-    def _register_cache_spec(self, spec: ConstantCacheSpec) -> None:
+    def _register_cache_spec(self, spec: ConstantTensorSpec) -> None:
         self._cache_spec = spec
-        get_capture_constant_cache().register_spec(self, spec)
+        get_constant_tensor_cache().register_spec(self, spec)
 
     def _get_cache_owner(self) -> Hashable:
         # Only share across registered instances of the exact class; subclasses
         # without a registered spec fall back to per-instance weakref keys.
         spec = getattr(self, "_cache_spec", None)
         if spec is not None:
-            return get_capture_constant_cache().register_spec(self, spec)
-        return get_capture_constant_cache().instance_owner_key(self)
+            return get_constant_tensor_cache().register_spec(self, spec)
+        return get_constant_tensor_cache().instance_owner_key(self)
 
     def _cache_device_and_dtype(self) -> tuple[torch.device, torch.dtype]:
         # CPU initialization defers frequency tensors' transfer until the first forward.
@@ -156,12 +156,12 @@ class RotaryEmbedding(nn.Module):
     @classmethod
     def clear_cache(cls) -> None:
         """Clear this class's ordinary caches; live CUDA graphs retain their constants."""
-        get_capture_constant_cache().clear(owner_cls=cls)
+        get_constant_tensor_cache().clear(owner_cls=cls)
 
     @classmethod
     def cache_parameters(cls) -> dict[str, int | bool]:
         """Return legacy LRU parameters for the ordinary embedding cache."""
-        return get_capture_constant_cache().parameters()
+        return get_constant_tensor_cache().parameters()
 
     def _get_emb_and_scale(self, max_seq_len: int, offset: int) -> tuple[Tensor, float]:
         """Compute an uncached embedding and its attention scaling factor."""
@@ -192,7 +192,7 @@ class RotaryEmbedding(nn.Module):
 
         self.move_initialized_tensors_to_gpu()
         device, emb_dtype = self._cache_device_and_dtype()
-        key = ConstantCacheKey.from_params(
+        key = ConstantTensorKey.from_params(
             self._get_cache_owner(),
             {
                 "kind": "emb",
@@ -204,7 +204,7 @@ class RotaryEmbedding(nn.Module):
                 "dtype": emb_dtype,
             },
         )
-        return get_capture_constant_cache().get(
+        return get_constant_tensor_cache().get(
             key,
             seq_len=max_seq_len,
             compute=lambda: self._compute_sharded_emb(max_seq_len, offset, packed_seq, cp_group),
@@ -367,7 +367,7 @@ class RotaryEmbedding(nn.Module):
         cp_sharded = cp_group is not None and cp_group.size() > 1 and not packed_seq
         normalized_mscale = self._normalize_cos_sin_mscale(mscale)
 
-        cos_sin_key = ConstantCacheKey.from_params(
+        cos_sin_key = ConstantTensorKey.from_params(
             owner,
             {
                 "kind": "cos_sin",
@@ -382,7 +382,7 @@ class RotaryEmbedding(nn.Module):
                 "mscale": normalized_mscale,
             },
         )
-        emb_key = ConstantCacheKey.from_params(
+        emb_key = ConstantTensorKey.from_params(
             owner,
             {
                 "kind": "emb",
@@ -407,7 +407,7 @@ class RotaryEmbedding(nn.Module):
                     emb, scale = result, 1.0
                 register_capture_constant(emb)
             else:
-                cached_emb = get_capture_constant_cache().peek(emb_key)
+                cached_emb = get_constant_tensor_cache().peek(emb_key)
                 if cached_emb is not None:
                     emb, scale = cached_emb
                     register_capture_constant(emb)
@@ -416,7 +416,7 @@ class RotaryEmbedding(nn.Module):
             return self._compute_cos_sin(emb, scale, dtype, mscale=normalized_mscale)
 
         slice_fn = None if cp_sharded else (lambda pair, n: (pair[0][:n, ...], pair[1][:n, ...]))
-        return get_capture_constant_cache().get(
+        return get_constant_tensor_cache().get(
             cos_sin_key,
             seq_len=seq_len,
             compute=_compute_cos_sin,

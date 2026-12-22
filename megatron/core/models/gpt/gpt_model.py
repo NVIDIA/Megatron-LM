@@ -33,7 +33,7 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.utils import get_quant_config_or_none
 from megatron.core.tensor_observation import observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
-from megatron.core.transformer.cuda_graphs import CaptureConstantCache
+from megatron.core.transformer.cuda_graphs import ConstantTensorCache
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
 from megatron.core.transformer.module import GraphableMegatronModule
 from megatron.core.transformer.moe.paged_stash import paged_stash_init_chunk_handler
@@ -318,7 +318,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             ), "mrope require mrope_section setting, but we got None from TransformerConfig"
 
         # Cache for RoPE tensors which do not change between iterations.
-        self.rotary_pos_emb_cache = CaptureConstantCache()
+        self.rotary_pos_emb_cache = ConstantTensorCache()
 
         # Transformer.
         self.decoder = TransformerBlock(

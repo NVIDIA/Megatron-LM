@@ -949,9 +949,9 @@ def release_capture_constants(owner_graph: torch.cuda.CUDAGraph) -> None:
     _CudagraphGlobalRecord.capture_constants.pop(owner_graph, None)
 
 
-DEFAULT_CONSTANT_CACHE_CAPACITY = 32
+DEFAULT_CONSTANT_TENSOR_CACHE_CAPACITY = 32
 _CacheValue = TypeVar("_CacheValue")
-_REGISTERED_CONSTANT_CACHES: WeakSet["CaptureConstantCache"] = WeakSet()
+_REGISTERED_CONSTANT_TENSOR_CACHES: WeakSet["ConstantTensorCache"] = WeakSet()
 
 
 def _default_extract_tensors(value: Any) -> tuple[torch.Tensor, ...]:
@@ -963,9 +963,9 @@ def _default_extract_tensors(value: Any) -> tuple[torch.Tensor, ...]:
 
 
 def _key_owner_cls(key: Hashable) -> type | None:
-    if not isinstance(key, ConstantCacheKey):
+    if not isinstance(key, ConstantTensorKey):
         return None
-    if isinstance(key.owner, ConstantCacheSpec):
+    if isinstance(key.owner, ConstantTensorSpec):
         return key.owner.cls
     if isinstance(key.owner, type):
         return key.owner
@@ -975,30 +975,30 @@ def _key_owner_cls(key: Hashable) -> type | None:
     return None
 
 
-def clear_all_capture_constant_caches() -> None:
+def clear_all_constant_tensor_caches() -> None:
     """Clear all registered CUDA-graph-safe constant caches while retaining live graph constants."""
-    for cache in list(_REGISTERED_CONSTANT_CACHES):
+    for cache in list(_REGISTERED_CONSTANT_TENSOR_CACHES):
         cache.clear()
 
 
 @dataclass(frozen=True)
-class ConstantCacheSpec:
+class ConstantTensorSpec:
     """Immutable configuration fingerprint shared across identically configured module instances."""
 
     cls: type
     params: tuple[tuple[str, Hashable], ...]
 
     @classmethod
-    def from_params(cls, owner_cls: type, params: Mapping[str, Hashable]) -> "ConstantCacheSpec":
+    def from_params(cls, owner_cls: type, params: Mapping[str, Hashable]) -> "ConstantTensorSpec":
         """Build an immutable, order-independent cache spec from config parameters."""
         return cls(owner_cls, tuple(sorted(params.items())))
 
 
 @dataclass(frozen=True)
-class ConstantCacheKey:
-    """Unified lookup key for CUDA-graph-safe constant caches.
+class ConstantTensorKey:
+    """Unified lookup key for CUDA-graph-safe constant tensor caches.
 
-    One ``ConstantCacheSpec`` owner can own multiple ``ConstantCacheKey`` entries
+    One ``ConstantTensorSpec`` owner can own multiple ``ConstantTensorKey`` entries
     (for example different sequence lengths, dtypes, or payload kinds).
     """
 
@@ -1006,12 +1006,12 @@ class ConstantCacheKey:
     params: tuple[tuple[str, Hashable], ...]
 
     @classmethod
-    def from_params(cls, owner: Hashable, params: Mapping[str, Hashable]) -> "ConstantCacheKey":
+    def from_params(cls, owner: Hashable, params: Mapping[str, Hashable]) -> "ConstantTensorKey":
         """Build an immutable, order-independent cache key from runtime lookup parameters."""
         return cls(owner, tuple(sorted(params.items())))
 
 
-class CaptureConstantCache:
+class ConstantTensorCache:
     """Shared, CUDA-graph-safe LRU cache for reusable constant GPU tensors.
 
     Guarantees across CUDA graph capture and RL train/rollout transitions:
@@ -1020,21 +1020,21 @@ class CaptureConstantCache:
       - Never inserts allocations made during stream capture into the ordinary cache,
         preventing graph-private mempool tensors from escaping to other graphs or eager code.
       - Registers every returned tensor with ``register_capture_constant()`` so live CUDA
-        graphs retain their inputs across ``clear()`` / ``clear_all_capture_constant_caches()``
+        graphs retain their inputs across ``clear()`` / ``clear_all_constant_tensor_caches()``
         and LRU eviction until graph teardown.
-      - Supports optional config-shared ownership via ``ConstantCacheSpec`` with automatic GC
+      - Supports optional config-shared ownership via ``ConstantTensorSpec`` with automatic GC
         eviction when the last live instance sharing a spec is collected. Callers registering
         a spec assume its backing configuration and constant tensors are immutable after init;
         call ``clear(owner_cls=...)`` or ``evict_owner(spec)`` if modified externally.
     """
 
-    def __init__(self, capacity: int = DEFAULT_CONSTANT_CACHE_CAPACITY) -> None:
+    def __init__(self, capacity: int = DEFAULT_CONSTANT_TENSOR_CACHE_CAPACITY) -> None:
         self.capacity = capacity
         self.entries: OrderedDict[Hashable, tuple[int, Any]] = OrderedDict()
         self._spec_to_instance_refs: dict[Hashable, set[ReferenceType[object]]] = {}
-        _REGISTERED_CONSTANT_CACHES.add(self)
+        _REGISTERED_CONSTANT_TENSOR_CACHES.add(self)
 
-    def register_spec(self, instance: object, spec: ConstantCacheSpec) -> ConstantCacheSpec:
+    def register_spec(self, instance: object, spec: ConstantTensorSpec) -> ConstantTensorSpec:
         """Track a live instance sharing ``spec`` and evict entries when the last instance dies.
 
         Idempotent for repeated calls on the same ``(instance, spec)`` pair, so deserialized
@@ -1063,13 +1063,13 @@ class CaptureConstantCache:
     def evict_owner(self, owner: Hashable) -> None:
         """Remove all ordinary cache entries owned by ``owner``."""
         for key in list(self.entries):
-            if isinstance(key, ConstantCacheKey) and key.owner == owner:
+            if isinstance(key, ConstantTensorKey) and key.owner == owner:
                 self.entries.pop(key, None)
 
     def _remove_expired_entries(self, _expired_ref: ReferenceType[object]) -> None:
         for key in list(self.entries):
             if (
-                isinstance(key, ConstantCacheKey)
+                isinstance(key, ConstantTensorKey)
                 and isinstance(key.owner, ReferenceType)
                 and key.owner() is None
             ):
@@ -1151,21 +1151,21 @@ class CaptureConstantCache:
         return value
 
 
-_CAPTURE_CONSTANT_CACHE = CaptureConstantCache()
+_CONSTANT_TENSOR_CACHE = ConstantTensorCache()
 
 
-def get_capture_constant_cache() -> CaptureConstantCache:
+def get_constant_tensor_cache() -> ConstantTensorCache:
     """Return the shared CUDA-graph-managed constant tensor cache."""
-    return _CAPTURE_CONSTANT_CACHE
+    return _CONSTANT_TENSOR_CACHE
 
 
-def capture_constant_cache(
-    maxsize: int = DEFAULT_CONSTANT_CACHE_CAPACITY,
+def constant_tensor_cache(
+    maxsize: int = DEFAULT_CONSTANT_TENSOR_CACHE_CAPACITY,
 ) -> Callable[[Callable[..., _CacheValue]], Callable[..., _CacheValue]]:
     """CUDA-graph-safe drop-in decorator for ``@lru_cache`` on constant GPU tensor builders."""
 
     def _decorator(func: Callable[..., _CacheValue]) -> Callable[..., _CacheValue]:
-        cache = CaptureConstantCache(capacity=maxsize)
+        cache = ConstantTensorCache(capacity=maxsize)
 
         @wraps(func)
         def _wrapped(*args: Any, **kwargs: Any) -> _CacheValue:
