@@ -23,8 +23,6 @@ import torch
 from torch import Tensor
 
 from megatron.core.enums import Fp8Recipe
-from megatron.core.fp4_utils import get_fp4_context
-from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.models.common.model_chunk_schedule_plan import (
     LayerScheduleGroup,
     TransformerModelChunkSchedulePlan,
@@ -36,6 +34,8 @@ from megatron.core.pipeline_parallel.utils import (
     StageDispatchBwdGrad,
     get_comm_stream,
 )
+from megatron.core.quantization.context import get_quantization_context
+from megatron.core.quantization.utils import is_quantization_enabled
 from megatron.core.ssm.mamba_mixer import MambaMixer
 from megatron.core.transformer.module import float16_to_fp32
 from megatron.core.transformer.transformer_layer import make_viewless_tensor
@@ -92,11 +92,16 @@ class _MoEBackwardDWWrapper:
 
 
 def _get_inner_quant_context(layer):
+    """Return one physical layer's quantization context, as TransformerLayer does.
+
+    Delayed FP8 is entered once around the whole schedule; every other mode, including a
+    custom recipe, enters per layer so first/last BF16 layers keep their precision.
+    """
     config = layer.config
-    if config.fp8 and config.fp8_recipe != Fp8Recipe.delayed:
-        return get_fp8_context(config, layer.layer_number - 1)
-    if config.fp4:
-        return get_fp4_context(config, layer.layer_number - 1)
+    if is_quantization_enabled(config) and not (
+        config.fp8 and config.fp8_recipe == Fp8Recipe.delayed
+    ):
+        return get_quantization_context(config, layer.layer_number - 1)
     return nullcontext()
 
 

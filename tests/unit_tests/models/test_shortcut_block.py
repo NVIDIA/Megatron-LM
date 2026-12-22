@@ -1241,6 +1241,18 @@ def _gemm_recipe(pattern, *, mxfp8):
     return RecipeConfig(matchers=[GlobMatcher(pattern, "gemm")], config_dict={"gemm": params})
 
 
+def test_shortcut_quant_names_follow_grouped_layers(model_parallel):
+    """A pair occupies one recipe index, including for layers after the pair."""
+    model = _hybrid_model("*E-*E", hidden=256)
+    for path in (
+        "decoder.layers.0.compute_layer.self_attention.linear_proj",
+        "decoder.layers.0.moe_layer.mlp.shared_experts.linear_fc1",
+        "decoder.layers.1.mlp.linear_fc1",
+        "decoder.layers.2.compute_layer.self_attention.linear_proj",
+    ):
+        assert model.get_submodule(path).quant_module_name == path
+
+
 def test_stack_links_with_grouped_precision_names(model_parallel):
     path = "layers.1.compute_layer.self_attention.linear_proj"
     recipe = _gemm_recipe("decoder." + path, mxfp8=True)
