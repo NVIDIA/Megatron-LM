@@ -23,6 +23,8 @@ TOPOLOGIES = [
     pytest.param((1, 1), (2, 1), [5], [2, 0], id="tp1-to-tp2"),
     pytest.param((1, 2), (1, 1), [3, 0], [5], id="pp2-to-pp1"),
     pytest.param((2, 2), (1, 2), [5, 1, 4, 0], [3, 2], id="tp2pp2-to-tp1pp2"),
+    pytest.param((1, 1), (1, 1), [4], [1], id="tp1-matched"),
+    pytest.param((2, 1), (2, 1), [4, 1], [3, 0], id="tp2-matched"),
 ]
 
 

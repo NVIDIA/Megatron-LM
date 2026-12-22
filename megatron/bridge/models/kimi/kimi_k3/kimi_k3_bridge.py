@@ -547,6 +547,7 @@ class KimiK3Bridge(MegatronModelBridge):
         weight_dtype: ExportWeightDtype = "source",
         with_megatron_names: bool = False,
         current_pp_stage_only: bool = False,
+        merge_adapter_weights: bool = True,
     ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple]:
         """Export the language model and preserve unchanged multimodal weights."""
         yield from super().stream_weights_megatron_to_hf(
@@ -556,6 +557,7 @@ class KimiK3Bridge(MegatronModelBridge):
             show_progress=show_progress,
             conversion_tasks=conversion_tasks,
             weight_dtype=weight_dtype,
+            **({"merge_adapter_weights": False} if not merge_adapter_weights else {}),
             with_megatron_names=with_megatron_names,
             current_pp_stage_only=current_pp_stage_only,
         )

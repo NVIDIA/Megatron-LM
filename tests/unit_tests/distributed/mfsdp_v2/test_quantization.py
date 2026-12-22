@@ -343,13 +343,18 @@ def test_mxfp8_unshard_gathers_rowwise_for_forward_and_columnwise_for_backward(d
             assert installed_planes(module) == (False, True)
         checked_phases.append("backward")
 
+    x = torch.randn(32, 64, dtype=torch.bfloat16, device=device)
+
+    def step():
+        with te.autocast(recipe=recipe):
+            output = model(x)
+        output.float().square().mean().backward()
+
+    # The first step records the execution order and doesn't prefetch, so check the replay.
+    step()
     model.fc1.register_forward_pre_hook(check_forward)
     model.fc2.register_full_backward_pre_hook(check_backward)
-
-    x = torch.randn(32, 64, dtype=torch.bfloat16, device=device)
-    with te.autocast(recipe=recipe):
-        output = model(x)
-    output.float().square().mean().backward()
+    step()
 
     assert checked_phases == ["forward", "backward"]
     for module in (model.fc1, model.fc2):
