@@ -295,9 +295,10 @@ class TestDistributedOptimizerStateKeys:
         assert mock._get_state_key_dtype("exp_avg") == torch.bfloat16
         assert mock._get_state_key_dtype("exp_avg_sq") == torch.float16
 
-    def test_muon_with_lion_scalar_optimizer(self):
+    @pytest.mark.parametrize("optimizer", ["muon", "muon_h", "muon_ht"])
+    def test_muon_with_lion_scalar_optimizer(self, optimizer):
         mock = object.__new__(DistributedOptimizer)
-        mock.config = OptimizerConfig(optimizer="muon", lr=1e-4, muon_scalar_optimizer="lion")
+        mock.config = OptimizerConfig(optimizer=optimizer, lr=1e-4, muon_scalar_optimizer="lion")
         assert mock.optimizer_state_keys == ("exp_avg",)
 
     def test_muon_with_adam_scalar_optimizer(self):

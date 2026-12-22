@@ -1254,6 +1254,10 @@ def _get_megatron_emerging_optimizer(
                 results.append(result)
 
     if use_layer_wise:
+        # Group keys are aligned across peers, even on ranks without local matrices.
+        # If only fallback groups exist (e.g. native LoRA), there is no LayerWise owner.
+        if results and not layer_wise_base_results:
+            return ChainedOptimizer(results)
         log_single_rank(
             logger, logging.INFO, f'Using LayerWiseDistributedOptimizer for {eopt_name}'
         )

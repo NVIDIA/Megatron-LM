@@ -8,6 +8,7 @@ from fnmatch import fnmatchcase
 import torch
 
 from megatron.core.transformer.peft.expert_adapters import GroupedExpertLinearAdapter
+from megatron.core.transformer.peft.wrappers import AdapterWrapper
 from megatron.core.utils import unwrap_model
 
 from .config import LoRAConfig
@@ -85,6 +86,15 @@ def prepare_lora_model(model, *, config):
     pg_collection = chunks[0].pg_collection
     load_base_weights(chunks, config.checkpoint.pretrained_checkpoint, pg_collection)
     apply_lora(chunks, config.model.peft, pg_collection=pg_collection)
+    optimizer = getattr(config, "optimizer", None)
+    if optimizer is not None and optimizer.optimizer in ("muon_h", "muon_ht"):
+        # LoRA owns both projections' initialization. In particular, the zero-initialized
+        # output must be free to grow, not constrained to a sphere of radius zero.
+        for chunk in chunks:
+            for module in chunk.modules():
+                if isinstance(module, AdapterWrapper):
+                    for param in module.adapter.parameters():
+                        param.use_muon = False
     return model
 
 

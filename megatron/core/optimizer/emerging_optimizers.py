@@ -793,13 +793,21 @@ class TensorParallelMuonH(TensorParallelMuon):
         self.hyperball_radius = hyperball_radius
         self._hyperball_radii: dict[torch.Tensor, torch.Tensor] = {}
         super().__init__(params, pg_collection=pg_collection, **kwargs)
+        self._validate_weight_decay()
 
+    def _validate_weight_decay(self) -> None:
+        """Check all matrix groups before Emerging Optimizers can decay any weights."""
         for group in self.param_groups:
             if group["weight_decay"] != 0.0:
                 raise ValueError(
                     "TensorParallelMuonH replaces weight decay with Hyperball norm control; "
-                    "set weight_decay=0.0"
+                    "set weight_decay=0.0 and disable scheduled decay for these parameters"
                 )
+
+    def step(self, closure: Optional[Callable] = None) -> Optional[float]:
+        """Reject nonzero decay introduced by a scheduler or a restored parameter group."""
+        self._validate_weight_decay()
+        return super().step(closure)
 
     def reset_parameter_cache(self) -> None:
         """Discard derived radii after restoring model weights or optimizer state."""
@@ -899,14 +907,13 @@ class TensorParallelMuonHT(TensorParallelMuonH):
             raise ValueError("closure is not supported")
 
         original_gradients = []
-        for group in self.param_groups:
-            for p in group["params"]:
-                if p.grad is None:
-                    continue
-                original_gradients.append((p, p.grad))
-                p.grad = self._project_gradient_to_tangent(p, p.grad)
-
         try:
+            for group in self.param_groups:
+                for p in group["params"]:
+                    if p.grad is None:
+                        continue
+                    original_gradients.append((p, p.grad))
+                    p.grad = self._project_gradient_to_tangent(p, p.grad)
             return super().step()
         finally:
             for p, grad in original_gradients:

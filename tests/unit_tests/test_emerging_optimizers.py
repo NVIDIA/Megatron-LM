@@ -37,6 +37,7 @@ from megatron.core.optimizer.emerging_optimizers import (
 from megatron.core.optimizer.layer_wise_optimizer import GraphedGradCopyFloat16Optimizer
 from megatron.core.optimizer.muon import get_megatron_muon_optimizer
 from megatron.core.optimizer.optimizer_config import muon_modes_are_hybrid
+from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.tensor_parallel.utils import logical_frobenius_norm, logical_matrix_rows
@@ -702,6 +703,59 @@ def test_muon_ht_projects_raw_gradient_before_momentum_and_restores_grad():
         rtol=0.0,
     )
     assert parameter.grad is raw_gradient
+
+
+def test_muon_ht_restores_earlier_gradients_when_projection_fails():
+    """A missing shard group on a later weight must not leave a projected gradient behind."""
+    first, second = nn.Parameter(torch.eye(2)), nn.Parameter(torch.eye(2))
+    second.tensor_model_parallel = True
+    second.partition_dim = 0
+    optimizer = TensorParallelMuonHT(
+        [first, second], weight_decay=0.0, pg_collection=ProcessGroupCollection(tp=None)
+    )
+    first.grad = first_grad = torch.eye(2)
+    second.grad = second_grad = torch.eye(2)
+
+    with pytest.raises(RuntimeError, match="Missing TP group"):
+        optimizer.step()
+
+    assert first.grad is first_grad
+    assert second.grad is second_grad
+    torch.testing.assert_close(first.grad, torch.eye(2))
+    assert not optimizer.state
+
+
+@pytest.mark.parametrize("optimizer_cls", [TensorParallelMuonH, TensorParallelMuonHT])
+def test_hyperball_rejects_scheduled_decay_before_updating_any_group(optimizer_cls):
+    """Even a later group's scheduled decay must fail before the first momentum update."""
+    first, second = nn.Parameter(torch.eye(2)), nn.Parameter(torch.eye(2))
+    optimizer = optimizer_cls(
+        [{"params": [first], "wd_mult": 0.0}, {"params": [second]}],
+        weight_decay=0.0,
+        pg_collection=ProcessGroupCollection(),
+    )
+    scheduler = OptimizerParamScheduler(
+        optimizer=optimizer,
+        init_lr=0.0,
+        max_lr=0.01,
+        min_lr=0.0,
+        lr_warmup_steps=0,
+        lr_decay_steps=100,
+        lr_decay_style="linear",
+        start_wd=0.0,
+        end_wd=0.1,
+        wd_incr_steps=100,
+        wd_incr_style="linear",
+    )
+    scheduler.step(50)
+    first.grad = torch.ones_like(first)
+    second.grad = torch.ones_like(second)
+    with pytest.raises(ValueError, match="set weight_decay=0.0"):
+        optimizer.step()
+
+    assert not optimizer.state
+    torch.testing.assert_close(first, torch.eye(2))
+    torch.testing.assert_close(second, torch.eye(2))
 
 
 def test_muon_ht_model_initialization_constrains_only_muon_parameters():
@@ -1584,6 +1638,45 @@ class TestMuonOptimizerMultiRank:
         torch.testing.assert_close(
             model.module.weight.float().norm(), restored_radius, rtol=0.01, atol=0
         )
+
+    def test_hyperball_fp32_layer_wise_checkpoint_restores_momentum(self, tmp_path_dist_ckpt):
+        """Restore FP32 momentum on its owner and empty optimizer state on the other ranks."""
+        from megatron.core.dist_checkpointing import ShardedTensor, load, save
+        from tests.unit_tests.dist_checkpointing import TempNamedDir
+
+        model = self.create_ddp_model_for_layerwise(nn.Linear(16, 16, bias=False, device="cuda"))
+        optimizer = get_megatron_optimizer(
+            OptimizerConfig(
+                optimizer="muon_h",
+                use_layer_wise_distributed_optimizer=True,
+                bf16=False,
+                lr=0.01,
+                weight_decay=0,
+                clip_grad=0,
+            ),
+            [model],
+            pg_collection=_optimizer_process_groups(),
+            use_gloo_process_groups=False,
+        )
+        model.zero_grad_buffer()
+        model(torch.eye(16, device="cuda")).sum().backward()
+        model.finish_grad_sync()
+        assert optimizer.step()[0]
+        raw = optimizer.chained_optimizers[0].optimizer
+        expected = {p: state["momentum_buffer"].clone() for p, state in raw.state.items()}
+        model_state = {"weight": ShardedTensor.from_rank_offsets("weight", model.module.weight)}
+        with TempNamedDir(tmp_path_dist_ckpt / "muon_h_fp32") as ckpt_dir:
+            save(optimizer.sharded_state_dict(model_state), ckpt_dir)
+            raw.state.clear()
+            raw.param_groups[0]["lr"] = 0.0
+            template = optimizer.sharded_state_dict(model_state, is_loading=True)
+            optimizer.load_state_dict(load(template, ckpt_dir))
+
+        assert raw.param_groups[0]["lr"] == 0.01
+        assert not raw._hyperball_radii
+        assert raw.state.keys() == expected.keys()
+        for p, momentum in expected.items():
+            torch.testing.assert_close(raw.state[p]["momentum_buffer"], momentum)
 
     def test_get_megatron_optimizer_layer_wise(self):
         """Test get_megatron_optimizer with layer-wise distributed optimizer."""
