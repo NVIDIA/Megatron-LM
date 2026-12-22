@@ -12,7 +12,7 @@ from torch import Tensor
 
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from megatron.core.transformer import TransformerConfig
-from megatron.core.transformer.cuda_graphs import ConstantTensorSpec
+from megatron.core.transformer.cuda_graphs import ConstantTensorSpec, get_constant_tensor_cache
 from megatron.core.utils import internal_api
 
 logger = logging.getLogger(__name__)
@@ -99,7 +99,8 @@ class YarnRotaryEmbedding(RotaryEmbedding):
             )
 
         if type(self) is YarnRotaryEmbedding:
-            self._register_cache_spec(
+            get_constant_tensor_cache().register_spec(
+                self,
                 ConstantTensorSpec.create(
                     YarnRotaryEmbedding,
                     {
@@ -114,7 +115,7 @@ class YarnRotaryEmbedding(RotaryEmbedding):
                         "mscale_all_dim": None if mscale_all_dim is None else float(mscale_all_dim),
                         "correction_range_round_to_int": bool(correction_range_round_to_int),
                     },
-                )
+                ),
             )
 
     def _cache_device_and_dtype(self) -> tuple[torch.device, torch.dtype]:

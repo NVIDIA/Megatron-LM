@@ -364,8 +364,8 @@ def _embedding_tensor(module, seq_len=16):
     return result[0] if isinstance(result, tuple) else result
 
 
-def _entry_kinds(owner_cls):
-    return [dict(k.params)["kind"] for k in get_constant_tensor_cache().entries_for(owner_cls)]
+def _entry_kinds(spec_cls):
+    return [dict(k.params)["kind"] for k in get_constant_tensor_cache().entries_for(spec_cls)]
 
 
 @pytest.mark.parametrize("embedding_type", [RotaryEmbedding, YarnRotaryEmbedding])
@@ -699,13 +699,14 @@ class _StandaloneRotaryModule(torch.nn.Module):
         )
         self.freq_scale = torch.ones(dim // 2, dtype=torch.float32, device=device)
         spec = ConstantTensorSpec.create(type(self), {"dim": dim, "base": float(base)})
-        self._cache_spec = get_constant_tensor_cache().register_spec(self, spec)
+        get_constant_tensor_cache().register_spec(self, spec)
 
     def forward(self, seq_len: int) -> torch.Tensor:
+        cache = get_constant_tensor_cache()
         key = ConstantTensorKey.create(
-            self._cache_spec, {"seq_len": seq_len, "device": self.inv_freq.device}
+            cache.get_instance_spec(self), {"seq_len": seq_len, "device": self.inv_freq.device}
         )
-        return get_constant_tensor_cache().get(
+        return cache.get(
             key,
             compute_fn=lambda: torch.outer(
                 torch.arange(seq_len, dtype=torch.float32, device=self.inv_freq.device),

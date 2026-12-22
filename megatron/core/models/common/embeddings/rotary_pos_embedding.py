@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Hashable
 from typing import TYPE_CHECKING, List, Optional
 
 if TYPE_CHECKING:
@@ -116,7 +115,8 @@ class RotaryEmbedding(nn.Module):
         self.cp_group = cp_group
 
         if type(self) is RotaryEmbedding:
-            self._register_cache_spec(
+            get_constant_tensor_cache().register_spec(
+                self,
                 ConstantTensorSpec.create(
                     RotaryEmbedding,
                     {
@@ -131,20 +131,8 @@ class RotaryEmbedding(nn.Module):
                         "rope_scaling": bool(rope_scaling),
                         "rope_scaling_factor": float(rope_scaling_factor) if rope_scaling else None,
                     },
-                )
+                ),
             )
-
-    def _register_cache_spec(self, spec: ConstantTensorSpec) -> None:
-        self._cache_spec = spec
-        get_constant_tensor_cache().register_spec(self, spec)
-
-    def _get_cache_owner(self) -> Hashable:
-        # Only share across registered instances of the exact class; subclasses
-        # without a registered spec fall back to per-instance weakref keys.
-        spec = getattr(self, "_cache_spec", None)
-        if spec is not None:
-            return get_constant_tensor_cache().register_spec(self, spec)
-        return get_constant_tensor_cache().instance_owner_key(self)
 
     def _cache_device_and_dtype(self) -> tuple[torch.device, torch.dtype]:
         # CPU initialization defers frequency tensors' transfer until the first forward.
@@ -156,7 +144,7 @@ class RotaryEmbedding(nn.Module):
     @classmethod
     def clear_cache(cls) -> None:
         """Clear this class's ordinary caches; live CUDA graphs retain their constants."""
-        get_constant_tensor_cache().clear(owner_cls=cls)
+        get_constant_tensor_cache().clear(spec_cls=cls)
 
     @classmethod
     def cache_parameters(cls) -> dict[str, int | bool]:
@@ -192,8 +180,9 @@ class RotaryEmbedding(nn.Module):
 
         self.move_initialized_tensors_to_gpu()
         device, emb_dtype = self._cache_device_and_dtype()
+        cache = get_constant_tensor_cache()
         key = ConstantTensorKey.create(
-            self._get_cache_owner(),
+            cache.get_instance_spec(self),
             {
                 "kind": "emb",
                 "seq_len": max_seq_len,
@@ -204,7 +193,7 @@ class RotaryEmbedding(nn.Module):
                 "dtype": emb_dtype,
             },
         )
-        return get_constant_tensor_cache().get(
+        return cache.get(
             key,
             compute_fn=lambda: self._compute_sharded_emb(max_seq_len, offset, packed_seq, cp_group),
         )
@@ -361,12 +350,13 @@ class RotaryEmbedding(nn.Module):
 
         self.move_initialized_tensors_to_gpu()
         device, emb_dtype = self._cache_device_and_dtype()
-        owner = self._get_cache_owner()
+        cache = get_constant_tensor_cache()
+        spec = cache.get_instance_spec(self)
         cp_sharded = cp_group is not None and cp_group.size() > 1 and not packed_seq
         normalized_mscale = self._normalize_cos_sin_mscale(mscale)
 
         cos_sin_key = ConstantTensorKey.create(
-            owner,
+            spec,
             {
                 "kind": "cos_sin",
                 # Zigzag CP sharding depends on exact seq_len so entries cannot be sliced.
@@ -381,7 +371,7 @@ class RotaryEmbedding(nn.Module):
             },
         )
         emb_key = ConstantTensorKey.create(
-            owner,
+            spec,
             {
                 "kind": "emb",
                 "seq_len": seq_len,
@@ -405,7 +395,7 @@ class RotaryEmbedding(nn.Module):
                     emb, scale = result, 1.0
                 register_capture_constant(emb)
             else:
-                cached_emb = get_constant_tensor_cache().peek(emb_key)
+                cached_emb = cache.peek(emb_key)
                 if cached_emb is not None:
                     emb, scale = cached_emb
                     register_capture_constant(emb)
@@ -413,7 +403,6 @@ class RotaryEmbedding(nn.Module):
                     emb, scale = self._compute_sharded_emb(seq_len, offset, packed_seq, cp_group)
             return self._compute_cos_sin(emb, scale, dtype, mscale=normalized_mscale)
 
-        cache = get_constant_tensor_cache()
         if not cp_sharded:
             cached = cache.peek(cos_sin_key)
             if cached is not None and cached[0].shape[0] < seq_len:
