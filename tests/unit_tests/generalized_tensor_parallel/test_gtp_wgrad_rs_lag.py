@@ -1,0 +1,155 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+"""Configurable wgrad reduce-scatter lag and event-guarded symmetric buffer reuse."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from megatron.core.full_cuda_graph import FullCudaGraphWrapper
+from megatron.core.model_parallel_config import ModelParallelConfig
+from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
+from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (
+    _torchrun_dist_init,
+    reset_gtp_globals,
+)
+
+
+@pytest.mark.parametrize("lag", [1, 2, 3])
+def test_full_iteration_wgrad_reduce_scatter_lag_k(monkeypatch, lag):
+    """Lag-K keeps up to K async reduce-scatters in flight and replays each gradient accurately."""
+    group = torch.distributed.group.WORLD
+    world_size, rank = group.size(), group.rank()
+    monkeypatch.setattr("megatron.core.full_cuda_graph.get_all_rng_states", lambda: {})
+    monkeypatch.setattr(gtp, "_wgrad_buf_pool", {})
+    monkeypatch.setattr(gtp, "_FULL_ITERATION", True)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "async_reduction", True)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "wgrad_rs_lag", lag)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "calculate_per_token_loss", True)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "check_param_states", False)
+
+    module = torch.nn.Module()
+    num_weights = lag + 2
+    names = [f"weight{i}" for i in range(num_weights)]
+    for name in names:
+        module.register_parameter(
+            name,
+            torch.nn.Parameter(
+                torch.zeros((64 * world_size, 64), dtype=torch.bfloat16, device="cuda")
+            ),
+        )
+    gtp.wrap_module_params_gtp(module, names, group)
+    gtp.classify_gtp_chains(module)
+    weights = [getattr(module, name) for name in names]
+    for weight in weights:
+        weight.prev_w = object()
+        weight.main_grad = torch.zeros(weight.shape, dtype=torch.float32, device="cuda")
+    sources = [torch.empty(weights[0]._unsharded_shape, device="cuda") for _ in weights]
+
+    queue_depths = []
+
+    def forward_backward_func(**_):
+        for weight in weights:
+            weight.main_grad.zero_()
+        for weight, source in zip(weights, sources):
+            buffer = weight.get_wgrad_tensor()
+            buffer.copy_(source)
+            weight.wgrad_reduce_scatter(buffer)
+            if not torch.cuda.is_current_stream_capturing():
+                queue_depths.append(len(gtp._INFLIGHT_WGRAD_RS[weight.chain_id]))
+        gtp._collect_inflight_wgrad_reduce_scatters()
+        torch.cuda.current_stream().wait_stream(weights[0]._cached_rs_stream)
+        return [{"loss": weights[0].main_grad}]
+
+    wrapper = FullCudaGraphWrapper(forward_backward_func, cuda_graph_warmup_steps=1)
+    wrapper.reset_cuda_graph()
+    kwargs = dict(
+        model=[torch.nn.Identity()],
+        data_iterator=None,
+        num_microbatches=1,
+        seq_length=1,
+        forward_only=False,
+    )
+    try:
+        for step in range(5):
+            for index, source in enumerate(sources):
+                source.fill_((rank + 1 + step) * (index + 1))
+            wrapper(**kwargs)
+            torch.cuda.synchronize()
+            ranks_sum = world_size * (world_size + 1) / 2 + world_size * step
+            for index, weight in enumerate(weights):
+                torch.testing.assert_close(
+                    weight.main_grad,
+                    torch.full_like(weight.main_grad, (index + 1) * ranks_sum),
+                    atol=0,
+                    rtol=0,
+                )
+        assert max(queue_depths) == lag
+    finally:
+        torch.cuda.synchronize()
+        wrapper.reset_cuda_graph()
+
+
+def test_recycle_matching_symm_wgrad_buf_preserves_queue_and_skips_behind_larger():
+    """Buffer recycle frees matching send buffers with ready_event without draining the queue."""
+    group = object()
+    recycled = []
+
+    def _make_stub(name, shape):
+        rs_event = object()
+        param = SimpleNamespace(
+            _debug_name=name,
+            _unsharded_shape_padded=shape,
+            main_grad=torch.empty(1, dtype=torch.bfloat16),
+            group=group,
+            chain_id="test_chain",
+            _wgrad_input_bufs=[object()],
+            _rs_completion_recorded=True,
+            rs_event=rs_event,
+        )
+        param._weights = [param]
+
+        def _release(attrs, ready_event=None, p=param):
+            assert attrs == ("_wgrad_input_bufs",)
+            assert ready_event is p.rs_event
+            p._wgrad_input_bufs = None
+            recycled.append(p._debug_name)
+
+        param._release_wgrad_scratch = _release
+        return param
+
+    large1 = _make_stub("large1", (256, 64))
+    large2 = _make_stub("large2", (256, 64))
+    small1 = _make_stub("small1", (64, 64))
+    small2 = _make_stub("small2", (64, 64))
+
+    # Matching small weight behind an unrecycled larger RS: do NOT recycle.
+    gtp._INFLIGHT_WGRAD_RS["test_chain"] = [large1, small1]
+    gtp.GTPShardedParam._recycle_matching_symm_wgrad_buf(small2)
+    assert recycled == []
+    assert gtp._INFLIGHT_WGRAD_RS["test_chain"] == [large1, small1]
+
+    # Matching large weight behind a smaller RS: recycle large1's send buffer, keep queue intact.
+    gtp._INFLIGHT_WGRAD_RS["test_chain"] = [small1, large1]
+    gtp.GTPShardedParam._recycle_matching_symm_wgrad_buf(large2)
+    assert recycled == ["large1"]
+    assert large1._wgrad_input_bufs is None
+    assert gtp._INFLIGHT_WGRAD_RS["test_chain"] == [small1, large1]
+
+    # Once large1's send buffer is already recycled, small2 behind it CAN recycle small1.
+    gtp._INFLIGHT_WGRAD_RS["test_chain"] = [large1, small1]
+    gtp.GTPShardedParam._recycle_matching_symm_wgrad_buf(small2)
+    assert recycled == ["large1", "small1"]
+    assert small1._wgrad_input_bufs is None
+    assert gtp._INFLIGHT_WGRAD_RS["test_chain"] == [large1, small1]
+
+
+def test_gtp_remat_wgrad_rs_lag_config(monkeypatch):
+    """ModelParallelConfig validates gtp_remat_wgrad_rs_lag and recipe config applies it."""
+    monkeypatch.setattr(gtp.GTP_CONFIG, "wgrad_rs_lag", 1)
+    with pytest.raises(ValueError, match="gtp_remat_wgrad_rs_lag must be >= 1"):
+        ModelParallelConfig(gtp_remat_wgrad_rs_lag=0)
+    cfg = ModelParallelConfig(gtp_remat_wgrad_rs_lag=6)
+    gtp.configure_gtp_remat_from_recipe(wgrad_rs_lag=cfg.gtp_remat_wgrad_rs_lag)
+    assert gtp.GTP_CONFIG.wgrad_rs_lag == 6
