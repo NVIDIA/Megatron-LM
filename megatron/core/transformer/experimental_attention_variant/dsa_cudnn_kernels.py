@@ -510,6 +510,20 @@ def _indexer_score_chunk_rows(b: int, sq: int, sk: int) -> int:
     )
 
 
+def _indexer_forward(
+    index_q: Tensor, index_k: Tensor, weights: Tensor, *, ratio: int, sm_scale: float, **kwargs
+) -> dict:
+    """Round FP32 RoPE outputs to the BF16 operands expected by the cuDNN indexer."""
+    return _cudnn_dsa.indexer_forward_wrapper(
+        index_q.to(torch.bfloat16),
+        index_k.to(torch.bfloat16),
+        weights.to(torch.bfloat16),
+        ratio=ratio,
+        sm_scale=sm_scale,
+        **kwargs,
+    )
+
+
 def _compute_indexer_scores_chunk_with_global_rows(
     q_chunk_bshd: Tensor,
     k_bshd: Tensor,
@@ -535,6 +549,11 @@ def _compute_indexer_scores_chunk_with_global_rows(
 
     b, sq, idx_nh, _idx_hd = q_chunk_bshd.shape
     sk = k_bshd.size(1)
+    # Round before FP32 accumulation and discard any cache built from unrounded keys.
+    q_chunk_bshd = q_chunk_bshd.to(torch.bfloat16)
+    if k_bshd.dtype != torch.bfloat16:
+        k_bshd = k_bshd.to(torch.bfloat16)
+        k_bdk = None
     scores_chunk = torch.zeros((b, sq, sk), dtype=torch.float32, device=q_chunk_bshd.device)
     if k_bdk is None:
         k_bdk = k_bshd[:, :, 0, :].to(dtype=torch.float32).transpose(1, 2).contiguous()
@@ -596,6 +615,7 @@ def _indexer_topk_from_score_chunks(
     # Loop-invariant across chunks; computed lazily on first global-row chunk and reused.
     global_rows_k_bdk = None
     global_rows_key_positions = None
+    k_bshd = k_bshd.to(torch.bfloat16)
 
     for row_start in range(0, sq, chunk_rows):
         row_end = min(row_start + chunk_rows, sq)
@@ -612,11 +632,11 @@ def _indexer_topk_from_score_chunks(
             None if score_seq_lens is None else score_seq_lens[row_start:row_end].contiguous()
         )
         if bottom_right_key_start is not None:
-            scores_chunk = _cudnn_dsa.indexer_forward_wrapper(
+            scores_chunk = _indexer_forward(
                 q_chunk, score_k_bshd, w_chunk, ratio=indexer_ratio, sm_scale=_INDEXER_SOFTMAX_SCALE
             )["scores"]
         elif score_seq_lens is None and row_start == 0 and row_end == sq:
-            scores_chunk = _cudnn_dsa.indexer_forward_wrapper(
+            scores_chunk = _indexer_forward(
                 q_chunk, k_bshd, w_chunk, ratio=indexer_ratio, sm_scale=_INDEXER_SOFTMAX_SCALE
             )["scores"]
         else:
@@ -738,7 +758,7 @@ def _indexer_topk_multi_packed_cp_thd(
     max_segment_q = packed_max_seqlen_q // segment_divisor
     max_k_half = packed_max_seqlen_k // segment_divisor
     max_segment_k = max((cp_rank + 1) * max_k_half, packed_max_seqlen_k - cp_rank * max_k_half)
-    scores = _cudnn_dsa.indexer_forward_wrapper(
+    scores = _indexer_forward(
         q_bshd[0],
         segmented_k,
         w_bsh[0],
@@ -1148,7 +1168,7 @@ def _indexer_topk_bshd(
                 q_bshd, k_bshd, w_bsh, seq_lens, topk_k, return_topk_scores
             )
         else:
-            scores = _cudnn_dsa.indexer_forward_wrapper(
+            scores = _indexer_forward(
                 q_bshd, k_bshd, w_bsh, ratio=_INDEXER_RATIO, sm_scale=_INDEXER_SOFTMAX_SCALE
             )[
                 "scores"
@@ -1774,7 +1794,10 @@ def _compute_sparse_indexer_loss_and_grads(
     calculate_per_token_loss: bool,
     tp_group,
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Compute sparse indexer KL loss and precomputed indexer gradients."""
+    """Compute sparse KL gradients with the same BF16 operands as indexer scoring."""
+    q_idx_bshd = q_idx_bshd.to(torch.bfloat16)
+    k_idx_bsd = k_idx_bsd.to(torch.bfloat16)
+    w_bsh = w_bsh.to(torch.bfloat16)
     sq, b, num_heads, _d = query.shape
     skv = kv_full.shape[0]
 
@@ -1887,6 +1910,9 @@ def _compute_dense_indexer_loss_and_grads(
 
     Sibling of :func:`_compute_sparse_indexer_loss_and_grads` for the non-sparse-loss path.
     """
+    q_idx_bshd = q_idx_bshd.to(torch.bfloat16)
+    k_idx_bsd = k_idx_bsd.to(torch.bfloat16)
+    w_bsh = w_bsh.to(torch.bfloat16)
     sq, b, num_heads, _d = query.shape
     # Attention-path tensors are detached; the KL loss trains only the indexer.
     q_attn_bshd = query.detach().permute(1, 0, 2, 3).contiguous()

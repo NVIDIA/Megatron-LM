@@ -461,6 +461,12 @@ class TransformerConfig(ModelParallelConfig):
 
     dsa_indexer_k_norm_fp32: bool = False
     """Whether DSA indexer key LayerNorm should run on fp32 inputs."""
+
+    dsa_indexer_rope_fp32: bool = False
+    """Whether DSA indexer query/key RoPE preprocessing stays in FP32 end-to-end, with no
+    intermediate BF16 round-trip between the key LayerNorm and RoPE. Not supported with
+    the TileLang backend, whose fused indexer requires BF16 inputs."""
+
     dsa_indexer_weights_proj_use_quantization: bool = True
     """Whether ``DSAIndexer`` weights projection follows the enclosing FP8/FP4
     quantization context. Disable this to keep the projection parameter outside FP8/FP4;
@@ -2485,6 +2491,11 @@ class TransformerConfig(ModelParallelConfig):
                 "dsa_kernel_backend='cudnn' for per-token DSA, which requires a BF16 indexer "
                 "weights tensor. KPool selection bypasses the cuDNN top-k path; use KPool or "
                 "dsa_kernel_backend='tilelang'/'none'."
+            )
+        if self.dsa_indexer_rope_fp32 and self.dsa_kernel_backend == "tilelang":
+            raise ValueError(
+                "dsa_indexer_rope_fp32=True is not supported with dsa_kernel_backend='tilelang'; "
+                "its fused indexer requires BF16 query/key inputs."
             )
 
         if is_gated_delta_net_variant(self.experimental_attention_variant):
