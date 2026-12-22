@@ -277,3 +277,123 @@ def test_direct_rs_issue_time_event_overlap(monkeypatch, grouped):
     finally:
         torch.cuda.synchronize()
         torch.distributed.barrier()
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_capture_fp32_accum_rs_replay_bit_exact(monkeypatch, grouped):
+    """FP32-accum RS dispatches stream-ordered on rs_stream and replays bit-exactly."""
+    group = torch.distributed.group.WORLD
+    if not gtp.HAVE_TE or group.size() <= 2:
+        pytest.skip("requires TransformerEngine GTP and more than two ranks")
+    assert not gtp.uses_gtp_symm_pool(group, collective="rs")
+    monkeypatch.setattr(gtp, "_wgrad_buf_pool", {})
+    monkeypatch.setattr(gtp, "_FULL_ITERATION", True)
+    monkeypatch.setattr(gtp, "_AG_STREAMS", {})
+    monkeypatch.setattr(gtp, "_RS_STREAMS", {})
+    monkeypatch.setattr(gtp.GTP_CONFIG, "check_param_states", False)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "calculate_per_token_loss", True)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "reduce_scatter_with_fp32_accumulation", True)
+
+    world_size = group.size()
+    model = torch.nn.Module()
+    shape = (32 * world_size, 32)
+    names = [f"weight{i}" for i in range(4 if grouped else 1)]
+    for name in names:
+        model.register_parameter(
+            name, torch.nn.Parameter(torch.zeros(shape, device="cuda", dtype=torch.bfloat16))
+        )
+    gtp.wrap_module_params_gtp(model, names, group, is_grouped=grouped)
+    gtp.classify_gtp_remat_chains(model, cuda_graph_impl="full_iteration")
+    monkeypatch.setattr(gtp, "_FULL_ITERATION", True)
+    params = list(model.parameters())
+    leader = params[0]
+    for param in params:
+        param.main_grad = torch.zeros(param.shape, device="cuda", dtype=torch.float32)
+
+    grad_pattern = (
+        torch.arange(shape[0] * shape[1], device="cuda")
+        .reshape(shape)
+        .remainder(11)
+        .to(torch.bfloat16)
+    )
+    rs_stream = gtp.get_rs_stream(leader.chain_id, group)
+    offset = torch.zeros((), device="cuda", dtype=torch.bfloat16)
+    rs_observations = []
+    if grouped:
+        coalescing_manager = torch.distributed._coalescing_manager
+
+        def observed_manager(*args, **kwargs):
+            if torch.cuda.current_stream() == rs_stream:
+                rs_observations.append(
+                    (torch.cuda.is_current_stream_capturing(), kwargs["async_ops"])
+                )
+            return coalescing_manager(*args, **kwargs)
+
+        monkeypatch.setattr(torch.distributed, "_coalescing_manager", observed_manager)
+
+    def step():
+        for param in params:
+            param.main_grad.zero_()
+        for use in range(3):
+            packed = torch.empty((len(params), *shape), device="cuda", dtype=torch.bfloat16)
+            for index in range(len(params)):
+                packed[index].copy_(grad_pattern).add_(group.rank() + 8 * index + use).add_(offset)
+            leader.wgrad_reduce_scatter(list(packed.unbind()), async_op=True)
+            assert leader._wgrad_rs_handle is not None and leader._wgrad_rs_handle.handle is None
+            del packed
+            assert leader._wait_reduce_scatter(finalize_grad=True)
+            torch.cuda.current_stream().wait_event(leader.rs_event)
+        gtp.wait_for_gtp_grad_reduction_on_current_stream()
+        return [param.main_grad.clone() for param in params]
+
+    def assert_outputs(step_results, value):
+        rank_sum = world_size * (world_size - 1) / 2
+        row_start = group.rank() * leader.shape[0]
+        row_end = row_start + leader.shape[0]
+        shard_pattern = grad_pattern[row_start:row_end].float()
+        for index, actual in enumerate(step_results):
+            expected = (
+                3 * world_size * shard_pattern
+                + 3 * (rank_sum + world_size * (8 * index + value))
+                + 3 * world_size
+            )
+            assert torch.equal(actual, expected)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                eager_results = step()
+        torch.cuda.current_stream().wait_stream(stream)
+        torch.cuda.synchronize()
+        assert_outputs(eager_results, 0)
+        if grouped:
+            assert rs_observations and all(
+                not capturing and not asynchronous for capturing, asynchronous in rs_observations
+            )
+            rs_observations.clear()
+        with torch.cuda.graph(graph, stream=stream):
+            results = step()
+        if grouped:
+            assert len(rs_observations) == 3
+            assert all(
+                capturing and not asynchronous for capturing, asynchronous in rs_observations
+            )
+        first_zero = None
+        for value in (0, 4, 8, 0):
+            offset.fill_(value)
+            graph.replay()
+            torch.cuda.synchronize()
+            assert_outputs(results, value)
+            if value == 0:
+                snapshot = [tensor.clone() for tensor in results]
+                if first_zero is None:
+                    first_zero = snapshot
+                else:
+                    assert all(torch.equal(a, b) for a, b in zip(first_zero, snapshot))
+    finally:
+        torch.cuda.synchronize()
+        graph.reset()
+

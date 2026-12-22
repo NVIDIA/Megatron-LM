@@ -8,16 +8,12 @@ import pytest
 import torch
 
 from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
-from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import reset_gtp_globals
-from tests.unit_tests.test_utilities import Utils
+from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (
+    _torchrun_dist_init,
+    reset_gtp_globals,
+)
 
 NUM_WEIGHTS = 8
-
-
-@pytest.fixture(autouse=True)
-def _reset_gtp():
-    yield
-    reset_gtp_globals()
 
 
 def _grouped_weights(group, shape):
@@ -35,7 +31,6 @@ def _grouped_weights(group, shape):
 @contextlib.contextmanager
 def _test_group(wrapped):
     """Yield WORLD or a debug-wrapped group over all ranks, destroying temporary groups."""
-    Utils.initialize_distributed()
     if not wrapped:
         yield torch.distributed.group.WORLD
         return
