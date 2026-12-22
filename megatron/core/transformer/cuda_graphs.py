@@ -954,12 +954,16 @@ _CacheValue = TypeVar("_CacheValue")
 _REGISTERED_CONSTANT_TENSOR_CACHES: WeakSet["ConstantTensorCache"] = WeakSet()
 
 
-def _default_extract_tensors(value: Any) -> tuple[torch.Tensor, ...]:
+def _register_capture_constants(value: Any) -> None:
     if isinstance(value, torch.Tensor):
-        return (value,)
-    if isinstance(value, tuple):
-        return tuple(item for item in value if isinstance(item, torch.Tensor))
-    return ()
+        register_capture_constant(value)
+        return
+    for leaf in tree_flatten_pyt(value)[0]:
+        if isinstance(leaf, torch.Tensor):
+            register_capture_constant(leaf)
+        elif is_dataclass(leaf) and not isinstance(leaf, type):
+            for field in dataclasses.fields(leaf):
+                _register_capture_constants(getattr(leaf, field.name))
 
 
 def _key_owner_cls(key: Hashable) -> type | None:
@@ -1030,7 +1034,7 @@ class ConstantTensorCache:
 
     def __init__(self, capacity: int = DEFAULT_CONSTANT_TENSOR_CACHE_CAPACITY) -> None:
         self.capacity = capacity
-        self.entries: OrderedDict[Hashable, tuple[int, Any]] = OrderedDict()
+        self.entries: OrderedDict[Hashable, Any] = OrderedDict()
         self._spec_to_instance_refs: dict[Hashable, set[ReferenceType[object]]] = {}
         _REGISTERED_CONSTANT_TENSOR_CACHES.add(self)
 
@@ -1097,11 +1101,10 @@ class ConstantTensorCache:
 
     def peek(self, key: Hashable) -> Any | None:
         """Return a cached value without modifying LRU order, or ``None`` if absent."""
-        cached = self.entries.get(key)
-        return None if cached is None else cached[1]
+        return self.entries.get(key)
 
     def __getitem__(self, key: Hashable) -> Any:
-        return self.entries[key][1]
+        return self.entries[key]
 
     def __contains__(self, key: Hashable) -> bool:
         return key in self.entries
@@ -1113,41 +1116,36 @@ class ConstantTensorCache:
         self,
         key: Hashable,
         *,
-        compute: Callable[[], _CacheValue],
-        tensors_fn: Callable[[_CacheValue], tuple[torch.Tensor, ...]] = _default_extract_tensors,
-        seq_len: int = 0,
-        slice_fn: Callable[[_CacheValue, int], _CacheValue] | None = None,
+        compute_fn: Callable[[], _CacheValue],
+        can_reuse: Callable[[_CacheValue], bool] | None = None,
     ) -> _CacheValue:
         """Look up or compute a cached constant payload with LRU eviction and CUDA-graph safety.
 
-        When ``slice_fn`` is provided, a cached entry with ``cached_seq_len >= seq_len`` is
-        reused and sliced down to ``seq_len``. Otherwise the entry is matched verbatim.
+        When ``can_reuse`` is provided, a cached entry is reused only if ``can_reuse(cached)``
+        returns ``True``; otherwise ``compute_fn()`` is invoked to compute a replacement value.
         """
         capturing = torch.cuda.is_current_stream_capturing()
 
         cached = self.entries.get(key)
-        if cached is not None and (slice_fn is None or seq_len <= cached[0]):
-            cached_seq_len, value = cached
+        if cached is not None and (can_reuse is None or can_reuse(cached)):
+            value = cached
             self.entries.move_to_end(key)
         else:
             # Constants may be populated in inference mode (e.g. RL rollout) and later
             # read during training backward; inference tensors cannot be saved for backward.
             with torch.inference_mode(False), torch.no_grad():
-                value = compute()
+                value = compute_fn()
 
-            cached_seq_len = seq_len
             # Capture allocations belong to a graph's pool and must not escape into
             # the ordinary cache, where they could outlive that graph or be reused by another.
             if not capturing:
-                self.entries[key] = (seq_len, value)
+                self.entries[key] = value
                 self.entries.move_to_end(key)
                 if len(self.entries) > self.capacity:
                     self.entries.popitem(last=False)
 
-        for tensor in tensors_fn(value):
-            register_capture_constant(tensor)
-        if slice_fn is not None and seq_len < cached_seq_len:
-            return slice_fn(value, seq_len)
+        if capturing:
+            _register_capture_constants(value)
         return value
 
 
@@ -1170,7 +1168,7 @@ def constant_tensor_cache(
         @wraps(func)
         def _wrapped(*args: Any, **kwargs: Any) -> _CacheValue:
             key = (args, tuple(sorted(kwargs.items()))) if kwargs else args
-            return cache.get(key, compute=lambda: func(*args, **kwargs))
+            return cache.get(key, compute_fn=lambda: func(*args, **kwargs))
 
         setattr(_wrapped, "cache_clear", cache.clear)
         setattr(_wrapped, "cache_parameters", cache.parameters)

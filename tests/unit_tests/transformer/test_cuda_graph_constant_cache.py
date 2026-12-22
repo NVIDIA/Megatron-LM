@@ -42,7 +42,7 @@ def test_rl_train_rollout_switch_retains_constants_without_dirty_data():
 
     # 1. RL rollout phase: populate under inference_mode and capture a rollout CUDA graph.
     with torch.inference_mode():
-        warm_table = cache.get(("rollout", 64), compute=lambda: _make_table(64))
+        warm_table = cache.get(("rollout", 64), compute_fn=lambda: _make_table(64))
         assert not warm_table.is_inference()
         expected_rollout = (warm_table * 2.0 + 1.0).clone()
         table_ref = weakref.ref(warm_table)
@@ -50,7 +50,7 @@ def test_rl_train_rollout_switch_retains_constants_without_dirty_data():
 
         rollout_graph = torch.cuda.CUDAGraph()
         with capture_constants(rollout_graph), torch.cuda.graph(rollout_graph):
-            captured = cache.get(("rollout", 64), compute=lambda: _make_table(64))
+            captured = cache.get(("rollout", 64), compute_fn=lambda: _make_table(64))
             rollout_out = captured * 2.0 + 1.0
         del captured
 
@@ -62,7 +62,7 @@ def test_rl_train_rollout_switch_retains_constants_without_dirty_data():
 
     # 3. Training phase: a constant populated under inference_mode can be saved for backward.
     with torch.inference_mode():
-        train_const = cache.get(("train", 64), compute=lambda: _make_table(64))
+        train_const = cache.get(("train", 64), compute_fn=lambda: _make_table(64))
     x = torch.randn((64, 1), device=device, requires_grad=True)
     loss = (x * train_const).sum()
     loss.backward()
@@ -202,8 +202,8 @@ def test_gpt_flash_decode_cache_capture_and_lazy_compute():
             return torch.cat(rope.get_cos_sin(32), -1)
 
         gpt_cache = ConstantTensorCache()
-        first = gpt_cache.get(32, compute=_compute_cos_sin)
-        second = gpt_cache.get(32, compute=_compute_cos_sin)
+        first = gpt_cache.get(32, compute_fn=_compute_cos_sin)
+        second = gpt_cache.get(32, compute_fn=_compute_cos_sin)
         assert calls == 1
         assert second is first
         assert gpt_cache[32] is first
@@ -213,7 +213,7 @@ def test_gpt_flash_decode_cache_capture_and_lazy_compute():
 
         graph = torch.cuda.CUDAGraph()
         with capture_constants(graph), torch.cuda.graph(graph):
-            cat_cs = gpt_cache.get(32, compute=_compute_cos_sin)
+            cat_cs = gpt_cache.get(32, compute_fn=_compute_cos_sin)
             out = cat_cs + 1.0
         del cat_cs
 
@@ -254,7 +254,7 @@ def test_generic_owner_spec_sharing_and_eviction():
             key = ConstantTensorKey.create(self._cache_spec, {"n": n, "device": device})
             return cache.get(
                 key,
-                compute=lambda: torch.outer(
+                compute_fn=lambda: torch.outer(
                     torch.arange(n, dtype=torch.float32, device=device), self.weights * self.scale
                 ),
             )
@@ -264,7 +264,7 @@ def test_generic_owner_spec_sharing_and_eviction():
             key = ConstantTensorKey.create(self._cache_spec, {"n": n, "device": device})
             return cache.get(
                 key,
-                compute=lambda: torch.outer(
+                compute_fn=lambda: torch.outer(
                     torch.arange(n, dtype=torch.float32, device=device),
                     self.weights * self.scale + 1.0,
                 ),
