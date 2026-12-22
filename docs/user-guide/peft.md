@@ -179,25 +179,44 @@ train the whole projector and adapt language attention with LoRA.
 from megatron.training.models import FreezeConfig
 from megatron.training.peft import LoRAConfig
 
-cfg.model.freeze = FreezeConfig(targets=["vision_model"], train_only=["vision_projection"])
+cfg.model.freeze = FreezeConfig(
+    target_modules=["vision_model"],
+    train_only=["vision_projection"],
+)
 cfg.model.peft = LoRAConfig(target_modules=["language_model.*.linear_qkv"])
 ```
 
-Choose names from the native model before wrapping. A module selects all its
-parameters, including those of its children. A parameter name such as
-`vision_projection.weight` selects just that weight. Dotted globs match full
-paths and unqualified names also match leaves. Every freeze selector must
-match somewhere across the pipeline.
+Both configs use the same matcher for `target_modules` and `exclude_modules`.
+An unqualified name matches a leaf anywhere in the model. Dotted globs match
+full paths. Exclusions take precedence within each config.
 
-- `targets` freezes matching weights. Without LoRA, all other weights retain
-  their existing gradient settings.
-- `train_only` restricts full-weight training to the named weights. To train
-  just the projector, set `cfg.model.peft = None` in the example above.
-  Freeze-only training saves ordinary full checkpoints.
-- LoRA freezes the base by default. Only `train_only` weights and new adapters
-  train. If a LoRA target overlaps either list, training raises an error before
-  inserting adapters. For instance, a bare `linear_qkv` may also select vision
-  attention. Scope it as above or set `exclude_modules=["vision_model"]`.
+For freezing, use native names before wrapping. A module selects its entire
+subtree. A parameter name such as `vision_projection.weight` selects just that
+weight. Each `target_modules` and `train_only` pattern must match somewhere
+across the pipeline before exclusions.
+
+For instance, Qwen 3.5 VL nests its mergers inside the vision encoder. To
+freeze the encoder while keeping the mergers and language model trainable
+in full-weight training, use
+
+```python
+cfg.model.freeze = FreezeConfig(
+    target_modules=["vision_model"],
+    exclude_modules=["vision_model.*merger*"],
+)
+cfg.model.peft = None
+```
+
+- `exclude_modules` removes weights from the freeze selection. It leaves
+  their existing gradient settings intact when training without LoRA.
+- `train_only` restricts full-weight updates to the named weights. With LoRA,
+  all other base weights stay frozen, including those excluded from freezing.
+  To train the projector in the first example without adapters, set
+  `cfg.model.peft = None`. Freeze-only training saves ordinary full checkpoints.
+- After exclusions, an adapter that overlaps frozen or explicitly trained
+  weights raises an error before wrapping. A bare `linear_qkv` may select
+  both towers. Scope it to language as above or set
+  `exclude_modules=["vision_model"]` on `LoRAConfig`.
 
 Native LoRA checkpoints include any fully trained weights alongside adapters.
 Restore with the same base and selection. HF adapter-only export rejects a
@@ -214,10 +233,10 @@ explicit migration so training cannot silently update frozen weights.
 
 | Recipe goal | `FreezeConfig` arguments |
 | --- | --- |
-| Freeze Gemma 4 vision | `targets=["vision_tower"]` |
-| Freeze Inkling 2 vision and projector | `targets=["vision"]` |
-| Freeze MiniCPM-o vision and audio including projections (default) | `targets=["perception"]` |
-| Train only Qwen 3.5 VL mergers | `train_only=["vision_model.*merger*"]` |
+| Freeze Gemma 4 vision | `target_modules=["vision_tower"]` |
+| Freeze Inkling 2 vision and projector | `target_modules=["vision"]` |
+| Freeze MiniCPM-o vision and audio including projections (default) | `target_modules=["perception"]` |
+| Train only Qwen 3.5 VL mergers | `target_modules=["*"], exclude_modules=["vision_model.*merger*"]` |
 
 For forward-only runs, `cfg.train.freeze_all_layers = True` is shorthand for
 `cfg.model.freeze = FreezeConfig(freeze_all=True)`. Both freeze adapters too.

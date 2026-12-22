@@ -32,7 +32,7 @@ from megatron.training.models import FreezeConfig, GPTModelConfig, HybridModelCo
 from megatron.training.models.mimo import MimoBuildConfig
 from megatron.training.peft import LoRAConfig
 from megatron.training.peft.transform import apply_lora
-from megatron.training.peft.utils import checkpoint_kwargs
+from megatron.training.peft.utils import checkpoint_kwargs, selected_components
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -211,7 +211,11 @@ def test_vlm_language_adapter_and_trainable_projector_resume(
         return model
 
     policy = LoRAConfig(target_modules=["language_model"], dim=2)
-    freeze = FreezeConfig(targets=["vision_model"], train_only=["vision_projection.*"])
+    freeze = FreezeConfig(
+        target_modules=["vision_*"],
+        exclude_modules=["vision_projection"],
+        train_only=["vision_projection.*"],
+    )
     run_config.model.freeze = freeze
     run_config.model.peft = policy
     restored = type(run_config).from_dict(run_config.to_dict()).model
@@ -945,7 +949,7 @@ def test_pipeline_targets_are_checked_across_stages(target):
         Utils.destroy_model_parallel()
 
 
-@pytest.mark.parametrize("selector", ["targets", "train_only"])
+@pytest.mark.parametrize("selector", ["target_modules", "train_only"])
 def test_freeze_conflicts_with_broad_lora_targets(selector):
     model = nn.ModuleDict(
         {
@@ -964,6 +968,65 @@ def test_freeze_conflicts_with_broad_lora_targets(selector):
     assert model.vision_model.linear_qkv.weight.requires_grad == (selector == "train_only")
 
 
+@pytest.mark.parametrize("target", ["linear_qkv", "*.layers.*.linear_qkv"])
+def test_freeze_and_lora_share_target_and_exclusion_matching(target):
+    def build():
+        return nn.ModuleDict(
+            {
+                tower: nn.ModuleDict(
+                    {"layers": nn.ModuleList([nn.ModuleDict({"linear_qkv": nn.Linear(4, 4)})])}
+                )
+                for tower in ("language", "vision")
+            }
+        )
+
+    selection = dict(target_modules=[target], exclude_modules=["vision"])
+    model = build()
+    FreezeConfig(**selection).apply([model])
+    assert not model.language.layers[0].linear_qkv.weight.requires_grad
+    assert model.vision.layers[0].linear_qkv.weight.requires_grad
+
+    model = build()
+    apply_lora(model, LoRAConfig(**selection), pg_collection=None)
+    assert model.language.layers[0].linear_qkv.adapter.linear_in.weight.requires_grad
+    assert isinstance(model.vision.layers[0].linear_qkv, nn.Linear)
+
+
+def test_freeze_exclusions_allow_lora_without_unfreezing_other_weights():
+    model = nn.ModuleDict({"vision": nn.Linear(4, 4), "language": nn.Linear(4, 4)})
+    freeze = FreezeConfig(target_modules=["*"], exclude_modules=["language", "vision.bias"])
+    apply_lora(model, LoRAConfig(target_modules=["language"]), pg_collection=None, freeze=freeze)
+    assert model.language.adapter.linear_in.weight.requires_grad
+    assert not model.language.to_wrap.weight.requires_grad
+    assert not model.vision.bias.requires_grad
+    assert not hasattr(model, "_peft_trainable_base_keys")
+
+
+def test_freeze_exclusions_preserve_gradient_flags_and_reject_partial_lora_overlap():
+    model = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 4))
+    model[1].weight.requires_grad_(False)
+    freeze = FreezeConfig(target_modules=["0", "1"], exclude_modules=["0.bias", "1"])
+    with pytest.raises(ValueError, match="overlaps LoRA"):
+        apply_lora(model, LoRAConfig(target_modules=["0"]), pg_collection=None, freeze=freeze)
+    freeze.apply([model])
+    assert [name for name, p in model.named_parameters() if p.requires_grad] == ["0.bias", "1.bias"]
+    with pytest.raises(ValueError, match="requires target_modules"):
+        FreezeConfig(exclude_modules=["0"]).validate()
+
+
+def test_canonical_lora_exclusions_match_physical_and_logical_names():
+    config = LoRAConfig(
+        target_modules=["linear_qkv"], exclude_modules=["linear_k"], canonical_qkv_projections=True
+    )
+    assert selected_components(config, "attn.linear_qkv") == (
+        {"linear_q", "linear_v"},
+        {"linear_qkv"},
+    )
+    config.target_modules = ["linear_q"]
+    config.exclude_modules = ["attn.linear_qkv"]
+    assert selected_components(config, "attn.linear_qkv") == (set(), set())
+
+
 def test_freeze_without_lora_preserves_full_checkpoint(run_config):
     model = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 4))
     run_config.model.freeze = FreezeConfig(train_only=["1.weight"])
@@ -978,15 +1041,17 @@ def test_freeze_validates_each_selector_and_tied_parameters():
     model = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 4))
     model[1].weight = model[0].weight
     with pytest.raises(ValueError, match="missing"):
-        FreezeConfig(targets=["0", "missing"]).apply([model], pg_collection=None)
+        FreezeConfig(target_modules=["0", "missing"]).apply([model], pg_collection=None)
     with pytest.raises(ValueError, match="both freezing and training"):
-        FreezeConfig(targets=["0"], train_only=["1.weight"]).apply([model], pg_collection=None)
+        FreezeConfig(target_modules=["0"], train_only=["1.weight"]).apply(
+            [model], pg_collection=None
+        )
     with pytest.raises(ValueError, match="overlaps LoRA"):
         apply_lora(
             model,
             LoRAConfig(target_modules=["1"]),
             pg_collection=None,
-            freeze=FreezeConfig(targets=["0.weight"]),
+            freeze=FreezeConfig(target_modules=["0.weight"]),
         )
 
 
@@ -1012,7 +1077,7 @@ def test_freeze_config_rejects_conflicting_forward_only(run_config):
     with pytest.raises(ValueError, match="freeze_all_layers conflicts"):
         run_config.validate()
     with pytest.raises(ValueError, match="cannot be combined"):
-        FreezeConfig(freeze_all=True, targets=["decoder"]).validate()
+        FreezeConfig(freeze_all=True, target_modules=["decoder"]).validate()
 
 
 def test_freeze_base_model_for_mtp_preserves_mtp_router_updates():
@@ -1047,7 +1112,7 @@ def test_freeze_and_lora_pipeline_conflict_reported_on_all_ranks():
         groups = ProcessGroupCollection.use_mpu_process_groups()
         name = "vision" if groups.pp.rank() == 0 else "language"
         model = nn.ModuleDict({name: nn.ModuleDict({"linear_qkv": nn.Linear(4, 4).cuda()})})
-        freeze = FreezeConfig(targets=["vision"])
+        freeze = FreezeConfig(target_modules=["vision"])
         with pytest.raises(ValueError, match="overlaps LoRA"):
             apply_lora(model, LoRAConfig(), pg_collection=groups, freeze=freeze)
         apply_lora(

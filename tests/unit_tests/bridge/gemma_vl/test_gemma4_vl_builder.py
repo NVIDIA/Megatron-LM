@@ -210,12 +210,12 @@ class TestGemma4VLModelConfigFromHF:
     def test_flat_overrides_route_to_their_owner(self):
         model_config = Gemma4VLBridge().hf_config_to_model_config(_moe_hf_config())
 
-        model_config.freeze = FreezeConfig(targets=["vision_tower"])
+        model_config.freeze = FreezeConfig(target_modules=["vision_tower"])
         model_config.image_token_id = 7
         model_config.tensor_model_parallel_size = 2
 
         assert "freeze" not in vars(model_config.transformer)
-        assert model_config.freeze == FreezeConfig(targets=["vision_tower"])
+        assert model_config.freeze == FreezeConfig(target_modules=["vision_tower"])
         assert model_config.transformer.image_token_id == 7
         assert model_config.transformer.tensor_model_parallel_size == 2
         with pytest.raises(AttributeError):
@@ -227,7 +227,7 @@ class TestGemma4VLModelConfigFromHF:
     ):
         """A config saved to run_config.yaml reloads as the same config and exports identically."""
         model_config = Gemma4VLBridge().hf_config_to_model_config(make_hf_config())
-        model_config.freeze = FreezeConfig(targets=["vision_tower"])
+        model_config.freeze = FreezeConfig(target_modules=["vision_tower"])
 
         loaded = _write_and_load_run_config(model_config, tmp_path)
 
@@ -235,7 +235,7 @@ class TestGemma4VLModelConfigFromHF:
         assert type(loaded.transformer) is transformer_class
         assert loaded.get_builder_cls() is builder_class
         assert loaded.transformer_layer_spec is model_config.transformer_layer_spec
-        assert loaded.freeze == FreezeConfig(targets=["vision_tower"])
+        assert loaded.freeze == FreezeConfig(target_modules=["vision_tower"])
         # The Hugging Face sub-configs reload as their own config classes.
         for name in ("vision_config", "text_config", "audio_config"):
             assert type(getattr(loaded, name)) is type(getattr(model_config, name))

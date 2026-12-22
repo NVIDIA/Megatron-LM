@@ -31,9 +31,10 @@ from megatron.core.transformer.peft.utils import (
 )
 from megatron.core.transformer.peft.wrappers import AdapterWrapper
 from megatron.training.models.freeze import FreezeConfig
+from megatron.training.models.module_matching import matches
 
 from .config import LoRAConfig
-from .utils import matches, selected_components
+from .utils import selected_components
 
 
 def _wrap(module, path, components, config, pg_collection):

@@ -124,7 +124,7 @@ def muse_spark_open_pretrain_192gpu_gb200_bf16_config() -> PretrainConfigContain
     # perception towers and the output layer.
     cfg.model.hybrid_layer_pattern = "|".join("*E" * blocks for blocks in (9, 11, 11, 11, 11, 9))
     cfg.model.freeze = FreezeConfig(
-        targets=["audio_tower", "vision_tower", "vision_adapter", "vision_projection"]
+        target_modules=["audio_tower", "vision_tower", "vision_adapter", "vision_projection"]
     )
     transformer = cfg.model.transformer
     transformer.pipeline_model_parallel_size = 6
@@ -195,7 +195,7 @@ def muse_spark_open_pretrain_256gpu_gb200_bf16_config() -> PretrainConfigContain
     # perception towers and the output layer.
     cfg.model.hybrid_layer_pattern = "|".join("*E" * blocks for blocks in (7, 8, 8, 8, 8, 8, 8, 7))
     cfg.model.freeze = FreezeConfig(
-        targets=["audio_tower", "vision_tower", "vision_adapter", "vision_projection"]
+        target_modules=["audio_tower", "vision_tower", "vision_adapter", "vision_projection"]
     )
     transformer = cfg.model.transformer
     transformer.pipeline_model_parallel_size = 8
@@ -259,7 +259,7 @@ def muse_spark_open_pretrain_16gpu_gb200_bf16_proxy_config() -> PretrainConfigCo
     # The first six decoder blocks: each is an attention position followed by an MoE position.
     cfg.model.hybrid_layer_pattern = "*E" * 6
     cfg.model.freeze = FreezeConfig(
-        targets=["audio_tower", "vision_tower", "vision_adapter", "vision_projection"]
+        target_modules=["audio_tower", "vision_tower", "vision_adapter", "vision_projection"]
     )
     transformer = cfg.model.transformer
     transformer.num_layers = 12
@@ -312,7 +312,7 @@ def _muse_spark_open_192gpu_4k_sft_common() -> PretrainConfigContainer:
     cfg = _sft_common()
     cfg.model = AutoBridge.from_hf_pretrained(_MODEL_ID).get_model_config()
     cfg.model.seq_length = 4096
-    cfg.model.freeze = FreezeConfig(targets=["audio_tower"])
+    cfg.model.freeze = FreezeConfig(target_modules=["audio_tower"])
     # Each decoder block has two Hybrid positions. Keep the checkpoint's pattern and
     # put 21 blocks on the first stage, 22 on the second and the remaining 19 on the last.
     pattern = cfg.model.hybrid_layer_pattern
@@ -356,7 +356,7 @@ def muse_spark_open_sft_192gpu_gb200_bf16_config() -> PretrainConfigContainer:
     cfg = _muse_spark_open_192gpu_4k_sft_common()
     # Text-only data never exercises the perception towers.
     cfg.model.freeze = FreezeConfig(
-        targets=["audio_tower", "vision_tower", "vision_adapter", "vision_projection"]
+        target_modules=["audio_tower", "vision_tower", "vision_adapter", "vision_projection"]
     )
     transformer = cfg.model.transformer
     transformer.attention_backend = "auto"
@@ -420,7 +420,7 @@ def muse_spark_open_sft_256gpu_gb200_bf16_config() -> PretrainConfigContainer:
     cfg.model.hybrid_layer_pattern = "|".join("*E" * blocks for blocks in (16, 16, 16, 14))
     # Text-only data never exercises the perception towers.
     cfg.model.freeze = FreezeConfig(
-        targets=["audio_tower", "vision_tower", "vision_adapter", "vision_projection"]
+        target_modules=["audio_tower", "vision_tower", "vision_adapter", "vision_projection"]
     )
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 4
@@ -500,7 +500,7 @@ def muse_spark_open_sft_192gpu_gb200_bf16_long_context_config() -> PretrainConfi
     cfg.model.hybrid_layer_pattern = "|".join("*E" * blocks for blocks in (9, 11, 11, 11, 11, 9))
     # Text-only data never exercises the perception towers.
     cfg.model.freeze = FreezeConfig(
-        targets=["audio_tower", "vision_tower", "vision_adapter", "vision_projection"]
+        target_modules=["audio_tower", "vision_tower", "vision_adapter", "vision_projection"]
     )
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 4
@@ -587,7 +587,7 @@ def muse_spark_open_sft_192gpu_gb200_bf16_coderforge_64k_config() -> PretrainCon
     cfg.model.hybrid_layer_pattern = "|".join("*E" * blocks for blocks in (9, 11, 11, 11, 11, 9))
     # Text-only data never exercises the perception towers.
     cfg.model.freeze = FreezeConfig(
-        targets=["audio_tower", "vision_tower", "vision_adapter", "vision_projection"]
+        target_modules=["audio_tower", "vision_tower", "vision_adapter", "vision_projection"]
     )
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 4
@@ -736,7 +736,7 @@ def muse_spark_open_peft_64gpu_gb200_bf16_config() -> PretrainConfigContainer:
     cfg.model.seq_length = 4096
     # Text-only data never exercises the perception towers.
     cfg.model.freeze = FreezeConfig(
-        targets=["audio_tower", "vision_tower", "vision_adapter", "vision_projection"]
+        target_modules=["audio_tower", "vision_tower", "vision_adapter", "vision_projection"]
     )
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 4

@@ -248,12 +248,12 @@ class TestMiniMaxM3ModelConfigFromHF:
     def test_flat_overrides_route_to_their_owner(self):
         model_config = MiniMaxM3Bridge().hf_config_to_model_config(_hf_config())
 
-        model_config.freeze = FreezeConfig(targets=["vision_tower"])
+        model_config.freeze = FreezeConfig(target_modules=["vision_tower"])
         model_config.image_token_id = 7
         model_config.tensor_model_parallel_size = 2
 
         assert "freeze" not in vars(model_config.transformer)
-        assert model_config.freeze == FreezeConfig(targets=["vision_tower"])
+        assert model_config.freeze == FreezeConfig(target_modules=["vision_tower"])
         assert model_config.transformer.image_token_id == 7
         assert model_config.transformer.tensor_model_parallel_size == 2
         with pytest.raises(AttributeError):
@@ -266,7 +266,7 @@ class TestMiniMaxM3ModelConfigFromHF:
         if remote_vision_config:
             hf_config.vision_config = _remote_vision_config()
         model_config = MiniMaxM3Bridge().hf_config_to_model_config(hf_config)
-        model_config.freeze = FreezeConfig(targets=["vision_tower"])
+        model_config.freeze = FreezeConfig(target_modules=["vision_tower"])
         vision_config = model_config.transformer.vision_config
 
         loaded = _write_and_load_run_config(model_config, tmp_path)
@@ -275,7 +275,7 @@ class TestMiniMaxM3ModelConfigFromHF:
         assert type(loaded.transformer) is MiniMaxM3VLTransformerConfig
         assert loaded.get_builder_cls() is MiniMaxM3VLModelBuilder
         assert loaded.transformer_layer_spec is minimax_m3_block_spec
-        assert loaded.freeze == FreezeConfig(targets=["vision_tower"])
+        assert loaded.freeze == FreezeConfig(target_modules=["vision_tower"])
         assert loaded.lightning_indexer_layers == [1, 2, 3]
         # The vision config keeps its class and its undeclared attributes.
         assert type(loaded.transformer.vision_config) is type(vision_config)

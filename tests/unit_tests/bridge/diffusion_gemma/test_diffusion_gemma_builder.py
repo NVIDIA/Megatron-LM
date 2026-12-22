@@ -229,7 +229,7 @@ class TestDiffusionGemmaModelConfigFromHF:
         model_config = DiffusionGemmaBridge().hf_config_to_model_config(_hf_config())
 
         model_config.canvas_length = 32
-        model_config.freeze = FreezeConfig(targets=["self_conditioning"])
+        model_config.freeze = FreezeConfig(target_modules=["self_conditioning"])
         model_config.global_image_bidirectional_attention = False
 
         assert "canvas_length" not in vars(model_config.transformer)
@@ -303,7 +303,7 @@ class TestDiffusionGemmaModelConfigFromHF:
     def test_checkpoint_run_config_reload(self, tmp_path):
         """A config saved to run_config.yaml reloads as the same config and exports identically."""
         model_config = DiffusionGemmaBridge().hf_config_to_model_config(_hf_config())
-        model_config.freeze = FreezeConfig(targets=["self_conditioning"])
+        model_config.freeze = FreezeConfig(target_modules=["self_conditioning"])
 
         loaded = _write_and_load_run_config(model_config, tmp_path)
 
@@ -312,7 +312,7 @@ class TestDiffusionGemmaModelConfigFromHF:
         assert loaded.get_builder_cls() is DiffusionGemmaModelBuilder
         assert loaded.transformer_layer_spec is gemma4_moe_layer_spec
         assert loaded.canvas_length == 16
-        assert loaded.freeze == FreezeConfig(targets=["self_conditioning"])
+        assert loaded.freeze == FreezeConfig(target_modules=["self_conditioning"])
         assert loaded.global_image_bidirectional_attention is True
         assert loaded.audio_config is None
         for name in ("vision_config", "text_config"):

@@ -8,15 +8,14 @@ import torch
 
 from megatron.core.transformer.peft.expert_adapters import GroupedExpertLinearAdapter
 from megatron.core.utils import unwrap_model
-from megatron.training.models.freeze import matches
+from megatron.training.models.module_matching import matches as matches
+from megatron.training.models.module_matching import matching_patterns
 
 from .config import LoRAConfig
 
 
 def selected_components(config: LoRAConfig, path: str) -> tuple[set[str], set[str]]:
     """Return selected logical projections and the user patterns that selected them."""
-    if any(matches(pattern, path) for pattern in config.exclude_modules):
-        return set(), set()
     parent, _, leaf = path.rpartition(".")
     if leaf == "linear_qkv" and config.canonical_qkv_projections:
         components = ("linear_q", "linear_k", "linear_v")
@@ -27,12 +26,11 @@ def selected_components(config: LoRAConfig, path: str) -> tuple[set[str], set[st
     selected, matched = set(), set()
     for component in components:
         component_path = f"{parent}.{component}" if parent else component
-        if any(matches(pattern, component_path) for pattern in config.exclude_modules):
-            continue
-        for pattern in config.target_modules:
-            if matches(pattern, path) or matches(pattern, component_path):
-                selected.add(component)
-                matched.add(pattern)
+        paths = (path,) if component_path == path else (path, component_path)
+        patterns = matching_patterns(paths, config.target_modules, config.exclude_modules)
+        if patterns:
+            selected.add(component)
+            matched.update(patterns)
     return selected, matched
 
 

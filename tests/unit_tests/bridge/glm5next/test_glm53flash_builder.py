@@ -229,12 +229,12 @@ class TestGLM53FlashModelConfig:
 
     def test_flat_overrides_route_to_their_owner(self):
         model_config = _model_config()
-        model_config.freeze = FreezeConfig(targets=["visual"])
+        model_config.freeze = FreezeConfig(target_modules=["visual"])
         model_config.image_token_id = 7
         model_config.tensor_model_parallel_size = 2
 
         assert "freeze" not in vars(model_config.transformer)
-        assert model_config.freeze == FreezeConfig(targets=["visual"])
+        assert model_config.freeze == FreezeConfig(target_modules=["visual"])
         assert model_config.transformer.image_token_id == 7
         assert model_config.transformer.tensor_model_parallel_size == 2
         with pytest.raises(AttributeError):
@@ -290,7 +290,7 @@ class TestGLM53FlashModelConfig:
     def test_checkpoint_run_config_reload(self, tmp_path):
         """A config saved to run_config.yaml reloads as the same config and exports identically."""
         model_config = _model_config(num_nextn_predict_layers=1)
-        model_config.freeze = FreezeConfig(targets=["visual"])
+        model_config.freeze = FreezeConfig(target_modules=["visual"])
 
         loaded = _write_and_load_run_config(model_config, tmp_path)
 
@@ -298,7 +298,7 @@ class TestGLM53FlashModelConfig:
         assert type(loaded.transformer) is GLM53FlashTransformerConfig
         assert loaded.get_builder_cls() is GLM53FlashModelBuilder
         assert loaded.hybrid_stack_spec is glm5next_hybrid_stack_spec
-        assert loaded.freeze == FreezeConfig(targets=["visual"])
+        assert loaded.freeze == FreezeConfig(target_modules=["visual"])
         assert loaded.mtp_num_layers == 1
         # The Hugging Face vision config reloads as its own config class.
         assert type(loaded.vision_config) is type(model_config.vision_config)

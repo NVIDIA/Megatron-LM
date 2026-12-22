@@ -33,7 +33,7 @@ class MiniCPMOModelConfig(BridgeGPTModelConfig):
     converted checkpoint."""
 
     freeze: FreezeConfig | None = field(
-        default_factory=lambda: FreezeConfig(targets=["perception"])
+        default_factory=lambda: FreezeConfig(target_modules=["perception"])
     )
     """Keep both encoders and their projections frozen during language training."""
 
@@ -57,5 +57,7 @@ class MiniCPMOModelConfig(BridgeGPTModelConfig):
         if targets == list(fields.values()):
             targets = ["perception"]
 
-        upgraded["freeze"] = serialize_value(FreezeConfig(targets=targets)) if targets else None
+        upgraded["freeze"] = (
+            serialize_value(FreezeConfig(target_modules=targets)) if targets else None
+        )
         return upgraded

@@ -57,7 +57,7 @@ def test_dense_config_round_trip(trust_remote_code):
     converted = bridge.get_model_config()
     assert converted.trust_remote_code is trust_remote_code
     assert isinstance(converted, MiniCPMOModelConfig)
-    assert converted.freeze == FreezeConfig(targets=["perception"])
+    assert converted.freeze == FreezeConfig(target_modules=["perception"])
     assert converted.transformer.num_layers == 36
     assert converted.transformer.num_query_groups == 8
     assert converted.transformer.qk_layernorm is True
@@ -73,7 +73,7 @@ def test_legacy_perception_flags():
     legacy = {"freeze_vision_projection": False, "freeze_audio_projection": False}
     upgraded = MiniCPMOModelConfig.upgrade_cfg_dict(legacy)
     assert upgraded["freeze"] == serialize_value(
-        FreezeConfig(targets=["perception.vpm", "perception.apm"])
+        FreezeConfig(target_modules=["perception.vpm", "perception.apm"])
     )
 
 

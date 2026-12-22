@@ -374,7 +374,7 @@ class TestExaone45ModelConfig:
 
     def test_model_config_round_trips_through_its_dict(self):
         model_config = Exaone45Bridge().hf_config_to_model_config(_hf_config())
-        model_config.freeze = FreezeConfig(targets=["vision_model"])
+        model_config.freeze = FreezeConfig(target_modules=["vision_model"])
 
         data = model_config.as_dict()
         restored = Exaone45ModelConfig.from_dict(data)

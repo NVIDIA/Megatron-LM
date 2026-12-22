@@ -101,7 +101,7 @@ def qwen35_vl_9b_pretrain_4gpu_h100_bf16_mock_config() -> PretrainConfigContaine
     # Match Bridge's tokenizer-owned vocabulary; MLM binds the padded tokenizer size at startup.
     cfg.model.vocab_size = None
     cfg.model.seq_length = 4096
-    cfg.model.freeze = FreezeConfig(train_only=["vision_model.*merger*"])
+    cfg.model.freeze = FreezeConfig(target_modules=["*"], exclude_modules=["vision_model.*merger*"])
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 4
     _apply_h100_fusions(transformer)
@@ -132,7 +132,9 @@ def qwen35_vl_27b_pretrain_16gpu_h100_bf16_mock_config() -> PretrainConfigContai
     # Match Bridge's tokenizer-owned vocabulary; MLM binds the padded tokenizer size at startup.
     cfg.model.vocab_size = None
     cfg.model.seq_length = 4096
-    cfg.model.freeze = FreezeConfig(train_only=["language_model", "vision_model.*merger*"])
+    cfg.model.freeze = FreezeConfig(
+        target_modules=["vision_model"], exclude_modules=["vision_model.*merger*"]
+    )
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 4
     transformer.pipeline_model_parallel_size = 4
@@ -166,7 +168,7 @@ def qwen35_vl_35b_a3b_pretrain_8gpu_h100_bf16_mock_config() -> PretrainConfigCon
     # Match Bridge's tokenizer-owned vocabulary; MLM binds the padded tokenizer size at startup.
     cfg.model.vocab_size = None
     cfg.model.seq_length = 4096
-    cfg.model.freeze = FreezeConfig(train_only=["vision_model.*merger*"])
+    cfg.model.freeze = FreezeConfig(target_modules=["*"], exclude_modules=["vision_model.*merger*"])
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 4
     transformer.pipeline_model_parallel_size = 2
@@ -255,7 +257,7 @@ def qwen35_vl_122b_a10b_pretrain_128gpu_h100_bf16_mock_config() -> PretrainConfi
     # Match Bridge's tokenizer-owned vocabulary; MLM binds the padded tokenizer size at startup.
     cfg.model.vocab_size = None
     cfg.model.seq_length = 4096
-    cfg.model.freeze = FreezeConfig(train_only=["vision_model.*merger*"])
+    cfg.model.freeze = FreezeConfig(target_modules=["*"], exclude_modules=["vision_model.*merger*"])
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 4
     transformer.pipeline_model_parallel_size = 8

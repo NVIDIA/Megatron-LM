@@ -124,12 +124,12 @@ class TestQwen35VLModelConfig:
     def test_flat_overrides_route_to_their_owner(self):
         config = _model_config()
 
-        config.freeze = FreezeConfig(targets=["vision_model"])
+        config.freeze = FreezeConfig(target_modules=["vision_model"])
         config.vision_dp_when_cp = True
         config.tensor_model_parallel_size = 2
 
         assert "freeze" not in vars(config.transformer)
-        assert config.freeze == FreezeConfig(targets=["vision_model"])
+        assert config.freeze == FreezeConfig(target_modules=["vision_model"])
         assert config.transformer.vision_dp_when_cp is True
         assert config.transformer.tensor_model_parallel_size == 2
         # The providers carried these as undeclared attributes; the builder config rejects them.
@@ -149,7 +149,7 @@ class TestQwen35VLModelConfig:
 
     def test_serialization_round_trip(self, tmp_path):
         config = _model_config(
-            freeze=FreezeConfig(targets=["vision_model"]),
+            freeze=FreezeConfig(target_modules=["vision_model"]),
             vision_recompute_granularity="full",
             vision_recompute_method="block",
             vision_recompute_num_layers=2,

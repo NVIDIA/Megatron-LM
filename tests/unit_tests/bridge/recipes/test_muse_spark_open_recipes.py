@@ -258,7 +258,7 @@ def test_proxy_keeps_the_first_six_blocks_at_full_width():
 
 def test_text_data_trains_the_language_model_only(recipe):
     cfg = recipe.build()
-    assert cfg.model.freeze.targets == [
+    assert cfg.model.freeze.target_modules == [
         "audio_tower",
         "vision_tower",
         "vision_adapter",
@@ -321,7 +321,12 @@ SHARED = {
     "model.share_embeddings_and_output_weights": False,
     "model.position_embedding_type": "rope",
     "model.rotary_base": 500000.0,
-    "model.freeze.targets": ["audio_tower", "vision_tower", "vision_adapter", "vision_projection"],
+    "model.freeze.target_modules": [
+        "audio_tower",
+        "vision_tower",
+        "vision_adapter",
+        "vision_projection",
+    ],
     "model.transformer.hidden_size": 8192,
     "model.transformer.num_moe_experts": 256,
     "model.transformer.moe_router_topk": 8,
@@ -474,7 +479,7 @@ def test_sft_recipe_trains_every_decoder_block(sft_recipe):
     assert _stage_blocks(cfg.model.hybrid_layer_pattern) == sft_recipe.blocks
     assert cfg.model.transformer.pipeline_model_parallel_size == len(sft_recipe.blocks)
     assert cfg.model.transformer.num_layers == full.transformer.num_layers == 2 * NUM_BLOCKS
-    assert cfg.model.freeze.targets == [
+    assert cfg.model.freeze.target_modules == [
         "audio_tower",
         "vision_tower",
         "vision_adapter",
@@ -546,7 +551,7 @@ def test_multimodal_recipe_trains_the_vision_tower_on_cord_v2(multimodal_recipe,
     assert hf_config_reads == [(HF_ID, False, None)]
     # The full multimodal model; image-text data never exercises the audio tower.
     assert not cfg.model.hf_model_text_only
-    assert cfg.model.freeze.targets == ["audio_tower"]
+    assert cfg.model.freeze.target_modules == ["audio_tower"]
     dataset = cfg.data.dataset
     assert isinstance(dataset, DirectHFSFTDatasetConfig)
     assert dataset.source.dataset_name == "cord_v2"

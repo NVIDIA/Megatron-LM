@@ -136,7 +136,7 @@ def test_recipe_reads_the_release_config_and_tokenizer(name, hf_config_reads):
     # The image encoder is built but frozen; text batches never run it.
     assert cfg.model.vision_config
     assert not cfg.model.hf_model_text_only
-    assert cfg.model.freeze.targets == ["vision"]
+    assert cfg.model.freeze.target_modules == ["vision"]
 
 
 @pytest.mark.parametrize("name", [RECIPE, *SFT_RECIPES, *TEXT_PEFT_RECIPES])
@@ -241,7 +241,7 @@ EXPECTED = {
     "model.seq_length": 4096,
     "model.share_embeddings_and_output_weights": False,
     "model.position_embedding_type": "none",
-    "model.freeze": FreezeConfig(targets=["vision"]),
+    "model.freeze": FreezeConfig(target_modules=["vision"]),
     "model.image_token_id": 200054,
     "model.transformer.num_layers": 96,
     "model.transformer.hidden_size": 4608,
@@ -393,7 +393,7 @@ EXPECTED_SFT = {
     "model.vocab_size": 201024,
     "model.share_embeddings_and_output_weights": False,
     "model.position_embedding_type": "none",
-    "model.freeze": FreezeConfig(targets=["vision"]),
+    "model.freeze": FreezeConfig(target_modules=["vision"]),
     "model.image_token_id": 200054,
     "model.transformer.num_layers": 96,
     "model.transformer.hidden_size": 4608,
