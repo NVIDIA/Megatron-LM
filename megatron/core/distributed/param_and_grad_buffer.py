@@ -29,6 +29,7 @@ from ..fp4_utils import (
 )
 from ..fp8_utils import (
     copy_tensors_to_quantized_params,
+    get_grouped_quantized_members,
     is_float8tensor,
     is_grouped_mxfp8tensor,
     is_grouped_tensor,
@@ -1529,6 +1530,10 @@ class _ParamAndGradBuffer:
                     # Hook to register the symmetric pool backing this param's data.
                     if getattr(param, "needs_nccl_mem", False):
                         param.register_ub_pool(self.param_nccl_mem_pool or self.nccl_mem_pool)
+            elif is_grouped_mxfp8tensor(param):
+                # Device conversion can clear TE's cached member views. Grad-buffer
+                # reuse skips storage remapping, so restore them before the first gather.
+                get_grouped_quantized_members(param, create_if_missing=True)
 
             # Grad buffer always uses full-numel offsets from param_index_map.
             param.main_grad = self._get(
