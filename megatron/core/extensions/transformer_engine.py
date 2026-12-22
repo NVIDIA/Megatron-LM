@@ -756,7 +756,6 @@ def _gtp_attach_post_init(module, gtp_ctx, is_grouped=False, replica_group=None)
     """Attach the GTP surface to a pre-sharded TE module's weights and restore logical out_features.
 
     ``is_grouped=True`` for GroupedLinear (per-expert weight0..N, coalesced AG via weight_list).
-    Whole-matrix placement is applied after the grouped weights have GTP metadata.
     ``replica_group`` is the caller's gtp_remat-excluded DP x CP group, stamped on each weight for
     distributed checkpointing (see ``gtp_replica_rank``).
     """
@@ -767,14 +766,8 @@ def _gtp_attach_post_init(module, gtp_ctx, is_grouped=False, replica_group=None)
     # super().__init__): downstream code reads it, e.g. the grouped-MLP fusion gate checks
     # fc1.out_features == 2 * fc2.in_features (a shard-sized fc1 would silently disable fusion).
     module.out_features = logical_out_features
-    placement = module.config.expert_gtp_storage_placement if is_grouped else "row_shard"
     attach_gtp_to_presharded_module(
-        module,
-        gtp_remat_group,
-        pad_length,
-        is_grouped=is_grouped,
-        replica_group=replica_group,
-        storage_placement=placement,
+        module, gtp_remat_group, pad_length, is_grouped=is_grouped, replica_group=replica_group
     )
 
 

@@ -122,15 +122,14 @@ def initialize_whole_matrix_storage(module) -> None:
     new_weights[0].weight_list = new_weights
 
 
-def _buffer(shape, dtype, device, group, collective):
-    """Use ordinary AG memory and recycle registered RS buffers via symmetric_wgrad_pool."""
+def _rs_buffer(shape, dtype, device, group):
+    """Recycle registered RS buffers via symmetric_wgrad_pool when enabled."""
     from megatron.core.tensor_parallel.gtp_symmetric_memory import (
         symmetric_wgrad_pool,
         uses_gtp_symm_pool,
     )
 
-    # Match row_shard's ordinary AG outputs; registering the packed AG buffer slows it down.
-    if collective != "rs" or not uses_gtp_symm_pool(group, collective="rs"):
+    if not uses_gtp_symm_pool(group, collective="rs"):
         return torch.empty(shape, dtype=dtype, device=device)
     return symmetric_wgrad_pool.alloc(shape, dtype, device, group)
 
@@ -171,13 +170,13 @@ def gather_whole_matrices(weights, outputs, *, fwd):
     ]
     targets = [part for out in outputs for part in _gather_components(out, fwd=fwd)]
     slot_bytes = sum(t.numel() for t in sources)
-    packed = _buffer((slot_bytes * group.size(),), torch.uint8, weights[0].device, group, "ag")
+    # Match row_shard's ordinary AG outputs; registering the packed AG buffer slows it down.
+    packed = torch.empty((slot_bytes * group.size(),), dtype=torch.uint8, device=weights[0].device)
     slot = packed[group.rank() * slot_bytes : (group.rank() + 1) * slot_bytes]
     torch.cat(sources, out=slot)
     torch.distributed.all_gather_into_tensor(packed, slot, group=group)
     pieces = packed.split([t.numel() for t in targets])
     torch._foreach_copy_(targets, pieces)
-    _release(packed)
     return outputs
 
 
@@ -192,7 +191,7 @@ def reduce_whole_matrices(weights, wgrads, outputs, fp32_accumulation=False):
     group = weights[0].group
     owned = _owned(weights)
     device = wgrads[0].device
-    stacked = _buffer((len(wgrads), *wgrads[0].shape), wgrads[0].dtype, device, group, "rs")
+    stacked = _rs_buffer((len(wgrads), *wgrads[0].shape), wgrads[0].dtype, device, group)
     torch.stack(wgrads, out=stacked)
     shape = (owned.stop - owned.start, *stacked.shape[1:])
     if fp32_accumulation:
@@ -205,7 +204,7 @@ def reduce_whole_matrices(weights, wgrads, outputs, fp32_accumulation=False):
             reduced, stacked, op=torch.distributed.ReduceOp.SUM, group=group, async_op=False
         )
     else:
-        reduced = _buffer(shape, stacked.dtype, device, group, "rs")
+        reduced = _rs_buffer(shape, stacked.dtype, device, group)
         torch.distributed.reduce_scatter_tensor(reduced, stacked, group=group)
     outputs = [
         torch.empty(w.shape, dtype=reduced.dtype, device=stacked.device) if out is None else out

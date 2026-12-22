@@ -265,7 +265,7 @@ def test_bf16_initialization_from_row_shards(shape):
 
 
 def test_whole_matrix_buffer_routing(monkeypatch):
-    """AG uses ordinary memory; RS recycles registered buffers via symmetric_wgrad_pool."""
+    """RS recycles registered buffers via symmetric_wgrad_pool and clears on teardown."""
     from megatron.core.tensor_parallel import gtp_symmetric_memory as symmetric
     from megatron.core.tensor_parallel import gtp_whole_matrix as whole
 
@@ -283,14 +283,10 @@ def test_whole_matrix_buffer_routing(monkeypatch):
     group = SimpleNamespace(group_name="whole_matrix_buffer_test")
     device = torch.device("cuda", torch.cuda.current_device())
 
-    ag = whole._buffer((32,), torch.float32, device, group, "ag")
-    whole._release(ag)
-    assert not allocations
-
-    first = whole._buffer((32,), torch.float32, device, group, "rs")
+    first = whole._rs_buffer((32,), torch.float32, device, group)
     first.fill_(7)
     whole._release(first)
-    reused = whole._buffer((4, 8), torch.float32, device, group, "rs")
+    reused = whole._rs_buffer((4, 8), torch.float32, device, group)
     assert reused.data_ptr() == first.data_ptr()
     torch.testing.assert_close(reused, torch.full_like(reused, 7))
     assert len(allocations) == 1

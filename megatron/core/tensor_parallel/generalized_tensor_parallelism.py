@@ -1021,7 +1021,7 @@ def attach_gtp_to_presharded_module(
     is_grouped=False,
     replica_group=None,
     *,
-    storage_placement="row_shard",
+    storage_placement=None,
 ):
     """Turn each pre-sharded weight into a GTP param (FP8/BF16) and attach GTP wiring.
 
@@ -1040,6 +1040,13 @@ def attach_gtp_to_presharded_module(
     if not weight_names:
         weight_names = (
             [f"weight{idx}" for idx in range(module.num_gemms)] if is_grouped else ["weight"]
+        )
+    if storage_placement is None:
+        config = getattr(module, "config", None)
+        storage_placement = (
+            config.expert_gtp_storage_placement
+            if is_grouped and config is not None
+            else "row_shard"
         )
     placement = get_gtp_placement(storage_placement)
     new_weights = []
