@@ -491,19 +491,24 @@ def test_qb_router_maintains_float32_bias_and_bounds():
 def test_qb_paged_stash_retry_discards_failed_attempt_histogram(layer_list):
     from megatron.core.transformer.moe.paged_stash import PagedStashRunner
 
-    histogram = torch.ones(3, 7, dtype=torch.int32)
-    histogram_ptr = histogram.data_ptr()
+    buffers = dict(
+        qb_histogram=torch.ones(3, 7, dtype=torch.int32),
+        qb_logit_span=torch.tensor(1.0),
+        qb_beta_accum=torch.ones(3),
+        qb_beta_count=torch.tensor(1),
+    )
+    router = SimpleNamespace(**buffers, qb_beta=torch.ones(3))
     runner = PagedStashRunner.__new__(PagedStashRunner)
     runner.moe_layers = []
     runner.megakernel_moe_layers = []
-    getattr(runner, layer_list).append(
-        SimpleNamespace(router=SimpleNamespace(qb_histogram=histogram))
-    )
+    getattr(runner, layer_list).append(SimpleNamespace(router=router))
 
-    runner._reset_qb_histograms()
+    runner._reset_qb_statistics()
 
-    assert torch.count_nonzero(histogram) == 0
-    assert histogram.data_ptr() == histogram_ptr
+    for name, original in buffers.items():
+        assert getattr(router, name) is original
+        assert torch.count_nonzero(original) == 0
+    torch.testing.assert_close(router.qb_beta, torch.ones(3))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
