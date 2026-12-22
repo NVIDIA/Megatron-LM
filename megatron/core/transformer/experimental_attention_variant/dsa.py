@@ -2491,6 +2491,12 @@ class DSAIndexer(MegatronModule):
             cp_group=cp_group,
             # This flag is for the MLA-style interleaving in RoPE.
             mla_rotary_interleaved=self.config.dsa_indexer_rope_interleaved,
+            # Native FP8 reductions are sensitive to operand order near top-k ties.
+            # Restore adjacent RoPE pairs instead of exposing the internal even/odd grouping.
+            mla_output_remove_interleaving=(
+                self.config.dsa_indexer_scoring_precision == "fp8"
+                and self.config.dsa_indexer_rope_interleaved
+            ),
         )
         if squeezed_batch_dim:
             x_pe = x_pe.unsqueeze(1)
@@ -2601,6 +2607,10 @@ class DSAIndexer(MegatronModule):
         # =========================================
         # [seqlen, batch, hidden_size] -> [seqlen, batch, index_n_heads]
         weights = self._project_indexer_weights(x)
+        if self.config.dsa_indexer_scoring_precision == "fp8":
+            # Preserve the projected values before score normalization; BF16 rounding here
+            # changes the discrete top-k selection even when Q/K quantization matches.
+            weights = weights.float()
         weights = weights * (self.index_n_heads**-0.5) * self.softmax_scale
 
         # Save token-aligned compression scores for the subsequent pool selection.
@@ -3652,11 +3662,19 @@ class DSAttention(MegatronModule):
                     local_packed_cp_query_len=local_packed_cp_query_len,
                     packed_seq_params=packed_seq_params,
                     cp_size=cp_size,
+                    varlen_is_plain_causal=varlen_is_plain_causal,
                 )
                 if fused_topk is not None:
                     topk_indices, topk_length = fused_topk
 
             if topk_indices is None:
+                if self.config.dsa_indexer_scoring_precision == "fp8":
+                    raise ValueError(
+                        "DSA FP8 scoring requires a supported cuDNN indexer path; "
+                        "this mask or input layout would fall back to unquantized scoring. "
+                        "For plain causal attention, pass attn_mask_type=AttnMaskType.causal "
+                        "instead of an explicit attention_mask with attn_mask_type=None."
+                    )
                 with torch.no_grad():
                     index_scores, topk_indices = fused_qk_topk_naive(
                         q,

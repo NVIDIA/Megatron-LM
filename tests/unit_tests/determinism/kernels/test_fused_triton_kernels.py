@@ -167,13 +167,16 @@ def test_dsa_weights_projection_replays():
     assert outputs["out"].dtype == torch.float32
 
 
-def test_dsa_indexer_scoring_replays(monkeypatch):
-    """Check BF16 scoring and key reuse with FP32 inputs."""
+@pytest.mark.parametrize("precision", ["bf16", "fp8"])
+def test_dsa_indexer_scoring_replays(precision, monkeypatch):
+    """Replay the cuDNN DSA indexer scoring choke point for BF16 and FP8 precision."""
     from megatron.core.transformer.experimental_attention_variant import dsa_cudnn_kernels as kern
 
     capability = torch.cuda.get_device_capability()
     if capability < (9, 0):
         pytest.skip("cuDNN DSA scoring requires SM90+ (Hopper or later)")
+    if precision == "fp8" and capability[0] != 9:
+        pytest.skip("Native per-vector FP8 scoring requires SM90 (Hopper)")
     try:
         from cudnn import DSA  # noqa: F401
     except Exception as exc:  # noqa: BLE001
@@ -193,31 +196,37 @@ def test_dsa_indexer_scoring_replays(monkeypatch):
     sequence_lengths = torch.arange(1, sq + 1, device="cuda", dtype=torch.int32)
     assert_replays_bit_exact(
         lambda query, key, weights: kern._indexer_topk_from_score_chunks(
-            query, key, weights, sequence_lengths, 32, True
+            query, key, weights, sequence_lengths, 32, True, scoring_precision=precision
         ),
         (query_carrier, key_carrier, weights_carrier),
         backward=False,
         contention=True,
-        what="DSA BF16 cached-key chunked top-k",
+        what=f"DSA {precision} cached-key chunked top-k",
     )
     outputs, _ = assert_replays_bit_exact(
         lambda query, key, weights: kern._indexer_forward(
-            query, key, weights, ratio=kern._INDEXER_RATIO, sm_scale=kern._INDEXER_SOFTMAX_SCALE
+            query,
+            key,
+            weights,
+            ratio=kern._INDEXER_RATIO,
+            sm_scale=kern._INDEXER_SOFTMAX_SCALE,
+            scoring_precision=precision,
         )["scores"],
         (query_carrier, key_carrier, weights_carrier),
         replays=3,
         backward=False,
         contention=True,
-        what="DSA indexer scoring BF16",
+        what=f"DSA indexer scoring {precision}",
     )
-    expected = kern._cudnn_dsa.indexer_forward_wrapper(
-        query_carrier.bfloat16(),
-        key_carrier.bfloat16(),
-        weights_carrier.bfloat16(),
-        ratio=kern._INDEXER_RATIO,
-        sm_scale=kern._INDEXER_SOFTMAX_SCALE,
-    )["scores"]
-    assert torch.equal(outputs["out"], expected)
+    if precision == "bf16":
+        expected = kern._cudnn_dsa.indexer_forward_wrapper(
+            query_carrier.bfloat16(),
+            key_carrier.bfloat16(),
+            weights_carrier.bfloat16(),
+            ratio=kern._INDEXER_RATIO,
+            sm_scale=kern._INDEXER_SOFTMAX_SCALE,
+        )["scores"]
+        assert torch.equal(outputs["out"], expected)
 
 
 def test_dsa_kpool_chunked_selection_replays(monkeypatch):

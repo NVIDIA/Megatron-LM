@@ -571,12 +571,26 @@ def run_absorbed_mla_dsa_parity(
 
 
 def run_fused_dsa_precision_integration(
-    *, seqlen: int, rope_fp32: bool, use_sparse_loss: bool = False
+    *,
+    seqlen: int,
+    rope_fp32: bool,
+    scoring_precision: str = "fp8",
+    use_sparse_loss: bool = False,
+    kv_lora_rank: int = 512,
 ) -> None:
-    """Exercise FP32 RoPE and dense or sparse indexer loss with real kernels."""
+    """Exercise real RoPE/rotation and fused attention at the requested precision.
+
+    BF16 scoring also exercises positive dense or sparse indexer loss and its gradients.
+    FP8 scoring exercises the loss-free path with BF16 or FP32 preprocessing.
+    """
     import dataclasses
 
+    from megatron.core.transformer.experimental_attention_variant import dsa_cudnn_kernels
+
     _skip_if_backend_unavailable("cudnn")
+    if scoring_precision == "fp8" and torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("Native per-vector FP8 scoring requires SM90 (Hopper)")
+
     Utils.initialize_model_parallel(tensor_model_parallel_size=1, context_parallel_size=1)
     try:
         model_parallel_cuda_manual_seed(1234)
@@ -590,8 +604,10 @@ def run_fused_dsa_precision_integration(
         )
         config = dataclasses.replace(
             config,
-            dsa_indexer_loss_coeff=0.1,
+            dsa_indexer_loss_coeff=0.0 if scoring_precision == "fp8" else 0.1,
+            dsa_indexer_scoring_precision=scoring_precision,
             dsa_indexer_rope_fp32=rope_fp32,
+            kv_lora_rank=kv_lora_rank,
             attention_backend=AttnBackend.auto,
         )
         spec = get_dsa_module_spec_for_backend(config=config, backend=TESpecProvider())
@@ -599,26 +615,47 @@ def run_fused_dsa_precision_integration(
             spec, config=config, layer_number=1, cp_comm_type=None, pg_collection=None
         ).cuda()
 
-        attention_mask = torch.triu(
-            torch.full((1, 1, seqlen, seqlen), float("-inf"), device="cuda"), diagonal=1
-        )
-        hidden_states = torch.randn(
-            (seqlen, 1, config.hidden_size), dtype=torch.bfloat16, device="cuda", requires_grad=True
-        )
-        grad = torch.randn_like(hidden_states)
-        out, _ = real_layer(hidden_states, attention_mask=attention_mask)
-        out.backward(grad)
+        # Spy on the single scoring choke point to confirm FP8 actually reaches scoring
+        # (rather than silently scoring in BF16 on the full-fusion route).
+        seen_precisions = []
+        original_indexer_forward = dsa_cudnn_kernels._indexer_forward
+
+        def _spy_indexer_forward(*args, scoring_precision="bf16", **kwargs):
+            seen_precisions.append(scoring_precision)
+            return original_indexer_forward(*args, scoring_precision=scoring_precision, **kwargs)
+
+        dsa_cudnn_kernels._indexer_forward = _spy_indexer_forward
+        try:
+            attention_mask = torch.triu(
+                torch.full((1, 1, seqlen, seqlen), float("-inf"), device="cuda"), diagonal=1
+            )
+            hidden_states = torch.randn(
+                (seqlen, 1, config.hidden_size),
+                dtype=torch.bfloat16,
+                device="cuda",
+                requires_grad=True,
+            )
+            grad = torch.randn_like(hidden_states)
+            out, _ = real_layer(hidden_states, attention_mask=attention_mask)
+            out.backward(grad)
+        finally:
+            dsa_cudnn_kernels._indexer_forward = original_indexer_forward
+
+        assert (
+            scoring_precision in seen_precisions
+        ), f"{scoring_precision} scoring was never reached; saw {set(seen_precisions)}"
         assert torch.isfinite(out).all()
         assert hidden_states.grad is not None and torch.isfinite(hidden_states.grad).all()
-        indexer_gradients = [
-            parameter.grad
-            for name, parameter in real_layer.named_parameters()
-            if "indexer" in name and parameter.requires_grad
-        ]
-        assert indexer_gradients
-        assert all(
-            gradient is not None and torch.isfinite(gradient).all()
-            for gradient in indexer_gradients
-        )
+        if scoring_precision == "bf16":
+            indexer_gradients = [
+                parameter.grad
+                for name, parameter in real_layer.named_parameters()
+                if "indexer" in name and parameter.requires_grad
+            ]
+            assert indexer_gradients
+            assert all(
+                gradient is not None and torch.isfinite(gradient).all()
+                for gradient in indexer_gradients
+            )
     finally:
         Utils.destroy_model_parallel()

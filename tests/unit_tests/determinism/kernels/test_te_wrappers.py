@@ -688,7 +688,8 @@ class TestTEWrappers:
         assert gradients["in[0]"].dtype == torch.float32
 
     @pytest.mark.parametrize("use_relu", [False, True], ids=["no-relu", "relu"])
-    def test_dsa_indexer_fp32_carrier_index_scores_replays(self, use_relu):
+    @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
+    def test_dsa_indexer_fp32_carrier_index_scores_replays(self, use_relu, weight_dtype):
         """Replay index scoring on FP32 q/k carriers (as dsa_indexer_rope_fp32 produces).
 
         dsa_indexer_rope_fp32 keeps the indexer query/key in FP32 end-to-end; this covers the
@@ -698,7 +699,10 @@ class TestTEWrappers:
         sq, batch, n_heads, head_dim, sk = 9, 2, 4, 8, 7
         q = torch.randn(sq, batch, n_heads, head_dim, device="cuda", dtype=torch.float32)
         k = torch.randn(sk, batch, head_dim, device="cuda", dtype=torch.float32)
+        # FP8 scoring promotes head weights before normalization. Replay the reference
+        # with both the default and promoted weight precision.
         weights = torch.randn(sq, batch, n_heads, device="cuda", dtype=torch.bfloat16)
+        weights = weights.to(weight_dtype) * (n_heads**-0.5) * (head_dim**-0.5)
 
         def score(query, head_w, key):
             return _compute_index_scores(query, head_w, key, use_relu=use_relu)
