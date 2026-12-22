@@ -412,11 +412,10 @@ def debug_time(
             yield
         finally:
             result = time() - start
-            if result < threshold:
-                return
-            if level is None:
-                level = logging.DEBUG if threshold == float("-inf") else logging.WARNING
-            last_logger.log(level, f"{stacked_name} took {result:.4f}s")
+            if result >= threshold:
+                if level is None:
+                    level = logging.DEBUG if threshold == float("-inf") else logging.WARNING
+                last_logger.log(level, f"{stacked_name} took {result:.4f}s")
 
 
 def _clean_metadata_for_serialization(metadata: dict) -> dict:
