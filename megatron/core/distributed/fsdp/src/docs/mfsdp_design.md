@@ -284,14 +284,17 @@ with fully_shard_context(context):
     fully_shard(model, mesh=mesh, placements=placements)
 ```
 
-For delayed weight gradients, keep both backward and `backward_dw()` inside the scope,
-then wait before the optimizer step:
+For delayed weight gradients, `backward_dw()` produces gradients after autograd completes,
+so autograd can't end the execution window. Construct the context with
+`RuntimePolicy(autograd_completes_execution=False)`, keep both backward and `backward_dw()`
+inside the scope, then end the execution window and wait before the optimizer step:
 
 ```python
 with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER):
     loss = model(inputs).sum()
     loss.backward()
     model.backward_dw()
+context.post_backward()
 context.finish_grad_sync()
 optimizer.step()
 ```

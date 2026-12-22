@@ -60,7 +60,8 @@ class FsdpContext:
     # Active mode, controlled by finalize_gradients().
     _gradient_finalization_mode: GradientFinalizationMode
     use_symmetric_memory: bool
-    # Prefetch uses construction order unless execution-order recording is enabled.
+    # Prefetch follows execution_order: recorded in the first step under PrefetchOrder.RECORDED,
+    # or the construction order under PrefetchOrder.REGISTRATION.
     execution_order: ExecutionOrder
     prefetch_order: PrefetchOrder
     # Topology metadata must not keep modules alive after construction.
