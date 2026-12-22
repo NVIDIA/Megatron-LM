@@ -339,12 +339,14 @@ def fused_seam(
         ColumnSlot() if with_grad and "mxfp8" in use else None for use in uses
     )
     bf16_replay_slots = tuple(
-        ActivationSlot()
-        if with_grad
-        and replay_interval is not None
-        and replay_interval.checkpoint_residuals
-        and "bf16" in use
-        else None
+        (
+            ActivationSlot()
+            if with_grad
+            and replay_interval is not None
+            and replay_interval.checkpoint_residuals
+            and "bf16" in use
+            else None
+        )
         for use in uses
     )
     forward_options = dict(

@@ -47,6 +47,7 @@ class _PackedActivation:
         self.requires_grad = tensor.requires_grad
 
     def unpack(self) -> torch.Tensor:
+        """Restore the replayed BF16 activation view for backward."""
         activation = self.slot.activation
         if activation is None:
             raise RuntimeError(
@@ -68,11 +69,13 @@ class _DeferredColumnPack:
         self.size = None
 
     def install(self, slot: ColumnSlot) -> None:
+        """Release the saved MXFP8 tensor and bind this entry to its replay column slot."""
         self.size = self.tensor.size()
         self.slot = slot
         self.tensor = None
 
     def unpack(self):
+        """Return the replayed MXFP8 columnwise tensor if installed, else the original tensor."""
         if self.slot is not None:
             if self.slot.columns is None:
                 raise RuntimeError(
@@ -125,7 +128,7 @@ def _unpack_bf16_activation(packed):
 
 @contextmanager
 def bf16_replay_hooks():
-    """Discard fused BF16 reader activations until replay while cooperating with MXFP8 column hooks."""
+    """Discard fused BF16 activations until replay while cooperating with MXFP8 column hooks."""
     global _REPLAY_HOOK_DEPTH
     _REPLAY_HOOK_DEPTH += 1
     try:
@@ -161,9 +164,7 @@ class ReplayInterval:
         if bf16_replay_slots is None:
             bf16_replay_slots = (None,) * len(mxfp8_columnwise_slots)
         predecessor = _ResidualSlot()
-        self.pending.writes.append(
-            (saved, predecessor, mxfp8_columnwise_slots, bf16_replay_slots)
-        )
+        self.pending.writes.append((saved, predecessor, mxfp8_columnwise_slots, bf16_replay_slots))
         self._last_output_ptr = current.data_ptr()
         return predecessor
 
@@ -217,7 +218,13 @@ class _ReplayRecords:
             checkpoint, tapes, prepare_columns=requested, prepare_bf16=requested_bf16
         )
         for destination, residual, slots, operands, b_slots, b_acts in zip(
-            destinations, predecessors, readers, columns, bf16_readers, bf16_activations, strict=True
+            destinations,
+            predecessors,
+            readers,
+            columns,
+            bf16_readers,
+            bf16_activations,
+            strict=True,
         ):
             destination.residual = residual
             for slot, operand in zip(slots, operands, strict=True):

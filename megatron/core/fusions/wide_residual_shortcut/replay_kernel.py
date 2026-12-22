@@ -123,9 +123,11 @@ def bwd_wr_writeread_recompute_bf16_readers(
         for s in gl.static_range(WR_NUM_STREAMS):
             wr_write_coeffs += (gl.load(wr_coefficients_for_bwd[step] + s),)
             wr_retain_coeffs += (
-                gl.load(wr_coefficients_for_bwd[step] + WR_NUM_STREAMS + s)
-                if HAS_RETENTION[step]
-                else 1.0,
+                (
+                    gl.load(wr_coefficients_for_bwd[step] + WR_NUM_STREAMS + s)
+                    if HAS_RETENTION[step]
+                    else 1.0
+                ),
             )
         for reader_slot in gl.static_range(len(READER_INDICES[step])):
             wr_read_activation = None
@@ -280,12 +282,16 @@ def bwd_wr_writeread_recompute_mxfp8(
                 rmsnorm_output = gl.where(mask, rmsnorm_output, 0.0)
             bf16_out = rmsnorm_bf16_outputs[step][reader_slot]
             if bf16_out is not None:
-                gl.store(bf16_out + offsets, _round_bf16(rmsnorm_output), mask, cache_modifier=".cs")
+                gl.store(
+                    bf16_out + offsets, _round_bf16(rmsnorm_output), mask, cache_modifier=".cs"
+                )
             col_data = rmsnorm_mxfp8_col_data[step][reader_slot]
             if col_data is not None:
                 compact_col_scales = rmsnorm_mxfp8_compact_col_scales[step][reader_slot]
                 if compact_col_scales is None:
-                    compact_col_scales = compact_scale_scratch + scratch_index * SCALE_BYTES_PER_OPERAND
+                    compact_col_scales = (
+                        compact_scale_scratch + scratch_index * SCALE_BYTES_PER_OPERAND
+                    )
                     scratch_index += 1
                 _emit_columns(
                     rmsnorm_output, col_data + offsets, compact_col_scales, scale_index, mask
@@ -435,9 +441,7 @@ def _launch_column_replay(
         rmsnorm_bf16_outputs.append(tuple(bf16s[i] for i in selected))
         compact_col_scales = []
         rmsnorm_mxfp8_col_data.append(
-            tuple(
-                columns[i]._columnwise_data if columns[i] is not None else None for i in selected
-            )
+            tuple(columns[i]._columnwise_data if columns[i] is not None else None for i in selected)
         )
         for i in selected:
             column = columns[i]
