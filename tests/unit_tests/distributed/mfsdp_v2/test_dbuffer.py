@@ -1390,30 +1390,44 @@ def test_replicate_view_round_trip_with_tensor_atomic(distributed_setup):
     tensors = _same_tensors_on_all_ranks(distributed_setup.device)
     tensor_owners = (1, 1, 0)
 
-    replicated_buffer = DBuffer.distribute_tensors(
-        tensors,
-        mesh,
-        [Replicate()],
-        layout=layout_builder.build_for_tensor_atomic(
-            (tensor.shape for tensor in tensors), dp_size=mesh.size(), tensor_owners=tensor_owners
-        ),
-    )
-    sharded_buffer = replicated_buffer.view([TensorAtomic()])
-    assert sharded_buffer.placements == (TensorAtomic(),)
+    was_deterministic = torch.are_deterministic_algorithms_enabled()
+    was_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    was_fill = torch.utils.deterministic.fill_uninitialized_memory
+    torch.utils.deterministic.fill_uninitialized_memory = True
+    torch.use_deterministic_algorithms(True)
+    try:
+        replicated_buffer = DBuffer.distribute_tensors(
+            tensors,
+            mesh,
+            [Replicate()],
+            layout=layout_builder.build_for_tensor_atomic(
+                (tensor.shape for tensor in tensors),
+                dp_size=mesh.size(),
+                tensor_owners=tensor_owners,
+            ),
+        )
+        sharded_buffer = replicated_buffer.view([TensorAtomic()])
+        assert sharded_buffer.placements == (TensorAtomic(),)
 
-    redistribute_destination = DBuffer(
-        mesh=mesh,
-        placements=[TensorAtomic()],
-        layout=layout_builder.build_for_tensor_atomic(
-            replicated_buffer.layout.tensor_shapes, dp_size=mesh.size(), tensor_owners=tensor_owners
-        ),
-        dtype=replicated_buffer.dtype,
-        device=replicated_buffer.local_buffer.device,
-    )
+        redistribute_destination = DBuffer(
+            mesh=mesh,
+            placements=[TensorAtomic()],
+            layout=layout_builder.build_for_tensor_atomic(
+                replicated_buffer.layout.tensor_shapes,
+                dp_size=mesh.size(),
+                tensor_owners=tensor_owners,
+            ),
+            dtype=replicated_buffer.dtype,
+            device=replicated_buffer.local_buffer.device,
+        )
 
-    redistributed_sharded_buffer = replicated_buffer.redistribute(
-        [TensorAtomic()], out=redistribute_destination
-    )
+        redistributed_sharded_buffer = replicated_buffer.redistribute(
+            [TensorAtomic()], out=redistribute_destination
+        )
+    finally:
+        torch.use_deterministic_algorithms(was_deterministic, warn_only=was_warn_only)
+        torch.utils.deterministic.fill_uninitialized_memory = was_fill
+
     assert redistributed_sharded_buffer is redistribute_destination
     assert redistributed_sharded_buffer.placements == (TensorAtomic(),)
 
@@ -1427,10 +1441,15 @@ def test_replicate_view_round_trip_with_tensor_atomic(distributed_setup):
         sharded_buffer.local_buffer.untyped_storage()
         is replicated_buffer.local_buffer.untyped_storage()
     )
-    torch.testing.assert_close(
-        sharded_buffer.local_buffer, redistributed_sharded_buffer.local_buffer, rtol=0, atol=0
-    )
+    for index in range(len(tensors)):
+        torch.testing.assert_close(
+            sharded_buffer.get_tensor_view(index),
+            redistributed_sharded_buffer.get_tensor_view(index),
+            rtol=0,
+            atol=0,
+        )
     _assert_dbuffer_local_tensors_close(sharded_buffer.allgather(0), tensors)
+    _assert_dbuffer_local_tensors_close(redistributed_sharded_buffer.allgather(0), tensors)
 
 
 @pytest.mark.parametrize("symmetric_memory", [False, True], ids=["regular", "symmetric"])
