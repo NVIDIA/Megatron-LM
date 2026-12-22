@@ -9,6 +9,7 @@ from megatron.core.distributed.reduce_scatter_with_fp32_accumulation import (
     _ReduceScatterWithFP32AccumulationWorkHandle,
 )
 from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
+from megatron.core.tensor_parallel import gtp_placements
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (
     _torchrun_dist_init,
     reset_gtp_globals,
@@ -71,14 +72,14 @@ def test_batched_fp32_accum_rs_waits_the_backend_completion_handle(monkeypatch, 
     _configure_fp32_accumulation(monkeypatch, group)
     weight = _grouped_weights(group, (64 * group.size(), 64))
     composites = []
-    composite_cls = gtp._GTPCompositeWorkHandle
+    composite_cls = gtp_placements.GTPCompositeWorkHandle
 
     class _Recording(composite_cls):
         def __init__(self, handles):
             super().__init__(handles)
             composites.append(self)
 
-    monkeypatch.setattr(gtp, "_GTPCompositeWorkHandle", _Recording)
+    monkeypatch.setattr(gtp_placements, "GTPCompositeWorkHandle", _Recording)
     coalesced_regions = []
     coalescing_manager = torch.distributed._coalescing_manager
 
@@ -105,7 +106,7 @@ def test_batched_fp32_accum_rs_waits_the_backend_completion_handle(monkeypatch, 
     assert len(coalesced_regions) == 1, "the all-to-alls must stay in one coalesced group"
     # The grouped work is waited first on every backend.
     assert len(composites[0].handles) == NUM_WEIGHTS + 1 and composites[0].handles[0] not in sums
-    per_op = gtp._coalesced_per_op_handles_complete(group)
+    per_op = gtp_placements._coalesced_per_op_handles_complete(group)
     # The debug wrapper forwards to the backend it wraps, whose handles complete the work.
     backend = _backend(group)
     backend = getattr(backend, "wrapped_pg", backend)
