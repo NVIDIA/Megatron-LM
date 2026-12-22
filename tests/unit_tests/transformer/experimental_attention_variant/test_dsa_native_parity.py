@@ -18,6 +18,7 @@ from tests.unit_tests.transformer.experimental_attention_variant.dsa_native_pari
 )
 from tests.unit_tests.transformer.experimental_attention_variant.dsa_native_parity_utils import (
     run_absorbed_mla_dsa_parity,
+    run_fused_dsa_precision_integration,
 )
 
 pytestmark = pytest.mark.single_rank
@@ -43,6 +44,11 @@ def test_fused_absorbed_mla_dsa_matches_native(
         use_sparse_loss=use_sparse_loss,
         num_iterations=10,
     )
+
+
+@pytest.mark.parametrize("use_sparse_loss", [False, True], ids=["dense_loss", "sparse_loss"])
+def test_fused_fp32_rope_with_indexer_loss(use_sparse_loss: bool) -> None:
+    run_fused_dsa_precision_integration(seqlen=128, rope_fp32=True, use_sparse_loss=use_sparse_loss)
 
 
 # Disabled in dev (flaky_in_dev) and LTS (flaky) CI: this real-kernel cuDNN/flash_mla
@@ -3096,3 +3102,37 @@ def test_cudnn_split_real_kernel_packed_cp_varlen_matches_reference():
     ref_output, ref_loss = _reference_absorbed_output_and_sparse_loss(case, topk_indices)
     _assert_similarity(fused_output, ref_output, eps=5e-3)
     torch.testing.assert_close(fused_loss, ref_loss, rtol=5e-2, atol=5e-3)
+
+
+def test_global_row_bf16_rounds_fp32_carriers():
+    """Global-row BF16 scoring rounds FP32 carriers to BF16, matching the dense path.
+
+    Regression for dsa_indexer_rope_fp32 producing FP32 q/k while scoring stays BF16: the
+    global-row (varlen/chunked) path must round to BF16 like the dense _indexer_forward path,
+    and must rebuild a cached FP32 ``k_bdk`` from the rounded key. Pure-torch, no cuDNN.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required for DSA indexer scoring tests")
+    from megatron.core.transformer.experimental_attention_variant.dsa_cudnn_kernels import (
+        _compute_indexer_scores_chunk_with_global_rows,
+    )
+
+    # One head / one dim; q=k=1.001 rounds to 1.0 in BF16, so the score is 1.0 (FP32 ~1.002).
+    q = torch.full((1, 1, 1, 1), 1.001, dtype=torch.float32, device="cuda")
+    k = torch.full((1, 1, 1, 1), 1.001, dtype=torch.float32, device="cuda")
+    w = torch.ones((1, 1, 1), dtype=torch.float32, device="cuda")
+    seq_lens = torch.ones(1, dtype=torch.int64, device="cuda")
+    expected = torch.ones((1, 1, 1), dtype=torch.float32, device="cuda")
+
+    # (a) no precomputed cache
+    scores = _compute_indexer_scores_chunk_with_global_rows(
+        q, k, w, row_start=0, indexer_ratio=1, sm_scale=1.0, seq_lens=seq_lens
+    )
+    torch.testing.assert_close(scores, expected)
+
+    # (b) a stale FP32 k_bdk cache built from the original (unrounded) key must be rebuilt
+    k_bdk_fp32 = k[:, :, 0, :].to(torch.float32).transpose(1, 2).contiguous()
+    scores_cached = _compute_indexer_scores_chunk_with_global_rows(
+        q, k, w, row_start=0, indexer_ratio=1, sm_scale=1.0, seq_lens=seq_lens, k_bdk=k_bdk_fp32
+    )
+    torch.testing.assert_close(scores_cached, expected)

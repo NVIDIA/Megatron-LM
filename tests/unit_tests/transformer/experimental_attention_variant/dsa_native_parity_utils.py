@@ -568,3 +568,57 @@ def run_absorbed_mla_dsa_parity(
             assert_similarity(real_param.grad, baseline_param.grad, eps=eps, label=baseline_name)
     finally:
         Utils.destroy_model_parallel()
+
+
+def run_fused_dsa_precision_integration(
+    *, seqlen: int, rope_fp32: bool, use_sparse_loss: bool = False
+) -> None:
+    """Exercise FP32 RoPE and dense or sparse indexer loss with real kernels."""
+    import dataclasses
+
+    _skip_if_backend_unavailable("cudnn")
+    Utils.initialize_model_parallel(tensor_model_parallel_size=1, context_parallel_size=1)
+    try:
+        model_parallel_cuda_manual_seed(1234)
+        torch.manual_seed(1234)
+        torch.cuda.manual_seed(1234)
+
+        config = _make_config(
+            use_sparse_loss=use_sparse_loss,
+            calculate_per_token_loss=False,
+            dsa_kernel_backend="cudnn",
+        )
+        config = dataclasses.replace(
+            config,
+            dsa_indexer_loss_coeff=0.1,
+            dsa_indexer_rope_fp32=rope_fp32,
+            attention_backend=AttnBackend.auto,
+        )
+        spec = get_dsa_module_spec_for_backend(config=config, backend=TESpecProvider())
+        real_layer = build_module(
+            spec, config=config, layer_number=1, cp_comm_type=None, pg_collection=None
+        ).cuda()
+
+        attention_mask = torch.triu(
+            torch.full((1, 1, seqlen, seqlen), float("-inf"), device="cuda"), diagonal=1
+        )
+        hidden_states = torch.randn(
+            (seqlen, 1, config.hidden_size), dtype=torch.bfloat16, device="cuda", requires_grad=True
+        )
+        grad = torch.randn_like(hidden_states)
+        out, _ = real_layer(hidden_states, attention_mask=attention_mask)
+        out.backward(grad)
+        assert torch.isfinite(out).all()
+        assert hidden_states.grad is not None and torch.isfinite(hidden_states.grad).all()
+        indexer_gradients = [
+            parameter.grad
+            for name, parameter in real_layer.named_parameters()
+            if "indexer" in name and parameter.requires_grad
+        ]
+        assert indexer_gradients
+        assert all(
+            gradient is not None and torch.isfinite(gradient).all()
+            for gradient in indexer_gradients
+        )
+    finally:
+        Utils.destroy_model_parallel()

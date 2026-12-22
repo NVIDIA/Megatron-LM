@@ -114,6 +114,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "dsa_indexer_mode": "standard",
     "dsa_indexer_n_heads": None,
     "dsa_indexer_qk_proj_use_quantization": True,
+    "dsa_indexer_rope_fp32": False,
     "dsa_indexer_rope_interleaved": False,
     "dsa_indexer_rotate_activation": True,
     "dsa_indexer_scoring_relu": True,
