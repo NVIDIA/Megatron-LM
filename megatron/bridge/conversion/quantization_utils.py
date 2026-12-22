@@ -42,15 +42,31 @@ def is_float8_e8m0_dtype(dtype: torch.dtype) -> bool:
     return e8m0_dtype is not None and dtype == e8m0_dtype
 
 
+def _smallest_positive_float(dtype: torch.dtype) -> float:
+    """Return the smallest strictly positive representable value (subnormal) of *dtype*."""
+    finfo = torch.finfo(dtype)
+    return finfo.smallest_normal * finfo.eps
+
+
 def scale_from_amax(
     amax: torch.Tensor, max_quantized_value: float, scale_dtype: torch.dtype
 ) -> torch.Tensor:
     """Build positive quantization scales in the same scale family as ``scale_dtype``."""
-    scale = torch.where(amax > 0, amax / max_quantized_value, torch.ones_like(amax))
     if is_float8_e8m0_dtype(scale_dtype):
+        scale = torch.where(amax > 0, amax / max_quantized_value, torch.ones_like(amax))
         scale = scale.clamp(min=2.0**-127, max=2.0**127)
         return torch.exp2(torch.ceil(torch.log2(scale)))
-    return scale
+    # Clamp strictly positive blocks to the smallest representable positive value
+    # (subnormal) of both amax.dtype and scale_dtype so subnormal amax / max_quantized_value
+    # never underflows to 0.0 and produces 0 / 0 = NaN while preserving valid subnormal scales.
+    min_scale = _smallest_positive_float(amax.dtype)
+    if scale_dtype.is_floating_point:
+        min_scale = max(min_scale, _smallest_positive_float(scale_dtype))
+    return torch.where(
+        amax > 0,
+        (amax / max_quantized_value).clamp(min=min_scale),
+        torch.ones_like(amax),
+    )
 
 
 def fp8_weight_block_size(hf_config: object) -> tuple[int, int] | None:
