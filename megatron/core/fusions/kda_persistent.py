@@ -40,6 +40,7 @@ from cutlass.cute.runtime import from_dlpack, make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from megatron.core.fusions.kda_frost import frost_kda_bprop as _adjoint
+from megatron.core.fusions.kda_reverse import frost_kda_bprop_summary as _back_map
 
 # Inline the device bodies. Neither FROST host launcher is invoked.
 _prefill = cute.jit(inspect.unwrap(fwd.frost_kda_prefill))
@@ -72,7 +73,6 @@ def _wait(flags, expected):
 
 
 _front_map = cute.jit(inspect.unwrap(fmap.frost_kda_summary))
-_back_map = cute.jit(inspect.unwrap(revmap.frost_kda_bprop_summary))
 
 
 @cute.jit
@@ -215,6 +215,15 @@ class _Plan:
                 if reverse
                 else fmap.build_cfg(**args, use_initial_state=False)
             )
+            if reverse:
+                # Keep the gate and normalized operands ahead of the recurrent MMA.
+                cfg = self.summary
+                cfg.smem_raw_stages = 6
+                cfg.smem_decay_stages = 4
+                cfg.raw_qk_cosize = cfg.raw_gate_cosize = cfg.smem_raw_stages * cfg.d_k * cfg.b_t
+                cfg.raw_v_cosize = cfg.smem_raw_stages * cfg.d_v * cfg.b_t
+                cfg.operand_cosize = cfg.smem_decay_stages * cfg.b_t * cfg.d_k
+                cfg.decay_scale_cosize = cfg.smem_decay_stages * cfg.d_k
 
     @cute.jit
     def __call__(

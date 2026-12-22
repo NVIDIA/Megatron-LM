@@ -107,6 +107,10 @@ def test_packed_kda_scan(cp_size, mode):
             layouts.append(
                 [pos for start in range(0, length, shard) for pos in (start, start + 64)] + [length]
             )
+        if mode in ("persistent", "persistent_norm"):
+            # The reverse prefix consumes seven 16-token chunks. Its first
+            # partial tile and last full tile reuse the same gate slot.
+            layouts.append([0, shard + 97, *range(2 * shard, length + 1, shard)])
         for case, bounds in enumerate(layouts):
             if mode == "cudnn_nvlink":
                 # Exercise the same mailbox with and without saved states.
