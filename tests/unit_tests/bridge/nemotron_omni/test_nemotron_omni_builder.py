@@ -114,24 +114,18 @@ def _transformer_fields(config) -> dict:
     return fields
 
 
-class _RecordedModel(SimpleNamespace):
-    def freeze(self, **kwargs):
-        self.freeze_calls.append(kwargs)
-
-
 def _record_construction(monkeypatch) -> dict:
     """Replace the model, projector and sound encoder constructors with recorders."""
     calls = {}
 
     def model_factory(**kwargs):
         calls["model"] = kwargs
-        return _RecordedModel(
+        return SimpleNamespace(
             add_encoder=kwargs["add_encoder"],
             vision_model=torch.nn.Linear(2, 2) if kwargs["add_encoder"] else None,
             sound_model=kwargs.get("sound_model"),
             sound_projection=kwargs.get("sound_projection"),
             sound_token_index=kwargs.get("sound_token_index", 0),
-            freeze_calls=[],
         )
 
     def projector_factory(**kwargs):
@@ -182,8 +176,6 @@ def test_config_adds_only_the_sound_fields_to_the_super_vl_config():
         "sound_projection_hidden_size",
         "sound_context_token_id",
         "sound_config",
-        "freeze_sound_encoder",
-        "freeze_sound_projection",
     }
 
 
@@ -196,8 +188,6 @@ def test_sound_defaults_describe_a_sound_free_model():
     assert model_config.sound_projection_hidden_size == 4096
     assert model_config.sound_context_token_id == 0
     assert model_config.sound_config is None
-    assert model_config.freeze_sound_encoder is False
-    assert model_config.freeze_sound_projection is False
 
 
 def test_config_rejects_provider_only_fields():
@@ -338,10 +328,8 @@ def test_sound_projector_uses_the_callers_tensor_parallel_group(monkeypatch):
     assert calls["sound_projection"]["tp_group"] is tp_group
 
 
-def test_builder_casts_media_encoders_and_freezes(monkeypatch):
+def test_builder_casts_media_encoders(monkeypatch):
     model_config = _model_config()
-    model_config.freeze_vision_model = True
-    model_config.freeze_sound_projection = True
     model_config.finalize()
     _record_construction(monkeypatch)
 
@@ -351,26 +339,6 @@ def test_builder_casts_media_encoders_and_freezes(monkeypatch):
 
     assert model.vision_model.weight.dtype is torch.bfloat16
     assert model.sound_model.weight.dtype is torch.bfloat16
-    assert model.freeze_calls == [
-        {
-            "freeze_language_model": False,
-            "freeze_vision_model": True,
-            "freeze_vision_projection": False,
-        },
-        {"freeze_sound_model": False, "freeze_sound_projection": True},
-    ]
-
-
-def test_builder_does_not_freeze_by_default(monkeypatch):
-    model_config = _model_config()
-    model_config.finalize()
-    _record_construction(monkeypatch)
-
-    model = NemotronOmniModelBuilder(model_config).build_model(
-        _single_stage_process_groups(), pre_process=True, post_process=True
-    )
-
-    assert model.freeze_calls == []
 
 
 def test_builder_places_media_modules_on_the_first_pipeline_stage(monkeypatch):

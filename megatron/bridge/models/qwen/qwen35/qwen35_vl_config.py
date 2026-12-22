@@ -79,10 +79,6 @@ class Qwen35VLModelConfig(Qwen35HybridModelConfig):
     patch_size: int = 16
     language_max_sequence_length: int = 2048
 
-    freeze_language_model: bool = False
-    freeze_vision_model: bool = False
-    freeze_vision_projection: bool = False
-
     use_hf_vision_model: bool = False
     # "inherit" preserves legacy decoder-policy inheritance; None disables vision recompute.
     vision_recompute_granularity: Literal["inherit", "full", "selective"] | None = "inherit"

@@ -59,11 +59,6 @@ class Exaone45ModelConfig(BridgeGPTModelConfig):
     language_max_sequence_length: int = 131072
     """Language model ``max_position_embeddings`` from the Hugging Face text config."""
 
-    freeze_language_model: bool = False
-    freeze_vision_model: bool = False
-    freeze_vision_projection: bool = False
-    freeze_mtp_model: bool = False
-
     def as_dict(self) -> dict[str, Any]:
         """Serialize the config, leaving the Hugging Face vision config as a config object.
 

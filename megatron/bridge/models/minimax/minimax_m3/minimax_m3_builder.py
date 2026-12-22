@@ -138,16 +138,6 @@ class MiniMaxM3VLModelBuilder(MiniMaxM3ModelBuilder):
             # the language model is already built in params_dtype.
             for module in (model.vision_tower, model.multi_modal_projector, model.patch_merge_mlp):
                 convert_module_to_dtype_except_fp32_marked(module, model_config.params_dtype)
-        if (
-            model_config.freeze_language_model
-            or model_config.freeze_vision_model
-            or model_config.freeze_vision_projection
-        ):
-            model.freeze(
-                freeze_language_model=model_config.freeze_language_model,
-                freeze_vision_model=model_config.freeze_vision_model,
-                freeze_vision_projection=model_config.freeze_vision_projection,
-            )
         return model
 
 

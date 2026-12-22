@@ -252,8 +252,7 @@ def test_recipe_fine_tunes_on_cord_v2_with_the_checkpoint_vocabulary(launch_size
 def test_recipe_trains_every_part_of_the_checkpoint(launch_size):
     cfg = _finalized()
     model = cfg.model
-    assert not model.freeze_language_model and not model.freeze_vision_model
-    assert not model.freeze_vision_projection and not model.freeze_mtp_model
+    assert model.freeze is None
     transformer = model.transformer
     assert transformer.num_layers == NUM_LAYERS
     assert transformer.mtp_num_layers == 1

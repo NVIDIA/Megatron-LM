@@ -79,7 +79,6 @@ class MuseSparkModel(HybridModel):
             extend_instance(self.output_layer, MuseGlimmerOutputLayerMixin)
         if pre_process and not config.hf_model_text_only:
             self._build_perception()
-        self._freeze_requested_modules()
 
     def _build_perception(self) -> None:
         # Import lazily: only perception construction needs the HF modeling code.
@@ -106,21 +105,6 @@ class MuseSparkModel(HybridModel):
         ):
             module.to(dtype=self.config.params_dtype)
             hook_hf_module_setattr_for_tp_grad_sync(module)
-
-    def _freeze_requested_modules(self) -> None:
-        config = self.model_config
-        groups = (
-            (config.freeze_language_model, ("embedding", "decoder", "output_layer")),
-            (config.freeze_vision_model, ("vision_tower",)),
-            (config.freeze_audio_model, ("audio_tower",)),
-            (config.freeze_vision_projection, ("vision_adapter", "vision_projection")),
-        )
-        for freeze, names in groups:
-            if freeze:
-                for name in names:
-                    module = getattr(self, name, None)
-                    if module is not None:
-                        module.requires_grad_(False)
 
     def _normalize_embeddings(self, embeddings: Tensor) -> Tensor:
         return F.rms_norm(embeddings, (self.config.hidden_size,), eps=self.config.layernorm_epsilon)

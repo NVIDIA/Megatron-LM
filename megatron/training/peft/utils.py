@@ -3,21 +3,14 @@
 """Target matching, recompute, initialization, and checkpoint utilities for PEFT."""
 
 import os
-from fnmatch import fnmatchcase
 
 import torch
 
 from megatron.core.transformer.peft.expert_adapters import GroupedExpertLinearAdapter
 from megatron.core.utils import unwrap_model
+from megatron.training.models.freeze import matches
 
 from .config import LoRAConfig
-
-
-def matches(pattern: str, path: str) -> bool:
-    """Match a full module path or an unqualified leaf name."""
-    return fnmatchcase(path, pattern) or (
-        "." not in pattern and fnmatchcase(path.rsplit(".", 1)[-1], pattern)
-    )
 
 
 def selected_components(config: LoRAConfig, path: str) -> tuple[set[str], set[str]]:
@@ -75,16 +68,17 @@ def enable_recompute_input_grad(chunks):
 # ================= initialization utilities =================
 
 
-def prepare_lora_model(model, *, config):
+def prepare_lora_model(model, *, config, pg_collection=None):
     """Restore the base, then attach adapters before DDP/FSDP and optimizer creation."""
     from .transform import apply_lora
 
     chunks = unwrap_model(model)
     if not isinstance(chunks, list):
         chunks = [chunks]
-    pg_collection = chunks[0].pg_collection
+    if pg_collection is None:
+        pg_collection = chunks[0].pg_collection
     load_base_weights(chunks, config.checkpoint.pretrained_checkpoint, pg_collection)
-    apply_lora(chunks, config.model.peft, pg_collection=pg_collection)
+    apply_lora(chunks, config.model.peft, pg_collection=pg_collection, freeze=config.model.freeze)
     return model
 
 

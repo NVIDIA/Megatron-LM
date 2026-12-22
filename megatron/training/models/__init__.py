@@ -7,6 +7,7 @@ from megatron.training.models.dist_utils import (
     unimodal_build_distributed_models,
 )
 from megatron.training.models.distillation import DistillationConfig
+from megatron.training.models.freeze import FreezeConfig
 from megatron.training.models.gpt import GPTModelBuilder, GPTModelConfig
 from megatron.training.models.hybrid import HybridModelBuilder, HybridModelConfig
 from megatron.training.models.llava import LLaVAModelConfig
@@ -22,6 +23,7 @@ __all__ = [
     "ModelTransformConfig",
     "ModelBuilder",
     "ModelConfig",
+    "FreezeConfig",
     "BertModelConfig",
     "T5ModelConfig",
     "LLaVAModelConfig",

@@ -169,24 +169,64 @@ delayed-scaling adapters. Loading TE's pickled extra state may require its
 only for checkpoints you trust. Current-scaling and MXFP8 helpers do not need
 persistent scaling history.
 
-## Vision-language models
+## Selecting trainable weights
 
-Use `VLMLoRAConfig` on a builder-backed VLM that implements the three-component
-`freeze` method. For example, train language adapters and the full projector:
+Use `cfg.model.freeze` with any config-driven training builder. For example, on
+a VLM with separate vision, projector and language modules, freeze vision,
+train the whole projector and adapt language attention with LoRA.
 
 ```python
-from megatron.training.peft import VLMLoRAConfig
+from megatron.training.models import FreezeConfig
+from megatron.training.peft import LoRAConfig
 
-cfg.model.peft = VLMLoRAConfig(
-    target_modules=["language_model.*.linear_qkv"],
-    freeze_vision_projection=False,
-)
+cfg.model.freeze = FreezeConfig(targets=["vision_model"], train_only=["vision_projection"])
+cfg.model.peft = LoRAConfig(target_modules=["language_model.*.linear_qkv"])
 ```
 
-The language, vision, and projection freeze flags apply to base weights before
-adapter insertion. A false flag leaves the component eligible for training under
-the model's own freeze policy. Native adapter checkpoints include trainable
-base weights such as the projector. Resume with the same base and policy.
+Choose names from the native model before wrapping. A module selects all its
+parameters, including those of its children. A parameter name such as
+`vision_projection.weight` selects just that weight. Dotted globs match full
+paths and unqualified names also match leaves. Every freeze selector must
+match somewhere across the pipeline.
+
+- `targets` freezes matching weights. Without LoRA, all other weights retain
+  their existing gradient settings.
+- `train_only` restricts full-weight training to the named weights. To train
+  just the projector, set `cfg.model.peft = None` in the example above.
+  Freeze-only training saves ordinary full checkpoints.
+- LoRA freezes the base by default. Only `train_only` weights and new adapters
+  train. If a LoRA target overlaps either list, training raises an error before
+  inserting adapters. For instance, a bare `linear_qkv` may also select vision
+  attention. Scope it as above or set `exclude_modules=["vision_model"]`.
+
+Native LoRA checkpoints include any fully trained weights alongside adapters.
+Restore with the same base and selection. HF adapter-only export rejects a
+mixed checkpoint because it would omit those weights. Export the full restored
+model instead.
+
+### Migrating Bridge VLM recipes
+
+Replace the old component flags with native paths. Inspect the model when
+switching architectures since projectors can be nested in a vision encoder.
+Saved training configs with disabled flags still load. MiniCPM-o translates
+its legacy perception flags. For other active flags, the loader requests an
+explicit migration so training cannot silently update frozen weights.
+
+| Recipe goal | `FreezeConfig` arguments |
+| --- | --- |
+| Freeze Gemma 4 vision | `targets=["vision_tower"]` |
+| Freeze Inkling 2 vision and projector | `targets=["vision"]` |
+| Freeze MiniCPM-o vision and audio including projections (default) | `targets=["perception"]` |
+| Train only Qwen 3.5 VL mergers | `train_only=["vision_model.*merger*"]` |
+
+For forward-only runs, `cfg.train.freeze_all_layers = True` is shorthand for
+`cfg.model.freeze = FreezeConfig(freeze_all=True)`. Both freeze adapters too.
+When evaluating a mixed checkpoint, keep the original named selection and
+use the training flag so the loader can identify the full weights to restore.
+
+Keep `transformer.freeze_base_model_for_mtp` for MTP-only training. It also
+controls backbone execution and router updates. Combining it with
+`FreezeConfig`, forward-only training or LoRA raises a configuration error.
 
 ## Save and resume training
 
@@ -210,8 +250,7 @@ if you need a complete training resume.
 Use a builder-backed model configuration and `torch_dist` checkpoints. Native
 LoRA training does not support FSDP, meta-device initialization, FP4 compute,
 GTP weight rematerialization, MIMO, or ModelOpt transformations. DoRA and MultiLoRA
-are not supported. Adapter checkpoint import/export to Hugging Face and a
-checkpoint merge workflow are not provided.
+are not supported. Bridge supports HF adapter export for adapter-only runs.
 
 Use `transformer_impl="transformer_engine"` for inference with adapters.
 The `inference_optimized` implementation is not supported: its fused projections

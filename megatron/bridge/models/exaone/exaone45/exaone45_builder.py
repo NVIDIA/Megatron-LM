@@ -103,18 +103,6 @@ class Exaone45ModelBuilder(GPTModelBuilder):
             # without that wrapper.
             model.vision_model.to(dtype=model_config.params_dtype)
 
-        if (
-            model_config.freeze_language_model
-            or model_config.freeze_vision_model
-            or model_config.freeze_vision_projection
-            or model_config.freeze_mtp_model
-        ):
-            model.freeze(
-                freeze_language_model=model_config.freeze_language_model,
-                freeze_vision_model=model_config.freeze_vision_model,
-                freeze_vision_projection=model_config.freeze_vision_projection,
-                freeze_mtp_model=model_config.freeze_mtp_model,
-            )
         return model
 
 

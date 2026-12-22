@@ -98,12 +98,3 @@ class LoRAConfig:
                 raise ValueError("Q/K/V targets require canonical_qkv_projections=True")
             if leaf in ("linear_fc1_gate", "linear_fc1_up") and not self.canonical_mlp_projections:
                 raise ValueError("Gate/up targets require canonical_mlp_projections=True")
-
-
-@dataclass
-class VLMLoRAConfig(LoRAConfig):
-    """Select VLM base components to freeze before attaching LoRA adapters."""
-
-    freeze_language_model: bool = True
-    freeze_vision_model: bool = True
-    freeze_vision_projection: bool = True

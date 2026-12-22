@@ -102,20 +102,6 @@ class DiffusionGemmaModelBuilder(Gemma4ModelBuilder):
             build_language_model=partial(super().build_model, pg_collection),
             pg_collection=pg_collection,
         )
-        if any(
-            (
-                model_config.freeze_language_model,
-                model_config.freeze_vision_model,
-                model_config.freeze_vision_projection,
-                model_config.freeze_self_conditioning,
-            )
-        ):
-            model.freeze(
-                freeze_language_model=model_config.freeze_language_model,
-                freeze_vision_model=model_config.freeze_vision_model,
-                freeze_vision_projection=model_config.freeze_vision_projection,
-                freeze_self_conditioning=model_config.freeze_self_conditioning,
-            )
         return model
 
 

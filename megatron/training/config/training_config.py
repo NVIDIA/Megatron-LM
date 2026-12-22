@@ -23,7 +23,7 @@ class TrainingConfig:
     """Vision pretraining objective, or None when vision pretraining is disabled."""
 
     freeze_all_layers: bool = False
-    """Freeze model parameters and run forward-only, for example when saving teacher logits."""
+    """Shorthand for model.freeze=FreezeConfig(freeze_all=True) for forward-only runs."""
 
     micro_batch_size: int | None = None
     """Batch size per model instance (local batch size). Global batch size is local batch size times

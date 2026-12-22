@@ -56,5 +56,4 @@ class MiniCPMOModelBuilder(GPTModelBuilder):
         language = super().build_model(pg_collection, True, True, None)
         embedding_weight = language.embedding.word_embeddings.weight
         perception.to(device=embedding_weight.device, dtype=embedding_weight.dtype)
-        language.requires_grad_(not config.freeze_language_model)
         return MiniCPMOModel(language, perception)

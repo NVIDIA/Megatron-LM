@@ -98,6 +98,32 @@ class ModelConfigOverrideMixin:
 
     transformer_config_class: ClassVar[type[TransformerConfig]]
 
+    @staticmethod
+    def upgrade_cfg_dict(config: dict[str, Any]) -> dict[str, Any]:
+        """Do not let lenient training config loading silently drop a freeze policy."""
+        legacy = {
+            "freeze_language_model",
+            "freeze_vision_model",
+            "freeze_vision_projection",
+            "freeze_audio_model",
+            "freeze_audio_projection",
+            "freeze_sound_encoder",
+            "freeze_sound_projection",
+            "freeze_mtp_model",
+            "freeze_self_conditioning",
+        }.intersection(config)
+        if not legacy:
+            return config
+        active = sorted(key for key in legacy if config[key])
+        if active:
+            raise ValueError(
+                f"Replace {active} with model.freeze (FreezeConfig) using native module names. "
+                "See docs/user-guide/peft.md for Bridge VLM examples."
+            )
+        upgraded = {key: value for key, value in config.items() if key not in legacy}
+        upgraded.setdefault("freeze", None)
+        return upgraded
+
     def __deepcopy__(self, memo: dict[int, Any]) -> Any:
         """Copy the outer config instead of forwarding to the nested transformer's copier."""
         result = type(self).__new__(type(self))

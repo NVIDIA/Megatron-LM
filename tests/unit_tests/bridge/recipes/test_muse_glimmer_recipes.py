@@ -171,9 +171,7 @@ def test_recipe_splits_its_decoder_layers_over_the_stages(recipe):
 
 def test_recipe_trains_every_part_on_cord_v2_images(recipe):
     cfg = recipe.build()
-    assert not cfg.model.freeze_language_model
-    assert not cfg.model.freeze_vision_model
-    assert not cfg.model.freeze_vision_projection
+    assert cfg.model.freeze is None
     assert cfg.model.recompute_vision_layers
     assert cfg.model.vision.num_hidden_layers == VISION_LAYERS
     dataset = cfg.data.dataset

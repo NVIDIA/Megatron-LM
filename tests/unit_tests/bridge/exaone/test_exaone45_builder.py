@@ -160,7 +160,6 @@ class TestExaone45ModelBuilder:
         assert layer_spec.submodules.mlp.submodules.linear_fc2 is TERowParallelLinearLayerNorm
         # Conversion builds without Float16Module, so the builder casts the fp32 vision encoder itself.
         model.vision_model.to.assert_called_once_with(dtype=torch.bfloat16)
-        model.freeze.assert_not_called()
 
     @pytest.mark.parametrize(("pp_rank", "expected"), [(0, (True, False)), (1, (False, True))])
     def test_default_stage_flags_follow_pipeline_rank(self, pp_rank, expected):
@@ -194,22 +193,6 @@ class TestExaone45ModelBuilder:
                 )
             assert model_cls.call_args.kwargs["language_transformer_layer_spec"] == spec
         with_vp_stage.assert_called_once_with(model_config, vp_stage=1)
-
-    def test_applies_freeze_options(self):
-        model_config = _model_config(freeze_language_model=True, freeze_mtp_model=True)
-
-        with patch(f"{_BUILDER_MODULE}.Exaone45Model") as model_cls:
-            model = Exaone45ModelBuilder(model_config).build_model(
-                _pg_collection(), pre_process=True, post_process=True
-            )
-
-        assert model is model_cls.return_value
-        model.freeze.assert_called_once_with(
-            freeze_language_model=True,
-            freeze_vision_model=False,
-            freeze_vision_projection=False,
-            freeze_mtp_model=True,
-        )
 
     @pytest.mark.parametrize(("pre_process", "post_process"), [(True, True), (False, True)])
     def test_language_and_vision_models_get_the_config_settings(self, pre_process, post_process):
