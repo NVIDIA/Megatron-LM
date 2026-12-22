@@ -7,6 +7,7 @@ import os
 from typing import Optional, Union
 
 from megatron.core.tokenizers.base_tokenizer import MegatronTokenizerBase
+from megatron.core.tokenizers.utils import check_if_safe_class
 
 TEXT_LIBRARIES = [
     "sentencepiece",
@@ -32,7 +33,10 @@ class MegatronTokenizer:
         )
 
     def from_pretrained(
-        tokenizer_path: str = None, metadata_path: Optional[Union[str, dict]] = None, **kwargs
+        tokenizer_path: str = None,
+        metadata_path: Optional[Union[str, dict]] = None,
+        trust_remote_class: Optional[bool] = False,
+        **kwargs,
     ) -> MegatronTokenizerBase:
         """
         Args:
@@ -82,6 +86,11 @@ class MegatronTokenizer:
             ), "Image tag type (`image_tag_type`) must be specified."
 
         # Initialize tokenizer object
+        check_if_safe_class(
+            tokenizer_class=metadata.get('class_name'),
+            tokenizer_class_path=metadata.get('class_path'),
+            trust_remote_class=trust_remote_class,
+        )
         tokenizer_cls = _get_tokenizer_model_class(tokenizer_library, metadata)
 
         metadata['metadata_path'] = metadata_path
@@ -96,6 +105,7 @@ class MegatronTokenizer:
         chat_template: Optional[str] = None,
         overwrite: Optional[bool] = False,
         metadata_path: Optional[str] = None,
+        trust_remote_class: Optional[bool] = False,
     ) -> None:
         """
         Creates metadata file for tokenizer.
@@ -108,6 +118,8 @@ class MegatronTokenizer:
             overwrite (bool): overwrites existing metadata file if set to True.
             metadata_path (Optional[str]): path where metadata file will be saved. If not specified,
                 the metadata file will be stored in the same directory as the tokenizer.
+            trust_remote_class (Optional[bool]): whether or not to allow MegatronTokenizer
+                to execute remote class code.
 
         Usage:
             MegatronTokenizer.write_metadata(
@@ -115,6 +127,8 @@ class MegatronTokenizer:
                 tokenizer_library='sentencepiece',
             )
         """
+        # Check if tokenizer class is safe to use
+        check_if_safe_class(tokenizer_class, trust_remote_class)
 
         assert os.path.exists(
             tokenizer_path

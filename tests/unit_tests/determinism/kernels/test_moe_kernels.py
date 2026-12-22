@@ -962,6 +962,7 @@ def _moe_config(**overrides):
         moe_aux_loss_coeff=0.01,
         moe_router_dtype="fp32",
         moe_grouped_gemm=True,
+        moe_token_dispatcher_type="alltoall",
         gated_linear_unit=True,
         activation_func=F.silu,
         bias_activation_fusion=True,
@@ -1315,11 +1316,11 @@ class TestMoEModules:
         not (HAVE_TE_ROUTER and moe_utils.fused_topk_with_score_function_supports_topk_indices),
         reason="TE dense fused router output is not available",
     )
-    @pytest.mark.parametrize("backend", ["deepep", "ncclep"])
+    @pytest.mark.parametrize("backend", ["ncclep"])
     @pytest.mark.parametrize("expert_bias", [False, True], ids=["no_bias", "bias"])
     @pytest.mark.single_rank
     def test_topk_router_dense_indices_replays(self, backend, expert_bias):
-        """With TE dense fused output, flex deepep/ncclep routers return dense int64
+        """With TE dense fused output, flex ncclep routers return dense int64
         [tokens, topk] indices next to compact [tokens, topk] probs gathered at the indices, and
         count expert loads from the indices."""
         self._init()
@@ -1357,7 +1358,7 @@ class TestMoEModules:
         ),
         reason="TE fused_topk_with_aux_loss_scores is not available",
     )
-    @pytest.mark.parametrize("backend", ["deepep", "ncclep"])
+    @pytest.mark.parametrize("backend", ["ncclep"])
     @pytest.mark.parametrize("router_dtype", ["fp32", None], ids=["fp32_logits", "bf16_logits"])
     def test_topk_router_fused_aux_scores_replays(self, backend, router_dtype):
         """moe_router_fused_aux_scores: one TE kernel for top-k, aux-loss scores and both
@@ -1598,6 +1599,7 @@ class TestMoEModules:
             moe_router_enable_expert_bias=True,
             moe_router_dtype="fp32",
             moe_grouped_gemm=True,
+            moe_token_dispatcher_type="alltoall",
             activation_func=F.silu if gated else squared_relu,
             gated_linear_unit=gated,
             add_bias_linear=False,
@@ -1644,6 +1646,7 @@ class TestMoEModules:
             moe_router_enable_expert_bias=True,
             moe_router_dtype="fp32",
             moe_grouped_gemm=True,
+            moe_token_dispatcher_type="alltoall",
             activation_func=squared_relu,
             add_bias_linear=False,
             bf16=True,
@@ -1815,6 +1818,7 @@ class TestMoEModules:
             num_attention_heads=4,
             num_moe_experts=4,
             moe_router_topk=2,
+            moe_token_dispatcher_type="alltoall",
             moe_shared_expert_intermediate_size=256,
             activation_func=F.silu,
             gated_linear_unit=True,
@@ -2308,6 +2312,7 @@ class TestMoEModules:
                 marks=pytest.mark.single_rank,
             ),
             pytest.param("alltoall", 2, {"moe_permute_fusion": HAVE_TE_PERMUTE}, id="alltoall-ep2"),
+            # DeepEP v1 is deprecated but still runs; keep this replay until its code is removed.
             pytest.param(
                 "flex",
                 2,
@@ -2425,6 +2430,53 @@ class TestMoEModules:
             assert reference.keys() == current.keys()
             for name in reference:
                 assert bytes_equal(reference[name], current[name]), name
+        moe_utils.get_moe_metrics_tracker().clear()
+
+    @pytest.mark.single_rank
+    def test_moe_layer_separate_reads_replay(self):
+        """``MoELayer.forward(router_input=..., shared_expert_input=...)``, which
+        ``moe_fuse_input_grad`` uses to give each reader its own view of the pre-MLP norm
+        output, replays bit-exactly, and its output is bit-equal to one shared input."""
+        self._init()
+        seeded()
+        config = _moe_config(
+            moe_token_dispatcher_type="alltoall", moe_shared_expert_intermediate_size=2048
+        )
+        if not HAVE_TE:
+            config.moe_grouped_gemm = False
+            mlp_spec = get_gpt_layer_local_submodules(num_experts=8, moe_grouped_gemm=False).mlp
+        else:
+            mlp_spec = get_gpt_layer_with_transformer_engine_spec(
+                num_experts=8, moe_grouped_gemm=True
+            ).submodules.mlp
+        layer = MoELayer(config, get_submodules(mlp_spec)).cuda().train()
+        layer.set_layer_number(0)
+        hidden = torch.randn(2048, 2, 1024, device="cuda", dtype=torch.bfloat16)
+        reads = [hidden.clone().requires_grad_(True) for _ in range(3)]
+        with deterministic_algorithms(True):
+            seeded(7)  # the same RNG state for both runs
+            outputs, grads = assert_module_replays_bit_exact(
+                layer,
+                {
+                    "hidden_states": reads[0],
+                    "router_input": reads[1],
+                    "shared_expert_input": reads[2],
+                },
+                replays=3,
+                contention=True,
+                what="MoELayer[separate reads]",
+            )
+            seeded(7)
+            ref_outputs, _ = assert_module_replays_bit_exact(
+                layer,
+                {"hidden_states": hidden.clone().requires_grad_(True)},
+                replays=2,
+                what="MoELayer[one input]",
+            )
+        assert outputs.keys() == ref_outputs.keys()
+        for name in outputs:
+            assert bytes_equal(outputs[name], ref_outputs[name]), name
+        assert all(g is not None for g in grads.values())
         moe_utils.get_moe_metrics_tracker().clear()
 
     @pytest.mark.single_rank

@@ -57,6 +57,7 @@ def test_op_fuser_enables_grouped_tensor():
         num_attention_heads=4,
         num_moe_experts=2,
         moe_grouped_gemm=True,
+        moe_token_dispatcher_type="alltoall",
         use_transformer_engine_op_fuser=True,
     )
 
@@ -72,6 +73,7 @@ def test_grouped_tensor_requires_grouped_gemm():
             num_moe_experts=2,
             moe_grouped_gemm=False,
             moe_use_grouped_tensor=True,
+            moe_token_dispatcher_type="alltoall",
         )
 
 
@@ -287,6 +289,7 @@ def test_clamped_swiglu_allows_te_op_fuser():
         num_attention_heads=4,
         num_moe_experts=4,
         moe_grouped_gemm=True,
+        moe_token_dispatcher_type="alltoall",
         gated_linear_unit=True,
         activation_func=F.silu,
         activation_func_clamp_value=10.0,
@@ -1714,6 +1717,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
         )
 
         self.fc1_ffn_hidden_size = tf_config.ffn_hidden_size
@@ -1891,6 +1895,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
             use_transformer_engine_op_fuser=True,
         )
@@ -1965,6 +1970,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
             use_transformer_engine_op_fuser=True,
             moe_mlp_glu_interleave_size=32,
@@ -2056,6 +2062,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
             use_transformer_engine_op_fuser=True,
             quant_recipe=quant_recipe,
@@ -2121,6 +2128,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
             use_transformer_engine_op_fuser=True,
             quant_recipe=quant_recipe,
@@ -2318,6 +2326,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
             use_transformer_engine_op_fuser=use_op_fuser,
             quant_recipe=quant_recipe,
@@ -2390,6 +2399,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
             use_transformer_engine_op_fuser=True,
             moe_single_grouped_bias=single_grouped_bias,
@@ -2525,6 +2535,7 @@ class TestTEGroupedMLP:
                 params_dtype=torch.bfloat16,
                 moe_router_load_balancing_type="sinkhorn",
                 moe_router_topk=1,
+                moe_token_dispatcher_type="alltoall",
                 moe_grouped_gemm=True,
                 moe_use_grouped_tensor=True,
                 use_transformer_engine_op_fuser=use_op_fuser,
@@ -2692,6 +2703,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
             use_transformer_engine_op_fuser=True,
         )
@@ -2787,6 +2799,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
             fp8="e4m3",
             fp8_recipe="mxfp8",
         )
