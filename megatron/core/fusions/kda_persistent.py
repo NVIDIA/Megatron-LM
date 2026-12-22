@@ -139,7 +139,7 @@ def _fold(reverse: cutlass.Constexpr, tid, head, state, transition, offset):
 class _Plan:
     """Build one grid with disjoint shared-memory lifetimes for its two CTA roles."""
 
-    def __init__(self, reverse, h, n, rank, recv, send, bound):
+    def __init__(self, reverse, h, n, rank, recv, send, bound, l2norm):
         self.bridge = n == 1 and bool(recv and send)
         self.extra = bool(send) if reverse else self.bridge
         # The next rank has a second consumer iff the document extends beyond it.
@@ -156,7 +156,7 @@ class _Plan:
             io_dtype=BFloat16,
             gate_dtype=BFloat16,
             use_initial_state=True,
-            l2norm=False,
+            l2norm=l2norm,
             safe_gate=True,
             gate_scale_log2=bound * fwd.LOG2_E,
             beta_sigmoid=False,
@@ -276,6 +276,21 @@ class _Plan:
             smem_merge_branch_allocs=True,
         )
 
+    @cute.jit
+    def logical_slot(self, bid, cu):
+        """Start a long independent suffix before a short outgoing summary."""
+        slot = bid
+        if const_expr(self.reverse and self.extra and self.n > 1 and not self.recv):
+            # Neither block depends on a peer. Prioritizing the suffix lets
+            # all its heads enter the first wave when it dominates the shard.
+            if cu[self.n - 1] * 2 < cu[self.n]:
+                if bid < self.h:
+                    slot = bid + self.h
+                elif bid < 2 * self.h:
+                    slot = bid - self.h
+
+        return slot
+
     @cute.kernel
     def kernel(
         self,
@@ -321,10 +336,12 @@ class _Plan:
         """Run one document tile or a boundary summary, with one CTA per head."""
         tid = cute.arch.thread_idx()[0]
         bid = cute.arch.block_idx()[0]
+        logical = self.logical_slot(bid, cu)
         head = bid % self.h
-        # Place senders first. In backward the summary is followed by the
-        # suffix, independent documents, then the prefix.
-        doc = bid // self.h % self.n
+        # Logical order starts at the sender. In backward the summary
+        # precedes the suffix, other independent documents and the prefix.
+        # logical_slot can swap the first two groups in physical order.
+        doc = logical // self.h % self.n
         if const_expr(not self.reverse):
             doc = self.n - 1 - doc
         elif const_expr(self.extra):
@@ -343,7 +360,7 @@ class _Plan:
             items[bid, 5] = chunks
             items[bid, 6] = start
             items[bid, 7] = end
-            dest = Int32(0) if bid < self.h else Int32(-1)
+            dest = Int32(0) if logical < self.h else Int32(-1)
             items[bid, 8] = dest
             items[bid, 9] = dest
             counts[bid] = Int32(self.tiles)
@@ -364,7 +381,7 @@ class _Plan:
         flag = self.h * 16384 + head
         relay = bid < 0
         if const_expr(self.extra):
-            relay = bid < self.h
+            relay = logical < self.h
         # Only one branch allocates SMEM at runtime. The branch merge option
         # lets both paths use the entire SM without summing their allocations.
         if relay:
@@ -569,7 +586,7 @@ class _Plan:
                 nvvm.cp_async_bulk_wait_group(0, read=False)
             cute.arch.sync_threads()
         # Limit live state across FROST, where each warp group has a different register budget.
-        post = _read("ctaid.x")
+        post = self.logical_slot(_read("ctaid.x"), cu)
         lane = _read("tid.x")
         h = post % self.h
         if const_expr(self.send and not self.extra):
@@ -619,22 +636,22 @@ class _Plan:
     @cute.jit
     def gate(self, tid, doc, head, start, end, g, dg, a, dt, da, dd, partial, inbox):
         """Transform the gate adjoint and reduce FP32 gradients without a grid barrier."""
-        channel = tid % 16 * 8
-        bias = cutlass.Array(Float32, 8)
-        suma = cutlass.Array(Float32, 8)
-        sumd = cutlass.Array(Float32, 8)
-        for j in cutlass.range_constexpr(8):
+        channel = tid % 8 * 16
+        bias = cutlass.Array(Float32, 16)
+        suma = cutlass.Array(Float32, 16)
+        sumd = cutlass.Array(Float32, 16)
+        for j in cutlass.range_constexpr(16):
             bias[j] = dt[head, channel + j]
             suma[j] = Float32(0)
             sumd[j] = Float32(0)
         mult = cute.math.exp(a[head], fastmath=True)
-        for t in cutlass.range(start + tid // 16, end, 32, unroll=2):
-            offset = cute.assume((t * self.h + head) * 128 + channel, divby=8)
-            x = cute.make_tensor(g.iterator + offset, cute.make_layout(8)).load().to(Float32)
-            d = cute.make_tensor(dg.iterator + offset, cute.make_layout(8))
+        for t in cutlass.range(start + tid // 8, end, 64, unroll=1):
+            offset = cute.assume((t * self.h + head) * 128 + channel, divby=16)
+            x = cute.make_tensor(g.iterator + offset, cute.make_layout(16)).load().to(Float32)
+            d = cute.make_tensor(dg.iterator + offset, cute.make_layout(16))
             dy = d.load().to(Float32)
-            out = cute.make_rmem_tensor(8, Float32)
-            for j in cutlass.range_constexpr(8):
+            out = cute.make_rmem_tensor(16, Float32)
+            for j in cutlass.range_constexpr(16):
                 z = (x[j] + bias[j]) * mult
                 s = sigmoid(z)
                 w = (dy[j] * Float32(self.bound)) * (s * (Float32(1) - s))
@@ -643,9 +660,15 @@ class _Plan:
                 suma[j] += w * z
                 sumd[j] += raw
             d.store(out.load().to(BFloat16))
-        for j in cutlass.range_constexpr(8):
-            partial[doc, head, tid // 16, channel + j, 0] = suma[j]
-            partial[doc, head, tid // 16, channel + j, 1] = sumd[j]
+        # Four lanes per channel contribute one partial per warp.
+        for j in cutlass.range_constexpr(16):
+            for step in cutlass.range_constexpr(2):
+                suma[j] += cute.arch.shuffle_sync_bfly(suma[j], 8 << step)
+                sumd[j] += cute.arch.shuffle_sync_bfly(sumd[j], 8 << step)
+        if tid % 32 < 8:
+            for j in cutlass.range_constexpr(16):
+                partial[doc, head, tid // 32, channel + j, 0] = suma[j]
+                partial[doc, head, tid // 32, channel + j, 1] = sumd[j]
         cute.arch.sync_threads()
         # The last CTA observes all earlier partial stores through the
         # acquire/release chain. Only that CTA performs the ordered sum.
@@ -662,9 +685,9 @@ class _Plan:
                 for i in cutlass.range_constexpr(4):
                     c = tid + i * 32
                     d = Float32(0)
-                    for p in cutlass.range(self.n * 32, unroll=4):
-                        total += partial[p // 32, head, p % 32, c, 0]
-                        d += partial[p // 32, head, p % 32, c, 1]
+                    for p in cutlass.range(self.n * 16, unroll=4):
+                        total += partial[p // 16, head, p % 16, c, 0]
+                        d += partial[p // 16, head, p % 16, c, 1]
                     dd[head, c] = d
                 total = cute.arch.warp_reduction_sum(total)
                 if tid == 0:
@@ -702,7 +725,7 @@ def _window(group, device, h):
 _cache: dict[tuple, Callable] = {}
 
 
-def _run(xs, cp, bound, tape, transition, do=None):
+def _run(xs, cp, bound, l2norm, tape, transition, do=None):
     q, k, v, g, beta, a, dt, cu = xs
     # Autograd may enter the CUDA driver from a fresh host thread.
     torch.cuda.set_device(q.device)
@@ -731,7 +754,7 @@ def _run(xs, cp, bound, tape, transition, do=None):
     counts = items.new_empty(tiles)
     cursor = torch.empty_like(counts)
     maps = q.new_empty((tiles * 16 * (10 if reverse else 6),), dtype=torch.int64)
-    partial = seed.new_empty((n, h, 32, 128, 2)) if reverse else seed
+    partial = seed.new_empty((n, h, 16, 128, 2)) if reverse else seed
     args = [
         q,
         k,
@@ -761,7 +784,7 @@ def _run(xs, cp, bound, tape, transition, do=None):
         partial,
         transition,
     ]
-    key = (q.device, reverse, h, n, group.rank(), recv, send, bound)
+    key = (q.device, reverse, h, n, group.rank(), recv, send, bound, l2norm)
     if any(x.data_ptr() % 16 for x in (q, k, v, g, dt, do)):
         raise ValueError("Persistent KDA needs 16-byte aligned TMA inputs and output gradients.")
     spec = (key, tuple((x.shape, x.stride(), x.dtype) for x in args))
@@ -793,7 +816,7 @@ class _Persistent(torch.autograd.Function):
     """Retain a BF16 tape and only the transition matrices needed by backward."""
 
     @staticmethod
-    def forward(ctx, q, k, v, g, beta, a, dt, cp, bound):
+    def forward(ctx, q, k, v, g, beta, a, dt, cp, bound, l2norm):
         """Run a forward grid including the boundary transfer."""
         xs = (q, k, v, g, beta, a, dt, cp.cu_seqlens)
         tape = q.new_empty(((q.shape[0] - 1) // 16 + len(xs[-1]) - 1, q.shape[1], 128, 128))
@@ -803,17 +826,20 @@ class _Persistent(torch.autograd.Function):
             else None
         )
         ctx.save_for_backward(*xs, tape, transition)
-        ctx.params = (cp, bound)
-        return _run(xs, cp, bound, tape, transition)
+        ctx.params = (cp, bound, l2norm)
+        return _run(xs, cp, bound, l2norm, tape, transition)
 
     @staticmethod
     def backward(ctx, do):
         """Propagate state adjoints and return all seven gradients."""
         *xs, tape, transition = ctx.saved_tensors
-        return (*_run(xs, *ctx.params, tape, transition, do.contiguous()), None, None)
+        return (*_run(xs, *ctx.params, tape, transition, do.contiguous()), None, None, None)
 
 
-def persistent_scan(q, k, v, g, beta, a, dt, cp, bound):
+def persistent_scan(q, k, v, g, beta, a, dt, cp, bound, l2norm=False):
     """Run the packed BF16 recurrence with dense 16-token state checkpoints."""
     xs = [x.squeeze(0) for x in (q, k, v, g, beta)]
-    return _Persistent.apply(*xs, a.view(-1), dt.view(-1, 128), cp, bound).unsqueeze(0), None
+    return (
+        _Persistent.apply(*xs, a.view(-1), dt.view(-1, 128), cp, bound, l2norm).unsqueeze(0),
+        None,
+    )

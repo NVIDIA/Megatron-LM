@@ -116,6 +116,21 @@ This changes the FP32 summation order relative to standalone cuDNN.
 The launch count excludes initial rendezvous, layout conversions, and the
 separate pre-GDR and post-GDR operations.
 
+#### Q/K normalization in the recurrence
+
+With both `--kda-pre-gdr-backend cute` and `--kda-gdr-backend persistent`,
+set `--kda-gdr-qk-l2norm` to pass BF16 SiLU outputs to the recurrence.
+The recurrence normalizes Q and K in its main and CP summary tiles, including
+the reverse scan. It reuses the existing Q/K buffers and state tape. There
+is no extra global inverse-norm buffer. The pre-GDR kernel omits both the
+Q/K reconstruction and the three saved Q/K SiLU rows.
+
+Both modes use epsilon 1e-6. The default rounds normalized Q/K to BF16
+before applying decay. The opt-in path uses cuDNN's internal L2 normalization
+and keeps the normalized values in FP32 through the decay multiplication.
+These rounding differences can accumulate over layers. Use the same setting
+for both runs of a reproducibility check.
+
 ## CuTe DSL backend for KDA preprocessing
 
 With `--gdn-pre-gated-delta-rule-fusion` enabled, select
@@ -131,11 +146,12 @@ Use separate, contiguous BF16 projections (set `kda_f_lora_rank` or
 The backend checks the layout and rejects unsupported inputs. Filter gradient
 accumulation uses FP32 atomics and is incompatible with deterministic mode.
 
-The main forward grid computes the causal convolution, SiLU, Q/K normalization
-and beta sigmoid. The backward grid reconstructs Q/K SiLU in registers except
-for the first three rows at the CP boundary. The backend keeps the existing
-neighbor exchanges and boundary gradient correction. It does not change the
-recurrence, weights or checkpoint layout.
+The main forward grid computes the causal convolution, SiLU and beta sigmoid.
+By default it also normalizes Q/K, and the backward grid reconstructs Q/K SiLU
+in registers except for three saved rows at the CP boundary. When the
+recurrence owns Q/K normalization, the convolution uses four elements per
+lane and skips that reconstruction. Both paths keep the existing neighbor
+exchanges, boundary gradient correction, weights and checkpoint layout.
 
 ## Post-GDR requirements
 

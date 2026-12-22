@@ -2,10 +2,11 @@
 
 """CuTe DSL kernels for packed KDA preprocessing on Blackwell SM10x.
 
-One warp rolls a causal four-tap filter over two 128-channel heads. A lane
-owns eight contiguous BF16 values. The grid also contains independent beta
-warps. NCCL exchanges the three boundary rows between CP neighbors.
-Backward reconstructs Q/K SiLU in registers except at the left CP boundary.
+Each warp applies a causal four-tap filter to one or two 128-channel heads.
+Q and K stay unnormalized when the recurrence owns L2 normalization.
+Independent warps in the grid compute beta. NCCL exchanges the three
+boundary rows between CP neighbors.
+Only the local L2 backward needs to reconstruct Q/K SiLU and save the CP halo.
 """
 
 from typing import Callable
@@ -59,6 +60,23 @@ def _op(op, *args, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def _accumulate(ptr, a, b, c, d, loc=None, ip=None):
+    """Reduce four naturally aligned filter gradients per lane."""
+    llvm.inline_asm(
+        None,
+        [ptr.toint().ir_value(loc=loc, ip=ip)]
+        + [Float32(x).ir_value(loc=loc, ip=ip) for x in (a, b, c, d)],
+        "red.relaxed.gpu.global.add.v4.f32 [$0], {$1, $2, $3, $4};",
+        "l,f,f,f,f,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 @cute.jit
 def _sigmoid(x):
     return cute.arch.rcp_approx(1.0 + _op("ex2.approx.f32 $0, $1;", x * (-1.4426950408889634)))
@@ -72,9 +90,9 @@ def _inv(x):
 
 
 @cute.jit
-def _load(x, off):
+def _load(x, off, width: cutlass.Constexpr):
     return (
-        cute.make_tensor(x.iterator + cute.assume(off, divby=8), cute.make_layout(8))
+        cute.make_tensor(x.iterator + cute.assume(off, divby=width), cute.make_layout(width))
         .load()
         .to(Float32)
     )
@@ -82,15 +100,17 @@ def _load(x, off):
 
 @cute.jit
 def _store(x, off, v):
-    cute.make_tensor(x.iterator + cute.assume(off, divby=8), cute.make_layout(8)).store(
+    width = cute.size(v.shape)
+    cute.make_tensor(x.iterator + cute.assume(off, divby=width), cute.make_layout(width)).store(
         v.to(BFloat16)
     )
 
 
 @cute.jit
 def _sig(x):
-    result = cute.make_rmem_tensor(8, Float32)
-    for i in cutlass.range_constexpr(8):
+    width = cute.size(x.shape)
+    result = cute.make_rmem_tensor(width, Float32)
+    for i in cutlass.range_constexpr(width):
         result[i] = _sigmoid(x[i])
     return result.load()
 
@@ -122,8 +142,9 @@ def _dots(a, b):
 
 @cute.jit
 def _fma(a, b, c):
-    result = cute.make_rmem_tensor(8, Float32)
-    for i in cutlass.range_constexpr(4):
+    width = cute.size(a.shape)
+    result = cute.make_rmem_tensor(width, Float32)
+    for i in cutlass.range_constexpr(width // 2):
         j = 2 * i
         x, y = cute.arch.fma_packed_f32x2((a[j], a[j + 1]), (b[j], b[j + 1]), (c[j], c[j + 1]))
         result[j] = x
@@ -134,8 +155,9 @@ def _fma(a, b, c):
 @cute.jit
 def _mul(a, b):
     """Round each tap product before adding it, matching packed causal-conv1d."""
-    result = cute.make_rmem_tensor(8, Float32)
-    for i in cutlass.range_constexpr(4):
+    width = cute.size(a.shape)
+    result = cute.make_rmem_tensor(width, Float32)
+    for i in cutlass.range_constexpr(width // 2):
         j = 2 * i
         x, y = cute.arch.mul_packed_f32x2((a[j], a[j + 1]), (b[j], b[j + 1]))
         result[j] = x
@@ -146,15 +168,24 @@ def _mul(a, b):
 class _Plan:
     """Shape-specialized forward or backward launch on the current CUDA stream."""
 
-    def __init__(self, n: int, c: int, back: bool, halo: bool, packed: bool):
+    def __init__(self, n: int, c: int, back: bool, halo: bool, packed: bool, normalize: bool):
         self.n = n
         self.c = c
         self.back = back
         self.halo = halo
         self.packed = packed
-        self.tile = 64 if back and n % 64 == 0 else 32
+        self.normalize = normalize
+        # L2 reduction order depends on eight elements per lane. Without
+        # the reduction, a narrower vector frees registers in backward.
+        self.width = 8 if normalize else 4
+        self.tile = 64 if n % 64 == 0 else 32
+        if back and n % 128 == 0:
+            self.tile = 128
+        elif not back and normalize:
+            self.tile = 32
+        self.unroll = 4 if not (normalize or back) else 1
         self.warps = 1 if back else 2
-        self.stripes = c // 256
+        self.stripes = c // (32 * self.width)
         self.ntiles = n // self.tile
         self.count = 3 * self.stripes * self.ntiles
 
@@ -217,7 +248,7 @@ class _Plan:
                 out[i] = b.to(out.element_type)
         else:
             plane = pid // (self.stripes * self.ntiles)
-            j = (pid % self.stripes) * 256 + lane * 8
+            j = ((pid % self.stripes) * 32 + lane) * self.width
             start = (pid // self.stripes % self.ntiles) * self.tile
             col = plane * self.c + j
             if const_expr(self.packed):
@@ -259,14 +290,19 @@ class _Plan:
         masked: cutlass.Constexpr,
     ):
         """Specialize L2 normalization away for V."""
+        ptr = q.iterator
+        if plane == 1:
+            ptr = k.iterator
         if plane == 2:
-            self.roll(x, w, left, v, s, dx, dl, dw, pos, start, j, col, False, masked)
+            ptr = v.iterator
+        y = cute.make_tensor(ptr, q.layout)
+        if const_expr(self.normalize):
+            if plane == 2:
+                self.roll(x, w, left, y, s, dx, dl, dw, pos, start, j, col, False, masked)
+            else:
+                self.roll(x, w, left, y, s, dx, dl, dw, pos, start, j, col, True, masked)
         else:
-            ptr = q.iterator
-            if plane == 1:
-                ptr = k.iterator
-            y = cute.make_tensor(ptr, q.layout)
-            self.roll(x, w, left, y, s, dx, dl, dw, pos, start, j, col, True, masked)
+            self.roll(x, w, left, y, s, dx, dl, dw, pos, start, j, col, False, masked)
 
     @cute.jit
     def roll(
@@ -286,51 +322,72 @@ class _Plan:
         qk: cutlass.Constexpr,
         masked: cutlass.Constexpr,
     ):
-        """Prefetch two input rows in forward and one input and gradient row in backward."""
+        """Roll over a time tile with lookahead for input and gradient loads."""
+        width = self.width
         c = self.c
         stride = 3 * c
         tile = self.tile
-        zero = cute.full((8,), 0.0, Float32)
-        one = cute.full((8,), 1.0, Float32)
-        w0 = _load(w, col)
-        w1 = _load(w, col + stride)
-        w2 = _load(w, col + stride * 2)
-        w3 = _load(w, col + stride * 3)
+        zero = cute.full((width,), 0.0, Float32)
+        one = cute.full((width,), 1.0, Float32)
+        w0 = _load(w, col, width)
+        w1 = _load(w, col + stride, width)
+        w2 = _load(w, col + stride * 2, width)
+        w3 = _load(w, col + stride * 3, width)
         x0, x1, x2 = zero, zero, zero
         if start > 0:
-            x0 = _load(x, (start - 3) * stride + col)
-            x1 = _load(x, (start - 2) * stride + col)
-            x2 = _load(x, (start - 1) * stride + col)
+            x0 = _load(x, (start - 3) * stride + col, width)
+            x1 = _load(x, (start - 2) * stride + col, width)
+            x2 = _load(x, (start - 1) * stride + col, width)
         else:
             if const_expr(self.halo and not self.back):
-                x0 = _load(left, col)
-                x1 = _load(left, col + stride)
-                x2 = _load(left, col + stride * 2)
+                x0 = _load(left, col, width)
+                x1 = _load(left, col + stride, width)
+                x2 = _load(left, col + stride * 2, width)
         dw0, dw1, dw2, dw3 = zero, zero, zero, zero
         g0, g1, prev = zero, zero, zero
         limit = tile + 3 if const_expr(self.back) else tile
-        next_x = _load(x, start * stride + col).to(BFloat16)
-        future_x = zero.to(BFloat16)
-        if const_expr(not self.back):
-            future_x = _load(x, (start + 1) * stride + col).to(BFloat16)
+        next_x = _load(x, start * stride + col, width).to(BFloat16)
         next_dy = zero.to(BFloat16)
         if const_expr(self.back):
-            next_dy = _load(y, start * c + j).to(BFloat16)
-        for i in cutlass.range(0, limit, unroll=1):
+            next_dy = _load(y, start * c + j, width).to(BFloat16)
+        # Use two rows of lookahead for local L2. The shorter backward
+        # prefers one row while the lighter forward can hide three loads.
+        future_x = zero.to(BFloat16)
+        future_dy = zero.to(BFloat16)
+        ahead = zero.to(BFloat16)
+        if const_expr(self.normalize or not self.back):
+            future_x = _load(x, (start + 1) * stride + col, width).to(BFloat16)
+        if const_expr(self.normalize and self.back):
+            future_dy = _load(y, (start + 1) * c + j, width).to(BFloat16)
+        if const_expr(not self.normalize and not self.back):
+            ahead = _load(x, (start + 2) * stride + col, width).to(BFloat16)
+        for i in cutlass.range(0, limit, unroll=self.unroll):
             t = start + i
             x3 = next_x.to(Float32)
             dy = next_dy.to(Float32)
-            if const_expr(self.back):
+            if const_expr(self.normalize):
+                next_x = future_x
+                next_dy = future_dy
+                if t + 2 < self.n:
+                    future_x = _load(x, (t + 2) * stride + col, width).to(BFloat16)
+                    if const_expr(self.back):
+                        future_dy = _load(y, (t + 2) * c + j, width).to(BFloat16)
+                elif const_expr(self.back):
+                    future_x = zero.to(BFloat16)
+                    future_dy = zero.to(BFloat16)
+            elif const_expr(self.back):
                 if t + 1 < self.n:
-                    next_x = _load(x, (t + 1) * stride + col).to(BFloat16)
-                    next_dy = _load(y, (t + 1) * c + j).to(BFloat16)
+                    next_x = _load(x, (t + 1) * stride + col, width).to(BFloat16)
+                    next_dy = _load(y, (t + 1) * c + j, width).to(BFloat16)
                 else:
                     next_x = zero.to(BFloat16)
                     next_dy = zero.to(BFloat16)
             else:
                 next_x = future_x
-                if t + 2 < self.n:
-                    future_x = _load(x, (t + 2) * stride + col).to(BFloat16)
+                future_x = ahead
+                ahead = zero.to(BFloat16)
+                if t + 3 < self.n:
+                    ahead = _load(x, (t + 3) * stride + col, width).to(BFloat16)
             p = cutlass.Int32(3)
             if const_expr(masked):
                 if t < self.n:
@@ -350,9 +407,9 @@ class _Plan:
                     act = (u * _sig(u)).to(BFloat16).to(Float32)
                     if const_expr(self.halo):
                         if t < 3:
-                            act = _load(s, t * 2 * c + col)
+                            act = _load(s, t * 2 * c + col, width)
                     inv, dot = _dots(act, dy)
-                    scale = cute.full((8,), inv, Float32)
+                    scale = cute.full((width,), inv, Float32)
                     dy = (
                         _fma(scale, dy, (act * (inv * inv * inv)) * (-dot)).to(BFloat16).to(Float32)
                     )
@@ -395,28 +452,30 @@ class _Plan:
                 _store(y, t * c + j, act)
             x0, x1, x2 = x1, x2, x3
         if const_expr(self.back):
-            for k in cutlass.range_constexpr(8):
-                cute.arch.atomic_add(dw.iterator + col + k, dw0[k], sem="relaxed")
-                cute.arch.atomic_add(dw.iterator + col + k + stride, dw1[k], sem="relaxed")
-                cute.arch.atomic_add(dw.iterator + col + k + stride * 2, dw2[k], sem="relaxed")
-                cute.arch.atomic_add(dw.iterator + col + k + stride * 3, dw3[k], sem="relaxed")
+            for z in cutlass.range_constexpr(width // 4):
+                k = z * 4
+                ptr = dw.iterator + col + k
+                _accumulate(ptr, dw0[k], dw0[k + 1], dw0[k + 2], dw0[k + 3])
+                _accumulate(ptr + stride, dw1[k], dw1[k + 1], dw1[k + 2], dw1[k + 3])
+                _accumulate(ptr + stride * 2, dw2[k], dw2[k + 1], dw2[k + 2], dw2[k + 3])
+                _accumulate(ptr + stride * 3, dw3[k], dw3[k + 1], dw3[k + 2], dw3[k + 3])
 
 
 _CACHE: dict[tuple, Callable] = {}
 
 
-def _launch(x, weight, left, vectors, silu, beta, dbeta, bout, cu, offset, dx):
+def _launch(x, weight, left, vectors, silu, beta, dbeta, bout, cu, offset, dx, normalize):
     """Compile once per layout. Unused operands alias valid tensors.
 
-    Forward returns the three rows needed to rebuild the CP boundary. Backward
-    returns the filter gradient and, on ranks with a left neighbor, the local
-    convolution output gradient for the boundary correction.
+    With local normalization, forward returns the three rows needed at the
+    CP boundary. Backward returns the filter gradient and, on ranks with a
+    left neighbor, the local convolution gradient for boundary correction.
     """
     n, _, channels = x.shape
     c = channels // 3
     back = dx is not None
     if not back:
-        silu = x.new_empty((3, 2 * c))
+        silu = x.new_empty((3, 2 * c)) if normalize else None
     halo = left is not None
     pos = cu
     packed = cu.numel() > 2
@@ -431,7 +490,7 @@ def _launch(x, weight, left, vectors, silu, beta, dbeta, bout, cu, offset, dx):
         w,
         left if halo else x,
         *vectors,
-        silu,
+        silu if silu is not None else x,
         dx if back else x,
         dl,
         dw,
@@ -443,9 +502,9 @@ def _launch(x, weight, left, vectors, silu, beta, dbeta, bout, cu, offset, dx):
     args = [v.view(-1) for v in args]
     if any(v.data_ptr() % 16 for v in args):
         raise ValueError("CuTe KDA requires 16-byte aligned inputs and gradients.")
-    key = (x.device, n, c, back, halo, packed, tuple((a.dtype, a.numel()) for a in args))
+    key = (x.device, n, c, back, halo, packed, normalize, tuple((a.dtype, a.numel()) for a in args))
     if key not in _CACHE:
-        spec = _Plan(n, c, back, halo, packed)
+        spec = _Plan(n, c, back, halo, packed, normalize)
         desc = [from_dlpack(a.detach(), assumed_align=16, enable_tvm_ffi=True) for a in args]
         _CACHE[key] = cute.compile(
             spec, *desc, make_fake_stream(use_tvm_ffi_env_stream=False), options="--enable-tvm-ffi"
@@ -470,7 +529,7 @@ class _CuTePreKDA(torch.autograd.Function):
     """Coordinate the forward and backward grids with the existing CP boundary exchange."""
 
     @staticmethod
-    def forward(ctx, x, raw, gate, beta, weight, cu, group):
+    def forward(ctx, x, raw, gate, beta, weight, cu, group, normalize):
         """Compute recurrence inputs with a single QKV and beta launch."""
         t, _, channels = x.shape
         heads = channels // 384
@@ -479,6 +538,7 @@ class _CuTePreKDA(torch.autograd.Function):
             x, conv_dim=channels, boundary=3, cp_group=group
         )
         ctx.group = group
+        ctx.normalize = normalize
         ctx.offset = t * group.rank()
         q, k = x.new_empty((2, *shape)).unbind()
         v = x.new_empty(shape)
@@ -488,7 +548,9 @@ class _CuTePreKDA(torch.autograd.Function):
         pre._wait_distributed_ops(send)
         del send_buffer
         pre._wait_distributed_ops(recv)
-        silu = _launch(x, weight, left, (q, k, v), None, beta, None, bo, cu, ctx.offset, None)
+        silu = _launch(
+            x, weight, left, (q, k, v), None, beta, None, bo, cu, ctx.offset, None, normalize
+        )
         ctx.save_for_backward(x, weight, beta, silu, left, cu)
         return q, k, v, gate.view(shape), bo, raw.view(shape)
 
@@ -512,6 +574,7 @@ class _CuTePreKDA(torch.autograd.Function):
             cu,
             ctx.offset,
             dx,
+            ctx.normalize,
         )
         dl = None
         if left is not None:
@@ -534,7 +597,7 @@ class _CuTePreKDA(torch.autograd.Function):
         dw = pre._triton_finalize_kda_backward(dw, weight, dx, dr, conv_dim=channels, boundary=3)
         pre._wait_distributed_ops(send)
         del send_buffer
-        return dx, draw.reshape(t, 1, -1), dgate.reshape(t, 1, -1), db, dw, None, None
+        return dx, draw.reshape(t, 1, -1), dgate.reshape(t, 1, -1), db, dw, None, None, None
 
 
 def cute_pre_kda(
@@ -547,6 +610,7 @@ def cute_pre_kda(
     cp_group: torch.distributed.ProcessGroup | None,
     num_heads: int,
     head_dim: int,
+    defer_qk_l2norm: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Check the CuTe specialization after the common pre-GDR validation."""
     if torch.are_deterministic_algorithms_enabled():
@@ -574,4 +638,6 @@ def cute_pre_kda(
         raise ValueError("CuTe KDA requires contiguous BF16 projections and weights on one GPU.")
     if cu_seqlens.device != qkv.device or any(t.data_ptr() % 16 for t in (qkv, beta)):
         raise ValueError("CuTe KDA requires local sequence offsets and aligned QKV and beta.")
-    return _CuTePreKDA.apply(qkv, raw_g, gate, beta, weight, _aligned(cu_seqlens), cp_group)
+    return _CuTePreKDA.apply(
+        qkv, raw_g, gate, beta, weight, _aligned(cu_seqlens), cp_group, not defer_qk_l2norm
+    )

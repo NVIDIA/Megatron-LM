@@ -395,14 +395,14 @@ def packed_kda(
     save_states=False,
     persistent=False,
 ):
-    """Run packed BF16 KDA with normalized inputs and raw decay gates."""
+    """Run packed BF16 KDA with raw decay gates and optional in-grid QK normalization."""
     if not (
         q.ndim == 4
         and safe_gate
         and use_gate_in_kernel
         and lower_bound is not None
         and -5 <= lower_bound < 0
-        and not use_qk_l2norm_in_kernel
+        and (persistent or not use_qk_l2norm_in_kernel)
         and initial_state is None
         and not output_final_state
         and cp_context is not None
@@ -437,7 +437,7 @@ def packed_kda(
             raise ValueError("Persistent KDA always retains its own state tape.")
         from .kda_persistent import persistent_scan
 
-        return persistent_scan(*inputs, cp_context, lower_bound)
+        return persistent_scan(*inputs, cp_context, lower_bound, use_qk_l2norm_in_kernel)
     if cudnn:
         from .kda_scan import cudnn_scan
 

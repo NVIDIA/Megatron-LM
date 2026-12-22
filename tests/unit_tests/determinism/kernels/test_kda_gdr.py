@@ -11,13 +11,14 @@ from tests.unit_tests.test_utilities import Utils
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA peer access")
 @pytest.mark.parametrize("cp_size", [2, 4])
-@pytest.mark.parametrize("mode", ["nvlink", "cudnn_nvlink", "persistent"])
+@pytest.mark.parametrize("mode", ["nvlink", "cudnn_nvlink", "persistent", "persistent_norm"])
 def test_packed_kda_scan(cp_size, mode):
     """Reverse the direction at every backward and reuse the mailbox across layouts."""
     if Utils.world_size % cp_size or torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("requires Blackwell and a full CP group")
     pytest.importorskip("fla.ops.kda")
     use_cudnn = mode != "nvlink"
+    normalize = mode == "persistent_norm"
     if use_cudnn:
         ops = pytest.importorskip("cudnn.linear_attention.ops.kda")
         if not hasattr(ops, "kimi_delta_attention_summary_bwd"):
@@ -52,10 +53,21 @@ def test_packed_kda_scan(cp_size, mode):
         if use_cudnn:
             with pytest.raises(ValueError, match="cudnn_nvlink"):
                 replace(cfg, kda_gdr_save_states=True)
-            cfg = replace(cfg, kda_gdr_backend=mode)
+            if normalize:
+                cfg = replace(
+                    cfg,
+                    kda_gdr_backend="persistent",
+                    kda_pre_gdr_backend="cute",
+                    gdn_pre_gated_delta_rule_fusion=True,
+                    kda_gdr_qk_l2norm=True,
+                )
+            else:
+                cfg = replace(cfg, kda_gdr_backend=mode)
             backend = _build_kda(cfg).gated_delta_rule
             assert backend.func is packed_kda
-            assert backend.keywords["persistent" if mode == "persistent" else "cudnn"]
+            assert backend.keywords[
+                "persistent" if cfg.kda_gdr_backend == "persistent" else "cudnn"
+            ]
         group = parallel_state.get_context_parallel_group()
         generator = torch.Generator(device="cuda").manual_seed(83)
         heads = 8
@@ -66,7 +78,10 @@ def test_packed_kda_scan(cp_size, mode):
         def draw():
             return torch.randn(1, length, heads, 128, device="cuda", generator=generator)
 
-        q, k = (torch.nn.functional.normalize(draw(), dim=-1).bfloat16() for _ in range(2))
+        if normalize:
+            q, k = draw().bfloat16(), draw().bfloat16()
+        else:
+            q, k = (torch.nn.functional.normalize(draw(), dim=-1).bfloat16() for _ in range(2))
         v, g, dy = (draw().bfloat16() for _ in range(3))
         beta = draw()[..., 0].sigmoid()
         a = torch.zeros(heads, device="cuda")
@@ -77,7 +92,13 @@ def test_packed_kda_scan(cp_size, mode):
         for case, bounds in enumerate(
             (
                 [0, length],
-                [0, 1, shard - 1, shard + 2, length - 1, length],
+                # Rank one sends a short prefix gradient, but can start
+                # its longer independent suffix immediately.
+                (
+                    [0, shard + 2, *range(2 * shard, length + 1, shard)]
+                    if normalize
+                    else [0, 1, shard - 1, shard + 2, length - 1, length]
+                ),
                 list(range(0, length + 1, shard)),
                 [0, length],
             )
@@ -95,6 +116,7 @@ def test_packed_kda_scan(cp_size, mode):
                 lower_bound=-5.0,
                 safe_gate=True,
                 use_gate_in_kernel=True,
+                use_qk_l2norm_in_kernel=normalize,
                 cu_seqlens=cu,
                 cp_context=cp,
             )
@@ -150,10 +172,16 @@ def test_packed_kda_scan(cp_size, mode):
 
             # Compare with a token-by-token reference that never partitions time.
             decay = -5 * torch.sigmoid(a.exp()[:, None] * (g.float() + bias.view(heads, 128)))
+            q_ref, k_ref = q, k
+            if normalize:
+                q_ref, k_ref = (
+                    x.float() * (x.float().square().sum(-1, keepdim=True) + 1e-6).rsqrt()
+                    for x in (q, k)
+                )
             full = torch.cat(
                 [
                     naive_recurrent_kda(
-                        q[:, i:j], k[:, i:j], v[:, i:j], decay[:, i:j], beta[:, i:j]
+                        q_ref[:, i:j], k_ref[:, i:j], v[:, i:j], decay[:, i:j], beta[:, i:j]
                     )[0]
                     for i, j in zip(bounds, bounds[1:])
                 ],

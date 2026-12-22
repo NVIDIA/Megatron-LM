@@ -692,7 +692,8 @@ def test_balanced_route_metadata_replays(rank, monkeypatch):
 
 
 @pytest.mark.parametrize("packed", [False, True])
-def test_cute_pre_gdr(packed):
+@pytest.mark.parametrize("defer", [False, True])
+def test_cute_pre_gdr(packed, defer):
     """Cover contiguous and short documents including the backward tile lookahead."""
     from megatron.core import parallel_state
     from megatron.core.fusions import fused_pre_kda as pre
@@ -732,11 +733,24 @@ def test_cute_pre_gdr(packed):
             pre.fused_streamed_pre_kda(*inputs, None, backend="cute", **kwargs)
 
         expected = pre.fused_streamed_pre_kda(*inputs, None, **kwargs)
-        actual = pre.fused_streamed_pre_kda(*inputs, None, backend="cute", **kwargs)
+        if defer:
+            # The reference V projection does not normalize. Rotate each
+            # Q/K plane into that lane, including its CP halo and filter.
+            qkv, raw, gate, beta, weight = inputs
+            unnormalized = []
+            for shift in (2 * channels, channels):
+                planes = pre.fused_streamed_pre_kda(
+                    qkv.roll(shift, -1), raw, gate, beta, weight.roll(shift, 0), None, **kwargs
+                )
+                unnormalized.append(planes[2])
+            expected = (*unnormalized, *expected[2:])
+        actual = pre.fused_streamed_pre_kda(
+            *inputs, None, backend="cute", defer_qk_l2norm=defer, **kwargs
+        )
         # Backward reconstructs Q/K SiLU except for the three boundary rows.
         saved = actual[0].grad_fn.saved_tensors
         assert not any(t is not None and t.numel() == tokens * 2 * channels for t in saved)
-        assert any(t is not None and t.shape == (3, 2 * channels) for t in saved)
+        assert any(t is not None and t.shape == (3, 2 * channels) for t in saved) == (not defer)
         grad = [sample(*out.shape).to(out.dtype) * 0.01 for out in expected]
         if packed:
             # A contiguous gradient can still start at a non-vector-aligned offset.

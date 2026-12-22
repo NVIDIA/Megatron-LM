@@ -1111,6 +1111,7 @@ def fused_streamed_pre_kda(
     cp_group=None,
     strict_runtime_validation: bool = True,
     backend: str = "triton",
+    defer_qk_l2norm: bool = False,
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Run streamed fused preprocessing for explicit KDA projection tensors.
 
@@ -1121,9 +1122,13 @@ def fused_streamed_pre_kda(
 
     The optional CuTe backend requires independent contiguous projections and
     packed chunkwise CP. Its layout checks apply even after warm-up.
+    With defer_qk_l2norm, the caller must normalize the raw Q/K SiLU
+    outputs inside the recurrence, including the CP summaries.
     """
 
     cp_size = cp_group.size() if cp_group is not None else 1
+    if defer_qk_l2norm and backend != "cute":
+        raise ValueError("Only CuTe preprocessing can defer QK L2 normalization.")
     if backend not in ("triton", "cute"):
         raise ValueError(f"Unknown KDA pre-GDR backend: {backend!r}.")
     if strict_runtime_validation or backend == "cute":
@@ -1146,7 +1151,16 @@ def fused_streamed_pre_kda(
         from megatron.core.fusions.kda_cute import cute_pre_kda
 
         return cute_pre_kda(
-            qkv, raw_g, gate, beta, conv1d_weight, cu_seqlens, cp_group, num_heads, head_dim
+            qkv,
+            raw_g,
+            gate,
+            beta,
+            conv1d_weight,
+            cu_seqlens,
+            cp_group,
+            num_heads,
+            head_dim,
+            defer_qk_l2norm,
         )
 
     needs_backward = torch.is_grad_enabled() and any(

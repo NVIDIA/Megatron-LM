@@ -212,6 +212,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "kda_f_lora_rank": None,
     "kda_gate_lora_rank": None,
     "kda_gdr_backend": "fla",
+    "kda_gdr_qk_l2norm": False,
     "kda_gdr_save_states": False,
     "kda_lower_bound": None,
     "kda_pre_gdr_backend": "triton",

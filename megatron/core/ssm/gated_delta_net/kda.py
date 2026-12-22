@@ -885,7 +885,8 @@ class KimiDeltaAttention(_GDNBase):
             **kernel_inputs,
             initial_state=None,
             output_final_state=False,
-            use_qk_l2norm_in_kernel=self.two_stage_gates and self.use_qk_l2norm,
+            use_qk_l2norm_in_kernel=(self.two_stage_gates or self.config.kda_gdr_qk_l2norm)
+            and self.use_qk_l2norm,
             use_gate_in_kernel=self.use_gate_in_kernel,
             safe_gate=getattr(self.config, "kda_safe_gate", False),
             lower_bound=getattr(self.config, "kda_lower_bound", None),
@@ -1191,6 +1192,7 @@ class KimiDeltaAttention(_GDNBase):
             seq_idx=seq_idx,
             cp_group=cp_group,
             backend=self.config.kda_pre_gdr_backend,
+            defer_qk_l2norm=self.config.kda_gdr_qk_l2norm,
             strict_runtime_validation=strict_runtime_validation,
         )
         return (*outputs, A_log, dt_bias)

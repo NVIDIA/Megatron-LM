@@ -751,6 +751,9 @@ class TransformerConfig(ModelParallelConfig):
     kda_gdr_backend: Literal["fla", "nvlink", "cudnn_nvlink", "persistent"] = "fla"
     """Use the FLA recurrence or packed BF16 state scans within one NVLink domain."""
 
+    kda_gdr_qk_l2norm: bool = False
+    """Normalize Q and K in the persistent KDA recurrence instead of the CuTe convolution."""
+
     kda_gdr_save_states: bool = False
     """Retain cuDNN's BF16 state every 16 tokens to avoid a backward recompute pass."""
 
@@ -3561,6 +3564,10 @@ class TransformerConfig(ModelParallelConfig):
 
         if self.kda_gdr_backend not in ("fla", "nvlink", "cudnn_nvlink", "persistent"):
             raise ValueError(f"Unknown kda_gdr_backend: {self.kda_gdr_backend!r}.")
+        if self.kda_gdr_qk_l2norm and (
+            self.kda_gdr_backend != "persistent" or self.kda_pre_gdr_backend != "cute"
+        ):
+            raise ValueError("kda_gdr_qk_l2norm requires persistent KDA with CuTe preprocessing.")
         if self.kda_gdr_save_states and self.kda_gdr_backend != "cudnn_nvlink":
             raise ValueError("kda_gdr_save_states requires cudnn_nvlink.")
         if self.kda_gdr_backend in ("cudnn_nvlink", "persistent") and self.deterministic_mode:
@@ -3576,7 +3583,7 @@ class TransformerConfig(ModelParallelConfig):
         ):
             raise ValueError(
                 f"kda_gdr_backend={self.kda_gdr_backend!r} requires BF16 KDA, 128-d heads, "
-                "contiguous chunkwise CP > 1, safe gates, and external QK normalization."
+                "contiguous chunkwise CP > 1 and safe gates."
             )
         if self.kda_pre_gdr_backend not in ("triton", "cute"):
             raise ValueError(f"Unknown kda_pre_gdr_backend: {self.kda_pre_gdr_backend!r}.")
