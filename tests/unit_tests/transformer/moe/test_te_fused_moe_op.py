@@ -82,6 +82,7 @@ def test_te_backend_parallel_folding():
             "quantile",
         ),
         ({"moe_single_grouped_weight": False}, "moe_single_grouped_weight"),
+        ({"activation_func_clamp_value": 7.0}, "modified SwiGLU"),
         ({"moe_expert_capacity_factor": 1.0}, "moe_expert_capacity_factor"),
         ({"moe_router_load_balancing_type": "sinkhorn"}, "sinkhorn"),
         ({"delay_wgrad_compute": True}, "delay_wgrad"),

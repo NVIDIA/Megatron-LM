@@ -2226,7 +2226,11 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError("The TE MoE backend requires params_dtype=torch.bfloat16")
         if not self.gated_linear_unit or self.activation_func != F.silu:
             raise ValueError("The TE MoE backend currently requires SwiGLU")
-        if self.glu_linear_offset != 0 or self.activation_func_tanh_clamp_scale is not None:
+        if (
+            self.glu_linear_offset != 0
+            or self.activation_func_clamp_value is not None
+            or self.activation_func_tanh_clamp_scale is not None
+        ):
             raise ValueError("The TE MoE backend does not support modified SwiGLU")
         unsupported = (
             "add_bias_linear",

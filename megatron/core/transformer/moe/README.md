@@ -679,6 +679,7 @@ Token counts and dispatched routing probabilities stay inside the MegaMoE op thr
 This path uses NCCL EP communication and TE grouped MLP operations; it does not require
 cuDNN MegaMoE or selection of a whole-MoE fused kernel.
 
+The TE backend requires SwiGLU without activation clamping or a linear offset.
 Set `NVTE_MOE_OVERLAP=1` to request overlap of NCCL EP communication with the expert GEMMs.
 TE can fuse standard SwiGLU experts on Blackwell (SM100/SM103) and Rubin (SM107) with
 BF16 or MXFP8 when the installed TE build provides the corresponding EP GEMM kernels.
@@ -783,13 +784,16 @@ Selective MoE recomputation can still be used with offloading outside the MoE,
 such as `core_attn`. Full recomputation excludes all fine-grained offloading for
 this backend. Paged stashing remains available with full recomputation. When
 using per-layer graphs, keep the offloaded experts outside the graph.
+CUDA graphs with fine-grained offloading require positive `--cuda-graph-warmup-steps`.
+For `full_iteration`, also set `--fine-grained-offloading-max-inflight-offloads`
+to a nonnegative integer.
 
 The distributed numerical suite compares the MegaMoE op with native all-to-all plus TE grouped
 MLP, including two outstanding forwards before backward, masked routes, empty experts,
 input/router/weight gradients, main-gradient accumulation, and checkpoint reload:
 
 ```bash
-python -m torch.distributed.run --standalone --nproc-per-node 2 -m pytest -q \
+python -m torch.distributed.run --standalone --nproc-per-node 4 -m pytest -q \
   tests/unit_tests/transformer/moe/test_te_fused_moe_op.py
 ```
 
