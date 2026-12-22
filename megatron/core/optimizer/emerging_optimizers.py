@@ -17,6 +17,7 @@ import torch
 from torch.optim.optimizer import ParamsT
 
 from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
+from megatron.core.tensor_parallel.gtp_api import is_gtp_row_sharded
 from megatron.core.utils import (
     get_emerging_optimizers_version,
     get_pg_rank,
@@ -475,7 +476,7 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         gtp_active = (
             gtp_remat_group is not None
             and get_pg_size(gtp_remat_group) > 1
-            and getattr(p, 'is_gtp_weight_remat', False)
+            and is_gtp_row_sharded(p)
         )
         gtp_remat_size = get_pg_size(gtp_remat_group) if gtp_active else 1
 
@@ -657,7 +658,7 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         gtp_active = (
             gtp_remat_group is not None
             and get_pg_size(gtp_remat_group) > 1
-            and getattr(p, 'is_gtp_weight_remat', False)
+            and is_gtp_row_sharded(p)
         )
         pad_length = getattr(p, 'pad_length', 0) if gtp_active else 0
         rows = grad

@@ -233,6 +233,10 @@ class ModelParallelConfig:
        expert GTP.
     """
 
+    expert_gtp_storage_placement: Literal["row_shard", "whole_matrix"] = "row_shard"
+    """Routed-expert GTP storage: ``row_shard`` splits every expert matrix by rows across
+    EGTP ranks; ``whole_matrix`` stores complete expert matrices, each on one EGTP rank."""
+
     ###################
     # Initialization
     ###################
@@ -611,6 +615,8 @@ class ModelParallelConfig:
         See https://docs.python.org/3/library/dataclasses.html#post-init-processing for more
         details.
         """
+        if self.expert_gtp_storage_placement not in ("row_shard", "whole_matrix"):
+            raise ValueError("expert_gtp_storage_placement must be row_shard or whole_matrix")
         if self.dynamic_context_parallel:
             if self.sequence_packing_scheduler is None:
                 self.sequence_packing_scheduler = 'default_dynamic_cp'

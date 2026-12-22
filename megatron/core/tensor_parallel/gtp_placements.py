@@ -22,6 +22,13 @@ except (ImportError, ModuleNotFoundError):
     reduce_scatter_along_first_dim = MagicMock()
     NVFP4TensorStorage = MagicMock()
 
+from megatron.core.tensor_parallel.gtp_whole_matrix import (
+    gather_whole_matrices,
+    initialize_whole_matrix_storage,
+    reduce_whole_matrices,
+)
+from megatron.core.utils import get_pg_rank, get_pg_size
+
 
 @dataclass
 class GTPCollectiveResult:
@@ -45,10 +52,50 @@ class GTPCollectiveResult:
     scratch_buffers: list[torch.Tensor] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
 class GTPPlacement(ABC):
-    """Transport contract for a GTP parameter placement."""
+    """Transport, geometry, and storage contract for a GTP parameter placement."""
 
-    name: str
+    name: str = ""
+    shards_param_dim0: bool = True
+    is_owner: bool = True
+    uses_direct_symm_ag: bool = True
+    uses_per_weight_symm_wgrad: bool = True
+
+    def unsharded_shape_padded(self, param) -> tuple[int, ...]:
+        """Full unsharded shape including any GTP padding rows."""
+        out_shape = list(param.size())
+        out_shape[0] = out_shape[0] * param.group.size()
+        return tuple(out_shape)
+
+    def apply_checkpoint_offsets(
+        self,
+        param,
+        new_offsets: list,
+        *,
+        tp_axis: int,
+        tp_rank: int,
+        tp_size: int,
+        prepend_axis_num: int,
+    ) -> None:
+        """Apply placement-specific GTP sharding offsets to checkpoint ``new_offsets``."""
+        if not self.shards_param_dim0:
+            return
+        gtp_rank = get_pg_rank(param.group)
+        gtp_remat_size = get_pg_size(param.group)
+        if tp_axis == 0:
+            # same axis as TP → one composite axis-0 offset
+            new_offsets[0] = (
+                prepend_axis_num,
+                tp_rank * gtp_remat_size + gtp_rank,
+                tp_size * gtp_remat_size,
+            )
+        else:
+            # GTP shards axis 0, TP shards a different axis → add a separate axis-0 offset
+            new_offsets.append((prepend_axis_num, gtp_rank, gtp_remat_size))
+
+    def initialize_module(self, module) -> None:
+        """Optional post-attach storage redistribution for a module."""
 
     @abstractmethod
     def all_gather(self, weights, outputs, *, fwd) -> GTPCollectiveResult:
@@ -61,10 +108,11 @@ class GTPPlacement(ABC):
         """Reduce full weight gradients into their placement-specific shards."""
 
 
+@dataclass(frozen=True)
 class RowShardPlacement(GTPPlacement):
     """Assemble each matrix from row shards; reduce gradients back into those shards."""
 
-    name = "row_shard"
+    name: str = "row_shard"
 
     def all_gather(self, weights, outputs, *, fwd) -> GTPCollectiveResult:
         """Materialize full matrices on the caller stream without a deferred handle."""
@@ -194,6 +242,61 @@ def grouped_gather_along_first_dim(
             wh.wait()
 
     return weights_all
+
+
+@dataclass(frozen=True)
+class WholeMatrixPlacement(GTPPlacement):
+    """Assemble expert matrices from owners; reduce complete gradients onto those owners."""
+
+    is_owner: bool = True
+    matrix_shape: tuple[int, int] | None = None
+    name: str = "whole_matrix"
+    shards_param_dim0: bool = False
+    uses_direct_symm_ag: bool = False
+    uses_per_weight_symm_wgrad: bool = False
+
+    def unsharded_shape_padded(self, param) -> tuple[int, ...]:
+        """Return the logical full matrix shape for both owners and empty placeholders."""
+        del param
+        if self.matrix_shape is None:
+            raise ValueError("WholeMatrixPlacement requires matrix_shape for unsharded shape")
+        return self.matrix_shape
+
+    def initialize_module(self, module) -> None:
+        """Redistribute initialized row shards into per-owner whole matrices."""
+        initialize_whole_matrix_storage(module)
+
+    def all_gather(self, weights, outputs, *, fwd) -> GTPCollectiveResult:
+        """Materialize full matrices by gathering complete experts from their owners."""
+        # Packing, collective and unpacking are ordered on the caller's GTP stream.
+        return GTPCollectiveResult(gather_whole_matrices(weights, outputs, fwd=fwd))
+
+    def reduce_scatter(
+        self, weights, grads, outputs, *, fp32_accumulation, alloc_scratch=None
+    ) -> GTPCollectiveResult:
+        """Reduce the expert stack into complete gradients on the matrix owners."""
+        del alloc_scratch
+        return GTPCollectiveResult(
+            reduce_whole_matrices(weights, grads, outputs, fp32_accumulation=fp32_accumulation)
+        )
+
+
+_ROW_SHARD_PLACEMENT = RowShardPlacement()
+_WHOLE_MATRIX_PLACEMENT = WholeMatrixPlacement()
+_PLACEMENTS: dict[str, GTPPlacement] = {
+    _ROW_SHARD_PLACEMENT.name: _ROW_SHARD_PLACEMENT,
+    _WHOLE_MATRIX_PLACEMENT.name: _WHOLE_MATRIX_PLACEMENT,
+}
+
+
+def get_gtp_placement(storage_placement: str | GTPPlacement) -> GTPPlacement:
+    """Resolve a GTP storage placement name or descriptor to a ``GTPPlacement`` instance."""
+    if isinstance(storage_placement, GTPPlacement):
+        return storage_placement
+    placement = _PLACEMENTS.get(storage_placement)
+    if placement is None:
+        raise ValueError(f"Unknown GTP storage placement: {storage_placement!r}")
+    return placement
 
 
 class GTPCompositeWorkHandle:

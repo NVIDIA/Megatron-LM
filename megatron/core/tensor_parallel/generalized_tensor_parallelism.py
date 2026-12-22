@@ -53,7 +53,11 @@ from megatron.core.tensor_parallel.gtp_eager_wgrad import (
     bind_eager_wgrad_ring_slot,
     clear_eager_wgrad_rings,
 )
-from megatron.core.tensor_parallel.gtp_placements import GTPPlacement, RowShardPlacement
+from megatron.core.tensor_parallel.gtp_placements import (
+    GTPPlacement,
+    RowShardPlacement,
+    get_gtp_placement,
+)
 from megatron.core.tensor_parallel.gtp_symmetric_memory import (
     gtp_symm_pool_ctx,
     register_external_pool,
@@ -914,9 +918,13 @@ def _gtp_attach_attrs(
         # cuda_graph_modules at init time.
         gtp_shard.chain_id = GTPChain.UNGRAPHED.value
     gtp_shard.group = gtp_remat_group
-    gtp_shard.gtp_remat_size = gtp_remat_group.size()
-    # Flag to indicate that this GTP parameter needs symmetric ub backing for GTP all-gather
-    gtp_shard.needs_nccl_mem = uses_gtp_symm_pool(gtp_remat_group, collective="ag")
+    gtp_shard.gtp_remat_size = (
+        gtp_remat_group.size() if gtp_shard.gtp_placement.shards_param_dim0 else 1
+    )
+    gtp_shard.needs_nccl_mem = (
+        uses_gtp_symm_pool(gtp_remat_group, collective="ag")
+        and gtp_shard.gtp_placement.uses_direct_symm_ag
+    )
     if replica_group is not None:
         gtp_shard.gtp_replica_group = replica_group
     global _GTP_PARAMS
@@ -1007,7 +1015,13 @@ def _move_weight_to_symm_pool(param, gtp_remat_group):
 
 
 def attach_gtp_to_presharded_module(
-    module, gtp_remat_group, pad_length, is_grouped=False, replica_group=None
+    module,
+    gtp_remat_group,
+    pad_length,
+    is_grouped=False,
+    replica_group=None,
+    *,
+    storage_placement="row_shard",
 ):
     """Turn each pre-sharded weight into a GTP param (FP8/BF16) and attach GTP wiring.
 
@@ -1027,6 +1041,7 @@ def attach_gtp_to_presharded_module(
         weight_names = (
             [f"weight{idx}" for idx in range(module.num_gemms)] if is_grouped else ["weight"]
         )
+    placement = get_gtp_placement(storage_placement)
     new_weights = []
     for idx, name in enumerate(weight_names):
         param = getattr(module, name, None)
@@ -1036,7 +1051,10 @@ def attach_gtp_to_presharded_module(
             # Quantized parameters are pooled now, before an outside owner can
             # take part of its storage. Plain BF16 parameters are placed after
             # wrapping via move_gtp_weights_to_symm_pool.
-            _move_weight_to_symm_pool(param, gtp_remat_group)
+            # Placements that redistribute/pack AG separately discard these initial shards;
+            # pooling them can make collective segment registration depend on rank-local GC.
+            if placement.uses_direct_symm_ag:
+                _move_weight_to_symm_pool(param, gtp_remat_group)
             gtp_param = _gtp_reclass_native_fp8_shard(param)
         else:
             gtp_param = _gtp_wrap_bf16_shard(module, name, param)
@@ -1052,6 +1070,8 @@ def attach_gtp_to_presharded_module(
     if is_grouped and new_weights:
         new_weights[0].weight_list = new_weights
     _gtp_restore_replicated_bias(module, gtp_remat_group, pad_length, is_grouped=is_grouped)
+    if new_weights:
+        placement.initialize_module(module)
 
 
 def _gtp_restore_replicated_bias(module, gtp_remat_group, pad_length, is_grouped=False):
@@ -1633,9 +1653,7 @@ class GTPShardedParam(torch.nn.Parameter):
     @property
     def _unsharded_shape_padded(self):
         """Full unsharded shape *including* the pad rows on the last rank."""
-        out_shape = list(self.size())
-        out_shape[0] = out_shape[0] * self.group.size()
-        return tuple(out_shape)
+        return self.gtp_placement.unsharded_shape_padded(self)
 
     @property
     def _unsharded_shape(self):
@@ -2367,15 +2385,19 @@ class GTPShardedParam(torch.nn.Parameter):
         assert self.is_routed_expert and self.weight_list is not None
         return self.all_gather_and_prefetch(**kwargs)
 
+    def _uses_per_weight_symm_wgrad(self) -> bool:
+        """True when this weight's placement uses per-weight symmetric RS send buffers."""
+        return self.gtp_placement.uses_per_weight_symm_wgrad and uses_gtp_symm_pool(
+            self.group, collective="rs"
+        )
+
     def use_zero_copy_wgrad(self, wgrad_dtype) -> bool:
         """True when the wgrad GEMM should write straight into this weight's symmetric
         RS send buffer (dtype permitting): direct writes keep the RS send out of the
         copy-into-registered-memory path. Deliberately symm-only so behavior off the
         --gtp*-remat-nccl-ub flags is unchanged; ring slots keep the copy fallback in
         _prepare_wgrad_reduce_scatter_inputs."""
-        return self.main_grad.dtype == wgrad_dtype and uses_gtp_symm_pool(
-            self.group, collective="rs"
-        )
+        return self.main_grad.dtype == wgrad_dtype and self._uses_per_weight_symm_wgrad()
 
     def get_wgrad_tensor(self, *, persistent: bool = False):
         """Return writable logical-shape scratch; ``persistent`` keeps eager pointers fixed.
@@ -2404,7 +2426,7 @@ class GTPShardedParam(torch.nn.Parameter):
             return ring_slot.tensor[: self._unsharded_shape[0]]
 
         # TODO: Merge the ring wgrad slot and symmetric wgrad slot into a single slot.
-        if uses_gtp_symm_pool(self.group, collective="rs"):
+        if self._uses_per_weight_symm_wgrad():
             # Lifecycle invariant: get_wgrad_tensor -> GEMM -> _prepare consumes the slot -> RS.
             if self._wgrad_symm_slot is not None:
                 raise RuntimeError(
@@ -2684,8 +2706,9 @@ class GTPShardedParam(torch.nn.Parameter):
             if slot is None:
 
                 # With symmetric memory registration, send the padded parent tensor of the
-                # logical view that get_wgrad_tensor handed the GEMM.
-                if uses_gtp_symm_pool(weight.group, collective="rs"):
+                # logical view that get_wgrad_tensor handed the GEMM. Placements that pack
+                # into their own RS send buffer leave per-weight wgrads in the plain wgrad pool.
+                if weight._uses_per_weight_symm_wgrad():
                     symm_slot = weight._wgrad_symm_slot
                     weight._wgrad_symm_slot = None
                     if symm_slot is None:
