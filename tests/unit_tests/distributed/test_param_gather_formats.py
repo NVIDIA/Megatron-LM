@@ -9,12 +9,12 @@ from unittest import mock
 import pytest
 import torch
 
-from megatron.core.distributed.param_gather_format import PlainParamGather
 from megatron.core.quantization.param_gather_formats import (
-    FP8ParamGather,
-    GroupedPlainParamGather,
-    MXFP8ParamGather,
-    NVFP4ParamGather,
+    FP8ParamGatherFormat,
+    GroupedPlainParamGatherFormat,
+    MXFP8ParamGatherFormat,
+    NVFP4ParamGatherFormat,
+    PlainParamGatherFormat,
     check_param_formats,
     infer_param_format,
 )
@@ -64,21 +64,21 @@ def _config(reuse_grad_buf=False, fp4_param_gather=False):
 @pytest.mark.parametrize(
     "kind, reuse_grad_buf, fp4_param_gather, expected",
     [
-        ("bf16", False, False, PlainParamGather()),
-        ("bf16", True, False, PlainParamGather()),
-        ("grouped_bf16", False, False, GroupedPlainParamGather()),
-        ("fp8", False, False, FP8ParamGather()),
-        ("grouped_fp8", False, False, FP8ParamGather()),
-        ("mxfp8", False, False, MXFP8ParamGather(reuse_grad_buffer=False)),
-        ("mxfp8", True, False, MXFP8ParamGather(reuse_grad_buffer=True)),
-        ("grouped_mxfp8", True, False, MXFP8ParamGather(reuse_grad_buffer=True)),
-        ("nvfp4", False, True, NVFP4ParamGather()),
-        ("grouped_nvfp4", True, True, NVFP4ParamGather()),
-        ("mxfp8", True, True, MXFP8ParamGather(reuse_grad_buffer=True)),
+        ("bf16", False, False, PlainParamGatherFormat()),
+        ("bf16", True, False, PlainParamGatherFormat()),
+        ("grouped_bf16", False, False, GroupedPlainParamGatherFormat()),
+        ("fp8", False, False, FP8ParamGatherFormat()),
+        ("grouped_fp8", False, False, FP8ParamGatherFormat()),
+        ("mxfp8", False, False, MXFP8ParamGatherFormat(reuse_grad_buffer=False)),
+        ("mxfp8", True, False, MXFP8ParamGatherFormat(reuse_grad_buffer=True)),
+        ("grouped_mxfp8", True, False, MXFP8ParamGatherFormat(reuse_grad_buffer=True)),
+        ("nvfp4", False, True, NVFP4ParamGatherFormat()),
+        ("grouped_nvfp4", True, True, NVFP4ParamGatherFormat()),
+        ("mxfp8", True, True, MXFP8ParamGatherFormat(reuse_grad_buffer=True)),
         # In an MXFP8 model with grad-buffer reuse, other FP8 params also gather a BF16 copy.
-        ("fp8", True, False, MXFP8ParamGather(reuse_grad_buffer=True)),
+        ("fp8", True, False, MXFP8ParamGatherFormat(reuse_grad_buffer=True)),
         # In an FP4 model they do not; check_param_formats rejects them.
-        ("fp8", True, True, FP8ParamGather()),
+        ("fp8", True, True, FP8ParamGatherFormat()),
     ],
 )
 def test_infer_param_format(kind, reuse_grad_buf, fp4_param_gather, expected):
@@ -90,7 +90,7 @@ def test_infer_param_format(kind, reuse_grad_buf, fp4_param_gather, expected):
     assert hash(param_format) == hash(expected)
 
 
-def test_buffer_grouping_does_not_depend_on_ddp_config():
+def test_mxfp8_grouping_ignores_reuse_grad_buf():
     param = torch.nn.Parameter(torch.zeros(4, 4))
     with ExitStack() as stack:
         _patch_kinds(stack, {param: "mxfp8"})
@@ -106,13 +106,14 @@ def test_nvfp4_slot_holds_packed_bytes():
         f"{_MODULE}.get_nvfp4_rowwise_packed_shape",
         side_effect=lambda shape: torch.Size([*shape[:-1], shape[-1] // 2]),
     ):
-        assert NVFP4ParamGather().param_shape(param) == torch.Size([8, 8])
+        assert NVFP4ParamGatherFormat().param_shape(param) == torch.Size([8, 8])
+    assert NVFP4ParamGatherFormat().param_numel(param) == 64
 
 
 def test_plain_attach_moves_values_into_param_data():
     param = torch.nn.Parameter(torch.arange(6, dtype=torch.float32).reshape(2, 3))
     param_data = torch.zeros(10)
-    PlainParamGather().attach(param, param_data[2:8].view(2, 3))
+    PlainParamGatherFormat().attach(param, param_data[2:8].view(2, 3))
     assert param.data.data_ptr() == param_data[2:].data_ptr()
     assert torch.equal(param_data[2:8], torch.arange(6, dtype=torch.float32))
 
@@ -121,7 +122,7 @@ def test_plain_unpack_copies_into_redirected_storage():
     # Inference packing may point param.data elsewhere; the gathered values still reach it.
     param = torch.nn.Parameter(torch.zeros(2, 2))
     gathered = torch.arange(4, dtype=torch.float32)
-    PlainParamGather().unpack([param], [gathered])
+    PlainParamGatherFormat().unpack([param], [gathered])
     assert torch.equal(param.data.view(-1), gathered)
 
 
@@ -129,7 +130,7 @@ def test_mxfp8_unpack_requantizes_gathered_copies():
     params = [torch.nn.Parameter(torch.zeros(2, 2)) for _ in range(2)]
     views = [torch.ones(2, 2), torch.ones(4)]
     with mock.patch(f"{_MODULE}.copy_tensors_to_quantized_params") as copy:
-        MXFP8ParamGather(reuse_grad_buffer=True).unpack(params, views)
+        MXFP8ParamGatherFormat(reuse_grad_buffer=True).unpack(params, views)
     copy.assert_called_once()
     assert copy.call_args.args[0] == params
     assert [view.shape for view in copy.call_args.args[1]] == [torch.Size([4])] * 2
@@ -138,9 +139,9 @@ def test_mxfp8_unpack_requantizes_gathered_copies():
 @pytest.mark.parametrize(
     "formats, reuse_grad_buf, error",
     [
-        ([NVFP4ParamGather(), MXFP8ParamGather(reuse_grad_buffer=True)], True, None),
-        ([FP8ParamGather()], True, "quantized params must be NVFP4 or MXFP8"),
-        ([MXFP8ParamGather(reuse_grad_buffer=False)], False, "require reuse_grad_buf"),
+        ([NVFP4ParamGatherFormat(), MXFP8ParamGatherFormat(reuse_grad_buffer=True)], True, None),
+        ([FP8ParamGatherFormat()], True, "quantized params must be NVFP4 or MXFP8"),
+        ([MXFP8ParamGatherFormat(reuse_grad_buffer=False)], False, "require reuse_grad_buf"),
     ],
 )
 def test_fp4_models_reject_formats_their_optimizer_cannot_update(formats, reuse_grad_buf, error):
@@ -155,4 +156,4 @@ def test_fp4_models_reject_formats_their_optimizer_cannot_update(formats, reuse_
 
 def test_check_param_formats_ignores_models_without_fp4_param_gather():
     params_with_names = [(torch.nn.Parameter(torch.zeros(2)), "p0")]
-    check_param_formats(params_with_names, [FP8ParamGather()], _config())
+    check_param_formats(params_with_names, [FP8ParamGatherFormat()], _config())

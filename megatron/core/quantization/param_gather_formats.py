@@ -1,10 +1,10 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Transformer Engine formats for DDP's param_data, and the resolver that picks a parameter's.
+"""How DDP stores a parameter in param_data for the all-gather.
 
-DDP lays out and all-gathers param_data without knowing what its bytes mean; see
-``megatron.core.distributed.param_gather_format``. The formats here attach TE parameters to their
-slots in param_data and finish them after the all-gather.
+DDP never interprets the bytes in param_data. Each parameter has a format that says what its slot
+in param_data holds, how the parameter is attached to that slot, and what has to happen after the
+all-gather. ``infer_param_format`` picks the format of a parameter.
 """
 
 from dataclasses import dataclass
@@ -12,7 +12,6 @@ from typing import Iterable, List, Tuple
 
 import torch
 
-from ..distributed.param_gather_format import ParamGatherFormat, PlainParamGather
 from ..fp4_utils import (
     get_nvfp4_rowwise_packed_shape,
     is_grouped_nvfp4tensor,
@@ -33,6 +32,74 @@ from ..fp8_utils import (
 )
 
 
+class ParamGatherFormat:
+    """How one kind of parameter is stored in DDP's param_data.
+
+    Formats without fields compare equal by type; formats with fields are frozen dataclasses,
+    so formats compare and hash by value.
+    """
+
+    # Whether this parameter's slot in param_data holds fewer elements than the parameter, e.g.,
+    # two FP4 values per byte. Buffers with such parameters lay out param_data separately from
+    # grad_data.
+    packed: bool = False
+
+    # Whether the parameter keeps quantized storage, so that only the owner's FP32 main param
+    # holds its high-precision value.
+    quantized: bool = False
+
+    # Whether a buffer holding this parameter allocates param_data inside grad_data.
+    shares_grad_memory: bool = False
+
+    # Whether param_data holds a high-precision copy that is quantized into the parameter's own
+    # storage after the all-gather, instead of the parameter's storage itself.
+    gathers_high_precision_copy: bool = False
+
+    def param_dtype(self, param: torch.nn.Parameter) -> torch.dtype:
+        """Dtype that groups this parameter into a buffer."""
+        return param.dtype
+
+    def param_numel(self, param: torch.nn.Parameter) -> int:
+        """Number of param_data elements this parameter's slot takes in the buffer layout."""
+        return param.data.nelement()
+
+    def param_shape(self, param: torch.nn.Parameter) -> torch.Size:
+        """Shape of the view of this parameter's slot that ``attach`` receives."""
+        return param.data.shape
+
+    def attach(self, param: torch.nn.Parameter, view: torch.Tensor) -> None:
+        """Make ``view``, this parameter's slot in param_data, back the parameter."""
+        raise NotImplementedError
+
+    def unpack(self, params: List[torch.nn.Parameter], views: List[torch.Tensor]) -> None:
+        """Finish the parameters after their slots, ``views``, were all-gathered."""
+
+    def __eq__(self, other) -> bool:
+        return type(self) is type(other)
+
+    def __hash__(self) -> int:
+        return hash(type(self))
+
+
+class PlainParamGatherFormat(ParamGatherFormat):
+    """A parameter stored in its own dtype: param.data is a view of param_data."""
+
+    def attach(self, param: torch.nn.Parameter, view: torch.Tensor) -> None:
+        old_param_data = param.data
+        param.data = view
+        assert old_param_data._base is None
+        # Copy tensor values (from initialization or checkpoint).
+        param.data.detach().copy_(old_param_data)
+
+    def unpack(self, params: List[torch.nn.Parameter], views: List[torch.Tensor]) -> None:
+        # Inference packing may redirect parameters into serving buffers. Copy only after the
+        # all-gather: each optimizer rank updates just a shard.
+        for param, view in zip(params, views):
+            gathered_param = view.view_as(param)
+            if param.data_ptr() != gathered_param.data_ptr():
+                param.data.copy_(gathered_param)
+
+
 def uses_quantized_storage(param: torch.nn.Parameter) -> bool:
     """Return whether the parameter owns TE quantized storage instead of plain tensor storage."""
     # In TE2, is_float8tensor() checks QuantizedTensor, so it includes plain MXFP8Tensor.
@@ -50,7 +117,7 @@ def _check_rowwise_data_remapped(param: torch.nn.Parameter, view: torch.Tensor, 
         raise RuntimeError(f"Failed to remap {kind} storage into DDP param_data.")
 
 
-class GroupedPlainParamGather(ParamGatherFormat):
+class GroupedPlainParamGatherFormat(ParamGatherFormat):
     """A high-precision TE GroupedTensor: its rowwise storage is a view of param_data.
 
     The GroupedTensor wrapper and its metadata are kept; only the backing storage is remapped.
@@ -61,7 +128,7 @@ class GroupedPlainParamGather(ParamGatherFormat):
         _check_rowwise_data_remapped(param, view, "high-precision TE GroupedTensor parameter")
 
 
-class FP8ParamGather(ParamGatherFormat):
+class FP8ParamGatherFormat(ParamGatherFormat):
     """A TE FP8 tensor whose quantized bytes are gathered in place.
 
     Covers tensorwise and blockwise FP8. After the all-gather, TE builds the transposed or
@@ -82,7 +149,7 @@ class FP8ParamGather(ParamGatherFormat):
         post_all_gather_processing(params)
 
 
-class NVFP4ParamGather(ParamGatherFormat):
+class NVFP4ParamGatherFormat(ParamGatherFormat):
     """A TE NVFP4 tensor, plain or grouped, whose packed rowwise bytes are gathered in place.
 
     NVFP4 packs two FP4 values into one byte, so the parameter's slot in param_data holds half as
@@ -95,10 +162,12 @@ class NVFP4ParamGather(ParamGatherFormat):
     def param_dtype(self, param: torch.nn.Parameter) -> torch.dtype:
         return torch.uint8
 
+    def param_numel(self, param: torch.nn.Parameter) -> int:
+        param_numel = param.data.nelement()
+        assert param_numel % 2 == 0, f"NVFP4 requires even numel for packing, got {param_numel}"
+        return param_numel // 2
+
     def param_shape(self, param: torch.nn.Parameter) -> torch.Size:
-        assert (
-            param.data.nelement() % 2 == 0
-        ), f"NVFP4 requires even numel for packing, got {param.data.nelement()}"
         return get_nvfp4_rowwise_packed_shape(param.data.shape)
 
     def attach(self, param: torch.nn.Parameter, view: torch.Tensor) -> None:
@@ -113,7 +182,7 @@ class NVFP4ParamGather(ParamGatherFormat):
 
 
 @dataclass(frozen=True)
-class MXFP8ParamGather(ParamGatherFormat):
+class MXFP8ParamGatherFormat(ParamGatherFormat):
     """A TE MXFP8 tensor, plain or grouped.
 
     Its param_data lives inside grad_data. With ``reuse_grad_buffer``, param_data holds a BF16
@@ -165,16 +234,16 @@ def infer_param_format(param: torch.nn.Parameter, ddp_config=None) -> ParamGathe
     reuse_grad_buffer = bool(getattr(ddp_config, 'reuse_grad_buf_for_mxfp8_param_ag', False))
     fp4_param_gather = bool(getattr(ddp_config, 'fp4_param_gather', False))
     if is_nvfp4tensor(param) or is_grouped_nvfp4tensor(param):
-        return NVFP4ParamGather()
+        return NVFP4ParamGatherFormat()
     if is_mxfp8tensor(param) or is_grouped_mxfp8tensor(param):
-        return MXFP8ParamGather(reuse_grad_buffer=reuse_grad_buffer)
+        return MXFP8ParamGatherFormat(reuse_grad_buffer=reuse_grad_buffer)
     if uses_quantized_storage(param):
         if reuse_grad_buffer and not fp4_param_gather:
-            return MXFP8ParamGather(reuse_grad_buffer=True)
-        return FP8ParamGather()
+            return MXFP8ParamGatherFormat(reuse_grad_buffer=True)
+        return FP8ParamGatherFormat()
     if is_grouped_tensor(param):
-        return GroupedPlainParamGather()
-    return PlainParamGather()
+        return GroupedPlainParamGatherFormat()
+    return PlainParamGatherFormat()
 
 
 def check_param_formats(
@@ -195,7 +264,7 @@ def check_param_formats(
             name
             for (_, name), param_format in zip(params_with_names, param_formats)
             if param_format.quantized
-            and not isinstance(param_format, (NVFP4ParamGather, MXFP8ParamGather))
+            and not isinstance(param_format, (NVFP4ParamGatherFormat, MXFP8ParamGatherFormat))
         ]
         if other_quantized:
             # The FP4 optimizer path re-quantizes NVFP4 params from their main params and
@@ -208,7 +277,7 @@ def check_param_formats(
                 "for quant_recipe entries that set fp8_param in an FP4 model."
             )
         if (
-            any(isinstance(param_format, MXFP8ParamGather) for param_format in param_formats)
+            any(isinstance(param_format, MXFP8ParamGatherFormat) for param_format in param_formats)
             and not ddp_config.reuse_grad_buf_for_mxfp8_param_ag
         ):
             # The FP4 optimizer path re-quantizes only the NVFP4 params from their main params,

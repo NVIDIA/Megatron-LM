@@ -21,9 +21,11 @@ from megatron.core.distributed.param_and_grad_buffer import (
     _ParamAndGradBuffer,
     partition_buckets,
 )
-from megatron.core.distributed.param_gather_format import PlainParamGather
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
-from megatron.core.quantization.param_gather_formats import MXFP8ParamGather
+from megatron.core.quantization.param_gather_formats import (
+    MXFP8ParamGatherFormat,
+    PlainParamGatherFormat,
+)
 from megatron.core.transformer import TransformerConfig
 from tests.unit_tests.test_utilities import TestModel, Utils
 
@@ -933,7 +935,7 @@ class TestFP32LocalGradAccumulation:
 
 
 class TestNVFP4IndexMaps:
-    """Tests for NVFP4 dual index map (param_index_map and param_data_index_map).
+    """Tests for NVFP4 dual index map (param_index_map and packed_param_index_map).
 
     These tests mock NVFP4 functions and CUDA so they run on CPU without GPUs.
     The mocking replaces is_nvfp4tensor (to treat regular bf16 params as NVFP4),
@@ -1043,11 +1045,11 @@ class TestNVFP4IndexMaps:
         # distributed optimizer allocates, and is not padded here.
         assert buffer.param_index_map[params[1]] == (0, 10000, 0)
         assert buffer.param_index_map[params[0]] == (10048, 20048, 0)
-        assert buffer.param_data_index_map[params[1]] == (0, 5000, 0)
-        assert buffer.param_data_index_map[params[0]] == (5000, 10000, 0)
+        assert buffer.packed_param_index_map[params[1]] == (0, 5000, 0)
+        assert buffer.packed_param_index_map[params[0]] == (5000, 10000, 0)
 
         assert buffer.numel == 20048
-        assert buffer.param_data_numel == 10000
+        assert buffer.packed_numel == 10000
 
     def test_non_nvfp4_exact_values_match_original(self):
         """Non-NVFP4 param_index_map values should be identical to original behavior."""
@@ -1099,13 +1101,13 @@ class TestNVFP4IndexMaps:
             assert end - start == param.data.nelement()
 
         for param in params:
-            start, end, _ = buffer.param_data_index_map[param]
+            start, end, _ = buffer.packed_param_index_map[param]
             assert start % 64 == 0, f"Packed start {start} should be 64-aligned"
             assert end - start == param.data.nelement() // 2
 
         # Buffer numel should be divisible by dp_world_size.
         assert buffer.numel % dp_world_size == 0
-        assert buffer.param_data_numel % dp_world_size == 0
+        assert buffer.packed_numel % dp_world_size == 0
 
     def test_nvfp4_mixed_params(self):
         """Test buffer with a mix of NVFP4 and non-NVFP4 params."""
@@ -1116,12 +1118,12 @@ class TestNVFP4IndexMaps:
         buffer, params = self._make_buffer(param_shapes, nvfp4_param_indices={0})
 
         # Non-NVFP4 param should have same span in both maps.
-        packed_start, packed_end, _ = buffer.param_data_index_map[params[1]]
+        packed_start, packed_end, _ = buffer.packed_param_index_map[params[1]]
         unpacked_start, unpacked_end, _ = buffer.param_index_map[params[1]]
         assert packed_end - packed_start == unpacked_end - unpacked_start == 100
 
         # NVFP4 param should have half the span in packed map.
-        packed_start, packed_end, _ = buffer.param_data_index_map[params[0]]
+        packed_start, packed_end, _ = buffer.packed_param_index_map[params[0]]
         unpacked_start, unpacked_end, _ = buffer.param_index_map[params[0]]
         assert packed_end - packed_start == 5000  # numel // 2.
         assert unpacked_end - unpacked_start == 10000  # Full numel.
@@ -1137,8 +1139,8 @@ class TestNVFP4IndexMaps:
         small_packed_start = large_packed_end
         small_packed_end = small_packed_start + 10 * 20 // 2  # 10100.
 
-        assert buffer.param_data_index_map[params[1]] == (large_packed_start, large_packed_end, 0)
-        assert buffer.param_data_index_map[params[0]] == (small_packed_start, small_packed_end, 0)
+        assert buffer.packed_param_index_map[params[1]] == (large_packed_start, large_packed_end, 0)
+        assert buffer.packed_param_index_map[params[0]] == (small_packed_start, small_packed_end, 0)
 
         large_unpacked_start = 0
         large_unpacked_end = 100 * 200  # 20000.
@@ -1608,11 +1610,11 @@ class TestRegisterUbPoolHook:
             mock.patch("torch.distributed.barrier"),
             mock.patch("torch.distributed.all_reduce"),
             mock.patch(
-                "megatron.core.quantization.param_gather_formats.infer_param_format",
+                "megatron.core.distributed.param_and_grad_buffer.infer_param_format",
                 side_effect=lambda p, ddp_config=None: (
-                    MXFP8ParamGather(reuse_grad_buffer=reuse_grad_buf)
+                    MXFP8ParamGatherFormat(reuse_grad_buffer=reuse_grad_buf)
                     if any(p is params[i] for i in quantized)
-                    else PlainParamGather()
+                    else PlainParamGatherFormat()
                 ),
             ),
         ):

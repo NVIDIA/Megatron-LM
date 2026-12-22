@@ -21,6 +21,11 @@ from megatron.core.utils import log_single_rank
 
 from .._rank_utils import warn_single_rank
 from ..optimizer.param_layout import pad_bucket_end, pad_param_start
+from ..quantization.param_gather_formats import (
+    ParamGatherFormat,
+    check_param_formats,
+    infer_param_format,
+)
 from ..utils import is_torch_min_version
 from .distributed_data_parallel_config import DistributedDataParallelConfig
 from .param_gather import (
@@ -28,7 +33,6 @@ from .param_gather import (
     _copy_back_layerwise_gather,
     start_layerwise_param_gather,
 )
-from .param_gather_format import ParamGatherFormat
 from .reduce_scatter_with_fp32_accumulation import reduce_scatter_with_fp32_accumulation
 
 logger = logging.getLogger(__name__)
@@ -76,27 +80,6 @@ def _shard_range(numel: int, shard_rank: int, num_shards: int) -> Tuple[int, int
     return (shard_rank * shard_size, (shard_rank + 1) * shard_size)
 
 
-def _infer_param_format(
-    param: torch.nn.Parameter, ddp_config: Optional[DistributedDataParallelConfig] = None
-) -> ParamGatherFormat:
-    """How DDP stores ``param`` in param_data; see ``infer_param_format``."""
-    # Imported here because megatron.core.quantization imports this package's format types.
-    from ..quantization.param_gather_formats import infer_param_format
-
-    return infer_param_format(param, ddp_config)
-
-
-def _check_param_formats(
-    params_with_names: List[Tuple[torch.nn.Parameter, str]],
-    param_formats: List[ParamGatherFormat],
-    ddp_config: DistributedDataParallelConfig,
-) -> None:
-    """Reject parameter formats that one buffer cannot gather; see ``check_param_formats``."""
-    from ..quantization.param_gather_formats import check_param_formats
-
-    check_param_formats(params_with_names, param_formats, ddp_config)
-
-
 class _ParamAndGradBucket:
     """
     Bucket to keep track of a subset of the model's parameters and gradients.
@@ -116,9 +99,9 @@ class _ParamAndGradBucket:
         params_with_extra_main_grads: List of parameters in this bucket that require a
             separate higher-precision main_grad tensor for local gradient accumulation.
         param_formats: How each parameter is stored in param_data.
-        param_data_index_map: Mapping from param to (start, end, bucket_id) in the global
+        packed_param_index_map: Mapping from param to (start, end, bucket_id) in the global
             param_data. Equal to param_index_map unless a format packs its parameters.
-        param_data_offset: Offset of this bucket's view in the global param_data.
+        packed_offset: Offset of this bucket's view in the global param_data.
     """
 
     def __init__(
@@ -133,8 +116,8 @@ class _ParamAndGradBucket:
         param_index_map: Dict[torch.nn.Parameter, tuple],
         params_with_extra_main_grads: List[torch.nn.Parameter],
         param_formats: Dict[torch.nn.Parameter, ParamGatherFormat],
-        param_data_index_map: Dict[torch.nn.Parameter, tuple],
-        param_data_offset: int,
+        packed_param_index_map: Dict[torch.nn.Parameter, tuple],
+        packed_offset: int,
     ):
         self.params_list = params
         self.params = set(params)
@@ -156,12 +139,12 @@ class _ParamAndGradBucket:
         self.params_with_extra_main_grads = params_with_extra_main_grads
         self.param_formats = {param: param_formats[param] for param in params}
         # Bucket-local offsets of each param's slot in param_data.
-        self.param_data_index = {}
+        self.packed_param_to_index = {}
         for param in params:
-            global_start, global_end, _ = param_data_index_map[param]
-            self.param_data_index[param] = (
-                global_start - param_data_offset,
-                global_end - param_data_offset,
+            global_start, global_end, _ = packed_param_index_map[param]
+            self.packed_param_to_index[param] = (
+                global_start - packed_offset,
+                global_end - packed_offset,
             )
 
         # Layer-wise optimizer attributes for async param gather.
@@ -175,7 +158,7 @@ class _ParamAndGradBucket:
 
     def param_data_view(self, param: torch.nn.Parameter) -> torch.Tensor:
         """The 1-D slot of ``param`` in this bucket's param_data."""
-        start, end = self.param_data_index[param]
+        start, end = self.packed_param_to_index[param]
         return self.param_data[start:end]
 
     def get_shard_range(
@@ -949,7 +932,7 @@ def group_params_for_buffers(
     for param in params:
         assert param.requires_grad
 
-        param_format = _infer_param_format(param)
+        param_format = infer_param_format(param)
         param_dtype = param_format.param_dtype(param)
         grad_dtype = torch.float if grad_reduce_in_fp32 else param.dtype
         is_expert_parallel = not getattr(param, 'allreduce', True)
@@ -1134,10 +1117,8 @@ class _ParamAndGradBuffer:
         per_bucket_numel_unpadded = param_layout.per_bucket_numel_unpadded
 
         # How each parameter is stored in param_data.
-        self.param_formats = {
-            param: _infer_param_format(param, ddp_config) for param in self.params
-        }
-        _check_param_formats(
+        self.param_formats = {param: infer_param_format(param, ddp_config) for param in self.params}
+        check_param_formats(
             params_with_names, [self.param_formats[param] for param in self.params], ddp_config
         )
 
@@ -1154,34 +1135,34 @@ class _ParamAndGradBuffer:
         #   Grad buffer:  [g0, g1, g2, g3, ...]   numel = N
         #
         # Such buffers keep two index maps:
-        #   - param_index_map:       offsets using full numel (from pre-computed layout).
-        #   - param_data_index_map:  offsets into param_data, derived from param_index_map by
-        #                            iterating through the already-computed layout with each
-        #                            format's param_data size.
-        # Otherwise, param_data uses param_index_map.
+        #   - param_index_map:        offsets using full numel (from pre-computed layout).
+        #   - packed_param_index_map: offsets into param_data, derived from param_index_map by
+        #                             iterating through the already-computed layout with each
+        #                             format's param_data size.
+        # Without packed params, the packed_* names point at the primary layout.
         self.has_packed_params = any(
             param_format.packed for param_format in self.param_formats.values()
         )
         if self.has_packed_params:
-            self._compute_packed_param_data_layout(params_with_names)
+            self._compute_packed_layout(params_with_names)
         else:
-            self.param_data_index_map = self.param_index_map
-            self.param_data_bucket_indices = self.bucket_indices
+            self.packed_param_index_map = self.param_index_map
+            self.packed_bucket_indices = self.bucket_indices
 
         # Next, create underlying storage for buffer (with numel elements that includes
         # padding as necessary).
         self.numel = self.bucket_indices[-1][1]
         self.numel_unpadded = sum(per_bucket_numel_unpadded)
-        self.param_data_numel = self.param_data_bucket_indices[-1][1]
+        self.packed_numel = self.packed_bucket_indices[-1][1]
         if not self.has_packed_params:
-            self.param_data_numel_unpadded = self.numel_unpadded
-        # param_data_numel_unpadded is otherwise set by _compute_packed_param_data_layout.
+            self.packed_numel_unpadded = self.numel_unpadded
+        # packed_numel_unpadded is otherwise set by _compute_packed_layout.
 
         assert self.numel_unpadded <= self.numel
-        assert self.param_data_numel_unpadded <= self.param_data_numel
+        assert self.packed_numel_unpadded <= self.packed_numel
         if self.num_optimizer_shards is not None:
             assert self.numel % self.data_parallel_world_size == 0
-            assert self.param_data_numel % self.data_parallel_world_size == 0
+            assert self.packed_numel % self.data_parallel_world_size == 0
         else:
             assert self.numel == self.numel_unpadded
 
@@ -1259,7 +1240,7 @@ class _ParamAndGradBuffer:
 
             def allocate_param_buffer() -> None:
                 self.param_data = torch.zeros(
-                    self.param_data_numel,
+                    self.packed_numel,
                     dtype=self.param_dtype,
                     device=torch.cuda.current_device(),
                     requires_grad=False,
@@ -1328,15 +1309,15 @@ class _ParamAndGradBuffer:
                 A new _ParamAndGradBucket instance.
             """
             bucket_start_index, bucket_end_index = self.bucket_indices[bucket_id]
-            param_data_start_index, param_data_end_index = self.param_data_bucket_indices[bucket_id]
+            packed_start_index, packed_end_index = self.packed_bucket_indices[bucket_id]
             return self._new_bucket(
                 bucket_params=bucket_params,
                 start_index=bucket_start_index,
                 end_index=bucket_end_index,
                 numel_unpadded=per_bucket_numel_unpadded[bucket_id],
                 bucket_id=bucket_id,
-                param_data_start_index=param_data_start_index,
-                param_data_end_index=param_data_end_index,
+                packed_start_index=packed_start_index,
+                packed_end_index=packed_end_index,
                 bucket_params_with_extra_main_grads=bucket_params_with_extra_main_grads,
             )
 
@@ -1351,12 +1332,12 @@ class _ParamAndGradBuffer:
             # holds a high-precision copy: the all-gather writes that copy into grad_data, and
             # _post_param_sync quantizes it into the parameter's own storage.
             if self.param_data is not None and not param_format.gathers_high_precision_copy:
-                param_data_start_index, _, _ = self.param_data_index_map[param]
+                packed_start_index, _, _ = self.packed_param_index_map[param]
                 param_format.attach(
                     param,
                     self._get(
                         param_format.param_shape(param),
-                        param_data_start_index,
+                        packed_start_index,
                         buffer_type=BufferType.PARAM,
                     ),
                 )
@@ -1426,7 +1407,7 @@ class _ParamAndGradBuffer:
                     log_strs.append(f"\t{param_to_name[param]} ({param.main_grad.dtype=})")
             logger.info("\n".join(log_strs))
 
-    def _compute_packed_param_data_layout(self, params_with_names):
+    def _compute_packed_layout(self, params_with_names):
         """Derive the param_data index map and bucket indices from the primary layout.
 
         The primary layout (self.param_index_map, self.bucket_indices) uses full numel
@@ -1439,9 +1420,9 @@ class _ParamAndGradBuffer:
         - Bucket-end padding for DP-divisibility (when using distributed optimizer).
 
         Sets:
-            self.param_data_index_map: param -> (start, end, bucket_id)
-            self.param_data_bucket_indices: list of (start, end) per bucket
-            self.param_data_numel_unpadded: total unpadded elements across all buckets
+            self.packed_param_index_map: param -> (start, end, bucket_id)
+            self.packed_bucket_indices: list of (start, end) per bucket
+            self.packed_numel_unpadded: total unpadded elements across all buckets
         """
 
         def _pad_start_of_param(param_start_index: int) -> int:
@@ -1458,8 +1439,8 @@ class _ParamAndGradBuffer:
                 )
             return bucket_end_index
 
-        self.param_data_index_map = {}
-        self.param_data_bucket_indices = []
+        self.packed_param_index_map = {}
+        self.packed_bucket_indices = []
         packed_per_bucket_numel_unpadded = []
 
         packed_param_start = 0
@@ -1476,29 +1457,29 @@ class _ParamAndGradBuffer:
                 # Record unpadded numel, then pad the bucket end.
                 packed_per_bucket_numel_unpadded.append(packed_param_start - packed_bucket_start)
                 packed_bucket_end = _pad_end_of_bucket(packed_param_start)
-                self.param_data_bucket_indices.append((packed_bucket_start, packed_bucket_end))
+                self.packed_bucket_indices.append((packed_bucket_start, packed_bucket_end))
                 packed_bucket_start = packed_bucket_end
                 packed_param_start = packed_bucket_start
                 cur_bucket_id = bucket_id
 
             # E.g., NVFP4 tensors use half the numel in param_data.
-            packed_numel = self.param_formats[param].param_shape(param).numel()
+            packed_numel = self.param_formats[param].param_numel(param)
 
             packed_param_end = packed_param_start + packed_numel
-            self.param_data_index_map[param] = (packed_param_start, packed_param_end, bucket_id)
+            self.packed_param_index_map[param] = (packed_param_start, packed_param_end, bucket_id)
             packed_param_start = packed_param_end
 
         # Finalize last bucket.
         if packed_param_start > packed_bucket_start:
             packed_per_bucket_numel_unpadded.append(packed_param_start - packed_bucket_start)
             packed_bucket_end = _pad_end_of_bucket(packed_param_start)
-            self.param_data_bucket_indices.append((packed_bucket_start, packed_bucket_end))
+            self.packed_bucket_indices.append((packed_bucket_start, packed_bucket_end))
 
-        assert len(self.param_data_bucket_indices) == len(self.bucket_indices), (
-            f"Packed bucket count ({len(self.param_data_bucket_indices)}) != "
+        assert len(self.packed_bucket_indices) == len(self.bucket_indices), (
+            f"Packed bucket count ({len(self.packed_bucket_indices)}) != "
             f"primary bucket count ({len(self.bucket_indices)})"
         )
-        self.param_data_numel_unpadded = sum(packed_per_bucket_numel_unpadded)
+        self.packed_numel_unpadded = sum(packed_per_bucket_numel_unpadded)
 
     def scale_gradients(self, scaling_factor: torch.Tensor) -> None:
         """Scale the gradient data by `scaling_factor`."""
@@ -1580,9 +1561,7 @@ class _ParamAndGradBuffer:
         """
         end_index = start_index + shape.numel()
         if buffer_type == BufferType.PARAM:
-            assert (
-                end_index <= self.param_data_numel
-            ), "Requested tensor is out of param buffer range"
+            assert end_index <= self.packed_numel, "Requested tensor is out of param buffer range"
             assert self.param_data is not None
             buffer_tensor = self.param_data[start_index:end_index]
         elif buffer_type == BufferType.GRAD:
@@ -1601,13 +1580,13 @@ class _ParamAndGradBuffer:
         numel_unpadded: int,
         bucket_id: int,
         bucket_params_with_extra_main_grads: List[torch.Tensor],
-        param_data_start_index: int,
-        param_data_end_index: int,
+        packed_start_index: int,
+        packed_end_index: int,
     ) -> _ParamAndGradBucket:
         """
         Helper function that creates a new bucket. Also updates param->bucket mapping.
 
-        param_data_start_index and param_data_end_index are provided separately because
+        packed_start_index and packed_end_index are provided separately because
         a buffer with packed params uses packed numel in param_data while the grad buffer
         uses full numel.
         """
@@ -1619,17 +1598,15 @@ class _ParamAndGradBuffer:
             assert start_index % self.data_parallel_world_size == 0
             assert end_index % self.data_parallel_world_size == 0
         assert (start_index, end_index) == self.bucket_indices[bucket_id]
-        assert (param_data_start_index, param_data_end_index) == self.param_data_bucket_indices[
-            bucket_id
-        ]
+        assert (packed_start_index, packed_end_index) == self.packed_bucket_indices[bucket_id]
 
         # Get appropriate view into global _ParamAndGradBuffer.
         # With packed params, param_data uses packed offsets; otherwise same as start/end.
         bucketed_param_data = None
         if self.param_data is not None:
             bucketed_param_data = self._get(
-                torch.Size([param_data_end_index - param_data_start_index]),
-                param_data_start_index,
+                torch.Size([packed_end_index - packed_start_index]),
+                packed_start_index,
                 buffer_type=BufferType.PARAM,
             )
         # Grad buffer always uses full-numel offsets.
@@ -1647,8 +1624,8 @@ class _ParamAndGradBuffer:
             param_index_map=self.param_index_map,
             params_with_extra_main_grads=bucket_params_with_extra_main_grads,
             param_formats=self.param_formats,
-            param_data_index_map=self.param_data_index_map,
-            param_data_offset=param_data_start_index,
+            packed_param_index_map=self.packed_param_index_map,
+            packed_offset=packed_start_index,
         )
         for bucket_param in bucket_params:
             assert bucket_param not in self.param_to_bucket
