@@ -13,6 +13,9 @@
   bit for bit with ``Tensor.float()`` on storage ranges at unaligned offsets.
 * ``fused_moe_residual_add``: elementwise with unique stores -- forward and backward replay and
   agree bit for bit with the two unfused adds it replaces.
+* ``fused_multi_read_rmsnorm``: per-row ``tl.sum`` reductions; the weight gradient is reduced
+  from per-program partials in a fixed order -- forward and backward replay with one to three
+  reads, with and without the residual branch, at a row count the programs do not divide.
 * MLA YaRN RoPE (``fused_mla_yarn_rope_apply``): elementwise rotations under a timing-based
   ``triton.autotune``; forward and backward replay in sbhd and thd layouts (the query kernels in
   both RoPE output layouts), at a head count the autotuned ``BLOCK_H`` divides and at one it does
@@ -44,6 +47,7 @@ from megatron.core.fusions.fused_mtp_acceptance_counts import (
     fused_mtp_acceptance_counts,
     mtp_acceptance_counts_reference,
 )
+from megatron.core.fusions.fused_multi_read_rmsnorm import multi_read_rmsnorm
 from megatron.core.fusions.fused_pad_routing_map import fused_pad_routing_map
 from megatron.core.fusions.fused_row_copy import cat_last_dim, contiguous_rows
 from megatron.core.transformer.experimental_attention_variant.csa_utils.csa_teacher_lse import (
@@ -440,6 +444,27 @@ def test_fused_moe_residual_add_replays_and_matches_unfused_adds(dtype):
     assert bytes_equal(outputs["out"], reference)
     assert len(grads) == 3
     assert all(bytes_equal(grad, grad_output) for grad in grads.values())
+
+
+@pytest.mark.parametrize("num_reads", [1, 2, 3])
+@pytest.mark.parametrize("return_residual", [False, True])
+def test_fused_multi_read_rmsnorm_replays(num_reads, return_residual):
+    seeded()
+    # 4097 rows: the persistent backward programs get unequal row counts.
+    shape = (4097, 1, 7168)
+    x = torch.randn(shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.randn(7168, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    num_outputs = num_reads + int(return_residual)
+    grad_outputs = {f"out[{i}]": torch.randn_like(x.detach()) for i in range(num_outputs)}
+
+    def fn(x, weight):
+        return multi_read_rmsnorm(
+            x, weight, 1e-6, num_reads, zero_centered_gamma=False, return_residual=return_residual
+        )
+
+    assert_replays_bit_exact(
+        fn, (x, weight), grad_outputs=grad_outputs, contention=True, what="fused_multi_read_rmsnorm"
+    )
 
 
 # --- Fused QKV split + QK RMSNorm + RoPE ----------------------------------------------------
