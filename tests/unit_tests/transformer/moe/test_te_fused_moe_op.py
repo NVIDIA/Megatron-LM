@@ -94,7 +94,9 @@ def test_te_backend_requires_explicit_overlap(monkeypatch, setting):
 
 
 def test_native_moe_allows_mxfp8_compute_with_default_bf16_communication():
-    te_config(moe_megakernel_backend=None, fp8="e4m3", fp8_recipe="mxfp8")
+    te_config(
+        moe_megakernel_backend=None, moe_use_grouped_tensor=True, fp8="e4m3", fp8_recipe="mxfp8"
+    )
 
 
 def test_te_backend_parallel_folding():
@@ -323,9 +325,7 @@ def _assert_relative_error(actual, expected, tolerance, name):
 
 
 @pytest.mark.launch_on_gb200
-@pytest.mark.parametrize(
-    "precision", ["bf16", "mxfp8", "mxfp8_params", "mxfp8_wire", "mxfp8_params_wire"]
-)
+@pytest.mark.parametrize("precision", ["bf16", "mxfp8_wire", "mxfp8_params_wire"])
 @pytest.mark.parametrize("static_capacity", [False, True])
 @pytest.mark.parametrize("accumulate_main_grad", [False, True])
 def test_te_mega_op_matches_native_moe(
@@ -396,11 +396,9 @@ def _check_te_mega_op_matches_native_moe(
     if interleave_size is not None:
         options["moe_mlp_glu_interleave_size"] = interleave_size
     if precision != "bf16":
-        options.update(fp8="e4m3", fp8_recipe="mxfp8")
-    if precision in ("mxfp8_params", "mxfp8_params_wire"):
+        options.update(_MXFP8_CONFIG)
+    if precision == "mxfp8_params_wire":
         options["fp8_param"] = True
-    if precision in ("mxfp8_wire", "mxfp8_params_wire"):
-        options.update(moe_dispatch_fwd_dtype="mxfp8", moe_combine_bwd_dtype="mxfp8")
     if static_capacity:
         options["moe_expert_rank_capacity_factor"] = 16.0
     candidate_config = te_config(**options)
@@ -484,7 +482,7 @@ def _check_te_mega_op_matches_native_moe(
             mega_ops.append(mega_op)
             assert mega_op[0].buffer is mega_op[-1].buffer
             buffers.append(mega_op[0].buffer)
-            tolerance = 0.12 if precision in ("mxfp8_wire", "mxfp8_params_wire") else 0.02
+            tolerance = 0.02 if precision == "bf16" else 0.12
             _assert_relative_error(candidate_out, reference_out, tolerance, "output")
             records.append(
                 (
@@ -538,6 +536,9 @@ def _check_te_mega_op_matches_native_moe(
         with torch.no_grad(), get_fp8_context(candidate_config):
             reloaded, _ = candidate(records[-1][2].detach())
         _assert_relative_error(reloaded, records[-1][0].detach(), tolerance, "checkpoint reload")
+        if precision == "mxfp8_params_wire":
+            with pytest.raises(ValueError, match="requires BF16 expert weights"):
+                candidate(candidate_hidden)
     except Exception:
         import traceback
 
@@ -904,8 +905,7 @@ def test_te_eager_recomputation(precision, module):
         moe_expert_rank_capacity_factor=16.0,
         recompute_granularity="selective",
         recompute_modules=[module],
-        fp8="e4m3" if precision == "mxfp8" else None,
-        fp8_recipe="mxfp8",
+        **(_MXFP8_CONFIG if precision == "mxfp8" else {}),
     )
     reference_config = replace(config, recompute_granularity=None, recompute_modules=[])
     Utils.initialize_model_parallel(expert_model_parallel_size=2)
@@ -1018,8 +1018,8 @@ def test_te_local_cuda_graph_captures_moe():
 
 
 @pytest.fixture
-def te_cache_layer():
-    """A real EP layer with BF16 weights, able to run with and without MXFP8 autocast."""
+def te_cache_layer(request, monkeypatch):
+    """A real EP layer with BF16 weights and matching compute and communication dtypes."""
     from tests.unit_tests.test_utilities import Utils
 
     if not torch.cuda.is_available() or Utils.world_size < 2 or Utils.world_size % 2:
@@ -1037,7 +1037,8 @@ def te_cache_layer():
     from megatron.core.transformer.moe.moe_layer import MoELayer
     from megatron.core.transformer.spec_utils import get_submodules
 
-    config = te_config(fp8="e4m3", fp8_recipe="mxfp8", moe_use_grouped_tensor=True)
+    monkeypatch.setenv("NVTE_MOE_OVERLAP", "1")
+    config = te_config(moe_use_grouped_tensor=True, **getattr(request, "param", {}))
     Utils.initialize_model_parallel(expert_model_parallel_size=2)
     try:
         model_parallel_cuda_manual_seed(1234)
@@ -1101,6 +1102,7 @@ def test_te_mega_op_weight_bindings(te_cache_layer):
 
 
 @pytest.mark.launch_on_gb200
+@pytest.mark.parametrize("te_cache_layer", [_MXFP8_CONFIG], indirect=True)
 def test_te_mega_op_refreshes_weight_quantizers(te_cache_layer):
     """Exercise train/eval overrides and inherited MXFP8 recipes on the same BF16 weights."""
     _require_mxfp8()
@@ -1148,7 +1150,127 @@ def test_te_mega_op_refreshes_weight_quantizers(te_cache_layer):
     outer.enable_2d_quantization = True
     changed = run(False, True)
     assert changed is not restored
-    # Leaving autocast also changes the effective recipe.
-    with torch.no_grad():
+    fc1.te_quant_params = fc2.te_quant_params = TEQuantizationParams(
+        training, TEQuantizationRecipe()
+    )
+    layer.eval()
+    with torch.no_grad(), fp8_autocast(enabled=True, fp8_recipe=outer):
         layer(hidden)
-    assert layer.megakernel_experts._mega_op[0] is not changed
+    bf16_op = _check_ep_precision(layer, mxfp8=False)
+    assert bf16_op is not changed
+    fc1.te_quant_params = fc2.te_quant_params = None
+    # Inheriting BF16 would reuse the cached BF16 op, but now violates the global settings.
+    with torch.no_grad(), pytest.raises(ValueError, match="--moe-dispatch-fwd-dtype bf16"):
+        layer(hidden)
+    assert run(True, True) is not bf16_op
+
+
+def _check_ep_precision(layer, *, mxfp8):
+    from transformer_engine.common.recipe import MXFP8BlockScaling
+    from transformer_engine.pytorch.ops.fused.moe_overlap import FusedMoE
+
+    op = layer.megakernel_experts._mega_op[0]
+    assert op[0].config is op[-1].config and op[0].buffer is op[-1].buffer
+    expected_type = MXFP8BlockScaling if mxfp8 else type(None)
+    for owner in (op[0].config, op[0].buffer):
+        assert isinstance(owner.dispatch_fwd_quant_recipe, expected_type)
+        assert isinstance(owner.combine_bwd_quant_recipe, expected_type)
+    assert any(
+        isinstance(fused, FusedMoE)
+        for group in op._module_groups
+        for fused, _ in group._forward_ops
+    )
+    return op
+
+
+@pytest.mark.launch_on_gb200
+def test_te_mega_op_mxfp8_override_on_bf16_layer(te_cache_layer):
+    """An explicit override can change both directions, even with BF16 global defaults."""
+    _require_mxfp8()
+    from transformer_engine.common.recipe import MXFP8BlockScaling
+    from transformer_engine.pytorch.fp8 import fp8_autocast
+
+    from megatron.core.enums import Fp8Recipe
+    from megatron.core.extensions.transformer_engine import (
+        TEQuantizationParams,
+        TEQuantizationRecipe,
+    )
+
+    layer, hidden = te_cache_layer
+    with fp8_autocast(enabled=True, fp8_recipe=MXFP8BlockScaling()):
+        with pytest.raises(ValueError, match="--moe-dispatch-fwd-dtype mxfp8"):
+            layer(hidden)
+    recipe = TEQuantizationRecipe(
+        fp8_quantization_recipe=Fp8Recipe.mxfp8, override_nonquantized_autocast=True
+    )
+    fc1, fc2 = layer.experts.linear_fc1, layer.experts.linear_fc2
+    fc1.te_quant_params = fc2.te_quant_params = TEQuantizationParams(recipe, None)
+    x = hidden.clone().requires_grad_()
+    out, _ = layer(x)
+    first = _check_ep_precision(layer, mxfp8=True)
+    fc1.te_quant_params = fc2.te_quant_params = None
+    other, _ = layer(hidden)
+    assert _check_ep_precision(layer, mxfp8=False) is not first
+    # Changing the wire recipe must leave the outstanding MXFP8 backward intact.
+    other.sum().backward()
+    out.sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+    unsupported = replace(recipe, fp8_quantization_recipe=Fp8Recipe.tensorwise)
+    fc1.te_quant_params = fc2.te_quant_params = TEQuantizationParams(unsupported, None)
+    with pytest.raises(ValueError, match="BF16 or MXFP8"):
+        layer(hidden)
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize("te_cache_layer", [_MXFP8_CONFIG], indirect=True)
+@pytest.mark.parametrize("mtp", [False, True])
+def test_te_mega_op_bf16_layer_in_mxfp8_model(te_cache_layer, mtp):
+    """BF16 first/last and MTP layers share the MXFP8 backbone's NCCL EP bootstrap."""
+    _require_mxfp8()
+    from megatron.core.fp8_utils import get_fp8_context
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.transformer.moe.moe_layer import MoELayer
+
+    body, hidden = te_cache_layer
+    groups = ProcessGroupCollection.use_mpu_process_groups()
+    if mtp:
+        # MultiTokenPredictionLayer clears fp8 on its own copy of the model config.
+        config = replace(body.config, keep_mtp_in_bf16=True, fp8=None)
+    else:
+        config = replace(body.config, num_layers=3, first_last_layers_bf16=True)
+    reference_config = replace(
+        config,
+        moe_megakernel_backend=None,
+        use_transformer_engine_op_fuser=True,
+        moe_dispatch_fwd_dtype="bf16",
+        moe_combine_bwd_dtype="bf16",
+    )
+    kwargs = dict(submodules=body.submodules, pg_collection=groups, is_mtp_layer=mtp)
+    layer = MoELayer(config, **kwargs).cuda()
+    reference = MoELayer(reference_config, **kwargs).cuda()
+    reference.load_state_dict(layer.state_dict())
+    ref_params = dict(reference.named_parameters())
+    optimizer = torch.optim.SGD(
+        [*layer.parameters(), *reference.parameters()], lr=1e-3, foreach=False
+    )
+    for _ in range(2):
+        optimizer.zero_grad(set_to_none=True)
+        with torch.no_grad(), get_fp8_context(body.config):
+            residual, _ = body(hidden)
+        _check_ep_precision(body, mxfp8=True)
+        x = (hidden + residual).detach().requires_grad_()
+        ref_x = x.detach().clone().requires_grad_()
+        with get_fp8_context(config, layer_no=0):
+            out, _ = layer(x)
+            expected, _ = reference(ref_x)
+        _check_ep_precision(layer, mxfp8=False)
+        _assert_relative_error(out, expected, 0.02, "BF16 output")
+        grad = torch.randn_like(out)
+        out.backward(grad)
+        expected.backward(grad)
+        _assert_relative_error(x.grad, ref_x.grad, 0.02, "BF16 dinput")
+        for name, param in layer.named_parameters():
+            _assert_relative_error(param.grad, ref_params[name].grad, 0.02, name)
+        optimizer.step()
+        for name, param in layer.named_parameters():
+            _assert_relative_error(param, ref_params[name], 0.02, f"updated {name}")

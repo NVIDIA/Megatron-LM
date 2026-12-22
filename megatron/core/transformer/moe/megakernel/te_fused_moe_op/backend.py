@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 from contextlib import nullcontext
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -14,7 +15,8 @@ from torch.distributed import ProcessGroup
 from megatron.core.activation_policy.recompute.checkpointing import precision_aware_checkpoint
 from megatron.core.extensions.transformer_engine import (
     TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT,
-    _get_fused_linears_quant_context,
+    _get_fp8_autocast_for_quant_recipe,
+    _get_fused_linears_quant_recipe,
 )
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
@@ -70,7 +72,33 @@ class TEFusedMoEOp(MegakernelBackend):
         self._mega_op = None
         self._mega_op_key = None
 
-    def _get_megamoe_op(self, buffer):
+    def _ep_recipe(self, recipe, fc1_weight, fc2_weight):
+        """Validate the effective expert recipe and derive its EP transport on a cache miss."""
+        from transformer_engine.common.recipe import Format, MXFP8BlockScaling
+        from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+
+        if recipe is not None:
+            if (
+                not isinstance(recipe, MXFP8BlockScaling)
+                or recipe.fp8_format != Format.E4M3
+                or recipe.backward_override is not None
+            ):
+                raise ValueError(
+                    "TE MoE experts require BF16 or MXFP8 E4M3 without a backward override"
+                )
+            if self.config.hidden_size % 512:
+                raise ValueError("TE MXFP8 communication requires hidden_size divisible by 512")
+        for weight in (fc1_weight, fc2_weight):
+            quantizer = getattr(weight, "quantizer", None)
+            if quantizer is not None:
+                if recipe is None:
+                    raise ValueError("TE MoE BF16 compute requires BF16 expert weights")
+                if not isinstance(quantizer, MXFP8Quantizer):
+                    raise ValueError("TE MoE quantized expert weights must use MXFP8")
+        # EP moves activations, independently of 1D/2D quantization of the expert weights.
+        return MXFP8BlockScaling() if recipe is not None else None
+
+    def _get_megamoe_op(self, tokens, has_override):
         """Reuse the operation graph, with an independent EP buffer for every invocation.
 
         TE saves the current buffer in each invocation's autograd context. Updating
@@ -78,15 +106,17 @@ class TEFusedMoEOp(MegakernelBackend):
         earlier microbatch whose backward has not run yet. Native expert pre-hooks
         still execute on every call, including parameter gathering and main_grad setup.
         """
+        from transformer_engine.pytorch import ep
         from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
 
         # TE can retain quantizers across same-class recipe changes. Snapshot the effective
         # autocast recipe by value, as TE's fuser does, including MXFP8 1D vs 2D weights.
-        recipe_key = (
-            str(FP8GlobalStateManager.get_fp8_recipe())
+        recipe = (
+            FP8GlobalStateManager.get_fp8_recipe()
             if FP8GlobalStateManager.is_fp8_enabled()
             else None
         )
+        recipe_key = str(recipe) if recipe is not None else None
         experts, _ = self._native_experts
         # The two grouped weights are the only parameters. Optimizer updates and
         # gathers preserve identity, while load_state_dict(assign=True) can replace them.
@@ -94,24 +124,63 @@ class TEFusedMoEOp(MegakernelBackend):
         fc1_weight = experts.linear_fc1.weight
         fc2_weight = experts.linear_fc2.weight
         key = self._mega_op_key
-        if (
+        rebuild = (
             key is None
             or key[0] != recipe_key
             or key[1] is not fc1_weight
             or key[2] is not fc2_weight
-        ):
+        )
+        config = self._ep_config
+        if rebuild:
+            wire = self._ep_recipe(recipe, fc1_weight, fc2_weight)
+            # The EP bootstrap is process-wide. Make a new per-layer config without
+            # changing the transport of outstanding microbatches during backward.
+            config = replace(config, dispatch_fwd_quant_recipe=wire, combine_bwd_quant_recipe=wire)
+
+        # Removing an override can leave the same effective recipe on a cache hit.
+        # Only explicitly overridden layers can depart from the requested communication.
+        dtype = "bf16" if recipe is None else "mxfp8"
+        if not has_override and dtype != self.config.moe_dispatch_fwd_dtype:
+            bf16_layer = recipe is None and (
+                (self.config.first_last_layers_bf16 and self.config.fp8)
+                or (self.config.keep_mtp_in_bf16 and not self.config.fp8)
+            )
+            if not bf16_layer:
+                raise ValueError(
+                    f"TE MoE detected {dtype.upper()} compute with "
+                    f"{self.config.moe_dispatch_fwd_dtype.upper()} EP communication. "
+                    "EP overlap requires matching precision. "
+                    f"Set --moe-dispatch-fwd-dtype {dtype} --moe-combine-bwd-dtype {dtype}."
+                )
+        if tokens.shape[0] > config.max_tokens_per_rank:
+            raise ValueError(
+                "TE MoE input exceeds max_tokens_per_rank; set "
+                "moe_megakernel_backend_config['max_tokens_per_rank'] to the per-rank maximum"
+            )
+        buffer = ep.EpBuffer(
+            top_k=config.top_k,
+            max_tokens_per_rank=config.max_tokens_per_rank,
+            hidden_dim=config.hidden_dim,
+            num_local_experts=config.num_local_experts,
+            recv_capacity_per_rank=config.recv_capacity_per_rank,
+            alignment=config.alignment,
+            device=tokens.device,
+            dispatch_fwd_quant_recipe=config.dispatch_fwd_quant_recipe,
+            combine_bwd_quant_recipe=config.combine_bwd_quant_recipe,
+        )
+        if rebuild:
             # Keep the graph and its parameters out of the module registry.
-            self._mega_op = (self._make_megamoe_op(buffer),)
+            self._mega_op = (self._make_megamoe_op(config, buffer),)
+            self._ep_config = config
             self._mega_op_key = (recipe_key, fc1_weight, fc2_weight)
         (mega_op,) = self._mega_op
         mega_op[0].buffer = mega_op[-1].buffer = buffer
         if mega_op.training != self.training:
             mega_op.train(self.training)
-        return mega_op
+        return mega_op, buffer
 
     def _initialize_ep(self, num_tokens: int) -> None:
         """Size the NCCL EP context once and verify its explicit process-group owner."""
-        from transformer_engine.common.recipe import MXFP8BlockScaling
         from transformer_engine.pytorch import ep
 
         if self._ep_config is not None:
@@ -173,23 +242,17 @@ class TEFusedMoEOp(MegakernelBackend):
             recv_capacity_per_rank=capacity,
             ep_group=self.ep_group,
             alignment=alignment,
-            dispatch_fwd_quant_recipe=(
-                MXFP8BlockScaling() if self.config.moe_dispatch_fwd_dtype == "mxfp8" else None
-            ),
-            combine_bwd_quant_recipe=(
-                MXFP8BlockScaling() if self.config.moe_combine_bwd_dtype == "mxfp8" else None
-            ),
         )
 
-    def _make_megamoe_op(self, buffer):
+    def _make_megamoe_op(self, config, buffer):
         """Wrap native expert operations in dispatch/combine with internal metadata channels."""
         from transformer_engine.pytorch import ops
 
         experts, _ = self._native_experts
-        experts._grouped_linear_kwargs["split_alignment"] = self._ep_config.alignment
+        experts._grouped_linear_kwargs["split_alignment"] = config.alignment
         fc1, activation, fc2 = experts._make_fused_ops()
-        dispatch = ops.MoeDispatch(self._ep_config, buffer)
-        combine = ops.MoeCombine(self._ep_config, buffer)
+        dispatch = ops.MoeDispatch(config, buffer)
+        combine = ops.MoeCombine(config, buffer)
         dispatch.set_extra_output_channel(0, "tokens_per_expert", output_to_caller=False)
         dispatch.set_extra_output_channel(1, "routing_weights", output_to_caller=False)
         fc1.set_extra_input_channel(0, "tokens_per_expert")
@@ -276,8 +339,6 @@ class TEFusedMoEOp(MegakernelBackend):
         routing_preprocessed: bool = False,
     ) -> torch.Tensor:
         """Run NCCL EP and grouped MLP with top-k expert IDs in ``routing_map``."""
-        from transformer_engine.pytorch import ep
-
         if hidden_states.dtype != torch.bfloat16:
             raise TypeError("The TE MoE backend requires BF16 hidden states")
         if routing_preprocessed:
@@ -290,53 +351,41 @@ class TEFusedMoEOp(MegakernelBackend):
         shape = hidden_states.shape
         tokens = hidden_states.reshape(-1, shape[-1]).contiguous()
         self._initialize_ep(tokens.shape[0])
-        config = self._ep_config
-        if tokens.shape[0] > config.max_tokens_per_rank:
-            raise ValueError(
-                "TE MoE input exceeds max_tokens_per_rank; set "
-                "moe_megakernel_backend_config['max_tokens_per_rank'] to the per-rank maximum"
-            )
-        buffer = ep.EpBuffer(
-            top_k=config.top_k,
-            max_tokens_per_rank=config.max_tokens_per_rank,
-            hidden_dim=config.hidden_dim,
-            num_local_experts=config.num_local_experts,
-            recv_capacity_per_rank=config.recv_capacity_per_rank,
-            alignment=config.alignment,
-            device=tokens.device,
-            dispatch_fwd_quant_recipe=config.dispatch_fwd_quant_recipe,
-            combine_bwd_quant_recipe=config.combine_bwd_quant_recipe,
-        )
         experts, shared_experts = self._native_experts
-        context = _get_fused_linears_quant_context(
+        override = _get_fused_linears_quant_recipe(
             experts.linear_fc1, experts.linear_fc2, "The TE MoE backend"
         )
-        if self.config.moe_paged_stash:
-            from megatron.core.transformer.moe.paged_stash import (
-                get_paged_stash_context,
-                paged_stash_group_commit,
-                paged_stash_group_start,
-            )
+        context = (
+            nullcontext() if override is None else _get_fp8_autocast_for_quant_recipe(override)
+        )
+        with context:
+            mega_op, buffer = self._get_megamoe_op(tokens, override is not None)
+            if self.config.moe_paged_stash:
+                from megatron.core.transformer.moe.paged_stash import (
+                    get_paged_stash_context,
+                    paged_stash_group_commit,
+                    paged_stash_group_start,
+                )
 
-            tokens = paged_stash_group_start(tokens)
-            activation_context = get_paged_stash_context(
-                name="megamoe",
-                max_num_tokens=config.recv_capacity_per_rank,
-                num_tokens_tensor=buffer.total_recv_tokens,
-                clone_num_tokens=False,
-                avg_num_tokens=int(
-                    config.recv_capacity_per_rank / self.config.moe_expert_rank_capacity_factor
-                ),
-            )
-        elif self.offload_fused_moe_op:
-            activation_context = off_interface(True, tokens, "fused_moe_op")
-        else:
-            activation_context = nullcontext()
-        with context, activation_context as offloaded_tokens:
-            mega_op = self._get_megamoe_op(buffer)
-            if self.offload_fused_moe_op:
-                tokens = offloaded_tokens
-            output = mega_op(tokens, indices, weights, indices).view(shape)
+                config = self._ep_config
+                tokens = paged_stash_group_start(tokens)
+                activation_context = get_paged_stash_context(
+                    name="megamoe",
+                    max_num_tokens=config.recv_capacity_per_rank,
+                    num_tokens_tensor=buffer.total_recv_tokens,
+                    clone_num_tokens=False,
+                    avg_num_tokens=int(
+                        config.recv_capacity_per_rank / self.config.moe_expert_rank_capacity_factor
+                    ),
+                )
+            elif self.offload_fused_moe_op:
+                activation_context = off_interface(True, tokens, "fused_moe_op")
+            else:
+                activation_context = nullcontext()
+            with activation_context as offloaded_tokens:
+                if self.offload_fused_moe_op:
+                    tokens = offloaded_tokens
+                output = mega_op(tokens, indices, weights, indices).view(shape)
         if self.config.moe_paged_stash:
             output = paged_stash_group_commit(output, name="megamoe")
         elif self.offload_fused_moe_op:
