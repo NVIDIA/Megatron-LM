@@ -112,6 +112,7 @@ save. It is derived again outside inference mode.
 | `start_positions` | The first position of each segment: its `seq_prefix_len`. |
 | `num_rows`, `num_positions` | The rows the padded layout spans, and the positions the segments reach. |
 | `slot_multiple` | The greatest common divisor of the slot lengths. |
+| `forks` | What Mamba and the gated delta product read. A fork is a head with the dependent segments that continue it. `by_head` holds one fork per head: its first row and its length, the rows of its dependent segments as one line per segment (`rows`, with `real` False after the end of a shorter segment), and the stored entries of those lines (`stored`) with the rows there (`own`). `head_rows` and `head_cu_seqlens` hold the rows of every head, fork after fork, and their boundaries. `dependent_rows`, `dependent_segments` and `dependent_forks` hold, for every dependent segment in the order of the forks, its stored rows, its segment index and the index of its fork. |
 
 Rank-major order is the row order of a tensor after the all-to-all from context-parallel to
 head-parallel: the rows of context-parallel rank 0, then those of rank 1, and so on.
@@ -135,11 +136,17 @@ for every THD pack.
 | Attention | It makes one call to the existing Transformer Engine THD kernel. The queries are `q_index`. The keys and values are `kv_index`, so a segment sees its head and then its own rows. The mask type is `AttnMaskType.padding_causal_bottom_right`. The output is copied back to the rows of the pack. The call needs Transformer Engine 2.15 or later. |
 | RoPE | The positions of a segment start at its `seq_prefix_len`. `apply_rotary_pos_emb` takes them as `start_positions`, unfused or fused. The fused path needs Transformer Engine 2.10 or later. |
 | Context parallelism | Segments are sharded as sequences are, in the zigzag layout. Attention runs head-parallel, with four all-to-alls in the forward of a layer. Three of them, one each for the queries, the keys and the values, give each rank every token for its share of the heads, in rank-major order. The gathered call reads its rows through `get_rank_major_rows`. The fourth all-to-all returns the output. The backward runs one all-to-all for each of the four. |
+| Mamba | The stock convolution and scan kernels run, and every segment starts from an empty state. `causal_conv1d_shared_prefix` then recomputes the first `d_conv - 1` outputs of a dependent segment behind the last inputs of its head. `_shared_prefix_scan` adds the state at the end of the head to every row of the dependent segment, decayed over the tokens up to that row. Both corrections take their rows from `forks` and read no value back from the device. A pack without a dependent segment has no fork and takes the fused kernel. |
+| Gated delta product | It applies the same convolution correction. `_shared_prefix_states` scans the heads as a pack of their own: the rows are `head_rows` and the boundaries are `head_cu_seqlens`. The end state of a head is the initial state of its dependent segments, placed with `dependent_segments` and `dependent_forks`. The scan of the heads is a second call of the `flash-linear-attention` kernel in every layer. That kernel reads values back from the device in every call, as it does for a flat pack. |
 | MTP | Inputs and labels roll inside each segment at context-parallel size 1 and inside each slot above it, as in any pack. The pad rows are the rows with `read_counts` 0. The loss sets its mask to 0 on them before the first roll of the mask. This holds for the default mask and for a `loss_mask` of the caller. The tensor of the caller is not written. Every roll of the mask carries the zero on, so no row takes a pad row as a target, at any context-parallel size. Above size 1, without a `loss_mask` that is 0 on its pad rows, the last rows of a sequence of a flat pack take the pad rows of its slot as targets. The loss weights a row by `read_counts` at every depth and in both token counts, so a head row counts once per segment that reads it, as in the flat pack. A pad row weighs 0. The acceptance counts are weighted in the same way. `check_shared_prefix_mtp` checks the halo in `GPTModel`, `HybridModel` and `MultiTokenPredictionLayer`. |
 
 In the backward of attention, a head row gets one key gradient and one value gradient from
 every segment that reads it. Attention sums them in fp32 and casts the sum once to the dtype of
 the keys and values. A sum that runs in bf16 drops its small terms: 512 terms of 1 give 256.
+For the state at the end of a head, `_shared_prefix_scan` and `_shared_prefix_states` read a
+head row once for every fork whose head holds it. An independent segment has several forks
+when its dependent segments continue it at several head lengths. Both functions sum the
+gradients of these reads in fp32 too.
 
 ## What is refused
 
@@ -158,8 +165,7 @@ module of a class of the list `_classes_without_support`, or of a subclass, and 
 class of the module. The list holds `GatedDeltaNet`, `GatedDeltaNet2`, `KimiDeltaAttention`,
 `MultiLatentAttention`, `AbsorbedMLASelfAttention`, `DSAIndexer`, `CompressedSparseAttention`
 and `DSv4HybridAttention`.
-It also holds `MambaMixer`, `GatedDeltaProductMixer` and `TopKRouter`, which do not handle
-the fields yet.
+It also holds `TopKRouter`, which does not handle the fields yet.
 The check raises wherever the checked model holds such a module, also inside a custom hybrid
 layer that sets `supports_shared_prefix`. Such a module also refuses the pack in its own
 training forward, for a call outside a checked model: it calls
@@ -175,7 +181,8 @@ attention class with a forward of its own that calls `_run_core_attention` or
 context-parallel size of the batch; above context-parallel size 1, a pack with
 `cp_partition_mode="contiguous"`, a pack without `cp_partition_mode` in a `HybridStack` with
 a contiguous `boundary_layout`, and a module whose layout differs from the layout of its
-input; a CUDA graph capture or warm-up pass; an inference context; a `decoder_input` with
+input; chunkwise context parallelism and a convolution state in the gated delta product
+mixer; a CUDA graph capture or warm-up pass; an inference context; a `decoder_input` with
 MTP; and the entries of the row "Consumers that do not handle the fields" that are not
 classes of the list, except `finalize_packed_seq_params`, which raises where a producer
 calls it, when it prepares the batch.
@@ -185,8 +192,8 @@ calls it, when it prepares the batch.
 | Attention | An attention mask or bias. A mask type that is not causal. Cross attention. A core attention module that does not set `supports_shared_prefix`, such as `DotProductAttention`. A subclass of `TEDotProductAttention` with a forward of its own. Attention dropout. Sliding-window attention. FP8 attention. `qk_clip` and `log_max_attention_logit`. Logit softcapping. Multimodal RoPE. Core-attention variants with extra inputs. An attention class with a forward of its own that calls `_run_core_attention` or `_checkpointed_attention_forward`. A tensor whose row count differs from the rows of the layout, before RoPE runs. |
 | RoPE | A rotary table shorter than the positions that are read: `num_positions` with fused RoPE, the largest `seq_prefix_len` plus stored length without it. A frequency table whose row count is not the larger of `max_seqlen_q` and `max_seqlen_kv`; a longer table holds one row per packed token. |
 | Context parallelism | `attention_cp_layout="contiguous"`, at every context-parallel size. Above size 1: `linear_attention_cp_layout="contiguous"`, `global_cp_layout="contiguous"` or a pack with `cp_partition_mode="contiguous"`; a pack without `cp_partition_mode` in a `HybridStack` with a contiguous `boundary_layout`; a module whose layout differs from the layout of its input (`prepare_module_cp_input`); a slot that is not a multiple of twice the size; a size that does not divide the attention heads per tensor-parallel rank; key-value heads per rank that neither divide the size nor are divisible by it; a `softmax_type` other than `vanilla`. |
-| Mamba | Every shared-prefix batch. |
-| Gated delta product | Every shared-prefix batch. |
+| Mamba | The cuDNN backend, and any other scan module whose `supports_shared_prefix` is False. The mixer states it in `shared_prefix_unsupported`, so `check_shared_prefix_support` raises for it. For a scan module of a class that does not declare `supports_shared_prefix`, that check raises `AttributeError`. An inference context. A CUDA graph capture or warm-up pass. Before the layout conversion of the mixer: a tensor whose row count differs from the rows of the layout, and above context-parallel size 1 a slot that is not a multiple of twice the size. |
+| Gated delta product | The cuDNN backend, which is the default: a shared-prefix pack needs `gdp_backend="fla"`. The mixer states it in `shared_prefix_unsupported`, so `check_shared_prefix_support` raises for it. `batch_invariant_mode`: the mixer states it too, and its forward refuses the pack in front of the batch-invariant mixer, which reads a pack by its boundaries only. Chunkwise context parallelism, in the forward of the mixer. This mode requires `linear_attention_cp_layout="contiguous"`, so a model in this mode is also refused by that entry of the row "Context parallelism". A forward that carries a convolution state. An inference context. A CUDA graph capture or warm-up pass. Before the layout conversion of the mixer: a tensor whose row count differs from the rows of the layout, and above context-parallel size 1 a slot that is not a multiple of twice the size. |
 | Whole model | A halo below the MTP depth plus one. Hidden dropout in the model config or in a layer of the stack. MTP hidden-state mixing (`mtp_hsm`). `batch_invariant_mode`. A CUDA graph capture or warm-up pass that holds a shared-prefix pack. An inference context. |
 | MoE router | Every shared-prefix batch. |
 | Consumers that do not handle the fields | `GatedDeltaNet`, `GatedDeltaNet2` and `KimiDeltaAttention`. `MultiLatentAttention` and `AbsorbedMLASelfAttention`. The `DSAIndexer` of `DSAttention`. `DSv4HybridAttention` and `CompressedSparseAttention`. A custom hybrid layer that does not set `supports_shared_prefix`. A transformer layer under Transformer Engine CUDA graphs, at every replay. An MoE layer with partial CUDA graphs (`moe_router`, `moe_preprocess`). The LLaVA truncation of a pack. `finalize_packed_seq_params`, where it builds `cp_layout_views`: above context-parallel size 1, for a pack that has none. A `cp_batch` whose pack has no shared prefixes, next to a `packed_seq_params` that has them. The same for the `packed_seq_params_by_layout` of a `HybridStack`, when the stack takes its pack from it. |
@@ -204,10 +211,10 @@ calls it, when it prepares the batch.
   The producer refuses this combination.
 - `check_shared_prefix_mtp` runs in `GPTModel`, `HybridModel` and `MultiTokenPredictionLayer`.
   The same three state batch-invariant mode in `shared_prefix_unsupported`. A layer that is
-  called outside them runs only its own checks. These do not include the halo and
-  batch-invariant mode.
+  called outside them runs only its own checks. These do not include the halo. They include
+  batch-invariant mode only where a gated delta product mixer states it.
 - On a shared-prefix pack, the forward of `GPTModel`, `HybridModel`, a stack, an attention
-  layer or an MTP block runs
+  layer, a Mamba mixer, a gated delta product mixer or an MTP block runs
   `check_shared_prefix_support` on that module, until the check passes. An MTP layer runs
   the check in `_shift_and_embed`. An MTP block calls that method of its layers when it gets
   no `decoder_input`. Once the check of a module has passed, that module
@@ -232,6 +239,14 @@ calls it, when it prepares the batch.
   ports have no shared-prefix check of their own. Only the checks of the `megatron/core`
   modules that receive the pack run for them. No test runs a shared-prefix batch through a
   model port.
+- A Mamba layer runs a shared-prefix pack that holds a dependent segment on the unfused
+  convolution and scan, not on the fused `mamba_split_conv1d_scan_combined` that a flat pack
+  takes. It calls `causal_conv1d_fn`, recomputes the first convolution outputs of the
+  dependent segments, calls `mamba_chunk_scan_combined` on the result, and then adds the
+  state at the end of each head to the output rows of its dependent segments. Both
+  corrections run once per head. This path keeps more activations for the backward and
+  launches more kernels per layer. Its cost is not measured. A fused path needs a change in
+  `mamba-ssm`.
 - A shared-prefix pack and its flat pack sum in a different order. Their results agree to
   rounding, not bit for bit.
 - No test runs a model with pipeline parallelism above 1, dynamic context parallelism

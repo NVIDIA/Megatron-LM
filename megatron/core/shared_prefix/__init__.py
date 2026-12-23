@@ -4,6 +4,8 @@
 public classes and functions of `megatron.core.shared_prefix.plan`."""
 
 from megatron.core.shared_prefix.plan import (
+    SharedPrefixFork,
+    SharedPrefixForks,
     SharedPrefixPlan,
     SharedPrefixRankMajorRows,
     capturing_cuda_graph,
@@ -17,6 +19,8 @@ from megatron.core.shared_prefix.plan import (
 )
 
 __all__ = [
+    "SharedPrefixFork",
+    "SharedPrefixForks",
     "SharedPrefixPlan",
     "SharedPrefixRankMajorRows",
     "capturing_cuda_graph",

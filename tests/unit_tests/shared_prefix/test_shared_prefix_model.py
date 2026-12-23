@@ -1,26 +1,42 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 """A shared-prefix pack against the flat pack of the same sequences, on a built model: the
-parity table, the refusal table and the regression test of the key-value gather."""
+parity table, the refusal table and the regression tests of the gathers that repeat rows."""
+
+from dataclasses import replace
 
 import pytest
 import torch
 import torch.nn.functional as F
 
 from megatron.core.models.gpt.gpt_model import GPTModel
-from megatron.core.shared_prefix import check_shared_prefix_support
+from megatron.core.models.hybrid.hybrid_layer_specs import gdp_stack_spec
+from megatron.core.shared_prefix import check_shared_prefix_support, get_shared_prefix_plan
+from megatron.core.ssm.gated_delta_product import _shared_prefix_states
 from megatron.core.transformer.attention import Attention, _GatherRows
 from tests.unit_tests.shared_prefix.shared_prefix_test_utils import (
     Row,
     assert_parity,
     build_batch,
     build_model,
+    build_pack,
     model_parallel,
     run_pack,
     skip_unless_runnable,
 )
 
 pytestmark = pytest.mark.launch_on_gb200
+
+# The Mamba and gated delta product sizes of the rows with M layers.
+MAMBA = dict(mamba_state_dim=32, mamba_head_dim=32, mamba_num_groups=4, mamba_num_heads=8)
+# The scan of a dependent starts from an empty state and gets the state of its head as a
+# separate term, so its rows round differently from the flat pack.
+MAMBA_FP32 = dict(logits=2e-3)
+# The gated delta product row. Only the flash-linear-attention backend takes a shared-prefix
+# pack, and its kernel refuses fp32 tensors.
+GDP_ROW = Row(
+    pattern="M-M-", stack=gdp_stack_spec, mode="bf16", config=dict(MAMBA, gdp_backend="fla")
+)
 
 
 def case(name: str, row: Row, *values):
@@ -43,12 +59,23 @@ PARITY = [
     # the last rows of a segment take them as targets and the MTP token counts differ.
     # Transformer Engine has no fp32 attention backend under context parallelism.
     case("cp2", Row(GPTModel, mtp=2, mode="autocast", cp=2)),
+    # The gated delta product: its convolution redo, the scan of the heads, the initial states.
+    case("gdp", GDP_ROW),
+    # Its headwise context-parallel helper, which is separate code from Mamba's.
+    case("gdp_cp2", replace(GDP_ROW, cp=2)),
     # GPTModel with MTP on one rank, at the fp32 tolerance.
     case("gpt", Row(GPTModel, mtp=2)),
     # The MTP loss as a sum over tokens, scaled by the weighted token count of the main loss.
     case("gpt_per_token_loss", Row(GPTModel, mtp=2, config=dict(calculate_per_token_loss=True))),
     # The entry of HybridModel and its MTP stacks.
     case("hybrid_mtp", Row(mtp=2)),
+    # Mamba at its fp32 tolerance: the convolution redo for a head and a dependent of 2 tokens.
+    case("mamba", Row(pattern="M-M-", config=MAMBA, tolerance=MAMBA_FP32)),
+    # The casts between bf16 rows and fp32 scan steps; Mamba, attention and MTP on one plan.
+    case("mamba_attn_mtp2_bf16", Row(pattern="M-*-", mtp=2, mode="bf16", config=MAMBA)),
+    # The layout conversions around the scan. The local projection width is 388, which is not
+    # a multiple of 8, so the scan takes the stride copy.
+    case("mamba_cp2", Row(pattern="M-M-", cp=2, config=MAMBA, tolerance=MAMBA_FP32)),
     # The flag that tells the checkpointed core attention that the checks passed.
     case("recompute_core_attention", Row(config=CORE_ATTENTION, gathered_calls=4)),
     # A recomputed layer runs its checks, its rotation and the gathered call again in the backward.
@@ -128,6 +155,22 @@ REFUSALS = [
         ),
         NotImplementedError,
         "attention dropout of the core attention module",
+    ),
+    # With this layout a stack of Mamba and MLP layers converts none, so no layer refuses it.
+    case(
+        "linear_contiguous_cp2",
+        Row(pattern="M-M-", cp=2, config=dict(MAMBA, linear_cp_layout="contiguous")),
+        dict(at_setup=True),
+        NotImplementedError,
+        "the contiguous context-parallel layout",
+    ),
+    # A stack without attention layers gets the slot check from the mixer.
+    case(
+        "mixer_slot_not_a_multiple",
+        Row(pattern="M-M-", cp=2, config=MAMBA),
+        dict(pack=dict(cu_seqlens_q_padded=[0, 194, 264, 268, 300, 336, 416, 492])),
+        ValueError,
+        "multiple of 4 tokens",
     ),
     # The one row of a consumer whose refusal is a require_flat call.
     case(
@@ -253,3 +296,45 @@ def test_gather_rows_adds_512_readers_in_fp32(deterministic):
     exact.index_add_(0, index, sent.double())
     error = float((value.grad.double() - exact).norm() / exact.norm())
     assert error < 4e-3, f"the value gradient differs from the fp64 sum by {error:.2e}"
+
+
+@pytest.mark.single_rank
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the CUDA index kernels are the subject")
+def test_shared_prefix_states_adds_512_forks_in_fp32():
+    """512 dependents continue heads of 1 to 512 rows of segment 0, so the scan of the heads of
+    the gated delta product reads row 0 of that segment 512 times. In bf16 the gradient of a row
+    must be the sum of what these reads send, rounded once.
+
+    Every read sends 1, so row 0 gets 512, which bf16 holds exactly. Added one by one in bf16
+    the sum stops at 256, as in the backward of plain indexing: its sorted index kernel adds in
+    the dtype of the tensor when a row has more than 32 elements, and these rows have 64 or 128.
+    """
+    forks = 512
+    pack = build_pack(
+        [forks + 1] + [1] * forks, None, [-1] + [0] * forks, list(range(forks + 1)), 1, on="cuda"
+    )
+    plan = get_shared_prefix_plan(pack)
+
+    def rows(per_token: int, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+        """A leaf with `per_token` rows of 64 elements per token."""
+        shape = (1, plan.num_rows * per_token, 64)
+        return torch.zeros(shape, dtype=dtype, device="cuda", requires_grad=True)
+
+    # Two householders: the keys, the values and beta hold 2 rows per token. `g` is fp32.
+    inputs = dict(query=rows(1), key=rows(2), value=rows(2), g=rows(1, torch.float32), beta=rows(2))
+
+    def kernel(q, k, v, g, beta, **_):
+        """One state per head: the sum of all that the scan of the heads reads."""
+        total = sum(part.float().sum() for part in (q, k, v, g, beta))
+        return None, total.expand(forks, 1)
+
+    states = _shared_prefix_states(kernel, **inputs, cu_seqlens=pack.cu_seqlens_q, forks=plan.forks)
+    # Segment 1 takes the state of its head, which sends 1 to every row that was read.
+    states[1].sum().backward()
+
+    # Row `o` of segment 0 lies in the heads of more than `o` rows: in 512 - o of them.
+    times = (forks - torch.arange(plan.num_rows, device="cuda")).clamp_min(0).float()
+    for name, tensor in inputs.items():
+        grad = tensor.grad[0].unflatten(0, (plan.num_rows, -1)).flatten(1)
+        expected = times.to(grad.dtype)[:, None].expand_as(grad)
+        assert torch.equal(grad, expected), f"row 0 of {name} got {float(grad[0, 0])}, not {forks}"

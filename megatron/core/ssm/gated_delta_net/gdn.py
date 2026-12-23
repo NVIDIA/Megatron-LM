@@ -437,6 +437,8 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         """
 
         if inference_context is not None:
+            # The dynamic-batching branch below reads only the context-parallel group of the pack.
+            ensure_shared_prefix_support(self, packed_seq_params)
             if inference_context.is_dynamic_batching():
                 if self.gdn_backend != "fla":
                     raise ValueError(
