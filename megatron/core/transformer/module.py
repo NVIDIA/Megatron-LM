@@ -64,8 +64,8 @@ def estimate_layer_flops(
 
 def call_layer_for_bda(layer: LayerInterface, hidden_states: torch.Tensor, aux_inputs: AuxInputs):
     """Keep identity and partial graph outputs unwrapped when adapting results for BDA."""
-    # Transitional glue until HybridStack calls layer cores directly. TransformerLayer and
-    # MambaLayer expect (output, bias) for BDA, a bare tensor for identity branches,
+    # Transitional glue until HybridStack calls layer cores directly. TransformerLayer
+    # expects (output, bias) for BDA, a bare tensor for identity branches,
     # and a flat list of intermediates for partial MoE graph capture.
     output, aux_outputs = layer.forward_interface(hidden_states, aux_inputs)
     if isinstance(layer, IdentityOp) or isinstance(output, list):

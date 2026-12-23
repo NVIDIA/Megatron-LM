@@ -720,22 +720,19 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         packed_seq_params: Optional[PackedSeqParams] = None,
         sequence_len_offset: Optional[Tensor] = None,
         mhc_recompute_manager: Optional['CheckpointWithoutOutputManager'] = None,
+        residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
         *,
         inference_params: Optional[Any] = None,
     ):
         """Run input norm and self-attention, returning the raw output before BDA."""
-        # Transitional glue for hybrid mHC. It needs the attention output before the local
-        # residual add until it can call the attention layer core directly.
+        # Transitional glue while HybridLayer delegates norm and attention to TransformerLayer.
         inference_context = deprecate_inference_params(inference_context, inference_params)
-
-        input_layernorm_output, residual, attn_state = self._run_input_layernorm(
-            hidden_states, mhc_recompute_manager=mhc_recompute_manager
+        input_layernorm_output = self._forward_input_layernorm(
+            hidden_states, mhc_recompute_manager, residual_stream_recompute_context
         )
-        if attn_state:
-            raise RuntimeError(
-                "Raw HybridStack attention execution requires an ordinary TransformerLayer "
-                "without subclass-specific attention state."
-            )
+        residual = hidden_states
+        if self._input_layernorm_returns_residual:
+            input_layernorm_output, residual = input_layernorm_output
 
         using_fused_tp_inference_kernel = (
             InferenceMode.is_active() and self.config.inference_fuse_tp_communication
@@ -1168,6 +1165,33 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 recompute_context=recompute_context,
             )
 
+        input_layernorm_output = self._forward_input_layernorm(
+            hidden_states, mhc_recompute_manager, recompute_context
+        )
+
+        if residual_connection is not None:
+            if isinstance(input_layernorm_output, tuple):
+                raise ValueError(
+                    "input_layernorm cannot return a residual when a residual connection "
+                    "owns the carried state."
+                )
+            residual = residual_connection.residual_stream(connection_state)
+        elif self._input_layernorm_returns_residual:
+            input_layernorm_output, residual = input_layernorm_output
+        else:
+            residual = hidden_states
+
+        if residual_connection is None and self.config.fp32_residual_connection:
+            residual = residual.float()
+        return input_layernorm_output, residual, connection_state
+
+    def _forward_input_layernorm(
+        self,
+        hidden_states: Tensor,
+        mhc_recompute_manager: Optional['CheckpointWithoutOutputManager'],
+        recompute_context: ResidualStreamRecomputeContext | None,
+    ):
+        """Normalize a branch input after the residual stream has been read."""
         self.attn_norm_manager = self.off_interface(
             self.offload_attn_norm and recompute_context is None, hidden_states, "attn_norm"
         )
@@ -1185,7 +1209,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                     recompute_context.manager if replay_input_layernorm else mhc_recompute_manager
                 ),
                 retain_input_tensors=(
-                    self._input_layernorm_returns_residual and residual_connection is None
+                    self._input_layernorm_returns_residual
+                    and self._get_residual_connection_for_self_attention(operation="read") is None
                 ),
             )
             with self.attn_norm_manager as hidden_states:
@@ -1204,21 +1229,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             )
             self.off_interface.mark_not_offload(output)
 
-        if residual_connection is not None:
-            if isinstance(input_layernorm_output, tuple):
-                raise ValueError(
-                    "input_layernorm cannot return a residual when a residual connection "
-                    "owns the carried state."
-                )
-            residual = residual_connection.residual_stream(connection_state)
-        elif self._input_layernorm_returns_residual:
-            input_layernorm_output, residual = input_layernorm_output
-        else:
-            residual = hidden_states
-
-        if residual_connection is None and self.config.fp32_residual_connection:
-            residual = residual.float()
-        return input_layernorm_output, residual, connection_state
+        return input_layernorm_output
 
     def _apply_self_attn_bda_step(
         self,
@@ -1357,9 +1368,14 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
 
     def forward_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
         """Leave bias unset because TransformerLayer applies it during the residual update."""
+        output = self._call_with_aux_inputs(self, hidden_states, aux_inputs)
+        # Local graphs may return only the hidden state, wrapped in a tuple.
+        return (output[0] if isinstance(output, tuple) else output), LayerAuxOutputs()
+
+    def _call_with_aux_inputs(self, forward, hidden_states: Tensor, aux_inputs: AuxInputs):
         # Transitional glue until HybridStack calls layer cores directly. Keep named inputs
-        # for TransformerLayer hooks and graph replay, then expose the completed residual.
-        output = self(
+        # for TransformerLayer hooks and graph replay.
+        return forward(
             hidden_states,
             attention_mask=aux_inputs.attention_mask,
             inference_context=aux_inputs.inference_context,
@@ -1376,8 +1392,58 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             attention_bias=aux_inputs.attention_bias,
             sequence_len_offset=aux_inputs.sequence_len_offset,
         )
-        # Local graphs may return only the hidden state, wrapped in a tuple.
-        return (output[0] if isinstance(output, tuple) else output), LayerAuxOutputs()
+
+    def _forward_branch(self, hidden_states: Tensor, inputs: AuxInputs) -> LayerOutput:
+        """Run a single attention or MLP branch up to its deferred bias."""
+        # Transitional glue until HybridLayer calls layer cores directly. TransformerLayer
+        # still owns normalization, activation offload and packed layout conversions.
+        replay = inputs.recompute.residual_stream_context
+        # Transitional glue until norm checkpoints accept a common replay context.
+        # mHC takes the manager directly, while wide residuals need the full context.
+        manager = None
+        if replay is not None and self.config.enable_mhc_connections:
+            manager, replay = replay.manager, None
+        kwargs = {} if replay is None else {"residual_stream_recompute_context": replay}
+        if not isinstance(self.self_attention, IdentityOp):
+            output, offload, residual = self._forward_self_attention_output_with_bias(
+                hidden_states,
+                attention_mask=inputs.attention_mask,
+                inference_context=inputs.inference_context,
+                rotary_pos_emb=inputs.rotary.pos_emb,
+                rotary_pos_cos=inputs.rotary.cos,
+                rotary_pos_sin=inputs.rotary.sin,
+                rotary_pos_cos_sin=inputs.rotary.cos_sin,
+                attention_bias=inputs.attention_bias,
+                packed_seq_params=inputs.packed_seq_params,
+                sequence_len_offset=inputs.sequence_len_offset,
+                mhc_recompute_manager=manager,
+                **kwargs,
+            )
+            self.attn_norm_manager = None
+        else:
+            output, residual = self._forward_mlp_output_with_bias(
+                hidden_states,
+                inference_context=inputs.inference_context,
+                padding_mask=inputs.padding_mask,
+                packed_seq_params=inputs.packed_seq_params,
+                input_ids=inputs.input_ids,
+                mhc_recompute_manager=manager,
+                **kwargs,
+            )
+            if self.recompute_pre_mlp_layernorm or (
+                manager is not None and self.mhc_checkpoint_pre_mlp_layernorm
+            ):
+                self.pre_mlp_norm_checkpoint.discard_output_and_register_recompute(output[0])
+            offload = self.mlp_norm_manager
+            self.mlp_norm_manager = None
+
+        if offload is not None:
+            # Only mHC's aggregate can be released before the residual update.
+            release = [residual] if self.config.enable_mhc_connections else []
+            output = self._group_offload_output_with_bias(
+                output, offload, forced_released_tensors=release
+            )
+        return output[0], LayerAuxOutputs(bias=output[1])
 
     def _forward_pre_mlp_layernorm(
         self,
@@ -1594,28 +1660,26 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         packed_seq_params=None,
         input_ids: Optional[Tensor] = None,
         mhc_recompute_manager: Optional['CheckpointWithoutOutputManager'] = None,
+        residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
     ) -> tuple[tuple[Tensor, Tensor | None], Tensor]:
         """Run pre-MLP norm and MLP/MoE, returning the raw output before BDA."""
-        # Transitional glue for hybrid mHC. It owns the residual add but still relies
-        # on TransformerLayer to normalize the input and run the MLP layer core.
-        moe_reads = (
+        # Transitional glue while HybridLayer delegates norm and MLP execution to TransformerLayer.
+        prepared_reads = (
             self._moe_input_multi_read(hidden_states, inference_context, packed_seq_params)
-            if mhc_recompute_manager is None
+            if mhc_recompute_manager is None and residual_stream_recompute_context is None
             else None
         )
-        if moe_reads is not None:
-            pre_mlp_layernorm_output, router_input, shared_expert_input, residual = moe_reads
-            mlp_state = ()
+        moe_reads = None
+        if prepared_reads is not None:
+            pre_mlp_layernorm_output, router_input, shared_expert_input, residual = prepared_reads
             moe_reads = (router_input, shared_expert_input)
         else:
-            pre_mlp_layernorm_output, residual, mlp_state = self._pre_mlp_layernorm_and_residual(
-                hidden_states, mhc_recompute_manager=mhc_recompute_manager
+            pre_mlp_layernorm_output = self._forward_pre_mlp_layernorm(
+                hidden_states, mhc_recompute_manager, residual_stream_recompute_context
             )
-        if mlp_state:
-            raise RuntimeError(
-                "Raw HybridStack MLP execution requires an ordinary TransformerLayer "
-                "without subclass-specific MLP state."
-            )
+            residual = hidden_states
+            if self._pre_mlp_layernorm_returns_residual:
+                pre_mlp_layernorm_output, residual = pre_mlp_layernorm_output
 
         pre_mlp_layernorm_output, padding_mask, input_ids, moe_unflatten_mbs = (
             self._maybe_unflatten_for_moe(

@@ -163,6 +163,13 @@ def build_residual_stream_recompute_plan(
     block_ends = build_recompute_block_end_plan(
         num_layers, block_size, atomic_layer_pairs=atomic_layer_pairs
     )
+    return build_residual_stream_contexts(block_ends)
+
+
+def build_residual_stream_contexts(
+    block_ends: Sequence[bool],
+) -> list[ResidualStreamRecomputeContext]:
+    """Allocate one forward's replay contexts from reusable block boundaries."""
     managers = build_recompute_layer_managers(block_ends)
     return [
         ResidualStreamRecomputeContext(manager=manager, is_block_end=is_block_end)

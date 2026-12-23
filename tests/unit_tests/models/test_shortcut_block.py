@@ -887,7 +887,11 @@ def _train_step(model, ids, *, positions=None, **kwargs):
         positions = torch.arange(ids.size(1), device=ids.device)[None]
     logits = model(ids, positions, None, **kwargs)
     logits.float().square().mean().backward()
-    grads = {n: p.grad for n, p in model.named_parameters() if p.grad is not None}
+    grads = {
+        n: p.grad
+        for n, p in model.state_dict(keep_vars=True).items()
+        if isinstance(p, torch.nn.Parameter) and p.grad is not None
+    }
     if model.config.moe_shortcut_wide_residual_norm_fusion:
         grads = _unfused_keys(model, grads)
     return logits.detach(), grads
@@ -1382,7 +1386,7 @@ def test_fusion_preserves_norm_checkpoints_and_optimizer_groups(model_parallel):
 
     fused, plain = _model_pair("M-G*EMEM-", hidden=256)
     assert keys(fused) == keys(plain)
-    params = dict(fused.named_parameters())
+    params = fused.state_dict(keep_vars=True)
     weights = {
         name: p
         for name, p in _unfused_keys(fused, params).items()

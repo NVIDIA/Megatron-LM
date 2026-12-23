@@ -500,12 +500,6 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             self.mtp_process and not self._mtp_uses_mla
         )
 
-        if self.config.enable_mhc_connections and self.mtp_process and not self.post_process:
-            raise ValueError(
-                "mHC Hybrid MTP must run on the final post_process pipeline chunk. "
-                "Standalone MTP stages do not preserve the multi-stream decoder contract."
-            )
-
         # Validate TP communication overlap after determining whether this rank builds MTP,
         # before constructing the decoder or MTP modules.
         layer_utils.validate_tp_comm_overlap(self.config, '', has_mtp=self.mtp_process)
@@ -586,18 +580,18 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
 
         # MTP block - uses mtp_block_spec from hybrid_stack_spec.submodules
         if self.mtp_process:
+            self.decoder.residual_stream.validate_mtp(self.post_process)
             decoder_submodules = hybrid_stack_spec.submodules
             mtp_block_spec = decoder_submodules.mtp_block_spec
             assert mtp_block_spec is not None, (
                 "MTP pattern specified but mtp_block_spec is None in hybrid_stack_spec.submodules. "
                 "Ensure hybrid_stack_spec includes mtp_block_spec for MTP support."
             )
-            if decoder_submodules.mtp_stack_submodules is not None:
-                # Wide decoder specs provide separate ordinary-width layer recipes for MTP.
-                mtp_stack_submodules = decoder_submodules.mtp_stack_submodules
-            else:
-                # Ordinary decoder specs can reuse their own layer recipes for MTP.
-                mtp_stack_submodules = decoder_submodules
+            mtp_stack_submodules = decoder_submodules.mtp_stack_submodules
+            if mtp_stack_submodules is None:
+                mtp_stack_submodules = self.decoder.residual_stream.default_mtp_submodules(
+                    decoder_submodules
+                )
 
             self.mtp = MultiTokenPredictionBlock(
                 config=self.config,
@@ -1077,7 +1071,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 input_ids=input_ids,
                 position_ids=position_ids,
                 decoder_input=mtp_decoder_input,
-                mhc_multistream=decoder_outputs.mhc_multistream,
+                residual_stream=decoder_outputs.residual_stream,
                 mtp_input_mask=mtp_input_mask,
                 labels=labels,
                 loss_mask=loss_mask,

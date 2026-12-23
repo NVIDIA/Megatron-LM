@@ -2094,7 +2094,7 @@ class MultiTokenPredictionLayer(MegatronModule):
                 )
                 assert aux_outputs.bias is None, "MTP requires complete residual layers"
                 assert (
-                    aux_outputs.mhc_multistream is None
+                    aux_outputs.residual_stream is None
                 ), "An MTP depth requires a single hidden state"
 
         if not self.mhc_enabled:
@@ -2493,7 +2493,7 @@ class MultiTokenPredictionBlock(MegatronModule):
         loss_mask: Tensor | None,
         cp_batch: ContextParallelBatch | None,
         decoder_input: Tensor | None = None,
-        mhc_multistream: Tensor | None = None,
+        residual_stream: Tensor | None = None,
         mtp_input_mask: Tensor | None = None,
     ) -> tuple[
         Tensor, AuxInputs, dict[str, Tensor | None], dict[str, Tensor | PackedSeqParams | None]
@@ -2542,7 +2542,7 @@ class MultiTokenPredictionBlock(MegatronModule):
             input_ids = layout_batch["tokens"]
             position_ids = layout_batch["position_ids"]
             decoder_input = convert(decoder_input)
-            mhc_multistream = convert(mhc_multistream)
+            residual_stream = convert(residual_stream)
             if mtp_input_mask is not None:
                 mtp_input_mask = layout_batch["mtp_input_mask"]
             padding_mask = layer_inputs.padding_mask
@@ -2562,7 +2562,8 @@ class MultiTokenPredictionBlock(MegatronModule):
             input_ids=input_ids,
             position_ids=position_ids,
             decoder_input=decoder_input,
-            mhc_multistream=mhc_multistream,
+            # Transitional glue until MTP.forward accepts the shared residual_stream name.
+            mhc_multistream=residual_stream,
             mtp_input_mask=mtp_input_mask,
         )
         loss_kwargs = dict(

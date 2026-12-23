@@ -39,6 +39,7 @@ from megatron.core.pipeline_parallel.utils import (
 from megatron.core.ssm.mamba_mixer import MambaMixer
 from megatron.core.transformer.layer_interface import AuxInputs, RotaryInputs
 from megatron.core.transformer.module import float16_to_fp32
+from megatron.core.transformer.residual_block import validate_residual_overlap
 from megatron.core.transformer.transformer_layer import make_viewless_tensor
 
 _ATTENTION_CONFIG_TYPES = (
@@ -111,19 +112,12 @@ def validate_overlap_schedule(model):
             "overlap_moe_expert_parallel_comm with HybridModel does not support CUDA graphs "
             "yet. Set cuda_graph_impl='none'."
         )
-    if config.enable_mhc_connections or config.moe_shortcut_connection:
+    if config.moe_shortcut_connection:
         raise ValueError(
             "overlap_moe_expert_parallel_comm with HybridModel does not support "
-            "enable_mhc_connections or moe_shortcut_connection."
+            "moe_shortcut_connection."
         )
-    # A first-class layer config can enable wide residuals independently of the root.
-    # These callables bypass the stack's residual expansion/readout and the MoE residual write.
-    if config.wide_residual is not None or any(
-        layer_config.wide_residual is not None for layer_config in model.decoder.layer_config_list
-    ):
-        raise ValueError(
-            "overlap_moe_expert_parallel_comm with HybridModel does not support wide_residual."
-        )
+    validate_residual_overlap(model.decoder)
     if config.recompute_granularity == "full":
         raise ValueError(
             "overlap_moe_expert_parallel_comm with HybridModel does not support "

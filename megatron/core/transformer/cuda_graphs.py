@@ -3044,7 +3044,7 @@ class TECudaGraphHelper:
 
     def _discover_layers(self):
         """Discover captureable layers from the model and populate internal data structures."""
-        from megatron.core.models.hybrid.layers.hybrid_hyper_connection import (
+        from megatron.core.models.hybrid.layers.hybrid_hyper_connection_cuda_graphs import (
             HyperConnectionHybridLayer,
         )
 
@@ -3351,7 +3351,7 @@ class TECudaGraphHelper:
                 self.seq_length, self.micro_batch_size
             )
 
-            from megatron.core.models.hybrid.layers.hybrid_hyper_connection import (
+            from megatron.core.models.hybrid.layers.hybrid_hyper_connection_cuda_graphs import (
                 HyperConnectionHybridLayer,
             )
             from megatron.core.transformer.identity_op import IdentityOp

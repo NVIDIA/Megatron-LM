@@ -10,7 +10,7 @@ from torch import nn
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.identity_op import IdentityFuncOp, IdentityOp
-from megatron.core.transformer.layer_interface import LayerAuxOutputs
+from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.streamwise_residual_ops import streamwise_sigmoid_writeback
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -21,6 +21,7 @@ from megatron.core.transformer.wide_residual import (
     StreamwiseSigmoidResidualReadout,
     StreamwiseSigmoidWideResidualConnection,
     StreamwiseSigmoidWideResidualRead,
+    WideResidual,
     expand_wide_residual_stream,
     has_combined_residual_keys,
 )
@@ -750,6 +751,29 @@ class TestWideResidualStaticConstruction:
 
 
 class TestWideResidualLayerIntegration:
+    def test_flat_and_bundled_calls_use_the_configured_residual(self):
+        class OffsetResidual(WideResidual):
+            def write(self, output, state, replay=None):
+                return super().write(output, state, replay) + 5
+
+        layer = WideResidualTransformerLayer(
+            _wide_config(),
+            TransformerLayerSubmodules(
+                self_attention=_AdditiveAttention, self_attn_bda=get_bias_dropout_add
+            ),
+            residual_spec=OffsetResidual,
+            add_layer_offset=False,
+            pg_collection=_process_groups(),
+        )
+        stream = torch.ones(2, 3, 24)
+        context = torch.randn(2, 3, 8)
+        flat, returned_context = layer(stream, None, context)
+        bundled, _ = layer.forward_interface(stream, AuxInputs(context=context))
+        assert returned_context is context
+        # Input + doubled input + attention bias + custom residual offset.
+        torch.testing.assert_close(flat, torch.full_like(stream, 9))
+        torch.testing.assert_close(bundled, flat)
+
     @staticmethod
     def _layer_spec(*, module=WideResidualTransformerLayer) -> ModuleSpec:
         return ModuleSpec(
@@ -887,7 +911,7 @@ class TestWideResidualLayerIntegration:
         connection_parameters = {
             name: parameter
             for name, parameter in layer.named_parameters()
-            if "residual_read" in name or "residual_write" in name
+            if name.startswith(("residual.", "second_residual."))
         }
         assert connection_parameters
         assert all(parameter.grad is not None for parameter in connection_parameters.values())
