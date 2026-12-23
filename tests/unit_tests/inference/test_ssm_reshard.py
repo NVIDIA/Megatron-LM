@@ -16,6 +16,7 @@ import torch
 from megatron.core.inference.disaggregation.ssm_reshard import (
     SSMShardLayout,
     SSMStateDims,
+    coalesce_ssm_transfers,
     plan_ssm_reshard,
 )
 
@@ -101,7 +102,8 @@ def _shard(conv_g, recurrent_g, lay: SSMShardLayout):
         ((2, 1), (2, 1)),  # identity
     ],
 )
-def test_ssm_reshard_reconstructs_destination(src, dst):
+@pytest.mark.parametrize("coalesce", [False, True])
+def test_ssm_reshard_reconstructs_destination(src, dst, coalesce):
     conv_g, recurrent_g = _global_state()
     src_lay, dst_lay = _layouts(*src), _layouts(*dst)
 
@@ -116,6 +118,8 @@ def test_ssm_reshard_reconstructs_destination(src, dst):
         )
 
     plan = plan_ssm_reshard(list(src_lay.values()), list(dst_lay.values()))
+    if coalesce:
+        plan = coalesce_ssm_transfers(plan)
     for t in plan:
         if t.is_conv:
             apply_conv_transfer(t, src_t[t.src_rank][0], dst_t[t.dst_rank][0])
@@ -232,7 +236,8 @@ def _gdp_shard(conv_g, lay: SSMShardLayout):
 
 
 @pytest.mark.parametrize("src,dst", [((1, 1), (1, 1)), ((2, 1), (1, 1)), ((1, 1), (2, 2))])
-def test_gdp_conv_reshard_reconstructs_destination(src, dst):
+@pytest.mark.parametrize("coalesce", [False, True])
+def test_gdp_conv_reshard_reconstructs_destination(src, dst, coalesce):
     conv_g = torch.arange(M * GDP_CONV_DIM * DCONV, dtype=torch.float32).reshape(
         M, GDP_CONV_DIM, DCONV
     )
@@ -244,6 +249,8 @@ def test_gdp_conv_reshard_reconstructs_destination(src, dst):
         rk: torch.zeros(lay.num_layers, lay.conv_dim_local, DCONV) for rk, lay in dst_lay.items()
     }
     plan = plan_ssm_reshard(list(src_lay.values()), list(dst_lay.values()))
+    if coalesce:
+        plan = coalesce_ssm_transfers(plan)
     for t in plan:
         if t.is_conv:
             apply_conv_transfer(t, src_t[t.src_rank], dst_t[t.dst_rank])
@@ -265,3 +272,39 @@ def test_mamba2_layout_is_the_single_householder_case():
 def test_ssm_reshard_rejects_mismatched_householder_counts():
     with pytest.raises(ValueError, match="conv layouts differ"):
         plan_ssm_reshard(list(_gdp_layouts(1, 1).values()), list(_layouts(1, 1).values()))
+
+
+@pytest.mark.parametrize("layouts", [_layouts, _gdp_layouts], ids=["mamba2", "gdp"])
+@pytest.mark.parametrize("src,dst", [((1, 1), (1, 1)), ((2, 2), (2, 2)), ((2, 1), (1, 2))])
+def test_coalesced_ssm_plan_is_one_range_per_layer_when_layouts_match(layouts, src, dst):
+    src_lay, dst_lay = layouts(*src), layouts(*dst)
+    plan = plan_ssm_reshard(list(src_lay.values()), list(dst_lay.values()))
+    merged = coalesce_ssm_transfers(plan)
+    # Coalescing moves the same elements with no more ranges.
+    for is_conv in (True, False):
+        moved = lambda ts: sorted(
+            (t.dst_rank, t.dst_layer, i)
+            for t in ts
+            if t.is_conv == is_conv
+            for i in range(t.dst_lo, t.dst_hi)
+        )
+        assert moved(merged) == moved(plan)
+    assert len(merged) <= len(plan)
+    # No range crosses a layer slot on either side.
+    for t in merged:
+        s, d = src_lay[t.src_rank], dst_lay[t.dst_rank]
+        width = (lambda lay: lay.conv_dim_local) if t.is_conv else (lambda lay: lay.nheads_local)
+        assert 0 <= t.src_lo < t.src_hi <= width(s) and 0 <= t.dst_lo < t.dst_hi <= width(d)
+        assert 0 <= t.src_layer < s.num_layers and 0 <= t.dst_layer < d.num_layers
+    if src == dst:
+        # Matched layouts: one whole-slot conv range and one recurrent range per layer.
+        for rank, lay in dst_lay.items():
+            mine = [t for t in merged if t.dst_rank == rank]
+            assert sorted((t.dst_layer, t.is_conv) for t in mine) == sorted(
+                (layer, is_conv) for layer in range(lay.num_layers) for is_conv in (True, False)
+            )
+            for t in mine:
+                full = lay.conv_dim_local if t.is_conv else lay.nheads_local
+                assert (t.src_lo, t.src_hi, t.dst_lo, t.dst_hi) == (0, full, 0, full)
+    # Deterministic: both sides of a two-sided transport derive the same order.
+    assert coalesce_ssm_transfers(list(reversed(plan))) == merged

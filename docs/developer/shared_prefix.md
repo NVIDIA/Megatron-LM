@@ -213,9 +213,11 @@ the batch.
   called outside them runs only its own checks. These do not include the halo and
   batch-invariant mode.
 - On a shared-prefix pack, the forward of `GPTModel`, `HybridModel`, a stack, an attention
-  layer, an MoE router, an MTP block or an MTP layer that gets no `decoder_input` runs
-  `check_shared_prefix_support` on that module, until the check passes. After that the
-  forward skips the check, also when a setting changes later. The forward does not check the
+  layer, an MoE router or an MTP block runs
+  `check_shared_prefix_support` on that module, until the check passes. An MTP layer runs
+  the check in `_shift_and_embed`. An MTP block calls that method of its layers when it gets
+  no `decoder_input`. Once the check of a module has passed, that module
+  skips it, also when a setting changes later. The forward does not check the
   hidden dropout of a layer that is put into a stack after the stack passed. A direct call
   of `check_shared_prefix_support` reads the settings every time. After such a change, call
   it again on the model that receives the packs. If that call raises, the forward of that
