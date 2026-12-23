@@ -211,7 +211,7 @@ class FsdpModule:
             if module is None:
                 return
             if countdown.decrement():
-                for post_accumulate_grad_hook in tuple(module._post_accumulate_grad_hooks):
+                for post_accumulate_grad_hook in module._post_accumulate_grad_hooks:
                     post_accumulate_grad_hook(module)
 
         for group in self._parameter_groups:
