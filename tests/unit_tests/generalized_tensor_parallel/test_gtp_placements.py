@@ -20,7 +20,6 @@ from megatron.core.tensor_parallel.gtp_placements import (
     RowShardPlacement,
     WholeMatrixPlacement,
     get_gtp_placement,
-    initialize_whole_matrix_storage,
 )
 from megatron.core.tensor_parallel.layers import copy_gtp_attributes
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (  # noqa: F401
@@ -240,7 +239,7 @@ def test_bf16_initialization_from_row_shards(shape):
         module, group, padded_rows - rows, is_grouped=True, replica_group=group
     )
     old_ids = {id(param) for param in module.parameters()}
-    initialize_whole_matrix_storage(module)
+    WholeMatrixPlacement().initialize_module(module)
     weights = module.weight0.weight_list
     assert {id(param) for param in module.parameters()} == {id(param) for param in weights}
     assert not old_ids.intersection(id(param) for param in gtp._GTP_PARAMS)
@@ -313,14 +312,14 @@ def test_whole_matrix_buffer_routing(monkeypatch):
     group = SimpleNamespace(group_name="whole_matrix_buffer_test")
     device = torch.device("cuda", torch.cuda.current_device())
 
-    first = gtp_placements._rs_buffer((32,), torch.float32, device, group)
+    first = WholeMatrixPlacement._rs_buffer((32,), torch.float32, device, group)
     first.fill_(7)
-    gtp_placements._release(first)
-    reused = gtp_placements._rs_buffer((4, 8), torch.float32, device, group)
+    WholeMatrixPlacement._release(first)
+    reused = WholeMatrixPlacement._rs_buffer((4, 8), torch.float32, device, group)
     assert reused.data_ptr() == first.data_ptr()
     torch.testing.assert_close(reused, torch.full_like(reused, 7))
     assert len(allocations) == 1
-    gtp_placements._release(reused)
+    WholeMatrixPlacement._release(reused)
 
     # Teardown clears recycled buffers so rebuilt groups never pop stale storage.
     symmetric.deregister_and_clear_gtp_symm_pools()
