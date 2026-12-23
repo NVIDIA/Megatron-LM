@@ -9,9 +9,36 @@ from typing import Optional
 import torch
 from torch import nn
 
+from megatron.core.activation_policy.recompute.checkpointing import precision_aware_checkpoint
+from megatron.core.typed_torch import apply_module
+
 
 class MegakernelBackend(nn.Module, ABC):
     """Backend-neutral interface for replacing an MCore MoE layer."""
+
+    def forward_moe(
+        self, layer, hidden_states, padding_mask, input_ids, packed_seq_params, replay_topk_idx
+    ):
+        """Run the entire MoE, retaining routing metadata for checkpoint replay."""
+
+        def run(hidden_states, padding_mask):
+            probs, routing_map = layer.route(
+                hidden_states,
+                padding_mask,
+                input_ids,
+                packed_seq_params=packed_seq_params,
+                replay_topk_idx=replay_topk_idx,
+            )
+            # Call the module so the expert forward hooks also run during recompute.
+            return apply_module(self)(hidden_states, probs, routing_map, padding_mask)
+
+        if layer.moe_layer_recompute and layer.training:
+            output = precision_aware_checkpoint(
+                run, layer.config, layer.tp_group, hidden_states, padding_mask
+            )
+        else:
+            output = run(hidden_states, padding_mask)
+        return output, None
 
     @abstractmethod
     def forward(

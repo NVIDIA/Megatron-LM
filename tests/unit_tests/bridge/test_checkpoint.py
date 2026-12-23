@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Exercise the conversion checkpoint envelope using real distributed checkpoint I/O."""
 
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,8 @@ from megatron.bridge.conversion.checkpoint import (
 from megatron.bridge.models.common.hybrid.model_config import BridgeHybridModelConfig
 from megatron.bridge.models.common.transformer_config import TransformerConfig
 from megatron.core.dist_checkpointing.mapping import ShardedTensor
+from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.utils import unwrap_model
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
 
@@ -43,6 +46,127 @@ def test_auto_config_uses_tracker_not_newer_unpublished_directory(tmp_path_dist_
             assert restored.hf_pretrained.text_config.vocab_size == 256
     finally:
         Utils.destroy_model_parallel()
+
+
+def test_modelopt_quantized_weights_and_ranges_round_trip(tmp_path_dist_ckpt):
+    mtq = pytest.importorskip("modelopt.torch.quantization")
+    from transformers import LlamaConfig
+
+    from megatron.bridge import AutoBridge
+
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        bridge = AutoBridge.from_hf_config(
+            LlamaConfig(
+                architectures=["LlamaForCausalLM"],
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                max_position_embeddings=128,
+                vocab_size=128,
+            )
+        )
+        config = bridge.get_model_config()
+        models = bridge.get_model(config, load_weights=False, wrap_with_ddp=False)
+        [model] = unwrap_model(models)
+        mtq.quantize(model, deepcopy(mtq.FP8_DEFAULT_CFG))
+        ranges = {}
+        for name, module in model.named_modules():
+            if isinstance(module, mtq.nn.TensorQuantizer) and module.is_enabled:
+                if name.endswith("input_quantizer"):
+                    module.amax = torch.tensor(3.0, device="cuda")
+                ranges[name] = module.amax.detach().clone()
+        assert ranges
+        # TE can fuse the layer norms that the ModelOpt restore spec keeps separate.
+        # Compare the quantized projection weights under their shared module names.
+        weights = {
+            name.removesuffix(".weight_quantizer")
+            + ".weight": model.get_parameter(name.removesuffix(".weight_quantizer") + ".weight")
+            .detach()
+            .clone()
+            for name in ranges
+            if name.endswith(".weight_quantizer")
+        }
+        assert weights
+        assert not config.restore_modelopt_state
+
+        with TempNamedDir(tmp_path_dist_ckpt / "modelopt-roundtrip") as directory:
+            save_megatron_model(models, directory)
+            assert not config.restore_modelopt_state
+            restored_config, _ = load_model_config(directory)
+            assert restored_config.restore_modelopt_state
+            [restored] = unwrap_model(load_megatron_model(bridge, directory))
+            restored_ranges = {
+                name: module.amax
+                for name, module in restored.named_modules()
+                if isinstance(module, mtq.nn.TensorQuantizer) and module.is_enabled
+            }
+            assert ranges.keys() == restored_ranges.keys()
+            for name, value in ranges.items():
+                torch.testing.assert_close(restored_ranges[name], value, rtol=0, atol=0)
+            restored_weights = dict(restored.named_parameters())
+            for name, value in weights.items():
+                torch.testing.assert_close(restored_weights[name], value, rtol=0, atol=0)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize(
+    "case, leaf",
+    [
+        ("text_tracker", "iter_0000010"),
+        ("train_state", "iter_0000020"),
+        ("train_state_only", "iter_0000020"),
+        ("step_zero", "iter_0000000"),
+        ("iteration_dir", "iter_0000005"),
+        ("release_dir", "release"),
+        ("named_dir", "export"),
+    ],
+)
+def test_conversion_resolves_checkpoints_as_training_does(tmp_path, monkeypatch, case, leaf):
+    """Conversion reads a torch_dist directory under any name as given, and resolves a root
+    through the training resolver (train-state tracker first, explicit steps). It reads the
+    trackers without collectives because it may run on one rank."""
+    from megatron.training.state import TrainState
+    from megatron.training.utils.checkpoint_utils import get_checkpoint_train_state_filename
+
+    root = tmp_path / "ckpt"
+    selected = root / leaf
+    selected.mkdir(parents=True)
+    (selected / "metadata.json").write_text('{"sharded_backend": "torch_dist"}')
+    if case != "train_state_only":
+        (root / "latest_checkpointed_iteration.txt").write_text("10")
+    if case.startswith("train_state"):
+        torch.save(
+            TrainState(iteration=20).state_dict(),
+            get_checkpoint_train_state_filename(str(root), prefix="latest"),
+        )
+
+    def no_collective(*args, **kwargs):
+        raise AssertionError("conversion must not enter a collective")
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "all_reduce", no_collective)
+    monkeypatch.setattr(torch.distributed, "broadcast_object_list", no_collective)
+    path = selected if case.endswith("_dir") else root
+    ckpt_step = 0 if case == "step_zero" else None
+    assert resolve_checkpoint_path(path, ckpt_step=ckpt_step) == selected
+
+
+def test_conversion_rejects_a_step_for_a_directory_without_an_iteration_name(tmp_path):
+    directory = tmp_path / "export"
+    directory.mkdir()
+    (directory / "metadata.json").write_text('{"sharded_backend": "torch_dist"}')
+    with pytest.raises(ValueError, match="iteration is unknown"):
+        resolve_checkpoint_path(directory, ckpt_step=5)
+
+
+def test_conversion_reports_a_missing_checkpoint(tmp_path):
+    with pytest.raises(ValueError, match="Not a torch_dist checkpoint directory"):
+        resolve_checkpoint_path(tmp_path)
 
 
 class SmallModel(torch.nn.Module):
