@@ -34,7 +34,14 @@ from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinea
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.utils import get_pg_size
 
-try:
+# megatron.core.extensions.transformer_engine substitutes MagicMock
+# placeholders when transformer_engine is unavailable instead of raising
+# ImportError, so a direct import of those TE symbols still succeeds without
+# TE. Use the authoritative HAVE_TE flag and only import the real symbols when
+# TE is available (same detection contract as in #3763 for #3764).
+from megatron.core.extensions.transformer_engine import HAVE_TE
+
+if HAVE_TE:
     from megatron.core.extensions.transformer_engine import (
         TEColumnParallelGroupedLinear,
         TEColumnParallelLinear,
@@ -43,10 +50,7 @@ try:
         TERowParallelGroupedLinear,
         TERowParallelLinear,
     )
-
-    HAVE_TE = True
-except ImportError:
-    HAVE_TE = False
+else:
     TEColumnParallelLinear = TELayerNormColumnParallelLinear = TEColumnParallelGroupedLinear = ()
     TERowParallelLinear = TERowParallelGroupedLinear = TELinear = ()
 
