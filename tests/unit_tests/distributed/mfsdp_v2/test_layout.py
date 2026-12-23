@@ -223,6 +223,22 @@ def test_sorted_rank_ranges_do_not_keep_layout_or_mesh_alive(distributed_setup):
     assert mesh_ref() is None
 
 
+def test_peer_ranges_follow_process_group_order_and_release_references(distributed_setup):
+    """Peer ranges match process-group order and follow the lifetime of the layout."""
+    world_size = distributed_setup.world_size
+    mesh = init_device_mesh(distributed_setup.device.type, (world_size,))
+    layout = GlobalLayout([(world_size,)], [0], world_size, range(world_size))
+    ranges = layout.get_peer_ranges(mesh, (RowAtomic(),), 0)
+    assert ranges == tuple(Range(rank, 1) for rank in range(world_size))
+    assert layout.get_peer_ranges(mesh, (RowAtomic(),), 0) is ranges
+
+    layout_ref = weakref.ref(layout)
+    mesh_ref = weakref.ref(mesh)
+    del layout, mesh
+    assert layout_ref() is None
+    assert mesh_ref() is None
+
+
 def test_get_tensor_range():
     """Return the selected tensor's offset and full element count."""
     layout = GlobalLayout(

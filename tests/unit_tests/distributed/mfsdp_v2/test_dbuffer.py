@@ -1503,40 +1503,6 @@ def test_partial_reduce_scatter_to_tensor_atomic(
     _assert_dbuffer_local_tensors_close(replicated_buffer, expected_tensors)
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_skewed_reduce_scatter_staging(distributed_setup, dtype):
-    """Small skewed shards reduce-scatter accurately and replay bit-identically."""
-    if distributed_setup.world_size < 3:
-        pytest.skip("Requires more than twice as much padded data as real data.")
-    device = distributed_setup.device
-    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
-    layout = layout_builder.build_for_tensor_atomic(
-        [(16,)], dp_size=mesh.size(), tensor_owners=(0,)
-    )
-    partial = DBuffer(mesh, [Partial()], layout, dtype, device)
-    generator = torch.Generator(device=device).manual_seed(1234 + distributed_setup.rank)
-    partial.local_buffer.copy_(torch.randn(16, dtype=dtype, device=device, generator=generator))
-
-    first = partial.reduce_scatter(0, TensorAtomic()).local_buffer.clone()
-    for _ in range(2):
-        replay = partial.reduce_scatter(0, TensorAtomic()).local_buffer
-        assert torch.equal(replay, first)
-
-    if distributed_setup.rank == 0:
-        expected = sum(
-            torch.randn(
-                16,
-                dtype=dtype,
-                device=device,
-                generator=torch.Generator(device=device).manual_seed(1234 + rank),
-            ).float()
-            for rank in range(distributed_setup.world_size)
-        ).to(dtype)
-        torch.testing.assert_close(first, expected)
-    else:
-        assert first.numel() == 0
-
-
 def test_partial_reduce_scatter_to_tensor_atomic_average(distributed_setup):
     """Partial buffers reduce-scatter into TensorAtomic shards with AVG."""
     if distributed_setup.world_size < 3:

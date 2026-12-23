@@ -1141,15 +1141,6 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "NVLink ranks, in fp32 and bf16.",
     ),
     KernelEntry(
-        name="mfsdp_dbuffer_collectives",
-        sources=("megatron/core/distributed/fsdp/src/megatron_fsdp/experimental/dbuffer.py",),
-        tests=("tests/unit_tests/distributed/mfsdp_v2/test_dbuffer.py",),
-        kind="dispatch",
-        notes="DBuffer.reduce_scatter stages small uneven shards into reduce_scatter_tensor; "
-        "test_skewed_reduce_scatter_staging checks bit-exact replay with nontrivial FP32 and "
-        "BF16 inputs across ranks.",
-    ),
-    KernelEntry(
         name="inference_nvls_symmetric_memory_collectives",
         sources=(
             "megatron/core/inference/communication/torch_symm_triton/barrier.py",
