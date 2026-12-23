@@ -602,7 +602,7 @@ def test_exported_expert_lora_alternates_gate_and_up_for_each_expert(bridge, mon
 
 
 def test_saved_lora_loads_into_one_transformers_layer(hf_config, tmp_path, monkeypatch):
-    from peft import PeftModel
+    peft = pytest.importorskip("peft", minversion="0.20.0")
     from transformers import Inkling2ForConditionalGeneration
 
     from megatron.bridge.conversion.model_bridge import HFWeightTuple
@@ -649,7 +649,7 @@ def test_saved_lora_loads_into_one_transformers_layer(hf_config, tmp_path, monke
         [], tmp_path, peft_config=LoRAConfig(dim=1, alpha=1), show_progress=False
     )
 
-    merged = PeftModel.from_pretrained(model, tmp_path).merge_and_unload()
+    merged = peft.PeftModel.from_pretrained(model, tmp_path).merge_and_unload()
     for name, value in expected.items():
         torch.testing.assert_close(merged.get_parameter(name), value)
     torch.testing.assert_close(
