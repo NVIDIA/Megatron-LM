@@ -734,6 +734,7 @@ def test_te_partial_cuda_graph_matches_eager(scope, tp, precision, monkeypatch):
         TECudaGraphHelper,
         convert_te_cuda_graph_schedule_table_to_order,
     )
+    from megatron.core.transformer.moe import moe_logging
     from tests.unit_tests.test_utilities import Utils
 
     if not torch.cuda.is_available() or Utils.world_size < 4 or Utils.world_size % 4:
@@ -753,6 +754,10 @@ def test_te_partial_cuda_graph_matches_eager(scope, tp, precision, monkeypatch):
         overlap = pytest.importorskip("transformer_engine.pytorch.ops.fused.moe_overlap")
         if not overlap.FusedMoE.is_supported():
             pytest.skip("requires TE EP overlap kernels")
+
+    # The second PP stage logs layer 2. Clearing a prior one-layer tracker keeps its size.
+    monkeypatch.setattr(moe_logging, "_MOE_METRICS_TRACKER", None)
+
     # Each sequence-parallel rank supplies 32 local tokens and a matching local mask.
     seq_length = 32 * tp
     initialize_rng_tracker(use_te_rng_tracker=True, force_reset=True)
