@@ -1111,7 +1111,7 @@ Case A is what §1.3's "tail slice" framing describes for the reassembled tensor
 
 ### 3.8 Whole-matrix expert placement
 
-By default (`--gtp-storage-placement=row_shard`), `EGTP_remat` shards every routed expert's `FC1` and `FC2` matrices along rows across the EGTP group. Setting **`--gtp-storage-placement=whole_matrix`** instead partitions along the **expert axis**: as illustrated below for 8 EP-local experts (`E0`–`E7`) across `EGTP_remat = 4`, each rank stores complete `FC1` and `FC2` matrices for its owned experts (Rank 0 owns `E0`–`E1`, Rank 1 owns `E2`–`E3`, etc., giving 4 complete matrices per rank instead of 16 quarter-matrix row shards) and keeps zero-row placeholders for non-owned experts.
+By default (`--gtp-storage-placement=row_shard`), `EGTP_remat` shards every routed expert's `FC1` and `FC2` matrices along rows across the EGTP group. Setting **`--gtp-storage-placement=whole_matrix`** instead partitions along the **expert axis**: as illustrated below for 8 EP-local experts (`E0`–`E7`) across `EGTP_remat = 4`, each rank stores complete `FC1` and `FC2` matrices for its owned experts (Rank 0 owns `E0`–`E1`, Rank 1 owns `E2`–`E3`, etc., giving 4 complete matrices per rank instead of 16 quarter-matrix row shards) and keeps empty zero-row local shards for non-owned experts.
 
 ![Routed-expert ownership across EGTP ranks: row_shard versus whole_matrix](../../images/generalized_tensor_parallel/gtp_whole_matrix_ownership.png)
 
@@ -1123,7 +1123,7 @@ As shown in the architecture diagram below, both `RowShardPlacement` (`row_shard
 
 ![Shared GTP scheduling and transport contract, placement-specific ownership and packing, and orthogonal storage representation](../../images/generalized_tensor_parallel/gtp_placements.png)
 
-- **Orthogonal storage formats:** Supports **BF16** and **native MXFP8** (`--fp8-recipe mxfp8 --fp8-param-gather`) through the same placement API. Initialization redistributes dense weights with one all-to-all (preserving `row_shard` RNG order), leaving zero-row placeholders on non-owners that are excluded from optimizer groups; MXFP8 transports native data, block scales, and rowwise/columnwise orientations.
+- **Orthogonal storage formats:** Supports **BF16** and **native MXFP8** (`--fp8-recipe mxfp8 --fp8-param-gather`) through the same placement API. Initialization redistributes dense weights with one all-to-all (preserving `row_shard` RNG order), leaving empty zero-row local shards on non-owners that are excluded from optimizer groups; MXFP8 transports native data, block scales, and rowwise/columnwise orientations.
 - **Checkpoints:** Distributed checkpoints convert bidirectionally between `row_shard` and `whole_matrix` (model and optimizer state) with no offline conversion.
 - **Current limitations:** Requires `num_moe_experts % (EP * EGTP) == 0` (`EGTP=1` is a no-op), `TP=ETP=PP=CP=1`, eager execution (no CUDA graphs), bias-free TE grouped experts, and BF16 or native MXFP8 (`--fp8-recipe mxfp8 --fp8-param-gather`).
 

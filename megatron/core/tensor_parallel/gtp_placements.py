@@ -256,7 +256,7 @@ class WholeMatrixPlacement(GTPPlacement):
     uses_per_weight_symm_wgrad: bool = False
 
     def unsharded_shape_padded(self, param) -> tuple[int, ...]:
-        """Return the logical full matrix shape for both owners and empty placeholders."""
+        """Return the logical full matrix shape for both full and empty local shards."""
         del param
         if self.matrix_shape is None:
             raise ValueError("WholeMatrixPlacement requires matrix_shape for unsharded shape")

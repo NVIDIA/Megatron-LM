@@ -54,7 +54,7 @@ from megatron.training.global_vars import get_run_config
 
 def _compute_norm_2(params_list):
     """Compute squared L2 norm of a list of tensors. Returns a CUDA scalar."""
-    # Empty tensors (e.g. GTP whole_matrix placeholders) contribute nothing, and the fused
+    # Empty local shards (e.g. GTP whole_matrix) contribute nothing, and the fused
     # kernel returns None when every tensor in the list is empty.
     params_list = [param for param in params_list if param.numel() > 0]
     if len(params_list) > 0:

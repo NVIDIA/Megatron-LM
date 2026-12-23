@@ -296,8 +296,8 @@ class TestGradNormWithModuleLocalGTP:
         assert len(optimizer.get_grads_for_grad_norm()) == 1
 
 
-def test_whole_matrix_placeholder_handling():
-    """whole_matrix non-owner empty placeholders: attr copy, optimizer skip, and zero param norm."""
+def test_whole_matrix_empty_local_shard_handling():
+    """whole_matrix empty local shards: attr copy, optimizer skip, and zero param norm."""
     from megatron.core.optimizer import OptimizerConfig, _get_param_groups
     from megatron.core.tensor_parallel.gtp_api import is_gtp_empty_local_shard
     from megatron.core.tensor_parallel.gtp_placements import WholeMatrixPlacement

@@ -6,7 +6,7 @@ GTP normally shards every expert matrix by rows: with ``E`` local experts of sha
 ``[m, n]`` and ``G`` EGTP ranks, each rank stores rows ``[r*m/G, (r+1)*m/G)`` of all ``E``
 matrices. The ``whole_matrix`` layout shards the expert stack ``[E, m, n]`` along the
 expert axis instead: rank ``r`` stores the complete matrices of experts
-``[r*k, (r+1)*k)``, ``k = E/G``, and a zero-row placeholder for the others. Each rank
+``[r*k, (r+1)*k)``, ``k = E/G``, and an empty zero-row local shard for the others. Each rank
 stores the same bytes as before, but every Muon matrix is now local to one rank, so the
 optimizer step needs no matrix communication.
 
@@ -45,7 +45,7 @@ def _initial_value(weight):
 
 
 def _make_storage_parameter(old, value):
-    """Construct one owner parameter or empty placeholder in the original representation."""
+    """Construct one full or empty local shard parameter in the original representation."""
     from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
         GTPShardedParam,
         _gtp_reclass_native_fp8_shard,
@@ -198,7 +198,7 @@ def reduce_whole_matrices(weights, wgrads, outputs, fp32_accumulation=False):
     """Reduce-scatter the expert wgrad stack so each owner receives complete matrices.
 
     ``outputs`` are the per-expert result buffers (``None`` to allocate); nonowners'
-    results have zero rows, matching their placeholder parameters. With
+    results have zero rows, matching their empty local shard parameters. With
     ``fp32_accumulation`` the stack is exchanged with one all-to-all and summed locally in
     FP32 (the one-shot path ``row_shard`` uses), and the owners' results are FP32.
     """
