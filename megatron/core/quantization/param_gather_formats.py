@@ -267,8 +267,8 @@ def infer_param_format(param: torch.nn.Parameter, ddp_config=None) -> ParamGathe
     Args:
         param: A parameter that DDP manages.
         ddp_config: The DistributedDataParallelConfig. The format's buffer grouping
-            (``param_storage_dtype`` and ``packed``) does not depend on it, so it may be None when only
-            those are needed.
+            (``param_storage_dtype`` and ``packed``) does not depend on it, so it may be
+            None when only those are needed.
     """
     reuse_grad_buffer = bool(getattr(ddp_config, 'reuse_grad_buf_for_mxfp8_param_ag', False))
     fp4_param_gather = bool(getattr(ddp_config, 'fp4_param_gather', False))
