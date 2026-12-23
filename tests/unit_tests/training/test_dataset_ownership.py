@@ -534,6 +534,38 @@ def test_dataset_finalization_includes_gtp_sample_owners(
     assert cfg.data.dataset.context_parallel_size == cp * shards
 
 
+@pytest.mark.parametrize("gtp,dynamic,expected", [(1, True, 16), (2, True, 16), (2, False, 4)])
+def test_custom_dataset_alignment_includes_gtp_sample_owners(
+    container_factory, monkeypatch, gtp, dynamic, expected
+):
+    """Custom datasets must validate and pad for the same runtime CP domain."""
+
+    class UnpackedDataset(container_module.CustomDatasetConfig):
+        sequence_length = 128
+        yields_unpacked_samples = True
+        validate_alignment = Mock()
+        finalize_alignment = Mock()
+
+        def validate(self):
+            pass
+
+    dataset = UnpackedDataset()
+    _, cfg = container_factory(["--seq-length", "128"], data_cfg=DataConfig(dataset=dataset))
+    cfg.model = _layout(
+        context_parallel_size=2,
+        gtp_weight_remat_size=gtp,
+        dynamic_context_parallel=dynamic,
+        sequence_packing_scheduler="default_dynamic_cp" if dynamic else "dp_balanced",
+        max_seqlen_per_dp_cp_rank=128,
+    )
+    monkeypatch.setattr(container_module, "safe_get_world_size", lambda: 8)
+    cfg.finalize()
+
+    # Zigzag requires two chunks per rank. GTP2 still permits runtime CP8.
+    dataset.validate_alignment.assert_called_once_with(expected)
+    dataset.finalize_alignment.assert_called_once_with(expected)
+
+
 @pytest.mark.parametrize(
     "world,tp,cp,gtp,sp,dynamic,expected_divisor",
     [
