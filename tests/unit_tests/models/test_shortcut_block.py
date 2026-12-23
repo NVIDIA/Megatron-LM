@@ -24,6 +24,7 @@ from megatron.core.models.hybrid.shortcut_block import (
 )
 from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs, RecomputeInputs
 from megatron.core.transformer.module import TwoStageAttentionLayer
 from megatron.core.transformer.residual_recompute import build_residual_stream_recompute_plan
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -79,7 +80,7 @@ class _FakeCompute(torch.nn.Module, TwoStageAttentionLayer):
     def supports_two_stage_attention(self) -> bool:
         return self.supports_two_stage
 
-    def forward_pre_attn_and_core_attn(self, hidden_states, **kwargs):
+    def core_interface(self, hidden_states, aux_inputs):
         return (hidden_states,)
 
     def forward_post_core_attn(self, hidden_states, **kwargs):
@@ -266,50 +267,41 @@ def test_shortcut_preserves_residual_layout_metadata(monkeypatch, residual_repla
     input_padding_mask = torch.tensor([[False, True]])
     moe_padding_mask = input_padding_mask
 
-    def attn_forward(hidden_states, packed_seq_params=None, **kwargs):
-        observed["attn_packed"] = packed_seq_params
-        observed["cp_metadata"] = kwargs.get("packed_sequence_cp_metadata")
-        assert {
-            key: value
-            for key, value in kwargs.items()
-            if key == "residual_stream_recompute_context"
-        } == expected_layer_kwargs
+    def attn_forward(hidden_states, aux_inputs, **kwargs):
+        observed["attn_packed"] = aux_inputs.packed_seq_params
+        observed["cp_metadata"] = aux_inputs.packed_sequence_cp_metadata
+        assert aux_inputs.quant_context_factory is None
+        assert aux_inputs.recompute.residual_stream_plan == ()
+        assert aux_inputs.attention_mask is attention_mask
+        assert aux_inputs.recompute.residual_stream_context is attn_context
         return (hidden_states,)
 
     def attn_post(hidden_states, **kwargs):
         assert kwargs == expected_layer_kwargs
         return hidden_states
 
-    def route(shortcut_hidden, padding_mask=None, packed_seq_params=None, recompute_context=None):
-        assert recompute_context is attn_context
-        observed["route_packed"] = packed_seq_params
-        assert padding_mask is moe_padding_mask
+    def route(shortcut_hidden, aux_inputs):
+        assert aux_inputs.recompute.residual_stream_context is attn_context
+        observed["route_packed"] = aux_inputs.packed_seq_params
+        assert aux_inputs.padding_mask is moe_padding_mask
         return shortcut_hidden, shortcut_hidden
 
-    def shared(hidden_states, padding_mask=None, packed_seq_params=None, recompute_context=None):
-        assert recompute_context is moe_context
-        observed["shared_packed"] = packed_seq_params
-        assert padding_mask is moe_padding_mask
+    def shared(hidden_states, aux_inputs):
+        assert aux_inputs.recompute.residual_stream_context is moe_context
+        observed["shared_packed"] = aux_inputs.packed_seq_params
+        assert aux_inputs.padding_mask is moe_padding_mask
         return torch.zeros_like(hidden_states), None, hidden_states, ()
 
-    def postprocess(
-        residual,
-        combined_output,
-        shared_expert_output,
-        packed_seq_params=None,
-        moe_unflatten_mbs=None,
-        mlp_state=(),
-        recompute_context=None,
-    ):
-        assert recompute_context is moe_context
-        observed["postprocess_packed"] = packed_seq_params
+    def postprocess(residual, combined_output, shared_expert_output, aux_inputs, **kwargs):
+        assert aux_inputs.recompute.residual_stream_context is moe_context
+        observed["postprocess_packed"] = aux_inputs.packed_seq_params
         return residual
 
     @contextmanager
     def quant_context_factory(*_args):
         yield
 
-    monkeypatch.setattr(attn_layer, "forward_pre_attn_and_core_attn", attn_forward)
+    monkeypatch.setattr(attn_layer, "core_interface", attn_forward)
     monkeypatch.setattr(attn_layer, "forward_post_core_attn", attn_post)
     monkeypatch.setattr(block, "_moe_router_preprocess", route)
     monkeypatch.setattr(block, "_launch_dispatch", lambda hidden, probs, **_: (hidden, probs))
@@ -322,20 +314,34 @@ def test_shortcut_preserves_residual_layout_metadata(monkeypatch, residual_repla
 
     cp_metadata = object()
     hidden_states = torch.zeros(2, 1, config.hidden_size)
-    output = block(
-        hidden_states=hidden_states,
-        attention_mask=None,
-        inference_context=None,
-        rotary_pos_emb=None,
-        sequence_len_offset=None,
-        packed_seq_params="packed-input",
-        padding_mask=input_padding_mask,
-        quant_context_factory=quant_context_factory,
-        packed_sequence_cp_metadata=cp_metadata,
-        attn_recompute_context=attn_context,
-        moe_recompute_context=moe_context,
+    attention_mask = torch.zeros(2, 2)
+    schedules = []
+
+    def capture_schedule(module, args, kwargs):
+        _, inputs = args
+        assert inputs.recompute.residual_stream_plan == ()
+        assert inputs.quant_context_factory is None
+        schedules.append(kwargs)
+
+    block.register_forward_pre_hook(capture_schedule, with_kwargs=True)
+    output, _ = block.forward_interface(
+        hidden_states,
+        AuxInputs(
+            attention_mask=attention_mask,
+            packed_seq_params="packed-input",
+            packed_sequence_cp_metadata=cp_metadata,
+            quant_context_factory=quant_context_factory,
+            recompute=RecomputeInputs(
+                residual_stream_plan=[None] * 4 + [attn_context, moe_context]
+            ),
+            padding_mask=input_padding_mask,
+        ),
     )
 
+    (schedule,) = schedules
+    assert schedule["attn_recompute_context"] is attn_context
+    assert schedule["moe_recompute_context"] is moe_context
+    assert schedule["quant_context_factory"] is quant_context_factory
     assert observed == {
         "attn_packed": "packed-input",
         "cp_metadata": cp_metadata,
@@ -361,18 +367,22 @@ def test_inference_runs_paired_layer_atomically(monkeypatch):
     )
     observed = {}
 
-    def compute_forward(hidden_states, **kwargs):
-        observed["compute_context"] = kwargs["inference_context"]
-        return hidden_states + 1, None
+    def compute_forward(hidden_states, aux_inputs, **kwargs):
+        assert aux_inputs.attention_bias is bias
+        assert aux_inputs.quant_context_factory is None
+        observed["compute_context"] = aux_inputs.inference_context
+        return hidden_states + 1, LayerAuxOutputs()
 
     def two_stage(*_args, **_kwargs):
         raise AssertionError("inference must not use the two-stage training path")
 
-    def route(shortcut_hidden, padding_mask=None, packed_seq_params=None, recompute_context=None):
+    def route(shortcut_hidden, aux_inputs):
+        assert aux_inputs.attention_bias is bias
         observed["route_input"] = shortcut_hidden
         return shortcut_hidden, shortcut_hidden
 
-    def shared(hidden_states, padding_mask=None, packed_seq_params=None, recompute_context=None):
+    def shared(hidden_states, aux_inputs):
+        assert aux_inputs.attention_bias is bias
         observed["shared_input"] = hidden_states
         return torch.zeros_like(hidden_states), None, hidden_states, ()
 
@@ -383,8 +393,8 @@ def test_inference_runs_paired_layer_atomically(monkeypatch):
     def quant_context_factory(*_args):
         yield
 
-    monkeypatch.setattr(compute_layer, "forward", compute_forward)
-    monkeypatch.setattr(compute_layer, "forward_pre_attn_and_core_attn", two_stage)
+    monkeypatch.setattr(compute_layer, "forward_interface", compute_forward, raising=False)
+    monkeypatch.setattr(compute_layer, "core_interface", two_stage)
     monkeypatch.setattr(
         moe_layer.mlp,
         "select_token_dispatcher",
@@ -401,17 +411,16 @@ def test_inference_runs_paired_layer_atomically(monkeypatch):
     monkeypatch.setattr(block, "_postprocess", postprocess)
 
     hidden_states = torch.zeros(2, 1, config.hidden_size)
+    bias = torch.ones(2, 2)
     InferenceMode.set_active()
     try:
-        output = block(
+        output, _ = block.forward_interface(
             hidden_states=hidden_states,
-            attention_mask=None,
-            inference_context=inference_context,
-            rotary_pos_emb=None,
-            sequence_len_offset=None,
-            packed_seq_params=None,
-            padding_mask=None,
-            quant_context_factory=quant_context_factory,
+            aux_inputs=AuxInputs(
+                attention_bias=bias,
+                inference_context=inference_context,
+                quant_context_factory=quant_context_factory,
+            ),
         )
     finally:
         InferenceMode.unset_active()
@@ -508,7 +517,7 @@ def test_shared_experts_propagates_the_layers_residual_and_mlp_state(tokens_per_
 
     packed = SimpleNamespace(tokens_per_sample=tokens_per_sample)
     shared_expert_output, mbs, residual, mlp_state = block._moe_shared_experts(
-        hidden_states, packed_seq_params=packed
+        hidden_states, AuxInputs(packed_seq_params=packed)
     )
     expected = normalized
     if tokens_per_sample is not None:
@@ -536,7 +545,7 @@ def test_eager_overlap_matches_serial_output_and_gradients(monkeypatch):
             self.input_scale = torch.nn.Parameter(torch.tensor(2.0))
             self.output_scale = torch.nn.Parameter(torch.tensor(3.0))
 
-        def forward_pre_attn_and_core_attn(self, hidden_states, **kwargs):
+        def core_interface(self, hidden_states, aux_inputs):
             assert_quant_layer(0)
             return hidden_states * self.input_scale, hidden_states
 
@@ -578,17 +587,13 @@ def test_eager_overlap_matches_serial_output_and_gradients(monkeypatch):
             self.shared_scale = torch.nn.Parameter(torch.tensor(19.0))
             self.mlp = FakeMLP()
 
-        def shortcut_route_preprocess(
-            self, shortcut_hidden, padding_mask=None, packed_seq_params=None, recompute_context=None
-        ):
-            assert recompute_context is None
+        def shortcut_route_preprocess(self, shortcut_hidden, aux_inputs):
+            assert aux_inputs.recompute.residual_stream_context is None
             assert_quant_layer(1)
             return shortcut_hidden * self.route_scale, shortcut_hidden * self.prob_scale
 
-        def shortcut_shared_experts(
-            self, hidden_states, padding_mask=None, packed_seq_params=None, recompute_context=None
-        ):
-            assert recompute_context is None
+        def shortcut_shared_experts(self, hidden_states, aux_inputs):
+            assert aux_inputs.recompute.residual_stream_context is None
             assert_quant_layer(1)
             return hidden_states * self.shared_scale, None, hidden_states, ()
 
@@ -635,15 +640,9 @@ def test_eager_overlap_matches_serial_output_and_gradients(monkeypatch):
             monkeypatch.setattr(block, "_wait_combine", lambda combined_output: combined_output)
 
         hidden_states = torch.arange(1.0, 5.0, requires_grad=True)
-        output = block(
+        output, _ = block.forward_interface(
             hidden_states=hidden_states,
-            attention_mask=None,
-            inference_context=None,
-            rotary_pos_emb=None,
-            sequence_len_offset=None,
-            packed_seq_params=None,
-            padding_mask=None,
-            quant_context_factory=quant_context_factory,
+            aux_inputs=AuxInputs(quant_context_factory=quant_context_factory),
         )
         output.sum().backward()
         gradients = {
@@ -747,15 +746,9 @@ def test_shortcut_norm_recompute_and_offload(monkeypatch):
     def quant_context_factory(*_args):
         yield
 
-    output = block(
+    output, _ = block.forward_interface(
         hidden_states=hidden_states,
-        attention_mask=None,
-        inference_context=None,
-        rotary_pos_emb=None,
-        sequence_len_offset=None,
-        packed_seq_params=None,
-        padding_mask=None,
-        quant_context_factory=quant_context_factory,
+        aux_inputs=AuxInputs(quant_context_factory=quant_context_factory),
     )
     output.sum().backward()
 

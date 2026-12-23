@@ -1244,9 +1244,9 @@ class TransformerConfig(ModelParallelConfig):
     currently unsupported so should remain False."""
 
     moe_token_dispatcher_type: Optional[Literal['allgather', 'alltoall', 'flex']] = None
-    """The type of token dispatcher to use. When unset, MoE models use 'flex' (with its default
-    'ncclep' backend) and dense models keep 'alltoall'. Options are 'allgather', 'alltoall' and
-    'flex'."""
+    """The type of token dispatcher to use. MoE models default to 'flex' with the 'ncclep'
+    backend when expert TP x EP > 1. Otherwise the default is 'alltoall'. Options are
+    'allgather', 'alltoall' and 'flex'."""
 
     moe_enable_deepep: bool = False
     """[Experimental] Enable DeepEP for efficient token dispatching and combine in MoE models."""
@@ -2781,9 +2781,11 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError("num_moe_experts must be non None to use expert-parallel.")
 
         if self.moe_token_dispatcher_type is None:
-            # MoE models default to flex, whose backend defaults to 'ncclep' below. Dense models
-            # dispatch no tokens and keep the historical 'alltoall'.
-            self.moe_token_dispatcher_type = "flex" if self.num_moe_experts else "alltoall"
+            # The default flex backend (NCCL EP) requires more than one rank.
+            tp_ep_size = self.expert_tensor_parallel_size * self.expert_model_parallel_size
+            self.moe_token_dispatcher_type = (
+                "flex" if self.num_moe_experts and tp_ep_size > 1 else "alltoall"
+            )
 
         if self.inference_flashinfer_backend not in ("trtllm", "cutlass", "auto"):
             raise ValueError(

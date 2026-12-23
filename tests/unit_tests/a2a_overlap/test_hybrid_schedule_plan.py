@@ -530,7 +530,7 @@ def test_hybrid_mtp_overlap_rejects_unscheduled_features(flag):
 
 
 def test_hybrid_mtp_overlap_rejects_cp_layout_conversion():
-    """MultiTokenPredictionBlock.prepare_cp_layout converts layouts outside the schedule."""
+    """MultiTokenPredictionBlock.prepare_inputs converts layouts outside the schedule."""
     model = _mtp_overlap_model_stub(static_cp_size=2, attention_cp_layout="zigzag")
     with pytest.raises(ValueError, match="attention_cp_layout"):
         validate_overlap_schedule(model)
