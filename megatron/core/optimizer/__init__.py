@@ -1,4 +1,4 @@
-# Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 import copy
 import logging
 import warnings
@@ -659,6 +659,21 @@ def _get_megatron_optimizer_based_on_param_groups(
     """
     # All param_groups passed here must belong to the same optimizer type (adam / sgd).
     # Callers are responsible for splitting by optimizer type before calling this function.
+
+    if config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+        from ..quantization.fake_quant import MOE_EXPERT_FAKE_QUANT_ATTR
+
+        if any(
+            getattr(p, MOE_EXPERT_FAKE_QUANT_ATTR, None) is not None
+            for chunk in model_chunks
+            for p in chunk.parameters()
+        ):
+            raise ValueError(
+                "moe_expert_fake_quant is not supported with use_precision_aware_optimizer "
+                "when FusedAdam manages master weights in place (pure BF16/FP16 without "
+                "MXFP8, non-FP32 main_params_dtype, or optimizer_cpu_offload): in-place "
+                "fake-quantization of model parameters would corrupt the master weights."
+            )
 
     if not config.use_distributed_optimizer:
         owner = f"replicated {config.optimizer}"

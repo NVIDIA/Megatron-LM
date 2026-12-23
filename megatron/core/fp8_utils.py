@@ -1,4 +1,4 @@
-# Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Utility functions related to FP8 that are used throughout Megatron core"""
 
@@ -170,7 +170,7 @@ def requantize_whole_params_from_high_precision(
                 "Whole-parameter requantization supports plain MXFP8 and blockwise FP8 "
                 f"parameters only, got {type(_unwrap_parameter_data(param)).__name__}."
             )
-    copy_tensors_to_quantized_params(params, srcs)
+    copy_tensors_to_quantized_params(params, srcs, mutate_src_for_fake_quant=True)
     post_all_gather_processing(params)
 
 
@@ -245,8 +245,12 @@ def get_grouped_tensor_members(
     return members
 
 
-def copy_tensor_to_quantized_param(param: torch.Tensor, src: torch.Tensor) -> None:
+def copy_tensor_to_quantized_param(
+    param: torch.Tensor, src: torch.Tensor, *, mutate_src_for_fake_quant: bool = False
+) -> None:
     """Copy high-precision values into TE quantized parameter storage."""
+    from megatron.core.quantization.fake_quant import maybe_fake_quantize_expert_weight
+
     dst = _unwrap_parameter_data(param)
 
     if is_grouped_tensor_with_quantized_storage(dst):
@@ -259,6 +263,8 @@ def copy_tensor_to_quantized_param(param: torch.Tensor, src: torch.Tensor) -> No
             raise NotImplementedError(
                 "Copying into grouped quantized parameters requires uniform member shapes."
             )
+
+        src = maybe_fake_quantize_expert_weight(param, src, in_place=mutate_src_for_fake_quant)
 
         # Grouped quantized tensors cannot use GroupedTensor.copy_ here because
         # the generic grouped path can rebuild member tensors through
@@ -276,12 +282,17 @@ def copy_tensor_to_quantized_param(param: torch.Tensor, src: torch.Tensor) -> No
             dst.quantizer.update_quantized(src_member, dst_member)
         return
 
+    src = maybe_fake_quantize_expert_weight(
+        param, src.view(dst.shape), in_place=mutate_src_for_fake_quant
+    )
     # Plain TE quantized tensors override copy_ to requantize into their
     # backing storage.
-    dst.copy_(src.view(dst.shape))
+    dst.copy_(src)
 
 
-def copy_tensors_to_quantized_params(params: List[torch.Tensor], srcs: List[torch.Tensor]) -> None:
+def copy_tensors_to_quantized_params(
+    params: List[torch.Tensor], srcs: List[torch.Tensor], *, mutate_src_for_fake_quant: bool = False
+) -> None:
     """List form of :func:`copy_tensor_to_quantized_param`, for a whole bucket of params.
 
     Same values, minus the per-param ``copy_`` and tensor-subclass dispatch: the quantizer is
@@ -292,9 +303,14 @@ def copy_tensors_to_quantized_params(params: List[torch.Tensor], srcs: List[torc
     Args:
         params: quantized model params to write into.
         srcs: high-precision source values, one per param, in the same order.
+        mutate_src_for_fake_quant: If True, fake-quantization for tagged MoE expert params
+            rounds ``srcs`` in place when contiguous (safe for temporary gather buffers;
+            must stay False when ``srcs`` are optimizer master weights).
     """
     if len(params) == 0:
         return
+
+    from megatron.core.quantization.fake_quant import maybe_fake_quantize_expert_weight
 
     srcs_to_cast = []
     dsts_to_cast = []
@@ -309,9 +325,14 @@ def copy_tensors_to_quantized_params(params: List[torch.Tensor], srcs: List[torc
         if quantizer is None:
             # Grouped storage quantizes per member; a missing quantizer has to be built. Both
             # cases are handled by the single-param path.
-            copy_tensor_to_quantized_param(param, src)
+            copy_tensor_to_quantized_param(
+                param, src, mutate_src_for_fake_quant=mutate_src_for_fake_quant
+            )
             continue
-        srcs_to_cast.append(src.view(dst.shape))
+        src_view = maybe_fake_quantize_expert_weight(
+            param, src.view(dst.shape), in_place=mutate_src_for_fake_quant
+        )
+        srcs_to_cast.append(src_view)
         dsts_to_cast.append(dst)
         quantizers.append(quantizer)
 

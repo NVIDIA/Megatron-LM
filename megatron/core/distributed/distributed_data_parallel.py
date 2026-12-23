@@ -1,4 +1,4 @@
-# Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import logging
 import math
@@ -140,6 +140,13 @@ class DistributedDataParallel(_BaseDataParallel):
                 raise ValueError(
                     "MoonEP with MXFP8 requires reuse_grad_buf_for_mxfp8_param_ag=True, which "
                     "the training CLI sets for --fp8-recipe mxfp8 with --fp8-param-gather."
+                )
+        if config.moe_expert_fake_quant is not None and ddp_config.fp8_param_gather:
+            if not ddp_config.reuse_grad_buf_for_mxfp8_param_ag:
+                raise ValueError(
+                    "moe_expert_fake_quant with fp8_param_gather=True requires "
+                    "reuse_grad_buf_for_mxfp8_param_ag=True, which the training CLI sets "
+                    "for --fp8-recipe mxfp8 with --fp8-param-gather."
                 )
 
     def __init__(

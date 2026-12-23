@@ -830,6 +830,19 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         super().__init__(optimizer, config, grad_scaler, init_state_fn)
         self.model_chunks = model_chunks
+        if config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+            from ..quantization.fake_quant import MOE_EXPERT_FAKE_QUANT_ATTR
+
+            if any(
+                getattr(p, MOE_EXPERT_FAKE_QUANT_ATTR, None) is not None
+                for chunk in self.model_chunks
+                for p in chunk.parameters()
+            ):
+                raise ValueError(
+                    "moe_expert_fake_quant is not supported with "
+                    "use_precision_aware_optimizer when FusedAdam manages master weights "
+                    "in place: rounding model parameters would corrupt the master weights."
+                )
         self.ddp_config = self.model_chunks[0].ddp_config
         for model_chunk in self.model_chunks:
             assert self.ddp_config == model_chunk.ddp_config
