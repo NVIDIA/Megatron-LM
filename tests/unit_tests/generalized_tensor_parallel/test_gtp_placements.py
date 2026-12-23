@@ -11,7 +11,7 @@ from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
 from megatron.core.tensor_parallel import gtp_placements
 from megatron.core.tensor_parallel.gtp_api import (
     apply_gtp_checkpoint_offsets,
-    gtp_param_is_local_owner,
+    is_gtp_empty_local_shard,
     is_gtp_row_sharded,
 )
 from megatron.core.tensor_parallel.gtp_placements import (
@@ -112,14 +112,14 @@ def test_placement_descriptors_and_gtp_api_queries():
 
     plain = torch.nn.Parameter(torch.zeros(8, 4))
     assert not is_gtp_row_sharded(plain)
-    assert gtp_param_is_local_owner(plain)
+    assert not is_gtp_empty_local_shard(plain)
 
     # Legacy stub: is_gtp_weight_remat without explicit gtp_placement defaults to row-sharded.
     stub = torch.nn.Parameter(torch.zeros(8, 4))
     stub.is_gtp_weight_remat = True
     stub.gtp_remat_size = 4
     assert is_gtp_row_sharded(stub)
-    assert gtp_param_is_local_owner(stub)
+    assert not is_gtp_empty_local_shard(stub)
 
     row_p = torch.nn.Parameter(torch.zeros(8, 4))
     row_p.is_gtp_weight_remat = True
@@ -130,28 +130,28 @@ def test_placement_descriptors_and_gtp_api_queries():
     assert row_p.gtp_placement.uses_per_weight_symm_wgrad
     assert row_p.gtp_placement.unsharded_shape_padded(row_p) == (32, 4)
     assert is_gtp_row_sharded(row_p)
-    assert gtp_param_is_local_owner(row_p)
+    assert not is_gtp_empty_local_shard(row_p)
 
     wm_owner = torch.nn.Parameter(torch.zeros(32, 4))
     wm_owner.is_gtp_weight_remat = True
     wm_owner.group = fake_group
-    wm_owner.gtp_placement = WholeMatrixPlacement(is_owner=True, matrix_shape=(32, 4))
+    wm_owner.gtp_placement = WholeMatrixPlacement(has_local_shard=True, matrix_shape=(32, 4))
     wm_empty = torch.nn.Parameter(torch.empty(0, 4))
     wm_empty.is_gtp_weight_remat = True
     wm_empty.group = fake_group
-    wm_empty.gtp_placement = WholeMatrixPlacement(is_owner=False, matrix_shape=(32, 4))
-    for p, expected_owner in ((wm_owner, True), (wm_empty, False)):
+    wm_empty.gtp_placement = WholeMatrixPlacement(has_local_shard=False, matrix_shape=(32, 4))
+    for p, expected_empty in ((wm_owner, False), (wm_empty, True)):
         assert not p.gtp_placement.uses_direct_symm_ag
         assert not p.gtp_placement.uses_per_weight_symm_wgrad
         assert p.gtp_placement.unsharded_shape_padded(p) == (32, 4)
         assert not is_gtp_row_sharded(p)
-        assert gtp_param_is_local_owner(p) is expected_owner
+        assert is_gtp_empty_local_shard(p) is expected_empty
 
     # copy_gtp_attributes preserves placement descriptor state without placement-specific keys.
     dst = torch.empty(0, 4)
     copy_gtp_attributes(dst, wm_empty)
     assert dst.gtp_placement == wm_empty.gtp_placement
-    assert not gtp_param_is_local_owner(dst)
+    assert is_gtp_empty_local_shard(dst)
     assert not is_gtp_row_sharded(dst)
 
     assert isinstance(get_gtp_placement("whole_matrix"), WholeMatrixPlacement)
@@ -188,7 +188,7 @@ def test_apply_gtp_checkpoint_offsets_and_custom_placement(monkeypatch):
     wm_p = SimpleNamespace(
         is_gtp_weight_remat=True,
         group=fake_group,
-        gtp_placement=WholeMatrixPlacement(is_owner=True, matrix_shape=(16, 8)),
+        gtp_placement=WholeMatrixPlacement(has_local_shard=True, matrix_shape=(16, 8)),
     )
     offsets_wm = [(1, 1, 2)]
     apply_gtp_checkpoint_offsets(
@@ -201,7 +201,7 @@ def test_apply_gtp_checkpoint_offsets_and_custom_placement(monkeypatch):
     class _CustomPlacement(GTPPlacement):
         name: str = "custom"
         shards_param_dim0: bool = False
-        is_owner: bool = False
+        has_local_shard: bool = False
 
         def all_gather(self, weights, outputs, *, fwd):
             return GTPCollectiveResult(outputs)
@@ -213,7 +213,7 @@ def test_apply_gtp_checkpoint_offsets_and_custom_placement(monkeypatch):
         is_gtp_weight_remat=True, group=fake_group, gtp_placement=_CustomPlacement()
     )
     assert not is_gtp_row_sharded(custom_p)
-    assert not gtp_param_is_local_owner(custom_p)
+    assert is_gtp_empty_local_shard(custom_p)
 
 
 @pytest.mark.parametrize("shape", [(33, 17), (64, 32)])
@@ -246,13 +246,13 @@ def test_bf16_initialization_from_row_shards(shape):
     assert not old_ids.intersection(id(param) for param in gtp._GTP_PARAMS)
     for index, param in enumerate(weights):
         assert isinstance(param.gtp_placement, WholeMatrixPlacement)
-        assert gtp_param_is_local_owner(param) == (index // 2 == group.rank())
+        assert is_gtp_empty_local_shard(param) == (index // 2 != group.rank())
         assert param.gtp_remat_size == 1
         assert tuple(param._unsharded_shape) == shape
         assert param.pad_length == 0
         assert param.gtp_replica_group is group
         assert param.requires_grad
-        if gtp_param_is_local_owner(param):
+        if not is_gtp_empty_local_shard(param):
             torch.testing.assert_close(param, expected[index], rtol=0, atol=0)
         else:
             assert tuple(param.shape) == (0, cols)

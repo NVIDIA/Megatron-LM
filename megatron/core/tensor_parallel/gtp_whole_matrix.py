@@ -108,12 +108,14 @@ def initialize_whole_matrix_storage(module) -> None:
     _GTP_PARAMS[:] = [param for param in _GTP_PARAMS if id(param) not in old_ids]
     new_weights = []
     for idx, old in enumerate(old_weights):
-        is_owner = owned.start <= idx < owned.stop
-        value = complete[idx - owned.start].contiguous() if is_owner else None
+        has_local_shard = owned.start <= idx < owned.stop
+        value = complete[idx - owned.start].contiguous() if has_local_shard else None
         param = _make_storage_parameter(old, value)
         copy_tensor_model_parallel_attributes(param, old)
         param.pad_length = 0
-        param.gtp_placement = WholeMatrixPlacement(is_owner=is_owner, matrix_shape=(rows, cols))
+        param.gtp_placement = WholeMatrixPlacement(
+            has_local_shard=has_local_shard, matrix_shape=(rows, cols)
+        )
         _gtp_attach_attrs(
             param, group, is_grouped=True, expert_idx=idx, replica_group=old.gtp_replica_group
         )

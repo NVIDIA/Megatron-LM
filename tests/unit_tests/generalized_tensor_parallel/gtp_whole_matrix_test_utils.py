@@ -15,7 +15,7 @@ from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
     _GTP_PARAMS,
     reset_gtp_state,
 )
-from megatron.core.tensor_parallel.gtp_api import gtp_param_is_local_owner, is_gtp_row_sharded
+from megatron.core.tensor_parallel.gtp_api import is_gtp_empty_local_shard, is_gtp_row_sharded
 from megatron.core.tensor_parallel.gtp_placements import WholeMatrixPlacement
 from tests.unit_tests.test_fp8_param import TestFP8Param as _FP8Harness
 
@@ -64,7 +64,7 @@ class _OwnerHarness(_FP8Harness):
             assert not p.needs_nccl_mem
             assert not getattr(p, "is_in_symm_pool", False)
             assert id(p) in buffered and tuple(p.main_grad.shape) == tuple(p.shape)
-            if gtp_param_is_local_owner(p):
+            if not is_gtp_empty_local_shard(p):
                 assert tuple(p.shape) == tuple(p._unsharded_shape_padded)
             else:
                 assert p.numel() == 0 and id(p) not in optimized
@@ -73,7 +73,7 @@ class _OwnerHarness(_FP8Harness):
             params = [p for g in inner.param_groups for p in g["params"]]
             if params and all(
                 isinstance(getattr(p, "gtp_placement", None), WholeMatrixPlacement)
-                and gtp_param_is_local_owner(p)
+                and not is_gtp_empty_local_shard(p)
                 for p in params
             ):
                 orig_inner = inner.step
@@ -165,7 +165,7 @@ def _expert_state(harness, fields=("master", "momentum")):
             continue
         for field in fields:
             local = None
-            if gtp_param_is_local_owner(p):
+            if not is_gtp_empty_local_shard(p):
                 local = p.main_grad if field == "gradient" else _optimizer_value(p, field, momentum)
             if not is_gtp_row_sharded(p):
                 full = torch.empty(p._unsharded_shape_padded, dtype=torch.float32, device=p.device)
@@ -173,7 +173,7 @@ def _expert_state(harness, fields=("master", "momentum")):
                     full.copy_(local)
                 ranks = torch.distributed.get_process_group_ranks(p.group)
                 owner = torch.tensor(
-                    [ranks[p.group.rank()] if gtp_param_is_local_owner(p) else 0],
+                    [0 if is_gtp_empty_local_shard(p) else ranks[p.group.rank()]],
                     dtype=torch.int64,
                     device=p.device,
                 )

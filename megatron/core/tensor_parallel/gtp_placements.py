@@ -58,7 +58,7 @@ class GTPPlacement(ABC):
 
     name: str = ""
     shards_param_dim0: bool = True
-    is_owner: bool = True
+    has_local_shard: bool = True
     uses_direct_symm_ag: bool = True
     uses_per_weight_symm_wgrad: bool = True
 
@@ -248,7 +248,7 @@ def grouped_gather_along_first_dim(
 class WholeMatrixPlacement(GTPPlacement):
     """Assemble expert matrices from owners; reduce complete gradients onto those owners."""
 
-    is_owner: bool = True
+    has_local_shard: bool = True
     matrix_shape: tuple[int, int] | None = None
     name: str = "whole_matrix"
     shards_param_dim0: bool = False

@@ -70,10 +70,10 @@ def is_gtp_row_sharded(param) -> bool:
     return True if placement is None else placement.shards_param_dim0
 
 
-def gtp_param_is_local_owner(param) -> bool:
-    """True if this rank holds local parameter storage (False for empty placeholders)."""
+def is_gtp_empty_local_shard(param) -> bool:
+    """True when ``param`` is a GTP tensor whose local shard on this rank is empty."""
     placement = getattr(param, "gtp_placement", None)
-    return True if placement is None else placement.is_owner
+    return placement is not None and not placement.has_local_shard
 
 
 def apply_gtp_checkpoint_offsets(
@@ -113,10 +113,10 @@ __all__ = [
     "is_graphed_chain",
     "get_rs_stream",
     "gtp_native_fp8_load_context",
-    "gtp_param_is_local_owner",
     "gtp_remat_shard_dim0",
     "gtp_remat_slice_rows",
     "gtp_replica_rank",
+    "is_gtp_empty_local_shard",
     "is_gtp_param",
     "is_gtp_row_sharded",
     "initialize_graph_wgrad_rings",

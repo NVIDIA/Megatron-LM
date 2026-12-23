@@ -3668,12 +3668,12 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
                 unexpected_keys,
                 error_msgs,
             )
-            # Nonowners have no model payload in a distributed checkpoint. Owners still
-            # undergo normal strict validation; changed owners request the same global key.
-            from megatron.core.tensor_parallel.gtp_api import gtp_param_is_local_owner
+            # Ranks with empty local shards have no model payload in a distributed checkpoint.
+            # Ranks holding local shards still undergo normal strict validation.
+            from megatron.core.tensor_parallel.gtp_api import is_gtp_empty_local_shard
 
             for name, param in self.named_parameters(recurse=False):
-                if not gtp_param_is_local_owner(param):
+                if is_gtp_empty_local_shard(param):
                     key = prefix + name
                     if key in missing_keys:
                         missing_keys.remove(key)
@@ -3707,12 +3707,12 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
             local_expert_indices_offset = get_pg_rank(self._pg_collection.ep) * checkpoint_gemms
             ep_axis = len(sharded_offsets)
             extra_states = self._split_extra_state(full_state_dict["_extra_state"])
-            from megatron.core.tensor_parallel.gtp_api import gtp_param_is_local_owner
+            from megatron.core.tensor_parallel.gtp_api import is_gtp_empty_local_shard
 
             for gemm_idx in range(checkpoint_gemms):
                 global_expert_idx = local_expert_indices_offset + gemm_idx
                 weight = get_gemm_tensor("weight", gemm_idx)
-                store_weight = gtp_param_is_local_owner(weight)
+                store_weight = not is_gtp_empty_local_shard(weight)
                 state_dict = {f"{gemm_idx}._extra_state": extra_states[gemm_idx]}
                 if store_weight:
                     state_dict[f"{gemm_idx}.weight"] = weight

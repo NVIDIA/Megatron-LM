@@ -299,21 +299,21 @@ class TestGradNormWithModuleLocalGTP:
 def test_whole_matrix_placeholder_handling():
     """whole_matrix non-owner empty placeholders: attr copy, optimizer skip, and zero param norm."""
     from megatron.core.optimizer import OptimizerConfig, _get_param_groups
-    from megatron.core.tensor_parallel.gtp_api import gtp_param_is_local_owner
+    from megatron.core.tensor_parallel.gtp_api import is_gtp_empty_local_shard
     from megatron.core.tensor_parallel.gtp_placements import WholeMatrixPlacement
     from megatron.core.tensor_parallel.layers import copy_gtp_attributes
     from megatron.training.utils import common_utils
 
     Utils.initialize_distributed()
     owner = torch.nn.Parameter(torch.full((4, 4), 2.0, device="cuda"))
-    owner.gtp_placement = WholeMatrixPlacement(is_owner=True, matrix_shape=(4, 4))
+    owner.gtp_placement = WholeMatrixPlacement(has_local_shard=True, matrix_shape=(4, 4))
     empty = torch.nn.Parameter(torch.empty(0, 4, device="cuda"))
-    empty.gtp_placement = WholeMatrixPlacement(is_owner=False, matrix_shape=(4, 4))
+    empty.gtp_placement = WholeMatrixPlacement(has_local_shard=False, matrix_shape=(4, 4))
 
     dst = torch.empty(4, 4, device="cuda")
     copy_gtp_attributes(dst, owner)
-    assert isinstance(dst.gtp_placement, WholeMatrixPlacement) and gtp_param_is_local_owner(dst)
-    assert not gtp_param_is_local_owner(empty)
+    assert isinstance(dst.gtp_placement, WholeMatrixPlacement) and not is_gtp_empty_local_shard(dst)
+    assert is_gtp_empty_local_shard(empty)
 
     mod = torch.nn.Module()
     mod.owner, mod.empty = owner, empty

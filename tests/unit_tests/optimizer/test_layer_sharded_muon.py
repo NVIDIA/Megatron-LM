@@ -557,7 +557,7 @@ def test_persistent_owners_match_local_reference_bitwise(monkeypatch, mode):
     from megatron.core.tensor_parallel.gtp_placements import WholeMatrixPlacement
 
     for p in params:
-        p.gtp_placement = WholeMatrixPlacement(is_owner=True, matrix_shape=tuple(p.shape))
+        p.gtp_placement = WholeMatrixPlacement(has_local_shard=True, matrix_shape=tuple(p.shape))
     opt = (
         _muon([{'params': params}], gtp_remat_group=_world())
         if mode == 'layer_sharded'
