@@ -36,13 +36,17 @@ from megatron.training.checkpointing import (
     _maybe_setup_gpt_to_hybrid_load,
     _read_checkpoint_run_config,
     check_checkpoint_args,
+    checkpoint_exists,
     get_checkpoint_tracker_filename,
     get_checkpoint_version,
+    get_load_checkpoint_path,
     load_args_from_checkpoint,
     load_checkpoint,
     maybe_load_dataloader_state,
     maybe_save_dataloader_state,
     read_metadata,
+    resolve_checkpoint_iteration,
+    resolve_checkpoint_load_dir,
     save_checkpoint,
     set_checkpoint_version,
 )
@@ -1107,10 +1111,11 @@ def init_model_parallel():
 
 
 @pytest.mark.parametrize("ckpt_format", ["torch_dcp"])
+@pytest.mark.parametrize("from_iteration_dir", [False, True])
 def test_load_base_checkpoint(
-    init_model_parallel, create_ckpt_load_args, ckpt_format, tmp_path_dist_ckpt
+    init_model_parallel, create_ckpt_load_args, ckpt_format, tmp_path_dist_ckpt, from_iteration_dir
 ):
-    """Test _load_base_checkpoint."""
+    """Test _load_base_checkpoint, from the checkpoint root or from the iteration directory."""
 
     if ckpt_format == "torch_dcp" and not is_torch_min_version("2.4.0"):
         pytest.skip("torch_dcp requires torch >= 2.4.0")
@@ -1123,7 +1128,7 @@ def test_load_base_checkpoint(
 
         sync_checkpoint_config(args)
         state_dict, checkpoint_name, release, ckpt_type = _load_base_checkpoint(
-            load_dir, args, rank0=True
+            load_dir / "iter_0000123" if from_iteration_dir else load_dir, args, rank0=True
         )
 
     assert state_dict["args"] == "dummy"
@@ -1951,6 +1956,178 @@ def test_read_metadata_non_distributed(tmp_path, metadata_content, expected_iter
     assert release == expected_release, f"Expected release={expected_release}, got {release}"
 
 
+@pytest.mark.parametrize("content", ["garbage", "-3"])
+def test_read_metadata_rejects_an_invalid_tracker(tmp_path, content):
+    tracker = tmp_path / "latest_checkpointed_iteration.txt"
+    tracker.write_text(content)
+    with pytest.raises(ValueError, match="Invalid checkpoint"):
+        read_metadata(str(tracker), all_reduce=False)
+
+
+def _write_trackers(root, tracker=None, train_state=None, release=False):
+    root.mkdir(parents=True, exist_ok=True)
+    if tracker is not None:
+        (root / "latest_checkpointed_iteration.txt").write_text(str(tracker))
+    if train_state is not None:
+        torch.save(
+            TrainState(iteration=train_state, release=release).state_dict(),
+            get_checkpoint_train_state_filename(str(root), prefix="latest"),
+        )
+
+
+@pytest.mark.parametrize(
+    "trackers, ckpt_step, expected",
+    [
+        (dict(tracker=10), None, (10, False)),
+        (dict(tracker=10, train_state=20), None, (20, False)),
+        (dict(tracker="release"), None, (0, True)),
+        (dict(train_state=20, release=True), None, (20, True)),
+        # An explicit step selects that iteration: 0 included, and never the release directory.
+        (dict(tracker=10), 0, (0, False)),
+        (dict(tracker="release"), 7, (7, False)),
+        (dict(train_state=20, release=True), 7, (7, False)),
+        (dict(), 7, (7, False)),
+    ],
+)
+def test_resolve_checkpoint_iteration_from_a_root(tmp_path, trackers, ckpt_step, expected):
+    _write_trackers(tmp_path, **trackers)
+    selection = resolve_checkpoint_iteration(str(tmp_path), ckpt_step=ckpt_step, collective=False)
+    iteration, release = expected
+    assert (selection.iteration, selection.release) == expected
+    assert selection.root == str(tmp_path)
+    assert selection.explicit is (ckpt_step is not None)
+    assert selection.path == str(tmp_path / ("release" if release else f"iter_{iteration:07d}"))
+
+
+def test_a_root_without_a_tracker_selects_nothing(tmp_path):
+    selection = resolve_checkpoint_iteration(str(tmp_path), collective=False)
+    assert not selection.found and selection.path is None
+    assert selection.tracker_filename == get_checkpoint_tracker_filename(str(tmp_path))
+    assert not checkpoint_exists(str(tmp_path))
+    assert not resolve_checkpoint_iteration(None).found
+
+
+@pytest.mark.parametrize(
+    "marker", ["run_config.yaml", "train_state.pt", "metadata.json", ".metadata"]
+)
+@pytest.mark.parametrize(
+    "leaf, iteration, release", [("iter_0000005", 5, False), ("release", 0, True)]
+)
+def test_an_iteration_directory_selects_itself(tmp_path, marker, leaf, iteration, release):
+    root = tmp_path / "ckpt"
+    _write_trackers(root, tracker=10)  # The root's tracker is not consulted.
+    directory = root / leaf
+    directory.mkdir()
+    (directory / marker).write_text("")
+
+    for path in (str(directory), f"{directory}/"):
+        selection = resolve_checkpoint_iteration(path)
+        assert (selection.root, selection.iteration, selection.release) == (
+            str(root),
+            iteration,
+            release,
+        )
+        assert selection.explicit and selection.path == str(directory)
+    assert checkpoint_exists(str(directory))
+    if not release:
+        assert resolve_checkpoint_iteration(str(directory), ckpt_step=5).path == str(directory)
+    with pytest.raises(ValueError, match="conflicts"):
+        resolve_checkpoint_iteration(str(directory), ckpt_step=6)
+
+
+@pytest.mark.parametrize("leaf", ["export", "iter_5"])
+def test_an_iteration_directory_needs_an_iteration_name(tmp_path, leaf):
+    directory = tmp_path / leaf
+    directory.mkdir()
+    (directory / "metadata.json").write_text("{}")
+    with pytest.raises(ValueError, match="iteration is unknown"):
+        resolve_checkpoint_iteration(str(directory))
+
+
+@pytest.mark.parametrize("selector", ["tracker", "ckpt_step", "iteration_dir"])
+def test_an_explicit_iteration_is_not_replaced_by_a_newer_non_persistent_checkpoint(
+    tmp_path, monkeypatch, selector
+):
+    """A newer non-persistent checkpoint wins over the tracked iteration, but not over one that
+    ``ckpt_step`` or an iteration directory names."""
+    root = tmp_path / "ckpt"
+    for leaf in ("iter_0000010", "iter_0000020"):
+        (root / leaf).mkdir(parents=True)
+        (root / leaf / "metadata.json").write_text("{}")
+    _write_trackers(root, tracker=20)
+    _write_trackers(root / "non_persistent", tracker=30)
+    load = root / "iter_0000010" if selector == "iteration_dir" else root
+    checkpoint = CheckpointConfig(
+        load=str(load),
+        non_persistent_ckpt_type="global",
+        ckpt_step=10 if selector == "ckpt_step" else None,
+    )
+    reads = []
+
+    def read_non_persistent(directory, args, rank0, state_dict, iteration, *a, **k):
+        reads.append(("non_persistent", iteration))
+        return {}, directory, False, CheckpointType.GLOBAL
+
+    def read_persistent(directory, args, rank0, state_dict, iteration, release, **k):
+        reads.append(("persistent", directory, iteration))
+        return {}, directory, release, CheckpointType.GLOBAL
+
+    monkeypatch.setattr(checkpointing, "_load_non_persistent_base_checkpoint", read_non_persistent)
+    monkeypatch.setattr(checkpointing, "_get_checkpoint_format", lambda *a, **k: "torch_dist")
+    monkeypatch.setattr(checkpointing, "_load_global_dist_base_checkpoint", read_persistent)
+    with mock.patch("torch.distributed.is_initialized", return_value=False):
+        _load_base_checkpoint(str(load), SimpleNamespace(), rank0=True, checkpoint=checkpoint)
+    if selector == "tracker":
+        assert reads == [("non_persistent", 30)]
+    else:
+        assert reads == [("persistent", str(root), 10)]
+
+
+@pytest.mark.parametrize(
+    "resume_leaf, pretrained_leaf, expected",
+    [
+        # The run's step selects its own iteration even when its root has no tracker.
+        ("iter_0000007", None, ("resume", 7)),
+        # A genuine fallback selects the pretrained checkpoint's iteration, not the run's step.
+        (None, None, ("pretrained", 5)),
+        (None, "iter_0000005", ("pretrained", 5)),
+    ],
+)
+def test_ckpt_step_selects_in_the_load_directory_not_in_the_pretrained_fallback(
+    tmp_path, monkeypatch, resume_leaf, pretrained_leaf, expected
+):
+    resume_root, pretrained_root = tmp_path / "resume", tmp_path / "pretrained"
+    resume_root.mkdir()
+    leaves = [pretrained_root / "iter_0000005"]
+    if resume_leaf is not None:
+        leaves.append(resume_root / resume_leaf)
+    for leaf in leaves:
+        leaf.mkdir(parents=True)
+        (leaf / "metadata.json").write_text("{}")
+    _write_trackers(pretrained_root, tracker=5)
+    pretrained = pretrained_root / pretrained_leaf if pretrained_leaf else pretrained_root
+    checkpoint = CheckpointConfig(
+        load=str(resume_root), pretrained_checkpoint=str(pretrained), ckpt_step=7
+    )
+    reads = []
+
+    def read_persistent(directory, args, rank0, state_dict, iteration, release, **k):
+        reads.append((directory, iteration))
+        return {}, directory, release, CheckpointType.GLOBAL
+
+    monkeypatch.setattr(checkpointing, "_get_checkpoint_format", lambda *a, **k: "torch_dist")
+    monkeypatch.setattr(checkpointing, "_load_global_dist_base_checkpoint", read_persistent)
+    with mock.patch("torch.distributed.is_initialized", return_value=False):
+        load_dir, fallback = resolve_checkpoint_load_dir(checkpoint)
+        _load_base_checkpoint(load_dir, SimpleNamespace(), rank0=True, checkpoint=checkpoint)
+        path = get_load_checkpoint_path(load_dir, checkpoint)
+    which, iteration = expected
+    root = resume_root if which == "resume" else pretrained_root
+    assert fallback is (which == "pretrained")
+    assert reads == [(str(root), iteration)]
+    assert path == str(root / f"iter_{iteration:07d}")
+
+
 def _describe_metadata_run(
     run_config,
     use_distributed_optimizer=False,
@@ -2231,7 +2408,9 @@ def test_the_pretrained_fallback_makes_the_load_weights_only(
         return None, "", False, None  # Nothing to load: the call ends after the fallback.
 
     monkeypatch.setattr(checkpointing, "get_args", lambda: args)
-    monkeypatch.setattr(checkpointing, "checkpoint_exists", lambda path: path == "/pretrained")
+    monkeypatch.setattr(
+        checkpointing, "checkpoint_exists", lambda path, *, ckpt_step=None: path == "/pretrained"
+    )
     monkeypatch.setattr(checkpointing, "unwrap_model", lambda value: value)
     monkeypatch.setattr(
         checkpointing, "_otel_managed_span", lambda *a, **k: contextlib.nullcontext()
@@ -2268,7 +2447,9 @@ def test_the_load_directory_is_the_sections_unless_passed(
 
     monkeypatch.setattr(checkpointing, "get_args", lambda: args)
     monkeypatch.setattr(
-        checkpointing, "checkpoint_exists", lambda path: path in ("/run", "/pretrained", "/teacher")
+        checkpointing,
+        "checkpoint_exists",
+        lambda path, *, ckpt_step=None: path in ("/run", "/pretrained", "/teacher"),
     )
     monkeypatch.setattr(checkpointing, "unwrap_model", lambda value: value)
     monkeypatch.setattr(
@@ -2312,7 +2493,9 @@ def test_the_pretrained_reference_load_requests_the_llm_only_metadata(
     run_config.checkpoint.pretrained_checkpoint = "/pretrained"
     run_config.checkpoint.ckpt_format = "torch_dist"
     monkeypatch.setattr(checkpointing, "get_args", lambda: args)
-    monkeypatch.setattr(checkpointing, "checkpoint_exists", lambda path: path == "/pretrained")
+    monkeypatch.setattr(
+        checkpointing, "checkpoint_exists", lambda path, *, ckpt_step=None: path == "/pretrained"
+    )
     monkeypatch.setattr(checkpointing, "unwrap_model", lambda value: value)
     monkeypatch.setattr(
         checkpointing, "_otel_managed_span", lambda *a, **k: contextlib.nullcontext()
@@ -2375,7 +2558,9 @@ def _stub_loader_to_the_policy(monkeypatch, args, existing, loads):
         return None, "", False, None
 
     monkeypatch.setattr("megatron.training.global_vars._GLOBAL_ARGS", args)
-    monkeypatch.setattr(checkpointing, "checkpoint_exists", lambda path: path in existing)
+    monkeypatch.setattr(
+        checkpointing, "checkpoint_exists", lambda path, *, ckpt_step=None: path in existing
+    )
     monkeypatch.setattr(checkpointing, "unwrap_model", lambda value: value)
     monkeypatch.setattr(
         checkpointing, "_otel_managed_span", lambda *a, **k: contextlib.nullcontext()
@@ -2453,7 +2638,9 @@ def test_only_the_primary_load_records_the_finetune_classification(
 
     # A later primary resume of a saved run resets the classification.
     run_config.checkpoint.load = "/saved"
-    monkeypatch.setattr(checkpointing, "checkpoint_exists", lambda path: path == "/saved")
+    monkeypatch.setattr(
+        checkpointing, "checkpoint_exists", lambda path, *, ckpt_step=None: path == "/saved"
+    )
     load_checkpoint([object()], None, None, restore_training_state=True, record_finetune=True)
     assert train_state.effective_finetune is False
     assert run_config.checkpoint.finetune is False

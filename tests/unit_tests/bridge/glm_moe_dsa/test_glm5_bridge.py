@@ -996,6 +996,7 @@ def test_mtp_layer_leaves_the_mhc_stream_reduction_to_the_mtp_block(
 ) -> None:
     """As in Megatron Core, the MTP layer post-processes its output only without mHC residual streams."""
     from megatron.bridge.models.glm.glm5.modeling import hybrid_stack
+    from megatron.core.transformer.layer_interface import AuxInputs
 
     stack_output = torch.full((3, 1, 8), 2.0)
     monkeypatch.setattr(
@@ -1006,7 +1007,8 @@ def test_mtp_layer_leaves_the_mhc_stream_reduction_to_the_mtp_block(
     postprocessed = []
     # Only the attributes the GLM override reads; the projection and the stack are stand-ins.
     layer = object.__new__(hybrid_stack.GLMHybridMTPLayer)
-    layer.config = SimpleNamespace(sequence_parallel=False)
+    torch.nn.Module.__init__(layer)
+    layer.config = SimpleNamespace(sequence_parallel=False, recompute_granularity=None)
     layer.mhc_enabled = mhc_enabled
     layer.mtp_model_layer = object()
     layer._concat_embeddings = lambda hidden_states, decoder_input: hidden_states
@@ -1014,7 +1016,7 @@ def test_mtp_layer_leaves_the_mhc_stream_reduction_to_the_mtp_block(
         lambda hidden_states: postprocessed.append(hidden_states) or hidden_states[..., :2]
     )
 
-    output = layer._proj_and_transformer_layer(torch.zeros(3, 1, 8), torch.zeros(3, 1, 8))
+    output = layer(torch.zeros(3, 1, 8), torch.zeros(3, 1, 8), AuxInputs())
 
     if mhc_enabled:
         assert postprocessed == []

@@ -20,6 +20,7 @@
 
 import math
 import os
+import weakref
 from types import SimpleNamespace
 from unittest import mock
 
@@ -46,6 +47,7 @@ from megatron.bridge.models.beam.modeling.model import (
     ssmax_packed_positions,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.layer_interface import LayerAuxOutputs
 from megatron.core.transformer.module import Float16Module
 
 
@@ -506,6 +508,10 @@ class _Branch(torch.nn.Module):
     def forward(self, x, **kwargs):
         return torch.nn.functional.linear(x, self.weight), self.bias
 
+    def forward_interface(self, hidden_states, aux_inputs):
+        output, bias = self(hidden_states)
+        return output, LayerAuxOutputs(bias=bias)
+
 
 class _PostNorm(torch.nn.RMSNorm):
     def __init__(self, config, hidden_size, eps):
@@ -602,6 +608,15 @@ def test_split_layers_forward_backward(beam_layer, post_norm, depth_scaling):
     for actual_grad, expected_grad in zip(actual_grads, expected_grads):
         torch.testing.assert_close(actual_grad, expected_grad, rtol=1e-4, atol=1e-5)
         assert torch.isfinite(actual_grad).all() and actual_grad.count_nonzero() > 0
+
+
+@pytest.mark.parametrize("factory", [_attention_layer, _mlp_layer])
+def test_beam_layer_released_without_cyclic_gc(factory):
+    """A forked worker must not inherit a dead layer still holding process groups."""
+    layer = factory(_layer_config(post_norm=True, depth_scaling=True), 1)
+    ref = weakref.ref(layer)
+    del layer
+    assert ref() is None
 
 
 def test_absent_sublayer_keeps_its_identity_bda():
