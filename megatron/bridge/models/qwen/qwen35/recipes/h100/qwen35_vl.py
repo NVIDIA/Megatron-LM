@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Qwen3.5-VL pretraining and full SFT using MLM config types and MLM's training loop.
+"""Qwen3.5-VL pretraining, full SFT and LoRA using MLM config types and MLM's training loop.
 
 The settings follow Megatron Bridge's H100 Qwen3.5-VL recipes of the same names at
 c935cf1354b6b5e953b5fddc2d031e6237374be6, adapted to native MLM config ownership. Qwen3.6-VL
@@ -11,6 +11,10 @@ c935cf1354b6b5e953b5fddc2d031e6237374be6, adapted to native MLM config ownership
 - The ``*_sft_*`` recipes fine-tune on CORD-v2 receipts from the Hugging Face Hub
   (``naver-clova-ix/cord-v2``), processed into chat turns. Load the base checkpoint with
   ``checkpoint.pretrained_checkpoint=<path>``.
+- The ``*_peft_*`` recipes train LoRA adapters on the same CORD-v2 data and keep the base
+  weights frozen. They require ``checkpoint.pretrained_checkpoint=<path>``, a Megatron
+  checkpoint of the model; adapter checkpoints go to ``checkpoint.save``. Bridge's recipes of
+  these names also accept DoRA, which native PEFT does not support.
 
 Constructing a recipe reads the checkpoint's config from the Hugging Face Hub; no weights are
 downloaded. Training startup loads the processor, and the SFT recipes download CORD-v2. Image
@@ -60,6 +64,7 @@ from megatron.bridge.models.common.recipes.common import _pretrain_common, _sft_
 from megatron.bridge.models.qwen.qwen35.qwen35_vl_config import Qwen35VLTransformerConfig
 from megatron.training.config import PretrainConfigContainer
 from megatron.training.config.mixed_precision import bf16_mixed
+from megatron.training.peft import LoRAConfig
 
 _VLM_STEP = "megatron.training.forward_steps.vlm_step:forward_step"
 
@@ -687,6 +692,431 @@ def qwen35_vl_397b_a17b_sft_128gpu_h100_bf16_config() -> PretrainConfigContainer
     return cfg
 
 
+# =============================================================================
+# Dense LoRA on CORD-v2 (800M, 2B, 4B, 9B, 27B)
+# =============================================================================
+
+
+def qwen35_vl_800m_peft_1gpu_h100_bf16_config() -> PretrainConfigContainer:
+    """Return LoRA fine-tuning of Qwen3.5-VL 800M on CORD-v2 for one H100 GPU.
+
+    TP1, MBS 4, GBS 32, sequence length 4096, LR 1e-4.
+    """
+    cfg = _sft_common()
+    hf_path = "Qwen/Qwen3.5-0.8B"
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    cfg.model.seq_length = 4096
+    transformer = cfg.model.transformer
+    transformer.gdn_pre_gated_delta_rule_fusion = True
+    transformer.offload_modules = None
+    cfg.train.train_iters = 300000
+    cfg.train.global_batch_size = 32
+    cfg.train.micro_batch_size = 4
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
+    cfg.validation.eval_interval = 500
+    cfg.optimizer.lr = 1e-4
+    cfg.optimizer.min_lr = 3e-5
+    cfg.optimizer.adam_beta2 = 0.95
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+    cfg.scheduler.lr_warmup_iters = 200
+    cfg.scheduler.lr_decay_iters = 300000
+    cfg.scheduler.lr_wsd_decay_iters = 300000
+    cfg.ddp.average_in_collective = True
+    cfg.ddp.data_parallel_sharding_strategy = "optim_grads_params"
+    cfg.data.dataset = DirectHFSFTDatasetConfig(
+        seq_length=4096,
+        source=HFDatasetSourceConfig(dataset_name="cord_v2"),
+        hf_processor_path=hf_path,
+    )
+    cfg.data.dataloader.num_workers = 2
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 32000
+    cfg.logger.log_interval = 10
+    cfg.checkpoint.save_interval = 500
+    cfg.rng.seed = 1234
+    cfg.mixed_precision = "bf16_mixed"
+    cfg.forward_step = _VLM_STEP
+    cfg.model.peft = LoRAConfig()
+    return cfg
+
+
+def qwen35_vl_2b_peft_1gpu_h100_bf16_config() -> PretrainConfigContainer:
+    """Return LoRA fine-tuning of Qwen3.5-VL 2B on CORD-v2 for one H100 GPU.
+
+    TP1, MBS 4, GBS 32, sequence length 4096, LR 1e-4.
+    """
+    cfg = _sft_common()
+    hf_path = "Qwen/Qwen3.5-2B"
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    cfg.model.seq_length = 4096
+    transformer = cfg.model.transformer
+    transformer.gdn_pre_gated_delta_rule_fusion = True
+    transformer.offload_modules = None
+    cfg.train.train_iters = 300000
+    cfg.train.global_batch_size = 32
+    cfg.train.micro_batch_size = 4
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
+    cfg.validation.eval_interval = 500
+    cfg.optimizer.lr = 1e-4
+    cfg.optimizer.min_lr = 3e-5
+    cfg.optimizer.adam_beta2 = 0.95
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+    cfg.scheduler.lr_warmup_iters = 200
+    cfg.scheduler.lr_decay_iters = 300000
+    cfg.scheduler.lr_wsd_decay_iters = 300000
+    cfg.ddp.average_in_collective = True
+    cfg.ddp.data_parallel_sharding_strategy = "optim_grads_params"
+    cfg.data.dataset = DirectHFSFTDatasetConfig(
+        seq_length=4096,
+        source=HFDatasetSourceConfig(dataset_name="cord_v2"),
+        hf_processor_path=hf_path,
+    )
+    cfg.data.dataloader.num_workers = 2
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 32000
+    cfg.logger.log_interval = 10
+    cfg.checkpoint.save_interval = 500
+    cfg.rng.seed = 1234
+    cfg.mixed_precision = "bf16_mixed"
+    cfg.forward_step = _VLM_STEP
+    cfg.model.peft = LoRAConfig()
+    return cfg
+
+
+def qwen35_vl_4b_peft_1gpu_h100_bf16_config() -> PretrainConfigContainer:
+    """Return LoRA fine-tuning of Qwen3.5-VL 4B on CORD-v2 for one H100 GPU.
+
+    TP1, MBS 4, GBS 32, sequence length 4096, LR 1e-4.
+    """
+    cfg = _sft_common()
+    hf_path = "Qwen/Qwen3.5-4B"
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    cfg.model.seq_length = 4096
+    transformer = cfg.model.transformer
+    transformer.gdn_pre_gated_delta_rule_fusion = True
+    transformer.offload_modules = None
+    cfg.train.train_iters = 300000
+    cfg.train.global_batch_size = 32
+    cfg.train.micro_batch_size = 4
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
+    cfg.validation.eval_interval = 500
+    cfg.optimizer.lr = 1e-4
+    cfg.optimizer.min_lr = 3e-5
+    cfg.optimizer.adam_beta2 = 0.95
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+    cfg.scheduler.lr_warmup_iters = 200
+    cfg.scheduler.lr_decay_iters = 300000
+    cfg.scheduler.lr_wsd_decay_iters = 300000
+    cfg.ddp.average_in_collective = True
+    cfg.ddp.data_parallel_sharding_strategy = "optim_grads_params"
+    cfg.data.dataset = DirectHFSFTDatasetConfig(
+        seq_length=4096,
+        source=HFDatasetSourceConfig(dataset_name="cord_v2"),
+        hf_processor_path=hf_path,
+    )
+    cfg.data.dataloader.num_workers = 2
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 32000
+    cfg.logger.log_interval = 10
+    cfg.checkpoint.save_interval = 500
+    cfg.rng.seed = 1234
+    cfg.mixed_precision = "bf16_mixed"
+    cfg.forward_step = _VLM_STEP
+    cfg.model.peft = LoRAConfig()
+    return cfg
+
+
+def qwen35_vl_9b_peft_1gpu_h100_bf16_config() -> PretrainConfigContainer:
+    """Return LoRA fine-tuning of Qwen3.5-VL 9B on CORD-v2 for one H100 GPU.
+
+    TP1, MBS 4, GBS 32, sequence length 4096, LR 1e-4.
+    """
+    cfg = _sft_common()
+    hf_path = "Qwen/Qwen3.5-9B"
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    cfg.model.seq_length = 4096
+    transformer = cfg.model.transformer
+    transformer.gdn_pre_gated_delta_rule_fusion = True
+    transformer.offload_modules = None
+    cfg.train.train_iters = 300000
+    cfg.train.global_batch_size = 32
+    cfg.train.micro_batch_size = 4
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
+    cfg.validation.eval_interval = 500
+    cfg.optimizer.lr = 1e-4
+    cfg.optimizer.min_lr = 3e-5
+    cfg.optimizer.adam_beta2 = 0.95
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+    cfg.scheduler.lr_warmup_iters = 200
+    cfg.scheduler.lr_decay_iters = 300000
+    cfg.scheduler.lr_wsd_decay_iters = 300000
+    cfg.ddp.average_in_collective = True
+    cfg.ddp.data_parallel_sharding_strategy = "optim_grads_params"
+    cfg.data.dataset = DirectHFSFTDatasetConfig(
+        seq_length=4096,
+        source=HFDatasetSourceConfig(dataset_name="cord_v2"),
+        hf_processor_path=hf_path,
+    )
+    cfg.data.dataloader.num_workers = 2
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 32000
+    cfg.logger.log_interval = 10
+    cfg.checkpoint.save_interval = 500
+    cfg.rng.seed = 1234
+    cfg.mixed_precision = "bf16_mixed"
+    cfg.forward_step = _VLM_STEP
+    cfg.model.peft = LoRAConfig()
+    return cfg
+
+
+def qwen35_vl_27b_peft_2gpu_h100_bf16_config() -> PretrainConfigContainer:
+    """Return LoRA fine-tuning of Qwen3.5-VL 27B on CORD-v2 for two H100 GPUs.
+
+    TP2, MBS 4, GBS 32, sequence length 4096, LR 1e-4.
+    """
+    cfg = _sft_common()
+    hf_path = "Qwen/Qwen3.5-27B"
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    cfg.model.seq_length = 4096
+    transformer = cfg.model.transformer
+    transformer.tensor_model_parallel_size = 2
+    transformer.gdn_pre_gated_delta_rule_fusion = True
+    transformer.offload_modules = None
+    cfg.train.train_iters = 300000
+    cfg.train.global_batch_size = 32
+    cfg.train.micro_batch_size = 4
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
+    cfg.validation.eval_interval = 500
+    cfg.optimizer.lr = 1e-4
+    cfg.optimizer.min_lr = 3e-5
+    cfg.optimizer.adam_beta2 = 0.95
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+    cfg.scheduler.lr_warmup_iters = 200
+    cfg.scheduler.lr_decay_iters = 300000
+    cfg.scheduler.lr_wsd_decay_iters = 300000
+    cfg.ddp.average_in_collective = True
+    cfg.ddp.data_parallel_sharding_strategy = "optim_grads_params"
+    cfg.data.dataset = DirectHFSFTDatasetConfig(
+        seq_length=4096,
+        source=HFDatasetSourceConfig(dataset_name="cord_v2"),
+        hf_processor_path=hf_path,
+    )
+    cfg.data.dataloader.num_workers = 2
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 32000
+    cfg.logger.log_interval = 10
+    cfg.checkpoint.save_interval = 500
+    cfg.rng.seed = 1234
+    cfg.mixed_precision = "bf16_mixed"
+    cfg.forward_step = _VLM_STEP
+    cfg.model.peft = LoRAConfig()
+    return cfg
+
+
+# =============================================================================
+# MoE LoRA on CORD-v2 (35B-A3B, 122B-A10B, 397B-A17B)
+# =============================================================================
+
+
+def qwen35_vl_35b_a3b_peft_4gpu_h100_bf16_config() -> PretrainConfigContainer:
+    """Return LoRA fine-tuning of Qwen3.5/Qwen3.6-VL 35B-A3B on CORD-v2 for four H100 GPUs.
+
+    Early, unoptimized recipe: it uses full activation recompute on every layer.
+
+    TP2, EP4 with sequence parallelism, full recompute of every layer, MBS 1, GBS 32, sequence
+    length 4096, LR 2e-4.
+    """
+    cfg = _sft_common()
+    hf_path = "Qwen/Qwen3.5-35B-A3B"
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    cfg.model.seq_length = 4096
+    transformer = cfg.model.transformer
+    transformer.tensor_model_parallel_size = 2
+    transformer.expert_model_parallel_size = 4
+    transformer.sequence_parallel = True
+    transformer.gdn_pre_gated_delta_rule_fusion = True
+    transformer.moe_flex_dispatcher_backend = None
+    transformer.moe_flex_dispatcher_num_sms = 16
+    transformer.moe_router_fusion = True
+    transformer.recompute_granularity = "full"
+    transformer.recompute_method = "uniform"
+    transformer.recompute_num_layers = 1
+    transformer.offload_modules = None
+    cfg.train.train_iters = 300000
+    cfg.train.global_batch_size = 32
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
+    cfg.validation.eval_interval = 500
+    cfg.optimizer.lr = 2e-4
+    cfg.optimizer.min_lr = 3e-5
+    cfg.optimizer.adam_beta2 = 0.95
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+    cfg.scheduler.lr_warmup_iters = 200
+    cfg.scheduler.lr_decay_iters = 300000
+    cfg.scheduler.lr_wsd_decay_iters = 300000
+    cfg.ddp.average_in_collective = True
+    cfg.ddp.data_parallel_sharding_strategy = "optim_grads_params"
+    cfg.data.dataset = DirectHFSFTDatasetConfig(
+        seq_length=4096,
+        source=HFDatasetSourceConfig(dataset_name="cord_v2"),
+        hf_processor_path=hf_path,
+    )
+    cfg.data.dataloader.num_workers = 2
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 32000
+    cfg.logger.log_interval = 10
+    cfg.checkpoint.save_interval = 500
+    cfg.rng.seed = 1234
+    cfg.mixed_precision = "bf16_mixed"
+    cfg.forward_step = _VLM_STEP
+    cfg.model.peft = LoRAConfig()
+    return cfg
+
+
+def qwen35_vl_35b_a3b_peft_16gpu_h100_bf16_config() -> PretrainConfigContainer:
+    """Return LoRA fine-tuning of Qwen3.5/Qwen3.6-VL 35B-A3B on CORD-v2 for 16 H100 GPUs.
+
+    The four-GPU recipe on Bridge's measured 16-GPU layout: TP1, PP2 (34 and 46 Hybrid
+    positions), EP8 with HybridEP, no recompute, and scoped CUDA graphs for the language and
+    vision stacks. Expert weight gradients are not delayed: the adapter wrappers do not support
+    it.
+
+    Bridge launches it with, in addition to the common variables, CUDA_DEVICE_MAX_CONNECTIONS=32,
+    NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN=8, NUM_OF_TOKENS_PER_CHUNK_COMBINE_API=64,
+    NUM_OF_TOKENS_PER_CHUNK_DISPATCH_API=64, NUM_OF_TOKENS_PER_CHUNK_PREPROCESSING_API=64,
+    NVLINK_DOMAIN_SIZE=8, USE_MNNVL=0, NVTE_BWD_LAYERNORM_SM_MARGIN=0,
+    NVTE_FWD_LAYERNORM_SM_MARGIN=0, NVTE_NORM_BWD_USE_CUDNN=1 and NVTE_NORM_FWD_USE_CUDNN=1.
+    """
+    cfg = qwen35_vl_35b_a3b_peft_4gpu_h100_bf16_config()
+    cfg.model.vision_cuda_graph_impl = "transformer_engine"
+    cfg.model.vision_cuda_graph_scope = ["attn", "mlp"]
+    cfg.model.max_vision_cuda_graph_seq_length = 784
+    transformer = cfg.model.transformer
+    transformer.tensor_model_parallel_size = 1
+    transformer.pipeline_model_parallel_size = 2
+    # Hybrid counts the attention/GDN and MLP positions separately for each HF block.
+    transformer.num_layers_in_first_pipeline_stage = 34
+    transformer.num_layers_in_last_pipeline_stage = 46
+    transformer.expert_model_parallel_size = 8
+    transformer.recompute_granularity = None
+    transformer.recompute_method = None
+    transformer.recompute_num_layers = None
+    transformer.recompute_modules = []
+    transformer.moe_token_dispatcher_type = "flex"
+    transformer.moe_flex_dispatcher_backend = "hybridep"
+    transformer.moe_hybridep_num_sms_preprocessing = 16
+    transformer.moe_permute_fusion_into_hybridep = True
+    transformer.batch_p2p_sync = False
+    transformer.cuda_graph_impl = "transformer_engine"
+    transformer.cuda_graph_modules = ["attn", "moe_router", "moe_preprocess"]
+    # Bridge's communication-overlap setup uses 128M-element gradient buckets when DP > 1.
+    cfg.ddp.bucket_size = 128 * 1024 * 1024
+    return cfg
+
+
+def qwen35_vl_122b_a10b_peft_8gpu_h100_bf16_config() -> PretrainConfigContainer:
+    """Return LoRA fine-tuning of Qwen3.5-VL 122B-A10B on CORD-v2 for eight H100 GPUs.
+
+    TP2, EP8 with sequence parallelism, MBS 1, GBS 36, sequence length 4096, LR 2e-4.
+    """
+    cfg = _sft_common()
+    hf_path = "Qwen/Qwen3.5-122B-A10B"
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    cfg.model.seq_length = 4096
+    transformer = cfg.model.transformer
+    transformer.tensor_model_parallel_size = 2
+    transformer.expert_model_parallel_size = 8
+    transformer.sequence_parallel = True
+    transformer.gdn_pre_gated_delta_rule_fusion = True
+    transformer.moe_flex_dispatcher_backend = None
+    transformer.moe_flex_dispatcher_num_sms = 16
+    transformer.moe_router_fusion = True
+    transformer.offload_modules = None
+    cfg.train.train_iters = 300000
+    cfg.train.global_batch_size = 36
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
+    cfg.validation.eval_interval = 500
+    cfg.optimizer.lr = 2e-4
+    cfg.optimizer.min_lr = 3e-5
+    cfg.optimizer.adam_beta2 = 0.95
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+    cfg.scheduler.lr_warmup_iters = 200
+    cfg.scheduler.lr_decay_iters = 300000
+    cfg.scheduler.lr_wsd_decay_iters = 300000
+    cfg.ddp.average_in_collective = True
+    cfg.ddp.data_parallel_sharding_strategy = "optim_grads_params"
+    cfg.data.dataset = DirectHFSFTDatasetConfig(
+        seq_length=4096,
+        source=HFDatasetSourceConfig(dataset_name="cord_v2"),
+        hf_processor_path=hf_path,
+    )
+    cfg.data.dataloader.num_workers = 2
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 32000
+    cfg.logger.log_interval = 10
+    cfg.checkpoint.save_interval = 500
+    cfg.rng.seed = 1234
+    cfg.mixed_precision = "bf16_mixed"
+    cfg.forward_step = _VLM_STEP
+    cfg.model.peft = LoRAConfig()
+    return cfg
+
+
+def qwen35_vl_397b_a17b_peft_32gpu_h100_bf16_config() -> PretrainConfigContainer:
+    """Return LoRA fine-tuning of Qwen3.5-VL 397B-A17B on CORD-v2 for 32 H100 GPUs.
+
+    TP2, EP32 with sequence parallelism, MBS 1, GBS 32, sequence length 4096, LR 2e-4.
+    """
+    cfg = _sft_common()
+    hf_path = "Qwen/Qwen3.5-397B-A17B"
+    cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
+    cfg.model.seq_length = 4096
+    transformer = cfg.model.transformer
+    transformer.tensor_model_parallel_size = 2
+    transformer.expert_model_parallel_size = 32
+    transformer.sequence_parallel = True
+    transformer.gdn_pre_gated_delta_rule_fusion = True
+    transformer.moe_flex_dispatcher_backend = None
+    transformer.moe_flex_dispatcher_num_sms = 16
+    transformer.moe_router_fusion = True
+    transformer.offload_modules = None
+    cfg.train.train_iters = 300000
+    cfg.train.global_batch_size = 32
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
+    cfg.validation.eval_interval = 500
+    cfg.optimizer.lr = 2e-4
+    cfg.optimizer.min_lr = 3e-5
+    cfg.optimizer.adam_beta2 = 0.95
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+    cfg.scheduler.lr_warmup_iters = 200
+    cfg.scheduler.lr_decay_iters = 300000
+    cfg.scheduler.lr_wsd_decay_iters = 300000
+    cfg.ddp.average_in_collective = True
+    cfg.ddp.data_parallel_sharding_strategy = "optim_grads_params"
+    cfg.data.dataset = DirectHFSFTDatasetConfig(
+        seq_length=4096,
+        source=HFDatasetSourceConfig(dataset_name="cord_v2"),
+        hf_processor_path=hf_path,
+    )
+    cfg.data.dataloader.num_workers = 2
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 32000
+    cfg.logger.log_interval = 10
+    cfg.checkpoint.save_interval = 500
+    cfg.rng.seed = 1234
+    cfg.mixed_precision = "bf16_mixed"
+    cfg.forward_step = _VLM_STEP
+    cfg.model.peft = LoRAConfig()
+    return cfg
+
+
 __all__ = [
     "qwen35_vl_9b_pretrain_4gpu_h100_bf16_mock_config",
     "qwen35_vl_27b_pretrain_16gpu_h100_bf16_mock_config",
@@ -701,4 +1131,13 @@ __all__ = [
     "qwen35_vl_35b_a3b_sft_16gpu_h100_bf16_config",
     "qwen35_vl_122b_a10b_sft_48gpu_h100_bf16_config",
     "qwen35_vl_397b_a17b_sft_128gpu_h100_bf16_config",
+    "qwen35_vl_800m_peft_1gpu_h100_bf16_config",
+    "qwen35_vl_2b_peft_1gpu_h100_bf16_config",
+    "qwen35_vl_4b_peft_1gpu_h100_bf16_config",
+    "qwen35_vl_9b_peft_1gpu_h100_bf16_config",
+    "qwen35_vl_27b_peft_2gpu_h100_bf16_config",
+    "qwen35_vl_35b_a3b_peft_4gpu_h100_bf16_config",
+    "qwen35_vl_35b_a3b_peft_16gpu_h100_bf16_config",
+    "qwen35_vl_122b_a10b_peft_8gpu_h100_bf16_config",
+    "qwen35_vl_397b_a17b_peft_32gpu_h100_bf16_config",
 ]

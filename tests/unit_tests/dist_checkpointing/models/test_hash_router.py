@@ -38,8 +38,9 @@ class TestHashRouterReconfiguration:
     @pytest.mark.parametrize('src_tp,dest_tp', [(1, 8), (8, 1)])
     def test_tid2eid_checkpoint_loads_across_tp_sizes(self, tmp_path_dist_ckpt, src_tp, dest_tp):
         vocab_size = 100003
+        # TempNamedDir runs a barrier, so the process group must exist first.
+        Utils.initialize_model_parallel(src_tp, 1)
         with TempNamedDir(tmp_path_dist_ckpt / 'hash_router_tp_resize') as checkpoint_dir:
-            Utils.initialize_model_parallel(src_tp, 1)
             source = _build_hash_router(src_tp, vocab_size)
             expected = source.tid2eid.clone()
             save(source.sharded_state_dict(), checkpoint_dir)
