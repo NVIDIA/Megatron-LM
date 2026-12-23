@@ -11,6 +11,7 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.multi_token_prediction import (
     MTPLossAutoScaler,
     MTPLossLoggingHelper,
+    _mtp_teacher_windows,
     _roll_mtp_teacher,
     process_mtp_loss,
 )
@@ -384,6 +385,17 @@ def test_kd_zero_mask_and_detached_head(empty, detach):
         assert weight.grad is None
     else:
         assert (torch.count_nonzero(weight.grad) == 0) == empty
+
+
+def test_dense_teacher_windows_share_storage():
+    """Short sequences reach an entirely masked head without another vocabulary buffer."""
+    teacher = torch.randn(3, 2, 16, device="cuda")
+    windows = _mtp_teacher_windows(teacher, 4)
+    assert len({t.untyped_storage().data_ptr() for t in windows}) == 1
+    expected = teacher
+    for window in windows:
+        expected = _roll_mtp_teacher(expected, None, None, "zigzag")
+        torch.testing.assert_close(window, expected, rtol=0, atol=0)
 
 
 def test_sequence_parallel_projection():
