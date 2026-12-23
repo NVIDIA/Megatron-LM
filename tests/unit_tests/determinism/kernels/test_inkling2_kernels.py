@@ -109,6 +109,9 @@ def test_static_short_conv_replay(packed):
     weight = _randn(HIDDEN, WIDTH, scale=0.5)
     positions = ops.document_positions(CONTENTION_TOKENS, batch, x.device, cu_seqlens)
 
+    # Change sequence length before replay so compilation generalizes the token dimension.
+    ops.static_short_conv(x[:-1], weight, positions[:-1], compiled=True)
+
     def conv(x, weight):
         return ops.static_short_conv(x, weight, positions, compiled=True)
 

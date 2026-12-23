@@ -172,7 +172,7 @@ class TestGatedDeltaNetInference:
         hidden = torch.randn(
             total_len, 1, self.gdn.hidden_size, device="cuda", dtype=torch.bfloat16
         )
-        expected, _ = self.gdn(hidden, attention_mask=None)
+        expected, _ = self.gdn(hidden)
         projected, _ = self.gdn.in_proj(hidden)
         conv_state, ssm_state = self._empty_states()
         slot = torch.tensor([2], device="cuda", dtype=torch.int32)
@@ -217,7 +217,6 @@ class TestGatedDeltaNetInference:
 
         output = self.gdn(
             torch.randn(2, 1, self.gdn.hidden_size, device="cuda", dtype=torch.bfloat16),
-            attention_mask=None,
             inference_context=context,
         )
 
