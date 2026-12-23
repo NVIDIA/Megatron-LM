@@ -33,7 +33,10 @@ from megatron.core.models.common.embeddings import (
     should_use_fused_mla_rope,
 )
 from megatron.core.packed_seq_params import resolve_cp_group
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.process_groups_config import (
+    ProcessGroupCollection,
+    warn_global_process_group_fallback,
+)
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear
 from megatron.core.tensor_parallel.mappings import (
     gather_from_sequence_parallel_region,
@@ -47,8 +50,10 @@ from megatron.core.transformer.attention_output_gate import (
 )
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.mla_qk_norm_config import QKNormConfigResolver
+from megatron.core.transformer.module import estimate_layer_flops
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module, get_module
 from megatron.core.transformer.transformer_config import MLATransformerConfig
+from megatron.core.transformer.utils import core_attention_checkpoint
 from megatron.core.typed_torch import apply_module
 from megatron.core.utils import deprecate_inference_params, get_pg_size, is_te_min_version
 
@@ -167,6 +172,27 @@ class AbsorbedMLASelfAttention(Attention):
     computation which can be more efficient for certain attention variants.
     """
 
+    def estimate_flops(
+        self,
+        *,
+        include_backward: bool = False,
+        forward_grad_enabled: bool | None = None,
+        **batch_stats: float,
+    ) -> float:
+        """Include the constructed sparse core's indexer and optional backward work."""
+        if getattr(self.core_attention, "requires_dsa_inputs", False):
+            return estimate_layer_flops(
+                self.core_attention,
+                absorbed_mla=True,
+                include_backward=include_backward,
+                forward_grad_enabled=forward_grad_enabled,
+                **batch_stats,
+            )
+        from megatron.core.transformer.multi_latent_attention import mla_attention_flops
+
+        forward = mla_attention_flops(self.config, absorbed_mla=True, **batch_stats)
+        return (3 if include_backward else 1) * forward
+
     def _mla_projection_context(self, *, is_init: bool = False):
         """Use high precision for MLA projections only when explicitly requested."""
         if not self.config.mla_proj_use_quantization:
@@ -186,6 +212,7 @@ class AbsorbedMLASelfAttention(Attention):
         name: str | None = None,
     ):
         if pg_collection is None:
+            warn_global_process_group_fallback(type(self).__name__)
             pg_collection = ProcessGroupCollection.use_mpu_process_groups()
 
         super().__init__(
@@ -987,9 +1014,10 @@ class AbsorbedMLASelfAttention(Attention):
         if attn_mask_type is None:
             attn_mask_type = self.attn_mask_type
         attn_mask_type = torch.tensor([attn_mask_type.value], dtype=torch.int)
-        hidden_states = tensor_parallel.checkpoint(
+        hidden_states = core_attention_checkpoint(
             custom_forward,
-            False,
+            self.config,
+            self.pg_collection.tp,
             q_absorbed,
             k_compressed,
             hidden_states,

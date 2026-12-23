@@ -39,7 +39,7 @@ pytestmark = [
 )
 def test_cudnn_kda_rejects_incomplete_safe_gate(a_log, lower_bound, message):
     """Reject incomplete safe-gate inputs before dispatching a cuDNN kernel."""
-    from megatron.core.ops.ssm.kda.cudnn_backend import _prepare_inputs
+    from megatron.core.ssm.ops.kda.cudnn_backend import _prepare_inputs
 
     shape = (1, 2, 1, 64)
     q, k, v, g = (torch.zeros(shape, device="cuda", dtype=torch.bfloat16) for _ in range(4))
@@ -64,7 +64,7 @@ def test_cudnn_kda_rejects_incomplete_safe_gate(a_log, lower_bound, message):
 
 def test_cudnn_kda_rejects_unknown_keyword_arguments():
     """Do not silently ignore FLA call options that the cuDNN adapter cannot honor."""
-    from megatron.core.ops.ssm.kda.cudnn_backend import cudnn_chunk_kda
+    from megatron.core.ssm.ops.kda.cudnn_backend import cudnn_chunk_kda
 
     shape = (1, 2, 1, 64)
     q, k, v, g = (torch.zeros(shape, device="cuda", dtype=torch.bfloat16) for _ in range(4))
@@ -77,7 +77,7 @@ def test_cudnn_kda_rejects_unknown_keyword_arguments():
 @pytest.mark.parametrize("gate_mode", ["precomputed", "softplus", "bounded"])
 def test_cudnn_kda_gate_precision(gate_mode):
     """Sub-BF16 differences in gate inputs and parameters survive THD preparation."""
-    from megatron.core.ops.ssm.kda.cudnn_backend import _prepare_inputs
+    from megatron.core.ssm.ops.kda.cudnn_backend import _prepare_inputs
 
     shape = (1, 4, 2, 64)
     q = torch.zeros(shape, device="cuda", dtype=torch.bfloat16)
@@ -119,7 +119,7 @@ def test_cudnn_kda_gate_precision(gate_mode):
 @pytest.mark.skipif(Utils.world_size < 4, reason="Requires 4 GPUs")
 def test_cudnn_kda_fp32_boundary_exchange():
     """BF16 activations carry FP32 states and adjoints across multiple FROST pieces."""
-    from megatron.core.ops.ssm.kda.cudnn_backend import _CPBoundary, _exchange_boundary
+    from megatron.core.ssm.ops.kda.cudnn_backend import _CPBoundary, _exchange_boundary
 
     Utils.initialize_model_parallel(
         tensor_model_parallel_size=1, pipeline_model_parallel_size=1, context_parallel_size=4
@@ -152,8 +152,9 @@ def test_cudnn_kda_fp32_boundary_exchange():
 )
 def test_cudnn_kda_replays_bit_exact(cp_size):
     """Replay local KDA and its distributed FROST boundary-state composition."""
-    from megatron.core.ops.ssm.kda.cudnn_backend import cudnn_chunk_kda
+    from megatron.core.ssm.ops.kda.backends import select_kda_recurrence
 
+    cudnn_chunk_kda = select_kda_recurrence("cudnn")
     Utils.initialize_model_parallel(
         tensor_model_parallel_size=1, pipeline_model_parallel_size=1, context_parallel_size=cp_size
     )

@@ -15,7 +15,6 @@ from megatron.core.context_parallel_layout import convert_module_input_tensors_c
 from megatron.core.fp8_utils import get_fp8_align_size, get_fp8_disabled_context
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.jit import jit_fuser
-from megatron.core.ops.ssm.kda.backends import select_kda_recurrence
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.gated_delta_net.common import (
@@ -28,15 +27,18 @@ from megatron.core.ssm.gated_delta_net.common import (
     a2a_hp_to_cp,
     build_cp_context,
     causal_conv1d,
+    conv_and_recurrence_macs_per_token,
     get_parameter_local_cp,
 )
 from megatron.core.ssm.kda_layer_config import KDALayerConfig
+from megatron.core.ssm.ops.kda.backends import select_kda_recurrence
 from megatron.core.transformer.attention import QKVLayout
 from megatron.core.transformer.attention_output_gate import apply_attention_output_gate
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.utils import use_te_checkpoint
 from megatron.core.utils import deprecate_inference_params, nvtx_range_pop, nvtx_range_push
 
 try:
@@ -81,6 +83,32 @@ class KimiDeltaAttention(_GDNBase):
     checkpoint compatibility. Training supports equal query/key and value head layouts;
     recurrent inference remains unsupported.
     """
+
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+    ) -> float:
+        """Estimate KDA projections, QKV convolution, and the channel-wise delta rule."""
+        config = self.config
+        heads = config.linear_num_key_heads
+        head_dim = config.linear_key_head_dim
+        channels = heads * head_dim  # KDA uses the same head geometry for Q, K, and V.
+        hidden = config.hidden_size
+
+        # QKV input, per-head beta, and output projections.
+        projection_macs = hidden * (3 * channels + heads) + channels * hidden
+        if config.kda_two_stage_gates:
+            gate_macs = 2 * head_dim * (hidden + channels)
+        else:
+            gate_macs = 2 * hidden * channels
+        delta_macs = conv_and_recurrence_macs_per_token(
+            config.linear_conv_kernel_dim, 3 * channels, head_dim, channels
+        )
+        forward = 2 * total_real_tokens_in_batch * (projection_macs + gate_macs + delta_macs)
+        return (3 if include_backward else 1) * forward
 
     def __init__(
         self,
@@ -473,6 +501,7 @@ class KimiDeltaAttention(_GDNBase):
         *,
         pg_collection: Optional[ProcessGroupCollection] = None,
         inference_params: Optional[BaseInferenceContext] = None,
+        strict_runtime_validation: bool = True,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Run the configurable-projection KDA training path.
@@ -529,6 +558,26 @@ class KimiDeltaAttention(_GDNBase):
             assert not self.config.sequence_parallel
             raise NotImplementedError("KimiDeltaAttention does not support inference for now.")
 
+        if strict_runtime_validation:
+            if cp_size_chunkwise > 1:
+                if batch > 1:
+                    raise ValueError(
+                        "KDA chunkwise CP with SBHD inputs currently requires "
+                        "micro_batch_size == 1 when cp_context is used. Use packed THD input "
+                        "or micro_batch_size=1."
+                    )
+                if self.config.deterministic_mode or causal_conv1d is None:
+                    raise NotImplementedError(
+                        "KDA chunkwise CP requires the causal_conv1d path to exchange "
+                        "convolution history across ranks; the deterministic/fallback "
+                        "convolution is not valid for chunkwise CP."
+                    )
+                if self.config.gdn_conv_pad_alignment is not None:
+                    raise ValueError(
+                        "gdn_conv_pad_alignment is incompatible with KDA chunkwise CP. "
+                        "Padding chunk-local causal-conv inputs can change later chunk numerics."
+                    )
+
         if cp_size_headwise > 1 and (
             (
                 packed_seq_params is not None
@@ -559,6 +608,7 @@ class KimiDeltaAttention(_GDNBase):
                 seq_len_global,
                 "cu_seqlens_q",
                 cp_size=cp_size_runtime,
+                strict_runtime_validation=strict_runtime_validation,
             )
             cu_seqlens_kv = self._resolve_cu_seqlens(
                 packed_seq_params.cu_seqlens_kv_padded,
@@ -566,8 +616,10 @@ class KimiDeltaAttention(_GDNBase):
                 seq_len_global,
                 "cu_seqlens_kv",
                 cp_size=cp_size_runtime,
+                strict_runtime_validation=strict_runtime_validation,
             )
-            self._validate_packed_cu_seqlens(cu_seqlens_q, cu_seqlens_kv)
+            if strict_runtime_validation:
+                self._validate_packed_cu_seqlens(cu_seqlens_q, cu_seqlens_kv)
         else:
             cu_seqlens_q = None
 
@@ -624,11 +676,12 @@ class KimiDeltaAttention(_GDNBase):
                     cu_seqlens_q,
                     packed_seq_params,
                     chunkwise_cp_context,
+                    strict_runtime_validation,
                 )
 
             # Quantized recompute must restore TE's FP8/FP4 state, matching the
             # selective MLP and MoE recompute paths.
-            if self.config.fp8 or self.config.fp4:
+            if use_te_checkpoint(self.config):
                 # Import here to avoid a circular dependency.
                 from megatron.core.extensions.transformer_engine import te_checkpoint
 
@@ -655,6 +708,7 @@ class KimiDeltaAttention(_GDNBase):
                 cu_seqlens_q,
                 packed_seq_params,
                 chunkwise_cp_context,
+                strict_runtime_validation,
             )
 
         if back_to_input_converter is not None:
@@ -676,6 +730,7 @@ class KimiDeltaAttention(_GDNBase):
         cu_seqlens_q,
         packed_seq_params,
         chunkwise_cp_context,
+        strict_runtime_validation,
     ):
         """Core KDA computation (projections -> conv1d -> KDA -> norm -> out_proj)."""
 
@@ -760,23 +815,6 @@ class KimiDeltaAttention(_GDNBase):
         )
         nvtx_range_pop(suffix="in_proj")
 
-        if cp_size_chunkwise > 1 and packed_seq_params is None and batch > 1:
-            raise ValueError(
-                "KDA chunkwise CP with SBHD inputs currently requires micro_batch_size == 1 "
-                "when cp_context is used. Use packed THD input or micro_batch_size=1."
-            )
-        if cp_size_chunkwise > 1 and (self.config.deterministic_mode or causal_conv1d is None):
-            raise NotImplementedError(
-                "KDA chunkwise CP requires the causal_conv1d path to exchange convolution "
-                "history across ranks; the deterministic/fallback convolution is not valid "
-                "for chunkwise CP."
-            )
-        if cp_size_chunkwise > 1 and self.config.gdn_conv_pad_alignment is not None:
-            raise ValueError(
-                "gdn_conv_pad_alignment is incompatible with KDA chunkwise CP. Padding "
-                "chunk-local causal-conv inputs can change later chunk numerics."
-            )
-
         if self.gdn_pre_gated_delta_rule_fusion:
             nvtx_range_push(suffix="fused_streamed_pre_kda")
             seq_idx = (
@@ -801,6 +839,7 @@ class KimiDeltaAttention(_GDNBase):
                 cp_size_headwise=cp_size_headwise,
                 raw_g=raw_g,
                 gate=gate,
+                strict_runtime_validation=strict_runtime_validation,
             )
             nvtx_range_pop(suffix="fused_streamed_pre_kda")
         else:
@@ -997,11 +1036,6 @@ class KimiDeltaAttention(_GDNBase):
                     raise ValueError(
                         "gdn_conv_pad_alignment is only supported with packed sequence "
                         "parameters in THD format. SBHD inputs do not need causal-conv padding."
-                    )
-                if chunkwise_cp_context is not None:
-                    raise ValueError(
-                        "gdn_conv_pad_alignment is incompatible with KDA chunkwise CP. Padding "
-                        "chunk-local causal-conv inputs can change later chunk numerics."
                     )
                 pad_n = -orig_seq % self.config.gdn_conv_pad_alignment
             if pad_n > 0:

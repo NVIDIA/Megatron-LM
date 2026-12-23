@@ -180,6 +180,18 @@ def test_pipeline_p2p_fixed_shape_warns_for_layout_derived_standalone_mtp(monkey
     assert config.mtp_standalone
 
 
+def test_invalid_strict_runtime_validation_frequency_is_rejected():
+    with pytest.raises(ValueError, match="strict_runtime_validation_frequency must be"):
+        ModelParallelConfig(strict_runtime_validation_frequency="sometimes")
+
+
+def test_disabling_strict_runtime_validation_warns():
+    with pytest.warns(UserWarning, match="Strict runtime validation is disabled"):
+        config = ModelParallelConfig(strict_runtime_validation_frequency="never")
+
+    assert config.strict_runtime_validation_frequency == "never"
+
+
 def test_contiguous_context_parallel_rejects_bshd_inputs():
     with pytest.raises(
         ValueError,
@@ -192,6 +204,23 @@ def test_contiguous_context_parallel_rejects_bshd_inputs():
             context_parallel_size=2,
             cp_partition_mode="contiguous",
         )
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (None, None),
+        (False, None),
+        (True, ["ag", "rs"]),
+        ([], ["ag", "rs"]),
+        (["rs", "ag", "rs"], ["ag", "rs"]),
+    ],
+)
+def test_gtp_nccl_ub_is_normalized(value, expected):
+    config = ModelParallelConfig(gtp_remat_nccl_ub=value, gtp_expert_remat_nccl_ub=value)
+
+    assert config.gtp_remat_nccl_ub == expected
+    assert config.gtp_expert_remat_nccl_ub == expected
 
 
 def test_dynamic_cp_selects_default_scheduler_and_variable_lengths():
@@ -216,18 +245,11 @@ def test_dynamic_cp_rejects_non_dynamic_scheduler():
 # main added in ea99fdfce is not adopted here.
 
 
-@pytest.mark.parametrize("use_legacy_alias", [False, True])
-def test_dynamic_cp_rejects_deterministic_mode(use_legacy_alias):
-    options = {"hybrid_context_parallel" if use_legacy_alias else "dynamic_context_parallel": True}
-    if use_legacy_alias:
-        with pytest.warns(DeprecationWarning, match="deprecated"):
-            with pytest.raises(ValueError, match="does not support deterministic_mode"):
-                ModelParallelConfig(
-                    **options, deterministic_mode=True, max_seqlen_per_dp_cp_rank=4096
-                )
-    else:
-        with pytest.raises(ValueError, match="does not support deterministic_mode"):
-            ModelParallelConfig(**options, deterministic_mode=True, max_seqlen_per_dp_cp_rank=4096)
+def test_dynamic_cp_rejects_deterministic_mode():
+    with pytest.raises(ValueError, match="does not support deterministic_mode"):
+        ModelParallelConfig(
+            dynamic_context_parallel=True, deterministic_mode=True, max_seqlen_per_dp_cp_rank=4096
+        )
 
 
 def test_static_packing_preserves_deterministic_mode():
@@ -239,15 +261,6 @@ def test_static_packing_preserves_deterministic_mode():
 
     assert config.deterministic_mode
     assert not config.dynamic_context_parallel
-
-
-def test_hybrid_cp_alias_normalizes_to_dynamic_cp():
-    with pytest.warns(DeprecationWarning, match="deprecated"):
-        config = ModelParallelConfig(hybrid_context_parallel=True, max_seqlen_per_dp_cp_rank=4096)
-
-    assert config.dynamic_context_parallel is True
-    assert config.hybrid_context_parallel is False
-    assert config.sequence_packing_scheduler == "default_dynamic_cp"
 
 
 @pytest.mark.parametrize("alignment", [None, "32", "max"])

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import re
 from typing import TYPE_CHECKING, Optional, Protocol, Tuple
 
 import torch
@@ -81,6 +82,7 @@ class CudnnDsaInterface(Protocol):
         loss_coeff: float,
         grad_loss: Tensor,
         block_I: int,
+        topk_indices_global: bool = False,
     ) -> dict:
         """Backprop the sparse (top-k) indexer KL loss to the indexer q/k/weights."""
 
@@ -92,6 +94,7 @@ class CudnnDsaInterface(Protocol):
         softmax_scale: float,
         qhead_per_kv_head: int,
         ratio: int,
+        q_causal_offsets: Optional[Tensor] = None,
     ) -> dict:
         """Recompute the dense head-summed attention distribution and its L1 norm."""
 
@@ -109,6 +112,7 @@ class CudnnDsaInterface(Protocol):
         grad_loss: Tensor,
         ratio: int,
         block_I: int,
+        q_causal_offsets: Optional[Tensor] = None,
     ) -> dict:
         """Backprop the dense (full-KV) indexer KL loss to the indexer q/k/weights."""
 
@@ -154,6 +158,9 @@ _DENSE_ATTN_LSE_CHUNK_MAX_BYTES = 1024 * 1024 * 1024
 _FLASH_MLA_REQUIRED_VALUE_DIM = 512
 _CUDA_GRID_Y_MAX = 65535
 _SPARSE_INDEXER_BACKWARD_CHUNK_ROWS = 32768
+# First cuDNN frontend release whose dense DSA kernels default to a zero (top-left)
+# q_causal_offset instead of the legacy bottom-right alignment (NVIDIA/cudnn-frontend#316).
+_TOP_LEFT_DEFAULT_Q_OFFSET_FE_VERSION = (1, 26)
 
 
 def _indexer_forward_wrapper_with_warning(
@@ -171,6 +178,27 @@ def _indexer_forward_wrapper_with_warning(
     if total_q > FUSED_INDEXER_MAX_SAFE_ROWS:
         warn_fused_indexer_row_limit_once(total_q, logger=logging.getLogger(__name__))
     return _cudnn_dsa.indexer_forward_wrapper(index_q, index_k, weights, **kwargs)
+
+
+def _indexer_forward_bshd_bottom_right(
+    q_bshd: Tensor, k_bshd: Tensor, w_bsh: Tensor, *, ratio: int
+) -> Tensor:
+    """Dense BSHD indexer scores with the bottom-right causal alignment on any frontend."""
+    return _indexer_forward_wrapper_with_warning(
+        q_bshd,
+        k_bshd,
+        w_bsh,
+        ratio=ratio,
+        sm_scale=_INDEXER_SOFTMAX_SCALE,
+        **_bottom_right_q_offset_kwargs(
+            _cudnn_dsa.indexer_forward_wrapper,
+            batch=q_bshd.size(0),
+            seqlen_q=q_bshd.size(1),
+            seqlen_k=k_bshd.size(1),
+            ratio=ratio,
+            device=q_bshd.device,
+        ),
+    )["scores"]
 
 
 def _assert_supported_indexer_scoring(use_relu: bool) -> None:
@@ -720,13 +748,13 @@ def _indexer_topk_from_score_chunks(
             None if score_seq_lens is None else score_seq_lens[row_start:row_end].contiguous()
         )
         if bottom_right_key_start is not None:
-            scores_chunk = _indexer_forward_wrapper_with_warning(
-                q_chunk, score_k_bshd, w_chunk, ratio=indexer_ratio, sm_scale=_INDEXER_SOFTMAX_SCALE
-            )["scores"]
+            scores_chunk = _indexer_forward_bshd_bottom_right(
+                q_chunk, score_k_bshd, w_chunk, ratio=indexer_ratio
+            )
         elif score_seq_lens is None and row_start == 0 and row_end == sq:
-            scores_chunk = _indexer_forward_wrapper_with_warning(
-                q_chunk, k_bshd, w_chunk, ratio=indexer_ratio, sm_scale=_INDEXER_SOFTMAX_SCALE
-            )["scores"]
+            scores_chunk = _indexer_forward_bshd_bottom_right(
+                q_chunk, k_bshd, w_chunk, ratio=indexer_ratio
+            )
         else:
             if global_rows_k_bdk is None:
                 global_rows_k_bdk = (
@@ -1183,6 +1211,58 @@ def _supports_indexer_q_causal_offsets() -> bool:
     )
 
 
+@functools.lru_cache(maxsize=1)
+def _cudnn_frontend_version() -> Optional[Tuple[int, int]]:
+    """Return the installed cuDNN frontend ``(major, minor)``, or None if unknown."""
+    try:
+        import cudnn
+    except ImportError:
+        return None
+    match = re.match(r"(\d+)\.(\d+)", str(getattr(cudnn, "__version__", "")))
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def _cudnn_frontend_at_least(version: Tuple[int, int]) -> bool:
+    """Whether the installed cuDNN frontend is known to be at least ``version``."""
+    installed = _cudnn_frontend_version()
+    return installed is not None and installed >= version
+
+
+def _bottom_right_q_offset_kwargs(
+    wrapper, *, batch: int, seqlen_q: int, seqlen_k: int, ratio: int, device: torch.device
+) -> dict:
+    """Pin the bottom-right causal alignment of a cuDNN BSHD dense DSA call.
+
+    The dense indexer forward, dense attention score recompute and dense indexer backward
+    kernels of cuDNN frontend <= 1.25 align the causal mask bottom-right, i.e. local query
+    row ``i`` sees keys ``[0, (seqlen_k * ratio - seqlen_q + i + 1) // ratio)``. Frontend
+    1.26 (NVIDIA/cudnn-frontend#316) added ``q_causal_offsets`` and, when it is not given,
+    uses a zero offset (top-left), so FE >= 1.26 masks differently by default. The cropped
+    segment scorer in ``_indexer_topk_from_score_chunks`` crops the key prefix so that
+    bottom-right masking reproduces each row's absolute length, so pass the legacy offset
+    explicitly whenever the default differs. The plain-causal and dense-loss call sites are
+    square (``run_fused_dsa_attention`` requires ``sq == sk`` there), so their offset is
+    zero; their PyTorch-side masks (``_causal_seq_lens``, ``_compute_dense_attn_lse``) are
+    top-left and must change too before a non-square call can reach them.
+
+    Returns no kwargs when the offset is zero (both conventions agree) or when the
+    installed frontend still has the legacy default, which keeps those calls, and their
+    kernel compile keys, exactly as before.
+    """
+    offset = seqlen_k * ratio - seqlen_q
+    if offset == 0 or not _cudnn_frontend_at_least(_TOP_LEFT_DEFAULT_Q_OFFSET_FE_VERSION):
+        return {}
+    if not filter_kwargs_for_callable(wrapper, {"q_causal_offsets": None}):
+        raise RuntimeError(
+            f"cuDNN frontend {_cudnn_frontend_version()} aligns causal masks top-left by "
+            f"default, but {getattr(wrapper, '__name__', wrapper)!r} does not accept "
+            "q_causal_offsets to restore the bottom-right alignment MCore requires."
+        )
+    return {"q_causal_offsets": torch.full((batch,), offset, dtype=torch.int32, device=device)}
+
+
 def _local_to_global_flat(local_idxs: Tensor, batch_size: int) -> Tensor:
     """Convert local per-batch indices to global flat indices.
 
@@ -1216,11 +1296,20 @@ def _trailing_positions(t: Tensor) -> Tensor:
 
 
 def _stable_compaction_order(valid: Tensor) -> Tensor:
-    """Return a gather index that moves valid entries left, preserving their order."""
-    positions = _trailing_positions(valid)
-    sentinel = torch.full_like(positions, valid.size(-1)).expand_as(valid)
-    order_key = torch.where(valid, positions.expand_as(valid), sentinel)
-    return order_key.argsort(dim=-1)
+    """Return a gather index that moves valid entries left, preserving their order.
+
+    The permutation equals a stable argsort of ``position if valid else N``: valid entries
+    first, then invalid ones, each in position order. A prefix sum gives every entry its
+    destination and one scatter inverts that, instead of a sort per call (1.5 ms at 1M).
+    """
+    positions = _trailing_positions(valid).expand_as(valid)
+    valid_before_or_at = valid.to(torch.int64).cumsum(dim=-1)
+    num_valid = valid_before_or_at[..., -1:]
+    destination = torch.where(
+        valid, valid_before_or_at - 1, num_valid + positions - valid_before_or_at
+    )
+    order = torch.empty(valid.shape, dtype=torch.int64, device=valid.device)
+    return order.scatter_(-1, destination, positions)
 
 
 def _compact_valid_topk_indices(topk_indices: Tensor) -> Tuple[Tensor, Tensor]:
@@ -1427,7 +1516,7 @@ def _indexer_topk_bshd(
     Args:
         q_bshd: ``(b, sq, idx_nh, idx_hd)`` bf16, C-contiguous.
         k_bsd:  ``(b, sk, idx_hd)`` bf16, C-contiguous.
-        w_bsh:  ``(b, sq, idx_nh)`` bf16, C-contiguous raw weights.
+        w_bsh:  ``(b, sq, idx_nh)`` bf16 or fp32, C-contiguous raw weights.
         topk:   number of top-K indices to return per query.
 
     Returns:
@@ -1522,11 +1611,8 @@ def _indexer_topk_bshd(
                 q_bshd, k_bshd, w_bsh, seq_lens, topk_k, return_topk_scores
             )
         else:
-            scores = _indexer_forward_wrapper_with_warning(
-                q_bshd, k_bshd, w_bsh, ratio=_INDEXER_RATIO, sm_scale=_INDEXER_SOFTMAX_SCALE
-            )[
-                "scores"
-            ]  # (b, sq, sk) fp32, -inf on masked positions
+            # (b, sq, sk) fp32, -inf on masked positions
+            scores = _indexer_forward_bshd_bottom_right(q_bshd, k_bshd, w_bsh, ratio=_INDEXER_RATIO)
     else:
         seq_lens = ends.clamp(max=sk).to(torch.int32).repeat(b)
         if not return_scores and plan is IndexerScoringPlan.PACKED_SINGLE_SEGMENTS:
@@ -1823,9 +1909,6 @@ def run_fused_qk_topk_with_loss(
     packed_cu_seqlens_q, packed_cu_seqlens_k, packed_max_seqlen_q, packed_max_seqlen_k = (
         _get_packed_thd_metadata(use_local_indexer_varlen, packed_seq_params)
     )
-    # The cuDNN indexer kernel requires the weights tensor to match q's dtype.
-    if weights.dtype != q.dtype:
-        weights = weights.to(dtype=q.dtype)
     return FusedQKTopKWithSparseLossFunc.apply(
         q.contiguous(),
         k.contiguous(),
@@ -1863,15 +1946,22 @@ def _all_reduce_tp_target(target: Tensor, tp_group) -> Tensor:
 
 
 def _pad_indexer_heads_for_backward(q_bshd: Tensor, w_bsh: Tensor) -> Tuple[Tensor, Tensor, int]:
-    """Pad indexer heads for cuDNN backward kernels that require at least 64 heads."""
+    """Prepare BF16 weights and pad heads for cuDNN indexer backward.
+
+    Forward scoring retains FP32 weights (cudnn-frontend#1311). Backward still
+    requires BF16 weights, so its gradients approximate the FP32-weight forward.
+    """
     actual_heads = q_bshd.size(2)
     if actual_heads >= 64:
+        if w_bsh.dtype == torch.float32:
+            w_bsh = w_bsh.to(torch.bfloat16)
         return q_bshd, w_bsh, actual_heads
 
     q_padded = q_bshd.new_zeros((q_bshd.size(0), q_bshd.size(1), 64, q_bshd.size(3)))
     q_padded[:, :, :actual_heads, :] = q_bshd
 
-    w_padded = w_bsh.new_zeros((w_bsh.size(0), w_bsh.size(1), 64))
+    w_bwd_dtype = torch.bfloat16 if w_bsh.dtype == torch.float32 else w_bsh.dtype
+    w_padded = w_bsh.new_zeros((w_bsh.size(0), w_bsh.size(1), 64), dtype=w_bwd_dtype)
     w_padded[:, :, :actual_heads] = w_bsh
     return q_padded.contiguous(), w_padded.contiguous(), actual_heads
 
@@ -1905,6 +1995,38 @@ def _pad_sparse_backward_topk(
     return attn_score.contiguous(), index_score.contiguous(), topk_indices.contiguous()
 
 
+def _call_sparse_indexer_backward(
+    q_idx_bshd: Tensor,
+    w_bsh: Tensor,
+    k_idx_bsd: Tensor,
+    attn_score: Tensor,
+    index_score: Tensor,
+    topk_indices: Tensor,
+    *,
+    loss_coeff: float,
+    grad_loss: Tensor,
+    block_i: int,
+) -> dict:
+    """Call either generation of the cuDNN wrapper with global flattened KV ids.
+
+    Historical wrappers accepted only global ids and therefore exposed no selector.
+    Newer wrappers default to local ids and expose ``topk_indices_global``.  MCore's
+    sparse-loss path has always materialized global ``B * S_k + local`` ids, so set
+    the selector whenever the installed wrapper supports it while preserving the
+    historical call signature.
+    """
+    wrapper = _cudnn_dsa.indexer_backward_wrapper
+    kwargs = {
+        "sm_scale": _INDEXER_SOFTMAX_SCALE,
+        "loss_coeff": loss_coeff,
+        "grad_loss": grad_loss,
+        "block_I": block_i,
+        # Newer frontends default to batch-local ids; MCore passes global ids.
+        **filter_kwargs_for_callable(wrapper, {"topk_indices_global": True}),
+    }
+    return wrapper(q_idx_bshd, w_bsh, k_idx_bsd, attn_score, index_score, topk_indices, **kwargs)
+
+
 def _run_sparse_indexer_backward(
     q_idx_bshd: Tensor,
     w_bsh: Tensor,
@@ -1920,17 +2042,16 @@ def _run_sparse_indexer_backward(
     """Run cuDNN sparse indexer backward within CUDA's grid-Y limit."""
     sq = q_idx_bshd.size(1)
     if sq <= _CUDA_GRID_Y_MAX:
-        result = _cudnn_dsa.indexer_backward_wrapper(
+        result = _call_sparse_indexer_backward(
             q_idx_bshd,
             w_bsh,
             k_idx_bsd,
             attn_score,
             index_score,
             topk_indices,
-            sm_scale=_INDEXER_SOFTMAX_SCALE,
             loss_coeff=loss_coeff,
             grad_loss=grad_loss,
-            block_I=block_i,
+            block_i=block_i,
         )
         return result["d_index_q"], result["d_weights"], result["d_index_k"]
 
@@ -1940,17 +2061,16 @@ def _run_sparse_indexer_backward(
     for row_start in range(0, sq, _SPARSE_INDEXER_BACKWARD_CHUNK_ROWS):
         row_end = min(row_start + _SPARSE_INDEXER_BACKWARD_CHUNK_ROWS, sq)
         chunk_rows = row_end - row_start
-        result = _cudnn_dsa.indexer_backward_wrapper(
+        result = _call_sparse_indexer_backward(
             q_idx_bshd[:, row_start:row_end].contiguous(),
             w_bsh[:, row_start:row_end].contiguous(),
             k_idx_bsd,
             attn_score[:, row_start:row_end].contiguous(),
             index_score[:, row_start:row_end].contiguous(),
             topk_indices[:, row_start:row_end].contiguous(),
-            sm_scale=_INDEXER_SOFTMAX_SCALE,
             loss_coeff=loss_coeff * chunk_rows / sq,
             grad_loss=grad_loss,
-            block_I=block_i,
+            block_i=block_i,
         )
         grad_q[:, row_start:row_end].copy_(result["d_index_q"])
         grad_w[:, row_start:row_end].copy_(result["d_weights"])
@@ -2106,6 +2226,14 @@ def _compute_dense_attn_score(
         softmax_scale,
         qhead_per_kv_head=qhead_per_kv_head,
         ratio=_INDEXER_RATIO,
+        **_bottom_right_q_offset_kwargs(
+            _cudnn_dsa.dense_attn_score_recompute_wrapper,
+            batch=q_attn_bshd.size(0),
+            seqlen_q=q_attn_bshd.size(1),
+            seqlen_k=k_attn_bshd.size(1),
+            ratio=_INDEXER_RATIO,
+            device=q_attn_bshd.device,
+        ),
     )
     return result["out"], result["denom"]
 
@@ -2333,6 +2461,14 @@ def _compute_dense_indexer_loss_and_grads(
         grad_loss=unit_grad_loss,
         ratio=_INDEXER_RATIO,
         block_I=128,
+        **_bottom_right_q_offset_kwargs(
+            _cudnn_dsa.dense_indexer_backward_wrapper,
+            batch=q_idx_bshd_for_bwd.size(0),
+            seqlen_q=q_idx_bshd_for_bwd.size(1),
+            seqlen_k=k_idx_bsd.size(1),
+            ratio=_INDEXER_RATIO,
+            device=q_idx_bshd_for_bwd.device,
+        ),
     )
     # BSHD -> SBHD (match input layout).
     grad_q_bshd, grad_w_bsh = _slice_indexer_backward_head_grads(
@@ -2482,6 +2618,18 @@ def _run_sparse_attention_backward(
     grad_query = grad_query_flat.reshape(sq, b, num_heads, d)
     grad_kv_full = grad_kv_flat.reshape(skv, b, kv_flat.size(-1))
     return grad_query, grad_kv_full
+
+
+def _scale_precomputed_grad_weights(
+    precomputed_grad_weights: Tensor, grad_loss: Tensor, weights_dtype: torch.dtype
+) -> Tensor:
+    """Scale saved indexer-weight gradients in the input dtype without mutating ctx state."""
+    if weights_dtype == torch.float32 and precomputed_grad_weights.dtype != torch.float32:
+        return precomputed_grad_weights.to(dtype=torch.float32).mul_(grad_loss)
+    grad_weights = precomputed_grad_weights * grad_loss
+    if grad_weights.dtype != weights_dtype:
+        grad_weights = grad_weights.to(dtype=weights_dtype)
+    return grad_weights
 
 
 class FusedIndexerSparseAttnFunc(torch.autograd.Function):
@@ -2685,6 +2833,7 @@ class FusedIndexerSparseAttnFunc(torch.autograd.Function):
             precomputed_grad_weights,
         )
         ctx.has_precomputed_indexer_grads = need_indexer_loss
+        ctx.weights_dtype = weights.dtype
         ctx.softmax_scale = softmax_scale
         ctx.topk_length = topk_length_flat
         ctx.sq = sq
@@ -2736,7 +2885,9 @@ class FusedIndexerSparseAttnFunc(torch.autograd.Function):
         if ctx.has_precomputed_indexer_grads and grad_loss is not None:
             grad_q_indexer = precomputed_grad_q_indexer * grad_loss
             grad_k_indexer = precomputed_grad_k_indexer * grad_loss
-            grad_weights = precomputed_grad_weights * grad_loss
+            grad_weights = _scale_precomputed_grad_weights(
+                precomputed_grad_weights, grad_loss, ctx.weights_dtype
+            )
         else:
             grad_q_indexer = None
             grad_k_indexer = None
@@ -2876,6 +3027,7 @@ class FusedQKTopKWithSparseLossFunc(torch.autograd.Function):
         ctx.save_for_backward(
             precomputed_grad_q_indexer, precomputed_grad_k_indexer, precomputed_grad_weights
         )
+        ctx.weights_dtype = weights.dtype
         ctx.mark_non_differentiable(topk_indices_attn, topk_length_attn)
         return topk_indices_attn, topk_length_attn, indexer_loss
 
@@ -2889,7 +3041,9 @@ class FusedQKTopKWithSparseLossFunc(torch.autograd.Function):
         if grad_loss is not None:
             grad_q_indexer = precomputed_grad_q_indexer * grad_loss
             grad_k_indexer = precomputed_grad_k_indexer * grad_loss
-            grad_weights = precomputed_grad_weights * grad_loss
+            grad_weights = _scale_precomputed_grad_weights(
+                precomputed_grad_weights, grad_loss, ctx.weights_dtype
+            )
         else:
             grad_q_indexer = None
             grad_k_indexer = None
@@ -3064,7 +3218,7 @@ def fused_indexer_sparse_attn(
         kv_full: ``(skv, b, d)`` bf16 SBD compressed KV.
         q_indexer: ``(sq, b, idx_nh, idx_hd)`` bf16 indexer query.
         k_indexer: ``(skv, b, idx_hd)`` bf16 indexer key.
-        weights: ``(sq, b, idx_nh)`` bf16 indexer weights.
+        weights: ``(sq, b, idx_nh)`` bf16 or fp32 indexer weights.
         indexer_topk: number of top-K compressed positions to select.
         softmax_scale: attention ``Q @ K^T`` scale.
         loss_coeff: coefficient scaling the KL divergence loss.

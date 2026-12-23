@@ -185,6 +185,11 @@ def test_kda_config_rejects_unsupported_cudnn_head_dimension(head_dim):
 
 
 @pytest.mark.internal
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
+    reason="cuDNN KDA requires SM100 or newer.",
+)
 @pytest.mark.skipif(
     not _HAVE_CUDNN or not HAVE_FLA_KDA,
     reason="The full cuDNN KDA layer requires cuDNN and the shared FLA preprocessing helpers.",
@@ -218,7 +223,8 @@ def test_kda_cudnn_packed_forward_backward(cp_size):
             device=torch.cuda.current_device(),
             dtype=torch.bfloat16,
         )
-        packed_seq_params = make_test_packed_seq_params(cu_seqlens=[0, 256, 512, 768, total_tokens])
+        # At CP4 the middle sequence spans all four ranks, exercising both FROST chains.
+        packed_seq_params = make_test_packed_seq_params(cu_seqlens=[0, 128, 896, total_tokens])
         if cp_size > 1:
             cp_group = parallel_state.get_context_parallel_group()
             cp_rank = torch.distributed.get_rank(group=cp_group)
@@ -271,6 +277,12 @@ def test_kda_forward_backward(two_stage_gates):
         assert kda.dt_bias.dtype == torch.float32
         assert getattr(kda.A_log, "keep_in_fp32", False)
         assert getattr(kda.dt_bias, "keep_in_fp32", False)
+        # out_norm is shared by every value head while TP splits the heads, so its
+        # gradients must be tagged for a TP sum in finalize_model_grads.
+        norm_params = list(kda.out_norm.parameters())
+        assert norm_params, "out_norm should have at least one parameter"
+        for param in norm_params:
+            assert getattr(param, "sum_gradients_across_tp_domain", False)
 
         hidden_states = torch.randn(
             (32, 2, config.hidden_size),

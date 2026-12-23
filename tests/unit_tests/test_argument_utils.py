@@ -22,11 +22,13 @@ from megatron.training.argument_utils import (
     TypeInferenceError,
     _default_config_from_args,
     core_transformer_config_from_args,
+    gpt_data_config_from_args,
     hybrid_config_from_args,
     pretrain_cfg_container_from_args,
 )
 from megatron.training.arguments import add_megatron_arguments, parse_args, validate_args
 from megatron.training.config import CheckpointConfig, PretrainConfigContainer
+from megatron.training.models import BertModelConfig
 from megatron.training.models.deepseek_v4 import normalize_dsv4_hybrid_csa_compress_ratios
 from megatron.training.yaml_arguments import core_transformer_config_from_yaml
 
@@ -89,24 +91,6 @@ def test_muon_syrk_cli_flag_reaches_optimizer_config_kwargs(enabled):
     assert config_kwargs["muon_use_syrk"] is enabled
 
 
-@pytest.mark.parametrize(
-    "flags, expected",
-    [
-        ([], False),
-        (["--use-layer-wise-param-layout"], True),
-        (["--no-use-layer-wise-param-layout"], False),
-        (["--use-layer-wise-param-layout", "--no-use-layer-wise-param-layout"], False),
-        (["--no-use-layer-wise-param-layout", "--use-layer-wise-param-layout"], True),
-    ],
-)
-def test_layer_wise_layout_cli_defaults_to_compact(flags, expected):
-    parser = add_megatron_arguments(ArgumentParser())
-    args = parser.parse_args(flags)
-    assert args.use_layer_wise_param_layout is expected
-    kwargs = _default_config_from_args(DistributedDataParallelConfig, args, return_instance=False)
-    assert kwargs["use_layer_wise_param_layout"] is expected
-
-
 @pytest.mark.parametrize("count", [2, 3])
 def test_fsdp_buffer_count_cli_reaches_ddp_config(count):
     parser = add_megatron_arguments(ArgumentParser())
@@ -114,47 +98,6 @@ def test_fsdp_buffer_count_cli_reaches_ddp_config(count):
     kwargs = _default_config_from_args(DistributedDataParallelConfig, args, return_instance=False)
     assert kwargs["fsdp_buffer_count"] == count
     assert kwargs["fsdp_double_buffer"] is True
-
-
-@pytest.mark.parametrize("padded_layout", [False, True])
-def test_layerwise_fp8_validation_respects_layout_support(monkeypatch, padded_layout):
-    args = _minimal_training_args(monkeypatch)
-    args.world_size = 1
-    args.freeze_base_model_for_mtp = False
-    args.optimizer = 'muon'
-    args.use_distributed_optimizer = True
-    args.use_layer_wise_param_layout = padded_layout
-    args.bf16 = True
-    args.fp8 = 'hybrid'
-    args.fp8_recipe = 'blockwise'
-    args.fp8_param_gather = True
-    if padded_layout:
-        with pytest.raises(AssertionError, match="Padded LayerWise parameter layout"):
-            validate_args(args)
-    else:
-        validate_args(args)
-        assert args.use_layer_wise_distributed_optimizer
-
-
-@pytest.mark.parametrize("reuse_grad_buffer", [False, True])
-def test_padded_layerwise_mxfp8_requires_grad_buffer_transport(monkeypatch, reuse_grad_buffer):
-    args = _minimal_training_args(monkeypatch)
-    args.world_size = 1
-    args.freeze_base_model_for_mtp = False
-    args.optimizer = 'muon'
-    args.use_distributed_optimizer = True
-    args.use_layer_wise_param_layout = True
-    args.bf16 = True
-    args.fp8 = 'e4m3'
-    args.fp8_recipe = 'mxfp8'
-    args.fp8_param_gather = True
-    args.reuse_grad_buf_for_mxfp8_param_ag = reuse_grad_buffer
-    if reuse_grad_buffer:
-        validate_args(args)
-        assert args.use_layer_wise_distributed_optimizer
-    else:
-        with pytest.raises(AssertionError, match="reuse-grad-buf-for-mxfp8-param-ag"):
-            validate_args(args)
 
 
 def _minimal_training_args(monkeypatch):
@@ -171,6 +114,37 @@ def _minimal_training_args(monkeypatch):
     args.tokenizer_type = 'NullTokenizer'
     args.vocab_size = 1024
     return args
+
+
+def test_sft_context_parallel_checks_pack_width_not_truncation_limit(monkeypatch):
+    monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "1")
+    args = _minimal_training_args(monkeypatch)
+    args.freeze_base_model_for_mtp = False
+    args.sft = True
+    args.seq_length = 33
+    args.max_seq_length_per_sample = 64
+    args.context_parallel_size = 2
+    args.world_size = 2
+    args.bf16 = True
+    args.create_attention_mask_in_dataloader = False
+    validate_args(args)
+    cfg = pretrain_cfg_container_from_args(args, data_cfg=gpt_data_config_from_args(args))
+    cfg.validate()
+    assert cfg.data.dataset.sequence_length == 33
+    assert cfg.model.transformer.max_seq_length_per_sample == 64
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_megatron_fsdp_user_buffer_registration_matches_version(monkeypatch, version):
+    monkeypatch.delenv("CUDA_DEVICE_MAX_CONNECTIONS", raising=False)
+    args = _minimal_training_args(monkeypatch)
+    args.use_megatron_fsdp = True
+    args.megatron_fsdp_version = version
+    args.nccl_ub = True
+    args.ckpt_format = "fsdp_dtensor"
+    args = validate_args(args)
+    assert args.fsdp_manual_registration is (version == 1)
+    assert not args.fsdp_double_buffer
 
 
 def test_moe_norm_flag_reaches_transformer_config():
@@ -191,9 +165,32 @@ def test_moe_norm_flag_reaches_transformer_config():
     assert config.moe_use_norm_before_up_proj is True
 
 
+@pytest.mark.parametrize("name", ["gtp_remat_nccl_ub", "gtp_expert_remat_nccl_ub"])
+def test_gtp_userbuffer_flags_preserve_cli_contract(name):
+    parser = ArgumentParser()
+    add_megatron_arguments(parser)
+    flag = "--" + name.replace("_", "-")
+    assert getattr(parser.parse_args([]), name) is None
+    # A bare flag parses to []; validate_args expands it to both collectives.
+    assert getattr(parser.parse_args([flag]), name) == []
+    assert getattr(parser.parse_args([flag, "rs"]), name) == ["rs"]
+    with pytest.raises(SystemExit):
+        parser.parse_args([flag, "foo"])
+
+
+def test_moe_backend_arguments():
+    parser = ArgumentParser()
+    add_megatron_arguments(parser)
+    args = parser.parse_args([])
+    assert args.moe_token_dispatcher_type == "alltoall"
+    assert args.moe_grouped_gemm is True
+    assert parser.parse_args(["--moe-grouped-gemm"]).moe_grouped_gemm is True
+    assert parser.parse_args(["--no-moe-grouped-gemm"]).moe_grouped_gemm is False
+
+
 def test_no_megatron_fsdp_padded_shards_flag_reaches_ddp_config():
     """--no-megatron-fsdp-padded-shards should disable padded shards in the DDP config."""
-    from megatron.training.training import get_megatron_ddp_config
+    from megatron.training.argument_utils import get_megatron_ddp_config
 
     parser = ArgumentParser()
     add_megatron_arguments(parser)
@@ -317,7 +314,10 @@ def test_deallocate_pipeline_outputs_follows_mfsdp_version(fsdp_kwargs, expected
         ({"use_megatron_fsdp": True, "megatron_fsdp_version": 2}, False),
     ],
 )
-def test_yaml_deallocate_pipeline_outputs_follows_mfsdp_version(fsdp_kwargs, expected):
+@pytest.mark.parametrize("execution_bound", [None, 128])
+def test_yaml_deallocate_pipeline_outputs_follows_mfsdp_version(
+    fsdp_kwargs, expected, execution_bound
+):
     """The YAML path reads the FSDP flags from the outer namespace before rebinding."""
     language_model = Namespace(
         **vars(TransformerConfig(num_layers=2, hidden_size=64, num_attention_heads=4))
@@ -325,6 +325,7 @@ def test_yaml_deallocate_pipeline_outputs_follows_mfsdp_version(fsdp_kwargs, exp
     language_model.params_dtype = torch.float32
     language_model.activation_func = "gelu"
     language_model.embedding_init_method = "xavier_uniform"
+    language_model.max_seq_length_per_sample = execution_bound
 
     # ``core_transformer_config_from_yaml`` merges the ``language_model`` and
     # ``model_parallel`` sections, and this fixture already carries every
@@ -337,6 +338,7 @@ def test_yaml_deallocate_pipeline_outputs_follows_mfsdp_version(fsdp_kwargs, exp
     config = core_transformer_config_from_yaml(args)
 
     assert config.deallocate_pipeline_outputs is expected
+    assert config.max_seq_length_per_sample == execution_bound
 
 
 def test_wide_residual_cli_builds_typed_config():
@@ -1575,25 +1577,36 @@ class TestMegatronMixedPrecisionArguments:
 
 
 def _make_args(**overrides):
-    """Build the minimum Namespace required by pretrain_cfg_container_from_args.
+    """Build CLI defaults with a small valid callback model.
 
     These fields have non-trivial CLI→config name mappings or boolean inversions
     that pretrain_cfg_container_from_args handles explicitly.
     """
-    defaults = {
-        # CheckpointConfig boolean inversions (legacy-style --no-* flags)
-        "no_save_optim": False,
-        "no_save_rng": False,
-        "no_load_optim": False,
-        "no_load_rng": False,
-        # CheckpointConfig custom argparse dest names
-        "ckpt_fully_parallel_save": True,
-        "ckpt_fully_parallel_load": False,
-        # ProfilingConfig: use_nsys_profiler is exposed as --profile on the CLI
-        "profile": False,
-        # RerunStateMachineConfig: field is check_for_nan_in_loss, CLI flag is check_for_nan_in_loss_and_grad
-        "check_for_nan_in_loss_and_grad": True,
-    }
+
+    parser = ArgumentParser()
+    add_megatron_arguments(parser)
+    defaults = vars(parser.parse_args([]))
+    defaults.update(
+        {
+            "num_layers": 2,
+            "hidden_size": 16,
+            "num_attention_heads": 4,
+            "max_position_embeddings": 64,
+            "params_dtype": torch.float32,
+            # CheckpointConfig boolean inversions (legacy-style --no-* flags)
+            "no_save_optim": False,
+            "no_save_rng": False,
+            "no_load_optim": False,
+            "no_load_rng": False,
+            # CheckpointConfig custom argparse dest names
+            "ckpt_fully_parallel_save": True,
+            "ckpt_fully_parallel_load": False,
+            # ProfilingConfig: use_nsys_profiler is exposed as --profile on the CLI
+            "profile": False,
+            # RerunStateMachineConfig: field is check_for_nan_in_loss, CLI flag is check_for_nan_in_loss_and_grad
+            "check_for_nan_in_loss_and_grad": True,
+        }
+    )
     defaults.update(overrides)
     return Namespace(**defaults)
 
@@ -1623,7 +1636,7 @@ def _make_ddp_args(**overrides):
 
 @pytest.fixture
 def mock_optimizer_config():
-    return MagicMock(spec=OptimizerConfig)
+    return OptimizerConfig()
 
 
 @pytest.fixture
@@ -1634,7 +1647,9 @@ def mock_ddp_config():
 @pytest.fixture
 def patch_training_helpers(mock_optimizer_config, mock_ddp_config):
     """Patch the two helper functions called by pretrain_cfg_container_from_args."""
-    with patch("megatron.training.training.get_megatron_ddp_config", return_value=mock_ddp_config):
+    with patch(
+        "megatron.training.argument_utils.get_megatron_ddp_config", return_value=mock_ddp_config
+    ):
         yield
 
 
@@ -1645,7 +1660,7 @@ class TestPretrainContainerFromArgsStructure:
         result = pretrain_cfg_container_from_args(_make_args())
         assert isinstance(result, PretrainConfigContainer)
 
-    @patch("megatron.training.training.get_megatron_ddp_config")
+    @patch("megatron.training.argument_utils.get_megatron_ddp_config")
     def test_ddp_config_comes_from_helper(self, mock_ddp):
         """Test that ddp config comes from get_megatron_ddp_config."""
         mock_ddp_instance = MagicMock(spec=DistributedDataParallelConfig)
@@ -1657,9 +1672,7 @@ class TestPretrainContainerFromArgsStructure:
 
     @pytest.mark.parametrize("enabled", [False, True])
     def test_distributed_cli_flags_keep_their_config_owners(self, monkeypatch, enabled):
-        parser = ArgumentParser()
-        add_megatron_arguments(parser)
-        args = parser.parse_args(["--use-megatron-fsdp", "--fake-process-group"] if enabled else [])
+        args = _make_args(use_megatron_fsdp=enabled, fake_process_group=enabled)
 
         cfg = pretrain_cfg_container_from_args(args)
 
@@ -1668,12 +1681,30 @@ class TestPretrainContainerFromArgsStructure:
         assert cfg.dist.fake_process_group is enabled
         assert not hasattr(cfg.dist, "use_megatron_fsdp")
 
+    @pytest.mark.parametrize(
+        "flags, delayed",
+        [
+            ([], False),
+            (["--delay-wgrad-compute"], True),
+            (["--overlap-dispatch-backward-with-experts-wgrad"], True),
+        ],
+    )
+    def test_ddp_hooks_follow_delayed_expert_wgrad(self, flags, delayed):
+        """Both flags delay TE's expert wgrad to backward_dw(), where DDP's hooks must fire."""
+        from megatron.training.argument_utils import get_megatron_ddp_config
+
+        parser = ArgumentParser()
+        add_megatron_arguments(parser)
+        args = parser.parse_args(flags)
+
+        assert get_megatron_ddp_config(args, use_torch_fsdp2=False).delay_wgrad_compute is delayed
+
 
 class TestDDPConfigMapping:
     """Test argparse Namespace → DistributedDataParallelConfig mapping."""
 
     def test_cpu_backup_disable_fields_map_from_args(self):
-        from megatron.training.training import get_megatron_ddp_config
+        from megatron.training.argument_utils import get_megatron_ddp_config
 
         args = _make_ddp_args(
             disable_grad_buffers_cpu_backup=True, disable_param_buffers_cpu_backup=True
@@ -1685,8 +1716,8 @@ class TestDDPConfigMapping:
         assert config.disable_param_buffers_cpu_backup is True
 
     def test_cpu_backup_disable_cli_flags_map_to_ddp_config(self):
+        from megatron.training.argument_utils import get_megatron_ddp_config
         from megatron.training.arguments import _add_distributed_args
-        from megatron.training.training import get_megatron_ddp_config
 
         parser = _add_distributed_args(ArgumentParser())
         parsed_args = parser.parse_args(
@@ -1723,12 +1754,11 @@ def test_sync_preserves_muon_and_mla_cli_options():
 @pytest.mark.parametrize("valid", [False, True])
 @pytest.mark.parametrize("constraint", ["vpp", "grouped_weights"])
 def test_optimizer_model_constraints_use_the_model_owner(native_model, valid, constraint):
-    parser = ArgumentParser()
-    add_megatron_arguments(parser)
-    args = parser.parse_args([])
+    args = _make_args(moe_grouped_gemm=True, moe_use_grouped_tensor=True)
     args.micro_batch_size = 1
     args.global_batch_size = 1
-    args.ckpt_format = "torch"
+    # The step-overlap path needs the torch format; the layer-wise optimizer rejects it.
+    args.ckpt_format = "torch" if constraint == "vpp" else "torch_dist"
     args.use_distributed_optimizer = True
     args.optimizer = "adam" if constraint == "vpp" else "muon"
     args.overlap_param_gather = constraint == "vpp"
@@ -1742,11 +1772,53 @@ def test_optimizer_model_constraints_use_the_model_owner(native_model, valid, co
     args_valid = not valid if native_model else valid
     args.virtual_pipeline_model_parallel_size = 2 if args_valid else None
     args.moe_single_grouped_weight = not args_valid
-    model = SimpleNamespace(**model_inputs) if native_model else None
+    model = None
+    if native_model:
+        # Callback models do not proxy TransformerConfig attributes at the top level.
+        transformer = TransformerConfig(num_layers=2, hidden_size=16, num_attention_heads=4)
+        transformer.virtual_pipeline_model_parallel_size = model_inputs[
+            "virtual_pipeline_model_parallel_size"
+        ]
+        transformer.moe_single_grouped_weight = model_inputs["moe_single_grouped_weight"]
+        model = BertModelConfig(transformer=transformer, seq_length=64)
     message = "interleaved pipeline" if constraint == "vpp" else "single-grouped-weight"
     with nullcontext() if valid else pytest.raises(AssertionError, match=message):
         cfg = pretrain_cfg_container_from_args(args, model_cfg=model)
         cfg.validate()
+
+
+@pytest.mark.parametrize("layout", [None, "padded", "compact"])
+def test_layer_wise_param_layout_cli(monkeypatch, layout):
+    argv = ["train", "--optimizer", "muon", "--use-distributed-optimizer"]
+    if layout is not None:
+        argv.extend(["--layer-wise-param-layout", layout])
+    monkeypatch.setattr(sys, "argv", argv)
+    config = _default_config_from_args(OptimizerConfig, parse_args())
+    assert config.layer_wise_param_layout == (layout or "padded")
+
+
+@pytest.mark.parametrize("param_gather,step_overlap", [(True, True), (True, False), (False, True)])
+def test_mxfp8_param_gather_optimizer_step_overlap(monkeypatch, param_gather, step_overlap):
+    args = _minimal_training_args(monkeypatch)
+    args.optimizer = "adam"
+    args.use_distributed_optimizer = True
+    args.bf16 = True
+    args.fp8 = "e4m3"
+    args.fp8_recipe = "mxfp8"
+    args.fp8_param_gather = param_gather
+    args.overlap_grad_reduce = True
+    args.overlap_param_gather = True
+    args.overlap_param_gather_with_optimizer_step = step_overlap
+
+    if param_gather and step_overlap:
+        message = (
+            r"--overlap-param-gather-with-optimizer-step.*--fp8-recipe mxfp8.*--fp8-param-gather"
+        )
+        with pytest.raises(ValueError, match=message):
+            validate_args(args)
+    else:
+        validate_args(args)
+        assert args.reuse_grad_buf_for_mxfp8_param_ag is param_gather
 
 
 @pytest.mark.parametrize("optimizer", ["adam", "sgd", "muon", "dist_muon"])
@@ -1756,8 +1828,33 @@ def test_legacy_checkpoint_gloo_requirement_uses_effective_optimizer(monkeypatch
     args.use_distributed_optimizer = True
     args.use_gloo_process_groups = False
     args.ckpt_format = "torch"
-    args.use_layer_wise_param_layout = False
     with pytest.raises(AssertionError) if optimizer in ("adam", "sgd") else nullcontext():
+        validate_args(args)
+
+
+@pytest.mark.parametrize(
+    ("optimizer", "distributed", "layer_wise"),
+    [
+        ("adam", True, False),
+        ("muon", True, False),
+        ("dist_muon", False, False),
+        ("muon", False, True),
+    ],
+)
+def test_mem_efficient_reshardable_checkpoint_gloo_requirement(
+    monkeypatch, optimizer, distributed, layer_wise
+):
+    """Every optimizer that builds a DistributedOptimizer needs Gloo for the mem-efficient
+    fully reshardable format, including the one both LayerWise layouts build for Muon."""
+    args = _minimal_training_args(monkeypatch)
+    args.optimizer = optimizer
+    args.use_distributed_optimizer = distributed
+    args.use_layer_wise_distributed_optimizer = layer_wise
+    args.use_gloo_process_groups = False
+    args.ckpt_format = "torch_dist"
+    args.dist_ckpt_optim_fully_reshardable = True
+    args.distrib_optim_fully_reshardable_mem_efficient = True
+    with pytest.raises(AssertionError, match="fully-reshardable-mem-efficient"):
         validate_args(args)
 
 

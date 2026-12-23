@@ -704,7 +704,19 @@ class MegatronFSDP(torch.nn.Module):
 
             # Sharded Gradient Buffer
             gbuf = group.hfsdp_helper_gbuf if group.hfsdp_helper_gbuf else group.main_grad_buffer
-            if gbuf.is_data_distributed:
+            if getattr(param, "bias_grad_added_to_main_grad", False):
+                # Native fused bias writes its own contribution directly. Autograd
+                # can still return gradients from other uses of the same parameter.
+                if param.grad is not None or self.report_nan_in_param_grad:
+                    main_grad = param.get_main_grad()
+                    if param.grad is not None:
+                        main_grad.add_(to_local_if_dtensor(param.grad))
+                    if self.report_nan_in_param_grad:
+                        _check_nan_in_grad(main_grad)
+                if param.grad is not None:
+                    del param.grad
+                param.bias_grad_added_to_main_grad = False
+            elif gbuf.is_data_distributed:
                 # If TransformerEngine gradient accumulation is fused, then param.get_main_grad()
                 # already holds the wgrad and param.grad_added_to_main_grad=True.
                 if not param.grad_added_to_main_grad:
@@ -1391,18 +1403,16 @@ class MegatronFSDP(torch.nn.Module):
                 )
         else:
             self.synchronize_param_gather()
-            for bucket_id in range(self.all_gather_pipeline.num_buckets):
+            # Leave sharded weights to the forward pre-hooks, which gather them one FSDP unit at a
+            # time and over DP-Outer when needed, as they do after finish_grad_sync().
+            bucket_ids = [
+                bucket_id
+                for bucket_id, group in enumerate(self.param_and_grad_buffer.parameter_groups)
+                if group.model_weight_buffer is not None and not group.has_sharded_model_weights()
+            ]
+            for bucket_id in bucket_ids:
                 self.all_gather_pipeline.async_bucket_gather(bucket_id=bucket_id, bwd=False)
-                group = self.param_and_grad_buffer.parameter_groups[bucket_id]
-                if group.model_weight_buffer is None:
-                    continue
-
-                if group.model_weight_buffer.is_data_distributed:
-                    # If model weight is sharded, we wait for the all-gather to complete and
-                    # then release the bucket immediately to save memory usage.
-                    self.all_gather_pipeline.wait_bucket_ready(bucket_id, False)
-
-            for bucket_id in range(self.all_gather_pipeline.num_buckets):
+            for bucket_id in bucket_ids:
                 self.all_gather_pipeline.wait_bucket_ready(bucket_id, False)
 
     def start_grad_sync(self, *unused):
@@ -1571,6 +1581,8 @@ class MegatronFSDP(torch.nn.Module):
         for param in self.module.parameters():
             if param.requires_grad:
                 param.grad_added_to_main_grad = False
+                if hasattr(param, "bias_grad_added_to_main_grad"):
+                    param.bias_grad_added_to_main_grad = False
         self.param_and_grad_buffer.zero_grad()
 
     def install_optimized_model_weights(self):

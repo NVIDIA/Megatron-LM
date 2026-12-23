@@ -48,7 +48,7 @@ def configure_module_rng(
         data_parallel_random_init,
         te_rng_tracker=cfg.rng.te_rng_tracker,
         inference_rng_tracker=cfg.rng.inference_rng_tracker,
-        use_cudagraphable_rng=getattr(args, "cuda_graph_impl", "none") != "none",
+        use_cudagraphable_rng=cfg.model.transformer.cuda_graph_impl != "none",
         pp_group=pg_collection.pp,
         dp_group=pg_collection.dp,
         tp_group=pg_collection.tp,
@@ -98,7 +98,7 @@ def wrap_active_modules_with_ddp(
     ddp_config: DistributedDataParallelConfig,
     data_parallel_random_init: bool = False,
     use_layer_wise_distributed_optimizer: bool = False,
-    use_layer_wise_param_layout: bool | None = None,
+    layer_wise_param_layout: str = "padded",
 ) -> None:
     """Freeze (per --freeze-* flags), Float16Module-wrap, and DDP-wrap each active module."""
     if mimo_model.language_model is not None:
@@ -121,7 +121,7 @@ def wrap_active_modules_with_ddp(
             data_parallel_random_init=data_parallel_random_init,
             mixed_precision_wrapper=Float16Module,
             use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
-            use_layer_wise_param_layout=use_layer_wise_param_layout,
+            layer_wise_param_layout=layer_wise_param_layout,
         )[0]
 
     for name, submodule in mimo_model.modality_submodules.items():
@@ -141,6 +141,6 @@ def wrap_active_modules_with_ddp(
                 data_parallel_random_init=data_parallel_random_init,
                 mixed_precision_wrapper=MimoEncoderFloat16Module,
                 use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
-                use_layer_wise_param_layout=use_layer_wise_param_layout,
+                layer_wise_param_layout=layer_wise_param_layout,
             )[0]
         )

@@ -157,6 +157,7 @@ class TestGPTModel:
                 transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(),
                 vocab_size=100,
                 max_sequence_length=4,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             )
         self.mock_log_single_rank = mock_log_single_rank
 
@@ -237,6 +238,7 @@ class TestGPTModel:
                 transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(),
                 vocab_size=100,
                 max_sequence_length=4,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             )
 
         assert config.mtp_hsm is True
@@ -257,6 +259,7 @@ class TestGPTModel:
                 transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(),
                 vocab_size=100,
                 max_sequence_length=4,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             )
 
     @pytest.mark.internal
@@ -451,7 +454,7 @@ def test_get_mlp_module_spec_interface():
     expected_defaults = {
         "use_te": True,
         "num_experts": None,
-        "moe_grouped_gemm": False,
+        "moe_grouped_gemm": True,
         "fp8": None,
         "use_te_op_fuser": False,
     }
@@ -493,6 +496,7 @@ class TestGPTWithFusedOps:
             transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(use_te_op_fuser=True),
             vocab_size=100,
             max_sequence_length=4,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def teardown_method(self, method) -> None:
@@ -555,6 +559,7 @@ def test_gpt_with_te_activation_func(num_experts, gated_linear_unit):
         ),
         vocab_size=128,
         max_sequence_length=128,
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     )
 
     # test
@@ -695,6 +700,7 @@ class TestGPTWithDynamicInference:
             vocab_size=128,
             max_sequence_length=DynamicInferenceContext.TOKEN_ROUNDER,
             parallel_output=True,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
         self.gpt_model = Float16Module(self.gpt_model.config, self.gpt_model)
 
@@ -1086,3 +1092,42 @@ def test_word_embedding_marker_reaches_tied_copies_only(share_embeddings_and_out
         assert marked == share_embeddings_and_output_weights
 
     Utils.destroy_model_parallel()
+
+
+def test_gpt_builder_uses_experimental_mtp_spec_for_empty_decoder_stage():
+    """An MTP-only PP stage must not fall back to standard attention."""
+    args = MagicMock()
+    args.yaml_cfg = None
+    args.spec = None
+    args.transformer_impl = "transformer_engine"
+    args.experimental_attention_variant = "dsa"
+    args.mtp_num_layers = 7
+    config = MagicMock()
+    config.transformer_impl = "transformer_engine"
+
+    empty_block = MagicMock()
+    empty_block.layer_specs = []
+    expected_spec = MagicMock()
+
+    with (
+        patch('gpt_builders.core_transformer_config_from_args', return_value=config),
+        patch(
+            'gpt_builders.get_transformer_block_with_experimental_attention_variant_spec',
+            return_value=empty_block,
+        ),
+        patch(
+            'gpt_builders.get_transformer_layer_with_experimental_attention_variant_spec',
+            return_value=[MagicMock(), expected_spec],
+        ) as mock_experimental_specs,
+        patch('gpt_builders._get_transformer_layer_spec') as mock_generic_spec,
+        patch('gpt_builders.get_gpt_mtp_block_spec', return_value=MagicMock()) as mock_get_mtp,
+        patch('gpt_builders.GPTModel', return_value=MagicMock()),
+        patch('gpt_builders.get_run_config', return_value=MagicMock()),
+    ):
+        from gpt_builders import gpt_builder
+
+        gpt_builder(args, pre_process=False, post_process=True, vp_stage=None)
+
+    mock_experimental_specs.assert_called_once_with(config=config)
+    mock_generic_spec.assert_not_called()
+    assert mock_get_mtp.call_args.args[1] is expected_spec

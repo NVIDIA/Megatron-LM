@@ -20,6 +20,7 @@ from megatron.core.ssm.gated_delta_net.common import (
     _GDNBase,
     a2a_cp_to_hp,
     causal_conv1d,
+    gdn_flops,
     get_parameter_local_cp,
     l2norm,
 )
@@ -61,6 +62,17 @@ class GatedDeltaNet2(_GDNBase):
 
     The layer takes input with size [s, b, h] and returns output of the same size.
     """
+
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+    ) -> float:
+        """Estimate FLOPs including GDN2's channel-wise gate projections."""
+        forward = gdn_flops(self.config, total_real_tokens_in_batch, use_gdn2=True)
+        return (3 if include_backward else 1) * forward
 
     def _setup_variant_attrs(self):
         """Set the GDN2 in_proj sizing, split tables, gate parameter dims, and kernel."""

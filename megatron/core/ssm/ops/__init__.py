@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Triton kernels for the linear-attention / SSM mixers.
+"""Kernels and backend adapters for the linear-attention / SSM mixers.
 
 Organized by which recurrence a kernel belongs to:
 
@@ -9,6 +9,7 @@ Organized by which recurrence a kernel belongs to:
 * `mamba2` -- the Mamba2 state-space duality kernels, adapted from vLLM and
   state-spaces/mamba.
 * `gdp` -- the Gated Delta Product kernels, forked from flash-linear-attention.
+* `kda` -- Kimi Delta Attention backend selection and cuDNN context parallelism.
 
 The re-exports below are the historical top-level entry points and are kept so
 existing callers do not have to spell out the subpackage.

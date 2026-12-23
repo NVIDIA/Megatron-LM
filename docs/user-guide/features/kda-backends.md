@@ -1,45 +1,35 @@
-<!---
+{/*
    Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
    NVIDIA CORPORATION and its licensors retain all intellectual property
    and proprietary rights in and to this software, related documentation
    and any modifications thereto. Any use, reproduction, disclosure or
    distribution of this software and related documentation without an express
    license agreement from NVIDIA CORPORATION is strictly prohibited.
--->
+*/}
 
 # Kimi Delta Attention Backends
 
-Megatron Core supports selectable recurrence backends for Kimi Delta Attention
-(KDA). Set `TransformerConfig.kda_backend`; hybrid model construction copies it
-to each `KDALayerConfig`.
+Set `TransformerConfig.kda_backend` to select the recurrence used by each
+Kimi Delta Attention (KDA) layer. Hybrid model construction copies this
+setting to each `KDALayerConfig`.
 
 | Backend | Configuration | Scope |
 |---|---|---|
-| Flash Linear Attention | `kda_backend="fla"` | Default backend; preserves existing behavior |
-| cuDNN | `kda_backend="cudnn"` | Opt-in local and chunkwise context-parallel training backend |
+| Flash Linear Attention | `kda_backend="fla"` | Default for local and context-parallel training |
+| cuDNN | `kda_backend="cudnn"` | Local and chunkwise context-parallel training |
 
-Backend selection is strict. Megatron raises an error when the selected backend
-or one of its requirements is unavailable; it does not silently change the
-backend.
+Both backends share the KDA convolution, normalization and packed-sequence
+preprocessing. Megatron raises an error if the requested backend or any of
+its dependencies are unavailable.
 
 ## Configure the cuDNN backend
 
-The cuDNN backend requires:
+To use cuDNN, install Megatron's Flash Linear Attention dependency and
+`nvidia-cudnn-frontend[cutedsl]` 1.32.0 or newer. Use a Blackwell SM100-class
+GPU or newer. The key and value head dimensions must match and be either
+64 or 128. For context parallelism, set `linear_cp_mode="chunkwise"`.
 
-- Megatron's existing Flash Linear Attention dependency for the shared KDA
-  convolution, normalization, and packed-sequence preprocessing;
-- `nvidia-cudnn-frontend[cutedsl]` 1.32.0 or newer (the development environment
-  already pins 1.32.0);
-- a Blackwell SM100-class GPU or newer;
-- equal key and value head dimensions of 64 or 128; and
-- `linear_cp_mode="chunkwise"` when the context-parallel size is greater than
-  one.
-
-The backend selection changes the recurrent KDA operator. It does not replace
-the shared preprocessing and output-normalization components of the full KDA
-layer.
-
-For example:
+The following example shows the relevant fields of a KDA configuration.
 
 ```python
 from megatron.core.transformer import TransformerConfig
@@ -50,6 +40,7 @@ config = TransformerConfig(
     linear_key_head_dim=128,
     linear_value_head_dim=128,
     linear_cp_mode="chunkwise",
+    linear_cp_layout="contiguous",
 )
 ```
 

@@ -1,6 +1,7 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
 
 import contextlib
+import os
 import warnings
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -8,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from megatron.core import parallel_state
 from megatron.core.models.common.embeddings import apply_rotary_pos_emb
 from megatron.core.models.common.embeddings import rope_utils as rope_utils_module
 from megatron.core.models.common.embeddings import should_use_fused_mla_rope
@@ -31,6 +33,7 @@ try:
         fused_mla_rope_inplace,
         fused_mla_rope_kv_split,
         fused_mla_rope_out_of_place,
+        mla_rope_unapply_raw,
     )
 except ImportError:
     HAVE_TRITON = False
@@ -43,6 +46,7 @@ except ImportError:
     fused_mla_rope_inplace = None
     fused_mla_rope_kv_split = None
     fused_mla_rope_out_of_place = None
+    mla_rope_unapply_raw = None
 
 
 @pytest.mark.parametrize(
@@ -146,6 +150,118 @@ class TestApplyRotaryPosEmbTHD:
 
         fused_mock.assert_not_called()
         torch.testing.assert_close(output, expected)
+
+    def test_fused_per_token_freqs_rotate_each_token_by_its_row(self):
+        cp_group = FakeCPGroup()
+        cu_seqlens = torch.tensor([0, 3, 7], dtype=torch.int32)
+        t = torch.randn(7, 2, 8)
+        freqs = torch.randn(7, 1, 1, 8)
+        config = TransformerConfig(
+            num_attention_heads=2, num_layers=1, apply_rope_fusion=True, rotary_interleaved=True
+        )
+        expected = rope_utils_module._apply_rotary_pos_emb_thd(
+            t, cu_seqlens, freqs, rotary_interleaved=True, cp_group=cp_group, max_seqlen=4
+        )
+
+        def sbhd_kernel(x, f, interleaved):
+            return rope_utils_module._apply_rotary_pos_emb_bshd(
+                x, f, rotary_interleaved=interleaved
+            )
+
+        thd_mock = MagicMock()
+        with (
+            patch.object(rope_utils_module, "fused_apply_rotary_pos_emb", sbhd_kernel),
+            patch.object(rope_utils_module, "fused_apply_rotary_pos_emb_thd", thd_mock),
+        ):
+            output = apply_rotary_pos_emb(
+                t, freqs, config, cu_seqlens=cu_seqlens, cp_group=cp_group, max_seqlen=4
+            )
+
+        thd_mock.assert_not_called()
+        torch.testing.assert_close(output, expected)
+
+    @pytest.mark.parametrize(
+        ("cp_size", "cu_seqlens", "num_tokens"),
+        [(1, [0, 4, 8], 10), (2, [0, 4, 8, 12, 16], 8)],
+        ids=["padding_tokens", "context_parallel"],
+    )
+    def test_fused_per_token_freqs_use_unfused(self, cp_size, cu_seqlens, num_tokens):
+        cp_group = FakeCPGroup(size=cp_size, rank=0)
+        cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32)
+        t = torch.randn(num_tokens, 2, 8)
+        freqs = torch.randn(8, 1, 1, 8)
+        config = TransformerConfig(num_attention_heads=2, num_layers=1, apply_rope_fusion=True)
+        expected = rope_utils_module._apply_rotary_pos_emb_thd(
+            t, cu_seqlens, freqs, cp_group=cp_group, max_seqlen=4
+        )
+
+        sbhd_mock, thd_mock = MagicMock(), MagicMock()
+        with (
+            patch.object(rope_utils_module, "fused_apply_rotary_pos_emb", sbhd_mock),
+            patch.object(rope_utils_module, "fused_apply_rotary_pos_emb_thd", thd_mock),
+            patch.object(rope_utils_module, "warn_single_rank") as warn_mock,
+        ):
+            output = apply_rotary_pos_emb(
+                t, freqs, config, cu_seqlens=cu_seqlens, cp_group=cp_group, max_seqlen=4
+            )
+
+        sbhd_mock.assert_not_called()
+        thd_mock.assert_not_called()
+        warn_mock.assert_called_once_with(
+            "apply_rope_fusion supports per-token RoPE frequencies only with one row per "
+            "token and no context parallelism. Using unfused implementation."
+        )
+        torch.testing.assert_close(output, expected)
+
+    def test_fused_max_seqlen_freqs_use_thd_kernel(self):
+        cp_group = FakeCPGroup()
+        cu_seqlens = torch.tensor([0, 3, 7], dtype=torch.int32)
+        t = torch.randn(7, 2, 8)
+        freqs = torch.randn(4, 1, 1, 8)
+        config = TransformerConfig(num_attention_heads=2, num_layers=1, apply_rope_fusion=True)
+
+        sbhd_mock, thd_mock = MagicMock(), MagicMock(return_value=t)
+        with (
+            patch.object(rope_utils_module, "fused_apply_rotary_pos_emb", sbhd_mock),
+            patch.object(rope_utils_module, "fused_apply_rotary_pos_emb_thd", thd_mock),
+            warnings.catch_warnings(),
+        ):
+            warnings.simplefilter("error")
+            apply_rotary_pos_emb(
+                t, freqs, config, cu_seqlens=cu_seqlens, cp_group=cp_group, max_seqlen=4
+            )
+
+        sbhd_mock.assert_not_called()
+        thd_mock.assert_called_once()
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.skipif(
+        rope_utils_module.fused_apply_rotary_pos_emb is None, reason="TE fused RoPE not available"
+    )
+    def test_fused_per_token_freqs_match_unfused(self):
+        cp_group = FakeCPGroup()
+        lengths = [6, 20, 12]
+        cu_seqlens = torch.tensor([0, 6, 26, 38], dtype=torch.int32, device="cuda")
+        t = torch.randn(sum(lengths), 4, 64, device="cuda", dtype=torch.bfloat16)
+        freqs = torch.randn(sum(lengths), 1, 1, 32, device="cuda").repeat_interleave(2, dim=-1)
+        grad = torch.randn_like(t)
+        outputs = []
+        for fused in (False, True):
+            config = TransformerConfig(
+                num_attention_heads=4,
+                num_layers=1,
+                apply_rope_fusion=fused,
+                rotary_interleaved=True,
+            )
+            x = t.clone().requires_grad_(True)
+            y = apply_rotary_pos_emb(
+                x, freqs, config, cu_seqlens=cu_seqlens, cp_group=cp_group, max_seqlen=20
+            )
+            y.backward(grad)
+            outputs.append((y, x.grad))
+
+        torch.testing.assert_close(outputs[1][0], outputs[0][0], **dtype_tols(torch.bfloat16))
+        torch.testing.assert_close(outputs[1][1], outputs[0][1], **dtype_tols(torch.bfloat16))
 
     def test_packed_freqs_returns_offset_mapped_output_for_context_parallel(self):
         cp_group = FakeCPGroup(size=2, rank=0)
@@ -261,7 +377,11 @@ def _test_fused_mla_rope_inplace(
         cu_seqlens = None
         seqlen = 1024
         batch_size = 2
-        yarn_rope = YarnRotaryEmbedding(emb_dim, original_max_position_embeddings=seqlen)
+        yarn_rope = YarnRotaryEmbedding(
+            emb_dim,
+            original_max_position_embeddings=seqlen,
+            cp_group=parallel_state.get_context_parallel_group(check_initialized=False),
+        )
         freqs, mscale = yarn_rope(seqlen, 0)
         cos = (torch.cos(freqs) * mscale).to(dtype)
         sin = (torch.sin(freqs) * mscale).to(dtype)
@@ -279,7 +399,11 @@ def _test_fused_mla_rope_inplace(
         for i in range(len(cu_seqlens) - 1):
             max_seqlen = max(max_seqlen, cu_seqlens[i + 1] - cu_seqlens[i])
         cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device='cuda')
-        yarn_rope = YarnRotaryEmbedding(emb_dim, original_max_position_embeddings=max_seqlen)
+        yarn_rope = YarnRotaryEmbedding(
+            emb_dim,
+            original_max_position_embeddings=max_seqlen,
+            cp_group=parallel_state.get_context_parallel_group(check_initialized=False),
+        )
         freqs, mscale = yarn_rope(max_seqlen, 0)
         cos = (torch.cos(freqs) * mscale).to(dtype)
         sin = (torch.sin(freqs) * mscale).to(dtype)
@@ -723,7 +847,11 @@ def _check_fused_mla_rope_kv_split(
         cu_seqlens = None
         seqlen = 1024
         batch_size = 2
-        yarn_rope = YarnRotaryEmbedding(emb_dim, original_max_position_embeddings=seqlen)
+        yarn_rope = YarnRotaryEmbedding(
+            emb_dim,
+            original_max_position_embeddings=seqlen,
+            cp_group=parallel_state.get_context_parallel_group(check_initialized=False),
+        )
         freqs, mscale = yarn_rope(seqlen, 0)
         cos = (torch.cos(freqs) * mscale).to(dtype)
         sin = (torch.sin(freqs) * mscale).to(dtype)
@@ -747,7 +875,11 @@ def _check_fused_mla_rope_kv_split(
         for i in range(len(cu_seqlens) - 1):
             max_seqlen = max(max_seqlen, cu_seqlens[i + 1] - cu_seqlens[i])
         cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device='cuda')
-        yarn_rope = YarnRotaryEmbedding(emb_dim, original_max_position_embeddings=max_seqlen)
+        yarn_rope = YarnRotaryEmbedding(
+            emb_dim,
+            original_max_position_embeddings=max_seqlen,
+            cp_group=parallel_state.get_context_parallel_group(check_initialized=False),
+        )
         freqs, mscale = yarn_rope(max_seqlen, 0)
         cos = (torch.cos(freqs) * mscale).to(dtype)
         sin = (torch.sin(freqs) * mscale).to(dtype)
@@ -1263,6 +1395,75 @@ class TestFusedMLARope:
             input_format, remove_interleaving, num_heads, k_dim, v_dim, emb_dim
         )
 
+    def test_every_block_size_masks_a_partial_head_block(self, input_format):
+        """Every BLOCK_H candidate must match one-head blocks, since a tuner may pick any.
+
+        127 heads is not a multiple of any candidate above one, so each launch with more
+        than one head block ends in a partial block.
+        """
+        from megatron.core.fusions import fused_mla_yarn_rope_apply as mla
+
+        heads, nope_dim, emb_dim, v_dim, dtype = 127, 128, 64, 128, torch.bfloat16
+        if input_format == "sbhd":
+            lead, cu_seqlens, max_seqlen = (256, 2), None, 256
+        else:
+            lead, max_seqlen = (128,), 45
+            cu_seqlens = torch.tensor([0, 27, 54, 99, 128], dtype=torch.int32, device="cuda")
+        torch.manual_seed(0)
+        freqs = torch.rand(max_seqlen, 1, 1, emb_dim, device="cuda") * 6.28
+        cos, sin = freqs.cos().to(dtype), freqs.sin().to(dtype)
+        q = torch.randn(*lead, heads, nope_dim + emb_dim, dtype=dtype, device="cuda")
+        kv = torch.randn(*lead, heads, nope_dim + v_dim, dtype=dtype, device="cuda")
+        k_pos_emb = torch.randn(*lead, 1, emb_dim, dtype=dtype, device="cuda")
+        grads = (
+            torch.randn(*lead, heads, nope_dim + emb_dim, dtype=dtype, device="cuda"),
+            # Keeps the 127-head sum in the k_pos_emb gradient at unit scale.
+            torch.randn(*lead, heads, emb_dim + nope_dim, dtype=dtype, device="cuda") / heads**0.5,
+            torch.randn(*lead, heads, v_dim, dtype=dtype, device="cuda"),
+        )
+
+        def run():
+            inputs = [t.clone().requires_grad_() for t in (q, kv, k_pos_emb)]
+            query = mla.fused_mla_rope_inplace(
+                inputs[0] * 1, cos, sin, nope_dim, emb_dim, cu_seqlens
+            )
+            key, value = mla.fused_mla_rope_kv_split(
+                inputs[1], inputs[2], cos, sin, emb_dim, nope_dim, v_dim, cu_seqlens
+            )
+            torch.autograd.backward((query, key, value), [grad.clone() for grad in grads])
+            return [query.detach(), key.detach(), value.detach()] + [t.grad for t in inputs]
+
+        kernels = [
+            mla._autotuned_mla_rope_fwd_inplace_kernel,
+            mla._autotuned_mla_rope_bwd_inplace_kernel,
+            mla._mla_rope_fwd_kv_split_kernel,
+            mla._mla_rope_bwd_kv_split_kernel,
+        ]
+        candidates = [list(kernel.configs) for kernel in kernels]
+        block_sizes = [config.kwargs["BLOCK_H"] for config in candidates[0]]
+        assert all([c.kwargs["BLOCK_H"] for c in configs] == block_sizes for configs in candidates)
+        results = []
+        try:
+            for index, block_h in enumerate(block_sizes):
+                for kernel, configs in zip(kernels, candidates):
+                    kernel.configs = [configs[index]]
+                results.append((block_h, run()))
+        finally:
+            for kernel, configs in zip(kernels, candidates):
+                kernel.configs = configs
+        (one_head, expected), *others = results
+        assert one_head == 1
+        names = ("query", "key", "value", "q grad", "kv grad", "k_pos_emb grad")
+        for block_h, actual in others:
+            for name, want, got in zip(names, expected, actual):
+                torch.testing.assert_close(
+                    got.float(),
+                    want.float(),
+                    rtol=1.6e-2,
+                    atol=3e-2,
+                    msg=lambda msg: f"{name} with BLOCK_H={block_h}: {msg}",
+                )
+
 
 @pytest.mark.experimental
 @pytest.mark.internal
@@ -1279,7 +1480,11 @@ def test_out_of_place_inverse_rope_preserves_upstream_saved_output(input_format)
     emb_dim = 64
     dtype = torch.bfloat16
 
-    yarn_rope = YarnRotaryEmbedding(emb_dim, original_max_position_embeddings=seqlen)
+    yarn_rope = YarnRotaryEmbedding(
+        emb_dim,
+        original_max_position_embeddings=seqlen,
+        cp_group=parallel_state.get_context_parallel_group(check_initialized=False),
+    )
     freqs, mscale = yarn_rope(seqlen, 0)
     cos = (torch.cos(freqs) * mscale).to(dtype)
     sin = (torch.sin(freqs) * mscale).to(dtype)
@@ -1356,7 +1561,11 @@ def test_legacy_query_api_remains_in_place(input_format):
     emb_dim = 64
     dtype = torch.bfloat16
 
-    yarn_rope = YarnRotaryEmbedding(emb_dim, original_max_position_embeddings=seqlen)
+    yarn_rope = YarnRotaryEmbedding(
+        emb_dim,
+        original_max_position_embeddings=seqlen,
+        cp_group=parallel_state.get_context_parallel_group(check_initialized=False),
+    )
     freqs, mscale = yarn_rope(seqlen, 0)
     cos = (torch.cos(freqs) * mscale).to(dtype)
     sin = (torch.sin(freqs) * mscale).to(dtype)
@@ -1380,6 +1589,214 @@ def test_legacy_query_api_remains_in_place(input_format):
     assert output.data_ptr() == query.data_ptr()
     assert not torch.equal(query, reference)
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+def _skip_unless_free_gpu_memory(num_bytes):
+    """Select this rank's GPU and skip unless it has ``num_bytes`` of free memory."""
+    # Under ``torch.distributed.run``, each rank runs these single-GPU tests. Bind each rank
+    # to its own GPU (matching ``Utils.initialize_distributed``) before querying free memory
+    # so all ranks do not pile onto ``cuda:0`` and OOM.
+    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")) % torch.cuda.device_count())
+    torch.cuda.empty_cache()
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < num_bytes:
+        pytest.skip(
+            f"Needs {num_bytes / 2**30:.1f} GiB of free GPU memory, "
+            f"{free_bytes / 2**30:.1f} GiB available."
+        )
+
+
+@pytest.mark.experimental
+@pytest.mark.internal
+@pytest.mark.skipif(not is_torch_min_version("2.5.0"), reason="Requires PyTorch >= 2.5.0")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize(
+    ("num_heads", "head_dim", "rope_first"),
+    [(64, 256, False), (32, 128, True)],
+    ids=["mla_query", "dsa_indexer_query"],
+)
+def test_mla_rope_inplace_rows_past_int32_element_offsets(num_heads, head_dim, rope_first):
+    """Rows that start at element 2**31 or later must be rotated where they are.
+
+    The MLA query (``fused_apply_mla_rope_for_q``) and the DSA indexer query
+    (``rope_first=True``) are rotated in place. With the GLM-5 shapes, 64 query heads of
+    192 + 64 channels and 32 indexer heads of 128 channels, rows 131072 and 524288 start at
+    element 2**31. A 32-bit row offset wraps there, and the forward and backward kernels read
+    and write those rows up to 4 GiB below the tensor instead.
+    """
+    assert fused_mla_rope_inplace is not None and mla_rope_unapply_raw is not None
+    emb_dim = 64
+    nope_dim = head_dim - emb_dim
+    first_wrapped_row = 2**31 // (num_heads * head_dim)
+    rows = first_wrapped_row + 16
+    # Both row sizes divide 2**31, so a wrapped row first_wrapped_row + i is addressed exactly
+    # 2**31 elements below row i. Carve the input out of a larger buffer so that an affected
+    # kernel overwrites this guard region (checked below) rather than faulting on unmapped
+    # memory.
+    guard_rows = first_wrapped_row
+    _skip_unless_free_gpu_memory((guard_rows + rows) * num_heads * head_dim * 2 + 2**30)
+
+    torch.manual_seed(1234)
+    freqs = torch.randn(rows, emb_dim, dtype=torch.float32, device="cuda")
+    cos = freqs.cos().to(torch.bfloat16)
+    sin = freqs.sin().to(torch.bfloat16)
+
+    def rotate(kernel, t, positions):
+        # ``t`` is one THD sequence whose positions are the given rows of the cos/sin tables.
+        return kernel(
+            t,
+            cos[positions],
+            sin[positions],
+            nope_dim,
+            emb_dim,
+            cu_seqlens_q=torch.tensor([0, t.size(0)], dtype=torch.int32, device="cuda"),
+            # The row offsets do not depend on the channel layout. remove_interleaving=True
+            # writes every rotated pair back to the slots it was read from, so the results do
+            # not depend on how a program orders its loads and stores.
+            remove_interleaving=True,
+            rope_first=rope_first,
+        )
+
+    buffer = torch.empty(
+        guard_rows + rows, num_heads, head_dim, dtype=torch.bfloat16, device="cuda"
+    )
+    x = buffer[guard_rows:]
+    guard = buffer[: rows - first_wrapped_row]
+    checked = slice(first_wrapped_row - 16, rows)
+    # The forward kernel, then the backward kernel, both in place.
+    for kernel in (fused_mla_rope_inplace, mla_rope_unapply_raw):
+        buffer.normal_()
+        guard_before = guard.clone()
+        # The same rows rotated as a small tensor, whose row offsets cannot overflow.
+        expected = rotate(kernel, x[checked].clone(), checked)
+        rotate(kernel, x, slice(None))
+        torch.testing.assert_close(x[checked], expected, rtol=0, atol=0)
+        torch.testing.assert_close(guard, guard_before, rtol=0, atol=0)
+
+
+@pytest.mark.experimental
+@pytest.mark.internal
+@pytest.mark.skipif(not is_torch_min_version("2.5.0"), reason="Requires PyTorch >= 2.5.0")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_mla_rope_kv_split_rows_past_int32_element_offsets():
+    """The MLA key/value split must not wrap once its input passes 2**31 elements."""
+    assert fused_mla_rope_kv_split is not None
+    num_heads, k_dim, v_dim, emb_dim = 128, 128, 128, 64
+    first_wrapped_row = 2**31 // (num_heads * (k_dim + v_dim))
+    seqlen = first_wrapped_row + 16
+    # kv, key, value, the key and value gradients and the kv gradient, in bf16.
+    _skip_unless_free_gpu_memory(
+        seqlen * num_heads * (4 * (k_dim + v_dim) + 2 * emb_dim) * 2 + 2**30
+    )
+
+    torch.manual_seed(1234)
+    freqs = torch.randn(seqlen, emb_dim, dtype=torch.float32, device="cuda")
+    cos = freqs.cos().to(torch.bfloat16)
+    sin = freqs.sin().to(torch.bfloat16)
+    shape = (seqlen, 1, num_heads)
+    kv = torch.randn(*shape, k_dim + v_dim, dtype=torch.bfloat16, device="cuda")
+    k_pos_emb = torch.randn(seqlen, 1, 1, emb_dim, dtype=torch.bfloat16, device="cuda")
+    grad_key = torch.randn(*shape, k_dim + emb_dim, dtype=torch.bfloat16, device="cuda")
+    grad_value = torch.randn(*shape, v_dim, dtype=torch.bfloat16, device="cuda")
+
+    def run(rows):
+        kv_input = kv[rows].detach().requires_grad_(True)
+        emb_input = k_pos_emb[rows].detach().requires_grad_(True)
+        key, value = fused_mla_rope_kv_split(
+            kv_input, emb_input, cos[rows], sin[rows], emb_dim, k_dim, v_dim
+        )
+        torch.autograd.backward((key, value), (grad_key[rows], grad_value[rows]))
+        return key.detach(), value.detach(), kv_input.grad, emb_input.grad
+
+    checked = slice(first_wrapped_row - 16, seqlen)
+    # The same rows computed as a small input, whose row offsets cannot overflow.
+    expected = run(checked)
+    for actual, reference in zip(run(slice(None)), expected):
+        torch.testing.assert_close(actual[checked], reference, rtol=0, atol=0)
+
+
+@pytest.mark.experimental
+@pytest.mark.internal
+@pytest.mark.skipif(not is_torch_min_version("2.5.0"), reason="Requires PyTorch >= 2.5.0")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_mla_rope_concat_rows_past_int32_element_offsets():
+    """Fused MLA packing must not wrap once its output and inputs pass 2**31 elements."""
+    assert fused_mla_rope_concat is not None
+    num_heads, nope_dim, emb_dim = 128, 512, 64
+    # The packed output wraps first, the non-positional input (and its gradient) last.
+    first_wrapped_row = 2**31 // (num_heads * (nope_dim + emb_dim))
+    seqlen = 2**31 // (num_heads * nope_dim) + 16
+    # nope, rope, the output and its gradient, and the two input gradients, in bf16.
+    _skip_unless_free_gpu_memory(seqlen * num_heads * 4 * (nope_dim + emb_dim) * 2 + 2**30)
+
+    torch.manual_seed(1234)
+    freqs = torch.randn(seqlen, emb_dim, dtype=torch.float32, device="cuda")
+    cos = freqs.cos().to(torch.bfloat16)
+    sin = freqs.sin().to(torch.bfloat16)
+    shape = (seqlen, 1, num_heads)
+    nope = torch.randn(*shape, nope_dim, dtype=torch.bfloat16, device="cuda")
+    rope = torch.randn(*shape, emb_dim, dtype=torch.bfloat16, device="cuda")
+    grad = torch.randn(*shape, nope_dim + emb_dim, dtype=torch.bfloat16, device="cuda")
+
+    def run(rows):
+        nope_input = nope[rows].detach().requires_grad_(True)
+        rope_input = rope[rows].detach().requires_grad_(True)
+        output = fused_mla_rope_concat(nope_input, rope_input, cos[rows], sin[rows])
+        output.backward(grad[rows])
+        return output.detach(), nope_input.grad, rope_input.grad
+
+    checked = slice(first_wrapped_row - 16, seqlen)
+    # The same rows computed as a small input, whose row offsets cannot overflow.
+    expected = run(checked)
+    for actual, reference in zip(run(slice(None)), expected):
+        torch.testing.assert_close(actual[checked], reference, rtol=0, atol=0)
+
+
+@pytest.mark.experimental
+@pytest.mark.internal
+@pytest.mark.skipif(not is_torch_min_version("2.5.0"), reason="Requires PyTorch >= 2.5.0")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("outermost", ["head", "channel"], ids=["head_major", "channel_major"])
+def test_mla_rope_concat_strided_inputs_past_int32_element_offsets(outermost):
+    """Fused MLA packing must not wrap the head or channel offsets of strided inputs.
+
+    The packing takes inputs of any strides. The absorbed-MLA query it packs is the output of
+    ``torch.einsum("...nd,ndk->...nk", q_no_pe, k_up_weight)``, which is head-major: head h of a
+    [t, n, d] query starts at element h * t * d. With the GLM-5 shape at TP 1, 64 heads of 512
+    channels, head 63 starts at element 2**31 or later from t = 66577 on. The inputs here are the
+    first rows of tensors whose heads (or channels) are outermost in memory and whose last heads
+    (or channels) start past 2**31, so only the head (or channel) offsets are large.
+    """
+    assert fused_mla_rope_concat is not None
+    num_heads, nope_dim, emb_dim, rows = 64, 512, 64, 16
+
+    def full_shape(dim):
+        if outermost == "head":
+            # Viewed as [t, num_heads, dim]: strides (dim, t * dim, 1), like the einsum output.
+            return (num_heads, -(-(2**31) // ((num_heads - 1) * dim)), dim)
+        # Viewed as [t, num_heads, dim]: strides (num_heads, 1, t * num_heads). The RoPE channels
+        # are read in pairs, so channel dim - 2 starts past 2**31 as well.
+        return (dim, -(-(2**31) // ((dim - 2) * num_heads)), num_heads)
+
+    shapes = (full_shape(nope_dim), full_shape(emb_dim))
+    # Two inputs of just over 2**31 elements each, in bf16.
+    _skip_unless_free_gpu_memory(sum(torch.Size(s).numel() for s in shapes) * 2 + 2**30)
+
+    torch.manual_seed(1234)
+    order = (1, 0, 2) if outermost == "head" else (1, 2, 0)
+    nope, rope = (
+        torch.randn(*shape, dtype=torch.bfloat16, device="cuda").permute(*order)[:rows]
+        for shape in shapes
+    )
+    freqs = torch.randn(rows, emb_dim, dtype=torch.float32, device="cuda")
+    cos = freqs.cos().to(torch.bfloat16)
+    sin = freqs.sin().to(torch.bfloat16)
+    cu_seqlens = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
+
+    # The same rows packed from contiguous copies, whose offsets cannot overflow.
+    expected = fused_mla_rope_concat(nope.contiguous(), rope.contiguous(), cos, sin, cu_seqlens)
+    actual = fused_mla_rope_concat(nope, rope, cos, sin, cu_seqlens)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 class TestApplyRotaryPosEmbMlaFusionConflict:

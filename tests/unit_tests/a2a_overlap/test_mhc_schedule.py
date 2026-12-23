@@ -122,6 +122,10 @@ class _RecordingChunk:
         self.recompute_full = False
         # Match TransformerModelChunkSchedulePlan's model state read by run().
         self._model_chunk_state = SimpleNamespace(model=None)
+        # Match TransformerModelChunkSchedulePlan's unpaired-layer flag and backward-complete
+        # hook, both read by run().
+        self.unpaired_layer_post_process = False
+        self._on_backward_complete = None
 
     def record_current_stream(self):
         self.calls.append("chunk.record_current_stream")
@@ -587,11 +591,11 @@ class TestMhcA2AOverlapNumerics:
             for layer in model.decoder.layers:
                 # Make submodule_attn_forward take the CUDA-graph replay branch
                 # without capturing anything: the branch is gated on a truthy
-                # cuda_graphs attribute. padding_mask threading now applies to
+                # te_cuda_graphs attribute. padding_mask threading now applies to
                 # every hyper-connection layer under replay; the split predicate
                 # additionally needs the switch, the TE impl and the attn scope
                 # set here so the replay dispatch routes into the split.
-                layer.cuda_graphs = [object()]
+                layer.te_cuda_graphs = [object()]
                 layer.config.cuda_graph_impl = "transformer_engine"
                 layer.config.cuda_graph_modules = [CudaGraphModule.attn]
                 layer.config.mhc_recompute_attn_cuda_graph_split = split_switch

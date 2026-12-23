@@ -14,11 +14,12 @@ from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.enums import Fp8Recipe
 from megatron.core.extensions.transformer_engine import HAVE_TE
-from megatron.core.fp4_utils import get_fp4_context
+from megatron.core.fp4_utils import get_fp4_context, get_layer_quantization_context
 from megatron.core.fp8_utils import get_fp8_context
-from megatron.core.fusions.fused_layer_norm import FusedLayerNorm
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
+from megatron.core.ops.norm.fused_layer_norm import FusedLayerNorm
+from megatron.core.ops.norm.torch_norm import LayerNormBuilder
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.pipeline_parallel.utils import is_vp_first_stage, is_vp_last_stage
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -30,6 +31,7 @@ from megatron.core.transformer.attention_residual import (
     AttnResStageSources,
     is_attn_res_block_start,
 )
+from megatron.core.transformer.chunk_cuda_graph import ChunkCudaGraphBlockMixin
 from megatron.core.transformer.cuda_graphs import annotate_first_last_layer
 from megatron.core.transformer.enums import InferenceCudaGraphScope, LayerType
 from megatron.core.transformer.hyper_connection import (
@@ -41,8 +43,8 @@ from megatron.core.transformer.module import (
     MegatronModule,
     mark_keep_in_fp32,
 )
+from megatron.core.transformer.residual_recompute import ResidualStreamRecomputeContext
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
-from megatron.core.transformer.torch_norm import LayerNormBuilder
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import (
     BaseTransformerLayer,
@@ -81,7 +83,7 @@ elif HAVE_APEX:
     LayerNormImpl = FusedLayerNorm
 
 else:
-    from megatron.core.transformer.torch_norm import WrappedTorchNorm
+    from megatron.core.ops.norm.torch_norm import WrappedTorchNorm
 
     LayerNormImpl = WrappedTorchNorm
 
@@ -280,7 +282,7 @@ def _get_block_submodules(
         raise Exception(f"specialize for {type(spec).__name__}.")
 
 
-class TransformerBlock(GraphableMegatronModule, MegatronModule):
+class TransformerBlock(ChunkCudaGraphBlockMixin, GraphableMegatronModule, MegatronModule):
     """Transformer class."""
 
     def __init__(
@@ -351,6 +353,13 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         )
         self._build_layers()
         self.num_layers_per_pipeline_rank = len(self.layers)
+
+    def _get_inner_quantization_context(self, layer):
+        """Return the per-layer quantization context of a chunk-wise CUDA graph block."""
+        # A chunk capture runs the block inside one FP8 / NVFP4 context, so BF16 boundary
+        # layers opt out explicitly instead of inheriting it (get_layer_fp8_context,
+        # get_layer_fp4_context).
+        return get_layer_quantization_context(self.config, layer.layer_number - 1)
 
     def _build_layers(self):
         # Transformer layers.
@@ -762,16 +771,6 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
 
         return layer_managers, is_recompute_block_end
 
-    @staticmethod
-    def _finalize_mhc_recompute_layer(
-        mhc_manager: Optional[MHCCheckpointManager],
-        hidden_states: Tensor,
-        is_last_in_recompute_block: bool,
-    ) -> None:
-        """Finalize MHC recompute state for the current layer when block ends."""
-        if mhc_manager is not None and is_last_in_recompute_block:
-            mhc_manager.discard_all_outputs_and_register_unified_recompute(hidden_states)
-
     def forward(
         self,
         hidden_states: Union[Tensor, WrappedTensor],
@@ -926,6 +925,17 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         mhc_layer_managers, mhc_is_last_in_recompute_block = self._build_mhc_recompute_layer_plan(
             use_mhc_recompute
         )
+        # Transport the shared residual-stream recompute contract, but keep the
+        # MHCCheckpointManager per block: its mHC arena backs the attention-only
+        # CUDA-graph split's direct-write aggregate slot.
+        mhc_layer_contexts: List[Optional[ResidualStreamRecomputeContext]] = [None] * len(
+            self.layers
+        )
+        for layer_index, mhc_manager in enumerate(mhc_layer_managers):
+            if mhc_manager is not None:
+                mhc_layer_contexts[layer_index] = ResidualStreamRecomputeContext(
+                    manager=mhc_manager, is_block_end=mhc_is_last_in_recompute_block[layer_index]
+                )
 
         with rng_context, outer_quantization_context:
             # Forward pass.
@@ -966,21 +976,18 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                             )
                         else:
                             inner_quantization_context = nullcontext()
+                        if self.config.cuda_graph_impl == "chunk_wise":
+                            inner_quantization_context = self._get_inner_quantization_context(layer)
                     else:
                         inner_quantization_context = nullcontext()
 
-                    mhc_manager = mhc_layer_managers[l_no]
-                    if mhc_manager is not None:
-                        mhc_manager.is_last_layer_in_recompute_block = (
-                            mhc_is_last_in_recompute_block[l_no]
-                        )
-
-                    # Only thread mhc_recompute_manager when the layer is mHC and a
-                    # manager actually exists. Plain TransformerLayer (and its
-                    # MoETransformerLayer subclass) doesn't accept this kwarg, and
-                    # its CUDA-graph machinery rejects unrecognized non-tensor kwargs.
+                    mhc_context = mhc_layer_contexts[l_no]
+                    # Contexts exist only while mHC replay is active; then every layer receives
+                    # one. HyperConnectionTransformerLayer removes it before CUDA-graph dispatch.
                     extra_layer_kwargs = (
-                        {"mhc_recompute_manager": mhc_manager} if mhc_manager is not None else {}
+                        {"residual_stream_recompute_context": mhc_context}
+                        if mhc_context is not None
+                        else {}
                     )
                     if attn_res_state is not None:
                         if is_attn_res_block_start(
@@ -1009,11 +1016,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                             **extra_layer_kwargs,
                         )
                     observe_layer_residuals(layer, residual_accumulator, hidden_states)
-                    self._finalize_mhc_recompute_layer(
-                        mhc_manager=mhc_manager,
-                        hidden_states=hidden_states,
-                        is_last_in_recompute_block=mhc_is_last_in_recompute_block[l_no],
-                    )
+                    if mhc_context is not None:
+                        mhc_context.finalize(hidden_states)
 
                     if (
                         torch.is_grad_enabled()

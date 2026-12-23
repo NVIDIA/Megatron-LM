@@ -2,6 +2,7 @@
 
 import torch
 
+from megatron.core.fusions.fused_bias_grad import bias_with_main_grad
 from megatron.core.jit import jit_fuser
 
 ###### BIAS GELU FUSION/ NO AUTOGRAD ################
@@ -150,7 +151,7 @@ class GeGLUFunction(torch.autograd.Function):
         return tmp
 
 
-def bias_geglu_impl(input, bias):
+def bias_geglu_impl(input, bias, *, gradient_accumulation_fusion: bool = False):
     """Implementation of biased GEGLU that handles different input shapes.
 
     This function reshapes the input if necessary, applies the GEGLU activation
@@ -160,6 +161,7 @@ def bias_geglu_impl(input, bias):
         input (torch.Tensor): Input tensor to apply GEGLU activation.
         bias (torch.Tensor, optional): Bias tensor to be added to input. If None,
             uses the bias-free GEGLU variant.
+        gradient_accumulation_fusion: Allow direct FP32 accumulation of the bias gradient.
 
     Returns:
         torch.Tensor: Result of biased GEGLU activation.
@@ -171,6 +173,8 @@ def bias_geglu_impl(input, bias):
     assert len(ori_shape) in [2, 3]
     input = input.view(-1, ori_shape[-1])
     if bias is not None:
+        if gradient_accumulation_fusion:
+            bias = bias_with_main_grad(bias, input.shape)
         output = BiasGeGLUFunction.apply(input, bias)
     else:
         output = GeGLUFunction.apply(input)
@@ -415,21 +419,41 @@ class WeightedBiasQuickGeGLUFunction(torch.autograd.Function):
 
 
 def weighted_bias_quick_geglu_impl(
-    input, bias, weights, fp8_input_store=False, linear_offset=0.0, clamp_value=None
+    input,
+    bias,
+    weights,
+    fp8_input_store=False,
+    linear_offset=0.0,
+    clamp_value=None,
+    *,
+    gradient_accumulation_fusion: bool = False,
 ):
     """
     Token-wise-weighted bias quick_geglu fusion.
         input: [num_selected_experts * seq_len, hidden_size * 2]
-        bias: None
+        bias: None, or a tensor broadcastable to ``input``
         weights: [num_selected_experts * seq_len, 1]
         fp8_input_store: bool
         linear_offset: float
+        clamp_value: None, or the limit applied to the gate and linear halves
+        gradient_accumulation_fusion: Allow direct FP32 accumulation of the bias gradient.
         output: [num_selected_experts * seq_len, hidden_size]
+
+    When ``clamp_value`` is set the bias is added before the clamps, i.e.
+    ``quick_geglu(clamp(input + bias)) * weights``, matching the unfused path and the GPT-OSS
+    reference. Bias addition and clamping do not commute.
     """
     ori_shape = input.shape
+    ori_dtype = input.dtype
     paged_stash_source = input
     assert len(ori_shape) in [2, 3]
     if clamp_value is not None:
+        if bias is not None:
+            # The clamps must see the biased activations, so add the bias here (once) and let
+            # autograd carry the bias gradient through the clamps. The fused kernel then runs
+            # on the already-biased input without a second bias.
+            input = input + bias
+            bias = None
         x_glu, x_linear = input.chunk(2, -1)
         input = torch.cat(
             (
@@ -444,10 +468,14 @@ def weighted_bias_quick_geglu_impl(
     input = propagate_te_grouped_tensor_marker(paged_stash_source, input.view(-1, ori_shape[-1]))
     linear_offset = torch.tensor(linear_offset, dtype=input.dtype, device=input.device)
     if bias is not None:
+        if gradient_accumulation_fusion:
+            bias = bias_with_main_grad(bias, input.shape)
         output = WeightedBiasQuickGeGLUFunction.apply(
             input, bias, weights, fp8_input_store, linear_offset
         )
     else:
         output = WeightedQuickGeGLUFunction.apply(input, weights, fp8_input_store, linear_offset)
+    # Adding a higher-precision bias above can promote the input; keep the caller's dtype.
+    output = output.to(ori_dtype)
 
     return output if len(ori_shape) == 2 else output.view(ori_shape[0], ori_shape[1], -1)

@@ -18,8 +18,8 @@ from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.enums import Fp8Recipe
 from megatron.core.extensions.transformer_engine import TENorm
-from megatron.core.fp4_utils import get_fp4_context
-from megatron.core.fp8_utils import get_fp8_context
+from megatron.core.fp4_utils import get_fp4_context, get_layer_fp4_context
+from megatron.core.fp8_utils import get_fp8_context, get_layer_fp8_context
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.hybrid_layer_allocation import (
@@ -46,13 +46,17 @@ from megatron.core.transformer.attention_residual import (
     AttnResStageSources,
     attn_res_final_num_sources,
 )
+from megatron.core.transformer.chunk_cuda_graph import ChunkCudaGraphBlockMixin
 from megatron.core.transformer.cuda_graphs import annotate_first_last_layer
 from megatron.core.transformer.hyper_connection import (
     HyperConnectionModule,
     learned_output_contract,
 )
-from megatron.core.transformer.identity_op import IdentityOp
-from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
+from megatron.core.transformer.module import (
+    GraphableMegatronModule,
+    estimate_layer_flops,
+    mark_keep_in_fp32,
+)
 from megatron.core.transformer.residual_recompute import (
     build_recompute_block_end_plan,
     build_residual_stream_recompute_plan,
@@ -89,25 +93,26 @@ class HybridStackSubmodules:
     A class for the module specs for the HybridStack.
     """
 
-    mamba_layer: Union[ModuleSpec, type] = IdentityOp
-    gdn_layer: Union[ModuleSpec, type] = IdentityOp
+    mamba_layer: ModuleSpec | type | None = None
+    gdn_layer: ModuleSpec | type | None = None
     gdn2_layer: ModuleSpec | None = None
-    kda_layer: Union[ModuleSpec, type] = IdentityOp
-    attention_layer: Union[ModuleSpec, type] = IdentityOp
-    dsa_layer: Union[ModuleSpec, type] = IdentityOp
+    kda_layer: ModuleSpec | type | None = None
+    attention_layer: ModuleSpec | type | None = None
+    dsa_layer: ModuleSpec | type | None = None
     csa_layer: ModuleSpec | type | None = None
     csa_qk_layernorm_layer: ModuleSpec | type | None = None
     hca_layer: ModuleSpec | type | None = None
     window_layer: ModuleSpec | type | None = None
-    mla_layer: Union[ModuleSpec, type] = IdentityOp
+    mla_layer: ModuleSpec | type | None = None
     mla_fused_down_proj_layer: ModuleSpec | None = None
-    mlp_layer: Union[ModuleSpec, type] = IdentityOp
-    moe_layer: Union[ModuleSpec, type] = IdentityOp
-    mtp_block_spec: Optional[ModuleSpec] = None
-    mtp_stack_submodules: Optional["HybridStackSubmodules"] = None
+    mlp_layer: ModuleSpec | type | None = None
+    moe_layer: ModuleSpec | type | None = None
+    mtp_block_spec: ModuleSpec | None = None
+    mtp_stack_submodules: "HybridStackSubmodules | None" = None
+    final_norm: ModuleSpec | type = TENorm
 
 
-class HybridStack(MegatronModule):
+class HybridStack(ChunkCudaGraphBlockMixin, GraphableMegatronModule):
     """
     Constructor for the HybridStack class.
 
@@ -141,6 +146,11 @@ class HybridStack(MegatronModule):
         hash_moe_layer_threshold (int, optional): global Hybrid layer-number threshold used
             to select hash-routed MoE layers.
     """
+
+    def create_mcore_cudagraph_manager(self, config):
+        """The stack is graphed as a whole only through Transformer Engine (chunk-wise graphs);
+        the local CUDA graph implementation keeps graphing its layers."""
+        return None
 
     def __init__(
         self,
@@ -183,17 +193,22 @@ class HybridStack(MegatronModule):
             layer_config_list = validate_segment_layers(segment, config)
 
         for layer_config in layer_config_list:
-            layer_utils.validate_tp_comm_overlap(
-                layer_config,
-                layer_utils.get_layer_symbol_from_config(layer_config),
-                has_mtp=is_mtp_layer,
-            )
+            if layer_utils.get_custom_layer_type(layer_config) is None:
+                segment = layer_utils.get_layer_symbol_from_config(layer_config)
+            else:
+                # Custom layers have no built-in symbol. An empty segment skips symbol-specific
+                # checks while preserving MTP validation.
+                segment = ""
+            layer_utils.validate_tp_comm_overlap(layer_config, segment, has_mtp=is_mtp_layer)
 
         super().__init__(config=config)
         self.pre_process = pre_process
         self.post_layer_norm = post_layer_norm
         self.post_process = post_process
         self.is_mtp_layer = is_mtp_layer
+        # Only the decoder stack is a chunk CUDA graph callable. An MTP stack runs inside the
+        # post-process callable's capture and must not re-enter the chunk-capture adapter.
+        self.is_cuda_graph_chunk_callable = not is_mtp_layer
         self.mtp_layer_number = mtp_layer_number
         self.pp_layer_offset = pp_layer_offset
         self.vp_stage = vp_stage
@@ -227,6 +242,10 @@ class HybridStack(MegatronModule):
         self._mhc_block_end_plan: Optional[Tuple[bool, ...]] = None
 
         self.layer_config_list = layer_config_list
+        self._has_custom_layers = any(
+            layer_utils.get_custom_layer_type(layer_config) is not None
+            for layer_config in self.layer_config_list
+        )
         self._has_linear_layer_with_chunkwise_cp = any(
             type(layer_config) is layer_utils.MambaLayerConfig
             and layer_config.linear_cp_mode == "chunkwise"
@@ -293,7 +312,28 @@ class HybridStack(MegatronModule):
             else:
                 quant_init_context = nullcontext()
             with quant_init_context:
-                if type(layer_config) is layer_utils.MambaLayerConfig:
+                custom_layer_type = layer_utils.get_custom_layer_type(layer_config)
+                if custom_layer_type is not None:
+                    layer = custom_layer_type(
+                        config=layer_config,
+                        pg_collection=pg_collection,
+                        layer_number=layer_number,
+                        pp_layer_offset=pp_layer_offset,
+                        is_mtp_layer=is_mtp_layer,
+                        mtp_layer_number=mtp_layer_number,
+                        name=(name + f".layers.{i}") if name is not None else None,
+                    )
+                    if (
+                        layer.config is not layer_config
+                        or getattr(layer, "layer_number", None) != layer_number
+                    ):
+                        raise ValueError(
+                            "Custom layers must preserve the supplied config and layer number."
+                        )
+                    if getattr(layer, "tp_group", None) is not pg_collection.tp:
+                        raise ValueError("Custom layers must retain the supplied tp_group.")
+                elif type(layer_config) is layer_utils.MambaLayerConfig:
+                    self._assert_submodule_configured(submodules, "mamba_layer")
                     layer = build_module(
                         submodules.mamba_layer,
                         config=layer_config,
@@ -304,6 +344,7 @@ class HybridStack(MegatronModule):
                         name=(name + f".layers.{i}") if name is not None else None,
                     )
                 elif type(layer_config) is layer_utils.AttentionLayerConfig:
+                    self._assert_submodule_configured(submodules, "attention_layer")
                     layer = build_module(
                         submodules.attention_layer,
                         config=layer_config,
@@ -315,6 +356,7 @@ class HybridStack(MegatronModule):
                         name=(name + f".layers.{i}") if name is not None else None,
                     )
                 elif type(layer_config) is layer_utils.DSALayerConfig:
+                    self._assert_submodule_configured(submodules, "dsa_layer")
                     layer = build_module(
                         submodules.dsa_layer,
                         config=layer_config,
@@ -326,11 +368,10 @@ class HybridStack(MegatronModule):
                         name=(name + f".layers.{i}") if name is not None else None,
                     )
                 elif type(layer_config) is layer_utils.CSALayerConfig:
-                    csa_layer_spec = (
-                        submodules.csa_qk_layernorm_layer
-                        if layer_config.qk_layernorm
-                        else submodules.csa_layer
+                    csa_layer_spec_name = (
+                        "csa_qk_layernorm_layer" if layer_config.qk_layernorm else "csa_layer"
                     )
+                    csa_layer_spec = getattr(submodules, csa_layer_spec_name)
                     legacy_csa_spec = (
                         submodules.hca_layer
                         if layer_config.compress_ratio == 128
@@ -341,10 +382,7 @@ class HybridStack(MegatronModule):
                     if csa_layer_spec is None and submodules.csa_layer is not None:
                         csa_layer_spec = submodules.csa_layer
                     if csa_layer_spec is None:
-                        raise ValueError(
-                            "C/H/W layers require the hybrid stack spec to provide `csa_layer` "
-                            "or, with qk_layernorm enabled, `csa_qk_layernorm_layer`."
-                        )
+                        self._assert_submodule_configured(submodules, csa_layer_spec_name)
                     layer = build_module(
                         csa_layer_spec,
                         config=layer_config,
@@ -356,17 +394,13 @@ class HybridStack(MegatronModule):
                         name=(name + f".layers.{i}") if name is not None else None,
                     )
                 elif type(layer_config) is layer_utils.MLALayerConfig:
-                    mla_layer_spec = (
-                        submodules.mla_fused_down_proj_layer
+                    mla_layer_spec_name = (
+                        "mla_fused_down_proj_layer"
                         if getattr(layer_config, "mla_down_proj_fusion", False)
-                        else submodules.mla_layer
+                        else "mla_layer"
                     )
-                    # Only error if we actually try to use the MLA layer spec.
-                    if mla_layer_spec is None:
-                        raise ValueError(
-                            "`mla_down_proj_fusion=True` requires the hybrid stack spec to provide "
-                            "the fused MLA layer spec under `mla_fused_down_proj_layer`."
-                        )
+                    self._assert_submodule_configured(submodules, mla_layer_spec_name)
+                    mla_layer_spec = getattr(submodules, mla_layer_spec_name)
                     layer = build_module(
                         mla_layer_spec,
                         config=layer_config,
@@ -378,6 +412,7 @@ class HybridStack(MegatronModule):
                         name=(name + f".layers.{i}") if name is not None else None,
                     )
                 elif type(layer_config) is layer_utils.MLPLayerConfig:
+                    self._assert_submodule_configured(submodules, "mlp_layer")
                     layer = build_module(
                         submodules.mlp_layer,
                         config=layer_config,
@@ -388,6 +423,7 @@ class HybridStack(MegatronModule):
                         name=(name + f".layers.{i}") if name is not None else None,
                     )
                 elif type(layer_config) is layer_utils.MoELayerConfig:
+                    self._assert_submodule_configured(submodules, "moe_layer")
                     layer = build_module(
                         submodules.moe_layer,
                         config=layer_config,
@@ -399,15 +435,13 @@ class HybridStack(MegatronModule):
                         name=(name + f".layers.{i}") if name is not None else None,
                     )
                 elif type(layer_config) is layer_utils.GDNLayerConfig:
-                    gdn_layer_spec = submodules.gdn_layer
-                    if layer_config.experimental_attention_variant == "gdn2":
-                        # Only error if we actually try to use the GDN2 layer spec.
-                        if submodules.gdn2_layer is None:
-                            raise ValueError(
-                                "`experimental_attention_variant='gdn2'` requires the hybrid "
-                                "stack spec to provide the GDN2 layer spec under `gdn2_layer`."
-                            )
-                        gdn_layer_spec = submodules.gdn2_layer
+                    gdn_layer_spec_name = (
+                        "gdn2_layer"
+                        if layer_config.experimental_attention_variant == "gdn2"
+                        else "gdn_layer"
+                    )
+                    self._assert_submodule_configured(submodules, gdn_layer_spec_name)
+                    gdn_layer_spec = getattr(submodules, gdn_layer_spec_name)
                     layer = build_module(
                         gdn_layer_spec,
                         config=layer_config,
@@ -420,6 +454,7 @@ class HybridStack(MegatronModule):
                         name=(name + f".layers.{i}") if name is not None else None,
                     )
                 elif type(layer_config) is layer_utils.KDALayerConfig:
+                    self._assert_submodule_configured(submodules, "kda_layer")
                     layer = build_module(
                         submodules.kda_layer,
                         config=layer_config,
@@ -470,7 +505,8 @@ class HybridStack(MegatronModule):
 
         if self.post_process and self.post_layer_norm:
             # Final layer norm before output.
-            self.final_norm = TENorm(
+            self.final_norm = build_module(
+                submodules.final_norm,
                 config=self.config,
                 hidden_size=self.config.hidden_size,
                 eps=self.config.layernorm_epsilon,
@@ -501,7 +537,7 @@ class HybridStack(MegatronModule):
         self._execution_layer_indices = list(range(len(self.layers)))
         if self.config.moe_shortcut_connection:
             self.layers = group_layers_into_shortcut_blocks(
-                self.layers, self.layer_type_list, self.config, pp_layer_offset=pp_layer_offset
+                self.layers, self.layer_config_list, self.config, pp_layer_offset=pp_layer_offset
             )
             self._execution_layer_indices = [
                 (
@@ -515,6 +551,15 @@ class HybridStack(MegatronModule):
         self._execution_layer_config_list = [
             self.layer_config_list[layer_index] for layer_index in self._execution_layer_indices
         ]
+
+    def _assert_submodule_configured(
+        self, submodules: HybridStackSubmodules, attr_name: str
+    ) -> None:
+        if getattr(submodules, attr_name, None) is None:
+            raise ValueError(
+                f"Tried to build a `{attr_name}` for `{self.__class__.__name__}`, but the "
+                f"`{submodules.__class__.__name__}` doesn't have a `{attr_name}` spec configured."
+            )
 
     def _shortcut_layer_pairs(self) -> tuple[tuple[int, int], ...]:
         """Return physical layer indices that must share one residual replay block."""
@@ -601,6 +646,13 @@ class HybridStack(MegatronModule):
         used by internal code to bypass the input provided by the
         forward_step_func"""
         self.input_tensor = input_tensor
+
+    def estimate_flops(self, *, forward_grad_enabled: bool | None = None, **kwargs) -> float:
+        """Sum the layers executed on this pipeline chunk, including shortcut pairs."""
+        return sum(
+            estimate_layer_flops(layer, forward_grad_enabled=forward_grad_enabled, **kwargs)
+            for layer in self.physical_layers()
+        )
 
     def physical_layers(self) -> tuple[nn.Module, ...]:
         """Return one layer per layer_type_list entry, in execution order.
@@ -698,7 +750,8 @@ class HybridStack(MegatronModule):
             rotary_pos_emb (Tensor, optional): the rotary positional embeddings.
                 Defaults to None.
             input_ids (Tensor, optional): Token IDs forwarded to hash-routed
-                TransformerLayer instances. Defaults to None.
+                TransformerLayer instances and custom layers. Defaults to None.
+                Custom layers must accept None; HybridModel does not forward IDs to MTP stacks.
             attn_res_sources: Fixed complete trunk depth-source tuple for an
                 AttnRes-enabled nested MTP stack. Outer stacks build this state
                 themselves and must not receive it.
@@ -711,6 +764,8 @@ class HybridStack(MegatronModule):
         """
 
         inference_context = deprecate_inference_params(inference_context, inference_params)
+        if self._has_custom_layers and (inference_context is not None or InferenceMode.is_active()):
+            raise ValueError("Custom hybrid layers do not support inference contexts yet.")
         packed_seq_params = self._stage_te_cuda_graph_route_metadata(packed_seq_params)
 
         runtime_cp_group, cp_layout_manager = self._resolve_runtime_cp_layout(packed_seq_params)
@@ -863,12 +918,16 @@ class HybridStack(MegatronModule):
         if use_inner_fp8_context:
 
             def get_inner_quant_context(config, layer_number):
-                return get_fp8_context(config, layer_number)
+                # Under chunk graphs, BF16 boundary layers opt out of the block-wide FP8 context
+                # and MTP layers (numbered from 1 in their own stack) opt in explicitly.
+                return get_layer_fp8_context(config, layer_number, is_mtp_layer=self.is_mtp_layer)
 
         elif use_fp4_context:
 
             def get_inner_quant_context(config, layer_number):
-                return get_fp4_context(config, layer_number)
+                # Same under NVFP4: BF16 boundary layers opt out of the block-wide capture
+                # autocast, MTP layers open the NVFP4 context themselves.
+                return get_layer_fp4_context(config, layer_number, is_mtp_layer=self.is_mtp_layer)
 
         else:
 
@@ -914,8 +973,12 @@ class HybridStack(MegatronModule):
                     input_ids=input_ids,
                     input_ids_by_layout=input_ids_by_layout,
                     padding_mask_by_layout=padding_mask_by_layout,
+                    strict_runtime_validation_frequency=(
+                        self.config.strict_runtime_validation_frequency
+                    ),
                 )
             else:
+                strictly_validated_layer_types = set()
                 grouped_tail_to_skip = None
                 observe_residuals = is_observing_tensor(
                     "residual_accumulator"
@@ -985,6 +1048,25 @@ class HybridStack(MegatronModule):
                         inner_quant_context = get_inner_quant_context(
                             layer_config, layer.layer_number - 1
                         )
+                        is_custom_layer = (
+                            layer_utils.get_custom_layer_type(layer_config) is not None
+                        )
+                        layer_input_ids = input_ids
+                        if is_custom_layer and cp_layout_state is not None:
+                            layer_input_ids = cp_layout_state.get_layer_input_ids(
+                                physical_layer_idx, input_ids
+                            )
+                        # Strict runtime validation is gated per layer-config type so that
+                        # ``once_per_microbatch`` validates the first G/K/attention/... layer
+                        # of every microbatch only. ``layer_type_list`` is a derived property,
+                        # so key on the per-layer config type from the execution tuple.
+                        layer_type = type(layer_config)
+                        frequency = self.config.strict_runtime_validation_frequency
+                        strict_runtime_validation = frequency == "always" or (
+                            frequency == "once_per_microbatch"
+                            and layer_type not in strictly_validated_layer_types
+                        )
+                        strictly_validated_layer_types.add(layer_type)
                         with inner_quant_context:
                             if isinstance(layer, AttnResHybridLayer):
                                 if residual_stream_recompute_context is not None:
@@ -1012,10 +1094,23 @@ class HybridStack(MegatronModule):
                                     padding_mask=padding_mask,
                                     input_ids=input_ids,
                                     attn_res_sources=layer_attn_res_sources,
+                                    strict_runtime_validation=strict_runtime_validation,
                                 )
                                 if layer_cp_metadata is not None:
                                     layer_kwargs["packed_sequence_cp_metadata"] = layer_cp_metadata
                                 hidden_states = layer(**layer_kwargs)
+                            elif is_custom_layer and not isinstance(
+                                layer, HyperConnectionHybridLayer
+                            ):
+                                hidden_states = layer_utils.invoke_custom_layer(
+                                    layer,
+                                    hidden_states,
+                                    attention_mask=attention_mask,
+                                    rotary_pos_emb=rotary_pos_emb,
+                                    packed_seq_params=layer_packed_seq_params,
+                                    padding_mask=layer_padding_mask,
+                                    input_ids=layer_input_ids,
+                                )
                             elif isinstance(layer, (TransformerLayer, HyperConnectionHybridLayer)):
                                 layer_kwargs = dict(
                                     attention_mask=attention_mask,
@@ -1055,6 +1150,13 @@ class HybridStack(MegatronModule):
                                     layer, HyperConnectionHybridLayer
                                 ):
                                     layer_kwargs["mhc_recompute_manager"] = mhc_manager
+                                if input_ids is not None and is_custom_layer:
+                                    # Custom inner layers read IDs in their own CP layout;
+                                    # hash-routed layers received layout-aware IDs above.
+                                    layer_kwargs["input_ids"] = layer_input_ids
+                                layer_kwargs["strict_runtime_validation"] = (
+                                    strict_runtime_validation
+                                )
                                 if observe_residuals and isinstance(
                                     layer, HyperConnectionHybridLayer
                                 ):
@@ -1082,6 +1184,10 @@ class HybridStack(MegatronModule):
                                     layer_kwargs["residual_stream_recompute_context"] = (
                                         residual_stream_recompute_context
                                     )
+                                if getattr(layer, "supports_strict_runtime_validation", False):
+                                    layer_kwargs["strict_runtime_validation"] = (
+                                        strict_runtime_validation
+                                    )
                                 hidden_states = layer(hidden_states, **layer_kwargs)
                             else:  # Expert or MLP
                                 if residual_stream_recompute_context is not None:
@@ -1089,12 +1195,17 @@ class HybridStack(MegatronModule):
                                         "Residual-stream recomputation in HybridStack supports "
                                         "TransformerLayer and MambaLayer modules only."
                                     )
-                                hidden_states = layer(
+                                layer_kwargs = dict(
                                     hidden_states=hidden_states,
                                     attention_mask=attention_mask,
                                     inference_context=inference_context,
                                     packed_seq_params=layer_packed_seq_params,
                                 )
+                                if getattr(layer, "supports_strict_runtime_validation", False):
+                                    layer_kwargs["strict_runtime_validation"] = (
+                                        strict_runtime_validation
+                                    )
+                                hidden_states = layer(**layer_kwargs)
 
                         if isinstance(hidden_states, tuple):
                             hidden_states = hidden_states[0]
@@ -1111,7 +1222,10 @@ class HybridStack(MegatronModule):
                                 final_physical_idx, hidden_states
                             )
 
-                    if residual_stream_recompute_context is not None:
+                    if (
+                        residual_stream_recompute_context is not None
+                        and self.config.residual_stream_recompute_num_layers != 1
+                    ):
                         residual_stream_recompute_context.finalize(hidden_states)
                     self._finalize_mhc_recompute_layer(
                         manager=mhc_manager,
@@ -1214,6 +1328,13 @@ class HybridStack(MegatronModule):
         sharded_offsets = sharded_offsets or ()
         sharded_state_dict = {}
         layer_prefix = f'{prefix}layers.'
+
+        if self._has_custom_layers:
+            metadata = dict(metadata or {})
+            if metadata.get("dp_cp_group") is None:
+                metadata["dp_cp_group"] = getattr(self.pg_collection, "dp_cp", None)
+            if metadata["dp_cp_group"] is None:
+                raise ValueError("Custom layer checkpoints require pg_collection.dp_cp.")
 
         for local_layer_idx, layer in enumerate(self.layers):
 
