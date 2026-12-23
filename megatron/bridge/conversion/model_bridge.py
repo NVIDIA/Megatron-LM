@@ -640,6 +640,9 @@ class MegatronModelBridge(
     # experts last. Sharded saves use the destination index for every bridge.
     GROUPED_EXPORTS_LAST: ClassVar[bool] = False
 
+    # Some legacy exporters exposed the LoRA flag before PP-local export existed.
+    POSITIONAL_MERGE_ADAPTER_WEIGHTS: ClassVar[bool] = False
+
     # Leave unset unless HF export must copy nonstandard files in addition to the usual artifacts,
     # for example ``["*reasoning_parser.py"]``.
     ADDITIONAL_FILE_PATTERNS = None
@@ -2405,20 +2408,38 @@ class MegatronModelBridge(
         conversion_tasks: Optional[List[WeightConversionTask]] = None,
         weight_dtype: ExportWeightDtype = "source",
         with_megatron_names: bool = False,
-        current_pp_stage_only: bool = False,
-        merge_adapter_weights: bool = True,
+        *positional_flags: bool,
+        current_pp_stage_only: bool | None = None,
+        merge_adapter_weights: bool | None = None,
     ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple]:
-        """Export Megatron weights as the existing flat HuggingFace stream."""
+        """Export Megatron weights as the existing flat HuggingFace stream.
+
+        Prefer keyword arguments for the PP and LoRA flags. Legacy Muse calls
+        pass only the LoRA flag positionally, while the shared API accepts the
+        PP flag followed by the LoRA flag.
+        """
+        if positional_flags and not self.POSITIONAL_MERGE_ADAPTER_WEIGHTS:
+            if current_pp_stage_only is not None:
+                raise TypeError("Multiple values for current_pp_stage_only")
+            current_pp_stage_only = positional_flags[0]
+            positional_flags = positional_flags[1:]
+        if positional_flags:
+            if len(positional_flags) > 1:
+                raise TypeError("Too many positional export arguments")
+            if merge_adapter_weights is not None:
+                raise TypeError("Multiple values for merge_adapter_weights")
+            merge_adapter_weights = positional_flags[0]
+
         for event in self._stream_weight_events_megatron_to_hf(
             megatron_model,
             hf_pretrained,
             cpu=cpu,
             show_progress=show_progress,
             conversion_tasks=conversion_tasks,
-            **({"merge_adapter_weights": False} if not merge_adapter_weights else {}),
+            **({"merge_adapter_weights": False} if merge_adapter_weights is False else {}),
             weight_dtype=weight_dtype,
             with_megatron_names=with_megatron_names,
-            current_pp_stage_only=current_pp_stage_only,
+            current_pp_stage_only=bool(current_pp_stage_only),
         ):
             if event is not None:
                 yield event

@@ -58,6 +58,7 @@ class MuseSparkBridge(MegatronModelBridge):
 
     MODEL_CONFIG_CLASS = MuseSparkModelConfig
     GROUPED_EXPORTS_LAST = True
+    POSITIONAL_MERGE_ADAPTER_WEIGHTS = True
 
     def text_only_pretrained(self, hf_pretrained: PreTrainedCausalLM) -> PreTrainedCausalLM:
         """Select language weights and a standalone HF text configuration."""

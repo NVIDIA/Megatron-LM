@@ -8,6 +8,7 @@
 import copy
 import json
 import math
+import weakref
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch
@@ -20,9 +21,14 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from megatron.bridge.conversion.auto_bridge import AutoBridge
-from megatron.bridge.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
+from megatron.bridge.conversion.model_bridge import (
+    MegatronModelBridge,
+    MegatronWeightTuple,
+    WeightConversionTask,
+)
 from megatron.bridge.conversion.modelopt_utils import ModelOptExportPlan
 from megatron.bridge.conversion.param_mapping import FusedExpertMapping, ReplicatedMapping
+from megatron.bridge.conversion.peft_bridge import AdapterWeight
 from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource, StateDict
 from megatron.bridge.models.muse.muse_glimmer.muse_glimmer_bridge import MuseGlimmerQKVGMapping
 from megatron.bridge.models.muse.muse_spark_open import (
@@ -285,6 +291,48 @@ def test_mappings_separate_attention_and_moe_positions(hf_config):
 
 
 @pytest.mark.parametrize("bridge_type", [MuseSparkBridge, MuseSparkTextBridge, Qwen3Bridge])
+@pytest.mark.parametrize("merge", [False, True])
+def test_positional_merge_flag_is_independent_of_pipeline_filter(bridge_type, merge):
+    bridge = bridge_type()
+    model = nn.Module()
+    model.config = SimpleNamespace(num_moe_experts=None)
+    name = "proj.to_wrap.weight"
+    base = torch.eye(2)
+    task = WeightConversionTask(
+        name, name, ReplicatedMapping(name, "proj.weight"), megatron_module=model, param_weight=base
+    )
+    adapter = AdapterWeight(
+        "proj",
+        None,
+        1,
+        1,
+        MegatronWeightTuple("a", torch.ones(1, 2), 0),
+        MegatronWeightTuple("b", torch.ones(2, 1), 0),
+    )
+    # The task belongs to another PP stage. Full export still produces its weight.
+    bridge._cached_param_owners = {name: 1}
+    with (
+        patch.object(bridge, "build_adapter_conversion_tasks", return_value={"proj": [adapter]}),
+        patch.object(bridge, "materialize_adapter_weights", return_value=[adapter]),
+        patch("megatron.bridge.conversion.model_bridge._get_pp_rank", return_value=0),
+    ):
+        args = (model, SimpleNamespace(), True, False, [task], "source", False)
+        if issubclass(bridge_type, MuseSparkBridge):
+            weights = dict(bridge.stream_weights_megatron_to_hf(*args, merge))
+            local = dict(
+                bridge.stream_weights_megatron_to_hf(*args, merge, current_pp_stage_only=True)
+            )
+        else:
+            weights = dict(bridge.stream_weights_megatron_to_hf(*args, False, merge))
+            local = dict(bridge.stream_weights_megatron_to_hf(*args, True, merge))
+    assert local == {}
+    if merge:
+        torch.testing.assert_close(weights["proj.weight"], base + 1)
+    else:
+        torch.testing.assert_close(weights["proj.base_layer.weight"], base)
+
+
+@pytest.mark.parametrize("bridge_type", [MuseSparkBridge, MuseSparkTextBridge, Qwen3Bridge])
 def test_export_completes_interleaved_hf_shards(bridge_type, tmp_path):
     bridge = bridge_type()
     assert (
@@ -341,23 +389,6 @@ def test_export_completes_interleaved_hf_shards(bridge_type, tmp_path):
             )
         )
 
-    def peak_buffered(outputs):
-        # The writer frees a shard as soon as its last expected key arrives.
-        pending = dict.fromkeys(filenames.values(), 0)
-        seen = set()
-        peak = 0
-        for output in outputs:
-            key = output.param_name
-            assert key not in seen
-            seen.add(key)
-            shard = filenames[key]
-            pending[shard] += output.weight.nbytes
-            peak = max(peak, sum(pending.values()))
-            if all(k in seen for k, file in filenames.items() if file == shard):
-                pending[shard] = 0
-        assert seen == filenames.keys()
-        return peak
-
     parameter_order = export(tasks)
     grouped_last = sorted(
         tasks, key=lambda task: bool(getattr(task.mapping, "is_grouped_export", False))
@@ -365,14 +396,19 @@ def test_export_completes_interleaved_hf_shards(bridge_type, tmp_path):
     heuristic = export(grouped_last)
     auto = object.__new__(AutoBridge)
     auto.hf_pretrained = hf
-    scheduled = []
+    scheduled = {}
+    live_bytes = []
     original_save = state.source.save_generator
 
     def save_and_record(generator, *args, **kwargs):
         def observed():
-            for item in generator:
-                scheduled.append(item)
-                yield item
+            for name, weight in generator:
+                scheduled[name] = weakref.ref(weight)
+                live_bytes.append(
+                    sum(ref().nbytes for ref in scheduled.values() if ref() is not None)
+                )
+                yield name, weight
+                del weight
 
         return original_save(observed(), *args, **kwargs)
 
@@ -385,7 +421,7 @@ def test_export_completes_interleaved_hf_shards(bridge_type, tmp_path):
         auto.save_hf_weights([model], output, show_progress=False)
         direct = export(None)
         groups = list(bridge._stream_weight_groups_megatron_to_hf(model, hf, show_progress=False))
-    assert [out.param_name for out in scheduled] == ["a.norm", "a.packed", "b.norm", "b.packed"]
+    assert list(scheduled) == ["a.norm", "a.packed", "b.norm", "b.packed"]
     assert [out.param_name for out in parameter_order] == [
         "b.packed",
         "a.packed",
@@ -404,6 +440,9 @@ def test_export_completes_interleaved_hf_shards(bridge_type, tmp_path):
         torch.testing.assert_close(item.weight, expected.weight)
         torch.testing.assert_close(group_item.weight, expected.weight)
     if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+        # The first file's output tensors must be gone when the next norm arrives.
+        assert live_bytes == [64, 320, 64, 320]
+        assert all(ref() is None for ref in scheduled.values())
         index = json.loads((output / "model.safetensors.index.json").read_text())
         assert index["weight_map"] == filenames
         for filename in set(filenames.values()):
@@ -412,11 +451,6 @@ def test_export_completes_interleaved_hf_shards(bridge_type, tmp_path):
             for item in parameter_order:
                 if item.param_name in saved:
                     assert torch.equal(saved[item.param_name], item.weight)
-    assert [peak_buffered(outputs) for outputs in (parameter_order, heuristic, scheduled)] == [
-        576,
-        384,
-        320,
-    ]
     # Public grouped ModelOpt consumes a prepared plan in its supplied order.
     plan = ModelOptExportPlan(tasks, {}, frozenset(), {})
     with patch.object(AutoBridge, "_model_bridge", new_callable=PropertyMock, return_value=bridge):
