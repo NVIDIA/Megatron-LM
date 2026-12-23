@@ -263,6 +263,37 @@ def test_bf16_initialization_from_row_shards(shape):
         for actual, reference in zip(outputs, expected):
             torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
+    # Strict load accepts omitted empty shards via pre-hook while rejecting missing owners.
+    owned_sd = {
+        name: param.detach() + 1
+        for name, param in module.named_parameters(recurse=False)
+        if not is_gtp_empty_local_shard(param)
+    }
+    module.load_state_dict(owned_sd, strict=True)
+    for index, param in enumerate(weights):
+        if not is_gtp_empty_local_shard(param):
+            torch.testing.assert_close(param, expected[index] + 1, rtol=0, atol=0)
+    missing_owner_sd = dict(owned_sd)
+    missing_owner_sd.pop(next(iter(missing_owner_sd)))
+    with pytest.raises(RuntimeError, match="Missing key"):
+        module.load_state_dict(missing_owner_sd, strict=True)
+
+    # Checkpoint helper omits empty shards while keeping GTP-consistent replica IDs on siblings.
+    empty_idx = next(i for i, p in enumerate(weights) if is_gtp_empty_local_shard(p))
+    sd_with_empty = gtp.make_sharded_tensors_for_checkpoint_with_gtp_remat(
+        {
+            "weight": weights[empty_idx],
+            "bias": torch.zeros(rows, device="cuda", dtype=torch.bfloat16),
+            "_extra_state": None,
+        },
+        prefix="",
+        tp_group=None,
+        dp_cp_group=group,
+    )
+    assert "weight" not in sd_with_empty
+    assert sd_with_empty["_extra_state"].replica_id[1] == group.rank()
+    assert sd_with_empty["bias"].replica_id[1] == group.rank()
+
 
 def test_whole_matrix_buffer_routing(monkeypatch):
     """RS recycles registered buffers via symmetric_wgrad_pool and clears on teardown."""

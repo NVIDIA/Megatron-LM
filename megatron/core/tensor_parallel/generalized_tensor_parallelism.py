@@ -3464,6 +3464,7 @@ def make_sharded_tensors_for_checkpoint_with_gtp_remat(
     inside :func:`make_tp_sharded_tensor_for_checkpoint`, always off their own stamped group.
     See :func:`gtp_replica_rank`.
     """
+    from megatron.core.tensor_parallel.gtp_api import is_gtp_empty_local_shard
     from megatron.core.transformer.utils import (  # noqa: E402
         make_sharded_object_for_checkpoint,
         make_sharded_tensors_for_checkpoint,
@@ -3503,6 +3504,8 @@ def make_sharded_tensors_for_checkpoint_with_gtp_remat(
 
     sharded_state_dict = {}
     for layer_name, tensor in state_dict.items():
+        if is_gtp_empty_local_shard(tensor):
+            continue
         layer_key = f"{prefix}{layer_name}"
         is_gtp_weight_remat = is_gtp_param(tensor)
 

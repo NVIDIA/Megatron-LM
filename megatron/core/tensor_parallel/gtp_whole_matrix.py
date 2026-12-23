@@ -79,6 +79,17 @@ def _make_storage_parameter(old, value):
     return param
 
 
+def _fill_empty_local_shards_on_load(
+    module, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+):
+    """Supply omitted empty local shards so strict checkpoint loading validates only real shards."""
+    from megatron.core.tensor_parallel.gtp_api import is_gtp_empty_local_shard
+
+    for name, param in module.named_parameters(recurse=False):
+        if is_gtp_empty_local_shard(param):
+            state_dict.setdefault(prefix + name, param.detach())
+
+
 @torch.no_grad()
 def initialize_whole_matrix_storage(module) -> None:
     """Redistribute initialized row shards, then construct BF16 or native MXFP8 owner storage.
@@ -122,6 +133,7 @@ def initialize_whole_matrix_storage(module) -> None:
         module._parameters[f"weight{idx}"] = param
         new_weights.append(param)
     new_weights[0].weight_list = new_weights
+    module.register_load_state_dict_pre_hook(_fill_empty_local_shards_on_load)
 
 
 def _rs_buffer(shape, dtype, device, group):
