@@ -918,9 +918,13 @@ def _gtp_attach_attrs(
         # cuda_graph_modules at init time.
         gtp_shard.chain_id = GTPChain.UNGRAPHED.value
     gtp_shard.group = gtp_remat_group
+    # Dim-0 sharding factor of this parameter (1 for unsharded placements like
+    # whole_matrix, so downstream shape/SwiGLU-checkpoint helpers don't scale dim 0).
     gtp_shard.gtp_remat_size = (
         gtp_remat_group.size() if gtp_shard.gtp_placement.shards_param_dim0 else 1
     )
+    # Only pool weights whose placement runs AG directly from parameter storage
+    # (e.g., whole_matrix packs owned weights into a staging buffer instead).
     gtp_shard.needs_nccl_mem = (
         uses_gtp_symm_pool(gtp_remat_group, collective="ag")
         and gtp_shard.gtp_placement.uses_direct_symm_ag
@@ -1056,8 +1060,9 @@ def attach_gtp_to_presharded_module(
             # Quantized parameters are pooled now, before an outside owner can
             # take part of its storage. Plain BF16 parameters are placed after
             # wrapping via move_gtp_weights_to_symm_pool.
-            # Placements that redistribute/pack AG separately discard these initial shards;
-            # pooling them can make collective segment registration depend on rank-local GC.
+            # Skip pooling when initialize_module will discard these initial shards (e.g.,
+            # whole_matrix): freeing them lazily via rank-local GC can desync pool reuse
+            # across ranks and deadlock collective NCCL window registration.
             if placement.uses_direct_symm_ag:
                 _move_weight_to_symm_pool(param, gtp_remat_group)
             gtp_param = _gtp_reclass_native_fp8_shard(param)
