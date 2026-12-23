@@ -11,6 +11,7 @@ from unittest import mock
 import torch
 
 import megatron.core.tensor_parallel.generalized_tensor_parallelism as gtp
+from megatron.core._rank_utils import safe_get_rank
 
 
 class _Linear(torch.nn.Module):
@@ -70,10 +71,39 @@ def test_classify_gtp_remat_chains_warns_on_compute_only_quantized_weights(caplo
     ):
         gtp.classify_gtp_remat_chains(model)
 
-    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+    if safe_get_rank() == 0:
         assert any(
             "bf16_stored.weight" in record.message and "stored in high precision" in record.message
             for record in caplog.records
         )
     else:
         assert not caplog.records
+
+
+def test_classify_gtp_remat_chains_warning_respects_rank_env_before_dist_init(caplog, monkeypatch):
+    """Before torch.distributed is initialized, RANK controls whether the warning is emitted."""
+    model = _build_test_model()
+    stored_quantized = model.mxfp8_stored.weight
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+
+    with (
+        mock.patch.object(
+            gtp, "_gtp_param_uses_quantized_storage", side_effect=lambda p: p is stored_quantized
+        ),
+        mock.patch.object(gtp, "_register_default_prefetch_chains"),
+        mock.patch.object(gtp, "tag_gtp_params_with_names"),
+        mock.patch.object(gtp, "classify_gtp_chains"),
+        caplog.at_level(logging.WARNING, logger=gtp.logger.name),
+    ):
+        monkeypatch.setenv("RANK", "1")
+        caplog.clear()
+        gtp.classify_gtp_remat_chains(model)
+        assert not caplog.records
+
+        monkeypatch.setenv("RANK", "0")
+        caplog.clear()
+        gtp.classify_gtp_remat_chains(model)
+        assert any(
+            "bf16_stored.weight" in record.message and "stored in high precision" in record.message
+            for record in caplog.records
+        )
