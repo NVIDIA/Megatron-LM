@@ -2345,10 +2345,16 @@ class MegatronModelBridge(
                     prefix, dot, suffix = hf_name.rpartition(".")
                     hf_name = f"{prefix}.base_layer.{suffix}" if dot else f"{hf_name}.base_layer"
                 if tied_output_hf_name is not None and hf_name == task.mapping.hf_param:
-                    emit_output_weight = isinstance(hf_pretrained, PretrainedConfig)
-                    if hasattr(hf_pretrained, "state") and hasattr(hf_pretrained.state, "source"):
-                        expected_keys = hf_pretrained.state.source.get_all_keys()
-                        emit_output_weight = tied_output_hf_name in expected_keys
+                    # A loaded HF model exposes tied aliases even when the checkpoint
+                    # stores only the embedding. All writers follow the save index.
+                    if save_shards:
+                        emit_output_weight = tied_output_hf_name in save_shards
+                    elif hasattr(hf_pretrained, "state") and hasattr(hf_pretrained.state, "source"):
+                        emit_output_weight = (
+                            tied_output_hf_name in hf_pretrained.state.source.get_all_keys()
+                        )
+                    else:
+                        emit_output_weight = isinstance(hf_pretrained, PretrainedConfig)
 
                     yield from HFWeightTuple(hf_name, tensor).iter_finalized(
                         export_hook=task.export_hook,

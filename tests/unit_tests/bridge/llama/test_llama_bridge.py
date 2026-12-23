@@ -587,17 +587,20 @@ class TestLlamaWeightRoundTrip:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires two GPUs")
 @pytest.mark.parametrize("distributed_save", [False, True])
-def test_tp_save_with_rank_local_hf_model_access(tmp_path_dist_ckpt, request, distributed_save):
-    """Loading the HF model on rank zero must not mix embedding and LM head TP halves."""
+@pytest.mark.parametrize("tied", [False, True], ids=["untied", "tied"])
+def test_tp_save_with_rank_local_hf_model_access(
+    tmp_path_dist_ckpt, request, distributed_save, tied
+):
+    """Use the checkpoint layout for both TP gather order and tied output aliases."""
     if Utils.world_size < 2 or Utils.world_size % 2:
         pytest.skip("Requires a multiple of two ranks")
     Utils.initialize_model_parallel(2, 1)
     request.addfinalizer(Utils.destroy_model_parallel)
     rank = torch.distributed.get_rank()
-    with TempNamedDir(tmp_path_dist_ckpt / "llama_mixed_source") as path:
+    with TempNamedDir(tmp_path_dist_ckpt / f"llama_mixed_source_{tied}_{distributed_save}") as path:
         if rank == 0:
             config = _small_llama_config(
-                tie_word_embeddings=False, dtype=torch.bfloat16, vocab_size=256
+                tie_word_embeddings=tied, dtype=torch.bfloat16, vocab_size=256
             )
             reference = LlamaForCausalLM(config).to(torch.bfloat16)
             reference.config.save_pretrained(path)
@@ -609,6 +612,10 @@ def test_tp_save_with_rank_local_hf_model_access(tmp_path_dist_ckpt, request, di
                 "c.safetensors": ["model.embed_tokens.weight"],
                 "d.safetensors": [k for k in expected if k.startswith("model.layers.")],
             }
+            if tied:
+                # The loaded model still exposes lm_head.weight, but the file stores it once.
+                expected.pop("lm_head.weight")
+                del shards["b.safetensors"]
             weight_map = {}
             for filename, keys in shards.items():
                 save_file({k: expected[k] for k in keys}, path / filename)
