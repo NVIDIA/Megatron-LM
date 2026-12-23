@@ -68,6 +68,7 @@ from megatron.core.tensor_parallel.utils import divide
 from megatron.core.transformer.custom_layers import batch_invariant_kernels as bi_kernels
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
+from megatron.core.transformer.mlp_fusion import use_routed_expert_op_fuser
 from megatron.core.transformer.module import is_first_microbatch_tracked
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import (
@@ -3377,7 +3378,7 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
 
             if _TE_GROUPED_LINEAR_SUPPORTS_GROUPED_TENSOR:
                 extra_kwargs["use_grouped_tensor"] = config.moe_use_grouped_tensor
-            elif config.moe_use_grouped_tensor and not config.use_transformer_engine_op_fuser:
+            elif config.moe_use_grouped_tensor and not use_routed_expert_op_fuser(config):
                 raise RuntimeError(
                     "moe_use_grouped_tensor=True requires a Transformer Engine GroupedLinear "
                     "that exposes the use_grouped_tensor argument."

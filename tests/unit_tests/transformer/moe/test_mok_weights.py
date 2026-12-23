@@ -69,6 +69,7 @@ def test_mxfp8_shared_expert_config_expresses_bf16_module(monkeypatch, recwarn):
             "calculate_per_token_loss": True,
             "variable_seq_lengths": True,
         },
+        {"te_mlp_op_fusion": ["dense"]},
         {"moe_shared_expert_gate": True},
         {"moe_router_dtype": None},
         {"moe_router_dtype": "fp32"},
@@ -117,6 +118,8 @@ def test_native_single_grouped_weights_do_not_require_op_fuser():
         ({"moe_grouped_gemm": False}, "moe_grouped_gemm=True"),
         ({"moe_router_dtype": "fp64"}, "MOK does not support moe_router_dtype='fp64'"),
         ({"moe_virtual_expert_load_balance": True}, "MOK does not support MoonEP"),
+        ({"te_mlp_op_fusion": ["routed_expert"]}, "already manages routed_expert"),
+        ({"te_mlp_op_fusion": ["shared_expert"]}, "already manages shared_expert"),
         ({"use_transformer_engine_op_fuser": True}, "use_transformer_engine_op_fuser=False"),
         (
             {"overlap_moe_expert_parallel_comm": True},

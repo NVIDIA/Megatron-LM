@@ -36,6 +36,12 @@ def test_op_fuser_transformer_config_args_are_exposed():
     parser = argparse.ArgumentParser()
     _add_network_size_args(parser)
 
+    targets = ["dense", "shared_expert", "routed_expert"]
+    args = parser.parse_args(["--te-mlp-op-fusion", *targets])
+    assert args.te_mlp_op_fusion == targets
+    assert not args.use_transformer_engine_op_fuser
+    assert parser.parse_args([]).te_mlp_op_fusion == []
+
     args = parser.parse_args(
         [
             "--use-transformer-engine-op-fuser",
@@ -2000,7 +2006,14 @@ class TestTEGroupedMLP:
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     @pytest.mark.internal
     @pytest.mark.launch_on_gb200
-    def test_gpu_split_alignment_enables_fusion_without_env(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "fusion",
+        [
+            pytest.param(dict(use_transformer_engine_op_fuser=True), id="legacy"),
+            pytest.param(dict(te_mlp_op_fusion=["routed_expert"]), id="routed_expert"),
+        ],
+    )
+    def test_gpu_split_alignment_enables_fusion_without_env(self, monkeypatch, fusion):
         """Explicit split alignment enables the real fused kernels without the legacy env var."""
         import inspect
 
@@ -2037,10 +2050,10 @@ class TestTEGroupedMLP:
             moe_router_topk=1,
             moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
-            use_transformer_engine_op_fuser=True,
             moe_mlp_glu_interleave_size=32,
             fp8="e4m3",
             fp8_recipe="mxfp8",
+            **fusion,
         )
         submodules = get_submodules(
             get_gpt_layer_with_transformer_engine_submodules(
