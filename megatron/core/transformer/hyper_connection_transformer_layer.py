@@ -343,6 +343,8 @@ class HyperConnectionTransformerLayer(
             and {CudaGraphModule.moe, CudaGraphModule.moe_router}.intersection(
                 self.config.cuda_graph_modules
             )
+            # The mixin already lists it for moe_router; register its replay hooks once.
+            and not any(module is self.mlp_hyper_connection for module in submodules)
         ):
             submodules.append(self.mlp_hyper_connection)
         return submodules
@@ -503,6 +505,7 @@ class HyperConnectionTransformerLayer(
         input_ids: Optional[Tensor] = None,
         mhc_recompute_manager: Optional['MHCCheckpointManager'] = None,
         *,
+        strict_runtime_validation: Optional[bool] = None,
         inference_params: Optional[Any] = None,
     ):
         """Forward attention with hyper connection pre/post processing on self-attention."""
@@ -524,6 +527,7 @@ class HyperConnectionTransformerLayer(
                 sequence_len_offset=sequence_len_offset,
                 padding_mask=padding_mask,
                 input_ids=input_ids,
+                strict_runtime_validation=strict_runtime_validation,
             )
 
         nvtx_range_push(suffix="self_attention_hyper_connection")
@@ -567,6 +571,12 @@ class HyperConnectionTransformerLayer(
             input_layernorm_output, "input_layernorm"
         )
 
+        runtime_validation_kwargs = {}
+        if strict_runtime_validation is not None and getattr(
+            self.self_attention, "supports_strict_runtime_validation", False
+        ):
+            runtime_validation_kwargs["strict_runtime_validation"] = strict_runtime_validation
+
         # Self attention.
         nvtx_range_push(suffix="self_attention")
         attention_output_with_bias = self.self_attention(
@@ -580,6 +590,7 @@ class HyperConnectionTransformerLayer(
             attention_bias=attention_bias,
             packed_seq_params=packed_seq_params,
             sequence_len_offset=sequence_len_offset,
+            **runtime_validation_kwargs,
         )
         nvtx_range_pop(suffix="self_attention")
 

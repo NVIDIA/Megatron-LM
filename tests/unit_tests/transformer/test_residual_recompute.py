@@ -48,6 +48,8 @@ from megatron.core.transformer.wide_residual_transformer_layer import WideResidu
 from megatron.core.typed_torch import apply_module
 from tests.unit_tests.test_utilities import Utils
 
+pytestmark = pytest.mark.single_rank
+
 
 class _StaticTestConnection(ResidualConnection):
     def __init__(self, stream_width: int, branch_width: int, *, operation):

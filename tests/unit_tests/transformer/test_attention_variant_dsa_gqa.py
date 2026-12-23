@@ -64,6 +64,8 @@ from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils, make_flops_test_layer
 
+pytestmark = pytest.mark.single_rank
+
 
 @pytest.mark.parametrize(
     "backend, width, topk, warmup, mode, sparse_loss, include_backward, expected",

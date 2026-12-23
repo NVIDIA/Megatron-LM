@@ -266,9 +266,23 @@ class LanguageModule(MegatronModule):
             return
 
         if self.config.pipeline_model_parallel_size == 1:
-            # Zero out wgrad if sharing embeddings between two layers on same
-            # pipeline stage to make sure grad accumulation into main_grad is
-            # correct and does not include garbage values (e.g., from torch.empty).
+            # When the input embedding and the output projection share the same
+            # weight tensor on the same pipeline stage, that weight is touched by
+            # two different backward producers:
+            #   1. The output projection (TE / Megatron TP linear with fused
+            #      wgrad accumulation), which writes its wgrad directly into
+            #      ``weight.main_grad`` and signals so via
+            #      ``weight.grad_added_to_main_grad = True``.
+            #   2. ``torch.nn.Embedding`` backward, which produces a real
+            #      gradient that flows into ``weight.grad`` via AccumulateGrad.
+            #
+            # Setting ``zero_out_wgrad`` here tells the DDP post-acc-grad hook
+            # in ``DistributedDataParallel._make_backward_post_hook`` to *also*
+            # add ``weight.grad`` (the embedding contribution) into
+            # ``weight.main_grad`` before the all-reduce, so the two paths are
+            # combined exactly once. Without this flag the hook would skip the
+            # add for ``grad_added_to_main_grad=True`` params, dropping the
+            # embedding's contribution.
             self.shared_embedding_or_output_weight().zero_out_wgrad = True
             return
 
@@ -462,6 +476,7 @@ class LanguageModule(MegatronModule):
         eager: bool = False,
         cache_key=None,
         mtp_inference_context=None,
+        compute_logits: bool = True,
     ) -> tuple:
         """Compute a single MTP depth for speculative decoding.
 
@@ -479,9 +494,15 @@ class LanguageModule(MegatronModule):
                 function signature. Explictly including them removes the need for a monkey-patch,
                 and makes it straightforward to call the same method with and without eager mode.
                 These arguments are consumed by `CudaGraphManager`, if it exists.
+            mtp_inference_context: Inference context whose metadata routes the MTP layer's
+                draft-attention KV writes and reads, when the MTP KV cache is enabled.
+            compute_logits (bool): Run the output layer. The speculative-decoding commit pass
+                passes False: it needs only the MTP layer's KV writes, so the output layer and its
+                logits are skipped.
 
         Returns:
-            tuple: (new_hidden_states, logits [N, 1, vocab_size]).
+            tuple: (new_hidden_states, logits [N, 1, vocab_size]), with logits None when
+            `compute_logits` is False.
         """
         # CudaGraphManager consumes these args, if it exists
         del eager, cache_key
@@ -493,6 +514,8 @@ class LanguageModule(MegatronModule):
             embedding=self.embedding,
             inference_context=mtp_inference_context,
         )
+        if not compute_logits:
+            return mtp_hidden, None
 
         output_weight = None
         if self.share_embeddings_and_output_weights:

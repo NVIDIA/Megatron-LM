@@ -18,6 +18,7 @@ from torch import nn
 from torch.distributed import ProcessGroup
 
 from megatron.core.activations import situlu
+from megatron.core.ops.moe.route_adapter import routing_map_to_indices
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.moe.megakernel.backend import MegakernelBackend
 from megatron.core.transformer.moe.megakernel.factory import split_megakernel_backend_config
@@ -26,7 +27,6 @@ from megatron.core.transformer.moe.megakernel.mok.package import (
     mok_modules,
     resolve_mok_backend,
 )
-from megatron.core.transformer.moe.megakernel.mok.route_adapter import routing_map_to_mok_inputs
 from megatron.core.transformer.moe.megakernel.mok.runtime import (
     _gate_up_main_grad_arguments,
     _gate_up_weight_arguments,
@@ -625,7 +625,7 @@ class MoKMegakernel(MegakernelBackend):
         # Compact the authoritative route set directly into MOK's fixed [tokens, K]
         # representation. Missing routes, including all routes of padding tokens, are
         # encoded as expert -1 with zero weight.
-        router_weights, top_experts = routing_map_to_mok_inputs(
+        router_weights, top_experts = routing_map_to_indices(
             probs, routing_map, self.topk, padding_mask
         )
 
