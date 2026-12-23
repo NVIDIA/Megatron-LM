@@ -641,6 +641,17 @@ def test_saved_lora_loads_into_one_transformers_layer(hf_config, tmp_path, monke
                 HFWeightTuple(release + old + ".lora_B.weight", b),
             )
         )
+    # The release checkpoint pads the head even when Transformers omits those rows.
+    head = model.lm_head.weight.detach()
+    head_a = torch.ones(1, head.shape[1])
+    head_b = torch.arange(hf_config.text_config.vocab_size, dtype=head.dtype).unsqueeze(1)
+    factors.extend(
+        (
+            HFWeightTuple("model.llm.unembed.lora_A.weight", head_a),
+            HFWeightTuple("model.llm.unembed.lora_B.weight", head_b),
+        )
+    )
+    expected["lm_head.weight"] = head + head_b[: head.shape[0]] @ head_a
     untouched = model.model.language_model.layers[0].mlp.experts.gate_up_proj.detach().clone()
     monkeypatch.setattr(bridge, "export_adapter_weights", lambda *args, **kwargs: iter(factors))
     # Each pytest rank saves and reloads its own CPU-only adapter.

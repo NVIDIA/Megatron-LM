@@ -268,6 +268,12 @@ class Inkling2Bridge(MegatronModelBridge):
                 ):
                     # Packed PEFT B is [out, rank * experts]. Transformers groups gate rows first.
                     tensor = torch.cat((tensor[0::2], tensor[1::2]))
+                elif native[source] == "lm_head" and suffix == ".lora_B.weight":
+                    # Older Transformers only renames unembed. Newer versions also unpad it.
+                    _, converter = rename_source_key(source + ".weight", renames, converters)
+                    text = self.hf_config.text_config
+                    rows = text.unpadded_vocab_size if converter is not None else text.vocab_size
+                    tensor = tensor[:rows].contiguous()
                 renamed[new_prefixes[native[source]] + suffix] = tensor
         adapter_state.clear()
         adapter_state.update(renamed)
