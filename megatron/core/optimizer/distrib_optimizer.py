@@ -1222,9 +1222,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
     def _is_te_precision_aware_adam(self) -> bool:
         """Return whether the inner optimizer is precision-aware TE FusedAdam."""
         return (
-            self.config.use_precision_aware_optimizer
-            and USING_TE_OPTIMIZER
+            USING_TE_OPTIMIZER
             and isinstance(self.optimizer, Adam)
+            and self.config.use_precision_aware_optimizer
         )
 
     def state_dict(self):
