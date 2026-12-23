@@ -45,6 +45,7 @@ from megatron.core.transformer.layer_interface import (
     RotaryInputs,
 )
 from megatron.core.transformer.mlp import MLP
+from megatron.core.transformer.mlp_fusion import requests_dense_fusion
 from megatron.core.transformer.module import (
     GraphableMegatronModule,
     TwoStageAttentionLayer,
@@ -519,7 +520,10 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         )
         # [Module 8: MLP block]
         # import here to avoid circular import
-        from megatron.core.extensions.transformer_engine import TEFusedMLP
+        from megatron.core.extensions.transformer_engine import (
+            TEFusedMLP,
+            TEFusedMLPWithGroupedLinear,
+        )
         from megatron.core.transformer.moe.moe_layer import MoELayer
 
         # MLP expects tp_group but MoELayer expects pg_collection to be passed in.
@@ -546,6 +550,22 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             name=(name + ".mlp") if name is not None else None,
             hash_moe_layer_threshold=hash_moe_layer_threshold,
         )
+        # Custom specs can bypass the dense builder. Checkpoint conversion still
+        # expects interleaved FC1 rows, which a standard dense MLP cannot consume.
+        if (
+            isinstance(self.mlp, MLP)
+            and requests_dense_fusion(config)
+            and config.mlp_glu_interleave_size is not None
+            and config.tensor_model_parallel_size == 1
+            and (
+                TEFusedMLPWithGroupedLinear is None
+                or not isinstance(self.mlp, TEFusedMLPWithGroupedLinear)
+            )
+        ):
+            raise ValueError(
+                "Dense GLU interleaving requires a TEFusedMLPWithGroupedLinear layer spec. "
+                "Use the default TE spec or unset --mlp-glu-interleave-size."
+            )
         if hasattr(self.mlp, 'set_layer_number'):
             self.mlp.set_layer_number(self.layer_number)
 
