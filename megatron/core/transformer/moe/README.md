@@ -810,8 +810,10 @@ the existing paged CUDA pool. Set `--moe-paged-stash-buffer-size-factor-cpu` abo
 zero to spill to pinned host memory when CUDA pages are exhausted; reloading uses
 the existing paged-stash pipeline schedule. This host-spill path is separate from
 layer-level CPU offloading and fine-grained expert activation offloading, which must not
-claim the same tensors. NCCL EP supplies the active row count after dispatch, and
-stashing uses the existing activation markers from TE's fused grouped MLP.
+claim the same tensors. NCCL EP supplies the active row count after dispatch.
+BF16 expert activations require TE's `FusedMoE` for paged stashing. On TE 2.22,
+standalone BF16 GroupedMLP leaves those activations resident on the GPU, while
+MXFP8 GroupedMLP marks its activations for stashing.
 For `full_iteration`, use a positive `--cuda-graph-warmup-steps` to sample the stash schedule before capture.
 On stash exhaustion, the runner retries without stashing and rebuilds the EP context.
 The TE backend retains its fixed receive budget during that retry; receive-capacity

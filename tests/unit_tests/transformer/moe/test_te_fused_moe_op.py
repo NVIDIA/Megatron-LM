@@ -1312,7 +1312,7 @@ def test_te_mega_op_refreshes_weight_quantizers(te_cache_layer):
 
 def _check_ep_precision(layer, *, mxfp8):
     from transformer_engine.common.recipe import MXFP8BlockScaling
-    from transformer_engine.pytorch.ops.fused.moe_overlap import FusedMoE
+    from transformer_engine.pytorch.ops import fused
 
     op = layer.megakernel_experts._mega_op[0]
     assert op[0].config is op[-1].config and op[0].buffer is op[-1].buffer
@@ -1320,11 +1320,13 @@ def _check_ep_precision(layer, *, mxfp8):
     for owner in (op[0].config, op[0].buffer):
         assert isinstance(owner.dispatch_fwd_quant_recipe, expected_type)
         assert isinstance(owner.combine_bwd_quant_recipe, expected_type)
-    assert any(
-        isinstance(fused, FusedMoE) and fused._mxfp8 is mxfp8
-        for group in op._module_groups
-        for fused, _ in group._forward_ops
-    )
+    # TE versions predating FusedMoE still run dispatch and combine with these recipes.
+    if hasattr(fused, "FusedMoE") and fused.FusedMoE.is_supported():
+        assert any(
+            isinstance(operation, fused.FusedMoE) and operation._mxfp8 is mxfp8
+            for group in op._module_groups
+            for operation, _ in group._forward_ops
+        )
     return op
 
 

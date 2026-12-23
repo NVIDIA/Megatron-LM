@@ -1279,8 +1279,15 @@ class TestNcclEpPagedStashing:
             pytest.skip("NCCL EP is not available")
         if zero_copy and not is_nccl_ep_zero_copy_available():
             pytest.skip("NCCL EP zero-copy TE API is not available")
+        expect_stash = True
         if megakernel_backend == "te":
             monkeypatch.setenv("NVTE_MOE_OVERLAP", "1")
+            if wire_dtype == "bf16":
+                from transformer_engine.pytorch.ops import fused
+
+                # Standalone BF16 GroupedMLP does not mark activations for stashing.
+                # Still check both passes and all gradients on TE without FusedMoE.
+                expect_stash = hasattr(fused, "FusedMoE") and fused.FusedMoE.is_supported()
         if zero_copy and megakernel_backend == "te":
             pytest.skip("The TE fused MoE op backend does not support zero-copy")
         if (
@@ -1310,6 +1317,8 @@ class TestNcclEpPagedStashing:
             fp8_param=megakernel_backend == "te" and wire_dtype == "mxfp8",
             moe_megakernel_backend=megakernel_backend,
             moe_single_grouped_weight=megakernel_backend == "te",
+            # Older TE versions leave grouped weight storage on CPU after Module.cuda().
+            use_cpu_initialization=megakernel_backend != "te",
             moe_grouped_gemm=True,
             moe_use_legacy_grouped_gemm=False,
             moe_paged_stash=True,
@@ -1338,7 +1347,7 @@ class TestNcclEpPagedStashing:
             _forward_backward_all_layers(self.container, hidden_states)
         )
         stash_manager = PagedStashManager.get_instance()
-        assert stash_manager.max_tokens_across_vp_stages
+        assert bool(stash_manager.max_tokens_across_vp_stages) == expect_stash
         parameter_grads_ref = [
             parameter.grad.clone()
             for layer in self.container.moe_layers
@@ -1357,7 +1366,7 @@ class TestNcclEpPagedStashing:
 
         overflow = check_paged_stash_overflow()
         assert overflow.any().item() == 0
-        assert stash_manager.host_spill.any().item() == 1
+        assert bool(stash_manager.host_spill.any().item()) == expect_stash
         parameter_grads = [
             parameter.grad
             for layer in self.container.moe_layers
