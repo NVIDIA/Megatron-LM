@@ -284,8 +284,8 @@ def _owned(weights) -> slice:
             f"whole_matrix requires local experts ({len(weights)}) divisible by "
             f"EGTP size ({group.size()})."
         )
-    per_rank = len(weights) // group.size()
-    return slice(group.rank() * per_rank, (group.rank() + 1) * per_rank)
+    experts_per_rank = len(weights) // group.size()
+    return slice(group.rank() * experts_per_rank, (group.rank() + 1) * experts_per_rank)
 
 
 def _initial_value(weight):
