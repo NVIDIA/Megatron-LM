@@ -15,6 +15,7 @@ from megatron.core.enums import Fp8Recipe
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.ssm.mamba_mixer import MambaMixer
+from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
@@ -76,11 +77,7 @@ def _moe_layer(config, *, shared=False):
 
 def _chunk_state():
     return SimpleNamespace(
-        model=SimpleNamespace(decoder=SimpleNamespace(final_norm=None)),
-        padding_mask=None,
-        attention_mask=None,
-        rotary_pos_emb=None,
-        packed_seq_params=None,
+        model=SimpleNamespace(decoder=SimpleNamespace(final_norm=None)), aux_inputs=AuxInputs()
     )
 
 
@@ -334,16 +331,16 @@ def test_moe_routing_receives_the_batch_first_padding_mask():
         chunk_state=_chunk_state(),
         detach=lambda tensor: tensor.detach(),
     )
-    node.chunk_state.padding_mask = padding_mask
     # Unpacked batch: no tokens_per_sample, so nothing is unflattened.
-    node.chunk_state.packed_seq_params = PackedSeqParams()
+    packed = PackedSeqParams()
+    node.chunk_state.aux_inputs = AuxInputs(padding_mask=padding_mask, packed_seq_params=packed)
 
     hybrid_callables._run_moe_preprocess(layer, node, torch.ones(3, 2, 1))
 
     assert received["route"] is padding_mask
-    assert received["packed_seq_params"] is node.chunk_state.packed_seq_params
+    assert received["packed_seq_params"] is packed
     assert received["preprocess"] is padding_mask
-    assert received["preprocess_packed_seq_params"] is node.chunk_state.packed_seq_params
+    assert received["preprocess_packed_seq_params"] is packed
 
 
 def test_moe_slots_unflatten_packed_microbatches_like_the_eager_path(cpu_streams):
@@ -386,8 +383,10 @@ def test_moe_slots_unflatten_packed_microbatches_like_the_eager_path(cpu_streams
         is_mtp=False,
         is_last_layer=False,
     )
-    node.chunk_state.packed_seq_params = PackedSeqParams(tokens_per_sample=seq_len)
-    node.chunk_state.padding_mask = torch.tensor([[False, False, False, False, True, True]])
+    node.chunk_state.aux_inputs = AuxInputs(
+        packed_seq_params=PackedSeqParams(tokens_per_sample=seq_len),
+        padding_mask=torch.tensor([[False, False, False, False, True, True]]),
+    )
     # Sample 0's tokens, then sample 1's, as inter-document masking flattens them.
     hidden_states = torch.arange(mbs * seq_len * hidden, dtype=torch.float32).view(
         mbs * seq_len, 1, hidden

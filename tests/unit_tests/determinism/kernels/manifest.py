@@ -348,6 +348,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="triton",
     ),
     KernelEntry(
+        name="fused_tokens_per_expert",
+        sources=("megatron/core/fusions/fused_tokens_per_expert.py",),
+        tests=(K + "test_fused_triton_kernels.py",),
+        kind="triton",
+        notes="Integer atomics only; exact and order independent, equal to routing_map.sum(0).",
+    ),
+    KernelEntry(
         name="fused_mtp_acceptance_counts",
         sources=("megatron/core/fusions/fused_mtp_acceptance_counts.py",),
         tests=(K + "test_fused_triton_kernels.py",),
@@ -383,6 +390,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(K + "test_fused_triton_kernels.py",),
         kind="triton",
         notes="Elementwise with unique stores; bit-identical to the two unfused adds it replaces.",
+    ),
+    KernelEntry(
+        name="fused_multi_read_rmsnorm",
+        sources=("megatron/core/fusions/fused_multi_read_rmsnorm.py",),
+        tests=(K + "test_fused_triton_kernels.py",),
+        kind="triton",
+        notes="Per-row tl.sum reductions with unique stores; the weight gradient is summed from "
+        "per-program partials in a fixed order (moe_fuse_input_grad).",
     ),
     KernelEntry(
         name="fused_qkv_qknorm_rope",

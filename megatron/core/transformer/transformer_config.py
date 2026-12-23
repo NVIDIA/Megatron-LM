@@ -936,6 +936,34 @@ class TransformerConfig(ModelParallelConfig):
     Only effective when moe-shared-expert-intermediate-size is set.
     """
 
+    moe_fuse_input_grad: bool = False
+    """Add the gradients of the MoE layer input inside the pre-MLP RMSNorm backward.
+
+    The normalized MoE input feeds the token dispatch, the router gating GEMM and the shared
+    experts. By default autograd adds their input gradients with elementwise adds before the
+    norm backward. With this option the pre-MLP RMSNorm returns one output per reader
+    (``multi_read_rmsnorm``; the outputs share one storage), and one Triton kernel adds the
+    readers' gradients in FP32, runs the RMSNorm backward and, with ``fused_residual_rmsnorm``,
+    adds the residual gradient. This removes the adds and the write and re-read of their sum:
+    2 adds with shared experts, 1 add with ``moe_shared_expert_overlap`` or without shared
+    experts (the shared experts then do not read a separate output).
+
+    The config rejects the settings it does not support: no MoE, a norm other than RMSNorm,
+    fp32_residual_connection, full recompute, 'layernorm' or 'moe' in recompute_modules,
+    'mlp_norm' in offload_modules, mlp_chunks_for_training > 1, moe_training_matches_inference,
+    moe_megakernel_backend, overlap_moe_expert_parallel_comm, mHC connections, wide_residual
+    and moe_shortcut_connection. These use the default path: layers whose MLP is not an MoE
+    layer, a residual connection module, packed sequences (``tokens_per_sample`` is set, for
+    all micro-batch sizes), the partial MoE CUDA graphs of ``cuda_graph_impl="local"``, and
+    evaluation. With ``cuda_graph_impl="transformer_engine"`` and the ``moe_router`` scope, the
+    multi-read norm runs inside the captured graph.
+
+    The Triton kernels replace both the norm forward and the norm backward, so the norm output
+    and all gradients can differ from the default path in the last bit. During the MoE
+    backward, up to 2 more [tokens, hidden] gradient tensors stay alive (one autograd slot per
+    reader) until the norm backward runs.
+    """
+
     use_grouped_gemm_for_shared_expert: bool = False
     """Use GroupedLinear(num_groups=1) for the shared expert MLP to trigger the
     Transformer Engine grouped SwiGLU fusion path. Only effective when
@@ -1197,9 +1225,9 @@ class TransformerConfig(ModelParallelConfig):
     currently unsupported so should remain False."""
 
     moe_token_dispatcher_type: Optional[Literal['allgather', 'alltoall', 'flex']] = None
-    """The type of token dispatcher to use. When unset, MoE models use 'flex' (with its default
-    'ncclep' backend) and dense models keep 'alltoall'. Options are 'allgather', 'alltoall' and
-    'flex'."""
+    """The type of token dispatcher to use. MoE models default to 'flex' with the 'ncclep'
+    backend when expert TP x EP > 1. Otherwise the default is 'alltoall'. Options are
+    'allgather', 'alltoall' and 'flex'."""
 
     moe_enable_deepep: bool = False
     """[Experimental] Enable DeepEP for efficient token dispatching and combine in MoE models."""
@@ -1443,6 +1471,17 @@ class TransformerConfig(ModelParallelConfig):
     """Number of warmup steps for CUDA graphs. Note: GTP (``gtp_weight_remat_size > 1``) forces a
     minimum of 2 per-graph warmup steps regardless of this value, because the first warmup builds
     the weight-prefetch chain and the second exercises the prefetch path before capture."""
+
+    cuda_graph_batched_input_staging: bool = False
+    """For cuda_graph_impl "full_iteration" only.
+
+    When True, the inputs of each step are copied into the static input buffers of the
+    full-iteration CUDA graph with batched copies: each microbatch is copied once per step instead
+    of once per virtual pipeline chunk, all copies share one stream synchronization, top-level
+    tensor inputs with the same shape, dtype and device in all microbatches are copied with one
+    copy per key into a contiguous buffer, and the copies of host inputs wait only for the last
+    graph replay. The static buffers hold the same bytes and the data iterators are advanced the
+    same number of times as with the default per-microbatch copies."""
 
     cuda_graph_capture_eval: bool = False
     """For cuda_graph_impl "local" only. When training graphs are captured, also capture one
@@ -2723,9 +2762,11 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError("num_moe_experts must be non None to use expert-parallel.")
 
         if self.moe_token_dispatcher_type is None:
-            # MoE models default to flex, whose backend defaults to 'ncclep' below. Dense models
-            # dispatch no tokens and keep the historical 'alltoall'.
-            self.moe_token_dispatcher_type = "flex" if self.num_moe_experts else "alltoall"
+            # The default flex backend (NCCL EP) requires more than one rank.
+            tp_ep_size = self.expert_tensor_parallel_size * self.expert_model_parallel_size
+            self.moe_token_dispatcher_type = (
+                "flex" if self.num_moe_experts and tp_ep_size > 1 else "alltoall"
+            )
 
         if self.inference_flashinfer_backend not in ("trtllm", "cutlass", "auto"):
             raise ValueError(
@@ -5885,6 +5926,41 @@ class TransformerConfig(ModelParallelConfig):
                         "moe_hybridep_pad_uneven_dispatch_inputs=True because packed token "
                         "counts can differ across dispatcher ranks"
                     )
+
+        if self.moe_fuse_input_grad:
+            self._validate_moe_fuse_input_grad()
+
+    def _validate_moe_fuse_input_grad(self):
+        """Reject the settings that ``moe_fuse_input_grad`` does not support."""
+        selective = self.recompute_granularity == "selective"
+        recompute_modules = (self.recompute_modules or []) if selective else []
+        offload_modules = (
+            (self.offload_modules or []) if self.fine_grained_activation_offloading else []
+        )
+        unsupported = {
+            "num_moe_experts is not set": self.num_moe_experts is None,
+            f"normalization={self.normalization!r} (needs 'RMSNorm')": (
+                self.normalization != "RMSNorm"
+            ),
+            "fp32_residual_connection": self.fp32_residual_connection,
+            "full recompute": self.recompute_granularity == "full",
+            "'layernorm' in recompute_modules": "layernorm" in recompute_modules,
+            "'moe' in recompute_modules": "moe" in recompute_modules,
+            "'mlp_norm' in offload_modules": "mlp_norm" in offload_modules,
+            "mlp_chunks_for_training > 1": self.mlp_chunks_for_training > 1,
+            "moe_training_matches_inference": self.moe_training_matches_inference,
+            "moe_megakernel_backend": self.moe_megakernel_backend is not None,
+            # The EP-overlap callables run the pre-MLP norm themselves.
+            "overlap_moe_expert_parallel_comm": self.overlap_moe_expert_parallel_comm,
+            "enable_mhc_connections": self.enable_mhc_connections,
+            # The wide-residual seams fuse this norm and its gradient reads themselves.
+            "wide_residual": self.wide_residual is not None,
+            # The shortcut router reads another layer's output, not this norm's.
+            "moe_shortcut_connection": self.moe_shortcut_connection,
+        }
+        found = [name for name, bad in unsupported.items() if bad]
+        if found:
+            raise ValueError("moe_fuse_input_grad is not supported with: " + ", ".join(found) + ".")
 
 
 @dataclass

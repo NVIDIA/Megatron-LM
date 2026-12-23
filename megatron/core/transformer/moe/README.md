@@ -149,7 +149,8 @@ We have provided some pre-defined config to train the popular MoE models in the 
 
 ### Default backends and SequentialMLP deprecation
 
-The default training token dispatcher is `flex` with the NCCL-EP backend (`ncclep`), and
+The training token dispatcher defaults to `alltoall` when expert TP × EP = 1 and to
+`flex` with the NCCL-EP backend (`ncclep`) when expert TP × EP > 1.
 `moe_grouped_gemm=True` selects grouped experts on the Transformer Engine backend. Existing
 `--moe-grouped-gemm` launch arguments remain valid. The two defaults are independent, so each
 can be changed on its own. Other choices include:
@@ -380,7 +381,7 @@ After routing, tokens are **dispatched** to the GPU hosting the assigned expert.
 | Dispatcher | Description | Best For | Config |
 |------------|-------------|----------|--------|
 | **alltoall** | NCCL-based All-to-All communication for token exchange | Standard EP > 1 setups | `--moe-token-dispatcher-type alltoall` |
-| **FlexDispatcher with NCCL-EP backend** (default) | NCCL Expert Parallelism through Transformer Engine's `transformer_engine.pytorch.ep`; dispatch permutes tokens into an expert-major receive buffer and exchanges them in one step; supports MNNVL | Dropless EP training with TP x EP > 1 | `--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend ncclep` |
+| **FlexDispatcher with NCCL-EP backend** (default for expert TP × EP > 1) | NCCL Expert Parallelism through Transformer Engine's `transformer_engine.pytorch.ep`; dispatch permutes tokens into an expert-major receive buffer and exchanges them in one step; supports MNNVL | Dropless EP training | `--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend ncclep` |
 | **FlexDispatcher with [DeepEP](https://github.com/deepseek-ai/DeepEP) backend** (deprecated) | Removes redundant tokens during cross-node communication, fuses intra/inter-node communication into single kernel. Deprecated in favor of NCCL-EP | Existing DeepEP v1 setups | `--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend deepep` |
 | **FlexDispatcher with [DeepEP v2](https://github.com/deepseek-ai/DeepEP) backend** | Uses the NCCL Gin-based `ElasticBuffer` dispatch/combine API | Expert parallelism with a DeepEP v2 container | `--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend deepepv2` |
 | **FlexDispatcher with [HybridEP](https://github.com/deepseek-ai/DeepEP/tree/hybrid-ep) backend** | NVIDIA's optimized dispatcher using TMA and IBGDA, fewer SMs, native MNNVL support | GB200 NVL72, Multi-Node NVLink | `--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend hybridep` |
@@ -957,7 +958,7 @@ For MoE models, certain configurations may prevent CUDA Graph capture of MoE lay
 ### Token Dispatching
 | Argument | Description | Default |
 |----------|-------------|---------|
-| --moe-token-dispatcher-type | Dispatcher: allgather, alltoall, flex | flex (ncclep backend) |
+| --moe-token-dispatcher-type | Dispatcher: allgather, alltoall, flex | alltoall for expert TP × EP = 1, otherwise flex (ncclep backend) |
 | --moe-enable-deepep | Enable DeepEP (with flex) | False |
 | --moe-expert-capacity-factor | Capacity factor | None |
 | --moe-pad-expert-input-to-capacity | Pad to capacity | False |
