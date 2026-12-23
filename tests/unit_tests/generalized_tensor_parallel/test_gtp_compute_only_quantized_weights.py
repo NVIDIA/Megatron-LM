@@ -70,7 +70,10 @@ def test_classify_gtp_remat_chains_warns_on_compute_only_quantized_weights(caplo
     ):
         gtp.classify_gtp_remat_chains(model)
 
-    assert any(
-        "bf16_stored.weight" in record.message and "stored in high precision" in record.message
-        for record in caplog.records
-    )
+    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+        assert any(
+            "bf16_stored.weight" in record.message and "stored in high precision" in record.message
+            for record in caplog.records
+        )
+    else:
+        assert not caplog.records
