@@ -26,6 +26,10 @@ class _ProbeMLP(torch.nn.Module):
         self.check(hidden_states)
         return hidden_states.square(), None
 
+    def forward_interface(self, hidden_states, aux_inputs):
+        output, bias = self(hidden_states)
+        return output, SimpleNamespace(bias=bias)
+
 
 def _make_layer(check=lambda _hidden: None):
     layer = object.__new__(MoETransformerLayer)
@@ -33,6 +37,7 @@ def _make_layer(check=lambda _hidden: None):
     layer.config = TransformerConfig(num_layers=1, hidden_size=4, num_attention_heads=1)
     layer.config.mlp_chunks_for_prefill = 4
     layer.is_moe_layer = True
+    layer._moe_input_num_reads = 0
     layer.recompute_mlp = False
     layer.use_partial_cudagraphs = False
     layer.mlp = _ProbeMLP(check)
