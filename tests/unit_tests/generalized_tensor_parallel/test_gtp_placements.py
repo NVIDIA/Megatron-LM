@@ -20,8 +20,8 @@ from megatron.core.tensor_parallel.gtp_placements import (
     RowShardPlacement,
     WholeMatrixPlacement,
     get_gtp_placement,
+    initialize_whole_matrix_storage,
 )
-from megatron.core.tensor_parallel.gtp_whole_matrix import initialize_whole_matrix_storage
 from megatron.core.tensor_parallel.layers import copy_gtp_attributes
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (  # noqa: F401
     _torchrun_dist_init,
@@ -298,7 +298,6 @@ def test_bf16_initialization_from_row_shards(shape):
 def test_whole_matrix_buffer_routing(monkeypatch):
     """RS recycles registered buffers via symmetric_wgrad_pool and clears on teardown."""
     from megatron.core.tensor_parallel import gtp_symmetric_memory as symmetric
-    from megatron.core.tensor_parallel import gtp_whole_matrix as whole
 
     allocations = []
 
@@ -314,14 +313,14 @@ def test_whole_matrix_buffer_routing(monkeypatch):
     group = SimpleNamespace(group_name="whole_matrix_buffer_test")
     device = torch.device("cuda", torch.cuda.current_device())
 
-    first = whole._rs_buffer((32,), torch.float32, device, group)
+    first = gtp_placements._rs_buffer((32,), torch.float32, device, group)
     first.fill_(7)
-    whole._release(first)
-    reused = whole._rs_buffer((4, 8), torch.float32, device, group)
+    gtp_placements._release(first)
+    reused = gtp_placements._rs_buffer((4, 8), torch.float32, device, group)
     assert reused.data_ptr() == first.data_ptr()
     torch.testing.assert_close(reused, torch.full_like(reused, 7))
     assert len(allocations) == 1
-    whole._release(reused)
+    gtp_placements._release(reused)
 
     # Teardown clears recycled buffers so rebuilt groups never pop stale storage.
     symmetric.deregister_and_clear_gtp_symm_pools()

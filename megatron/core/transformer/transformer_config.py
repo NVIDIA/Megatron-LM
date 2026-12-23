@@ -2264,6 +2264,8 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError(prefix + "eager execution.")
         if self.cpu_offloading:
             raise ValueError(prefix + "no CPU offload.")
+        if self.use_cpu_initialization or self.init_model_with_meta_device:
+            raise ValueError(prefix + "CUDA initialization.")
 
         if self.num_moe_experts is None:
             return

@@ -32,7 +32,7 @@ Each all-gather is issued one consume ahead (one MoE block ahead for routed expe
 |---|---|
 | `generalized_tensor_parallelism.py` | Sharding, prefetch chains, buffer cache, AG/RS state machines, DDP and checkpoint hooks |
 | `gtp_api.py` | Public surface and `HAVE_GTP` gate |
-| `gtp_placements.py`, `gtp_whole_matrix.py` | Placement descriptors (`row_shard`, `whole_matrix`) and whole-matrix expert storage / packing (§3.8) |
+| `gtp_placements.py` | Placement descriptors (`row_shard`, `whole_matrix`) and whole-matrix expert storage / packing (§3.8) |
 | `gtp_cuda_graphs.py` | Per-capture communication tracking and graph wgrad rings |
 | `gtp_parallel_layout.py` | Weight / token views for batch and sequence partitioning (§2.8) |
 | `gtp_symmetric_memory.py` | NCCL symmetric-memory pools (§2.7) |

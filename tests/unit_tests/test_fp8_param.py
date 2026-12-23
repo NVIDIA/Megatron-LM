@@ -358,9 +358,7 @@ class TestFP8Param:
             else:
                 assert num_fp8_params > 0
                 assert any(
-                    getattr(param, 'is_routed_expert', False)
-                    or not getattr(param, 'allreduce', True)
-                    for param in gpt_model[0].parameters()
+                    not getattr(param, 'allreduce', True) for param in gpt_model[0].parameters()
                 )
                 if not inference:
                     assert len(optimizer.chained_optimizers) >= 2

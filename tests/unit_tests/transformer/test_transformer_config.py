@@ -1068,6 +1068,8 @@ def test_whole_matrix_rejects_unaligned_expert_dimensions(overrides, field, gate
         (dict(first_last_layers_bf16=True), "native MXFP8"),
         (dict(use_kitchen=True), "native MXFP8"),
         (dict(cuda_graph_impl="transformer_engine"), "eager execution"),
+        (dict(use_cpu_initialization=True), "CUDA initialization"),
+        (dict(init_model_with_meta_device=True), "CUDA initialization"),
     ],
 )
 def test_whole_matrix_rejects_unsupported_config_at_construction(overrides, requirement):

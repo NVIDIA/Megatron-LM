@@ -1388,7 +1388,6 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="gtp_whole_matrix_transport",
         sources=(
-            "megatron/core/tensor_parallel/gtp_whole_matrix.py",
             "megatron/core/tensor_parallel/gtp_placements.py",
             "megatron/core/tensor_parallel/generalized_tensor_parallelism.py",
             "megatron/core/extensions/transformer_engine.py",
