@@ -747,10 +747,7 @@ class FsdpParameterGroup:
             grad = fsdp_parameter.unsharded.grad
             assert grad is not None
             _accumulate_scaled(
-                self.main_grad.get_tensor_view(index),
-                grad,
-                scale=self.grad_scale,
-                overwrite=stale,
+                self.main_grad.get_tensor_view(index), grad, scale=self.grad_scale, overwrite=stale
             )
         if stale:
             self._install_sharded_grads(self.main_grad)
