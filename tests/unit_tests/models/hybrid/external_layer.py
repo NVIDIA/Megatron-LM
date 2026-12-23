@@ -8,11 +8,17 @@ from typing import ClassVar
 import torch
 
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    LayerOutput,
+)
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 
-class ExternalGainLayer(MegatronModule):
+class ExternalGainLayer(MegatronModule, LayerInterface):
     """Trainable channel scaling, without inheriting any built-in layer family."""
 
     def __init__(
@@ -51,24 +57,9 @@ class ExternalGainLayer(MegatronModule):
         reduction_adds = max(total_real_tokens_in_batch - 1, 0) * self.config.hidden_size
         return 3 * forward + reduction_adds
 
-    def forward(
-        self,
-        hidden_states,
-        *,
-        attention_mask=None,
-        rotary_pos_emb=None,
-        packed_seq_params=None,
-        padding_mask=None,
-        input_ids=None,
-    ):
-        self.last_forward_inputs = (
-            attention_mask,
-            rotary_pos_emb,
-            packed_seq_params,
-            padding_mask,
-            input_ids,
-        )
-        return hidden_states * self.gain
+    def forward(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        self.last_forward_inputs = aux_inputs
+        return hidden_states * self.gain, LayerAuxOutputs()
 
 
 @dataclass
