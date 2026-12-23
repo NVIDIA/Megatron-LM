@@ -547,6 +547,17 @@ class TestTEFusedMLPWithGroupedLinearSpec:
     def test_split_alignment_enables_fusion_without_env(
         self, monkeypatch, precision, glu_interleave_size
     ):
+        self._check_grouped_linear(monkeypatch, precision, glu_interleave_size)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.internal
+    @pytest.mark.launch_on_gb200
+    @pytest.mark.parametrize("precision", ["bf16", "first_bf16", "mxfp8"])
+    def test_hybrid_dense_target(self, monkeypatch, precision):
+        """Exercise the dense MLP selected by a mixed dense/MoE GPT layer spec."""
+        self._check_grouped_linear(monkeypatch, precision, 32, hybrid=True)
+
+    def _check_grouped_linear(self, monkeypatch, precision, glu_interleave_size, *, hybrid=False):
         if "split_alignment" not in inspect.signature(te.ops.GroupedLinear).parameters:
             pytest.skip("Installed TE op fuser GroupedLinear lacks split_alignment")
         monkeypatch.delenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", raising=False)
@@ -556,6 +567,7 @@ class TestTEFusedMLPWithGroupedLinearSpec:
             pytest.skip(reason)
         native_params = precision.endswith("_native")
         compute_precision = precision.removesuffix("_native")
+        bf16_compute = precision in ("bf16", "bf16_override", "first_bf16")
         # TODO: Remove this legacy-TE workaround once CI requires TE 3.0+.
         # Older TE omits the probability tensor for unit activation scales, but the
         # NVFP4 RHT-amax wrapper still requires it (fixed in TE #3851). Gate these
@@ -567,35 +579,56 @@ class TestTEFusedMLPWithGroupedLinearSpec:
         ):
             pytest.skip("NVFP4 unit-scale RHT-amax coverage requires TE >= 3.0.0.dev0")
         if glu_interleave_size is None:
-            require_canonical_grouped_glu(
-                "bf16" if precision == "bf16_override" else compute_precision
-            )
+            require_canonical_grouped_glu("bf16" if bf16_compute else compute_precision)
         fused_cls = (
             te.ops.fused.GroupedMLP_CuTeGEMMGLUBf16
-            if precision in ("bf16", "bf16_override")
+            if bf16_compute
             else te.ops.fused.GroupedMLP_CuTeGEMMGLU
         )
         if not fused_cls.is_supported():
             pytest.skip("Fused grouped MLP requires supported GPU and cuDNN frontend kernels")
 
+        if hybrid:
+            fusion = dict(
+                num_layers=2,
+                num_moe_experts=2,
+                moe_layer_freq=[0, 1],
+                te_mlp_op_fusion=["dense"],
+                first_last_layers_bf16=precision == "first_bf16",
+                num_layers_at_start_in_bf16=int(precision == "first_bf16"),
+            )
+        else:
+            fusion = dict(use_grouped_gemm_for_dense_mlp=True, use_transformer_engine_op_fuser=True)
         config = _make_config(
             hidden_size=128,
             ffn_hidden_size=256,
             bf16=True,
             params_dtype=torch.bfloat16,
             use_cpu_initialization=False,
-            use_grouped_gemm_for_dense_mlp=True,
-            use_transformer_engine_op_fuser=True,
             mlp_glu_interleave_size=glu_interleave_size,
-            fp8="e4m3" if compute_precision in ("mxfp8", "bf16_override") else None,
+            fp8="e4m3" if compute_precision in ("mxfp8", "bf16_override", "first_bf16") else None,
             fp8_recipe="mxfp8",
             fp4="e2m1" if compute_precision == "nvfp4" else None,
             fp4_recipe="nvfp4",
             fp8_param=native_params and compute_precision == "mxfp8",
             fp4_param=native_params and compute_precision == "nvfp4",
+            **fusion,
         )
         with get_fp8_context(config, is_init=True), get_fp4_context(config, is_init=True):
-            mlp = TEFusedMLPWithGroupedLinear(config, _make_submodules()).cuda()
+            if hybrid:
+                from megatron.core.process_groups_config import ProcessGroupCollection
+
+                dense, _ = gpt_layer_specs.get_gpt_decoder_layer_specs(
+                    config, use_transformer_engine=True
+                )
+                mlp = dense.submodules.mlp(
+                    config=config,
+                    pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+                    is_mtp_layer=False,
+                ).cuda()
+                assert isinstance(mlp, TEFusedMLPWithGroupedLinear)
+            else:
+                mlp = TEFusedMLPWithGroupedLinear(config, _make_submodules()).cuda()
         weights = (mlp.linear_fc1.weight, mlp.linear_fc2.weight)
         weight_values = [
             weight.dequantize().detach().clone() if native_params else weight.detach().clone()
@@ -616,7 +649,7 @@ class TestTEFusedMLPWithGroupedLinearSpec:
         output, bias = mlp(hidden)
         grad_output = torch.randn_like(output)
         output.backward(grad_output)
-        if precision in ("bf16", "bf16_override"):
+        if bf16_compute:
             ref_input = hidden.detach().clone().requires_grad_()
             ref_fc1 = mlp.linear_fc1.weight.detach().clone().requires_grad_()
             ref_fc2 = mlp.linear_fc2.weight.detach().clone().requires_grad_()

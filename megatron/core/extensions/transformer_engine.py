@@ -576,6 +576,13 @@ def _get_fp8_autocast_recipe_for_quant_params(
     return recipe if recipe.override_nonquantized_autocast else None
 
 
+def _use_fp8_for_grouped_mlp(config: TransformerConfig) -> bool:
+    """Honor the layer's FP8 context when the first or last layers stay in BF16."""
+    return bool(config.fp8) and (
+        not config.first_last_layers_bf16 or FP8GlobalStateManager.is_fp8_enabled()
+    )
+
+
 def _get_fused_linears_quant_recipe(linear_fc1, linear_fc2, what: str):
     """Precision override recipe (or None) for a fused op sequence running linear_fc1 and
     linear_fc2.
@@ -4311,7 +4318,7 @@ if HAVE_TE and is_te_min_version("1.13.0"):
                         qfactory=make_nvfp4_ue5m3_quantizer
                     )
                     self._recipe.enable_cutedsl_fused_grouped_mlp = True
-                elif self.config.fp8:
+                elif _use_fp8_for_grouped_mlp(self.config):
                     # Recipe helpers import TE linear wrappers, so keep these imports lazy.
                     from megatron.core.fp8_utils import get_fp8_recipe
 
