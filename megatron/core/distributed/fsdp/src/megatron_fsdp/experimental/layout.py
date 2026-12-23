@@ -57,6 +57,9 @@ class GlobalLayout:
     tensor_to_offset: tuple[int, ...]
     size: int
     rank_to_offset: tuple[int, ...]
+    _peer_range_cache: dict[tuple[DeviceMesh, tuple[Placement, ...], int], tuple[Range, ...]] = (
+        dataclasses.field(init=False, repr=False, compare=False)
+    )
 
     def __init__(
         self,
@@ -72,6 +75,7 @@ class GlobalLayout:
         object.__setattr__(self, "tensor_to_offset", tuple(tensor_to_offset))
         object.__setattr__(self, "size", size)
         object.__setattr__(self, "rank_to_offset", tuple(rank_to_offset))
+        object.__setattr__(self, "_peer_range_cache", {})
         self.__post_init__()
 
     def __post_init__(self) -> None:
@@ -223,12 +227,6 @@ class GlobalLayout:
     def get_local_range(self, mesh: DeviceMesh, placements: tuple[Placement, ...]) -> Range:
         """Return this rank's element range in the global buffer for ``placements``."""
         return self.get_rank_range(mesh, placements, mesh.get_rank())
-
-    @functools.cached_property
-    def _peer_range_cache(
-        self,
-    ) -> dict[tuple[DeviceMesh, tuple[Placement, ...], int], tuple[Range, ...]]:
-        return {}
 
     def get_peer_ranges(
         self, mesh: DeviceMesh, placements: tuple[Placement, ...], axis: int
