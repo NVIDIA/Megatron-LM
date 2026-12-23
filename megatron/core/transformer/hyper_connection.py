@@ -93,14 +93,46 @@ def finalize_mhc_recompute_layer(
     finalize_recompute_block(mhc_manager, hidden_states, is_last_in_recompute_block)
 
 
-@torch.compile
-def _sinkhorn_iterations(input_logits: Tensor, num_iterations: int, eps: float) -> Tensor:
+def _sinkhorn_iterations_native(input_logits: Tensor, num_iterations: int, eps: float) -> Tensor:
     M = input_logits.softmax(dim=-1) + eps
     M = M / (M.sum(dim=-2, keepdim=True) + eps)
     for _ in range(num_iterations - 1):
         M = M / (M.sum(dim=-1, keepdim=True) + eps)
         M = M / (M.sum(dim=-2, keepdim=True) + eps)
     return M
+
+
+@torch.compile
+def _sinkhorn_iterations(input_logits: Tensor, num_iterations: int, eps: float) -> Tensor:
+    return _sinkhorn_iterations_native(input_logits, num_iterations, eps)
+
+
+@dataclass
+class SinglePassMHCState:
+    """Carry the previous sublayer's aggregation weights within one forward."""
+
+    pre_mix: Tensor | None = None
+
+    def contract(self, hidden_states: Tensor, n: int, *, use_fused: bool = False) -> Tensor:
+        """Contract flattened ``[s, b, n*C]`` streams using the preceding mix."""
+        if n < 1 or hidden_states.ndim != 3 or hidden_states.shape[-1] % n:
+            raise ValueError("Single-pass mHC requires [s, b, n*C] hidden states and n >= 1")
+        streams = hidden_states.unflatten(-1, (n, -1))
+        if self.pre_mix is None:
+            return streams[..., 0, :].contiguous()
+        expected_shape = hidden_states.shape[:2] + (n,)
+        if self.pre_mix.shape != expected_shape:
+            raise ValueError(
+                f"Single-pass mHC pre_mix shape {tuple(self.pre_mix.shape)} "
+                f"does not match {tuple(expected_shape)}"
+            )
+        if use_fused:
+            from megatron.core.fusions.fused_mhc_kernels import fused_h_aggregate
+
+            return fused_h_aggregate(streams, self.pre_mix.to(hidden_states.dtype))
+        return (
+            (streams.float() * self.pre_mix.float().unsqueeze(-1)).sum(-2).to(hidden_states.dtype)
+        )
 
 
 class SinkhornKnopp(torch.autograd.Function):
@@ -143,6 +175,48 @@ def native_sinkhorn(input_logits: Tensor, num_iterations: int, eps: float = 1e-6
 def native_h_aggregate(x: Tensor, h_pre: Tensor) -> Tensor:
     """Native n-stream weighted aggregation: out = sum_j(h_pre_j * x_j)."""
     return (x * h_pre.unsqueeze(-1)).sum(dim=2).to(x.dtype)
+
+
+class NativeHAggregateInto(torch.autograd.Function):
+    """Native H-aggregate whose result is produced in caller-owned storage."""
+
+    @staticmethod
+    def forward(ctx, x: Tensor, h_pre: Tensor, out: Tensor) -> Tensor:
+        """Aggregate into caller-owned ``out`` after validating its contract."""
+        if out.shape != x.shape[:2] + x.shape[3:]:
+            raise ValueError(
+                f"H-aggregate output shape {tuple(out.shape)} does not match "
+                f"{tuple(x.shape[:2] + x.shape[3:])}"
+            )
+        if out.dtype != x.dtype or out.device != x.device:
+            raise ValueError("H-aggregate output dtype/device must match x")
+        if not out.is_contiguous():
+            raise ValueError("H-aggregate caller-owned output must be contiguous")
+        if out.requires_grad:
+            raise ValueError("H-aggregate caller-owned output must be a detached tensor")
+
+        ctx.mark_dirty(out)
+        if h_pre.dtype == torch.float32 and x.dtype in (torch.bfloat16, torch.float16):
+            # Keep FP32 reduction before casting to activation dtype.
+            out.copy_(torch.sum(x.float() * h_pre.unsqueeze(-1), dim=2))
+        else:
+            torch.sum(x * h_pre.unsqueeze(-1), dim=2, out=out)
+        ctx.save_for_backward(x, h_pre)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output: Tensor):
+        """Back-propagate the aggregation, accumulating grad_h in fp32."""
+        x, h_pre = ctx.saved_tensors
+        grad_output_expanded = grad_output.unsqueeze(2)
+        grad_x = grad_output_expanded * h_pre.unsqueeze(-1)
+        grad_h = torch.sum(grad_output_expanded.float() * x.float(), dim=-1)
+        return grad_x.to(dtype=x.dtype), grad_h.to(dtype=h_pre.dtype), None
+
+
+def native_h_aggregate_into(x: Tensor, h_pre: Tensor, out: Tensor) -> Tensor:
+    """Native weighted aggregation that writes directly to ``out``."""
+    return NativeHAggregateInto.apply(x, h_pre, out)
 
 
 @torch.compile
@@ -273,9 +347,10 @@ class HyperConnectionModule(MegatronModule):
         self.layer_number = layer_number
         self.n = config.mhc_num_residual_streams
         self.hidden_size = config.hidden_size
+        self.single_pass = config.mhc_single_pass
         self.sinkhorn_iterations = config.mhc_sinkhorn_iterations
-        self.sinkhorn_eps = _MHC_SINKHORN_EPS
-        self.compute_h_eps = _MHC_COMPUTE_H_EPS
+        self.sinkhorn_eps = config.mhc_epsilon if self.single_pass else _MHC_SINKHORN_EPS
+        self.compute_h_eps = config.mhc_epsilon if self.single_pass else _MHC_COMPUTE_H_EPS
 
         # Projection weights for dynamic mappings
         # Input: [s, b, n*C] -> Output: n^2 + 2n values per token
@@ -299,7 +374,11 @@ class HyperConnectionModule(MegatronModule):
         mark_keep_in_fp32(self.alpha_post)
         mark_keep_in_fp32(self.alpha_res)
         mark_keep_in_fp32(self.bias)
-        self.norm_eps = config.layernorm_epsilon if config.mhc_norm_eps_inside_sqrt else 1e-6
+        self.norm_eps = (
+            config.layernorm_epsilon
+            if (self.single_pass or config.mhc_norm_eps_inside_sqrt)
+            else 1e-6
+        )
 
         # Choose implementation: unified fused kernels vs reference modules.
         # The fused public API selects the backend per operation internally.
@@ -320,6 +399,7 @@ class HyperConnectionModule(MegatronModule):
                 raise ValueError("Fused mHC does not support FP32 mixing or epsilon inside sqrt.")
             from megatron.core.fusions.fused_mhc_kernels import (
                 fused_h_aggregate,
+                fused_h_aggregate_into,
                 fused_h_post_bda,
                 fused_proj_rms_compute_h,
                 fused_sinkhorn,
@@ -330,11 +410,13 @@ class HyperConnectionModule(MegatronModule):
             log_fused_mhc_backend_once(backend)
             self._sinkhorn_op = partial(fused_sinkhorn, backend=backend)
             self._h_aggregate_op = partial(fused_h_aggregate, backend=backend)
+            self._h_aggregate_into_op = partial(fused_h_aggregate_into, backend=backend)
             self._h_post_bda_op = partial(fused_h_post_bda, backend=backend)
             self._proj_rms_compute_h_op = partial(fused_proj_rms_compute_h, backend=backend)
         else:
             self._sinkhorn_op = native_sinkhorn
             self._h_aggregate_op = native_h_aggregate
+            self._h_aggregate_into_op = native_h_aggregate_into
             self._h_post_bda_op = native_h_post_bda
             self._proj_rms_compute_h_op = None
 
@@ -430,6 +512,9 @@ class HyperConnectionModule(MegatronModule):
             h_post: [s, b, n] - expansion weights (2*sigmoid activated)
             h_res: [s, b, n, n] - residual mixing matrix (doubly stochastic)
         """
+        if self.single_pass:
+            return self._compute_single_pass_mappings(x)
+
         s, b, _ = x.shape
         # mapping_proj's forward never runs, since its weight is read directly, so its forward
         # pre-hook cannot wait for an overlapped parameter gather; wait here instead.
@@ -467,6 +552,50 @@ class HyperConnectionModule(MegatronModule):
 
         dtype = torch.float32 if self.config.mhc_keep_mappings_in_fp32 else x.dtype
         return h_pre.to(dtype), h_post.to(dtype), h_res.to(dtype)
+
+    def _compute_single_pass_mappings(self, x: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+        """Compute FP32 single-pass mappings with epsilon inside the RMS square root."""
+        if self._proj_rms_compute_h_op is not None:
+            s, b, _ = x.shape
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                h_pre, h_post, h_res, _ = self._proj_rms_compute_h_op(
+                    x.reshape(s * b, self.n * self.hidden_size),
+                    self.mapping_proj.weight,
+                    self.alpha_pre,
+                    self.alpha_post,
+                    self.alpha_res,
+                    self.bias,
+                    self.n,
+                    self.norm_eps,
+                    self.compute_h_eps,
+                    eps_inside_sqrt=True,
+                )
+            h_res = self._sinkhorn_op(
+                h_res.reshape(s, b, self.n, self.n), self.sinkhorn_iterations, self.sinkhorn_eps
+            )
+            # Compute mappings in FP32, then cast coefficients to activation dtype.
+            return (
+                h_pre.reshape(s, b, self.n).to(x.dtype),
+                h_post.reshape(s, b, self.n).to(x.dtype),
+                h_res.to(x.dtype),
+            )
+        x_fp32 = x.float()
+        inv_rms = torch.rsqrt(x_fp32.square().mean(-1, keepdim=True) + self.norm_eps)
+        weight = self.mapping_proj.weight.float()
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            mixes = F.linear(x_fp32, weight) * inv_rms
+        h_pre = (
+            mixes[..., : self.n] * self.alpha_pre.float() + self.bias[: self.n].float()
+        ).sigmoid() + self.compute_h_eps
+        h_post = (
+            mixes[..., self.n : 2 * self.n] * self.alpha_post.float()
+            + self.bias[self.n : 2 * self.n].float()
+        ).sigmoid() * 2
+        h_res = (
+            mixes[..., 2 * self.n :] * self.alpha_res.float() + self.bias[2 * self.n :].float()
+        ).unflatten(-1, (self.n, self.n))
+        h_res = _sinkhorn_iterations_native(h_res, self.sinkhorn_iterations, self.sinkhorn_eps)
+        return h_pre, h_post, h_res
 
     @torch.compile
     def _apply_h_post(self, x: Tensor, h_post: Tensor) -> Tensor:
@@ -551,7 +680,7 @@ class HyperConnectionModule(MegatronModule):
 
         return x_out, bias_out
 
-    def aggregate(self, x: Tensor, h_pre: Tensor) -> Tensor:
+    def aggregate(self, x: Tensor, h_pre: Tensor, out: Tensor | None = None) -> Tensor:
         """
         Aggregate n-stream to 1-stream.
 
@@ -562,10 +691,19 @@ class HyperConnectionModule(MegatronModule):
         Returns:
             aggregated: [s, b, C] - single stream hidden states
         """
+        if self.single_pass:
+            if out is not None:
+                return self._single_pass_aggregate(x, h_pre, out=out)
+            return SinglePassMHCState(h_pre).contract(
+                x, self.n, use_fused=self.config.use_fused_mhc
+            )
+
         s, b, _ = x.shape
         C = self.hidden_size
         x_streams = x.view(s, b, self.n, C)
-        return self._h_aggregate_op(x_streams, h_pre)
+        if out is None:
+            return self._h_aggregate_op(x_streams, h_pre)
+        return self._h_aggregate_into_op(x_streams, h_pre, out)
 
     @torch.compile
     def apply_h_res(self, h_res: Tensor, residual: Tensor) -> Tensor:
@@ -600,6 +738,7 @@ class HyperConnectionModule(MegatronModule):
         return_residual: bool = False,
         *,
         checkpoint_fn: Callable[..., Tensor] | None = None,
+        mhc_state: SinglePassMHCState | None = None,
     ) -> Tuple[Tensor, ...]:
         """
         Full mHC forward pass.
@@ -627,13 +766,85 @@ class HyperConnectionModule(MegatronModule):
             h_post: [s, b, n] - expansion weights
             residual: [s, b, n*C] - residual view for fused_h_res_h_post_bda
         """
-        if mhc_recompute_manager is not None or checkpoint_fn is not None:
+        if self.single_pass:
+            result = self._forward_single_pass(
+                hidden_states,
+                mhc_state,
+                mhc_recompute_manager,
+                checkpoint_fn=checkpoint_fn,
+            )
+        elif mhc_recompute_manager is not None or checkpoint_fn is not None:
             result = self._forward_with_checkpoint(
                 hidden_states, mhc_recompute_manager, checkpoint_fn=checkpoint_fn
             )
         else:
             result = self._forward_normal(hidden_states)
         return result if return_residual else result[:3]
+
+    def _forward_single_pass(
+        self,
+        hidden_states: Tensor,
+        mhc_state: SinglePassMHCState | None,
+        manager: CheckpointWithoutOutputManager | None = None,
+        *,
+        checkpoint_fn: Callable[..., Tensor] | None = None,
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Single-pass mHC forward: consume the previous mix, publish the new one."""
+        if mhc_state is None:
+            raise ValueError("Single-pass mHC requires a forward-local SinglePassMHCState")
+        if self.config.use_fused_mhc:
+            # Accumulate residual/branch gradients before the mapping gradient.
+            residual, aggregate_input, mappings_input = BroadcastTensorFused.apply(
+                hidden_states, self._fused_add_3_op
+            )
+        else:
+            mappings_input = aggregate_input = residual = hidden_states
+        h_pre, h_post, h_res = self.compute_mappings(mappings_input)
+        if manager is None and checkpoint_fn is None:
+            aggregated = mhc_state.contract(
+                aggregate_input, self.n, use_fused=self.config.use_fused_mhc
+            )
+        else:
+            checkpoint_fn = _resolve_mhc_checkpoint(manager, checkpoint_fn)
+            # Save the mix as a tensor so replay keeps its original autograd edge.
+            aggregated = checkpoint_fn(
+                self._single_pass_aggregate, aggregate_input, mhc_state.pre_mix
+            )
+        mhc_state.pre_mix = h_pre
+        return aggregated, h_res, h_post, residual
+
+    def _single_pass_aggregate(
+        self, hidden_states: Tensor, pre_mix: Tensor | None, out: Tensor | None = None
+    ) -> Tensor:
+        """Replay aggregation with an explicit, forward-time mix and owned output storage."""
+        if out is not None:
+            streams = hidden_states.unflatten(-1, (self.n, self.hidden_size))
+            if pre_mix is None:
+                if (
+                    out.shape != hidden_states.shape[:2] + (self.hidden_size,)
+                    or out.dtype != hidden_states.dtype
+                    or out.device != hidden_states.device
+                    or not out.is_contiguous()
+                    or out.requires_grad
+                ):
+                    raise ValueError(
+                        "Single-pass mHC output must be a detached matching contiguous tensor"
+                    )
+                return out.copy_(streams[..., 0, :])
+            expected_shape = hidden_states.shape[:2] + (self.n,)
+            if pre_mix.shape != expected_shape:
+                raise ValueError(
+                    f"Single-pass mHC pre_mix shape {tuple(pre_mix.shape)} "
+                    f"does not match {tuple(expected_shape)}"
+                )
+            # Native mixing keeps FP32 coefficients; fused kernels use activation dtype.
+            mix = pre_mix.to(hidden_states.dtype) if self.config.use_fused_mhc else pre_mix.float()
+            return self._h_aggregate_into_op(streams, mix, out)
+        aggregated = SinglePassMHCState(pre_mix).contract(
+            hidden_states, self.n, use_fused=self.config.use_fused_mhc
+        )
+        # Clone stream-zero contraction because contiguous() can alias checkpoint input.
+        return aggregated.clone() if pre_mix is None else aggregated
 
     def _forward_normal(self, hidden_states: Tensor) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
         """
@@ -790,6 +1001,14 @@ class HyperConnectionModule(MegatronModule):
         Returns:
             output: [s, b, n*C] - final output after all operations
         """
+        if self.single_pass:
+            x, bias = layer_output_with_bias
+            args = (h_res, original_residual, h_post, x, bias, dropout_prob, training)
+            if manager is None and checkpoint_fn is None:
+                return self._single_pass_bda(*args)
+            checkpoint_fn = _resolve_mhc_checkpoint(manager, checkpoint_fn)
+            return checkpoint_fn(self._single_pass_bda, *args)
+
         if manager is not None or checkpoint_fn is not None:
             return self._fused_h_res_h_post_bda_with_checkpoint(
                 h_res,
@@ -889,6 +1108,29 @@ class HyperConnectionModule(MegatronModule):
         return output.to(original_residual.dtype)
 
     @nvtx_decorator(message="HyperConnection::fused_h_res_h_post_bda_with_checkpoint")
+    def _single_pass_bda(
+        self,
+        h_res: Tensor,
+        original_residual: Tensor,
+        h_post: Tensor,
+        x: Tensor,
+        bias: Tensor | None,
+        dropout_prob: float,
+        training: bool,
+    ) -> Tensor:
+        """Pure single-pass residual mixing, also used by checkpoint replay."""
+        if self.config.use_fused_mhc and (not training or dropout_prob == 0.0):
+            streams = original_residual.unflatten(-1, (self.n, self.hidden_size))
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                return self._h_post_bda_op(h_res, streams, h_post, x, bias).flatten(-2)
+        streams = original_residual.float().unflatten(-1, (self.n, self.hidden_size))
+        mixed = (h_res.float().unsqueeze(-1) * streams.unsqueeze(-2)).sum(-3)
+        expanded = h_post.float().unsqueeze(-1) * x.float().unsqueeze(-2)
+        if bias is not None:
+            expanded = expanded + h_post.float().unsqueeze(-1) * bias.float()
+        expanded = F.dropout(expanded, p=dropout_prob, training=training)
+        return (mixed + expanded).flatten(-2).to(x.dtype)
+
     def _fused_h_res_h_post_bda_with_checkpoint(
         self,
         h_res: Tensor,
@@ -943,6 +1185,7 @@ class HyperConnectionExecutionContext:
 
     owner: HyperConnectionModule
     bias_dropout_fusion: bool = False
+    mhc_state: 'SinglePassMHCState | None' = None
 
 
 class HyperConnectionResidualConnection(ResidualConnection):
@@ -1004,12 +1247,22 @@ class HyperConnectionResidualConnection(ResidualConnection):
         if self.use_input_residual:
             # Preserve the dedicated Transformer's residual path and three-output owner hooks.
             residual = hidden_states
+            mhc_kwargs = (
+                {"mhc_state": execution_context.mhc_state}
+                if execution_context.mhc_state is not None
+                else {}
+            )
             branch_input, h_res, h_post = apply_module(execution_context.owner)(
-                hidden_states, checkpoint_fn=checkpoint_fn
+                hidden_states, checkpoint_fn=checkpoint_fn, **mhc_kwargs
             )
         else:
+            mhc_kwargs = (
+                {"mhc_state": execution_context.mhc_state}
+                if execution_context.mhc_state is not None
+                else {}
+            )
             branch_input, h_res, h_post, residual = apply_module(execution_context.owner)(
-                hidden_states, return_residual=True, checkpoint_fn=checkpoint_fn
+                hidden_states, return_residual=True, checkpoint_fn=checkpoint_fn, **mhc_kwargs
             )
         return branch_input, (residual, h_res, h_post)
 

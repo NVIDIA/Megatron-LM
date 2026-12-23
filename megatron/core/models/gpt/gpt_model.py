@@ -741,6 +741,19 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
 
         rotary_pos_cos_sin = preproc_output[6] if len(preproc_output) == 7 else None
 
+        # Pass input_ids to decoder for hash-based MoE routing and Engram.
+        decoder_extra_block_kwargs = dict(extra_block_kwargs or {})
+        if self.config.engram_enabled:
+            # Checked on every stage so unsupported inputs fail instead of hanging collectives.
+            if inference_context is not None:
+                raise ValueError("Engram does not support inference or generation.")
+            if input_ids is None:
+                raise ValueError("Engram requires input token IDs on every pipeline stage.")
+        if (
+            self.config.moe_num_hash_layers > 0 or self.config.engram_enabled
+        ) and input_ids is not None:
+            decoder_extra_block_kwargs['input_ids'] = input_ids
+
         # Run decoder.
         backbone_context = (
             torch.no_grad()
@@ -759,7 +772,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                 packed_seq_params=packed_seq_params,
                 sequence_len_offset=sequence_len_offset,
                 padding_mask=padding_mask,
-                **(extra_block_kwargs or {}),
+                **decoder_extra_block_kwargs,
             )
 
         return self._postprocess(

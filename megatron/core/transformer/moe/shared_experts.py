@@ -466,6 +466,17 @@ class FusedSharedExpertMLP(SharedExpertMLP):
                 "with pytorch.ops.ScaledClampedQGeGLU when "
                 "activation_func_clamp_value is set."
             )
+        if (
+            self.config.activation_func is F.silu
+            and self.config.activation_func_clamp_value is not None
+        ):
+            if not is_te_min_version("2.17.0.dev0") or not hasattr(
+                te.pytorch.ops, "ScaledClampedQGeGLU"
+            ):
+                raise RuntimeError(
+                    f"{self.__class__.__name__} requires Transformer Engine >= 2.17.0.dev0 "
+                    "with pytorch.ops.ScaledClampedQGeGLU for clamped SwiGLU."
+                )
         if self.config.moe_shared_expert_glu_interleave_size is None:
             raise ValueError(
                 f"{self.__class__.__name__} requires "

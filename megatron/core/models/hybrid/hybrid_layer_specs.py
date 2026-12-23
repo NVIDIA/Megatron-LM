@@ -15,6 +15,7 @@ from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.models.gpt.moe_module_specs import (
     get_inference_optimized_moe_spec,
     get_moe_module_spec,
+    get_moe_module_spec_for_backend,
 )
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
 from megatron.core.ops.norm.backends import get_norm_module_spec
@@ -740,5 +741,53 @@ gdp_stack_spec = gated_delta_product_stack_spec
 gdp_inference_stack_spec = gated_delta_product_inference_stack_spec
 
 
-# Preserve the existing --spec import path; C/H/W use the standard static stack spec.
-hybrid_dsv4_stack_spec = hybrid_stack_spec
+def hybrid_dsv4_stack_spec(config):
+    """Config-aware hybrid stack spec whose ``D`` layer runs the DSv4 hybrid attention."""
+    import dataclasses
+
+    from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
+        _get_backend_spec_provider,
+    )
+    from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention_module_specs import (
+        get_dsv4_hybrid_module_spec_for_backend,
+    )
+
+    backend = _get_backend_spec_provider(config)
+    dsv4_attention = get_dsv4_hybrid_module_spec_for_backend(config, backend)
+
+    def _wrap_dsv4_layer():
+        return ModuleSpec(
+            module=TransformerLayer,
+            submodules=TransformerLayerSubmodules(
+                input_layernorm=TENorm,
+                self_attention=dsv4_attention,
+                self_attn_bda=get_bias_dropout_add,
+            ),
+        )
+
+    submodules = dataclasses.replace(
+        hybrid_stack_spec.submodules,
+        dsa_layer=_wrap_dsv4_layer(),
+        csa_layer=_wrap_dsv4_layer(),
+        csa_qk_layernorm_layer=_wrap_dsv4_layer(),
+    )
+    if getattr(config, "dsv4_version", "v4") == "v4.1":
+        from megatron.core.transformer.experimental_attention_variant.csa_utils.csa2_hybrid_adapter import (
+            CSA2HybridAdapter,
+        )
+
+        submodules.forward_adapter = CSA2HybridAdapter
+    if getattr(config, "dsv4_version", "v4") == "v4.1" and config.num_moe_experts is not None:
+        submodules.moe_layer = dataclasses.replace(
+            submodules.moe_layer,
+            submodules=dataclasses.replace(
+                submodules.moe_layer.submodules,
+                mlp=get_moe_module_spec_for_backend(
+                    backend=backend,
+                    num_experts=config.num_moe_experts,
+                    moe_grouped_gemm=config.moe_grouped_gemm,
+                    use_te_activation_func=config.use_te_activation_func,
+                ),
+            ),
+        )
+    return ModuleSpec(module=HybridStack, submodules=submodules)

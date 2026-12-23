@@ -78,6 +78,8 @@ class HyperConnectionHybridLayer(
         packed_sequence_cp_metadata: Optional[PackedSequenceCPMetadata],
         padding_mask: Optional[Tensor],
         input_ids: Optional[Tensor] = None,
+        cross_layer_state=None,
+        mhc_state=None,
     ) -> Tuple[Tensor, Optional[Tensor]]:
         if layer_utils.get_custom_layer_type(getattr(self.inner_layer, "config", None)) is not None:
             output = layer_utils.invoke_custom_layer(
@@ -94,6 +96,11 @@ class HyperConnectionHybridLayer(
 
         inner = self.inner_layer.forward if is_graph_capturing() else self.inner_layer
         if isinstance(self.inner_layer, TransformerLayer):
+            layer_kwargs = {}
+            if cross_layer_state is not None:
+                layer_kwargs["cross_layer_state"] = cross_layer_state
+            if mhc_state is not None:
+                layer_kwargs["mhc_state"] = mhc_state
             output = inner(
                 hidden_states,
                 attention_mask=attention_mask,
@@ -103,12 +110,17 @@ class HyperConnectionHybridLayer(
                 packed_seq_params=packed_seq_params,
                 padding_mask=padding_mask,
                 input_ids=input_ids,
+                **layer_kwargs,
             )
         else:
             # Mamba-like layers only consume the common HybridStack arguments.
             extra_kwargs = {}
             if packed_sequence_cp_metadata is not None:
                 extra_kwargs["packed_sequence_cp_metadata"] = packed_sequence_cp_metadata
+            if cross_layer_state is not None and getattr(
+                self.inner_layer, "supports_cross_layer_state", False
+            ):
+                extra_kwargs["cross_layer_state"] = cross_layer_state
             output = inner(
                 hidden_states,
                 attention_mask=attention_mask,
@@ -133,6 +145,8 @@ class HyperConnectionHybridLayer(
         padding_mask: Optional[Tensor],
         input_ids: Optional[Tensor] = None,
         mhc_recompute_manager=None,
+        cross_layer_state=None,
+        mhc_state=None,
     ) -> Optional[Tuple[Tuple[Tensor, Optional[Tensor]], Optional[Tensor], float, bool]]:
         """Return a raw branch output for split Hybrid TransformerLayer instances.
 
@@ -157,6 +171,13 @@ class HyperConnectionHybridLayer(
             return None
 
         if has_attention:
+            forward_kwargs = {}
+            if cross_layer_state is not None:
+                forward_kwargs["cross_layer_state"] = cross_layer_state
+            if mhc_state is not None:
+                forward_kwargs["mhc_state"] = mhc_state
+            if input_ids is not None:
+                forward_kwargs["input_ids"] = input_ids
             output_with_bias, attn_norm_manager, residual = (
                 layer._forward_self_attention_output_with_bias(
                     hidden_states=hidden_states,
@@ -166,13 +187,17 @@ class HyperConnectionHybridLayer(
                     packed_seq_params=packed_seq_params,
                     sequence_len_offset=sequence_len_offset,
                     mhc_recompute_manager=mhc_recompute_manager,
+                    **forward_kwargs,
                 )
             )
+            if self.config.mhc_single_pass:
+                layer.input_layernorm_checkpoint = None
             output_with_bias = layer._group_offload_output_with_bias(
                 output_with_bias, attn_norm_manager, forced_released_tensors=[residual]
             )
             return output_with_bias, None, layer.hidden_dropout, layer.config.bias_dropout_fusion
 
+        mlp_kwargs = {"mhc_state": mhc_state} if mhc_state is not None else {}
         output_with_bias, residual = layer._forward_mlp_output_with_bias(
             hidden_states,
             inference_context=inference_context,
@@ -180,11 +205,14 @@ class HyperConnectionHybridLayer(
             packed_seq_params=packed_seq_params,
             input_ids=input_ids,
             mhc_recompute_manager=mhc_recompute_manager,
+            **mlp_kwargs,
         )
         if layer.recompute_pre_mlp_layernorm or (
             mhc_recompute_manager is not None and layer.mhc_checkpoint_pre_mlp_layernorm
         ):
             layer.pre_mlp_norm_checkpoint.discard_output_and_register_recompute(output_with_bias[0])
+            if self.config.mhc_single_pass:
+                layer.pre_mlp_norm_checkpoint = None
         if layer.mlp_norm_manager is not None:
             output_with_bias = layer._group_offload_output_with_bias(
                 output_with_bias, layer.mlp_norm_manager, forced_released_tensors=[residual]
@@ -204,11 +232,21 @@ class HyperConnectionHybridLayer(
         packed_sequence_cp_metadata: Optional[PackedSequenceCPMetadata] = None,
         mhc_recompute_manager=None,
         input_ids: Optional[Tensor] = None,
+        cross_layer_state=None,
+        mhc_state=None,
     ) -> Tuple[Tensor, Optional[Tensor]]:
         """Run the wrapped hybrid layer through one layer-boundary mHC update."""
         aggregated, h_res, h_post, residual = self.hyper_connection(
-            hidden_states, mhc_recompute_manager=mhc_recompute_manager, return_residual=True
+            hidden_states,
+            mhc_recompute_manager=mhc_recompute_manager,
+            return_residual=True,
+            **({"mhc_state": mhc_state} if mhc_state is not None else {}),
         )
+        fast_kwargs = {}
+        if cross_layer_state is not None:
+            fast_kwargs["cross_layer_state"] = cross_layer_state
+        if mhc_state is not None:
+            fast_kwargs["mhc_state"] = mhc_state
         fast_path_result = self._call_inner_transformer_layer_without_local_bda(
             aggregated,
             attention_mask,
@@ -218,10 +256,16 @@ class HyperConnectionHybridLayer(
             packed_seq_params,
             padding_mask,
             input_ids,
-            mhc_recompute_manager,
+            mhc_recompute_manager=mhc_recompute_manager,
+            **fast_kwargs,
         )
 
         if fast_path_result is None:
+            inner_kwargs = {}
+            if cross_layer_state is not None:
+                inner_kwargs["cross_layer_state"] = cross_layer_state
+            if mhc_state is not None:
+                inner_kwargs["mhc_state"] = mhc_state
             layer_output, context = self._call_inner_layer(
                 aggregated,
                 attention_mask,
@@ -232,6 +276,7 @@ class HyperConnectionHybridLayer(
                 packed_sequence_cp_metadata,
                 padding_mask,
                 input_ids,
+                **inner_kwargs,
             )
             if self.config.fp32_residual_connection and aggregated.dtype != layer_output.dtype:
                 aggregated = aggregated.to(layer_output.dtype)

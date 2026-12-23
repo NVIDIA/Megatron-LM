@@ -2553,6 +2553,11 @@ def _te_cuda_graph_pair_supported(mixer, partner, config) -> bool:
 
     if not (isinstance(mixer, TransformerLayer) and isinstance(partner, TransformerLayer)):
         return False
+    if (
+        getattr(mixer, '_te_cuda_graph_adapter', None) is not None
+        or getattr(partner, '_te_cuda_graph_adapter', None) is not None
+    ):
+        return False
     # _te_cuda_graph_layer_is_graphable also reads each layer's own cuda_graph_impl, which a
     # hybrid_layer_config_list can set per layer. A mixer that runs eagerly never launches the
     # graph, so its partner finds no outputs to take; a partner that runs eagerly repeats the part
@@ -3086,7 +3091,7 @@ class TECudaGraphHelper:
             means that once a microbatch's backward pass completes, its input buffers are no
             longer needed. This method tracks buffer lifecycle and reuses "consumed" buffers
             (those whose backward has completed) for new forward passes with matching tensor
-            signatures (shape, dtype, layout).
+            signatures (shape, dtype, layout, requires_grad).
 
             Example schedule: [1, 1, 1, 2, 2, 2, -2, 1, -2, 1, -2, 2, -1, 2, -1, -1, -2, -2, -1, -1]
             - Positive values indicate forward passes (chunk_id = value)
@@ -3116,8 +3121,9 @@ class TECudaGraphHelper:
                 Queue of forward samples per chunk awaiting their backward pass.
             - consumed_sample_queue: Dict[sample_keys, List[fwd_idx]]
                 Pool of buffer indices whose backward is complete, keyed by tensor signature.
-            - sample_keys: Tuple of (shape, dtype, layout) for args + (key, shape, dtype, layout)
-                for kwargs, used to match compatible buffers for reuse.
+            - sample_keys: Tuple of (shape, dtype, layout, requires_grad) for args +
+                (key, shape, dtype, layout, requires_grad) for kwargs, used to match
+                compatible buffers for reuse.
         """
         assert self.num_model_chunks == max(
             order
@@ -3173,6 +3179,9 @@ class TECudaGraphHelper:
             static_inputs = graphed_callable.get_layer_static_inputs(
                 self.seq_length, self.micro_batch_size
             )
+            adapter = getattr(layer, '_te_cuda_graph_adapter', None)
+            if adapter is not None:
+                static_inputs = adapter.get_static_inputs(static_inputs)
 
             from megatron.core.models.hybrid.layers.hybrid_hyper_connection import (
                 HyperConnectionHybridLayer,
@@ -3272,10 +3281,11 @@ class TECudaGraphHelper:
                             )
                         )
                         sample_args_keys = tuple(
-                            (t.shape, t.dtype, t.layout) for t in sample_args[per_callable_fwd_idx]
+                            (t.shape, t.dtype, t.layout, t.requires_grad)
+                            for t in sample_args[per_callable_fwd_idx]
                         )
                         sample_kwargs_keys = tuple(
-                            (k, v.shape, v.dtype, v.layout)
+                            (k, v.shape, v.dtype, v.layout, v.requires_grad)
                             for k, v in sorted(sample_kwargs[per_callable_fwd_idx].items())
                         )
                         sample_keys = sample_args_keys + sample_kwargs_keys
@@ -3456,9 +3466,13 @@ class TECudaGraphHelper:
                 # Starting from TE 2.6.0, make_graphed_callables() accepts different number
                 # of layers per chunk.
                 kwargs['_num_layers_per_chunk'] = self.num_layers_per_chunk
-            if is_te_min_version("2.7.0"):
+            if is_te_min_version("2.7.0") and not any(
+                getattr(layer, '_te_cuda_graph_adapter', None) is not None
+                for layer in self.flattened_callables
+            ):
                 # Starting from TE 2.7.0, make_graphed_callables() optimizes the graph memory usage
                 # by reusing input/output data buffers between graphs.
+                # TE reuse keys ignore dtype/requires_grad; disable for adapted layers.
                 kwargs['_reuse_graph_input_output_buffers'] = True
             if is_te_min_version("2.19.0"):
                 # MCore consumes parameter gradients through its accumulation hooks during each

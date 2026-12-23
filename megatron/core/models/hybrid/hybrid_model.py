@@ -204,6 +204,8 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             from megatron.core.models.hybrid.hybrid_layer_specs import with_norm_backend
 
             hybrid_stack_spec = with_norm_backend(default_hybrid_stack_spec, config.rmsnorm_impl)
+        elif not isinstance(hybrid_stack_spec, ModuleSpec) and callable(hybrid_stack_spec):
+            hybrid_stack_spec = hybrid_stack_spec(config)
         # Snapshot the container immediately. If the root config is also used as a layer entry,
         # detach it before applying model-level normalization so that entry remains caller-owned.
         hybrid_layer_config_list_snapshot = (
@@ -562,6 +564,23 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             name="decoder",
         )
 
+        adapter = getattr(self.decoder, "forward_adapter", None)
+        configure_pipeline = getattr(adapter, "configure_distributed_pipeline", None)
+        self.pipeline_payload_factory = (
+            configure_pipeline(self.hybrid_layer_pattern, self.pg_collection.pp, self.vp_stage)
+            if configure_pipeline is not None
+            else None
+        )
+        self.pipeline_payload_spec = getattr(adapter, "pipeline_payload_spec", None)
+        if (
+            self.config.mhc_single_pass
+            and self.pg_collection.pp.size() > 1
+            and self.pipeline_payload_factory is None
+        ):
+            raise ValueError(
+                "Single-pass mHC pipeline stages require a configured Hybrid forward adapter"
+            )
+
         # MTP block - uses mtp_block_spec from hybrid_stack_spec.submodules
         if self.mtp_process:
             decoder_submodules = hybrid_stack_spec.submodules
@@ -797,7 +816,11 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         # Hash routing consumes batch-major token IDs. Under sequence parallelism,
         # shard them with decoder activations so each TP rank hashes its local tokens.
         hash_input_ids = None
-        if self.config.moe_num_hash_layers > 0 or self._has_custom_layers:
+        if (
+            self.config.moe_num_hash_layers > 0
+            or self._has_custom_layers
+            or self.config.engram_enabled
+        ):
             hash_input_ids = input_ids
         if (
             self.config.sequence_parallel
@@ -896,6 +919,13 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             if self.hybrid_layer_config_list is not None and self._decoder_uses_mla
             else rotary_pos_emb
         )
+
+        if self.config.engram_enabled:
+            # Checked on every stage so unsupported inputs fail instead of hanging collectives.
+            if inference_context is not None:
+                raise ValueError("Engram does not support inference or generation.")
+            if input_ids is None:
+                raise ValueError("Engram requires input token IDs on every pipeline stage.")
 
         # Run decoder.
         backbone_context = (

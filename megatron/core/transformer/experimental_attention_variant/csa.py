@@ -9,7 +9,10 @@ import torch
 import torch.nn as nn
 
 from megatron.core.fp8_utils import get_fp8_disabled_context
-from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
+from megatron.core.fusions.fused_mla_yarn_rope_apply import (
+    fused_mla_rope_inplace,
+    fused_mla_rope_out_of_place,
+)
 from megatron.core.models.common.embeddings import RotaryEmbedding, apply_rotary_pos_emb
 from megatron.core.ops.attention.csa.output_rope import OutputRopeParams
 from megatron.core.packed_seq_params import PackedSeqParams
@@ -45,6 +48,7 @@ from .csa_utils.packed_sparse_attention import (
     defer_reduce_scatter_wait,
     get_flash_mla_topk_alignment,
 )
+from .csa_utils.thd_utils import batch_of_row
 
 #: Bit-exact determinism status for the eager CSA operations introduced here.
 #: The operations use CUDA reductions and indexed accumulation, but bit-exact
@@ -107,6 +111,26 @@ def get_compress_topk_idxs(
     return matrix.unsqueeze(0).expand(batch_size, -1, -1)
 
 
+def get_window_topk_idxs_thd(
+    window_size: int, cu_seqlens_q: torch.Tensor, total_q: Optional[int] = None
+) -> torch.Tensor:
+    """Sliding-window indices for a packed THD layout."""
+    if total_q is None:
+        total_q = int(cu_seqlens_q[-1].item())
+    device = cu_seqlens_q.device
+    batch_of_token = batch_of_row(cu_seqlens_q, total_q=total_q)
+    token_idx = torch.arange(total_q, device=device, dtype=cu_seqlens_q.dtype)
+    valid = token_idx < cu_seqlens_q[-1]
+    pos_in_seq = token_idx - cu_seqlens_q[batch_of_token]
+    pos_in_seq = torch.where(valid, pos_in_seq, torch.zeros_like(pos_in_seq))
+
+    offsets = torch.arange(window_size, device=device, dtype=cu_seqlens_q.dtype)
+    matrix = (pos_in_seq - window_size + 1).clamp(min=0).unsqueeze(1) + offsets.unsqueeze(0)
+    matrix = torch.where(matrix > pos_in_seq.unsqueeze(1), torch.full_like(matrix, -1), matrix)
+    matrix = torch.where(valid.unsqueeze(1), matrix, torch.full_like(matrix, -1))
+    return matrix.int()
+
+
 @lru_cache(maxsize=8)
 def _get_compress_causal_mask_cached(
     ratio: int, seqlen: int, n_compressed: int, device_str: str
@@ -128,6 +152,100 @@ def _get_compress_valid_counts_cached(ratio: int, seqlen: int, device_str: str) 
 # ---------------------------------------------------------------------------
 
 
+def _apply_fused_rope(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    nope_dim: int,
+    pos_dim: int,
+    cu_seqlens: Optional[torch.Tensor],
+    cp_group: torch.distributed.ProcessGroup,
+    *,
+    inplace: bool = True,
+) -> torch.Tensor:
+    """Apply the fused MLA RoPE kernel with automatic 3-D / 4-D handling."""
+    packed_seq = cu_seqlens is not None
+
+    # Strip the dummy batch axis for packed sequences: (total, 1, h, d) → (total, h, d)
+    squeezed_b = packed_seq and x.dim() == 4 and x.size(1) == 1
+    if squeezed_b:
+        x = x.squeeze(1)
+
+    # Add a dummy head axis for non-packed sequences: (b, s, d) → (b, s, 1, d)
+    squeeze_head = not packed_seq and x.dim() == 3
+    if squeeze_head:
+        x = x.unsqueeze(-2)
+
+    apply = fused_mla_rope_inplace if inplace else fused_mla_rope_out_of_place
+    out = apply(
+        x,
+        cos,
+        sin,
+        nope_dim,
+        pos_dim,
+        cu_seqlens,
+        cp_group.rank(),
+        cp_group.size(),
+        remove_interleaving=True,
+    )
+
+    if squeezed_b:
+        out = out.unsqueeze(1)
+    if squeeze_head:
+        out = out.squeeze(-2)
+    return out
+
+
+def _apply_unfused_rope(
+    x: torch.Tensor,
+    rotary_pos_emb: torch.Tensor,
+    nope_dim: int,
+    pos_dim: int,
+    config: TransformerConfig,
+    cu_seqlens: Optional[torch.Tensor],
+    cp_group: torch.distributed.ProcessGroup,
+    max_seqlen: Optional[int] = None,
+) -> torch.Tensor:
+    """Apply unfused RoPE (split, rotate, concat) with 3-D / 4-D handling."""
+    packed_seq = cu_seqlens is not None
+
+    # Drop dummy ``b=1`` from packed 4-D ``(total, 1, h, d)`` callers.
+    squeezed_b = packed_seq and x.dim() == 4 and x.size(1) == 1
+    # Packed 3-D ``(total, 1, d)``: collapse batch and add a temporary head dim.
+    squeezed_b_3d = packed_seq and x.dim() == 3 and x.size(1) == 1
+    if squeezed_b:
+        x = x.squeeze(1)
+    elif squeezed_b_3d:
+        x = x.squeeze(1).unsqueeze(-2)
+
+    # Non-packed 3-D ``(b, s, d)``: add a temporary head dim.
+    squeeze_head = not packed_seq and x.dim() == 3
+    if squeeze_head:
+        x = x.unsqueeze(-2)
+
+    x_nope, x_pe = torch.split(x, [nope_dim, pos_dim], dim=-1)
+    x_pe = apply_rotary_pos_emb(
+        x_pe,
+        rotary_pos_emb,
+        config=config,
+        cu_seqlens=cu_seqlens,
+        mscale=1.0,
+        cp_group=cp_group,
+        mla_rotary_interleaved=True,
+        mla_output_remove_interleaving=True,
+        max_seqlen=max_seqlen,
+    )
+    out = torch.cat([x_nope, x_pe], dim=-1)
+
+    if squeezed_b:
+        out = out.unsqueeze(1)
+    elif squeezed_b_3d:
+        out = out.squeeze(-2).unsqueeze(1)
+    elif squeeze_head:
+        out = out.squeeze(-2)
+    return out
+
+
 def _apply_rope(
     x: torch.Tensor,
     nope_dim: int,
@@ -137,86 +255,92 @@ def _apply_rope(
     rotary_seq_len: int,
     ratio: int = 1,
     cp_group: torch.distributed.ProcessGroup = None,
+    cu_seqlens: Optional[torch.Tensor] = None,
+    max_seqlen_rope: Optional[int] = None,
+    *,
+    inplace: bool = True,
 ) -> torch.Tensor:
-    """Apply RoPE to the last ``qk_pos_emb_head_dim`` dims, leaving the rest unchanged.
+    """Apply RoPE to the last ``pos_dim`` dims, leaving the rest unchanged.
 
     Accepts both 3-D ``[seq, batch, head_dim]`` and 4-D ``[seq, batch, heads, head_dim]``
     inputs.  When the input is 3-D a temporary head dimension is inserted for
     ``apply_rotary_pos_emb`` and removed before returning.
-    """
-    if ratio == 1:
-        total_seq_len = rotary_seq_len
-    else:
-        total_seq_len = rotary_seq_len * ratio
-    # DSv4 reference (DS-Inf) RoPE is pure rotation (norm-preserving). Yarn's
-    # concentration factor (mscale) is NOT part of the DSv4 model contract --
-    # the model relies on Q/KV RMS-norm + unit-magnitude rotation. Force 1.0
-    # regardless of which rotary class is in use.
-    mscale = 1.0
-    rotary_pos_cos = None
-    rotary_pos_sin = None
-    if config.apply_rope_fusion:
-        # ``mscale=1.0`` keeps the cached cos/sin free of yarn's
-        # concentration factor so the fused kernel sees the same
-        # rotation as the unfused split-rotate path (DSv4 "pure
-        # rotation" contract).
-        rotary_pos_cos, rotary_pos_sin = rotary_pos_emb_module.get_cached_cos_sin(
-            total_seq_len, dtype=x.dtype, packed_seq=False, mscale=mscale
-        )
-        rotary_pos_emb = None
-        assert (
-            fused_mla_rope_inplace is not None
-        ), "Fused MLA RoPE apply is not imported successfully"
-    else:
-        # Compressed-attention callers instantiate ``YarnRotaryEmbedding``
-        # whenever ``compress_ratio > 1`` (regardless of ``config.rope_type``);
-        # its ``forward`` returns ``(emb, mscale)``. Base ``RotaryEmbedding``
-        # returns a single tensor. Unpack either form uniformly; the
-        # caller-side ``mscale=1.0`` keeps the yarn concentration factor
-        # out of the rotation.
-        result = rotary_pos_emb_module(total_seq_len, packed_seq=False)
-        if isinstance(result, tuple):
-            rotary_pos_emb = result[0]
-        else:
-            rotary_pos_emb = result
-    if rotary_pos_emb is not None and ratio > 1:
-        rotary_pos_emb = rotary_pos_emb[:total_seq_len:ratio][:rotary_seq_len]
-    if rotary_pos_cos is not None and ratio > 1:
-        rotary_pos_cos = rotary_pos_cos[:total_seq_len:ratio][:rotary_seq_len]
-    if rotary_pos_sin is not None and ratio > 1:
-        rotary_pos_sin = rotary_pos_sin[:total_seq_len:ratio][:rotary_seq_len]
 
-    squeeze_head = x.dim() == 3
-    if squeeze_head:
-        x = x.unsqueeze(-2)
-    if config.apply_rope_fusion:
-        out = fused_mla_rope_inplace(
-            x,
-            rotary_pos_cos,
-            rotary_pos_sin,
-            nope_dim,
-            pos_dim,
-            None,
-            cp_group.rank(),
-            cp_group.size(),
-            remove_interleaving=True,
-        )
+    Two layouts:
+
+    * **SBHD** (``cu_seqlens=None``): builds a single rotary table of length
+      ``rotary_seq_len * ratio`` and slices with stride ``ratio``.
+    * **THD packed** (``cu_seqlens`` supplied): globally strided tables
+      (``table[:max_total:ratio]``), matching the SBHD approach.
+
+    Args:
+        inplace: allow fused RoPE to overwrite its input. Disable when another
+            branch or normalization backward retains the pre-RoPE tensor.
+        max_seqlen_rope: pre-computed ``max(seg_lens) * ratio`` for the
+            THD + ``ratio > 1`` path (avoids a GPU→CPU sync when the
+            caller already knows the max original sequence length).
+    """
+    if x.shape[0] == 0:
+        return x
+    packed_seq = cu_seqlens is not None
+
+    if packed_seq:
+        if max_seqlen_rope is None:
+            raise ValueError(
+                "_apply_rope: max_seqlen_rope is required for THD packed sequences "
+                "to avoid a GPU→CPU sync that breaks CUDA graph capture."
+            )
+        max_total = max_seqlen_rope
     else:
-        x_nope, x_pe = torch.split(x, [nope_dim, pos_dim], dim=-1)
-        x_pe = apply_rotary_pos_emb(
-            x_pe,
-            rotary_pos_emb,
-            config=config,
-            cu_seqlens=None,
-            mscale=mscale,
-            cp_group=cp_group,
-            mla_rotary_interleaved=True,
-            mla_output_remove_interleaving=True,
+        max_total = None
+
+    use_fused = config.apply_rope_fusion
+
+    if use_fused:
+        # mscale=1.0 matches the unfused pure-rotation path.
+        if packed_seq:
+            cos, sin = rotary_pos_emb_module.get_cached_cos_sin(
+                max_total, dtype=x.dtype, packed_seq=True, mscale=1.0
+            )
+            if ratio > 1:
+                cos = cos[:max_total:ratio]
+                sin = sin[:max_total:ratio]
+        else:
+            total = rotary_seq_len * ratio if ratio > 1 else rotary_seq_len
+            cos, sin = rotary_pos_emb_module.get_cached_cos_sin(
+                total, dtype=x.dtype, packed_seq=False, mscale=1.0
+            )
+            if ratio > 1:
+                cos = cos[:total:ratio][:rotary_seq_len]
+                sin = sin[:total:ratio][:rotary_seq_len]
+        return _apply_fused_rope(
+            x, cos, sin, nope_dim, pos_dim, cu_seqlens, cp_group, inplace=inplace
         )
-        out = torch.cat([x_nope, x_pe], dim=-1)
-    if squeeze_head:
-        out = out.squeeze(-2)
-    return out
+
+    if packed_seq:
+        rope_result = rotary_pos_emb_module(max_total, packed_seq=True)
+        rotary_pos_emb = rope_result[0] if isinstance(rope_result, tuple) else rope_result
+        if ratio > 1:
+            rotary_pos_emb = rotary_pos_emb[:max_total:ratio]
+    else:
+        total = rotary_seq_len * ratio if ratio > 1 else rotary_seq_len
+        rope_result = rotary_pos_emb_module(total, packed_seq=False)
+        rotary_pos_emb = rope_result[0] if isinstance(rope_result, tuple) else rope_result
+        if ratio > 1:
+            rotary_pos_emb = rotary_pos_emb[:total:ratio][:rotary_seq_len]
+
+    # A max-length table avoids a GPU->CPU cu_seqlens sync for packed inputs.
+    max_seqlen = rotary_pos_emb.shape[0] if packed_seq else None
+    return _apply_unfused_rope(
+        x,
+        rotary_pos_emb,
+        nope_dim,
+        pos_dim,
+        config,
+        cu_seqlens,
+        cp_group,
+        max_seqlen=max_seqlen,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -230,71 +354,55 @@ def unfused_compressed_sparse_attn(
     attn_sink: torch.Tensor,
     topk_indices: torch.Tensor,
     softmax_scale: float,
+    output_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
-    """Differentiable sparse attention with MQA and attention sink.
+    """Reference sparse attention with MQA + sink; query.ndim selects SBHD (4-D) or THD (3-D)."""
+    is_thd = query.ndim == 3
 
-    Determinism:
-        Unknown. Bit-exact forward and backward repeatability has not been certified.
-
-    Args:
-        query:        [sq, b, np, hn]   multi-head query.
-        kv_full:      [n_kv, b, hn]     single-head KV (original + compressed).
-        attn_sink:    [np]              per-head learnable bias.
-        topk_indices: [b, sq, topk]     indices into kv_full (int32, -1 = invalid).
-        softmax_scale: float
-
-    Returns:
-        output:       [sq, b, np * hn]
-    """
-    sq, b, np_, hn = query.size()
-    if attn_sink.ndim != 1 or attn_sink.numel() != np_:
-        raise ValueError(
-            f"attn_sink must contain one value per query head ({np_}), "
-            f"got shape {tuple(attn_sink.shape)}."
+    if is_thd:
+        q_flat = query  # (rows, np, hn)
+        kv_flat = kv_full  # (n_kv, hn)
+        global_indices = topk_indices  # (rows, topk)
+    else:
+        sq, b, np_, hn = query.size()
+        n_kv = kv_full.size(0)
+        # b-major flatten of query and kv_full.
+        q_flat = query.permute(1, 0, 2, 3).reshape(b * sq, np_, hn)
+        kv_flat = kv_full.permute(1, 0, 2).reshape(b * n_kv, hn)
+        # Globalize topk_indices: ``global = batch_idx * n_kv + local``.
+        valid = topk_indices >= 0
+        batch_ids = torch.arange(b, device=query.device).view(b, 1, 1)
+        global_indices = torch.where(valid, topk_indices + batch_ids * n_kv, topk_indices).reshape(
+            b * sq, -1
         )
 
-    # --- Gather KV at topk positions ---
-    # Flatten batch and KV position before gathering. Gathering from a logical
-    # [b, sq, n_kv, hn] expanded view makes gather backward allocate that entire
-    # dense shape before reducing the stride-0 query dimension.
-    n_kv = kv_full.size(0)
-    topk = topk_indices.size(-1)
-    kv_flat = kv_full.permute(1, 0, 2).reshape(b * n_kv, hn)
-    batch_offsets = (torch.arange(b, device=kv_full.device, dtype=torch.int64) * n_kv).view(b, 1, 1)
-    safe_indices = topk_indices.clamp(min=0).to(dtype=torch.int64) + batch_offsets
-    kv_gathered = kv_flat.index_select(0, safe_indices.reshape(-1)).view(b, sq, topk, hn)
+    rows, np_, hn = q_flat.shape
 
-    # --- Attention scores ---
-    # query: [sq, b, np, hn] -> [b, np, sq, hn]
-    q = query.permute(1, 2, 0, 3).float()
-    kv_g = kv_gathered.float()  # [b, sq, topk, hn]
+    safe_indices = global_indices.clamp(min=0).long()
+    # Advanced indexing avoids materializing an expanded [rows, n_kv, hn] backward buffer.
+    kv_gathered = kv_flat[safe_indices]  # (rows, topk, hn)
 
-    # [b, np, sq, topk]
-    scores = torch.einsum("bnsh,bskh->bnsk", q, kv_g) * softmax_scale
+    q_f = q_flat.float()
+    kv_g = kv_gathered.float()
+    scores = torch.einsum("inh,ikh->ink", q_f, kv_g) * softmax_scale  # (rows, np, topk)
 
-    # Mask invalid
-    invalid_mask = (topk_indices < 0).unsqueeze(1)  # [b, 1, sq, topk]
+    invalid_mask = (global_indices < 0).unsqueeze(1)  # (rows, 1, topk)
     scores = scores.masked_fill(invalid_mask, float("-inf"))
 
-    # --- Softmax with attention sink ---
-    sink = attn_sink.view(1, np_, 1, 1).float()
-    scores_max = scores.max(dim=-1, keepdim=True).values  # [b, np, sq, 1]
+    sink = attn_sink.view(1, np_, 1).float()
+    scores_max = scores.max(dim=-1, keepdim=True).values
     scores_max = torch.max(scores_max, sink)
 
-    exp_scores = torch.exp(scores - scores_max)  # [b, np, sq, topk]
-    exp_sink = torch.exp(sink - scores_max)  # [1, np, 1, 1]
+    exp_scores = torch.exp(scores - scores_max)
+    exp_sink = torch.exp(sink - scores_max)
+    attn_weights = exp_scores / (exp_scores.sum(dim=-1, keepdim=True) + exp_sink)
 
-    sum_exp = exp_scores.sum(dim=-1, keepdim=True) + exp_sink
-    attn_weights = exp_scores / sum_exp  # [b, np, sq, topk]
+    output = torch.einsum("ink,ikh->inh", attn_weights, kv_g)
+    output = output.to(query.dtype if output_dtype is None else output_dtype)
 
-    # --- Weighted sum ---
-    output = torch.einsum("bnsk,bskh->bnsh", attn_weights, kv_g)
-    output = output.to(query.dtype)
-
-    # [b, np, sq, hn] -> [sq, b, np, hn] -> [sq, b, np * hn]
-    output = output.permute(2, 0, 1, 3).contiguous()
-    output = output.reshape(sq, b, np_ * hn)
-    return output
+    if is_thd:
+        return output.reshape(rows, np_ * hn)
+    return output.reshape(b, sq, np_ * hn).permute(1, 0, 2).contiguous()
 
 
 @torch.no_grad()
@@ -686,6 +794,7 @@ class Compressor(MegatronModule):
                 self.head_dim - self.qk_pos_emb_head_dim,
                 self.qk_pos_emb_head_dim,
                 self.config,
+                None,
                 self.pg_collection.cp,
             )
         return rotate_activation(compressed) if self.rotate else compressed
@@ -1749,36 +1858,3 @@ class CompressedSparseAttention(MegatronModule):
             output = DSAIndexerLossAutoScaler.apply(output, zero_loss.float())
         return output.unsqueeze(1)
 
-
-def _apply_unfused_rope(
-    x: torch.Tensor,
-    rotary_pos_emb: torch.Tensor,
-    nope_dim: int,
-    pos_dim: int,
-    config: TransformerConfig,
-    cp_group: torch.distributed.ProcessGroup,
-) -> torch.Tensor:
-    """Apply unfused RoPE (split, rotate, concat) with 3-D / 4-D handling.
-
-    DSv4 forces ``mscale=1.0`` — the model relies on Q/KV RMS-norm +
-    unit-magnitude rotation, not Yarn's concentration factor.
-    """
-    # Frequencies are already gathered per row; do not dispatch through THD RoPE.
-    squeeze_head = x.dim() == 3
-    if squeeze_head:
-        x = x.unsqueeze(-2)
-
-    x_nope, x_pe = torch.split(x, [nope_dim, pos_dim], dim=-1)
-    x_pe = apply_rotary_pos_emb(
-        x_pe,
-        rotary_pos_emb,
-        config=config,
-        cu_seqlens=None,
-        mscale=1.0,
-        cp_group=cp_group,
-        mla_rotary_interleaved=True,
-        mla_output_remove_interleaving=True,
-    )
-    out = torch.cat([x_nope, x_pe], dim=-1)
-
-    return out.squeeze(-2) if squeeze_head else out

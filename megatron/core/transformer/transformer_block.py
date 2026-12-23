@@ -26,7 +26,7 @@ from megatron.core.recompute import checkpointed_forward
 from megatron.core.tensor_observation import observe_layer_residuals
 from megatron.core.transformer.cuda_graphs import annotate_first_last_layer
 from megatron.core.transformer.enums import InferenceCudaGraphScope, LayerType
-from megatron.core.transformer.hyper_connection import HyperConnectionModule
+from megatron.core.transformer.hyper_connection import HyperConnectionModule, SinglePassMHCState
 from megatron.core.transformer.module import GraphableMegatronModule, MegatronModule
 from megatron.core.transformer.residual_recompute import build_residual_stream_recompute_plan
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
@@ -277,6 +277,24 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         name: str | None = None,
     ):
         super().__init__(config=config)
+
+        if (
+            config.mhc_single_pass
+            and config.recompute_granularity == "selective"
+            and "mhc" in config.recompute_modules
+        ):
+            raise ValueError(
+                "Single-pass mHC recomputation requires HybridModel and its state adapter"
+            )
+
+        if (
+            config.pipeline_model_parallel_size > 1
+            and config.experimental_attention_variant == "dsv4_hybrid"
+            and config.dsv4_version == "v4.1"
+        ):
+            raise ValueError(
+                "V4.1 pipeline parallelism requires HybridModel and its payload adapter"
+            )
 
         if pg_collection is None:
             pg_collection = ProcessGroupCollection.use_mpu_process_groups()
@@ -639,6 +657,20 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                 inp=hidden_states, requires_grad=True, keep_graph=True
             )
 
+        # Share CSA2 activations and single-pass mHC mixes only within this forward.
+        shared_state_kwargs = {}
+        mhc_state = None
+        if (
+            self.config.experimental_attention_variant == "dsv4_hybrid"
+            and self.config.dsv4_version == "v4.1"
+        ):
+            from megatron.core.transformer.experimental_attention_variant.csa2 import CSA2State
+
+            shared_state_kwargs["cross_layer_state"] = CSA2State()
+        if self.config.mhc_single_pass:
+            mhc_state = SinglePassMHCState()
+            shared_state_kwargs["mhc_state"] = mhc_state
+
         if self.config.sequence_parallel:
             rng_context = tensor_parallel.get_cuda_rng_tracker().fork()
         else:
@@ -737,6 +769,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                         if mhc_context is not None
                         else {}
                     )
+                    extra_layer_kwargs.update(shared_state_kwargs)
                     with self.offload_context, inner_quantization_context:
                         hidden_states, context = layer(
                             hidden_states,
@@ -771,9 +804,18 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
 
         # Only contract if the final layer norm is in this stage
         if self.config.enable_mhc_connections and self.has_final_layernorm_in_this_stage():
-            hidden_states = HyperConnectionModule.output_contract(
-                hidden_states, self.mhc_num_residual_streams
-            )  # [s, b, n*C] -> [s, b, C]
+            if self.config.mhc_single_pass:
+                if mhc_state is None:
+                    raise ValueError("Single-pass mHC final contraction requires mhc_state")
+                hidden_states = mhc_state.contract(
+                    hidden_states,
+                    self.mhc_num_residual_streams,
+                    use_fused=self.config.use_fused_mhc,
+                )
+            else:
+                hidden_states = HyperConnectionModule.output_contract(
+                    hidden_states, self.mhc_num_residual_streams
+                )  # [s, b, n*C] -> [s, b, C]
 
         # Final layer norm.
         if self.final_layernorm is not None:
@@ -833,6 +875,10 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             non_homogeneous_layers = True
 
         if self.config.heterogeneous_block_specs:
+            non_homogeneous_layers = True
+
+        # Numbered keys keep absent Engram layers out of homogeneous stacked tensors.
+        if self.config.engram_enabled:
             non_homogeneous_layers = True
 
         singleton_local_shards = (metadata or {}).get('singleton_local_shards', False)

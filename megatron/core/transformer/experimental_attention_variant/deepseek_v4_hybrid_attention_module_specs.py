@@ -17,6 +17,12 @@ from megatron.core.transformer.experimental_attention_variant.csa import (
     CSAIndexerBuilder,
     CSAIndexerSubmodules,
 )
+from megatron.core.transformer.experimental_attention_variant.csa2 import (
+    CompressedSparseAttention2,
+    CSA2Compressor,
+    CSA2Indexer,
+    CSA2IndexerSubmodules,
+)
 from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import (
     DSv4HybridSelfAttention,
     DSv4HybridSelfAttentionSubmodules,
@@ -66,6 +72,7 @@ def get_dsv4_hybrid_module_spec_for_backend(
         backend.layer_norm(rms_norm=rms_norm, for_qk=True) if config.qk_layernorm else IdentityOp
     )
     dsv4_backend = cast(_DSv4BackendSpecProvider, backend)
+    is_csa2 = getattr(config, "dsv4_version", "v4") == "v4.1"
 
     compressor_builder: CompressorBuilder = partial(
         Compressor,
@@ -75,20 +82,45 @@ def get_dsv4_hybrid_module_spec_for_backend(
             norm=backend.layer_norm(rms_norm=True, for_qk=False),
         ),
     )
-    indexer_builder: CSAIndexerBuilder = partial(
-        CSAIndexer,
-        submodules=CSAIndexerSubmodules(
-            linear_wq_b=dsv4_backend.linear(),
-            linear_weights_proj=dsv4_backend.linear(),
-            compressor=compressor_builder,
-        ),
-    )
-    core_attention: CompressedSparseAttentionBuilder = partial(
-        CompressedSparseAttention,
-        submodules=CompressedSparseAttentionSubmodules(
-            compressor=compressor_builder, indexer=indexer_builder
-        ),
-    )
+    if is_csa2:
+        compressor_spec = ModuleSpec(
+            module=CSA2Compressor,
+            submodules=CompressorSubmodules(
+                linear_wkv=dsv4_backend.linear(),
+                linear_wgate=dsv4_backend.linear(),
+                norm=backend.layer_norm(rms_norm=True, for_qk=False),
+            ),
+        )
+        indexer_spec = ModuleSpec(
+            module=CSA2Indexer,
+            submodules=CSA2IndexerSubmodules(
+                linear_wq_b=dsv4_backend.linear(),
+                linear_wk=dsv4_backend.linear(),
+                k_norm=backend.layer_norm(rms_norm=True, for_qk=True),
+                linear_weights_proj=dsv4_backend.linear(),
+            ),
+        )
+        core_attention = ModuleSpec(
+            module=CompressedSparseAttention2,
+            submodules=CompressedSparseAttentionSubmodules(
+                compressor=compressor_spec, indexer=indexer_spec
+            ),
+        )
+    else:
+        indexer_builder: CSAIndexerBuilder = partial(
+            CSAIndexer,
+            submodules=CSAIndexerSubmodules(
+                linear_wq_b=dsv4_backend.linear(),
+                linear_weights_proj=dsv4_backend.linear(),
+                compressor=compressor_builder,
+            ),
+        )
+        core_attention = partial(
+            CompressedSparseAttention,
+            submodules=CompressedSparseAttentionSubmodules(
+                compressor=compressor_builder, indexer=indexer_builder
+            ),
+        )
 
     linear_o_group_proj = get_dsv4_o_group_proj_spec()
 

@@ -449,8 +449,9 @@ def test_hybrid_stack_spec_uses_static_ratio_agnostic_specs():
     )
     from megatron.core.transformer.spec_utils import ModuleSpec
 
-    assert isinstance(hybrid_dsv4_stack_spec, ModuleSpec)
-    assert hybrid_dsv4_stack_spec is hybrid_stack_spec
+    assert callable(hybrid_dsv4_stack_spec)
+    assert not isinstance(hybrid_dsv4_stack_spec, ModuleSpec)
+    assert hybrid_stack_spec is not hybrid_dsv4_stack_spec
     attention = hybrid_stack_spec.submodules.csa_layer.submodules.self_attention
     assert attention.module is DSv4HybridSelfAttention
     assert "compress_ratio" not in attention.params
@@ -479,8 +480,9 @@ def test_dsv4_construction_rejects_incompatible_variant_before_backend_work(vari
         pytest.raises(ValueError, match="DSv4 attention requires.*dsv4_hybrid"),
     ):
         if entrypoint == "hybrid_stack":
+            stack_spec = hybrid_dsv4_stack_spec(config)
             build_module(
-                hybrid_dsv4_stack_spec.submodules.csa_layer.submodules.self_attention,
+                stack_spec.submodules.csa_layer.submodules.self_attention,
                 config=config,
                 layer_number=1,
                 pg_collection=ProcessGroupCollection(),
@@ -1352,7 +1354,9 @@ def test_output_rope_is_delegated_to_fused_core_once(monkeypatch, packed):
         offload_attn_proj=False,
         training=True,
         recompute_up_proj=False,
+        qkv_up_checkpoint=None,
         output_projection_local_groups=1,
+        query_projection_size=4,
         # Identity grouped output projection, so the output is the core's sentinel.
         _apply_linear_o_group_proj=lambda x: x,
         linear_proj=lambda x: (x, None),

@@ -303,6 +303,9 @@ class TransformerConfig(ModelParallelConfig):
     """Number of experts to use for MoE layer. When set, it replaces MLP with MoE layer. Set to None
     for no MoE."""
 
+    engram_enabled: bool = False
+    """Attach Engram n-gram memory modules to selected transformer layers."""
+
     rotary_interleaved: bool = False
     """True is rotate pairs of even and odd dimensions (RoFormer style), False is rotate pairs of
     first half and second half (LLaMa style). Default to False."""
@@ -411,6 +414,9 @@ class TransformerConfig(ModelParallelConfig):
     """Whether to use sparse DSA indexer loss. If True, the indexer loss will be computed using the
     top-k indices."""
 
+    dsa_indexer_precision: Literal["bf16", "mxfp8"] = "bf16"
+    """Precision of indexer selection, independent of the model's linear precision."""
+
     dsa_kernel_backend: (
         Literal["none", "tilelang", "cudnn", "min-memory-triton", "min-memory-torch", "reference"]
         | None
@@ -490,13 +496,32 @@ class TransformerConfig(ModelParallelConfig):
     ####################
     # Compressed sparse attention
     ####################
+    dsv4_version: Literal["v4", "v4.1"] = "v4"
+    """Architecture selected by ``dsv4_hybrid``. V4.1 uses CSA2 and Single-Pass mHC."""
+
     csa_window_size: int = 128
     """Sliding window size for compressed sparse attention."""
 
     csa_compress_ratios: Optional[List[int]] = None
     """Per-layer compress ratios, e.g. [0, 0, 4, 128, 4, 128, ...].
     The decoder occupies the first ``num_layers`` entries. MTP attention layers use the tail;
-    HybridModel patterns with multiple inner layers therefore require one entry per inner layer."""
+    HybridModel patterns with multiple inner layers therefore require one entry per inner layer.
+    V4.1 instead uses 0/1/2, with exactly one entry per backbone layer."""
+
+    csa2_kv_source_layers: list[int] | None = None
+    """Zero-based Full layers owning CSA2 main KV and indexer K, in increasing order."""
+
+    csa2_index_source_layers: list[int] | None = None
+    """Zero-based Full/Reindex layers producing fresh Top-K indices, in increasing order."""
+
+    csa2_candidate_source_layer: int | None = None
+    """Full layer producing hierarchical candidates. None disables candidate restriction."""
+
+    csa2_candidate_topk_blocks: int = 0
+    """Maximum number of blocks selected by the hierarchical CSA2 indexer."""
+
+    csa2_candidate_block_size: int = 0
+    """Number of global KV positions per hierarchical candidate block."""
 
     csa_compress_rotary_base: float = 40000.0
     """RoPE base for compressed KV positions in compressed sparse attention."""
@@ -1470,11 +1495,17 @@ class TransformerConfig(ModelParallelConfig):
     enable_mhc_connections: bool = False
     """Enable mHC residual connections."""
 
+    mhc_single_pass: bool = False
+    """Reuse the previous sublayer's mixing coefficients for mHC input contraction."""
+
     mhc_num_residual_streams: int = 4
     """Number of residual streams (n in paper)."""
 
     mhc_sinkhorn_iterations: int = 20
     """Number of Sinkhorn-Knopp iterations for doubly stochastic projection."""
+
+    mhc_epsilon: float = 1e-6
+    """Single-pass mHC mixing/Sinkhorn epsilon; RMS statistics use layernorm_epsilon instead."""
 
     mhc_init_gating_factor: float = 0.01
     """Initial value of Gating Factor (alpha in paper)."""
@@ -2175,6 +2206,20 @@ class TransformerConfig(ModelParallelConfig):
                 f"got {self.mamba_kernel_backend!r}."
             )
 
+        if self.dsv4_version not in ("v4", "v4.1"):
+            raise ValueError(f"Unsupported dsv4_version: {self.dsv4_version}")
+        if self.dsv4_version == "v4.1" and self.experimental_attention_variant != "dsv4_hybrid":
+            raise ValueError(
+                "dsv4_version='v4.1' requires experimental_attention_variant='dsv4_hybrid'"
+            )
+        if self.dsv4_version != "v4.1" and (
+            self.csa2_kv_source_layers is not None
+            or self.csa2_index_source_layers is not None
+            or self.csa2_candidate_source_layer is not None
+            or self.csa2_candidate_topk_blocks != 0
+            or self.csa2_candidate_block_size != 0
+        ):
+            raise ValueError("CSA2 source/candidate configuration requires dsv4_version='v4.1'")
         if self.dsa_indexer_weights_proj_output_dtype not in ("bf16", "fp32"):
             raise ValueError(
                 "dsa_indexer_weights_proj_output_dtype must be either 'bf16' or 'fp32', got "
@@ -2284,6 +2329,11 @@ class TransformerConfig(ModelParallelConfig):
                     "DSA indexer loss is not supported with kpool selection; set "
                     "dsa_indexer_loss_coeff=0 or dsa_indexer_kpool=1."
                 )
+        elif self.experimental_attention_variant == "dsv4_hybrid" and self.dsv4_version == "v4.1":
+            if not isinstance(self, MLATransformerConfig) or not self.multi_latent_attention:
+                raise ValueError("V4.1 requires MLATransformerConfig with multi_latent_attention")
+            self._validate_dsv41_config()
+            self.hetereogenous_dist_checkpoint = True
         elif self.experimental_attention_variant == "dsv4_hybrid":
             assert self.multi_latent_attention, "DSv4 Hybrid requires multi_latent_attention."
             assert self.csa_compress_ratios is not None, "csa_compress_ratios must be set"
@@ -2431,8 +2481,14 @@ class TransformerConfig(ModelParallelConfig):
         if self.apply_query_key_layer_scaling:
             self.attention_softmax_in_fp32 = True
 
-        if self.expert_model_parallel_size > 1 and self.num_moe_experts is None:
-            raise ValueError("num_moe_experts must be non None to use expert-parallel.")
+        if (
+            self.expert_model_parallel_size > 1
+            and self.num_moe_experts is None
+            and not self.engram_enabled
+        ):
+            raise ValueError(
+                "num_moe_experts must be non None to use expert-parallel unless Engram is enabled."
+            )
 
         if self.inference_moe_nvfp4_recipe is not None and (
             self.transformer_impl != "inference_optimized" or self.num_moe_experts is None
@@ -3492,7 +3548,7 @@ class TransformerConfig(ModelParallelConfig):
                 "'residual_stream' in recompute_modules."
             )
 
-        if self.enable_mhc_connections and not (
+        if self.enable_mhc_connections and not self.mhc_single_pass and not (
             self.recompute_granularity == "selective" and "mhc" in self.recompute_modules
         ):
             warnings.warn(
@@ -5420,6 +5476,255 @@ class TransformerConfig(ModelParallelConfig):
                         "moe_hybridep_pad_uneven_dispatch_inputs=True because packed token "
                         "counts can differ across dispatcher ranks"
                     )
+
+        if self.mhc_single_pass:
+            self._validate_mhc_single_pass()
+
+    def _validate_dsv41_config(self) -> None:
+        """Validate V4.1 training relationships and supported kernels on the DSv4 path."""
+        if self.tensor_model_parallel_size != 1:
+            raise ValueError("Native V4.1 currently requires tensor_model_parallel_size=1")
+        if self.sequence_parallel:
+            raise ValueError("Native V4.1 does not yet support sequence parallelism")
+        if self.pipeline_model_parallel_size > 1:
+            if self.use_ring_exchange_p2p:
+                raise ValueError("V4.1 PP/VPP does not support ring_exchange")
+            if self.overlap_p2p_comm and (
+                (self.virtual_pipeline_model_parallel_size or 1) < 2 or self.batch_p2p_comm
+            ):
+                raise ValueError("V4.1 P2P overlap requires VPP and batch_p2p_comm=False")
+        if self.dynamic_context_parallel:
+            raise ValueError("Native V4.1 does not yet support dynamic CP")
+        if self.recompute_granularity is not None and not (
+            self.recompute_granularity == "full"
+            or (
+                self.recompute_granularity == "selective"
+                and ("mhc" not in self.recompute_modules or self.mhc_single_pass)
+                and set(self.recompute_modules)
+                <= {"mhc", "layernorm", "mla_up_proj", "moe_act", "moe", "shared_experts"}
+            )
+        ):
+            raise ValueError(
+                "V4.1 activation recomputation requires recompute_granularity='full' or "
+                "'selective'; supported selective modules are 'mhc', 'layernorm', 'mla_up_proj', "
+                "'moe_act', 'moe', and 'shared_experts'. The 'mhc' module requires single-pass Hybrid. "
+                "Full-layer replay requires HybridModel and its state adapter; "
+                "CSA2 core-attention selective replay is not supported"
+            )
+        if (
+            self.recompute_granularity == "full"
+            and self.recompute_num_layers is not None
+            and (type(self.recompute_num_layers) is not int or self.recompute_num_layers <= 0)
+        ):
+            raise ValueError(
+                "V4.1 full recomputation requires positive integer recompute_num_layers"
+            )
+        if self.mtp_num_layers:
+            raise ValueError("V4.1 backbone configuration must not include MTP/DSpark layers")
+        if self.fp16 or self.params_dtype not in (torch.float32, torch.bfloat16):
+            raise ValueError("Native V4.1 requires FP32 or BF16 parameters")
+        if self.dsa_indexer_precision not in ("bf16", "mxfp8"):
+            raise ValueError("V4.1 indexer precision must be 'bf16' or 'mxfp8'")
+        if self.dsa_indexer_precision == "mxfp8" and (
+            self.dsa_kernel_backend != "cudnn"
+            or self.attention_backend in (AttnBackend.unfused, "unfused")
+        ):
+            raise ValueError(
+                "V4.1 MXFP8 indexers require dsa_kernel_backend='cudnn' and fused attention"
+            )
+        if self.dsa_kernel_backend not in ("none", "cudnn"):
+            raise ValueError("V4.1 requires dsa_kernel_backend='none' or 'cudnn'")
+        if self.dsa_kernel_backend == "cudnn":
+            if self.params_dtype != torch.bfloat16:
+                raise ValueError("V4.1 fused sparse attention requires BF16 parameters")
+            if self.v_head_dim != 512:
+                raise ValueError("V4.1 fused sparse attention requires v_head_dim=512")
+            _validate_dsa_kernel_backend_dependencies(self.dsa_kernel_backend)
+            sm = torch.cuda.get_device_capability()
+            if sm[0] < 9:
+                raise ValueError(
+                    "V4.1 fused sparse attention requires SM90+ (Hopper or later), "
+                    f"but current device has compute capability {sm[0]}.{sm[1]}."
+                )
+            if self.csa2_index_source_layers and (
+                self.dsa_indexer_n_heads not in (32, 64) or self.dsa_indexer_head_dim != 128
+            ):
+                raise ValueError(
+                    "V4.1 fused indexer requires dsa_indexer_n_heads=32 or 64 and "
+                    "dsa_indexer_head_dim=128"
+                )
+            if self.dsa_indexer_precision == "mxfp8" and sm[0] < 10:
+                raise ValueError("V4.1 MXFP8 indexers require SM100 or later")
+            # V4.1 indexed loss uses BF16 projections, so V4 backward limits do not apply.
+        # CSA2 rejects MLA fused down projection, masked softmax, and TE SwiGLU activation.
+        for name in ("mla_down_proj_fusion", "masked_softmax_fusion", "use_te_activation_func"):
+            if getattr(self, name):
+                raise ValueError(f"Native V4.1 requires {name}=False")
+        if self.cuda_graph_impl != "none" or self.enable_cuda_graph:
+            if self.cuda_graph_impl != "transformer_engine" or self.enable_cuda_graph:
+                raise ValueError("V4.1 CUDA Graphs require cuda_graph_impl='transformer_engine'")
+            if self.enable_mhc_connections and not self.mhc_single_pass:
+                raise ValueError("V4.1 CUDA Graphs require single-pass mHC when mHC is enabled")
+            if self.recompute_granularity == "full":
+                raise ValueError(
+                    "V4.1 per-layer CUDA Graphs do not yet support full recompute; "
+                    "their checkpoint boundaries must remain outside capture"
+                )
+        if self.csa_dense_mode or self.dsa_indexer_rotate_activation or self.qk_clip:
+            raise ValueError(
+                "V4.1 does not use dense CSA, indexer Hadamard rotation, or QK clipping"
+            )
+        if self.normalization != "RMSNorm" or not self.qk_layernorm or self.qk_l2_norm:
+            raise ValueError("V4.1 requires learned RMSNorm on query/KV latents")
+        if self.layernorm_zero_centered_gamma:
+            raise ValueError("V4.1 RMSNorm does not use zero-centered gamma")
+        for name in (
+            "csa_window_size",
+            "dsa_indexer_n_heads",
+            "dsa_indexer_head_dim",
+            "dsa_indexer_topk",
+            "q_lora_rank",
+            "v_head_dim",
+            "output_projection_groups",
+            "output_projection_lora_rank",
+        ):
+            value = getattr(self, name)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"V4.1 requires a positive integer {name}")
+        rotary_dim = self.qk_pos_emb_head_dim
+        if (
+            type(rotary_dim) is not int
+            or rotary_dim <= 0
+            or rotary_dim % 2
+            or rotary_dim > min(self.v_head_dim, self.dsa_indexer_head_dim)
+        ):
+            raise ValueError(
+                "V4.1 rotary dimension must be positive, even, and fit main/indexer heads"
+            )
+        if self.num_attention_heads * self.v_head_dim % self.output_projection_groups:
+            raise ValueError("V4.1 num_attention_heads * v_head_dim must be divisible by o_groups")
+        if self.apply_rope_fusion and rotary_dim % 4:
+            raise ValueError("V4.1 fused RoPE requires a rotary dimension divisible by 4")
+        if self.rotary_percent != 1:
+            raise ValueError("V4.1 requires RoPE over the complete rotary tail")
+        # DSv4 handles interleaving via mla_rotary_interleaved, so keep the generic flag off.
+        if self.mscale != 0 or self.mscale_all_dim != 0:
+            raise ValueError(
+                "V4.1 YaRN does not use amplitude scaling; set both mscale fields to zero"
+            )
+        for name in ("layernorm_epsilon", "mhc_epsilon", "csa_compress_rotary_base"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"V4.1 requires positive finite {name}")
+
+        ratios = self.csa_compress_ratios
+        if ratios is None or len(ratios) != self.num_layers:
+            raise ValueError("V4.1 csa_compress_ratios must have exactly num_layers entries")
+        if any(type(ratio) is not int or ratio not in (0, 1, 2) for ratio in ratios):
+            raise ValueError("V4.1 csa_compress_ratios must contain only 0, 1, or 2")
+        for name in ("csa2_kv_source_layers", "csa2_index_source_layers"):
+            sources = getattr(self, name)
+            if sources is None:
+                raise ValueError(f"V4.1 requires explicit {name}")
+            if any(type(layer) is not int or not 0 <= layer < self.num_layers for layer in sources):
+                raise ValueError(f"{name} must contain zero-based backbone layer IDs")
+            if sources != sorted(set(sources)):
+                raise ValueError(f"{name} must be strictly increasing without duplicates")
+            if any(ratios[layer] == 0 for layer in sources):
+                raise ValueError(f"{name} cannot contain a SWA-only layer")
+        if not set(self.csa2_kv_source_layers).issubset(self.csa2_index_source_layers):
+            raise ValueError("Every CSA2 KV source must also be an index source (Full mode)")
+
+        candidate = self.csa2_candidate_source_layer
+        blocks, block_size = self.csa2_candidate_topk_blocks, self.csa2_candidate_block_size
+        if candidate is None:
+            if blocks != 0 or block_size != 0:
+                raise ValueError("Disabled CSA2 candidates require zero block count and block size")
+        else:
+            if type(candidate) is not int or candidate not in self.csa2_kv_source_layers:
+                raise ValueError("csa2_candidate_source_layer must be a Full layer")
+            if any(layer > candidate for layer in self.csa2_kv_source_layers):
+                raise ValueError("CSA2 candidates cannot cross a later KV source")
+            if (
+                type(blocks) is not int
+                or type(block_size) is not int
+                or min(blocks, block_size) <= 0
+            ):
+                raise ValueError(
+                    "Enabled CSA2 candidates require positive integer block count and size"
+                )
+            if blocks * block_size < self.dsa_indexer_topk:
+                raise ValueError("CSA2 candidate capacity must be at least dsa_indexer_topk")
+
+        source_ratio = None
+        for layer, ratio in enumerate(ratios):
+            if ratio == 0:
+                continue
+            if layer in self.csa2_kv_source_layers:
+                source_ratio = ratio
+            elif source_ratio is None:
+                raise ValueError(f"CSA2 layer {layer} has no preceding Full layer")
+            elif ratio != source_ratio:
+                raise ValueError(f"CSA2 layer {layer} must use its KV source's compression ratio")
+
+    def _validate_mhc_single_pass(self) -> None:
+        """Validate the forward-local single-pass implementation independently of model version."""
+        if not self.enable_mhc_connections:
+            raise ValueError("mhc_single_pass requires enable_mhc_connections=True")
+        if self.recompute_granularity is not None:
+            if not (
+                self.experimental_attention_variant == "dsv4_hybrid"
+                and self.dsv4_version == "v4.1"
+                and (
+                    self.recompute_granularity == "full"
+                    or (
+                        self.recompute_granularity == "selective"
+                        and set(self.recompute_modules)
+                        <= {"mhc", "layernorm", "mla_up_proj", "moe_act", "moe", "shared_experts"}
+                    )
+                )
+            ):
+                raise ValueError(
+                    "mhc_single_pass activation recomputation requires V4.1 Hybrid with "
+                    "recompute_granularity='full' or 'selective'; supported selective modules "
+                    "are 'mhc', 'layernorm', 'mla_up_proj', 'moe_act', 'moe', and 'shared_experts'"
+                )
+        if self.cuda_graph_impl != "none" and not (
+            self.experimental_attention_variant == "dsv4_hybrid"
+            and self.dsv4_version == "v4.1"
+            and self.cuda_graph_impl == "transformer_engine"
+        ):
+            raise ValueError("mhc_single_pass CUDA Graphs require the V4.1 Hybrid TE state adapter")
+        if self.mtp_num_layers:
+            raise ValueError("mhc_single_pass does not yet support MTP")
+        if self.pipeline_model_parallel_size != 1 and not (
+            self.experimental_attention_variant == "dsv4_hybrid" and self.dsv4_version == "v4.1"
+        ):
+            raise ValueError(
+                "mhc_single_pass requires pipeline_model_parallel_size=1 outside V4.1 Hybrid"
+            )
+        if self.tensor_model_parallel_size != 1:
+            raise ValueError("mhc_single_pass requires tensor_model_parallel_size=1")
+        if self.context_parallel_size != 1 and not (
+            self.experimental_attention_variant == "dsv4_hybrid" and self.dsv4_version == "v4.1"
+        ):
+            raise ValueError("mhc_single_pass requires context_parallel_size=1 outside V4.1 Hybrid")
+        if self.virtual_pipeline_model_parallel_size is not None and not (
+            self.experimental_attention_variant == "dsv4_hybrid" and self.dsv4_version == "v4.1"
+        ):
+            raise ValueError("mhc_single_pass supports VPP only with V4.1 Hybrid")
+        if self.sequence_parallel:
+            raise ValueError("mhc_single_pass does not yet support sequence parallelism")
+        if self.dynamic_context_parallel:
+            raise ValueError("mhc_single_pass does not yet support dynamic CP")
+        for name in ("mhc_num_residual_streams", "mhc_sinkhorn_iterations"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"mhc_single_pass requires positive integer {name}")
+        for name in ("mhc_epsilon", "layernorm_epsilon"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"mhc_single_pass requires positive finite {name}")
 
 
 @dataclass
