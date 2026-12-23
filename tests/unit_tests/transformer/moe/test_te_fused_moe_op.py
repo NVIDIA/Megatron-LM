@@ -563,6 +563,15 @@ def _check_te_mega_op_matches_native_moe(
         with get_fp8_context(candidate_config, is_init=True):
             candidate = MoELayer(candidate_config, submodules, pg_collection=groups).cuda()
             reference = MoELayer(reference_config, submodules, pg_collection=groups).cuda()
+        clamped_bf16 = (
+            precision == "bf16" and candidate_config.activation_func_clamp_value is not None
+        )
+        if clamped_bf16:
+            # PyTorch versions disagree on the derivative at the clamp boundary.
+            # Integer inputs and FC1 weights in multiples of 1/64 exercise both sides
+            # of the limit without hitting the BF16 representation of 0.9 (0.8984375).
+            weight = candidate.experts.linear_fc1.weight.detach().view(-1)
+            weight.mul_(64).round_().div_(64)
         reference.load_state_dict(candidate.state_dict())
         keys = set(candidate.state_dict())
         assert keys == set(reference.state_dict())
@@ -585,6 +594,8 @@ def _check_te_mega_op_matches_native_moe(
             hidden = torch.randn(32, 1, 512, device="cuda", dtype=torch.bfloat16)
             if input_scale != 1:
                 hidden.mul_(input_scale)
+            if clamped_bf16:
+                hidden.round_()
             reference_hidden = hidden.clone().requires_grad_()
             candidate_hidden = hidden.clone().requires_grad_()
             indices = torch.rand(32, 4, device="cuda").topk(2, dim=-1).indices
