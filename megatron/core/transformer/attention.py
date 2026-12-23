@@ -31,6 +31,7 @@ from megatron.core.process_groups_config import (
 )
 from megatron.core.tensor_parallel.mappings import all_gather_last_dim_from_tensor_parallel_region
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.module import (
     MegatronModule,
     TwoStageAttentionLayer,
@@ -41,7 +42,7 @@ from megatron.core.transformer.utils import (
     causal_window_max_keys,
     is_layer_window_attention,
 )
-from megatron.core.typed_torch import apply_module, copy_signature, not_none
+from megatron.core.typed_torch import apply_module, not_none
 from megatron.core.utils import (
     deprecate_inference_params,
     divide,
@@ -1932,10 +1933,56 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
 
         return output, bias
 
-    @copy_signature(forward_pre_attn_and_core_attn)
-    def forward(self, *args, **kwargs):
+    def _call_with_aux_inputs(self, forward, hidden_states: Tensor, aux_inputs: AuxInputs):
+        """Unpack rotary inputs for both training and cached inference."""
+        return forward(
+            hidden_states,
+            attention_mask=aux_inputs.attention_mask,
+            inference_context=aux_inputs.inference_context,
+            rotary_pos_emb=aux_inputs.rotary.pos_emb,
+            rotary_pos_cos=aux_inputs.rotary.cos,
+            rotary_pos_sin=aux_inputs.rotary.sin,
+            rotary_pos_cos_sin=aux_inputs.rotary.cos_sin,
+            attention_bias=aux_inputs.attention_bias,
+            packed_seq_params=aux_inputs.packed_seq_params,
+            sequence_len_offset=aux_inputs.sequence_len_offset,
+        )
+
+    def forward(
+        self,
+        hidden_states: Tensor,
+        attention_mask: Tensor,
+        key_value_states: Optional[Tensor] = None,
+        inference_context: Optional[BaseInferenceContext] = None,
+        rotary_pos_emb: Optional[Union[Tensor, Tuple[Tensor, Tensor]]] = None,
+        rotary_pos_cos: Optional[Tensor] = None,
+        rotary_pos_sin: Optional[Tensor] = None,
+        rotary_pos_cos_sin: Optional[Tensor] = None,
+        attention_bias: Optional[Tensor] = None,
+        packed_seq_params: Optional[PackedSeqParams] = None,
+        sequence_len_offset: Optional[int] = None,
+        *,
+        inference_params: Optional[BaseInferenceContext] = None,
+        packed_sequence_cp_metadata=None,
+    ) -> tuple[Tensor, Tensor | None]:
         """Run core attention followed by the output projection."""
-        return self.forward_post_core_attn(self.forward_pre_attn_and_core_attn(*args, **kwargs))
+        return self.forward_post_core_attn(
+            self.forward_pre_attn_and_core_attn(
+                hidden_states,
+                attention_mask=attention_mask,
+                key_value_states=key_value_states,
+                inference_context=inference_context,
+                rotary_pos_emb=rotary_pos_emb,
+                rotary_pos_cos=rotary_pos_cos,
+                rotary_pos_sin=rotary_pos_sin,
+                rotary_pos_cos_sin=rotary_pos_cos_sin,
+                attention_bias=attention_bias,
+                packed_seq_params=packed_seq_params,
+                sequence_len_offset=sequence_len_offset,
+                inference_params=inference_params,
+                packed_sequence_cp_metadata=packed_sequence_cp_metadata,
+            )
+        )
 
     @jit_fuser
     def _apply_output_gate(self, x, gate):
@@ -2470,6 +2517,15 @@ class CrossAttention(Attention):
     Cross-attention layer takes input with size [s, b, h] and context with size
     [s, b, h] and returns output of the same size.
     """
+
+    def _call_with_aux_inputs(self, forward, hidden_states: Tensor, aux_inputs: AuxInputs):
+        """Use the context mask because keys and values come from the encoder."""
+        return forward(
+            hidden_states,
+            attention_mask=aux_inputs.context_mask,
+            key_value_states=aux_inputs.context,
+            inference_context=aux_inputs.inference_context,
+        )
 
     def __init__(
         self,

@@ -10,6 +10,7 @@ import torch
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid import shortcut_block as shortcut_module
 from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
+from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs
 from tests.unit_tests.models.test_shortcut_block import (
     _FakeCompute,
     _FakeMoE,
@@ -61,15 +62,11 @@ def test_overlap_rejects_unsupported_execution_before_dispatch(monkeypatch, fail
         block.moe_layer.mlp, "dispatch", lambda *args, **kwargs: calls.append(1), raising=False
     )
     with torch.inference_mode(), InferenceMode.active(), pytest.raises(RuntimeError, match=message):
-        block(
+        block.forward_interface(
             hidden_states=torch.ones(4, 1, 8),
-            attention_mask=None,
-            inference_context=context,
-            rotary_pos_emb=None,
-            sequence_len_offset=None,
-            packed_seq_params=None,
-            padding_mask=None,
-            quant_context_factory=None,
+            aux_inputs=AuxInputs(
+                inference_context=context, quant_context_factory=lambda *args: nullcontext()
+            ),
         )
     assert not calls
 
@@ -128,12 +125,13 @@ def test_overlap_graph_replay_preserves_inputs_and_updates_live_cache_once(
     )
 
     class Compute(_FakeCompute):
-        def forward(self, hidden_states, **kwargs):
+        def forward_interface(self, hidden_states, aux_inputs):
+            assert aux_inputs.quant_context_factory is None
             projected = hidden_states + 1
             cache.add_(projected * live_rows.view(rows, 1, 1))
             updates.add_(live_rows)
             output = projected * 2 + hidden_states
-            return output if predecessor == "gdp" else (output, None)
+            return output, LayerAuxOutputs()
 
     class Dispatcher:
         routing_map = torch.ones(1, device="cuda")
@@ -152,8 +150,8 @@ def test_overlap_graph_replay_preserves_inputs_and_updates_live_cache_once(
     monkeypatch.setattr(ShortcutMoEBlock, "_parallel_stream", side)
     monkeypatch.setattr(block, "_read_shortcut_hidden", lambda hidden, **kwargs: hidden)
 
-    def route(shortcut_hidden, *, padding_mask, **kwargs):
-        mask = padding_mask.unsqueeze(-1)
+    def route(shortcut_hidden, aux_inputs):
+        mask = aux_inputs.padding_mask.unsqueeze(-1)
         return (shortcut_hidden * 3).masked_fill(mask, 0), torch.ones_like(
             shortcut_hidden
         ).masked_fill(mask, 0)
@@ -170,7 +168,7 @@ def test_overlap_graph_replay_preserves_inputs_and_updates_live_cache_once(
     monkeypatch.setattr(
         block,
         "_moe_shared_experts",
-        lambda hidden_states, **kwargs: (hidden_states * 3, None, hidden_states, None),
+        lambda hidden_states, aux_inputs: (hidden_states * 3, None, hidden_states, None),
     )
     monkeypatch.setattr(
         block,
@@ -182,27 +180,26 @@ def test_overlap_graph_replay_preserves_inputs_and_updates_live_cache_once(
     block.moe_layer.mlp.routed_experts_compute = lambda hidden, probs: (hidden + probs * 5, None)
     kwargs = dict(
         hidden_states=hidden,
-        attention_mask=None,
-        inference_context=context,
-        rotary_pos_emb=None,
-        sequence_len_offset=None,
-        packed_seq_params=None,
-        padding_mask=padding,
-        quant_context_factory=lambda *args: nullcontext(),
+        aux_inputs=AuxInputs(
+            inference_context=context,
+            padding_mask=padding,
+            quant_context_factory=lambda *args: nullcontext(),
+        ),
     )
     capture_stream = torch.cuda.Stream()
     capture_stream.wait_stream(torch.cuda.current_stream())
     with torch.inference_mode(), InferenceMode.active():
         with torch.cuda.stream(capture_stream):
             for _ in range(3):
-                block(**kwargs)
+                block.forward_interface(**kwargs)
         torch.cuda.current_stream().wait_stream(capture_stream)
         cache.zero_()
         updates.zero_()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=capture_stream):
-            captured = block(**kwargs)
+            captured, aux_outputs = block.forward_interface(**kwargs)
 
+        assert aux_outputs.bias is None
         for step, count in enumerate((3, 7, 2)):
             hidden.copy_(torch.arange(hidden.numel(), device="cuda").view_as(hidden) + step)
             padding.copy_((torch.arange(rows, device="cuda") >= count).view_as(padding))
@@ -211,7 +208,7 @@ def test_overlap_graph_replay_preserves_inputs_and_updates_live_cache_once(
             cache.zero_()
             updates.zero_()
             context.config.inference_shortcut_moe_overlap = False
-            serial = block(**kwargs)
+            serial, _ = block.forward_interface(**kwargs)
             serial_cache = cache.clone()
             torch.testing.assert_close(updates, live_rows)
             cache.zero_()
@@ -244,8 +241,8 @@ def test_overlap_keeps_every_collective_on_the_calling_stream(monkeypatch):
         pass
 
     class Compute(_FakeCompute):
-        def forward(self, hidden_states, **kwargs):
-            return record("mixer", hidden_states + 1)
+        def forward_interface(self, hidden_states, aux_inputs):
+            return record("mixer", hidden_states + 1), LayerAuxOutputs()
 
     monkeypatch.setattr(shortcut_module, "MambaLayer", Compute)
     monkeypatch.setattr(shortcut_module, "NVLSAllGatherVDispatcher", Dispatcher)
@@ -264,7 +261,7 @@ def test_overlap_keeps_every_collective_on_the_calling_stream(monkeypatch):
     monkeypatch.setattr(
         block,
         "_moe_router_preprocess",
-        lambda shortcut_hidden, **kwargs: record(
+        lambda shortcut_hidden, aux_inputs: record(
             "router", (shortcut_hidden, torch.ones_like(shortcut_hidden))
         ),
     )
@@ -278,7 +275,7 @@ def test_overlap_keeps_every_collective_on_the_calling_stream(monkeypatch):
     monkeypatch.setattr(
         block,
         "_moe_shared_experts",
-        lambda hidden_states, **kwargs: record(
+        lambda hidden_states, aux_inputs: record(
             "shared", (hidden_states, None, hidden_states, None)
         ),
     )
@@ -290,15 +287,11 @@ def test_overlap_keeps_every_collective_on_the_calling_stream(monkeypatch):
     )
     main = torch.cuda.Stream()
     with torch.inference_mode(), InferenceMode.active(), torch.cuda.stream(main):
-        block(
+        block.forward_interface(
             hidden_states=torch.ones(4, 1, config.hidden_size, device="cuda"),
-            attention_mask=None,
-            inference_context=context,
-            rotary_pos_emb=None,
-            sequence_len_offset=None,
-            packed_seq_params=None,
-            padding_mask=None,
-            quant_context_factory=lambda *args: nullcontext(),
+            aux_inputs=AuxInputs(
+                inference_context=context, quant_context_factory=lambda *args: nullcontext()
+            ),
         )
     torch.cuda.synchronize()
     for name in ("router", "dispatch", "mixer", "shared", "combine"):

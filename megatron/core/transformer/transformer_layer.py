@@ -37,10 +37,18 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.enums import CudaGraphModule, InferenceCudaGraphScope, LayerType
 from megatron.core.transformer.identity_op import IdentityFuncOp, IdentityOp
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    LayerOutput,
+    RotaryInputs,
+)
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.module import (
     GraphableMegatronModule,
     TwoStageAttentionLayer,
+    call_layer_for_bda,
     estimate_layer_flops,
 )
 from megatron.core.transformer.moe.router_replay import ChunkedRouterReplay
@@ -238,7 +246,7 @@ def get_transformer_layer_offset(
     return offset
 
 
-class MlpInterface(Protocol):
+class MlpInterface(LayerInterface, Protocol):
     """Interface for MLP implementations in the transformer layer."""
 
     def estimate_flops(
@@ -288,12 +296,12 @@ class TransformerLayerSubmodules:
 
     Args:
         input_layernorm: Specification for the input layer normalization.
-        self_attention (Union[ModuleSpec, type]): Specification for the self-attention mechanism.
+        self_attention: Specification for a self-attention module implementing LayerInterface.
         self_attn_bda (Union[ModuleSpec, type]): Specification for the bias-dropout-add operation
             after self-attention.
         pre_cross_attn_layernorm: Specification for the layer
             normalization before cross-attention.
-        cross_attention (Union[ModuleSpec, type]): Specification for the cross-attention mechanism.
+        cross_attention: Specification for a cross-attention module implementing LayerInterface.
         cross_attn_bda (Union[ModuleSpec, type]): Specification for the bias-dropout-add operation
             after cross-attention.
         pre_mlp_layernorm: Specification for the layer normalization
@@ -307,12 +315,12 @@ class TransformerLayerSubmodules:
 
     input_layernorm: LayerNormBuilder = IdentityOp
     self_attention_hyper_connection: Union[ModuleSpec, type] = IdentityOp
-    self_attention: Union[ModuleSpec, type] = IdentityOp
+    self_attention: Union[ModuleSpec, type[LayerInterface]] = IdentityOp
     self_attn_bda: Union[ModuleSpec, type] = IdentityFuncOp
 
     pre_cross_attn_layernorm: LayerNormBuilder = IdentityOp
     cross_attention_hyper_connection: Union[ModuleSpec, type] = IdentityOp
-    cross_attention: Union[ModuleSpec, type] = IdentityOp
+    cross_attention: Union[ModuleSpec, type[LayerInterface]] = IdentityOp
     cross_attn_bda: Union[ModuleSpec, type] = IdentityFuncOp
 
     pre_mlp_layernorm: LayerNormBuilder = IdentityOp
@@ -587,6 +595,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                     self.recompute_mlp = True
 
         self._set_offload_modules()
+        self._moe_input_num_reads = self._moe_input_multi_read_num_reads()
         self.off_interface = _get_offloading_interface()
         self.mlp_norm_manager = None
         # @jcasper how should we handle nvfuser?
@@ -715,6 +724,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         inference_params: Optional[Any] = None,
     ):
         """Run input norm and self-attention, returning the raw output before BDA."""
+        # Transitional glue for hybrid mHC. It needs the attention output before the local
+        # residual add until it can call the attention layer core directly.
         inference_context = deprecate_inference_params(inference_context, inference_params)
 
         input_layernorm_output, residual, attn_state = self._run_input_layernorm(
@@ -742,17 +753,22 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             attention_bias=attention_bias,
             inference_context=inference_context,
         )
-        attention_output_with_bias = self.self_attention(
+        attention_output_with_bias = call_layer_for_bda(
+            self.self_attention,
             input_layernorm_output,
-            attention_mask=attention_mask,
-            inference_context=inference_context,
-            rotary_pos_emb=rotary_pos_emb,
-            rotary_pos_cos=rotary_pos_cos,
-            rotary_pos_sin=rotary_pos_sin,
-            rotary_pos_cos_sin=rotary_pos_cos_sin,
-            attention_bias=attention_bias,
-            packed_seq_params=packed_seq_params,
-            sequence_len_offset=sequence_len_offset,
+            AuxInputs(
+                attention_mask=attention_mask,
+                inference_context=inference_context,
+                rotary=RotaryInputs(
+                    pos_emb=rotary_pos_emb,
+                    cos=rotary_pos_cos,
+                    sin=rotary_pos_sin,
+                    cos_sin=rotary_pos_cos_sin,
+                ),
+                attention_bias=attention_bias,
+                packed_seq_params=packed_seq_params,
+                sequence_len_offset=sequence_len_offset,
+            ),
         )
         nvtx_range_pop(suffix="self_attention")
 
@@ -895,17 +911,24 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 attention_bias=attention_bias,
                 inference_context=inference_context,
             )
-            attention_output_with_bias = self.self_attention(
+            # Transitional glue while TransformerLayer takes flat arguments. Rebuild the
+            # layer core's inputs after CP conversion and preserve the local BDA convention.
+            attention_output_with_bias = call_layer_for_bda(
+                self.self_attention,
                 input_layernorm_output,
-                attention_mask=attention_mask,
-                inference_context=inference_context,
-                rotary_pos_emb=rotary_pos_emb,
-                rotary_pos_cos=rotary_pos_cos,
-                rotary_pos_sin=rotary_pos_sin,
-                rotary_pos_cos_sin=rotary_pos_cos_sin,
-                attention_bias=attention_bias,
-                packed_seq_params=packed_seq_params,
-                sequence_len_offset=sequence_len_offset,
+                AuxInputs(
+                    attention_mask=attention_mask,
+                    inference_context=inference_context,
+                    rotary=RotaryInputs(
+                        pos_emb=rotary_pos_emb,
+                        cos=rotary_pos_cos,
+                        sin=rotary_pos_sin,
+                        cos_sin=rotary_pos_cos_sin,
+                    ),
+                    attention_bias=attention_bias,
+                    packed_seq_params=packed_seq_params,
+                    sequence_len_offset=sequence_len_offset,
+                ),
             )
         nvtx_range_pop(suffix="self_attention")
 
@@ -920,6 +943,22 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             inference_context=inference_context,
             attn_state=attn_state,
             residual_stream_recompute_context=residual_stream_recompute_context,
+        )
+
+    def core_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs):
+        """Return attention intermediates and residual state for the shortcut to resume."""
+        # Transitional glue for shortcuts. TransformerLayer still owns the normalization
+        # and residual state that must survive across the two attention stages.
+        return self.forward_pre_attn_and_core_attn(
+            hidden_states,
+            attention_mask=aux_inputs.attention_mask,
+            context=aux_inputs.context,
+            context_mask=aux_inputs.context_mask,
+            rotary_pos_emb=aux_inputs.rotary.pos_emb,
+            attention_bias=aux_inputs.attention_bias,
+            packed_seq_params=aux_inputs.packed_seq_params,
+            packed_sequence_cp_metadata=aux_inputs.packed_sequence_cp_metadata,
+            residual_stream_recompute_context=aux_inputs.recompute.residual_stream_context,
         )
 
     def forward_pre_attn_and_core_attn(
@@ -952,13 +991,17 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 attention_mask=attention_mask,
                 attention_bias=attention_bias,
             )
-            attention_intermediate = self.self_attention.forward_pre_attn_and_core_attn(
+            # Until shortcuts call the layer core directly, repack the split layer's flat inputs
+            # with the sequence layout chosen for this attention call.
+            attention_intermediate = self.self_attention.core_interface(
                 input_layernorm_output,
-                attention_mask=attention_mask,
-                rotary_pos_emb=rotary_pos_emb,
-                attention_bias=attention_bias,
-                packed_seq_params=packed_seq_params,
-                packed_sequence_cp_metadata=packed_sequence_cp_metadata,
+                AuxInputs(
+                    attention_mask=attention_mask,
+                    rotary=RotaryInputs(pos_emb=rotary_pos_emb),
+                    attention_bias=attention_bias,
+                    packed_seq_params=packed_seq_params,
+                    packed_sequence_cp_metadata=packed_sequence_cp_metadata,
+                ),
             )
         nvtx_range_pop(suffix="self_attention")
 
@@ -1254,11 +1297,14 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
 
         if self.config.fp32_residual_connection:
             residual = residual.float()
-        attention_output_with_bias = self.cross_attention(
+        # Transitional glue for the flat cross-attention API. The layer core reads encoder
+        # context from AuxInputs, while the layer still consumes a BDA pair.
+        attention_output_with_bias = call_layer_for_bda(
+            self.cross_attention,
             pre_cross_attn_layernorm_output,
-            attention_mask=context_mask,
-            key_value_states=context,
-            inference_context=inference_context,
+            AuxInputs(
+                context=context, context_mask=context_mask, inference_context=inference_context
+            ),
         )
 
         if isinstance(attention_output_with_bias, dict) and "context" in attention_output_with_bias:
@@ -1308,6 +1354,30 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             ):
                 residual_stream_recompute_context.finalize(output)
             return output, context
+
+    def forward_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Leave bias unset because TransformerLayer applies it during the residual update."""
+        # Transitional glue until HybridStack calls layer cores directly. Keep named inputs
+        # for TransformerLayer hooks and graph replay, then expose the completed residual.
+        output = self(
+            hidden_states,
+            attention_mask=aux_inputs.attention_mask,
+            inference_context=aux_inputs.inference_context,
+            padding_mask=aux_inputs.padding_mask,
+            packed_seq_params=aux_inputs.packed_seq_params,
+            context=aux_inputs.context,
+            context_mask=aux_inputs.context_mask,
+            input_ids=aux_inputs.input_ids,
+            residual_stream_recompute_context=aux_inputs.recompute.residual_stream_context,
+            rotary_pos_emb=aux_inputs.rotary.pos_emb,
+            rotary_pos_cos=aux_inputs.rotary.cos,
+            rotary_pos_sin=aux_inputs.rotary.sin,
+            rotary_pos_cos_sin=aux_inputs.rotary.cos_sin,
+            attention_bias=aux_inputs.attention_bias,
+            sequence_len_offset=aux_inputs.sequence_len_offset,
+        )
+        # Local graphs may return only the hidden state, wrapped in a tuple.
+        return (output[0] if isinstance(output, tuple) else output), LayerAuxOutputs()
 
     def _forward_pre_mlp_layernorm(
         self,
@@ -1402,6 +1472,71 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             return output
         return output.transpose(0, 1).reshape(mbs * packed_seq_params.tokens_per_sample, 1, -1)
 
+    def _moe_input_multi_read_num_reads(self) -> int:
+        """Number of pre-MLP norm outputs for ``moe_fuse_input_grad`` (0: not used).
+
+        TransformerConfig rejects the settings the option does not support. This checks what
+        only the built layer knows: an MoE MLP, an RMSNorm module the fused kernel can replace,
+        and no subclass that changes the pre-MLP norm or residual.
+        """
+        from megatron.core.fusions.fused_multi_read_rmsnorm import (
+            rmsnorm_module_supports_multi_read,
+        )
+        from megatron.core.transformer.moe.moe_layer import MoELayer
+
+        if not (
+            self.config.moe_fuse_input_grad
+            and isinstance(self.mlp, MoELayer)
+            and not isinstance(self.pre_mlp_layernorm, IdentityOp)
+            and rmsnorm_module_supports_multi_read(self.pre_mlp_layernorm)
+            and type(self)._pre_mlp_layernorm_and_residual
+            is _TransformerLayer._pre_mlp_layernorm_and_residual
+            and not self.recompute_pre_mlp_layernorm
+            and not self.offload_mlp_norm
+            and not self.mlp.moe_layer_recompute
+        ):
+            return 0
+        # Dispatch and router; the shared experts read too unless they overlap the dispatch.
+        return 3 if self.mlp.use_shared_expert and not self.mlp.shared_expert_overlap else 2
+
+    def _moe_input_multi_read(
+        self,
+        hidden_states: Tensor,
+        inference_context: BaseInferenceContext | None,
+        packed_seq_params: Optional[PackedSeqParams],
+    ) -> Optional[tuple[Tensor, Tensor, Optional[Tensor], Tensor]]:
+        """Pre-MLP RMSNorm with one output per MoE input reader (``moe_fuse_input_grad``).
+
+        Returns ``(dispatch_input, router_input, shared_expert_input, residual)``, or ``None``
+        where the default pre-MLP path must run.
+        """
+        from megatron.core.fusions.fused_multi_read_rmsnorm import multi_read_rmsnorm_module
+
+        num_reads = self._moe_input_num_reads
+        if not (
+            num_reads
+            and self.training
+            and torch.is_grad_enabled()
+            and hidden_states.requires_grad
+            and inference_context is None
+            and self._get_residual_connection_for_mlp(operation="read") is None
+            and getattr(packed_seq_params, "tokens_per_sample", None) is None
+        ):
+            return None
+        returns_residual = self._pre_mlp_layernorm_returns_residual
+        outputs = multi_read_rmsnorm_module(
+            self.pre_mlp_layernorm,
+            hidden_states,
+            num_reads,
+            zero_centered_gamma=self.config.layernorm_zero_centered_gamma,
+            return_residual=returns_residual,
+        )
+        if outputs is None:
+            return None
+        residual = outputs[num_reads] if returns_residual else hidden_states
+        shared_expert_input = outputs[2] if num_reads == 3 else None
+        return outputs[0], outputs[1], shared_expert_input, residual
+
     def _pre_mlp_layernorm_and_residual(
         self,
         hidden_states,
@@ -1461,9 +1596,21 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         mhc_recompute_manager: Optional['CheckpointWithoutOutputManager'] = None,
     ) -> tuple[tuple[Tensor, Tensor | None], Tensor]:
         """Run pre-MLP norm and MLP/MoE, returning the raw output before BDA."""
-        pre_mlp_layernorm_output, residual, mlp_state = self._pre_mlp_layernorm_and_residual(
-            hidden_states, mhc_recompute_manager=mhc_recompute_manager
+        # Transitional glue for hybrid mHC. It owns the residual add but still relies
+        # on TransformerLayer to normalize the input and run the MLP layer core.
+        moe_reads = (
+            self._moe_input_multi_read(hidden_states, inference_context, packed_seq_params)
+            if mhc_recompute_manager is None
+            else None
         )
+        if moe_reads is not None:
+            pre_mlp_layernorm_output, router_input, shared_expert_input, residual = moe_reads
+            mlp_state = ()
+            moe_reads = (router_input, shared_expert_input)
+        else:
+            pre_mlp_layernorm_output, residual, mlp_state = self._pre_mlp_layernorm_and_residual(
+                hidden_states, mhc_recompute_manager=mhc_recompute_manager
+            )
         if mlp_state:
             raise RuntimeError(
                 "Raw HybridStack MLP execution requires an ordinary TransformerLayer "
@@ -1483,6 +1630,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             inference_context,
             input_ids=input_ids,
             packed_seq_params=packed_seq_params,
+            moe_reads=moe_reads,
         )
 
         if moe_unflatten_mbs is not None:
@@ -1523,7 +1671,16 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         Returns:
             output (Tensor): Transformed hidden states of shape [s, b, h].
         """
-        if residual_stream_recompute_context is None:
+        moe_reads = (
+            self._moe_input_multi_read(hidden_states, inference_context, packed_seq_params)
+            if residual_stream_recompute_context is None
+            else None
+        )
+        if moe_reads is not None:
+            pre_mlp_layernorm_output, router_input, shared_expert_input, residual = moe_reads
+            mlp_state = ()
+            moe_reads = (router_input, shared_expert_input)
+        elif residual_stream_recompute_context is None:
             pre_mlp_layernorm_output, residual, mlp_state = self._pre_mlp_layernorm_and_residual(
                 hidden_states
             )
@@ -1545,6 +1702,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             inference_context,
             input_ids=input_ids,
             packed_seq_params=packed_seq_params,
+            moe_reads=moe_reads,
         )
 
         if moe_unflatten_mbs is not None:
@@ -1570,6 +1728,32 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             residual_stream_recompute_context=residual_stream_recompute_context,
         )
 
+    def _call_mlp_forward_interface(
+        self,
+        hidden_states,
+        padding_mask,
+        input_ids=None,
+        packed_seq_params=None,
+        replay_topk_idx=None,
+        router_input=None,
+        shared_expert_input=None,
+    ):
+        """Build AuxInputs for the current MLP call, chunk, or checkpoint replay."""
+        # Transitional glue while TransformerLayer passes flat tensors through checkpointing
+        # and chunking. Give the layer core this call's mask and router indices via AuxInputs.
+        return call_layer_for_bda(
+            self.mlp,
+            hidden_states,
+            AuxInputs(
+                padding_mask=padding_mask,
+                input_ids=input_ids,
+                packed_seq_params=packed_seq_params,
+                replay_topk_idx=replay_topk_idx,
+                router_input=router_input,
+                shared_expert_input=shared_expert_input,
+            ),
+        )
+
     def _run_mlp(
         self,
         pre_mlp_layernorm_output: Tensor,
@@ -1578,8 +1762,13 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         inference_context: BaseInferenceContext | None,
         input_ids: Optional[Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
+        moe_reads: Optional[tuple[Tensor, Optional[Tensor]]] = None,
     ):
         """Execute the MLP submodule with the appropriate variant.
+
+        ``moe_reads`` is ``(router_input, shared_expert_input)`` from ``_moe_input_multi_read``;
+        only the direct-call path takes it, and ``_moe_input_multi_read`` returns ``None`` for
+        the other paths.
 
         Picks between the recompute (te_checkpoint / tensor_parallel.checkpoint),
         chunked-prefill, and direct-call paths. Shared by both
@@ -1613,10 +1802,12 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             moe_kwargs["input_ids"] = input_ids
         if self.is_moe_layer:
             moe_kwargs["packed_seq_params"] = packed_seq_params
+        if moe_reads is not None:
+            moe_kwargs["router_input"], moe_kwargs["shared_expert_input"] = moe_reads
 
         if self.recompute_mlp:
             mlp_output_with_bias = precision_aware_checkpoint(
-                apply_module(self.mlp),
+                self._call_mlp_forward_interface,
                 self.config,
                 self.pg_collection.tp,
                 pre_mlp_layernorm_output,
@@ -1640,7 +1831,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 # Set the residual for fused reduce-scatter + add + layer-norm + all-gather
                 # operation in MLP's fc2.
                 self._set_fc2_residual(residual)
-            mlp_output_with_bias = apply_module(self.mlp)(
+            mlp_output_with_bias = self._call_mlp_forward_interface(
                 pre_mlp_layernorm_output, padding_mask=padding_mask, **moe_kwargs
             )
 
@@ -1727,7 +1918,9 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             if replay_topk_idx is not None:
                 chunk_moe_kwargs["replay_topk_idx"] = replay_topk_idx
             outputs.append(
-                apply_module(self.mlp)(chunk, padding_mask=padding_mask_chunk, **chunk_moe_kwargs)
+                self._call_mlp_forward_interface(
+                    chunk, padding_mask=padding_mask_chunk, **chunk_moe_kwargs
+                )
             )
             replay.after_chunk()
         replay.finish()
