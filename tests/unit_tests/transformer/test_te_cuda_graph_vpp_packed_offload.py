@@ -136,9 +136,7 @@ def test_packed_offload_capture_keeps_source_batch_bound(monkeypatch):
         helper._get_sample_arguments = lambda order, chunk_id_list: ([], {})
 
         monkeypatch.setattr(torch.distributed, "get_rank", lambda *args, **kwargs: 0)
-        monkeypatch.setattr(
-            cuda_graphs_module, "log_on_each_pipeline_stage", lambda **kwargs: None
-        )
+        monkeypatch.setattr(cuda_graphs_module, "log_on_each_pipeline_stage", lambda **kwargs: None)
 
         _, kwargs = helper._get_cuda_graph_input_data()
         assert helper.num_microbatches == 4
