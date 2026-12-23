@@ -21,6 +21,7 @@ from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_observation import capture_tensor_observations
+from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
 from megatron.core.transformer.moe.moe_logging import MoEMetricsTracker, get_moe_metrics_tracker
@@ -328,7 +329,9 @@ def test_shortcut_router_receives_runtime_cp():
             mlp=mlp, _maybe_unflatten_for_moe=Mock(return_value=(hidden, padding_mask, None, None))
         ),
     )
-    ShortcutMoEBlock._moe_router_preprocess(block, hidden, padding_mask, packed)
+    ShortcutMoEBlock._moe_router_preprocess(
+        block, hidden, AuxInputs(padding_mask=padding_mask, packed_seq_params=packed)
+    )
     mlp.route.assert_called_once_with(hidden, padding_mask, packed_seq_params=packed)
 
 

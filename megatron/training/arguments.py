@@ -1368,7 +1368,7 @@ def validate_args(args, defaults={}):
     # Setting FSDP communication groups for high priority streams for Blackwell and later architectures
     # Assigning high priority to communication streams ensures that communication kernels are scheduled
     # with higher priority, minimizing the exposed communication when it is overlapped with other computation kernels.
-    if args.use_torch_fsdp2 or args.use_megatron_fsdp and get_device_arch_version() >= 10:
+    if (args.use_torch_fsdp2 or args.use_megatron_fsdp) and get_device_arch_version() >= 10:
         if 'dp_cp' not in args.high_priority_stream_groups:
             args.high_priority_stream_groups.append('dp_cp')
         if args.expert_model_parallel_size  > 1 and 'ep_dp' not in args.high_priority_stream_groups:
@@ -1706,13 +1706,15 @@ def validate_args(args, defaults={}):
             )
 
     if args.fake_process_group:
-        # An unset dispatcher means flex for MoE models (see TransformerConfig).
+        # Match TransformerConfig's default for an unset dispatcher.
         uses_flex = args.moe_token_dispatcher_type == "flex" or (
-            args.moe_token_dispatcher_type is None and args.num_experts
+            args.moe_token_dispatcher_type is None
+            and args.num_experts
+            and args.expert_tensor_parallel_size * args.expert_model_parallel_size > 1
         )
         assert not uses_flex, (
-            "Fake process group is not supported with flex token dispatcher, the default for MoE "
-            "models; set --moe-token-dispatcher-type alltoall."
+            "Fake process group is not supported with flex token dispatcher. "
+            "Set --moe-token-dispatcher-type alltoall."
         )
         # Disable gloo process groups for fake process group
         args.use_gloo_process_groups = False
@@ -2310,6 +2312,13 @@ def _add_inference_args(parser):
                        choices=['nccl', 'nixl'],
                        help='State transport for native disaggregated inference: '
                             '"nccl" uses two-sided transfers and "nixl" uses one-sided pulls.')
+    group.add_argument('--disagg-kv-transfer-fabric-memory', action=argparse.BooleanOptionalAction,
+                       default=None,
+                       help='Allocate the disaggregated transfer buffers (KV cache, DSA indexer '
+                            'keys, Mamba states) as CUDA VMM memory with FABRIC handles so NIXL '
+                            'reads between nodes of one NVLink domain (MNNVL) use NVLink instead '
+                            'of the network. Default: enabled for NIXL disaggregation when the GPU '
+                            'supports FABRIC handles and an IMEX channel is visible.')
     return parser
 
 
