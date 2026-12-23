@@ -10,11 +10,12 @@ import pytest
 import torch
 
 from megatron.core.quantization.param_gather_formats import (
-    FP8ParamGatherFormat,
+    BlockwiseFP8ParamGatherFormat,
     GroupedPlainParamGatherFormat,
     MXFP8ParamGatherFormat,
     NVFP4ParamGatherFormat,
     PlainParamGatherFormat,
+    TensorwiseFP8ParamGatherFormat,
     check_param_formats,
     infer_param_format,
 )
@@ -27,6 +28,12 @@ _KINDS = {
     "grouped_bf16": {"is_grouped_tensor"},
     "fp8": {"is_float8tensor"},
     "grouped_fp8": {"is_grouped_tensor", "is_grouped_tensor_with_quantized_storage"},
+    "blockwise_fp8": {"is_float8tensor", "is_blockwise_float8tensor"},
+    "grouped_blockwise_fp8": {
+        "is_grouped_tensor",
+        "is_grouped_tensor_with_quantized_storage",
+        "is_grouped_blockwise_float8tensor",
+    },
     "mxfp8": {"is_float8tensor", "is_mxfp8tensor"},
     "grouped_mxfp8": {
         "is_grouped_tensor",
@@ -67,8 +74,10 @@ def _config(reuse_grad_buf=False, fp4_param_gather=False):
         ("bf16", False, False, PlainParamGatherFormat()),
         ("bf16", True, False, PlainParamGatherFormat()),
         ("grouped_bf16", False, False, GroupedPlainParamGatherFormat()),
-        ("fp8", False, False, FP8ParamGatherFormat()),
-        ("grouped_fp8", False, False, FP8ParamGatherFormat()),
+        ("fp8", False, False, TensorwiseFP8ParamGatherFormat()),
+        ("grouped_fp8", False, False, TensorwiseFP8ParamGatherFormat()),
+        ("blockwise_fp8", False, False, BlockwiseFP8ParamGatherFormat()),
+        ("grouped_blockwise_fp8", False, False, BlockwiseFP8ParamGatherFormat()),
         ("mxfp8", False, False, MXFP8ParamGatherFormat(reuse_grad_buffer=False)),
         ("mxfp8", True, False, MXFP8ParamGatherFormat(reuse_grad_buffer=True)),
         ("grouped_mxfp8", True, False, MXFP8ParamGatherFormat(reuse_grad_buffer=True)),
@@ -77,8 +86,9 @@ def _config(reuse_grad_buf=False, fp4_param_gather=False):
         ("mxfp8", True, True, MXFP8ParamGatherFormat(reuse_grad_buffer=True)),
         # In an MXFP8 model with grad-buffer reuse, other FP8 params also gather a BF16 copy.
         ("fp8", True, False, MXFP8ParamGatherFormat(reuse_grad_buffer=True)),
+        ("blockwise_fp8", True, False, MXFP8ParamGatherFormat(reuse_grad_buffer=True)),
         # In an FP4 model they do not; check_param_formats rejects them.
-        ("fp8", True, True, FP8ParamGatherFormat()),
+        ("fp8", True, True, TensorwiseFP8ParamGatherFormat()),
     ],
 )
 def test_infer_param_format(kind, reuse_grad_buf, fp4_param_gather, expected):
@@ -96,7 +106,11 @@ def test_mxfp8_grouping_ignores_reuse_grad_buf():
         _patch_kinds(stack, {param: "mxfp8"})
         without_config = infer_param_format(param)
         with_config = infer_param_format(param, _config(reuse_grad_buf=True))
-    assert without_config.param_dtype(param) == with_config.param_dtype(param) == torch.uint8
+    assert (
+        without_config.param_storage_dtype(param)
+        == with_config.param_storage_dtype(param)
+        == torch.uint8
+    )
     assert not without_config.packed and not with_config.packed
 
 
@@ -106,8 +120,8 @@ def test_nvfp4_slot_holds_packed_bytes():
         f"{_MODULE}.get_nvfp4_rowwise_packed_shape",
         side_effect=lambda shape: torch.Size([*shape[:-1], shape[-1] // 2]),
     ):
-        assert NVFP4ParamGatherFormat().param_shape(param) == torch.Size([8, 8])
-    assert NVFP4ParamGatherFormat().param_numel(param) == 64
+        assert NVFP4ParamGatherFormat().param_storage_shape(param) == torch.Size([8, 8])
+    assert NVFP4ParamGatherFormat().param_storage_numel(param) == 64
 
 
 def test_plain_attach_moves_values_into_param_data():
@@ -140,7 +154,8 @@ def test_mxfp8_unpack_requantizes_gathered_copies():
     "formats, reuse_grad_buf, error",
     [
         ([NVFP4ParamGatherFormat(), MXFP8ParamGatherFormat(reuse_grad_buffer=True)], True, None),
-        ([FP8ParamGatherFormat()], True, "quantized params must be NVFP4 or MXFP8"),
+        ([TensorwiseFP8ParamGatherFormat()], True, "quantized params must be NVFP4 or MXFP8"),
+        ([BlockwiseFP8ParamGatherFormat()], True, "quantized params must be NVFP4 or MXFP8"),
         ([MXFP8ParamGatherFormat(reuse_grad_buffer=False)], False, "require reuse_grad_buf"),
     ],
 )
@@ -156,4 +171,15 @@ def test_fp4_models_reject_formats_their_optimizer_cannot_update(formats, reuse_
 
 def test_check_param_formats_ignores_models_without_fp4_param_gather():
     params_with_names = [(torch.nn.Parameter(torch.zeros(2)), "p0")]
-    check_param_formats(params_with_names, [FP8ParamGatherFormat()], _config())
+    check_param_formats(params_with_names, [TensorwiseFP8ParamGatherFormat()], _config())
+
+
+def test_mxfp8_models_reject_nvfp4_params_without_fp4_param_gather():
+    # Without fp4_param_gather the optimizer never re-quantizes NVFP4 params, so an NVFP4
+    # quant_recipe entry in an MXFP8 model would keep stale weights. BufferKey puts the NVFP4
+    # params in their own buffer, so the check must not depend on MXFP8 params sharing it.
+    params_with_names = [(torch.nn.Parameter(torch.zeros(2)), "nvfp4_weight")]
+    with pytest.raises(ValueError, match="require fp4_param_gather"):
+        check_param_formats(
+            params_with_names, [NVFP4ParamGatherFormat()], _config(reuse_grad_buf=True)
+        )

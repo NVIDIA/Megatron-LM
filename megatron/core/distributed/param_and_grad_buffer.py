@@ -360,6 +360,10 @@ class _ParamAndGradBucketGroup:
         # or bucket.grad_data.
         self.cached_param_buffer_shard_list = [None] * len(self.buckets)
         self.cached_grad_buffer_shard_list = [None] * len(self.buckets)
+        # Built on the first _post_param_sync, which runs on the forward pre-hook's critical
+        # path with overlap_param_gather, so later calls skip the per-parameter lookups.
+        self.cached_params_and_views_by_format = None
+        self.cached_buckets_to_zero_after_unpack = None
 
     def _local_shard_view(self, idx: int, buffer_type: BufferType) -> torch.Tensor:
         """This rank's shard of bucket ``idx``'s param_data or grad_data (cached view), as given
@@ -422,7 +426,27 @@ class _ParamAndGradBucketGroup:
                 bucket.grad_data.zero_()
             return
 
+        if self.cached_params_and_views_by_format is None:
+            self._cache_params_and_views_by_format()
+
         # Unpack the parameters of each format together, across this group's buckets.
+        for param_format, params, views in self.cached_params_and_views_by_format:
+            param_format.unpack(params, views)
+
+        for bucket in self.cached_buckets_to_zero_after_unpack:
+            # The gathered copies are not needed after unpack. Zero this bucket's
+            # param_data, which shares memory with grad_data, for gradient accumulation.
+            # We cannot zero out the entire grad buffer because one grad buffer may
+            # correspond to multiple param buffers. If we zero out the entire grad buffer,
+            # it would clear the data of those param buffers that have not yet completed AG.
+            bucket.param_data.zero_()
+
+    def _cache_params_and_views_by_format(self):
+        """Group this bucket group's parameters and param_data views by format.
+
+        The views stay valid for the whole run: param_data is never reassigned, and offloading
+        resizes its storage in place.
+        """
         params_and_views_by_format = {}
         for bucket in self.buckets:
             for param in bucket.params_list:
@@ -431,20 +455,19 @@ class _ParamAndGradBucketGroup:
                 )
                 params.append(param)
                 views.append(bucket.param_data_view(param))
-        for param_format, (params, views) in params_and_views_by_format.items():
-            param_format.unpack(params, views)
-
-        for bucket in self.buckets:
-            if bucket.params_list and all(
+        self.cached_params_and_views_by_format = [
+            (param_format, params, views)
+            for param_format, (params, views) in params_and_views_by_format.items()
+        ]
+        self.cached_buckets_to_zero_after_unpack = [
+            bucket
+            for bucket in self.buckets
+            if bucket.params_list
+            and all(
                 bucket.param_formats[param].gathers_high_precision_copy
                 for param in bucket.params_list
-            ):
-                # The gathered copies are not needed after unpack. Zero this bucket's
-                # param_data, which shares memory with grad_data, for gradient accumulation.
-                # We cannot zero out the entire grad buffer because one grad buffer may
-                # correspond to multiple param buffers. If we zero out the entire grad buffer,
-                # it would clear the data of those param buffers that have not yet completed AG.
-                bucket.param_data.zero_()
+            )
+        ]
 
     def check_grads(self, check_for_nan_or_inf, check_for_large):
         """
@@ -901,8 +924,8 @@ def group_params_for_buffers(
     """Group parameters by buffer identity for buffer allocation.
 
     Each distinct buffer is identified by a BufferKey with these dimensions:
-    - param_dtype: the dtype of the parameter's format (torch.uint8 for FP8/NVFP4 parameters,
-      else param.dtype).
+    - param_dtype: the storage dtype of the parameter in param_data, from its format
+      (torch.uint8 for quantized parameters, else param.dtype).
     - grad_dtype: gradient reduction dtype (torch.float if grad_reduce_in_fp32, else param.dtype).
     - is_expert_parallel: whether the parameter uses the expert topology (param.allreduce == False),
       which requires a separate buffer for the expert data-parallel group. This is true for experts
@@ -933,7 +956,7 @@ def group_params_for_buffers(
         assert param.requires_grad
 
         param_format = infer_param_format(param)
-        param_dtype = param_format.param_dtype(param)
+        param_dtype = param_format.param_storage_dtype(param)
         grad_dtype = torch.float if grad_reduce_in_fp32 else param.dtype
         is_expert_parallel = not getattr(param, 'allreduce', True)
         is_managed_by_layer_wise_optimizer = getattr(
@@ -1336,7 +1359,7 @@ class _ParamAndGradBuffer:
                 param_format.attach(
                     param,
                     self._get(
-                        param_format.param_shape(param),
+                        param_format.param_storage_shape(param),
                         packed_start_index,
                         buffer_type=BufferType.PARAM,
                     ),
@@ -1463,7 +1486,7 @@ class _ParamAndGradBuffer:
                 cur_bucket_id = bucket_id
 
             # E.g., NVFP4 tensors use half the numel in param_data.
-            packed_numel = self.param_formats[param].param_numel(param)
+            packed_numel = self.param_formats[param].param_storage_numel(param)
 
             packed_param_end = packed_param_start + packed_numel
             self.packed_param_index_map[param] = (packed_param_start, packed_param_end, bucket_id)
