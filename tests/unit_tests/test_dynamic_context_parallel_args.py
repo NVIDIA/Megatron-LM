@@ -132,21 +132,31 @@ def test_dynamic_cp_rejects_minimum_larger_than_full_data_domain(monkeypatch):
         validate_args(args)
 
 
+def test_dynamic_cp_rejects_gtp_sequence_sharding(monkeypatch):
+    """The CLI normalizes CP before the model enforces scheduler compatibility."""
+    args = _dynamic_cp_args(
+        monkeypatch,
+        world_size=4,
+        context_parallel_size=1,
+        tensor_parallel_num_weight_shards=2,
+        tensor_parallel_num_sequence_shards=2,
+        global_batch_size=4,
+        seq_length=4096,
+        max_position_embeddings=4096,
+    )
+    validate_args(args)
+    assert args.context_parallel_size == 2
+    assert args.batch_parallel_size == 2
+    with pytest.raises(ValueError, match="GTP sequence sharding supports only the dp_balanced"):
+        core_transformer_config_from_args(args, TransformerConfig)
+
+
 @pytest.mark.parametrize(
-    "world_size,tp_size,pp_size,cp_size,gtp_size,sequence_shards",
-    [
-        (4, 1, 1, 2, 1, None),
-        (4, 1, 1, 2, 2, None),
-        (8, 1, 1, 2, 2, None),
-        (8, 2, 1, 2, 2, None),
-        (8, 1, 2, 2, 2, None),
-        # Normalized static CP already includes GTP sequence shards; do not
-        # multiply those coordinates twice when computing DCP capacity.
-        (4, 1, 1, 1, 2, 2),
-    ],
+    "world_size,tp_size,pp_size,cp_size,gtp_size",
+    [(4, 1, 1, 2, 1), (4, 1, 1, 2, 2), (8, 1, 1, 2, 2), (8, 2, 1, 2, 2), (8, 1, 2, 2, 2)],
 )
 def test_dynamic_cp_packed_capacity_includes_full_data_domain(
-    monkeypatch, world_size, tp_size, pp_size, cp_size, gtp_size, sequence_shards
+    monkeypatch, world_size, tp_size, pp_size, cp_size, gtp_size
 ):
     capacity = world_size // (tp_size * pp_size) * 1024
     args = _dynamic_cp_args(
@@ -156,7 +166,6 @@ def test_dynamic_cp_packed_capacity_includes_full_data_domain(
         pipeline_model_parallel_size=pp_size,
         context_parallel_size=cp_size,
         tensor_parallel_num_weight_shards=tp_size * gtp_size,
-        tensor_parallel_num_sequence_shards=sequence_shards,
         global_batch_size=world_size,
         seq_length=capacity,
         max_position_embeddings=capacity,
