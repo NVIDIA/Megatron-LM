@@ -18,8 +18,15 @@ from typing import Any, Iterator
 import torch.distributed as dist
 
 from megatron.core import dist_checkpointing, parallel_state
+from megatron.core.dist_checkpointing.dict_utils import nested_values
+from megatron.core.dist_checkpointing.mapping import ShardedTensor
+from megatron.core.dist_checkpointing.state_dict_utils import load_preprocess
 from megatron.core.utils import unwrap_model
-from megatron.training.checkpointing import get_checkpoint_name, get_checkpoint_tracker_filename
+from megatron.training.checkpointing import (
+    get_checkpoint_name,
+    get_checkpoint_tracker_filename,
+    resolve_checkpoint_iteration,
+)
 from megatron.training.config import (
     CheckpointConfig,
     InferenceConfigContainer,
@@ -48,22 +55,22 @@ def temporary_distributed_context(backend: str = "gloo") -> Iterator[None]:
         dist.destroy_process_group()
 
 
-def resolve_checkpoint_path(path: str | Path) -> Path:
-    """Resolve MLM's tracker file, or accept an explicit distributed iteration dir."""
+def resolve_checkpoint_path(path: str | Path, *, ckpt_step: int | None = None) -> Path:
+    """Accept a torch_dist directory under any name, or resolve a checkpoint root as training
+    loads do."""
     path = Path(path)
-    tracker = Path(get_checkpoint_tracker_filename(str(path)))
-    if tracker.is_file():
-        # MLM's training reader reduces a CUDA tensor. Conversion also supports
-        # Gloo/CPU, so read the same selector format without that training collective.
-        selector = tracker.read_text().strip()
-        release = selector == "release"
-        iteration = 0 if release else int(selector)
-        if iteration < 0:
-            raise ValueError(f"Invalid checkpoint iteration in {tracker}: {selector}")
-        path = Path(get_checkpoint_name(str(path), iteration, release, return_base_dir=True))
-    if not dist_checkpointing.check_is_distributed_checkpoint(str(path)):
-        raise ValueError(f"Not a torch_dist checkpoint directory: {path}")
-    return path
+    # Conversion also runs on one rank or before any process group exists, so read the
+    # trackers without the training collectives.
+    if dist_checkpointing.check_is_distributed_checkpoint(str(path)):
+        if ckpt_step is not None:
+            # Rejects a conflicting step, and a step for a directory without an iteration name.
+            resolve_checkpoint_iteration(str(path), ckpt_step=ckpt_step, collective=False)
+        return path
+    selection = resolve_checkpoint_iteration(str(path), ckpt_step=ckpt_step, collective=False)
+    checkpoint = Path(selection.path) if selection.found else path
+    if not dist_checkpointing.check_is_distributed_checkpoint(str(checkpoint)):
+        raise ValueError(f"Not a torch_dist checkpoint directory: {checkpoint}")
+    return checkpoint
 
 
 def load_model_config(path: str | Path) -> tuple[ModelConfig, None]:
@@ -116,6 +123,35 @@ def _model_state_dict(models: list, metadata: dict | None = None) -> dict:
         "model" if len(models) == 1 else f"model{i}": model.sharded_state_dict(metadata=metadata)
         for i, model in enumerate(unwrap_model(models))
     }
+
+
+def _validate_adapter_checkpoint_keys(checkpoint: Path, template: dict) -> None:
+    """Check that the export topology requests exactly the trained adapter matrices."""
+
+    def adapter_keys(keys):
+        return {
+            key
+            for key in keys
+            if ".adapter." in f".{key}"
+            and ".optimizer." not in f".{key}"
+            and (".linear_in.weight" in key or ".linear_out.weight" in key)
+        }
+
+    expanded, _, _ = load_preprocess(template)
+    local = adapter_keys(
+        value.key for value in nested_values(expanded) if isinstance(value, ShardedTensor)
+    )
+    by_rank = [None] * dist.get_world_size()
+    dist.all_gather_object(by_rank, local)
+    requested = set().union(*by_rank)
+    saved = adapter_keys(dist_checkpointing.load_tensors_metadata(str(checkpoint)))
+    if omitted := saved - requested:
+        raise ValueError(
+            "Checkpoint adapter weights are absent from the reconstructed model. "
+            f"Check the layer-specific LoRA targets and pipeline layout: {sorted(omitted)[:5]}"
+        )
+    if missing := requested - saved:
+        raise ValueError(f"Missing checkpoint weights for export: {sorted(missing)[:5]}")
 
 
 def _rank_zero_action(action) -> None:
