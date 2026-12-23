@@ -1189,8 +1189,12 @@ class _VocabParallelSelectiveLogProbs(torch.autograd.Function):
         ):
             grad_input = vocab_parallel_logits.detach()
         else:
-            grad_input = torch.empty_like(vocab_parallel_logits)
-        grad_2d = grad_input.reshape(-1, partition_vocab_size)
+            # A transposed [batch, sequence, vocab] view can be dense but not contiguous.
+            # Flattening a stride-preserving allocation would write to a temporary copy.
+            grad_input = torch.empty_like(
+                vocab_parallel_logits, memory_format=torch.contiguous_format
+            )
+        grad_2d = grad_input.view(-1, partition_vocab_size)
 
         chunk = ctx.vp_chunk
         for s in range(0, n, chunk):
