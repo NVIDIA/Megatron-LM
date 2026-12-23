@@ -217,7 +217,6 @@ def get_hybrid_layer_spec_te(config=None, padding=False) -> ModuleSpec:
                         use_te=True,
                         num_experts=num_experts,
                         moe_grouped_gemm=moe_grouped_gemm,
-                        moe_use_legacy_grouped_gemm=False,
                     ),
                     mlp_bda=get_bias_dropout_add,
                 ),
