@@ -913,10 +913,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "fused_recurrent_gated_delta_rule_update (in-kernel gate), both replayed in "
         "test_ssm_kernels.py. Dynamic-inference prefill runs the GDP chunk scan with a single "
         "Householder update, replayed with M=1 by test_chunk_gated_delta_product_varlen_replays. "
-        "The GDN family pins SiLU for its convolution and output gate independently of the FFN "
+        "GDN uses SiLU for its convolution and default output gate independently of the FFN "
         "activation; test_ssm_kernels.py replays a whole GatedDeltaNet built with a GELU "
         "activation_func under deterministic_mode (torch conv1d / L2 norm / chunk rule). The "
-        "opt-in fused output norm (gdn_gated_output_norm_fusion; SiLU for GDN, sigmoid for KDA) "
+        "opt-in fused output norm (SiLU or sigmoid for GDN, sigmoid for KDA) "
         "is replayed through both _apply_gated_norm dispatchers in test_gated_norm.py.",
     ),
     KernelEntry(
@@ -942,10 +942,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
         sources=("megatron/core/fusions/fused_gated_norm.py",),
         tests=(K + "test_gated_norm.py",),
         kind="triton",
-        notes="GatedDeltaNet._apply_gated_norm (SiLU) and KimiDeltaAttention._apply_gated_norm "
-        "(sigmoid) dispatch the fused RMSNorm forward/backward with fixed launch configurations "
-        "and ordered weight-gradient reduction; first-order replay of both module dispatchers "
-        "and of both GATE_ACTIVATION kernel specialisations with BF16 and FP32 gates.",
+        notes="GDN (SiLU or sigmoid) and KDA (sigmoid) dispatch the fused RMSNorm forward/backward "
+        "with fixed launch configurations and ordered weight-gradient reduction. First-order "
+        "replay covers both module dispatchers and both GATE_ACTIVATION specialisations "
+        "with BF16 and FP32 gates.",
     ),
     KernelEntry(
         name="ssm_triton_cache_manager",
