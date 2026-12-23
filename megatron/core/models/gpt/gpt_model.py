@@ -34,6 +34,7 @@ from megatron.core.quantization.utils import get_quant_config_or_none
 from megatron.core.tensor_observation import observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
+from megatron.core.transformer.layer_interface import AuxInputs, RotaryInputs
 from megatron.core.transformer.module import GraphableMegatronModule
 from megatron.core.transformer.moe.paged_stash import paged_stash_init_chunk_handler
 from megatron.core.transformer.multi_token_prediction import (
@@ -852,21 +853,25 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
         if self.share_embeddings_and_output_weights:
             output_weight = self.shared_embedding_or_output_weight()
         if mtp_in_postprocess and not (in_inference_mode or is_spec_decode):
-            hidden_states = self.mtp(
-                input_ids=input_ids,
-                position_ids=position_ids,
-                hidden_states=hidden_states,
+            # Transitional glue for GPTModel's flat decoder inputs. HybridModel already
+            # has a bundle to pass to MTP, but GPTModel must build one here.
+            # MTP predicts from shifted tokens without the decoder's KV cache,
+            # so we can omit the decoder's inference parameters.
+            layer_inputs = AuxInputs(
                 attention_mask=attention_mask,
-                inference_params=None,  # MTP layers don't use KV cache
-                rotary_pos_emb=rotary_pos_emb,
-                rotary_pos_cos=rotary_pos_cos,
-                rotary_pos_sin=rotary_pos_sin,
+                rotary=RotaryInputs(pos_emb=rotary_pos_emb, cos=rotary_pos_cos, sin=rotary_pos_sin),
                 packed_seq_params=packed_seq_params,
                 sequence_len_offset=sequence_len_offset,
                 padding_mask=padding_mask,
+                **(extra_block_kwargs or {}),
+            )
+            hidden_states = self.mtp(
+                hidden_states,
+                layer_inputs,
+                input_ids=input_ids,
+                position_ids=position_ids,
                 embedding=self.embedding,
                 mtp_input_mask=mtp_input_mask,
-                **(extra_block_kwargs or {}),
             )
 
         if not self.post_process:

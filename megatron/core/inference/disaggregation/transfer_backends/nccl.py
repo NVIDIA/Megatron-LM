@@ -30,7 +30,7 @@ import torch
 import torch.distributed as dist
 
 from megatron.core.inference.disaggregation.kv_reshard import KVShardLayout, plan_kv_reshard
-from megatron.core.inference.disaggregation.ssm_reshard import SSMShardLayout, plan_ssm_reshard
+from megatron.core.inference.disaggregation.ssm_reshard import SSMShardLayout, coalesced_ssm_plan
 from megatron.core.inference.disaggregation.transfer_backends.base import (
     TransferStartError,
     compute_buffer_geometry,
@@ -272,10 +272,12 @@ class NcclTransferBackend:
             if not isinstance(raw_layout, dict):
                 raise ValueError("peer metadata is missing ssm_layout")
             peer_layout = SSMShardLayout(**raw_layout)
+            # Adjacent bands merge into one range, so a matched layout sends one
+            # operation per layer; both sides coalesce the same plan identically.
             if mine_is_src:
-                plan = plan_ssm_reshard([self._ssm_layout], [peer_layout])
+                plan = coalesced_ssm_plan((self._ssm_layout,), (peer_layout,))
             else:
-                plan = plan_ssm_reshard([peer_layout], [self._ssm_layout])
+                plan = coalesced_ssm_plan((peer_layout,), (self._ssm_layout,))
             for t in plan:
                 if t.is_conv != (self._ssm_state_kind == "conv"):
                     continue

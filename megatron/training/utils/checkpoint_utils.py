@@ -81,7 +81,23 @@ def get_checkpoint_train_state_filename(checkpoints_path: str, prefix: Optional[
         return join_paths(checkpoints_path, f"{prefix}_{TRAIN_STATE_FILE}")
 
 
-def read_train_state(train_state_filename: str) -> TrainState:
+_ITERATION_DIR_MARKERS = (
+    CONFIG_FILE,  # run_config.yaml: written into every MLM and Megatron Bridge iteration
+    TRAIN_STATE_FILE,  # train_state.pt: per-iteration train state (the root holds latest_*)
+    "metadata.json",  # MCore distributed checkpoint (torch_dist)
+    ".metadata",  # PyTorch DCP checkpoint (torch_dcp, fsdp_dtensor)
+)
+
+
+def is_checkpoint_iteration_directory(path: Optional[str]) -> bool:
+    """Whether ``path`` is one checkpoint iteration (e.g. ``/ckpts/iter_0001000``) rather than
+    a checkpoint root holding tracker files and ``iter_*`` directories."""
+    if path is None:
+        return False
+    return any(file_exists(join_paths(path, marker)) for marker in _ITERATION_DIR_MARKERS)
+
+
+def read_train_state(train_state_filename: str, *, broadcast: bool = True) -> TrainState:
     """Read the train state metadata from a .pt file (rank 0 only).
 
     Reads the file on rank 0 and broadcasts the result to other ranks if
@@ -89,11 +105,13 @@ def read_train_state(train_state_filename: str) -> TrainState:
 
     Args:
         train_state_filename: Path to the train state .pt file.
+        broadcast: False reads the file on the calling rank alone, for callers that may run on
+            a subset of the ranks.
 
     Returns:
         An initialized TrainState object.
     """
-    if torch.distributed.is_initialized():
+    if broadcast and torch.distributed.is_initialized():
         state_obj = [None]
         if safe_get_rank() == 0:
             try:

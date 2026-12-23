@@ -345,6 +345,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="triton",
     ),
     KernelEntry(
+        name="fused_tokens_per_expert",
+        sources=("megatron/core/fusions/fused_tokens_per_expert.py",),
+        tests=(K + "test_fused_triton_kernels.py",),
+        kind="triton",
+        notes="Integer atomics only; exact and order independent, equal to routing_map.sum(0).",
+    ),
+    KernelEntry(
         name="fused_mtp_acceptance_counts",
         sources=("megatron/core/fusions/fused_mtp_acceptance_counts.py",),
         tests=(K + "test_fused_triton_kernels.py",),
@@ -959,7 +966,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             K + "test_optimizer_kernels.py",
             "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
-            "tests/unit_tests/distributed/mfsdp_v2/test_mcore_muon.py",
+            "tests/unit_tests/distributed/mfsdp_v2/test_mcore_optimizer.py",
         ),
         kind="external-lib",
         notes="multi_tensor l2norm / scale (TE, apex or local fallback) and fused Adam; "
@@ -975,8 +982,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(K + "test_optimizer_kernels.py",),
         kind="dispatch",
         notes="FullyShardedOptimizer.get_grad_norm dispatches TE multi-tensor L2 for contiguous "
-        "unreplicated FP32, BF16, and FP16 shards, one batch per dtype. The global norm is "
-        "replayed under side-stream contention.",
+        "unreplicated FP32, BF16, and FP16 shards, one batch per dtype. The global norm of a "
+        "ZeRO-3 model with FP32 or BF16 main gradients is replayed under side-stream contention.",
     ),
     KernelEntry(
         name="param_norm_constraints",
