@@ -1,7 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """General utilities."""
-import json
 import os
 import sys
 import warnings
@@ -11,11 +10,15 @@ from datetime import datetime
 from typing import Optional
 
 import torch
+from torch.distributed.tensor import DTensor
 
 from megatron.core._rank_utils import safe_get_rank as _safe_get_rank
 from megatron.core._slurm_utils import resolve_slurm_local_rank
 from megatron.core.dist_checkpointing.strategies.nvrx import has_nvrx_async_support
-from megatron.core.msc_utils import MultiStorageClientFeature, maybe_msc
+from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
+    get_containing_parameter_group,
+)
+from megatron.core.msc_utils import MultiStorageClientFeature
 
 try:
     from transformer_engine.pytorch.optimizers import multi_tensor_applier, multi_tensor_l2norm
@@ -36,7 +39,6 @@ except ImportError:
         )
 
 from megatron.core import mpu
-from megatron.core.datasets.utils import get_blend_from_list
 from megatron.core.models.mimo.config.role import MIMO_LANGUAGE_MODULE_KEY
 from megatron.core.process_groups_config import (
     MultiModuleProcessGroupCollection,
@@ -50,7 +52,7 @@ from megatron.core.utils import (
     to_local_if_dtensor,
     unwrap_model,
 )
-from megatron.training import get_adlr_autoresume, get_args, get_timers, get_train_state
+from megatron.training import get_adlr_autoresume, get_timers, get_train_state
 from megatron.training.global_vars import get_run_config
 
 
@@ -101,26 +103,18 @@ def calc_params_l2_norm(
             return_squared_tensor=return_squared_tensor,
         )
 
-    args = get_args()
     cfg = get_run_config()
 
     if cfg.ddp.use_megatron_fsdp:
-        # All Megatron FSDP parameters are expected to be PyTorch DTensor.
-        # params_data is a dict of device_mesh -> list of local tensors.
         params = []
         for model_chunk in model:
             model_chunk.stop_communication()
-            for name, param in model_chunk.named_parameters():
+            for param in model_chunk.parameters():
                 if trainable_only and not param.requires_grad:
                     continue
-                if not hasattr(param, "_local_tensor"):
-                    raise RuntimeError(
-                        f"Megatron FSDP requires parameters are PyTorch DTensor. "
-                        f"Parameter {name} is not a DTensor."
-                    )
                 params.append(param)
 
-        return calc_dtensor_params_l2_norm(
+        return _calculate_sharded_params_l2_norm(
             params, return_squared_tensor=return_squared_tensor
         )
 
@@ -183,7 +177,8 @@ def calc_params_l2_norm(
 
             # Route to the correct bucket.
             if is_expert:
-                assert param_is_not_shared(param)
+                if not param_is_not_shared(param):
+                    continue
                 param = to_local_if_dtensor(param)
                 data, is_sharded = _get_param_data(
                     param, force_create_fp32_copy, cfg.model.transformer.bf16
@@ -309,15 +304,32 @@ def _calc_mimo_params_l2_norm(
     return total_norm_sq if return_squared_tensor else total_norm_sq.sqrt().item()
 
 
-def calc_dtensor_params_l2_norm(params, return_squared_tensor=False):
-    """Calculate l2 norm of DTensor parameters."""
-    params_data = defaultdict(list)
+def _calculate_sharded_params_l2_norm(params, return_squared_tensor=False):
+    """Calculate the L2 norm of Megatron-FSDP parameters from their sharding layouts.
+
+    A DTensor records its own layout. A plain local tensor takes its layout from the
+    Megatron-FSDP parameter group that owns it.
+    """
+    params_by_sharding = defaultdict(list)
     for param in params:
-        params_data[param._spec].append(param._local_tensor)
+        if isinstance(param, DTensor):
+            mesh, placements = param.device_mesh, param.placements
+            local_param = param.to_local()
+        else:
+            parameter_group = get_containing_parameter_group(param)
+            if parameter_group is None:
+                raise TypeError(
+                    "[Megatron-FSDP] Expected a DTensor or a sharded parameter owned by "
+                    f"Megatron-FSDP, got a {type(param).__name__} of shape {tuple(param.shape)}."
+                )
+            buffer = parameter_group.main_weight
+            mesh, placements = buffer.mesh, buffer.placements
+            local_param = param
+        params_by_sharding[(mesh, placements, local_param.dtype)].append(local_param)
 
     total_norm_2 = torch.zeros((1,), dtype=torch.float32, device='cuda')
     dummy_overflow_buf = torch.zeros((1,), dtype=torch.int, device='cuda')
-    for dtensor_spec, local_tensors in params_data.items():
+    for (mesh, placements, _), local_tensors in params_by_sharding.items():
         local_tensors = [t for t in local_tensors if t.numel() > 0]
         if len(local_tensors) == 0:
             norm = torch.zeros((1,), dtype=torch.float32, device='cuda')
@@ -326,10 +338,7 @@ def calc_dtensor_params_l2_norm(params, return_squared_tensor=False):
                 multi_tensor_l2norm, dummy_overflow_buf, [local_tensors], False  # no per-parameter norm.
             )
         norm_2 = norm * norm
-        for pg, placement in zip(
-            dtensor_spec.device_mesh.get_all_groups(),
-            dtensor_spec.placements,
-        ):
+        for pg, placement in zip(mesh.get_all_groups(), placements):
             if placement.is_shard():
                 torch.distributed.all_reduce(
                     norm_2, op=torch.distributed.ReduceOp.SUM, group=pg
@@ -455,7 +464,6 @@ def check_adlr_autoresume_termination(iteration, model, optimizer, opt_param_sch
     """Check for autoresume signal and exit if it is received."""
     from megatron.training.checkpointing import save_checkpoint
 
-    args = get_args()
     autoresume = get_adlr_autoresume()
     # Add barrier to ensure consistnecy.
     torch.distributed.barrier()
@@ -632,8 +640,17 @@ def print_rank_last(message):
 
 
 def is_hybrid_model(model_config):
-    """Returns True if the model is a hybrid Mamba-Transformer model."""
-    return getattr(model_config, "hybrid_layer_pattern", None) is not None
+    """Return whether the runtime builds a HybridModel.
+
+    ``is_hybrid_model`` is the explicit model-family marker used by Python
+    config-list architectures. Pattern presence remains the fallback for
+    command-line configurations and checkpoints created before the marker was
+    introduced.
+    """
+    return bool(
+        getattr(model_config, "is_hybrid_model", False)
+        or getattr(model_config, "hybrid_layer_pattern", None) is not None
+    )
 
 
 def is_gtp_remat_active(args):
@@ -662,51 +679,17 @@ def get_device_arch_version():
 
 
 def get_blend_and_blend_per_split(args):
-    """Get blend and blend_per_split from passed-in arguments."""
-    use_data_path = args.data_path is not None or args.data_args_path is not None
-    use_per_split_data_path = (
-        any(
-            elt is not None
-            for elt in [args.train_data_path, args.valid_data_path, args.test_data_path]
-        )
-        or args.per_split_data_args_path is not None
+    """Adapt legacy path arguments to the shared args-free blend parser."""
+    from megatron.training.datasets.utils import get_blend_and_blend_per_split as parse_blends
+
+    return parse_blends(
+        data_paths=args.data_path,
+        data_args_path=args.data_args_path,
+        train_data_paths=args.train_data_path,
+        valid_data_paths=args.valid_data_path,
+        test_data_paths=args.test_data_path,
+        per_split_data_args_path=args.per_split_data_args_path,
     )
-
-    blend = None
-    blend_per_split = None
-    if use_data_path:
-        if args.data_args_path is not None:
-            assert args.data_path is None
-            with maybe_msc.open(args.data_args_path, 'r') as f:
-                blend = get_blend_from_list(f.read().split())
-        else:
-            assert args.data_path is not None
-            blend = get_blend_from_list(args.data_path)
-    elif use_per_split_data_path:
-        if args.per_split_data_args_path is not None:
-            with maybe_msc.open(args.per_split_data_args_path, 'r') as f:
-                per_split_data_args = json.load(f)
-                # Each element in blend_per_split should be a list of files (and optional
-                # weights), so split string if needed.
-                for split in ["train", "valid", "test"]:
-                    if isinstance(per_split_data_args[split], str):
-                        per_split_data_args[split] = per_split_data_args[split].split()
-
-                blend_per_split = [
-                    get_blend_from_list(per_split_data_args["train"]),
-                    get_blend_from_list(per_split_data_args["valid"]),
-                    get_blend_from_list(per_split_data_args["test"]),
-                ]
-        else:
-            blend_per_split = [
-                get_blend_from_list(args.train_data_path),
-                get_blend_from_list(args.valid_data_path),
-                get_blend_from_list(args.test_data_path),
-            ]
-    else:
-        blend, blend_per_split = None, None
-
-    return blend, blend_per_split
 
 
 def update_use_dist_ckpt(args):

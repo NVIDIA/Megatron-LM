@@ -34,12 +34,15 @@ from megatron.core.ssm.causal_conv1d import assert_causal_conv1d_deterministic, 
 from megatron.core.ssm.context_parallel.chunkwise import PackedSequenceCPMetadata
 from megatron.core.ssm.context_parallel.gdp_common import gdp_chunkwise_context_parallel
 from megatron.core.ssm.gdp_context_parallel import GDPContextParallel
+from megatron.core.ssm.ops.gdp import batch_invariant_mixer
+from megatron.core.ssm.ops.gdp.batch_invariant import GDPCache
 from megatron.core.ssm.packed_seq_helpers import check_fla_sequence_packing_support, get_cu_seqlens
 from megatron.core.ssm.ssm_inference import SSMDynamicInferenceMixin
 from megatron.core.ssm.utils import _validate_dynamic_cp_head_geometry
 from megatron.core.tensor_parallel import get_cuda_rng_tracker
 from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
 from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.module import (
     MegatronModule,
     TwoStageAttentionLayer,
@@ -188,6 +191,26 @@ class _GDPRuntimeCP:
     ngroups: int
 
 
+def gated_delta_product_flops(
+    config: TransformerConfig, total_real_tokens_in_batch: float
+) -> float:
+    """Estimate FLOPs with the existing recurrent GDP lower bound."""
+    tokens = total_real_tokens_in_batch
+    hidden = config.hidden_size
+    heads = config.mamba_num_heads
+    inner = 2 * hidden if heads is None else heads * config.mamba_head_dim
+    heads = inner // config.mamba_head_dim if heads is None else heads
+    householder = config.gdp_num_householder
+    grouped_state = config.mamba_num_groups * config.mamba_state_dim
+    in_projection = (inner + grouped_state + heads) * (1 + householder)
+    convolution = inner * householder + grouped_state * (1 + householder)
+    # The existing estimate uses the mixer's default convolution width of four.
+    projections = 2 * tokens * (hidden * in_projection + 4 * convolution + inner * hidden)
+    # FLA chunk kernels may additionally perform score/solve/WY work.
+    recurrence = (4 * householder + 3) * tokens * inner * config.mamba_state_dim
+    return projections + recurrence
+
+
 class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLayer):
     """Gated Delta Product (GDP) sequence mixer for hybrid models.
 
@@ -230,29 +253,16 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         name: Module instance name passed top-down from its parent module.
     """
 
-    @classmethod
     def estimate_flops(
-        cls,
-        config: TransformerConfig,
+        self,
         *,
         total_real_tokens_in_batch: float,
         seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
     ) -> float:
-        """Estimate forward FLOPs with the existing recurrent GDP lower bound."""
-        tokens = total_real_tokens_in_batch
-        hidden = config.hidden_size
-        heads = config.mamba_num_heads
-        inner = 2 * hidden if heads is None else heads * config.mamba_head_dim
-        heads = inner // config.mamba_head_dim if heads is None else heads
-        householder = config.gdp_num_householder
-        grouped_state = config.mamba_num_groups * config.mamba_state_dim
-        in_projection = (inner + grouped_state + heads) * (1 + householder)
-        convolution = inner * householder + grouped_state * (1 + householder)
-        # The existing estimate uses the mixer's default convolution width of four.
-        projections = 2 * tokens * (hidden * in_projection + 4 * convolution + inner * hidden)
-        # FLA chunk kernels may additionally perform score/solve/WY work.
-        recurrence = (4 * householder + 3) * tokens * inner * config.mamba_state_dim
-        return projections + recurrence
+        """Estimate FLOPs with the existing recurrent GDP lower bound."""
+        forward = gated_delta_product_flops(self.config, total_real_tokens_in_batch)
+        return (3 if include_backward else 1) * forward
 
     def __init__(
         self,
@@ -312,6 +322,8 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         )
         self.chunkwise_cp_backend = None
         if may_use_chunkwise_context_parallel:
+            if config.linear_attention_cp_layout != "contiguous":
+                raise ValueError("GDP chunkwise CP backends require contiguous compute layout")
             if self.gdp_backend == "cudnn":
                 if not HAVE_CUDNN_GDP_CP:
                     raise ImportError(
@@ -530,14 +542,21 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
             self.nheads_local_cp = self.nheads_local_tp
             self.ngroups_local_cp = self.ngroups_local_tp
 
+        if self.config.batch_invariant_mode:
+            batch_invariant_mixer.validate_config(self)
+
     def forward_pre_attn_and_core_attn(
         self,
         hidden_states,
+        inference_context=None,
         *,
+        inference_params: Optional[BaseInferenceContext] = None,
         packed_seq_params=None,
         packed_sequence_cp_metadata: PackedSequenceCPMetadata | None = None,
     ):
         """Run the training pre-attention and core-attention stage."""
+        inference_context = deprecate_inference_params(inference_context, inference_params)
+        assert inference_context is None, "Two-stage mixer execution does not support inference."
         return self._gdp_chunk_forward(
             hidden_states,
             packed_seq_params=packed_seq_params,
@@ -565,7 +584,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
             A_log_cp1=self.A_log,
             D_cp1=self.D,
             D_has_hdim=self.D_has_hdim,
-            sequence_is_contiguous=self.config.linear_cp_layout == "contiguous",
+            sequence_is_contiguous=self.config.linear_attention_cp_layout == "contiguous",
         )
 
     def _resolve_runtime_cp(self, packed_seq_params: PackedSeqParams | None) -> _GDPRuntimeCP:
@@ -603,6 +622,19 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         """Resolve the training backend when first used, independently of inference."""
         return _select_gdp_backend(self.config)
 
+    def _call_with_aux_inputs(self, forward, hidden_states: torch.Tensor, aux_inputs: AuxInputs):
+        """Map AuxInputs to the full or split GDP forward call.
+
+        Both paths use the same packed sequence boundaries, including rank-local
+        boundaries for chunkwise CP. Only the full forward supports inference.
+        """
+        return forward(
+            hidden_states,
+            inference_context=aux_inputs.inference_context,
+            packed_seq_params=aux_inputs.packed_seq_params,
+            packed_sequence_cp_metadata=aux_inputs.packed_sequence_cp_metadata,
+        )
+
     def forward(
         self,
         hidden_states,
@@ -625,13 +657,6 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
 
         conv_state, ssm_state = None, None
         if inference_context is not None:
-            # This mixer has neither of MambaMixer's batch-invariance mechanisms:
-            # boundary-chunk state retention on prefill and decode tail replay.
-            # Asserted here rather than in DynamicInferenceContext so callers that
-            # only want batch-invariant attention and GEMMs can still run GDP.
-            assert (
-                not self.config.batch_invariant_mode
-            ), "batch_invariant_mode is not supported for Gated Delta Product layers."
             if inference_context.is_dynamic_batching():
                 ok, reason = check_fla_sequence_packing_support()
                 assert ok, reason
@@ -648,7 +673,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
                 "Packing is only wired through the training/prefill (chunk) path."
             )
             conv_state, ssm_state = self._get_states_from_cache(inference_context, batch_size)
-            if inference_context.seqlen_offset > 0:
+            if inference_context.sequence_len_offset > 0:
                 # The states are updated in place.
                 return self._static_decode(hidden_states, conv_state, ssm_state)
             if not HAVE_FLA:
@@ -715,13 +740,18 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         recurrent state are cached for the decode steps. Static prefill explicitly uses
         FLA; training resolves the configured backend.
         """
+        if runtime_cp is None:
+            runtime_cp = self._resolve_runtime_cp(packed_seq_params)
+        if self.config.batch_invariant_mode:
+            return batch_invariant_mixer.chunk_forward(
+                self, hidden_states, conv_state, ssm_state, packed_seq_params, runtime_cp=runtime_cp
+            )
+
         backend = self.gdp_backend if backend is None else backend
         if packed_seq_params is not None:
             # ``hidden_states`` is [seq_len, batch, dim]; THD requires batch=1.
             _, batch_size, _ = hidden_states.shape
             assert batch_size == 1, "Packed sequences require batch=1 (THD/varlen format)."
-        if runtime_cp is None:
-            runtime_cp = self._resolve_runtime_cp(packed_seq_params)
 
         if self.recompute_in_proj:
             # Checkpoint the input projection and its preprocessing, discard the z, VKQ,
@@ -1280,6 +1310,17 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         Every op here is CUDA-graph safe: no host synchronization, no
         data-dependent shapes, and the state caches are addressed by device-side
         indices rather than gathered and scattered."""
+        if self.config.batch_invariant_mode:
+            return batch_invariant_mixer.decode(
+                self,
+                zVKQba,
+                conv_state,
+                ssm_state,
+                batch_indices,
+                intermediate_conv_state,
+                intermediate_ssm_state,
+            )
+
         assert (intermediate_conv_state is None) == (intermediate_ssm_state is None), (
             "the speculative-decoding conv and SSM snapshot buffers must be passed together; "
             "a rollback needs both halves of the recurrent state"
@@ -1385,6 +1426,11 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         so need neither a host synchronization nor a data-dependent shape.
         Padding requests are zero-length sequences with a `-1` state slot; they
         produce zero output and touch no state."""
+        if self.config.batch_invariant_mode:
+            return batch_invariant_mixer.packed_prefill(
+                self, zVKQba, conv_state, ssm_state, context
+            )
+
         assert self.cp is not None, "Headwise geometry is required for GDP inference"
         metadata = context.mamba_metadata
         cu_seqlens = metadata.cu_seqlens
@@ -1398,8 +1444,8 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
             intermediate_ssm_out = metadata.intermediate_ssm_out[gdp_layer_idx]
             intermediate_conv_out = metadata.intermediate_conv_out[gdp_layer_idx]
 
-        # No batch-invariant term, unlike MambaMixer's equivalent flag: `forward`
-        # already rejects batch_invariant_mode for this mixer outright.
+        # The batch-invariant path above captures its complete cache directly;
+        # this extraction indexes the native GDP chunk-state layout.
         extract_intermediates = (
             intermediate_ssm_out is not None and metadata.gdp_intermediate_chunk_indices is not None
         )
@@ -1536,6 +1582,19 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         conv_state = torch.zeros(
             batch_size, self.conv1d.weight.shape[0], self.d_conv, device=device, dtype=conv_dtype
         )
+        if self.config.batch_invariant_mode:
+            ssm_state = torch.zeros(
+                batch_size,
+                GDPCache.storage_size(
+                    self.nheads_local_tp,
+                    self.d_state,
+                    self.headdim,
+                    self.config.gdp_batch_invariant_block_size,
+                ),
+                device=device,
+                dtype=torch.float32,
+            )
+            return conv_state, ssm_state
         ssm_dtype = self.in_proj.weight.dtype if dtype is None else dtype
         # ssm_dtype = torch.float32
         ssm_state = torch.zeros(
@@ -1548,9 +1607,18 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         )
         return conv_state, ssm_state
 
-    def mamba_state_shapes_per_request(self) -> Tuple[Tuple[int], Tuple[int]]:
+    def mamba_state_shapes_per_request(self) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
         """Returns the Mamba conv and SSM state shapes per request."""
         conv_states_shape = (self.conv1d.weight.shape[0], self.d_conv)
+        if self.config.batch_invariant_mode:
+            return conv_states_shape, (
+                GDPCache.storage_size(
+                    self.nheads_local_tp,
+                    self.d_state,
+                    self.headdim,
+                    self.config.gdp_batch_invariant_block_size,
+                ),
+            )
         ssm_states_shape = (self.nheads_local_tp, self.d_state, self.headdim)
         return (conv_states_shape, ssm_states_shape)
 
@@ -1581,21 +1649,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
             self.layer_number not in inference_context.key_value_memory_dict
             or batch_size != self.cached_batch_size
         ):
-            conv_state = torch.zeros(
-                batch_size,
-                self.conv1d.weight.shape[0],
-                self.d_conv,
-                device=self.conv1d.weight.device,
-                dtype=self.conv1d.weight.dtype,
-            )
-            ssm_state = torch.zeros(
-                batch_size,
-                self.nheads_local_tp,
-                self.d_state,
-                self.headdim,
-                device=self.in_proj.weight.device,
-                dtype=self.in_proj.weight.dtype,
-            )
+            conv_state, ssm_state = self.allocate_inference_cache(batch_size, 0)
             inference_context.key_value_memory_dict[self.layer_number] = (conv_state, ssm_state)
             self.cached_batch_size = batch_size
         else:

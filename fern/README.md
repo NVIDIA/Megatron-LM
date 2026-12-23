@@ -1,8 +1,9 @@
 # Fern documentation CI
 
-The Fern site publishes the content in `docs/` as **Nightly** and links to
-previous developer guides through **Archives**. Publishing tags select a Git
-revision; they do not create version snapshots or change the version selector.
+Fern builds the default **nightly** guide and the site configuration from `main`.
+**0.21.0 (latest)** uses the `core_v0.21.0` release tag. **Archives** links to
+older guides. To promote a new release, update the release entry's `display-name`,
+`ref` and `slug` together in `fern/docs.yml` on `main`.
 
 Use Node.js 22 and the CLI version from `fern.config.json`. From the repository
 root, install the CLI and run the same checks as CI:
@@ -23,7 +24,7 @@ fern docs broken-links --strict
 | `fern-docs-preview-request.yml` | Docs changes pushed by the existing synchronization process to `pull-request/<number>`. Runs the project's pinned preflight without Fern credentials. |
 | `fern-docs-preview.yml` | After a successful preview-request run on a synchronized PR branch. Validates the revision, waits for `fern-preview` approval, then updates a stable preview and one bot comment, including for fork PRs. |
 | `fern-docs-staging.yml` | Docs changes on `main`, or manual runs on `main`. Updates the shared `megatron-lm-staging` preview and links it in the run summary. |
-| `fern-docs-publish.yml` | `docs/v*` tag pushes, or manual runs on `main` or a tag. Runs validation on that revision before publishing production. |
+| `fern-docs-publish.yml` | Runs daily at 10:00 UTC or manually on `main`. Publishes the validated revision of `main` to production. |
 | `fern-docs-version-bump.yml` | Final `core_vX.Y.Z` releases, or a manually supplied version. Opens a draft PR adding the release to `versions/archives.mdx`. Existing entries are left unchanged. |
 
 Staging runs independently of validation. PR previews require their own validation
@@ -39,10 +40,10 @@ in the step that deploys the site.
 
 ## Preview approval flow
 
-Authors keep their PR branches in forks. Once the existing copy-pr-bot process
-synchronizes an eligible PR into `pull-request/<number>`, documentation changes
-trigger the secretless preview-request workflow and its shared CI preflight.
-Draft PRs are excluded, matching the repository's ready-for-review process.
+Documentation changes trigger the preview-request workflow and its shared CI preflight
+when copy-pr-bot synchronizes an open PR to `pull-request/<number>`, including a draft
+from a fork. A maintainer can synchronize the draft by starting CI with `/ci <full-head-sha>`
+or requesting an Autobot review with `/review <full-head-sha>` in a PR comment.
 
 A successful request triggers the preview workflow from the default branch.
 It verifies the requesting workflow ID, the current synchronized branch SHA,
@@ -59,12 +60,12 @@ separately at the immutable synchronized SHA. Symlinks in those trees are reject
 and `fern.config.json` is replaced with the trusted CLI and organization settings.
 Changes to the CLI pin therefore take effect in previews after merging to `main`.
 
-After validation, a reviewer approves the `fern-preview` deployment in Actions.
-The workflow rechecks the PR and synchronized branch after approval and only then
-publishes. New commits supersede old requests and require a new approval; closed,
-draft, or superseded requests are skipped. If the PR changes during publishing,
-the workflow leaves its preview comment unchanged. Rerun the preview-request
-workflow for the current synchronized commit to request another preview.
+After validation and any approvals configured for the `fern-preview` environment,
+the workflow rechecks the PR and synchronized branch before publishing. Closing
+the PR or synchronizing a newer commit makes the old request ineligible. If the
+PR changes during publishing, the workflow leaves its preview comment unchanged.
+Rerun the preview-request workflow for the current synchronized commit to request
+another preview.
 
 Both workflows and their helper must first be merged to `main` before this flow
 can run. The existing test-queue approval is not used: it skips docs-only PRs.
@@ -77,11 +78,8 @@ can run. The existing test-queue approval is not used: it skips docs-only PRs.
   restricted to `main`. Preview publishing uses the same `FERN_TOKEN` repository
   secret as staging and production. The environment name in YAML alone does not
   enforce approval.
-- Configure the `fern-publish` environment with required reviewers and allowed
-  refs matching `main` and `docs/v*` tags. The workflow references this environment;
-  its approval and ref rules must be configured in GitHub settings. Manual tag
-  runs can select tags outside the automatic `docs/v*` filter, so environment
-  rules must enforce the intended tag policy.
+- Restrict the `fern-publish` environment to the `main` branch in GitHub settings.
+  Any required reviewers configured there must approve each deployment.
 - Require the `Fern docs (check)` workflow's `check` job through the repository's
   branch protection or ruleset if documentation validation should gate merging.
 - For archive-update PRs, set `FERN_DOCS_BOT_FORK` to a personal fork in
@@ -92,5 +90,5 @@ can run. The existing test-queue approval is not used: it skips docs-only PRs.
 
 Merge an archive-link PR once the versioned guide is available at the archive
 URL. For a pre-Fern release, select `publish-docs` when running the engineering
-release workflow to build its Sphinx archive. After merging the archive link,
-update the Fern site with a `docs/v*` tag or manual dispatch.
+release workflow to build its Sphinx archive. The next nightly build publishes
+the archive link after it merges into `main`.

@@ -30,6 +30,7 @@
     See ``docs/developer/parallel-state-deprecation.md``.
 """
 
+import enum
 import logging
 import os
 import warnings
@@ -42,7 +43,7 @@ import torch
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 
 from .tensor_parallel.gtp_parallel_layout import GTPParallelLayout
-from .utils import GlobalMemoryBuffer, is_torch_min_version
+from .utils import destroy_global_memory_buffer, get_global_memory_buffer, is_torch_min_version
 
 if TYPE_CHECKING:
     from .process_groups_config import ProcessGroupCollection
@@ -192,14 +193,45 @@ _TENSOR_AND_DATA_PARALLEL_GROUP_WITH_CP = None
 # Paralel group of all GPUs in a distributed optimizer instance
 _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP = None
 
-# Memory buffers to avoid dynamic memory allocation
-_GLOBAL_MEMORY_BUFFER = None
 
-
-# List of all process groups
-# Used for updating the timeout for all process groups
-# None represents the default process group
+# Member groups recorded by create_group, in creation order, for timeout updates
+# and teardown. The first entry, None, represents the default process group.
 _global_process_group_list = None
+
+
+class TeardownStage(enum.IntEnum):
+    """Stages of destroy_model_parallel(), in execution order."""
+
+    VALIDATE = 0
+    """Raise if teardown must not start. Runs before anything is released."""
+
+    RELEASE_COMMUNICATION = 1
+    """Release contexts and buffers that use model-parallel communicators."""
+
+    RELEASE_CUDA_GRAPHS = 2
+    """Release captured CUDA graphs, which keep the communicators they captured alive."""
+
+    RESET_STATE = 3
+    """Reset library state that refers to the ending lifetime's process groups."""
+
+
+# Teardown callbacks by stage. See register_model_parallel_teardown().
+_MODEL_PARALLEL_TEARDOWN_CALLBACKS = {stage: [] for stage in TeardownStage}
+
+
+def register_model_parallel_teardown(stage: TeardownStage, callback: Callable[[], None]) -> None:
+    """Run ``callback`` at ``stage`` of every destroy_model_parallel() call.
+
+    Modules that cache resources bound to model-parallel process groups register a
+    callback when they are imported, so this module does not depend on them. Callbacks
+    run whether or not their resource exists, so they must be cheap and idempotent.
+    Within a stage, callbacks run in reverse registration order: a module registers
+    after the modules it imports, so it releases its resources before theirs.
+    Registering the same callback again has no effect.
+    """
+    callbacks = _MODEL_PARALLEL_TEARDOWN_CALLBACKS[stage]
+    if callback not in callbacks:
+        callbacks.append(callback)
 
 
 def get_nccl_options(pg_name, nccl_comm_cfgs):
@@ -298,7 +330,7 @@ def create_group(
     if _global_process_group_list is None:
         # None stands for the default process group
         _global_process_group_list = [None]
-    if torch.distributed.get_rank() in ranks:
+    if group is not None and group != torch.distributed.GroupMember.NON_GROUP_MEMBER:
         _global_process_group_list.append(group)
     return group
 
@@ -688,6 +720,61 @@ def _inject_gtp_remat_axis(order_str: str, after: str = "cp") -> str:
     return "-".join(toks)
 
 
+def _load_nccl_comm_cfgs(
+    nccl_communicator_config_path: Optional[str], high_priority_stream_groups: Optional[List[str]]
+) -> dict:
+    """Load the NCCL communicator configurations and mark the high priority stream groups."""
+    nccl_comm_cfgs = {}
+    if nccl_communicator_config_path is not None:
+        try:
+            import yaml
+        except ImportError:
+            raise RuntimeError(
+                "Cannot import `yaml`. Setting custom nccl communicator configs "
+                "requires the yaml package."
+            )
+
+        with open(nccl_communicator_config_path, "r") as stream:
+            nccl_comm_cfgs = yaml.safe_load(stream)
+
+    # Set is_high_priority_stream flag to the nccl_comm_cfgs if it is in high_priority_stream_groups
+    high_priority_stream_groups = high_priority_stream_groups or []
+    for pg_name in high_priority_stream_groups:
+        overwrite_nccl_comm_cfgs(nccl_comm_cfgs, pg_name, ("is_high_priority_stream", True))
+    return nccl_comm_cfgs
+
+
+def _assert_process_groups_not_initialized() -> None:
+    """Fail if process groups are registered that destroy_model_parallel() has not cleared."""
+    for group, description in (
+        (_DATA_PARALLEL_GROUP, "data parallel group"),
+        (_GTP_WEIGHT_REMAT_GROUP, "generalized tensor parallel group"),
+        (_CONTEXT_PARALLEL_GROUP, "context parallel group"),
+        (_MODEL_PARALLEL_GROUP, "model parallel group"),
+        (_TENSOR_MODEL_PARALLEL_GROUP, "tensor model parallel group"),
+        (_PIPELINE_MODEL_PARALLEL_GROUP, "pipeline model parallel group"),
+        (_EMBEDDING_GROUP, "embedding group"),
+        (_POSITION_EMBEDDING_GROUP, "position embedding group"),
+        (_TENSOR_AND_DATA_PARALLEL_GROUP, "Tensor + data parallel group"),
+        (_TENSOR_AND_CONTEXT_PARALLEL_GROUP, "Tensor + context parallel group"),
+        (_EXPERT_GTP_WEIGHT_REMAT_GROUP, "Expert generalized tensor parallel group"),
+        (_EXPERT_MODEL_PARALLEL_GROUP, "Expert parallel group"),
+        (_EXPERT_TENSOR_PARALLEL_GROUP, "Expert tensor model parallel group"),
+        (_EXPERT_TENSOR_AND_MODEL_PARALLEL_GROUP, "Expert tensor + model parallel group"),
+        (
+            _EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP,
+            "The expert_tensor_model_pipeline parallel group",
+        ),
+        (_EXPERT_DATA_PARALLEL_GROUP, "Expert data group"),
+        (_EXPERT_DATA_PARALLEL_GROUP_GLOO, "Expert data group-gloo"),
+        (_INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP, "Intra partial expert data group"),
+        (_INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO, "Intra partial expert data group-gloo"),
+        (_INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP, "Inter partial expert data group"),
+        (_INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP, "Intra distributed optimizer instance group"),
+    ):
+        assert group is None, f"{description} is already initialized"
+
+
 # pylint: disable=C0301
 def initialize_model_parallel(
     tensor_model_parallel_size: int = 1,
@@ -935,6 +1022,10 @@ def initialize_model_parallel(
     if get_position_embedding_ranks is None:
         get_position_embedding_ranks = default_position_embedding_ranks
 
+    # Finalization may run on a different thread during in-process restart. DTensor
+    # caches are thread-local, so invalidate them on the model's thread as well.
+    _clear_dtensor_sharding_cache()
+
     # Get world size and rank. Ensure some consistencies.
     assert torch.distributed.is_initialized()
     world_size: int = (
@@ -997,23 +1088,12 @@ def initialize_model_parallel(
     if use_local_synchronization and torch.distributed.get_backend() == "mpi":
         raise ValueError("MPI backend doesn't support use_local_synchronization=True")
 
-    nccl_comm_cfgs = {}
-    if nccl_communicator_config_path is not None:
-        try:
-            import yaml
-        except ImportError:
-            raise RuntimeError(
-                "Cannot import `yaml`. Setting custom nccl communicator configs "
-                "requires the yaml package."
-            )
+    # Fail before creating any group.
+    _assert_process_groups_not_initialized()
 
-        with open(nccl_communicator_config_path, "r") as stream:
-            nccl_comm_cfgs = yaml.safe_load(stream)
-
-    # Set is_high_priority_stream flag to the nccl_comm_cfgs if it is in high_priority_stream_groups
-    high_priority_stream_groups = high_priority_stream_groups or []
-    for pg_name in high_priority_stream_groups:
-        overwrite_nccl_comm_cfgs(nccl_comm_cfgs, pg_name, ("is_high_priority_stream", True))
+    nccl_comm_cfgs = _load_nccl_comm_cfgs(
+        nccl_communicator_config_path, high_priority_stream_groups
+    )
 
     decoder_order = _inject_gtp_remat_axis(order, after="cp")
 
@@ -1089,7 +1169,6 @@ def initialize_model_parallel(
     global _DATA_PARALLEL_GLOBAL_RANKS_WITH_CP
     global _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP
     global _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO
-    assert _DATA_PARALLEL_GROUP is None, "data parallel group is already initialized"
 
     num_weight_replicas = len(weight_replica_rank_sets[0])
     assert (
@@ -1100,9 +1179,6 @@ def initialize_model_parallel(
     # Build the actual weight-shard group, independently of the token layout.
     global _GTP_WEIGHT_REMAT_GROUP
     global _GTP_WEIGHT_REMAT_GLOBAL_RANKS
-    assert (
-        _GTP_WEIGHT_REMAT_GROUP is None
-    ), "generalized tensor parallel group is already initialized"
     for gtp_ranks in weight_rank_generator.get_ranks("gtp_remat"):
         group = create_group(
             gtp_ranks,
@@ -1360,7 +1436,6 @@ def initialize_model_parallel(
     # Build the context-parallel groups.
     global _CONTEXT_PARALLEL_GROUP
     global _CONTEXT_PARALLEL_GLOBAL_RANKS
-    assert _CONTEXT_PARALLEL_GROUP is None, 'context parallel group is already initialized'
     for ranks in token_rank_generator.get_ranks("cp"):
         if not use_local_synchronization or rank in ranks:
             group = create_group(
@@ -1394,7 +1469,6 @@ def initialize_model_parallel(
     # 'tp-gtp_remat-pp' token spans it directly; with gtp_remat=1 it reduces to plain tp-pp groups.
     global _MODEL_PARALLEL_GROUP
     global _MODEL_PARALLEL_GLOBAL_RANKS
-    assert _MODEL_PARALLEL_GROUP is None, 'model parallel group is already initialized'
     for ranks in weight_rank_generator.get_ranks("tp-gtp_remat-pp"):
         if not use_local_synchronization or rank in ranks:
             group = create_group(
@@ -1411,9 +1485,6 @@ def initialize_model_parallel(
     # Build the tensor model-parallel groups.
     global _TENSOR_MODEL_PARALLEL_GROUP
     global _TENSOR_MODEL_PARALLEL_GLOBAL_RANKS
-    assert (
-        _TENSOR_MODEL_PARALLEL_GROUP is None
-    ), 'tensor model parallel group is already initialized'
     for ranks in token_rank_generator.get_ranks("tp"):
         if not use_local_synchronization or rank in ranks:
             group = create_group(
@@ -1431,15 +1502,10 @@ def initialize_model_parallel(
     # (first and last rank in each pipeline model-parallel group).
     global _PIPELINE_MODEL_PARALLEL_GROUP
     global _PIPELINE_GLOBAL_RANKS
-    assert (
-        _PIPELINE_MODEL_PARALLEL_GROUP is None
-    ), "pipeline model parallel group is already initialized"
     global _EMBEDDING_GROUP
     global _EMBEDDING_GLOBAL_RANKS
-    assert _EMBEDDING_GROUP is None, "embedding group is already initialized"
     global _POSITION_EMBEDDING_GROUP
     global _POSITION_EMBEDDING_GLOBAL_RANKS
-    assert _POSITION_EMBEDDING_GROUP is None, "position embedding group is already initialized"
     if pipeline_model_parallel_comm_backend == "ucc":
         # The UCC backend provides two key benefits:
         # 1) Achieves better bandwidth utilization than NCCL when using InfiniBand links.
@@ -1577,9 +1643,6 @@ def initialize_model_parallel(
     # Build the tensor + data parallel groups.
     global _TENSOR_AND_DATA_PARALLEL_GROUP
     global _TENSOR_AND_DATA_PARALLEL_GROUP_WITH_CP
-    assert (
-        _TENSOR_AND_DATA_PARALLEL_GROUP is None
-    ), 'Tensor + data parallel group is already initialized'
     # Spans gtp_remat (like dp): gtp_remat peers are distinct-data ranks, so this group serves both
     # FP8 amax reduction and the MoE router's expert-bias / load-balancing token reduction. The
     # gtp_remat axis is a no-op when its size is 1.
@@ -1607,9 +1670,6 @@ def initialize_model_parallel(
             _TENSOR_AND_DATA_PARALLEL_GROUP = group
 
     global _TENSOR_AND_CONTEXT_PARALLEL_GROUP
-    assert (
-        _TENSOR_AND_CONTEXT_PARALLEL_GROUP is None
-    ), 'Tensor + context parallel group is already initialized'
     for ranks in token_rank_generator.get_ranks("tp-cp"):
         if not use_local_synchronization or rank in ranks:
             group = create_group(
@@ -1627,9 +1687,6 @@ def initialize_model_parallel(
     # Expert GTP_remat overlaps with the expert DP domain (experts don't use CP).
     global _EXPERT_GTP_WEIGHT_REMAT_GROUP
     global _EXPERT_GTP_WEIGHT_REMAT_GLOBAL_RANKS
-    assert (
-        _EXPERT_GTP_WEIGHT_REMAT_GROUP is None
-    ), 'Expert generalized tensor parallel group is already initialized'
     # EGTP shard groups are get_ranks('gtp_remat') on the expert generator (singletons when
     # expert_gtp_remat_size == 1). See RankGenerator.get_gtp_ranks.
     for egtp_ranks in expert_decoder_rank_generator.get_gtp_ranks(expert_gtp_remat_size):
@@ -1645,7 +1702,6 @@ def initialize_model_parallel(
 
     # Build the expert model parallel group
     global _EXPERT_MODEL_PARALLEL_GROUP, _EXPERT_MODEL_PARALLEL_RANKS
-    assert _EXPERT_MODEL_PARALLEL_GROUP is None, 'Expert parallel group is already initialized'
     for ranks in expert_decoder_rank_generator.get_ranks('ep'):
         if not use_local_synchronization or rank in ranks:
             group = create_group(
@@ -1665,9 +1721,6 @@ def initialize_model_parallel(
 
     # Build the expert tensor parallel group
     global _EXPERT_TENSOR_PARALLEL_GROUP
-    assert (
-        _EXPERT_TENSOR_PARALLEL_GROUP is None
-    ), 'Expert tensor model parallel group is already initialized'
     for ranks in expert_decoder_rank_generator.get_ranks('tp'):
         if not use_local_synchronization or rank in ranks:
             group = create_group(
@@ -1684,9 +1737,6 @@ def initialize_model_parallel(
 
     # Build the tensor + expert parallel groups
     global _EXPERT_TENSOR_AND_MODEL_PARALLEL_GROUP
-    assert (
-        _EXPERT_TENSOR_AND_MODEL_PARALLEL_GROUP is None
-    ), 'Expert tensor + model parallel group is already initialized'
     for ranks in expert_decoder_rank_generator.get_ranks('tp-ep'):
         if not use_local_synchronization or rank in ranks:
             group = create_group(
@@ -1703,9 +1753,6 @@ def initialize_model_parallel(
 
     # Build the expert+tensor+pipeline parallel groups
     global _EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP
-    assert (
-        _EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP is None
-    ), 'The expert_tensor_model_pipeline parallel group is already initialized'
     for ranks in expert_decoder_rank_generator.get_ranks('tp-ep-pp'):
         if not use_local_synchronization or rank in ranks:
             group = create_group(
@@ -1736,21 +1783,10 @@ def initialize_model_parallel(
 
     # Build the expert data parallel group
     global _EXPERT_DATA_PARALLEL_GROUP
-    assert _EXPERT_DATA_PARALLEL_GROUP is None, "Expert data group is already initialized"
     global _EXPERT_DATA_PARALLEL_GROUP_GLOO
-    assert _EXPERT_DATA_PARALLEL_GROUP_GLOO is None, "Expert data group-gloo is already initialized"
     global _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP
-    assert (
-        _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP is None
-    ), "Intra partial expert data group is already initialized"
     global _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO
-    assert (
-        _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO is None
-    ), "Intra partial expert data group-gloo is already initialized"
     global _INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP
-    assert (
-        _INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP is None
-    ), "Inter partial expert data group is already initialized"
 
     assert (
         expert_data_parallel_size % expert_num_distributed_optimizer_instances == 0
@@ -1868,9 +1904,6 @@ def initialize_model_parallel(
 
     # build the intra distributed optimizer instance group
     global _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP
-    assert (
-        _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP is None
-    ), "Intra distributed optimizer instance group is already initialized"
 
     if gtp_remat_size > 1 or expert_gtp_remat_size > 1:
         # GTP_remat requires num_distributed_optimizer_instances == 1 (asserted above); dist-opt
@@ -1908,12 +1941,6 @@ def initialize_model_parallel(
                 if rank in intra_dist_opt_ranks:
                     _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP = intra_dist_opt_instance_group
                 intra_dist_opt_ranks = []
-
-    # Initialize global memory buffer
-    # This isn't really "parallel state" but there isn't another good place to
-    # put this. If we end up with a more generic initialization of megatron-core
-    # we could stick it there
-    _set_global_memory_buffer()
 
     # Bootstrap compatibility: ordinary groups still come from the existing MPU grid.
     # Import here because process_groups_config itself imports parallel_state.
@@ -3205,22 +3232,12 @@ def get_inter_distributed_optimizer_instance_group(check_initialized=True, exper
 
 
 def _set_global_memory_buffer():
-    """Initialize global buffer."""
-    global _GLOBAL_MEMORY_BUFFER
-    assert _GLOBAL_MEMORY_BUFFER is None, "global memory buffer is already initialized"
-    _GLOBAL_MEMORY_BUFFER = GlobalMemoryBuffer()
+    """Create the process-wide GlobalMemoryBuffer if it does not exist yet.
 
-
-def get_global_memory_buffer():
-    """Return the global GlobalMemoryBuffer object"""
-    assert _GLOBAL_MEMORY_BUFFER is not None, "global memory buffer is not initialized"
-    return _GLOBAL_MEMORY_BUFFER
-
-
-def destroy_global_memory_buffer():
-    """Sets the global memory buffer to None"""
-    global _GLOBAL_MEMORY_BUFFER
-    _GLOBAL_MEMORY_BUFFER = None
+    Calling this is optional: get_global_memory_buffer (from megatron.core.utils) creates the
+    buffer on first use.
+    """
+    get_global_memory_buffer()
 
 
 def get_all_ranks():
@@ -3237,29 +3254,89 @@ def get_all_ranks():
     return "_".join(map(lambda x: str(x or 0), ranks))
 
 
-def destroy_model_parallel():
-    """Set the groups to none."""
-    # MoonEP's symmetric-memory windows must be released while their expert process group
-    # is still alive. Idempotent and a no-op when virtual experts were never initialized.
-    try:
-        from megatron.core.transformer.moe.virtual_expert_load_balancer import (
-            VirtualExpertLoadBalancer,
-        )
+def _destroy_created_process_groups():
+    """Destroy this rank's created groups in reverse order, preserving WORLD."""
+    global _global_process_group_list
+    # create_group records each creation once; aliases do not add entries. None is
+    # the default group used by update_pg_timeout, which this function does not own.
+    groups = _global_process_group_list or []
+    _global_process_group_list = None
+    first_error = None
+    for group in reversed(groups):
+        if group is not None and group in torch.distributed.distributed_c10d._world.pg_map:
+            try:
+                torch.distributed.destroy_process_group(group)
+            except Exception as error:
+                logger.warning("Failed to destroy a model-parallel process group.", exc_info=True)
+                if first_error is None:
+                    first_error = error
+    if first_error is not None:
+        raise first_error
 
-        VirtualExpertLoadBalancer.finalize()
-    except Exception:
-        logger.warning("Failed to finalize MoonEP resources during teardown", exc_info=True)
 
-    # Release the NCCL EP context (if the 'ncclep' flex dispatcher bootstrapped one) before the
-    # process group's communicator is torn down. TE registers an atexit ep_finalize that would
-    # otherwise run after dist.destroy_process_group() and hit a "corrupted comm object" at exit.
-    # Idempotent and a no-op when NCCL EP was never bootstrapped.
-    try:
-        from megatron.core.transformer.moe.fused_a2a import nccl_ep_finalize
+def _clear_dtensor_sharding_cache():
+    """Invalidate this thread's sharding specs, which can name a previous lifetime's groups."""
+    from torch.distributed.tensor import DTensor
 
-        nccl_ep_finalize()
-    except Exception:  # finalize must never block teardown
-        pass
+    cache = DTensor._op_dispatcher.sharding_propagator.propagate_op_sharding
+    if is_torch_min_version("2.10.0"):
+        cache.cache_clear()
+        # The C++ dispatch fast path keeps its own sharding cache in front of the LRU.
+        torch._C._clear_DTensor_sharding_propagator_cache()
+    else:
+        # LocalLRUCache exposes cache_clear() from torch 2.10; before that, clear the LRU
+        # it wraps.
+        cache.cache.cache_clear()
+
+
+def destroy_model_parallel() -> None:
+    """Destroy model-parallel process groups and clear their global state.
+
+    Call on every member of each group after communications and Transformer Engine
+    autocast contexts have finished. Release any CUDA graphs managed by the caller
+    (including TE graphed callables) before invoking this function. The default
+    process group is preserved.
+
+    Teardown runs the registered TeardownStage.VALIDATE callbacks, runs the remaining
+    stages' callbacks in stage order while the groups still exist, clears this module's
+    state, and destroys the created groups last. See register_model_parallel_teardown().
+
+    Raises:
+        RuntimeError: A validation callback refused teardown, for example because a TE
+            autocast context is still active. Nothing has been released.
+        Exception: A resource or process group could not be released. If a callback
+            fails, the remaining callbacks still run, and the first failure is raised
+            before any group is destroyed or module state is cleared. Group destruction
+            attempts all registered groups before reporting the first failure.
+    """
+    callbacks = _MODEL_PARALLEL_TEARDOWN_CALLBACKS
+    for validate in reversed(callbacks[TeardownStage.VALIDATE]):
+        validate()
+
+    # Release cached resources while their process groups still exist. Run every
+    # callback even if one fails: some releases rendezvous with peer ranks, which run
+    # all of them.
+    first_error = None
+    for stage in (
+        TeardownStage.RELEASE_COMMUNICATION,
+        TeardownStage.RELEASE_CUDA_GRAPHS,
+        TeardownStage.RESET_STATE,
+    ):
+        for release in reversed(callbacks[stage]):
+            try:
+                release()
+            except Exception as error:
+                logger.warning("Failed to release a model-parallel resource.", exc_info=True)
+                if first_error is None:
+                    first_error = error
+    # A resource that failed to release may still use its communicator, so destroying
+    # the group could wait forever. Keep the groups and this module's state.
+    if first_error is not None:
+        raise first_error
+
+    # DTensor's sharding cache compares meshes by layout, not process-group identity.
+    # A later initialization with the same layout would reuse specs naming dead groups.
+    _clear_dtensor_sharding_cache()
 
     global _MODEL_PARALLEL_GROUP
     _MODEL_PARALLEL_GROUP = None
@@ -3292,6 +3369,15 @@ def destroy_model_parallel():
 
     global _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP_REMAT
     _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP_REMAT = None
+
+    global _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP
+    _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP = None
+
+    global _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO
+    _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO = None
+
+    global _HIERARCHICAL_CONTEXT_PARALLEL_GROUPS
+    _HIERARCHICAL_CONTEXT_PARALLEL_GROUPS = None
 
     global _CONTEXT_PARALLEL_GROUP
     _CONTEXT_PARALLEL_GROUP = None
@@ -3341,27 +3427,12 @@ def destroy_model_parallel():
     global _MPU_PIPELINE_MODEL_PARALLEL_RANK
     _MPU_PIPELINE_MODEL_PARALLEL_RANK = None
 
-    global _GLOBAL_MEMORY_BUFFER
-    _GLOBAL_MEMORY_BUFFER = None
+    destroy_global_memory_buffer()
 
     global _DATA_PARALLEL_GROUP_GLOO
-    if (
-        _DATA_PARALLEL_GROUP_GLOO is not None
-        and torch.distributed.distributed_c10d._world.pg_map.get(_DATA_PARALLEL_GROUP_GLOO, None)
-        is not None
-    ):
-        torch.distributed.destroy_process_group(_DATA_PARALLEL_GROUP_GLOO)
     _DATA_PARALLEL_GROUP_GLOO = None
 
     global _DATA_PARALLEL_GROUP_WITH_CP_GLOO
-    if (
-        _DATA_PARALLEL_GROUP_WITH_CP_GLOO is not None
-        and torch.distributed.distributed_c10d._world.pg_map.get(
-            _DATA_PARALLEL_GROUP_WITH_CP_GLOO, None
-        )
-        is not None
-    ):
-        torch.distributed.destroy_process_group(_DATA_PARALLEL_GROUP_WITH_CP_GLOO)
     _DATA_PARALLEL_GROUP_WITH_CP_GLOO = None
 
     # Destroy parallel state related to expert parallelism.
@@ -3408,28 +3479,12 @@ def destroy_model_parallel():
     _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_WITH_GTP_REMAT = None
 
     global _EXPERT_DATA_PARALLEL_GROUP_GLOO
-    if (
-        _EXPERT_DATA_PARALLEL_GROUP_GLOO is not None
-        and torch.distributed.distributed_c10d._world.pg_map.get(
-            _EXPERT_DATA_PARALLEL_GROUP_GLOO, None
-        )
-        is not None
-    ):
-        torch.distributed.destroy_process_group(_EXPERT_DATA_PARALLEL_GROUP_GLOO)
     _EXPERT_DATA_PARALLEL_GROUP_GLOO = None
 
     global _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP
     _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP = None
 
     global _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO
-    if (
-        _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO is not None
-        and torch.distributed.distributed_c10d._world.pg_map.get(
-            _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO, None
-        )
-        is not None
-    ):
-        torch.distributed.destroy_process_group(_INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO)
     _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO = None
 
     global _INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP
@@ -3442,7 +3497,8 @@ def destroy_model_parallel():
     global _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP
     _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP = None
 
-    global _global_process_group_list
-    _global_process_group_list = None
-
     SymmetricMemoryManager.destroy()
+
+    # Destroy the tracked process groups last, after every cache above has released the
+    # resources it held on their communicators.
+    _destroy_created_process_groups()

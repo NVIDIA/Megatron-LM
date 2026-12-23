@@ -100,7 +100,12 @@ def project(tmp_path):
     (project / "tests/test_app.py").write_text(
         "from app import active\n\ndef test_active():\n    assert active(1) == 2\n"
     )
-    (project / "tests/test_other.py").write_text("def test_other():\n    assert 1 + 1 == 2\n")
+    (project / "tests/test_other.py").write_text(
+        "import unittest\n\n"
+        "class TestOther(unittest.TestCase):\n"
+        "    def test_other(self):\n"
+        "        self.assertEqual(1 + 1, 2)\n"
+    )
     return project
 
 
@@ -369,6 +374,76 @@ def test_changed_function_selects_and_runs_only_affected_cases_in_same_file(proj
     assert _snapshot(cache / "prod") == before
 
 
+@pytest.mark.parametrize("single_rank_selected", (True, False))
+def test_one_gpu_shards_get_only_the_selected_single_rank_tests(
+    project, cache, single_rank_selected
+):
+    # Each test prints its name and world size; test_wide[1] to [3] exist only at four ranks.
+    report = "    print(f'\\nran {request.node.name} at {os.environ[\"WORLD_SIZE\"]}')\n"
+    (project / "tests/test_one.py").write_text(
+        "import os\nimport pytest\n\n@pytest.mark.single_rank\ndef test_one(request):\n" + report
+    )
+    if not single_rank_selected:
+        # With test_one in the baseline, Testmon selects only the new test_wide.
+        baseline = _invoke(project, cache, "baseline")
+        assert baseline.returncode == 0, baseline.stdout + baseline.stderr
+    (project / "tests/test_wide.py").write_text(
+        "import os\nimport pytest\n\n"
+        "@pytest.mark.parametrize('rank', range(int(os.environ['WORLD_SIZE'])))\n"
+        "def test_wide(request, rank):\n" + report
+    )
+    selection = _invoke(project, cache, "select")
+    assert selection.returncode == 0, selection.stdout + selection.stderr
+    # Rank 0's selection, made at four ranks, stands in for the merge of all four.
+    phase = cache / ".testmon-work/prod"
+    (phase / "rank-0/selected-tests").rename(phase / "selected-tests")
+
+    runner = _source("tests/unit_tests/run_ci_test.sh")
+    result = subprocess.run(
+        ["bash", "-e", "-u", "-o", "pipefail"],
+        input="\n".join(
+            (
+                "PLATFORM=h100 IGNORE_ARGS=() MARKER_ARG='not flaky'",
+                "DISTRIBUTED_ARGS=(--nproc_per_node 4)",
+                SELECTED_RUN_STATE,
+                # A single one-GPU shard ahead of the full-width launch.
+                "declare -A UNIT_SINGLE_RANK=()",
+                "PACK_SINGLE_RANK=true NODE_DEVICES=(0) NODE_GPUS=1 LOG_DIR=logs",
+                # In place of uv and torchrun: the launch's coverage/pytest command, run once
+                # with the launch's world size.
+                "uv() {",
+                "    local world",
+                '    while [[ "$1 $2" != "-m coverage" ]]; do',
+                '        [[ "$1" != --nproc_per_node ]] || world="$2"',
+                "        shift",
+                "    done",
+                '    WORLD_SIZE="$world" "$TEST_PYTHON" "$@"',
+                "}",
+                _functions(runner, "run_selected_phase", "run_sharded", *SELECTED_RUN_FUNCTIONS),
+                "run_selected_phase prod",
+            )
+        ),
+        cwd=project,
+        env={
+            **os.environ,
+            "TEST_PYTHON": sys.executable,
+            "PYTHONPATH": str(project),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "UNIT_TESTMON_CACHE_DIR": str(cache),
+        },
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    # The shard takes test_one alone (pytest fails on an id that one rank does not collect), and
+    # does not start for a selection without single_rank tests (it would collect the whole tree).
+    expected = [f"ran test_wide[{rank}] at 4" for rank in range(4)]
+    if single_rank_selected:
+        expected.insert(0, "ran test_one at 1")
+    assert [line for line in result.stdout.splitlines() if line.startswith("ran ")] == expected
+
+
 @pytest.mark.parametrize("problem", ("missing", "corrupt", "schema", "runtime"))
 def test_invalid_baseline_falls_back_before_private_copy(project, cache, problem):
     database = cache / "prod/.testmondata"
@@ -549,6 +624,7 @@ def test_selected_test_failure_does_not_run_full_bucket(tmp_path):
     [
         ({}, "true"),
         ({"UNIT_TESTMON_REQUESTED": "false"}, "false"),
+        ({"UNIT_TEST_DIR": "tests/unit_tests/bridge"}, "false"),
         ({"EVENT_NAME": "merge_group"}, "false"),
         ({"REF": "refs/heads/main"}, "false"),
         ({"LABELS_VALID": "false"}, "false"),
@@ -561,12 +637,14 @@ def test_selected_test_failure_does_not_run_full_bucket(tmp_path):
 def test_pr_label_gate(overrides, expected):
     workflow = _source(".github/workflows/cicd-main.yml")
     start = workflow.index("          UNIT_TESTMON_ELIGIBLE=false")
-    end = workflow.index('\n\n          echo "scope=', start)
+    end = workflow.index('\n\n          echo "merge_queue_jobs=', start)
     gate = textwrap.dedent(workflow[start:end])
     environment = {
         **os.environ,
         "LABELS_VALID": "true",
         "UNIT_TESTMON_REQUESTED": "true",
+        "MERGE_QUEUE_JOBS": "false",
+        "UNIT_TEST_DIR": "",
         "IS_CI_WORKLOAD": "false",
         "IS_MERGE_GROUP": "false",
         "EVENT_NAME": "push",

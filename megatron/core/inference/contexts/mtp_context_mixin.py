@@ -41,28 +41,40 @@ class MTPContextMixin:
         Returns:
             (bool): True when the draft KV plane should be reserved.
         """
-        # The draft plane reserves exactly one attention slot, so the head must be one layer.
-        # `mtp_use_repeated_layer` is what guarantees that: it builds a single layer and applies
-        # it at every depth, where the non-repeated path builds `mtp_num_layers` of them.
+        if not (num_speculative_tokens > 0 and getattr(model_config, "mtp_num_layers", None)):
+            return False
+
+        # The draft plane reserves exactly one attention slot, so one MTP layer must draft every
+        # depth. `mtp_use_repeated_layer` guarantees that: it builds a single layer and applies it
+        # at every depth, where the non-repeated path builds `mtp_num_layers` of them. A
+        # non-repeated head of one layer drafts a single depth, so it fits too. MLA heads of that
+        # shape take the plane, since MLA cannot draft without one (`TextGenerationController`
+        # rejects MLA heads that get none); other heads of that shape draft without it.
+        multi_latent_attention = getattr(model_config, "multi_latent_attention", False)
         if not (
-            num_speculative_tokens > 0
-            and getattr(model_config, "mtp_num_layers", None)
-            and getattr(model_config, "mtp_use_repeated_layer", False)
+            getattr(model_config, "mtp_use_repeated_layer", False)
+            or (multi_latent_attention and model_config.mtp_num_layers == 1)
         ):
             return False
 
         if mtp_layer_type_list is None:
             # Non-hybrid model -- `HybridModel` builds a head only when the pattern has an MTP
             # section, so a hybrid head always exposes one. That layer is cloned from the last
-            # decoder layer spec, so it is attention by construction.
-            return True
+            # decoder layer spec, so it is attention by construction. With MLA the plane holds
+            # only the latent cache, so a head with an experimental attention variant (such as
+            # DSA, which also caches indexer keys) gets none.
+            return not (
+                multi_latent_attention
+                and getattr(model_config, "experimental_attention_variant", None) is not None
+            )
 
         # The reserved slot holds one layer's KV, so a head with a second attention layer would
         # have both depths read and write the same plane.
-        attention_symbols = (Symbols.ATTENTION, Symbols.DS_ATTENTION, Symbols.MLA)
-        num_attention = sum(t in attention_symbols for t in mtp_layer_type_list)
-        has_recurrent = any(t in (Symbols.MAMBA, Symbols.GDN) for t in mtp_layer_type_list)
-        return num_attention == 1 and not has_recurrent
+        num_attention = sum(t in Symbols.KV_CACHE_LAYERS for t in mtp_layer_type_list)
+        has_recurrent = any(t in Symbols.RECURRENT_STATE_LAYERS for t in mtp_layer_type_list)
+        # With MLA, that layer must be plain MLA (not DSA), for the same reason.
+        is_plain_attention = not multi_latent_attention or Symbols.MLA in mtp_layer_type_list
+        return num_attention == 1 and not has_recurrent and is_plain_attention
 
     def _mtp_initialize_kv_cache(
         self, model_config, mtp_layer_type_list: Optional[List[str]]
@@ -279,7 +291,7 @@ class MTPContextMixin:
             return
         block_ids = self.kv_block_allocator.allocate_memory_blocks(total)
         assert block_ids is not None and block_ids.numel() == total
-        self._initialize_mha_value_pages(block_ids)
+        self._queue_kv_page_zeroing(block_ids)
         rows = torch.repeat_interleave(
             torch.arange(request_slice.start, request_slice.stop), counts
         )
@@ -310,7 +322,10 @@ class MTPContextMixin:
     # The draft attention reuses this context's KV `memory_buffer` (slot `mtp_kv_layer_slot`)
     # and main's block table. Each draft depth is a decode-style forward: one token per active
     # request, written at its own draft position and attending over its own history
-    # (write-then-attend). RoPE is assumed absent.
+    # (write-then-attend). The draft forwards give attention no rotary embeddings: a head without
+    # MLA runs without RoPE (`TextGenerationController` requires position_embedding_type='none'),
+    # and MLA applies its own RoPE at the token positions the write maps publish, which are the
+    # draft write positions.
     #
     # There is NO persistent per-request draft length. Depth 0's write position is DERIVED each
     # step as `base_position - 1` (roll-by-one). Because the main KV offsets it comes from are
@@ -464,6 +479,53 @@ class MTPContextMixin:
             max_seqlen_k=max_seqlen_k,
             token_count=n,
             padded_token_count=padded,
+        )
+
+    def _mtp_setup_commit_graphed(
+        self,
+        active_request_count: int,
+        padded_count: int,
+        accepted_counts: Optional[Tensor] = None,
+        base_positions: Optional[Tensor] = None,
+        block_table_src: Optional[Tensor] = None,
+    ) -> None:
+        """Publish the metadata for a CUDA-graphed (fixed-shape) commit pass.
+
+        Every request contributes `num_speculative_tokens` rows, so the forward's shape depends
+        only on `padded_count` and one graph per request count serves every step. With no
+        `accepted_counts` (CUDA-graph capture and EP dummy forwards), every row writes the dummy
+        block and attends over the dummy block's first `num_speculative_tokens` positions.
+
+        Args:
+            active_request_count (int): Decode requests whose accepted drafts are refreshed.
+            padded_count (int): Request slots the forward launches over.
+            accepted_counts (Optional[Tensor]): [>=active_request_count] accepted drafts.
+            base_positions (Optional[Tensor]): [>=active_request_count] position of each
+                request's next draft, one past its last committed token.
+            block_table_src (Optional[Tensor]): [>=active_request_count, max_kv_block_count]
+                block ids per request.
+        """
+        assert self.enable_mtp_kv_cache
+        mtp = self.mtp_metadata
+        num_slots = self.num_speculative_tokens
+        if accepted_counts is None:
+            accepted_counts = mtp.capture_accepted_counts
+            base_positions = mtp.capture_base_positions
+            block_table_src = None
+            active_request_count = padded_count
+        mtp.begin_commit_graphed(active_request_count, padded_count, block_table_src)
+        mtp.write_commit_step_metadata(
+            self.gpu_view, accepted_counts, base_positions, num_slots=num_slots
+        )
+        # Fixed capture-time KV bound, as in the graphed draft loop: kv_length = start + slots
+        # never exceeds the draft loop's own last kv_length.
+        self._mtp_activate_attn_metadata(
+            graphed=True,
+            padded_request_count=padded_count,
+            max_seqlen_q=num_slots,
+            max_seqlen_k=self.graph_attn_metadata["mha_metadata"].max_seqlen,
+            token_count=active_request_count * num_slots,
+            padded_token_count=padded_count * num_slots,
         )
 
     def _mtp_setup_prefill_step(
