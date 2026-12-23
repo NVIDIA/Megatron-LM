@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""DeepSeek-V4 recipes build, serialize and finalize as native MLM configs, offline."""
+"""Verify the DeepSeek-V4 proxy recipe offline."""
 
 import json
 from copy import deepcopy
@@ -15,48 +15,24 @@ from megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_config import DeepS
 from megatron.bridge.models.deepseek.deepseek_v4.recipes.gb200 import deepseek_v4 as gb200_recipes
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols, parse_hybrid_pattern
-from megatron.core.optimizer.optimizer_config import resolve_layer_wise_distributed_optimizer
-from megatron.core.quantization.quant_config import RecipeConfig
-from megatron.training.argument_utils import resolve_tokenizer_vocab_size
 from megatron.training.config import PretrainConfigContainer, container
-from megatron.training.vocab_utils import build_tokenizer_and_pad_vocab_size
 
 FLASH_ID = "deepseek-ai/DeepSeek-V4-Flash"
-# The config.json the recipes read; the fixture name carries the Hugging Face revision it was
-# copied from.
-HF_FIXTURES = {FLASH_ID: "deepseek_v4_flash_60d8d707_config.json"}
-
-# (recipe name, GPUs it is written for)
-RECIPES = [
-    ("deepseek_v4_flash_pretrain_64gpu_gb200_bf16_config", 64),
-    ("deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_config", 64),
-    ("deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config", 64),
-    ("deepseek_v4_flash_pretrain_64gpu_gb200_bf16_muon_config", 64),
-    ("deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_config", 8),
-]
-NAMES = [name for name, _ in RECIPES]
-RECIPE_PARAMS = [pytest.param(name, size, id=name) for name, size in RECIPES]
-NULL_TOKENIZER_PARAMS = [param for param in RECIPE_PARAMS if "proxy" not in param.values[0]]
-MUON_PARAMS = [param for param in RECIPE_PARAMS if "muon" in param.values[0]]
-
-
-def _recipe(name):
-    """Return the recipe function ``name``."""
-    return getattr(gb200_recipes, name)
+HF_FIXTURE = Path(__file__).parent / "fixtures" / "deepseek_v4_flash_60d8d707_config.json"
+RECIPE = gb200_recipes.deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_config
 
 
 @pytest.fixture(autouse=True)
 def hf_config_reads(monkeypatch):
-    """Serve the recipes' Hugging Face config locally and record which ones a recipe reads."""
+    """Serve the Hugging Face config locally and record the requested model."""
     reads = []
 
     def load_config(path, *args, **kwargs):
         reads.append(str(path))
-        # Like Bridge, the recipes read the repository's default revision. The config has no
+        # Like Bridge, the recipe reads the repository's default revision. The config has no
         # auto_map, so it needs no remote code.
         assert kwargs.get("revision") is None and not kwargs.get("trust_remote_code")
-        fixture = Path(__file__).parent / "fixtures" / HF_FIXTURES[str(path)]
-        return DeepseekV4Config.from_dict(json.loads(fixture.read_text()))
+        return DeepseekV4Config.from_dict(json.loads(HF_FIXTURE.read_text()))
 
     monkeypatch.setattr(
         "megatron.bridge.conversion.auto_bridge.safe_load_config_with_retry", load_config
@@ -66,7 +42,7 @@ def hf_config_reads(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def gpu(monkeypatch):
-    """Answer the recipes', the converter's and finalization's GPU queries as a Hopper GPU, unless
+    """Answer the recipe's, the converter's and finalization's GPU queries as a Hopper GPU, unless
     a test says otherwise.
 
     Fused DSA kernel packages belong to the training environment, not to a recipe, so the config
@@ -94,44 +70,24 @@ def gpu(monkeypatch):
 
 @pytest.fixture
 def launch_size(monkeypatch):
-    """Finalize against the launch size a recipe is written for, not this test's ranks."""
-
-    def set_size(world_size):
-        monkeypatch.setattr(container, "safe_get_world_size", lambda: world_size)
-
-    return set_size
+    """Finalize the proxy for its eight-GPU launch."""
+    monkeypatch.setattr(container, "safe_get_world_size", lambda: 8)
 
 
-def _comparable(value):
-    """A serialized config with quantization recipes as mappings (RecipeConfig has no ``==``)."""
-    if isinstance(value, RecipeConfig):
-        return value.as_dict()
-    if isinstance(value, dict):
-        return {key: _comparable(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_comparable(item) for item in value]
-    return value
-
-
-@pytest.mark.parametrize("name,world_size", RECIPE_PARAMS)
-def test_recipe_validates_serializes_and_finalizes(
-    name, world_size, launch_size, tmp_path, monkeypatch
-):
+def test_recipe_validates_serializes_and_finalizes(launch_size, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    launch_size(world_size)
-    recipe = _recipe(name)
-    cfg = recipe()
+    cfg = RECIPE()
     # The conversion bridge's config for the Hugging Face architecture, as in Bridge.
     assert type(cfg.model) is DeepSeekV4ModelConfig
     # The recipe also names the step it trains with.
     assert cfg.forward_step == "megatron.training.forward_steps.llm_step:forward_step"
-    before = _comparable(deepcopy(cfg.to_dict()))
+    before = deepcopy(cfg.to_dict())
     cfg.validate()
-    assert _comparable(cfg.to_dict()) == before
-    assert _comparable(recipe().to_dict()) == before  # Every call builds fresh config sections.
+    assert cfg.to_dict() == before
+    assert RECIPE().to_dict() == before  # Every call builds fresh config sections.
 
     restored = PretrainConfigContainer.from_dict(cfg.to_dict())
-    assert _comparable(restored.to_dict()) == before
+    assert restored.to_dict() == before
     restored.finalize()
     model = restored.model.transformer
     assert restored.data.dataset_type is MockGPTDataset
@@ -140,9 +96,8 @@ def test_recipe_validates_serializes_and_finalizes(
     assert not (tmp_path / "megatron_experiments").exists()
 
 
-@pytest.mark.parametrize("name", NAMES)
-def test_architecture_comes_from_the_hf_config(name, hf_config_reads):
-    cfg = _recipe(name)()
+def test_architecture_comes_from_the_hf_config(hf_config_reads):
+    cfg = RECIPE()
     assert hf_config_reads == [FLASH_ID]
     assert cfg.model.extra_checkpoint_metadata == {"hf_model_id": FLASH_ID}
     model = cfg.model.transformer
@@ -154,94 +109,38 @@ def test_architecture_comes_from_the_hf_config(name, hf_config_reads):
     assert len(model.csa_compress_ratios) == model.num_layers + 2
 
 
-@pytest.mark.parametrize("name,world_size", RECIPE_PARAMS)
-def test_pipeline_segments_keep_attention_and_moe_pairs(name, world_size, launch_size):
-    launch_size(world_size)
-    cfg = _recipe(name)()
+def test_proxy_keeps_attention_and_moe_pairs(launch_size):
+    cfg = RECIPE()
     cfg.finalize()
     model = cfg.model.transformer
     main_pattern, _, mtp_pattern = cfg.model.hybrid_layer_pattern.partition(Symbols.MTP_SEPARATOR)
     assert mtp_pattern == "WE"
     assert parse_hybrid_pattern(cfg.model.hybrid_layer_pattern).mtp_num_depths == 1
-    segments = main_pattern.split(Symbols.PIPE)
-    stages = model.pipeline_model_parallel_size * (model.virtual_pipeline_model_parallel_size or 1)
-    assert len(segments) == stages
-    assert all(len(segment) % 2 == 0 and set(segment[1::2]) == {"E"} for segment in segments)
-    blocks = sum(len(segment) for segment in segments) // 2
-    # DeepSeek-V4-Flash has 43 blocks; the proxy keeps six.
-    assert blocks == (6 if "proxy" in name else 43)
-    assert model.num_layers == 2 * blocks
-    # Hash-routed MoE layers read token IDs, which only the embedding stage holds.
-    assert len(segments[0]) // 2 >= model.moe_num_hash_layers
-    if stages == 1:
-        assert model.pipeline_model_parallel_layout is None
-    else:
-        layout = model.pipeline_model_parallel_layout.input_data
-        assert layout[0][0] == "embedding" and layout[-1][-2:] == ["mtp", "loss"]
-        assert [stage.count("decoder") for stage in layout] == [len(s) for s in segments]
+    assert main_pattern == "WEWECEHECEHE"
+    assert model.num_layers == len(main_pattern)
+    assert model.pipeline_model_parallel_size == 1
+    assert model.pipeline_model_parallel_layout is None
+    # Hash-routed MoE layers read token IDs on the embedding stage.
+    assert len(main_pattern) // 2 >= model.moe_num_hash_layers
 
 
 @pytest.mark.parametrize("blackwell", [False, True], ids=["hopper", "blackwell"])
-@pytest.mark.parametrize("name", NAMES)
-def test_fused_kernels_follow_the_gpu(name, blackwell, gpu):
+def test_fused_kernels_follow_the_gpu(blackwell, gpu):
     """As in Bridge, fused mHC is on only when built on Blackwell; DSA always uses cuDNN."""
     gpu(blackwell=blackwell, fused_dsa_kernels=blackwell)
-    model = _recipe(name)().model.transformer
+    model = RECIPE().model.transformer
     assert model.use_fused_mhc is blackwell
     assert model.mhc_norm_eps_inside_sqrt is not blackwell  # Fused mHC adds eps outside the sqrt.
     assert model.dsa_kernel_backend == "cudnn"
 
 
-@pytest.mark.parametrize("name,world_size", NULL_TOKENIZER_PARAMS)
-def test_mock_vocabulary_is_the_model_vocabulary(name, world_size, launch_size):
-    """As in Bridge, a NullTokenizer the size of DeepSeek-V4's 129,280-token vocabulary is used."""
-    launch_size(world_size)
-    cfg = _recipe(name)()
-    assert (cfg.tokenizer.tokenizer_type, cfg.tokenizer.vocab_size) == ("NullTokenizer", 129280)
-    cfg.finalize()
-    # What MLM does at startup: build the tokenizer, then bind its padded size if the model has
-    # none.
-    tokenizer = build_tokenizer_and_pad_vocab_size(
-        cfg.tokenizer, cfg.model.make_vocab_size_divisible_by, 1
-    )
-    resolve_tokenizer_vocab_size(cfg)
-    assert cfg.model.vocab_size == 129280 and tokenizer.eod == 129279
-
-
-@pytest.mark.parametrize("name,world_size", MUON_PARAMS)
-def test_muon_runs_without_the_layer_wise_optimizer(name, world_size, launch_size):
-    """As in Bridge, Muon runs on each data-parallel rank, not as the layer-wise optimizer."""
-    launch_size(world_size)
-    cfg = _recipe(name)()
-    cfg.finalize()
-    optimizer = cfg.optimizer
-    assert resolve_layer_wise_distributed_optimizer(
-        optimizer.optimizer,
-        optimizer.use_distributed_optimizer,
-        optimizer.use_layer_wise_distributed_optimizer,
-    ) == ("muon", False)
-    assert not cfg.ddp.use_distributed_optimizer
-
-
-@pytest.mark.parametrize("name,world_size", RECIPE_PARAMS)
-def test_shorter_runs_keep_the_bridge_decay_horizon(name, world_size, launch_size):
-    """Bridge fixes a tuned recipe's decay horizon when built; base recipes follow train_iters."""
-    launch_size(world_size)
-    cfg = _recipe(name)()
+def test_shorter_runs_keep_the_bridge_decay_horizon(launch_size):
+    cfg = RECIPE()
     cfg.train.train_iters = 100
     cfg.scheduler.lr_warmup_iters = 10
     cfg.finalize()
-    fixed = cfg.optimizer.lr == 2.7e-4  # The tuned Adam and Muon recipes.
-    assert cfg.scheduler.lr_decay_iters == (1_000_000 if fixed else 100)
-
-
-def test_mxfp8_library_recomputes_whole_moe_block(launch_size):
-    launch_size(64)
-    cfg = gb200_recipes.deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config()
-    cfg.finalize()
-    assert cfg.model.transformer.recompute_granularity == "selective"
-    assert cfg.model.transformer.recompute_modules == ["mla_up_proj", "moe"]
+    assert cfg.scheduler.lr_decay_iters == 1_000_000
 
 
 def test_module_exports_its_recipes():
-    assert sorted(gb200_recipes.__all__) == sorted(NAMES)
+    assert gb200_recipes.__all__ == [RECIPE.__name__]

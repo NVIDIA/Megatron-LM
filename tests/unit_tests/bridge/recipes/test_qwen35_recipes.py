@@ -10,8 +10,6 @@ import pytest
 import torch
 from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
 
-from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig
-from megatron.bridge.data.sft_processing import ChatSFTPreprocessingConfig
 from megatron.bridge.models.qwen.qwen35.modeling.hybrid import Qwen35HybridAttentionLayer
 from megatron.bridge.models.qwen.qwen35.modeling.model_config import Qwen35HybridModelConfig
 from megatron.bridge.models.qwen.qwen35.recipes.gb200 import qwen35
@@ -19,16 +17,12 @@ from megatron.bridge.models.qwen.qwen35.recipes.gb200.qwen35 import (
     qwen35_text_9b_pretrain_8gpu_gb200_bf16_config,
     qwen35_text_9b_pretrain_8gpu_gb200_bf16_deterministic_config,
     qwen35_text_35b_a3b_pretrain_8gpu_gb200_bf16_config,
-    qwen35_text_35b_a3b_sft_long_context_16gpu_gb200_bf16_config,
-    qwen35_text_35b_a3b_sft_long_context_16gpu_gb200_fp8mx_config,
-    qwen35_text_35b_a3b_sft_long_context_16gpu_gb200_fp8mx_dynamic_cp_config,
 )
 from megatron.core._rank_utils import safe_get_rank
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.training.config import PretrainConfigContainer, container
-from megatron.training.datasets.utils import get_training_data_sequence_length
 from megatron.training.determinism import ARG_VALUES_REQUIRED_FOR_DETERMINISM
 
 # Text configs of the pinned base checkpoints (config.json "text_config"), so the tests stay offline.
@@ -64,10 +58,19 @@ _COMMON_TEXT_CONFIG = {
     "use_cache": True,
     "vocab_size": 248320,
 }
-
-
-def _qwen35_35b_a3b_text_config():
-    return Qwen3_5MoeTextConfig(
+_TEXT_CONFIGS = {
+    ("Qwen/Qwen3.5-9B-Base", "68c46c4b3498877f3ef123c856ecfde50c39f404"): lambda: Qwen3_5TextConfig(
+        **_COMMON_TEXT_CONFIG,
+        hidden_size=4096,
+        intermediate_size=12288,
+        layer_types=(["linear_attention"] * 3 + ["full_attention"]) * 8,
+        num_hidden_layers=32,
+        num_key_value_heads=4,
+    ),
+    (
+        "Qwen/Qwen3.5-35B-A3B-Base",
+        "0f0813072d2358973511097385626f21fcb6d422",
+    ): lambda: Qwen3_5MoeTextConfig(
         **_COMMON_TEXT_CONFIG,
         hidden_size=2048,
         layer_types=(["linear_attention"] * 3 + ["full_attention"]) * 10,
@@ -78,24 +81,6 @@ def _qwen35_35b_a3b_text_config():
         num_key_value_heads=2,
         router_aux_loss_coef=0.001,
         shared_expert_intermediate_size=512,
-    )
-
-
-_TEXT_CONFIGS = {
-    ("Qwen/Qwen3.5-9B-Base", "68c46c4b3498877f3ef123c856ecfde50c39f404"): lambda: Qwen3_5TextConfig(
-        **_COMMON_TEXT_CONFIG,
-        hidden_size=4096,
-        intermediate_size=12288,
-        layer_types=(["linear_attention"] * 3 + ["full_attention"]) * 8,
-        num_hidden_layers=32,
-        num_key_value_heads=4,
-    ),
-    ("Qwen/Qwen3.5-35B-A3B-Base", "0f0813072d2358973511097385626f21fcb6d422"): (
-        _qwen35_35b_a3b_text_config
-    ),
-    # The instruct checkpoint the long-context SFT recipes start from has the same config.json.
-    ("Qwen/Qwen3.5-35B-A3B", "59d61f3ce65a6d9863b86d2e96597125219dc754"): (
-        _qwen35_35b_a3b_text_config
     ),
 }
 
@@ -168,138 +153,13 @@ CONVERGENCE = {
     },
 }
 
-# SFT recipe and the number of GPUs it is written for.
-SFT_RECIPES = [
-    pytest.param(
-        qwen35_text_35b_a3b_sft_long_context_16gpu_gb200_bf16_config, 16, id="sft-long-context-bf16"
-    ),
-    pytest.param(
-        qwen35_text_35b_a3b_sft_long_context_16gpu_gb200_fp8mx_config,
-        16,
-        id="sft-long-context-fp8mx",
-    ),
-    pytest.param(
-        qwen35_text_35b_a3b_sft_long_context_16gpu_gb200_fp8mx_dynamic_cp_config,
-        16,
-        id="sft-long-context-fp8mx-dynamic-cp",
-    ),
-]
-STATIC_LONG_CONTEXT_SFT_RECIPES = SFT_RECIPES[:2]
-DYNAMIC_CP_SFT_RECIPES = SFT_RECIPES[2:]
-
-_SFT_LONG_CONTEXT = {
-    "model.hybrid_layer_pattern": "GEGEGE*E" * 10 + "/*E",
-    # SFT keeps the checkpoint's vocabulary, as Bridge does.
-    "model.vocab_size": 248320,
-    "model.transformer.num_layers": 80,
-    "model.transformer.hidden_size": 2048,
-    "model.transformer.num_moe_experts": 256,
-    "model.transformer.moe_router_topk": 8,
-    "model.transformer.moe_aux_loss_coeff": 1e-3,
-    "model.transformer.moe_router_dtype": "fp32",
-    "model.transformer.mtp_num_layers": 1,
-    "model.transformer.mtp_loss_scaling_factor": 0.1,
-    "model.transformer.tensor_model_parallel_size": 1,
-    "model.transformer.expert_tensor_parallel_size": 1,
-    "model.transformer.calculate_per_token_loss": True,
-    "model.transformer.bf16": True,
-    "model.transformer.params_dtype": torch.bfloat16,
-    "optimizer.adam_beta1": 0.9,
-    "optimizer.adam_eps": 1e-8,
-    "optimizer.clip_grad": 1.0,
-    "scheduler.lr_decay_style": "cosine",
-    # Bridge's constant scheduler endpoints, not its optimizer field (0.1), set the weight decay.
-    "scheduler.start_weight_decay": 0.033,
-    "scheduler.end_weight_decay": 0.033,
-    "train.micro_batch_size": 1,
-    "ddp.grad_reduce_in_fp32": True,
-    "ddp.use_distributed_optimizer": True,
-    "ddp.average_in_collective": False,
-    "data.dataset.hf_dataset.dataset_name": "coderforge",
-    "data.dataset.do_test": False,
-    "tokenizer.tokenizer_type": "HuggingFaceTokenizer",
-    "model.seq_length": 131072,
-    "model.transformer.context_parallel_size": 8,
-    "model.transformer.expert_model_parallel_size": 16,
-    "model.transformer.recompute_granularity": "selective",
-    "model.transformer.recompute_modules": ["gdn_norm_out", "moe"],
-    "model.transformer.moe_token_dispatcher_type": "flex",
-    "model.transformer.moe_flex_dispatcher_backend": "ncclep",
-    "model.transformer.gdn_kernel_backend": "transformer_engine",
-    "model.transformer.cross_entropy_fusion_impl": "te",
-    "model.transformer.max_seq_length_per_sample": 131072,
-    "optimizer.lr": 2e-5,
-    "optimizer.min_lr": 2e-6,
-    "optimizer.adam_beta2": 0.95,
-    "scheduler.lr_warmup_iters": 200,
-    "scheduler.lr_decay_iters": 300000,
-    "train.train_iters": 500,
-    "train.global_batch_size": 32,
-    "validation.eval_interval": 50,
-    "rng.seed": 1234,
-    "data.dataset.seq_length": 131072,
-    "data.dataset.hf_dataset.load_kwargs": {"revision": "060fca96cf723b2ebab3181e9e59fafd273df3cb"},
-    "data.dataset.hf_validation_proportion": 0.05,
-    "data.dataset.do_validation": True,
-    "data.dataset.seed": 1234,
-    "data.dataset.enable_offline_packing": True,
-    "data.dataset.offline_packing_specs.packed_sequence_size": 131072,
-    "checkpoint.load_optim": False,
-    "checkpoint.load_rng": False,
-    "tokenizer.tokenizer_model": "Qwen/Qwen3.5-35B-A3B",
-}
-_SFT_MXFP8 = {
-    "model.transformer.fp8": "e4m3",
-    "model.transformer.fp8_recipe": "mxfp8",
-    "model.transformer.moe_single_grouped_weight": True,
-    "checkpoint.load_main_params_from_ckpt": True,
-}
-_SFT_DYNAMIC_CP = {
-    "model.transformer.dynamic_context_parallel": True,
-    "model.transformer.sequence_packing_scheduler": "default_dynamic_cp",
-    "model.transformer.gdn_pre_gated_delta_rule_fusion": False,
-    "data.dataset.enable_global_batch_packing": True,
-    "data.dataset.fold_alignment_padding": True,
-    "data.dataloader.dataloader_type": "single",
-}
-# Convergence settings of Bridge's GB200 Qwen3.5 SFT recipes after Bridge's runtime finalization.
-SFT_CONVERGENCE = {
-    "sft-long-context-bf16": {
-        **_SFT_LONG_CONTEXT,
-        "model.transformer.fp8": None,
-        "model.transformer.gdn_pre_gated_delta_rule_fusion": True,
-        "validation.eval_iters": 8,
-        "data.dataset.enable_global_batch_packing": False,
-        "data.dataset.offline_packing_specs.pad_seq_to_mult": 16,
-    },
-    "sft-long-context-fp8mx": {
-        **_SFT_LONG_CONTEXT,
-        **_SFT_MXFP8,
-        "model.transformer.gdn_pre_gated_delta_rule_fusion": True,
-        "validation.eval_iters": 8,
-        "data.dataset.enable_global_batch_packing": False,
-        "data.dataset.offline_packing_specs.pad_seq_to_mult": 16,
-    },
-    "sft-long-context-fp8mx-dynamic-cp": {
-        **_SFT_LONG_CONTEXT,
-        **_SFT_MXFP8,
-        **_SFT_DYNAMIC_CP,
-        "model.transformer.max_seqlen_per_dp_cp_rank": 16384,
-        "model.transformer.pad_packed_seq_alignment": "max",
-        "validation.eval_iters": 2,
-        "data.dataset.global_batch_packing_pad_to_multiple_of": 32,
-    },
-}
-
 
 @pytest.fixture(autouse=True)
 def offline_hf_configs(monkeypatch):
     """Serve the pinned text configs at the recipes' Hugging Face loading boundary."""
 
-    def from_pretrained(repo, revision, **kwargs):
-        return SimpleNamespace(
-            text_config=_TEXT_CONFIGS[(repo, revision)](), tie_word_embeddings=False
-        )
+    def from_pretrained(repo, revision=None, **kwargs):
+        return SimpleNamespace(text_config=_TEXT_CONFIGS[(repo, revision)]())
 
     monkeypatch.setattr(qwen35, "AutoConfig", SimpleNamespace(from_pretrained=from_pretrained))
 
@@ -392,9 +252,7 @@ def test_deterministic_recipe_meets_determinism_contract():
     assert {key for key in base_fields if base_fields[key] != deterministic_fields[key]} == changed
 
 
-@pytest.mark.parametrize(
-    "recipe", [*RECIPES, *(pytest.param(p.values[0], id=p.id) for p in SFT_RECIPES)]
-)
+@pytest.mark.parametrize("recipe", RECIPES)
 def test_run_recipe_dry_run(recipe, capsys):
     from examples.bridge.recipes import run_recipe
 
@@ -410,140 +268,3 @@ def test_run_recipe_dry_run(recipe, capsys):
         output = capsys.readouterr().out
         assert "Qwen35HybridModelConfig" in output
         assert "'train_iters': 50" in output
-
-
-def _flat_dict(config_dict, prefix=""):
-    flat = {}
-    for key, value in config_dict.items():
-        if isinstance(value, dict):
-            flat.update(_flat_dict(value, f"{prefix}{key}."))
-        else:
-            flat[f"{prefix}{key}"] = value
-    return flat
-
-
-@pytest.mark.parametrize("recipe, world_size", SFT_RECIPES)
-def test_sft_recipe_validates_serializes_and_finalizes(recipe, world_size, tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(container, "safe_get_world_size", lambda: world_size)
-    cfg = recipe()
-    assert type(cfg.model) is Qwen35HybridModelConfig
-    assert cfg.forward_step == "megatron.training.forward_steps.llm_step:forward_step"
-    assert isinstance(cfg.data.dataset, GPTSFTDatasetConfig)
-    assert isinstance(cfg.data.dataset.preprocessing, ChatSFTPreprocessingConfig)
-    before = deepcopy(cfg.to_dict())
-    cfg.validate()
-    assert cfg.to_dict() == before
-    assert recipe().to_dict() == before  # Every call builds fresh config sections.
-
-    restored = PretrainConfigContainer.from_dict(before)
-    restored.finalize()
-    assert restored.get_data_parallel_size() == 2
-    assert restored.optimizer.params_dtype is torch.bfloat16
-    assert not (tmp_path / "megatron_experiments").exists()
-
-
-@pytest.mark.parametrize("recipe, world_size", SFT_RECIPES)
-def test_sft_recipe_keeps_bridge_convergence_settings(recipe, world_size, request, monkeypatch):
-    monkeypatch.setattr(container, "safe_get_world_size", lambda: world_size)
-    expected = SFT_CONVERGENCE[request.node.callspec.id]
-    restored = _finalized(recipe)
-    assert {path: _get(restored, path) for path in expected} == expected
-
-
-@pytest.mark.parametrize("recipe, world_size", STATIC_LONG_CONTEXT_SFT_RECIPES)
-def test_long_context_sft_recipe_feeds_one_offline_pack_per_micro_batch(
-    recipe, world_size, monkeypatch
-):
-    """Core joins a micro batch's packed rows as if each row's boundaries reached the full width,
-    so offline packs need micro_batch_size 1; Bridge rejects anything else at config time."""
-    monkeypatch.setattr(container, "safe_get_world_size", lambda: world_size)
-    restored = _finalized(recipe)
-    assert restored.train.micro_batch_size == 1
-    assert restored.data.has_cu_seqlens()
-    # Fixed-width packed rows, for which NCCL EP sizes its dispatch buffers.
-    assert get_training_data_sequence_length(restored) == 131072
-    assert restored.data.dataset.dataset_kwargs == {"pad_to_max_length": True}
-
-
-@pytest.mark.parametrize("recipe, world_size", DYNAMIC_CP_SFT_RECIPES)
-def test_dynamic_cp_sft_recipe_feeds_core_packing_scheduler(recipe, world_size, monkeypatch):
-    monkeypatch.setattr(container, "safe_get_world_size", lambda: world_size)
-    restored = _finalized(recipe)
-    transformer = restored.model.transformer
-    # One unpacked sample per micro batch; Megatron Core's scheduler packs each step's samples.
-    assert restored.data.yields_unpacked_samples()
-    assert transformer.variable_seq_lengths
-    assert restored.train.micro_batch_size == 1
-    pool = restored.get_data_parallel_size() * transformer.context_parallel_size
-    assert pool == world_size
-    # The longest sample fits the whole pool, and every sample is padded for its zigzag split.
-    assert pool * transformer.max_seqlen_per_dp_cp_rank >= restored.model.seq_length
-    assert restored.data.dataset.global_batch_packing_pad_to_multiple_of == 2 * pool
-    # A bin can run on the whole pool, which splits Gated DeltaNet's heads between its ranks.
-    assert transformer.linear_num_key_heads % pool == 0
-    assert transformer.linear_num_value_heads % pool == 0
-
-
-def test_long_context_sft_recipe_rejects_unsupported_inputs():
-    recipe = qwen35_text_35b_a3b_sft_long_context_16gpu_gb200_bf16_config
-    with pytest.raises(ValueError, match="divisible by 16"):
-        recipe(131080)
-    with pytest.raises(ValueError, match="max_position_embeddings"):
-        recipe(262144 + 16)
-    with pytest.raises(ValueError, match="Qwen3.5 MoE text"):
-        recipe(
-            hf_path="Qwen/Qwen3.5-9B-Base", hf_revision="68c46c4b3498877f3ef123c856ecfde50c39f404"
-        )
-
-
-def test_dynamic_cp_mxfp8_sft_recipe_rejects_unaligned_per_rank_lengths():
-    # 131104 passes the CP8 rule (a multiple of 16), but each rank's 16388 tokens are not a
-    # multiple of the 32 that MXFP8 pads to; 131072 + 256 keeps them aligned.
-    recipe = qwen35_text_35b_a3b_sft_long_context_16gpu_gb200_fp8mx_dynamic_cp_config
-    with pytest.raises(ValueError, match="divisible by 256"):
-        recipe(131104)
-    assert recipe(131072 + 256).model.transformer.max_seqlen_per_dp_cp_rank == 16416
-
-
-@pytest.mark.parametrize(
-    "recipe, base, changed",
-    [
-        pytest.param(
-            qwen35_text_35b_a3b_sft_long_context_16gpu_gb200_fp8mx_config,
-            qwen35_text_35b_a3b_sft_long_context_16gpu_gb200_bf16_config,
-            {
-                "mixed_precision",
-                "checkpoint.load_main_params_from_ckpt",
-                "model.transformer.use_transformer_engine_op_fuser",
-                "model.transformer.moe_mlp_glu_interleave_size",
-                "model.transformer.moe_single_grouped_weight",
-            },
-            id="fp8mx",
-        ),
-        pytest.param(
-            qwen35_text_35b_a3b_sft_long_context_16gpu_gb200_fp8mx_dynamic_cp_config,
-            qwen35_text_35b_a3b_sft_long_context_16gpu_gb200_fp8mx_config,
-            {
-                "data.dataset.enable_global_batch_packing",
-                "data.dataset.fold_alignment_padding",
-                "data.dataloader.dataloader_type",
-                "validation.eval_iters",
-                "model.transformer.dynamic_context_parallel",
-                "model.transformer.max_seqlen_per_dp_cp_rank",
-                "model.transformer.pad_packed_seq_alignment",
-                "model.transformer.gdn_pre_gated_delta_rule_fusion",
-            },
-            id="fp8mx-dynamic-cp",
-        ),
-    ],
-)
-def test_long_context_sft_variant_changes_only_its_settings(recipe, base, changed):
-    base_fields = _flat_dict(base().to_dict())
-    fields = _flat_dict(recipe().to_dict())
-    differing = {
-        key.split(".")[0] if key.startswith("mixed_precision.") else key
-        for key in base_fields.keys() | fields.keys()
-        if base_fields.get(key) != fields.get(key)
-    }
-    assert differing == changed

@@ -12,8 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The EXAONE 4.5 VL SFT and PEFT recipes build, serialize and finalize as native MLM configs,
-offline; on GPU, the PEFT recipe's adapters train every part of a toy EXAONE 4.5."""
+"""Verify EXAONE 4.5 VL LoRA configuration offline and train adapters on a toy model on GPU."""
 
 from collections import Counter
 from copy import deepcopy
@@ -23,24 +22,19 @@ import torch
 from transformers import Exaone4_5_Config
 
 from megatron.bridge import AutoBridge
-from megatron.bridge.data.builders.direct_hf_sft import DirectHFSFTDatasetConfig
 from megatron.bridge.data.collators.registry import resolve_model_collate
-from megatron.bridge.data.sft_processing import ChatSFTPreprocessingConfig
 from megatron.bridge.models.exaone.exaone45.exaone45_collate import exaone45_collate_fn
 from megatron.bridge.models.exaone.exaone45.exaone45_config import Exaone45ModelConfig
 from megatron.bridge.models.exaone.exaone45.recipes.h100 import exaone45
 from megatron.core._rank_utils import safe_get_rank
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.peft.wrappers import AdapterWrapper
-from megatron.training.argument_utils import resolve_tokenizer_vocab_size
 from megatron.training.config import PretrainConfigContainer, container
 from megatron.training.forward_steps.vlm_step import forward_step as vlm_step
 from megatron.training.peft.transform import apply_lora
 from tests.unit_tests.test_utilities import Utils
 
 HF_ID = "LGAI-EXAONE/EXAONE-4.5-33B"
-RECIPE = "exaone45_vl_33b_sft_16gpu_h100_bf16_config"
-WORLD_SIZE = 16
 PEFT_RECIPE = "exaone45_vl_33b_peft_4gpu_h100_bf16_config"
 PEFT_WORLD_SIZE = 4
 NUM_LAYERS = 64
@@ -189,81 +183,6 @@ def hf_config_reads(monkeypatch):
     return reads
 
 
-@pytest.fixture
-def launch_size(monkeypatch):
-    """Finalize against the 16 GPUs the recipe is written for, not this test's ranks."""
-    monkeypatch.setattr(container, "safe_get_world_size", lambda: WORLD_SIZE)
-
-
-def _finalized() -> PretrainConfigContainer:
-    cfg = getattr(exaone45, RECIPE)()
-    cfg.finalize()
-    return cfg
-
-
-def test_recipe_validates_serializes_and_finalizes(
-    launch_size, hf_config_reads, tmp_path, monkeypatch
-):
-    monkeypatch.chdir(tmp_path)
-    cfg = getattr(exaone45, RECIPE)()
-    # Like Bridge, the recipe reads the repository's default revision without remote code.
-    assert hf_config_reads == [(HF_ID, False, None)]
-    assert type(cfg.model) is Exaone45ModelConfig
-    # The recipe runner trains with the VLM step, which reads its own batch on every rank.
-    from examples.bridge.recipes.run_recipe import _resolve_forward_step
-
-    assert _resolve_forward_step(cfg.forward_step) is vlm_step
-    before = deepcopy(cfg.to_dict())
-    cfg.validate()
-    assert cfg.to_dict() == before
-    assert getattr(exaone45, RECIPE)().to_dict() == before  # Every call builds fresh sections.
-
-    # Run configs are saved as YAML, which stores the Hugging Face vision config through its own
-    # to_dict() and from_dict().
-    cfg.to_yaml(str(tmp_path / "run_config.yaml"))
-    restored = PretrainConfigContainer.from_yaml(str(tmp_path / "run_config.yaml"))
-    assert restored.model.vision_config.to_dict() == cfg.model.vision_config.to_dict()
-    restored.finalize()
-    assert type(restored.model) is Exaone45ModelConfig
-    assert restored.model.seq_length == restored.data.dataset.seq_length == 4096
-    assert restored.get_data_parallel_size() == 1
-    assert restored.train.micro_batch_size == 1 and restored.train.global_batch_size == 32
-    assert not (tmp_path / "megatron_experiments").exists()
-
-
-def test_recipe_fine_tunes_on_cord_v2_with_the_checkpoint_vocabulary(launch_size):
-    cfg = _finalized()
-    dataset = cfg.data.dataset
-    assert isinstance(dataset, DirectHFSFTDatasetConfig)
-    assert dataset.source.dataset_name == "cord_v2"
-    assert isinstance(dataset.preprocessing, ChatSFTPreprocessingConfig)
-    assert dataset.hf_processor_path == HF_ID
-    # Native loaders take fixed-width rows; in-batch packing would be rejected at dataset build.
-    dataset.check_native_packing()
-    assert cfg.data.dataloader.dataloader_type in dataset.allowed_dataloader_types
-    # The null tokenizer's 32000 tokens must not resize the model: the pretrained checkpoint has
-    # the full EXAONE 4.5 vocabulary.
-    cfg.tokenizer.padded_vocab_size = 32000
-    resolve_tokenizer_vocab_size(cfg)
-    assert cfg.tokenizer.tokenizer_type == "NullTokenizer"
-    assert cfg.model.vocab_size == CHECKPOINT_VOCAB and not cfg.model.should_pad_vocab
-
-
-def test_recipe_trains_every_part_of_the_checkpoint(launch_size):
-    cfg = _finalized()
-    model = cfg.model
-    assert not model.freeze_language_model and not model.freeze_vision_model
-    assert not model.freeze_vision_projection and not model.freeze_mtp_model
-    transformer = model.transformer
-    assert transformer.num_layers == NUM_LAYERS
-    assert transformer.mtp_num_layers == 1
-    assert transformer.tensor_model_parallel_size == 4
-    assert transformer.pipeline_model_parallel_size == 4
-    # Three sliding-window layers, then one full-attention layer without RoPE, as in the checkpoint.
-    assert transformer.window_attn_skip_freq == [1, 1, 1, 0] * (NUM_LAYERS // 4)
-    assert transformer.no_rope_freq == [0, 0, 0, 1] * (NUM_LAYERS // 4)
-
-
 def test_checkpoint_processor_resolves_the_exaone45_collator():
     # The checkpoint ships Exaone4_5_Processor, which the direct Hugging Face dataset looks up.
     assert resolve_model_collate("Exaone4_5_Processor") is exaone45_collate_fn
@@ -381,21 +300,16 @@ class TestExaone45PeftAdapters:
             assert not torch.count_nonzero(wrapper.adapter.linear_in.weight.grad), name
 
 
-@pytest.mark.parametrize(
-    ("recipe", "overrides"),
-    [(RECIPE, []), (PEFT_RECIPE, ["checkpoint.pretrained_checkpoint=/checkpoints/exaone45-33b"])],
-    ids=["sft", "peft"],
-)
-def test_run_recipe_dry_run(capsys, recipe, overrides):
+def test_run_recipe_dry_run(capsys):
     from examples.bridge.recipes import run_recipe
 
     run_recipe.main(
         [
             "--recipe",
-            f"megatron.bridge.models.exaone.exaone45.recipes.h100.exaone45:{recipe}",
+            f"megatron.bridge.models.exaone.exaone45.recipes.h100.exaone45:{PEFT_RECIPE}",
             "--dry-run",
             "train.train_iters=50",
-            *overrides,
+            "checkpoint.pretrained_checkpoint=/checkpoints/exaone45-33b",
         ]
     )
     if safe_get_rank() == 0:
