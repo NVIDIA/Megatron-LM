@@ -220,6 +220,8 @@ def test_grouped_lora_rejects_unsupported_execution(groups, feature):
     elif feature == "te_megakernel":
         config.moe_megakernel_backend = "te"
         config.moe_grouped_gemm = True
+        config.moe_use_grouped_tensor = True
+        config.moe_single_grouped_weight = True
         config.expert_model_parallel_size = 2
         config.bf16 = True
         config.params_dtype = torch.bfloat16

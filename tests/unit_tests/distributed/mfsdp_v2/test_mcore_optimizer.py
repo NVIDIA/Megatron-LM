@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""MCore Muon/Adam parameter selection, joint clipping, and loss parity."""
+"""MCore optimizer integration tests for MFSDP v2."""
 
 import pytest
 import torch
@@ -141,3 +141,30 @@ def test_mcore_muon_adam_losses(distributed_setup, pg_collection, dtype: torch.d
     expected = _train(reference_model, reference_optimizer, inputs)
     actual = _train(model, optimizer, inputs)
     torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-6)
+
+
+@pytest.mark.parametrize("sharding_strategy", ["no_shard", "optim_grads_params"])
+@pytest.mark.parametrize("main_grads_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_grad_norm_counts_each_gradient_element_once(
+    pg_collection, sharding_strategy, main_grads_dtype
+):
+    """Sharded gradients are added across ranks, and replicated ones are counted once."""
+    config = TransformerConfig(num_layers=1, hidden_size=16, num_attention_heads=1)
+    model = FullyShardedDataParallel(
+        config=config,
+        ddp_config=DistributedDataParallelConfig(
+            use_megatron_fsdp=True,
+            megatron_fsdp_version=2,
+            data_parallel_sharding_strategy=sharding_strategy,
+            megatron_fsdp_main_grads_dtype=main_grads_dtype,
+        ),
+        module=torch.nn.Linear(16, 8, device="cuda"),
+        pg_collection=pg_collection,
+    )
+    optimizer = get_megatron_optimizer(OptimizerConfig(optimizer="sgd", lr=0.1), [model])
+
+    model(torch.ones(1, 16, device="cuda")).sum().backward()
+    model.finish_grad_sync()
+
+    # Every rank sees the same input, so every weight and bias gradient element is 1.
+    assert optimizer.get_grad_norm().item() == pytest.approx((8 * 16 + 8) ** 0.5)
