@@ -1706,22 +1706,54 @@ def test_precision_aware_fp16_moments_chunked_offload_matches_reference_and_chec
 ):
     """TE FP16 moments and _scales stay bit-exact with uniform CPU<->CUDA chunk lifetime."""
 
-    precision_aware = dict(
-        num_layers=16 * torch.distributed.get_world_size(),
-        lr=1e-3,
-        use_precision_aware_optimizer=True,
-        main_params_dtype=torch.float32,
-        exp_avg_dtype=torch.float16,
-        exp_avg_sq_dtype=torch.float16,
-        store_param_remainders=store_param_remainders,
+    class _ResidualSimpleModel(SimpleModel):
+        """Sequential SimpleModel with parameter-free residual LayerNorm for deep DP runs."""
+
+        def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+            """Run the residual-normalized MLP."""
+
+            output = torch.relu(self.fc1(inputs))
+            for layer in self.hidden_layers:
+                output = torch.nn.functional.layer_norm(
+                    output + torch.relu(layer(output)), (output.shape[-1],)
+                )
+            return self.fc2(output)
+
+    def _build_fp16_model_and_optimizer(chunked_optimizer_state_offload: bool):
+        model = (
+            _ResidualSimpleModel(
+                hidden_size=256, num_layers=16 * torch.distributed.get_world_size()
+            )
+            .bfloat16()
+            .cuda()
+        )
+        ddp_config = DistributedDataParallelConfig(use_distributed_optimizer=True)
+        model = DistributedDataParallel(
+            TransformerConfig(num_attention_heads=1, num_layers=1), ddp_config, model
+        )
+        config = OptimizerConfig(
+            optimizer='adam',
+            bf16=True,
+            lr=1e-3,
+            use_distributed_optimizer=True,
+            chunked_optimizer_state_offload=chunked_optimizer_state_offload,
+            optimizer_state_offload_chunk_size_mb=1,
+            optimizer_state_offload_fraction=1.0,
+            use_precision_aware_optimizer=True,
+            main_params_dtype=torch.float32,
+            exp_avg_dtype=torch.float16,
+            exp_avg_sq_dtype=torch.float16,
+            store_param_remainders=store_param_remainders,
+        )
+        return model, get_megatron_optimizer(config, [model])
+
+    torch.manual_seed(42)
+    model_offload, optimizer_offload = _build_fp16_model_and_optimizer(
+        chunked_optimizer_state_offload=True
     )
     torch.manual_seed(42)
-    model_offload, optimizer_offload = create_model_and_optimizer(
-        chunk_size_mb=1, **precision_aware
-    )
-    torch.manual_seed(42)
-    model_reference, optimizer_reference = create_model_and_optimizer(
-        chunked_optimizer_state_offload=False, **precision_aware
+    model_reference, optimizer_reference = _build_fp16_model_and_optimizer(
+        chunked_optimizer_state_offload=False
     )
 
     dist_opt = optimizer_offload.chained_optimizers[0]
@@ -1731,11 +1763,18 @@ def test_precision_aware_fp16_moments_chunked_offload_matches_reference_and_chec
     ref_inner = optimizer_reference.chained_optimizers[0].optimizer
 
     def step_both(grad_scale: float) -> None:
-        inputs = torch.randn(8, 256, dtype=torch.bfloat16, device="cuda") * grad_scale
+        inputs = torch.randn(8, 256, dtype=torch.bfloat16, device="cuda")
         offload_before_forward(optimizer_offload)
-        run_forward_backward_step(model_offload, optimizer_offload, input_tensor=inputs)
+        output = model_offload(inputs)
+        loss = output.sum() if grad_scale == 1.0 else (output * grad_scale).sum()
+        loss.backward()
+        optimizer_offload.prefetch_optimizer_state_for_step()
+        optimizer_offload.step()
+        optimizer_offload.zero_grad()
+
         output = model_reference(inputs)
-        output.sum().backward()
+        loss = output.sum() if grad_scale == 1.0 else (output * grad_scale).sum()
+        loss.backward()
         optimizer_reference.step()
         optimizer_reference.zero_grad()
 
@@ -1745,10 +1784,20 @@ def test_precision_aware_fp16_moments_chunked_offload_matches_reference_and_chec
                 assert inner._scales[param][key].device.type == "cpu"
                 assert inner._scales[param][key].is_pinned()
 
-    # Tiny (1e-7 -> v ~ 1e-14, relying on per-tensor FP32 scales) and unit-scale gradients.
+    # Tiny (1e-7 -> v ~ 1e-14, below FP16 min subnormal ~5.96e-8) and unit-scale gradients.
     torch.manual_seed(123)
-    for grad_scale in (1e-7, 1e-7, 1.0):
+    for grad_scale in (1e-7, 1e-7):
         step_both(grad_scale)
+    optimizer_offload.synchronize_optimizer_state_for_checkpoint()
+    tiny_exp_avg_sq_scales = {}
+    for param in manager.selected_params:
+        unscaled_v = inner.get_unscaled_state(param, "exp_avg_sq").abs().max().item()
+        scale_v = inner._scales[param]["exp_avg_sq"]
+        assert 0.0 < unscaled_v < 5e-8
+        assert torch.isfinite(scale_v).all() and scale_v.item() != 1.0
+        tiny_exp_avg_sq_scales[param] = scale_v.clone()
+
+    step_both(1.0)
 
     # Between steps, both FP16 moments and their _scales live in pinned CPU storage.
     for param in manager.selected_params:
@@ -1778,6 +1827,10 @@ def test_precision_aware_fp16_moments_chunked_offload_matches_reference_and_chec
             assert state_val.dtype == torch.float16
             assert state_val.device.type == "cpu" and state_val.is_pinned()
             assert scale_val.dtype == torch.float32 and scale_val.device.type == "cpu"
+            assert torch.isfinite(state_val).all()
+            assert torch.isfinite(scale_val).all()
+            if key == "exp_avg_sq" and param_offload in tiny_exp_avg_sq_scales:
+                assert not torch.equal(scale_val, tiny_exp_avg_sq_scales[param_offload])
             assert torch.equal(state_val, ref_inner.state[param_ref][key].cpu())
             assert torch.equal(scale_val, ref_inner._scales[param_ref][key].cpu())
             torch.testing.assert_close(
