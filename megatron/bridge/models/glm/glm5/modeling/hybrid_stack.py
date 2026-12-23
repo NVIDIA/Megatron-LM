@@ -31,6 +31,7 @@ from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
 from megatron.core.transformer.experimental_attention_variant.dsa_layer_config import DSALayerConfig
+from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionLayer
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.utils import WrappedTensor
@@ -154,7 +155,7 @@ class GLMHybridMTPLayer(MultiTokenPredictionLayer):
     """Use the same forward-scoped state for Core's nested MTP HybridStack."""
 
     def _proj_and_transformer_layer(
-        self, hidden_states: torch.Tensor, decoder_input: torch.Tensor, **kwargs: Any
+        self, hidden_states: torch.Tensor, decoder_input: torch.Tensor, layer_inputs: AuxInputs
     ) -> torch.Tensor:
         # BF16 GLM only: retain Core's projection/RNG/post-norm behavior, but use
         # the GLM stage runner because Core constructs nested stacks directly.
@@ -168,13 +169,13 @@ class GLMHybridMTPLayer(MultiTokenPredictionLayer):
             hidden_states = _forward_glm_stack(
                 self.mtp_model_layer,
                 hidden_states,
-                kwargs.get("attention_mask"),
-                padding_mask=kwargs.get("padding_mask"),
-                rotary_pos_emb=kwargs.get("rotary_pos_emb"),
-                inference_context=kwargs.get("inference_params"),
-                packed_seq_params=kwargs.get("packed_seq_params"),
-                packed_seq_params_by_layout=kwargs.get("packed_seq_params_by_layout"),
-                cp_layout_plan=kwargs.get("cp_layout_plan"),
+                layer_inputs.attention_mask,
+                padding_mask=layer_inputs.padding_mask,
+                rotary_pos_emb=layer_inputs.rotary.pos_emb,
+                inference_context=layer_inputs.inference_context,
+                packed_seq_params=layer_inputs.packed_seq_params,
+                packed_seq_params_by_layout=layer_inputs.cp_layout.packed_seq_params_by_layout,
+                cp_layout_plan=layer_inputs.cp_layout.plan,
             )
         # As in Core, mHC leaves the residual-stream reduction to the enclosing MTP block.
         if not self.mhc_enabled:

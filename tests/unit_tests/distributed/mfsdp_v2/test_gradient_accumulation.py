@@ -527,10 +527,14 @@ def test_grad_keeps_optimizer_layout_through_outer_reduction(distributed_setup, 
     grad = weight.grad
     assert grad.placements == weight.placements
     assert grad.to_local().shape == weight.to_local().shape
+    # The placements no longer show it, but the gradient still awaits its outer reduction.
+    (parameter_group,) = model.parameter_groups
+    assert not parameter_group.has_finalized_gradients()
 
     # The outer reduction writes into the attached view instead of replacing it.
     model(torch.ones(1, 4, device=setup.device)).sum().backward()
     assert weight.grad is grad
+    assert parameter_group.has_finalized_gradients()
 
 
 @pytest.mark.parametrize("set_to_none", [False, True])

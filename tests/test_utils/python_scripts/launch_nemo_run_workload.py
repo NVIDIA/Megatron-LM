@@ -463,11 +463,13 @@ def main(
 ):
     cadence_arg = cadence or None
 
+    # A scoped run can borrow the platform's catch-all recipe while collecting only test_case.
+    recipe_bucket = os.environ.get("UNIT_TEST_RECIPE_BUCKET") if scope == "unit-tests" else None
     workloads = recipe_parser.load_workloads(
         container_image="none",
         scope=scope,
         model=model,
-        test_case=test_case,
+        test_case=recipe_bucket or test_case,
         environment=environment,
         container_tag="none",
         platform=platform,
@@ -485,7 +487,7 @@ def main(
     magic_values["artifacts_dir"] = "/opt/megatron-lm/artifacts_dir"
     magic_values["environment"] = environment
     magic_values["n_repeat"] = n_repeat
-    magic_values["test_case"] = workload.spec["test_case"]
+    magic_values["test_case"] = test_case
     magic_values["name"] = workload.spec["name"].format(**magic_values)
     workload.spec["script"] = workload.spec["script"].format(**magic_values)
 
