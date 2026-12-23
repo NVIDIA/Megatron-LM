@@ -44,7 +44,6 @@ try:
         FsdpContext,
         GradientFinalizationMode,
         Placements,
-        PrefetchOrder,
         RuntimePolicy,
         SchedulePolicy,
         ShardLayout,
@@ -291,7 +290,6 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                     device=device,
                     gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
                     runtime_policy=RuntimePolicy(
-                        prefetch_order=PrefetchOrder.RECORDED,
                         autograd_completes_execution=False,
                         use_symmetric_memory=ddp_config.nccl_ub,
                         overlap_outer_communication=ddp_config.overlap_outer_communication,
@@ -299,11 +297,6 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 )
             )
         else:
-            if active_context.prefetch_order is not PrefetchOrder.RECORDED:
-                raise ValueError(
-                    "MCore MFSDP v2 schedules require "
-                    "RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)."
-                )
             if active_context.autograd_completes_execution:
                 raise ValueError(
                     "The MCore adapter requires autograd_completes_execution=False because "
