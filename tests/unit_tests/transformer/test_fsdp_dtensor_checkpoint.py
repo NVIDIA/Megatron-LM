@@ -220,6 +220,22 @@ class TestExpertNamesFollowModelEpLayout:
         parameters = {_strip_wrapper_prefixes(n): p for n, p in wrapper.named_parameters()}
         return parameters[_strip_wrapper_prefixes(local_key)]
 
+    def test_grouped_expert_norm_follows_projection_across_ep_ranks(self):
+        prefix = "decoder.layers.3.mlp.experts."
+        saved = {}
+        for rank in range(32):
+            local = {
+                prefix + "linear_fc2.weight0": ("projection", rank),
+                prefix + "linear_fc2_norm.weight0": ("gain", rank),
+            }
+            layout = dict(num_experts=256, ep_rank=rank, ep_size=32)
+            keys = fsdp_dtensor_checkpoint.handle_experts_in_state_dict(local, **layout)
+            assert keys[prefix + f"linear_fc2.weight{rank * 8}"] == ("projection", rank)
+            assert keys[prefix + f"linear_fc2_norm.weight{rank * 8}"] == ("gain", rank)
+            assert {expert_param_local_key(k, **layout): v for k, v in keys.items()} == local
+            saved.update(keys)
+        assert len(saved) == 64
+
     def test_global_unique_param_name_round_trips(self, model_ep_differs_from_global):
         wrapper, fc1 = model_ep_differs_from_global
         name = get_global_unique_param_name([wrapper], fc1.weight0)

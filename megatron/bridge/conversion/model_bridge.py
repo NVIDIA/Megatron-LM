@@ -80,9 +80,10 @@ from megatron.bridge.conversion.transformers_compat import (
     rope_theta_from_hf,
 )
 from megatron.bridge.conversion.utils import (
+    _fsdp_v2_import_targets,
     _materialize_full_weight,
     _megatron_fsdp_version,
-    _reject_fsdp_v2_import,
+    _reject_fsdp_v2_streaming_import,
     _reject_meta_parameters,
     extract_sort_key,
     get_module_and_param_from_name,
@@ -1752,11 +1753,9 @@ class MegatronModelBridge(
         if not isinstance(megatron_model, list):
             megatron_model = [megatron_model]
 
-        ddp_config = getattr(megatron_model[0], "ddp_config", None)
-        use_megatron_fsdp = ddp_config is not None and ddp_config.use_megatron_fsdp
-        _reject_fsdp_v2_import(megatron_model)
-        if use_megatron_fsdp:
-            original_megatron_model = megatron_model
+        from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallelV1
+
+        v2_targets = _fsdp_v2_import_targets(megatron_model)
         unwrapped_model_list = unwrap_model(megatron_model)
         # [ModelOpt]: Hide extra parameters registered in Distillation mode
         with contextlib.ExitStack() as stack:
@@ -1795,6 +1794,15 @@ class MegatronModelBridge(
             if task.megatron_module is None:
                 continue
             key = str(task.mapping.hf_param)
+            target = v2_targets.get(task.param_weight)
+            # All TP ranks must participate in the mapping's scatter, even if this
+            # DP rank owns no rows. At TP=1 we can skip reading the HF tensor.
+            if target is not None and task.mapping.tp_size == 1:
+                group, index = target
+                if not group.main_weight.get_owned_rows(index).numel:
+                    if last_grouped_use.get(key) == i:
+                        grouped_weights.pop(key, None)
+                    continue
             is_grouped = getattr(task.mapping, "is_grouped_export", False)
             if is_grouped and key in grouped_weights:
                 hf_weights = grouped_weights[key]
@@ -1815,7 +1823,7 @@ class MegatronModelBridge(
                 assert (
                     task.param_weight is not None
                 ), "param_weight is required for HF->Megatron conversion"
-                if isinstance(task.param_weight, DTensor):
+                if target is None and isinstance(task.param_weight, DTensor):
                     sliced_converted_weights = converted_weights.reshape(-1)[
                         task.param_weight.megatron_fsdp_slice
                     ]
@@ -1848,6 +1856,12 @@ class MegatronModelBridge(
                         f"  Bridge type: {type(task.mapping).__name__}\n"
                         f"  HF mapping: {task.mapping.hf_param}"
                     )
+                if target is not None:
+                    # The mapping produced the logical TP/EP-local tensor. MCore
+                    # owns the packed layout, including padding and uneven shards.
+                    group, index = target
+                    group.main_weight.copy_from(index, converted_weights)
+                    continue
                 converted_weights = _slice_gtp_weight(converted_weights, task.param_weight)
                 if capture_unquantized_state_dict:
                     vp_stage = task.vp_stage if task.vp_stage is not None else 0
@@ -1864,10 +1878,16 @@ class MegatronModelBridge(
                 ):
                     task.param_weight.copy_(converted_weights)
         self.finalize_hf_import(megatron_model)
-        if use_megatron_fsdp:
-            for m in original_megatron_model:
-                m.module.install_optimized_model_weights()
-            return original_megatron_model
+        if v2_targets:
+            from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
+                sync_model_weights_from_main_weights,
+            )
+
+            sync_model_weights_from_main_weights(v2_targets)
+        elif isinstance(megatron_model[0], FullyShardedDataParallelV1):
+            for model in megatron_model:
+                model.module.install_optimized_model_weights()
+            return megatron_model
         if capture_unquantized_state_dict:
             # Keep Megatron's single-chunk convention: "model" instead of "model0".
             if len(megatron_model) == 1:
@@ -1966,7 +1986,7 @@ class MegatronModelBridge(
         if not isinstance(megatron_model, list):
             megatron_model = [megatron_model]
 
-        _reject_fsdp_v2_import(megatron_model)
+        _reject_fsdp_v2_streaming_import(megatron_model)
 
         # Use provided conversion tasks or build them
         if conversion_tasks is None:
