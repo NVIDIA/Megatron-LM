@@ -60,7 +60,6 @@ from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
     GradientFinalizationMode,
-    PrefetchOrder,
     RuntimePolicy,
     fully_shard_context,
 )
@@ -2222,7 +2221,6 @@ def wrap_model_chunks_with_ddp(
             FsdpContext(
                 gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
                 runtime_policy=RuntimePolicy(
-                    prefetch_order=PrefetchOrder.RECORDED,
                     autograd_completes_execution=False,
                     use_symmetric_memory=ddp_config.nccl_ub,
                     overlap_outer_communication=ddp_config.overlap_outer_communication,
@@ -4994,6 +4992,7 @@ def train(
             forward_backward_func,
             cuda_graph_warmup_steps=cfg.model.transformer.cuda_graph_warmup_steps,
             use_single_mempool=config.cuda_graph_use_single_mempool,
+            batched_input_staging=cfg.model.transformer.cuda_graph_batched_input_staging,
         )
     # Wrap forward_backward_func for overflow handling with moe_expert_rank_capacity_factor
     if cfg.model.transformer.moe_expert_rank_capacity_factor is not None:
@@ -5762,6 +5761,7 @@ def evaluate(
             forward_backward_func,
             cuda_graph_warmup_steps=cfg.model.transformer.cuda_graph_warmup_steps,
             use_single_mempool=config.cuda_graph_use_single_mempool,
+            batched_input_staging=cfg.model.transformer.cuda_graph_batched_input_staging,
         )
     # Wrap forward_backward_func for overflow handling with moe_expert_rank_capacity_factor
     if cfg.model.transformer.moe_expert_rank_capacity_factor is not None:

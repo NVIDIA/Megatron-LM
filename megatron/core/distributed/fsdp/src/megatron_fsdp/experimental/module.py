@@ -42,7 +42,6 @@ from .parameter_group import (
 )
 from .phase import Phase
 from .placement import BlockAtomic, RowAtomic, ShardLayout
-from .runtime_policy import PrefetchOrder
 from .schedule_policy import SchedulePolicy
 
 
@@ -273,9 +272,6 @@ class FsdpModule:
         # This is the first MFSDP hook to run, so finalize the context here once
         # before any module begins communication.
         context.ensure_finalized()
-        # A reentrant checkpoint recomputes before the child module's backward-pre
-        # hook runs. The active autograd GraphTask identifies that recomputation.
-        is_recomputing = self.phase is Phase.BACKWARD or is_in_backward()
         if self.phase is not Phase.BACKWARD:
             self.phase = Phase.FORWARD
         # forward/backward each span multiple lifecycle methods (pre_forward ->
@@ -290,22 +286,11 @@ class FsdpModule:
         order = context.execution_order
         recording = context.is_recording_execution_order
 
-        def should_prefetch() -> bool:
-            """Whether this forward hook can use the training trace for prefetch."""
-            if recording:
-                return False
-            # Evaluation usually runs forward only, so it needs a different execution
-            # order from the training trace, which includes backward events.
-            # Disabling prefetch may slow evaluation by losing all-gather/compute overlap.
-            # TODO: Use a separate forward-only execution order to restore that overlap.
-            if not cast(nn.Module, self).training:
-                return False
-            if context.prefetch_order is PrefetchOrder.RECORDED:
-                return True
-            # A REGISTRATION order has no recomputation events.
-            return not is_recomputing
-
-        prefetch = should_prefetch()
+        # Evaluation usually runs forward only, so it needs a different execution
+        # order from the training trace, which includes backward events.
+        # Disabling prefetch may slow evaluation by losing all-gather/compute overlap.
+        # TODO: Use a separate forward-only execution order to restore that overlap.
+        prefetch = not recording and cast(nn.Module, self).training
         if recording:
             # The first iteration is training. Include recomputation so replay
             # prefetches its forward weight planes.
@@ -461,6 +446,12 @@ class FsdpModule:
                 "around backward and backward_dw(), then finish_grad_sync() before "
                 "the optimizer step. Use REDUCE_INNER_ONLY for earlier accumulation calls."
             )
+        if self.context.autograd_completes_execution and self._has_delayed_weight_gradients:
+            raise RuntimeError(
+                "Delayed weight gradients require "
+                "RuntimePolicy(autograd_completes_execution=False) and context.post_backward() "
+                "after backward_dw(): backward_dw() produces gradients after autograd completes."
+            )
         context = self.context
         event = ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.PRE_BACKWARD)
         order = context.execution_order
@@ -521,7 +512,7 @@ class FsdpModule:
         event = ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.POST_ACCUMULATE_GRAD)
         if context.is_recording_execution_order:
             context.execution_order.append(event)
-        elif context.prefetch_order is PrefetchOrder.RECORDED:
+        else:
             context.execution_order.consume(event)
         context.validate_grad_sync()
         self._reduce_gradient_groups()

@@ -81,7 +81,7 @@ bridge = [
     "pyyaml>=6.0.2",
     "rich",
     "safetensors>=0.4.5",
-    "transformers>=5.21.1,<5.25,!=5.24.0",
+    "transformers>=5.21.1,<5.26,!=5.24.0",
 ]
 
 training = [
@@ -238,7 +238,7 @@ test = [
 ]
 # GitHub CI installs Testmon at runtime for baseline and selective test modes.
 # Testmon remains inactive unless pytest receives a --testmon option.
-testmon = ["pytest-testmon==2.2.0"]
+testmon = ["pytest-testmon==2.4.2"]
 
 build = [
     "setuptools>=80",

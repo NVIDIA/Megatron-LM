@@ -20,9 +20,9 @@
 # (pretraining) and
 # https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c935cf1354b6b5e953b5fddc2d031e6237374be6/src/megatron/bridge/recipes/nemotronh/gb200/nemotron_3_nano.py
 # https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c935cf1354b6b5e953b5fddc2d031e6237374be6/src/megatron/bridge/recipes/nemotronh/gb200/nemotron_3_super.py
-# (SFT).
+# (SFT and PEFT).
 
-"""Nemotron-3 and Nemotron-3.5 GB200 pretraining and SFT recipes for MLM's training loop.
+"""Nemotron-3 and Nemotron-3.5 GB200 pretraining, SFT and LoRA recipes for MLM's training loop.
 
 Each pretraining recipe follows the Megatron Bridge recipe of the same name at
 98c436ee3a9a484643e40cc6814dcd1e531073ef (``recipes/nemotronh/gb200``; unchanged on
@@ -36,6 +36,10 @@ The ``*_sft_*`` recipes follow Bridge's GB200 SFT recipes of the same name at
 c935cf1354b6b5e953b5fddc2d031e6237374be6, adapted the same way. As in Bridge, the
 Lightning SFT recipes build on the H100 Lightning SFT recipes. See the H100 module for
 the SFT data and checkpoint settings.
+
+``nemotron_3_super_peft_16gpu_gb200_bf16_config`` follows Bridge's GB200 PEFT recipe of
+the same name at that commit: LoRA (cfg.model.peft) with the H100 LoRA recipes'
+adapters. Like them, it requires cfg.checkpoint.pretrained_checkpoint, the frozen base.
 
 Bridge's Megatron FSDP recipe ``nemotron_3_5_lightning_pretrain_8k_fsdp_config`` is not
 ported: Megatron FSDP needs fsdp_dtensor checkpoints, which MLM's config-only
@@ -77,6 +81,7 @@ from megatron.bridge.models.nemotron.nemotron_3.recipes.h100.nemotron_3 import (
 )
 from megatron.core.transformer.enums import AttnBackend
 from megatron.training.config import PretrainConfigContainer
+from megatron.training.peft import LoRAConfig
 
 _NEMOTRON_3_NANO_HF_MODEL_ID = "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"
 _NEMOTRON_3_SUPER_HF_MODEL_ID = "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16"
@@ -513,5 +518,74 @@ def nemotron_3_super_sft_64gpu_gb200_bf16_config() -> PretrainConfigContainer:
     cfg.checkpoint.ckpt_assume_constant_structure = True
     cfg.checkpoint.dist_ckpt_strictness = "log_all"
     cfg.checkpoint.exit_on_missing_checkpoint = True
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
+    return cfg
+
+
+def nemotron_3_super_peft_16gpu_gb200_bf16_config() -> PretrainConfigContainer:
+    """Return the BF16 LoRA config for Nemotron 3 Super on 16 GB200 GPUs in one NVL72 domain.
+
+    Uses TP=8 with sequence parallelism, EP=16 and multi-node NVLink HybridEP, FP32
+    optimizer state and gradient reduction, synchronous saves, and numerical checks. It
+    keeps the H100 LoRA recipes' adapters, objective and learning-rate policy. All
+    expert-parallel ranks must sit in one NVLink domain.
+
+    Bridge's recipe also sets checkpoint.exit_on_missing_checkpoint, which its LoRA setup
+    never reads: it resumes adapters only when a checkpoint exists. MLM's LoRA setup would
+    exit on the first launch, before any adapter checkpoint exists, so the setting stays
+    off here.
+
+    Besides the module's launch environment, Bridge also exports
+    NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN=16, NVLINK_DOMAIN_SIZE=72 and USE_MNNVL=1.
+    """
+    cfg = _sft_common()
+    cfg.model = AutoBridge.from_hf_pretrained(_NEMOTRON_3_SUPER_HF_MODEL_ID).get_model_config()
+    cfg.model.seq_length = 2048
+    transformer = cfg.model.transformer
+    transformer.tensor_model_parallel_size = 8
+    transformer.sequence_parallel = True
+    transformer.pipeline_dtype = torch.bfloat16
+    transformer.expert_tensor_parallel_size = 1
+    transformer.expert_model_parallel_size = 16
+    transformer.moe_token_dispatcher_type = "flex"
+    transformer.moe_flex_dispatcher_backend = "hybridep"
+    # Packed (THD) rows give expert-parallel ranks uneven token counts; Bridge pads HybridEP's
+    # dispatch inputs for eager packed recipes.
+    transformer.moe_hybridep_pad_uneven_dispatch_inputs = True
+    transformer.moe_shared_expert_overlap = False
+    transformer.use_fused_weighted_squared_relu = True
+    transformer.init_method_std = 0.014
+    transformer.apply_rope_fusion = False
+    transformer.attention_backend = AttnBackend.fused
+    transformer.calculate_per_token_loss = True
+    # Packed SFT masks are incompatible with Mamba CUDA graph capture.
+    transformer.cuda_graph_impl = "none"
+    transformer.cuda_graph_modules = []
+    # The Hugging Face config has one shared MTP block; it runs for two prediction depths.
+    transformer.mtp_num_layers = 2
+    cfg.model.peft = LoRAConfig(
+        target_modules=[
+            "linear_qkv",
+            "linear_proj",
+            "linear_fc1",
+            "linear_fc2",
+            "in_proj",
+            "out_proj",
+        ]
+    )
+    cfg.mixed_precision = "bf16_mixed"
+    cfg.train.global_batch_size = 16
+    cfg.optimizer.lr = 1e-4
+    cfg.optimizer.adam_beta2 = 0.95
+    cfg.optimizer.weight_decay = 0.1
+    cfg.ddp.check_for_large_grads = True
+    # Bridge's default Super tokenizer: the shared Nemotron 3 tokenizer of the Nano repository.
+    cfg.tokenizer.tokenizer_model = _NEMOTRON_3_NANO_HF_MODEL_ID
+    cfg.rng.seed = 1234
+    cfg.rng.te_rng_tracker = True
+    cfg.logger.log_interval = 10
+    cfg.checkpoint.save_interval = 200
+    cfg.checkpoint.ckpt_assume_constant_structure = True
+    cfg.checkpoint.dist_ckpt_strictness = "log_all"
     cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg

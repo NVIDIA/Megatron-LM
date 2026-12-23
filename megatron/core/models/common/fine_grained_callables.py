@@ -11,6 +11,7 @@ from megatron.core import tensor_parallel
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.multi_token_prediction import (
     MultiTokenPredictionLayer,
+    _prepare_mtp_hidden_states,
     get_mtp_layer_offset,
 )
 from megatron.core.transformer.transformer_layer import TransformerLayer, make_viewless_tensor
@@ -30,13 +31,14 @@ def build_mtp_layer_callables(layer):
     assert is_moe, "MTP layer in a2a overlap only supports MoE layer for now."
 
     def submodule_mtp_pre_dispatch_forward(node, hidden_states):
+        state = node.chunk_state
         # MTP Block Preprocess
         if node.is_first_layer:
             # On an MTP-only Hybrid stage, normalize the main hidden states before
             # splitting off the activations for each prediction depth.
             from megatron.core.models.hybrid.hybrid_model import HybridModel
 
-            model = node.chunk_state.model
+            model = state.model
             if isinstance(model, HybridModel) and len(model.decoder.layers) == 0:
                 final_norm = getattr(model.decoder, "final_norm", None) or getattr(
                     model.decoder, "final_layernorm", None
@@ -47,7 +49,6 @@ def build_mtp_layer_callables(layer):
                         inp=hidden_states, requires_grad=True, keep_graph=True
                     )
 
-            model = node.chunk_state.model
             offset = get_mtp_layer_offset(
                 layer.config, model.vp_stage, pp_rank=model.pg_collection.pp.rank()
             )
@@ -55,32 +56,33 @@ def build_mtp_layer_callables(layer):
             # These chunks cross from pre-dispatch to MTP post-process. Detach
             # their stored views so the slots do not traverse final_norm's graph
             # twice; node.backward_impl merges their gradients into this slot.
-            node.chunk_state.mtp_hidden_states = [node.detach(chunk) for chunk in chunks]
+            state.mtp_hidden_states = [node.detach(chunk) for chunk in chunks]
             hidden_states = chunks[offset]
 
-        input_ids, position_ids, padding_mask, mtp_input_mask, decoder_input, hidden_states = (
-            layer._get_embeddings(
-                input_ids=node.chunk_state.input_ids,
-                position_ids=node.chunk_state.position_ids,
-                embedding=node.chunk_state.model.embedding,
-                hidden_states=hidden_states,
-                packed_seq_params=node.chunk_state.packed_seq_params,
-                padding_mask=node.chunk_state.padding_mask,
-                mtp_input_mask=getattr(node.chunk_state, 'mtp_input_mask', None),
-            )
+        # The schedule saves and restores the shifted fields for replay.
+        (
+            decoder_input,
+            state.input_ids,
+            state.position_ids,
+            state.mtp_input_mask,
+            state.padding_mask,
+        ) = layer._shift_and_embed(
+            state.input_ids,
+            state.position_ids,
+            state.model.embedding,
+            mtp_input_mask=getattr(state, 'mtp_input_mask', None),
+            padding_mask=state.padding_mask,
+            packed_seq_params=state.packed_seq_params,
         )
-        node.chunk_state.input_ids = input_ids
-        node.chunk_state.position_ids = position_ids
-        node.chunk_state.padding_mask = padding_mask
-        node.chunk_state.mtp_input_mask = mtp_input_mask
+        hidden_states = _prepare_mtp_hidden_states(hidden_states)
 
         # MTP Layer Preprocess
         # norm, linear projection and transformer
         assert (
-            node.chunk_state.context is None
+            state.context is None
         ), f"multi token prediction + cross attention is not yet supported."
         assert (
-            node.chunk_state.packed_seq_params is None
+            state.packed_seq_params is None
         ), f"multi token prediction + sequence packing is not yet supported."
 
         if layer.config.sequence_parallel:

@@ -758,6 +758,18 @@ class FsdpParameterGroup:
             self._main_grad_is_fresh_if_grads = True
             self._install_sharded_grads()
 
+    def has_finalized_gradients(self) -> bool:
+        """Whether the sharded ``.grad`` views hold finalized gradients, reduced over every DP axis.
+
+        They do not between a step's first backward and its outer reduction, i.e. after
+        ``REDUCE_INNER_ONLY`` microbatches, which reduce over DP-inner only. A group whose
+        optimizer view is ``main_grad`` itself has no outer reduction.
+        """
+        # reduce_outer_gradients() clears the flag, and the step's first backward sets it.
+        return (
+            self.pre_optimizer_main_grad is self.main_grad or not self._main_grad_is_fresh_if_grads
+        )
+
     def _main_grad_is_stale(self) -> bool:
         """Whether the next contribution must overwrite main_grad before accumulation."""
         # In ZeRO-1/HFSDP, zero_grad(False) after a step may clear only the
