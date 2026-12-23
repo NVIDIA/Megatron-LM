@@ -566,3 +566,45 @@ def test_local_accumulation_scales_before_narrowing(distributed_setup, set_to_no
     model(x.fill_(64)).sum().backward()
     actual = model.weight.grad.to_local()
     torch.testing.assert_close(actual, torch.full_like(actual, 49952), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("set_to_none", [False, True])
+def test_reduced_accumulation_scales_in_main_grad_dtype(distributed_setup, set_to_none):
+    """Mixed-dtype reduced accumulation scales both stale and later microbatches in FP32."""
+    setup = distributed_setup
+    if setup.world_size < 2 or setup.world_size & (setup.world_size - 1):
+        pytest.skip(
+            "Requires inner reduction with exact averaging of identical BF16 contributions."
+        )
+    mesh = init_device_mesh(setup.device.type, (setup.world_size,))
+    model = nn.Linear(
+        4096, 8 * setup.world_size, bias=False, device=setup.device, dtype=torch.bfloat16
+    )
+    scale = 0.1
+    context = FsdpContext(device=setup.device)
+    with fully_shard_context(context):
+        fully_shard(
+            model,
+            mesh,
+            _default_placements(),
+            grad_scale=scale,
+            mixed_precision_policy=MixedPrecisionPolicy(
+                main_grads_dtype=torch.float32, grad_comm_dtype=torch.bfloat16
+            ),
+        )
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    fully_shard_optimizer(optimizer)
+    generator = torch.Generator(device=setup.device).manual_seed(0)
+    # Every rank sees the same inputs, so each weight row's unscaled gradient equals the input.
+    inputs = torch.randn(2, 1, 4096, device=setup.device, dtype=torch.bfloat16, generator=generator)
+    expected = (inputs[0].float() * scale + inputs[1].float() * scale).expand(8, 4096)
+
+    for _ in range(2):
+        optimizer.zero_grad(set_to_none=set_to_none)
+        with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
+            model(inputs[0]).float().sum().backward()
+        model(inputs[1]).float().sum().backward()
+        context.finish_grad_sync()
+        actual = model.weight.grad.to_local().reshape(8, 4096)
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+        optimizer.step()
