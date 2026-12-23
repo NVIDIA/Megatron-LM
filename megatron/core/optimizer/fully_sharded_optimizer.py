@@ -13,6 +13,7 @@ from ..config_logger import has_config_logger_enabled, log_config_to_disk
 from ..dist_checkpointing.mapping import ShardedStateDict
 from ..distributed.fsdp.src.megatron_fsdp.experimental import init_optimizer_state
 from ..distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
+    get_containing_parameter_group,
     sync_model_weights_from_main_weights,
 )
 from ..transformer.fsdp_dtensor_checkpoint import get_global_unique_param_name
@@ -31,25 +32,25 @@ else:
     _te_l2_norm = partial(multi_tensor_applier, multi_tensor_l2norm)
 
 
-def count_replication(tensor: DTensor) -> int:
-    """Return how many ranks hold an identical copy of ``tensor``'s local shard.
+def count_replication(parameter: torch.nn.Parameter) -> int:
+    """Return how many ranks hold an identical copy of ``parameter``'s local gradient shard.
 
     A sharded mesh axis holds disjoint pieces that must all be counted; a replicated
     axis holds identical copies that must be counted once, so a gradient statistic
-    summed over the grad-stats group has to divide by this.
-
-    MFSDP v2 gradients are always DTensors, so this takes one rather than accepting
-    a plain tensor and guessing a layout for it.
+    summed over the grad-stats group has to divide by this. The layout comes from the
+    buffer that owns the finalized gradient.
     """
+    parameter_group = get_containing_parameter_group(parameter)
+    if not parameter_group.has_finalized_gradients():
+        raise RuntimeError(
+            "MFSDP v2 gradient is not finalized when gradient statistics are taken; "
+            "its outer reduction must run first."
+        )
+    buffer = parameter_group.pre_optimizer_main_grad
     replication = 1
-    for axis, placement in enumerate(tensor.placements):
+    for axis, placement in enumerate(buffer.placements):
         if placement.is_replicate():
-            replication *= tensor.device_mesh.size(axis)
-        elif placement.is_partial():
-            raise RuntimeError(
-                "MFSDP v2 gradient is still Partial when gradient statistics are taken; "
-                "the reduction must be finalized first."
-            )
+            replication *= buffer.mesh.size(axis)
     return replication
 
 
@@ -63,7 +64,7 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
     MFSDP-specific storage operations explicit.
     """
 
-    # DTensor replication must be counted by this wrapper even when chained
+    # Gradient replication must be counted by this wrapper even when chained
     # optimizers share the same final reduction group.
     requires_individual_grad_stats = True
 
@@ -318,12 +319,12 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
 
     @override
     def get_grad_norm(self):
-        """Compute the global gradient L2 norm from each gradient's own DTensor layout.
+        """Compute the global gradient L2 norm from each owning buffer's layout.
 
-        MFSDP v2 gradients are DTensors that record how they are distributed, and the
+        MFSDP v2 buffers record how gradients are distributed, and the
         dense and expert gradients do not share a device mesh: with EP=2 over eight
         ranks the dense gradients live on all eight while the expert gradients live on
-        the four-rank expert-DP stripe. Reading the layout off each gradient keeps the
+        the four-rank expert-DP stripe. Reading each owning buffer's layout keeps the
         norm correct without assuming a single mesh for all of them.
 
         Each rank contributes ``||local||^2`` divided by the product of its replicated
@@ -371,7 +372,7 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             grad = parameter.grad
             if grad is None:
                 continue
-            replication = count_replication(grad)
+            replication = count_replication(parameter)
             local_grad = grad.to_local()
             numel = local_grad.numel()
             if not numel:
@@ -411,7 +412,7 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
 
     @override
     def count_zeros(self) -> float:
-        """Count zero gradient entries from each gradient's own DTensor layout.
+        """Count zero gradient entries using each owning buffer's layout.
 
         ``count_zeros_fp32`` has the same single-mesh assumption as the grad-norm path,
         and additionally rejects the combination of a Megatron-FSDP parameter with a
@@ -424,7 +425,7 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             grad = parameter.grad
             if grad is None:
                 continue
-            replication = count_replication(grad)
+            replication = count_replication(parameter)
             local_grad = grad.to_local()
             if local_grad.numel() > 0:
                 zeros = local_grad.numel() - torch.count_nonzero(local_grad)
