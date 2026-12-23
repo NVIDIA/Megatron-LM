@@ -1141,17 +1141,11 @@ def topk_routing_with_score_function(
             )
         else:
             # Sorting top-k turned off during inference (unless batch-invariant mode is active).
-            # Training activation recomputation runs forward under torch.no_grad(), so check
-            # InferenceMode.is_active() rather than relying on torch.is_grad_enabled() alone.
             return torch.topk(
                 scores,
                 k=topk,
                 dim=1,
-                sorted=(
-                    torch.is_grad_enabled()
-                    or is_batch_invariant_mode_enabled()
-                    or not InferenceMode.is_active()
-                ),
+                sorted=not InferenceMode.is_active() or is_batch_invariant_mode_enabled(),
             )
 
     def compute_topk(scores, topk, num_groups=None, group_topk=None):
