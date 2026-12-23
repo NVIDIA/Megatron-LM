@@ -29,10 +29,6 @@ import torch.nn as nn
 from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
 
 from megatron.core.distributed import finalize_model_grads
-from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
-from megatron.core.transformer.moe.router import TopKRouter
-from megatron.core.utils import get_pg_size
 
 # megatron.core.extensions.transformer_engine substitutes MagicMock
 # placeholders when transformer_engine is unavailable instead of raising
@@ -40,6 +36,10 @@ from megatron.core.utils import get_pg_size
 # TE. Use the authoritative HAVE_TE flag and only import the real symbols when
 # TE is available (same detection contract as in #3763 for #3764).
 from megatron.core.extensions.transformer_engine import HAVE_TE
+from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
+from megatron.core.transformer.moe.router import TopKRouter
+from megatron.core.utils import get_pg_size
 
 if HAVE_TE:
     from megatron.core.extensions.transformer_engine import (
