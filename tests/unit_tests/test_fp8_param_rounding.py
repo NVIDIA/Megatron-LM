@@ -139,3 +139,26 @@ class TestFixedThresholdRounding:
         te_values = out.view(torch.float8_e4m3fn).float().cpu()
         reference = _nearest_cast(snapped.cpu(), scale.cpu(), rows, cols, 0)
         assert torch.equal(te_values, reference)
+
+
+def test_bf16_width_keeps_grid_values_and_breaks_bf16_ties():
+    from megatron.core.fp8_param_rounding import _blockwise_scales, narrow_offset_shard
+
+    torch.manual_seed(11)
+    rows, cols, block = 256, 384, 128
+    w = (torch.randn(rows, cols) * 0.02).bfloat16().float()
+    scale = _blockwise_scales(w, block, power_of_two=True)
+    full = scale.repeat_interleave(block, 0).repeat_interleave(block, 1)[:rows, :cols]
+
+    def nearest(x):
+        return (x * full).clamp(-448, 448).to(torch.float8_e4m3fn).float() / full
+
+    grid = nearest(w)
+    on_grid = narrow_offset_shard(grid.flatten(), scale, rows, cols, 0, block).view(rows, cols)
+    assert torch.equal(nearest(on_grid), grid)
+    moved = nearest(narrow_offset_shard(w.flatten(), scale, rows, cols, 0, block).view(rows, cols)) != grid
+    assert 0.02 < float(moved.float().mean()) < 0.045
+    half = rows * cols // 2
+    a = narrow_offset_shard(w.flatten()[:half], scale, rows, cols, 0, block)
+    b = narrow_offset_shard(w.flatten()[half:], scale, rows, cols, half, block)
+    assert torch.equal(torch.cat([a, b]), narrow_offset_shard(w.flatten(), scale, rows, cols, 0, block))

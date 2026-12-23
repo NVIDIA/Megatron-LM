@@ -702,10 +702,11 @@ def quantize_param_shard(
     ``megatron.core.fp8_param_rounding``). Other recipes always round to nearest.
     """
     context = nullcontext()
-    if rounding == "fixed_threshold":
+    if rounding in ("fixed_threshold", "fixed_threshold_bf16"):
         from megatron.core.fp8_param_rounding import fixed_threshold_blockwise_cast
 
-        context = fixed_threshold_blockwise_cast(rounding_seed)
+        width = "e4m3" if rounding == "fixed_threshold" else "bf16"
+        context = fixed_threshold_blockwise_cast(rounding_seed, width=width)
     elif rounding != "nearest":
         raise ValueError(f"Unknown fp8 param rounding: {rounding}")
     with context:
