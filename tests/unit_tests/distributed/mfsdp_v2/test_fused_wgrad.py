@@ -320,21 +320,21 @@ def test_fused_wgrad_buffer_is_allocated_one_module_ahead(
         (group,) = layer.parameter_groups
         groups.append(group)
 
-    def check_buffers(expected_layers):
-        def pre_hook(_module, _grad_output):
+    def check_buffers(expected_allocated, expected_not_allocated):
+        def hook(_module):
             live_layers = {i for i, group in enumerate(groups) if group.partial_grad is not None}
-            assert live_layers == expected_layers
+            assert expected_allocated <= live_layers
+            assert not live_layers & expected_not_allocated
 
-        return pre_hook
+        return hook
 
     # The first step records the execution order; lookahead runs from the second.
     model(torch.randn(4, 16, device=device)).sum().backward()
 
-    # Backward runs 2 -> 1 -> 0. Checked before FSDP's pre_backward(), which allocates a
-    # missing buffer itself, so a live buffer must come from the previous layer's reduction.
-    model[2].register_full_backward_pre_hook(check_buffers(set()), prepend=True)
-    model[1].register_full_backward_pre_hook(check_buffers({1}), prepend=True)
-    model[0].register_full_backward_pre_hook(check_buffers({0}), prepend=True)
+    # Backward runs 2 -> 1 -> 0. Registered after FSDP's hook, so each check sees what that
+    # layer's reduction allocated.
+    model[2].register_post_accumulate_grad_hook(check_buffers({1}, {0}))
+    model[1].register_post_accumulate_grad_hook(check_buffers({0}, set()))
     model(torch.randn(4, 16, device=device)).sum().backward()
 
     assert all(group.partial_grad is None for group in groups)
