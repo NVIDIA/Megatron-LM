@@ -290,40 +290,20 @@ class WholeMatrixPlacement(GTPPlacement):
         Run once after TE initialization, preserving the row-shard initializer and RNG ordering.
         Only parameter construction depends on the storage representation.
         """
-        from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
-            _GTP_PARAMS,
-            _gtp_attach_attrs,
-        )
-        from megatron.core.tensor_parallel.layers import copy_tensor_model_parallel_attributes
+        from megatron.core.tensor_parallel.generalized_tensor_parallelism import _GTP_PARAMS
 
         old_weights = list(module.weight0.weight_list)
-        group = old_weights[0].group
-        rows, cols = old_weights[0]._unsharded_shape
-        # Experts are owner-major, so chunk r of the stack is exactly what rank r owns.
-        send = torch.stack([self._initial_value(weight) for weight in old_weights])
-        received = torch.empty_like(send)
-        torch.distributed.all_to_all_single(received, send, group=group)
-        # received[source, j] holds the source rank's rows of owned expert j.
-        complete = received.unflatten(0, (group.size(), -1)).transpose(0, 1).flatten(1, 2)[:, :rows]
+        owned_values = self._gather_initial_owned_matrices(old_weights)
 
-        owned = self._owned(old_weights)
         old_ids = {id(weight) for weight in old_weights}
         _GTP_PARAMS[:] = [param for param in _GTP_PARAMS if id(param) not in old_ids]
-        new_weights = []
-        for idx, old in enumerate(old_weights):
-            has_local_shard = owned.start <= idx < owned.stop
-            value = complete[idx - owned.start].contiguous() if has_local_shard else None
-            param = self._make_storage_parameter(old, value)
-            copy_tensor_model_parallel_attributes(param, old)
-            param.pad_length = 0
-            param.gtp_placement = WholeMatrixPlacement(
-                has_local_shard=has_local_shard, matrix_shape=(rows, cols)
-            )
-            _gtp_attach_attrs(
-                param, group, is_grouped=True, expert_idx=idx, replica_group=old.gtp_replica_group
-            )
+
+        new_weights = [
+            self._make_storage_parameter(old, owned_values.get(idx), expert_idx=idx)
+            for idx, old in enumerate(old_weights)
+        ]
+        for idx, param in enumerate(new_weights):
             module._parameters[f"weight{idx}"] = param
-            new_weights.append(param)
         new_weights[0].weight_list = new_weights
         module.register_load_state_dict_pre_hook(self._fill_empty_local_shards_on_load)
 
@@ -401,6 +381,23 @@ class WholeMatrixPlacement(GTPPlacement):
         experts_per_rank = len(weights) // group.size()
         return slice(group.rank() * experts_per_rank, (group.rank() + 1) * experts_per_rank)
 
+    @classmethod
+    def _gather_initial_owned_matrices(cls, old_weights) -> dict[int, torch.Tensor]:
+        """All-to-all row-sharded init weights into ``{expert_idx: matrix}`` for owned experts."""
+        group = old_weights[0].group
+        rows = old_weights[0]._unsharded_shape[0]
+        # Experts are owner-major, so chunk r of the stack is exactly what rank r owns.
+        send = torch.stack([cls._initial_value(weight) for weight in old_weights])
+        received = torch.empty_like(send)
+        torch.distributed.all_to_all_single(received, send, group=group)
+        # received[source, j] holds the source rank's rows of owned expert j.
+        complete = received.unflatten(0, (group.size(), -1)).transpose(0, 1).flatten(1, 2)[:, :rows]
+        owned = cls._owned(old_weights)
+        return {
+            idx: matrix.contiguous()
+            for idx, matrix in zip(range(owned.start, owned.stop), complete)
+        }
+
     @staticmethod
     def _initial_value(weight):
         """Read dense initial values without dequantizing an already rounded MXFP8 shard."""
@@ -414,38 +411,55 @@ class WholeMatrixPlacement(GTPPlacement):
         return value.to(device=weight.device)
 
     @staticmethod
-    def _make_storage_parameter(old, value):
-        """Construct one full or empty local shard parameter in the original representation."""
+    def _make_storage_parameter(old, value, *, expert_idx: int):
+        """Construct one full or empty local shard parameter and attach GTP/TP metadata."""
         from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
             GTPShardedParam,
+            _gtp_attach_attrs,
             _gtp_reclass_native_fp8_shard,
         )
+        from megatron.core.tensor_parallel.layers import copy_tensor_model_parallel_attributes
 
         shape = (0, old.shape[1])
         if not getattr(old, "_gtp_native_fp8", False):
             tensor = old.new_empty(shape) if value is None else value
-            return GTPShardedParam(tensor, requires_grad=old.requires_grad)
+            param = GTPShardedParam(tensor, requires_grad=old.requires_grad)
+        else:
+            from megatron.core.extensions.te_batched_linear import (
+                _clear_high_precision_init_val,
+                _get_high_precision_init_val,
+            )
 
-        from megatron.core.extensions.te_batched_linear import (
-            _clear_high_precision_init_val,
-            _get_high_precision_init_val,
-        )
+            # Consumer views need compact scales, while owners retain both GEMM orientations.
+            quantizer = old._gtp_gather_quantizer.copy()
+            quantizer.set_usage(rowwise=True, columnwise=True)
+            tensor = (
+                quantizer.make_empty(shape, dtype=old.dtype, device=old.device)
+                if value is None
+                else quantizer(value)
+            )
+            param = _gtp_reclass_native_fp8_shard(
+                torch.nn.Parameter(tensor, requires_grad=old.requires_grad)
+            )
+            if value is not None:
+                param._high_precision_init_val = value.cpu()
+                param.get_high_precision_init_val = MethodType(_get_high_precision_init_val, param)
+                param.clear_high_precision_init_val = MethodType(
+                    _clear_high_precision_init_val, param
+                )
 
-        # Consumer views need compact scales, while owners retain both GEMM orientations.
-        quantizer = old._gtp_gather_quantizer.copy()
-        quantizer.set_usage(rowwise=True, columnwise=True)
-        tensor = (
-            quantizer.make_empty(shape, dtype=old.dtype, device=old.device)
-            if value is None
-            else quantizer(value)
+        copy_tensor_model_parallel_attributes(param, old)
+        param.pad_length = 0
+        param.gtp_placement = WholeMatrixPlacement(
+            has_local_shard=value is not None, matrix_shape=tuple(old._unsharded_shape)
         )
-        param = _gtp_reclass_native_fp8_shard(
-            torch.nn.Parameter(tensor, requires_grad=old.requires_grad)
+        _gtp_attach_attrs(
+            param,
+            old.group,
+            is_grouped=True,
+            expert_idx=expert_idx,
+            replica_group=old.gtp_replica_group,
         )
-        if value is not None:
-            param._high_precision_init_val = value.cpu()
-            param.get_high_precision_init_val = MethodType(_get_high_precision_init_val, param)
-            param.clear_high_precision_init_val = MethodType(_clear_high_precision_init_val, param)
         return param
 
     @staticmethod
