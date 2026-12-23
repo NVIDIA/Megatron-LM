@@ -20,7 +20,6 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
     GradientFinalizationMode,
     Placements,
-    PrefetchOrder,
     RuntimePolicy,
     SchedulePolicy,
     fully_shard,
@@ -272,8 +271,7 @@ def test_fused_wgrad_accumulates_across_shared_layer_uses(distributed_setup):
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     layer = te.Linear(16, 16, bias=False, device=device, fuse_wgrad_accumulation=True)
     nn.init.eye_(layer.weight)
-    runtime_policy = RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
-    with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)):
+    with fully_shard_context(FsdpContext(device=device)):
         fully_shard(layer, mesh=mesh, placements=_REPLICATED)
 
     x = torch.ones(1, 16, device=device)

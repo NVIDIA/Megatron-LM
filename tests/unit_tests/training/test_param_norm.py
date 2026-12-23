@@ -7,10 +7,16 @@ import pytest
 import torch
 
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
-from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
+from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
+from megatron.core.models.gpt.gpt_layer_specs import (
+    get_gpt_layer_local_spec,
+    get_gpt_layer_with_transformer_engine_spec,
+)
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.transformer_block import TransformerBlock
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.models import GPTModelConfig
 from megatron.training.utils import common_utils
@@ -564,5 +570,36 @@ def test_layer_wise_param_norm_counts_owners_before_param_sync(run_config, exper
         assert common_utils.calc_params_l2_norm(model, force_create_fp32_copy=True) < (
             2.0 * math.sqrt(expected_numel)
         )
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("sharding_strategy", ["no_shard", "optim_grads_params"])
+def test_mfsdp_v2_param_norm_counts_each_logical_parameter_once(run_config, sharding_strategy):
+    """Megatron-FSDP v2 adds every rank's shards and counts replicated parameters once."""
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        model_parallel_cuda_manual_seed(1234)
+        config = TransformerConfig(
+            num_layers=1, hidden_size=16, num_attention_heads=4, ffn_hidden_size=32
+        )
+        block = TransformerBlock(config=config, spec=get_gpt_layer_local_spec()).cuda()
+        with torch.no_grad():
+            for param in block.parameters():
+                param.fill_(1.0)
+        expected_norm = math.sqrt(sum(param.numel() for param in block.parameters()))
+        run_config.ddp = DistributedDataParallelConfig(
+            use_megatron_fsdp=True,
+            megatron_fsdp_version=2,
+            data_parallel_sharding_strategy=sharding_strategy,
+        )
+        model = FullyShardedDataParallel(
+            config=config,
+            ddp_config=run_config.ddp,
+            module=block,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        )
+
+        assert common_utils.calc_params_l2_norm([model]) == pytest.approx(expected_norm)
     finally:
         Utils.destroy_model_parallel()
