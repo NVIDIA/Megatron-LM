@@ -3705,8 +3705,14 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
                 )
                 # Remove expert layers indexing from sharded keys
                 replace_prefix_for_sharding(sub_sd, f"{gemm_idx}.", expert_prefix)
-                extra_state_key = f"{prefix}_extra_state{'' if gemm_idx == 0 else gemm_idx}"
-                sharded_state_dict[extra_state_key] = sub_sd[f"{gemm_idx}._extra_state"]
+                sharded_state_dict.update(
+                    {
+                        f"{prefix}_extra_state{'' if gemm_idx == 0 else gemm_idx}": sub_sd[
+                            f"{gemm_idx}._extra_state"
+                        ]
+                    }
+                )
+                # Empty local shards (e.g. GTP whole_matrix) are omitted from sub_sd.
                 if f"{gemm_idx}.weight" in sub_sd:
                     sharded_state_dict[f"{prefix}weight{gemm_idx}"] = sub_sd[f"{gemm_idx}.weight"]
                 if self.use_bias:
