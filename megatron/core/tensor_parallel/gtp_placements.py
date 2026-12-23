@@ -345,6 +345,10 @@ class WholeMatrixPlacement(GTPPlacement):
         del alloc_scratch
         group = weights[0].group
         owned = self._owned(weights)
+        if fp32_accumulation and any(
+            out is not None and out.dtype != torch.float32 for out in outputs[owned]
+        ):
+            raise RuntimeError("[GTP] fp32-accumulating reduce-scatter needs an FP32 output buffer")
         device = grads[0].device
         stacked = self._rs_buffer((len(grads), *grads[0].shape), grads[0].dtype, device, group)
         torch.stack(grads, out=stacked)
