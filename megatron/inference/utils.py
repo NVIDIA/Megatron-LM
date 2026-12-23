@@ -1,14 +1,10 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-import contextlib
 import logging
-import os
-import sys
-import traceback
 import warnings
 from argparse import ArgumentParser, Namespace
 from copy import copy
-from typing import Iterator, Literal, Optional
+from typing import Literal, Optional
 
 import torch
 
@@ -59,32 +55,6 @@ except ImportError:
     HAS_NVIDIA_MODELOPT = False
 
 logger = logging.getLogger(__name__)
-
-
-@contextlib.contextmanager
-def exit_distributed_server() -> Iterator[None]:
-    """Run a distributed inference server body; tear the process groups down only on a clean exit.
-
-    ``torch.distributed.destroy_process_group()`` is a collective teardown. A rank that raised
-    while its peers are inside, or about to enter, a collective (e.g. a CUDA-graph warmup forward)
-    blocks in it for good, and Python prints the pending traceback only once ``finally`` returns,
-    so one rank's error shows up as a silent hang of the whole job. On an exception this prints the
-    traceback and ends the process at once; the launcher (e.g. torchrun) then stops the other ranks.
-    """
-    try:
-        yield
-    except BaseException:
-        if not torch.distributed.is_initialized():
-            raise
-        try:
-            traceback.print_exc()
-            sys.stdout.flush()
-            sys.stderr.flush()
-        finally:
-            # Exit even if reporting fails (e.g. a closed output pipe raises BrokenPipeError).
-            os._exit(1)
-    if torch.distributed.is_initialized():
-        torch.distributed.destroy_process_group()
 
 
 def get_model_builder(
@@ -260,7 +230,13 @@ def get_model_for_inference(
             pg_collection = ProcessGroupCollection.use_mpu_process_groups()
         tokenizer_config = get_run_config().tokenizer
         builder = get_model_builder(args, tokenizer_config, pg_collection=pg_collection)
-        model = builder.build_distributed_models(pg_collection=pg_collection, wrap_with_ddp=False)
+        # Inference weights never receive gradients. Building without autograd makes TE
+        # allocate quantized (e.g. --fp8-param-gather) parameters with row-wise data only
+        # instead of also allocating the column-wise copy that only backward GEMMs read.
+        with torch.no_grad():
+            model = builder.build_distributed_models(
+                pg_collection=pg_collection, wrap_with_ddp=False
+            )
 
     # Load checkpoint. Inference must not start from random weights.
     checkpoint = get_run_config().checkpoint

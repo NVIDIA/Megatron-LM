@@ -19,8 +19,6 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
     GradientFinalizationMode,
     Placements,
-    PrefetchOrder,
-    RuntimePolicy,
     SchedulePolicy,
     fully_shard,
     fully_shard_context,
@@ -343,13 +341,18 @@ def test_mxfp8_unshard_gathers_rowwise_for_forward_and_columnwise_for_backward(d
             assert installed_planes(module) == (False, True)
         checked_phases.append("backward")
 
+    x = torch.randn(32, 64, dtype=torch.bfloat16, device=device)
+
+    def step():
+        with te.autocast(recipe=recipe):
+            output = model(x)
+        output.float().square().mean().backward()
+
+    # The first step records the execution order and doesn't prefetch, so check the replay.
+    step()
     model.fc1.register_forward_pre_hook(check_forward)
     model.fc2.register_full_backward_pre_hook(check_backward)
-
-    x = torch.randn(32, 64, dtype=torch.bfloat16, device=device)
-    with te.autocast(recipe=recipe):
-        output = model(x)
-    output.float().square().mean().backward()
+    step()
 
     assert checked_phases == ["forward", "backward"]
     for module in (model.fc1, model.fc2):
@@ -376,8 +379,7 @@ def test_mxfp8_activation_recompute_matches_no_recompute(
         with te.quantized_model_init(recipe=recipe, preserve_high_precision_init_val=True):
             torch.manual_seed(2026)
             model = _RecomputedMLP(device, use_reentrant)
-        runtime_policy = RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
-        with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)):
+        with fully_shard_context(FsdpContext(device=device)):
             fully_shard(model.fc1, mesh=mesh, placements=placements)
             fully_shard(model.fc2, mesh=mesh, placements=placements)
             fully_shard(model, mesh=mesh, placements=placements)
@@ -405,8 +407,7 @@ def test_mxfp8_recorded_order_prefetches_rowwise_for_recompute(distributed_setup
     with te.quantized_model_init(recipe=recipe, preserve_high_precision_init_val=True):
         model = _RecomputedMLP(device, use_reentrant)
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
-    runtime_policy = RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
-    with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)):
+    with fully_shard_context(FsdpContext(device=device)):
         fully_shard(model.fc1, mesh=mesh, placements=_ZERO3_PLACEMENTS)
         fully_shard(model.fc2, mesh=mesh, placements=_ZERO3_PLACEMENTS)
         fully_shard(model, mesh=mesh, placements=_ZERO3_PLACEMENTS)

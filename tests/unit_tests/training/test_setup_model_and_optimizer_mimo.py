@@ -34,10 +34,10 @@ class _OptimizerFactoryCalled(Exception):
     ("optimizer_name", "radius", "use_builder"),
     [("muon_h", None, True), ("muon_ht", 2.5, False), ("adam", 2.5, True), ("sgd", None, False)],
 )
-def test_setup_selects_hyperball_initializer_and_groups_only_for_constrained_muon(
+def test_setup_shares_process_groups_and_only_initializes_constrained_muon(
     run_config, optimizer_name, radius, use_builder
 ):
-    """Both construction paths use the optimizer's radius and epsilon without model settings."""
+    """Both build paths share groups with the optimizer; only MuonH/HT get an initializer."""
     config = run_config.optimizer
     config.optimizer = optimizer_name
     config.muon_h_radius = radius
@@ -69,14 +69,14 @@ def test_setup_selects_hyperball_initializer_and_groups_only_for_constrained_muo
         )
 
     build = builder.build_distributed_models if use_builder else get_model
-    initializer = build.call_args.kwargs.get("model_initializer")
+    assert build.call_args.kwargs["pg_collection"] is process_groups
     assert optimizer_factory.call_args.args[0] is config
+    assert optimizer_factory.call_args.kwargs["pg_collection"] is process_groups
     if optimizer_name in ("adam", "sgd"):
         assert "model_initializer" not in build.call_args.kwargs
-        assert optimizer_factory.call_args.kwargs["pg_collection"] is None
         return
 
-    assert optimizer_factory.call_args.kwargs["pg_collection"] is process_groups
+    initializer = build.call_args.kwargs["model_initializer"]
     weight = model[0].weight
     if radius is None:
         torch.manual_seed(123)
