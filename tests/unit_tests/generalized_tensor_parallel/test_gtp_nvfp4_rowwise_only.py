@@ -243,7 +243,7 @@ def test_nvfp4_rowwise_only_cache_routing_and_transpose_delegation(monkeypatch):
     """Scratch routes into the symm pool, bwd out stays outside, placement stays transport."""
     in_symm_pool = [False]
     fake_group = SimpleNamespace(group_name="stub_nvfp4_ub_group", size=lambda: 2)
-    te_dtype = getattr(te.pytorch.DType, "kFloat4E2M1", te.pytorch.DType.kFloat8E4M3)
+    te_dtype = getattr(gtp.te.pytorch.DType, "kFloat4E2M1", gtp.te.pytorch.DType.kFloat8E4M3)
 
     @contextmanager
     def _fake_symm_pool_ctx(group):

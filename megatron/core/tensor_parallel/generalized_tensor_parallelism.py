@@ -805,8 +805,11 @@ def _gtp_weights_quantized_only_at_compute(module: torch.nn.Module) -> list:
     matching param gather), but a per-module recipe that leaves out ``fp8_param`` /
     ``fp4_param`` can.
     """
+    named_modules = getattr(module, "named_modules", None)
+    if named_modules is None:
+        return []
     names = []
-    for module_name, submodule in module.named_modules():
+    for module_name, submodule in named_modules():
         quant_params = getattr(submodule, "te_quant_params", None)
         recipe = getattr(quant_params, "training_recipe", None)
         if recipe is None or (
