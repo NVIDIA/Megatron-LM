@@ -373,6 +373,7 @@ def test_make_fused_ops_reuses_grouped_linear_weights_on_meta_device(monkeypatch
         moe_mlp_glu_interleave_size=16,
         delay_wgrad_compute=False,
         activation_func_clamp_value=None,
+        activation_func_tanh_clamp_scale=None,
         activation_func=F.silu,
     )
     module.activation_func = F.silu
@@ -1033,6 +1034,7 @@ def test_make_fused_ops_handles_single_grouped_weight_for_fc1(monkeypatch):
         moe_mlp_glu_interleave_size=8,
         delay_wgrad_compute=False,
         activation_func_clamp_value=None,
+        activation_func_tanh_clamp_scale=None,
         activation_func=F.silu,
         gated_linear_unit=True,
     )
@@ -1175,14 +1177,14 @@ def _make_fake_te_namespace():
 
 
 @pytest.mark.parametrize(
-    ("activation_func", "expected_alpha", "expected_offset"),
-    [(quick_gelu, 1.702, 1.0), (F.silu, 1.0, 0.0)],
-    ids=("quick-geglu", "clamped-swiglu"),
+    ("activation_func", "clamp", "offset", "expected_alpha"),
+    [(quick_gelu, 3.5, 0.5, 1.702), (quick_gelu, None, 0.0, 1.702), (F.silu, 7.0, 0.0, 1.0)],
+    ids=("clamped-quick-geglu", "quick-geglu", "clamped-swiglu"),
 )
 def test_make_fused_ops_uses_clamped_qgeglu(
-    monkeypatch, activation_func, expected_alpha, expected_offset
+    monkeypatch, activation_func, clamp, offset, expected_alpha
 ):
-    """Clamped quick GeGLU and SwiGLU use the appropriate TE parameters."""
+    """Pass the configured clamp and offset explicitly, including for unclamped Quick-GeGLU."""
     fake_te, FakeGroupedLinear = _make_fake_te_namespace()
     monkeypatch.setattr(experts_module, "te", fake_te)
 
@@ -1192,7 +1194,9 @@ def test_make_fused_ops_uses_clamped_qgeglu(
     module.config = SimpleNamespace(
         moe_mlp_glu_interleave_size=4,
         delay_wgrad_compute=False,
-        activation_func_clamp_value=7.0,
+        activation_func_clamp_value=clamp,
+        activation_func_tanh_clamp_scale=None,
+        glu_linear_offset=offset,
         activation_func=activation_func,
         gated_linear_unit=True,
     )
@@ -1217,9 +1221,65 @@ def test_make_fused_ops_uses_clamped_qgeglu(
     assert type(activation).__name__ == "FakeScaledClampedQGeGLU"
     assert activation.glu_interleave_size == 4
     assert activation.activation_recompute_in_mlp is True
-    assert activation.limit == 7.0
+    assert activation.limit == (float("inf") if clamp is None else clamp)
     assert activation.alpha == expected_alpha
-    assert activation.glu_linear_offset == expected_offset
+    assert activation.glu_linear_offset == offset
+
+
+def test_make_scaled_activation_with_fixed_offset_te(monkeypatch):
+    """Older TE can represent only the original Quick-GeGLU offset."""
+    fake_te, _ = _make_fake_te_namespace()
+    monkeypatch.setattr(experts_module, "te", fake_te)
+
+    def fixed_offset_glu(*, glu_interleave_size, alpha, limit):
+        return alpha, limit
+
+    fake_te.pytorch.ops.ScaledClampedQGeGLU = fixed_offset_glu
+    module = TEGroupedMLP.__new__(TEGroupedMLP)
+    torch.nn.Module.__init__(module)
+    module.config = SimpleNamespace(
+        activation_func=quick_gelu,
+        gated_linear_unit=True,
+        activation_func_clamp_value=7.0,
+        activation_func_tanh_clamp_scale=None,
+        glu_linear_offset=1.0,
+        moe_mlp_glu_interleave_size=None,
+    )
+    assert module._make_scaled_activation() == (1.702, 7.0)
+    module.config.glu_linear_offset = 0.0
+    with pytest.raises(RuntimeError, match="glu_linear_offset=1"):
+        module._make_scaled_activation()
+
+
+def test_make_scaled_activation_requires_exact_situ_glu(monkeypatch):
+    """A scaled SwiGLU alone cannot represent SiTU-GLU."""
+    fake_te, FakeGroupedLinear = _make_fake_te_namespace()
+    monkeypatch.setattr(experts_module, "te", fake_te)
+    monkeypatch.setattr(experts_module, "HAVE_TE", True)
+    monkeypatch.setattr(experts_module, "is_te_min_version", lambda _: True)
+    _install_fake_te_ops_modules(monkeypatch, fake_te)
+    module = _make_fused_impl_support_module(
+        FakeGroupedLinear,
+        activation_func=F.silu,
+        gated_linear_unit=True,
+        activation_func_tanh_clamp_scale=2.5,
+    )
+    module.config.activation_func_tanh_clamp_scale_linear = 11.0
+    module.config.glu_linear_offset = 0.0
+    module.config.moe_mlp_glu_interleave_size = 16
+    module.config.moe_megakernel_backend = "te"
+    assert not module._is_fused_impl_supported()
+    with pytest.raises(RuntimeError, match="ScaledSiTUGLU"):
+        module._make_scaled_activation()
+
+    def scaled_situ_glu(*, beta1, beta2, glu_interleave_size):
+        return beta1, beta2, glu_interleave_size
+
+    fake_te.pytorch.ops.ScaledSiTUGLU = scaled_situ_glu
+    assert module._is_fused_impl_supported()
+    assert module._make_scaled_activation() == (2.5, 11.0, 16)
+    module.config.moe_megakernel_backend = None
+    assert not module._is_fused_impl_supported()
 
 
 def test_make_fused_ops_uses_scaled_srelu_for_weighted_squared_relu(monkeypatch):
@@ -1310,6 +1370,7 @@ def test_make_fused_ops_rejects_scaled_srelu_with_gated_linear_unit(monkeypatch)
         moe_mlp_glu_interleave_size=None,
         delay_wgrad_compute=False,
         activation_func_clamp_value=None,
+        activation_func_tanh_clamp_scale=None,
         activation_func=squared_relu,
         gated_linear_unit=True,
         use_fused_weighted_squared_relu=True,
@@ -1373,6 +1434,7 @@ def _make_fused_impl_support_module(
         activation_func=activation_func,
         activation_func_clamp_value=activation_func_clamp_value,
         activation_func_tanh_clamp_scale=activation_func_tanh_clamp_scale,
+        moe_megakernel_backend=None,
         gated_linear_unit=gated_linear_unit,
         use_fused_weighted_squared_relu=use_fused_weighted_squared_relu,
         moe_apply_probs_on_input=False,
@@ -1536,7 +1598,9 @@ def test_require_te_tanh_clamp_support(monkeypatch, tanh_clamp_scale, te_has_tan
     monkeypatch.setattr(experts_module, "HAVE_TE", True)
     _install_fake_te_ops_modules(monkeypatch, fake_te, include_scaled_tanh_srelu=te_has_tanh_srelu)
 
-    config = SimpleNamespace(activation_func_tanh_clamp_scale=tanh_clamp_scale)
+    config = SimpleNamespace(
+        activation_func_tanh_clamp_scale=tanh_clamp_scale, gated_linear_unit=False
+    )
     if raises:
         with pytest.raises(RuntimeError, match="ScaledTanhSReLU"):
             experts_module._require_te_tanh_clamp_support(config)
@@ -1573,6 +1637,7 @@ def test_make_fused_ops_attaches_single_grouped_bias_for_fc1(monkeypatch):
         moe_mlp_glu_interleave_size=2,
         delay_wgrad_compute=False,
         activation_func_clamp_value=None,
+        activation_func_tanh_clamp_scale=None,
         activation_func=F.silu,
         gated_linear_unit=True,
     )
