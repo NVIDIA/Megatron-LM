@@ -51,6 +51,8 @@ class FsdpModule:
     _parameter_groups: tuple[FsdpParameterGroup, ...]
     _context: FsdpContext
     _schedule_policy: SchedulePolicy
+    # Called once per backward, after every owned trainable gradient completes.
+    _post_accumulate_grad_hooks: list[Callable[[FsdpModule], None]]
     # Recorded after preallocating and zeroing fused partial_grad buffers.
     _partial_grad_preallocated: torch.cuda.Event
     # ``phase`` is FORWARD between pre_forward() and post_forward(), BACKWARD
@@ -82,6 +84,7 @@ class FsdpModule:
         self._partial_grad_preallocated = torch.cuda.Event()
         self._phase = Phase.RESTING
         self._schedule_policy = schedule_policy
+        self._post_accumulate_grad_hooks = []
         owned_parameters = _collect_owned_parameters(self)
         if grad_scale <= 0:
             raise ValueError(f"grad_scale must be positive, got {grad_scale}.")
@@ -188,11 +191,19 @@ class FsdpModule:
     def register_post_accumulate_grad_hook(
         self, post_accumulate_grad_hook: Callable[["FsdpModule"], None]
     ) -> None:
-        """Register completion of owned gradients via parameter or delayed TE hooks."""
+        """Register a callback for when all owned gradients are complete.
+
+        Registrations run in order, once per backward. The first one installs the single
+        per-parameter hook that counts completed gradients, via parameter or delayed TE hooks.
+        """
+        if not self._post_accumulate_grad_hooks:
+            self._register_gradient_completion_hooks()
+        self._post_accumulate_grad_hooks.append(post_accumulate_grad_hook)
+
+    def _register_gradient_completion_hooks(self) -> None:
+        """Hook each owned gradient once, however many callbacks are registered."""
         module = cast(nn.Module, self)
         module_ref = ref(self)
-        # Each registration counts its own completions, so registering another hook doesn't
-        # make earlier ones fire early.
         countdown = Countdown(sum(1 for _ in self._trainable_fsdp_parameters()))
 
         def post_accumulate_grad_hook_per_parameter(_: nn.Parameter) -> None:
@@ -200,7 +211,8 @@ class FsdpModule:
             if module is None:
                 return
             if countdown.decrement():
-                post_accumulate_grad_hook(module)
+                for post_accumulate_grad_hook in tuple(module._post_accumulate_grad_hooks):
+                    post_accumulate_grad_hook(module)
 
         for group in self._parameter_groups:
             if not group.requires_grad:
