@@ -3257,7 +3257,8 @@ def calculate_grpo_loss(
         advantages = advantages.view(-1, 1)
 
     ref_diff = ref_logprobs - current_logprobs
-    kl_term = ref_diff.exp() - ref_diff - 1
+    # Avoid losing the small KL penalty when the two policies are close.
+    kl_term = ref_diff.expm1() - ref_diff
     entropy_term = -current_logprobs.exp() * current_logprobs
 
     is_weights = torch.tensor(1.0, dtype=old_logprobs.dtype).to(old_logprobs.device)
