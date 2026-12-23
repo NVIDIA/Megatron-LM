@@ -123,16 +123,48 @@ def _snap_compiled():
     return _SNAP_COMPILED
 
 
+def narrow_offset_shard(
+    master: torch.Tensor,
+    scale: torch.Tensor,
+    rows: int,
+    cols: int,
+    start_offset: int,
+    block_len: int,
+    seed: int = 0,
+) -> torch.Tensor:
+    """Return a copy of a flat FP32 master shard with a fixed per-weight offset, uniform within one
+    bf16 cell of each value, so that the round-to-nearest cast breaks rounding ties at random.
+
+    For masters built from bf16 checkpoint values. Combined with FP32 amax block scales
+    (``NVTE_FP8_BLOCK_SCALING_FP32_SCALES=1``) it avoids the first-step jump while rounding like amax
+    nearest afterwards. For masters already on the FP8 grid it changes nothing and stalls like round
+    to nearest; use ``snap_master_shard`` (full-cell threshold) there. Offsets use the same index hash.
+    """
+    flat = master.reshape(-1).float()
+    base = torch.tensor(_hash_base(seed, rows, cols), dtype=torch.int32, device=flat.device)
+    index = torch.arange(start_offset, start_offset + flat.numel(), device=flat.device, dtype=torch.int64)
+    block_scale = scale.float()[(index // cols) // block_len, (index % cols) // block_len]
+    ulp = torch.exp2(torch.floor(torch.log2(flat.abs().clamp_min(2.0**-126))) - 7)
+    shifted = ((flat + _offsets_from_base(base, index) * ulp) * block_scale).clamp(-E4M3_MAX, E4M3_MAX)
+    return (shifted / block_scale).to(master.dtype).reshape(master.shape)
+
+
 @contextlib.contextmanager
-def fixed_threshold_blockwise_cast(seed: int = 0):
-    """Within this context, TE's blockwise master-to-FP8 cast uses fixed-threshold rounding."""
+def fixed_threshold_blockwise_cast(seed: int = 0, width: str = "e4m3"):
+    """Within this context, TE's blockwise master-to-FP8 cast uses fixed-threshold rounding.
+
+    ``width="e4m3"`` draws the threshold over the full E4M3 cell (masters on the FP8 grid);
+    ``width="bf16"`` adds a fixed offset within the bf16 cell (masters holding bf16 values)."""
+    if width not in ("e4m3", "bf16"):
+        raise ValueError("width must be e4m3 or bf16")
     import transformer_engine.pytorch.tensor.utils as te_tensor_utils
 
     tex = te_tensor_utils.tex
     nearest_cast = tex.fp8_block_scaling_partial_cast
 
     def cast(master, out, scale, rows, cols, start_offset, block_len, fp8_dtype):
-        snapped = snap_master_shard(master, scale, rows, cols, start_offset, block_len, seed)
+        prepare = snap_master_shard if width == "e4m3" else narrow_offset_shard
+        snapped = prepare(master, scale, rows, cols, start_offset, block_len, seed)
         return nearest_cast(snapped, out, scale, rows, cols, start_offset, block_len, fp8_dtype)
 
     tex.fp8_block_scaling_partial_cast = cast
