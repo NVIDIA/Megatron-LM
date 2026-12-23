@@ -1,10 +1,9 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Gradient accumulation and reduction dtype tests for MFSDP v2.
+"""Tests for how MFSDP v2 accumulates and reduces gradients.
 
-The reduce-scatter input (partial_grad) must be allocated in ``grad_comm_dtype``, or in the
-main-gradient dtype when it is unset, independently of the compute-gradient dtype, and
-training must still track an unsharded baseline in either reduction dtype.
+Covers gradient and reduce-scatter dtypes, local accumulation across microbatches, repeated
+backward calls, and the layout and scaling of reduced gradients.
 """
 
 from contextlib import nullcontext
