@@ -398,7 +398,7 @@ graphs to be used on MoE models as well:
 ```bash
 --cuda-graph-impl full_iteration \
 --moe-flex-dispatcher-backend hybridep \
---use-transformer-engine-op-fuser \
+--te-mlp-op-fusion routed_expert \
 --moe-expert-rank-capacity-factor <float> \
 --moe-paged-stash
 ```
