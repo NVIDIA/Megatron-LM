@@ -56,7 +56,7 @@ def _qb_hash_config(**overrides) -> TransformerConfig:
 
 
 class TestHashMoEQuantileBalancing:
-    """Hash MoE layers must clear all learned quantile-balancing buffers and skip QB updates."""
+    """Hash MoE layers must skip QB updates while retaining checkpointed global bounds."""
 
     def setup_method(self):
         """Initialize 1x1 model-parallel process groups."""
@@ -84,10 +84,10 @@ class TestHashMoEQuantileBalancing:
     @pytest.mark.parametrize("scope", ["global_batch", "micro_batch"])
     @pytest.mark.parametrize("bias_space", ["score", "logit"])
     @pytest.mark.parametrize("inference", [False, True])
-    def test_hash_layer_clears_all_qb_buffers_and_state_dict_keys(
+    def test_hash_layer_skips_qb_updates_and_keeps_global_bounds(
         self, scope, bias_space, inference
     ):
-        """Hash layers must clear every QB buffer and omit QB keys from state_dict."""
+        """Hash layers retain global bounds but never accumulate QB updates."""
         if scope == "micro_batch" and bias_space == "logit":
             pytest.skip("Logit bias space is only valid with global_batch QB.")
 
@@ -104,7 +104,6 @@ class TestHashMoEQuantileBalancing:
             "expert_bias",
             "local_tokens_per_expert",
             "qb_histogram",
-            "qb_bin_bounds",
             "qb_logit_span",
             "qb_beta",
             "qb_beta_accum",
@@ -116,8 +115,6 @@ class TestHashMoEQuantileBalancing:
         for forbidden_key in (
             "expert_bias",
             "logit_expert_bias",
-            "qb_bin_bounds",
-            "logit_qb_bin_bounds",
             "qb_histogram",
             "qb_logit_span",
             "qb_beta",
@@ -125,6 +122,8 @@ class TestHashMoEQuantileBalancing:
             "qb_beta_count",
         ):
             assert forbidden_key not in saved
+        bounds_key = "logit_qb_bin_bounds" if bias_space == "logit" else "qb_bin_bounds"
+        assert (bounds_key in saved) == (scope == "global_batch")
         assert "tid2eid" in saved
         hash_router.load_state_dict(saved, strict=True)
 
@@ -156,10 +155,16 @@ class TestHashMoEQuantileBalancing:
         state = routers.state_dict()
         learned_key = f"1.{key}"
         state[f"0.{key}"] = torch.ones_like(state[learned_key])
+        if scope == "micro_batch":
+            for legacy_key in ("qb_bin_bounds", "logit_qb_bin_bounds"):
+                state[f"0.{legacy_key}"] = torch.tensor([-1.0, 1.0])
         state[learned_key] = torch.full_like(state[learned_key], 2)
         routers.load_state_dict(state, strict=True)
         saved = routers.state_dict()
-        assert f"0.{key}" not in saved
+        if scope == "global_batch":
+            torch.testing.assert_close(saved[f"0.{key}"], state[f"0.{key}"])
+        else:
+            assert f"0.{key}" not in saved
         torch.testing.assert_close(saved[learned_key], state[learned_key])
         state["0.unexpected"] = torch.zeros(1)
         with pytest.raises(RuntimeError, match="0.unexpected"):
@@ -206,7 +211,7 @@ class TestHashMoEQuantileBalancing:
 
         assert hash_router.expert_bias is None
         assert hash_router.qb_histogram is None
-        assert hash_router.qb_bin_bounds is None
+        assert hash_router.qb_bin_bounds is not None
         assert hash_router.qb_logit_span is None
         torch.testing.assert_close(learned_router.expert_bias, control_router.expert_bias)
         torch.testing.assert_close(learned_router.qb_bin_bounds, control_router.qb_bin_bounds)
