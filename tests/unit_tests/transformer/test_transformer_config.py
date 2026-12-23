@@ -262,14 +262,31 @@ def test_dsa_kpool_cudnn_accepts_unquantized_fp32_weights_projection():
     assert config.dsa_indexer_kpool == 4
 
 
-def test_per_token_cudnn_still_rejects_fp32_weights_projection():
-    with pytest.raises(ValueError, match="for per-token DSA"):
+def test_per_token_cudnn_accepts_unquantized_fp32_weights_projection(monkeypatch):
+    monkeypatch.setattr(
+        "megatron.core.transformer.transformer_config._validate_dsa_kernel_backend_dependencies",
+        lambda _backend: None,
+    )
+    config = _make_dsa_kpool_config(
+        dsa_indexer_kpool=1,
+        dsa_indexer_topk=8,
+        dsa_kernel_backend="cudnn",
+        dsa_indexer_weights_proj_output_dtype="fp32",
+        dsa_indexer_weights_proj_use_quantization=False,
+    )
+    assert config.dsa_indexer_kpool == 1
+    assert config.dsa_indexer_weights_proj_output_dtype == "fp32"
+    assert config.dsa_indexer_weights_proj_use_quantization is False
+
+
+def test_per_token_cudnn_still_rejects_quantized_fp32_weights_projection():
+    with pytest.raises(ValueError, match="dsa_indexer_weights_proj_use_quantization=False"):
         _make_dsa_kpool_config(
             dsa_indexer_kpool=1,
             dsa_indexer_topk=8,
             dsa_kernel_backend="cudnn",
             dsa_indexer_weights_proj_output_dtype="fp32",
-            dsa_indexer_weights_proj_use_quantization=False,
+            dsa_indexer_weights_proj_use_quantization=True,
         )
 
 
