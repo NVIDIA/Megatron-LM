@@ -256,7 +256,8 @@ the batch.
   an attention layer above context-parallel size 1.
 - No test runs a model with pipeline parallelism above 1, a `local_cp_size` that differs from
   the context-parallel size of the model, fine-grained activation offloading or the flex token
-  dispatcher. The flex dispatcher with the NCCL-EP backend is the default of an MoE model. The
+  dispatcher. The flex dispatcher with the NCCL-EP backend is the default of an MoE model
+  whose expert tensor-parallel size times its expert-parallel size is above 1. The
   shared-prefix tests that build a model with an MoE layer set
   `moe_token_dispatcher_type="alltoall"`. No test runs a shared-prefix pack through a schedule
   plan (`GPTModel.build_schedule_plan`, `HybridModel.build_schedule_plan`) or a pack that is
