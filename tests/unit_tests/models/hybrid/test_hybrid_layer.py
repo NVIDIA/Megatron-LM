@@ -14,16 +14,17 @@ from megatron.core.models.hybrid.hybrid_layer_specs import (
     wide_residual_hybrid_stack_spec,
 )
 from megatron.core.models.hybrid.layers.hybrid_layer import HybridLayer
-from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.ssm.wide_residual_mamba_layer import WideResidualMambaLayer
-from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-from megatron.core.transformer.identity_op import IdentityOp
-from megatron.core.transformer.layer_interface import AuxInputs
-from megatron.core.transformer.residual_block import (
+from megatron.core.models.hybrid.layers.residual_block import (
     PlainResidual,
     ResidualBlock,
     resolve_residual_spec,
 )
+from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.ssm.mamba_layer import MambaLayer, MambaLayerSubmodules
+from megatron.core.ssm.wide_residual_mamba_layer import WideResidualMambaLayer
+from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
@@ -107,6 +108,25 @@ class TestHybridLayer:
 
     def teardown_method(self):
         Utils.destroy_model_parallel()
+
+    def test_mhc_uses_only_the_update_from_a_complete_mamba_layer(self):
+        class CompleteMambaLayer(MambaLayer):
+            def forward(self, hidden_states, **kwargs):
+                return hidden_states + 2
+
+        config = TransformerConfig(
+            num_layers=1, hidden_size=128, num_attention_heads=4, enable_mhc_connections=True
+        )
+        inner = CompleteMambaLayer(
+            config,
+            MambaLayerSubmodules(),
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        )
+        layer = HybridLayer(config, inner, residual=mhc_hybrid_stack_spec.submodules.residual)
+        x = torch.full((4, 1, config.hidden_size), 3.0)
+        (update, aux), _ = layer._run_branch(x, AuxInputs())
+        torch.testing.assert_close(update, torch.full_like(x, 2.0))
+        assert aux.bias is None
 
     def test_custom_residual_spec(self):
         """Select a new residual using the existing dense layer specs."""

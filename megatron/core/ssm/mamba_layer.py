@@ -25,6 +25,7 @@ from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.layers.hybrid_layer import HybridLayer
+from megatron.core.models.hybrid.layers.residual_block import PlainResidual
 from megatron.core.ops.norm.torch_norm import LayerNormBuilder
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -42,7 +43,6 @@ from megatron.core.transformer.module import (
     TwoStageAttentionLayer,
     estimate_layer_flops,
 )
-from megatron.core.transformer.residual_block import PlainResidual
 from megatron.core.transformer.residual_recompute import ResidualStreamRecomputeContext
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -98,6 +98,8 @@ class TECudaGraphMambaLayerMixin(TECudaGraphMixin):
 
 class MambaLayerCore(TECudaGraphMambaLayerMixin, GraphableMegatronModule):
     """Normalize and run the configured mixer at model width."""
+
+    is_layer_core = True
 
     #: Whether this layer class owns a wide-residual connection around its mixer.
     supports_wide_residual_connections: bool = False
@@ -289,6 +291,8 @@ class MambaLayerCore(TECudaGraphMambaLayerMixin, GraphableMegatronModule):
 class MambaLayer(MambaLayerCore, HybridLayer, TwoStageAttentionLayer):
     """Run the Mamba layer core with a plain or wide residual stream."""
 
+    is_layer_core = False
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if not self.supports_wide_residual_connections:
@@ -404,10 +408,7 @@ class MambaLayer(MambaLayerCore, HybridLayer, TwoStageAttentionLayer):
         """Return the hidden states after MambaLayer applies the mixer bias and residual."""
         # Transitional glue for MambaLayer's graph return format. HybridStack needs
         # only the activation because MambaLayer already applied the bias and residual.
-        if self.config.cuda_graph_impl in ("local", "transformer_engine"):
-            output = self._call_with_aux_inputs(self, hidden_states, aux_inputs)
-        else:
-            output = self(hidden_states, aux_inputs=aux_inputs)
+        output = self._call_with_aux_inputs(self, hidden_states, aux_inputs)
         return (output[0] if isinstance(output, tuple) else output), LayerAuxOutputs()
 
     # Mamba's split calls still require the flat signature and a tensor return.
@@ -425,7 +426,6 @@ class MambaLayer(MambaLayerCore, HybridLayer, TwoStageAttentionLayer):
         inference_params: Optional[BaseInferenceContext] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
         packed_sequence_cp_metadata: PackedSequenceCPMetadata | None = None,
-        aux_inputs: AuxInputs | None = None,
     ):
         """
         Perform a forward pass through the Mamba layer.
@@ -451,18 +451,16 @@ class MambaLayer(MambaLayerCore, HybridLayer, TwoStageAttentionLayer):
 
         inference_context = deprecate_inference_params(inference_context, inference_params)
 
-        # Transitional glue for graph capture and legacy callers with flat arguments.
+        # Transitional glue until Mamba uses HybridLayer.forward directly. Rebuild
+        # AuxInputs here to keep the flat signature used by graphs and shortcuts.
         if not self.supports_wide_residual_connections:
             residual_stream_recompute_context = None
-        if aux_inputs is None:
-            aux_inputs = AuxInputs(
-                inference_context=inference_context,
-                packed_seq_params=packed_seq_params,
-                packed_sequence_cp_metadata=packed_sequence_cp_metadata,
-                recompute=RecomputeInputs(
-                    residual_stream_context=residual_stream_recompute_context
-                ),
-            )
+        aux_inputs = AuxInputs(
+            inference_context=inference_context,
+            packed_seq_params=packed_seq_params,
+            packed_sequence_cp_metadata=packed_sequence_cp_metadata,
+            recompute=RecomputeInputs(residual_stream_context=residual_stream_recompute_context),
+        )
         with _otel_managed_span(
             'layer', 'megatron.layer.forward', **{'megatron.layer_number': self.layer_number}
         ):

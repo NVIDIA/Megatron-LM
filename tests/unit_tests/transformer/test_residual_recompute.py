@@ -275,9 +275,8 @@ class _RecordingOrdinaryTransformerLayer(TransformerLayer):
 class _RecordingMambaLayer(WideResidualMambaLayer):
     def forward(self, *args, **kwargs):
         self.event_log.append("mamba_forward")
-        inputs = kwargs["aux_inputs"]
-        self.received_packed_seq_params = inputs.packed_seq_params
-        self.received_residual_recompute_context = inputs.recompute.residual_stream_context
+        self.received_packed_seq_params = kwargs.get("packed_seq_params")
+        self.received_residual_recompute_context = kwargs.get("residual_stream_recompute_context")
         output = super().forward(*args, **kwargs)
         self.event_log.append("mamba_return")
         self.returned_hidden_states = output

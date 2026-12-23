@@ -27,8 +27,8 @@ from megatron.core.fusions.wide_residual_shortcut.residual_replay import (
     link_replay_intervals,
 )
 from megatron.core.inference.utils import InferenceMode
+from megatron.core.models.hybrid.layers.residual_block import PlainResidual, ResidualBlock
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.transformer.residual_block import PlainResidual, ResidualBlock
 from megatron.core.transformer.residual_connection import (
     ResidualBranchInput,
     ResidualBranchOutput,
@@ -1112,5 +1112,5 @@ class WideResidual(ResidualBlock):
     def finalize_stream(self, stack, hidden_states):
         return apply_module(stack.residual_stream_readout)(hidden_states)
 
-    def recompute_enabled(self, training):
-        return wide_residual_recompute_enabled(self.config, training)
+    def recompute_enabled(self):
+        return wide_residual_recompute_enabled(self.config, self.training)

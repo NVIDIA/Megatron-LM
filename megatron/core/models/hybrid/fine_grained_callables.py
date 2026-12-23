@@ -31,6 +31,7 @@ from megatron.core.models.common.model_chunk_schedule_plan import (
 )
 from megatron.core.models.common.utils import PostProcessNode, PreProcessNode
 from megatron.core.models.hybrid.layers import utils as layer_utils
+from megatron.core.models.hybrid.layers.residual_block import validate_residual_overlap
 from megatron.core.pipeline_parallel.utils import (
     ScheduleNode,
     StageDispatchBwdGrad,
@@ -39,7 +40,6 @@ from megatron.core.pipeline_parallel.utils import (
 from megatron.core.ssm.mamba_mixer import MambaMixer
 from megatron.core.transformer.layer_interface import AuxInputs, RotaryInputs
 from megatron.core.transformer.module import float16_to_fp32
-from megatron.core.transformer.residual_block import validate_residual_overlap
 from megatron.core.transformer.transformer_layer import make_viewless_tensor
 
 _ATTENTION_CONFIG_TYPES = (

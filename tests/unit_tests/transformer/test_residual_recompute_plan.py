@@ -26,8 +26,9 @@ pytestmark = pytest.mark.single_rank
 def _make_hybrid_stack(num_layers, block_size):
     stack = SimpleNamespace(
         num_layers_per_pipeline_rank=num_layers,
-        training=True,
-        residual_stream=SimpleNamespace(block_size=block_size, recompute_enabled=bool),
+        residual_stream=SimpleNamespace(
+            block_size=block_size, recompute_enabled=Mock(return_value=True)
+        ),
         _residual_stream_atomic_layer_pairs=(),
         _residual_block_end_plan=None,
     )
@@ -215,7 +216,7 @@ def test_hybrid_caches_only_immutable_boundaries(monkeypatch):
         _assert_manager_partition([ctx.manager for ctx in plan], cached)
     assert {id(ctx.manager) for ctx in first}.isdisjoint(id(ctx.manager) for ctx in second)
     assert all(ctx.manager.checkpoints == [] for ctx in second)
-    stack.training = False
+    stack.residual_stream.recompute_enabled.return_value = False
     assert HybridStack._build_residual_recompute_plan(stack) == ()
     assert stack._residual_block_end_plan is cached
     compute.assert_called_once_with()
@@ -234,7 +235,7 @@ def test_disabled_or_empty_mhc_adapters_do_not_allocate(monkeypatch, num_layers,
     managers, block_ends = mhc_plan
     assert managers == [None] * num_layers
     assert block_ends == [False] * num_layers
-    stack.training = enabled
+    stack.residual_stream.recompute_enabled.return_value = enabled
     assert HybridStack._build_residual_recompute_plan(stack) == ()
     assert stack._residual_block_end_plan is None
     compute.assert_not_called()

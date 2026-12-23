@@ -29,6 +29,10 @@ from megatron.core.models.hybrid.hybrid_layer_allocation import (
     validate_segment_layers,
 )
 from megatron.core.models.hybrid.layers import utils as layer_utils
+from megatron.core.models.hybrid.layers.residual_block import (
+    compose_residual_layer,
+    resolve_residual_layers,
+)
 from megatron.core.models.hybrid.shortcut_block import (
     ShortcutMoEBlock,
     group_layers_into_shortcut_blocks,
@@ -49,10 +53,6 @@ from megatron.core.transformer.layer_interface import (
     RotaryInputs,
 )
 from megatron.core.transformer.module import MegatronModule, estimate_layer_flops
-from megatron.core.transformer.residual_layer_specs import (
-    compose_residual_layer,
-    resolve_residual_layers,
-)
 from megatron.core.transformer.residual_recompute import (
     build_recompute_block_end_plan,
     build_residual_stream_contexts,
@@ -563,9 +563,7 @@ class HybridStack(MegatronModule, LayerInterface):
 
     def _build_residual_recompute_plan(self):
         """Cache only boundaries. Each forward needs fresh managers for its activations."""
-        if not self.num_layers_per_pipeline_rank or not self.residual_stream.recompute_enabled(
-            self.training
-        ):
+        if not self.num_layers_per_pipeline_rank or not self.residual_stream.recompute_enabled():
             return ()
         if self._residual_block_end_plan is None:
             self._residual_block_end_plan = self._compute_residual_block_end_plan()

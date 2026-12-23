@@ -68,7 +68,9 @@ def resolve_layer_execution(layer, config) -> LayerExecution:
     if get_custom_layer_type(config) is not None:
         return LayerExecution.CUSTOM_LAYER
     if not isinstance(layer, TransformerLayer):
-        if hasattr(layer, "forward_interface"):
+        # Complete layers also implement forward_interface. Only layer cores
+        # return an update that can go straight to the residual write.
+        if getattr(layer, "is_layer_core", False):
             return LayerExecution.LAYER_CORE
         return LayerExecution.COMPLETE_LAYER
 

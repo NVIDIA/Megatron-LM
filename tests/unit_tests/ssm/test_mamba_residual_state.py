@@ -11,11 +11,11 @@ from torch import nn
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
+from megatron.core.models.hybrid.layers.residual_block import PlainResidual
 from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.ssm.mamba_mixer import MambaMixer
 from megatron.core.ssm.wide_residual_mamba_layer import WideResidualMambaLayer
 from megatron.core.transformer.module import TwoStageAttentionLayer
-from megatron.core.transformer.residual_block import PlainResidual
 from megatron.core.transformer.residual_connection import ResidualBranchInput
 from megatron.core.transformer.wide_residual import WideResidual
 from megatron.core.transformer.wide_residual_config import WideResidualConfig

@@ -159,7 +159,11 @@ class FsdpUnitCollector:
     def _visit_hybrid_layer(self, hybrid_layer: HybridLayer) -> None:
         inner_layer = hybrid_layer.inner_layer
         if isinstance(inner_layer, TransformerLayer):
-            if hybrid_layer.residual.recompute_enabled(training=True):
+            config = hybrid_layer.config
+            recompute_norms = config.recompute_granularity == "selective" and "mhc" in (
+                config.recompute_modules or []
+            )
+            if recompute_norms:
                 # Early replay requires parameterized norms to have their own hooks.
                 for norm in (inner_layer.input_layernorm, inner_layer.pre_mlp_layernorm):
                     if next(norm.parameters(), None) is not None:

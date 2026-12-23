@@ -17,6 +17,9 @@ from megatron.core.models.gpt.moe_module_specs import (
     get_moe_module_spec,
 )
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
+from megatron.core.models.hybrid.layers.residual_block import (
+    wide_residual_stack_spec as _get_wide_residual_hybrid_stack_spec,
+)
 from megatron.core.ops.norm.backends import get_norm_module_spec
 from megatron.core.ssm.gated_delta_net import GatedDeltaNet, GatedDeltaNet2, GatedDeltaNetSubmodules
 from megatron.core.ssm.gated_delta_net.kda import KimiDeltaAttention, KimiDeltaAttentionSubmodules
@@ -72,9 +75,6 @@ from megatron.core.transformer.multi_token_prediction import (
     MultiTokenPredictionBlockSubmodules,
     MultiTokenPredictionLayer,
     MultiTokenPredictionLayerSubmodules,
-)
-from megatron.core.transformer.residual_layer_specs import (
-    wide_residual_stack_spec as _get_wide_residual_hybrid_stack_spec,
 )
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_layer import (

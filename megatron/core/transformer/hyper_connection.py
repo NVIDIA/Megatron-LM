@@ -13,13 +13,13 @@ import torch.nn.functional as F
 from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 
+from megatron.core.models.hybrid.layers.residual_block import ResidualBlock
 from megatron.core.tensor_parallel.random import CheckpointWithoutOutputManager
 from megatron.core.transformer.module import (
     MegatronModule,
     convert_module_to_dtype_except_fp32_marked,
     mark_keep_in_fp32,
 )
-from megatron.core.transformer.residual_block import ResidualBlock
 from megatron.core.transformer.residual_connection import (
     ResidualBranchOutput,
     ResidualConnection,
@@ -1203,9 +1203,9 @@ class HyperConnectionResidual(ResidualBlock):
             .to(hidden_states.dtype)
         )
 
-    def recompute_enabled(self, training):
+    def recompute_enabled(self):
         return (
-            training
+            self.training
             and self.config.recompute_granularity == "selective"
             and "mhc" in self.config.recompute_modules
         )
