@@ -97,7 +97,6 @@ def _classes_without_support() -> tuple[type, ...]:
         deepseek_v4_hybrid_attention,
         dsa,
     )
-    from megatron.core.transformer.moe.router import TopKRouter
     from megatron.core.transformer.multi_latent_attention import MultiLatentAttention
 
     return (
@@ -111,7 +110,6 @@ def _classes_without_support() -> tuple[type, ...]:
         KimiDeltaAttention,
         MambaMixer,
         MultiLatentAttention,
-        TopKRouter,
     )
 
 
