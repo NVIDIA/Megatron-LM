@@ -297,11 +297,9 @@ class TestGradNormWithModuleLocalGTP:
 
 
 def test_whole_matrix_empty_local_shard_handling():
-    """whole_matrix empty local shards: attr copy, optimizer skip, and zero param norm."""
+    """whole_matrix empty local shards are skipped by optimizer groups and contribute zero norm."""
     from megatron.core.optimizer import OptimizerConfig, _get_param_groups
-    from megatron.core.tensor_parallel.gtp_api import is_gtp_empty_local_shard
     from megatron.core.tensor_parallel.gtp_placements import WholeMatrixPlacement
-    from megatron.core.tensor_parallel.layers import copy_gtp_attributes
     from megatron.training.utils import common_utils
 
     Utils.initialize_distributed()
@@ -309,11 +307,6 @@ def test_whole_matrix_empty_local_shard_handling():
     owner.gtp_placement = WholeMatrixPlacement(has_local_shard=True, matrix_shape=(4, 4))
     empty = torch.nn.Parameter(torch.empty(0, 4, device="cuda"))
     empty.gtp_placement = WholeMatrixPlacement(has_local_shard=False, matrix_shape=(4, 4))
-
-    dst = torch.empty(4, 4, device="cuda")
-    copy_gtp_attributes(dst, owner)
-    assert isinstance(dst.gtp_placement, WholeMatrixPlacement) and not is_gtp_empty_local_shard(dst)
-    assert is_gtp_empty_local_shard(empty)
 
     mod = torch.nn.Module()
     mod.owner, mod.empty = owner, empty

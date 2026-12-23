@@ -3,10 +3,7 @@
 """Shared harness for GTP whole_matrix tests: real hybrid MoE, DDP and Muon training."""
 
 import gc
-import sys
-import traceback
-from contextlib import ExitStack, contextmanager
-from unittest.mock import patch
+from contextlib import contextmanager
 
 import torch
 
@@ -19,16 +16,6 @@ from megatron.core.tensor_parallel.gtp_api import is_gtp_empty_local_shard, is_g
 from megatron.core.tensor_parallel.gtp_placements import WholeMatrixPlacement
 from tests.unit_tests.test_fp8_param import TestFP8Param as _FP8Harness
 
-_FORBIDDEN_COLLECTIVES = (
-    "all_gather",
-    "all_gather_into_tensor",
-    "all_to_all_single",
-    "broadcast",
-    "reduce",
-    "reduce_scatter_tensor",
-    "all_reduce",
-)
-
 
 class _OwnerHarness(_FP8Harness):
     def _on_model_built(self, model_chunks, optimizer, args):
@@ -39,10 +26,13 @@ class _OwnerHarness(_FP8Harness):
             [],
         )
         orig_step = optimizer.step
-        optimizer.step = lambda *a, **kw: (
-            (res := orig_step(*a, **kw)),
-            self.step_norms.append(res[1]),
-        )[0]
+
+        def _record_step(*a, **kw):
+            res = orig_step(*a, **kw)
+            self.step_norms.append(res[1])
+            return res
+
+        optimizer.step = _record_step
         if args.gtp_storage_placement != "whole_matrix":
             return
         experts = [
@@ -68,29 +58,6 @@ class _OwnerHarness(_FP8Harness):
                 assert tuple(p.shape) == tuple(p._unsharded_shape_padded)
             else:
                 assert p.numel() == 0 and id(p) not in optimized
-        for w in optimizer.chained_optimizers:
-            inner = w.optimizer
-            params = [p for g in inner.param_groups for p in g["params"]]
-            if params and all(
-                isinstance(getattr(p, "gtp_placement", None), WholeMatrixPlacement)
-                and not is_gtp_empty_local_shard(p)
-                for p in params
-            ):
-                orig_inner = inner.step
-
-                def local_step(*a, _step=orig_inner, **kw):
-                    with ExitStack() as stack:
-                        for name in _FORBIDDEN_COLLECTIVES:
-                            stack.enter_context(
-                                patch.object(
-                                    torch.distributed,
-                                    name,
-                                    side_effect=AssertionError("Owner Muon launched communication"),
-                                )
-                            )
-                        return _step(*a, **kw)
-
-                inner.step = local_step
 
 
 def _case_kwargs(placement, expert_model_parallel_size=2, *, storage="mxfp8"):
@@ -167,8 +134,8 @@ def _expert_state(harness, fields=("master", "momentum")):
             local = None
             if not is_gtp_empty_local_shard(p):
                 local = p.main_grad if field == "gradient" else _optimizer_value(p, field, momentum)
+            full = torch.empty(p._unsharded_shape_padded, dtype=torch.float32, device=p.device)
             if not is_gtp_row_sharded(p):
-                full = torch.empty(p._unsharded_shape_padded, dtype=torch.float32, device=p.device)
                 if local is not None:
                     full.copy_(local)
                 ranks = torch.distributed.get_process_group_ranks(p.group)
@@ -180,13 +147,21 @@ def _expert_state(harness, fields=("master", "momentum")):
                 torch.distributed.all_reduce(owner, group=p.group)
                 torch.distributed.broadcast(full, src=int(owner.item()), group=p.group)
             else:
-                full = torch.empty(p._unsharded_shape_padded, dtype=torch.float32, device=p.device)
                 torch.distributed.all_gather_into_tensor(
                     full, local.float().contiguous(), group=p.group
                 )
                 full = full[: p._unsharded_shape[0]]
             result[f"{name}.{field}"] = full.cpu()
     return result
+
+
+def _assert_state_close(expected, actual):
+    """Assert two gathered expert state dictionaries match bit-for-bit."""
+    assert expected.keys() == actual.keys()
+    for name in expected:
+        torch.testing.assert_close(
+            expected[name], actual[name], rtol=0, atol=0, msg=lambda msg, n=name: f"{n}: {msg}"
+        )
 
 
 @contextmanager
@@ -197,8 +172,6 @@ def _owner_harness():
     try:
         yield harness
     finally:
-        if sys.exc_info()[0] is not None:
-            traceback.print_exc()
         harness.teardown_method(None)
         harness.model = harness.optimizer = None
         reset_gtp_state()

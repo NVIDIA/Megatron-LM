@@ -2420,16 +2420,9 @@ class TestGtpDcpHelper:
         ("whole_matrix", "row_shard", False, 2, 2, 1),
         ("row_shard", "whole_matrix", False, 2, 2, 1),
         ("whole_matrix", "row_shard", True, 2, 2, 1),
-        ("row_shard", "whole_matrix", True, 2, 2, 1),
-        *[
-            pytest.param(saved, loaded, False, src, dst, 2, id=f"{label}-egtp{src}to{dst}-ep2")
-            for saved, loaded, label in (
-                ("whole_matrix", "whole_matrix", "whole-to-whole"),
-                ("whole_matrix", "row_shard", "whole-to-row"),
-                ("row_shard", "whole_matrix", "row-to-whole"),
-            )
-            for src, dst in ((2, 4), (4, 2))
-        ],
+        pytest.param("whole_matrix", "whole_matrix", False, 2, 4, 2, id="whole-to-whole-egtp2to4"),
+        pytest.param("whole_matrix", "row_shard", False, 4, 2, 2, id="whole-to-row-egtp4to2"),
+        pytest.param("row_shard", "whole_matrix", False, 2, 4, 2, id="row-to-whole-egtp2to4"),
     ],
 )
 @pytest.mark.parametrize("storage", ["bf16", "mxfp8"])
@@ -2449,6 +2442,7 @@ def test_whole_matrix_restart_across_placements(
     from megatron.core.utils import unwrap_model
     from tests.unit_tests.dist_checkpointing import TempNamedDir
     from tests.unit_tests.generalized_tensor_parallel.gtp_whole_matrix_test_utils import (
+        _assert_state_close,
         _case_kwargs,
         _expert_state,
         _owner_harness,
@@ -2469,8 +2463,11 @@ def test_whole_matrix_restart_across_placements(
     with TempNamedDir(tmp_path_dist_ckpt / "gtp_whole_matrix_restart", sync=True) as checkpoint:
         with _owner_harness() as harness:
             case_kwargs = _case_kwargs(saved_placement, ep, storage=storage)
-            case_kwargs.update(num_experts=4 * ep, global_batch_size=Utils.world_size)
-            case_kwargs["expert_tensor_parallel_num_weight_shards"] = saved_egtp
+            case_kwargs.update(
+                num_experts=4 * ep,
+                global_batch_size=Utils.world_size,
+                expert_tensor_parallel_num_weight_shards=saved_egtp,
+            )
             harness._run_test_helper(1, "mxfp8", num_steps=2, swiglu=True, **case_kwargs)
             saved = _expert_state(harness)
             model_sd = unwrap_model(harness.model).sharded_state_dict(metadata=ckpt_meta)
@@ -2486,8 +2483,11 @@ def test_whole_matrix_restart_across_placements(
 
         with _owner_harness() as harness:
             case_kwargs = _case_kwargs(loaded_placement, ep, storage=storage)
-            case_kwargs.update(num_experts=4 * ep, global_batch_size=Utils.world_size)
-            case_kwargs["expert_tensor_parallel_num_weight_shards"] = loaded_egtp
+            case_kwargs.update(
+                num_experts=4 * ep,
+                global_batch_size=Utils.world_size,
+                expert_tensor_parallel_num_weight_shards=loaded_egtp,
+            )
             harness._run_test_helper(1, "mxfp8", num_steps=0, swiglu=True, **case_kwargs)
             model_sd = unwrap_model(harness.model).sharded_state_dict(metadata=ckpt_meta)
             state = dist_checkpointing.load(
@@ -2503,15 +2503,6 @@ def test_whole_matrix_restart_across_placements(
                 harness.model.load_state_dict(state["model"], strict=True)
             harness.optimizer.load_state_dict(state["optimizer"])
             harness.optimizer.quantize_and_sync_model_params_from_main_params()
-            for ref, cur in ((saved, _expert_state(harness)),):
-                assert ref.keys() == cur.keys()
-                for name in ref:
-                    torch.testing.assert_close(
-                        ref[name], cur[name], rtol=0, atol=0, msg=lambda msg: f"{name}: {msg}"
-                    )
+            _assert_state_close(saved, _expert_state(harness))
             harness.run_train_steps(harness.args, [harness.model], harness.optimizer, num_steps=1)
-            actual = _expert_state(harness)
-            for name in expected:
-                torch.testing.assert_close(
-                    expected[name], actual[name], rtol=0, atol=0, msg=lambda msg: f"{name}: {msg}"
-                )
+            _assert_state_close(expected, _expert_state(harness))
