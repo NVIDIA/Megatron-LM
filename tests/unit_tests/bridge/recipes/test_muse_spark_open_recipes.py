@@ -1,24 +1,52 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""The Muse Spark Open recipe builds, serializes and finalizes as a native MLM config, offline."""
+"""The Muse Spark Open pretraining, SFT and LoRA recipes build, serialize and finalize as native MLM
+configs, offline."""
 
+import math
 from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
 import torch
+from torch import nn
 from transformers import PretrainedConfig
 
-from megatron.bridge.models.muse.muse_spark_open import MuseSparkBridge, MuseSparkModelConfig
+from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig
+from megatron.bridge.models.muse.muse_spark_open import (
+    MuseSparkBridge,
+    MuseSparkModel,
+    MuseSparkModelConfig,
+)
 from megatron.bridge.models.muse.muse_spark_open.recipes.gb200 import muse_spark_open
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.core.transformer.enums import AttnBackend
 from megatron.training.config import PretrainConfigContainer, container
+from megatron.training.datasets.utils import get_training_data_sequence_length
+from megatron.training.peft import LoRAConfig
+from megatron.training.peft.transform import apply_lora
 
 HF_ID = "meta-models/Muse-Spark-Open-816B-A42B"
 PROXY = "muse_spark_open_pretrain_16gpu_gb200_bf16_proxy_config"
 # Recipe -> (GPUs, decoder blocks per pipeline stage).
 RECIPES = {PROXY: (16, (6,))}
+# SFT recipe -> (GPUs, decoder blocks per pipeline stage, packed row width).
+SFT_RECIPES = {
+    "muse_spark_open_sft_192gpu_gb200_bf16_config": (192, (21, 22, 19), 4096),
+    "muse_spark_open_sft_256gpu_gb200_bf16_config": (256, (16, 16, 16, 14), 8192),
+    "muse_spark_open_sft_192gpu_gb200_bf16_long_context_config": (
+        192,
+        (9, 11, 11, 11, 11, 9),
+        32768,
+    ),
+}
+# LoRA recipe -> (GPUs, data-parallel replicas).
+PEFT_RECIPES = {
+    "muse_spark_open_peft_64gpu_gb200_bf16_config": (64, 16),
+    "muse_spark_open_peft_16gpu_gb200_bf16_multimodal_config": (16, 4),
+}
+# The LoRA recipes leave the frozen base to the launch command; native PEFT validates that it is set.
+BASE_CHECKPOINT = "/checkpoints/muse-spark-open"
 VLM_FORWARD_STEP = "megatron.training.forward_steps.vlm_step:forward_step"
 NUM_BLOCKS = 62
 # Muse Spark Open's decoder alternates three sliding-window blocks with one full-attention block,
@@ -98,6 +126,32 @@ def recipe(request, monkeypatch):
     monkeypatch.setattr(container, "safe_get_world_size", lambda: gpus)
     build = getattr(muse_spark_open, request.param)
     return SimpleNamespace(name=request.param, build=build, gpus=gpus, blocks=blocks)
+
+
+@pytest.fixture(params=list(SFT_RECIPES))
+def sft_recipe(request, monkeypatch):
+    """An SFT recipe, finalized against the GPUs it is written for, not this test's ranks."""
+    gpus, blocks, width = SFT_RECIPES[request.param]
+    monkeypatch.setattr(container, "safe_get_world_size", lambda: gpus)
+    build = getattr(muse_spark_open, request.param)
+    return SimpleNamespace(name=request.param, build=build, gpus=gpus, blocks=blocks, width=width)
+
+
+@pytest.fixture(params=list(PEFT_RECIPES))
+def peft_recipe(request, monkeypatch):
+    """A LoRA recipe, finalized against the GPUs it is written for."""
+    gpus, data_parallel = PEFT_RECIPES[request.param]
+    monkeypatch.setattr(container, "safe_get_world_size", lambda: gpus)
+    build = getattr(muse_spark_open, request.param)
+    return SimpleNamespace(name=request.param, build=build, data_parallel=data_parallel)
+
+
+@pytest.fixture(params=[*RECIPES, *SFT_RECIPES])
+def every_recipe(request, monkeypatch):
+    """Any pretraining or SFT recipe, finalized against the GPUs it is written for."""
+    gpus = {**RECIPES, **SFT_RECIPES}[request.param][0]
+    monkeypatch.setattr(container, "safe_get_world_size", lambda: gpus)
+    return SimpleNamespace(name=request.param, build=getattr(muse_spark_open, request.param))
 
 
 def _stage_blocks(pattern):
@@ -317,20 +371,181 @@ def test_shorter_run_keeps_the_decay_horizon(recipe):
 
 
 @pytest.mark.parametrize("rank", [0, 1])
-def test_runner_dry_run_validates_recipe(recipe, rank, monkeypatch, capsys):
+def test_runner_dry_run_validates_recipe(every_recipe, rank, monkeypatch, capsys):
     from examples.bridge.recipes import run_recipe
 
     # Every rank validates the recipe and only rank 0 prints it; pin the rank the runner sees.
     monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: rank)
-    run_recipe.main(["--recipe", f"{muse_spark_open.__name__}:{recipe.name}", "--dry-run"])
+    run_recipe.main(["--recipe", f"{muse_spark_open.__name__}:{every_recipe.name}", "--dry-run"])
     printed = "Recipe config (not finalized)" in capsys.readouterr().out
     assert printed == (rank == 0)
 
 
-def test_runner_trains_with_the_vlm_step(recipe):
+def test_runner_trains_with_the_vlm_step(every_recipe):
     from examples.bridge.recipes import run_recipe
     from megatron.training.forward_steps import vlm_step
 
-    cfg = recipe.build()
+    cfg = every_recipe.build()
     # As in Bridge: the model takes full sequences and partitions them for CP itself.
+    assert run_recipe._resolve_forward_step(cfg.forward_step) is vlm_step.forward_step
+
+
+def test_sft_recipe_validates_serializes_and_finalizes(sft_recipe, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    cfg = sft_recipe.build()
+    assert type(cfg.model) is MuseSparkModelConfig
+    before = deepcopy(cfg.to_dict())
+    cfg.validate()
+    assert cfg.to_dict() == before
+    # Every call builds fresh config sections.
+    assert sft_recipe.build().to_dict() == before
+
+    restored = PretrainConfigContainer.from_dict(before)
+    restored.finalize()
+    # Offline packing: rows of the recipe's sequence length that carry sequence boundaries.
+    assert isinstance(restored.data.dataset, GPTSFTDatasetConfig)
+    assert restored.data.has_cu_seqlens()
+    assert get_training_data_sequence_length(restored) == sft_recipe.width
+    model = restored.model.transformer
+    assert model.max_seq_length_per_sample == restored.model.seq_length == sft_recipe.width
+    model_parallel = model.tensor_model_parallel_size * model.context_parallel_size
+    assert restored.get_data_parallel_size() == sft_recipe.gpus // (
+        model_parallel * len(sft_recipe.blocks)
+    )
+    # The bf16_mixed preset resolves at finalize.
+    assert model.bf16 and restored.optimizer.bf16
+    assert model.params_dtype is torch.bfloat16
+    assert not (tmp_path / "megatron_experiments").exists()
+
+
+def test_sft_recipe_trains_every_decoder_block(sft_recipe):
+    full = MuseSparkBridge().hf_config_to_model_config(_muse_spark_open_hf_config())
+    cfg = sft_recipe.build()
+    cfg.finalize()
+    assert _stage_blocks(cfg.model.hybrid_layer_pattern) == sft_recipe.blocks
+    assert cfg.model.transformer.pipeline_model_parallel_size == len(sft_recipe.blocks)
+    assert cfg.model.transformer.num_layers == full.transformer.num_layers == 2 * NUM_BLOCKS
+    assert not cfg.model.freeze_language_model
+    assert cfg.model.freeze_vision_model and cfg.model.freeze_audio_model
+    assert cfg.model.freeze_vision_projection
+
+
+def test_sft_packs_match_the_parallel_layout(sft_recipe):
+    """Offline packs feed one pack per micro batch, and finalize aligns every packed sequence to a
+    multiple of what context and sequence parallelism split: lcm(2 * CP, TP * CP)."""
+    cfg = sft_recipe.build()
+    cfg.finalize()
+    model = cfg.model.transformer
+    dataset = cfg.data.dataset
+    tp, cp = model.tensor_model_parallel_size, model.context_parallel_size
+    assert dataset.enable_offline_packing and cfg.train.micro_batch_size == 1
+    cp_multiple = 2 * cp if cp > 1 else 1
+    sp_multiple = tp * cp if model.sequence_parallel and tp > 1 else 1
+    assert dataset.offline_packing_specs.pad_seq_to_mult % math.lcm(cp_multiple, sp_multiple) == 0
+    assert (
+        dataset.offline_packing_specs.packed_sequence_size == dataset.seq_length == sft_recipe.width
+    )
+
+
+def test_sft_with_context_parallelism_reduces_the_loss_per_token(sft_recipe):
+    """Fine-tuning with context parallelism needs per-token loss and no averaging in the gradient
+    collective; Bridge's launcher sets both."""
+    cfg = sft_recipe.build()
+    cfg.finalize()
+    if cfg.model.transformer.context_parallel_size > 1:
+        assert cfg.model.transformer.calculate_per_token_loss
+        assert not cfg.ddp.average_in_collective
+
+
+def test_tulu3_100k_sft_recipe_outlasts_the_first_packing_run():
+    # On the first run rank 0 packs the 100K rows (about 12.5 minutes on 8 H100s) while the other
+    # ranks wait at a collective, so the 10-minute default would abort it.
+    cfg = muse_spark_open.muse_spark_open_sft_192gpu_gb200_bf16_config()
+    assert cfg.dist.distributed_timeout_minutes == 60
+
+
+def test_peft_recipe_needs_its_frozen_base(peft_recipe):
+    cfg = peft_recipe.build()
+    with pytest.raises(ValueError, match="pretrained_checkpoint"):
+        cfg.validate()
+    cfg.checkpoint.pretrained_checkpoint = BASE_CHECKPOINT
+    cfg.validate()
+
+
+def test_peft_recipe_validates_serializes_and_finalizes(peft_recipe, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    cfg = peft_recipe.build()
+    assert type(cfg.model) is MuseSparkModelConfig
+    assert cfg.forward_step == VLM_FORWARD_STEP
+    cfg.checkpoint.pretrained_checkpoint = BASE_CHECKPOINT
+    before = deepcopy(cfg.to_dict())
+    cfg.validate()
+    assert cfg.to_dict() == before
+
+    restored = PretrainConfigContainer.from_dict(before)
+    # The adapter settings serialize with the model config.
+    assert isinstance(restored.model.peft, LoRAConfig)
+    assert restored.model.peft == cfg.model.peft
+    restored.finalize()
+    # One pipeline stage holds every decoder block of the frozen base.
+    model = restored.model.transformer
+    assert model.pipeline_model_parallel_size == 1
+    assert model.num_layers == 2 * NUM_BLOCKS
+    assert restored.get_data_parallel_size() == peft_recipe.data_parallel
+    assert restored.model.seq_length == 4096
+    assert not (tmp_path / "megatron_experiments").exists()
+
+
+def test_peft_adapts_no_perception_module(peft_recipe):
+    """The towers name their projections differently from the decoder, so the recipe's targets
+    match none of them and LoRA leaves them frozen."""
+    cfg = peft_recipe.build()
+    cfg.checkpoint.pretrained_checkpoint = BASE_CHECKPOINT
+    cfg.finalize()
+    towers = MuseSparkModel.__new__(MuseSparkModel)
+    nn.Module.__init__(towers)
+    towers.model_config, towers.config = cfg.model, cfg.model.transformer
+    with torch.device("meta"):
+        towers._build_perception()
+    with pytest.raises(ValueError, match="No modules matched LoRA targets"):
+        apply_lora(towers, cfg.model.peft, pg_collection=None)
+    assert not any(parameter.requires_grad for parameter in towers.parameters())
+
+
+def test_text_peft_packs_match_the_parallel_layout(monkeypatch):
+    """Offline packs feed one pack per micro batch, aligned to what sequence parallelism splits."""
+    monkeypatch.setattr(container, "safe_get_world_size", lambda: 64)
+    cfg = muse_spark_open.muse_spark_open_peft_64gpu_gb200_bf16_config()
+    cfg.checkpoint.pretrained_checkpoint = BASE_CHECKPOINT
+    cfg.finalize()
+    dataset = cfg.data.dataset
+    assert isinstance(dataset, GPTSFTDatasetConfig) and cfg.data.has_cu_seqlens()
+    assert dataset.enable_offline_packing and cfg.train.micro_batch_size == 1
+    tp = cfg.model.transformer.tensor_model_parallel_size
+    assert cfg.model.transformer.sequence_parallel and tp > 1
+    assert dataset.offline_packing_specs.pad_seq_to_mult % tp == 0
+    assert dataset.offline_packing_specs.packed_sequence_size == dataset.seq_length == 4096
+
+
+def test_shorter_peft_run_keeps_the_decay_horizon(peft_recipe):
+    cfg = peft_recipe.build()
+    cfg.checkpoint.pretrained_checkpoint = BASE_CHECKPOINT
+    horizon = cfg.train.train_iters
+    cfg.train.train_iters = 50
+    cfg.finalize()
+    assert cfg.scheduler.lr_decay_iters == horizon
+
+
+def test_runner_applies_the_base_override_before_validating(peft_recipe, monkeypatch, capsys):
+    from examples.bridge.recipes import run_recipe
+    from megatron.training.forward_steps import vlm_step
+
+    monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: 0)
+    recipe = f"{muse_spark_open.__name__}:{peft_recipe.name}"
+    with pytest.raises(ValueError, match="pretrained_checkpoint"):
+        run_recipe.main(["--recipe", recipe, "--dry-run"])
+    base = f"checkpoint.pretrained_checkpoint={BASE_CHECKPOINT}"
+    run_recipe.main(["--recipe", recipe, "--dry-run", base])
+    assert "Recipe config (not finalized)" in capsys.readouterr().out
+    cfg = peft_recipe.build()
     assert run_recipe._resolve_forward_step(cfg.forward_step) is vlm_step.forward_step

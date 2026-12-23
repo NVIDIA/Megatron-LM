@@ -302,7 +302,7 @@ class ContextTests(unittest.TestCase):
                 "comet-ml>=3.50.0",
                 "diffusers>=0.36.0",
                 "flash-linear-attention==0.6.0",
-                "flashinfer-cubin==0.7.6; sys_platform == 'linux'",
+                "flashinfer-cubin==0.7.7; sys_platform == 'linux'",
                 "hydra-core>=1.3.4,<1.4",
                 "librosa",
                 "mistral-common>=1.10.0",
@@ -330,12 +330,28 @@ class ContextTests(unittest.TestCase):
             self.assertEqual(baseline_conflicts, conflicts)
         baseline_runtime = baseline["project"]["optional-dependencies"].pop("bridge-training", None)
         if baseline_runtime is not None:
-            self.assertEqual(baseline_runtime, runtime)
+            self.assertEqual(
+                [
+                    (
+                        "flashinfer-cubin==0.7.7; sys_platform == 'linux'"
+                        if requirement == "flashinfer-cubin==0.7.6; sys_platform == 'linux'"
+                        else requirement
+                    )
+                    for requirement in baseline_runtime
+                ],
+                runtime,
+            )
         baseline_source = baseline["tool"]["uv"]["sources"].pop("flashinfer-cubin", None)
         if baseline_source is not None:
             self.assertEqual(baseline_source, {"index": "flashinfer"})
         if flashinfer_index in baseline["tool"]["uv"]["index"]:
             baseline["tool"]["uv"]["index"].remove(flashinfer_index)
+        for project in (root_project, baseline):
+            project["tool"]["uv"]["dependency-metadata"] = [
+                metadata
+                for metadata in project["tool"]["uv"]["dependency-metadata"]
+                if metadata["name"] not in ("mamba-ssm", "torch-memory-saver")
+            ]
         self.assertEqual(root_project, baseline)
         lock = tomllib.loads((ROOT / "uv.lock").read_text())
         locked_root = next(

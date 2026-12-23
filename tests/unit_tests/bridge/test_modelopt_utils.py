@@ -401,34 +401,8 @@ def test_public_modelopt_plan_excludes_quantizer_state_before_mapping_validation
         model.projection = _fp8_linear()
     original_state = dict(model.named_buffers())
     model_bridge = modelopt_utils.model_bridge_utils
-    monkeypatch.setattr(model_bridge, "_get_pg_collection_from_model", lambda _model: None)
-    pp_group = SimpleNamespace(size=lambda: 1)
-    monkeypatch.setattr(model_bridge, "_get_pp_group", lambda _model: pp_group)
-    monkeypatch.setattr(model_bridge, "_get_pp_rank", lambda _model: 0)
-    monkeypatch.setattr(model_bridge, "unwrap_model", lambda candidate: candidate)
     monkeypatch.setattr(
         model_bridge, "_megatron_local_name_to_global", lambda _models, _config, name, _vp: name
-    )
-    # Only the stub PP group is gathered locally; the exporter's WORLD collectives span the test
-    # world.
-    all_gather_object = torch.distributed.all_gather_object
-    monkeypatch.setattr(
-        torch.distributed,
-        "all_gather_object",
-        lambda output, value, group=None: (
-            output.__setitem__(0, value)
-            if group is pp_group
-            else all_gather_object(output, value, group=group)
-        ),
-    )
-    monkeypatch.setattr(
-        model_bridge.parallel_state, "get_tensor_model_parallel_group", lambda: None
-    )
-    monkeypatch.setattr(
-        model_bridge.parallel_state, "get_expert_tensor_parallel_group", lambda: None
-    )
-    monkeypatch.setattr(
-        model_bridge.parallel_state, "get_expert_model_parallel_group", lambda: None
     )
     bridge = ProjectionAutoBridge(PretrainedConfig())
     if cached_names:
