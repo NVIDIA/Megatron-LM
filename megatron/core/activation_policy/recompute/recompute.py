@@ -90,6 +90,11 @@ def checkpointed_forward(
 
     ``extract_layer_indices`` uses global indices starting at ``layer_offset`` on this
     stage. Uniform recomputation exposes only chunk-end states.
+
+    A layer with ``accepts_checkpoint_values`` set can reuse detached forward
+    values during replay of a single-layer, non-FP8/FP4 TransformerBlock
+    checkpoint. The layer owns the contents of the ``checkpoint_values``
+    dictionary and must recompute the differentiable path during backward.
     """
     metadata = None
     quant_context = None
@@ -141,7 +146,19 @@ def checkpointed_forward(
         dsa_index_share_carrier = _DSAIndexShareCarrier()
         dsa_index_share_carrier_scope = _dsa_index_share_carrier_scope
 
-    def custom(start: int, end: int):
+    def custom(start: int, end: int, use_checkpoint: bool):
+        # Keep replay state on this closure. Several pipeline microbatches can
+        # be in flight on the same layer before any of them runs backward.
+        layer_kwargs: dict[str, dict] = {}
+        if (
+            use_checkpoint
+            and metadata is None
+            and end == start + 1
+            and not (self.config.fp8 or self.config.fp4)
+            and getattr(self.layers[start], "accepts_checkpoint_values", False)
+        ):
+            layer_kwargs["checkpoint_values"] = {}
+
         def custom_forward(hidden_states, *tensors):
             if metadata is not None:
                 replay_inputs = _unpack_checkpoint_inputs(
@@ -176,6 +193,7 @@ def checkpointed_forward(
                         inference_context=None,
                         packed_seq_params=packed_seq_params,
                         padding_mask=padding_mask,
+                        **layer_kwargs,
                     )
                 if isinstance(output, tuple):
                     hidden_states, context = output
@@ -195,7 +213,7 @@ def checkpointed_forward(
 
     def chunk_runner(start: int, end: int, use_checkpoint: bool):
         nonlocal hidden_states, context
-        cf = custom(start, end)
+        cf = custom(start, end, use_checkpoint)
         if use_checkpoint and self.config.enable_mhc_connections:
             # mHC expands the block input and its zero-dropout BDA path can return views.
             # Distributed activation checkpointing replaces the first input's .data, which
