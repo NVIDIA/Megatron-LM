@@ -438,6 +438,40 @@ class TestClipQK:
         # current_max_attn_logits should be reset
         assert attention.core_attention.current_max_attn_logits is None
 
+    def test_only_training_forward_records_max_attn_logits(self):
+        """Test that only training forwards update current_max_attn_logits."""
+        transformer_config = TransformerConfig(
+            num_layers=2,
+            hidden_size=128,
+            num_attention_heads=4,
+            use_cpu_initialization=True,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            qk_clip=True,
+            qk_clip_threshold=100.0,
+            qk_clip_alpha=0.5,
+        )
+        attention = SelfAttention(
+            transformer_config,
+            get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
+            layer_number=1,
+            attn_mask_type=AttnMaskType.causal,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['tp', 'cp', 'dp']
+            ),
+        )
+        attention.cuda()
+        hidden_states = torch.randn((32, 2, 128), dtype=torch.bfloat16, device='cuda')
+
+        attention.eval()
+        with torch.no_grad():
+            attention(hidden_states, None)
+        assert attention.core_attention.current_max_attn_logits is None
+
+        attention.train()
+        attention(hidden_states, None)
+        assert attention.core_attention.current_max_attn_logits.shape == (4,)
+
 
 @pytest.mark.parametrize("output_gate", [False, True])
 class TestSelfAttention:

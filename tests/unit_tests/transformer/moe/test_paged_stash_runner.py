@@ -65,6 +65,13 @@ class _FakeMTPPredictionLayer(torch.nn.Module):
         self.mtp_model_layer = mtp_model_layer
 
 
+class _FakeCoreAttention(torch.nn.Module):
+
+    def __init__(self):
+        super().__init__()
+        self.current_max_attn_logits = None
+
+
 class _FakeModelChunk(torch.nn.Module):
 
     def __init__(self, config, decoder_moe, mtp_moe, nested_mtp):
@@ -223,6 +230,40 @@ def test_retry_disables_and_restores_per_module_configs(monkeypatch):
     ) == (True, True, True, False)
 
 
+def test_retry_discards_max_attn_logits_of_failed_attempt(monkeypatch):
+    """QK-clip must only see the max attention logits of the attempt that is kept."""
+    config = _config(True)
+    model = _FakeModelChunk(config, _FakeMoELayer(config), _FakeMoELayer(config), nested_mtp=False)
+    core_attention = _FakeCoreAttention()
+    model.decoder.layers[0].core_attention = core_attention
+    attempt_max_logits = iter([torch.tensor([200.0]), torch.tensor([50.0])])
+
+    def forward_backward_func(**_):
+        max_logits = next(attempt_max_logits)
+        if core_attention.current_max_attn_logits is not None:
+            max_logits = torch.max(core_attention.current_max_attn_logits, max_logits)
+        core_attention.current_max_attn_logits = max_logits
+
+    monkeypatch.setattr(
+        PagedStashManager,
+        'STASH_MGR',
+        SimpleNamespace(overflow=None, host_spill=None, release_stash_buffers=lambda: None),
+    )
+    runner = PagedStashRunner(
+        config=config,
+        copy_main_params=False,
+        model=[model],
+        optimizer=None,
+        forward_backward_func=forward_backward_func,
+    )
+    overflow_results = iter([(0, 1, 0), (0, 0, 0)])
+    runner.check_moe_overflow = lambda: next(overflow_results)
+
+    runner(model=[model], data_iterator=None, num_microbatches=1, seq_length=1, forward_only=False)
+
+    assert torch.equal(core_attention.current_max_attn_logits, torch.tensor([50.0]))
+
+
 def test_hybrid_mtp_dispatcher_signals_over_budget(monkeypatch):
     # No dispatch kernels run. Exercise real decoder/MTP module and dispatcher construction
     # even in environments without the optional HybridEP kernel.
@@ -280,6 +321,7 @@ def test_retry_stages_only_overlapped_reused_mxfp8_buffers(monkeypatch):
     runner = PagedStashRunner.__new__(PagedStashRunner)
     runner.moe_layers = []
     runner.megakernel_moe_layers = []
+    runner.max_logit_core_attentions = []
     runner._required_recv_capacity = None
     runner.stash_manager = stash_manager
     runner.copy_main_params = True

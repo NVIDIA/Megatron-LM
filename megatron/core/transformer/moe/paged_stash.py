@@ -1154,6 +1154,7 @@ class PagedStashRunner:
         self.forward_backward_func = forward_backward_func
         self.moe_layers = []
         self.megakernel_moe_layers = []
+        self.max_logit_core_attentions = []
         # Peak per-rank receive capacity the last over-budget step needed, and the
         # moe_expert_rank_capacity_factor that would have covered it, if the backend reports
         # them (NCCL EP only). Both set by check_moe_overflow.
@@ -1193,6 +1194,8 @@ class PagedStashRunner:
                 if hasattr(token_dispatcher, 'check_over_budget'):
                     self.moe_layers.append(module)
                     _track_cfg(getattr(module, 'config', None))
+                if hasattr(module, 'current_max_attn_logits'):
+                    self.max_logit_core_attentions.append(module)
 
     def _set_moe_paged_stash_all(self, value: bool) -> None:
         """Set moe_paged_stash on every tracked training, model, and MoE config."""
@@ -1329,6 +1332,8 @@ class PagedStashRunner:
         # discarding the failed attempt so each token contributes exactly once.
         if is_training:
             self._reset_qb_histograms()
+            for core_attention in self.max_logit_core_attentions:
+                core_attention.current_max_attn_logits = None
 
         # Set grad to zero.
         for model_chunk in self.model:
