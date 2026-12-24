@@ -521,15 +521,20 @@ class _RecomputeRegion:
         return tuple(leaf.grad if leaf.requires_grad else None for leaf in leaves)
 
 
-def _register_rebuild_hook(hook_tensor: torch.Tensor, rebuild: Callable[[], None]) -> None:
-    """Call `rebuild()` once the gradient of `hook_tensor` is computed, before it is used."""
-    if not hook_tensor.requires_grad:
-        return
+def _register_rebuild_hook(
+    hook_tensor: torch.Tensor | tuple[torch.Tensor, ...], rebuild: Callable[[], None]
+) -> None:
+    """Call `rebuild()` when any hook tensor's gradient is computed; it must be idempotent."""
 
     def _rebuild_on_grad(_grad):
         rebuild()
 
-    hook_tensor.register_hook(_rebuild_on_grad)
+    hook_tensors = (hook_tensor,) if isinstance(hook_tensor, torch.Tensor) else hook_tensor
+    seen = set()
+    for tensor in hook_tensors:
+        if tensor.requires_grad and id(tensor) not in seen:
+            tensor.register_hook(_rebuild_on_grad)
+            seen.add(id(tensor))
 
 
 class CheckpointWithoutOutputManager:

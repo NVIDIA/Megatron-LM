@@ -186,6 +186,14 @@ def exchange_cp_boundary_hidden(
     return boundary_hidden.reshape((d_window,) + tuple(hidden_states.shape[1:]))
 
 
+def get_cp_compressor_capacity(local_rows: int, ratio: int) -> int:
+    """Return DSv4's aligned per-rank compression capacity without reading device lengths."""
+    d_comp = 8 if ratio == 4 else ratio
+    group_alignment = 32 // math.gcd(32, ratio)
+    capacity = max(1, (local_rows + d_comp) // ratio)
+    return (capacity + group_alignment - 1) // group_alignment * group_alignment
+
+
 def prepare_cp_compressor_input(
     hidden_local: torch.Tensor,
     boundary_hidden: torch.Tensor,
@@ -334,7 +342,9 @@ def validate_packed_inputs(packed_seq_params, config, cp_group):
             raise ValueError("Runtime CP1 metadata must use cp_group=None.")
         if runtime_size > 1 and (runtime_group is None or runtime_group.size() != runtime_size):
             raise ValueError("Runtime CP metadata must provide the matching process group.")
-        if runtime_size != cp_group.size() or (runtime_size > 1 and runtime_group is not cp_group):
+        if getattr(config, "dsv4_version", "v4") != "v4.1" and (
+            runtime_size != cp_group.size() or (runtime_size > 1 and runtime_group is not cp_group)
+        ):
             raise ValueError(
                 "DSv4 currently supports static CP; runtime group transitions are unsupported."
             )

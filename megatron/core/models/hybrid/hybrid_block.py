@@ -26,6 +26,11 @@ from megatron.core.models.hybrid.hybrid_layer_allocation import (
     get_layer_type_list_from_layer_config_list,
     validate_segment_layers,
 )
+from megatron.core.models.hybrid.hybrid_stack_adapter import (
+    HybridStackForwardAdapter,
+    HybridStackForwardContext,
+    checkpointed_hybrid_forward,
+)
 from megatron.core.models.hybrid.layers import utils as layer_utils
 from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
 from megatron.core.models.hybrid.shortcut_block import (
@@ -43,6 +48,7 @@ from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.cuda_graphs import annotate_first_last_layer
 from megatron.core.transformer.hyper_connection import (
     HyperConnectionModule,
+    SinglePassMHCState,
     learned_output_contract,
 )
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
@@ -89,6 +95,7 @@ class HybridStackSubmodules:
     mtp_block_spec: ModuleSpec | None = None
     mtp_stack_submodules: "HybridStackSubmodules | None" = None
     final_norm: ModuleSpec | type = TENorm
+    forward_adapter: ModuleSpec | type[HybridStackForwardAdapter] | None = None
 
 
 class HybridStack(MegatronModule):
@@ -200,6 +207,24 @@ class HybridStack(MegatronModule):
         self._mhc_block_end_plan: Optional[Tuple[bool, ...]] = None
 
         self.layer_config_list = layer_config_list
+        self.forward_adapter: HybridStackForwardAdapter | None = None
+        if getattr(submodules, 'forward_adapter', None) is not None:
+            adapter_layer_types = [
+                layer_utils.get_layer_symbol_from_config(layer_config)
+                if layer_utils.get_custom_layer_type(layer_config) is None
+                else '?'
+                for layer_config in self.layer_config_list
+            ]
+            self.forward_adapter = build_module(
+                submodules.forward_adapter,
+                config=config,
+                layer_type_list=adapter_layer_types,
+                pp_layer_offset=pp_layer_offset,
+                pre_process=pre_process,
+                post_process=post_process,
+                is_mtp_layer=is_mtp_layer,
+                pg_collection=pg_collection,
+            )
         self._has_custom_layers = any(
             layer_utils.get_custom_layer_type(layer_config) is not None
             for layer_config in self.layer_config_list
@@ -404,6 +429,9 @@ class HybridStack(MegatronModule):
                 layer = HyperConnectionHybridLayer(config=layer_config, layer=layer)
             self.layers.append(layer)
 
+        if self.forward_adapter is not None:
+            self.forward_adapter.configure_cuda_graphs(self.layers)
+
         if self.config.cuda_graph_impl == "local":
             annotate_first_last_layer(self.layers)
 
@@ -428,7 +456,7 @@ class HybridStack(MegatronModule):
         if self.config.enable_mhc_connections and self.post_process and not self.is_mtp_layer:
             hc_mult = self.config.mhc_num_residual_streams
             hc_dim = self.config.hidden_size * hc_mult
-            if self.config.mhc_learned_output_contract:
+            if self.config.mhc_learned_output_contract and not self.config.mhc_single_pass:
                 self.hc_head_fn = mark_keep_in_fp32(nn.Parameter(torch.randn(hc_mult, hc_dim)))
                 self.hc_head_base = mark_keep_in_fp32(nn.Parameter(torch.zeros(hc_mult)))
                 self.hc_head_scale = mark_keep_in_fp32(nn.Parameter(torch.ones(1)))
@@ -545,6 +573,8 @@ class HybridStack(MegatronModule):
         model's forward_step_func won't have it. This function is thus
         used by internal code to bypass the input provided by the
         forward_step_func"""
+        if self.forward_adapter is not None:
+            self.forward_adapter.validate_input(input_tensor)
         self.input_tensor = input_tensor
 
     def physical_layers(self) -> tuple[nn.Module, ...]:
@@ -598,10 +628,20 @@ class HybridStack(MegatronModule):
 
     @staticmethod
     def _finalize_mhc_recompute_layer(
-        manager: Optional[CheckpointWithoutOutputManager], hidden_states: Tensor, is_block_end: bool
+        manager: Optional[CheckpointWithoutOutputManager],
+        hidden_states: Tensor,
+        is_block_end: bool,
+        forward_context: HybridStackForwardContext | None = None,
     ) -> None:
         """Finalize the current mHC recompute block when its last layer finishes."""
-        finalize_recompute_block(manager, hidden_states, is_block_end)
+        if manager is None or not is_block_end:
+            return
+        hook_tensors = hidden_states
+        if forward_context is not None:
+            boundary = forward_context.recompute_boundary_tensors()
+            if boundary:
+                hook_tensors = (hidden_states, *boundary)
+        manager.discard_all_outputs_and_register_unified_recompute(hook_tensors)
 
     def forward(
         self,
@@ -643,6 +683,20 @@ class HybridStack(MegatronModule):
         if self._has_custom_layers and (inference_context is not None or InferenceMode.is_active()):
             raise ValueError("Custom hybrid layers do not support inference contexts yet.")
 
+        forward_context = HybridStackForwardContext()
+        if not self.pre_process:
+            # See set_input_tensor()
+            hidden_states = self.input_tensor
+        if self.forward_adapter is not None:
+            if self.forward_adapter.consumes_input_tensor:
+                # Release the pending reference even if input restoration fails.
+                self.input_tensor = None
+            hidden_states, packed_seq_params, forward_context = (
+                self.forward_adapter.prepare_forward(
+                    hidden_states, packed_seq_params, inference_context
+                )
+            )
+
         runtime_cp_group, cp_layout_manager = self._resolve_runtime_cp_layout(packed_seq_params)
 
         cp_layout_state = None
@@ -667,10 +721,6 @@ class HybridStack(MegatronModule):
                 cp_size=runtime_cp_group.size(),
             )
 
-        if not self.pre_process:
-            # See set_input_tensor()
-            hidden_states = self.input_tensor
-
         # Delete the obsolete reference to the initial input tensor if necessary
         if isinstance(hidden_states, WrappedTensor):
             hidden_states = hidden_states.unwrap()
@@ -683,6 +733,10 @@ class HybridStack(MegatronModule):
             hidden_states = expand_wide_residual_stream(
                 hidden_states, self.config.wide_residual.num_streams
             )
+
+        if self.config.mhc_single_pass and forward_context.mhc_state is None:
+            # Only the global entry starts with the identity mix.
+            forward_context.mhc_state = SinglePassMHCState()
 
         if inference_context and inference_context.is_static_batching():
             # NOTE(bnorick): match BaseInferenceContext attributes for
@@ -752,24 +806,62 @@ class HybridStack(MegatronModule):
             else [None] * self.num_layers_per_pipeline_rank
         )
 
+        def layer_forward(layer, hidden, working_context, mhc_manager=None):
+            layer_kwargs = dict(
+                attention_mask=attention_mask,
+                inference_context=inference_context,
+                packed_seq_params=packed_seq_params,
+                padding_mask=padding_mask,
+            )
+            transformer_layer = isinstance(
+                layer, (TransformerLayer, HyperConnectionHybridLayer)
+            )
+            if working_context.cross_layer_state is not None and (
+                transformer_layer or getattr(layer, 'supports_cross_layer_state', False)
+            ):
+                layer_kwargs['cross_layer_state'] = working_context.cross_layer_state
+            if transformer_layer:
+                layer_kwargs.update(
+                    rotary_pos_emb=rotary_pos_emb, sequence_len_offset=sequence_len_offset
+                )
+                if working_context.mhc_state is not None:
+                    layer_kwargs['mhc_state'] = working_context.mhc_state
+                if input_ids is not None:
+                    layer_kwargs['input_ids'] = input_ids
+                if mhc_manager is not None and isinstance(layer, HyperConnectionHybridLayer):
+                    layer_kwargs['mhc_recompute_manager'] = mhc_manager
+            output = layer(hidden, **layer_kwargs)
+            return output[0] if isinstance(output, tuple) else output
+
         with outer_fp8_context:
             if self.config.recompute_granularity == 'full' and self.training:
-                hidden_states = checkpointed_forward(
-                    self,
-                    hidden_states=hidden_states,
-                    attention_mask=attention_mask,
-                    context=None,
-                    context_mask=None,
-                    rotary_pos_emb=rotary_pos_emb,
-                    attention_bias=None,
-                    packed_seq_params=packed_seq_params,
-                    padding_mask=padding_mask,
-                    input_ids=input_ids,
-                    padding_mask_by_layout=padding_mask_by_layout,
-                    use_inner_quantization_context=(use_inner_fp8_context or use_fp4_context),
-                    cp_layout_state=cp_layout_state,
-                    packed_sequence_cp_metadata=packed_sequence_cp_metadata,
-                )
+                if self.forward_adapter is not None:
+                    hidden_states = checkpointed_hybrid_forward(
+                        self.config,
+                        self.layers,
+                        hidden_states,
+                        forward_context,
+                        tp_group=self.tp_group,
+                        quantization_context=get_inner_quant_context,
+                        layer_forward=layer_forward,
+                    )
+                else:
+                    hidden_states = checkpointed_forward(
+                        self,
+                        hidden_states=hidden_states,
+                        attention_mask=attention_mask,
+                        context=None,
+                        context_mask=None,
+                        rotary_pos_emb=rotary_pos_emb,
+                        attention_bias=None,
+                        packed_seq_params=packed_seq_params,
+                        padding_mask=padding_mask,
+                        input_ids=input_ids,
+                        padding_mask_by_layout=padding_mask_by_layout,
+                        use_inner_quantization_context=(use_inner_fp8_context or use_fp4_context),
+                        cp_layout_state=cp_layout_state,
+                        packed_sequence_cp_metadata=packed_sequence_cp_metadata,
+                    )
             else:
                 for layer_idx, (physical_layer_idx, layer_config, layer) in enumerate(
                     zip(
@@ -882,9 +974,24 @@ class HybridStack(MegatronModule):
                                 ):
                                     layer_kwargs["mhc_recompute_manager"] = mhc_manager
                                 if input_ids is not None and (
-                                    is_custom_layer or self._uses_hash_routing(layer)
+                                    is_custom_layer
+                                    or self._uses_hash_routing(layer)
+                                    or getattr(self.config, "moe_router_enable_vl_bias", False)
+                                    or getattr(self.config, "engram_enabled", False)
                                 ):
                                     layer_kwargs["input_ids"] = layer_input_ids
+                                if forward_context.cross_layer_state is not None and (
+                                    isinstance(layer, HyperConnectionHybridLayer)
+                                    or isinstance(layer, TransformerLayer)
+                                    or getattr(layer, 'supports_cross_layer_state', False)
+                                ):
+                                    layer_kwargs["cross_layer_state"] = (
+                                        forward_context.cross_layer_state
+                                    )
+                                if forward_context.mhc_state is not None and isinstance(
+                                    layer, (TransformerLayer, HyperConnectionHybridLayer)
+                                ):
+                                    layer_kwargs["mhc_state"] = forward_context.mhc_state
                                 hidden_states, _ = layer(hidden_states, **layer_kwargs)
                             elif isinstance(layer, MambaLayer):
                                 layer_kwargs = dict(
@@ -929,6 +1036,7 @@ class HybridStack(MegatronModule):
                         manager=mhc_manager,
                         hidden_states=hidden_states,
                         is_block_end=mhc_block_ends[layer_idx],
+                        forward_context=forward_context,
                     )
 
         if self.residual_stream_readout is not None:
@@ -938,7 +1046,13 @@ class HybridStack(MegatronModule):
         if self.config.enable_mhc_connections and self.post_process and not self.is_mtp_layer:
             if (self.config.mtp_num_layers or 0) > 0:
                 mhc_multistream = hidden_states
-            if self.config.mhc_learned_output_contract:
+            if forward_context.mhc_state is not None:
+                hidden_states = forward_context.mhc_state.contract(
+                    hidden_states,
+                    self.config.mhc_num_residual_streams,
+                    use_fused=self.config.use_fused_mhc,
+                )
+            elif self.config.mhc_learned_output_contract:
                 hidden_states = learned_output_contract(
                     hidden_states,
                     self.hc_head_fn,
@@ -972,9 +1086,10 @@ class HybridStack(MegatronModule):
             # storage are still needed to receive and propagate the gradient.
             hidden_states = hidden_states.clone()
 
-        if mhc_multistream is not None:
-            return hidden_states, mhc_multistream
-        return hidden_states
+        output = (hidden_states, mhc_multistream) if mhc_multistream is not None else hidden_states
+        if self.forward_adapter is not None:
+            return self.forward_adapter.finalize_forward(output, packed_seq_params, forward_context)
+        return output
 
     def sharded_state_dict(
         self,

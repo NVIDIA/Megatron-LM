@@ -223,6 +223,7 @@ class HyperConnectionTransformerLayer(
         *,
         is_mlp: bool,
         recompute_context: ResidualStreamRecomputeContext | None,
+        mhc_state=None,
     ) -> tuple[Tensor, ResidualConnectionState]:
         """Read through the current owner, preserving its activation dtype."""
         if recompute_context is not None:
@@ -234,7 +235,7 @@ class HyperConnectionTransformerLayer(
         # existing mHC norm and offload behavior.
         return apply_module(connection)(
             hidden_states,
-            execution_context=HyperConnectionExecutionContext(owner),
+            execution_context=HyperConnectionExecutionContext(owner, mhc_state=mhc_state),
             recompute_context=self._residual_recompute_context(is_mlp=is_mlp),
         )
 
@@ -264,16 +265,32 @@ class HyperConnectionTransformerLayer(
             recompute_context=self._residual_recompute_context(is_mlp=is_mlp),
         )
 
-    def _run_input_layernorm(self, hidden_states):
+    def _run_input_layernorm(
+        self,
+        hidden_states,
+        mhc_recompute_manager=None,
+        residual_stream_recompute_context=None,
+        mhc_state=None,
+    ):
         """Use the shared attention schedule with the call's mHC norm manager."""
         context = self._mhc_recompute_context
         return super()._run_input_layernorm(
-            hidden_states, mhc_recompute_manager=context.manager if context is not None else None
+            hidden_states,
+            mhc_recompute_manager=context.manager if context is not None else mhc_recompute_manager,
+            mhc_state=mhc_state,
         )
 
-    def _pre_mlp_layernorm_and_residual(self, hidden_states):
+    def _pre_mlp_layernorm_and_residual(
+        self,
+        hidden_states,
+        mhc_recompute_manager=None,
+        residual_stream_recompute_context=None,
+        mhc_state=None,
+    ):
         """Use the shared MLP schedule with the call's mHC norm manager."""
         context = self._mhc_recompute_context
         return super()._pre_mlp_layernorm_and_residual(
-            hidden_states, mhc_recompute_manager=context.manager if context is not None else None
+            hidden_states,
+            mhc_recompute_manager=context.manager if context is not None else mhc_recompute_manager,
+            mhc_state=mhc_state,
         )
