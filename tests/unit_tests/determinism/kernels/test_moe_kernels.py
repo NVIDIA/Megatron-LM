@@ -1870,6 +1870,8 @@ class TestMoEModules:
         hidden_states = (
             torch.randn(256, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16) * 4
         ).requires_grad_()
+        # Compare the first MXFP8 microbatch with two replays reusing its weights.
+        shared_expert.set_is_first_microbatch()
         assert_module_replays_bit_exact(
             _InQuantizationContext(shared_expert, config),
             (hidden_states,),
@@ -1878,6 +1880,9 @@ class TestMoEModules:
             contention=True,
             what=f"FusedSharedExpertMLP[fused={fused}, interleave={interleave_size}]",
         )
+        if te_ext._TE_SEQUENTIAL_SUPPORTS_FIRST_MICROBATCH:
+            assert shared_expert.linear_fc1.is_first_microbatch is False
+            assert shared_expert.linear_fc2.is_first_microbatch is False
         (sequential,) = shared_expert._fused_grouped_swiglu_ops
         fused_ops = [
             op

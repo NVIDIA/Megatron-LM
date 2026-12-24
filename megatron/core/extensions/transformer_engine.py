@@ -688,9 +688,55 @@ def _resolve_is_first_microbatch(module) -> Optional[bool]:
         module.disable_parameter_transpose_cache
         or not is_first_microbatch_tracked(module.config)
         or getattr(module, 'is_repeated_layer', False)
+        # Virtual slots can be rebound to different experts between microbatches.
+        or getattr(module, 'num_virtual_experts', 0)
     ):
         return None
     return module.is_first_microbatch
+
+
+# Older TE versions support op_kwargs for zero-copy buffers but not weight caching.
+_TE_SEQUENTIAL_SUPPORTS_FIRST_MICROBATCH = (
+    HAVE_TE
+    and hasattr(getattr(te.pytorch, "ops", None), "Sequential")
+    and "is_first_microbatch" in inspect.signature(te.pytorch.ops.Sequential.forward).parameters
+)
+
+
+def _te_mlp_cache_marker(linear) -> Optional[bool]:
+    """Only training linears with schedule-managed flags can request caching."""
+    if not hasattr(linear, "is_first_microbatch") or not linear.training:
+        return None
+    return _resolve_is_first_microbatch(linear)
+
+
+def _run_te_mlp_sequential(mlp, sequence, *inputs, fc1_index: int = 0, op_kwargs=None):
+    """Run an MLP's TE ops with the cache markers of the two bypassed linear wrappers.
+
+    Sequential uses these markers for weight preparation only. Its parameter hooks and
+    main_grad accumulation policy still run on every microbatch.
+    """
+    kwargs = {"op_kwargs": op_kwargs} if op_kwargs else {}
+    if not _TE_SEQUENTIAL_SUPPORTS_FIRST_MICROBATCH:
+        return sequence(*inputs, **kwargs)
+
+    first_fc1 = _te_mlp_cache_marker(mlp.linear_fc1)
+    first_fc2 = _te_mlp_cache_marker(mlp.linear_fc2)
+    # FC2's position depends on optional bias and activation ops. Use its marker as the
+    # default and override only FC1 when the two differ, preserving any zero-copy buffers.
+    if first_fc2 is not None:
+        kwargs["is_first_microbatch"] = first_fc2
+    if first_fc1 is not first_fc2:
+        overrides = dict(op_kwargs or {})
+        overrides[fc1_index] = {**overrides.get(fc1_index, {}), "is_first_microbatch": first_fc1}
+        kwargs["op_kwargs"] = overrides
+
+    output = sequence(*inputs, **kwargs)
+    if first_fc1 is True:
+        mlp.linear_fc1.is_first_microbatch = False
+    if first_fc2 is True:
+        mlp.linear_fc2.is_first_microbatch = False
+    return output
 
 
 def _get_extra_te_kwargs(config: TransformerConfig):
@@ -3614,12 +3660,7 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
 
         def forward(self, x, m_splits):
             """Forward."""
-            if self.num_virtual_experts:
-                # Virtual slot contents may change between microbatches; TE must not cache their
-                # quantized weights based on the owned experts' first-microbatch marker.
-                _is_first_microbatch = None
-            else:
-                _is_first_microbatch = _resolve_is_first_microbatch(self)
+            _is_first_microbatch = _resolve_is_first_microbatch(self)
             quant_context = _get_fp8_autocast_for_quant_params(self.te_quant_params, self.training)
 
             with quant_context:
@@ -4030,7 +4071,10 @@ if HAVE_TE and is_te_min_version("1.13.0"):
 
             # Apply fused impl
             with quant_context:
-                out = self._get_fused_impl()(hidden_states)
+                # Normalization precedes FC1.
+                out = _run_te_mlp_sequential(
+                    self, self._get_fused_impl(), hidden_states, fc1_index=1
+                )
 
             # Return bias tensor if requested
             bias = None
@@ -4339,7 +4383,14 @@ if HAVE_TE and is_te_min_version("1.13.0"):
                 with _get_fused_linears_quant_context(
                     self.linear_fc1, self.linear_fc2, self.__class__.__name__
                 ):
-                    out = self._fused_impl[0](normed, tokens_per_expert, scales, tokens_per_expert)
+                    out = _run_te_mlp_sequential(
+                        self,
+                        self._fused_impl[0],
+                        normed,
+                        tokens_per_expert,
+                        scales,
+                        tokens_per_expert,
+                    )
 
             out = out.view(*orig_shape[:-1], out.size(-1))
 

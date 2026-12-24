@@ -28,6 +28,7 @@ from megatron.core.extensions.transformer_engine import (
     TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT,
     _get_fp8_autocast_for_quant_recipe,
     _get_fp8_autocast_recipe_for_quant_params,
+    _run_te_mlp_sequential,
 )
 from megatron.core.extensions.transformer_engine import (
     mark_grouped_tensor as _mark_te_grouped_tensor,
@@ -1017,12 +1018,14 @@ class TEGroupedMLP(MegatronModule):
                     if self.linear_fc2.use_bias
                     else (tokens_per_expert,)
                 )
-                output = ops(
+                output = _run_te_mlp_sequential(
+                    self,
+                    ops,
                     permuted_local_hidden_states,
                     tokens_per_expert,  # FC1
                     permuted_probs,  # Scaled activation
                     *fc2_extra_inputs,  # FC2 splits and, for bias, its per-token scale
-                    **({"op_kwargs": op_kwargs} if op_kwargs else {}),
+                    op_kwargs=op_kwargs,
                 )
                 if post_probs is not None:
                     output = (output * post_probs.unsqueeze(-1).float()).to(output.dtype)
