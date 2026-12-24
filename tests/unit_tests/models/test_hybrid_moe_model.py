@@ -379,6 +379,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "softmax_scale": None,
     "softmax_type": "vanilla",
     "symmetric_ar_type": None,
+    "symmetric_memory_embedding": False,
     "tensor_model_parallel_size": 2,
     "tensor_parallel_num_weight_shards": 2,
     "tensor_parallel_num_sequence_shards": 2,
