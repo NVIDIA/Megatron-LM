@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import ctypes
+import ctypes.util
 import dataclasses
+import functools
 import logging
 import math
 from typing import Callable, Dict, Iterable, List, Mapping, Sequence
@@ -25,8 +28,84 @@ from megatron.core.utils import log_single_rank
 
 _MASTER_PARAM_KEY = "master_param"
 _NON_OFFLOADABLE_STATE_KEYS = frozenset({"step", "found_inf"})
+_SCALED_STATE_DTYPES = frozenset({torch.float16})
+# PyTorch's CachingHostAllocator rounds pinned allocations up to the next power of two, which
+# inflates non-power-of-two tensors (e.g. hidden_size=6144 -> 48 MiB rounded to 64 MiB, +33%).
+# Bypass it with exact page-granularity cudaHostAlloc for large non-power-of-two buffers while
+# keeping sub-page pooling for small tensors (such as 4-byte FP16 moment scales).
+_EXACT_PINNED_MIN_BYTES = 1 << 20
 
 logger = logging.getLogger(__name__)
+
+
+def _is_power_of_two(n: int) -> bool:
+    return n > 0 and (n & (n - 1)) == 0
+
+
+@functools.lru_cache(maxsize=1)
+def _load_cudart_host_alloc() -> tuple[Callable, Callable] | None:
+    """Resolve ``cudaHostAlloc`` and ``cudaFreeHost`` from the active CUDA runtime."""
+
+    candidates: list[str | None] = [None]
+    found = ctypes.util.find_library("cudart")
+    if found:
+        candidates.append(found)
+    for lib_name in candidates:
+        try:
+            lib = ctypes.CDLL(lib_name)
+            host_alloc = lib.cudaHostAlloc
+            free_host = lib.cudaFreeHost
+        except (AttributeError, OSError):
+            continue
+        host_alloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_uint]
+        host_alloc.restype = ctypes.c_int
+        free_host.argtypes = [ctypes.c_void_p]
+        free_host.restype = ctypes.c_int
+        return host_alloc, free_host
+    return None
+
+
+class _CudaHostBufferOwner:
+    """Deterministic RAII owner for a ``cudaHostAlloc`` allocation backed by ``frombuffer``."""
+
+    def __init__(self, ptr: ctypes.c_void_p, free_fn: Callable) -> None:
+        self._ptr = ptr
+        self._free_fn = free_fn
+
+    def release(self) -> None:
+        """Release the owned CUDA host allocation at most once."""
+        ptr = self._ptr
+        if ptr is not None and ptr.value:
+            self._ptr = None
+            try:
+                self._free_fn(ptr)
+            except Exception:
+                pass
+
+    def __del__(self) -> None:
+        self.release()
+
+
+def _try_alloc_exact_pinned_cpu_buffer(
+    shape: torch.Size, dtype: torch.dtype, nbytes: int
+) -> torch.Tensor | None:
+    """Allocate a page-granularity pinned CPU tensor without power-of-two rounding."""
+
+    cudart_fns = _load_cudart_host_alloc()
+    if cudart_fns is None:
+        return None
+    host_alloc, free_host = cudart_fns
+    ptr = ctypes.c_void_p()
+    if host_alloc(ctypes.byref(ptr), nbytes, 0) != 0 or not ptr.value:
+        return None
+    owner = _CudaHostBufferOwner(ptr, free_host)
+    try:
+        buf = (ctypes.c_uint8 * nbytes).from_address(ptr.value)
+        buf._owner = owner  # pylint: disable=protected-access
+        return torch.frombuffer(buf, dtype=dtype).view(shape)
+    except Exception:
+        owner.release()
+        return None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -231,6 +310,12 @@ class ChunkedOptimizerStateOffloader:
         self._master_weights_resident = True
         self._staging_pool = _StagingSlotPool()
         self._first_prefetch: _StatePrefetch | None = None
+        # CPU canonical per-tensor scaling metadata for scaled state dtypes (e.g. TE FP16
+        # ``optimizer._scales``), following the exact same CPU<->CUDA chunk lifetime as
+        # ``_cpu_state``.
+        self._cpu_scales: Dict[torch.Tensor, Dict[str, torch.Tensor]] = collections.defaultdict(
+            dict
+        )
 
     @staticmethod
     def _unique_optimizer_params(param_groups: Sequence[dict]) -> tuple[torch.Tensor, ...]:
@@ -378,6 +463,7 @@ class ChunkedOptimizerStateOffloader:
             self._master_h2d_event is not None
             or self._first_prefetch is not None
             or self._cpu_state
+            or self._cpu_scales
             or self._cpu_master
         ):
             raise RuntimeError("optimizer-state transfer streams cannot change after first use")
@@ -386,18 +472,55 @@ class ChunkedOptimizerStateOffloader:
 
     @staticmethod
     def _new_cpu_buffer(tensor: torch.Tensor) -> torch.Tensor:
+        nbytes = tensor.numel() * tensor.element_size()
+        if (
+            tensor.layout == torch.strided
+            and nbytes >= _EXACT_PINNED_MIN_BYTES
+            and not _is_power_of_two(nbytes)
+            and torch.cuda.is_available()
+            and torch.cuda.is_initialized()
+            and torch.version.hip is None
+        ):
+            exact = _try_alloc_exact_pinned_cpu_buffer(tensor.size(), tensor.dtype, nbytes)
+            if exact is not None:
+                return exact
         return torch.empty(
             tensor.size(), dtype=tensor.dtype, layout=tensor.layout, device="cpu", pin_memory=True
         )
 
-    def _cpu_buffer_for_state(
-        self, param: torch.Tensor, key: str, tensor: torch.Tensor
+    def _pin_cpu_tensor(self, target: dict, key: str, tensor: torch.Tensor) -> torch.Tensor:
+        if tensor.is_cuda or not tensor.is_pinned():
+            pinned = self._new_cpu_buffer(tensor)
+            pinned.copy_(tensor)
+            target[key] = pinned
+            return pinned
+        return tensor
+
+    def _cpu_buffer_for(
+        self,
+        cache: Dict[torch.Tensor, Dict[str, torch.Tensor]],
+        param: torch.Tensor,
+        key: str,
+        tensor: torch.Tensor,
     ) -> torch.Tensor:
-        current = self._cpu_state[param].get(key)
+        current = cache[param].get(key)
         if current is None or current.shape != tensor.shape or current.dtype != tensor.dtype:
             current = self._new_cpu_buffer(tensor)
-            self._cpu_state[param][key] = current
+            cache[param][key] = current
         return current
+
+    @staticmethod
+    def _prune_tracked_keys(
+        cache: Dict[torch.Tensor, Dict[str, torch.Tensor]], param: torch.Tensor, keep_keys: set[str]
+    ) -> None:
+        tracked = cache.get(param)
+        if tracked is None:
+            return
+        for key in tuple(tracked):
+            if key not in keep_keys:
+                del tracked[key]
+        if not tracked:
+            del cache[param]
 
     def _cpu_buffer_for_master(self, param: torch.Tensor, tensor: torch.Tensor) -> torch.Tensor:
         current = self._cpu_master.get(param)
@@ -406,14 +529,25 @@ class ChunkedOptimizerStateOffloader:
             self._cpu_master[param] = current
         return current
 
+    def _optimizer_scales(self) -> Dict[torch.Tensor, Dict[str, torch.Tensor]] | None:
+        scales = getattr(self.optimizer, "_scales", None)
+        return scales if isinstance(scales, dict) and scales else None
+
+    def _drain_pending_prefetch(self) -> None:
+        """Return any prefetched first-chunk state to CPU before rebinding optimizer state."""
+
+        if self._first_prefetch is not None:
+            self.offload_for_forward(offload_master=False)
+            self._d2h_stream.synchronize()
+
     @staticmethod
     def _is_offloadable_state(param: torch.Tensor, key: str, value: object) -> bool:
         """Return whether a tensor belongs to the supported chunked state schema."""
 
-        # Shape is sufficient only for the currently admitted fp32/bf16 Adam moments, the
-        # optimizer-owned fp32 master or its int16 remainder, and the exact Muon momentum schema.
-        # FP8 moments carry one-element scale metadata that can match a one-element DistOpt
-        # shard; supporting them requires explicit state-key classification.
+        # Shape is sufficient for the admitted fp32/bf16/fp16 Adam moments, the optimizer-owned
+        # fp32 master or its int16 remainder, and the exact Muon momentum schema. TE per-tensor
+        # FP16 moment scales in ``optimizer._scales`` ride along with their owning chunk. FP8
+        # moments carry Float8Tensor quantizer metadata and remain outside this schema.
         return (
             key not in _NON_OFFLOADABLE_STATE_KEYS
             and isinstance(value, torch.Tensor)
@@ -436,20 +570,33 @@ class ChunkedOptimizerStateOffloader:
 
     def _schedule_state_d2h(self, params: Sequence[torch.Tensor]) -> None:
         transfers = [
-            (param, key, gpu_tensor)
+            (self.optimizer.state[param], self._cpu_state, param, key, gpu_tensor)
             for param in params
             for key, gpu_tensor in self._state_items_to_offload(param)
         ]
         if not transfers:
             return
 
+        scales_map = None
+        for _, _, param, key, gpu_tensor in tuple(transfers):
+            if gpu_tensor.dtype not in _SCALED_STATE_DTYPES:
+                continue
+            if scales_map is None:
+                scales_map = self._optimizer_scales()
+                if scales_map is None:
+                    break
+            param_scales = scales_map.get(param)
+            gpu_scale = param_scales.get(key) if isinstance(param_scales, dict) else None
+            if isinstance(gpu_scale, torch.Tensor) and gpu_scale.is_cuda:
+                transfers.append((param_scales, self._cpu_scales, param, key, gpu_scale))
+
         self._d2h_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self._d2h_stream):
-            for param, key, gpu_tensor in transfers:
-                cpu_tensor = self._cpu_buffer_for_state(param, key, gpu_tensor)
+            for target, cpu_cache, param, key, gpu_tensor in transfers:
+                cpu_tensor = self._cpu_buffer_for(cpu_cache, param, key, gpu_tensor)
                 cpu_tensor.copy_(gpu_tensor, non_blocking=True)
                 gpu_tensor.record_stream(self._d2h_stream)
-                self.optimizer.state[param][key] = cpu_tensor
+                target[key] = cpu_tensor
 
     def adopt_cpu_optimizer_state(self, params: Sequence[torch.Tensor] | None = None) -> None:
         """Register CPU tensor states created or loaded outside the manager.
@@ -462,28 +609,28 @@ class ChunkedOptimizerStateOffloader:
         """
 
         params = self._selected_params if params is None else params
+        scales_map = self._optimizer_scales()
         for param in params:
             if not self.is_param_offloaded(param):
                 continue
             adopted_keys = set()
+            adopted_scale_keys = set()
+            param_scales = scales_map.get(param) if scales_map is not None else None
             for key, value in tuple(self.optimizer.state.get(param, {}).items()):
                 if self._is_offloadable_state(param, key, value) and value.device.type == "cpu":
-                    if not value.is_pinned():
-                        pinned_value = self._new_cpu_buffer(value)
-                        pinned_value.copy_(value)
-                        self.optimizer.state[param][key] = pinned_value
-                        value = pinned_value
+                    value = self._pin_cpu_tensor(self.optimizer.state[param], key, value)
                     self._cpu_state[param][key] = value
                     adopted_keys.add(key)
+                    if value.dtype in _SCALED_STATE_DTYPES and isinstance(param_scales, dict):
+                        scale_val = param_scales.get(key)
+                        if isinstance(scale_val, torch.Tensor):
+                            self._cpu_scales[param][key] = self._pin_cpu_tensor(
+                                param_scales, key, scale_val
+                            )
+                            adopted_scale_keys.add(key)
 
-            tracked_state = self._cpu_state.get(param)
-            if tracked_state is None:
-                continue
-            for key in tuple(tracked_state):
-                if key not in adopted_keys:
-                    del tracked_state[key]
-            if not tracked_state:
-                del self._cpu_state[param]
+            self._prune_tracked_keys(self._cpu_state, param, adopted_keys)
+            self._prune_tracked_keys(self._cpu_scales, param, adopted_scale_keys)
 
     def initialize_state_for_loading(self, init_state_fn: Callable | None, config: object) -> None:
         """Initialize checkpoint state without materializing all selected state on CUDA.
@@ -502,6 +649,8 @@ class ChunkedOptimizerStateOffloader:
                 "chunked optimizer state offload requires an optimizer state initializer "
                 "when preparing a distributed-checkpoint load"
             )
+
+        self._drain_pending_prefetch()
 
         # Checkpoint preparation may have put explicit MCore masters on CPU. Restore the
         # selected master window so third-party initializers always observe CUDA parameters.
@@ -576,6 +725,8 @@ class ChunkedOptimizerStateOffloader:
             restored_group["params"] = current_group["params"]
             restored_groups.append(restored_group)
 
+        self._drain_pending_prefetch()
+
         set_scaled_state = getattr(self.optimizer, "set_scaled_state", None)
         state_dtype_map = getattr(self.optimizer, "name_to_dtype_map", None)
         if callable(set_scaled_state) and isinstance(state_dtype_map, dict):
@@ -608,30 +759,67 @@ class ChunkedOptimizerStateOffloader:
                             and param.dtype == torch.bfloat16
                         )
                         target_dtype = value.dtype if store_remainder else torch.float32
+                        # TE _apply_scale scales unscaled_state in-place for scaled dtypes (e.g.
+                        # fp16); force a copy when value already matches target device and dtype
+                        # so the caller's state_dict tensor is not mutated.
+                        needs_copy = (
+                            not store_remainder
+                            and state_dtype_map[state_name] in _SCALED_STATE_DTYPES
+                            and value.device == self._param_devices[param]
+                            and value.dtype == target_dtype
+                        )
                         scaled_value = value.to(
                             device=self._param_devices[param],
                             dtype=target_dtype,
                             non_blocking=value.device.type == "cpu" and value.is_pinned(),
+                            copy=needs_copy,
                         )
                         set_scaled_state(param, state_name, scaled_value)
                     else:
                         self.optimizer.state[param][state_name] = value
 
+            if not mapped_states:
+                self.adopt_cpu_optimizer_state()
+                return
+
             for param, saved_state in mapped_states.items():
                 if not self.is_param_offloaded(param):
                     restore_scaled_state(param, saved_state)
 
+            uses_scaled_state = any(dt in _SCALED_STATE_DTYPES for dt in state_dtype_map.values())
+            if uses_scaled_state:
+                self.adopt_cpu_optimizer_state()
             self._schedule_master_h2d()
             self._wait_master_h2d()
-            for chunk in self._chunks:
-                for param in chunk.params:
-                    saved_state = mapped_states.get(param)
-                    if saved_state is not None:
-                        restore_scaled_state(param, saved_state)
-                # ``initialize_state_for_loading`` already installed CPU destinations. TE's
-                # setter scales on CUDA and copies into those existing tensors, so there is no
-                # CUDA optimizer state to schedule back through the D2H staging path here.
-            self._release_state_staging_slots()
+            try:
+                for chunk in self._chunks:
+                    if not any(param in mapped_states for param in chunk.params):
+                        continue
+                    if uses_scaled_state:
+                        # Scaled dtypes (fp16) require GPU state and scales; bind staging views
+                        # (copying CPU state/scales only for keys absent from saved_state), then
+                        # D2H the chunk back to pinned CPU. Unscaled fp32/bf16 writes directly
+                        # into the existing CPU destinations without staging.
+                        for (
+                            target,
+                            param,
+                            key,
+                            cpu_tensor,
+                            gpu_tensor,
+                        ) in self._chunk_staging_bindings(chunk):
+                            saved_param_state = mapped_states.get(param)
+                            if saved_param_state is None or saved_param_state.get(key) is None:
+                                gpu_tensor.copy_(cpu_tensor, non_blocking=cpu_tensor.is_pinned())
+                            target[key] = gpu_tensor
+                    for param in chunk.params:
+                        saved_state = mapped_states.get(param)
+                        if saved_state is not None:
+                            restore_scaled_state(param, saved_state)
+                    if uses_scaled_state:
+                        self._schedule_state_d2h(chunk.params)
+                        self._d2h_stream.synchronize()
+            finally:
+                self._release_state_staging_slots()
             self._schedule_master_d2h()
             # The TE setter's CUDA-to-CPU copies run on the current stream. This explicit edge
             # also covers precision-aware optimizers without an MCore-owned master D2H transfer.
@@ -821,17 +1009,46 @@ class ChunkedOptimizerStateOffloader:
 
         self._staging_pool.release()
 
-    def _prefetch_state(self, chunk: OptimizerStateChunk) -> _StatePrefetch:
+    def _chunk_staging_bindings(
+        self, chunk: OptimizerStateChunk
+    ) -> List[tuple[dict, torch.Tensor, str, torch.Tensor, torch.Tensor]]:
+        """Return ``(target, param, key, cpu_tensor, gpu_tensor)`` for a chunk's states/scales."""
+
         staging_views = self._state_staging_views(chunk)
         if not staging_views:
+            return []
+        bindings = [
+            (self.optimizer.state[param], param, key, cpu_tensor, gpu_tensor)
+            for param, key, cpu_tensor, gpu_tensor in staging_views
+        ]
+        scales_map = self._optimizer_scales()
+        if scales_map is None or not self._cpu_scales:
+            return bindings
+        for param in chunk.params:
+            param_cpu_scales = self._cpu_scales.get(param)
+            param_scales = scales_map.get(param) if param_cpu_scales else None
+            if not isinstance(param_scales, dict):
+                continue
+            device = self._param_devices[param]
+            for key, cpu_scale in param_cpu_scales.items():
+                current = param_scales.get(key)
+                if not isinstance(current, torch.Tensor) or current.is_cuda:
+                    continue
+                gpu_scale = torch.empty(cpu_scale.shape, dtype=cpu_scale.dtype, device=device)
+                bindings.append((param_scales, param, key, cpu_scale, gpu_scale))
+        return bindings
+
+    def _prefetch_state(self, chunk: OptimizerStateChunk) -> _StatePrefetch:
+        bindings = self._chunk_staging_bindings(chunk)
+        if not bindings:
             return _StatePrefetch(None)
 
         self._order_h2d_after_source_streams()
         with torch.cuda.stream(self._h2d_stream):
-            for param, key, cpu_tensor, gpu_tensor in staging_views:
+            for target, _, key, cpu_tensor, gpu_tensor in bindings:
                 gpu_tensor.copy_(cpu_tensor, non_blocking=cpu_tensor.is_pinned())
                 gpu_tensor.record_stream(self._h2d_stream)
-                self.optimizer.state[param][key] = gpu_tensor
+                target[key] = gpu_tensor
             event = torch.cuda.Event()
             event.record(self._h2d_stream)
         return _StatePrefetch(event)

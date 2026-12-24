@@ -1693,3 +1693,342 @@ def test_optimizer_owned_masters_ride_with_their_state_chunk():
                 assert torch.equal(value.cpu(), expected.cpu()), key
 
     del model_offload, optimizer_offload, model_reference, optimizer_reference
+
+
+@pytest.mark.skipif(
+    not TE_FUSED_ADAM_AVAILABLE or not is_te_min_version("2.1.0.dev0"),
+    reason="Requires TE FusedAdam with precision-aware optimizer support",
+)
+@pytest.mark.parametrize("store_param_remainders", [False, True])
+@pytest.mark.usefixtures("model_parallel_context")
+def test_precision_aware_fp16_moments_chunked_offload_matches_reference_and_checkpoints(
+    store_param_remainders,
+):
+    """TE FP16 moments and _scales stay bit-exact with uniform CPU<->CUDA chunk lifetime."""
+
+    precision_aware = dict(
+        num_layers=16 * torch.distributed.get_world_size(),
+        lr=1e-3,
+        use_precision_aware_optimizer=True,
+        main_params_dtype=torch.float32,
+        exp_avg_dtype=torch.float16,
+        exp_avg_sq_dtype=torch.float16,
+        store_param_remainders=store_param_remainders,
+    )
+    torch.manual_seed(42)
+    model_offload, optimizer_offload = create_model_and_optimizer(
+        chunk_size_mb=1, **precision_aware
+    )
+    torch.manual_seed(42)
+    model_reference, optimizer_reference = create_model_and_optimizer(
+        chunked_optimizer_state_offload=False, **precision_aware
+    )
+
+    dist_opt = optimizer_offload.chained_optimizers[0]
+    manager = dist_opt._optimizer_state_offloader
+    assert manager is not None and len(manager.chunks) > 2
+    inner = manager.optimizer
+    ref_inner = optimizer_reference.chained_optimizers[0].optimizer
+
+    def step_both(grad_scale: float) -> None:
+        inputs = torch.randn(8, 256, dtype=torch.bfloat16, device="cuda") * grad_scale
+        offload_before_forward(optimizer_offload)
+        run_forward_backward_step(model_offload, optimizer_offload, input_tensor=inputs)
+        output = model_reference(inputs)
+        output.sum().backward()
+        optimizer_reference.step()
+        optimizer_reference.zero_grad()
+
+    def _assert_scales_cpu() -> None:
+        for param in manager.selected_params:
+            for key in ("exp_avg", "exp_avg_sq"):
+                assert inner._scales[param][key].device.type == "cpu"
+                assert inner._scales[param][key].is_pinned()
+
+    # Tiny (1e-7 -> v ~ 1e-14, relying on per-tensor FP32 scales) and unit-scale gradients.
+    torch.manual_seed(123)
+    for grad_scale in (1e-7, 1e-7, 1.0):
+        step_both(grad_scale)
+
+    # Between steps, both FP16 moments and their _scales live in pinned CPU storage.
+    for param in manager.selected_params:
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert inner.state[param][key].device.type == "cpu"
+            assert inner.state[param][key].is_pinned()
+    _assert_scales_cpu()
+
+    # Prefetching chunk 0 stages both state and _scales onto CUDA together; later chunks stay CPU.
+    manager.prefetch_for_step()
+    chunk0_ids = {id(p) for p in manager.chunks[0].params}
+    for param in manager.selected_params:
+        expected_dev = "cuda" if id(param) in chunk0_ids else "cpu"
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert inner.state[param][key].device.type == expected_dev
+            assert inner._scales[param][key].device.type == expected_dev
+
+    optimizer_offload.synchronize_optimizer_state_for_checkpoint()
+
+    ref_params = [p for group in ref_inner.param_groups for p in group["params"]]
+    assert len(ref_params) == len(manager._params)
+    expected_master_dtype = torch.int16 if store_param_remainders else torch.float32
+    for param_offload, param_ref in zip(manager._params, ref_params):
+        for key in ("exp_avg", "exp_avg_sq"):
+            state_val = inner.state[param_offload][key]
+            scale_val = inner._scales[param_offload][key]
+            assert state_val.dtype == torch.float16
+            assert state_val.device.type == "cpu" and state_val.is_pinned()
+            assert scale_val.dtype == torch.float32 and scale_val.device.type == "cpu"
+            assert torch.equal(state_val, ref_inner.state[param_ref][key].cpu())
+            assert torch.equal(scale_val, ref_inner._scales[param_ref][key].cpu())
+            torch.testing.assert_close(
+                inner.get_unscaled_state(param_offload, key),
+                ref_inner.get_unscaled_state(param_ref, key).cpu(),
+                atol=0,
+                rtol=0,
+            )
+        assert inner.state[param_offload]["master_param"].dtype == expected_master_dtype
+        assert inner.state[param_offload]["master_param"].device.type == "cpu"
+
+    for (name, p_off), (_, p_ref) in zip(
+        model_offload.named_parameters(), model_reference.named_parameters()
+    ):
+        torch.testing.assert_close(p_off, p_ref, atol=0, rtol=0, msg=name)
+
+    # 1. DistributedOptimizer.state_dict() skips TE unscaling and succeeds on offloaded FP16.
+    dist_sd = dist_opt.state_dict()
+    assert all(g["step"] == 3 for g in dist_sd["optimizer"]["param_groups"])
+
+    # 2. load_state_dict_without_device_cast() drains any pending first-chunk prefetch, preserves
+    #    CPU moments/scales, does not mutate caller-owned CUDA FP32 state_dict tensors in place,
+    #    and leaves the first resumed step working.
+    saved_inner_sd = inner.state_dict()
+    for param_state in saved_inner_sd["state"].values():
+        for key in ("exp_avg", "exp_avg_sq"):
+            param_state[key] = param_state[key].cuda()
+    caller_snapshots = {
+        pid: {k: param_state[k].clone() for k in ("exp_avg", "exp_avg_sq")}
+        for pid, param_state in saved_inner_sd["state"].items()
+    }
+    before_unscaled = {
+        p: {k: inner.get_unscaled_state(p, k).clone() for k in ("exp_avg", "exp_avg_sq")}
+        for p in manager.selected_params
+    }
+    manager.prefetch_for_step()
+    assert manager._first_prefetch is not None
+    manager.load_state_dict_without_device_cast(saved_inner_sd)
+    assert manager._first_prefetch is None
+    for pid, param_state in saved_inner_sd["state"].items():
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert torch.equal(param_state[key], caller_snapshots[pid][key])
+    for param in manager.selected_params:
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert inner.state[param][key].device.type == "cpu"
+            assert inner.state[param][key].is_pinned()
+            assert inner._scales[param][key].device.type == "cpu"
+            torch.testing.assert_close(
+                inner.get_unscaled_state(param, key),
+                before_unscaled[param][key],
+                atol=1e-6,
+                rtol=1e-3,
+            )
+    step_both(1e-4)
+    _assert_scales_cpu()
+    optimizer_offload.synchronize_optimizer_state_for_checkpoint()
+
+    # 2b. Public DistributedOptimizer.load_state_dict() synchronizes the offloader, restores
+    #     param_groups, and preserves existing CPU states in place without calling TE's
+    #     get_unscaled_state() / set_scaled_state() (even when a first-chunk prefetch is pending).
+    dist_sd_after_step = dist_opt.state_dict()
+    orig_lr = dist_sd_after_step["optimizer"]["param_groups"][0]["lr"]
+    before_raw_state = {
+        p: {k: inner.state[p][k].clone() for k in ("exp_avg", "exp_avg_sq")}
+        for p in manager.selected_params
+    }
+    before_raw_scales = {
+        p: {k: inner._scales[p][k].clone() for k in ("exp_avg", "exp_avg_sq")}
+        for p in manager.selected_params
+    }
+    inner.param_groups[0]["lr"] = orig_lr * 0.5
+    manager.prefetch_for_step()
+    assert manager._first_prefetch is not None
+    orig_get_unscaled = inner.get_unscaled_state
+    orig_set_scaled = inner.set_scaled_state
+    unscale_calls = 0
+    rescale_calls = 0
+
+    def _counting_get_unscaled(*args, **kwargs):
+        nonlocal unscale_calls
+        unscale_calls += 1
+        return orig_get_unscaled(*args, **kwargs)
+
+    def _counting_set_scaled(*args, **kwargs):
+        nonlocal rescale_calls
+        rescale_calls += 1
+        return orig_set_scaled(*args, **kwargs)
+
+    inner.get_unscaled_state = _counting_get_unscaled
+    inner.set_scaled_state = _counting_set_scaled
+    try:
+        dist_opt.load_state_dict(dist_sd_after_step)
+    finally:
+        inner.get_unscaled_state = orig_get_unscaled
+        inner.set_scaled_state = orig_set_scaled
+    assert unscale_calls == 0
+    assert rescale_calls == 0
+    assert manager._first_prefetch is None
+    assert inner.param_groups[0]["lr"] == orig_lr
+    for param in manager.selected_params:
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert inner.state[param][key].device.type == "cpu"
+            assert inner.state[param][key].is_pinned()
+            assert inner._scales[param][key].device.type == "cpu"
+            assert inner._scales[param][key].is_pinned()
+            assert torch.equal(inner.state[param][key], before_raw_state[param][key])
+            assert torch.equal(inner._scales[param][key], before_raw_scales[param][key])
+    step_both(1e-4)
+    _assert_scales_cpu()
+    optimizer_offload.synchronize_optimizer_state_for_checkpoint()
+
+    # 3. initialize_state_for_loading -> reload -> resumed training matches reference.
+    saved_model_states = {
+        model_param: {
+            k: v.detach().clone()
+            for k, v in dist_opt._get_main_param_and_optimizer_states(model_param).items()
+        }
+        for model_param in dist_opt.model_param_group_index_map
+    }
+    manager.initialize_state_for_loading(dist_opt.init_state_fn, dist_opt.config)
+    for model_param, tensors in saved_model_states.items():
+        dist_opt._set_main_param_and_optimizer_states(
+            model_param, {k: v.clone() for k, v in tensors.items()}
+        )
+    manager.adopt_cpu_optimizer_state()
+
+    for _ in range(2):
+        step_both(1e-4)
+
+    _assert_scales_cpu()
+
+    optimizer_offload.synchronize_optimizer_state_for_checkpoint()
+    _assert_scales_cpu()
+    for (name, p_off), (_, p_ref) in zip(
+        model_offload.named_parameters(), model_reference.named_parameters()
+    ):
+        torch.testing.assert_close(p_off, p_ref, atol=1e-4, rtol=1e-3, msg=name)
+
+    del model_offload, optimizer_offload, model_reference, optimizer_reference
+
+
+def _read_process_rss_bytes() -> int:
+    with open("/proc/self/status", encoding="utf-8") as status_file:
+        for line in status_file:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) * 1024
+    raise RuntimeError("VmRSS not found in /proc/self/status")
+
+
+def test_exact_pinned_cpu_buffer_avoids_power_of_two_rounding():
+    """Large non-power-of-two CPU offload buffers avoid CachingHostAllocator rounding waste."""
+    import ctypes
+    import gc
+    from unittest import mock
+
+    from megatron.core.optimizer.cpu_offloading import (
+        chunked_optimizer_state_offload as offload_mod,
+    )
+
+    # Initialize CUDA context so exact cudaHostAlloc path is active when cudart is available.
+    gpu_src = torch.randn((3 * 1024 * 1024,), dtype=torch.float16, device="cuda")  # 6 MiB
+
+    # Small (<1 MiB) and exact power-of-two buffers remain pinned via standard allocator.
+    small = ChunkedOptimizerStateOffloader._new_cpu_buffer(
+        torch.empty((1,), dtype=torch.float32, device="cuda")
+    )
+    pow2 = ChunkedOptimizerStateOffloader._new_cpu_buffer(
+        torch.empty((1024 * 1024,), dtype=torch.float16, device="cuda")  # 2 MiB
+    )
+    assert small.is_pinned() and small.untyped_storage().size() == small.nbytes
+    assert pow2.is_pinned() and pow2.untyped_storage().size() == pow2.nbytes
+
+    # Standard-allocator fallback when cudart symbols are unavailable.
+    with mock.patch.object(offload_mod, "_load_cudart_host_alloc", return_value=None):
+        fallback_buf = ChunkedOptimizerStateOffloader._new_cpu_buffer(gpu_src)
+        assert fallback_buf.device.type == "cpu"
+        assert fallback_buf.dtype == gpu_src.dtype
+        assert fallback_buf.shape == gpu_src.shape
+        assert fallback_buf.is_pinned()
+
+    # Injected construction failure after cudaHostAlloc frees the pointer exactly once
+    # (no double-free) and falls back cleanly to the standard pinned allocator.
+    freed_ptrs: list[int] = []
+    backing = (ctypes.c_uint8 * gpu_src.nbytes)()
+    fake_addr = ctypes.addressof(backing)
+
+    def _fake_host_alloc(ptr_ref, size, flags):
+        assert size == gpu_src.nbytes and flags == 0
+        ptr_ref._obj.value = fake_addr
+        return 0
+
+    def _fake_free_host(ptr):
+        freed_ptrs.append(ptr.value)
+        return 0
+
+    with (
+        mock.patch.object(
+            offload_mod, "_load_cudart_host_alloc", return_value=(_fake_host_alloc, _fake_free_host)
+        ),
+        mock.patch.object(torch, "frombuffer", side_effect=RuntimeError("injected failure")),
+    ):
+        err_fallback_buf = ChunkedOptimizerStateOffloader._new_cpu_buffer(gpu_src)
+    assert freed_ptrs == [fake_addr]
+    gc.collect()
+    assert freed_ptrs == [fake_addr]
+    assert err_fallback_buf.is_pinned() and err_fallback_buf.shape == gpu_src.shape
+    del fallback_buf, err_fallback_buf
+
+    if offload_mod._load_cudart_host_alloc() is None:
+        pytest.skip("cudaHostAlloc unavailable; exact pinned RSS assertions skipped")
+
+    # 12 x 24 MiB = 288 MiB logical (power-of-two rounding to 32 MiB would add +96 MiB = +33.3%).
+    sample_24m = torch.empty((12 * 1024 * 1024,), dtype=torch.float16, device="cuda")
+    count = 12
+    logical_bytes = count * sample_24m.numel() * sample_24m.element_size()
+
+    rss_before = _read_process_rss_bytes()
+    buffers = [ChunkedOptimizerStateOffloader._new_cpu_buffer(sample_24m) for _ in range(count)]
+    for buf in buffers:
+        buf.zero_()
+    rss_after = _read_process_rss_bytes()
+
+    for buf in buffers:
+        assert buf.device.type == "cpu"
+        assert buf.dtype == torch.float16
+        assert buf.shape == sample_24m.shape
+        assert buf.is_contiguous()
+        assert buf.is_pinned()
+        assert buf.untyped_storage().size() == buf.numel() * buf.element_size()
+
+    rss_delta = rss_after - rss_before
+    # Without exact cudaHostAlloc, 12 x 24 MiB rounds up to 12 x 32 MiB (+33.3% = 384 MiB).
+    assert rss_delta < logical_bytes * 1.15, (
+        f"Expected exact pinned RSS close to {logical_bytes / 1024**2:.1f} MiB, "
+        f"got {rss_delta / 1024**2:.1f} MiB"
+    )
+
+    # Verify async DMA D2H and H2D round-trip on an exact-pinned 6 MiB buffer.
+    exact_6m = ChunkedOptimizerStateOffloader._new_cpu_buffer(gpu_src)
+    gpu_dst = torch.empty_like(gpu_src)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        exact_6m.copy_(gpu_src, non_blocking=True)
+        gpu_dst.copy_(exact_6m, non_blocking=True)
+    stream.synchronize()
+    assert torch.equal(gpu_dst, gpu_src)
+
+    # Verify views keep the backing allocation alive and dropping the last reference frees it.
+    view_6m = exact_6m.view(-1)
+    del exact_6m, buffers
+    assert torch.equal(view_6m, gpu_src.cpu())
+    del view_6m
+    rss_after_free = _read_process_rss_bytes()
+    assert rss_after_free < rss_after - logical_bytes * 0.5

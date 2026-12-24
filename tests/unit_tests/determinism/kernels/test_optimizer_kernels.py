@@ -6,21 +6,34 @@ Adam update. These run once per step on every parameter, so any drift here chang
 whole trajectory even when the model kernels are deterministic.
 """
 
+import os
+import socket
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.optimizer import (
     Adam,
     OptimizerConfig,
     _get_param_groups,
+    get_megatron_optimizer,
     get_standard_config_overrides,
 )
 from megatron.core.optimizer.clip_grads import clip_grad_by_total_norm_fp32, get_grad_norm_fp32
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
-from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer.distrib_optimizer import USING_TE_OPTIMIZER, DistributedOptimizer
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
+from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.module import (
+    convert_module_to_dtype_except_fp32_marked,
+    mark_keep_in_fp32,
+)
+from megatron.core.utils import is_te_min_version
 from megatron.training.tensor_metrics.definitions import L2NormMetric, _fused_l2_norm_impl
 from megatron.training.utils.common_utils import _get_param_data
 from tests.unit_tests.determinism.kernels.harness import (
@@ -516,3 +529,240 @@ def test_embedding_min_norm_projection_replays(monkeypatch, end_in_padding):
     unchanged[num_rows:] = True
     flat_unchanged = unchanged.repeat_interleave(row_width)[start:end]
     assert bytes_equal(projected[flat_unchanged], shard[flat_unchanged])
+
+
+def _replay_precision_aware_fp16_chunked_offload() -> None:
+    """Replay TE precision-aware FP16 moments + chunked offload across prefetch and restore."""
+    assert int(os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS", "1")) > 1
+
+    class _MixedDtypeModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            # 1536 x 512 x 2 B = 1.5 MiB per FP16/INT16 state tensor (non-power-of-two >= 1 MiB),
+            # exercising exact cudaHostAlloc pinned CPU buffers as well as chunked staging.
+            self.layers = torch.nn.ModuleList(
+                torch.nn.Linear(1536, 512, bias=False) for _ in range(4)
+            )
+            self.alpha = torch.nn.Parameter(torch.ones(512, dtype=torch.float32))
+            mark_keep_in_fp32(self.alpha)
+
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        seeded()
+        init_weights = [
+            torch.randn(512, 1536, device="cuda", dtype=torch.bfloat16) for _ in range(4)
+        ]
+        init_alpha = torch.randn(512, device="cuda", dtype=torch.float32)
+        step_grads = [
+            (
+                [
+                    torch.randn(512, 1536, device="cuda", dtype=torch.float32) * scale
+                    for _ in range(4)
+                ],
+                torch.randn(512, device="cuda", dtype=torch.float32) * scale,
+            )
+            for scale in (1e-7, 1.0, 1e-3)
+        ]
+
+        def build(layer_weights, alpha_weight):
+            model = _MixedDtypeModel().cuda()
+            convert_module_to_dtype_except_fp32_marked(model, torch.bfloat16)
+            with torch.no_grad():
+                for layer, weight in zip(model.layers, layer_weights):
+                    layer.weight.copy_(weight)
+                model.alpha.copy_(alpha_weight)
+            ddp_config = DistributedDataParallelConfig(
+                use_distributed_optimizer=True, grad_reduce_in_fp32=True
+            )
+            ddp_model = DistributedDataParallel(
+                TransformerConfig(num_attention_heads=1, num_layers=1), ddp_config, model
+            )
+            opt_config = OptimizerConfig(
+                optimizer="adam",
+                lr=1e-2,
+                bf16=True,
+                use_distributed_optimizer=True,
+                use_precision_aware_optimizer=True,
+                main_params_dtype=torch.float32,
+                exp_avg_dtype=torch.float16,
+                exp_avg_sq_dtype=torch.float16,
+                store_param_remainders=True,
+                chunked_optimizer_state_offload=True,
+                optimizer_state_offload_chunk_size_mb=1,
+            )
+            optimizer = get_megatron_optimizer(opt_config, [ddp_model])
+            return ddp_model, optimizer
+
+        def assign_grads(ddp_model, layer_grads, alpha_grad):
+            for layer, grad in zip(ddp_model.module.layers, layer_grads):
+                layer.weight.main_grad.copy_(grad)
+            ddp_model.module.alpha.main_grad.copy_(alpha_grad)
+
+        def run_cycle():
+            ddp_a, opt_a = build(init_weights, init_alpha)
+            dist_a = opt_a.chained_optimizers[0]
+            mgr_a = dist_a._optimizer_state_offloader
+            assert mgr_a is not None and len(mgr_a.chunks) >= 2
+
+            with RacingStreams():
+                assign_grads(ddp_a, *step_grads[0])
+                opt_a.step()
+                opt_a.offload_optimizer_state_for_forward()
+
+                mgr_a.prefetch_for_step()
+                assign_grads(ddp_a, *step_grads[1])
+                opt_a.step()
+                opt_a.offload_optimizer_state_for_forward()
+
+                opt_a.synchronize_optimizer_state_for_checkpoint()
+
+            from megatron.core.dist_checkpointing.mapping import DeferredUnscaledTensor
+
+            outer_sd = opt_a.state_dict()
+            saved_param_states = []
+            for param in dist_a.model_param_group_index_map:
+                eager_tensors = dist_a._get_main_param_and_optimizer_states(param)
+                deferred_tensors = dist_a._get_main_param_and_optimizer_states(
+                    param, defer_unscale=True
+                )
+                entry = {}
+                for key, tensor in eager_tensors.items():
+                    if key == "step":
+                        continue
+                    deferred = deferred_tensors[key]
+                    if isinstance(deferred, DeferredUnscaledTensor):
+                        assert bytes_equal(deferred.materialize().cpu(), tensor.detach().cpu())
+                    entry[key] = tensor.detach().cpu().clone()
+                saved_param_states.append(entry)
+            raw_inner_sd = mgr_a.optimizer.state_dict()
+            inner_sd = {
+                "param_groups": raw_inner_sd["param_groups"],
+                "state": {
+                    idx: {
+                        key: value.detach().cpu().clone() if torch.is_tensor(value) else value
+                        for key, value in state.items()
+                    }
+                    for idx, state in raw_inner_sd["state"].items()
+                },
+            }
+
+            # Restore into a fresh optimizer via initialize_state_for_loading() (exercising
+            # init_state_fn's BF16 vs native FP32 store_param_remainders gating), public
+            # load_state_dict(), and load_state_dict_without_device_cast() after prefetch.
+            post_w = [layer.weight.detach().clone() for layer in ddp_a.module.layers]
+            post_alpha = ddp_a.module.alpha.detach().clone()
+            ddp_b, opt_b = build(post_w, post_alpha)
+            dist_b = opt_b.chained_optimizers[0]
+            mgr_b = dist_b._optimizer_state_offloader
+            assert mgr_b is not None
+
+            with RacingStreams():
+                mgr_b.initialize_state_for_loading(dist_b.init_state_fn, dist_b.config)
+                for model_param, (g_idx, g_ord) in dist_b.model_param_group_index_map.items():
+                    shard = dist_b.optimizer.param_groups[g_idx]["params"][g_ord]
+                    expected_dtype = (
+                        torch.int16 if model_param.dtype == torch.bfloat16 else torch.float32
+                    )
+                    assert dist_b.optimizer.state[shard]["master_param"].dtype == expected_dtype
+
+                opt_b.load_state_dict(outer_sd)
+                for model_param, saved in zip(
+                    dist_b.model_param_group_index_map, saved_param_states
+                ):
+                    dist_b._set_main_param_and_optimizer_states(model_param, saved)
+
+                mgr_b.prefetch_for_step()
+                mgr_b.load_state_dict_without_device_cast(inner_sd)
+
+                mgr_b.prefetch_for_step()
+                assign_grads(ddp_b, *step_grads[2])
+                opt_b.step()
+                opt_b.offload_optimizer_state_for_forward()
+                opt_b.synchronize_optimizer_state_for_checkpoint()
+
+            torch.cuda.synchronize()
+            inner_b = mgr_b.optimizer
+            outputs = [param.detach().cpu().clone() for param in ddp_b.parameters()]
+            for group in inner_b.param_groups:
+                for shard in group["params"]:
+                    state = inner_b.state[shard]
+                    outputs.extend(
+                        state[key].detach().cpu().clone()
+                        for key in sorted(state)
+                        if torch.is_tensor(state[key])
+                    )
+                    scales = inner_b._scales.get(shard, {})
+                    outputs.extend(
+                        scales[key].detach().cpu().clone()
+                        for key in sorted(scales)
+                        if torch.is_tensor(scales[key])
+                    )
+            return outputs
+
+        reference = run_cycle()
+        for replay in range(1, 4):
+            candidate = run_cycle()
+            assert len(candidate) == len(reference)
+            for idx, (left, right) in enumerate(zip(reference, candidate)):
+                assert bytes_equal(
+                    left, right
+                ), f"Precision-aware FP16 chunked offload tensor {idx} differs on replay {replay}"
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def test_precision_aware_fp16_chunked_offload_replays() -> None:
+    """Replay TE precision-aware FP16 chunked offload under competing CUDA streams."""
+    if not USING_TE_OPTIMIZER or not is_te_min_version("2.1.0.dev0"):
+        pytest.skip("Requires Transformer Engine FusedAdam >= 2.1.0.dev0")
+
+    # determinism/__init__.py defaults CUDA_DEVICE_MAX_CONNECTIONS=1 before CUDA starts, which
+    # serializes RacingStreams and transfer streams into one hardware queue. Launch a focused
+    # subprocess with multiple connections so concurrent H2D/compute/D2H scheduling is exercised.
+    if int(os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS", "1")) > 1:
+        _replay_precision_aware_fp16_chunked_offload()
+        return
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        free_port = sock.getsockname()[1]
+
+    env = os.environ.copy()
+    for key in list(env):
+        if key.startswith("TORCHELASTIC_") or key in (
+            "LOCAL_WORLD_SIZE",
+            "GROUP_RANK",
+            "ROLE_RANK",
+            "ROLE_WORLD_SIZE",
+        ):
+            env.pop(key)
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible:
+        devices = [d.strip() for d in visible.split(",") if d.strip()]
+        env["CUDA_VISIBLE_DEVICES"] = devices[local_rank % len(devices)]
+    else:
+        env["CUDA_VISIBLE_DEVICES"] = str(local_rank % torch.cuda.device_count())
+    env["CUDA_DEVICE_MAX_CONNECTIONS"] = "8"
+    env["WORLD_SIZE"] = "1"
+    env["RANK"] = "0"
+    env["LOCAL_RANK"] = "0"
+    env["MASTER_ADDR"] = "127.0.0.1"
+    env["MASTER_PORT"] = str(free_port)
+    root = Path(__file__).resolve().parents[4]
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(root), env.get("PYTHONPATH"))))
+    script = (
+        "from tests.unit_tests.determinism.kernels.test_optimizer_kernels import "
+        "_replay_precision_aware_fp16_chunked_offload; "
+        "_replay_precision_aware_fp16_chunked_offload()"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

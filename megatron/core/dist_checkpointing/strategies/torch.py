@@ -53,6 +53,7 @@ from torch.distributed.checkpoint.planner_helpers import (
 from ..core import CheckpointingException
 from ..dict_utils import nested_values
 from ..mapping import (
+    DeferredUnscaledTensor,
     ShardedBase,
     ShardedObject,
     ShardedStateDict,
@@ -539,18 +540,17 @@ class MCoreSavePlanner(DefaultSavePlanner):
     def transform_object(self, write_item: WriteItem, object: Any):
         """Make no transformations - bytes objects are already serialized.
 
-        For tensor writes, dequantize GPU quantized tensors (e.g. TE's MXFP8Tensor)
-        before handing them to the storage writer. Writing them in quantized form
-        causes infinite recursion in TE's `__torch_dispatch__` when the checkpoint
-        is later read back and the quantized tensor is copied into.
+        For tensor writes, materialize deferred precision-aware optimizer states (e.g. TE
+        scaled FP16 / BF16 moments) one shard at a time and dequantize GPU quantized tensors
+        (e.g. TE's MXFP8Tensor) before handing them to the storage writer. Writing quantized
+        tensors directly causes infinite recursion in TE's ``__torch_dispatch__`` when the
+        checkpoint is later read back and the quantized tensor is copied into.
         """
-        if (
-            write_item.type != WriteItemType.BYTE_IO
-            and isinstance(object, torch.Tensor)
-            and object.device.type == "cuda"
-            and "dequantize" in type(object).__dict__
-        ):
-            object = object.dequantize()
+        if write_item.type != WriteItemType.BYTE_IO and isinstance(object, torch.Tensor):
+            if isinstance(object, DeferredUnscaledTensor):
+                return object.materialize()
+            if object.device.type == "cuda" and "dequantize" in type(object).__dict__:
+                return object.dequantize()
         return object
 
     def _create_global_plan(self, all_plans: List[SavePlan]) -> Tuple[List[SavePlan], Metadata]:

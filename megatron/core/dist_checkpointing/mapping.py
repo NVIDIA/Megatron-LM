@@ -537,3 +537,67 @@ def apply_factory_merges(
             f"Duplicate non-dict and non-list values encountered: `{x1}` and `{x2} (at key {key})`"
         )
     return x1
+
+
+class DeferredUnscaledTensor(torch.Tensor):
+    """Lightweight Tensor wrapper that defers unscaling a precision-aware optimizer state.
+
+    Exposes the unscaled checkpoint dtype (typically ``torch.float32``), shape, and device for
+    distributed-checkpoint metadata and save planning without allocating the full-precision
+    buffer until the checkpoint writer resolves this individual shard.
+    """
+
+    @staticmethod
+    def __new__(
+        cls,
+        scaled_tensor: torch.Tensor,
+        scale: Optional[torch.Tensor] = None,
+        unscaled_dtype: torch.dtype = torch.float32,
+    ) -> "DeferredUnscaledTensor":
+        if not scaled_tensor.is_contiguous():
+            scaled_tensor = scaled_tensor.contiguous()
+        wrapper = torch.Tensor._make_wrapper_subclass(
+            cls,
+            scaled_tensor.size(),
+            strides=scaled_tensor.stride(),
+            dtype=unscaled_dtype,
+            device=scaled_tensor.device,
+            layout=scaled_tensor.layout,
+            requires_grad=False,
+        )
+        wrapper._scaled_tensor = scaled_tensor.detach()
+        wrapper._scale = scale.detach() if scale is not None else None
+        wrapper._unscaled_dtype = unscaled_dtype
+        return wrapper
+
+    def materialize(self) -> torch.Tensor:
+        """Materialize the unscaled full-precision tensor."""
+        unscaled = self._scaled_tensor.to(dtype=self._unscaled_dtype, copy=True)
+        if self._scale is not None:
+            unscaled.mul_(self._scale)
+        return unscaled
+
+    def __reduce_ex__(self, protocol):
+        return (DeferredUnscaledTensor, (self._scaled_tensor, self._scale, self._unscaled_dtype))
+
+    @classmethod
+    def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+        if func in (torch.ops.aten.detach.default, torch.ops.aten.alias.default):
+            src = args[0]
+            return cls(src._scaled_tensor.detach(), src._scale, src._unscaled_dtype)
+        if func in (
+            torch.ops.aten.view.default,
+            torch.ops.aten._unsafe_view.default,
+            torch.ops.aten.reshape.default,
+        ):
+            src, shape = args[0], args[1]
+            return cls(src._scaled_tensor.reshape(shape), src._scale, src._unscaled_dtype)
+        if func == torch.ops.aten.is_pinned.default:
+            return args[0]._scaled_tensor.is_pinned()
+        if func == torch.ops.aten.clone.default:
+            return args[0].materialize()
+        if func == torch.ops.aten._to_copy.default:
+            return torch.ops.aten._to_copy.default(args[0].materialize(), **(kwargs or {}))
+        raise NotImplementedError(
+            f"{cls.__name__} does not support {func}; call materialize() first."
+        )
