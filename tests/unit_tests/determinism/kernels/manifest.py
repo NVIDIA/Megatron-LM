@@ -1150,6 +1150,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "NVLink ranks, in fp32 and bf16.",
     ),
     KernelEntry(
+        name="symm_memory_embedding",
+        sources=("megatron/core/ops/embedding/symm_embedding.py",),
+        kind="triton",
+        exempt_reason="Explicitly bypassed when deterministic_mode=True. Backward uses multi-rank "
+        "remote FP32 atomic adds over torch symmetric memory requiring an NVLink/MNNVL peer group "
+        "with hardware-defined cross-rank accumulation order.",
+        notes="tests/unit_tests/ops/test_symm_embedding.py and "
+        "tests/unit_tests/generalized_tensor_parallel/test_gtp_symm_embedding.py verify bit-exact "
+        "forward lookup, FP32 backward numerical parity, and CUDA-graph capture/replay.",
+    ),
+    KernelEntry(
         name="inference_nvls_symmetric_memory_collectives",
         sources=(
             "megatron/core/inference/communication/torch_symm_triton/barrier.py",
