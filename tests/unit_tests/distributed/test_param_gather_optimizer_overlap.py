@@ -276,3 +276,55 @@ def test_chained_optimizer_clears_pre_gathered_flag_on_failed_step():
     assert cleared == ["dense", "expert"]
     bg0.finish_param_sync.assert_called_once_with(skip_next_bucket_dispatch=True)
     assert bg0._pre_gathered_in_optimizer is False
+
+
+def test_chained_optimizer_prepare_model_params_clears_pre_gathered_and_stages_mxfp8():
+    bg = _make_stub_bucket_group(
+        uses_mxfp8_grad_buf_ag=True, alias_grad_storage=True, quantized_param=True
+    )
+    bg._pre_gathered_in_optimizer = True
+    bucket = bg.buckets[0]
+    param = bucket.params_list[0]
+    bucket.grad_data.fill_(9.0)
+
+    model_chunk = SimpleNamespace(
+        bucket_groups=[bg],
+        expert_parallel_bucket_groups=[],
+        zero_grad_buffer=MagicMock(side_effect=lambda: bucket.grad_data.zero_()),
+        reset_param_sync_dispatch_state=MagicMock(),
+    )
+
+    dist_opt = DistributedOptimizer.__new__(DistributedOptimizer)
+    dist_opt.is_stub_optimizer = False
+    dist_opt.config = SimpleNamespace(
+        reuse_grad_buf_for_mxfp8_param_ag=True,
+        overlap_param_gather=True,
+        use_precision_aware_optimizer_no_fp8_or_ds_fp8=False,
+    )
+    dist_opt.ddp_config = SimpleNamespace(use_megatron_fsdp=False, fp4_param_gather=False)
+    dist_opt.model_chunks = [model_chunk]
+    dist_opt.buffers = [SimpleNamespace(buckets=[bucket])]
+    dist_opt.model_param_gbuf_map = {param: (0, None, 0)}
+    dist_opt._get_model_param_range_map = lambda p: {
+        "gbuf_world_in_bucket": SimpleNamespace(start=0, end=16)
+    }
+    dist_opt.model_float16_groups = [[param]]
+    dist_opt.shard_fp32_from_float16_groups = [[torch.full((16,), 3.0, dtype=torch.float32)]]
+
+    stub_opt = DistributedOptimizer.__new__(DistributedOptimizer)
+    stub_opt.is_stub_optimizer = True
+
+    chained = ChainedOptimizer.__new__(ChainedOptimizer)
+    chained.chained_optimizers = [dist_opt, stub_opt]
+    chained.config = SimpleNamespace(
+        reuse_grad_buf_for_mxfp8_param_ag=True, overlap_param_gather=True
+    )
+
+    chained.prepare_model_params_for_param_sync()
+
+    assert bg._pre_gathered_in_optimizer is False
+    model_chunk.zero_grad_buffer.assert_called_once_with()
+    model_chunk.reset_param_sync_dispatch_state.assert_called_once_with()
+    torch.testing.assert_close(
+        bucket.param_data.view(-1), torch.full((16,), 3.0, dtype=torch.bfloat16)
+    )

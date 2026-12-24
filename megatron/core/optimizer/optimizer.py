@@ -2089,6 +2089,9 @@ class ChainedOptimizer(MegatronOptimizer):
             else:
                 optimizer.prepare_model_params_for_param_sync()
 
+        for optimizer in dist_optimizers:
+            if not getattr(optimizer, 'is_stub_optimizer', False):
+                optimizer._clear_pre_gathered_in_optimizer()
         for model_chunk in model_chunks:
             model_chunk.zero_grad_buffer()
         for optimizer in dist_optimizers:
