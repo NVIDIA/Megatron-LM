@@ -68,6 +68,21 @@ def test_can_use_symm_embedding_validation(monkeypatch):
     assert not can_use_symm_embedding(valid.to(torch.float64), group2)
 
 
+def test_try_create_returns_none_on_cpu_without_querying_cuda_capture(monkeypatch):
+    """Unsupported/CPU inputs return None before querying CUDA stream capture state."""
+
+    def _fail_cuda_capture():
+        raise RuntimeError("CUDA driver unavailable")
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", _fail_cuda_capture)
+    cpu_weight = torch.zeros((8, 16), dtype=torch.bfloat16)
+    assert SymmShardedEmbedding.try_create(cpu_weight, None) is None
+
+    group2 = MagicMock()
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2 if group is group2 else 1)
+    assert SymmShardedEmbedding.try_create(cpu_weight, group2) is None
+
+
 def test_validate_nvlink_peer_handle_rejects_partial_or_null_peers():
     """Handles with NULL peer entries (cross-NVLink-domain) or undersized signal pads are rejected."""
     good = SimpleNamespace(

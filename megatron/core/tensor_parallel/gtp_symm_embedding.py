@@ -49,7 +49,7 @@ def get_or_init_symm_embedding_state(
         return _SYMM_EMBED_STATES[key]
 
     # Do not allocate symmetric windows during CUDA-graph capture; warmup initializes them first.
-    if torch.cuda.is_current_stream_capturing():
+    if sharded_weight.is_cuda and torch.cuda.is_current_stream_capturing():
         return None
 
     group = getattr(sharded_weight, "group", None)

@@ -342,9 +342,9 @@ class SymmShardedEmbedding:
         nvtx_prefix: str = "symm_embedding",
     ) -> Optional["SymmShardedEmbedding"]:
         """Create a :class:`SymmShardedEmbedding` for ``local_weight``, or ``None`` on fallback."""
-        if torch.cuda.is_current_stream_capturing():
-            return None
         if not can_use_symm_embedding(local_weight, group, total_vocab=total_vocab):
+            return None
+        if torch.cuda.is_current_stream_capturing():
             return None
         table: Optional["SymmShardedEmbedding"] = None
         err: Optional[Exception] = None
