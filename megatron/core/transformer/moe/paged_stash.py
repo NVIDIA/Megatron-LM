@@ -1326,7 +1326,14 @@ class PagedStashRunner:
         # The dropless retry replays every microbatch. Preserve CUDA addresses while
         # discarding the failed attempt so each token contributes exactly once.
         if is_training:
+            from megatron.core.transformer.experimental_attention_variant.dsa import (
+                DSAIndexerLossLoggingHelper,
+            )
+            from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
+
             self._reset_qb_statistics()
+            MTPLossLoggingHelper.clean_metrics_in_tracker()
+            DSAIndexerLossLoggingHelper.clean_loss_in_tracker(preserve_groups=True)
 
         # Set grad to zero.
         for model_chunk in self.model:
