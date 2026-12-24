@@ -82,6 +82,7 @@ from megatron.bridge import AutoBridge
 from megatron.bridge.models.common.recipes.common import _pretrain_common, _sft_common
 from megatron.bridge.models.inkling.inkling2.inkling2_tokenizer import inkling2_tokenizer_metadata
 from megatron.training.config import PretrainConfigContainer
+from megatron.training.models import FreezeConfig
 from megatron.training.peft import LoRAConfig
 
 _MODEL_ID = "thinkingmachines/Inkling-2-Small"
@@ -105,8 +106,7 @@ def inkling2_small_pretrain_128gpu_gb200_bf16_config() -> PretrainConfigContaine
     # Later blocks cost more and the last stage also computes the loss, so the first stage holds
     # more blocks.
     cfg.model.hybrid_layer_pattern = "|".join("*E" * blocks for blocks in (26, 22))
-    cfg.model.freeze_vision_model = True
-    cfg.model.freeze_vision_projection = True
+    cfg.model.freeze = FreezeConfig(target_modules=["vision"])
     transformer = cfg.model.transformer
     transformer.pipeline_dtype = torch.bfloat16
     transformer.pipeline_model_parallel_size = 2
@@ -195,8 +195,7 @@ def inkling2_small_sft_128gpu_gb200_bf16_config() -> PretrainConfigContainer:
 
     cfg = _inkling2_small_128gpu_sft_common()
     cfg.model.seq_length = 8192
-    cfg.model.freeze_vision_model = True
-    cfg.model.freeze_vision_projection = True
+    cfg.model.freeze = FreezeConfig(target_modules=["vision"])
     transformer = cfg.model.transformer
     transformer.pipeline_dtype = torch.bfloat16
     transformer.expert_tensor_parallel_size = 1
@@ -262,8 +261,7 @@ def inkling2_small_sft_96gpu_gb200_bf16_config() -> PretrainConfigContainer:
     cfg.model = AutoBridge.from_hf_pretrained(_MODEL_ID).get_model_config()
     cfg.model.seq_length = 8192
     cfg.model.hybrid_layer_pattern = "|".join("*E" * blocks for blocks in (16, 16, 16))
-    cfg.model.freeze_vision_model = True
-    cfg.model.freeze_vision_projection = True
+    cfg.model.freeze = FreezeConfig(target_modules=["vision"])
     transformer = cfg.model.transformer
     transformer.pipeline_dtype = torch.bfloat16
     transformer.tensor_model_parallel_size = 4
@@ -340,8 +338,7 @@ def inkling2_small_sft_128gpu_gb200_bf16_long_context_config() -> PretrainConfig
 
     cfg = _inkling2_small_128gpu_sft_common()
     cfg.model.seq_length = 32768
-    cfg.model.freeze_vision_model = True
-    cfg.model.freeze_vision_projection = True
+    cfg.model.freeze = FreezeConfig(target_modules=["vision"])
     transformer = cfg.model.transformer
     transformer.pipeline_dtype = torch.bfloat16
     transformer.context_parallel_size = 4
@@ -413,8 +410,7 @@ def inkling2_small_peft_32gpu_gb200_bf16_config() -> PretrainConfigContainer:
     cfg = _sft_common()
     cfg.model = AutoBridge.from_hf_pretrained(_MODEL_ID).get_model_config()
     cfg.model.seq_length = 8192
-    cfg.model.freeze_vision_model = True
-    cfg.model.freeze_vision_projection = True
+    cfg.model.freeze = FreezeConfig(target_modules=["vision"])
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 4
     transformer.expert_model_parallel_size = 32
@@ -494,8 +490,7 @@ def inkling2_small_peft_16gpu_gb200_bf16_config() -> PretrainConfigContainer:
     cfg = _sft_common()
     cfg.model = AutoBridge.from_hf_pretrained(_MODEL_ID).get_model_config()
     cfg.model.seq_length = 8192
-    cfg.model.freeze_vision_model = True
-    cfg.model.freeze_vision_projection = True
+    cfg.model.freeze = FreezeConfig(target_modules=["vision"])
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 2
     transformer.expert_model_parallel_size = 16
@@ -642,8 +637,7 @@ def inkling2_small_peft_32gpu_gb200_bf16_multimodal_config() -> PretrainConfigCo
     cfg = _sft_common()
     cfg.model = AutoBridge.from_hf_pretrained(_MODEL_ID).get_model_config()
     cfg.model.hybrid_layer_pattern = "|".join("*E" * blocks for blocks in (24, 24))
-    cfg.model.freeze_vision_model = True
-    cfg.model.freeze_vision_projection = True
+    cfg.model.freeze = FreezeConfig(target_modules=["vision"])
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 4
     transformer.pipeline_model_parallel_size = 2

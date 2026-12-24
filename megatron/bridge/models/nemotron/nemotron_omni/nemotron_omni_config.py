@@ -81,12 +81,6 @@ class NemotronOmniModelConfig(Nemotron35SuperVLModelConfig):
     sound_config: dict[str, Any] | None = None
     """The checkpoint's Parakeet encoder config, from which the sound encoder is built."""
 
-    freeze_sound_encoder: bool = False
-    """Freeze the sound encoder's parameters."""
-
-    freeze_sound_projection: bool = False
-    """Freeze the sound projector's parameters."""
-
     def validate(self) -> None:
         """Check the media, sound and hybrid settings without changing the config."""
         super().validate()

@@ -30,9 +30,11 @@ from megatron.core.transformer.peft.utils import (
     is_grouped_expert_linear,
 )
 from megatron.core.transformer.peft.wrappers import AdapterWrapper
+from megatron.training.models.freeze import FreezeConfig
+from megatron.training.models.module_matching import matches
 
 from .config import LoRAConfig
-from .utils import matches, selected_components
+from .utils import selected_components
 
 
 def _wrap(module, path, components, config, pg_collection):
@@ -256,45 +258,40 @@ def _set_in_proj_splits(chunk):
             adapter.in_proj_split = (tuple(sections), tuple(names))
 
 
-def apply_lora(model, config: LoRAConfig, *, pg_collection, training=True):
+def _targets(parent, config, excluded, prefix=""):
+    """Resolve exclusions and logical projections before mutating the module tree."""
+    for name, module in parent.named_children():
+        path = f"{prefix}.{name}" if prefix else name
+        if path in excluded or any(matches(pattern, path) for pattern in config.exclude_modules):
+            continue
+        components, _ = selected_components(config, path)
+        if components:
+            yield parent, name, module, path, components
+        else:
+            yield from _targets(module, config, excluded, path)
+
+
+def apply_lora(
+    model, config: LoRAConfig, *, pg_collection, training=True, freeze: FreezeConfig | None = None
+):
     """Freeze a built model and attach fresh adapters, respecting current recipe settings."""
     config.validate()
+    if freeze is not None:
+        freeze.validate(config)
     chunks = model if isinstance(model, list) else [model]
-    matched = set()
+    targets = []
     for chunk in chunks:
         if any(isinstance(module, AdapterWrapper) for module in chunk.modules()):
             raise ValueError("LoRA has already been applied to this model")
         declared = getattr(chunk, "peft_excluded_module_paths", lambda: ())()
         if isinstance(declared, str):
             raise TypeError("peft_excluded_module_paths must return a collection of paths")
-        excluded = tuple(declared)
-        chunk.requires_grad_(False)
-
-        def visit(parent, prefix=""):
-            for name, module in list(parent.named_children()):
-                path = f"{prefix}.{name}" if prefix else name
-                if any(path == item or path.startswith(item + ".") for item in excluded):
-                    continue
-                if any(matches(pattern, path) for pattern in config.exclude_modules):
-                    continue
-                components, patterns = selected_components(config, path)
-                if components:
-                    wrapper = _wrap(module, path, components, config, pg_collection)
-                    if config.lora_dtype == torch.float32:
-                        for parameter in wrapper.adapter.parameters():
-                            mark_keep_in_fp32(parameter)
-                    setattr(parent, name, wrapper)
-                    matched.update(patterns)
-                else:
-                    visit(module, path)
-
-        visit(chunk)
-        _set_in_proj_splits(chunk)
-        chunk.train(training)
-        if not training:
+        if freeze is None or freeze.freeze_all:
             chunk.requires_grad_(False)
+        targets.extend(_targets(chunk, config, set(declared)))
+
     # A valid pipeline stage may have no local adapters, but the whole model must match.
-    has_match = bool(matched)
+    has_match = bool(targets)
     pp_group = getattr(pg_collection, "pp", None)
     if pp_group is not None and pp_group.size() > 1:
         device = "cuda" if torch.distributed.get_backend(pp_group) == "nccl" else "cpu"
@@ -303,6 +300,35 @@ def apply_lora(model, config: LoRAConfig, *, pg_collection, training=True):
         has_match = bool(found.item())
     if not has_match:
         raise ValueError(f"No modules matched LoRA targets {config.target_modules}")
+
+    if freeze is not None and not freeze.freeze_all:
+        freeze.apply(
+            chunks,
+            pg_collection=pg_collection,
+            adapter_targets={
+                param: path for _, _, module, path, _ in targets for param in module.parameters()
+            },
+        )
+
+        if freeze.exclude_modules:
+            # Capture pre-wrap keys for frozen restore and mark even adapter-only PP
+            # stages so all ranks agree on whether HF adapter export is safe.
+            for chunk in chunks:
+                chunk._peft_trainable_base_keys = frozenset(
+                    name for name, param in chunk.named_parameters() if param.requires_grad
+                )
+
+    for parent, name, module, path, components in targets:
+        wrapper = _wrap(module, path, components, config, pg_collection)
+        if config.lora_dtype == torch.float32:
+            for parameter in wrapper.adapter.parameters():
+                mark_keep_in_fp32(parameter)
+        setattr(parent, name, wrapper)
+    for chunk in chunks:
+        _set_in_proj_splits(chunk)
+        chunk.train(training)
+        if not training or (freeze is not None and freeze.freeze_all):
+            chunk.requires_grad_(False)
     if enable_expert_parallel_grad_sync_in_finalize(chunks):
         transformers = {id(chunk.config): chunk.config for chunk in chunks}
         for transformer in transformers.values():

@@ -42,6 +42,7 @@ from megatron.bridge.models.gemma.gemma_vl.gemma4_vl_config import (
     Gemma4VLModelConfig,
     Gemma4VLTransformerConfig,
 )
+from megatron.training.models import FreezeConfig
 
 pytestmark = pytest.mark.unit
 
@@ -187,11 +188,7 @@ class TestGemma4VLModelConfigFromHF:
         assert model_config.bos_token_id == 2
         assert model_config.eos_token_id == [1, 106]
         assert model_config.vision_soft_tokens_per_image == 280
-        assert not (
-            model_config.freeze_language_model
-            or model_config.freeze_vision_model
-            or model_config.freeze_vision_projection
-        )
+        assert model_config.freeze is None
 
     def test_moe_language_settings(self):
         model_config = Gemma4VLBridge().hf_config_to_model_config(_moe_hf_config())
@@ -213,12 +210,12 @@ class TestGemma4VLModelConfigFromHF:
     def test_flat_overrides_route_to_their_owner(self):
         model_config = Gemma4VLBridge().hf_config_to_model_config(_moe_hf_config())
 
-        model_config.freeze_vision_model = True
+        model_config.freeze = FreezeConfig(target_modules=["vision_tower"])
         model_config.image_token_id = 7
         model_config.tensor_model_parallel_size = 2
 
-        assert "freeze_vision_model" not in vars(model_config.transformer)
-        assert model_config.freeze_vision_model is True
+        assert "freeze" not in vars(model_config.transformer)
+        assert model_config.freeze == FreezeConfig(target_modules=["vision_tower"])
         assert model_config.transformer.image_token_id == 7
         assert model_config.transformer.tensor_model_parallel_size == 2
         with pytest.raises(AttributeError):
@@ -230,7 +227,7 @@ class TestGemma4VLModelConfigFromHF:
     ):
         """A config saved to run_config.yaml reloads as the same config and exports identically."""
         model_config = Gemma4VLBridge().hf_config_to_model_config(make_hf_config())
-        model_config.freeze_vision_model = True
+        model_config.freeze = FreezeConfig(target_modules=["vision_tower"])
 
         loaded = _write_and_load_run_config(model_config, tmp_path)
 
@@ -238,7 +235,7 @@ class TestGemma4VLModelConfigFromHF:
         assert type(loaded.transformer) is transformer_class
         assert loaded.get_builder_cls() is builder_class
         assert loaded.transformer_layer_spec is model_config.transformer_layer_spec
-        assert loaded.freeze_vision_model is True
+        assert loaded.freeze == FreezeConfig(target_modules=["vision_tower"])
         # The Hugging Face sub-configs reload as their own config classes.
         for name in ("vision_config", "text_config", "audio_config"):
             assert type(getattr(loaded, name)) is type(getattr(model_config, name))
@@ -307,7 +304,6 @@ class TestGemma4VLModelBuilder:
             None,
         )
         assert kwargs["pg_collection"] is pg_collection
-        model.freeze.assert_not_called()
 
         # The language model comes from the Gemma 4 text builder, with the same process groups.
         assert (
@@ -333,19 +329,6 @@ class TestGemma4VLModelBuilder:
 
         kwargs = model_class.call_args.kwargs
         assert (kwargs["pre_process"], kwargs["post_process"]) == (pre_process, post_process)
-
-    def test_build_model_freezes_requested_modules(self, model_class):
-        model_config = Gemma4VLBridge().hf_config_to_model_config(_moe_hf_config())
-        model_config.freeze_language_model = True
-        model_config.freeze_vision_projection = True
-
-        model = Gemma4VLModelBuilder(model_config).build_model(
-            _pg_collection(), pre_process=True, post_process=True
-        )
-
-        model.freeze.assert_called_once_with(
-            freeze_language_model=True, freeze_vision_model=False, freeze_vision_projection=True
-        )
 
     def test_builders_reject_other_configs(self, model_class):
         dense_config = Gemma4VLBridge().hf_config_to_model_config(_dense_hf_config())

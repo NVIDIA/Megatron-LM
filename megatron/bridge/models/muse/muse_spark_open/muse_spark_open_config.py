@@ -42,10 +42,6 @@ class MuseSparkModelConfig(BridgeHybridModelConfig):
     builder: ClassVar[str] = "megatron.bridge.models.muse.muse_spark_open.MuseSparkModelBuilder"
     transformer_config_class: ClassVar[type] = MuseSparkTransformerConfig
     hf_config: dict[str, Any] = field(default_factory=dict)
-    freeze_language_model: bool = False
-    freeze_vision_model: bool = False
-    freeze_audio_model: bool = False
-    freeze_vision_projection: bool = False
 
     @property
     def special_token_ids(self) -> dict[str, int]:

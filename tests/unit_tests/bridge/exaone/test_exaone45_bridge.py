@@ -45,6 +45,7 @@ from megatron.bridge.models.exaone.exaone45.modeling.transformer_config import (
 from megatron.core.transformer import TransformerLayer
 from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
+from megatron.training.models import FreezeConfig
 
 _LLAMA3_ROPE = {
     "rope_type": "llama3",
@@ -373,7 +374,7 @@ class TestExaone45ModelConfig:
 
     def test_model_config_round_trips_through_its_dict(self):
         model_config = Exaone45Bridge().hf_config_to_model_config(_hf_config())
-        model_config.freeze_vision_model = True
+        model_config.freeze = FreezeConfig(target_modules=["vision_model"])
 
         data = model_config.as_dict()
         restored = Exaone45ModelConfig.from_dict(data)
@@ -387,7 +388,7 @@ class TestExaone45ModelConfig:
         for name in (
             "language_max_sequence_length",
             "image_token_id",
-            "freeze_vision_model",
+            "freeze",
             "no_rope_freq",
             "window_attn_skip_freq",
             "rope_scaling_factor",

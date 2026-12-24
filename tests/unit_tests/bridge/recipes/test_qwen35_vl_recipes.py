@@ -168,6 +168,42 @@ def hf_config_reads(monkeypatch):
     return reads
 
 
+@pytest.mark.parametrize(
+    "recipe,train_language",
+    [
+        (h100_recipes.qwen35_vl_9b_pretrain_4gpu_h100_bf16_mock_config, False),
+        (h100_recipes.qwen35_vl_27b_pretrain_16gpu_h100_bf16_mock_config, True),
+    ],
+)
+def test_nested_mergers_stay_trainable(recipe, train_language):
+    model = torch.nn.Module()
+    model.language_model = torch.nn.Linear(2, 2)
+    model.vision_model = torch.nn.Module()
+    model.vision_model.merger = torch.nn.Linear(2, 2)
+    model.vision_model.decoder = torch.nn.Module()
+    decoder = model.vision_model.decoder
+    decoder.layers = torch.nn.Linear(2, 2)
+    decoder.deepstack_merger_list = torch.nn.ModuleList([torch.nn.Linear(2, 2)])
+
+    recipe().model.freeze.apply([model])
+
+    assert not decoder.layers.weight.requires_grad
+    assert decoder.deepstack_merger_list[0].weight.requires_grad
+    assert model.vision_model.merger.weight.requires_grad
+    assert model.language_model.weight.requires_grad == train_language
+
+
+def test_legacy_recipe_never_silently_drops_active_freeze_flags():
+    saved = h100_recipes.qwen35_vl_9b_pretrain_4gpu_h100_bf16_mock_config().to_dict()
+    model = saved["model"]
+    del model["freeze"]
+    model.update(freeze_vision_model=False, freeze_language_model=False)
+    assert PretrainConfigContainer.from_dict(saved).model.freeze is None
+    model["freeze_vision_model"] = True
+    with pytest.raises(ValueError, match="freeze_vision_model.*FreezeConfig"):
+        PretrainConfigContainer.from_dict(saved)
+
+
 def _finalized(module, name, size, monkeypatch):
     monkeypatch.setattr(container, "safe_get_world_size", lambda: size)
     cfg = getattr(module, name)()
@@ -315,8 +351,7 @@ def test_gb200_pretraining_keeps_the_h100_objective(monkeypatch):
     )
     for section in ("optimizer", "scheduler", "data", "tokenizer", "rng"):
         assert gb200.to_dict()[section] == h100.to_dict()[section], section
-    for field in ("freeze_language_model", "freeze_vision_model", "freeze_vision_projection"):
-        assert getattr(gb200.model, field) == getattr(h100.model, field)
+    assert gb200.model.freeze == h100.model.freeze
 
 
 @pytest.mark.parametrize(

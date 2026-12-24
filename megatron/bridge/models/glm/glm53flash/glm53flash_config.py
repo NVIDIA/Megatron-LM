@@ -74,10 +74,6 @@ class GLM53FlashModelConfig(BridgeHybridModelConfig):
     )
     transformer_config_class: ClassVar[type[TransformerConfig]] = GLM53FlashTransformerConfig
 
-    freeze_language_model: bool = False
-    freeze_vision_model: bool = False
-    freeze_vision_projection: bool = False
-
     def finalize(self) -> None:
         """Check the context-parallel mode, add DSA-safe pipeline separators, then finalize.
 

@@ -142,20 +142,6 @@ class Inkling2Model(HybridModel):
                 hook_hf_module_setattr_for_tp_grad_sync(self.vision)
         if post_process:
             extend_instance(self.output_layer, Inkling2OutputLayerMixin)
-        self._freeze_requested_modules()
-
-    def _freeze_requested_modules(self) -> None:
-        config = self.model_config
-        if config.freeze_language_model:
-            for name in ("embedding", "embed_norm", "decoder", "output_layer"):
-                module = getattr(self, name, None)
-                if module is not None:
-                    module.requires_grad_(False)
-        if config.freeze_vision_model and getattr(self, "vision", None) is not None:
-            self.vision.backbone.requires_grad_(False)
-        if config.freeze_vision_projection and getattr(self, "vision", None) is not None:
-            self.vision.proj_in.requires_grad_(False)
-            self.vision.proj_out.requires_grad_(False)
 
     def embed(
         self,

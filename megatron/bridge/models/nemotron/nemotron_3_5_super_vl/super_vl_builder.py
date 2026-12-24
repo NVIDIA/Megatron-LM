@@ -314,18 +314,6 @@ class Nemotron35SuperVLModelBuilder(BridgeHybridModelBuilder):
             if encoder is not None:
                 encoder.to(dtype=model_config.params_dtype)
 
-        if any(
-            (
-                model_config.freeze_language_model,
-                model_config.freeze_vision_model,
-                model_config.freeze_vision_projection,
-            )
-        ):
-            model.freeze(
-                freeze_language_model=model_config.freeze_language_model,
-                freeze_vision_model=model_config.freeze_vision_model,
-                freeze_vision_projection=model_config.freeze_vision_projection,
-            )
         return model
 
 

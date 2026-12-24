@@ -47,6 +47,7 @@ from megatron.bridge.models.minimax.minimax_m3.modeling.model import (
 from megatron.core.fusions.fused_bias_geglu import quick_gelu
 from megatron.core.transformer.module import convert_module_to_dtype_except_fp32_marked
 from megatron.core.transformer.moe.router import TopKRouter
+from megatron.training.models import FreezeConfig
 from megatron.training.models.gpt import GPTModelBuilder
 from tests.unit_tests.test_utilities import Utils
 
@@ -247,12 +248,12 @@ class TestMiniMaxM3ModelConfigFromHF:
     def test_flat_overrides_route_to_their_owner(self):
         model_config = MiniMaxM3Bridge().hf_config_to_model_config(_hf_config())
 
-        model_config.freeze_vision_model = True
+        model_config.freeze = FreezeConfig(target_modules=["vision_tower"])
         model_config.image_token_id = 7
         model_config.tensor_model_parallel_size = 2
 
-        assert "freeze_vision_model" not in vars(model_config.transformer)
-        assert model_config.freeze_vision_model is True
+        assert "freeze" not in vars(model_config.transformer)
+        assert model_config.freeze == FreezeConfig(target_modules=["vision_tower"])
         assert model_config.transformer.image_token_id == 7
         assert model_config.transformer.tensor_model_parallel_size == 2
         with pytest.raises(AttributeError):
@@ -265,7 +266,7 @@ class TestMiniMaxM3ModelConfigFromHF:
         if remote_vision_config:
             hf_config.vision_config = _remote_vision_config()
         model_config = MiniMaxM3Bridge().hf_config_to_model_config(hf_config)
-        model_config.freeze_vision_model = True
+        model_config.freeze = FreezeConfig(target_modules=["vision_tower"])
         vision_config = model_config.transformer.vision_config
 
         loaded = _write_and_load_run_config(model_config, tmp_path)
@@ -274,7 +275,7 @@ class TestMiniMaxM3ModelConfigFromHF:
         assert type(loaded.transformer) is MiniMaxM3VLTransformerConfig
         assert loaded.get_builder_cls() is MiniMaxM3VLModelBuilder
         assert loaded.transformer_layer_spec is minimax_m3_block_spec
-        assert loaded.freeze_vision_model is True
+        assert loaded.freeze == FreezeConfig(target_modules=["vision_tower"])
         assert loaded.lightning_indexer_layers == [1, 2, 3]
         # The vision config keeps its class and its undeclared attributes.
         assert type(loaded.transformer.vision_config) is type(vision_config)
@@ -519,22 +520,6 @@ class TestMiniMaxM3ModelBuilder:
 
         kwargs = model_class.call_args.kwargs
         assert (kwargs["pre_process"], kwargs["post_process"]) == (pre_process, post_process)
-
-    def test_build_model_freezes_requested_modules(self, monkeypatch):
-        model_class = Mock(return_value=Mock())
-        monkeypatch.setattr(f"{_BUILDER_MODULE}.MiniMaxM3VLModel", model_class)
-        monkeypatch.setattr(f"{_BUILDER_MODULE}.convert_module_to_dtype_except_fp32_marked", Mock())
-        model_config = MiniMaxM3Bridge().hf_config_to_model_config(_hf_config())
-        model_config.freeze_language_model = True
-        model_config.freeze_vision_projection = True
-
-        model = MiniMaxM3VLModelBuilder(model_config).build_model(
-            _pg_collection(), pre_process=True, post_process=True
-        )
-
-        model.freeze.assert_called_once_with(
-            freeze_language_model=True, freeze_vision_model=False, freeze_vision_projection=True
-        )
 
     def test_builders_reject_other_configs(self):
         vl_config = MiniMaxM3Bridge().hf_config_to_model_config(_hf_config())

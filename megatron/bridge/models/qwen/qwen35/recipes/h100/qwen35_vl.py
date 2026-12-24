@@ -64,6 +64,7 @@ from megatron.bridge.models.common.recipes.common import _pretrain_common, _sft_
 from megatron.bridge.models.qwen.qwen35.qwen35_vl_config import Qwen35VLTransformerConfig
 from megatron.training.config import PretrainConfigContainer
 from megatron.training.config.mixed_precision import bf16_mixed
+from megatron.training.models import FreezeConfig
 from megatron.training.peft import LoRAConfig
 
 _VLM_STEP = "megatron.training.forward_steps.vlm_step:forward_step"
@@ -100,8 +101,7 @@ def qwen35_vl_9b_pretrain_4gpu_h100_bf16_mock_config() -> PretrainConfigContaine
     # Match Bridge's tokenizer-owned vocabulary; MLM binds the padded tokenizer size at startup.
     cfg.model.vocab_size = None
     cfg.model.seq_length = 4096
-    cfg.model.freeze_language_model = True
-    cfg.model.freeze_vision_model = True
+    cfg.model.freeze = FreezeConfig(target_modules=["*"], exclude_modules=["vision_model.*merger*"])
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 4
     _apply_h100_fusions(transformer)
@@ -132,7 +132,9 @@ def qwen35_vl_27b_pretrain_16gpu_h100_bf16_mock_config() -> PretrainConfigContai
     # Match Bridge's tokenizer-owned vocabulary; MLM binds the padded tokenizer size at startup.
     cfg.model.vocab_size = None
     cfg.model.seq_length = 4096
-    cfg.model.freeze_vision_model = True
+    cfg.model.freeze = FreezeConfig(
+        target_modules=["vision_model"], exclude_modules=["vision_model.*merger*"]
+    )
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 4
     transformer.pipeline_model_parallel_size = 4
@@ -166,8 +168,7 @@ def qwen35_vl_35b_a3b_pretrain_8gpu_h100_bf16_mock_config() -> PretrainConfigCon
     # Match Bridge's tokenizer-owned vocabulary; MLM binds the padded tokenizer size at startup.
     cfg.model.vocab_size = None
     cfg.model.seq_length = 4096
-    cfg.model.freeze_language_model = True
-    cfg.model.freeze_vision_model = True
+    cfg.model.freeze = FreezeConfig(target_modules=["*"], exclude_modules=["vision_model.*merger*"])
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 4
     transformer.pipeline_model_parallel_size = 2
@@ -256,8 +257,7 @@ def qwen35_vl_122b_a10b_pretrain_128gpu_h100_bf16_mock_config() -> PretrainConfi
     # Match Bridge's tokenizer-owned vocabulary; MLM binds the padded tokenizer size at startup.
     cfg.model.vocab_size = None
     cfg.model.seq_length = 4096
-    cfg.model.freeze_language_model = True
-    cfg.model.freeze_vision_model = True
+    cfg.model.freeze = FreezeConfig(target_modules=["*"], exclude_modules=["vision_model.*merger*"])
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 4
     transformer.pipeline_model_parallel_size = 8

@@ -104,16 +104,6 @@ class Qwen35VLModelBuilder(BridgeHybridModelBuilder):
             # Conversion builds without Float16Module, so cast the initially FP32 vision encoder here.
             model.vision_model.to(dtype=model_config.params_dtype)
 
-        if (
-            model_config.freeze_language_model
-            or model_config.freeze_vision_model
-            or model_config.freeze_vision_projection
-        ):
-            model.freeze(
-                freeze_language_model=model_config.freeze_language_model,
-                freeze_vision_model=model_config.freeze_vision_model,
-                freeze_vision_projection=model_config.freeze_vision_projection,
-            )
         return model
 
 

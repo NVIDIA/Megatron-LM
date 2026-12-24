@@ -84,10 +84,6 @@ class Nemotron35SuperVLModelConfig(BridgeHybridModelConfig):
     vision_dp_over_cp: bool = True
     """Shard images across the context-parallel group instead of encoding them on every CP rank."""
 
-    freeze_language_model: bool = False
-    freeze_vision_model: bool = False
-    freeze_vision_projection: bool = False
-
     def validate(self) -> None:
         """Check media and hybrid settings without changing the config."""
         super().validate()

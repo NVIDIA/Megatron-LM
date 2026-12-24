@@ -5,7 +5,6 @@
 
 """Unit tests for the builder-backed GLM-5.3-Flash config and builder."""
 
-import dataclasses
 import json
 from functools import partial
 from types import SimpleNamespace
@@ -26,6 +25,7 @@ from megatron.bridge.models.glm.glm53flash.glm53flash_config import (
 )
 from megatron.bridge.models.glm.glm53flash.modeling.model import glm5next_hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
+from megatron.training.models import FreezeConfig
 
 pytestmark = pytest.mark.unit
 
@@ -215,9 +215,7 @@ class TestGLM53FlashModelConfig:
         assert transformer.image_token_id == 17
         assert transformer.video_start_token_id == 18
         assert transformer.return_dict is True
-        assert not model_config.freeze_language_model
-        assert not model_config.freeze_vision_model
-        assert not model_config.freeze_vision_projection
+        assert model_config.freeze is None
 
     def test_language_layout(self):
         model_config = _model_config()
@@ -231,12 +229,12 @@ class TestGLM53FlashModelConfig:
 
     def test_flat_overrides_route_to_their_owner(self):
         model_config = _model_config()
-        model_config.freeze_vision_model = True
+        model_config.freeze = FreezeConfig(target_modules=["visual"])
         model_config.image_token_id = 7
         model_config.tensor_model_parallel_size = 2
 
-        assert "freeze_vision_model" not in vars(model_config.transformer)
-        assert model_config.freeze_vision_model is True
+        assert "freeze" not in vars(model_config.transformer)
+        assert model_config.freeze == FreezeConfig(target_modules=["visual"])
         assert model_config.transformer.image_token_id == 7
         assert model_config.transformer.tensor_model_parallel_size == 2
         with pytest.raises(AttributeError):
@@ -292,7 +290,7 @@ class TestGLM53FlashModelConfig:
     def test_checkpoint_run_config_reload(self, tmp_path):
         """A config saved to run_config.yaml reloads as the same config and exports identically."""
         model_config = _model_config(num_nextn_predict_layers=1)
-        model_config.freeze_vision_model = True
+        model_config.freeze = FreezeConfig(target_modules=["visual"])
 
         loaded = _write_and_load_run_config(model_config, tmp_path)
 
@@ -300,7 +298,7 @@ class TestGLM53FlashModelConfig:
         assert type(loaded.transformer) is GLM53FlashTransformerConfig
         assert loaded.get_builder_cls() is GLM53FlashModelBuilder
         assert loaded.hybrid_stack_spec is glm5next_hybrid_stack_spec
-        assert loaded.freeze_vision_model is True
+        assert loaded.freeze == FreezeConfig(target_modules=["visual"])
         assert loaded.mtp_num_layers == 1
         # The Hugging Face vision config reloads as its own config class.
         assert type(loaded.vision_config) is type(model_config.vision_config)
@@ -402,7 +400,6 @@ class TestGLM53FlashModelBuilder:
         assert isinstance(build_language_model, partial)
         assert build_language_model.func == builder._build_language_model
         assert build_language_model.args == (pg_collection,)
-        model.freeze.assert_not_called()
 
     @pytest.mark.parametrize(
         ("pp_rank", "vp_stage", "vp_size", "expected"),
@@ -428,19 +425,6 @@ class TestGLM53FlashModelBuilder:
         kwargs = model_class.call_args.kwargs
         assert (kwargs["pre_process"], kwargs["post_process"]) == expected
         assert kwargs["vp_stage"] == vp_stage
-
-    def test_build_model_freezes_requested_modules(self, model_class):
-        model_config = _model_config()
-        model_config.freeze_language_model = True
-        model_config.freeze_vision_projection = True
-
-        model = GLM53FlashModelBuilder(model_config).build_model(
-            _pg_collection(), pre_process=True, post_process=True
-        )
-
-        model.freeze.assert_called_once_with(
-            freeze_language_model=True, freeze_vision_model=False, freeze_vision_projection=True
-        )
 
     def test_builder_rejects_other_configs(self, model_class):
         other = Mock(spec=BridgeHybridModelConfig)

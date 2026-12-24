@@ -3,27 +3,19 @@
 """Target matching, recompute, initialization, and checkpoint utilities for PEFT."""
 
 import os
-from fnmatch import fnmatchcase
 
 import torch
 
 from megatron.core.transformer.peft.expert_adapters import GroupedExpertLinearAdapter
 from megatron.core.utils import unwrap_model
+from megatron.training.models.module_matching import matches as matches
+from megatron.training.models.module_matching import matching_patterns
 
 from .config import LoRAConfig
 
 
-def matches(pattern: str, path: str) -> bool:
-    """Match a full module path or an unqualified leaf name."""
-    return fnmatchcase(path, pattern) or (
-        "." not in pattern and fnmatchcase(path.rsplit(".", 1)[-1], pattern)
-    )
-
-
 def selected_components(config: LoRAConfig, path: str) -> tuple[set[str], set[str]]:
     """Return selected logical projections and the user patterns that selected them."""
-    if any(matches(pattern, path) for pattern in config.exclude_modules):
-        return set(), set()
     parent, _, leaf = path.rpartition(".")
     if leaf == "linear_qkv" and config.canonical_qkv_projections:
         components = ("linear_q", "linear_k", "linear_v")
@@ -34,12 +26,11 @@ def selected_components(config: LoRAConfig, path: str) -> tuple[set[str], set[st
     selected, matched = set(), set()
     for component in components:
         component_path = f"{parent}.{component}" if parent else component
-        if any(matches(pattern, component_path) for pattern in config.exclude_modules):
-            continue
-        for pattern in config.target_modules:
-            if matches(pattern, path) or matches(pattern, component_path):
-                selected.add(component)
-                matched.add(pattern)
+        paths = (path,) if component_path == path else (path, component_path)
+        patterns, excluded = matching_patterns(paths, config.target_modules, config.exclude_modules)
+        if patterns and not excluded:
+            selected.add(component)
+            matched.update(patterns)
     return selected, matched
 
 
@@ -75,16 +66,17 @@ def enable_recompute_input_grad(chunks):
 # ================= initialization utilities =================
 
 
-def prepare_lora_model(model, *, config):
+def prepare_lora_model(model, *, config, pg_collection=None):
     """Restore the base, then attach adapters before DDP/FSDP and optimizer creation."""
     from .transform import apply_lora
 
     chunks = unwrap_model(model)
     if not isinstance(chunks, list):
         chunks = [chunks]
-    pg_collection = chunks[0].pg_collection
+    if pg_collection is None:
+        pg_collection = chunks[0].pg_collection
     load_base_weights(chunks, config.checkpoint.pretrained_checkpoint, pg_collection)
-    apply_lora(chunks, config.model.peft, pg_collection=pg_collection)
+    apply_lora(chunks, config.model.peft, pg_collection=pg_collection, freeze=config.model.freeze)
     return model
 
 
@@ -128,6 +120,8 @@ def checkpoint_kwargs(model, config):
         for name, parameter in chunk.named_parameters()
         if parameter.requires_grad
     }
+    for chunk in chunks:
+        names.update(getattr(chunk, "_peft_trainable_base_keys", ()))
     fp8_modules = {
         ".".join(part for part in name.split(".") if part != "to_wrap")
         for chunk in chunks

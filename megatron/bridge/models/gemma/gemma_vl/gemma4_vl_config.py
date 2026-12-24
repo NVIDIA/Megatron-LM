@@ -60,16 +60,12 @@ _HF_CONFIG_FIELDS = ("vision_config", "text_config", "audio_config")
 
 @dataclass(kw_only=True)
 class _Gemma4VLModelFields:
-    """Vision-language fields of the outer config: export-only token IDs and freeze options."""
+    """Vision-language fields of the outer config: export-only token IDs."""
 
     vision_soft_tokens_per_image: int = 280
     bos_token_id: int = 2
     eos_token_id: int | list[int] = 1
     video_token_id: int = 258_884
-
-    freeze_language_model: bool = False
-    freeze_vision_model: bool = False
-    freeze_vision_projection: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         """Serialize the config, leaving the Hugging Face sub-configs as config objects.

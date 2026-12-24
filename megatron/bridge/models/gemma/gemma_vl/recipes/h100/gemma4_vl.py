@@ -37,6 +37,7 @@ from megatron.bridge.data.builders.direct_hf_sft import DirectHFSFTDatasetConfig
 from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
 from megatron.bridge.models.common.recipes.common import _sft_common
 from megatron.training.config import PretrainConfigContainer
+from megatron.training.models import FreezeConfig
 from megatron.training.peft import LoRAConfig
 
 
@@ -54,7 +55,7 @@ def gemma4_vl_26b_sft_8gpu_h100_bf16_config() -> PretrainConfigContainer:
     hf_path = "google/gemma-4-26B-A4B-it"
     cfg.model = AutoBridge.from_hf_pretrained(hf_path).get_model_config()
     cfg.model.seq_length = 4096
-    cfg.model.freeze_vision_model = True
+    cfg.model.freeze = FreezeConfig(target_modules=["vision_tower"])
     transformer = cfg.model.transformer
     # The dense TP and expert EP meshes overlap: dense DP = 8 / TP = 2, expert DP = 8 / EP = 1.
     transformer.tensor_model_parallel_size = 4

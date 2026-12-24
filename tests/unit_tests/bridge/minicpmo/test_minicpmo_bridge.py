@@ -16,6 +16,8 @@ from transformers import PretrainedConfig
 from megatron.bridge import AutoBridge
 from megatron.bridge.conversion.param_mapping import GatedMLPMapping, QKVMapping
 from megatron.bridge.models.minicpmo import MiniCPMOBridge, MiniCPMOModelConfig
+from megatron.training.config.utils import serialize_value
+from megatron.training.models import FreezeConfig
 
 
 @pytest.mark.parametrize("trust_remote_code", [False, True])
@@ -55,6 +57,7 @@ def test_dense_config_round_trip(trust_remote_code):
     converted = bridge.get_model_config()
     assert converted.trust_remote_code is trust_remote_code
     assert isinstance(converted, MiniCPMOModelConfig)
+    assert converted.freeze == FreezeConfig(target_modules=["perception"])
     assert converted.transformer.num_layers == 36
     assert converted.transformer.num_query_groups == 8
     assert converted.transformer.qk_layernorm is True
@@ -64,6 +67,14 @@ def test_dense_config_round_trip(trust_remote_code):
     assert exported["audio_config"] == original["audio_config"]
     assert exported["init_tts"] is False
     assert config.to_dict() == original
+
+
+def test_legacy_perception_flags():
+    legacy = {"freeze_vision_projection": False, "freeze_audio_projection": False}
+    upgraded = MiniCPMOModelConfig.upgrade_cfg_dict(legacy)
+    assert upgraded["freeze"] == serialize_value(
+        FreezeConfig(target_modules=["perception.vpm", "perception.apm"])
+    )
 
 
 def test_mappings_keep_model_namespaces_and_exclude_talker():

@@ -44,6 +44,7 @@ from megatron.bridge.models.gemma.diffusion_gemma.diffusion_gemma_config import 
 from megatron.bridge.models.gemma.gemma4_builder import Gemma4ModelBuilder, gemma4_moe_layer_spec
 from megatron.bridge.models.gemma.gemma_vl.gemma4_vl_bridge import Gemma4VLBridge
 from megatron.bridge.models.gemma.gemma_vl.gemma4_vl_config import Gemma4VLModelConfig
+from megatron.training.models import FreezeConfig
 
 pytestmark = pytest.mark.unit
 
@@ -156,7 +157,7 @@ class TestDiffusionGemmaModelConfigFromHF:
         model_config = DiffusionGemmaBridge().hf_config_to_model_config(hf_config)
 
         assert model_config.canvas_length == 16
-        assert model_config.freeze_self_conditioning is False
+        assert model_config.freeze is None
         assert model_config.global_image_bidirectional_attention is True
         assert model_config.moe_router_dtype == "fp32"
         assert model_config.moe_aux_loss_coeff == 0.0
@@ -208,7 +209,7 @@ class TestDiffusionGemmaModelConfigFromHF:
         }
         assert {field.name for field in dataclasses.fields(model_config)} - {
             field.name for field in dataclasses.fields(gemma4_config)
-        } == {"canvas_length", "freeze_self_conditioning"}
+        } == {"canvas_length"}
         assert model_config.text_config.to_dict() == gemma4_config.text_config.to_dict()
         assert model_config.vision_config.to_dict() == gemma4_config.vision_config.to_dict()
 
@@ -228,11 +229,11 @@ class TestDiffusionGemmaModelConfigFromHF:
         model_config = DiffusionGemmaBridge().hf_config_to_model_config(_hf_config())
 
         model_config.canvas_length = 32
-        model_config.freeze_self_conditioning = True
+        model_config.freeze = FreezeConfig(target_modules=["self_conditioning"])
         model_config.global_image_bidirectional_attention = False
 
         assert "canvas_length" not in vars(model_config.transformer)
-        assert "freeze_self_conditioning" not in vars(model_config.transformer)
+        assert "freeze" not in vars(model_config.transformer)
         assert model_config.transformer.global_image_bidirectional_attention is False
         # Megatron Bridge's provider sets num_kv_shared_layers; the MoE config has no such field.
         with pytest.raises(AttributeError):
@@ -302,7 +303,7 @@ class TestDiffusionGemmaModelConfigFromHF:
     def test_checkpoint_run_config_reload(self, tmp_path):
         """A config saved to run_config.yaml reloads as the same config and exports identically."""
         model_config = DiffusionGemmaBridge().hf_config_to_model_config(_hf_config())
-        model_config.freeze_self_conditioning = True
+        model_config.freeze = FreezeConfig(target_modules=["self_conditioning"])
 
         loaded = _write_and_load_run_config(model_config, tmp_path)
 
@@ -311,7 +312,7 @@ class TestDiffusionGemmaModelConfigFromHF:
         assert loaded.get_builder_cls() is DiffusionGemmaModelBuilder
         assert loaded.transformer_layer_spec is gemma4_moe_layer_spec
         assert loaded.canvas_length == 16
-        assert loaded.freeze_self_conditioning is True
+        assert loaded.freeze == FreezeConfig(target_modules=["self_conditioning"])
         assert loaded.global_image_bidirectional_attention is True
         assert loaded.audio_config is None
         for name in ("vision_config", "text_config"):
@@ -400,7 +401,6 @@ class TestDiffusionGemmaModelBuilder:
             None,
         )
         assert kwargs["pg_collection"] is pg_collection
-        model.freeze.assert_not_called()
 
         # The language model comes from the Gemma 4 MoE text builder, with the same process groups.
         assert (
@@ -426,30 +426,6 @@ class TestDiffusionGemmaModelBuilder:
 
         kwargs = model_class.call_args.kwargs
         assert (kwargs["pre_process"], kwargs["post_process"]) == (pre_process, post_process)
-
-    def test_build_model_applies_all_freeze_flags(self, model_class):
-        model_config = DiffusionGemmaBridge().hf_config_to_model_config(_hf_config())
-        builder = DiffusionGemmaModelBuilder(model_config)
-
-        model_config.freeze_self_conditioning = True
-        model = builder.build_model(_pg_collection(), pre_process=True, post_process=True)
-        model.freeze.assert_called_once_with(
-            freeze_language_model=False,
-            freeze_vision_model=False,
-            freeze_vision_projection=False,
-            freeze_self_conditioning=True,
-        )
-
-        model_config.freeze_self_conditioning = False
-        model_config.freeze_vision_projection = True
-        model.freeze.reset_mock()
-        model = builder.build_model(_pg_collection(), pre_process=True, post_process=True)
-        model.freeze.assert_called_once_with(
-            freeze_language_model=False,
-            freeze_vision_model=False,
-            freeze_vision_projection=True,
-            freeze_self_conditioning=False,
-        )
 
     def test_build_model_rejects_audio(self, model_class):
         model_config = DiffusionGemmaBridge().hf_config_to_model_config(_hf_config())

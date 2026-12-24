@@ -68,15 +68,8 @@ class MiniCPMOPerception(torch.nn.Module):
             hf_config.audio_pool_step, stride=hf_config.audio_pool_step
         )
         self.audio_encoder_layer = -1
-        for name, frozen in (
-            ("vpm", model_config.freeze_vision_model),
-            ("resampler", model_config.freeze_vision_projection),
-            ("apm", model_config.freeze_audio_model),
-            ("audio_projection_layer", model_config.freeze_audio_projection),
-        ):
-            child = getattr(self, name)
+        for child in (self.vpm, self.resampler, self.apm, self.audio_projection_layer):
             if child is not None:
-                child.requires_grad_(not frozen)
                 hook_hf_module_setattr_for_tp_grad_sync(child)
 
     def forward(self, data: dict[str, Any], embeddings: torch.Tensor) -> torch.Tensor:

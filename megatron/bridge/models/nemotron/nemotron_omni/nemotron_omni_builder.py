@@ -145,11 +145,6 @@ class NemotronOmniModelBuilder(Nemotron35SuperVLModelBuilder):
             # Conversion builds without Float16Module, and the HF sound encoder starts in FP32.
             model.sound_model.to(dtype=model_config.params_dtype)
 
-        if model_config.freeze_sound_encoder or model_config.freeze_sound_projection:
-            model.freeze(
-                freeze_sound_model=model_config.freeze_sound_encoder,
-                freeze_sound_projection=model_config.freeze_sound_projection,
-            )
         return model
 
 

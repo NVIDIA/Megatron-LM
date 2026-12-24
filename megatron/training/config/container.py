@@ -69,6 +69,7 @@ from megatron.training.datasets.sft_dataset import SFTDatasetConfig
 from megatron.training.datasets.utils import get_training_data_sequence_length
 from megatron.training.models import (
     BertModelConfig,
+    FreezeConfig,
     LLaVAModelConfig,
     MimoBuildConfig,
     T5ModelConfig,
@@ -537,6 +538,16 @@ class PretrainConfigContainer(ConfigContainerBase):
         if getattr(self.model, "transformer", None) is None:
             raise ValueError("Training requires model.transformer to be configured")
 
+        freeze = getattr(self.model, "freeze", None)
+        # A frozen PEFT restore still needs exclude_modules to identify its checkpoint keys.
+        if (
+            self.train.freeze_all_layers
+            and freeze is not None
+            and freeze.exclude_modules
+            and self.model.peft is None
+        ):
+            raise ValueError("train.freeze_all_layers conflicts with model.freeze.exclude_modules")
+        freeze_all = self.train.freeze_all_layers or (freeze is not None and freeze.freeze_all)
         effective = self
         transformer = self.model.transformer
         finalize_model = not self._finalized and callable(getattr(transformer, "finalize", None))
@@ -571,7 +582,7 @@ class PretrainConfigContainer(ConfigContainerBase):
             finally:
                 matmul.allow_bf16_reduced_precision_reduction = allow_bf16_reduction
         effective_optim = effective._optimizer_with_model_precision()
-        if self.train.freeze_all_layers:
+        if freeze_all:
             # Resolve aliases on the private copy first: Muon derives its layer-wise path
             # from use_distributed_optimizer, which the frozen policy then disables.
             effective_optim.finalize_optimizer_config()
@@ -686,7 +697,7 @@ class PretrainConfigContainer(ConfigContainerBase):
             raise ValueError("checkpointing save dir must be set to enable fault tolerance")
         effective._validate_distillation()
         effective._validate_offline_distillation()
-        if self.train.freeze_all_layers and transformer.freeze_base_model_for_mtp:
+        if freeze_all and transformer.freeze_base_model_for_mtp:
             raise ValueError("freeze_all_layers cannot be combined with freeze_base_model_for_mtp.")
         global_batch_size, _, _ = effective._resolve_batch_sizes()
         effective._validate_ddp_config()
@@ -1179,6 +1190,12 @@ class PretrainConfigContainer(ConfigContainerBase):
             )
 
     def _finalize(self) -> None:
+        # The forward-only loop, logits saver and checkpoint manager share this flag.
+        freeze = getattr(self.model, "freeze", None)
+        if freeze is not None and freeze.freeze_all:
+            self.train.freeze_all_layers = True
+        elif self.train.freeze_all_layers and freeze is None and isinstance(self.model, ModelConfig):
+            self.model.freeze = FreezeConfig(freeze_all=True)
         # Apply convenience configs, if provided, as firstmost step so that model, ddp, 
         # and optimizer precision settings are accurate for the rest of finalization.
         if self.mixed_precision is not None:

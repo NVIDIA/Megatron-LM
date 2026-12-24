@@ -106,15 +106,6 @@ class MiniMaxM3VLModelConfig(MiniMaxM3ModelConfig):
     """Video frames per temporal patch of the vision tower, which export writes to the Hugging Face
     config."""
 
-    freeze_language_model: bool = False
-    """Freeze the language model (``language_model``)."""
-
-    freeze_vision_model: bool = False
-    """Freeze the vision tower (``vision_tower``)."""
-
-    freeze_vision_projection: bool = False
-    """Freeze both projector MLPs (``multi_modal_projector`` and ``patch_merge_mlp``)."""
-
     @property
     def special_token_ids(self) -> dict[str, int]:
         """Return the token IDs used by multimodal data pipelines."""

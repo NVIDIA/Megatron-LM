@@ -27,6 +27,7 @@ from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.core.tokenizers.utils.build_tokenizer import build_tokenizer
 from megatron.training.config import PretrainConfigContainer, container
 from megatron.training.datasets.utils import get_training_data_sequence_length
+from megatron.training.models import FreezeConfig
 from megatron.training.peft import LoRAConfig
 
 HF_ID = "thinkingmachines/Inkling-2-Small"
@@ -135,7 +136,7 @@ def test_recipe_reads_the_release_config_and_tokenizer(name, hf_config_reads):
     # The image encoder is built but frozen; text batches never run it.
     assert cfg.model.vision_config
     assert not cfg.model.hf_model_text_only
-    assert not cfg.model.freeze_language_model
+    assert cfg.model.freeze.target_modules == ["vision"]
 
 
 @pytest.mark.parametrize("name", [RECIPE, *SFT_RECIPES, *TEXT_PEFT_RECIPES])
@@ -240,9 +241,7 @@ EXPECTED = {
     "model.seq_length": 4096,
     "model.share_embeddings_and_output_weights": False,
     "model.position_embedding_type": "none",
-    "model.freeze_language_model": False,
-    "model.freeze_vision_model": True,
-    "model.freeze_vision_projection": True,
+    "model.freeze": FreezeConfig(target_modules=["vision"]),
     "model.image_token_id": 200054,
     "model.transformer.num_layers": 96,
     "model.transformer.hidden_size": 4608,
@@ -394,9 +393,7 @@ EXPECTED_SFT = {
     "model.vocab_size": 201024,
     "model.share_embeddings_and_output_weights": False,
     "model.position_embedding_type": "none",
-    "model.freeze_language_model": False,
-    "model.freeze_vision_model": True,
-    "model.freeze_vision_projection": True,
+    "model.freeze": FreezeConfig(target_modules=["vision"]),
     "model.image_token_id": 200054,
     "model.transformer.num_layers": 96,
     "model.transformer.hidden_size": 4608,
@@ -612,9 +609,7 @@ EXPECTED_MULTIMODAL = {
     "logger.log_throughput": True,
     "model.seq_length": 4096,
     "model.vocab_size": 201024,
-    "model.freeze_language_model": False,
-    "model.freeze_vision_model": False,
-    "model.freeze_vision_projection": False,
+    "model.freeze": None,
     "model.transformer.bf16": True,
     "model.transformer.pipeline_dtype": torch.bfloat16,
     "model.transformer.tensor_model_parallel_size": 4,
@@ -805,7 +800,8 @@ def test_lora_adapts_every_attention_projection_and_nothing_else(name):
     from tests.unit_tests.bridge.inkling.test_inkling2_bridge import TEXT, VISION
     from tests.unit_tests.test_utilities import Utils
 
-    peft = getattr(inkling2, name)().model.peft
+    recipe_model = getattr(inkling2, name)().model
+    peft = recipe_model.peft
     Utils.initialize_model_parallel(1, 1)
     try:
         model_parallel_cuda_manual_seed(1234)
@@ -823,7 +819,7 @@ def test_lora_adapts_every_attention_projection_and_nothing_else(name):
         model = bridge.get_model(
             model_config, load_weights=False, wrap_with_ddp=False, mixed_precision_wrapper=None
         )[0]
-        apply_lora([model], peft, pg_collection=model.pg_collection)
+        apply_lora([model], peft, pg_collection=model.pg_collection, freeze=recipe_model.freeze)
 
         attention = [
             path for path, module in model.named_modules() if isinstance(module, Inkling2Attention)

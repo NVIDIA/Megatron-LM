@@ -1210,6 +1210,16 @@ class AutoBridge(Generic[MegatronModelT]):
             that share memory, so callers serializing these tensors directly must clone them
             first — :meth:`save_hf_adapter` already does.
         """
+        from megatron.core.utils import unwrap_model
+
+        chunks = unwrap_model(model if isinstance(model, list) else [model])
+        if any(
+            isinstance(getattr(chunk, "_peft_trainable_base_keys", None), frozenset)
+            for chunk in chunks
+        ):
+            raise ValueError(
+                "HF adapter export would omit fully trained base weights. Export the full model."
+            )
         bridge = self._model_bridge
         # Some mappings select the expert layout from the source checkpoint keys.
         bridge.hf_pretrained = self.hf_pretrained
@@ -2288,6 +2298,10 @@ class AutoBridge(Generic[MegatronModelT]):
         peft = saved_model.peft
         if peft is None:
             raise ValueError(f"No PEFT config in {checkpoint}/run_config.yaml")
+        if saved_model.freeze is not None and saved_model.freeze.exclude_modules:
+            raise ValueError(
+                "HF adapter export would omit fully trained base weights. Export the full model."
+            )
 
         # Rebuild from the HF base, as in Bridge's checkpoint exporter. The saved
         # training parallelism need not match the topology used for conversion.
@@ -2315,8 +2329,11 @@ class AutoBridge(Generic[MegatronModelT]):
             )
             common = dist_checkpointing.load_common_state_dict(str(checkpoint))
             metadata = dist_checkpointing.load_content_metadata(preloaded_state_dict=common)
+            # HF export needs adapter weights, not TE scaling history. Non-FP8
+            # training omits even the dummy _extra_state entries from its delta.
             template = apply_peft_adapter_filter_to_state_dict(
-                _model_state_dict(models, metadata), lambda key: ".adapter." in f".{key}"
+                _model_state_dict(models, metadata),
+                lambda key: ".adapter." in f".{key}" and "_extra_state" not in key,
             )
             _validate_adapter_checkpoint_keys(checkpoint, template)
             loaded = dist_checkpointing.load(template, str(checkpoint))

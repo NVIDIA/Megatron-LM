@@ -2592,6 +2592,9 @@ def setup_model_and_optimizer(
         model_provider_func is None and cfg_container is not None and isinstance(cfg.model, ModelConfig)
     )
     peft_config = getattr(cfg.model, "peft", None)
+    freeze = getattr(cfg.model, "freeze", None)
+    if freeze is not None and not use_model_builder:
+        raise ValueError("FreezeConfig requires the config-driven model builder")
     if peft_config is not None and not use_model_builder:
         raise ValueError("Native PEFT requires the config-driven model builder")
 
@@ -2604,11 +2607,21 @@ def setup_model_and_optimizer(
             model_config = cfg.model
             builder_cls = model_config.get_builder_cls()
 
+            freeze_all = cfg.train.freeze_all_layers or (freeze is not None and freeze.freeze_all)
+            if freeze is not None and not freeze_all and peft_config is None:
+                model_config = dataclasses.replace(
+                    model_config,
+                    pre_wrap_hooks=[
+                        *model_config.pre_wrap_hooks,
+                        functools.partial(freeze.apply, pg_collection=pg_collection),
+                    ],
+                )
+
             # Inject selective/all-layer freezing before wrapping so DDP/FSDP only allocates
             # gradient storage for parameters that remain trainable (matching get_model behavior).
             _add_model_freeze_pre_wrap_hook(
                 model_config,
-                freeze_all_layers=cfg.train.freeze_all_layers,
+                freeze_all_layers=freeze_all and peft_config is None,
                 freeze_base_model_for_mtp=cfg.model.transformer.freeze_base_model_for_mtp,
             )
 
@@ -2640,7 +2653,10 @@ def setup_model_and_optimizer(
                     model_config,
                     pre_wrap_hooks=[
                         *model_config.pre_wrap_hooks,
-                        functools.partial(prepare_lora_model, config=cfg),
+                        functools.partial(
+                            prepare_lora_model, config=cfg, pg_collection=pg_collection
+                        ),
+                        *([_freeze_all_model_chunks] if freeze_all else []),
                     ],
                 )
             builder = builder_cls(model_config)

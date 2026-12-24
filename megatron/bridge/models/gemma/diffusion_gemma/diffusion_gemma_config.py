@@ -90,8 +90,5 @@ class DiffusionGemmaModelConfig(Gemma4VLModelConfig):
     canvas_length: int = 256
     """Tokens in each block the decoder denoises; exported to the Hugging Face config."""
 
-    freeze_self_conditioning: bool = False
-    """Freeze the decoder's self-conditioning block."""
-
 
 __all__ = ["DiffusionGemmaModelConfig", "DiffusionGemmaTransformerConfig"]

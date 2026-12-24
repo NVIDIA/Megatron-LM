@@ -596,11 +596,6 @@ class MuseGlimmerModel(HybridModel):
             for module in (self.vision_tower, self.vision_adapter, self.vision_projection):
                 module.to(dtype=config.transformer.params_dtype)
                 hook_hf_module_setattr_for_tp_grad_sync(module)
-        self.freeze(
-            freeze_language_model=config.freeze_language_model,
-            freeze_vision_model=config.freeze_vision_model,
-            freeze_vision_projection=config.freeze_vision_projection,
-        )
         self.register_load_state_dict_post_hook(self._accept_omitted_norm_extra_state)
 
     @staticmethod

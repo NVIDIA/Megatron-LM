@@ -94,6 +94,7 @@ import torch
 from megatron.bridge import AutoBridge
 from megatron.bridge.models.common.recipes.common import _pretrain_common, _sft_common
 from megatron.training.config import PretrainConfigContainer
+from megatron.training.models import FreezeConfig
 from megatron.training.peft import LoRAConfig
 
 _MODEL_ID = "meta-models/Muse-Spark-Open-816B-A42B"
@@ -122,9 +123,9 @@ def muse_spark_open_pretrain_192gpu_gb200_bf16_config() -> PretrainConfigContain
     # Decoder blocks per stage; the first and last stages also hold the embedding with the
     # perception towers and the output layer.
     cfg.model.hybrid_layer_pattern = "|".join("*E" * blocks for blocks in (9, 11, 11, 11, 11, 9))
-    cfg.model.freeze_vision_model = True
-    cfg.model.freeze_audio_model = True
-    cfg.model.freeze_vision_projection = True
+    cfg.model.freeze = FreezeConfig(
+        target_modules=["audio_tower", "vision_tower", "vision_adapter", "vision_projection"]
+    )
     transformer = cfg.model.transformer
     transformer.pipeline_model_parallel_size = 6
     transformer.expert_model_parallel_size = 32
@@ -193,9 +194,9 @@ def muse_spark_open_pretrain_256gpu_gb200_bf16_config() -> PretrainConfigContain
     # Decoder blocks per stage; the first and last stages also hold the embedding with the
     # perception towers and the output layer.
     cfg.model.hybrid_layer_pattern = "|".join("*E" * blocks for blocks in (7, 8, 8, 8, 8, 8, 8, 7))
-    cfg.model.freeze_vision_model = True
-    cfg.model.freeze_audio_model = True
-    cfg.model.freeze_vision_projection = True
+    cfg.model.freeze = FreezeConfig(
+        target_modules=["audio_tower", "vision_tower", "vision_adapter", "vision_projection"]
+    )
     transformer = cfg.model.transformer
     transformer.pipeline_model_parallel_size = 8
     transformer.expert_model_parallel_size = 32
@@ -257,9 +258,9 @@ def muse_spark_open_pretrain_16gpu_gb200_bf16_proxy_config() -> PretrainConfigCo
     cfg.model.seq_length = 4096
     # The first six decoder blocks: each is an attention position followed by an MoE position.
     cfg.model.hybrid_layer_pattern = "*E" * 6
-    cfg.model.freeze_vision_model = True
-    cfg.model.freeze_audio_model = True
-    cfg.model.freeze_vision_projection = True
+    cfg.model.freeze = FreezeConfig(
+        target_modules=["audio_tower", "vision_tower", "vision_adapter", "vision_projection"]
+    )
     transformer = cfg.model.transformer
     transformer.num_layers = 12
     # Per position: sliding-window attention in blocks 0, 2, 3 and 4, and no RoPE in the
@@ -311,7 +312,7 @@ def _muse_spark_open_192gpu_4k_sft_common() -> PretrainConfigContainer:
     cfg = _sft_common()
     cfg.model = AutoBridge.from_hf_pretrained(_MODEL_ID).get_model_config()
     cfg.model.seq_length = 4096
-    cfg.model.freeze_audio_model = True
+    cfg.model.freeze = FreezeConfig(target_modules=["audio_tower"])
     # Each decoder block has two Hybrid positions. Keep the checkpoint's pattern and
     # put 21 blocks on the first stage, 22 on the second and the remaining 19 on the last.
     pattern = cfg.model.hybrid_layer_pattern
@@ -354,8 +355,9 @@ def muse_spark_open_sft_192gpu_gb200_bf16_config() -> PretrainConfigContainer:
 
     cfg = _muse_spark_open_192gpu_4k_sft_common()
     # Text-only data never exercises the perception towers.
-    cfg.model.freeze_vision_model = True
-    cfg.model.freeze_vision_projection = True
+    cfg.model.freeze = FreezeConfig(
+        target_modules=["audio_tower", "vision_tower", "vision_adapter", "vision_projection"]
+    )
     transformer = cfg.model.transformer
     transformer.attention_backend = "auto"
     # Packed sequences give EP ranks different token counts; HybridEP needs equal ones, so pad to
@@ -417,9 +419,9 @@ def muse_spark_open_sft_256gpu_gb200_bf16_config() -> PretrainConfigContainer:
     # perception towers and the output layer.
     cfg.model.hybrid_layer_pattern = "|".join("*E" * blocks for blocks in (16, 16, 16, 14))
     # Text-only data never exercises the perception towers.
-    cfg.model.freeze_vision_model = True
-    cfg.model.freeze_audio_model = True
-    cfg.model.freeze_vision_projection = True
+    cfg.model.freeze = FreezeConfig(
+        target_modules=["audio_tower", "vision_tower", "vision_adapter", "vision_projection"]
+    )
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 4
     transformer.pipeline_model_parallel_size = 4
@@ -497,9 +499,9 @@ def muse_spark_open_sft_192gpu_gb200_bf16_long_context_config() -> PretrainConfi
     # perception towers and the output layer.
     cfg.model.hybrid_layer_pattern = "|".join("*E" * blocks for blocks in (9, 11, 11, 11, 11, 9))
     # Text-only data never exercises the perception towers.
-    cfg.model.freeze_vision_model = True
-    cfg.model.freeze_audio_model = True
-    cfg.model.freeze_vision_projection = True
+    cfg.model.freeze = FreezeConfig(
+        target_modules=["audio_tower", "vision_tower", "vision_adapter", "vision_projection"]
+    )
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 4
     transformer.pipeline_model_parallel_size = 6
@@ -584,9 +586,9 @@ def muse_spark_open_sft_192gpu_gb200_bf16_coderforge_64k_config() -> PretrainCon
     # perception towers and the output layer.
     cfg.model.hybrid_layer_pattern = "|".join("*E" * blocks for blocks in (9, 11, 11, 11, 11, 9))
     # Text-only data never exercises the perception towers.
-    cfg.model.freeze_vision_model = True
-    cfg.model.freeze_audio_model = True
-    cfg.model.freeze_vision_projection = True
+    cfg.model.freeze = FreezeConfig(
+        target_modules=["audio_tower", "vision_tower", "vision_adapter", "vision_projection"]
+    )
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 4
     transformer.pipeline_model_parallel_size = 6
@@ -733,9 +735,9 @@ def muse_spark_open_peft_64gpu_gb200_bf16_config() -> PretrainConfigContainer:
     cfg.model = AutoBridge.from_hf_pretrained(_MODEL_ID).get_model_config()
     cfg.model.seq_length = 4096
     # Text-only data never exercises the perception towers.
-    cfg.model.freeze_vision_model = True
-    cfg.model.freeze_audio_model = True
-    cfg.model.freeze_vision_projection = True
+    cfg.model.freeze = FreezeConfig(
+        target_modules=["audio_tower", "vision_tower", "vision_adapter", "vision_projection"]
+    )
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 4
     transformer.expert_model_parallel_size = 64

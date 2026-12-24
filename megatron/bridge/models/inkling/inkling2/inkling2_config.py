@@ -107,10 +107,6 @@ class Inkling2ModelConfig(BridgeHybridModelConfig):
     image_token_id: int | None = None
     """Placeholder token ID replaced by image features: ``<|unused_200054|>`` (200054) in the release."""
 
-    freeze_language_model: bool = False
-    freeze_vision_model: bool = False
-    freeze_vision_projection: bool = False
-
     @property
     def special_token_ids(self) -> dict[str, int]:
         """Return the media placeholder IDs for collators."""

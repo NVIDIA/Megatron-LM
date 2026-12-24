@@ -69,7 +69,9 @@ def test_muse_glimmer_fused_lora_rejects_unsupported_projection_split(monkeypatc
         bridge._merge_lora_adapter_weights(models, base, [adapter])
 
 
-@pytest.mark.parametrize("layout", ["matching", "extra_saved_layer", "missing_saved_layer"])
+@pytest.mark.parametrize(
+    "layout", ["matching", "extra_saved_layer", "missing_saved_layer", "mixed"]
+)
 def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config, layout):
     """The checkpoint export recovers both factors; merged export applies alpha/r * B @ A."""
     from safetensors.torch import load_file
@@ -110,9 +112,16 @@ def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config, layout):
             alpha=8,
             target_modules=["linear_proj" if layout == "extra_saved_layer" else local_target],
         )
+        if layout == "mixed":
+            from megatron.training.models import FreezeConfig
+
+            config.freeze = FreezeConfig(exclude_modules=["decoder.final_layernorm"])
         models = bridge.get_model(config, wrap_with_ddp=False)
         apply_lora(
-            models, config.peft, pg_collection=ProcessGroupCollection.use_mpu_process_groups()
+            models,
+            config.peft,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+            freeze=config.freeze,
         )
         adapter = models[0].decoder.layers[0].self_attention.linear_proj.adapter
         with torch.no_grad():
@@ -127,17 +136,25 @@ def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config, layout):
 
         checkpoint = tmp_path / "checkpoint"
         checkpoint.mkdir()
+        from megatron.training.peft.utils import checkpoint_kwargs
+
+        run_config.model = config
+        select = checkpoint_kwargs(models, run_config)["adapter_key_filter"]
         dist_checkpointing.save(
-            apply_peft_adapter_filter_to_state_dict(
-                _model_state_dict(models), lambda name: ".adapter." in name
-            ),
+            apply_peft_adapter_filter_to_state_dict(_model_state_dict(models), select),
             str(checkpoint),
         )
         config.peft.target_modules = [
             "linear_proj" if layout == "missing_saved_layer" else local_target
         ]
-        run_config.model = config
         run_config.to_yaml(str(checkpoint / "run_config.yaml"))
+        if layout == "mixed":
+            with pytest.raises(ValueError, match="fully trained base weights"):
+                bridge.export_adapter_ckpt(checkpoint, tmp_path / "hf", show_progress=False)
+            with pytest.raises(ValueError, match="fully trained base weights"):
+                list(bridge.export_adapter_weights(models))
+            assert not (tmp_path / "hf").exists()
+            return
         if layout != "matching":
             error = (
                 "absent from the reconstructed model"

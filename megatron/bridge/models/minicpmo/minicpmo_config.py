@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 from megatron.bridge.models.common.gpt.model_config import BridgeGPTModelConfig
+from megatron.training.config.utils import serialize_value
+from megatron.training.models import FreezeConfig
 
 
 @dataclass(kw_only=True)
@@ -30,17 +32,32 @@ class MiniCPMOModelConfig(BridgeGPTModelConfig):
     audio modules. AutoBridge sets it from its own ``trust_remote_code``, also when it loads a
     converted checkpoint."""
 
-    freeze_language_model: bool = False
-    """Freeze the Qwen3 language decoder, including its embedding and output layer."""
+    freeze: FreezeConfig | None = field(
+        default_factory=lambda: FreezeConfig(target_modules=["perception"])
+    )
+    """Keep both encoders and their projections frozen during language training."""
 
-    freeze_vision_model: bool = True
-    """Freeze the vision encoder (``vpm``)."""
+    @staticmethod
+    def upgrade_cfg_dict(config: dict[str, Any]) -> dict[str, Any]:
+        """Translate MiniCPM-o's previously enabled perception flags in saved recipes."""
+        fields = {
+            "freeze_vision_model": "perception.vpm",
+            "freeze_vision_projection": "perception.resampler",
+            "freeze_audio_model": "perception.apm",
+            "freeze_audio_projection": "perception.audio_projection_layer",
+        }
+        if fields.keys().isdisjoint(config):
+            return BridgeGPTModelConfig.upgrade_cfg_dict(config)
+        if "freeze" in config:
+            raise ValueError("Do not combine model.freeze with legacy MiniCPM-o freeze flags")
+        upgraded = dict(config)
+        targets = [path for key, path in fields.items() if upgraded.pop(key, True)]
+        if upgraded.pop("freeze_language_model", False):
+            targets.append("language_model")
+        if targets == list(fields.values()):
+            targets = ["perception"]
 
-    freeze_audio_model: bool = True
-    """Freeze the Whisper audio encoder (``apm``)."""
-
-    freeze_vision_projection: bool = True
-    """Freeze the resampler that projects vision features to the language model (``resampler``)."""
-
-    freeze_audio_projection: bool = True
-    """Freeze the audio features' projection to the language model (``audio_projection_layer``)."""
+        upgraded["freeze"] = (
+            serialize_value(FreezeConfig(target_modules=targets)) if targets else None
+        )
+        return upgraded

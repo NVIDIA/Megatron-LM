@@ -91,6 +91,7 @@ class BridgeHybridModelConfig(ModelConfigOverrideMixin, HybridModelConfig, Model
         Raises:
             ValueError: If ``mamba_chunk_size`` is not positive or both pattern fields are set.
         """
+        super().validate()
         if self.mamba_chunk_size < 1:
             raise ValueError("mamba_chunk_size must be at least 1.")
         if self.hybrid_override_pattern is not None and self.hybrid_layer_pattern is not None:

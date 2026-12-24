@@ -42,6 +42,7 @@ from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.config.utils import serialize_value
 from megatron.training.config.yaml_utils import safe_yaml_representers
+from megatron.training.models import FreezeConfig
 
 _BUILDER_MODULE = "megatron.bridge.models.qwen.qwen35.qwen35_vl_builder"
 
@@ -129,12 +130,12 @@ class TestQwen35VLModelConfig:
     def test_flat_overrides_route_to_their_owner(self):
         config = _model_config()
 
-        config.freeze_vision_model = True
+        config.freeze = FreezeConfig(target_modules=["vision_model"])
         config.vision_dp_when_cp = True
         config.tensor_model_parallel_size = 2
 
-        assert "freeze_vision_model" not in vars(config.transformer)
-        assert config.freeze_vision_model is True
+        assert "freeze" not in vars(config.transformer)
+        assert config.freeze == FreezeConfig(target_modules=["vision_model"])
         assert config.transformer.vision_dp_when_cp is True
         assert config.transformer.tensor_model_parallel_size == 2
         # The providers carried these as undeclared attributes; the builder config rejects them.
@@ -154,7 +155,7 @@ class TestQwen35VLModelConfig:
 
     def test_serialization_round_trip(self, tmp_path):
         config = _model_config(
-            freeze_vision_model=True,
+            freeze=FreezeConfig(target_modules=["vision_model"]),
             vision_recompute_granularity="full",
             vision_recompute_method="block",
             vision_recompute_num_layers=2,
@@ -175,7 +176,7 @@ class TestQwen35VLModelConfig:
         assert type(restored.vision_config) is type(config.vision_config)
         assert restored.vision_config.to_dict() == config.vision_config.to_dict()
         for name in (
-            "freeze_vision_model",
+            "freeze",
             "vision_recompute_granularity",
             "vision_recompute_method",
             "vision_recompute_num_layers",
@@ -231,7 +232,6 @@ class TestQwen35VLModelBuilder:
         stack = kwargs["language_transformer_layer_spec"].submodules
         assert stack.attention_layer.submodules.self_attention.module is Qwen3VLSelfAttention
         assert stack.gdn_layer.submodules.self_attention.module is not Qwen3VLSelfAttention
-        build_calls["model"].freeze.assert_not_called()
         # Without a Float16Module wrapper the vision encoder would stay in fp32.
         build_calls["model"].vision_model.to.assert_called_once_with(dtype=config.params_dtype)
 
@@ -290,17 +290,6 @@ class TestQwen35VLModelBuilder:
         assert config.hybrid_layer_pattern == original_pattern
         if vp_stage is not None:
             assert model.vp_stage == vp_stage
-
-    def test_build_model_freezes_requested_modules(self, build_calls):
-        config = _model_config(freeze_language_model=True, freeze_vision_projection=True)
-
-        Qwen35VLModelBuilder(config).build_model(
-            _pg_collection(), pre_process=True, post_process=True
-        )
-
-        build_calls["model"].freeze.assert_called_once_with(
-            freeze_language_model=True, freeze_vision_model=False, freeze_vision_projection=True
-        )
 
     def test_build_model_rejects_other_configs(self, build_calls):
         from megatron.bridge.models.common.transformer_config import TransformerConfig

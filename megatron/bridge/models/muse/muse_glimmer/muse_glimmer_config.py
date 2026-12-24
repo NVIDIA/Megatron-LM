@@ -86,9 +86,6 @@ class MuseGlimmerModelConfig(ModelConfigOverrideMixin, HybridModelConfig):
     vision_output_size: int = 6_144
     projector_hidden_size: int = 4_096
     projector_hidden_activation: str = "gelu"
-    freeze_language_model: bool = False
-    freeze_vision_model: bool = False
-    freeze_vision_projection: bool = False
     recompute_vision_layers: bool = False
 
     @property

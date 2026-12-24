@@ -19,7 +19,7 @@ class LoRAConfig:
     """Module names or full-path wildcard patterns to adapt."""
 
     exclude_modules: list[str] = field(default_factory=list)
-    """Module paths or names to leave frozen; exclusions take precedence."""
+    """Module paths or names to exclude from adapter insertion; exclusions take precedence."""
 
     dim: int = 32
     """Low-rank dimension."""

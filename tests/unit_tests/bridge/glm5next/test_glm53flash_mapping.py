@@ -36,8 +36,7 @@ def test_vlm_config_keeps_vision_trainable_and_copies_multimodal_config():
     provider = GLM53FlashBridge().hf_config_to_model_config(config)
     assert provider.vision_config is config.vision_config
     assert provider.spatial_merge_size == config.vision_config.spatial_merge_size
-    assert not provider.freeze_vision_model
-    assert not provider.freeze_vision_projection
+    assert provider.freeze is None
     for field in (
         "image_token_id",
         "video_token_id",

@@ -10,6 +10,7 @@ from megatron.core.enums import ModelType
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import MegatronModule
 from megatron.core.transformer.module import Float16Module
+from megatron.training.models.freeze import FreezeConfig
 from megatron.training.peft import LoRAConfig
 
 
@@ -59,8 +60,11 @@ class ModelConfig:
     'megatron.bridge.builders.GPTModelBuilder').
     """
 
+    freeze: FreezeConfig | None = field(default=None, kw_only=True)
+    """Optional selection of frozen or fully trainable base parameters."""
+
     peft: LoRAConfig | None = None
-    """Optional low-rank adapter settings; None leaves the base model unchanged."""
+    """Optional low-rank adapter settings, independent of the freeze policy."""
 
     # === ModelOpt ===
     restore_modelopt_state: bool = False
@@ -86,7 +90,14 @@ class ModelConfig:
     """
 
     def validate(self) -> None:
-        """Check adapter settings without changing them or requiring a runtime."""
+        """Check base and adapter settings without changing them or requiring a runtime."""
+        if self.freeze is not None:
+            self.freeze.validate(self.peft)
+            if getattr(getattr(self, "transformer", None), "freeze_base_model_for_mtp", False):
+                raise ValueError(
+                    "freeze_base_model_for_mtp already controls backbone gradients and router "
+                    "updates. Remove model.freeze or disable freeze_base_model_for_mtp."
+                )
         if self.peft is not None:
             self.peft.validate()
 
