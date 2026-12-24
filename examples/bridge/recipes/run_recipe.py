@@ -16,6 +16,10 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from pprint import pformat
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from megatron.training.config import PretrainConfigContainer
 
 
 def _load_callable(path: str) -> Callable:
@@ -63,6 +67,11 @@ def main(argv: list[str] | None = None) -> None:
     if root not in sys.path:
         sys.path.insert(0, root)
 
+    run_config(_load_callable(options.recipe)(), options.overrides, dry_run=options.dry_run)
+
+
+def run_config(config: "PretrainConfigContainer", overrides: list[str], *, dry_run: bool) -> None:
+    """Apply native overrides, then validate or train a constructed recipe."""
     import torch
 
     from megatron.core._rank_utils import safe_get_rank
@@ -71,12 +80,11 @@ def main(argv: list[str] | None = None) -> None:
     from megatron.training.config import PretrainConfigContainer
     from megatron.training.config.utils import apply_config_overrides
 
-    config = _load_callable(options.recipe)()
     if not isinstance(config, PretrainConfigContainer):
         raise TypeError("Recipe must return an MLM PretrainConfigContainer")
-    apply_config_overrides(config, options.overrides)
+    apply_config_overrides(config, overrides)
     forward_step = _resolve_forward_step(config.forward_step)
-    if options.dry_run:
+    if dry_run:
         config.validate()
         if safe_get_rank() == 0:
             sys.stdout.write(f"Recipe config (not finalized):\n{pformat(config.to_dict())}\n")
