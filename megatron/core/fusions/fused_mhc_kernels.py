@@ -17,7 +17,7 @@ Four fused operations:
 Determinism:
   The native, Triton, and cuTile backends are currently tagged ``unknown``.
   Numerical and gradient parity are covered, but bit-exact repeatability has
-  not been certified. The accelerated backends use timing-based autotuning.
+  not been certified. cuTile uses fixed launch configurations in deterministic mode.
 """
 
 import logging
@@ -32,9 +32,15 @@ import torch
 from torch import Tensor
 
 from megatron.core._rank_utils import log_single_rank, safe_get_rank
+from megatron.core.tuning.policy import use_deterministic_mode
 
 logger = logging.getLogger(__name__)
 LOG2E = math.log2(math.e)
+
+
+def _cutile_autotune_enabled(deterministic: bool) -> bool:
+    """Use timed configurations only when both the model and runtime permit them."""
+    return _CUTILE_EXPERIMENTAL_AVAILABLE and not (deterministic or use_deterministic_mode())
 
 
 def _env_flag(name: str) -> bool:
@@ -256,6 +262,40 @@ def _backend_uses_cutile(backend: MHCBackend) -> bool:
     return backend in ("auto", "cutile") and is_cutile_available()
 
 
+def mhc_grad_sink_enabled() -> bool:
+    """Whether fused mHC consumers may accumulate the residual-stream dX in place.
+
+    See ``MHCStreamGradSink`` in ``megatron.core.transformer.hyper_connection``.
+    ``MHC_DISABLE_GRAD_SINK=1`` restores the separate per-consumer gradients
+    and the 3-way sum in ``BroadcastTensorFused.backward``.
+    """
+    return not _env_flag("MHC_DISABLE_GRAD_SINK")
+
+
+def _check_accumulation_target(
+    target: Tensor, shape: Tuple[int, ...], dtype: torch.dtype
+) -> Tensor:
+    """Validate a caller-owned gradient buffer and view it as ``shape``."""
+    if target.dtype != dtype or target.numel() != math.prod(shape) or not target.is_contiguous():
+        raise ValueError(
+            f"mHC accumulation target {tuple(target.shape)}/{target.dtype} does not match "
+            f"{tuple(shape)}/{dtype} or is not contiguous"
+        )
+    return target.view(shape)
+
+
+def _claim_grad_sink(grad_sink, grad_like: Tensor, needs_grad: bool):
+    """Decide how a sink-aware backward produces the gradient shaped like ``grad_like``.
+
+    Returns ``(use_sink, target)``: ``use_sink`` is False when the producer must
+    return its gradient through autograd as usual; otherwise ``target`` is the
+    shared buffer to accumulate into, or None when this producer writes first.
+    """
+    if grad_sink is None or not needs_grad or not grad_sink.accepts(grad_like):
+        return False, None
+    return True, grad_sink.claim(grad_like.shape)
+
+
 # ============================================================================
 # Triton implementations (only defined when triton is available)
 # ============================================================================
@@ -388,13 +428,19 @@ if _TRITON_AVAILABLE:
         tl.store(grad_inp_ptr + mat_ptrs, grad.to(grad_inp_ptr.dtype.element_ty))
 
     def _triton_sinkhorn_fwd(
-        input_logits: Tensor, num_iterations: int, eps: float = 1e-6
+        input_logits: Tensor,
+        num_iterations: int,
+        eps: float = 1e-6,
+        out_dtype: Optional[torch.dtype] = None,
     ) -> Tuple[Tensor, Tensor]:
         original_shape = input_logits.shape
         hc = original_shape[-1]
         N_batch = input_logits.numel() // (hc * hc)
         dev = input_logits.device
-        out = torch.empty(N_batch, hc, hc, dtype=input_logits.dtype, device=dev)
+        # The kernel iterates in fp32 and rounds once on the store, so emitting
+        # ``out_dtype`` directly is bit-identical to ``out.to(out_dtype)``.
+        out_dtype = input_logits.dtype if out_dtype is None else out_dtype
+        out = torch.empty(N_batch, hc, hc, dtype=out_dtype, device=dev)
         M_init = torch.empty(N_batch, hc, hc, dtype=input_logits.dtype, device=dev)
         inp = input_logits.contiguous().view(N_batch, hc, hc)
         _triton_sinkhorn_fwd_kernel[(N_batch,)](inp, out, M_init, N_batch, eps, hc, num_iterations)
@@ -407,7 +453,9 @@ if _TRITON_AVAILABLE:
         hc = original_shape[-1]
         N_batch = grad_output.numel() // (hc * hc)
         dev = grad_output.device
-        grad_input = torch.empty(N_batch, hc, hc, dtype=grad_output.dtype, device=dev)
+        # The input gradient follows the logits (M_init) dtype, not the output
+        # dtype: the forward may emit a lower-precision output.
+        grad_input = torch.empty(N_batch, hc, hc, dtype=M_init.dtype, device=dev)
         go = grad_output.contiguous().view(N_batch, hc, hc)
         mi = M_init.contiguous().view(N_batch, hc, hc)
         ws_M = torch.empty(N_batch * 2 * num_iterations * hc * hc, dtype=torch.float32, device=dev)
@@ -422,9 +470,15 @@ if _TRITON_AVAILABLE:
         """Autograd wrapper for Triton fused Sinkhorn."""
 
         @staticmethod
-        def forward(ctx, input_logits: Tensor, num_iterations: int, eps: float = 1e-6):
+        def forward(
+            ctx,
+            input_logits: Tensor,
+            num_iterations: int,
+            eps: float = 1e-6,
+            out_dtype: Optional[torch.dtype] = None,
+        ):
             """Run Triton Sinkhorn forward and save initial matrix for backward."""
-            out, M_init = _triton_sinkhorn_fwd(input_logits, num_iterations, eps)
+            out, M_init = _triton_sinkhorn_fwd(input_logits, num_iterations, eps, out_dtype)
             ctx.save_for_backward(M_init)
             ctx.num_iterations = num_iterations
             ctx.eps = eps
@@ -435,13 +489,21 @@ if _TRITON_AVAILABLE:
             """Run Triton Sinkhorn backward."""
             (M_init,) = ctx.saved_tensors
             grad_input = _triton_sinkhorn_bwd(grad_output, M_init, ctx.num_iterations, ctx.eps)
-            return grad_input, None, None
+            return grad_input, None, None, None
 
     def triton_fused_sinkhorn(
-        input_logits: Tensor, num_iterations: int, eps: float = 1e-6
+        input_logits: Tensor,
+        num_iterations: int,
+        eps: float = 1e-6,
+        out_dtype: Optional[torch.dtype] = None,
     ) -> Tensor:
-        """Apply Triton fused Sinkhorn with autograd support."""
-        return TritonFusedSinkhorn.apply(input_logits, num_iterations, eps)
+        """Apply Triton fused Sinkhorn with autograd support.
+
+        ``out_dtype`` (default: the input dtype) only changes the dtype of the
+        returned matrix; the iterations run in fp32 and the input gradient keeps
+        the input dtype.
+        """
+        return TritonFusedSinkhorn.apply(input_logits, num_iterations, eps, out_dtype)
 
     # ============================================================================
     # H_aggregate forward
@@ -643,6 +705,9 @@ if _TRITON_AVAILABLE:
             for nw in (2, 4, 8)
         ],
         key=["C", "N"],
+        # With ACCUMULATE the kernel reads g_orig back; every benchmarked config
+        # must start from the caller's values, not from the previous trial.
+        restore_value=["g_orig_ptr"],
     )
     @triton.jit
     def _triton_hpb_bwd_g_x_orig_kernel(
@@ -663,10 +728,11 @@ if _TRITON_AVAILABLE:
         stride_orig_s,
         stride_orig_n,
         stride_orig_c,
+        ACCUMULATE: tl.constexpr,
         BLOCK_C: tl.constexpr,
         BLOCK_S: tl.constexpr,
     ):
-        """g_x = hp @ go, g_orig = hr @ go."""
+        """g_x = hp @ go, g_orig = hr @ go (``g_orig += hr @ go`` with ACCUMULATE)."""
         pid_s = tl.program_id(0)
         pid_c = tl.program_id(1)
         offs_s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
@@ -704,11 +770,12 @@ if _TRITON_AVAILABLE:
                     other=0.0,
                 ).to(tl.float32)
                 g_orig_i += hr_ij[:, None] * go_j
-            tl.store(
-                g_orig_ptr + offs_s[:, None] * stride_orig_s + i * stride_orig_n + offs_c[None, :],
-                g_orig_i.to(g_orig_ptr.dtype.element_ty),
-                mask=mask_2d,
+            g_orig_ptrs = (
+                g_orig_ptr + offs_s[:, None] * stride_orig_s + i * stride_orig_n + offs_c[None, :]
             )
+            if ACCUMULATE:
+                g_orig_i += tl.load(g_orig_ptrs, mask=mask_2d, other=0.0).to(tl.float32)
+            tl.store(g_orig_ptrs, g_orig_i.to(g_orig_ptr.dtype.element_ty), mask=mask_2d)
 
     @triton.autotune(
         configs=[
@@ -817,13 +884,23 @@ if _TRITON_AVAILABLE:
         h_post: Tensor,
         x: Tensor,
         bias: Optional[Tensor],
+        g_res_out: Optional[Tensor] = None,
     ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Optional[Tensor]]:
+        """Backward of h_post_bda.
+
+        When ``g_res_out`` is given, the residual gradient is accumulated into it
+        in place (fp32 add, one rounding) and it is returned as ``g_res``.
+        """
         s, b, n, C = original_residual.shape
         sb = s * b
         dev = h_res.device
 
         g_hr = torch.empty(sb, n, n, dtype=h_res.dtype, device=dev)
-        g_res = torch.empty(sb, n, C, dtype=original_residual.dtype, device=dev)
+        accumulate = g_res_out is not None
+        if accumulate:
+            g_res = _check_accumulation_target(g_res_out, (sb, n, C), original_residual.dtype)
+        else:
+            g_res = torch.empty(sb, n, C, dtype=original_residual.dtype, device=dev)
         g_hp = torch.empty(sb, n, dtype=h_post.dtype, device=dev)
         g_x = torch.empty(sb, C, dtype=x.dtype, device=dev)
 
@@ -852,6 +929,7 @@ if _TRITON_AVAILABLE:
             g_res.stride(0),
             g_res.stride(1),
             g_res.stride(2),
+            ACCUMULATE=accumulate,
         )
 
         grid_b = lambda META: (triton.cdiv(sb, META["BLOCK_S"]),)
@@ -994,21 +1072,28 @@ if _CUTILE_AVAILABLE:
     _sinkhorn_bwd_best_cfg: dict = {}
 
     def _cutile_sinkhorn_fwd(
-        input_logits: Tensor, num_iterations: int, eps: float = 1e-6
+        input_logits: Tensor,
+        num_iterations: int,
+        eps: float = 1e-6,
+        out_dtype: Optional[torch.dtype] = None,
+        deterministic: bool = False,
     ) -> Tuple[Tensor, Tensor]:
         original_shape = input_logits.shape
         hc = original_shape[-1]
         N_batch = input_logits.numel() // (hc * hc)
         dev = input_logits.device
         stream = torch.cuda.current_stream()
-        out = torch.empty(N_batch, hc, hc, dtype=input_logits.dtype, device=dev)
+        # Iterations run in fp32 and round once on the store (see the Triton path).
+        out_dtype = input_logits.dtype if out_dtype is None else out_dtype
+        out = torch.empty(N_batch, hc, hc, dtype=out_dtype, device=dev)
         M_init = torch.empty(N_batch, hc, hc, dtype=input_logits.dtype, device=dev)
         inp = input_logits.view(N_batch, hc, hc)
 
         cache_key = (N_batch, hc, num_iterations)
-        cached = _sinkhorn_fwd_best_cfg.get(cache_key)
+        autotune = _cutile_autotune_enabled(deterministic)
+        cached = _sinkhorn_fwd_best_cfg.get(cache_key) if autotune else None
 
-        if cached is not None or not _CUTILE_EXPERIMENTAL_AVAILABLE:
+        if cached is not None or not autotune:
             ts = cached if cached is not None else math.gcd(N_batch, 128)
             ct.launch(
                 stream,
@@ -1041,19 +1126,25 @@ if _CUTILE_AVAILABLE:
         return out.view(original_shape), M_init.view(original_shape)
 
     def _cutile_sinkhorn_bwd(
-        grad_output: Tensor, M_init: Tensor, num_iterations: int, eps: float = 1e-6
+        grad_output: Tensor,
+        M_init: Tensor,
+        num_iterations: int,
+        eps: float = 1e-6,
+        deterministic: bool = False,
     ) -> Tensor:
         original_shape = grad_output.shape
         hc = original_shape[-1]
         N_batch = grad_output.numel() // (hc * hc)
         dev = grad_output.device
         stream = torch.cuda.current_stream()
-        grad_input = torch.empty(N_batch, hc, hc, dtype=grad_output.dtype, device=dev)
+        # Follow the logits dtype; the forward output may be lower precision.
+        grad_input = torch.empty(N_batch, hc, hc, dtype=M_init.dtype, device=dev)
         go = grad_output.view(N_batch, hc, hc)
         mi = M_init.view(N_batch, hc, hc)
 
         cache_key = (N_batch, hc, num_iterations)
-        cached = _sinkhorn_bwd_best_cfg.get(cache_key)
+        autotune = _cutile_autotune_enabled(deterministic)
+        cached = _sinkhorn_bwd_best_cfg.get(cache_key) if autotune else None
 
         def _alloc_and_launch(ts):
             ws_M = torch.empty(
@@ -1068,7 +1159,7 @@ if _CUTILE_AVAILABLE:
                 (go, mi, grad_input, ws_M, ws_rs, ws_cs, eps, hc, num_iterations, ts),
             )
 
-        if cached is not None or not _CUTILE_EXPERIMENTAL_AVAILABLE:
+        if cached is not None or not autotune:
             ts = cached if cached is not None else math.gcd(N_batch, 128)
             _alloc_and_launch(ts)
         else:
@@ -1121,8 +1212,10 @@ if _CUTILE_AVAILABLE:
             acc = ct.sum(x_tile * h_tile, axis=1).astype(ct.float32)
             ct.store(out, index=(pid, j), tile=acc.astype(out.dtype))
 
-    @ct.kernel
-    def _ct_h_agg_bwd_kernel(go, x, h_pre, gx, gh, N: ConstInt, TILE_M: ConstInt, TILE_C: ConstInt):
+    def _ct_h_agg_bwd_kernel_impl(
+        go, x, h_pre, gx, gh, N: ConstInt, TILE_M: ConstInt, TILE_C: ConstInt, ACCUMULATE: ConstInt
+    ):
+        """gx = go * h_pre (``gx += go * h_pre`` in fp32 with ACCUMULATE), gh = sum_c go * x."""
         pid = ct.bid(0)
         num_c_tiles = ct.num_tiles(go, axis=1, shape=(TILE_M, TILE_C))
         h_tile = ct.load(h_pre, index=(pid, 0), shape=(TILE_M, N), padding_mode=PAD_ZERO)
@@ -1136,12 +1229,29 @@ if _CUTILE_AVAILABLE:
             x_tile = ct.load(
                 x, index=(pid, 0, ct_idx), shape=(TILE_M, N, TILE_C), padding_mode=PAD_ZERO
             )
-            gx_tile = go_expanded * h_expanded
-            ct.store(gx, index=(pid, 0, ct_idx), tile=gx_tile.astype(gx.dtype))
+            if ACCUMULATE:
+                gx_prev = ct.load(
+                    gx, index=(pid, 0, ct_idx), shape=(TILE_M, N, TILE_C), padding_mode=PAD_ZERO
+                )
+                gx_acc = go_expanded.astype(ct.float32) * h_expanded.astype(ct.float32)
+                gx_acc = gx_acc + gx_prev.astype(ct.float32)
+                ct.store(gx, index=(pid, 0, ct_idx), tile=gx_acc.astype(gx.dtype))
+            else:
+                gx_tile = go_expanded * h_expanded
+                ct.store(gx, index=(pid, 0, ct_idx), tile=gx_tile.astype(gx.dtype))
             # Reduce in fp32: the torch reference evaluates this product in fp32
             # under torch.compile, and a bf16 product makes grad_h ~3x noisier.
             gh_acc += ct.sum(go_expanded.astype(ct.float32) * x_tile.astype(ct.float32), axis=2)
         ct.store(gh, index=(pid, 0), tile=gh_acc.astype(gh.dtype))
+
+    _ct_h_agg_bwd_kernel = ct.kernel(_ct_h_agg_bwd_kernel_impl)
+    # The accumulating launch moves 1.5x the bytes of the plain one, but with
+    # the plain launch's (4 rows x 1024) tiles it ran ~2x the cost of that extra
+    # read on GB200 (DSv4: sb=4096, n=4, C=7168; 87 us plain, 150 us
+    # accumulating). One row per block with wider C tiles and 4 resident CTAs
+    # per SM keeps enough loads in flight: 115 us. The plain launch does not
+    # gain from it.
+    _ct_h_agg_bwd_acc_kernel = ct.kernel(_ct_h_agg_bwd_kernel_impl, occupancy=4)
 
     def _cutile_h_aggregate_fwd(x: Tensor, h_pre: Tensor, out: Optional[Tensor] = None) -> Tensor:
         s, b, n, C = x.shape
@@ -1176,24 +1286,34 @@ if _CUTILE_AVAILABLE:
         return out
 
     def _cutile_h_aggregate_bwd(
-        grad_output: Tensor, x: Tensor, h_pre: Tensor
+        grad_output: Tensor, x: Tensor, h_pre: Tensor, gx_out: Optional[Tensor] = None
     ) -> Tuple[Tensor, Tensor]:
+        """Backward of h_aggregate; accumulates into ``gx_out`` in place when given."""
         s, b, n, C = x.shape
         sb = s * b
         stream = torch.cuda.current_stream()
-        gx = torch.empty(sb, n, C, dtype=x.dtype, device=x.device)
+        accumulate = gx_out is not None
+        if accumulate:
+            gx = _check_accumulation_target(gx_out, (sb, n, C), x.dtype)
+        else:
+            gx = torch.empty(sb, n, C, dtype=x.dtype, device=x.device)
         gh = torch.empty(sb, n, dtype=h_pre.dtype, device=x.device)
         go_flat = grad_output.view(sb, C)
         x_flat = x.view(sb, n, C)
         h_flat = h_pre.view(sb, n)
 
         # Autotune disabled — causes cudaErrorLaunchFailure during training.
-        tm, tc = math.gcd(sb, 4), math.gcd(C, 1024)
+        if accumulate:
+            # Partial C tiles are fine: loads pad with zeros, stores drop
+            # out-of-bounds elements.
+            kernel, tm, tc = _ct_h_agg_bwd_acc_kernel, 1, min(2048, _next_power_of_2(C))
+        else:
+            kernel, tm, tc = _ct_h_agg_bwd_kernel, math.gcd(sb, 4), math.gcd(C, 1024)
         ct.launch(
             stream,
             (math.ceil(sb / tm),),
-            _ct_h_agg_bwd_kernel,
-            (go_flat, x_flat, h_flat, gx, gh, n, tm, tc),
+            kernel,
+            (go_flat, x_flat, h_flat, gx, gh, n, tm, tc, int(accumulate)),
         )
 
         return gx.view(s, b, n, C), gh.view(s, b, n)
@@ -1253,9 +1373,17 @@ if _CUTILE_AVAILABLE:
 
     @ct.kernel
     def _ct_hpb_bwd_g_x_orig_kernel(
-        go, hr, hp, g_orig, g_x, N: ConstInt, TILE_C: ConstInt, TILE_SIZE: ConstInt
+        go,
+        hr,
+        hp,
+        g_orig,
+        g_x,
+        N: ConstInt,
+        TILE_C: ConstInt,
+        TILE_SIZE: ConstInt,
+        ACCUMULATE: ConstInt,
     ):
-        """Compute g_x = hp @ go and g_orig = hr @ go.
+        """Compute g_x = hp @ go and g_orig = hr @ go (``g_orig +=`` with ACCUMULATE).
 
         Grid: (ceil(sb / TILE_SIZE), ceil(C / TILE_C)).
         2D grid — no loop, no accumulators.
@@ -1281,7 +1409,14 @@ if _CUTILE_AVAILABLE:
             index=(pid, ct_idx),
             tile=ct.reshape(g_x_tile, (TILE_SIZE, TILE_C)).astype(g_x.dtype),
         )
-        ct.store(g_orig, index=(pid, 0, ct_idx), tile=g_orig_tile.astype(g_orig.dtype))
+        if ACCUMULATE:
+            g_orig_prev = ct.load(
+                g_orig, index=(pid, 0, ct_idx), shape=(TILE_SIZE, N, TILE_C), padding_mode=PAD_ZERO
+            )
+            g_orig_acc = g_orig_tile + g_orig_prev.astype(ct.float32)
+            ct.store(g_orig, index=(pid, 0, ct_idx), tile=g_orig_acc.astype(g_orig.dtype))
+        else:
+            ct.store(g_orig, index=(pid, 0, ct_idx), tile=g_orig_tile.astype(g_orig.dtype))
 
     @ct.kernel
     def _ct_hpb_bwd_g_hp_hr_kernel(
@@ -1358,7 +1493,12 @@ if _CUTILE_AVAILABLE:
     _hpb_bwd_g_hp_hr_best_cfg: dict = {}
 
     def _cutile_h_post_bda_fwd(
-        h_res: Tensor, original_residual: Tensor, h_post: Tensor, x: Tensor, bias: Optional[Tensor]
+        h_res: Tensor,
+        original_residual: Tensor,
+        h_post: Tensor,
+        x: Tensor,
+        bias: Optional[Tensor],
+        deterministic: bool = False,
     ) -> Tensor:
         s, b, n, C = original_residual.shape
         sb = s * b
@@ -1370,7 +1510,8 @@ if _CUTILE_AVAILABLE:
         x_flat = x.view(sb, C)
 
         cache_key = (sb, n, C, bias is not None)
-        cached = _hpb_fwd_best_cfg.get(cache_key)
+        autotune = _cutile_autotune_enabled(deterministic)
+        cached = _hpb_fwd_best_cfg.get(cache_key) if autotune else None
         kernel = _ct_hpb_fwd_bias_kernel if bias is not None else _ct_hpb_fwd_kernel
 
         # Autotune disabled — causes cudaErrorLaunchFailure during training.
@@ -1393,12 +1534,19 @@ if _CUTILE_AVAILABLE:
         h_post: Tensor,
         x: Tensor,
         bias: Optional[Tensor],
+        g_res_out: Optional[Tensor] = None,
+        deterministic: bool = False,
     ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Optional[Tensor]]:
+        """Backward of h_post_bda; accumulates g_res into ``g_res_out`` when given."""
         s, b, n, C = original_residual.shape
         sb = s * b
         stream = torch.cuda.current_stream()
         g_hr = torch.empty(sb, n, n, dtype=h_res.dtype, device=h_res.device)
-        g_res = torch.empty(sb, n, C, dtype=original_residual.dtype, device=h_res.device)
+        accumulate = g_res_out is not None
+        if accumulate:
+            g_res = _check_accumulation_target(g_res_out, (sb, n, C), original_residual.dtype)
+        else:
+            g_res = torch.empty(sb, n, C, dtype=original_residual.dtype, device=h_res.device)
         g_hp = torch.empty(sb, n, dtype=h_post.dtype, device=h_res.device)
         g_x = torch.empty(sb, C, dtype=x.dtype, device=h_res.device)
         go_flat = grad_output.view(sb, n, C)
@@ -1409,9 +1557,10 @@ if _CUTILE_AVAILABLE:
 
         # --- Kernel A: g_x, g_orig (2D grid, no loop) ---
         cache_key_a = ('hpb_bwd_g_x_orig', sb, n, C)
-        cached_a = _hpb_bwd_g_x_orig_best_cfg.get(cache_key_a)
+        autotune = _cutile_autotune_enabled(deterministic)
+        cached_a = _hpb_bwd_g_x_orig_best_cfg.get(cache_key_a) if autotune else None
 
-        if cached_a is not None or not _CUTILE_EXPERIMENTAL_AVAILABLE:
+        if cached_a is not None or not autotune:
             if cached_a is not None:
                 ts, tc = cached_a
             else:
@@ -1420,12 +1569,15 @@ if _CUTILE_AVAILABLE:
                 stream,
                 (math.ceil(sb / ts), math.ceil(C / tc)),
                 _ct_hpb_bwd_g_x_orig_kernel,
-                (go_flat, hr_flat, hp_flat, g_res, g_x, n, tc, ts),
+                (go_flat, hr_flat, hp_flat, g_res, g_x, n, tc, ts, int(accumulate)),
             )
         else:
             from types import SimpleNamespace
 
             configs = [SimpleNamespace(**c) for c in _hpb_autotune_configs(sb, C)]
+            # Autotuning launches every config; an accumulating launch must run
+            # exactly once on the real buffer, so tune against a scratch copy.
+            g_res_tune = torch.empty_like(g_res) if accumulate else g_res
             tuned = ct_experimental.autotune_launch(
                 stream,
                 grid_fn=lambda cfg: (math.ceil(sb / cfg.TILE_SIZE), math.ceil(C / cfg.TILE_C)),
@@ -1434,11 +1586,12 @@ if _CUTILE_AVAILABLE:
                     go_flat,
                     hr_flat,
                     hp_flat,
-                    g_res,
+                    g_res_tune,
                     g_x,
                     n,
                     cfg.TILE_C,
                     cfg.TILE_SIZE,
+                    int(accumulate),
                 ),
                 search_space=configs,
             )
@@ -1448,17 +1601,27 @@ if _CUTILE_AVAILABLE:
                 stream,
                 (math.ceil(sb / best.TILE_SIZE), math.ceil(C / best.TILE_C)),
                 _ct_hpb_bwd_g_x_orig_kernel,
-                (go_flat, hr_flat, hp_flat, g_res, g_x, n, best.TILE_C, best.TILE_SIZE),
+                (
+                    go_flat,
+                    hr_flat,
+                    hp_flat,
+                    g_res,
+                    g_x,
+                    n,
+                    best.TILE_C,
+                    best.TILE_SIZE,
+                    int(accumulate),
+                ),
             )
 
         # --- Kernel B: g_hp, g_hr (1D grid, loops C-tiles) ---
         cache_key_b = ('hpb_bwd_g_hp_hr', sb, n, C, bias is not None)
-        cached_b = _hpb_bwd_g_hp_hr_best_cfg.get(cache_key_b)
+        cached_b = _hpb_bwd_g_hp_hr_best_cfg.get(cache_key_b) if autotune else None
         hp_hr_kernel = (
             _ct_hpb_bwd_g_hp_hr_bias_kernel if bias is not None else _ct_hpb_bwd_g_hp_hr_kernel
         )
 
-        if cached_b is not None or not _CUTILE_EXPERIMENTAL_AVAILABLE:
+        if cached_b is not None or not autotune:
             if cached_b is not None:
                 ts, tc = cached_b
             else:
@@ -1575,6 +1738,8 @@ if _CUTILE_AVAILABLE:
         H_RES,
         R,
         PROJ_OUT,
+        H_PRE_LP,
+        H_POST_LP,
         M: int,
         N: int,
         K: int,
@@ -1584,12 +1749,16 @@ if _CUTILE_AVAILABLE:
         TILE_SIZE_M: ConstInt,
         TILE_SIZE_N: ConstInt,
         SPLIT_K: ConstInt,
+        STORE_LP: ConstInt,
     ):
         """Reduce split-K partial proj/norm, compute r, and apply compute_h activations.
 
         Grid: (ceil(M / TILE_SIZE_M),).
         TILE_SIZE_N = next_power_of_2(N) so one tile covers the full N dimension.
         Alpha_{pre,post,res} are [1] tensors (scalar parameters).
+        When STORE_LP is set, h_pre/h_post are also stored in H_PRE_LP/H_POST_LP
+        (the activation dtype). Both stores round the same fp32 value once, so
+        the low-precision copy is bit-identical to casting H_PRE/H_POST.
         """
         bid_m = ct.bid(0)
         num_bid_m = ct.cdiv(M, TILE_SIZE_M)
@@ -1643,6 +1812,9 @@ if _CUTILE_AVAILABLE:
 
         ct.store(H_PRE, index=(bid_m, 0), tile=h_pre.astype(H_PRE.dtype))
         ct.store(H_POST, index=(bid_m, 0), tile=h_post.astype(H_POST.dtype))
+        if STORE_LP:
+            ct.store(H_PRE_LP, index=(bid_m, 0), tile=h_pre.astype(H_PRE_LP.dtype))
+            ct.store(H_POST_LP, index=(bid_m, 0), tile=h_post.astype(H_POST_LP.dtype))
 
         for res_chunk in ct.static_iter(range(n)):
             res_accum = ct.full((TILE_SIZE_M, n), 0.0, dtype=ct.float32)
@@ -1742,7 +1914,9 @@ if _CUTILE_AVAILABLE:
         tile_n: int,
         split_k: int,
         out_dtype: torch.dtype,
-    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        lp_dtype: Optional[torch.dtype] = None,
+        deterministic: bool = False,
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Optional[Tensor], Optional[Tensor]]:
         """Launch reduce split-K + compute_h kernel.
 
         Returns:
@@ -1751,6 +1925,8 @@ if _CUTILE_AVAILABLE:
             h_res: [M, n*n] residual logits
             r: [M, 1]  r = norm / sqrt(K)
             proj_reduced: [M, N] reduced projection (for backward)
+            h_pre_lp: [M, n] h_pre in ``lp_dtype``, or None when not requested
+            h_post_lp: [M, n] h_post in ``lp_dtype``, or None when not requested
         """
         dev = proj_acc.device
         stream = torch.cuda.current_stream()
@@ -1765,10 +1941,19 @@ if _CUTILE_AVAILABLE:
         h_res_out = torch.empty(M, N - 2 * n, dtype=out_dtype, device=dev)
         r_out = torch.empty(M, 1, dtype=out_dtype, device=dev)
         proj_out = torch.empty(M, N, dtype=proj_acc.dtype, device=dev)
+        # Optional activation-dtype copies of h_pre/h_post, written by the same
+        # kernel so the caller does not launch separate cast kernels.
+        store_lp = lp_dtype is not None and lp_dtype != out_dtype
+        if store_lp:
+            h_pre_lp = torch.empty(M, n, dtype=lp_dtype, device=dev)
+            h_post_lp = torch.empty(M, n, dtype=lp_dtype, device=dev)
+        else:
+            h_pre_lp = h_post_lp = None
 
         default_tm = _default_reduce_compute_h_tile_m(M)
         cache_key = (M, N, K, n, split_k)
-        cached = _reduce_compute_h_best_cfg.get(cache_key)
+        autotune = _cutile_autotune_enabled(deterministic)
+        cached = _reduce_compute_h_best_cfg.get(cache_key) if autotune else None
 
         def _make_args(tm):
             return (
@@ -1783,6 +1968,9 @@ if _CUTILE_AVAILABLE:
                 h_res_out,
                 r_out,
                 proj_out,
+                # Unused placeholders when the low-precision copies are off.
+                h_pre_lp if store_lp else h_pre_out,
+                h_post_lp if store_lp else h_post_out,
                 M,
                 N,
                 K,
@@ -1792,9 +1980,10 @@ if _CUTILE_AVAILABLE:
                 tm,
                 tile_n,
                 split_k,
+                int(store_lp),
             )
 
-        if cached is not None or not _CUTILE_EXPERIMENTAL_AVAILABLE:
+        if cached is not None or not autotune:
             tm = cached if cached is not None else default_tm
             ct.launch(stream, (math.ceil(M / tm),), _ct_reduce_compute_h_kernel, _make_args(tm))
         else:
@@ -1814,7 +2003,7 @@ if _CUTILE_AVAILABLE:
                 stream, (math.ceil(M / best_tm),), _ct_reduce_compute_h_kernel, _make_args(best_tm)
             )
 
-        return h_pre_out, h_post_out, h_res_out, r_out, proj_out
+        return h_pre_out, h_post_out, h_res_out, r_out, proj_out, h_pre_lp, h_post_lp
 
     # -- Combined proj_rms + compute_h forward --------------------------------
 
@@ -1828,7 +2017,9 @@ if _CUTILE_AVAILABLE:
         n: int,
         eps: float,
         compute_h_eps: float,
-    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        lp_dtype: Optional[torch.dtype] = None,
+        deterministic: bool = False,
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Optional[Tensor], Optional[Tensor]]:
         """Fused proj_rms + compute_h forward.
 
         Launches the existing _ct_proj_rms_fwd_kernel (split-K matmul + partial norm),
@@ -1840,6 +2031,8 @@ if _CUTILE_AVAILABLE:
             h_res: [M, n*n] residual logits
             r: [M, 1] r = norm / sqrt(K)
             proj_reduced: [M, N] reduced projection (for backward)
+            h_pre_lp: [M, n] h_pre in ``lp_dtype`` (None unless requested and different)
+            h_post_lp: [M, n] h_post in ``lp_dtype`` (None unless requested and different)
         """
         M, K = x.shape
         N = weight.shape[0]
@@ -1853,9 +2046,10 @@ if _CUTILE_AVAILABLE:
         stream = torch.cuda.current_stream()
 
         cache_key = (M, N, K)
-        cached = _proj_rms_fwd_best_cfg.get(cache_key)
+        autotune = _cutile_autotune_enabled(deterministic)
+        cached = _proj_rms_fwd_best_cfg.get(cache_key) if autotune else None
 
-        if cached is not None or not _CUTILE_EXPERIMENTAL_AVAILABLE:
+        if cached is not None or not autotune:
             if cached is not None:
                 tm, tn, tk, split_k = cached
             else:
@@ -1966,7 +2160,7 @@ if _CUTILE_AVAILABLE:
                 )
 
         # Launch reduce + compute_h kernel
-        h_pre, h_post, h_res, r, proj_reduced = _cutile_reduce_compute_h(
+        return _cutile_reduce_compute_h(
             proj_acc,
             norm_acc,
             bias,
@@ -1983,8 +2177,9 @@ if _CUTILE_AVAILABLE:
             TILE_N,
             split_k,
             torch.promote_types(x.dtype, weight.dtype),
+            lp_dtype,
+            deterministic=deterministic,
         )
-        return h_pre, h_post, h_res, r, proj_reduced
 
     # -- Fused compute_h + proj_rms backward kernels ----------------------------
 
@@ -2125,7 +2320,7 @@ if _CUTILE_AVAILABLE:
 
         ct.store(GRAD_R_TOTAL, index=(tile_m_id, 0), tile=grad_r_total.astype(GRAD_R_TOTAL.dtype))
 
-    @ct.kernel
+    @ct.kernel(occupancy=2)
     def _ct_fused_grad_x_weight_kernel(
         X,  # [M, K]
         WEIGHT,  # [N, K]
@@ -2133,22 +2328,28 @@ if _CUTILE_AVAILABLE:
         GRAD_R_TOTAL,  # [M, 1] precomputed
         R,  # [M, 1]
         GRAD_X,  # [M, K] output
-        GRAD_WEIGHT,  # [N, K] output
+        GRAD_WEIGHT,  # [M_SPLITS, N, K] output (per-split partial sums)
         M: int,
         N: int,
         K: int,
         TILE_SIZE_M: ConstInt,
         TILE_SIZE_N: ConstInt,
         TILE_SIZE_K: ConstInt,
+        ACCUMULATE: ConstInt,
     ):
         """Compute grad_x and grad_weight simultaneously.
 
-        Grid: (ceil(K / TILE_SIZE_K),).
-        Each block handles one K-tile and loops over all M-tiles.
-        Per M-tile: computes and stores grad_x, accumulates grad_weight.
+        Grid: (ceil(K / TILE_SIZE_K), M_SPLITS); M_SPLITS must divide the
+        number of M-tiles. Each block handles one K-tile and loops over its
+        contiguous share of the M-tiles. Per M-tile: computes and stores
+        grad_x, accumulates grad_weight; each split stores its grad_weight
+        partial sum to GRAD_WEIGHT[split] for the host to reduce.
+        With ACCUMULATE, grad_x is added (in fp32) to the values already in GRAD_X.
         """
         tile_k_id = ct.bid(0)
-        NUM_M_TILES = ct.cdiv(M, TILE_SIZE_M)
+        split = ct.bid(1)
+        tiles_per_split = ct.cdiv(M, TILE_SIZE_M) // ct.num_blocks(1)
+        first_tile = split * tiles_per_split
 
         # Load weight tile once — only depends on K-tile
         weight_tile = ct.load(
@@ -2157,17 +2358,28 @@ if _CUTILE_AVAILABLE:
 
         acc_grad_weight = ct.full((TILE_SIZE_K, TILE_SIZE_N), 0.0, dtype=ct.float32)
 
-        for tile_m_id in range(NUM_M_TILES):
-            grad_proj_tile = ct.load(
-                GRAD_PROJ,
-                index=(tile_m_id, 0),
-                shape=(TILE_SIZE_M, TILE_SIZE_N),
-                padding_mode=PAD_ZERO,
-            )
+        for i in range(tiles_per_split):
+            tile_m_id = first_tile + i
+            # Issue the two [TILE_SIZE_M, TILE_SIZE_K] streams first: the loop is
+            # latency-bound, and loading the old grad_x next to the store (after
+            # the MMA) left the accumulating launch ~25% slower than the plain one.
             x_tile = ct.load(
                 X,
                 index=(tile_m_id, tile_k_id),
                 shape=(TILE_SIZE_M, TILE_SIZE_K),
+                padding_mode=PAD_ZERO,
+            )
+            if ACCUMULATE:
+                grad_x_prev = ct.load(
+                    GRAD_X,
+                    index=(tile_m_id, tile_k_id),
+                    shape=(TILE_SIZE_M, TILE_SIZE_K),
+                    padding_mode=PAD_ZERO,
+                )
+            grad_proj_tile = ct.load(
+                GRAD_PROJ,
+                index=(tile_m_id, 0),
+                shape=(TILE_SIZE_M, TILE_SIZE_N),
                 padding_mode=PAD_ZERO,
             )
             grad_r_total = ct.load(
@@ -2176,9 +2388,11 @@ if _CUTILE_AVAILABLE:
             r_tile = ct.load(R, index=(tile_m_id, 0), shape=(TILE_SIZE_M, 1), padding_mode=PAD_ZERO)
             r_tile = ct.astype(r_tile, ct.float32)
 
-            # grad_x = grad_proj @ weight + grad_r_total * x / (r * K)
+            # grad_x = grad_proj @ weight + grad_r_total * x / (r * K) [+ grad_x_prev]
             inv_rK = 1.0 / (r_tile * K)
             acc_grad_x = (grad_r_total * inv_rK) * ct.astype(x_tile, ct.float32)
+            if ACCUMULATE:
+                acc_grad_x = acc_grad_x + ct.astype(grad_x_prev, ct.float32)
             acc_grad_x = ct.mma(
                 grad_proj_tile.astype(ct.tfloat32), weight_tile.astype(ct.tfloat32), acc=acc_grad_x
             )
@@ -2193,8 +2407,10 @@ if _CUTILE_AVAILABLE:
 
         ct.store(
             GRAD_WEIGHT,
-            index=(0, tile_k_id),
-            tile=acc_grad_weight.transpose().astype(GRAD_WEIGHT.dtype),
+            index=(split, 0, tile_k_id),
+            tile=ct.reshape(acc_grad_weight.transpose(), (1, TILE_SIZE_N, TILE_SIZE_K)).astype(
+                GRAD_WEIGHT.dtype
+            ),
         )
 
     @ct.kernel
@@ -2320,12 +2536,14 @@ if _CUTILE_AVAILABLE:
         N: int,
         K: int,
         TILE_N_SIZE: ConstInt,
+        ACCUMULATE: ConstInt,
     ):
         """Fused backward (small K path) with work-stealing.
 
         Grid: (num_sms, 2).
         bid(1)==0: grad_weight via work-stealing over K-tiles, loops M.
-        bid(1)==1: grad_x via work-stealing over (M×K) tiles.
+        bid(1)==1: grad_x via work-stealing over (M×K) tiles; with ACCUMULATE,
+        added (in fp32) to the values already in GRAD_X.
         Scalar gradients are computed by the separate partial/reduce kernels.
         """
         zero_pad = ct.PaddingMode.ZERO
@@ -2414,20 +2632,53 @@ if _CUTILE_AVAILABLE:
                     weight_tile.astype(ct.tfloat32),
                     acc=accumulator_da,
                 )
-                ct.store(
-                    GRAD_X,
-                    index=(dd_tile_idx, b_tile_idx),
-                    tile=accumulator_da.astype(GRAD_X.dtype),
-                )
+                if ACCUMULATE:
+                    grad_x_prev = ct.load(
+                        GRAD_X,
+                        index=(dd_tile_idx, b_tile_idx),
+                        shape=(TILE_DA_SIZE_M, TILE_DA_SIZE_K),
+                        padding_mode=zero_pad,
+                    )
+                    grad_x_sum = accumulator_da + ct.astype(grad_x_prev, ct.float32)
+                    ct.store(
+                        GRAD_X,
+                        index=(dd_tile_idx, b_tile_idx),
+                        tile=grad_x_sum.astype(GRAD_X.dtype),
+                    )
+                else:
+                    ct.store(
+                        GRAD_X,
+                        index=(dd_tile_idx, b_tile_idx),
+                        tile=accumulator_da.astype(GRAD_X.dtype),
+                    )
 
-    def _fused_grad_x_weight_autotune_configs(N):
+    def _fused_grad_x_weight_m_splits(M: int, tile_m: int, max_splits: int = 4) -> int:
+        """Largest power-of-two M-split count <= ``max_splits`` dividing the M-tiles.
+
+        With one block per K-tile the grid is too small to cover the SMs (224
+        blocks for K=28672), so the M loop is split across the grid's second
+        axis. Every split must own the same whole number of M-tiles.
+        """
+        num_m_tiles = math.ceil(M / tile_m)
+        splits = max_splits
+        while splits > 1 and num_m_tiles % splits != 0:
+            splits //= 2
+        return splits
+
+    def _fused_grad_x_weight_autotune_configs(M, N):
         """Autotune search space for fused grad_x + grad_weight kernel."""
         TILE_N = _next_power_of_2(N)
         tile_ms = (32, 64, 128)
         tile_ks = (32, 64, 128, 256)
         for tile_m in tile_ms:
             for tile_k in tile_ks:
-                yield {"TILE_SIZE_M": tile_m, "TILE_SIZE_N": TILE_N, "TILE_SIZE_K": tile_k}
+                for splits in sorted({1, _fused_grad_x_weight_m_splits(M, tile_m)}):
+                    yield {
+                        "TILE_SIZE_M": tile_m,
+                        "TILE_SIZE_N": TILE_N,
+                        "TILE_SIZE_K": tile_k,
+                        "M_SPLITS": splits,
+                    }
 
     _fused_grad_x_weight_best_cfg: dict = {}
 
@@ -2450,8 +2701,13 @@ if _CUTILE_AVAILABLE:
         n: int,
         eps: float,
         compute_h_eps: float,
+        grad_x_out: Optional[Tensor] = None,
+        deterministic: bool = False,
     ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
         """Fused compute_h + proj_rms backward.
+
+        When ``grad_x_out`` is given, grad_x is accumulated into it in place
+        (fp32 add, one rounding) and it is returned as ``grad_x``.
 
         Returns:
             grad_x: [M, K]
@@ -2468,7 +2724,11 @@ if _CUTILE_AVAILABLE:
         dev = x.device
         stream = torch.cuda.current_stream()
 
-        grad_x = torch.empty_like(x)
+        accumulate = grad_x_out is not None
+        if accumulate:
+            grad_x = _check_accumulation_target(grad_x_out, (M, K), x.dtype)
+        else:
+            grad_x = torch.empty_like(x)
         grad_weight = torch.empty_like(weight)
         has_grad_r_ext = grad_r_ext is not None
         has_grad_r_ext_flag = int(has_grad_r_ext)
@@ -2520,18 +2780,17 @@ if _CUTILE_AVAILABLE:
         )
 
         if K >= 8192:
-            # 1. Fused grad_x + grad_weight kernel — 1D grid (K-tiles), loops M
-            cache_key = ('grad_x_weight', M, N, K)
-            cached = _fused_grad_x_weight_best_cfg.get(cache_key)
-
-            if cached is not None or not _CUTILE_EXPERIMENTAL_AVAILABLE:
-                if cached is not None:
-                    tm, tn, tk = cached
+            # 1. Fused grad_x + grad_weight kernel — 2D grid (K-tiles, M-splits), loops M
+            def launch_grad_x_weight(tm, tn, tk, splits, grad_x_dst):
+                # One split writes grad_weight directly; more splits write fp32
+                # partials that are summed below in a fixed order (deterministic).
+                if splits == 1:
+                    grad_weight_dst = grad_weight.view(1, N, K)
                 else:
-                    tm, tn, tk = 128, TILE_N, 128
+                    grad_weight_dst = torch.empty(splits, N, K, dtype=torch.float32, device=dev)
                 ct.launch(
                     stream,
-                    (math.ceil(K / tk),),
+                    (math.ceil(K / tk), splits),
                     _ct_fused_grad_x_weight_kernel,
                     (
                         x,
@@ -2539,23 +2798,35 @@ if _CUTILE_AVAILABLE:
                         grad_proj_buf,
                         grad_r_total_buf,
                         r,
-                        grad_x,
-                        grad_weight,
+                        grad_x_dst,
+                        grad_weight_dst,
                         M,
                         N,
                         K,
                         tm,
                         tn,
                         tk,
+                        int(accumulate),
                     ),
                 )
-            else:
+                return grad_weight_dst
+
+            cache_key = ('grad_x_weight', M, N, K)
+            autotune = _cutile_autotune_enabled(deterministic)
+            cached = _fused_grad_x_weight_best_cfg.get(cache_key) if autotune else None
+
+            if cached is None and autotune:
                 from types import SimpleNamespace
 
-                configs = [SimpleNamespace(**c) for c in _fused_grad_x_weight_autotune_configs(N)]
+                configs = [
+                    SimpleNamespace(**c) for c in _fused_grad_x_weight_autotune_configs(M, N)
+                ]
+                # Autotuning launches every config; an accumulating launch must run
+                # exactly once on the real buffer, so tune against a scratch copy.
+                grad_x_tune = torch.empty_like(grad_x) if accumulate else grad_x
                 tuned = ct_experimental.autotune_launch(
                     stream,
-                    grid_fn=lambda cfg: (math.ceil(K / cfg.TILE_SIZE_K),),
+                    grid_fn=lambda cfg: (math.ceil(K / cfg.TILE_SIZE_K), cfg.M_SPLITS),
                     kernel=_ct_fused_grad_x_weight_kernel,
                     args_fn=lambda cfg: (
                         x,
@@ -2563,43 +2834,33 @@ if _CUTILE_AVAILABLE:
                         grad_proj_buf,
                         grad_r_total_buf,
                         r,
-                        grad_x,
-                        grad_weight,
+                        grad_x_tune,
+                        torch.empty(cfg.M_SPLITS, N, K, dtype=torch.float32, device=dev),
                         M,
                         N,
                         K,
                         cfg.TILE_SIZE_M,
                         cfg.TILE_SIZE_N,
                         cfg.TILE_SIZE_K,
+                        int(accumulate),
                     ),
                     search_space=configs,
                 )
                 best = tuned.tuned_config
-                _fused_grad_x_weight_best_cfg[cache_key] = (
-                    best.TILE_SIZE_M,
-                    best.TILE_SIZE_N,
-                    best.TILE_SIZE_K,
-                )
-                ct.launch(
-                    stream,
-                    (math.ceil(K / best.TILE_SIZE_K),),
-                    _ct_fused_grad_x_weight_kernel,
-                    (
-                        x,
-                        weight,
-                        grad_proj_buf,
-                        grad_r_total_buf,
-                        r,
-                        grad_x,
-                        grad_weight,
-                        M,
-                        N,
-                        K,
-                        best.TILE_SIZE_M,
-                        best.TILE_SIZE_N,
-                        best.TILE_SIZE_K,
-                    ),
-                )
+                cached = (best.TILE_SIZE_M, best.TILE_SIZE_N, best.TILE_SIZE_K, best.M_SPLITS)
+                _fused_grad_x_weight_best_cfg[cache_key] = cached
+            if cached is None:
+                # Best on GB200 at the DSv4 shape (M=4096, K=28672) with and without
+                # ACCUMULATE: 206 -> 91 us plain, 253 -> 157 us accumulating, versus
+                # the former single-split (128, 128) default.
+                tm = 64
+                cached = (tm, TILE_N, 128, _fused_grad_x_weight_m_splits(M, tm))
+            grad_weight_dst = launch_grad_x_weight(*cached, grad_x)
+            if grad_weight_dst.shape[0] > 1:
+                if grad_weight.dtype == torch.float32:
+                    torch.sum(grad_weight_dst, dim=0, out=grad_weight)
+                else:
+                    grad_weight.copy_(grad_weight_dst.sum(dim=0))
         else:
             num_sms = torch.cuda.get_device_properties("cuda").multi_processor_count
             ct.launch(
@@ -2618,6 +2879,7 @@ if _CUTILE_AVAILABLE:
                     N,
                     K,
                     TILE_N,
+                    int(accumulate),
                 ),
             )
 
@@ -2893,20 +3155,32 @@ if _CUTILE_AVAILABLE:
         """cuTile Sinkhorn-Knopp projection fallback."""
 
         @staticmethod
-        def forward(ctx, input_logits: Tensor, num_iterations: int, eps: float = 1e-6):
+        def forward(
+            ctx,
+            input_logits: Tensor,
+            num_iterations: int,
+            eps: float = 1e-6,
+            out_dtype: Optional[torch.dtype] = None,
+            deterministic: bool = False,
+        ):
             """Run cuTile Sinkhorn forward and save initial matrix for backward."""
-            output, M_init = _cutile_sinkhorn_fwd(input_logits, num_iterations, eps)
+            output, M_init = _cutile_sinkhorn_fwd(
+                input_logits, num_iterations, eps, out_dtype, deterministic=deterministic
+            )
             ctx.save_for_backward(M_init)
             ctx.num_iterations = num_iterations
             ctx.eps = eps
+            ctx.deterministic = deterministic
             return output
 
         @staticmethod
         def backward(ctx, grad_output):
             """Run cuTile Sinkhorn backward."""
             (M_init,) = ctx.saved_tensors
-            grad_input = _cutile_sinkhorn_bwd(grad_output, M_init, ctx.num_iterations, ctx.eps)
-            return grad_input, None, None
+            grad_input = _cutile_sinkhorn_bwd(
+                grad_output, M_init, ctx.num_iterations, ctx.eps, deterministic=ctx.deterministic
+            )
+            return grad_input, None, None, None, None
 
     class CutileHAggregate(torch.autograd.Function):
         """cuTile n-stream weighted aggregation."""
@@ -2939,10 +3213,31 @@ if _CUTILE_AVAILABLE:
             n: int,
             eps: float = 1e-6,
             compute_h_eps: float = 1e-6,
+            out_dtype: Optional[torch.dtype] = None,
+            grad_sink=None,
+            deterministic: bool = False,
         ):
-            """Run fused cuTile projection, RMS normalization, and compute_h forward."""
-            h_pre, h_post, h_res, r, proj_reduced = _cutile_proj_rms_compute_h_fwd(
-                x, weight, bias, alpha_pre, alpha_post, alpha_res, n, eps, compute_h_eps
+            """Run fused cuTile projection, RMS normalization, and compute_h forward.
+
+            ``out_dtype`` selects the dtype of the returned h_pre/h_post. The
+            full-precision values are still saved for backward, which needs
+            them for the sigmoid derivatives. ``grad_sink`` is an optional
+            ``MHCStreamGradSink`` that receives the x gradient.
+            """
+            h_pre, h_post, h_res, r, proj_reduced, h_pre_lp, h_post_lp = (
+                _cutile_proj_rms_compute_h_fwd(
+                    x,
+                    weight,
+                    bias,
+                    alpha_pre,
+                    alpha_post,
+                    alpha_res,
+                    n,
+                    eps,
+                    compute_h_eps,
+                    lp_dtype=out_dtype,
+                    deterministic=deterministic,
+                )
             )
             ctx.save_for_backward(
                 x,
@@ -2960,6 +3255,12 @@ if _CUTILE_AVAILABLE:
             ctx.n = n
             ctx.eps = eps
             ctx.compute_h_eps = compute_h_eps
+            ctx.grad_sink = grad_sink
+            ctx.deterministic = deterministic
+            if h_pre_lp is not None:
+                # The backward kernel upcasts the incoming h_pre/h_post grads to
+                # fp32 on load, so low-precision grads need no cast node either.
+                return h_pre_lp, h_post_lp, h_res, r
             return h_pre, h_post, h_res, r
 
         @staticmethod
@@ -2979,6 +3280,7 @@ if _CUTILE_AVAILABLE:
                 bias_param,
             ) = ctx.saved_tensors
 
+            use_sink, grad_x_out = _claim_grad_sink(ctx.grad_sink, x, ctx.needs_input_grad[0])
             grad_x, grad_weight, grad_ap, grad_apo, grad_ar, grad_bias = (
                 _cutile_fused_compute_h_proj_rms_bwd(
                     x,
@@ -2999,17 +3301,35 @@ if _CUTILE_AVAILABLE:
                     ctx.n,
                     ctx.eps,
                     ctx.compute_h_eps,
+                    grad_x_out=grad_x_out,
+                    deterministic=ctx.deterministic,
                 )
             )
+            if use_sink:
+                ctx.grad_sink.publish(grad_x)
+                grad_x = None
 
-            return (grad_x, grad_weight, grad_ap, grad_apo, grad_ar, grad_bias, None, None, None)
+            return (
+                grad_x,
+                grad_weight,
+                grad_ap,
+                grad_apo,
+                grad_ar,
+                grad_bias,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
 
 
 class FusedHAggregate(torch.autograd.Function):
     """H_aggregate dispatched according to the configured backend policy."""
 
     @staticmethod
-    def forward(ctx, x: Tensor, h_pre: Tensor, backend: MHCBackend):
+    def forward(ctx, x: Tensor, h_pre: Tensor, backend: MHCBackend, grad_sink=None):
         """Run h_aggregate forward using the best available backend."""
         triton_fwd = _get_triton_h_aggregate_fwd(backend)
         if triton_fwd is not None:
@@ -3020,24 +3340,37 @@ class FusedHAggregate(torch.autograd.Function):
             output = native_h_aggregate(x, h_pre)
         ctx.save_for_backward(x, h_pre)
         ctx.backend = backend
+        ctx.grad_sink = grad_sink
         return output
 
     @staticmethod
     def backward(ctx, grad_output):
         """Run h_aggregate backward using the best available backend."""
         x, h_pre = ctx.saved_tensors
-        if _backend_uses_cutile(ctx.backend):
-            grad_x, grad_h_pre = _cutile_h_aggregate_bwd(grad_output, x, h_pre)
-        else:
-            grad_x, grad_h_pre = _torch_h_aggregate_bwd(grad_output, x, h_pre)
-        return grad_x, grad_h_pre, None
+        grad_x, grad_h_pre = _h_aggregate_bwd(ctx, grad_output, x, h_pre)
+        return grad_x, grad_h_pre, None, None
+
+
+def _h_aggregate_bwd(ctx, grad_output: Tensor, x: Tensor, h_pre: Tensor):
+    """Shared backward of the h_aggregate Functions, with optional dX sink."""
+    if not _backend_uses_cutile(ctx.backend):
+        # The torch fallback cannot accumulate in place; it returns dX through
+        # autograd and BroadcastTensorFused adds it to the sink buffer.
+        return _torch_h_aggregate_bwd(grad_output, x, h_pre)
+    use_sink, gx_out = _claim_grad_sink(ctx.grad_sink, x, ctx.needs_input_grad[0])
+    sink_kwargs = {} if gx_out is None else {"gx_out": gx_out}
+    grad_x, grad_h_pre = _cutile_h_aggregate_bwd(grad_output, x, h_pre, **sink_kwargs)
+    if use_sink:
+        ctx.grad_sink.publish(grad_x)
+        grad_x = None
+    return grad_x, grad_h_pre
 
 
 class FusedHAggregateInto(torch.autograd.Function):
     """H-aggregate that writes into a fixed-address caller-owned tensor."""
 
     @staticmethod
-    def forward(ctx, x: Tensor, h_pre: Tensor, out: Tensor, backend: MHCBackend):
+    def forward(ctx, x: Tensor, h_pre: Tensor, out: Tensor, backend: MHCBackend, grad_sink=None):
         """Aggregate into caller-owned ``out`` using the best available backend."""
         expected_shape = x.shape[:2] + x.shape[3:]
         if out.shape != expected_shape:
@@ -3062,17 +3395,15 @@ class FusedHAggregateInto(torch.autograd.Function):
             output = out
         ctx.save_for_backward(x, h_pre)
         ctx.backend = backend
+        ctx.grad_sink = grad_sink
         return output
 
     @staticmethod
     def backward(ctx, grad_output):
         """Run h_aggregate backward; the caller-owned output needs no grad slot."""
         x, h_pre = ctx.saved_tensors
-        if _backend_uses_cutile(ctx.backend):
-            grad_x, grad_h = _cutile_h_aggregate_bwd(grad_output, x, h_pre)
-        else:
-            grad_x, grad_h = _torch_h_aggregate_bwd(grad_output, x, h_pre)
-        return grad_x, grad_h, None, None
+        grad_x, grad_h = _h_aggregate_bwd(ctx, grad_output, x, h_pre)
+        return grad_x, grad_h, None, None, None
 
 
 class FusedHPostBDA(torch.autograd.Function):
@@ -3087,13 +3418,17 @@ class FusedHPostBDA(torch.autograd.Function):
         x: Tensor,
         bias: Optional[Tensor],
         backend: MHCBackend,
+        grad_sink=None,
+        deterministic: bool = False,
     ):
         """Run h_post_bda forward using the best available backend."""
         triton_fwd = _get_triton_h_post_bda_fwd(backend)
         if triton_fwd is not None:
             output = triton_fwd(h_res, original_residual, h_post, x, bias)
         elif _backend_uses_cutile(backend):
-            output = _cutile_h_post_bda_fwd(h_res, original_residual, h_post, x, bias)
+            output = _cutile_h_post_bda_fwd(
+                h_res, original_residual, h_post, x, bias, deterministic=deterministic
+            )
         else:
             output = native_h_post_bda(h_res, original_residual, h_post, x, bias)
         if bias is not None:
@@ -3103,6 +3438,8 @@ class FusedHPostBDA(torch.autograd.Function):
             ctx.save_for_backward(h_res, original_residual, h_post, x)
             ctx.has_bias = False
         ctx.backend = backend
+        ctx.grad_sink = grad_sink
+        ctx.deterministic = deterministic
         return output
 
     @staticmethod
@@ -3115,43 +3452,79 @@ class FusedHPostBDA(torch.autograd.Function):
             bias = None
 
         triton_bwd = _get_triton_h_post_bda_bwd(ctx.backend)
-        if triton_bwd is not None:
-            grads = triton_bwd(grad_output, h_res, orig_res, h_post, x, bias)
-        elif _backend_uses_cutile(ctx.backend):
-            grads = _cutile_h_post_bda_bwd(grad_output, h_res, orig_res, h_post, x, bias)
+        if triton_bwd is not None or _backend_uses_cutile(ctx.backend):
+            use_sink, g_res_out = _claim_grad_sink(ctx.grad_sink, orig_res, ctx.needs_input_grad[1])
+            accel_bwd = triton_bwd if triton_bwd is not None else _cutile_h_post_bda_bwd
+            # Only pass the accumulation target when there is one, so the call
+            # without a sink stays exactly the pre-sink call.
+            sink_kwargs = {} if g_res_out is None else {"g_res_out": g_res_out}
+            if triton_bwd is None:
+                sink_kwargs["deterministic"] = ctx.deterministic
+            grads = accel_bwd(grad_output, h_res, orig_res, h_post, x, bias, **sink_kwargs)
+            if use_sink:
+                ctx.grad_sink.publish(grads[1])
+                grads = (grads[0], None, *grads[2:])
         else:
+            # The torch fallback returns the residual gradient through autograd.
             grads = _torch_h_post_bda_bwd(grad_output, h_res, orig_res, h_post, x, bias)
-        return (*grads, None)
+        return (*grads, None, None, None)
 
 
 def fused_sinkhorn(
-    input_logits: Tensor, num_iterations: int, eps: float = 1e-6, *, backend: MHCBackend = "auto"
+    input_logits: Tensor,
+    num_iterations: int,
+    eps: float = 1e-6,
+    *,
+    backend: MHCBackend = "auto",
+    out_dtype: Optional[torch.dtype] = None,
+    deterministic: bool = False,
 ) -> Tensor:
-    """Project logits according to the configured backend policy."""
+    """Project logits according to the configured backend policy.
+
+    Args:
+        out_dtype: Optional dtype of the returned matrix (default: the logits
+            dtype). The accelerated kernels emit it directly from their fp32
+            iterations, which is bit-identical to casting the full-precision
+            result, and skip a separate cast kernel in forward and backward.
+            The input gradient keeps the logits dtype either way.
+    """
     _validate_mhc_backend(backend)
     triton_sinkhorn = _get_triton_sinkhorn(backend)
     if triton_sinkhorn is not None:
-        return triton_sinkhorn(input_logits, num_iterations, eps)
+        return triton_sinkhorn(input_logits, num_iterations, eps, out_dtype)
     if _backend_uses_cutile(backend):
-        return CutileSinkhornKnopp.apply(input_logits, num_iterations, eps)
-    return native_sinkhorn(input_logits, num_iterations, eps)
+        return CutileSinkhornKnopp.apply(
+            input_logits, num_iterations, eps, out_dtype, deterministic
+        )
+    output = native_sinkhorn(input_logits, num_iterations, eps)
+    return output if out_dtype is None else output.to(out_dtype)
 
 
-def fused_h_aggregate(x: Tensor, h_pre: Tensor, *, backend: MHCBackend = "auto") -> Tensor:
-    """Aggregate n streams into one according to the configured backend policy."""
+def fused_h_aggregate(
+    x: Tensor, h_pre: Tensor, *, backend: MHCBackend = "auto", grad_sink=None
+) -> Tensor:
+    """Aggregate n streams into one according to the configured backend policy.
+
+    ``grad_sink`` is an optional ``MHCStreamGradSink`` that receives the x
+    gradient when the backward kernel can accumulate in place; otherwise the
+    gradient is returned through autograd as usual.
+    """
     _validate_mhc_backend(backend)
     if _backend_uses_triton(backend) or _backend_uses_cutile(backend):
-        return FusedHAggregate.apply(x, h_pre, backend)
+        return FusedHAggregate.apply(x, h_pre, backend, grad_sink)
     return native_h_aggregate(x, h_pre)
 
 
 def fused_h_aggregate_into(
-    x: Tensor, h_pre: Tensor, out: Tensor, *, backend: MHCBackend = "auto"
+    x: Tensor, h_pre: Tensor, out: Tensor, *, backend: MHCBackend = "auto", grad_sink=None
 ) -> Tensor:
-    """Weighted aggregation that writes directly to fixed-address ``out``."""
+    """Weighted aggregation that writes directly to fixed-address ``out``.
+
+    ``grad_sink`` behaves as in ``fused_h_aggregate``.
+    """
     _validate_mhc_backend(backend)
     if _backend_uses_triton(backend) or _backend_uses_cutile(backend):
-        return FusedHAggregateInto.apply(x, h_pre, out, backend)
+        return FusedHAggregateInto.apply(x, h_pre, out, backend, grad_sink)
     from megatron.core.transformer.hyper_connection import native_h_aggregate_into
 
     return native_h_aggregate_into(x, h_pre, out)
@@ -3165,11 +3538,19 @@ def fused_h_post_bda(
     bias: Optional[Tensor],
     *,
     backend: MHCBackend = "auto",
+    grad_sink=None,
+    deterministic: bool = False,
 ) -> Tensor:
-    """Compute H_res.T @ residual + H_post * (x + bias) using the backend policy."""
+    """Compute H_res.T @ residual + H_post * (x + bias) using the backend policy.
+
+    ``grad_sink`` is an optional ``MHCStreamGradSink`` that receives the
+    ``original_residual`` gradient (see ``fused_h_aggregate``).
+    """
     _validate_mhc_backend(backend)
     if _backend_uses_triton(backend) or _backend_uses_cutile(backend):
-        return FusedHPostBDA.apply(h_res, original_residual, h_post, x, bias, backend)
+        return FusedHPostBDA.apply(
+            h_res, original_residual, h_post, x, bias, backend, grad_sink, deterministic
+        )
     return native_h_post_bda(h_res, original_residual, h_post, x, bias)
 
 
@@ -3185,13 +3566,41 @@ def fused_proj_rms_compute_h(
     compute_h_eps: float = 1e-6,
     *,
     backend: MHCBackend = "auto",
+    out_dtype: Optional[torch.dtype] = None,
+    grad_sink=None,
+    deterministic: bool = False,
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Compute projection, RMS norm, and H outputs using the backend policy."""
+    """Compute projection, RMS norm, and H outputs using the backend policy.
+
+    Args:
+        out_dtype: Optional dtype for the returned ``h_pre``/``h_post`` (default:
+            the promoted input/parameter dtype). The cuTile kernel emits both
+            precisions from one fp32 value, which is bit-identical to casting
+            the full-precision outputs, and saves the cast kernels in forward
+            and backward. ``h_res`` (pre-Sinkhorn logits) and ``r`` keep full
+            precision.
+        grad_sink: Optional ``MHCStreamGradSink`` that receives the x gradient
+            (cuTile only; the torch fallback returns it through autograd).
+    """
     _validate_mhc_backend(backend)
     if _backend_uses_cutile(backend):
         return CutileProjRmsComputeH.apply(
-            x, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps
+            x,
+            weight,
+            alpha_pre,
+            alpha_post,
+            alpha_res,
+            bias,
+            n,
+            eps,
+            compute_h_eps,
+            out_dtype,
+            grad_sink,
+            deterministic,
         )
-    return _torch_proj_rms_compute_h(
+    h_pre, h_post, h_res, r = _torch_proj_rms_compute_h(
         x, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps
     )
+    if out_dtype is not None:
+        h_pre, h_post = h_pre.to(out_dtype), h_post.to(out_dtype)
+    return h_pre, h_post, h_res, r

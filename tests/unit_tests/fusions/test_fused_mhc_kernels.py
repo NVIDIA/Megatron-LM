@@ -847,7 +847,10 @@ class TestNativeProjRms:
 class TestFusedProjRmsComputeH:
     """Public fused proj_rms_compute_h dispatch/fallback plus numerical correctness."""
 
-    @pytest.mark.parametrize("M,n,K", [(256, 4, 4096), (64, 2, 512), (128, 4, 2048)])
+    # K >= 8192 takes the M-split grad_x/grad_weight kernel; smaller K the work-stealing one.
+    @pytest.mark.parametrize(
+        "M,n,K", [(256, 4, 4096), (64, 2, 512), (128, 4, 2048), (256, 4, 16384)]
+    )
     def test_fwd_bwd_vs_reference(self, M, n, K):
         """E2E: public fused fwd output and bwd grads must match the PyTorch reference."""
         from megatron.core.fusions.fused_mhc_kernels import fused_proj_rms_compute_h
@@ -1690,6 +1693,272 @@ class TestFusedProjRmsComputeHKeepFp32:
         )
         for t in outs:
             assert torch.isfinite(t).all()
+
+
+def _skip_unless_backend(backend: str) -> None:
+    if backend == "triton" and not is_triton_available():
+        pytest.skip("Triton mHC backend unavailable")
+    if backend == "cutile" and not is_cutile_available():
+        pytest.skip("cuTile mHC backend unavailable")
+
+
+class TestMappingOutputDtype:
+    """The mapping kernels emit activation-dtype outputs bit-identical to a cast.
+
+    ``compute_mappings`` used to cast the fp32 h_pre/h_post/h_res to the
+    activation dtype with three separate kernels (plus three cast-backward
+    kernels). The kernels now round their fp32 results straight to
+    ``out_dtype``; forward outputs and every gradient must stay bit-identical.
+    """
+
+    @pytest.mark.parametrize("backend", ["triton", "cutile", "native"])
+    def test_sinkhorn_out_dtype_is_bitwise_cast(self, backend):
+        from megatron.core.fusions.fused_mhc_kernels import fused_sinkhorn
+
+        _skip_unless_backend(backend)
+        _info()
+        iters, eps = 20, 1e-6
+        logits = torch.randn(16, 2, 4, 4, device=DEVICE, dtype=torch.float32)
+        grad_out = torch.randn(16, 2, 4, 4, device=DEVICE, dtype=torch.bfloat16)
+
+        ref_in = logits.clone().requires_grad_(True)
+        ref_out = fused_sinkhorn(ref_in, iters, eps, backend=backend).to(torch.bfloat16)
+        ref_out.backward(grad_out)
+
+        test_in = logits.clone().requires_grad_(True)
+        test_out = fused_sinkhorn(test_in, iters, eps, backend=backend, out_dtype=torch.bfloat16)
+        test_out.backward(grad_out)
+
+        assert test_out.dtype == torch.bfloat16
+        assert test_in.grad.dtype == torch.float32
+        assert torch.equal(test_out, ref_out)
+        assert torch.equal(test_in.grad, ref_in.grad)
+
+    @pytest.mark.parametrize("backend", ["cutile", "native"])
+    @pytest.mark.parametrize("M,n,hidden", [(256, 4, 1024), (128, 4, 4096)])
+    def test_proj_rms_compute_h_out_dtype_is_bitwise_cast(self, backend, M, n, hidden):
+        from megatron.core.fusions.fused_mhc_kernels import fused_proj_rms_compute_h
+
+        _skip_unless_backend(backend)
+        _info()
+        K, N = n * hidden, n * n + 2 * n
+        eps = compute_h_eps = 1e-6
+        x = torch.randn(M, K, device=DEVICE, dtype=torch.bfloat16)
+        w = torch.randn(N, K, device=DEVICE, dtype=torch.float32) / math.sqrt(K)
+        scalars = [torch.full((1,), 0.1, device=DEVICE, dtype=torch.float32) for _ in range(3)]
+        bias = torch.randn(N, device=DEVICE, dtype=torch.float32) * 0.1
+        g_pre = torch.randn(M, n, device=DEVICE, dtype=torch.bfloat16)
+        g_post = torch.randn(M, n, device=DEVICE, dtype=torch.bfloat16)
+        g_res = torch.randn(M, n * n, device=DEVICE, dtype=torch.float32)
+
+        def run(out_dtype):
+            leaves = [t.clone().requires_grad_(True) for t in (x, w, *scalars, bias)]
+            h_pre, h_post, h_res, _ = fused_proj_rms_compute_h(
+                *leaves, n, eps, compute_h_eps, backend=backend, out_dtype=out_dtype
+            )
+            if out_dtype is None:
+                h_pre, h_post = h_pre.to(torch.bfloat16), h_post.to(torch.bfloat16)
+            torch.autograd.backward([h_pre, h_post, h_res], [g_pre, g_post, g_res])
+            return (h_pre, h_post, h_res), tuple(leaf.grad for leaf in leaves)
+
+        (ref_outs, ref_grads), (test_outs, test_grads) = run(None), run(torch.bfloat16)
+        assert test_outs[0].dtype == test_outs[1].dtype == torch.bfloat16
+        assert test_outs[2].dtype == torch.float32
+        for ref, test in zip(ref_outs + ref_grads, test_outs + test_grads):
+            assert test.dtype == ref.dtype
+            assert torch.equal(test, ref)
+
+
+def _assert_accumulated(actual: Tensor, prev: Tensor, fresh: Tensor, msg: str) -> None:
+    """``actual`` must equal ``prev + fresh`` rounded once from fp32 (one bf16 ulp slack)."""
+    expected = (prev.float() + fresh.float()).to(actual.dtype)
+    torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2, msg=msg)
+
+
+class TestBackwardAccumulateKernels:
+    """In-place dX accumulation used by the shared residual-stream gradient sink."""
+
+    @pytest.mark.parametrize("backend", ["triton", "cutile"])
+    @pytest.mark.parametrize("with_bias", [True, False])
+    @pytest.mark.parametrize("s,b,n,C", [(4, 2, 4, 1024), (64, 1, 4, 4096)])
+    def test_h_post_bda_bwd_accumulates_g_res(self, backend, with_bias, s, b, n, C):
+        from megatron.core.fusions import fused_mhc_kernels as fused_mod
+
+        _skip_unless_backend(backend)
+        bwd = (
+            fused_mod._triton_h_post_bda_bwd
+            if backend == "triton"
+            else fused_mod._cutile_h_post_bda_bwd
+        )
+        go, orig = _rand(s, b, n, C), _rand(s, b, n, C)
+        h_res, h_post, x = _rand(s, b, n, n), _rand(s, b, n), _rand(s, b, C)
+        bias = _rand(C) if with_bias else None
+        prev = _rand(s, b, n, C)
+
+        fresh = bwd(go, h_res, orig, h_post, x, bias)
+        target = prev.clone()
+        accumulated = bwd(go, h_res, orig, h_post, x, bias, g_res_out=target)
+
+        assert accumulated[1].data_ptr() == target.data_ptr()
+        _assert_accumulated(accumulated[1], prev, fresh[1], "g_res")
+        for index, name in ((0, "g_hr"), (2, "g_hp"), (3, "g_x")):
+            assert torch.equal(accumulated[index], fresh[index]), name
+        if with_bias:
+            assert torch.equal(accumulated[4], fresh[4])
+
+    @_require_cutile
+    # C=3072: the accumulating launch's 2048-wide C tiles end in a partial tile.
+    @pytest.mark.parametrize("s,b,n,C", [(4, 2, 4, 1024), (64, 1, 4, 4096), (8, 1, 4, 3072)])
+    def test_h_aggregate_bwd_accumulates_gx(self, s, b, n, C):
+        from megatron.core.fusions.fused_mhc_kernels import _cutile_h_aggregate_bwd
+
+        go, x, h_pre = _rand(s, b, C), _rand(s, b, n, C), _rand(s, b, n)
+        prev = _rand(s, b, n, C)
+
+        fresh_gx, fresh_gh = _cutile_h_aggregate_bwd(go, x, h_pre)
+        target = prev.clone()
+        gx, gh = _cutile_h_aggregate_bwd(go, x, h_pre, gx_out=target)
+
+        assert gx.data_ptr() == target.data_ptr()
+        _assert_accumulated(gx, prev, fresh_gx, "gx")
+        assert torch.equal(gh, fresh_gh)
+
+    @_require_cutile
+    @pytest.mark.parametrize(
+        "M,n,hidden", [(256, 4, 4096), (384, 4, 2048), (64, 4, 2048), (128, 4, 1024)]
+    )
+    def test_proj_rms_compute_h_bwd_accumulates_grad_x(self, M, n, hidden):
+        """Covers both the K >= 8192 kernel and the small-K work-stealing kernel.
+
+        The K >= 8192 cases split the M loop 4, 2 and 1 ways.
+        """
+        from megatron.core.fusions.fused_mhc_kernels import (
+            _cutile_fused_compute_h_proj_rms_bwd,
+            _cutile_proj_rms_compute_h_fwd,
+        )
+
+        K, N = n * hidden, n * n + 2 * n
+        eps = compute_h_eps = 1e-6
+        x = torch.randn(M, K, device=DEVICE, dtype=torch.bfloat16)
+        w = torch.randn(N, K, device=DEVICE, dtype=torch.float32) / math.sqrt(K)
+        a_pre, a_post, a_res = (
+            torch.full((1,), 0.1, device=DEVICE, dtype=torch.float32) for _ in range(3)
+        )
+        bias = torch.randn(N, device=DEVICE, dtype=torch.float32) * 0.1
+        h_pre, h_post, h_res, r, proj, _, _ = _cutile_proj_rms_compute_h_fwd(
+            x, w, bias, a_pre, a_post, a_res, n, eps, compute_h_eps
+        )
+        grads_in = (torch.randn_like(h_pre), torch.randn_like(h_post), torch.randn_like(h_res))
+
+        def run(**kwargs):
+            return _cutile_fused_compute_h_proj_rms_bwd(
+                x,
+                w,
+                *grads_in,
+                h_pre,
+                h_post,
+                h_res,
+                proj,
+                r,
+                None,
+                a_pre,
+                a_post,
+                a_res,
+                bias,
+                n,
+                eps,
+                compute_h_eps,
+                **kwargs,
+            )
+
+        prev = torch.randn_like(x)
+        fresh = run()
+        target = prev.clone()
+        accumulated = run(grad_x_out=target)
+
+        assert accumulated[0].data_ptr() == target.data_ptr()
+        _assert_accumulated(accumulated[0], prev, fresh[0], "grad_x")
+        for got, want in zip(accumulated[1:], fresh[1:]):
+            assert torch.equal(got, want)
+
+
+class _SinkProducer(torch.autograd.Function):
+    """Minimal sink-aware consumer: y = scale * x, dX written to or added into the sink."""
+
+    @staticmethod
+    def forward(ctx, x, scale, grad_sink):
+        ctx.scale, ctx.grad_sink = scale, grad_sink
+        return x * scale
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from megatron.core.fusions.fused_mhc_kernels import _claim_grad_sink
+
+        grad = grad_output * ctx.scale
+        use_sink, target = _claim_grad_sink(ctx.grad_sink, grad, True)
+        if not use_sink:
+            return grad, None, None
+        if target is not None:
+            grad = target.add_(grad)
+        ctx.grad_sink.publish(grad)
+        return None, None, None
+
+
+class TestStreamGradSinkProtocol:
+    """BroadcastTensorFused + MHCStreamGradSink sum every consumer exactly once."""
+
+    @pytest.mark.parametrize("sink_users", [(), (0,), (2,), (0, 1), (1, 2), (0, 1, 2)])
+    @pytest.mark.parametrize("unused", [None, 1])
+    def test_any_mix_of_sink_and_autograd_consumers(self, sink_users, unused):
+        from megatron.core.transformer.hyper_connection import (
+            BroadcastTensorFused,
+            MHCStreamGradSink,
+            native_fused_add_3,
+        )
+
+        x = torch.randn(4, 2, 32, device=DEVICE, requires_grad=True)
+        scales = (2.0, 3.0, 5.0)
+        sink = MHCStreamGradSink(x)
+        aliases = BroadcastTensorFused.apply(x, native_fused_add_3, sink)
+        outputs = [
+            _SinkProducer.apply(alias, scale, sink if i in sink_users else None)
+            for i, (alias, scale) in enumerate(zip(aliases, scales))
+            if i != unused
+        ]
+        # Run backward in reverse forward order, as autograd does for a layer.
+        torch.autograd.backward(outputs[::-1], [torch.ones_like(o) for o in outputs[::-1]])
+
+        expected = sum(scale for i, scale in enumerate(scales) if i != unused)
+        torch.testing.assert_close(x.grad, torch.full_like(x, expected), atol=0, rtol=0)
+        assert sink.take() is None
+
+    def test_sink_rejects_mismatched_gradients(self):
+        from megatron.core.transformer.hyper_connection import MHCStreamGradSink
+
+        x = torch.randn(4, 2, 32, device=DEVICE, dtype=torch.bfloat16)
+        sink = MHCStreamGradSink(x)
+        assert sink.accepts(torch.empty(8, 32, device=DEVICE, dtype=torch.bfloat16))
+        assert not sink.accepts(torch.empty(8, 32, device=DEVICE, dtype=torch.float32))
+        assert not sink.accepts(torch.empty(8, 31, device=DEVICE, dtype=torch.bfloat16))
+        sink.publish(torch.zeros(8, 32, device=DEVICE, dtype=torch.bfloat16))
+        with pytest.raises(RuntimeError, match="instead of accumulating"):
+            sink.publish(torch.zeros(8, 32, device=DEVICE, dtype=torch.bfloat16))
+
+    def test_unused_aliases_do_not_materialize_zero_grads(self):
+        from megatron.core.transformer.hyper_connection import BroadcastTensorFused
+
+        calls = []
+
+        def counting_add_3(a, b, c):
+            calls.append((a, b, c))
+            return a + b + c
+
+        x = torch.randn(4, 2, 32, device=DEVICE, requires_grad=True)
+        first, _, _ = BroadcastTensorFused.apply(x, counting_add_3)
+        (first * 2).sum().backward()
+
+        assert calls == []
+        torch.testing.assert_close(x.grad, torch.full_like(x, 2.0))
 
 
 class TestCutileHAggregateBackwardReduction:
