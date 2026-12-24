@@ -1,0 +1,81 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Process defaults from NVIDIA-NeMo/Megatron-Bridge (Apache-2.0).
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/tree/0ccde23a411049f90314d24d2ebb05a0b1cb753c/src/megatron/bridge/perf_recipes/deepseek
+
+[runtime]
+enable_experimental = true
+one_gpu_per_rank = true
+
+[recipes.gb200]
+deepseek_v3_pretrain_256gpu_gb200_bf16_config = ["gb200", "cudnn_norm", "bf16"]
+deepseek_v3_pretrain_256gpu_gb200_fp8mx_config = ["gb200", "cudnn_norm", "fp8mx"]
+deepseek_v3_pretrain_256gpu_gb200_fp8mx_large_scale_config = ["gb200", "cudnn_norm", "fp8mx"]
+deepseek_v3_pretrain_256gpu_gb200_nvfp4_config = ["gb200", "cudnn_norm", "nvfp4"]
+
+[recipes.gb300]
+deepseek_v3_pretrain_256gpu_gb300_bf16_config = ["cudnn_norm", "bf16"]
+deepseek_v3_pretrain_256gpu_gb300_fp8mx_config = ["cudnn_norm", "fp8mx"]
+deepseek_v3_pretrain_256gpu_gb300_fp8mx_large_scale_config = ["cudnn_norm", "fp8mx"]
+deepseek_v3_pretrain_256gpu_gb300_nvfp4_config = ["cudnn_norm", "nvfp4"]
+
+[recipes.vrnvl72]
+deepseek_v3_pretrain_256gpu_vrnvl72_bf16_config = ["rubin_bf16"]
+deepseek_v3_pretrain_256gpu_vrnvl72_fp8mx_config = ["cudnn_norm", "fp8mx", "rubin_fp8mx"]
+deepseek_v3_pretrain_256gpu_vrnvl72_nvfp4_config = ["nvfp4", "rubin_nvfp4"]
+
+[env.common]
+TORCH_NCCL_HIGH_PRIORITY = 1
+CUDA_DEVICE_MAX_CONNECTIONS = 32
+NCCL_GRAPH_REGISTER = 0
+NCCL_NVLS_ENABLE = 0
+NCCL_EP_HT_EM_PULL_PUSH = 1
+PYTORCH_CUDA_ALLOC_CONF = "expandable_segments:True"
+TORCH_NCCL_AVOID_RECORD_STREAMS = 1
+NVTE_BWD_LAYERNORM_SM_MARGIN = 20
+NVTE_FWD_LAYERNORM_SM_MARGIN = 20
+
+[env.gb200]
+NVTE_ALLOW_NONDETERMINISTIC_ALGO = 0
+
+[env.cudnn_norm]
+NVTE_NORM_BWD_USE_CUDNN = 1
+NVTE_NORM_FWD_USE_CUDNN = 1
+
+[env.bf16]
+TORCH_CPP_LOG_LEVEL = "ERROR"
+
+[env.fp8mx]
+PYTORCH_CUDA_ALLOC_CONF = "expandable_segments:True,graph_capture_record_stream_reuse:True"
+TORCH_NCCL_AVOID_RECORD_STREAMS = 0
+CUDNNFE_CLUSTER_OVERLAP_MARGIN = 8
+NVTE_CUTEDSL_FUSED_GROUPED_MLP = 1
+
+[env.nvfp4]
+PYTORCH_CUDA_ALLOC_CONF = "expandable_segments:True,graph_capture_record_stream_reuse:True"
+NVTE_USE_FAST_MATH = 1
+NVTE_CUTEDSL_FUSED_GROUPED_MLP = 1
+NVTE_DPA_FP8_RECIPE = "MXFP8BlockScaling"
+NVTE_DPA_FP8_FORMAT = "E4M3"
+
+[env.rubin_bf16]
+NVTE_ALLOW_NONDETERMINISTIC_ALGO = 0
+
+[env.rubin_nvfp4]
+NVTE_ALLOW_NONDETERMINISTIC_ALGO = 1
+
+[env.rubin_fp8mx]
+TORCH_NCCL_AVOID_RECORD_STREAMS = 1
+TORCH_DIST_USE_NCCL2 = 0
+NCCL_EP_COMBINE_SMS = 24
+NCCL_EP_DISPATCH_SMS = 32
+NCCL_EP_HT_UNFUSED_SYNC = 1
+NCCL_EP_PREPROCESS_NUM_SMS = 80
+NCCL_EP_PROLOG_EPILOG_SMS = 148
+NCCL_EP_SHUFFLE_SMS = 128
+NVTE_EP_FUSED_PREPARE_DISPATCH = 1
+NVTE_BWD_LAYERNORM_SM_MARGIN = 0
+NVTE_EXT_MARGIN_SM = 16
+NVTE_FWD_LAYERNORM_SM_MARGIN = 0
+NVTE_CUDNN_MXFP8_NORM_OUTPUT_IN_INPUT_DTYPE = 1
+NVTE_MXFP8_PER_TILE_SWIZZLE = 1
+NVTE_ALLOW_NONDETERMINISTIC_ALGO = 1

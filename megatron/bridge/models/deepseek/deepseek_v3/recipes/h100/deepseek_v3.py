@@ -29,26 +29,24 @@ NVLink domains on H100.
     NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN=8 NVLINK_DOMAIN_SIZE=8 USE_MNNVL=0
 """
 
-import torch
-
-from megatron.bridge import AutoBridge
-from megatron.bridge.models.common.recipes.common import _pretrain_common
+from megatron.bridge.models.deepseek.deepseek_v3.recipes.common import _deepseek_v3_pretrain
 from megatron.training.config import PretrainConfigContainer
+
+
+def _h100_pretrain() -> PretrainConfigContainer:
+    cfg = _deepseek_v3_pretrain(benchmark_mode=False)
+    transformer = cfg.model.transformer
+    transformer.tensor_model_parallel_size = 2
+    transformer.sequence_parallel = True
+    transformer.moe_flex_dispatcher_backend = "hybridep"
+    transformer.moe_flex_dispatcher_num_sms = 16
+    return cfg
 
 
 def deepseek_v3_pretrain_1024gpu_h100_bf16_config() -> PretrainConfigContainer:
     """Return the DeepSeek-V3 mock pretraining recipe for 1024 H100 GPUs (TP2, PP16, EP64)."""
-    cfg = _pretrain_common()
-    cfg.model = AutoBridge.from_hf_pretrained("deepseek-ai/DeepSeek-V3").get_model_config()
-    # Match Bridge's tokenizer-owned vocabulary policy for from-scratch pretraining.
-    # MLM binds the padded tokenizer size during startup when model.vocab_size is unset.
-    cfg.model.vocab_size = None
-    cfg.model.seq_length = 4096
+    cfg = _h100_pretrain()
     transformer = cfg.model.transformer
-    transformer.init_method_std = 0.006
-    transformer.pipeline_dtype = torch.bfloat16
-    transformer.tensor_model_parallel_size = 2
-    transformer.sequence_parallel = True
     transformer.pipeline_model_parallel_size = 16
     # The first stage adds the embedding to 4 decoder layers, 14 stages hold 4 decoder layers
     # each, and the last stage holds the 61st decoder layer, MTP and the loss.
@@ -58,32 +56,6 @@ def deepseek_v3_pretrain_1024gpu_h100_bf16_config() -> PretrainConfigContainer:
         + [["decoder", "mtp", "loss"]]
     )
     transformer.expert_model_parallel_size = 64
-    transformer.expert_tensor_parallel_size = 1
-    transformer.moe_token_dispatcher_type = "flex"
-    transformer.moe_flex_dispatcher_backend = "hybridep"
-    transformer.moe_flex_dispatcher_num_sms = 16
-    transformer.moe_shared_expert_overlap = False
-    cfg.train.train_iters = 1_000_000
-    cfg.train.global_batch_size = 4096
-    cfg.train.micro_batch_size = 1
-    cfg.train.manual_gc_interval = 5
-    cfg.validation.eval_interval = 2000
-    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
-    cfg.optimizer.params_dtype = torch.bfloat16
-    cfg.optimizer.use_precision_aware_optimizer = True
-    cfg.optimizer.main_grads_dtype = torch.bfloat16
-    cfg.optimizer.exp_avg_dtype = torch.bfloat16
-    cfg.optimizer.exp_avg_sq_dtype = torch.bfloat16
-    cfg.scheduler.lr_warmup_iters = 2000
-    cfg.ddp.grad_reduce_in_fp32 = False
-    # Bridge's communication-overlap setup applies this bucket size at runtime when DP > 1.
-    cfg.ddp.bucket_size = 128 * 1024 * 1024
-    cfg.ddp.data_parallel_sharding_strategy = "no_shard"
-    cfg.data.dataloader.num_workers = 8
-    cfg.tokenizer.tokenizer_type = "NullTokenizer"
-    cfg.tokenizer.vocab_size = 32000
-    cfg.checkpoint.save_interval = 2000
-    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -92,17 +64,8 @@ def deepseek_v3_pretrain_256gpu_h100_bf16_32nodes_config() -> PretrainConfigCont
 
     Full activation recompute lets the model fit on 32 nodes.
     """
-    cfg = _pretrain_common()
-    cfg.model = AutoBridge.from_hf_pretrained("deepseek-ai/DeepSeek-V3").get_model_config()
-    # Match Bridge's tokenizer-owned vocabulary policy for from-scratch pretraining.
-    # MLM binds the padded tokenizer size during startup when model.vocab_size is unset.
-    cfg.model.vocab_size = None
-    cfg.model.seq_length = 4096
+    cfg = _h100_pretrain()
     transformer = cfg.model.transformer
-    transformer.init_method_std = 0.006
-    transformer.pipeline_dtype = torch.bfloat16
-    transformer.tensor_model_parallel_size = 2
-    transformer.sequence_parallel = True
     transformer.pipeline_model_parallel_size = 8
     # The first stage adds the embedding to 8 decoder layers, 6 stages hold 8 decoder layers
     # each, and the last stage holds the last 5 decoder layers, MTP and the loss.
@@ -112,35 +75,9 @@ def deepseek_v3_pretrain_256gpu_h100_bf16_32nodes_config() -> PretrainConfigCont
         + [["decoder"] * 5 + ["mtp", "loss"]]
     )
     transformer.expert_model_parallel_size = 32
-    transformer.expert_tensor_parallel_size = 1
-    transformer.moe_token_dispatcher_type = "flex"
-    transformer.moe_flex_dispatcher_backend = "hybridep"
-    transformer.moe_flex_dispatcher_num_sms = 16
-    transformer.moe_shared_expert_overlap = False
     transformer.recompute_granularity = "full"
     transformer.recompute_method = "uniform"
     transformer.recompute_num_layers = 1
-    cfg.train.train_iters = 1_000_000
-    cfg.train.global_batch_size = 4096
-    cfg.train.micro_batch_size = 1
-    cfg.train.manual_gc_interval = 5
-    cfg.validation.eval_interval = 2000
-    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
-    cfg.optimizer.params_dtype = torch.bfloat16
-    cfg.optimizer.use_precision_aware_optimizer = True
-    cfg.optimizer.main_grads_dtype = torch.bfloat16
-    cfg.optimizer.exp_avg_dtype = torch.bfloat16
-    cfg.optimizer.exp_avg_sq_dtype = torch.bfloat16
-    cfg.scheduler.lr_warmup_iters = 2000
-    cfg.ddp.grad_reduce_in_fp32 = False
-    # Bridge's communication-overlap setup applies this bucket size at runtime when DP > 1.
-    cfg.ddp.bucket_size = 128 * 1024 * 1024
-    cfg.ddp.data_parallel_sharding_strategy = "no_shard"
-    cfg.data.dataloader.num_workers = 8
-    cfg.tokenizer.tokenizer_type = "NullTokenizer"
-    cfg.tokenizer.vocab_size = 32000
-    cfg.checkpoint.save_interval = 2000
-    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
