@@ -2107,12 +2107,27 @@ class ChainedOptimizer(MegatronOptimizer):
     def _step(self) -> bool:
         """Step all optimizers in this chain."""
         success = True
+        pre_gather_bgs = []
         for optimizer_idx, optimizer in enumerate(self.chained_optimizers):
             success &= optimizer.step_with_ready_grads()
+            if (
+                success
+                and not self.config.overlap_param_gather_with_optimizer_step
+                and optimizer_idx < len(self.chained_optimizers) - 1
+                and hasattr(optimizer, "_start_leading_pre_gather_in_optimizer")
+            ):
+                pre_gather_bgs.extend(optimizer._start_leading_pre_gather_in_optimizer())
             if self.config.overlap_param_gather_with_optimizer_step and optimizer_idx == 0:
                 assert success
                 assert len(optimizer.model_chunks) == 1
                 optimizer.model_chunks[0].start_param_sync(force_dispatch=True)
+        if not success:
+            for optimizer in self.chained_optimizers:
+                if hasattr(optimizer, "_clear_pre_gathered_in_optimizer"):
+                    optimizer._clear_pre_gathered_in_optimizer()
+        for bg in pre_gather_bgs:
+            bg.finish_param_sync(skip_next_bucket_dispatch=True)
+            bg._pre_gathered_in_optimizer = success
         return success
 
     def _should_defer_mxfp8_param_sync(self) -> bool:
