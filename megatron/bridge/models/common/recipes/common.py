@@ -14,10 +14,13 @@
 
 # Adapted from NVIDIA-NeMo/Megatron-Bridge, Apache-2.0.
 # Source: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c0d0e9aed1c15cbcf44d53eca6ba6c5d0dec2a0c/src/megatron/bridge/recipes/common.py
+# _benchmark_common adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/0ccde23a411049f90314d24d2ebb05a0b1cb753c/src/megatron/bridge/perf_recipes/_common.py
 
 """Shared training settings; model-specific recipes fill in the model and tokenizer."""
 
 import os
+from collections.abc import Callable, Mapping
+from typing import TypeVar
 
 from megatron.bridge.models.common.recipes.optimizer_utils import (
     distributed_fused_adam_with_cosine_annealing,
@@ -35,6 +38,8 @@ from megatron.training.config import (
     TrainingConfig,
     ValidationConfig,
 )
+
+_Recipe = TypeVar("_Recipe", bound=Callable[..., PretrainConfigContainer])
 
 
 def _pretrain_common() -> PretrainConfigContainer:
@@ -175,3 +180,60 @@ def _sft_common() -> PretrainConfigContainer:
         ),
         rng=RNGConfig(seed=5678),
     )
+
+
+def _benchmark_common(cfg: PretrainConfigContainer) -> None:
+    """Turn a training recipe into a 50-step throughput measurement.
+
+    Only settings a real training run could not keep change here: the run length and its
+    learning-rate schedule, evaluation, checkpoints, logging, result checks, an even split of
+    tokens across experts, and generated tokens in place of a GPT corpus. Parallelism, batch
+    size, precision and kernel choices stay as the recipe set them, so both modes run the same
+    architecture and layout. Other dataset configs stay as the recipe built them. A model
+    recipe that takes its vocabulary size from the tokenizer must keep the model's own size in
+    this mode; otherwise the mock tokenizer resizes the embedding and output layers.
+    """
+    cfg.train.train_iters = 50
+    cfg.scheduler.lr_warmup_iters = 10
+    cfg.scheduler.lr_decay_iters = cfg.train.train_iters
+    cfg.validation.eval_iters = 0
+    cfg.checkpoint.save = None
+    cfg.checkpoint.load = None
+    cfg.logger.log_interval = 1
+    cfg.logger.tensorboard_dir = None
+    cfg.ddp.check_for_nan_in_grad = False
+    cfg.ddp.check_for_large_grads = False
+    cfg.rerun_state_machine.check_for_nan_in_loss = False
+    # With nothing left to validate, the rerun engine would still save the RNG state and
+    # all-reduce a flag across all ranks in every iteration.
+    cfg.rerun_state_machine.rerun_mode = "disabled"
+    if cfg.model.transformer.num_moe_experts:
+        # Random tokens do not train a router; every expert gets the same share of them.
+        cfg.model.transformer.moe_router_force_load_balancing = True
+    dataset = cfg.data.dataset
+    if type(dataset) is GPTDatasetConfig and not dataset.mock:
+        # Without a blend the same config generates its tokens, so no corpus has to be staged.
+        dataset.blend = None
+        dataset.blend_per_split = None
+        cfg.data.dataset_type = None
+        # Generated token ids reach the tokenizer's size, which must not exceed the model's.
+        model_vocab = getattr(cfg.model, "vocab_size", None)
+        cfg.tokenizer = TokenizerConfig(
+            tokenizer_type="NullTokenizer", vocab_size=min(32000, model_vocab or 32000)
+        )
+
+
+def with_launch_env(env: Mapping[str, str | int]) -> Callable[[_Recipe], _Recipe]:
+    """Attach the process environment a recipe is launched with, as ``recipe.launch_env``.
+
+    Native configs carry no process environment. A launcher exports each of these variables
+    that is not already set, before any library reads them
+    (examples/bridge/recipes/run_script.py does). The environment belongs to the decorated
+    function: a recipe that wraps another one names its own.
+    """
+
+    def attach(recipe: _Recipe) -> _Recipe:
+        recipe.launch_env = {name: str(value) for name, value in env.items()}
+        return recipe
+
+    return attach
