@@ -671,6 +671,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             "tests/unit_tests/transformer/moe/test_moe_ep_invariant_combine.py",
             K + "test_moe_kernels.py",
+            K + "test_te_fused_moe_op.py",
         ),
         kind="torch-op",
         notes="MoELayer replay through the allgather / alltoall dispatchers (EP=1, EP=2) and flex+DeepEP when available; "
@@ -679,7 +680,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "backward, and its MXFP8 training-stack quantization. The megakernel branch passes the "
         "padding mask to a stand-in backend that runs MOK route compaction: replayed under stream "
         "contention against the reference semantics, and in a CUDA graph whose static mask "
-        "changes between replays.",
+        "changes between replays. Native TE backend routing and its prepared-input boundary "
+        "are exercised by the TE MoE operation replay test.",
     ),
     KernelEntry(
         name="moe_experts",
@@ -1720,6 +1722,18 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="torch-op",
         exempt_reason="bincount counts integer owner ids; table rows move through all_to_all, "
         "index_select and index_copy_ without arithmetic: exact regardless of order.",
+    ),
+    # ---------------------------------------------------------------- Ergo bridge blocks
+    KernelEntry(
+        name="ergo_blocks",
+        sources=("megatron/bridge/models/ergo/modeling/blocks.py",),
+        tests=(K + "test_ergo_blocks.py",),
+        kind="torch-op",
+        notes="FP32 TE and Torch RMSNorm behind ergo_norm (BF16 and FP32 inputs and outputs); "
+        "ErgoExpertNorm's per-row expert scale gathered in row chunks, whose weight gradient "
+        "accumulates each chunk's rows into experts with index_put_ (replayed with and without "
+        "deterministic algorithms); ErgoResidualGate's gate gradient reduced over every row with its "
+        "FP32 post-norm.",
     ),
     # ------------------------------------------------------------ DeepSeek-V4.1 (megatron.bridge)
     KernelEntry(

@@ -437,6 +437,35 @@ def test_qb_finalize_updates_once_and_reset_preserves_buffers():
     assert router.qb_bin_bounds.data_ptr() == bounds_ptr
 
 
+@pytest.mark.parametrize("bias_space", ["score", "logit"])
+def test_qb_finalize_skips_hash_layers(monkeypatch, bias_space):
+    config = _config(
+        num_layers=2,
+        moe_num_hash_layers=1,
+        hash_moe_vocab_size=8,
+        num_moe_experts=2,
+        moe_router_qb_num_bins=4,
+        moe_router_qb_bias_space=bias_space,
+        moe_router_qb_logit_initial_bound=1.0,
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
+    groups = ProcessGroupCollection(tp=None, expt_tp=None, cp=None, tp_cp=None, tp_dp_cp=None)
+    hashed = TopKRouter(config, pg_collection=groups)
+    learned = TopKRouter(config, pg_collection=groups)
+    hashed.set_layer_number(1)
+    learned.set_layer_number(2)
+    learned.qb_histogram.copy_(torch.tensor([[0, 2, 2, 0], [2, 2, 0, 0]]))
+
+    _update_router_expert_bias_with_quantile([torch.nn.ModuleList([hashed, learned])], config)
+
+    assert hashed.expert_bias is None
+    assert hashed.qb_histogram is None
+    assert hashed.qb_logit_span is None
+    bounds_key = "logit_qb_bin_bounds" if bias_space == "logit" else "qb_bin_bounds"
+    assert bounds_key in hashed.state_dict()
+    torch.testing.assert_close(learned.expert_bias, torch.tensor([0.25, -0.25]))
+
+
 def test_qb_finalize_without_active_router_is_a_noop():
     model = torch.nn.Module()
     config = SimpleNamespace(moe_router_topk=1)
@@ -462,19 +491,24 @@ def test_qb_router_maintains_float32_bias_and_bounds():
 def test_qb_paged_stash_retry_discards_failed_attempt_histogram(layer_list):
     from megatron.core.transformer.moe.paged_stash import PagedStashRunner
 
-    histogram = torch.ones(3, 7, dtype=torch.int32)
-    histogram_ptr = histogram.data_ptr()
+    buffers = dict(
+        qb_histogram=torch.ones(3, 7, dtype=torch.int32),
+        qb_logit_span=torch.tensor(1.0),
+        qb_beta_accum=torch.ones(3),
+        qb_beta_count=torch.tensor(1),
+    )
+    router = SimpleNamespace(**buffers, qb_beta=torch.ones(3))
     runner = PagedStashRunner.__new__(PagedStashRunner)
     runner.moe_layers = []
     runner.megakernel_moe_layers = []
-    getattr(runner, layer_list).append(
-        SimpleNamespace(router=SimpleNamespace(qb_histogram=histogram))
-    )
+    getattr(runner, layer_list).append(SimpleNamespace(router=router))
 
-    runner._reset_qb_histograms()
+    runner._reset_qb_statistics()
 
-    assert torch.count_nonzero(histogram) == 0
-    assert histogram.data_ptr() == histogram_ptr
+    for name, original in buffers.items():
+        assert getattr(router, name) is original
+        assert torch.count_nonzero(original) == 0
+    torch.testing.assert_close(router.qb_beta, torch.ones(3))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

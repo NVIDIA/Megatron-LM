@@ -13,7 +13,8 @@ from tests.unit_tests.transformer.moe.test_te_fused_moe_op import te_config
 
 
 @pytest.mark.launch_on_gb200
-def test_te_fused_moe_op_replay():
+@pytest.mark.parametrize("routing_preprocessed", [False, True])
+def test_te_fused_moe_op_replay(routing_preprocessed, monkeypatch):
     """Compare output, input, router, and expert gradients byte-for-byte across replays."""
     from megatron.core.models.gpt.gpt_layer_specs import (
         get_gpt_layer_with_transformer_engine_submodules,
@@ -30,6 +31,8 @@ def test_te_fused_moe_op_replay():
     if not all(hasattr(ops, name) for name in ("MoeDispatch", "MoeCombine")):
         pytest.skip("requires TE with NCCL EP dispatch/combine operations")
 
+    # Use the EP overlap kernel for deterministic BF16 routing gradients.
+    monkeypatch.setenv("NVTE_MOE_OVERLAP", "1")
     Utils.initialize_model_parallel(expert_model_parallel_size=2)
     try:
         model_parallel_cuda_manual_seed(1234)
@@ -41,6 +44,13 @@ def test_te_fused_moe_op_replay():
             ).mlp
         )
         layer = MoELayer(config, submodules, pg_collection=groups).cuda()
+        if routing_preprocessed:
+            # Exercise the same tensor boundary consumed after partial graph replay.
+            # Actual graph capture and eager equivalence are covered by the module tests.
+            def prepare_inputs(module, args, kwargs):
+                return module.prepare_inputs(*args), dict(kwargs, routing_preprocessed=True)
+
+            layer.megakernel_experts.register_forward_pre_hook(prepare_inputs, with_kwargs=True)
         seeded(1234 + Utils.rank)
         hidden = torch.randn(
             512, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True
