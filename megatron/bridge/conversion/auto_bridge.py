@@ -1715,8 +1715,16 @@ class AutoBridge(Generic[MegatronModelT]):
                 )
                 artifact_source = copy.copy(self.hf_pretrained)
                 artifact_source.config = config
+                quantized_keys = getattr(type(model_bridge), "HF_EXPORT_QUANTIZATION_GLOB", None)
                 artifact_source.save_artifacts(
-                    path, original_source_path=source_path, additional_files=additional_files
+                    path,
+                    original_source_path=source_path,
+                    additional_files=additional_files,
+                    preserve_quantization_config=(
+                        weight_dtype == "source"
+                        and quantized_keys is not None
+                        and self.hf_pretrained.state.has_glob(quantized_keys)
+                    ),
                 )
 
             if model_bridge is not None:
@@ -1874,7 +1882,7 @@ class AutoBridge(Generic[MegatronModelT]):
                 )
                 ignored_source_key_prefixes = (
                     _mtp_source_key_prefixes(source, hf_config, model_config)
-                    if mtp_disabled
+                    if mtp_disabled and not getattr(type(bridge), "HF_EXPORT_PRESERVES_MTP", False)
                     else ()
                 ) or None
                 declared_prefixes = getattr(

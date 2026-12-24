@@ -28,7 +28,8 @@ all of them to BF16. Export quantizes them back in the source layout, unless an 
 given.
 
 Not built: the vision tower and aligner, the image routing bias (``ffn.gate.bias_vl``), and the
-DSpark draft head (``mtp.*``). Export copies those tensors from the source checkpoint unchanged.
+DSpark draft head (``mtp.*``). Export copies those tensors from the source checkpoint. Plain
+exports fold the DSpark scales into their weights.
 
 Engram tables: a layer's tables are one tensor of about 384M rows in the release and one
 tensor per (n-gram order, hash head) in Megatron. Import reads each rank's rows straight from
@@ -362,6 +363,8 @@ class DeepSeekV41Bridge(MegatronModelBridge):
     """
 
     MODEL_CONFIG_CLASS = DeepSeekV41ModelConfig
+    HF_EXPORT_PRESERVES_MTP = True
+    HF_EXPORT_QUANTIZATION_GLOB = "*.scale"
     # A plain export (explicit weight dtype) writes no scale companions.
     PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES = (".scale",)
 
@@ -509,7 +512,7 @@ class DeepSeekV41Bridge(MegatronModelBridge):
         with_megatron_names: bool = False,
         current_pp_stage_only: bool = False,
     ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple]:
-        """Export the language model, then the source-only tensors untouched."""
+        """Export the language model, then the tensors held only by the source."""
         yield from super().stream_weights_megatron_to_hf(
             megatron_model,
             hf_pretrained,
@@ -531,10 +534,18 @@ class DeepSeekV41Bridge(MegatronModelBridge):
         # These tensors have no Megatron parameter as their source.
         sources = () if with_megatron_names else None
         for name in source.get_all_keys():
-            if names.is_source_only(name):
-                yield from HFWeightTuple(name, state[name]).iter_finalized(
-                    cpu=cpu, megatron_param_names=sources
-                )
+            if not names.is_source_only(name):
+                continue
+            if weight_dtype == "source":
+                weight = state[name]
+            elif name.endswith(".scale"):
+                continue
+            else:
+                dtype = weight_dtype if isinstance(weight_dtype, torch.dtype) else torch.bfloat16
+                weight = checkpoint_io.dequantize_released_weight(name, state, dtype=dtype)
+            yield from HFWeightTuple(name, weight).iter_finalized(
+                cpu=cpu, megatron_param_names=sources
+            )
 
 
 __all__ = [

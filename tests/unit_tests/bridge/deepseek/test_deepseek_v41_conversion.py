@@ -119,6 +119,8 @@ _SOURCE_ONLY_SHAPES = {
     "vision.norm.weight": (16,),
     "aligner.w1.bias": (64,),
     "mtp.0.norm.weight": (64,),
+    "mtp.0.attn.wq_a.weight": (32, 64),
+    "mtp.0.ffn.experts.0.w1.weight": (32, 64),
     "layers.0.ffn.gate.bias_vl": (4,),
 }
 
@@ -174,7 +176,7 @@ def _quantize(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     quantized = {}
     for name, tensor in state.items():
         rows, cols = tensor.shape if tensor.ndim == 2 else (0, 0)
-        if ".experts." in name and name.startswith("layers."):
+        if ".experts." in name and name.startswith(("layers.", "mtp.")):
             scale_shape = (rows, cols // 32)  # Packed FP4: one scale per 32 columns of a row.
         elif checkpoint_names.is_engram_table(name):
             scale_shape = (rows, cols // 32)
@@ -1077,7 +1079,8 @@ class TestDeepSeekV41ToyConversion:
             models = bridge.get_model(
                 bridge.get_model_config(), wrap_with_ddp=False, mixed_precision_wrapper=None
             )
-            exported = dict(bridge.export_hf_weights(models, cpu=True, show_progress=False))
+            bridge.save_hf_weights(models, directory / "export", show_progress=False)
+            exported = load_file(directory / "export" / "model.safetensors")
 
         assert set(exported) == set(source)
         for name, tensor in exported.items():
@@ -1104,14 +1107,18 @@ class TestDeepSeekV41ToyConversion:
             config = bridge.get_model_config()
             config.engram_freeze_tables = frozen
             models = bridge.get_model(config, wrap_with_ddp=False, mixed_precision_wrapper=None)
-            exported = dict(
-                bridge.export_hf_weights(
-                    models, cpu=True, show_progress=False, weight_dtype=weight_dtype
-                )
+            bridge.save_hf_weights(
+                models, directory / "export", show_progress=False, weight_dtype=weight_dtype
             )
+            exported = load_file(directory / "export" / "model.safetensors")
 
         expected = torch.float32 if weight_dtype is torch.float32 else torch.bfloat16
-        for name in ("layers.1.engram.embed.weight", "layers.3.engram.embed.weight"):
+        for name in (
+            "layers.1.engram.embed.weight",
+            "layers.3.engram.embed.weight",
+            "mtp.0.attn.wq_a.weight",
+            "mtp.0.ffn.experts.0.w1.weight",
+        ):
             assert exported[name].dtype == expected, name
             # A plain export holds no scale tensors, and a strict save accepts none.
             assert name.replace(".weight", ".scale") not in exported, name
