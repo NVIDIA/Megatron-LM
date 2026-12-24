@@ -1385,7 +1385,8 @@ def test_batch_invariant_unfused_mixer_replays_bit_exactly(monkeypatch):
         Utils.destroy_model_parallel()
 
 
-def test_kda_pre_gdr_fusion_is_rejected_under_deterministic_mode():
+@pytest.mark.parametrize("policy", ["regular", "memory-efficient", "fast"])
+def test_kda_pre_gdr_fusion_is_rejected_under_deterministic_mode(policy):
     """The streamed pre-GDR fusion for KDA never runs under ``--deterministic-mode``.
 
     ``gdn_pre_gated_delta_rule_fusion`` reuses the pre-GDR module's timing-based autotuned
@@ -1425,6 +1426,7 @@ def test_kda_pre_gdr_fusion_is_rejected_under_deterministic_mode():
             is_hybrid_model=True,
             transformer_impl="transformer_engine",
             gdn_pre_gated_delta_rule_fusion=True,
+            kda_pre_gdr_mode=policy,
             deterministic_mode=True,
         )
         spec = hybrid_stack_spec.submodules.kda_layer.submodules.self_attention
