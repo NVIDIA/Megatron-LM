@@ -351,6 +351,7 @@ def test_model_residual_layout_forward_backward(tp, cp, packed, pattern):
         elif pattern == "hash":
             config_kwargs.update(
                 num_moe_experts=4,
+                moe_token_dispatcher_type="alltoall",
                 moe_router_topk=1,
                 moe_num_hash_layers=1,
                 hash_moe_vocab_size=128,

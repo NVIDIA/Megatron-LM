@@ -1368,7 +1368,7 @@ def validate_args(args, defaults={}):
     # Setting FSDP communication groups for high priority streams for Blackwell and later architectures
     # Assigning high priority to communication streams ensures that communication kernels are scheduled
     # with higher priority, minimizing the exposed communication when it is overlapped with other computation kernels.
-    if args.use_torch_fsdp2 or args.use_megatron_fsdp and get_device_arch_version() >= 10:
+    if (args.use_torch_fsdp2 or args.use_megatron_fsdp) and get_device_arch_version() >= 10:
         if 'dp_cp' not in args.high_priority_stream_groups:
             args.high_priority_stream_groups.append('dp_cp')
         if args.expert_model_parallel_size  > 1 and 'ep_dp' not in args.high_priority_stream_groups:
@@ -1706,7 +1706,16 @@ def validate_args(args, defaults={}):
             )
 
     if args.fake_process_group:
-        assert args.moe_token_dispatcher_type != "flex", "Fake process group is not supported with flex token dispatcher."
+        # Match TransformerConfig's default for an unset dispatcher.
+        uses_flex = args.moe_token_dispatcher_type == "flex" or (
+            args.moe_token_dispatcher_type is None
+            and args.num_experts
+            and args.expert_tensor_parallel_size * args.expert_model_parallel_size > 1
+        )
+        assert not uses_flex, (
+            "Fake process group is not supported with flex token dispatcher. "
+            "Set --moe-token-dispatcher-type alltoall."
+        )
         # Disable gloo process groups for fake process group
         args.use_gloo_process_groups = False
         warn_rank_0('use_gloo_process_groups is set to False for fake process group.')
@@ -1758,6 +1767,12 @@ def validate_args(args, defaults={}):
                 '--freeze-all-layers incompatible with overlap_param_gather. Disabling overlap_param_gather.'
             )
             args.overlap_param_gather = False
+
+    if args.param_gather_in_forward_order and not args.overlap_param_gather:
+        warn_rank_0(
+            '--param-gather-in-forward-order has no effect without --overlap-param-gather: '
+            'every param all-gather finishes before the forward pass.'
+        )
 
     # Inference args
     if args.inference_batch_times_seqlen_threshold > -1:
@@ -2297,6 +2312,13 @@ def _add_inference_args(parser):
                        choices=['nccl', 'nixl'],
                        help='State transport for native disaggregated inference: '
                             '"nccl" uses two-sided transfers and "nixl" uses one-sided pulls.')
+    group.add_argument('--disagg-kv-transfer-fabric-memory', action=argparse.BooleanOptionalAction,
+                       default=None,
+                       help='Allocate the disaggregated transfer buffers (KV cache, DSA indexer '
+                            'keys, Mamba states) as CUDA VMM memory with FABRIC handles so NIXL '
+                            'reads between nodes of one NVLink domain (MNNVL) use NVLink instead '
+                            'of the network. Default: enabled for NIXL disaggregation when the GPU '
+                            'supports FABRIC handles and an IMEX channel is visible.')
     return parser
 
 
@@ -3099,6 +3121,12 @@ def _add_distributed_args(parser):
                        help='If not set, all PP stages will launch param all-gathers simultaneously. '
                        'Otherwise, each PP stage will independently launch as needed.',
                        dest='align_param_gather')
+    group.add_argument('--param-gather-in-forward-order', action='store_true', default=False,
+                       help='If set, the param all-gathers of all bucket groups are dispatched in '
+                       'forward order (first layers first) instead of bucket order (last layers '
+                       'first), both by DDP start_param_sync and by the distributed optimizer. '
+                       'Same collectives and results. Changes the timing only with '
+                       '--overlap-param-gather. Use the same value on all ranks.')
     group.add_argument('--use-distributed-optimizer', action='store_true',
                        help='Use distributed optimizer.')
     group.add_argument('--shard-embedding-grad-allreduce', action='store_true',

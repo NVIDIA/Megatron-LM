@@ -175,9 +175,11 @@ The reference path uses all-to-all for expert dispatch so weighted expert
 outputs stay in FP32 through token reduction. For the original CP=32, EP=32
 configuration, switch context parallelism to all-gather and reset the unused
 flex backend to clear the NCCL EP requirement. Use the CP=32 overrides above
-and pass these additional settings to `run_ergo`.
+and pass these additional settings to `run_ergo`. Recompute one layer at a
+time so unfused routing selects the same experts during recomputation.
 
 ```bash
+model.transformer.recompute_num_layers=1 \
 model.transformer.moe_token_dispatcher_type=alltoall \
 model.transformer.moe_flex_dispatcher_backend=deepep \
 model.transformer.moe_use_grouped_tensor=false \

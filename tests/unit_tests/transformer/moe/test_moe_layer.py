@@ -15,6 +15,7 @@ from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.cuda_graphs import _set_capture_end, _set_capture_start
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.moe.experts import TEGroupedMLP
+from megatron.core.transformer.moe.megakernel.backend import MegakernelBackend
 from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
 from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher
 from megatron.core.transformer.spec_utils import get_submodules
@@ -27,7 +28,7 @@ from tests.unit_tests.test_utilities import Utils
 from tests.unit_tests.transformer.moe.megakernel_test_utils import drop_padding_routes
 
 
-class _RecordingMegakernel(torch.nn.Module):
+class _RecordingMegakernel(MegakernelBackend):
     """Megakernel backend stand-in that records the routes it computes: padding tokens dropped."""
 
     def __init__(self) -> None:
@@ -57,6 +58,7 @@ def _megakernel_moe_layer(monkeypatch, backend, **config_overrides):
         activation_func=torch.nn.functional.silu,
         gradient_accumulation_fusion=True,
         moe_megakernel_backend="mok",
+        moe_token_dispatcher_type="alltoall",
         add_bias_linear=False,
         bf16=True,
         use_cpu_initialization=True,
@@ -96,6 +98,7 @@ def _moe_transformer_layer(monkeypatch, backend=None, num_experts=4, **config_ov
     if backend is not None:
         config_overrides["moe_megakernel_backend"] = "mok"
         monkeypatch.setattr(moe_layer_module, "build_megakernel_backend", lambda **kwargs: backend)
+    config_overrides.setdefault("moe_token_dispatcher_type", "alltoall")
     config = TransformerConfig(
         num_layers=1,
         hidden_size=128,
@@ -141,7 +144,7 @@ class TestMoELayerInit:
         Utils.initialize_model_parallel(1, 1)
         try:
             model_parallel_cuda_manual_seed(123)
-            config = TransformerConfig(
+            kwargs = dict(
                 num_layers=1,
                 hidden_size=128,
                 num_attention_heads=4,
@@ -149,6 +152,10 @@ class TestMoELayerInit:
                 add_bias_linear=False,
                 use_cpu_initialization=True,
             )
+            ep_config = TransformerConfig(**kwargs, expert_model_parallel_size=2)
+            assert ep_config.moe_token_dispatcher_type == "flex"
+            assert ep_config.moe_flex_dispatcher_backend == "ncclep"
+            config = TransformerConfig(**kwargs)
             submodules = get_submodules(
                 get_gpt_layer_with_transformer_engine_submodules(num_experts=2).mlp
             )
@@ -179,6 +186,7 @@ class TestMoELayerInit:
                 activation_func=torch.nn.functional.silu,
                 gradient_accumulation_fusion=True,
                 moe_megakernel_backend="mok",
+                moe_token_dispatcher_type="alltoall",
                 add_bias_linear=False,
                 bf16=True,
                 use_cpu_initialization=True,
@@ -188,7 +196,7 @@ class TestMoELayerInit:
                     num_experts=1, moe_grouped_gemm=True
                 ).mlp
             )
-            backend = torch.nn.Identity()
+            backend = _RecordingMegakernel()
 
             def fail_if_constructed(*args, **kwargs):
                 del args, kwargs
@@ -614,6 +622,7 @@ class TestInterleaveTransformerBlock:
             moe_ffn_hidden_size=256,
             use_cpu_initialization=True,
             num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
             add_bias_linear=False,
         )
         self.parallel_transformer_block = TransformerBlock(

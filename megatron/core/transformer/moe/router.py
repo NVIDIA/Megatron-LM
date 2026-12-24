@@ -397,6 +397,9 @@ class TopKRouter(Router):
         self.enable_expert_bias = False
         self.local_tokens_per_expert = None
         self.expert_bias = None
+        # Global QB discovers routers by their histograms. Keep checkpointed qb_bin_bounds.
+        self.qb_histogram = None
+        self.qb_logit_span = None
 
     def _maintain_float32_expert_bias(self):
         """
@@ -617,9 +620,11 @@ class TopKRouter(Router):
         return False
 
     def _dense_route_indices_dtype(self) -> Optional[torch.dtype]:
-        """Return the route-index dtype for Flex backends that consume dense top-k indices."""
+        """Return the top-k index dtype for TE megakernel, MoonEP, or a supported Flex backend."""
         config = self.config
-        # Megakernels adapt the boolean routing map independently of native dispatchers.
+        # TE requires compact pairs for both learned and hash routing, independent of Flex.
+        if config.moe_megakernel_backend == "te":
+            return torch.int64
         if config.moe_megakernel_backend is not None:
             return None
         fused_dense_routing = (
@@ -651,12 +656,13 @@ class TopKRouter(Router):
     def _compact_route_probs(self, dense_output: bool) -> bool:
         """Whether dense top-k indices come with compact [num_tokens, topk] probs.
 
-        MoonEP and the 'deepep' / 'ncclep' flex backends (COMPACT_ROUTE_PROBS_FLEX_BACKENDS)
+        The TE megakernel, MoonEP, and the 'deepep' / 'ncclep' Flex backends
         take per-route probs aligned with the dense indices; HybridEP keeps the full-width
         [num_tokens, num_experts] probs. The layout follows from the config alone.
         """
         return dense_output and (
-            self.config.moe_virtual_expert_load_balance
+            self.config.moe_megakernel_backend == "te"
+            or self.config.moe_virtual_expert_load_balance
             or self.config.moe_flex_dispatcher_backend in COMPACT_ROUTE_PROBS_FLEX_BACKENDS
         )
 
@@ -1302,11 +1308,11 @@ class TopKRouter(Router):
 
         Returns:
             probs (torch.Tensor): Routing probabilities shaped [num_tokens, topk], aligned with
-                the dense top-k indices, for MoonEP and the 'deepep' / 'ncclep' flex backends
+                top-k indices for the TE megakernel, MoonEP, and 'deepep' / 'ncclep' Flex
                 (see _compact_route_probs), or [num_tokens, num_experts] otherwise.
             routing_map (torch.Tensor): The mapping of token to experts assignment,
                 with shape [num_tokens, num_experts], or dense top-k indices with shape
-                [num_tokens, topk] for supported Flex backends.
+                [num_tokens, topk] for the TE megakernel, MoonEP and supported Flex backends.
         """
         seq_length, bsz = logits.shape[:2]
         observe_router_diagnostics = is_observing_tensor("router_diagnostics")
@@ -1428,9 +1434,8 @@ class TopKRouter(Router):
                 )
                 actual_routing_map = routing_map
                 if actual_routing_map.dtype != torch.bool:
-                    # Dense top-k indices [num_tokens, topk] (flex dispatcher backends): the
-                    # diagnostics need the [num_tokens, num_experts] bool map. Invalid routes
-                    # (-1, padding rows) are dropped; scatter_add keeps duplicates deterministic.
+                    # Diagnostics require a [num_tokens, num_experts] boolean map.
+                    # Drop invalid routes (-1) and use scatter_add to handle duplicates.
                     valid = actual_routing_map >= 0
                     actual_routing_map = (
                         torch.zeros_like(scores_for_aux_loss, dtype=torch.int32)

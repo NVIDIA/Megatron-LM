@@ -35,6 +35,11 @@ def _ergo_128k_config() -> PretrainConfigContainer:
     transformer.expert_model_parallel_size = 32
     transformer.expert_tensor_parallel_size = 1
     transformer.sequence_parallel = False
+    transformer.attention_softmax_in_fp32 = False
+    transformer.bias_activation_fusion = False
+    transformer.bias_dropout_fusion = False
+    transformer.moe_layer_freq = [int(symbol == "E") for symbol in cfg.model.hybrid_layer_pattern]
+    transformer.moe_single_grouped_weight = False
     transformer.max_seq_length_per_sample = _CONTEXT_LENGTH
     # Ulysses distributes Ergo's eight KV heads one per CP rank.
     transformer.cp_comm_type = "a2a"
