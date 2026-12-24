@@ -22,6 +22,7 @@ import pytest
 import torch
 
 import megatron.core.extensions.transformer_engine as te_ext
+import megatron.core.extensions.transformer_engine_nvfp4_fake_qat as nvfp4_qat
 import megatron.core.transformer.custom_layers.batch_invariant_kernels as bik
 from megatron.core import parallel_state
 from megatron.core.enums import Fp8Recipe
@@ -819,6 +820,45 @@ class TestTEWrappers:
         )
         assert_module_replays_bit_exact(
             module, (x, m_splits), replays=3, contention=True, what="TEGroupedLinear"
+        )
+
+    @pytest.mark.launch_on_gb200
+    def test_te_grouped_linear_nvfp4_fake_qat_replays(self, monkeypatch):
+        """TEGroupedLinear with OPEN_TRAINING_NVFP4_FAKE_QAT_FLAG=1 replays bit-exactly."""
+        cc = torch.cuda.get_device_capability()
+        if cc not in ((10, 0), (10, 3), (10, 7)):
+            pytest.skip(f"NVFP4 fake QAT requires SM100/SM103/SM107; found SM{cc[0]}{cc[1]}")
+        try:
+            nvfp4_qat._resolve_cudnn_nvfp4_qdq_ops()
+        except RuntimeError as exc:
+            pytest.skip(str(exc))
+        monkeypatch.setenv(nvfp4_qat.NVFP4_FAKE_QAT_FLAG, "1")
+        monkeypatch.setenv("NVTE_USE_FAST_MATH", "0")
+        monkeypatch.setenv("NVTE_NVFP4_4OVER6", "weights")
+        monkeypatch.setenv("NVTE_NVFP4_4OVER6_E4M3_USE_256", "weights")
+        monkeypatch.setenv("NVTE_NVFP4_4OVER6_ERR_MODE", "MSE")
+        monkeypatch.setenv("NVTE_NVFP4_4OVER6_ERR_USE_FAST_MATH", "1")
+        seeded()
+        module = TEGroupedLinear(
+            4,
+            256,
+            512,
+            parallel_mode=None,
+            config=_config(),
+            init_method=init_method_normal(0.02),
+            bias=False,
+            skip_bias_add=False,
+            is_expert=True,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        ).cuda()
+        m_splits = [128, 37, 0, 255]
+        x = torch.randn(sum(m_splits), 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        assert_module_replays_bit_exact(
+            module,
+            (x, m_splits),
+            replays=3,
+            contention=True,
+            what="TEGroupedLinear[NVFP4 fake QAT]",
         )
 
     @pytest.mark.launch_on_gb200
