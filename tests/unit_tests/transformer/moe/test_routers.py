@@ -16,7 +16,10 @@ import megatron.core.transformer.moe.router as router_mod
 import megatron.core.transformer.moe.router as router_module
 import megatron.core.transformer.moe.token_dispatcher as token_dispatcher_module
 from megatron.core.inference.utils import InferenceMode
-from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_submodules
+from megatron.core.models.gpt.gpt_layer_specs import (
+    get_gpt_layer_local_submodules,
+    get_gpt_layer_with_transformer_engine_spec,
+)
 from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -41,6 +44,7 @@ from megatron.core.transformer.moe.router_diagnostics import (
 )
 from megatron.core.transformer.moe.router_replay import RouterReplay, RouterReplayAction
 from megatron.core.transformer.spec_utils import get_submodules
+from megatron.core.transformer.transformer_block import TransformerBlock
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.training.initialize import _set_random_seed
@@ -1315,6 +1319,60 @@ class TestTop2Router:
         self.router.config.moe_token_drop_policy = "probs"
         self.router.config.moe_pad_expert_input_to_capacity = False
 
+    @pytest.mark.internal
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize("use_fp8", [False, True], ids=["bf16", "fp8_delayed"])
+    def test_full_recompute_transformer_block_routing_parity(self, use_fp8):
+        """Native full recomputation (BF16 CheckpointFunction and FP8 te_checkpoint) must produce
+        identical router probabilities and expert assignments across forward and recomputation."""
+        if use_fp8 and torch.cuda.get_device_capability()[0] < 9:
+            pytest.skip("FP8 delayed scaling requires Hopper+ GPU")
+
+        cfg = TransformerConfig(
+            num_layers=2,
+            hidden_size=256,
+            ffn_hidden_size=256,
+            num_attention_heads=4,
+            num_moe_experts=64,
+            moe_ffn_hidden_size=256,
+            moe_router_topk=8,
+            moe_router_score_function="sigmoid" if use_fp8 else "softmax",
+            moe_router_topk_scaling_factor=2.5 if use_fp8 else None,
+            moe_router_load_balancing_type="none",
+            moe_aux_loss_coeff=0.0,
+            moe_router_dtype="fp32",
+            moe_token_dispatcher_type="alltoall",
+            moe_grouped_gemm=True,
+            moe_permute_fusion=True,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            recompute_granularity="full",
+            recompute_method="uniform",
+            recompute_num_layers=2,
+            fp8="hybrid" if use_fp8 else None,
+            fp8_recipe="delayed",
+        )
+        spec = get_gpt_layer_with_transformer_engine_spec(num_experts=64, moe_grouped_gemm=True)
+        block = TransformerBlock(cfg, spec, post_layer_norm=False).cuda().train()
+
+        records = {layer.mlp.router: [] for layer in block.layers}
+        for router, rows in records.items():
+            router.register_forward_hook(
+                lambda _m, _in, out, r=rows: r.append(
+                    (torch.is_grad_enabled(), out[0].detach().clone(), out[1].detach().clone())
+                )
+            )
+
+        x = torch.randn(512, 1, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        block(hidden_states=x, attention_mask=None).float().sum().backward()
+
+        for i, rows in enumerate(records.values()):
+            assert [r[0] for r in rows] == [False, True], (i, [r[0] for r in rows])
+            (_, p_fwd, m_fwd), (_, p_rec, m_rec) = rows
+            assert m_fwd.dtype == m_rec.dtype == torch.bool
+            assert torch.equal(m_fwd, m_rec), f"Layer {i} routing mismatch between fwd & recompute"
+            assert torch.equal(p_fwd, p_rec), f"Layer {i} prob mismatch between fwd & recompute"
+
 
 class TestGroupLimitedRouter:
     def setup_method(self, method):
@@ -2175,86 +2233,6 @@ def test_topk_routing_precomputed_indices_equivalence(score_function, use_pre_so
     )
     expected_map = torch.zeros_like(logits, dtype=torch.bool).scatter(1, alt_indices, True)
     assert torch.equal(map_alt, expected_map)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-@pytest.mark.parametrize("use_fp8", [False, True], ids=["bf16", "fp8_delayed"])
-def test_full_recompute_transformer_block_routing_parity(use_fp8):
-    """Native full recomputation (BF16 CheckpointFunction and FP8 te_checkpoint) must produce
-    identical router probabilities and expert assignments across forward and recomputation."""
-    from contextlib import ExitStack
-    from functools import partial
-
-    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
-    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-    from megatron.core.transformer.transformer_block import TransformerBlock
-
-    if use_fp8 and torch.cuda.get_device_capability()[0] < 9:
-        pytest.skip("FP8 delayed scaling requires Hopper+ GPU")
-
-    with ExitStack() as stack:
-        Utils.initialize_model_parallel(1, 1)
-        stack.callback(Utils.destroy_model_parallel)
-
-        torch.manual_seed(42)
-        model_parallel_cuda_manual_seed(42)
-
-        cfg_kwargs = dict(
-            num_layers=2,
-            hidden_size=256,
-            ffn_hidden_size=256,
-            num_attention_heads=4,
-            num_moe_experts=64,
-            moe_ffn_hidden_size=256,
-            moe_router_topk=8,
-            moe_router_score_function="sigmoid" if use_fp8 else "softmax",
-            moe_router_topk_scaling_factor=2.5 if use_fp8 else None,
-            moe_router_load_balancing_type="none",
-            moe_aux_loss_coeff=0.0,
-            moe_router_dtype="fp32",
-            moe_token_dispatcher_type="alltoall",
-            moe_grouped_gemm=True,
-            moe_permute_fusion=True,
-            bf16=True,
-            params_dtype=torch.bfloat16,
-            recompute_granularity="full",
-            recompute_method="uniform",
-            recompute_num_layers=2,
-        )
-        if use_fp8:
-            cfg_kwargs["fp8"] = "hybrid"
-            cfg_kwargs["fp8_recipe"] = "delayed"
-
-        cfg = TransformerConfig(**cfg_kwargs)
-        spec = get_gpt_layer_with_transformer_engine_spec(num_experts=64, moe_grouped_gemm=True)
-        block = TransformerBlock(cfg, spec, post_layer_norm=False).cuda().train()
-
-        records = [[] for _ in block.layers]
-
-        def observe(_module, _args, result, *, rows):
-            probs, routing_map = result
-            rows.append(
-                (torch.is_grad_enabled(), probs.detach().clone(), routing_map.detach().clone())
-            )
-
-        for layer, rows in zip(block.layers, records):
-            hook = layer.mlp.router.register_forward_hook(partial(observe, rows=rows))
-            stack.callback(hook.remove)
-
-        gen = torch.Generator(device="cuda").manual_seed(123)
-        x = torch.randn(512, 1, 256, device="cuda", dtype=torch.bfloat16, generator=gen)
-        x.requires_grad_(True)
-        target = torch.randn(x.shape, device="cuda", dtype=torch.bfloat16, generator=gen)
-
-        y = block(hidden_states=x, attention_mask=None)
-        ((y.float() - target.float()).square().mean() * 1e4).backward()
-
-        for i, rows in enumerate(records):
-            assert [r[0] for r in rows] == [False, True], (i, [r[0] for r in rows])
-            (_, p_fwd, m_fwd), (_, p_rec, m_rec) = rows
-            assert m_fwd.dtype == m_rec.dtype == torch.bool
-            assert torch.equal(m_fwd, m_rec), f"Layer {i} routing mismatch between fwd & recompute"
-            assert torch.equal(p_fwd, p_rec), f"Layer {i} prob mismatch between fwd & recompute"
 
 
 def _hash_routing_config(**overrides):
