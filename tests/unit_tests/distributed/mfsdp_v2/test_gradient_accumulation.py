@@ -573,5 +573,4 @@ def test_register_post_accumulate_grad_hook_keeps_fsdp_reduction(distributed_set
         assert callback_modules == [model] * step
         # Each step adds 2 per weight and bias element: two rows, each with output gradient 1.
         for parameter in model.parameters():
-            grad = parameter.grad.to_local()
-            torch.testing.assert_close(grad, torch.full_like(grad, 2.0 * step))
+            torch.testing.assert_close(parameter.grad, torch.full_like(parameter.grad, 2.0 * step))

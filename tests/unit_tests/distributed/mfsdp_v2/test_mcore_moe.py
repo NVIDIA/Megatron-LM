@@ -794,10 +794,7 @@ def test_canonical_grouped_experts_reshard_and_update(
                 torch.distributed.all_reduce(expected_grad, op=torch.distributed.ReduceOp.AVG)
                 masters[name].grad = expected_grad
                 actual_grad = parameter.sharded.grad
-                assert (
-                    actual_grad.to_local().data_ptr()
-                    == group.main_grad.get_tensor_view(index).data_ptr()
-                )
+                assert actual_grad.data_ptr() == group.main_grad.get_tensor_view(index).data_ptr()
                 torch.testing.assert_close(
                     full_grad.get_tensor_view(index), expected_grad, rtol=2e-5, atol=2e-7
                 )

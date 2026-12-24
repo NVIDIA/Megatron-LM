@@ -472,24 +472,22 @@ def test_canonical_grouped_experts_checkpoint_resume(
     group_snapshot = _snapshot_param_group_hyperparameters(source_optimizer)
     with TempNamedDir(tmp_path_dist_ckpt / "canonical_grouped_experts", sync=True) as directory:
         saved = {
-            "model": source.state_dict_for_save_checkpoint(),
+            "model": source.state_dict_for_save_checkpoint(keep_vars=True),
             "optimizer": source_optimizer.sharded_state_dict({}),
         }
-        preprocess_state_dict_for_uneven_dtensor(saved)
         dcp.save(saved, checkpoint_id=directory)
         destination, destination_optimizer = build(True)
         loaded = {
-            "model": destination.state_dict_for_save_checkpoint(),
+            "model": destination.state_dict_for_save_checkpoint(keep_vars=True),
             "optimizer": destination_optimizer.sharded_state_dict({}, is_loading=True),
         }
-        preprocess_state_dict_for_uneven_dtensor(loaded)
         dcp.load(loaded, checkpoint_id=directory)
         destination.load_state_dict(loaded["model"])
         destination_optimizer.load_state_dict(loaded["optimizer"])
     _assert_model_matches_snapshot(destination, model_snapshot)
     _assert_optimizer_matches_snapshot(destination_optimizer, optimizer_snapshot, group_snapshot)
     # A full resumed step catches stale BF16 compute buffers and stale fuser aliases,
-    # which comparing the checkpoint's FP32 DTensors alone would miss.
+    # which comparing the checkpoint's FP32 tensors alone would miss.
     torch.manual_seed(791 + torch.distributed.get_rank())
     _train_step(config, source, source_optimizer)
     torch.manual_seed(791 + torch.distributed.get_rank())
