@@ -442,11 +442,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="fused_expert_rmsnorm",
         sources=("megatron/bridge/models/ergo/modeling/ops/expert_rmsnorm.py",),
+        tests=(K + "test_ergo_blocks.py",),
         kind="triton",
-        exempt_reason="Each program owns one row or a disjoint gain-gradient partial. "
-        "The final reduction uses a fixed order without atomic accumulation.",
-        notes="Bit-exact replay was checked on GB300 at widths 1024 and 8192 during development. "
-        "There is no automated replay test for this kernel.",
+        notes="Replays BF16 weighted expert outputs and gradients for activations, gains and "
+        "routing probabilities with uneven device counts and an empty expert.",
     ),
     # ---------------------------------------------------------------- apex CUDA extensions and local TP layers
     KernelEntry(
