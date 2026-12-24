@@ -18,6 +18,7 @@ include = [
 ]
 
 [tool.setuptools.package-data]
+"megatron.core.transformer.experimental_attention_variant.optimized_dsa.ops" = ["kpool_select.cu"]
 "megatron.core.allocator" = ["csrc/*.cpp"]
 
 [tool.setuptools.dynamic]
