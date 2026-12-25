@@ -2127,10 +2127,38 @@ class Gemma4TEDotProductAttention(TEDotProductAttention):
         if self._image_bidirectional_attention or caller_restricted:
             # TE ignores explicit masks in causal mode. Global Gemma 4 attention
             # remains causal, including image tokens, as in the HF implementation.
-            query_positions = (
-                torch.arange(query.size(0), device=query.device) + key.size(0) - query.size(0)
-            )
-            key_positions = torch.arange(key.size(0), device=key.device)
+            if attention_mask is not None and attention_mask.size(-1) != key.size(0):
+                # Under context parallelism (CP > 1), get_batch_on_this_cp_rank slices
+                # attention_mask along the query axis while preserving the full key axis.
+                from megatron.core.utils import get_pg_rank
+
+                total_seq_len = attention_mask.size(-1)
+                key_positions = torch.arange(total_seq_len, device=key.device)
+                cp_size = getattr(self.config, "context_parallel_size", 1)
+                cp_group = getattr(getattr(self, "pg_collection", None), "cp", None)
+                cp_rank = get_pg_rank(cp_group) if cp_group is not None else 0
+                if cp_size > 1 and total_seq_len == query.size(0) * cp_size:
+                    chunk_size = total_seq_len // (2 * cp_size)
+                    first = torch.arange(
+                        cp_rank * chunk_size, (cp_rank + 1) * chunk_size, device=query.device
+                    )
+                    second = torch.arange(
+                        (2 * cp_size - cp_rank - 1) * chunk_size,
+                        (2 * cp_size - cp_rank) * chunk_size,
+                        device=query.device,
+                    )
+                    query_positions = torch.cat([first, second])
+                else:
+                    query_positions = (
+                        torch.arange(query.size(0), device=query.device)
+                        + total_seq_len
+                        - query.size(0)
+                    )
+            else:
+                query_positions = (
+                    torch.arange(query.size(0), device=query.device) + key.size(0) - query.size(0)
+                )
+                key_positions = torch.arange(key.size(0), device=key.device)
             if attention_mask is None:
                 attention_mask = key_positions[None, :] > query_positions[:, None]
             if self._left_window is not None:
