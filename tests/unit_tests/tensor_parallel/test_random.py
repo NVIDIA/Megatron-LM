@@ -546,11 +546,12 @@ def _graph_safe_generator_offsets():
     ]
 
 
+@pytest.mark.parametrize("discard_output", [False, True])
 @pytest.mark.parametrize("draw", ["default", "default_then_tracker"])
 @pytest.mark.parametrize("fork_tracker", [False, True])
 @pytest.mark.parametrize("tracker", ["te", "cudagraphable"])
-def test_checkpoint_without_output_replays_graph_safe_rng(tracker, fork_tracker, draw):
-    """A rebuild under a graph-safe RNG tracker replays the forward dropout masks.
+def test_checkpoint_replays_graph_safe_rng(tracker, fork_tracker, draw, discard_output):
+    """Both checkpoint paths must replay the forward dropout masks.
 
     Graph-safe trackers hold live generator states that the forward pass advances. The
     rebuild must draw from the forward position of every stream it uses, the current default
@@ -575,14 +576,18 @@ def test_checkpoint_without_output_replays_graph_safe_rng(tracker, fork_tracker,
             with get_cuda_rng_tracker().fork():
                 return torch.nn.functional.dropout(y, p=0.5, training=True)
 
-        x = torch.randn(64, 64, device="cuda", requires_grad=True)
-        manager = CheckpointWithoutOutputManager()
+        x = torch.ones(64, 64, device="cuda", requires_grad=True)
         with get_cuda_rng_tracker().fork() if fork_tracker else contextlib.nullcontext():
-            output = CheckpointWithoutOutput(ckpt_manager=manager).checkpoint(dropout, x)
-        # Each p=0.5 dropout keeps an element with scale 2; d(sum(output))/dx is that product.
-        expected_grad = (output.detach() != 0).to(x.dtype) * (2 if draw == "default" else 4)
+            if discard_output:
+                manager = CheckpointWithoutOutputManager()
+                output = CheckpointWithoutOutput(ckpt_manager=manager).checkpoint(dropout, x)
+            else:
+                output = checkpoint(dropout, False, x)
+        # On an all-ones input the output is exactly the product of the scaled masks.
+        expected_grad = output.detach().clone()
         consumer = output * 1.0
-        manager.discard_all_outputs_and_register_unified_recompute(consumer)
+        if discard_output:
+            manager.discard_all_outputs_and_register_unified_recompute(consumer)
 
         offsets = _graph_safe_generator_offsets()
         consumer.sum().backward()

@@ -203,8 +203,8 @@ class CheckpointFunction(torch.autograd.Function):
         ctx.autocast_dtype = torch.get_autocast_dtype("cuda")
         ctx.autocast_cache_enabled = torch.is_autocast_cache_enabled()
 
-        # Copy the rng states.
-        ctx.rng_states = _tp_random()._get_all_rng_states()
+        # Graph-safe generators are live handles. Save their positions before forward.
+        ctx.rng_states, ctx.rng_contents = _tp_random()._get_recompute_rng_states()
 
         with torch.no_grad():
             outputs = run_function(*args)
@@ -248,10 +248,7 @@ class CheckpointFunction(torch.autograd.Function):
                 .view(ctx.input_0_shape),
             )
 
-        with _tp_random()._fork_rng():
-            # Set the states to what it used to be before the forward pass.
-            _tp_random()._set_all_rng_states(*ctx.rng_states)
-
+        with _tp_random()._replay_rng_states(ctx.rng_states, ctx.rng_contents):
             # Compute the forward pass.
             detached_inputs = detach_variable(inputs)
             autocast_context = torch.autocast(
