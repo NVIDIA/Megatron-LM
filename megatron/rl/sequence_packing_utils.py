@@ -39,6 +39,15 @@ class PackingInfo:
     packing_algo: typing.Literal['fifo', 'round-robin']
 
 
+@dataclass(frozen=True)
+class RolloutLayout:
+    """Unpadded logical spans for the Qwen3 packed policy, including the first target."""
+
+    starts: tuple[int, ...]
+    lengths: tuple[int, ...]
+    generation_mask: torch.Tensor
+
+
 @dataclass
 class PackingContext:
     """Context containing all information needed for sequence packing during training.
@@ -66,7 +75,9 @@ class PackingContext:
     packed_loss_mask: torch.Tensor
     original_inference_logprobs: Optional[torch.Tensor] = None
     bin_advantages: List[torch.Tensor] = field(default_factory=list)
-    cached_packed_seq_params: List[Optional[PackedSeqParams]] = field(default_factory=list)
+    cached_packed_seq_params: List[Optional[PackedSeqParams | RolloutLayout]] = field(
+        default_factory=list
+    )
 
 
 def load_packed_data_by_index(bin_idx: int, packing_context: PackingContext, logprobs_is_correction: bool):
@@ -985,6 +996,7 @@ def pack_all_trajectories(
     packing_algo,
     *,
     seq_lengths: List[int],
+    qwen3_layout: bool = False,
 ):
     tokenizer = get_tokenizer()
     data_parallel_world_size = mpu.get_data_parallel_world_size()
@@ -1049,17 +1061,24 @@ def pack_all_trajectories(
 
     # Pre-compute all PackedSeqParams for all bins ONCE to avoid repeated
     # tensor allocations that cause CUDA memory fragmentation and periodic spikes
-    # Create a temporary packing context to pass to create_packed_seq_params
-    cached_packed_seq_params = [
-        create_packed_seq_params_for_bin(
+    cached_packed_seq_params = []
+    for i, indices in enumerate(packing_info.bin_seq_indices):
+        if qwen3_layout:
+            params = RolloutLayout(
+                tuple(packing_info.seq_starts[i][: len(indices)]),
+                tuple(packing_info.seq_lengths[j] for j in indices),
+                packed_loss_mask[i : i + 1],
+            )
+        else:
+            params = create_packed_seq_params_for_bin(
                 packing_info=packing_info,
-                bin_idx=bin_idx,
+                bin_idx=i,
                 bin_size=bin_size,
                 max_sequences_per_bin=max_sequences_per_bin,
                 device=packed_trajs.device,
                 seq_length_multiple=packer.seq_length_multiple,
-            ) for bin_idx in range(len(packed_trajs))
-    ]
+            )
+        cached_packed_seq_params.append(params)
 
     # Create the final PackingContext
     packing_context = PackingContext(

@@ -132,6 +132,9 @@ class RLConfig:
     """Algorithm for distributing packed bins across ranks. fifo: first-in-first-out sequential
     distribution. round-robin: distribute bins cyclically across ranks for better load balancing."""
 
+    rl_qwen3_prefix_mode: Literal["off", "expanded", "shared"] = "off"
+    """Use Qwen3-4B packed attention with separate or shared prompt rows."""
+
     rl_training_cuda_graphs: bool = field(default=False, metadata=_BOOL_OPTIONAL)
     """If set, do not toggle CUDA graphs on/off between inference and training phases."""
 
@@ -301,6 +304,11 @@ class RLConfig:
         """Check this section against the rest of the run it belongs to."""
         if not self.perform_rl_step:
             return
+
+        if self.rl_qwen3_prefix_mode != "off" and (
+            not self.rl_use_sequence_packing or self.rl_training_cuda_graphs
+        ):
+            raise ValueError("Qwen3 prefix modes require eager packed RL training.")
 
         # Training CGs only make sense if we build any CGs.
         if cuda_graph_impl == "none" and self.rl_training_cuda_graphs:

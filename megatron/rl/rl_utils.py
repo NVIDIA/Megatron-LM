@@ -110,6 +110,7 @@ from megatron.rl.logging import LOG_DIR as lang_rl_log_dir
 from megatron.rl.logging import log as lang_rl_log
 from megatron.rl.rollout_granularity import ConsumptionGranularity, SubmissionGranularity
 from megatron.rl.sequence_packing_utils import (
+    RolloutLayout,
     compute_packed_inference_logprobs_stats,
     get_default_packed_seq_params,
     get_microbatch_dataloader,
@@ -1372,6 +1373,17 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
 
     args = get_args()
     cfg = get_run_config()
+    if isinstance(packed_seq_params, RolloutLayout):
+        from megatron.rl.qwen3_prefix import shared_prefix_logprobs
+
+        config = get_attr_wrapped_model(model, "config")
+        group = get_attr_wrapped_model(model, "pg_collection").cp
+        with torch.no_grad() if no_grad else nullcontext():
+            return shared_prefix_logprobs(
+                model, tokens, position_ids, packed_seq_params, config, group,
+                share=cfg.rl.rl_qwen3_prefix_mode == "shared",
+            )
+
     # Ensure packed_seq_params is always provided for CUDA graph signature consistency.
     # When sequence_packing is enabled, construct from packing config (max_sequences_per_bin).
     # When sequence_packing is disabled, construct a single-sequence default so the CUDA
@@ -2703,6 +2715,7 @@ def prepare_data_for_update(
                     cfg.rl.rl_sequence_packing_max_sequences_per_bin,
                     cfg.rl.rl_sequence_packing_algo,
                     seq_lengths=seq_lengths,
+                    qwen3_layout=cfg.rl.rl_qwen3_prefix_mode != "off",
                 )
 
                 compute_trajs = packing_context.packed_trajs
