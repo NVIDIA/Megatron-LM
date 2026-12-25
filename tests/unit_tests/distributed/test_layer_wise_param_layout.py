@@ -46,23 +46,25 @@ def _make_ddp_config(pad_for_high_busbw=False, grad_reduce_in_fp32=True):
 class TestLayerwiseParameterRouting:
 
     @pytest.mark.parametrize(
-        ("shape", "attrs"),
+        ("shape", "attrs", "managed"),
         [
-            pytest.param((16, 8), {}, id="matrix"),
-            pytest.param((16, 8), {"use_muon": False}, id="explicit-exclusion"),
-            pytest.param((16, 8), {"use_muon": True}, id="explicit-opt-in"),
+            pytest.param((16, 8), {}, True, id="matrix"),
+            pytest.param((16, 8), {"requires_grad": False}, False, id="frozen"),
+            pytest.param((16, 8), {"use_muon": False}, False, id="explicit-exclusion"),
+            pytest.param((16, 8), {"use_muon": True}, True, id="explicit-opt-in"),
             pytest.param(
-                (16, 8), {"is_embedding_or_output_parameter": True}, id="embedding-or-output"
+                (16, 8), {"is_embedding_or_output_parameter": True}, False, id="embedding-or-output"
             ),
-            pytest.param((16,), {}, id="vector"),
-            pytest.param((16,), {"use_muon": False}, id="excluded-vector"),
-            pytest.param((4, 4, 4), {}, id="non-matrix"),
+            pytest.param((16,), {}, False, id="vector"),
+            pytest.param((16,), {"use_muon": False}, False, id="excluded-vector"),
+            pytest.param((4, 4, 4), {}, False, id="non-matrix"),
         ],
     )
-    def test_layer_wise_ownership_matches_muon_routing(self, shape, attrs):
+    def test_layer_wise_ownership_matches_muon_routing(self, shape, attrs, managed):
         param = _make_param(shape, **attrs)
 
-        assert is_managed_by_layer_wise_optimizer(param) == (not _is_muon_excluded(param))
+        assert is_managed_by_layer_wise_optimizer(param) is managed
+        assert _is_muon_excluded(param) is not managed
 
     def test_tags_excluded_matrix_separately_from_muon_matrix(self):
         model = torch.nn.Module()

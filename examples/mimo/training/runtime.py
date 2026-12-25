@@ -17,6 +17,7 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import Float16Module
 from megatron.training.global_vars import get_run_config
 from megatron.training.initialize import _set_random_seed
+from megatron.training.models.base import ModelInitializer
 from megatron.training.models.dist_utils import (
     prepare_existing_model_chunks_for_distributed_training,
 )
@@ -99,6 +100,7 @@ def wrap_active_modules_with_ddp(
     data_parallel_random_init: bool = False,
     use_layer_wise_distributed_optimizer: bool = False,
     layer_wise_param_layout: str = "padded",
+    model_initializer: ModelInitializer | None = None,
 ) -> None:
     """Freeze (per --freeze-* flags), Float16Module-wrap, and DDP-wrap each active module."""
     if mimo_model.language_model is not None:
@@ -122,6 +124,7 @@ def wrap_active_modules_with_ddp(
             mixed_precision_wrapper=Float16Module,
             use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
             layer_wise_param_layout=layer_wise_param_layout,
+            model_initializer=model_initializer,
         )[0]
 
     for name, submodule in mimo_model.modality_submodules.items():
@@ -142,5 +145,6 @@ def wrap_active_modules_with_ddp(
                 mixed_precision_wrapper=MimoEncoderFloat16Module,
                 use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
                 layer_wise_param_layout=layer_wise_param_layout,
+                model_initializer=model_initializer,
             )[0]
         )

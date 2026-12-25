@@ -12,6 +12,8 @@ from megatron.core.transformer import MegatronModule
 from megatron.core.transformer.module import Float16Module
 from megatron.training.peft import LoRAConfig
 
+ModelInitializer = Callable[[list[MegatronModule], ProcessGroupCollection], None]
+
 
 @runtime_checkable
 class Serializable(Protocol):
@@ -250,6 +252,7 @@ class ModelBuilder(abc.ABC, Generic[ModelT, BuildConfigT]):
         use_layer_wise_distributed_optimizer: bool = False,
         layer_wise_param_layout: str = "padded",
         device: Any | None = None,
+        model_initializer: ModelInitializer | None = None,
     ) -> list[ModelT]:
         """Build model stages and wrap for distributed training.
 
@@ -267,6 +270,8 @@ class ModelBuilder(abc.ABC, Generic[ModelT, BuildConfigT]):
             layer_wise_param_layout: See
                 ``OptimizerConfig.layer_wise_param_layout``.
             device: Explicit model placement requested by the run configuration.
+            model_initializer: Initialize materialized chunks in place using their process
+                groups before distributed wrapping, if parameter initialization is enabled.
 
         Returns:
             List of model stages. If the model does not support virtual pipeline parallelism,
