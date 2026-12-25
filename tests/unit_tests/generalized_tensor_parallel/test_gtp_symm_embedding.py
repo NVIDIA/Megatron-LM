@@ -14,7 +14,6 @@ from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
     GTP_CONFIG,
     GTPEmbeddingLookup,
     GTPShardedParam,
-    _end_gather_iteration,
     finalize_gtp_forward_counts,
     reset_gtp_state,
     update_gtp_config,
@@ -114,6 +113,84 @@ def test_symm_embedding_defers_flush_when_gtp_rs_inflight(monkeypatch, can_accum
         assert weight in symm_emb._PENDING_SYMM_EMBED_GRADS
     else:
         assert flushed == [weight]
+
+
+def test_symm_embedding_capture_fence_flushes_deferred_grad_with_pending_rs(monkeypatch):
+    """During CUDA-graph capture with a pending GTP RS, the GTP fence still flushes the
+    deferred symmetric-memory embedding gradient into ``main_grad``."""
+    from collections import defaultdict
+    from types import SimpleNamespace
+
+    from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
+    from megatron.core.tensor_parallel import gtp_symm_embedding as symm_emb
+
+    events = []
+
+    class _FakeState:
+        def __init__(self):
+            self.grad_dirty = False
+            self.world_size = 1
+            self.accum = torch.zeros(4)
+
+        def backward(self, ids, grad_output):
+            self.accum.fill_(3.0)
+            self.grad_dirty = True
+
+        def flush_grad(self, dst=None, *, scale=1.0, accumulate=True, out_dtype=None):
+            assert self.grad_dirty
+            events.append("emb_flush")
+            dst.add_(self.accum, alpha=scale)
+            self.grad_dirty = False
+            return dst
+
+        def mark_weight_stale(self):
+            events.append("emb_stale")
+
+    fake_state = _FakeState()
+
+    class _WeightStub:
+        pass
+
+    weight = _WeightStub()
+    weight._can_accumulate_wgrad = lambda: False
+    weight._wgrad_accum_window = SimpleNamespace(reset=lambda: events.append("window_reset"))
+    weight._wgrad_accum_buf = None
+    weight.main_grad = torch.zeros(4)
+    weight._handle_megatron_grad_accum = lambda p: events.append("grad_ready")
+
+    pending_rs = SimpleNamespace(_finalize_pending_wgrad_rs=lambda: events.append("gtp_rs_drain"))
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda: SimpleNamespace(wait_stream=lambda s: None)
+    )
+    monkeypatch.setattr(gtp, "_AG_STREAMS", {})
+    monkeypatch.setattr(gtp, "_RS_STREAMS", {})
+    monkeypatch.setattr(gtp, "wait_async_comms", lambda: None)
+    monkeypatch.setattr(gtp, "_end_gather_iteration", lambda: events.append("end_gather"))
+    monkeypatch.setattr(gtp, "_INFLIGHT_WGRAD_RS", defaultdict(list, {"chain": [pending_rs]}))
+    monkeypatch.setattr(gtp, "_INFLIGHT_WGRAD_RS_AT_FENCE", [])
+    monkeypatch.setattr(gtp.GTP_CONFIG, "calculate_per_token_loss", True)
+    monkeypatch.setattr(symm_emb, "_SYMM_EMBED_STATES", {id(weight): fake_state})
+    monkeypatch.setattr(symm_emb, "_PENDING_SYMM_EMBED_GRADS", set())
+
+    symm_emb.symm_embedding_backward(
+        torch.zeros(2, dtype=torch.long),
+        torch.zeros(2, 4),
+        weight,
+        fake_state,
+        calculate_per_token_loss=True,
+    )
+    # Flush was deferred because a GTP RS is in flight.
+    torch.testing.assert_close(weight.main_grad, torch.zeros(4))
+    assert weight in symm_emb._PENDING_SYMM_EMBED_GRADS
+
+    gtp.wait_for_gtp_grad_reduction_on_current_stream()
+
+    torch.testing.assert_close(weight.main_grad, torch.full((4,), 3.0))
+    assert not symm_emb._PENDING_SYMM_EMBED_GRADS
+    assert events.index("gtp_rs_drain") < events.index("emb_flush")
+    assert "grad_ready" in events
 
 
 @pytest.mark.parametrize("calculate_per_token_loss", [False, True])
@@ -250,9 +327,14 @@ def test_symm_embedding_mtp_multi_use_and_single_grad_ready():
         reset_gtp_state()
 
 
-def test_symm_embedding_cuda_graph_capture_and_weight_update_replay():
+@pytest.mark.parametrize("with_pending_rs", [False, True])
+def test_symm_embedding_cuda_graph_capture_and_weight_update_replay(with_pending_rs):
     """Capturing forward + backward + fence in a CUDA graph replays accurately across weight
-    updates with no stale shards or signal-pad drift."""
+    updates with no stale shards or signal-pad drift (both inline and deferred-to-fence)."""
+    from types import SimpleNamespace
+
+    from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
+
     group = _init_dist_or_skip()
     rank = dist.get_rank(group)
     world_size = dist.get_world_size(group)
@@ -282,6 +364,16 @@ def test_symm_embedding_cuda_graph_capture_and_weight_update_replay():
             (seq_len, hidden), dtype=torch.bfloat16, device="cuda", generator=g_tok
         )
 
+        drained_pending_rs = []
+
+        def _queue_pending_rs():
+            if with_pending_rs:
+                gtp._INFLIGHT_WGRAD_RS["pending_symm_cg_test"].append(
+                    SimpleNamespace(
+                        _finalize_pending_wgrad_rs=lambda: drained_pending_rs.append(True)
+                    )
+                )
+
         # Warmup on the capture stream initializes symmetric windows and compiles Triton kernels
         # without leaving autograd leaf references pinned to the default stream.
         capture_stream = torch.cuda.Stream()
@@ -289,8 +381,9 @@ def test_symm_embedding_cuda_graph_capture_and_weight_update_replay():
         with torch.cuda.stream(capture_stream):
             param.main_grad.zero_()
             out_warm = GTPEmbeddingLookup.apply(static_ids, param, True)
+            _queue_pending_rs()
             out_warm.backward(static_grad)
-            _end_gather_iteration()
+            wait_for_gtp_grad_reduction_on_current_stream()
             del out_warm
         torch.cuda.current_stream().wait_stream(capture_stream)
         torch.cuda.synchronize()
@@ -301,8 +394,12 @@ def test_symm_embedding_cuda_graph_capture_and_weight_update_replay():
             param.main_grad.zero_()
             out_g = GTPEmbeddingLookup.apply(static_ids, param, True)
             static_out.copy_(out_g)
+            _queue_pending_rs()
             out_g.backward(static_grad)
-            _end_gather_iteration()
+            wait_for_gtp_grad_reduction_on_current_stream()
+
+        if with_pending_rs:
+            assert len(drained_pending_rs) == 2
 
         for step in range(3):
             # Simulate optimizer step mutating the sharded weights between graph replays.

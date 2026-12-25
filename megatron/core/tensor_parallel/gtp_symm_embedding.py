@@ -167,8 +167,9 @@ def finalize_symm_embedding_grads(*, calculate_per_token_loss: bool) -> None:
         flush_symm_embedding_grad(
             param, calculate_per_token_loss=calculate_per_token_loss, fire_grad_ready=fire_ready
         )
-        if fire_ready:
-            param._wgrad_accum_window.reset()
+        window = getattr(param, "_wgrad_accum_window", None)
+        if fire_ready and window is not None:
+            window.reset()
     _PENDING_SYMM_EMBED_GRADS.clear()
 
 
