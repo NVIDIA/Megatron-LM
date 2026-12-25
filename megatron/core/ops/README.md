@@ -284,6 +284,15 @@ MTP and final norms) name Liger's RMSNorm. Norms fused into a Transformer Engine
 gated norm and norms built outside the spec stay Transformer Engine. It is not a speedup: Liger
 is usually slower than Transformer Engine's norms.
 
+## Liger dense SwiGLU
+
+`--swiglu --disable-bias-linear --swiglu-impl liger` selects the optional
+`liger-kernel>=0.8.7` implementation for a dense `MLP` with SwiGLU fusion enabled.
+It reads the combined gate/up projection without overwriting it in backward.
+The kernel multiplies in FP32 before rounding once to BF16 or FP16.
+Bias, clamping, MoE, FP8 input storage and activation offload are not supported.
+The default is `native`.
+
 ## Dependency checks
 
 Optional kernel libraries are checked once, at construction, with
