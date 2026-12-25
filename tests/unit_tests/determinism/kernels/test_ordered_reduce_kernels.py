@@ -186,6 +186,7 @@ class TestOrderedReduceKernels:
                     out.backward(local_dy)
                     outputs.append(out.detach())
                     inputs.append(leaf.grad)
+                gtp.wait_for_gtp_grad_reduction_on_current_stream()
                 return outputs, inputs, layer.weight.main_grad.clone()
 
             with set_batch_invariant_mode(True, backend="te_native"):
