@@ -6,7 +6,7 @@ from dataclasses import replace
 from torch import Tensor
 
 from megatron.core.context_parallel.module import prepare_module_cp_input
-from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.packed_seq_params import PackedSeqParams, require_flat
 from megatron.core.ssm.gdn_layer_config import GDNLayerConfig
 from megatron.core.ssm.kda_layer_config import KDALayerConfig
 from megatron.core.ssm.mamba_layer_config import MambaLayerConfig
@@ -159,6 +159,8 @@ def invoke_custom_layer(layer: MegatronModule, hidden_states: Tensor, inputs: Au
 
     ``inputs.input_ids`` may be None, including in HybridModel's MTP stacks.
     Custom layers must handle missing IDs. Token-dependent MTP execution is not supported.
+    A layer that handles shared-prefix batches sets ``supports_shared_prefix``, which
+    ``MegatronModule`` declares as False.
     """
     # Specialized stacks can reuse layer construction while running their own layer loop.
     forward_interface = getattr(layer, "forward_interface", None)
@@ -167,6 +169,8 @@ def invoke_custom_layer(layer: MegatronModule, hidden_states: Tensor, inputs: Au
             f"{type(layer).__name__} must implement forward_interface(hidden_states, aux_inputs) "
             "to run in HybridStack."
         )
+    if not layer.supports_shared_prefix:
+        require_flat(inputs.packed_seq_params, type(layer).__name__)
 
     input_ids = inputs.input_ids
     padding_mask = inputs.padding_mask

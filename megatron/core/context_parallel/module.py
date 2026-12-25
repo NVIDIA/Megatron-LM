@@ -7,7 +7,12 @@ from dataclasses import dataclass
 
 import torch
 
-from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group, resolve_tp_cp_group
+from megatron.core.packed_seq_params import (
+    PackedSeqParams,
+    require_flat,
+    resolve_cp_group,
+    resolve_tp_cp_group,
+)
 
 from .layout import CPLayout, THDCPLayoutPlan, convert_cp_partition_mode
 
@@ -161,6 +166,8 @@ def prepare_module_cp_input(
     cp_group = resolve_cp_group(groups.cp, packed_seq_params)
     if cp_group is None or cp_group.size() == 1:
         return hidden_states, packed_seq_params, None
+    # A conversion reorders the rows and hands the module the pack of the other layout.
+    require_flat(packed_seq_params, "prepare_module_cp_input (CP layout conversion)")
     cross_attention = getattr(module, "cross_attention", None)
     if cross_attention is not None and not isinstance(cross_attention, IdentityOp):
         raise ValueError("CP module layout conversion with cross-attention is not supported")
@@ -252,6 +259,8 @@ def finalize_packed_seq_params(
     cp_group = resolve_cp_group(cp_group, packed_seq_params)
     if cp_group is None or cp_group.size() == 1:
         return packed_seq_params
+    # The views are built from the boundaries alone.
+    require_flat(packed_seq_params, "finalize_packed_seq_params")
     from .utils import get_batches_on_this_cp_rank
 
     params = packed_seq_params

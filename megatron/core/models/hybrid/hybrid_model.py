@@ -26,6 +26,7 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.utils import get_quant_config_or_none
+from megatron.core.shared_prefix import check_shared_prefix_model_call
 from megatron.core.tensor_observation import observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer import TransformerConfig
@@ -847,6 +848,8 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             raise ValueError(
                 "HybridModel.build_schedule_plan does not support nonempty extra_block_kwargs."
             )
+        # The schedule plan runs the layers without the forward of the model.
+        check_shared_prefix_model_call(self, packed_seq_params)
         return build_hybrid_schedule_plan(
             self,
             input_ids,
@@ -906,6 +909,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         # If decoder_input is provided (not None), then input_ids and position_ids are ignored.
         # Otherwise, apply embedding layer on input_ids and position_ids to get decoder_input.
 
+        caller_params = packed_seq_params
         if cp_batch is not None:
             if cp_batch.boundary_layout != get_cp_boundary_layout(self.config):
                 raise ValueError("The producer CP boundary layout does not match the model policy")
@@ -919,6 +923,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             self.preprocess_for_paged_stash()
 
         inference_context = deprecate_inference_params(inference_context, inference_params)
+        check_shared_prefix_model_call(self, packed_seq_params, inference_context, caller_params)
 
         in_inference_mode = InferenceMode.is_active()
         if self._has_custom_layers and (inference_context is not None or in_inference_mode):

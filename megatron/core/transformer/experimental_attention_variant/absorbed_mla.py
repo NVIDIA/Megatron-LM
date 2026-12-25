@@ -34,6 +34,7 @@ from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     warn_global_process_group_fallback,
 )
+from megatron.core.shared_prefix import ensure_shared_prefix_support
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear
 from megatron.core.tensor_parallel.mappings import (
     gather_from_sequence_parallel_region,
@@ -464,6 +465,7 @@ class AbsorbedMLASelfAttention(Attention):
         assert (
             hidden_states.ndim == 3
         ), f"hidden_states should be 3D, [s, b, h], got {hidden_states.ndim}D"
+        ensure_shared_prefix_support(self, packed_seq_params)
         inference_context = deprecate_inference_params(inference_context, inference_params)
         runtime_cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
         assert runtime_cp_group is not None, "Absorbed MLA requires a context-parallel group"
