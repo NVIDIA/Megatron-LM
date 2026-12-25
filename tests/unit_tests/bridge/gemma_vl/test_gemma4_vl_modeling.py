@@ -291,7 +291,7 @@ class TestCallerAttentionMask:
 
     @staticmethod
     def _masks_through_layers(monkeypatch, masks):
-        """The masks each layer applies: dense sliding, dense global, TE sliding, TE global."""
+        """The masks each layer applies: dense sliding, dense global, MoE sliding, MoE global."""
         from megatron.bridge.models.gemma.modeling_gemma4 import model as modeling_gemma4
         from megatron.core.transformer.enums import AttnMaskType
 
@@ -301,26 +301,23 @@ class TestCallerAttentionMask:
             captured.append(attention_mask[0, 0])
             return value
 
-        def fake_init(self, **kwargs):
-            self.attn_mask_type = kwargs["attn_mask_type"]
-            self.scale_mask_softmax = SimpleNamespace(attn_mask_type=kwargs["attn_mask_type"])
-
-        monkeypatch.setattr(modeling_gemma4.DotProductAttention, "__init__", fake_init)
-        monkeypatch.setattr(modeling_gemma4.DotProductAttention, "forward", capture)
+        monkeypatch.setattr(
+            modeling_gemma4.TEDotProductAttention, "__init__", lambda self, **_: None
+        )
         monkeypatch.setattr(modeling_gemma4.TEDotProductAttention, "forward", capture)
         dense_config = SimpleNamespace(
             window_size=(511, 0),
-            window_attn_skip_freq=["sliding_attention", "full_attention"],
+            window_attn_skip_freq=[True, False],
             text_config=SimpleNamespace(use_bidirectional_attention="vision"),
         )
         qkv = torch.zeros(masks.shape[-1], 1, 1, 4)
         for layer_number in (1, 2):
-            modeling_gemma4.Gemma4DotProductAttention(
+            modeling_gemma4.Gemma4TEDotProductAttention(
                 config=dense_config,
                 layer_number=layer_number,
                 attn_mask_type=AttnMaskType.causal,
                 attention_type="self",
-            ).forward(qkv, qkv, qkv, masks)
+            ).forward(qkv, qkv, qkv, masks, AttnMaskType.causal)
         for image_bidirectional, window in ((True, 512), (False, None)):
             te_layer = object.__new__(modeling_gemma4.Gemma4TEDotProductAttention)
             te_layer._image_bidirectional_attention = image_bidirectional
@@ -340,16 +337,16 @@ class TestCallerAttentionMask:
         blocked = (k > q) | (document[:, None] != document[None, :])
 
         masks = self._mask_reaching_language_model(input_ids, blocked[None, None])
-        dense_sliding, dense_global, te_sliding, te_global = self._masks_through_layers(
+        dense_sliding, dense_global, moe_sliding, moe_global = self._masks_through_layers(
             monkeypatch, masks
         )
 
-        for sliding in (dense_sliding, te_sliding):
+        for sliding in (dense_sliding, moe_sliding):
             # The boundary stays closed in both directions inside the image run.
             assert sliding[1, 3] and sliding[2, 3] and sliding[3, 1] and sliding[3, 2]
             # Image tokens of one document still attend to each other in both directions.
             assert not sliding[1, 2] and not sliding[2, 1]
-        for global_mask in (dense_global, te_global):
+        for global_mask in (dense_global, moe_global):
             # Global layers stay causal, with the boundary blocked.
             assert global_mask[1, 2] and global_mask[3, 1]
             assert not global_mask[2, 1]
@@ -367,16 +364,16 @@ class TestCallerAttentionMask:
         blocked[4, 0] = True
 
         masks = self._mask_reaching_language_model(input_ids, blocked[None, None])
-        dense_sliding, dense_global, te_sliding, te_global = self._masks_through_layers(
+        dense_sliding, dense_global, moe_sliding, moe_global = self._masks_through_layers(
             monkeypatch, masks
         )
 
-        for sliding in (dense_sliding, te_sliding):
+        for sliding in (dense_sliding, moe_sliding):
             # The blocked later image key stays blocked; the permitted one stays open.
             assert sliding[1].tolist() == [False, False, True, False, True]
             assert not sliding[2, 1] and not sliding[2, 3]
             assert sliding[4, 0]
-        for global_mask in (dense_global, te_global):
+        for global_mask in (dense_global, moe_global):
             # Global layers stay causal and keep the caller's blocked key.
             assert global_mask[1, 2] and global_mask[1, 3] and global_mask[4, 0]
             assert not global_mask[2, 1]
@@ -419,7 +416,7 @@ class TestDenseAttentionImageMasks:
         self, monkeypatch, layer_number, padded_first_key
     ):
         from megatron.bridge.models.gemma.modeling_gemma4.model import (
-            Gemma4DotProductAttention,
+            Gemma4TEDotProductAttention,
             stack_gemma4_layer_masks,
         )
         from megatron.core.transformer.enums import AttnMaskType
@@ -440,31 +437,26 @@ class TestDenseAttentionImageMasks:
 
         captured = {}
 
-        def fake_init(self, **kwargs):
-            self.attn_mask_type = kwargs["attn_mask_type"]
-            self.scale_mask_softmax = SimpleNamespace(attn_mask_type=kwargs["attn_mask_type"])
+        def fake_forward(self, q, k, v, mask, mask_type, **kwargs):
+            captured.update(mask=mask, mask_type=mask_type)
+            return v
 
-        monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.model.DotProductAttention.__init__",
-            fake_init,
-        )
-        monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.model.DotProductAttention.forward",
-            lambda self, q, k, v, mask, *args, **kwargs: captured.setdefault("mask", mask),
-        )
+        model = "megatron.bridge.models.gemma.modeling_gemma4.model"
+        monkeypatch.setattr(f"{model}.TEDotProductAttention.__init__", lambda self, **_: None)
+        monkeypatch.setattr(f"{model}.TEDotProductAttention.forward", fake_forward)
         config = SimpleNamespace(
             window_size=(sliding_window - 1, 0),
-            window_attn_skip_freq=["sliding_attention", "full_attention"],
+            window_attn_skip_freq=[True, False],
             text_config=SimpleNamespace(use_bidirectional_attention="vision"),
         )
-        attention = Gemma4DotProductAttention(
+        attention = Gemma4TEDotProductAttention(
             config=config,
             layer_number=layer_number,
             attn_mask_type=AttnMaskType.causal,
             attention_type="self",
         )
         qkv = torch.zeros(input_ids.shape[1], 1, 1, 4)
-        attention.forward(qkv, qkv, qkv, vl_mask)
+        attention.forward(qkv, qkv, qkv, vl_mask, AttnMaskType.causal)
 
         # Hugging Face: full attention is causal only; sliding attention is
         # AND(sliding window, OR(causal, same image block)).
@@ -476,7 +468,12 @@ class TestDenseAttentionImageMasks:
             hf_attends = (k > q - sliding_window) & (causal | same_image)
         else:
             hf_attends = causal
-        torch.testing.assert_close(captured["mask"][0, 0], ~hf_attends | padding)
+        if captured["mask_type"] == AttnMaskType.arbitrary:
+            applied = captured["mask"][0, 0]
+        else:
+            # TE's causal attention ignores the mask.
+            applied = ~causal
+        torch.testing.assert_close(applied, ~hf_attends | padding)
 
 
 class TestHFPrecisionBuffers:

@@ -577,7 +577,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "per-layer-type masks (one complete mask per layer type, applied as given) also run "
         "unfused. Dense layers built with TE "
         "(get_gemma4_layer_spec) run Megatron Core's TEDotProductAttention in the same two modes, "
-        "the global layer at head_dim 512, replayed per backend in test_dense_te_attention_replays.",
+        "the global layer at head_dim 512, replayed per backend in test_dense_te_attention_replays. "
+        "Dense vision-language layers run Gemma 4's TE core attention with the same explicit "
+        "masks, replayed in test_dense_vision_language_attention_replays.",
     ),
     # ---------------------------------------------------------------- MoE
     KernelEntry(
