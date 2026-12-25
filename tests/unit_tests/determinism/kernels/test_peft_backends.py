@@ -168,3 +168,20 @@ def test_lora_backends_replay(backend):
         assert_module_replays_bit_exact(layer, inputs, contention=True, what=backend)
     finally:
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("counts", [(32, 32), (64, 0)])
+def test_packed_multi_lora_projection_replays(counts):
+    from megatron.core.transformer.peft.multi_lora import _dense_multi_lora_mm
+    from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact
+
+    seeded()
+    x = torch.randn(64, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    weights = torch.randn(2, 16, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    offsets = torch.tensor(counts, device="cuda").cumsum(0, dtype=torch.int32)
+    assert_replays_bit_exact(
+        lambda x, w: _dense_multi_lora_mm(x, w, token_splits=counts, offsets=offsets),
+        (x, weights),
+        contention=True,
+        what="packed MultiLoRA projection",
+    )

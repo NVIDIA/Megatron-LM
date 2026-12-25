@@ -98,3 +98,45 @@ class LoRAConfig:
                 raise ValueError("Q/K/V targets require canonical_qkv_projections=True")
             if leaf in ("linear_fc1_gate", "linear_fc1_up") and not self.canonical_mlp_projections:
                 raise ValueError("Gate/up targets require canonical_mlp_projections=True")
+
+
+@dataclass
+class MultiLoRAConfig(LoRAConfig):
+    """Train multiple adapters on contiguous token spans within one packed microbatch."""
+
+    n_adapters: int = 2
+    share_expert_adapters: bool = False
+    slot_ranks: list[int] | None = None
+    slot_alphas: list[float] | None = None
+
+    def validate(self) -> None:
+        super().validate()
+        if self.n_adapters < 1:
+            raise ValueError("n_adapters must be positive")
+        if self.slot_ranks is not None and (
+            len(self.slot_ranks) != self.n_adapters
+            or any(type(rank) is not int or not 0 < rank <= self.dim for rank in self.slot_ranks)
+        ):
+            raise ValueError("Specify one positive slot rank up to dim per adapter")
+        if self.slot_alphas is not None and (
+            len(self.slot_alphas) != self.n_adapters
+            or not all(isfinite(alpha) for alpha in self.slot_alphas)
+        ):
+            raise ValueError("Specify one finite slot alpha per adapter")
+        if any(
+            (
+                self.canonical_qkv_projections,
+                self.canonical_mlp_projections,
+                self.share_expert_adapters,
+                self.experts_shared_outer_loras,
+                self.normalize_moe_lora,
+                self.dropout,
+                self.sequence_parallel_input_regather,
+                self.lora_dtype is not None,
+                self.a2a_experimental,
+            )
+        ):
+            raise ValueError(
+                "MultiLoRA requires fused projections, per-expert adapters, "
+                "native dtype, and zero adapter dropout"
+            )

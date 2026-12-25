@@ -190,8 +190,8 @@ if you need a complete training resume.
 
 Use a builder-backed model configuration and `torch_dist` checkpoints. Native
 LoRA training does not support FSDP, meta-device initialization, FP4 compute,
-GTP weight rematerialization, MIMO, or ModelOpt transformations. DoRA and MultiLoRA
-are not supported. Adapter checkpoint import/export to Hugging Face and a
+GTP weight rematerialization, MIMO, or ModelOpt transformations. DoRA is
+not supported. Adapter checkpoint import/export to Hugging Face and a
 checkpoint merge workflow are not provided.
 
 Use `transformer_impl="transformer_engine"` for inference with adapters.
@@ -210,3 +210,19 @@ For shared-expert adapters with TP greater than one, disable
 targeting `output_layer` is not supported with `mtp_detach_heads=True`.
 Adapting MLA's `linear_q_up_proj` requires `use_fused_mla_q_uproj=False`, because
 that fused kernel reads the base weights directly and bypasses adapters.
+
+
+## Training multiple adapters
+
+Set `cfg.model.peft = MultiLoRAConfig(n_adapters=2, dim=16, slot_ranks=[8, 16],
+slot_alphas=[16, 32])`. Keep the same slot order, ranks, and scales when resuming.
+Each slot owns its parameters and optimizer state. Before each packed forward,
+call `set_tokens_per_adapter_slot(model, torch.tensor([tokens_for_slot_0, tokens_for_slot_1]))`
+from `megatron.core.transformer.peft.multi_lora_routing`. Pack the flattened
+sequence-major rows contiguously in slot order. All ranks participating in a
+microbatch must use the same routing for their shared tokens. Counts may be zero.
+An inactive slot can still receive an optimizer update through momentum or weight decay.
+
+Use PP=1. Grouped experts require the all-to-all dispatcher, ETP=1, and unfused
+permutation without padding to capacity. Canonical adapters, output heads, FP8/FP4,
+meta initialization, and nonzero adapter dropout are unsupported.
