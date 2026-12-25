@@ -26,7 +26,7 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.utils import get_quant_config_or_none
-from megatron.core.tensor_observation import observe_tensor
+from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
@@ -1170,6 +1170,35 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 reshaped = hidden_states.squeeze(1).unsqueeze(0)
                 hidden_states = inference_context.last_token_logits(reshaped).unsqueeze(1)
 
+        projection_indices = None
+        if (
+            self.config.project_only_supervised_tokens
+            and self.training
+            and not in_inference_mode
+            and inference_context is None
+            and labels is not None
+            and loss_mask is not None
+            and self.config.tensor_model_parallel_size == 1
+            and not self.config.mtp_num_layers
+            and not self.config.defer_embedding_wgrad_compute
+            and self.config.cuda_graph_impl == "none"
+            and hidden_states.size(1) == 1
+            and labels.shape == loss_mask.shape == (1, hidden_states.size(0))
+            and not is_observing_tensor("output_logits")
+            # Output-layer hooks (e.g. offline distillation) can consume every logits row.
+            and not self.output_layer._forward_hooks
+        ):
+            indices = loss_mask[0].nonzero(as_tuple=True)[0]
+            if indices.numel() < labels.numel():
+                projection_indices = indices
+                if indices.numel() == 0:
+                    # Fused cross entropy needs a nonempty input and a valid target.
+                    hidden_states = hidden_states[:1]
+                    labels = torch.zeros_like(labels[:, :1])
+                else:
+                    hidden_states = hidden_states.index_select(0, indices)
+                    labels = labels.index_select(1, indices)
+
         logits = _project_logits(
             self, hidden_states, output_weight, runtime_gather_output, inference_context
         )
@@ -1188,6 +1217,11 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             return logits.transpose(0, 1).contiguous()
 
         loss = self.compute_language_model_loss(labels, logits)
+        if projection_indices is not None:
+            if projection_indices.numel() == 0:
+                # Keep the head's backward hooks active with zero gradient from this shard.
+                return loss.expand_as(loss_mask).clone().zero_()
+            loss = loss.new_zeros(loss_mask.shape).index_copy_(1, projection_indices, loss)
 
         return loss
 
