@@ -23,6 +23,9 @@ from typing import TYPE_CHECKING
 import torch
 
 from megatron.bridge.models.qwen.qwen3.modeling.rope import Qwen3VLMultimodalRotaryEmbedding
+from megatron.bridge.models.qwen.qwen4_exp.modeling.chunked_lm_head import (
+    chunked_lm_head_output_processor,
+)
 from megatron.bridge.models.qwen.qwen4_exp.modeling.gated_residual import GatedResidualOutputMixer
 from megatron.core import tensor_parallel
 from megatron.core.inference.contexts import BaseInferenceContext
@@ -197,6 +200,7 @@ class Qwen4ExpHybridModel(HybridModel):
         *,
         packed_seq_params: PackedSeqParams | None = None,
         padding_mask: torch.Tensor | None = None,
+        output_processor: object | None = None,
         **kwargs: object,
     ) -> torch.Tensor:
         """Execute the language decoder, retaining raw IDs for PLE with VLM embeddings."""
@@ -227,6 +231,28 @@ class Qwen4ExpHybridModel(HybridModel):
                     decoder_input, group=self.pg_collection.tp
                 )
         decoder_input = decoder_input.repeat(1, 1, self.config.mhc_num_residual_streams)
+        chunk_size = getattr(self.config, "lm_head_chunk_size", None)
+        output_layer = getattr(self, "output_layer", None)
+        effective_gather_output = (
+            runtime_gather_output
+            if runtime_gather_output is not None
+            else getattr(output_layer, "gather_output", False)
+        )
+        if (
+            chunk_size is not None
+            and output_processor is None
+            and labels is not None
+            and labels.ndim == 2
+            and labels.shape[1] > chunk_size
+            and inference_context is None
+            and getattr(self, "post_process", True)
+            and output_layer is not None
+            and getattr(output_layer, "bias", None) is None
+            and not effective_gather_output
+            and getattr(output_layer, "output_dtype", None) in (None, self.config.params_dtype)
+            and not getattr(self.config, "defer_embedding_wgrad_compute", False)
+        ):
+            output_processor = chunked_lm_head_output_processor
         multimodal_rope = isinstance(self.rotary_pos_emb, _Qwen4ExpMultimodalRotaryEmbedding)
         if multimodal_rope:
             self.rotary_pos_emb.position_ids = position_ids
@@ -240,6 +266,7 @@ class Qwen4ExpHybridModel(HybridModel):
                 labels=labels,
                 runtime_gather_output=runtime_gather_output,
                 packed_seq_params=packed_seq_params,
+                output_processor=output_processor,
                 **kwargs,
             )
         finally:

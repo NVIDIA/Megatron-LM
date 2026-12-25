@@ -1723,6 +1723,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
         exempt_reason="bincount counts integer owner ids; table rows move through all_to_all, "
         "index_select and index_copy_ without arithmetic: exact regardless of order.",
     ),
+    KernelEntry(
+        name="qwen4_exp_chunked_lm_head",
+        sources=("megatron/bridge/models/qwen/qwen4_exp/modeling/chunked_lm_head.py",),
+        tests=(K + "test_qwen4_exp_kernels.py",),
+        kind="dispatch",
+        notes="Sequence-chunked LM-head projection and cross-entropy backward accumulates the "
+        "weight gradient in FP32 via Transformer Engine te_general_gemm (NT, accumulate=True) when "
+        "non-deterministic and falls back to Torch matmul under deterministic_mode or "
+        "torch.use_deterministic_algorithms(True). The replay covers both deterministic 2-pass "
+        "accumulation and non-deterministic TE accumulation.",
+    ),
     # ---------------------------------------------------------------- Ergo bridge blocks
     KernelEntry(
         name="ergo_blocks",
