@@ -81,11 +81,20 @@ class TECudaGraphOffloadingInterface:
         """Get the CUDA graph event."""
         return self._cuda_graph_event
 
+    @staticmethod
+    def _stream_is_capturing(stream: torch.cuda.Stream) -> bool:
+        with torch.cuda.stream(stream):
+            return torch.cuda.is_current_stream_capturing()
+
     def forward_record(self) -> None:
         """Record the forward event for cuda graph capture."""
         mgr = self._manager
-        torch.cuda.current_stream().record_event(self._cuda_graph_event)
-        torch.cuda.current_stream().wait_stream(mgr.d2h_stream)
+        cur = torch.cuda.current_stream()
+        cur.record_event(self._cuda_graph_event)
+        if not torch.cuda.is_current_stream_capturing() or self._stream_is_capturing(
+            mgr.d2h_stream
+        ):
+            cur.wait_stream(mgr.d2h_stream)
 
     @staticmethod
     def backward_record(tensor) -> torch.Tensor:
@@ -130,8 +139,12 @@ class TECudaGraphBackwardReloadSyncFunction(torch.autograd.Function):
         mgr = off_interface._manager
         # This event connects TE's graph stream with the reload stream so
         # backward consumers do not race H2D reloads launched outside the graph.
-        torch.cuda.current_stream().record_event(off_interface.cuda_graph_event())
-        torch.cuda.current_stream().wait_stream(mgr.h2d_stream)
+        cur = torch.cuda.current_stream()
+        cur.record_event(off_interface.cuda_graph_event())
+        if not torch.cuda.is_current_stream_capturing() or off_interface._stream_is_capturing(
+            mgr.h2d_stream
+        ):
+            cur.wait_stream(mgr.h2d_stream)
         return (grad_output,)
 
 
