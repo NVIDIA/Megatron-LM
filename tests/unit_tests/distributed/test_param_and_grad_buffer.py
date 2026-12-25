@@ -2001,3 +2001,11 @@ def test_resolve_domain_bucket_sizes_moe_num_buckets():
         True: 100000,
     }
     assert resolve_domain_bucket_sizes(buffer_groups, None, ddp_config) == {False: None, True: None}
+
+
+def test_import_megatron_core_fresh_process():
+    """Importing megatron.core in a fresh Python process succeeds without NameError."""
+    import subprocess
+    import sys
+
+    subprocess.check_call([sys.executable, "-c", "import megatron.core"])

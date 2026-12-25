@@ -1006,7 +1006,7 @@ def group_params_for_buffers(
 
 
 def resolve_domain_bucket_sizes(
-    buffer_groups: Dict[BufferKey, Tuple[List[torch.nn.Parameter], List[int]]],
+    buffer_groups: Dict['BufferKey', Tuple[List[torch.nn.Parameter], List[int]]],
     bucket_size: Optional[int],
     ddp_config: DistributedDataParallelConfig,
 ) -> Dict[bool, Optional[int]]:
