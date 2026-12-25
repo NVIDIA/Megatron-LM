@@ -3,7 +3,7 @@
 """Tests for how MFSDP v2 accumulates and reduces gradients.
 
 Covers gradient and reduce-scatter dtypes, local accumulation across microbatches, repeated
-backward calls, and the layout and scaling of reduced gradients.
+backward calls, per-parameter gradient staging, and the layout and scaling of reduced gradients.
 """
 
 from contextlib import nullcontext
@@ -20,6 +20,7 @@ from transformer_engine.common.recipe import MXFP8BlockScaling
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
     GradientFinalizationMode,
+    PartialGradPrefetch,
     Placements,
     RuntimePolicy,
     SchedulePolicy,
@@ -586,3 +587,55 @@ def test_register_post_accumulate_grad_hook_keeps_fsdp_reduction(distributed_set
         for parameter in model.parameters():
             grad = parameter.grad.to_local()
             torch.testing.assert_close(grad, torch.full_like(grad, 2.0 * step))
+
+
+class SideStreamModel(nn.Module):
+    """Two parallel branches whose gradients are produced on different CUDA streams."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        # The side branch has the larger weight gradient, so it finishes last.
+        self.main = nn.Linear(1024, 1024, bias=False)
+        self.side = nn.Linear(1024, 1024, bias=False)
+        self.side_stream = torch.cuda.Stream()
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        """Run the side branch on its own stream, ordered with the main stream."""
+        main = self.main(inputs[:1])
+        current = torch.cuda.current_stream()
+        self.side_stream.wait_stream(current)
+        with torch.cuda.stream(self.side_stream):
+            side = self.side(inputs).mean(dim=0, keepdim=True)
+        current.wait_stream(self.side_stream)
+        return main + side
+
+
+def test_gradients_from_multiple_streams_match_pytorch(distributed_setup):
+    """Gradients still being produced on another stream are not reduced before they are ready.
+
+    Only with PartialGradPrefetch.ALL, where each gradient is copied on its producer stream.
+    """
+    setup = distributed_setup
+    mesh = init_device_mesh(setup.device.type, (setup.world_size,))
+    torch.manual_seed(1234)
+    reference = SideStreamModel().to(setup.device)
+    model = SideStreamModel().to(setup.device)
+    model.load_state_dict(reference.state_dict())
+    with fully_shard_context(FsdpContext(device=setup.device)):
+        fully_shard(
+            model,
+            mesh=mesh,
+            placements=_default_placements(),
+            schedule_policy=SchedulePolicy(prefetch_partial_grads=PartialGradPrefetch.ALL),
+        )
+
+    inputs = torch.randn(32768, 1024, device=setup.device)
+    reference(inputs).square().sum().backward()
+    with model.context.finalize_gradients():
+        model(inputs).square().sum().backward()
+    model.context.finish_grad_sync()
+
+    for expected, actual in zip(reference.parameters(), model.parameters(), strict=True):
+        shards = [None] * dist.get_world_size()
+        dist.all_gather_object(shards, actual.grad.to_local().detach().cpu())
+        torch.testing.assert_close(torch.cat(shards, dim=0), expected.grad.cpu())
