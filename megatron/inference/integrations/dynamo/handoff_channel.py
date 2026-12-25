@@ -10,9 +10,14 @@ from collections import deque
 from contextlib import contextmanager
 from typing import Any, Iterator
 
-import msgpack
-import zmq
-import zmq.asyncio
+try:
+    import msgpack
+    import zmq
+    import zmq.asyncio
+
+    HAVE_ZMQ = True
+except ImportError:
+    HAVE_ZMQ = False
 
 from megatron.core.inference.headers import Headers
 
@@ -45,6 +50,11 @@ class HandoffChannel:
     """
 
     def __init__(self, context: zmq.asyncio.Context, address: str) -> None:
+        if not HAVE_ZMQ:
+            raise ImportError(
+                "msgpack and pyzmq are required for HandoffChannel. "
+                "Install via `pip install msgpack pyzmq`."
+            )
         self.address = address
         self.socket = context.socket(zmq.DEALER)
         self.socket.setsockopt(zmq.SNDHWM, 0)
