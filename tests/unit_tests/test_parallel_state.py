@@ -708,14 +708,16 @@ def test_separate_all_gather_group(create_on_init):
     Utils.destroy_model_parallel()
 
 
+@pytest.mark.parametrize("order", ["tp-cp-ep-dp-pp", "tp-cp-dp-ep-pp"])
 @pytest.mark.parametrize("create_on_init", [False, True])
-def test_expert_all_gather_group(create_on_init):
+def test_expert_all_gather_group(create_on_init, order):
     """The returned collection includes ordinary expert groups and optional expert AG."""
     if world_size < 8 or world_size % 8:
         pytest.skip("Requires a world size divisible by eight")
     pg_collection = Utils.initialize_model_parallel(
         pipeline_model_parallel_size=2,
         expert_model_parallel_size=2,
+        order=order,
         create_separate_param_all_gather_groups=create_on_init,
     )
     assert isinstance(pg_collection, ProcessGroupCollection)
@@ -732,6 +734,42 @@ def test_expert_all_gather_group(create_on_init):
     )
     assert pg_collection.expt_dp_ag != pg_collection.expt_dp
     Utils.destroy_model_parallel()
+    assert ps._EXPERT_DP_RANK_GENERATOR is None
+
+
+
+def test_expert_all_gather_group_preserves_rank_offset(monkeypatch):
+    """Pass the expert grid's global rank numbers to group creation."""
+    from types import SimpleNamespace
+
+    offset = 16
+    layout = ps.RankGenerator(
+        tp=1, ep=2, dp=4, pp=1, cp=1, order="tp-cp-dp-ep-pp", rank_offset=offset
+    )
+    monkeypatch.setattr(ps, "_EXPERT_DP_RANK_GENERATOR", layout, raising=False)
+    monkeypatch.setattr(ps, "_WEIGHT_REPLICA_RANK_SETS", [list(range(offset, offset + 8))])
+    monkeypatch.setattr(ps, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: offset)
+    monkeypatch.setattr(ps, "get_expert_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(ps, "get_expert_tensor_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(ps, "get_expert_data_parallel_world_size", lambda: 4)
+    monkeypatch.setattr(ps, "get_expert_gtp_weight_remat_world_size", lambda: 1)
+    monkeypatch.setattr(ps, "get_pipeline_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(ps, "get_data_parallel_group", lambda **kw: SimpleNamespace(size=lambda: 4))
+    monkeypatch.setattr(
+        ps, "get_expert_data_parallel_group", lambda **kw: SimpleNamespace(size=lambda: 2)
+    )
+    expert_groups = []
+
+    def record_group(ranks, *, group_desc, **kwargs):
+        if group_desc == "EXPERT_DATA_PARALLEL_GROUP_AG":
+            expert_groups.append(ranks)
+        return ranks
+
+    monkeypatch.setattr(ps, "create_group", record_group)
+    _, expert = ps.create_all_gather_groups(for_expert_parallelism=True)
+    assert expert_groups == [[16, 17], [18, 19], [20, 21], [22, 23]]
+    assert expert == [16, 17]
 
 
 def test_process_group_collection_defaults():
