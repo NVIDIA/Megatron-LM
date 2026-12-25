@@ -507,6 +507,42 @@ class TestTEWrappers:
         assert "chunk0.head.weight" in grads
         assert torch.count_nonzero(grads["chunk0.head.weight"]) > 0
 
+    @pytest.mark.skipif(not _IS_BLACKWELL, reason="MXFP8 output projection requires Blackwell")
+    def test_te_lm_head_mtp_then_main_first_microbatch_replays(self):
+        """First microbatch: an MTP call (backward runs last) then the main call of the MXFP8 LM
+        head, with the weight gradient of both accumulated into main_grad."""
+        seeded()
+        config = _config(
+            fp8="hybrid",
+            fp8_recipe="mxfp8",
+            fp8_output_proj=True,
+            gradient_accumulation_fusion=True,
+        )
+        head = TELMHeadColumnParallelLinear(
+            HIDDEN, 4096, config=config, init_method=init_method_normal(0.02), bias=False
+        ).cuda()
+        head.weight.main_grad = torch.zeros_like(head.weight, dtype=torch.float32)
+        head.weight.grad_added_to_main_grad = False
+
+        class MtpThenMain(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.head = head
+
+            def forward(self, x, y):
+                self.head.is_first_microbatch = True
+                mtp = self.head(x)[0]
+                return self.head(y)[0] + mtp
+
+        x, y = (
+            torch.randn(1024, 2, HIDDEN, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+            for _ in range(2)
+        )
+        _, grads = assert_module_replays_bit_exact(
+            MtpThenMain(), (x, y), replays=3, contention=True, what="TE LM head MTP + main"
+        )
+        assert torch.count_nonzero(grads["chunk0.head.weight"]) > 0
+
     @pytest.mark.launch_on_gb200
     @pytest.mark.skipif(not _IS_BLACKWELL, reason="MXFP8 and NVFP4 require Blackwell")
     @pytest.mark.parametrize("fp8_param", [False, True], ids=["bf16-param", "mxfp8-param"])
