@@ -182,11 +182,6 @@ class FsdpParameterGroup:
         self.mesh = mesh
         self.grad_scale = grad_scale
         self.shard_layout = shard_layout
-        if shard_layout is ShardLayout.UNPADDED and use_symmetric_memory:
-            raise ValueError(
-                "ShardLayout.UNPADDED is incompatible with use_symmetric_memory: NCCL "
-                "symmetric-memory collectives require equal shard sizes."
-            )
         # An FsdpModule can own parameters from nested modules with different wgrad fusion
         # settings, so check the parameter owners in each group.
         self.fuse_wgrad_accumulation = any(

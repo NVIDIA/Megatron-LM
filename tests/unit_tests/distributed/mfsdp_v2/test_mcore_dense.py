@@ -496,8 +496,9 @@ def test_nccl_ub_enables_symmetric_memory(process_group_collection, monkeypatch)
     assert fully_shard_context_calls == [True]
 
 
-def test_unpadded_shards_pack_parameter_groups_without_padding(process_group_collection):
-    """megatron_fsdp_padded_shards=False reaches every parameter group and rejects nccl_ub."""
+@pytest.mark.parametrize("nccl_ub", [False, True], ids=["ordinary", "symmetric"])
+def test_unpadded_shards_pack_parameter_groups_without_padding(process_group_collection, nccl_ub):
+    """megatron_fsdp_padded_shards=False reaches every parameter group, including with nccl_ub."""
     config = TransformerConfig(
         num_layers=1,
         hidden_size=16,
@@ -511,6 +512,7 @@ def test_unpadded_shards_pack_parameter_groups_without_padding(process_group_col
         megatron_fsdp_version=2,
         data_parallel_sharding_strategy="optim_grads_params",
         megatron_fsdp_padded_shards=False,
+        nccl_ub=nccl_ub,
     )
     model = FullyShardedDataParallel(
         config=config,
@@ -526,16 +528,6 @@ def test_unpadded_shards_pack_parameter_groups_without_padding(process_group_col
     assert group.main_weight.layout.size == sum(
         parameter.sharded.numel() for parameter in group.fsdp_parameters
     )
-
-    with pytest.raises(ValueError, match="incompatible with nccl_ub"):
-        FullyShardedDataParallel(
-            config=config,
-            ddp_config=replace(ddp_config, nccl_ub=True),
-            module=torch.nn.Linear(config.hidden_size, config.hidden_size).to(
-                device="cuda", dtype=config.params_dtype
-            ),
-            pg_collection=process_group_collection,
-        )
 
 
 def test_prepare_distributed_model_matches_unsharded_losses(
@@ -774,8 +766,15 @@ def test_delayed_wgrad_matches_immediate(
     torch.testing.assert_close(delayed_losses, immediate_losses, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("nccl_ub", [False, True], ids=["ordinary", "symmetric"])
-def test_build_train_and_step(process_group_collection, nccl_ub):
+@pytest.mark.parametrize(
+    ("nccl_ub", "padded_shards"),
+    [
+        pytest.param(False, True, id="ordinary"),
+        pytest.param(True, True, id="symmetric"),
+        pytest.param(True, False, id="symmetric-unpadded"),
+    ],
+)
+def test_build_train_and_step(process_group_collection, nccl_ub, padded_shards):
     """Match eager training with MFSDP v2, including a cold symmetric-memory communicator."""
     config = TransformerConfig(
         num_layers=2,
@@ -808,6 +807,7 @@ def test_build_train_and_step(process_group_collection, nccl_ub):
             megatron_fsdp_version=2,
             use_distributed_optimizer=False,
             data_parallel_sharding_strategy="optim_grads_params",
+            megatron_fsdp_padded_shards=padded_shards,
             nccl_ub=nccl_ub,
         ),
         module=model,
