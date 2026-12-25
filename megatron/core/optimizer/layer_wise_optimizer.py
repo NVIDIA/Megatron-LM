@@ -27,6 +27,8 @@ from megatron.core.utils import get_model_config, get_pg_rank, get_pg_size, log_
 
 from ..fp8_utils import is_blockwise_float8tensor, is_mxfp8tensor
 from .clip_grads import count_zeros_fp32, get_grad_norm_fp32
+from .emerging_optimizers import _is_muon_excluded, _is_nonlinear_or_embedding
+from .grad_scaler import ConstantGradScaler
 from .optimizer import (
     ChainedOptimizer,
     Float16OptimizerWithFloat16Params,
@@ -47,22 +49,17 @@ from .param_layout import (
 logger = logging.getLogger(__name__)
 
 
-def is_managed_by_layer_wise_optimizer(param: torch.nn.Parameter) -> bool:
-    """Whether a parameter is managed by :class:`LayerWiseDistributedOptimizer`.
+def is_managed_by_layer_wise_optimizer(param: torch.nn.Parameter, optimizer_name: str) -> bool:
+    """Whether the selected optimizer's default routing keeps this parameter layer-wise.
 
-    Returns True for the 2D matrix-like weight parameters that Muon orthogonalizes
-    via Newton-Schulz, and False for parameters routed to Muon's scalar fallback:
-    explicit ``use_muon=False`` exclusions, embeddings, and non-matrix parameters.
-
-    This DDP-buffer ownership rule must match Muon's parameter-group routing.
+    Muon exclusions apply only to Muon-family optimizers.
+    Other emerging optimizers keep ordinary matrices, including ``use_muon=False``
+    weights, and route non-matrices and embeddings to their scalar fallback.
     """
-    if not getattr(param, 'use_muon', True):
-        return False
-    if not param.dim() == 2:
-        return False
-    if getattr(param, 'is_embedding_or_output_parameter', False):
-        return False
-    return True
+    optimizer_name = optimizer_name.removeprefix("dist_")
+    if optimizer_name in ("muon", "adaptive_muon"):
+        return not _is_muon_excluded(param)
+    return not _is_nonlinear_or_embedding(param)
 
 
 def _bucket_is_managed_by_layer_wise_optimizer(bucket) -> bool:
@@ -78,7 +75,7 @@ def _bucket_is_managed_by_layer_wise_optimizer(bucket) -> bool:
     return getattr(bucket.params_list[0], 'is_managed_by_layer_wise_optimizer', False)
 
 
-def tag_params_for_buffer_routing(model_chunks) -> None:
+def tag_params_for_buffer_routing(model_chunks, optimizer_name: str) -> None:
     """Tag every requires-grad param with ``is_managed_by_layer_wise_optimizer``.
 
     Run this once on the un-DDP-wrapped model chunks before
@@ -91,7 +88,9 @@ def tag_params_for_buffer_routing(model_chunks) -> None:
         for param in model_chunk.parameters():
             if not param.requires_grad:
                 continue
-            param.is_managed_by_layer_wise_optimizer = is_managed_by_layer_wise_optimizer(param)
+            param.is_managed_by_layer_wise_optimizer = is_managed_by_layer_wise_optimizer(
+                param, optimizer_name
+            )
 
 
 def configure_ddp_for_layer_wise_optimizer(
@@ -100,6 +99,7 @@ def configure_ddp_for_layer_wise_optimizer(
     *,
     use_layer_wise_distributed_optimizer: bool,
     layer_wise_param_layout: str = "padded",
+    optimizer_name: str | None = None,
 ) -> Optional[Callable]:
     """Prepare standard DDP wrapping for the selected optimizer; return its layout function.
 
@@ -121,6 +121,8 @@ def configure_ddp_for_layer_wise_optimizer(
             :class:`LayerWiseDistributedOptimizer`.
         layer_wise_param_layout: See
             ``OptimizerConfig.layer_wise_param_layout``.
+        optimizer_name: Selected optimizer from OptimizerConfig.optimizer; required
+            when LayerWise routing is enabled.
 
     Returns:
         The ``compute_full_param_layout`` callable for DDP, or ``None``.
@@ -132,6 +134,10 @@ def configure_ddp_for_layer_wise_optimizer(
             return DistributedOptimizer.compute_full_param_layout
         return None
 
+    if optimizer_name is None:
+        raise ValueError(
+            "LayerWise routing requires optimizer_name from OptimizerConfig.optimizer."
+        )
     validate_layer_wise_param_layout(layer_wise_param_layout)
     if ddp_config.num_distributed_optimizer_instances != 1:
         raise ValueError(
@@ -141,10 +147,8 @@ def configure_ddp_for_layer_wise_optimizer(
     # The non-LayerWise buffers are sharded by a sibling DistributedOptimizer in both layouts.
     # Padded LayerWise buffers are sharded too; compact layouts leave them replicated.
     ddp_config.use_distributed_optimizer = True
-    # Tag params so DDP buffer grouping routes LayerWise-managed matrices (Muon's
-    # Newton-Schulz domain) to their own buffers and routes everything else (embeddings,
-    # biases, layernorm) to DistOpt-style buffers.
-    tag_params_for_buffer_routing(model_chunks)
+    # Match the selected optimizer's default parameter groups before DDP allocates buffers.
+    tag_params_for_buffer_routing(model_chunks, optimizer_name)
     return partial(
         LayerWiseDistributedOptimizer.compute_full_param_layout,
         param_layout=layer_wise_param_layout,
@@ -762,32 +766,32 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 optimizers
             ), "init_state_fn_list must be the same length as optimizers if provided"
 
-        # Wrap base torch optimizers with Float16 for bf16 training.
-        # Callers pass base optimizers; wrapping happens here *after*
-        # shard_params so master weights are only created for the local shard.
-        if config.bf16:
-            for i in range(len(optimizers)):
-                opt = optimizers[i]
-                if isinstance(opt, (Float16OptimizerWithFloat16Params, FP32Optimizer)):
-                    raise TypeError(
-                        'LayerWiseDistributedOptimizer expects base torch optimizers, '
-                        f'got {type(opt).__name__}. Do not pre-wrap with Megatron optimizers.'
-                    )
-                wrapper = Float16OptimizerWithFloat16Params
-                if (
-                    model_chunks
-                    and getattr(get_model_config(model_chunks[0]), "cuda_graph_impl", "none")
-                    == "full_iteration"
-                    and not config.optimizer_cuda_graph
-                    and not config.optimizer_cpu_offload
-                ):
-                    wrapper = GraphedGradCopyFloat16Optimizer
-                optimizers[i] = wrapper(
-                    opt, config, None, init_state_fn_list[i] if init_state_fn_list else None
+        # Wrap after sharding so only local parameters get master weights.
+        for i, opt in enumerate(optimizers):
+            if isinstance(opt, (Float16OptimizerWithFloat16Params, FP32Optimizer)):
+                raise TypeError(
+                    "LayerWiseDistributedOptimizer expects base torch optimizers, "
+                    f"got {type(opt).__name__}. Do not pre-wrap with Megatron optimizers."
                 )
-                # Whole-param layouts publish quantized params as Q(bf16(master)) (see
-                # allgather_params); the step's master-to-model copy matches that.
-                optimizers[i].quantize_from_bf16_master = self.param_layout != 'padded'
+            init_state_fn = init_state_fn_list[i] if init_state_fn_list else None
+            if not config.bf16:
+                optimizers[i] = FP32Optimizer(opt, config, init_state_fn)
+                continue
+
+            wrapper = Float16OptimizerWithFloat16Params
+            if (
+                model_chunks
+                and getattr(get_model_config(model_chunks[0]), "cuda_graph_impl", "none")
+                == "full_iteration"
+                and not config.optimizer_cuda_graph
+                and not config.optimizer_cpu_offload
+            ):
+                wrapper = GraphedGradCopyFloat16Optimizer
+            # Backward uses one loss scale for both the matrix and its fallback bias.
+            grad_scaler = ConstantGradScaler(config.loss_scale) if config.loss_scale else None
+            optimizers[i] = wrapper(opt, config, grad_scaler, init_state_fn)
+            # Whole-param layouts publish quantized params as Q(bf16(master)).
+            optimizers[i].quantize_from_bf16_master = self.param_layout != "padded"
 
         self.tp_group = getattr(self.pg_collection, 'tp', None)
         self.expert_tp_group = getattr(self.pg_collection, 'expt_tp', self.tp_group)
@@ -804,6 +808,8 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             optimizer.expert_gtp_group = self.expert_gtp_group
 
         super().__init__(optimizers)
+        # A frozen pipeline stage has no optimizer children from which to inherit the config.
+        self.config = config
 
         # Assign self.model_chunks AFTER super().__init__: ChainedOptimizer.__init__
         # resets self.model_chunks to [] and then repopulates only from chained
@@ -1302,6 +1308,10 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             for p in params:
                 torch.distributed.broadcast(p, src_global_rank, self.expt_dp)
 
+    def get_grad_stats_parallel_group(self) -> torch.distributed.ProcessGroup:
+        """Return the module's group even on a frozen pipeline stage."""
+        return self.grad_stats_parallel_group
+
     @torch.no_grad()
     def get_grad_norm(self):
         # Aggregate across the module-local optimizer domain.
@@ -1491,11 +1501,12 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 sd['fp32_from_fp16_params'] = {
                     i: v for i, v in enumerate(sd['fp32_from_fp16_params'])
                 }
-            # state is a single dict and will be empty if optimizer is fully empty
-            if not sd['optimizer']['state']:
-                sd['optimizer']['state'] = LocalNonpersistentObject(sd['optimizer']['state'])
+            # FP32 stores the optimizer state directly. Mixed precision nests it.
+            optim_state = sd.get("optimizer", sd)
+            if not optim_state["state"]:
+                optim_state["state"] = LocalNonpersistentObject(optim_state["state"])
             # group keys(e.g. 'step') might be missing or not updated
-            for i, group in enumerate(sd['optimizer']['param_groups']):
+            for i, group in enumerate(optim_state["param_groups"]):
                 # keep local param tensor so we only gather metadata
                 local_params = group.pop('params')
                 # save whether this group is empty, so we can use non-empty rank for metadata
@@ -1504,5 +1515,5 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 # find first non-empty group if it exists
                 nonempty_rank_group = next((g for g in all_rank_groups if g['params']), group)
                 nonempty_rank_group['params'] = local_params
-                sd['optimizer']['param_groups'][i] = nonempty_rank_group
+                optim_state["param_groups"][i] = nonempty_rank_group
         return sharded_state_dict
