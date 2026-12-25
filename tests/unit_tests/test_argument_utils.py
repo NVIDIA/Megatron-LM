@@ -315,6 +315,24 @@ def test_yaml_deallocate_pipeline_outputs_follows_mfsdp_version(
     assert config.max_seq_length_per_sample == execution_bound
 
 
+def test_yaml_config_without_new_optional_fields_uses_defaults():
+    """A YAML config written before an optional TransformerConfig field existed still builds."""
+    language_model = Namespace(
+        **vars(TransformerConfig(num_layers=2, hidden_size=64, num_attention_heads=4))
+    )
+    language_model.params_dtype = torch.float32
+    language_model.activation_func = "gelu"
+    language_model.embedding_init_method = "xavier_uniform"
+    del language_model.moe_expert_placement
+    del language_model.moe_token_dedup
+    args = SimpleNamespace(language_model=language_model, model_parallel=SimpleNamespace())
+
+    config = core_transformer_config_from_yaml(args)
+
+    assert config.moe_expert_placement is None
+    assert config.moe_token_dedup is False
+
+
 def test_wide_residual_cli_builds_typed_config():
     """Flat training arguments should build the nested core configuration."""
     parser = ArgumentParser()
