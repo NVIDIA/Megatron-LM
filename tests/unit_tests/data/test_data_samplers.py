@@ -7,6 +7,7 @@ build_train_valid_test_data_iterators. Nothing between the restore and the first
 the default CPU generator -- except, on the pre-fix code, iterator creation itself.
 """
 
+import random
 from types import SimpleNamespace
 
 import numpy as np
@@ -61,6 +62,29 @@ def test_unsharded_cyclic_tail_keeps_ranks_aligned(micro_batch_size, total_sampl
         assert list(resumed) + list(resumed) == first[1:] + second
         first_epochs.append({index for batch in first for index in batch})
     assert first_epochs[0].isdisjoint(first_epochs[1])
+
+
+def test_random_seed_dataset_crosses_numpy_seed_limit():
+    """Advancing the epoch can push a valid sample seed past uint32."""
+
+    class Draw:
+        def __getitem__(self, idx):
+            return np.random.bytes(16)
+
+    dataset = data_samplers.RandomSeedDataset(Draw(), seed=2**32 - 1)
+    python_state = random.getstate()
+    numpy_state = np.random.get_state()
+    try:
+        with torch.random.fork_rng():
+            assert dataset[0] == np.random.RandomState(2**32 - 1).bytes(16)
+            dataset.set_epoch(1)
+            sample = dataset[0]
+            assert dataset[0] == sample
+            assert dataset[1] != sample
+            assert sample != np.random.RandomState(0).bytes(16)
+    finally:
+        random.setstate(python_state)
+        np.random.set_state(numpy_state)
 
 
 def _set_random_seed():
