@@ -1587,6 +1587,24 @@ class TestRLUtils:
         for name, want in expected.items():
             torch.testing.assert_close(outputs[name], torch.full_like(outputs[name], want))
 
+    def test_grpo_loss_small_kl(self):
+        current = torch.full((1, 2), -1.0, dtype=torch.float32)
+        ref = current + torch.tensor([[2**-12, -(2**-12)]], dtype=torch.float32)
+        loss, kl_term, *_ = rl_utils.calculate_grpo_loss(
+            current_logprobs=current,
+            old_logprobs=current,
+            ref_logprobs=ref,
+            advantages=torch.zeros(1),
+            clamp_eps_lower=0.2,
+            clamp_eps_upper=0.2,
+            kl_beta=1.0,
+            entropy_weight=0.0,
+        )
+        diff = ref.double() - current.double()
+        expected = (diff.exp() - diff - 1).float()
+        torch.testing.assert_close(kl_term, expected, atol=0, rtol=1e-3)
+        torch.testing.assert_close(loss, expected, atol=0, rtol=1e-3)
+
     @pytest.mark.parametrize(
         "current, old, expected_above, expected_below",
         [
