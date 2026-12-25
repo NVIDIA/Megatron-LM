@@ -14,6 +14,7 @@ grid of at most max_num_blocks blocks, or the barrier overflows the signal pad o
 hangs. See kernel_config.py.
 """
 
+from typing import Optional
 from unittest.mock import MagicMock
 
 import torch
@@ -39,6 +40,7 @@ except ImportError:
     _SymmetricMemory = MagicMock()
 
 from .barrier import symm_mem_sync
+from .collectives import symm_mem_byte_offset
 from .kernel_config import SYMM_MEM_KERNEL_CONFIG
 from .multimem_asm import ld_64, ld_128, st_64, st_128
 from .utils import is_device_nvls_capable, sync_threads
@@ -259,7 +261,7 @@ def multimem_reduce_scatter_v(
     rank_token_offset: torch.Tensor,
     ep_max_tokens: torch.Tensor,
     per_rank_max_tokens: int,
-    input_byte_offset: int = 0,
+    input_byte_offset: Optional[int] = None,
     **kwargs,
 ) -> torch.Tensor:
     """Variable-count multicast reduce-scatter for a single 2-D tensor.
@@ -274,8 +276,8 @@ def multimem_reduce_scatter_v(
 
     Args:
         output_tensor: local output, shape [local_tokens, hidden_size].
-        input_tensor: symmetric memory buffer holding all expert outputs,
-            shape [global_tokens, hidden_size].
+        input_tensor: contiguous, 16-byte aligned view into the symmetric memory buffer
+            holding all expert outputs, shape [global_tokens, hidden_size].
         symm_mem_hdl: symmetric memory handle for input_tensor.
         rank_token_offset: pre-allocated scalar int32 CUDA tensor. The dispatcher
             writes this rank's token offset into it each step before kernel launch.
@@ -284,8 +286,8 @@ def multimem_reduce_scatter_v(
             pid >= ep_max_tokens exit immediately without entering the barrier.
         per_rank_max_tokens: static int set at model init. Determines the CTA grid size
             as min(per_rank_max_tokens, MAX_NUM_BLOCKS).
-        input_byte_offset: byte offset of input_tensor within the symmetric memory
-            buffer (for packing multiple tensors into one buffer; 0 otherwise).
+        input_byte_offset: optional byte offset of input_tensor within the symmetric
+            memory buffer. It is derived from input_tensor; if given, it must match.
 
     Returns:
         output_tensor populated with this rank's reduced token outputs.
@@ -318,6 +320,9 @@ def multimem_reduce_scatter_v(
     assert row_bytes % 16 == 0, (
         f"Row size ({hidden_size} elements × {output_tensor.element_size()} bytes) = "
         f"{row_bytes} bytes is not 16-byte aligned; RSV requires 128-bit alignment."
+    )
+    input_byte_offset = symm_mem_byte_offset(
+        input_tensor, symm_mem_hdl, input_byte_offset, name="input_tensor"
     )
 
     MAX_NUM_BLOCKS = kwargs.get("max_num_blocks", SYMM_MEM_KERNEL_CONFIG.max_num_blocks)
@@ -530,7 +535,7 @@ def multimem_all_gather_v(
     rank_token_offset: torch.Tensor,
     ep_max_tokens: torch.Tensor,
     per_rank_max_tokens: int,
-    output_byte_offset: int = 0,
+    output_byte_offset: Optional[int] = None,
     **kwargs,
 ) -> torch.Tensor:
     """Variable-count multicast all-gather for a single 2-D tensor.
@@ -544,7 +549,8 @@ def multimem_all_gather_v(
     The 128-bit or 64-bit NVLS path is selected automatically based on row alignment.
 
     Args:
-        output_tensor: symmetric memory buffer, shape [global_tokens, hidden_size].
+        output_tensor: contiguous view into the symmetric memory buffer, aligned to the
+            NVLS access width (16 or 8 bytes), shape [global_tokens, hidden_size].
         input_tensor: this rank's local input, shape [local_tokens, hidden_size].
         symm_mem_hdl: symmetric memory handle for output_tensor.
         rank_token_offset: pre-allocated scalar int32 CUDA tensor. The dispatcher
@@ -557,9 +563,8 @@ def multimem_all_gather_v(
         per_rank_max_tokens: static int set at model init. Determines the CTA grid size
             as min(per_rank_max_tokens, MAX_NUM_BLOCKS). Typically > MAX_NUM_BLOCKS so
             we always launch MAX_NUM_BLOCKS CTAs.
-        output_byte_offset: byte offset of this tensor within the symmetric memory buffer
-            (for packing multiple tensors into one buffer; 0 if the buffer holds only
-            this tensor).
+        output_byte_offset: optional byte offset of output_tensor within the symmetric
+            memory buffer. It is derived from output_tensor; if given, it must match.
 
     Returns:
         output_tensor with all ranks' data written.
@@ -589,6 +594,9 @@ def multimem_all_gather_v(
         f"{row_bytes} bytes is not 8-byte aligned; cannot use NVLS."
     )
     bits = 128 if row_bytes % 16 == 0 else 64
+    output_byte_offset = symm_mem_byte_offset(
+        output_tensor, symm_mem_hdl, output_byte_offset, alignment=bits // 8, name="output_tensor"
+    )
 
     MAX_NUM_BLOCKS = kwargs.get("max_num_blocks", SYMM_MEM_KERNEL_CONFIG.max_num_blocks)
     MAX_BLOCK_SIZE = SYMM_MEM_KERNEL_CONFIG.max_block_size
@@ -640,9 +648,9 @@ def multimem_all_gatherv_3tensor(
     rank_token_offset: torch.Tensor,
     ep_max_tokens: torch.Tensor,
     per_rank_max_tokens: int,
-    output_byte_offset_0: int = 0,
-    output_byte_offset_1: int = 0,
-    output_byte_offset_2: int = 0,
+    output_byte_offset_0: Optional[int] = None,
+    output_byte_offset_1: Optional[int] = None,
+    output_byte_offset_2: Optional[int] = None,
     **kwargs,
 ) -> tuple:
     """Variable-count multicast all-gather for three tensors in a single kernel launch.
@@ -662,8 +670,8 @@ def multimem_all_gatherv_3tensor(
     tensors. All three handles must belong to the same EP group (identical rank/world_size).
 
     Args:
-        output_tensor_0/1/2: symmetric memory buffers for each tensor,
-            shape [global_tokens, hidden_size_i].
+        output_tensor_0/1/2: contiguous views into the symmetric memory buffers, aligned
+            to each tensor's NVLS access width, shape [global_tokens, hidden_size_i].
         input_tensor_0/1/2: this rank's local inputs, shape [local_tokens, hidden_size_i].
         symm_mem_hdl_0/1/2: symmetric memory handles for each output buffer.
             signal_pad_ptrs from hdl_0 are used for the single end-of-kernel barrier.
@@ -674,8 +682,9 @@ def multimem_all_gatherv_3tensor(
             pid >= ep_max_tokens exit immediately — safe because all ranks agree.
         per_rank_max_tokens: static int set at model init. Determines the CTA grid size as
             min(per_rank_max_tokens, MAX_NUM_BLOCKS).
-        output_byte_offset_0/1/2: byte offset of each tensor within its symmetric memory
-            buffer (for packing multiple tensors into one buffer; 0 otherwise).
+        output_byte_offset_0/1/2: optional byte offsets of each output within its
+            symmetric memory buffer. They are derived from the outputs; if given, they
+            must match.
 
     Returns:
         Tuple of (output_tensor_0, output_tensor_1, output_tensor_2) with all ranks'
@@ -736,6 +745,27 @@ def multimem_all_gatherv_3tensor(
     hidden_size_0, bits_0, numel_per_thread_0, block_size_0 = _tensor_params(input_tensor_0)
     hidden_size_1, bits_1, numel_per_thread_1, block_size_1 = _tensor_params(input_tensor_1)
     hidden_size_2, bits_2, numel_per_thread_2, block_size_2 = _tensor_params(input_tensor_2)
+    output_byte_offset_0 = symm_mem_byte_offset(
+        output_tensor_0,
+        symm_mem_hdl_0,
+        output_byte_offset_0,
+        alignment=bits_0 // 8,
+        name="output_tensor_0",
+    )
+    output_byte_offset_1 = symm_mem_byte_offset(
+        output_tensor_1,
+        symm_mem_hdl_1,
+        output_byte_offset_1,
+        alignment=bits_1 // 8,
+        name="output_tensor_1",
+    )
+    output_byte_offset_2 = symm_mem_byte_offset(
+        output_tensor_2,
+        symm_mem_hdl_2,
+        output_byte_offset_2,
+        alignment=bits_2 // 8,
+        name="output_tensor_2",
+    )
 
     # Use the largest block size so all threads are occupied for at least one tensor;
     # smaller tensors mask out excess threads via a mask inside the kernel.

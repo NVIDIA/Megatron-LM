@@ -1,5 +1,6 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+from typing import Optional
 from unittest.mock import MagicMock
 
 import torch
@@ -183,6 +184,7 @@ def _multimem_reduce_scatter_kernel(
     multicast_ptr,
     signal_pad_ptrs,
     numel,
+    byte_offset,
     BLOCK_SIZE: tl.constexpr,
     NUMEL_PER_THREAD: tl.constexpr,
     RANK: tl.constexpr,
@@ -218,9 +220,12 @@ def _multimem_reduce_scatter_kernel(
         offsets = block_start + tid
         mask = offsets < numel_per_rank
 
-        # Each pointer points to a 128-bit bit pack
+        # Each pointer points to a 128-bit bit pack; byte_offset // 8 locates the input
+        # tensor within the multicast buffer (in uint64 units).
         multicast_ptrs = (
-            multicast_ptr.to(tl.pointer_type(tl.uint64)) + (RANK * numel_per_rank + offsets) * 2
+            multicast_ptr.to(tl.pointer_type(tl.uint64))
+            + byte_offset // 8
+            + (RANK * numel_per_rank + offsets) * 2
         )
         local_ptrs = local_ptr.to(tl.pointer_type(tl.uint64)) + offsets * 2
         x, y, z, w = ld_128(multicast_ptrs, mask=mask, multicast_op=True, reduce_f32=REDUCE_F32)
@@ -260,17 +265,68 @@ def _kernel_launch_config(element_size: int, max_numel: int, world_size: int, **
     return numel_per_thread, num_blocks, config
 
 
+def symm_mem_byte_offset(
+    tensor: torch.Tensor,
+    symm_mem_hdl: _SymmetricMemory,
+    byte_offset: Optional[int] = None,
+    alignment: int = 16,
+    name: str = "tensor",
+) -> int:
+    """Return the byte offset of ``tensor`` within this rank's symmetric buffer.
+
+    The multimem kernels address the symmetric buffer through its multicast (or peer)
+    pointers plus a byte offset, so the offset must be the one of the tensor the caller
+    passes in; otherwise a view that does not start at the beginning of the buffer is
+    silently read from, or written to, the wrong bytes.
+
+    Args:
+        tensor: a contiguous view into the symmetric buffer of ``symm_mem_hdl``.
+        symm_mem_hdl: symmetric memory handle of the buffer.
+        byte_offset: offset passed explicitly by the caller, if any. It must equal the
+            tensor's own offset.
+        alignment: required alignment of the offset in bytes (16 for 128-bit NVLS access).
+        name: the tensor's name in error messages.
+
+    Raises:
+        ValueError: if ``tensor`` is not contiguous, does not lie entirely inside the
+            symmetric buffer, its offset is not ``alignment``-byte aligned, or it does not
+            match an explicit ``byte_offset``.
+    """
+    if not tensor.is_contiguous():
+        raise ValueError(f"{name} must be a contiguous view into the symmetric memory buffer.")
+    offset = tensor.data_ptr() - symm_mem_hdl.buffer_ptrs[symm_mem_hdl.rank]
+    nbytes = tensor.numel() * tensor.element_size()
+    if offset < 0 or offset + nbytes > symm_mem_hdl.buffer_size:
+        raise ValueError(
+            f"{name} ({nbytes} bytes at byte offset {offset}) does not lie inside the "
+            f"symmetric memory buffer ({symm_mem_hdl.buffer_size} bytes)."
+        )
+    if offset % alignment != 0:
+        raise ValueError(
+            f"{name} starts at byte offset {offset} in the symmetric memory buffer, which is "
+            f"not {alignment}-byte aligned as NVLS multimem access requires."
+        )
+    if byte_offset is not None and byte_offset != offset:
+        raise ValueError(
+            f"byte_offset={byte_offset} does not match the offset of {name} in the symmetric "
+            f"memory buffer ({offset})."
+        )
+    return offset
+
+
 def multimem_all_gather(
     output_tensor: torch.Tensor,
     input_tensor: torch.Tensor,
     symm_mem_hdl: _SymmetricMemory,
-    byte_offset: int = 0,
+    byte_offset: Optional[int] = None,
     barrier_before: bool = False,
     **kwargs,
 ) -> torch.Tensor:
     """
     Multicast all-gather for a single tensor.
-    Output tensor must be a symmetric memory buffer.
+    Output tensor must be a contiguous, 16-byte aligned view into the symmetric memory
+    buffer; the gather writes to its location in the buffer. ``byte_offset`` is optional:
+    when given, it must equal the output tensor's offset in the buffer.
     Input tensor can be a regular torch tensor.
 
     ``barrier_before`` inserts a pre-all-gather barrier so every rank has finished
@@ -287,6 +343,7 @@ def multimem_all_gather(
         output_tensor.numel() % input_tensor.numel() == 0
         and output_tensor.numel() // input_tensor.numel() == symm_mem_hdl.world_size
     ), "Output numel must be exactly world_size * input numel for all-gather."
+    byte_offset = symm_mem_byte_offset(output_tensor, symm_mem_hdl, byte_offset, name="output")
 
     numel_per_thread, num_blocks, config = _kernel_launch_config(
         input_tensor.element_size(), output_tensor.numel(), symm_mem_hdl.world_size, **kwargs
@@ -326,7 +383,9 @@ def multimem_all_gather_fused(
     Fused 3-tensor multicast all-gather. Equivalent to calling multimem_all_gather
     three times but with a single kernel launch and a single barrier.
 
-    All tensors must share the same symmetric memory handle.
+    All tensors must share the same symmetric memory handle. Each output must be a
+    contiguous, 16-byte aligned view into the symmetric memory buffer, and each
+    byte_offset_i must equal output_i's offset in the buffer.
     """
     assert HAVE_TRITON, "Triton is required for multimem all-gather."
     assert are_tensors_nvls_eligible(
@@ -336,6 +395,9 @@ def multimem_all_gather_fused(
         assert (
             out.numel() % inp.numel() == 0 and out.numel() // inp.numel() == symm_mem_hdl.world_size
         ), "Output numel must be exactly world_size * input numel for all-gather."
+    byte_offset_0 = symm_mem_byte_offset(output_0, symm_mem_hdl, byte_offset_0, name="output_0")
+    byte_offset_1 = symm_mem_byte_offset(output_1, symm_mem_hdl, byte_offset_1, name="output_1")
+    byte_offset_2 = symm_mem_byte_offset(output_2, symm_mem_hdl, byte_offset_2, name="output_2")
 
     max_numel = max(output_0.numel(), output_1.numel(), output_2.numel())
 
@@ -370,7 +432,8 @@ def multimem_reduce_scatter(
 ) -> torch.Tensor:
     """
     Multicast reduce-scatter for a single tensor.
-    Input tensor must be a symmetric memory buffer.
+    Input tensor must be a contiguous, 16-byte aligned view into the symmetric memory
+    buffer; the reduction reads it at its location in the buffer.
     Output tensor can be a regular torch tensor.
     Supports bfloat16 and float32 dtypes.
     """
@@ -390,6 +453,8 @@ def multimem_reduce_scatter(
         and input_tensor.numel() // output_tensor.numel() == symm_mem_hdl.world_size
     ), "Input numel must be exactly world_size * output numel for reduce-scatter."
 
+    byte_offset = symm_mem_byte_offset(input_tensor, symm_mem_hdl, name="input")
+
     reduce_f32 = input_tensor.dtype == torch.float32
     numel_per_thread, num_blocks, config = _kernel_launch_config(
         output_tensor.element_size(), input_tensor.numel(), symm_mem_hdl.world_size, **kwargs
@@ -399,6 +464,7 @@ def multimem_reduce_scatter(
         symm_mem_hdl.multicast_ptr,
         symm_mem_hdl.signal_pad_ptrs_dev,
         numel=input_tensor.numel(),
+        byte_offset=byte_offset,
         BLOCK_SIZE=config["BLOCK_SIZE"],
         NUMEL_PER_THREAD=numel_per_thread,
         RANK=symm_mem_hdl.rank,

@@ -39,6 +39,7 @@ except ImportError:
     _SymmetricMemory = MagicMock()
 
 from megatron.core.inference.communication.torch_symm_triton.barrier import symm_mem_sync
+from megatron.core.inference.communication.torch_symm_triton.collectives import symm_mem_byte_offset
 from megatron.core.inference.communication.torch_symm_triton.multimem_asm import st_32
 from megatron.core.inference.communication.torch_symm_triton.utils import sync_threads
 
@@ -48,6 +49,7 @@ def _fused_metadata_kernel(
     local_tokens,
     local_buf_ptr,
     multicast_ptr,
+    byte_offset,
     signal_pad_ptrs,
     step_metadata_ptr,
     RANK: tl.constexpr,
@@ -63,6 +65,7 @@ def _fused_metadata_kernel(
         local_tokens: scalar int32, this rank's token count.
         local_buf_ptr: pointer to the local symmetric memory buffer (for reads).
         multicast_ptr: multicast pointer to the symmetric memory buffer (for writes).
+        byte_offset: offset of local_buf within the symmetric memory buffer.
         signal_pad_ptrs: signal pads for barrier synchronization.
         step_metadata_ptr: pointer to the 3-element int32 output tensor.
         RANK: this rank's index (constexpr).
@@ -74,7 +77,7 @@ def _fused_metadata_kernel(
         return
 
     # 1. Multicast-store local_tokens to buffer[RANK].
-    mc_ptr = multicast_ptr.to(tl.pointer_type(tl.uint32)) + RANK
+    mc_ptr = multicast_ptr.to(tl.pointer_type(tl.uint32)) + byte_offset // 4 + RANK
     mask = tl.full([], 1, dtype=tl.int1)
     val = tl.full([], local_tokens, dtype=tl.uint32)
     st_32(mc_ptr, val, mask, multicast_op=True)
@@ -119,19 +122,25 @@ def fused_metadata_update(
 
     Args:
         local_tokens: number of tokens on this rank this step.
-        local_buf: the local symmetric memory buffer tensor ([WORLD_SIZE] int32).
-            Used for reads after the barrier.
+        local_buf: a contiguous [WORLD_SIZE] int32 view into the symmetric memory
+            buffer. Peers multicast-store into it at its offset in the buffer; it is
+            read locally after the barrier.
         symm_mem_hdl: symmetric memory handle for the metadata buffer.
             Provides the multicast pointer for writes and signal pads for barrier.
         step_metadata: [3] int32 CUDA tensor to write
             [valid_tokens, rank_token_offset, ep_max_tokens] into.
     """
     assert HAVE_TRITON, "Triton is required for fused_metadata_update."
+    assert (
+        local_buf.dtype == torch.int32 and local_buf.numel() == symm_mem_hdl.world_size
+    ), "local_buf must hold one int32 per rank."
+    byte_offset = symm_mem_byte_offset(local_buf, symm_mem_hdl, alignment=4, name="local_buf")
 
     _fused_metadata_kernel[(1, 1, 1)](
         local_tokens,
         local_buf,
         symm_mem_hdl.multicast_ptr,
+        byte_offset,
         symm_mem_hdl.signal_pad_ptrs_dev,
         step_metadata,
         RANK=symm_mem_hdl.rank,
