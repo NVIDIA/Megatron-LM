@@ -12,7 +12,7 @@ import torch
 
 from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig, MockGPTDataset
-from megatron.core.datasets.utils import compile_helpers
+from megatron.core.datasets.utils import Split, compile_helpers
 from megatron.core.tokenizers import MegatronTokenizer
 from megatron.core.utils import _merge_cu_seqlens_across_micro_batch
 from tests.unit_tests.test_utilities import Utils
@@ -188,6 +188,53 @@ def test_inter_document_masking():
     sample = datasets[0][None]
     assert not torch.any(sample["loss_mask"])
     assert "cu_seqlens" in sample
+
+
+@pytest.mark.parametrize(
+    "num_docs,extra_token,boundaries,positions",
+    [
+        # An exact boundary leaves an empty slice of the previous document.
+        (8, False, [0, 1, 2, 3, 4], [0, 0, 0, 0]),
+        # The shifted label is padding. The final real token starts its own document.
+        (3, True, [0, 1, 2, 4], [0, 0, 0, 1]),
+        # A real extra label occupies a document outside the input.
+        (5, True, [0, 1, 2, 3, 4], [0, 0, 0, 0]),
+    ],
+)
+def test_inter_document_masking_at_sample_edges(num_docs, extra_token, boundaries, positions):
+    """Only nonempty document spans in the input should contribute packed boundaries."""
+    if torch.distributed.is_available():
+        Utils.initialize_distributed()
+        if torch.distributed.get_rank() == 0:
+            compile_helpers()
+        torch.distributed.barrier()
+    else:
+        compile_helpers()
+
+    config = GPTDatasetConfig(
+        random_seed=1234,
+        sequence_length=4,
+        split="0,1,0",
+        reset_position_ids=False,
+        reset_attention_mask=False,
+        eod_mask_loss=False,
+        create_attention_mask=False,
+        inter_document_masking=True,
+        drop_last_partial_validation_sequence=False,
+        add_extra_token_to_sequence=extra_token,
+        tokenizer=MegatronTokenizer.from_pretrained(
+            metadata_path={"library": "null-text"}, vocab_size=_MOCK_VOCAB_SIZE
+        ),
+    )
+    source = MockGPTDataset.build_low_level_dataset(None, config)
+    source.sequence_lengths = numpy.ones(num_docs, dtype=numpy.int32)
+    indices = numpy.arange(num_docs, dtype=numpy.int32)
+    dataset = MockGPTDataset(source, None, indices, None, Split.valid, config)
+    sample = dataset[int(dataset.shuffle_index.argmax())]
+    merged = _merge_cu_seqlens_across_micro_batch(sample["cu_seqlens"].unsqueeze(0), 4)
+    assert merged.tolist() == boundaries
+    assert sample["position_ids"].tolist() == positions
+    assert sample["max_seqlen"].item() == max(numpy.diff(boundaries))
 
 
 def test_mask_cache_does_not_leak_padding():
