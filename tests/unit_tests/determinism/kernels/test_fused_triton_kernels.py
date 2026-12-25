@@ -216,6 +216,46 @@ def test_dsa_kpool_chunked_selection_replays(monkeypatch):
     )
 
 
+def test_dsa_fused_indexer_topk_does_not_depend_on_block_size(monkeypatch):
+    """``dsa_indexer_logits_max_bytes`` only sets how many query rows the fused indexer scores
+    per call: its top-k replays and is bit-identical to the default 8192-row block."""
+    from megatron.core.transformer.experimental_attention_variant import dsa, dsa_kernels
+    from megatron.core.transformer.experimental_attention_variant.ops import tilelang_dsa
+
+    if tilelang_dsa.lighting_indexer_indices is None:
+        pytest.skip("TileLang indexer kernels are unavailable")
+    monkeypatch.setattr(dsa_kernels, "_BACKEND", None)
+    monkeypatch.setattr(dsa_kernels, "_BACKEND_SELECTION", None)
+    config = SimpleNamespace(attention_backend="auto", dsa_kernel_backend="tilelang")
+
+    seeded()
+    sq, heads, dim = 1000, 32, 128
+    q = torch.randn(sq, 1, heads, dim, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(sq, 1, dim, device="cuda", dtype=torch.bfloat16)
+    weights = torch.randn(sq, 1, heads, device="cuda", dtype=torch.bfloat16)
+    starts = torch.zeros(sq, dtype=torch.int32, device="cuda")
+    ends = torch.arange(1, sq + 1, dtype=torch.int32, device="cuda")
+    # A 1-byte budget gives one wave of query rows: fewer than sq, with a partial last block.
+    block_size = dsa._fused_indexer_block_size(1, sq, heads, q.device)
+    assert block_size < sq and sq % block_size
+
+    def topk(query, key, head_weights, rows):
+        result = dsa_kernels.run_fused_qk_topk(
+            config, query, key, head_weights, 64, starts, ends, block_size=rows
+        )
+        assert result is not None, "TileLang declined the fused indexer"
+        return result[0]
+
+    outputs, _ = assert_replays_bit_exact(
+        lambda *args: topk(*args, block_size),
+        (q, k, weights),
+        backward=False,
+        contention=True,
+        what="DSA fused indexer top-k with a logits budget",
+    )
+    assert bytes_equal(outputs["out"], topk(q, k, weights, 8192))
+
+
 @pytest.mark.parametrize("with_attention_mask", [False, True])
 def test_dsa_index_share_support_replays_across_forward_scopes(with_attention_mask):
     """Interleaved forwards must replay their own indices and optional lengths bit for bit."""
