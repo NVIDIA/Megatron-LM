@@ -27,6 +27,7 @@ megatron/core/models/audio/ @NVIDIA/mcore-audio
 
 megatron/core/models/mamba/ @NVIDIA/core-adlr @NVIDIA/core-nemo @NVIDIA/hybrid-model
 megatron/core/ssm/ @NVIDIA/core-adlr @NVIDIA/core-nemo @NVIDIA/hybrid-model
+megatron/core/ops/ssm/ @NVIDIA/core-adlr @NVIDIA/core-nemo @NVIDIA/hybrid-model
 
 megatron/core/models/hybrid/ @NVIDIA/core-adlr @NVIDIA/core-nemo @NVIDIA/hybrid-model
 
@@ -58,6 +59,7 @@ megatron/core/datasets/ @NVIDIA/core-adlr @NVIDIA/core-nemo @NVIDIA/datasets
 megatron/core/pipeline_parallel/ @NVIDIA/core-adlr @NVIDIA/core-nemo @NVIDIA/pipeline-parallelism
 
 megatron/core/transformer/ @NVIDIA/core-adlr @NVIDIA/core-nemo @NVIDIA/transformer
+megatron/core/ops/attention/ @NVIDIA/core-adlr @NVIDIA/core-nemo @NVIDIA/transformer
 megatron/core/transformer/peft/ @NVIDIA/core-nemo
 megatron/core/ops/norm/ @NVIDIA/core-adlr @NVIDIA/core-nemo @NVIDIA/transformer
 
@@ -114,3 +116,4 @@ train_rl.py @NVIDIA/reinforcement-learning
 /megatron/core/transformer/moe/batch_invariant.py @NVIDIA/core-adlr @NVIDIA/core-nemo @NVIDIA/mixture-of-experts-adlr @NVIDIA/mixture-of-experts-devtech @NVIDIA/batch-invariant
 /megatron/core/inference/moe/batch_invariant.py @NVIDIA/core-adlr @NVIDIA/core-nemo @NVIDIA/inference @NVIDIA/batch-invariant
 /megatron/core/ssm/ops/mamba2/batch_invariant_decode.py @NVIDIA/core-adlr @NVIDIA/core-nemo @NVIDIA/hybrid-model @NVIDIA/batch-invariant
+/megatron/core/ops/ssm/mamba2/kernels/batch_invariant_decode.py @NVIDIA/core-adlr @NVIDIA/core-nemo @NVIDIA/hybrid-model @NVIDIA/batch-invariant

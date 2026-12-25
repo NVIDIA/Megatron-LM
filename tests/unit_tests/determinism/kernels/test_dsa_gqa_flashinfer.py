@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from megatron.core.transformer.experimental_attention_variant import dsa_gqa_flashinfer
+from megatron.core.ops.attention.dsa import dsa_gqa_flashinfer
 from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact, seeded
 
 pytestmark = [

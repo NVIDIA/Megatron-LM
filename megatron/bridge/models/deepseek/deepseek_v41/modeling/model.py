@@ -12,8 +12,8 @@ from megatron.bridge.models.deepseek.deepseek_v41.modeling.stack import (
     get_deepseek_v41_hybrid_stack_spec,
 )
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.ops.attention.dsa.modules import DSAIndexerLossAutoScaler
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexerLossAutoScaler
 
 
 class DeepSeekV41HybridModel(HybridModel):

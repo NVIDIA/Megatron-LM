@@ -10,18 +10,18 @@ import pytest
 import torch
 
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
-from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.ssm.mamba_mixer import (
-    CudnnMambaSplitConv1dScan,
-    MambaMixer,
-    TritonMambaSplitConv1dScan,
-)
-from megatron.core.ssm.ops.mamba2.cudnn_ssd import (
+from megatron.core.ops.ssm.mamba2.kernels.cudnn_ssd import (
     _cudnn_mamba2_import_error,
     _ensure_stride,
     cudnn_mamba2_unsupported_reason,
 )
+from megatron.core.ops.ssm.mamba2.mixer import (
+    CudnnMambaSplitConv1dScan,
+    MambaMixer,
+    TritonMambaSplitConv1dScan,
+)
+from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
 from tests.unit_tests.test_utilities import Utils

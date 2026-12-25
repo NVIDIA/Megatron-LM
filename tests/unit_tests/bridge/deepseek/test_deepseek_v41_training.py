@@ -14,9 +14,9 @@ from megatron.bridge.models.common.recipes.common import _pretrain_common
 from megatron.core import num_microbatches_calculator, rerun_state_machine
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig, MockGPTDataset
 from megatron.core.full_cuda_graph import FullCudaGraphWrapper, StaticBufferLoader
+from megatron.core.ops.attention.dsa.modules import DSAIndexerLossAutoScaler
 from megatron.core.optimizer.emerging_optimizers import HAVE_EMERGING_OPTIMIZERS
 from megatron.core.tensor_parallel import random
-from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexerLossAutoScaler
 from megatron.training import global_vars
 from megatron.training.api import pretrain
 from megatron.training.callbacks import CallbackManager

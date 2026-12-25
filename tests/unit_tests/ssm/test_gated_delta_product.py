@@ -16,7 +16,7 @@ bitwise bar as everything else.
 import pytest
 import torch
 
-from megatron.core.ssm.gated_delta_product import HAVE_FLA
+from megatron.core.ops.ssm.gdp.mixer import HAVE_FLA
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.module import Float16Module

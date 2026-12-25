@@ -113,9 +113,7 @@ def set_mla_qkv_layouts(model_chunks) -> None:
 
     mla_classes = (MLASelfAttention,)
     try:
-        from megatron.core.transformer.experimental_attention_variant.absorbed_mla import (
-            AbsorbedMLASelfAttention,
-        )
+        from megatron.core.ops.attention.mla import AbsorbedMLASelfAttention
 
         mla_classes += (AbsorbedMLASelfAttention,)
     except ImportError:
