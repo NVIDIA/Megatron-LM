@@ -38,7 +38,7 @@ try:
 except ImportError:
     _SymmetricMemory = MagicMock()
 
-from .barrier import symm_mem_sync
+from .barrier import decoupled_barrier, symm_mem_sync_if
 from .kernel_config import SYMM_MEM_KERNEL_CONFIG
 from .multimem_asm import ld_64, ld_128, st_64, st_128
 from .utils import is_device_nvls_capable, sync_threads
@@ -59,6 +59,7 @@ def _multimem_all_gather_v_kernel(
     BITS: tl.constexpr,
     RANK: tl.constexpr,
     WORLD_SIZE: tl.constexpr,
+    SYNC: tl.constexpr = True,
 ):
     """Variable-count multicast all-gather kernel. One CTA processes one token.
 
@@ -142,7 +143,8 @@ def _multimem_all_gather_v_kernel(
                 st_64(multicast_ptrs, x, y, mask=mask, multicast_op=True)
 
     sync_threads()
-    symm_mem_sync(
+    symm_mem_sync_if(
+        SYNC,
         signal_pad_ptrs,
         None,
         RANK,
@@ -168,6 +170,7 @@ def _multimem_reduce_scatter_v_kernel(
     WORLD_SIZE: tl.constexpr,
     REDUCE_F32: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
+    SYNC: tl.constexpr = True,
 ):
     """Variable-count multicast reduce-scatter kernel. One CTA processes one token.
 
@@ -208,7 +211,8 @@ def _multimem_reduce_scatter_v_kernel(
 
     # Wait for all ranks to have written their expert GEMM outputs to symm_mem
     # before any rank starts the reduce-load.
-    symm_mem_sync(
+    symm_mem_sync_if(
+        SYNC,
         signal_pad_ptrs,
         None,
         RANK,
@@ -260,6 +264,7 @@ def multimem_reduce_scatter_v(
     ep_max_tokens: torch.Tensor,
     per_rank_max_tokens: int,
     input_byte_offset: int = 0,
+    decoupled_barriers: bool = False,
     **kwargs,
 ) -> torch.Tensor:
     """Variable-count multicast reduce-scatter for a single 2-D tensor.
@@ -334,6 +339,8 @@ def multimem_reduce_scatter_v(
     SYMM_MEM_KERNEL_CONFIG.check_num_blocks(num_blocks)
 
     reduce_f32 = output_tensor.dtype == torch.float32
+    if decoupled_barriers:
+        decoupled_barrier(symm_mem_hdl)
     _multimem_reduce_scatter_v_kernel[(num_blocks, 1, 1)](
         output_tensor,
         symm_mem_hdl.multicast_ptr,
@@ -350,6 +357,7 @@ def multimem_reduce_scatter_v(
         REDUCE_F32=reduce_f32,
         num_warps=num_warps,
         **pdl_kwargs(),
+        SYNC=not decoupled_barriers,
     )
 
     return output_tensor
@@ -383,6 +391,7 @@ def _multimem_all_gatherv_3tensor_kernel(
     RANK: tl.constexpr,
     WORLD_SIZE: tl.constexpr,
     USE_PDL: tl.constexpr = False,
+    SYNC: tl.constexpr = True,
 ):
     """Variable-count multicast all-gather for three tensors in a single kernel.
 
@@ -513,7 +522,8 @@ def _multimem_all_gatherv_3tensor_kernel(
                 st_64(multicast_ptrs, x, y, mask=mask, multicast_op=True)
 
     sync_threads()
-    symm_mem_sync(
+    symm_mem_sync_if(
+        SYNC,
         signal_pad_ptrs,
         None,
         RANK,
@@ -531,6 +541,7 @@ def multimem_all_gather_v(
     ep_max_tokens: torch.Tensor,
     per_rank_max_tokens: int,
     output_byte_offset: int = 0,
+    decoupled_barriers: bool = False,
     **kwargs,
 ) -> torch.Tensor:
     """Variable-count multicast all-gather for a single 2-D tensor.
@@ -622,7 +633,10 @@ def multimem_all_gather_v(
         RANK=symm_mem_hdl.rank,
         WORLD_SIZE=symm_mem_hdl.world_size,
         num_warps=num_warps,
+        SYNC=not decoupled_barriers,
     )
+    if decoupled_barriers:
+        decoupled_barrier(symm_mem_hdl)
 
     return output_tensor
 
@@ -643,6 +657,7 @@ def multimem_all_gatherv_3tensor(
     output_byte_offset_0: int = 0,
     output_byte_offset_1: int = 0,
     output_byte_offset_2: int = 0,
+    decoupled_barriers: bool = False,
     **kwargs,
 ) -> tuple:
     """Variable-count multicast all-gather for three tensors in a single kernel launch.
@@ -772,6 +787,9 @@ def multimem_all_gatherv_3tensor(
         WORLD_SIZE=symm_mem_hdl_0.world_size,
         num_warps=num_warps,
         **pdl_kwargs(),
+        SYNC=not decoupled_barriers,
     )
+    if decoupled_barriers:
+        decoupled_barrier(symm_mem_hdl_0)
 
     return output_tensor_0, output_tensor_1, output_tensor_2
