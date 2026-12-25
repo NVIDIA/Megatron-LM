@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 import copy
+import json
 import logging
 import math
 import os
@@ -8,9 +9,13 @@ from dataclasses import fields as dataclass_fields
 from dataclasses import is_dataclass, replace
 from typing import Any, Mapping, Type, TypeVar
 
-from megatron.training.config.comm_overlap import CommOverlapConfig
-from megatron.training.config.mixed_precision import MixedPrecisionConfig, get_mixed_precision_config
 import torch
+
+from megatron.training.config.comm_overlap import CommOverlapConfig
+from megatron.training.config.mixed_precision import (
+    MixedPrecisionConfig,
+    get_mixed_precision_config,
+)
 
 try:
     import yaml
@@ -84,6 +89,34 @@ _FROZEN_OPTIMIZER_FLAGS = (
     "overlap_param_gather",
     "overlap_param_gather_with_optimizer_step",
 )
+
+
+def _config_text(value: Any) -> str:
+    try:
+        return str(value)
+    except Exception:
+        return f"<{type(value).__name__}>"
+
+
+def _omit_credentials(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            str(key): _omit_credentials(item)
+            for key, item in value.items()
+            if str(key) != "mlflow_tracking_uri"
+            and not any(
+                part in str(key).lower()
+                for part in ("password", "secret", "api_key", "access_token")
+            )
+        }
+    if isinstance(value, (list, tuple)):
+        return [_omit_credentials(item) for item in value]
+    return value
+
+
+def serialize_config_for_logging(cfg) -> dict[str, Any]:
+    """Return JSON-compatible config metadata, omitting credential fields."""
+    return json.loads(json.dumps(_omit_credentials(cfg.to_dict()), default=_config_text))
 
 
 @dataclass(kw_only=True)
@@ -204,12 +237,23 @@ class ConfigContainerBase:
 
         return cls.from_dict(OmegaConf.to_container(conf, resolve=True), mode=mode)
 
-    def to_dict(self, **section_overrides: Mapping[str, Any]) -> dict[str, Any]:
+    def _provenance(self) -> dict[str, Any]:
+        """Informational values derived from the environment at save time; none by default."""
+        return {}
+
+    def to_dict(
+        self, *, provenance: bool = False, **section_overrides: Mapping[str, Any]
+    ) -> dict[str, Any]:
         """
         Convert the config container to a dictionary.
 
         Also converts any nested dataclasses (both ConfigContainer and regular dataclasses)
         to dictionaries recursively.
+
+        ``provenance=True`` adds a top-level ``provenance`` mapping with the values the
+        environment contributed (see ``_provenance``). It is a record for people reading a
+        saved config, not a config section: loading ignores it, so it never pins environment
+        values into a reloaded config. Checkpoint saves use it; logging does not.
 
         ``section_overrides`` map a section name to the fields whose values the result carries
         in place of the section's (a checkpoint save records its own directory and format this
@@ -229,6 +273,8 @@ class ConfigContainerBase:
         result = serialize_dataclass(self)
         for name, overrides in section_overrides.items():
             result[name] = self._overlay_section(name, getattr(self, name), overrides)
+        if provenance and (record := self._provenance()):
+            result["provenance"] = serialize_value(record)
         return result
 
     @classmethod
@@ -251,22 +297,24 @@ class ConfigContainerBase:
             **{field: serialize_value(value) for field, value in overrides.items()},
         }
 
-    def to_yaml(self, yaml_path: str, **section_overrides: Mapping[str, Any]) -> None:
+    def to_yaml(
+        self, yaml_path: str, *, provenance: bool = False, **section_overrides: Mapping[str, Any]
+    ) -> None:
         """
         Save the config container to a YAML file.
 
         Args:
             yaml_path: Path where to save the YAML file.
+            provenance: Passed to ``to_dict``: also record environment-derived values.
             section_overrides: Passed to ``to_dict``: fields of the named sections whose values
                 the file carries in place of the section's.
         """
         if not HAVE_YAML:
             raise ImportError(
-                "PyYAML is required to save a config to YAML. "
-                "Install via `pip install pyyaml`."
+                "PyYAML is required to save a config to YAML. " "Install via `pip install pyyaml`."
             )
 
-        config_dict = self.to_dict(**section_overrides)
+        config_dict = self.to_dict(provenance=provenance, **section_overrides)
 
         with safe_yaml_representers():
             with maybe_msc.open(yaml_path, "w") as f:
@@ -341,6 +389,16 @@ class PretrainConfigContainer(ConfigContainerBase):
     The recipe runner, ``run_recipe.py``, loads it through the config target allowlist, which
     allows ``megatron.training.`` targets by default.
     """
+
+    def _provenance(self) -> dict[str, Any]:
+        """Logger settings as the run resolved them, including environment-supplied values."""
+        resolved = self.logger.resolved()
+        logger = {
+            name: value
+            for name in self.logger._environment_defaults()
+            if (value := getattr(resolved, name)) is not None
+        }
+        return {"logger": logger} if logger else {}
 
     def get_model_world_size(self) -> int:
         """Return ranks in the model grid, which may be a subset of the launch."""

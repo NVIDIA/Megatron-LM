@@ -233,7 +233,9 @@ def test_delete_cuda_graphs_releases_created_training_graphs(isolated_cuda_graph
 def test_failed_capture_restores_global_state(monkeypatch, has_te_modules, failure_phase):
     """Propagate capture errors while restoring only the state started by this call."""
     monkeypatch.setattr(_CudagraphGlobalRecord, "cudagraph_created", False)
-    monkeypatch.setattr(_CudagraphGlobalRecord, "cudagraph_record", [object()])
+    monkeypatch.setattr(
+        _CudagraphGlobalRecord, "cudagraph_record", [(_new_runner(need_backward=False), "fwd")]
+    )
     monkeypatch.setattr(cuda_graphs_module, "_IS_GRAPH_CAPTURING", False)
     monkeypatch.setattr(cuda_graphs_module, "_IS_GRAPH_WARMUP", False)
     monkeypatch.setattr(cuda_graphs_module, "HAVE_TE_GRAPHS", True)
