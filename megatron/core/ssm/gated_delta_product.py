@@ -36,7 +36,11 @@ from megatron.core.ssm.context_parallel.gdp_common import gdp_chunkwise_context_
 from megatron.core.ssm.gdp_context_parallel import GDPContextParallel
 from megatron.core.ssm.ops.gdp import batch_invariant_mixer
 from megatron.core.ssm.ops.gdp.batch_invariant import GDPCache
-from megatron.core.ssm.packed_seq_helpers import check_fla_sequence_packing_support, get_cu_seqlens
+from megatron.core.ssm.packed_seq_helpers import (
+    check_fla_sequence_packing_support,
+    get_cu_seqlens,
+    is_thd_packed_seq,
+)
 from megatron.core.ssm.ssm_inference import SSMDynamicInferenceMixin
 from megatron.core.ssm.utils import _validate_dynamic_cp_head_geometry
 from megatron.core.tensor_parallel import get_cuda_rng_tracker
@@ -668,7 +672,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
                 inference_context.is_static_batching()
             ), "GDP inference must be either static or dynamic batching."
             assert not self.config.sequence_parallel
-            assert packed_seq_params is None, (
+            assert not is_thd_packed_seq(packed_seq_params), (
                 "GDP does not currently support packed sequences during inference. "
                 "Packing is only wired through the training/prefill (chunk) path."
             )
@@ -694,7 +698,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         self, packed_seq_params: PackedSeqParams | None
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Return sequence indices and cumulative lengths for packed input."""
-        if packed_seq_params is None:
+        if not is_thd_packed_seq(packed_seq_params):
             return None, None
         return packed_seq_params.seq_idx, get_cu_seqlens(packed_seq_params)
 
@@ -748,7 +752,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
             )
 
         backend = self.gdp_backend if backend is None else backend
-        if packed_seq_params is not None:
+        if is_thd_packed_seq(packed_seq_params):
             # ``hidden_states`` is [seq_len, batch, dim]; THD requires batch=1.
             _, batch_size, _ = hidden_states.shape
             assert batch_size == 1, "Packed sequences require batch=1 (THD/varlen format)."
@@ -948,7 +952,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         metadata: PackedSequenceCPMetadata | None,
     ) -> PackedSequenceCPMetadata | None:
         """Validate and return cached rank-local packed-sequence metadata."""
-        if packed_seq_params is None:
+        if not is_thd_packed_seq(packed_seq_params):
             return None
 
         if packed_seq_params.seq_idx is None:
@@ -1207,9 +1211,6 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         """Switch back to (l, b, d) layout, scatter across CP ranks, and apply the
         gated output norm."""
         y = rearrange(core_attn_out, "b l h p -> l b (h p)").contiguous()
-        if not runtime_cp.chunkwise:
-            assert runtime_cp.helper is not None
-            y = runtime_cp.helper.post_conv_ssm(y, packed_seq_params=packed_seq_params)
         if self.rmsnorm:
             z = rearrange(z, "b l d -> l b d")
             # CP1 and chunkwise CP leave z in projection storage. At batch size one,
@@ -1225,8 +1226,13 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
                 z = z.contiguous()
             if not runtime_cp.chunkwise:
                 assert runtime_cp.helper is not None
-                z = runtime_cp.helper.post_conv_ssm(z, packed_seq_params=packed_seq_params)
+                y, z = runtime_cp.helper.post_conv_ssm_pair(
+                    y, z, packed_seq_params=packed_seq_params
+                )
             y = self.norm(y, z)
+        elif not runtime_cp.chunkwise:
+            assert runtime_cp.helper is not None
+            y = runtime_cp.helper.post_conv_ssm(y, packed_seq_params=packed_seq_params)
         return y
 
     # ==================================================================

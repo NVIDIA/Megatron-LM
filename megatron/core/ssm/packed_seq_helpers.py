@@ -16,6 +16,11 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.utils import is_causal_conv1d_min_version
 
 
+def is_thd_packed_seq(packed_seq_params: PackedSeqParams | None) -> bool:
+    """Return True when ``packed_seq_params`` describes THD-format packed sequences."""
+    return packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
+
+
 def get_cu_seqlens(packed_seq_params: PackedSeqParams) -> torch.Tensor:
     """Pick the right cu_seqlens tensor (padded if available)."""
     if packed_seq_params.cu_seqlens_q_padded is not None:

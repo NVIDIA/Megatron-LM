@@ -5,8 +5,19 @@ import torch
 import torch.nn as nn
 
 from megatron.core import parallel_state
-from megatron.core.ssm.mamba_context_parallel import MambaContextParallel
+from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.ssm.mamba_context_parallel import (
+    MambaContextParallel,
+    _redo_attention_load_balancing,
+    _undo_attention_load_balancing,
+)
+from megatron.core.utils import is_te_min_version
 from tests.unit_tests.test_utilities import Utils
+
+try:
+    import transformer_engine_torch as tex
+except ImportError:
+    tex = None
 
 
 @pytest.mark.internal
@@ -153,3 +164,119 @@ class TestMambaContextParallel:
                 D_has_hdim=False,
             )
         Utils.destroy_model_parallel()
+
+    @pytest.mark.skipif(
+        not (torch.cuda.is_available() and tex is not None and is_te_min_version("1.10.0")),
+        reason="requires CUDA and Transformer Engine >= 1.10",
+    )
+    def test_thd_load_balancing_trailing_padding(self):
+        Utils.initialize_distributed()
+        cu = torch.tensor([0, 16, 32], dtype=torch.int32, device="cuda")
+        params = PackedSeqParams(
+            qkv_format="thd",
+            cu_seqlens_q=cu,
+            cu_seqlens_kv=cu,
+            cu_seqlens_q_padded=cu,
+            cu_seqlens_kv_padded=cu,
+        )
+        x = torch.arange(128 * 4, device="cuda", dtype=torch.float32).view(128, 1, 4)
+        x.requires_grad_(True)
+        prev_fill = torch.utils.deterministic.fill_uninitialized_memory
+        torch.utils.deterministic.fill_uninitialized_memory = True
+        try:
+            redone = _redo_attention_load_balancing(x, cp_size=2, packed_seq_params=params)
+            undone = _undo_attention_load_balancing(redone, cp_size=2, packed_seq_params=params)
+            grad_out = torch.randn_like(undone)
+            undone.backward(grad_out)
+        finally:
+            torch.utils.deterministic.fill_uninitialized_memory = prev_fill
+
+        assert torch.equal(undone, x)
+        assert torch.equal(x.grad, grad_out)
+        for rank in range(2):
+            expected_idx = tex.thd_get_partitioned_indices(cu, 128, 2, rank)[:16].long()
+            rank_slice = redone[rank * 64 : rank * 64 + 16]
+            assert torch.equal(rank_slice, x[expected_idx])
+
+    @pytest.mark.skipif(
+        not (torch.cuda.is_available() and tex is not None and is_te_min_version("1.10.0")),
+        reason="requires CUDA and Transformer Engine >= 1.10",
+    )
+    def test_thd_load_balancing_reused_params_after_broadcast(self):
+        if Utils.world_size < 2:
+            pytest.skip(f"requires 2 ranks, got {Utils.world_size}")
+        Utils.initialize_model_parallel(context_parallel_size=2)
+        try:
+            cp_group = parallel_state.get_context_parallel_group()
+            src_rank = torch.distributed.get_process_group_ranks(cp_group)[0]
+            cu = torch.tensor([0, 4, 16], dtype=torch.int32, device="cuda")
+            params = PackedSeqParams(
+                qkv_format="thd", cu_seqlens_q=cu, cu_seqlens_kv=cu, cu_seqlens_q_padded=cu
+            )
+            x = torch.arange(16, device="cuda", dtype=torch.float32).view(16, 1, 1)
+
+            _undo_attention_load_balancing(x, cp_size=2, packed_seq_params=params)
+            _redo_attention_load_balancing(x, cp_size=2, packed_seq_params=params)
+
+            if torch.distributed.get_rank() == src_rank:
+                cu.copy_(torch.tensor([0, 12, 16], dtype=torch.int32, device="cuda"))
+            torch.distributed.broadcast(cu, src=src_rank, group=cp_group)
+
+            actual_undo = _undo_attention_load_balancing(x, cp_size=2, packed_seq_params=params)
+            actual_redo = _redo_attention_load_balancing(x, cp_size=2, packed_seq_params=params)
+
+            fresh_cu = torch.tensor([0, 12, 16], dtype=torch.int32, device="cuda")
+            fresh_params = PackedSeqParams(
+                qkv_format="thd",
+                cu_seqlens_q=fresh_cu,
+                cu_seqlens_kv=fresh_cu,
+                cu_seqlens_q_padded=fresh_cu,
+            )
+            expected_undo = _undo_attention_load_balancing(
+                x, cp_size=2, packed_seq_params=fresh_params
+            )
+            expected_redo = _redo_attention_load_balancing(
+                x, cp_size=2, packed_seq_params=fresh_params
+            )
+            assert torch.equal(actual_undo, expected_undo)
+            assert torch.equal(actual_redo, expected_redo)
+        finally:
+            Utils.destroy_model_parallel()
+
+    @pytest.mark.skipif(
+        not (torch.cuda.is_available() and tex is not None and is_te_min_version("1.10.0")),
+        reason="requires CUDA and Transformer Engine >= 1.10",
+    )
+    def test_thd_load_balancing_cuda_graph_capture_and_replay(self):
+        Utils.initialize_distributed()
+        cu = torch.tensor([0, 4, 16], dtype=torch.int32, device="cuda")
+        params = PackedSeqParams(
+            qkv_format="thd", cu_seqlens_q=cu, cu_seqlens_kv=cu, cu_seqlens_q_padded=cu
+        )
+        x = torch.arange(16, device="cuda", dtype=torch.float32).view(16, 1, 1)
+
+        # Warmup on the same PackedSeqParams before capture.
+        _undo_attention_load_balancing(x, cp_size=2, packed_seq_params=params)
+        _redo_attention_load_balancing(x, cp_size=2, packed_seq_params=params)
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out_undo = _undo_attention_load_balancing(x, cp_size=2, packed_seq_params=params)
+            out_redo = _redo_attention_load_balancing(x, cp_size=2, packed_seq_params=params)
+
+        cu.copy_(torch.tensor([0, 12, 16], dtype=torch.int32, device="cuda"))
+        graph.replay()
+        torch.cuda.synchronize()
+
+        fresh_cu = torch.tensor([0, 12, 16], dtype=torch.int32, device="cuda")
+        fresh_params = PackedSeqParams(
+            qkv_format="thd",
+            cu_seqlens_q=fresh_cu,
+            cu_seqlens_kv=fresh_cu,
+            cu_seqlens_q_padded=fresh_cu,
+        )
+        expected_undo = _undo_attention_load_balancing(x, cp_size=2, packed_seq_params=fresh_params)
+        expected_redo = _redo_attention_load_balancing(x, cp_size=2, packed_seq_params=fresh_params)
+        assert torch.equal(out_undo, expected_undo)
+        assert torch.equal(out_redo, expected_redo)
