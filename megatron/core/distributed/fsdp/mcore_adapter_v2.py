@@ -257,6 +257,16 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 gradient=[axis.gradient],
                 optimizer=[axis.optimizer],
             )
+        # 1D-only dense units (e.g. a standalone norm unit split out for mHC replay or a root
+        # final_layernorm) keep replicated compute weights and accumulate their gradients locally
+        # until the step's last microbatch: an all-gather or reduce-scatter of a few KiB still
+        # synchronizes the whole data-parallel group, and on the reduction stream it holds back
+        # the large reductions queued behind it.
+        replicated_dense_placements = replace(
+            dense_placements,
+            parameter=[Replicate()] * len(dense_placements.parameter),
+            gradient=[Partial("avg")] * len(dense_placements.gradient),
+        )
         expert_dp_mesh, expert_placements = _build_expert_mesh_and_placements(
             config, ddp_config, pg_collection, device_type
         )
@@ -310,10 +320,13 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 is_expert = isinstance(submodule, (TEGroupedMLP, SequentialMLP))
                 if config.init_model_with_meta_device:
                     _materialize_owned_meta_modules(submodule, device)
+                placements = expert_placements if is_expert else dense_placements
+                if not is_expert and collector.owns_only_1d_parameters(submodule):
+                    placements = replicated_dense_placements
                 fully_shard(
                     submodule,
                     mesh=expert_dp_mesh if is_expert else dp_mesh,
-                    placements=expert_placements if is_expert else dense_placements,
+                    placements=placements,
                     grad_scale=expert_grad_scale if is_expert else dense_grad_scale,
                     schedule_policy=replace(
                         schedule_policy,

@@ -494,9 +494,22 @@ class DBuffer:
             for axis in changed_axes
         ):
             return self.allgather(changed_axes, out=out)
+        if len(changed_axes) > 1 and all(
+            isinstance(self.placements[axis], Partial)
+            and isinstance(new_placements[axis], (Replicate, Shard))
+            for axis in changed_axes
+        ):
+            source = self
+            placements = list(self.placements)
+            for axis in reversed(changed_axes):
+                placements[axis] = new_placements[axis]
+                step = tuple(placements)
+                source = source.redistribute(step, out=out if step == new_placements else None)
+            return source
         if len(changed_axes) != 1:
             raise NotImplementedError(
-                "Only all-gather and sharding views support multiple changed placement axes."
+                "Only all-gather, reductions, and sharding views support multiple changed "
+                "placement axes."
             )
 
         changed_axis = changed_axes[0]

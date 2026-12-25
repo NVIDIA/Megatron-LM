@@ -461,6 +461,42 @@ def test_wraps_fsdp_unit_modules_before_root(process_group_collection):
     assert root_parameter_names == {"1.weight", "1.bias"}
 
 
+def test_1d_units_keep_replicated_weights(process_group_collection):
+    """1D-only dense units keep replicated compute weights and accumulate gradients locally."""
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=16,
+        num_attention_heads=4,
+        ffn_hidden_size=32,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+    )
+    model = torch.nn.Sequential(_build_layer(config), torch.nn.LayerNorm(config.hidden_size))
+    model = model.to(device="cuda", dtype=config.params_dtype)
+    wrapped = FullyShardedDataParallel(
+        config=config,
+        ddp_config=DistributedDataParallelConfig(
+            use_megatron_fsdp=True,
+            megatron_fsdp_version=2,
+            use_distributed_optimizer=False,
+            data_parallel_sharding_strategy="optim_grads_params",
+        ),
+        module=model,
+        fsdp_unit_modules=[TransformerLayer],
+        pg_collection=process_group_collection,
+    )
+    root_groups = wrapped.module.parameter_groups
+    layer_groups = wrapped.module[0].parameter_groups
+    for group in root_groups:
+        assert all(placement.is_replicate() for placement in group.model_weight.placements)
+        assert all(placement.is_partial() for placement in group.main_grad.placements)
+    if dist.get_world_size() > 1:
+        for group in layer_groups:
+            assert not any(placement.is_replicate() for placement in group.model_weight.placements)
+
+
 def test_nccl_ub_enables_symmetric_memory(process_group_collection, monkeypatch):
     config = TransformerConfig(
         num_layers=1,
