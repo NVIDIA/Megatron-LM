@@ -35,6 +35,7 @@ from megatron.core.models.common.embeddings.rope_utils import apply_rotary_pos_e
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.ssm.ops.gdp.metadata import max_gdp_chunk_counts
 from megatron.core.transformer import MLATransformerConfig, TransformerConfig
+from megatron.core.transformer.enums import InferenceCudaGraphScope
 from megatron.core.transformer.moe.token_dispatcher_inference import (
     InferenceAllGatherDispatcherBase,
     NCCLAllGatherDispatcher,
@@ -388,6 +389,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
     # True when any pipeline stage holds recurrent (Mamba/GDN) layers. `__init__` sets it
     # from a pipeline collective; the default describes an attention-only model.
     pipeline_has_recurrent_layers: bool = False
+    _LONG_KV_MIN = 8192
 
     @deprecate_args(
         *DEPRECATED_ARGS,
@@ -1153,6 +1155,26 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 ),
             )
         )
+
+        # Keep the extra graph opt-in and local. Different EP ranks may see
+        # different KV lengths even when they agree on padded batch dimensions.
+        self._long_kv_graphs: set[InferenceBatchDimensions] = set()
+        self._long_kv_token_counts = ()
+        if (
+            inference_config.cuda_graph_long_kv_token_counts
+            and self.inference_cuda_graph_scope == InferenceCudaGraphScope.block
+            and self.hidden_size_per_attention_head == 512
+            and model_config.flash_attention_version == 4
+            and self.params_dtype == torch.bfloat16
+            and self.max_sequence_length >= self._LONG_KV_MIN
+            and not self.batch_invariant_mode
+            and not self.is_hybrid_model
+            and not self.num_speculative_tokens
+            and not model_config.mtp_num_layers
+            and tp_size == pp_size == get_pg_size(self.expert_model_parallel_group) == 1
+            and torch.cuda.get_device_capability() == (10, 0)
+        ):
+            self._long_kv_token_counts = inference_config.cuda_graph_long_kv_token_counts
 
         # Allocate per-step dispatcher buffers upfront so update_metadata never
         # triggers an allocation inside a captured CUDA graph.
@@ -2332,6 +2354,40 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             self.active_attn_metadata["mha_metadata"].state_data["max_seqlen_k"],
         )
 
+    @property
+    def min_seqlen_k(self) -> Optional[int]:
+        """Host KV lower bound for the active attention step, when available."""
+        if self.active_attn_metadata is None:
+            return None
+        return self.active_attn_metadata["mha_metadata"].state_data.get("min_seqlen_k")
+
+    def capture_long_kv_graph(self, forward: Callable[[], Any]) -> None:
+        """Capture an optional second decoder schedule after the regular dummy forward."""
+        dims = self.padded_batch_dimensions
+        if (
+            not self.is_creating_cuda_graphs
+            or not dims.prefill_req_count
+            or dims.token_count not in self._long_kv_token_counts
+        ):
+            return
+
+        # Unused page-table columns already reference the dummy block. Extend
+        # the dummy lengths in the GPU views without allocating real KV pages.
+        mha = self.active_attn_metadata["mha_metadata"].state_data
+        lengths = mha["kv_seq_lengths"]
+        cu_lengths = mha["cu_kv_seq_lengths"][1:]
+        lengths.clamp_min_(self._LONG_KV_MIN)
+        torch.cumsum(lengths, dim=0, out=cu_lengths)
+        mha["min_seqlen_k"] = self._LONG_KV_MIN
+        try:
+            forward()
+            self._long_kv_graphs.add(dims)
+        finally:
+            # Restore the regular dummy step, including after a failed capture.
+            mha["min_seqlen_k"] = None
+            lengths.copy_(mha["query_lengths"])
+            cu_lengths.copy_(mha["cu_query_seq_lengths"][1:])
+
     def get_active_sequence_lengths(self) -> Tensor:
         """Total sequence length (query + key) for active requests."""
         lengths = self.request_kv_length_offsets + self.request_query_lengths
@@ -3334,11 +3390,22 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             # temporaries on the per-step CPU path.
             _real_rows.masked_fill_(_real_rows < 0, self.kv_block_allocator.dummy_block_idx)
 
-        # Max sequence lengths (Python scalars; consumed as kernel launch args).
+        # Never derive a lower bound from cache capacity. Eager can use the
+        # actual minimum. Graph replay must match a prewarmed, fixed bound.
+        min_seqlen_k = None
         if not self.using_cuda_graph_this_step() and real_bs > 0:
-            # NonGraphedMHAMetadata: use actual max values.
             max_seqlen_q = self._cpu_mha_query_lengths[:real_bs].max().item()
-            max_seqlen_k = self._cpu_mha_kv_seq_lengths[:real_bs].max().item()
+            kv_lengths = self._cpu_mha_kv_seq_lengths[:real_bs]
+            if (
+                self.hidden_size_per_attention_head == 512
+                and self.num_prefill_requests > 0
+                and real_bs == padded_bs
+                and not self.batch_invariant_mode
+            ):
+                lower, upper = torch.aminmax(kv_lengths)
+                min_seqlen_k, max_seqlen_k = lower.item(), upper.item()
+            else:
+                max_seqlen_k = kv_lengths.max().item()
             # Prefill batches take the varlen kernel, where FlashAttention-2 reads
             # max_seqlen_q == 1 as one query token per sequence and, under GQA, reshapes q
             # assuming total_q == num_seqs; padding breaks that. Raising the bound is safe.
@@ -3351,6 +3418,15 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             else:
                 max_seqlen_q = max(2, self.padded_batch_dimensions.token_count)
             max_seqlen_k = mha.max_seqlen
+            if (
+                self._long_kv_graphs
+                and self.padded_batch_dimensions in self._long_kv_graphs
+                and not self.is_creating_cuda_graphs
+                and self.num_prefill_requests > 0
+                and real_bs == padded_bs
+                and self._cpu_mha_kv_seq_lengths[:real_bs].min().item() >= self._LONG_KV_MIN
+            ):
+                min_seqlen_k = self._LONG_KV_MIN
         if not self.using_cuda_graph_this_step() and real_bs == 0:
             max_seqlen_q = self.num_speculative_tokens + 1
             max_seqlen_k = 1
@@ -3369,6 +3445,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             padded_active_request_count=padded_bs,
             max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seqlen_k,
+            min_seqlen_k=min_seqlen_k,
         )
 
         if self.cache_dsa_indexer_keys:

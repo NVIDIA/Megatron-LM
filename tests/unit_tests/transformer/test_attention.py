@@ -1022,7 +1022,10 @@ class TestFlashAttention4NumSplits:
                 seqlens_k=torch.tensor([2, 2], dtype=torch.int32),
                 block_table=torch.zeros(2, 4, dtype=torch.int32),
                 is_decode_only=is_decode_only,
+                min_seqlen_k=2,
             )
         kernel.assert_called_once()
         can_split = capability[0] in (10, 11) and not batch_invariant_mode
         assert kernel.call_args.kwargs["num_splits"] == (0 if can_split else 1)
+        expected_min = 2 if can_split and not is_decode_only else None
+        assert kernel.call_args.kwargs.get("min_seqlen_k") == expected_min

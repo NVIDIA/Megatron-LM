@@ -2398,6 +2398,11 @@ class CudaGraphManager(torch.nn.Module):
                 cache_key = (batch_size, inference_context.is_decode_only())
             else:
                 cache_key = inference_context.padded_batch_dimensions
+                # A long-KV prefill uses the same buffers and shapes as its
+                # generic graph, but captures a different attention schedule.
+                min_kv = getattr(inference_context, "min_seqlen_k", None)
+                if min_kv is not None:
+                    cache_key = (cache_key, min_kv)
         is_in_checkpoint_fwd = is_checkpointing()
         if HAVE_TE_GRAPHS:
             is_in_checkpoint_fwd = is_in_checkpoint_fwd or is_fp8_activation_recompute_enabled()
