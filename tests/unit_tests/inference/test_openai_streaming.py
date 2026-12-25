@@ -25,6 +25,9 @@ from megatron.core.inference.text_generation_server.dynamic_text_gen_server.open
     json_safe_top_n_logprobs,
     openai_stream,
 )
+from megatron.core.tokenizers.text.parsers.nemotron_v3_reasoning_parser import (
+    NemotronV3ReasoningParser,
+)
 from megatron.core.tokenizers.text.parsers.qwen3_coder_tool_parser import Qwen3CoderToolParser
 
 NEG_INF = float("-inf")
@@ -466,6 +469,35 @@ def test_streaming_chat_parser_handles_single_multi_turn_tool_call_request():
         )
         == "tool_calls"
     )
+
+
+@pytest.mark.parametrize(
+    ("chat_template_kwargs", "tokens"),
+    [
+        ({"force_nonempty_content": True}, ["reason", "</think>", "answer"]),
+        ({"enable_thinking": False}, ["<think>", "reason", "</think>", "answer"]),
+    ],
+    ids=["force-nonempty", "thinking-disabled"],
+)
+def test_streaming_chat_parser_streams_nemotron_v3_answer_after_reasoning(
+    chat_template_kwargs, tokens
+):
+    def parse(text, finished=False):
+        return NemotronV3ReasoningParser.parse(
+            text, chat_template_kwargs=chat_template_kwargs, finished=finished
+        )
+
+    parser = StreamingChatParser(parse)
+    text, deltas = "", []
+    for token in tokens:
+        text += token
+        deltas.extend(parser.parse(text))
+    deltas.extend(parser.parse(text, finished=True))
+
+    # The stream must match the non-streamed reply: the reasoning, then the answer.
+    assert parse(text, finished=True) == ("answer", {"reasoning": "reason"})
+    assert "".join(delta.get("reasoning_content", "") for delta in deltas) == "reason"
+    assert "".join(delta.get("content", "") for delta in deltas) == "answer"
 
 
 # ByteFallback: a prompt ending in the byte pieces of é, then 中 cut to its first byte.

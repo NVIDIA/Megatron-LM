@@ -14,6 +14,12 @@ class NemotronV3ReasoningParser(DeepSeekR1ReasoningParser):
     it closes with nothing following it), the reasoning text is returned as
     content instead of being discarded. Empty reasoning remains empty content
     without a reasoning marker.
+
+    While generation is still running (`finished=False`, as the streaming chat
+    endpoint parses), an answer may still follow `</think>`, so the fallback
+    waits for the final parse. The exception is `enable_thinking=False` text
+    outside a `<think>` block the model opened itself: the chat template has
+    already closed the reasoning, so that text is the answer and streams as content.
     """
 
     @staticmethod
@@ -47,16 +53,26 @@ class NemotronV3ReasoningParser(DeepSeekR1ReasoningParser):
                 `chat_template_kwargs`. When it sets `enable_thinking=False` or
                 `force_nonempty_content=True`, reasoning is surfaced as content
                 rather than discarded if there would otherwise be no content.
+            finished (bool, optional): Whether generation has finished. Defaults
+                to True. While it is False, the reasoning is surfaced as content
+                only for `enable_thinking=False` text outside a `<think>` block.
 
         Returns:
             tuple[str, dict[str, str]]: A tuple containing the unprocessed text
             and a dictionary with the extracted reasoning content.
         """
         content, info = DeepSeekR1ReasoningParser.parse(text, **kwargs)
+        chat_template_kwargs = kwargs.get("chat_template_kwargs")
         if (
             content == ""
             and "reasoning" in info
-            and NemotronV3ReasoningParser._should_force_content(kwargs.get("chat_template_kwargs"))
+            and NemotronV3ReasoningParser._should_force_content(chat_template_kwargs)
+            # Text streamed as content cannot move back to reasoning when an answer
+            # follows `</think>`, so mid-stream, surface only text that is already the answer.
+            and (
+                kwargs.get("finished", True)
+                or (chat_template_kwargs.get("enable_thinking") is False and "<think>" not in text)
+            )
         ):
             return info["reasoning"], {}
         return content, info
