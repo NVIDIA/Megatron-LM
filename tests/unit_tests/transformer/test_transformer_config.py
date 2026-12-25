@@ -144,6 +144,28 @@ def test_inactive_glu_interleave_accepts_fp32_model_parameters(overrides):
     assert config.params_dtype == torch.float32
 
 
+def test_glu_interleave_rejects_inference_optimized_experts():
+    """InferenceGroupedMLP's inference kernels read the FC1 gate and up rows as halves."""
+    inference = dict(
+        transformer_impl="inference_optimized",
+        normalization="RMSNorm",
+        add_bias_linear=False,
+        moe_router_score_function="sigmoid",
+        moe_router_pre_softmax=False,
+        moe_router_dtype="fp32",
+        params_dtype=torch.bfloat16,
+    )
+    with pytest.raises(
+        ValueError, match="not supported with transformer_impl='inference_optimized'"
+    ):
+        _make_glu_interleave_config(moe_mlp_glu_interleave_size=32, **inference)
+    assert _make_glu_interleave_config(**inference).moe_mlp_glu_interleave_size is None
+    # Without GLU the setting changes no rows, as for the other interleave checks.
+    _make_glu_interleave_config(
+        gated_linear_unit=False, moe_mlp_glu_interleave_size=32, **inference
+    )
+
+
 @pytest.mark.parametrize(
     "size_gib, offload, error",
     [(size, True, None) for size in (0, 0.5, 8, 3, 152)]
