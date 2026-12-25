@@ -413,6 +413,8 @@ class PreTrainedBase(ABC):
         save_directory: Union[str, Path],
         original_source_path: Optional[Union[str, Path]] = None,
         additional_files: Optional[List[str]] = None,
+        *,
+        preserve_quantization_config: bool = False,
     ):
         """
         Saves all loaded, generic artifacts that have a `save_pretrained` method
@@ -428,6 +430,8 @@ class PreTrainedBase(ABC):
             additional_files: Optional list of additional file names or patterns to download/copy
                 from the source. Supports both exact file names (e.g., "vocab.json") and glob
                 patterns (e.g., "*.json"). These files will be copied from the source path.
+            preserve_quantization_config: Keep the source quantization metadata when the
+                exported weights use the source encoding.
         """
         save_path = Path(save_directory)
         save_path.mkdir(parents=True, exist_ok=True)
@@ -436,8 +440,7 @@ class PreTrainedBase(ABC):
 
         _ = getattr(self, "config")  # trigger lazy loading of config
         if hasattr(self, "_config") and self._config is not None:
-            if hasattr(self._config, "quantization_config"):
-                # quantized export is not supported currently
+            if not preserve_quantization_config and hasattr(self._config, "quantization_config"):
                 del self._config.quantization_config
             auto_map_missing = object()
             auto_map = vars(self._config).get("auto_map", auto_map_missing)
