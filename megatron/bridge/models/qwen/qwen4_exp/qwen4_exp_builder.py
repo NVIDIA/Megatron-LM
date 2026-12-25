@@ -44,7 +44,7 @@ class Qwen4ExpModelBuilder(HybridModelBuilder):
         post_process: bool | None = None,
         vp_stage: int | None = None,
     ) -> Qwen4ExpHybridModel:
-        """Build a complete PP=CP=1 language decoder with explicit process groups."""
+        """Build a complete PP=1 language decoder with explicit process groups."""
         config = self._model_config
         config.finalize()
         if vp_stage is not None or pre_process is False or post_process is False:

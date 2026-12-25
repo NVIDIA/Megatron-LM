@@ -36,6 +36,7 @@ from megatron.core.transformer.hyper_connection import (
     HyperConnectionExecutionContext,
     HyperConnectionResidualConnection,
 )
+from megatron.core.utils import PARAM_READY_CALLBACK_ATTR
 
 
 def _reference_norm(x, weight, groups, eps):
@@ -58,6 +59,17 @@ def test_gated_residual_core_read_write_and_gradients(use_input_residual):
         sequence_parallel=False,
     )
     owner = GatedResidualHyperConnection(config)
+    # Simulate an outstanding all-gather. Reading the gain before publication
+    # would propagate NaNs through the residual branch.
+    weight = owner.hc_norm.weight
+    weight.detach().fill_(float("nan"))
+    gathered = torch.linspace(-0.25, 0.25, weight.numel())
+
+    @torch.no_grad()
+    def publish():
+        weight.copy_(gathered)
+
+    setattr(weight, PARAM_READY_CALLBACK_ATTR, publish)
     context = HyperConnectionExecutionContext(owner)
     read = HyperConnectionResidualConnection(
         config, operation="read", use_input_residual=use_input_residual
@@ -66,6 +78,7 @@ def test_gated_residual_core_read_write_and_gradients(use_input_residual):
     x = torch.randn(3, 1, 8, requires_grad=True)
     bias = torch.randn(4, requires_grad=True)
     branch, state = read(x, execution_context=context)
+    torch.testing.assert_close(weight, gathered)
     assert state[0] is x and state[1].numel() == 0
     actual = write(
         (branch.square(), bias),

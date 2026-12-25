@@ -30,7 +30,12 @@ from megatron.bridge.conversion.param_mapping import AutoMapping
 from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models import qwen
 from megatron.bridge.models.common.base import ModelConfig
-from megatron.bridge.models.qwen.qwen4_exp.modeling.model import Qwen4ExpGatedDeltaNet
+from megatron.bridge.models.qwen.qwen4_exp.modeling import context_parallel
+from megatron.bridge.models.qwen.qwen4_exp.modeling.model import (
+    Qwen4ExpGatedDeltaNet,
+    Qwen4ExpHybridModel,
+    _validate_padding_mask,
+)
 from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_bridge import (
     PLENGramEmbeddingMapping,
     Qwen4ExpBridge,
@@ -47,7 +52,13 @@ from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_config import (
     Qwen4ExpTransformerConfig,
     Qwen4ExpVLModelConfig,
 )
+from megatron.bridge.models.qwen.qwen4_moe import Qwen4MoeBridge, Qwen4MoeTextBridge
+from megatron.bridge.models.qwen.qwen4_moe.recipes.gb300 import qwen4_35b_a3b
+from megatron.core.context_parallel.utils import ContextParallelBatch
 from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
+from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.transformer.moe.moe_utils import z_loss_func
 from megatron.training.config.utils import serialize_value
 from megatron.training.config.yaml_utils import safe_yaml_representers
 
@@ -215,6 +226,7 @@ class TestQwen4ExpModelConfig:
         assert provider.mhc_num_residual_streams == 4 and provider.mhc_gated_residual_rank == 320
         assert provider.qsa_indexer_n_heads == 4 and provider.qsa_indexer_head_dim == 128
         assert provider.qsa_indexer_budget == 2048 and provider.qsa_indexer_compress_ratio == 4
+        assert provider.transformer.qsa_sparse_backend == "flex"
         assert provider.ple_layer_ids == [2] and provider.ple_eos_token_id == 248044
         assert (
             provider.ple_unigram_vocab_size == 248320
@@ -261,6 +273,143 @@ class TestQwen4ExpModelConfig:
         else:
             with pytest.raises(NotImplementedError, match="fp32_residual_connection"):
                 config.finalize()
+
+    @pytest.mark.parametrize(
+        "settings",
+        [
+            {"recompute_granularity": "selective"},
+            {
+                "recompute_granularity": "full",
+                "recompute_method": "uniform",
+                "recompute_num_layers": 1,
+            },
+        ],
+        ids=("selective", "full"),
+    )
+    def test_activation_recomputation_is_rejected(self, settings):
+        """The per-layer embedding and the multimodal rotary embedding read state that is set
+        for one forward; a layer replayed for recomputation would run without it."""
+        config = Qwen4ExpTextBridge().hf_config_to_model_config(_namespace(_text_config_dict()))
+        for name, value in settings.items():
+            setattr(config, name, value)
+        with pytest.raises(NotImplementedError, match="activation recomputation"):
+            config.finalize()
+
+    def test_context_parallelism_limits(self, vl_config):
+        """Context parallelism is for the text model at TP=1: QSA and PLE exchange rows across
+        the context-parallel group only, and the vision-language model does not split its inputs."""
+
+        def text_config(**settings):
+            config = Qwen4ExpTextBridge().hf_config_to_model_config(_namespace(_text_config_dict()))
+            for name, value in settings.items():
+                setattr(config, name, value)
+            return config
+
+        text_config(context_parallel_size=2).finalize()
+        with pytest.raises(NotImplementedError, match="tensor_model_parallel_size=1"):
+            text_config(context_parallel_size=2, tensor_model_parallel_size=2).finalize()
+        # The per-layer embedding reads the boundary layout and maps zigzag rows only.
+        with pytest.raises(NotImplementedError, match="zigzag attention and global layouts"):
+            text_config(context_parallel_size=2, global_cp_layout="contiguous").finalize()
+        config = Qwen4ExpBridge().hf_config_to_model_config(vl_config)
+        config.context_parallel_size = 2
+        with pytest.raises(NotImplementedError, match="vision-language"):
+            config.finalize()
+
+
+def test_sft_padding_mask_preserves_prompt_tokens(monkeypatch):
+    """The SFT loader pads to physical boundaries, and its replay iterator only has next."""
+    from megatron.training import global_vars
+    from megatron.training.forward_steps import llm_step
+
+    sample = {
+        "tokens": torch.tensor([[1, 2, 0, 3, 0]]),
+        "loss_mask": torch.tensor([[0, 1, 0, 0, 0]]),
+    }
+
+    class ReplayIterator:
+        def __next__(self):
+            return sample
+
+    monkeypatch.setattr(global_vars, "get_tokenizer", lambda: SimpleNamespace(pad=0))
+    monkeypatch.setattr(llm_step, "forward_step", lambda batches, model, **kwargs: next(batches))
+    batch = qwen4_35b_a3b.forward_step(ReplayIterator(), None)
+    assert batch["padding_mask"].tolist() == [[False, False, True, False, True]]
+    assert "padding_mask" not in sample
+
+
+@pytest.mark.parametrize("packed,use_cp_batch", [(False, False), (True, False), (True, True)])
+def test_padding_excludes_only_padded_tokens_from_router_loss(monkeypatch, packed, use_cp_batch):
+    """MoE excludes the first document's padding in both batch and packed layouts."""
+    model = Qwen4ExpHybridModel.__new__(Qwen4ExpHybridModel)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(ple_layer_ids=[], mhc_num_residual_streams=1)
+    model.pg_collection = SimpleNamespace(cp=None)
+    model.rotary_pos_emb = torch.nn.Identity()
+
+    def router_loss(self, decoder_input, padding_mask, **kwargs):
+        return z_loss_func(decoder_input.flatten(0, 1), 1.0, padding_mask.T.reshape(-1))
+
+    monkeypatch.setattr(HybridModel, "forward", router_loss)
+    tokens = torch.tensor([[1, 2, 0, 0, 3, 4, 5, 6]])
+    positions = torch.arange(4).repeat(1, 2)
+    params = PackedSeqParams(
+        qkv_format="thd",
+        cu_seqlens_q=torch.tensor([0, 2, 6]),
+        cu_seqlens_q_padded=torch.tensor([0, 4, 8]),
+    )
+    if not packed:
+        params = None
+        tokens, positions = tokens.view(2, 4), positions.view(2, 4)
+    logits = torch.arange(16, dtype=torch.float32).reshape(*tokens.shape, 2).requires_grad_()
+    kwargs = {"packed_seq_params": params, "padding_mask": tokens == 0}
+    if use_cp_batch:
+        kwargs = {
+            "cp_batch": ContextParallelBatch.from_single_layout(
+                "zigzag", {"padding_mask": tokens == 0}, params
+            )
+        }
+    loss = model.forward(tokens, positions, None, decoder_input=logits.transpose(0, 1), **kwargs)
+    expected = logits.reshape(-1, 2)[[0, 1, 4, 5, 6, 7]].logsumexp(-1).square().mean()
+    torch.testing.assert_close(loss, expected)
+    loss.backward()
+    assert (logits.grad[tokens == 0] == 0).all()
+    assert (logits.grad[tokens != 0] > 0).all()
+
+
+def test_padding_must_be_a_suffix_within_each_sequence():
+    tokens = torch.zeros((1, 6), dtype=torch.long)
+    for mask in (tokens, tokens.bool()[0], tokens[:, :4].bool()):
+        with pytest.raises(ValueError, match="boolean padding_mask matching input_ids"):
+            _validate_padding_mask(mask, tokens, None, None)
+    _validate_padding_mask(tokens.bool(), tokens, None, None)
+    rows = torch.tensor([[1, 2, 0], [3, 4, 5]])
+    _validate_padding_mask(rows == 0, rows, None, None)
+    for invalid in ([0, 1, 2], [1, 0, 2]):
+        rows[1] = torch.tensor(invalid)
+        with pytest.raises(ValueError, match="right padding"):
+            _validate_padding_mask(rows == 0, rows, None, None)
+    params = PackedSeqParams(qkv_format="thd", cu_seqlens_q=torch.tensor([0, 3, 6]))
+    mask = torch.tensor([[False, False, True, False, True, False]])
+    with pytest.raises(ValueError, match="right padding"):
+        _validate_padding_mask(mask, tokens, params, None)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_padding_rejects_a_hole_across_context_parallel_shards(monkeypatch, packed):
+    # Both rank-local masks look right padded. Restoring zigzag order puts a
+    # valid token at index 6 after the other rank's four padding tokens.
+    first = torch.tensor([[False, False, False, True]])
+    second = torch.ones_like(first)
+    group = SimpleNamespace(size=lambda: 2, rank=lambda: 0)
+    monkeypatch.setattr(
+        context_parallel,
+        "gather_from_sequence_parallel_region",
+        lambda local, **kwargs: torch.cat([local, second.T]),
+    )
+    params = PackedSeqParams(qkv_format="thd", cu_seqlens_q=torch.tensor([0, 8]))
+    with pytest.raises(ValueError, match="right padding"):
+        _validate_padding_mask(first, first.long(), params if packed else None, group)
 
 
 class TestMegatronBridgeCheckpointPaths:
@@ -318,6 +467,8 @@ class TestMegatronBridgeCheckpointPaths:
             "Qwen4ExpTransformerConfig": Qwen4ExpTransformerConfig,
             "Qwen4ExpVLModelBuilder": Qwen4ExpVLModelBuilder,
             "Qwen4ExpVLModelConfig": Qwen4ExpVLModelConfig,
+            "Qwen4MoeBridge": Qwen4MoeBridge,
+            "Qwen4MoeTextBridge": Qwen4MoeTextBridge,
         }
 
 

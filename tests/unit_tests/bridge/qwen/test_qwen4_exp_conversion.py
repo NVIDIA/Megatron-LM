@@ -21,6 +21,7 @@
 import glob
 import importlib
 import inspect
+import json
 import os
 import re
 
@@ -102,16 +103,21 @@ def _reference_gated_delta_rule_in_pytorch(monkeypatch):
     Keep the FP32 reference independent of FLA, whose gated backward can reject
     Hopper GPUs with Triton >= 3.4.
     """
-    modeling = importlib.import_module(transformers.Qwen4ExpForCausalLM.__module__)
-    for name in ("torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule"):
-        fn = getattr(modeling, name)
-        if isinstance(fn, torch.nn.Module):
-            # Transformers 5.25 wraps the FLA dispatcher in a kernels module.
-            # Its forward closes over the dispatcher without exposing __wrapped__.
-            fn = inspect.getclosurevars(fn.forward).nonlocals["func"]
-        reference = inspect.unwrap(fn)
-        assert inspect.isfunction(reference) and reference.__globals__ is vars(modeling), reference
-        monkeypatch.setattr(modeling, name, reference)
+    # Transformers >= 5.26 generates a second copy of the model code for qwen4_moe.
+    for causal_lm in ("Qwen4ExpForCausalLM", "Qwen4MoeForCausalLM"):
+        if not hasattr(transformers, causal_lm):
+            continue
+        modeling = importlib.import_module(getattr(transformers, causal_lm).__module__)
+        for name in ("torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule"):
+            fn = getattr(modeling, name)
+            if isinstance(fn, torch.nn.Module):
+                # Transformers 5.25 wraps the FLA dispatcher in a kernels module.
+                # Its forward closes over the dispatcher without exposing __wrapped__.
+                fn = inspect.getclosurevars(fn.forward).nonlocals["func"]
+            reference = inspect.unwrap(fn)
+            assert inspect.isfunction(reference), reference
+            assert reference.__globals__ is vars(modeling), reference
+            monkeypatch.setattr(modeling, name, reference)
 
 
 def _give_signal(model: torch.nn.Module) -> None:
@@ -138,14 +144,13 @@ def _save_text_checkpoint(path: str) -> None:
     model.save_pretrained(path, safe_serialization=True)
 
 
-def _save_vl_checkpoint(path: str, dtype: torch.dtype = torch.float32) -> None:
-    """Save a random vision-language toy model with an interleaved multimodal RoPE."""
-    torch.manual_seed(123)
+def _vl_config():
+    """Config of the vision-language toy model, with an interleaved multimodal RoPE."""
     text_config = dict(HF_QWEN4_EXP_TOY_MODEL_CONFIG)
     text_config["rope_parameters"] = dict(
         text_config["rope_parameters"], mrope_section=[2, 1, 1], mrope_interleaved=True
     )
-    config = transformers.Qwen4ExpConfig(
+    return transformers.Qwen4ExpConfig(
         text_config=text_config,
         vision_config={
             "depth": 1,
@@ -166,9 +171,30 @@ def _save_vl_checkpoint(path: str, dtype: torch.dtype = torch.float32) -> None:
         vision_end_token_id=VISION_END_TOKEN_ID,
         tie_word_embeddings=False,
     )
-    model = transformers.Qwen4ExpForConditionalGeneration(config)
+
+
+def _save_vl_checkpoint(
+    path: str, dtype: torch.dtype = torch.float32, model_type: str = "qwen4_exp"
+) -> None:
+    """Save a random vision-language toy model.
+
+    ``model_type="qwen4_moe"`` names the checkpoint as the Qwen4 MoE releases name this
+    architecture; its weights and their names are those of ``qwen4_exp``.
+    """
+    torch.manual_seed(123)
+    model = transformers.Qwen4ExpForConditionalGeneration(_vl_config())
     _give_signal(model)
     model.to(dtype).save_pretrained(path, safe_serialization=True)
+    if model_type == "qwen4_moe":
+        config_path = os.path.join(path, "config.json")
+        with open(config_path) as f:
+            saved = json.load(f)
+        saved["architectures"] = ["Qwen4MoeForConditionalGeneration"]
+        saved["model_type"] = "qwen4_moe"
+        saved["text_config"]["model_type"] = "qwen4_moe_text"
+        saved["vision_config"]["model_type"] = "qwen4_moe_vision"
+        with open(config_path, "w") as f:
+            json.dump(saved, f)
 
 
 def _load_safetensors(directory: str) -> dict[str, torch.Tensor]:
@@ -316,23 +342,31 @@ class TestQwen4ExpToyConversion:
             torch.testing.assert_close(exported[key], tensor, rtol=0, atol=1e-6, msg=key)
 
     @pytest.mark.parametrize("text_only", [False, True], ids=("vl", "text_only"))
+    @pytest.mark.parametrize("model_type", ["qwen4_exp", "qwen4_moe"])
     def test_vl_and_text_only_views_train_and_export(
-        self, tmp_path_dist_ckpt, monkeypatch, text_only
+        self, tmp_path_dist_ckpt, monkeypatch, model_type, text_only
     ):
-        """Both views of one VL checkpoint: VL logits against HF, gradients and exact export."""
+        """Both views of one VL checkpoint: VL logits against HF, gradients and exact export.
+
+        The ``qwen4_moe`` checkpoint runs through the bridges registered for that name.
+        """
         # The dense masked reference covers the sparse path without compiling FlexAttention.
         monkeypatch.setenv("MCORE_QSA_SPARSE_BACKEND", "dense_masked")
         Utils.initialize_model_parallel(1, 1)
         model_parallel_cuda_manual_seed(123)
         rank = torch.distributed.get_rank()
+        family = "Qwen4Moe" if model_type == "qwen4_moe" else "Qwen4Exp"
 
-        with TempNamedDir(tmp_path_dist_ckpt / f"qwen4_exp_vl_{int(text_only)}") as hf_path:
+        with TempNamedDir(tmp_path_dist_ckpt / f"{model_type}_vl_{int(text_only)}") as hf_path:
             if rank == 0:
-                _save_vl_checkpoint(str(hf_path))
+                _save_vl_checkpoint(str(hf_path), model_type=model_type)
             torch.distributed.barrier()
             source = _load_safetensors(str(hf_path))
             bridge = AutoBridge.from_hf_pretrained(str(hf_path), text_only=text_only)
+            bridge_name = type(bridge._model_bridge).__name__
             config = _fp32_model_config(bridge, tensor_parallel_size=1, force_sparse=True)
+            # This FP32 conversion test uses TP=EP=1. NCCL EP requires a multi-rank group.
+            config.moe_token_dispatcher_type = "alltoall"
             models = bridge.get_model(config, wrap_with_ddp=False)
             model = models[0]
 
@@ -354,8 +388,15 @@ class TestQwen4ExpToyConversion:
 
             vl_logits_diff = 0.0
             if not text_only:
-                hf_model = transformers.Qwen4ExpForConditionalGeneration.from_pretrained(
-                    str(hf_path), dtype=torch.float32, use_kernels=False
+                hf_class = getattr(transformers, f"{family}ForConditionalGeneration", None)
+                hf_kwargs = {}
+                if hf_class is None:
+                    # Transformers < 5.26 has no qwen4_moe classes. Its Qwen4-Exp class is the
+                    # same model, but selects the saved weight layout by the config model type.
+                    hf_class = transformers.Qwen4ExpForConditionalGeneration
+                    hf_kwargs["config"] = _vl_config()
+                hf_model = hf_class.from_pretrained(
+                    str(hf_path), dtype=torch.float32, use_kernels=False, **hf_kwargs
                 )
                 hf_model = hf_model.cuda().eval()
                 model.eval()
@@ -402,6 +443,7 @@ class TestQwen4ExpToyConversion:
             exported = dict(bridge.export_hf_weights(models, cpu=True, show_progress=False))
             torch.distributed.barrier()
 
+        assert bridge_name == family + ("TextBridge" if text_only else "Bridge")
         assert type(model).__name__ == ("Qwen4ExpHybridModel" if text_only else "Qwen4ExpVLModel")
         assert (
             vl_logits_diff < TOLERANCE

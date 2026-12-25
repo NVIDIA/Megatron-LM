@@ -1,30 +1,39 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Bit-exact replay of Qwen4-Exp's grouped RMSNorm kernels and its sparse attention.
+"""Bit-exact replay of Qwen4-Exp's grouped RMSNorm, PLE convolution and sparse attention.
 
 ``modeling_qwen4_exp/norms.py`` normalizes each residual stream with Triton forward and backward
 kernels; the norm-gain gradient reduces per-partition FP32 partials in a fixed order. In
 ``modeling_qwen4_exp/qsa.py`` a detached indexer mean-pools block keys with an FP32
-``index_add_``, ``qsa_selection.py`` packs the top-k blocks into bitsets with integer
-``scatter_add_``, and the attention runs compiled FlexAttention over the selected tokens. Shapes
-follow Qwen3.8-Flash-Next: hidden size 2560 with four residual streams, 24 query and 2 KV heads
-of width 256, a 4-head indexer of width 128, a 2048-token budget and 4-token blocks.
+``index_add_``, and ``qsa_selection.py`` produces bitsets for FlexAttention or ordered block
+IDs for cuDNN indexed QSA. The cuDNN CP test checks both redistribution directions.
+Shapes follow Qwen3.8-Flash-Next: hidden size 2560 with four residual streams, 24 query and 2 KV
+heads of width 256, a 4-head indexer of width 128, a 2048-token budget and 4-token blocks.
 """
 
 import contextlib
 import math
+from importlib.metadata import PackageNotFoundError, version
 
 import pytest
 import torch
+from packaging.version import Version
 
 from megatron.bridge.models.qwen.qwen4_exp.modeling import norms, qsa
+from megatron.bridge.models.qwen.qwen4_exp.modeling.context_parallel import (
+    build_context_parallel_layout,
+)
+from megatron.bridge.models.qwen.qwen4_exp.modeling.cudnn_qsa import IndexedQSASelection, cudnn_qsa
+from megatron.bridge.models.qwen.qwen4_exp.modeling.per_layer_embedding import PerLayerEmbedding
 from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa_selection import select_document_blocks
 from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.process_groups_config import ProcessGroupCollection
 from tests.unit_tests.determinism.kernels.harness import (
     CONTENTION_TOKENS,
     assert_replays_bit_exact,
     seeded,
 )
+from tests.unit_tests.test_utilities import Utils
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
@@ -63,7 +72,7 @@ def _layout(packed: bool) -> tuple[int, int, PackedSeqParams | None]:
     return 1, CONTENTION_TOKENS, params
 
 
-def _pool_and_select(keys: torch.Tensor, queries: torch.Tensor, packed: bool):
+def _pool_and_select(keys: torch.Tensor, queries: torch.Tensor, packed: bool, *, indexed=False):
     """Pool block keys and select blocks the way ``QSAIndexer.forward`` does."""
     batch, seq, params = _layout(packed)
     indexer = qsa.QSAIndexer.__new__(qsa.QSAIndexer)
@@ -84,6 +93,7 @@ def _pool_and_select(keys: torch.Tensor, queries: torch.Tensor, packed: bool):
         compress_ratio=RATIO,
         block_topk=BUDGET // RATIO,
         unpacked_sequence_length=None if packed else seq,
+        return_block_ids=indexed,
     )
     return pooled, bits, all_selected
 
@@ -129,9 +139,72 @@ def test_grouped_rmsnorm_replay(weight_dtype):
     assert set(grads) == {"in.x", "in.weight"}
 
 
+def test_ple_conv_context_parallel_replay():
+    """Replay the indexed PLE convolution and its cross-rank input and weight gradients."""
+    if Utils.world_size % 2:
+        pytest.skip("PLE tail exchange needs a CP2 group")
+    Utils.initialize_model_parallel(context_parallel_size=2)
+    try:
+        group = ProcessGroupCollection.use_mpu_process_groups().cp
+        seeded()
+        # The two documents have 2- and 12-token zigzag chunks, straddling the 9-token halo.
+        lengths = (8, 48)
+        channels, taps, dilation = 64, 4, 3
+        cu = torch.tensor([0, lengths[0], sum(lengths)], dtype=torch.int32, device="cuda")
+        layout = build_context_parallel_layout(cu, group.size(), group.rank())
+        rows = layout.local_to_global
+        positions = torch.cat([torch.arange(n, device="cuda") for n in lengths])
+        # Exercise the production row planner and convolution without the n-gram table.
+        ple = PerLayerEmbedding.__new__(PerLayerEmbedding)
+        torch.nn.Module.__init__(ple)
+        ple.conv1d = torch.nn.Module()
+        ple.conv_kernel_size, ple.conv_dilation = taps, dilation
+        ple.halo = (taps - 1) * dilation
+        ple._cp_batch_group = group
+        ple._cp_tail_rows, ple._cp_tap_rows = ple._context_parallel_conv_rows(
+            layout, positions, group.rank()
+        )
+
+        def convolve(x, weight):
+            ple.conv1d.weight = weight
+            return ple._causal_dilated_conv(x, positions[rows, None])
+
+        x = torch.randn(sum(lengths), 1, channels, device="cuda", dtype=torch.bfloat16)
+        weight = torch.randn(channels, 1, taps, device="cuda", dtype=x.dtype)
+        grad = torch.randn_like(x)
+        with _deterministic_mode():
+            outputs, grads = assert_replays_bit_exact(
+                convolve,
+                {"x": x[rows].requires_grad_(), "weight": weight.requires_grad_()},
+                grad_outputs={"out": grad[rows]},
+                what="Qwen4-Exp packed PLE convolution with CP2",
+            )
+        # The gather backward returns remote contributions to the input owner.
+        # Replicated weights still need the sum of both ranks' contributions.
+        torch.distributed.all_reduce(grads["in.weight"], group=group)
+        full = x.float().requires_grad_()
+        kernel = weight.detach().float().requires_grad_()
+        docs = []
+        for doc in full.split(lengths):
+            padded = torch.nn.functional.pad(doc.permute(1, 2, 0), (ple.halo, 0))
+            docs.append(
+                torch.nn.functional.conv1d(padded, kernel, dilation=dilation, groups=channels)
+            )
+        ref = torch.cat(docs, dim=-1).permute(2, 0, 1)
+        dx, dw = torch.autograd.grad(ref, (full, kernel), grad.float())
+        for actual, expected in (
+            (outputs["out"], ref[rows]),
+            (grads["in.x"], dx[rows]),
+            (grads["in.weight"], dw),
+        ):
+            assert (actual.float() - expected).norm() < 0.01 * expected.norm()
+    finally:
+        Utils.destroy_model_parallel()
+
+
 @pytest.mark.parametrize("packed", [False, True], ids=("batched", "packed"))
 def test_qsa_block_selection_replay(packed):
-    """Pooled block keys (FP32 ``index_add_``) and the selected-block bitsets."""
+    """The ordered IDs and bitsets select exactly the same document-local blocks."""
     seeded()
     batch, seq, _ = _layout(packed)
     keys = torch.randn(batch * seq, INDEXER_DIM, device="cuda", dtype=torch.bfloat16)
@@ -139,18 +212,29 @@ def test_qsa_block_selection_replay(packed):
         batch * seq, INDEXER_HEADS, INDEXER_DIM, device="cuda", dtype=torch.bfloat16
     )
 
+    def select(keys, queries):
+        pooled, bits, dense = _pool_and_select(keys, queries, packed)
+        _, ids, indexed_dense = _pool_and_select(keys, queries, packed, indexed=True)
+        assert not dense and not indexed_dense
+        return pooled, bits, ids
+
     with _deterministic_mode():
-        # Late queries of the long documents select only part of their visible blocks.
-        assert not _pool_and_select(keys, queries, packed)[2]
         outputs, _ = assert_replays_bit_exact(
-            lambda keys, queries: _pool_and_select(keys, queries, packed)[:2],
+            select,
             {"keys": keys, "queries": queries},
             backward=False,
             contention=True,
             what=f"QSA block pooling and selection packed={packed}",
         )
-    assert set(outputs) == {"out[0]", "out[1]"}
-    assert bool(outputs["out[1]"].any())
+    bits, ids = outputs["out[1]"], outputs["out[2]"]
+    assert ids.dtype == torch.int32 and ids.shape == (batch * seq, BUDGET // RATIO)
+    lanes = torch.arange(8, device=bits.device, dtype=bits.dtype)
+    selected = ((bits.unsqueeze(-1) >> lanes) & 1).flatten(1)
+    rows, blocks = selected.nonzero(as_tuple=True)
+    valid = ids != -1
+    assert torch.equal(valid.nonzero(as_tuple=True)[0], rows)
+    assert torch.equal(ids[valid], blocks.int())
+    assert not (valid[:, 1:] & ~valid[:, :-1]).any()  # Padding follows all selected IDs.
 
 
 @pytest.mark.parametrize("packed", [False, True], ids=("batched", "packed"))
@@ -185,3 +269,134 @@ def test_qsa_sparse_attention_replay(packed):
         what=f"QSA compiled FlexAttention packed={packed}",
     )
     assert set(grads) == {"in.query", "in.key", "in.value"}
+
+
+def _require_cudnn_qsa():
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("cuDNN indexed QSA needs SM100, SM103 or SM107")
+    try:
+        if Version(version("nvidia-cudnn-frontend")) < Version("1.35.0"):
+            pytest.skip("cuDNN indexed QSA needs frontend >= 1.35.0")
+        if Version(version("nvidia-cutlass-dsl")) < Version("4.8.0"):
+            pytest.skip("cuDNN indexed QSA needs CuTe DSL >= 4.8.0")
+    except PackageNotFoundError as error:
+        pytest.skip(str(error))
+    from cudnn.QSA._backward import dsl_cuda_major
+
+    if dsl_cuda_major() < 13:
+        pytest.skip("cuDNN indexed QSA backward needs the CUDA 13 CuTe DSL build")
+
+
+@pytest.mark.launch_on_gb200
+def test_cudnn_indexed_qsa_packed_replay():
+    """Replay packed cuDNN QSA and compare its outputs and VJPs with FP32 attention."""
+    _require_cudnn_qsa()
+    seeded()
+    heads, start, length = 16, 13, 2055
+    total = start + length
+    cu = torch.tensor([0, start, total], dtype=torch.int32, device="cuda")
+    params = PackedSeqParams(
+        qkv_format="thd",
+        cu_seqlens_q=cu,
+        cu_seqlens_kv=cu,
+        max_seqlen_q=length,
+        max_seqlen_kv=length,
+    )
+    # Select the newest 512 complete blocks. Only the last four queries
+    # drop the first block, and each has a different incomplete causal tail.
+    tokens = torch.arange(total, device="cuda", dtype=torch.int32)
+    positions = torch.where(tokens < start, tokens, tokens - start)
+    complete = (positions[:, None] + 1) // RATIO
+    blocks = torch.arange(BUDGET // RATIO, device="cuda", dtype=torch.int32)
+    ids = blocks + (complete - blocks.numel()).clamp_min(0)
+    selection = IndexedQSASelection(
+        block_ids=ids.masked_fill(ids >= complete, -1),
+        key_positions=positions[None],
+        all_selected=False,
+        cp_layout=None,
+        cp_group=None,
+    )
+
+    def attention(q, k, v):
+        return cudnn_qsa(q, k, v, selection, params, scale=1 / 16, deterministic=True)
+
+    inputs = {
+        name: torch.randn(
+            total, h, HEAD_DIM, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        for name, h in (("q", heads), ("k", KV_HEADS), ("v", KV_HEADS))
+    }
+    # Probe the document boundary and the top-k transition without materializing
+    # a quadratic score matrix. Check gradients for every input token.
+    rows = torch.tensor([0, 12, 13, 14, 15, 16, *range(total - 6, total)], device="cuda")
+    grad = torch.zeros(total, heads * HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+    grad[rows] = torch.randn_like(grad[rows])
+    outputs, grads = assert_replays_bit_exact(
+        attention, inputs, grad_outputs={"out": grad}, contention=True, what="cuDNN indexed QSA"
+    )
+
+    q, k, v = (x.detach().float().requires_grad_() for x in inputs.values())
+    keys, values = (x.repeat_interleave(heads // KV_HEADS, dim=1) for x in (k, v))
+    scores = torch.einsum("thd,shd->ths", q[rows], keys) / math.sqrt(HEAD_DIM)
+    first = torch.where(rows < start, 0, start) + (rows >= total - 4) * RATIO
+    visible = (tokens >= first[:, None]) & (tokens <= rows[:, None])
+    probs = scores.masked_fill(~visible[:, None], -torch.inf).softmax(-1)
+    ref = torch.einsum("ths,shd->thd", probs, values).flatten(1)
+    expected = torch.autograd.grad(ref, (q, k, v), grad[rows].float())
+    for actual, target in zip(
+        (outputs["out"][rows], grads["in.q"], grads["in.k"], grads["in.v"]), (ref, *expected)
+    ):
+        assert (actual.float() - target).norm() < 0.01 * target.norm()
+
+
+@pytest.mark.launch_on_gb200
+def test_cudnn_indexed_qsa_context_parallel():
+    """The two zigzag chunks of each row need different causal bounds on every rank."""
+    _require_cudnn_qsa()
+    if torch.cuda.get_device_capability() == (10, 7) or Utils.world_size % 4:
+        pytest.skip("Queries behind a KV prefix require Blackwell and a CP4 group")
+    Utils.initialize_model_parallel(context_parallel_size=4)
+    try:
+        group = ProcessGroupCollection.use_mpu_process_groups().cp
+        seeded()
+        # 13-token chunks split complete four-token blocks across ranks.
+        length, batch, heads = 104, 2, 16
+        cu = torch.tensor([0, length], device="cuda", dtype=torch.int32)
+        layout = build_context_parallel_layout(cu, group.size(), group.rank())
+        rows = layout.local_to_global
+        positions = torch.arange(length, device="cuda", dtype=torch.int32).expand(batch, -1)
+        complete = (positions[:, rows].reshape(-1, 1) + 1) // RATIO
+        blocks = torch.arange(BUDGET // RATIO, device="cuda", dtype=torch.int32)
+        selection = IndexedQSASelection(
+            block_ids=torch.where(blocks < complete, blocks, -1),
+            key_positions=positions,
+            all_selected=True,
+            cp_layout=layout,
+            cp_group=group,
+        )
+        tensors = [
+            torch.randn(length, batch, h, HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+            for h in (heads, KV_HEADS, KV_HEADS)
+        ]
+        local = [x[rows].requires_grad_() for x in tensors]
+        out = cudnn_qsa(
+            local[0], local[1], local[2], selection, None, scale=1 / 16, deterministic=True
+        )
+        grad = torch.randn(length, batch, heads * HEAD_DIM, device="cuda", dtype=out.dtype)
+        actual = torch.autograd.grad(out, local, grad[rows])
+
+        # With this short context the selected blocks plus tail equal plain causal attention.
+        full = [x.float().requires_grad_() for x in tensors]
+        q, k, v = [x.permute(1, 2, 0, 3) for x in full]
+        ref = (
+            torch.nn.functional.scaled_dot_product_attention(
+                q, k, v, is_causal=True, enable_gqa=True
+            )
+            .permute(2, 0, 1, 3)
+            .flatten(2)
+        )
+        expected = torch.autograd.grad(ref, full, grad.float())
+        for x, y in zip((out, *actual), (ref, *expected)):
+            assert (x.float() - y[rows]).norm() < 0.01 * y[rows].norm()
+    finally:
+        Utils.destroy_model_parallel()

@@ -35,12 +35,17 @@ the selected tokens and is differentiable w.r.t. Q, K and V.
 
 Sequences with at most ``budget + compress_ratio - 1`` tokens select every visible token, so
 plain causal attention is exact for them and the dense core attention is used. Longer sequences
-run a block-sparse FlexAttention kernel driven by the per-query block selection.
+use FlexAttention or cuDNN indexed QSA with the same per-query block selection.
+
+Dense attention delegates context parallelism to Core. The cuDNN sparse path gathers
+the keys and values and redistributes queries into contiguous CP shards for the kernel.
+The FlexAttention and explicit-mask backends operate on a single CP rank.
 """
 
 from __future__ import annotations
 
 import functools
+import inspect
 import math
 import os
 import warnings
@@ -53,10 +58,15 @@ from torch import Tensor
 
 from megatron.bridge.models.qwen.qwen3.modeling.attention import Qwen3VLSelfAttention
 from megatron.bridge.models.qwen.qwen3.modeling.rope import apply_rotary_pos_emb_absolute
+from megatron.bridge.models.qwen.qwen4_exp.modeling.context_parallel import (
+    context_parallel_layout,
+    gather_context_parallel,
+)
+from megatron.bridge.models.qwen.qwen4_exp.modeling.cudnn_qsa import IndexedQSASelection, cudnn_qsa
 from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa_selection import select_document_blocks
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.models.common.embeddings.rope_utils import _rotate_half, apply_rotary_pos_emb
-from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.transformer.attention import SelfAttention, SelfAttentionSubmodules
@@ -70,6 +80,12 @@ try:
     from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
     HAVE_FLEX_ATTENTION = True
+    # Visit nonempty KV tiles in sequence order, even if some are fully visible.
+    _BLOCK_MASK_OPTIONS = (
+        {"separate_full_blocks": False}
+        if "separate_full_blocks" in inspect.signature(create_block_mask).parameters
+        else {}
+    )
 except ImportError:  # pragma: no cover
     HAVE_FLEX_ATTENTION = False
 
@@ -110,6 +126,7 @@ class _DenseQSASelection:
 
 
 _DENSE_QSA_SELECTION = _DenseQSASelection()
+_Selection = QSASelection | IndexedQSASelection | _DenseQSASelection
 
 
 @dataclass
@@ -167,8 +184,12 @@ class QSAIndexer(MegatronModule):
 
     Parameters are duplicated across tensor-parallel ranks (the projection is tiny); the indexer
     operates on the full, sequence-parallel-gathered sequence because the selection needs every
-    key of the sequence.
+    key of the sequence. Under context parallelism it gathers the keys of the whole sequence and
+    selects for the queries this rank holds.
     """
+
+    # The owner selects a representation matching its sparse attention backend.
+    return_block_ids = False
 
     def estimate_flops(
         self,
@@ -215,7 +236,6 @@ class QSAIndexer(MegatronModule):
         if pg_collection is None:
             raise ValueError("QSA requires an explicit process-group collection.")
         self.pg_collection = pg_collection
-        assert get_pg_size(pg_collection.cp) == 1, "QSA does not support context parallelism."
 
         self.index_qk_proj = build_module(
             submodules.linear_qk,
@@ -325,7 +345,7 @@ class QSAIndexer(MegatronModule):
             doc_ids / positions: [T] int32.
 
         Returns:
-            ``(selected_bits [T, nbytes] uint8, all_selected)``.
+            The selected blocks as bitsets or ordered indices, and the dense shortcut flag.
         """
         return select_document_blocks(
             q,
@@ -336,6 +356,7 @@ class QSAIndexer(MegatronModule):
             compress_ratio=self.compress_ratio,
             block_topk=self.block_topk,
             unpacked_sequence_length=unpacked_sequence_length,
+            return_block_ids=self.return_block_ids,
         )
 
     # ------------------------------------------------------------------ forward
@@ -344,7 +365,7 @@ class QSAIndexer(MegatronModule):
         hidden_states: Tensor,
         rotary_pos_emb: Optional[Tensor],
         packed_seq_params: Optional[PackedSeqParams] = None,
-    ) -> QSASelection:
+    ) -> QSASelection | IndexedQSASelection:
         """Compute the block selection.
 
         Args:
@@ -353,7 +374,7 @@ class QSAIndexer(MegatronModule):
             packed_seq_params: THD packing parameters.
 
         Returns:
-            :class:`QSASelection` over the full (gathered) sequence.
+            Block selection for local queries over the keys of the full sequence.
         """
         assert rotary_pos_emb is not None, "QSA requires rotary position embeddings"
         if isinstance(rotary_pos_emb, tuple):
@@ -362,12 +383,27 @@ class QSAIndexer(MegatronModule):
             hidden_states = gather_from_sequence_parallel_region(
                 hidden_states, group=self.pg_collection.tp
             )
+        cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
+        cp_size = get_pg_size(cp_group)
         is_thd = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
         s, b, _ = hidden_states.shape
+        layout = None
         with torch.no_grad():
-            doc_ids, positions, max_doc_len = _sequence_layout(
-                b, s, packed_seq_params, hidden_states.device
+            # Every token of the sequence is a key; the queries are the tokens this rank holds.
+            key_doc_ids, key_positions, max_doc_len = _sequence_layout(
+                b, s * cp_size, packed_seq_params, hidden_states.device
             )
+            doc_ids, positions = key_doc_ids, key_positions
+            if cp_size > 1:
+                if self.config.qwen4_mrope:
+                    raise NotImplementedError(
+                        "QSA with multimodal RoPE does not support context parallelism."
+                    )
+                layout = context_parallel_layout(
+                    s, packed_seq_params, cp_group, hidden_states.device
+                )
+                doc_ids = key_doc_ids[:, layout.local_to_global].contiguous()
+                positions = key_positions[:, layout.local_to_global].contiguous()
         qk, _ = self.index_qk_proj(hidden_states)  # [s, b, (H+1)*D]
         q, raw_keys = torch.split(
             qk, [self.n_heads * self.head_dim, self.kv_heads * self.head_dim], dim=-1
@@ -396,22 +432,31 @@ class QSAIndexer(MegatronModule):
                 rotary_pos_emb,
                 config=self.config,
                 cu_seqlens=cu_seqlens_q,
-                cp_group=self.pg_collection.cp,
+                cp_group=cp_group,
                 max_seqlen=packed_seq_params.max_seqlen_q,
             ).unsqueeze(1)
         else:
-            q = apply_rotary_pos_emb(
-                q, rotary_pos_emb, config=self.config, cp_group=self.pg_collection.cp
-            )
+            q = apply_rotary_pos_emb(q, rotary_pos_emb, config=self.config, cp_group=cp_group)
         # Flatten [s, b] -> [b*s] token order (batch-major) to match doc_ids/positions [b, s].
         q_flat = q.transpose(0, 1).reshape(b * s, self.n_heads, self.head_dim)
-        keys_flat = raw_keys.transpose(0, 1).reshape(b * s, self.head_dim)
         doc_flat = doc_ids.reshape(-1)
         pos_flat = positions.reshape(-1)
 
         with torch.no_grad():
+            raw_keys = raw_keys.detach()
+            if layout is not None:
+                raw_keys = gather_context_parallel(raw_keys, layout, cp_group)
+                if not is_thd:
+                    # Unpacked rotary frequencies arrive cut to this rank's rows; pooled keys
+                    # are rotated at block starts anywhere in the sequence.
+                    rotary_pos_emb = gather_context_parallel(rotary_pos_emb, layout, cp_group)
+            keys_flat = raw_keys.transpose(0, 1).reshape(-1, self.head_dim)
             pooled, block_positions, block_valid = self._pool_keys(
-                keys_flat.detach(), doc_flat, pos_flat, max_doc_len, num_docs=None if is_thd else b
+                keys_flat,
+                key_doc_ids.reshape(-1),
+                key_positions.reshape(-1),
+                max_doc_len,
+                num_docs=None if is_thd else b,
             )
             n_docs, n_blocks_max, D = pooled.shape
             if n_blocks_max > 0:
@@ -432,21 +477,36 @@ class QSAIndexer(MegatronModule):
                         pooled, rotary_pos_emb, block_positions.reshape(-1)
                     )
                 pooled = pooled.view(n_docs, n_blocks_max, D)
-            selected_bits, all_selected = self._select_blocks(
+            selected, all_selected = self._select_blocks(
                 q_flat.detach(),
                 pooled,
                 block_valid,
                 doc_flat,
                 pos_flat,
-                unpacked_sequence_length=None if is_thd else s,
+                unpacked_sequence_length=None if is_thd or layout is not None else s,
             )
-        nbytes = selected_bits.shape[1]
+            if layout is not None:
+                # Every rank must take the same attention path, so decide on the whole sequence
+                # rather than on the queries this rank holds. A rank whose queries all see at
+                # most block_topk blocks has selected every visible block either way.
+                all_selected = max_doc_len // self.compress_ratio <= self.block_topk
+        if self.return_block_ids:
+            return IndexedQSASelection(
+                block_ids=selected,
+                key_positions=key_positions,
+                all_selected=all_selected,
+                cp_layout=layout,
+                cp_group=None if layout is None else cp_group,
+            )
+        if layout is not None and (not all_selected or self.config.qsa_force_sparse):
+            raise NotImplementedError("Sparse QSA with context parallelism requires cuDNN.")
+        nbytes = selected.shape[1]
         return QSASelection(
             doc_ids=doc_ids,
             positions=positions,
-            selected_bits=selected_bits.reshape(-1).contiguous(),
+            selected_bits=selected.reshape(-1).contiguous(),
             bits_per_row=nbytes,
-            bits_per_row_t=torch.tensor(nbytes, device=selected_bits.device, dtype=torch.int64),
+            bits_per_row_t=torch.tensor(nbytes, device=selected.device, dtype=torch.int64),
             compress_ratio=self.compress_ratio,
             all_selected=all_selected,
         )
@@ -573,10 +633,18 @@ class QSACoreAttention(torch.nn.Module):
             pg_collection=pg_collection,
             **kwargs,
         )
-        self._selection: QSASelection | _DenseQSASelection | None = None
-        self.sparse_backend = os.environ.get("MCORE_QSA_SPARSE_BACKEND", "flex")
+        self._selection: _Selection | None = None
+        self.sparse_backend = os.environ.get(
+            "MCORE_QSA_SPARSE_BACKEND", getattr(config, "qsa_sparse_backend", "flex")
+        )
+        if self.sparse_backend not in ("flex", "dense_masked", "cudnn"):
+            raise ValueError(f"Unknown QSA sparse backend: {self.sparse_backend}")
+        if self.sparse_backend == "cudnn" and (
+            config.qsa_indexer_compress_ratio != 4 or config.qsa_indexer_budget != 2048
+        ):
+            raise ValueError("cuDNN QSA requires a 2048-token budget and compression ratio 4.")
 
-    def set_selection(self, selection: QSASelection | _DenseQSASelection | None) -> None:
+    def set_selection(self, selection: _Selection | None) -> None:
         """Register the block selection consumed by the next forward call."""
         self._selection = selection
 
@@ -595,7 +663,9 @@ class QSACoreAttention(torch.nn.Module):
             v = value.permute(1, 2, 0, 3)
         b, hq, s, d = q.shape
         mask_mod = _qsa_mask_mod_factory(selection)
-        block_mask = create_block_mask(mask_mod, b, None, s, s, device=q.device, _compile=True)
+        block_mask = create_block_mask(
+            mask_mod, b, None, s, s, device=q.device, _compile=True, **_BLOCK_MASK_OPTIONS
+        )
         try:
             out = _compiled_flex_attention()(
                 q.contiguous(),
@@ -657,7 +727,8 @@ class QSACoreAttention(torch.nn.Module):
         """Attention over the selected tokens.
 
         ``query``/``key``/``value`` are ``[s, b, h, d]`` (sbhd) or ``[t, h, d]`` (thd); the output
-        is ``[s, b, h*d]`` / ``[t, h*d]`` like the backend core attention.
+        is ``[s, b, h*d]`` / ``[t, h*d]`` like the backend core attention. Under context
+        parallelism all three hold this rank's tokens.
         """
         # Keep the selection registered: selective `core_attn` recompute re-runs this forward
         # in the backward pass with the same tensors, and the next attention forward always
@@ -686,6 +757,16 @@ class QSACoreAttention(torch.nn.Module):
             )
         assert attention_bias is None, "QSA does not support attention bias"
         is_thd = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
+        if isinstance(selection, IndexedQSASelection):
+            return cudnn_qsa(
+                query,
+                key,
+                value,
+                selection,
+                packed_seq_params,
+                self.softmax_scale,
+                self.config.deterministic_mode or torch.are_deterministic_algorithms_enabled(),
+            )
         if self.sparse_backend == "dense_masked":
             return self._dense_masked_forward(query, key, value, selection, is_thd)
         return self._flex_forward(query, key, value, selection, is_thd)
@@ -780,19 +861,25 @@ class QwenSparseSelfAttention(Qwen3VLSelfAttention):
             layer_number=layer_number,
             pg_collection=self.pg_collection,
         )
+        self.indexer.return_block_ids = self.core_attention.sparse_backend == "cudnn"
 
-    def _can_skip_indexer(self, hidden_states: Tensor) -> bool:
+    def _can_skip_indexer(
+        self, hidden_states: Tensor, packed_seq_params: Optional[PackedSeqParams] = None
+    ) -> bool:
         """Prove every document fits the budget using only the physical sequence shape.
 
         For THD this is deliberately conservative: the full packed length bounds
         every document, so no device scalar or document-boundary read is needed.
         The partial current block is always visible and does not consume top-k.
+        The shape is that of the whole sequence: this rank's rows times the
+        sequence-parallel and context-parallel sizes, so every rank decides alike.
         """
         if self.config.qsa_force_sparse:
             return False
         sequence_length = hidden_states.shape[0]
         if self.config.sequence_parallel:
             sequence_length *= get_pg_size(self.pg_collection.tp)
+        sequence_length *= get_pg_size(resolve_cp_group(self.pg_collection.cp, packed_seq_params))
         limit = (
             self.indexer.block_topk * self.indexer.compress_ratio + self.indexer.compress_ratio - 1
         )
@@ -824,7 +911,7 @@ class QwenSparseSelfAttention(Qwen3VLSelfAttention):
             assert hidden_states.shape[1] == 1, "THD packing flattens the batch into a single row"
         selection = (
             _DENSE_QSA_SELECTION
-            if self._can_skip_indexer(hidden_states)
+            if self._can_skip_indexer(hidden_states, packed_seq_params)
             else self.indexer(hidden_states, rotary_pos_emb, packed_seq_params)
         )
         self.core_attention.set_selection(selection)

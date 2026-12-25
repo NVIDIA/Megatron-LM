@@ -34,6 +34,10 @@ row-sharded across EP when the n-gram table is frozen.
 The n-gram ids depend on the raw token ids, which decoder layers do not receive. ``Qwen4ExpHybridModel``
 therefore calls :meth:`PerLayerEmbedding.prepare` with the token ids (and packed-sequence
 boundaries) before running the decoder; the module keeps them until the next ``prepare``.
+
+Under context parallelism a rank holds two chunks of every sequence. ``prepare`` gathers the token
+ids of the whole sequence, so n-grams and their segments reach across the chunk cuts, and the
+causal convolution reads the rows before each of its chunks from the ranks that hold them.
 """
 
 import math
@@ -50,12 +54,18 @@ try:
 except ImportError:  # pragma: no cover - torch built without distributed support
     dist_nn_functional = None
 
+from megatron.bridge.models.qwen.qwen4_exp.modeling.context_parallel import (
+    ContextParallelLayout,
+    build_context_parallel_layout,
+    gather_context_parallel,
+)
 from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
 from megatron.bridge.models.qwen.qwen4_exp.modeling.gated_residual import (
     gated_residual_group_rmsnorm,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.layers import VocabParallelEmbedding
+from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import get_pg_rank, get_pg_size
@@ -386,6 +396,11 @@ class PerLayerEmbedding(MegatronModule):
         self._ngram_ids: Optional[Tensor] = None
         self._position_in_segment: Optional[Tensor] = None
         self._position_in_sequence: Optional[Tensor] = None
+        # Context parallelism of the prepared batch: its group, the rows this rank sends for
+        # other ranks' conv taps, and the row every tap reads (see _context_parallel_conv_rows).
+        self._cp_batch_group: Optional[torch.distributed.ProcessGroup] = None
+        self._cp_tail_rows: Optional[Tensor] = None
+        self._cp_tap_rows: Optional[Tensor] = None
 
     def estimate_flops(
         self,
@@ -413,26 +428,108 @@ class PerLayerEmbedding(MegatronModule):
         )
 
     # ------------------------------------------------------------------ inputs
-    def prepare(self, token_ids: Tensor, cu_seqlens: Optional[Tensor] = None) -> None:
+    def prepare(
+        self,
+        token_ids: Tensor,
+        cu_seqlens: Optional[Tensor] = None,
+        cp_group: Optional[torch.distributed.ProcessGroup] = None,
+    ) -> None:
         """Stash the n-gram ids and positions for the next forward pass.
 
         Args:
-            token_ids: [b, s] raw token ids of the full (not sequence-parallel-sharded) batch.
-            cu_seqlens: Packed-sequence boundaries for THD inputs (``[1, T]`` token ids).
+            token_ids: [b, s] raw token ids this context-parallel rank holds (not
+                sequence-parallel-sharded).
+            cu_seqlens: Packed-sequence boundaries of the whole sequence for THD inputs
+                (``[1, T]`` token ids).
+            cp_group: Context-parallel group of this microbatch; the module's own when unset.
         """
-        assert (
-            get_pg_size(self.cp_group) == 1
-        ), "PerLayerEmbedding does not support context parallelism."
+        cp_group = self.cp_group if cp_group is None else cp_group
+        cp_size = get_pg_size(cp_group)
+        self._cp_batch_group = self._cp_tail_rows = self._cp_tap_rows = None
         with torch.no_grad():
-            self._ngram_ids = self.ple_embedding.compute_ngram_ids(token_ids, cu_seqlens)
-            # Conv taps must not read across packed-sequence boundaries.
             batch_size, seq_len = token_ids.shape
+            layout = None
+            if cp_size > 1:
+                if self.config.sequence_parallel and get_pg_size(self.tp_group) > 1:
+                    raise NotImplementedError(
+                        "PerLayerEmbedding does not support context parallelism together with "
+                        "sequence parallelism."
+                    )
+                boundaries = cu_seqlens
+                if boundaries is None:
+                    boundaries = torch.tensor([0, seq_len * cp_size])
+                layout = build_context_parallel_layout(
+                    boundaries.to(token_ids.device), cp_size, cp_group.rank()
+                )
+                if layout.local_to_global.numel() != seq_len:
+                    raise ValueError(
+                        f"PLE received {seq_len} tokens per row but the sequence boundaries give "
+                        f"this rank {layout.local_to_global.numel()}."
+                    )
+                # N-grams and their segments reach across the chunk cuts: hash the whole sequence.
+                token_ids = gather_context_parallel(
+                    token_ids.transpose(0, 1), layout, cp_group
+                ).transpose(0, 1)
+                seq_len = token_ids.shape[1]
+            ngram_ids = self.ple_embedding.compute_ngram_ids(token_ids, cu_seqlens)
+            # Conv taps must not read across packed-sequence boundaries.
             positions = torch.arange(seq_len, device=token_ids.device, dtype=torch.long)
             if cu_seqlens is not None:
                 starts = cu_seqlens.to(device=token_ids.device, dtype=torch.long)[:-1]
                 doc_index = torch.searchsorted(starts, positions, right=True) - 1
                 positions = positions - starts[doc_index.clamp_min(0)]
+            if layout is not None:
+                if self.halo > 0:  # a one-tap conv reads no other row
+                    self._cp_batch_group = cp_group
+                    self._cp_tail_rows, self._cp_tap_rows = self._context_parallel_conv_rows(
+                        layout, positions, cp_group.rank()
+                    )
+                ngram_ids = ngram_ids[:, layout.local_to_global].contiguous()
+                positions = positions[layout.local_to_global]
+            self._ngram_ids = ngram_ids
             self._position_in_sequence = positions.unsqueeze(0).expand(batch_size, -1).contiguous()
+
+    def _context_parallel_conv_rows(
+        self, layout: ContextParallelLayout, positions: Tensor, cp_rank: int
+    ) -> Tuple[Tensor, Tensor]:
+        """Rows the causal conv exchanges and reads under context parallelism.
+
+        A tap reads up to ``halo`` rows back, so across a chunk cut it reads the end of an
+        earlier chunk, usually on another rank. Every rank sends the last ``halo`` rows of each
+        of its chunks (the whole chunk when it is shorter); that is the same number on every
+        rank, and covers every row a later chunk can read.
+
+        Args:
+            layout: Token layout of the prepared batch.
+            positions: [T] in-document position of every token of the whole sequence.
+            cp_rank: This rank.
+
+        Returns:
+            ``(tail_rows [n_tail], tap_rows [kernel_size, s_local])``: the rows this rank sends,
+            and for every tap the row it reads in ``cat([this rank's rows, every rank's tails])``.
+        """
+        local_rows = layout.local_to_global.numel()
+        is_tail = positions >= layout.chunk_start + layout.chunk_len - self.halo
+        tail_tokens = torch.nonzero(is_tail).flatten()
+        # Order the tails as the all-gather delivers them: by rank, then by row on that rank.
+        tail_tokens = tail_tokens[torch.argsort(layout.gathered_index[tail_tokens])]
+        tail_slot = torch.full_like(layout.owner, -1)
+        tail_slot[tail_tokens] = torch.arange(tail_tokens.numel(), device=tail_slot.device)
+        tail_rows = layout.local_index[tail_tokens][layout.owner[tail_tokens] == cp_rank]
+
+        local_positions = positions[layout.local_to_global]
+        tap_rows = []
+        for tap in range(self.conv_kernel_size):
+            offset = (self.conv_kernel_size - 1 - tap) * self.conv_dilation
+            valid = local_positions >= offset
+            source = (layout.local_to_global - offset).clamp_min(0)
+            local = layout.owner[source] == cp_rank
+            if bool((valid & ~local & (tail_slot[source] < 0)).any()):
+                raise RuntimeError("A PLE conv tap reads a row no rank sends.")
+            row = torch.where(local, layout.local_index[source], local_rows + tail_slot[source])
+            # Taps before the document start read zeros; any row will do for them.
+            tap_rows.append(torch.where(valid, row, 0))
+        return tail_rows, torch.stack(tap_rows)
 
     def _local_positions(self, seq_len_local: int) -> Tensor:
         """[s_local, b] positions (within their document) of this rank's tokens."""
@@ -454,10 +551,21 @@ class PerLayerEmbedding(MegatronModule):
 
         Taps that reach before the token's document start read zeros. Under sequence
         parallelism the ``halo`` rows preceding this rank's chunk are fetched from the previous
-        tensor-parallel rank.
+        tensor-parallel rank. Under context parallelism every rank sends the end of each of its
+        chunks and the taps read the rows ``prepare`` assigned them.
         """
         s_local = x.shape[0]
-        if self.halo > 0 and self.config.sequence_parallel and self.tp_group.size() > 1:
+        tap_rows = self._cp_tap_rows
+        if tap_rows is not None:
+            # Differentiable all-gather: the gradients of the rows other ranks read return to
+            # this rank in the backward pass, which every rank of the group reaches.
+            tails = gather_from_sequence_parallel_region(
+                x.index_select(0, self._cp_tail_rows),
+                tensor_parallel_output_grad=True,
+                group=self._cp_batch_group,
+            )
+            x_ext = torch.cat([x, tails], dim=0)
+        elif self.halo > 0 and self.config.sequence_parallel and self.tp_group.size() > 1:
             assert (
                 s_local >= self.halo
             ), f"sequence-parallel chunk ({s_local} tokens) shorter than the PLE conv receptive field ({self.halo})"
@@ -480,7 +588,10 @@ class PerLayerEmbedding(MegatronModule):
         out = torch.zeros_like(x, dtype=torch.float32)
         for tap in range(kernel_size):
             offset = (kernel_size - 1 - tap) * dilation  # tap k reads x[t - offset]
-            src = x_ext[self.halo - offset : self.halo - offset + s_local]
+            if tap_rows is not None:
+                src = x_ext.index_select(0, tap_rows[tap])
+            else:
+                src = x_ext[self.halo - offset : self.halo - offset + s_local]
             valid = (positions >= offset).unsqueeze(-1)
             out = out + torch.where(valid, src.float(), 0.0) * weight[:, tap].float()
         return out.to(x.dtype)

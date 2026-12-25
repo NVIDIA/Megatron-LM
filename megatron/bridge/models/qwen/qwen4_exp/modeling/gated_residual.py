@@ -31,7 +31,7 @@ from megatron.bridge.models.qwen.qwen4_exp.modeling.gated_residual_math import (
 from megatron.bridge.models.qwen.qwen4_exp.modeling.norms import grouped_rmsnorm
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.utils import nvtx_decorator
+from megatron.core.utils import ensure_params_ready, nvtx_decorator
 
 
 def gated_residual_group_rmsnorm(x: Tensor, weight: Tensor, n: int, eps: float) -> Tensor:
@@ -123,6 +123,9 @@ class GatedResidualHyperConnection(MegatronModule):
 
     def _mix(self, hidden_states: Tensor) -> Tuple[Tensor, Optional[Tensor]]:
         n = self.n
+        # hc_norm only holds the gain. Reading it directly bypasses the module's
+        # forward pre-hook that waits for an overlapped parameter all-gather.
+        ensure_params_ready((self.hc_norm.weight,))
         xn = gated_residual_group_rmsnorm(hidden_states, self.hc_norm.weight, n, self.norm_eps)
         down = activate_residual_gate(self.input_mix_weight_down(xn), n)
         block_input = mix_residual_streams(self.input_mix_weight_up(down), xn, n)

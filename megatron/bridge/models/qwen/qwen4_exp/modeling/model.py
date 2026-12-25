@@ -23,12 +23,16 @@ from typing import TYPE_CHECKING
 import torch
 
 from megatron.bridge.models.qwen.qwen3.modeling.rope import Qwen3VLMultimodalRotaryEmbedding
+from megatron.bridge.models.qwen.qwen4_exp.modeling.context_parallel import (
+    context_parallel_layout,
+    gather_context_parallel,
+)
 from megatron.bridge.models.qwen.qwen4_exp.modeling.gated_residual import GatedResidualOutputMixer
 from megatron.core import tensor_parallel
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
 from megatron.core.models.hybrid.hybrid_model import HybridModel
-from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.ssm.gated_delta_net import GatedDeltaNet
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import estimate_layer_flops
@@ -149,6 +153,47 @@ class _Qwen4ExpMultimodalRotaryEmbedding(Qwen3VLMultimodalRotaryEmbedding):
         )
 
 
+def _validate_padding_mask(
+    padding_mask: torch.Tensor,
+    input_ids: torch.Tensor,
+    packed_seq_params: PackedSeqParams | None,
+    cp_group: torch.distributed.ProcessGroup | None,
+) -> None:
+    """Check physical document boundaries before SP sharding.
+
+    PLE, GDN and QSA are causal. Trailing padding cannot affect a valid token, but
+    they cannot skip a hole or reset the state after left padding. A hole can fall
+    between CP shards even when every local mask looks right padded.
+    """
+    if (
+        padding_mask.dtype != torch.bool
+        or padding_mask.ndim != 2
+        or input_ids is None
+        or padding_mask.shape != input_ids.shape
+        or padding_mask.device != input_ids.device
+    ):
+        raise ValueError("Qwen4-Exp requires a boolean padding_mask matching input_ids [B, S].")
+
+    if cp_group is not None and cp_group.size() > 1:
+        layout = context_parallel_layout(
+            padding_mask.size(1), packed_seq_params, cp_group, padding_mask.device
+        )
+        padding_mask = gather_context_parallel(padding_mask.T, layout, cp_group).T
+
+    # Each BSHD row is independent. In THD a new document may also start
+    # inside the row, immediately after the previous document's padding.
+    resumed = padding_mask[:, :-1] & ~padding_mask[:, 1:]
+    if packed_seq_params is not None and packed_seq_params.qkv_format == "thd":
+        boundaries = packed_seq_params.cu_seqlens_q_padded
+        if boundaries is None:
+            boundaries = packed_seq_params.cu_seqlens_q
+        starts = padding_mask.new_zeros(padding_mask.size(1) + 1)
+        starts[boundaries.long()] = True
+        resumed &= ~starts[1:-1]
+    if resumed.any():
+        raise ValueError("Qwen4-Exp supports only right padding within each sequence.")
+
+
 class Qwen4ExpHybridModel(HybridModel):
     """Prepare lexical inputs and residual streams for the Core Hybrid decoder.
 
@@ -199,13 +244,23 @@ class Qwen4ExpHybridModel(HybridModel):
         padding_mask: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor:
-        """Execute the language decoder, retaining raw IDs for PLE with VLM embeddings."""
-        if padding_mask is not None:
-            raise NotImplementedError(
-                "Qwen4-Exp padding masks are not supported yet; use packed inputs."
-            )
+        """Execute the language decoder, retaining raw IDs for PLE with VLM embeddings.
+
+        The CP-local boolean ``padding_mask`` marks trailing padding for MoE, per BSHD
+        row or THD document. The caller masks the shifted labels in the token loss.
+        """
         if inference_context is not None or kwargs.get("inference_params") is not None:
             raise NotImplementedError("Qwen4-Exp does not support cached inference yet.")
+        # HybridModel uses the boundary view when supplied. PLE and padding
+        # validation need those same offsets before entering the decoder.
+        cp_batch = kwargs.get("cp_batch")
+        if cp_batch is not None:
+            packed_seq_params = cp_batch.get_packed_seq_params()
+            if padding_mask is None:
+                padding_mask = cp_batch.get_batch().get("padding_mask")
+        cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
+        if padding_mask is not None:
+            _validate_padding_mask(padding_mask, input_ids, packed_seq_params, cp_group)
         if self.config.ple_layer_ids:
             if input_ids is None:
                 raise ValueError(
@@ -216,9 +271,11 @@ class Qwen4ExpHybridModel(HybridModel):
                 cu_seqlens = packed_seq_params.cu_seqlens_q_padded
                 if cu_seqlens is None:
                     cu_seqlens = packed_seq_params.cu_seqlens_q
+            # Under context parallelism input_ids are this rank's tokens and cu_seqlens the
+            # boundaries of the whole sequence; PLE gathers what it needs across the group.
             for layer in self.decoder.layers:
                 if layer.per_layer_embedding is not None:
-                    layer.per_layer_embedding.prepare(input_ids, cu_seqlens)
+                    layer.per_layer_embedding.prepare(input_ids, cu_seqlens, cp_group)
 
         if decoder_input is None:
             decoder_input = self.embedding(input_ids=input_ids, position_ids=position_ids)
@@ -240,6 +297,7 @@ class Qwen4ExpHybridModel(HybridModel):
                 labels=labels,
                 runtime_gather_output=runtime_gather_output,
                 packed_seq_params=packed_seq_params,
+                padding_mask=padding_mask,
                 **kwargs,
             )
         finally:
