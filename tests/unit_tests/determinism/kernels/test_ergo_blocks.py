@@ -5,9 +5,9 @@
 ``ergo_norm`` runs the backend RMSNorm (TE or Torch) in FP32 between dtype casts;
 ``ErgoExpertNorm`` gathers one FP32 scale per row by expert in row chunks, and its weight
 gradient accumulates each chunk's rows into experts with ``index_put_``; ``ErgoResidualGate``
-reduces the gate gradient over every row and runs an FP32 post-norm. ``ErgoExperts`` returns FP32
-weighted routes, so the dispatcher's unpermute combines them in FP32 before ``ErgoMoELayer``
-rounds once. ``ErgoModelBuilder`` keeps the word embedding FP32 in a BF16 model, so the embedding
+reduces the gate gradient over every row and runs an FP32 post-norm. The reference path combines
+FP32 weighted routes. NCCL EP fuses the norm and route weighting and combines BF16 rows.
+``ErgoModelBuilder`` keeps the word embedding FP32 in a BF16 model, so the embedding
 backward accumulates FP32 rows. See transformers' ``modeling_ergo.py`` for the reference modules.
 """
 
@@ -22,6 +22,7 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.determinism.kernels.harness import (
     CONTENTION_TOKENS,
     assert_module_replays_bit_exact,
+    assert_replays_bit_exact,
     deterministic_algorithms,
     seeded,
 )
@@ -107,8 +108,7 @@ def test_ergo_norm_fp32_replays(impl, input_dtype, output_dtype):
 @pytest.mark.parametrize("det_algos", [True, False])
 @pytest.mark.parametrize("counts_on", ["host", "device"])
 def test_ergo_expert_norm_replays(monkeypatch, counts_on, det_algos):
-    """The chunked expert scale and its index_put_ weight gradient replay, with and without
-    deterministic algorithms (CUDA index_put_ with accumulate sorts in both)."""
+    """Replay the chunked expert norm and NCCL EP's fused norm with uneven expert loads."""
     # 1000-row chunks: every chunk boundary falls inside an expert segment.
     monkeypatch.setattr(blocks, "EXPERT_SCALE_CHUNK_ELEMENTS", 1000 * HIDDEN)
     seeded()
@@ -133,6 +133,24 @@ def test_ergo_expert_norm_replays(monkeypatch, counts_on, det_algos):
     # Every expert with rows gets a weight gradient; the empty expert's is all zeros.
     assert len(grads) == len(TOKENS_PER_EXPERT) + 1
     assert not grads["chunk0.weight1"].any()
+
+    if counts_on == "device":
+        # NCCL EP supplies aligned GPU counts and applies routing weights after normalization.
+        from megatron.bridge.models.ergo.modeling.ops.expert_rmsnorm import fused_expert_rmsnorm
+
+        gains = torch.stack(list(norm.parameters())).detach().requires_grad_()
+        probs = torch.rand(rows, device="cuda", dtype=torch.float32, requires_grad=True)
+        with deterministic_algorithms(det_algos):
+            outputs, grads = assert_replays_bit_exact(
+                fused_expert_rmsnorm,
+                (x, gains, probs, counts, norm.eps, 128),
+                grad_outputs={"out": torch.randn_like(x)},
+                contention=True,
+                what=f"fused_expert_rmsnorm[deterministic={det_algos}]",
+            )
+        assert outputs["out"].dtype == torch.bfloat16
+        assert set(grads) == {"in[0]", "in[1]", "in[2]"}
+        assert not grads["in[1]"][1].any()
 
 
 @pytest.mark.parametrize("impl", IMPLS)

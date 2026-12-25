@@ -28,6 +28,7 @@ from torch.utils.checkpoint import checkpoint
 from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.models.backends import get_backend
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
+from megatron.core.ops._backends import require
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.mlp_layer import MLPLayer
 from megatron.core.transformer.attention import SelfAttention, SelfAttentionSubmodules
@@ -39,6 +40,7 @@ from megatron.core.transformer.mlp import MLP, MLPSubmodules
 from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.moe.experts import GroupedMLPSubmodules, SequentialMLP, TEGroupedMLP
 from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
+from megatron.core.transformer.moe.moe_utils import get_align_size_for_quantization
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
 from megatron.core.transformer.spec_utils import ModuleSpec
@@ -56,6 +58,20 @@ from megatron.core.utils import get_pg_rank, get_pg_size
 
 # :class:`ErgoNorm` ``output_dtype`` that resolves to ``config.params_dtype`` at build time.
 PARAMS_DTYPE = "params_dtype"
+
+
+def uses_nccl_ep(config: TransformerConfig) -> bool:
+    """Whether dispatch uses NCCL EP's aligned, device-resident token counts."""
+    return (
+        config.moe_token_dispatcher_type == "flex"
+        and config.moe_flex_dispatcher_backend == "ncclep"
+    )
+
+
+def _parameter_device(config: TransformerConfig) -> str | int:
+    if getattr(config, "init_model_with_meta_device", False):
+        return "meta"
+    return "cpu" if config.use_cpu_initialization else torch.cuda.current_device()
 
 
 def _ergo_norm_pre_hook(module: nn.Module, args: tuple) -> tuple:
@@ -184,7 +200,7 @@ class ErgoResidualGate(nn.Module):
 
     def __init__(self, config: TransformerConfig, *, norm_cls: Callable[..., nn.Module]) -> None:
         super().__init__()
-        device = "cpu" if config.use_cpu_initialization else torch.cuda.current_device()
+        device = _parameter_device(config)
         self.gate = nn.Parameter(
             torch.zeros(config.hidden_size, dtype=torch.float32, device=device)
         )
@@ -197,6 +213,10 @@ class ErgoResidualGate(nn.Module):
             norm_cls=norm_cls,
             output_dtype=torch.float32,
         )
+
+    def reset_parameters(self) -> None:
+        """Initialize the gate when FSDP materializes a meta module."""
+        nn.init.zeros_(self.gate)
 
     def forward(
         self, training: bool, fused: bool
@@ -285,13 +305,18 @@ class ErgoExpertNorm(nn.Module):
         self.num_local_experts = num_local_experts
         self.eps = eps
         self.pg_collection = pg_collection
-        device = "cpu" if config.use_cpu_initialization else torch.cuda.current_device()
+        device = _parameter_device(config)
         for expert in range(num_local_experts):
             weight = nn.Parameter(torch.ones(hidden_size, dtype=torch.float32, device=device))
             weight.allreduce = False
             weight.sequence_parallel = False
             mark_keep_in_fp32(weight)
             self.register_parameter(f"weight{expert}", weight)
+
+    def reset_parameters(self) -> None:
+        """Initialize the scales when FSDP materializes a meta module."""
+        for expert in range(self.num_local_experts):
+            nn.init.ones_(getattr(self, f"weight{expert}"))
 
     def forward(self, hidden_states: Tensor, tokens_per_expert: Tensor | list[int]) -> Tensor:
         """Normalize each row with its local expert's scale; rows are grouped by expert."""
@@ -382,6 +407,15 @@ class ErgoExperts:
             pg_collection=pg_collection,
         )
 
+        self._fused_output = None
+        if uses_nccl_ep(config):
+            self._alignment = get_align_size_for_quantization(config)
+            self._fused_output = require(
+                "megatron.bridge.models.ergo.modeling.ops.expert_rmsnorm",
+                "fused_expert_rmsnorm",
+                needed_by="Ergo NCCL EP",
+            ).fused_expert_rmsnorm
+
     def forward(
         self,
         permuted_local_hidden_states: Tensor,
@@ -399,6 +433,22 @@ class ErgoExperts:
         )
         if bias is not None:
             raise ValueError("Ergo experts are bias-free.")
+        if self._fused_output is not None:
+            # NCCL EP combines BF16 rows. Fuse weighting to avoid a full FP32 routed batch.
+            weights = torch.stack(
+                [getattr(self.linear_fc2_norm, f"weight{e}") for e in range(self.num_local_experts)]
+            )
+            return (
+                self._fused_output(
+                    output,
+                    weights.float(),
+                    permuted_probs,
+                    tokens_per_expert,
+                    self.config.layernorm_epsilon,
+                    self._alignment,
+                ),
+                None,
+            )
         output = self.linear_fc2_norm(output, tokens_per_expert)
         # FP32 weighted routes, as in transformers; ErgoMoELayer rounds their sum once.
         return output * permuted_probs.unsqueeze(-1).float(), None
@@ -436,11 +486,11 @@ class ErgoGroupedExperts(ErgoExperts, TEGroupedMLP):
 class ErgoMoELayer(MoELayer):
     """``MoELayer`` that rounds the FP32 routed sum once, then adds the shared expert.
 
-    As in transformers' ``ErgoMoE``; the combine collectives carry FP32 routes.
+    The reference path combines FP32 routes. NCCL EP combines BF16 routes.
     """
 
     def postprocess(self, output: Tensor, shared_expert_output: Tensor | None) -> Tensor:
-        """Round the FP32 combined routes to the branch dtype, then add the shared expert."""
+        """Cast the combined routes to the branch dtype, then add the shared expert."""
         output = self.token_dispatcher.combine_postprocess(output).to(self.config.params_dtype)
         if shared_expert_output is not None:
             output = output + shared_expert_output
@@ -511,6 +561,19 @@ class ErgoRouter(TopKRouter):
         if self.expert_bias is not None:
             mark_keep_in_fp32(self.expert_bias)
 
+    def reset_parameters(self) -> None:
+        """Keep the master gate kernel in FP32 for the NCCL EP training path."""
+        super().reset_parameters()
+        if uses_nccl_ep(self.config):
+            self.weight.data = self.weight.data.float()
+            mark_keep_in_fp32(self.weight)
+
+    def gating(self, input: Tensor) -> Tensor:
+        """Accumulate router logits in FP32 from branch-precision operands."""
+        if uses_nccl_ep(self.config):
+            return F.linear(input.float(), self.weight.to(input.dtype).float())
+        return super().gating(input)
+
     def _apply(self, fn: Callable, recurse: bool = True) -> ErgoRouter:
         """Keep ``expert_bias`` FP32 and exact across device and dtype moves."""
         bias = self.expert_bias
@@ -518,7 +581,9 @@ class ErgoRouter(TopKRouter):
         if bias is not None:
             # Module._apply replaces buffers; restore the original values on the new device.
             self.expert_bias = mark_keep_in_fp32(
-                bias.to(device=self.expert_bias.device, dtype=torch.float32)
+                torch.zeros_like(self.expert_bias, dtype=torch.float32)
+                if bias.is_meta
+                else bias.to(device=self.expert_bias.device, dtype=torch.float32)
             )
         return result
 
@@ -531,7 +596,8 @@ class ErgoRouter(TopKRouter):
         probs, routing_map = super().routing(logits, *args, **kwargs)
         # FIXME: Drop once Megatron-Core sorts top-k independently of grad mode.
         if (
-            not torch.is_grad_enabled()
+            not self.config.moe_router_fusion
+            and not torch.is_grad_enabled()
             and self.topk > 1
             and routing_map.dtype == torch.bool
             and not is_batch_invariant_mode_enabled()
