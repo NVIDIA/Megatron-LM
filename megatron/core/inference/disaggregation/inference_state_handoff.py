@@ -140,7 +140,8 @@ class InferenceStateHandoffMixin:
         self._handoff_completion_tracker: HandoffCompletionTracker | None = None
         # Request ID -> (failed, all model-parallel ranks are source-safe).
         self._handoff_completion_notifications: dict[int, tuple[bool, bool]] = {}
-        self._failed_handoff_requests: set[int] = set()
+        # Locally settled failures still own their blocks and SSM slot until all ranks settle.
+        self._failed_handoff_requests: dict[int, PendingKvImport] = {}
         self._pending_kv_pushes: list = []
         self._deferred_handoff_releases: set[int] = set()
         self._kv_transfer_role: str | None = None
@@ -188,7 +189,7 @@ class InferenceStateHandoffMixin:
 
         if request_id in self._failed_handoff_requests:
             if failed and source_safe:
-                self._failed_handoff_requests.remove(request_id)
+                self._release_pending_kv_import(self._failed_handoff_requests.pop(request_id))
                 self._notify_kv_read_done(request_id)
                 self._notify_request_aborted(request_id, source_safe=True)
             return
@@ -281,6 +282,8 @@ class InferenceStateHandoffMixin:
                 "Cannot reset while handoff state remains pinned; wait for RELEASE_KV"
             )
         self._handoff_completion_notifications.clear()
+        for pending in self._failed_handoff_requests.values():
+            self._release_pending_kv_import(pending)
         self._failed_handoff_requests.clear()
         self._pending_handoff_hash_owners.clear()
 
@@ -1598,7 +1601,7 @@ class InferenceStateHandoffMixin:
         self._quarantined_kv_imports.append(pending)
 
     def _poll_quarantined_kv_imports(self) -> None:
-        """Reclaim failed imports once their transfer handles become terminal."""
+        """Report local completion and reclaim storage at the shared release point."""
 
         remaining = []
         for pending in self._quarantined_kv_imports:
@@ -1616,20 +1619,14 @@ class InferenceStateHandoffMixin:
             if self._pending_destinations_safe(pending) and all(
                 handle.storage_safe for handle in handles
             ):
-                self._release_pending_kv_import(pending)
-                if (
-                    self._handoff_completion_tracker is None
-                    or self._handoff_completion_tracker.world_size == 1
-                ):
-                    if pending.request_id in self._failed_handoff_requests:
-                        self._record_handoff_completion_notification(
-                            pending.request_id, failed=True, source_safe=True
-                        )
-                    else:
-                        self._notify_kv_read_done(pending.request_id)
-                        self._notify_request_aborted(pending.request_id, source_safe=True)
+                tracker = self._handoff_completion_tracker
+                if tracker is None or tracker.world_size == 1:
+                    self._release_pending_kv_import(pending)
+                    self._notify_kv_read_done(pending.request_id)
+                    self._notify_request_aborted(pending.request_id, source_safe=True)
                 else:
-                    self._handoff_completion_tracker.report(pending.request_id, True, True)
+                    self._failed_handoff_requests[pending.request_id] = pending
+                    tracker.report(pending.request_id, True, True)
             else:
                 remaining.append(pending)
         self._quarantined_kv_imports = remaining
@@ -1686,7 +1683,12 @@ class InferenceStateHandoffMixin:
                 safe_to_release = safe_to_release and all(
                     handle.storage_safe for handle in self._pending_transfer_handles(pending)
                 )
-                if safe_to_release:
+                if safe_to_release and failed and not source_safe:
+                    # Keep capacity mirrored with peers still polling this failed pull.
+                    # Otherwise a later handoff could start on only a subset of ranks.
+                    self._release_handoff_hash_reservations(pending.request_id, pending.hashes)
+                    self._failed_handoff_requests[pending.request_id] = pending
+                elif safe_to_release:
                     self._release_pending_kv_import(pending)
                 else:
                     self._quarantine_kv_import(pending)
@@ -1696,8 +1698,6 @@ class InferenceStateHandoffMixin:
                     )
                 if not pending.future.done():
                     pending.future.set_exception(exc)
-                if failed and not source_safe:
-                    self._failed_handoff_requests.add(pending.request_id)
                 self._notify_request_error(pending.request_id, exc, source_safe=source_safe)
                 logging.exception("DISAGG_DECODE_PULL_FAILED request_id=%d", pending.request_id)
                 if failed:
