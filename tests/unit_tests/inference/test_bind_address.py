@@ -2,9 +2,11 @@
 
 """Inference sockets bind to loopback unless the user opts in to a wider address."""
 
+import asyncio
 import multiprocessing
 import os
 import socket
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -208,6 +210,28 @@ class TestZmqSockets:
         try:
             world_size = dist.get_world_size(world_group)
             assert communicator.sync_all_reduce_max(dist.get_rank(world_group)) == world_size - 1
+        finally:
+            communicator.close()
+            context.term()
+
+    def test_announce_channel_connects_every_rank(self, world_group):
+        """A round announced by the last rank reaches every other rank before it joins."""
+        context = zmq.Context()
+        communicator = AsyncZMQCommunicator(
+            context, process_group=world_group, hostname="0.0.0.0", announce_channel=True
+        )
+        try:
+            rank, world_size = dist.get_rank(world_group), dist.get_world_size(world_group)
+            announcer = world_size - 1
+            if rank != announcer:
+                deadline = time.monotonic() + 30.0
+                while not communicator._take_announcement():
+                    assert time.monotonic() < deadline, "the announced round never arrived"
+                    time.sleep(0.001)
+            reduced = asyncio.run(
+                communicator.all_reduce_max(rank, announce=(rank == announcer), async_op=False)
+            )
+            assert reduced == world_size - 1
         finally:
             communicator.close()
             context.term()

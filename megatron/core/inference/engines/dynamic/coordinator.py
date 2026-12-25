@@ -1,10 +1,11 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import asyncio
+import contextlib
 import logging
 import multiprocessing
 import time
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 import torch
 
@@ -140,6 +141,7 @@ class CoordinatorMixin:
 
     # Set only on the rank that spawns the coordinator process.
     inference_coordinator_process: Optional[multiprocessing.process.BaseProcess] = None
+    _recheck_idle_wait: Optional[Callable[[], None]] = None
 
     @internal_api
     async def start_listening_to_data_parallel_coordinator(
@@ -420,7 +422,10 @@ class CoordinatorMixin:
         self._last_ep_consensus: tuple[int, bool] = (0, False)
         if self.tp_ep_world_size > 1:
             self.expert_parallel_zmq_communicator = AsyncZMQCommunicator(
-                self.zmq_context, process_group=tp_ep_group, hostname=hostname
+                self.zmq_context,
+                process_group=tp_ep_group,
+                hostname=hostname,
+                announce_channel=True,
             )
             # Give the context a CPU-side MAX-reduction primitive so
             # match_graph_config() can avoid a per-step NCCL AllReduce kernel.
@@ -537,6 +542,8 @@ class CoordinatorMixin:
             request.status = Status.FAILED
             reply = self._serialize_finished_request(request, None)
             self.socket_for_receiving_requests.send_multipart(_engine_reply_frames([reply]))
+        if self._recheck_idle_wait is not None:
+            self._recheck_idle_wait()
 
     async def _drain_staging_tasks(self) -> None:
         """Wait for in-flight staging tasks so their replies are sent before teardown."""
@@ -1127,7 +1134,7 @@ class CoordinatorMixin:
             return _pack(prompt, failed_params)
 
     async def _ep_establish_consensus(
-        self, local_work: int, signal_consensus: bool
+        self, local_work: int, signal_consensus: bool, announce: bool = False
     ) -> tuple[int, bool]:
         """EP all-reduce to share work counts and pause consensus.
 
@@ -1143,6 +1150,8 @@ class CoordinatorMixin:
         Args:
             local_work: Pending request count for this rank.
             signal_consensus: True if this rank is ready to pause.
+            announce: True to pull idle EP peers into this round instead of waiting
+                for their idle waits to time out.
         Returns:
             (global_work, all_pausing): max work across EP, and whether
             all peers signaled consensus.
@@ -1166,7 +1175,10 @@ class CoordinatorMixin:
             # We have tried that and it blocks the event loop in megatron-rl.
             global_work, global_consensus = (
                 await self.expert_parallel_zmq_communicator.all_reduce_max(
-                    local_work, consensus_val, async_op=(not self.use_synchronous_zmq_collectives)
+                    local_work,
+                    consensus_val,
+                    async_op=(not self.use_synchronous_zmq_collectives),
+                    announce=announce,
                 )
             )
         else:
@@ -1174,6 +1186,41 @@ class CoordinatorMixin:
 
         nvtx_range_pop("_ep_establish_consensus")
         return global_work, global_consensus == -1
+
+    async def _wait_while_idle(self, timeout: float) -> None:
+        """Yield for up to `timeout` seconds, or until there is a reason to run the loop again.
+
+        The wait ends early when this rank has an incoming message or when an EP peer
+        announces a consensus round.
+        """
+        loop = asyncio.get_running_loop()
+        if self.is_mp_coordinator:
+            incoming = self.socket_for_receiving_requests
+        else:
+            incoming = self.model_parallel_subscriber_socket
+        woken = asyncio.Event()
+        if self.tp_ep_world_size > 1:
+            peers = self.expert_parallel_zmq_communicator.watching_announcements(loop, woken.set)
+        else:
+            peers = contextlib.nullcontext()
+
+        def on_readable() -> None:
+            if incoming.getsockopt(zmq.EVENTS) & zmq.POLLIN:
+                woken.set()
+
+        fd = incoming.getsockopt(zmq.FD)
+        loop.add_reader(fd, on_readable)
+        self._recheck_idle_wait = on_readable
+        try:
+            with peers:
+                on_readable()
+                await asyncio.wait_for(woken.wait(), timeout)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            self._recheck_idle_wait = None
+            loop.remove_reader(fd)
+        await asyncio.sleep(0)
 
     async def _world_barrier(self):
         """World-wide ZMQ all-reduce barrier for global rank consensus.

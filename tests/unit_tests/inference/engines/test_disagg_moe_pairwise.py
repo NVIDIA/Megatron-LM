@@ -173,8 +173,10 @@ def test_real_moe_ep2_handoff(tmp_path):
                         )
                         original_consensus = target._ep_establish_consensus
 
-                        async def observe_consensus(local_work, signal_consensus):
-                            result = await original_consensus(local_work, signal_consensus)
+                        async def observe_consensus(local_work, signal_consensus, **kwargs):
+                            result = await original_consensus(
+                                local_work, signal_consensus, **kwargs
+                            )
                             consensus.append((local_work, *result))
                             return result
 

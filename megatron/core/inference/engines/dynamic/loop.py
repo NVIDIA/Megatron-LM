@@ -743,7 +743,7 @@ class EngineLoopMixin:
         State-dependent behavior:
         - RUNNING: EP all-reduce to check for work, then step or idle.
         - PAUSING: EP all-reduce to reach consensus, then world barrier.
-        - PAUSED / SUSPENDED: Idle-sleep, wait for signals via schedule_requests().
+        - PAUSED / SUSPENDED: Idle-wait for signals via schedule_requests().
         - UNPAUSING / SUSPENDING / RESUMING / STOPPING: World barrier, then transition.
         - STOPPED: Teardown and exit.
         """
@@ -752,7 +752,7 @@ class EngineLoopMixin:
 
         try:
             while True:
-                self.schedule_requests()
+                received = self.schedule_requests()
 
                 if self.state in (EngineState.RUNNING, EngineState.PAUSING):
                     local_schedulable = (
@@ -764,9 +764,10 @@ class EngineLoopMixin:
                         self.pending_kv_import_count + self.pending_kv_push_count
                     )
                     global_work_from_last_consensus, _ = self._last_ep_consensus
+                    group_was_idle = global_work_from_last_consensus == 0
                     if (
                         self.tp_ep_world_size == 1
-                        or global_work_from_last_consensus == 0
+                        or group_was_idle
                         or self._ep_consensus_loop_counter % self.ep_consensus_interval == 0
                     ):
                         # selectively enter ep_establish_consensus if
@@ -781,8 +782,13 @@ class EngineLoopMixin:
                         #    had some work.
                         # In the worst case, this delays pausing by 20 steps which is around
                         # 200-400 milliseconds.
+                        announce = group_was_idle and (
+                            local_schedulable > 0 or received > 0 or local_pending_transfers > 0
+                        )
                         self._last_ep_consensus = await self._ep_establish_consensus(
-                            local_schedulable, signal_consensus=(self.state == EngineState.PAUSING)
+                            local_schedulable,
+                            signal_consensus=(self.state == EngineState.PAUSING),
+                            announce=announce,
                         )
                     global_work, all_pausing = self._last_ep_consensus
                     self._ep_consensus_loop_counter += 1
@@ -809,10 +815,10 @@ class EngineLoopMixin:
                     else:
                         # No work, but not all pausing means the engine has drained.
                         self._collect_gc_while_idle()
-                        await asyncio.sleep(0.001 if local_pending_transfers > 0 else 0.02)
+                        await self._wait_while_idle(0.001 if local_pending_transfers > 0 else 0.02)
 
                 elif self.state == EngineState.PAUSED:
-                    await asyncio.sleep(0.02)
+                    await self._wait_while_idle(0.02)
 
                 elif self.state == EngineState.UNPAUSING:
                     await self._world_barrier()
@@ -830,7 +836,7 @@ class EngineLoopMixin:
                     self._state_events[EngineState.SUSPENDED].set()
 
                 elif self.state == EngineState.SUSPENDED:
-                    await asyncio.sleep(0.02)
+                    await self._wait_while_idle(0.02)
 
                 elif self.state == EngineState.RESUMING:
                     await self._world_barrier()
