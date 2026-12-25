@@ -554,3 +554,83 @@ def test_fast_builder(
 
 if __name__ == "__main__":
     test_builder()
+
+
+def test_builder_fast_cache_load_checks_config_not_cls(monkeypatch, tmp_path):
+    """_build_megatron_dataset_splits must check isinstance(self.config, GPTDatasetConfig)."""
+    barrier_calls = []
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda *a, **kw: 0)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda *a, **kw: barrier_calls.append(1))
+
+    cfg_fast = GPTDatasetConfig(
+        random_seed=0,
+        sequence_length=16,
+        reset_position_ids=False,
+        reset_attention_mask=False,
+        eod_mask_loss=False,
+        tokenizer=Namespace(eod=0, vocab_size=100),
+        fast_cache_load=True,
+        path_to_cache=str(tmp_path),
+    )
+    builder_fast = BlendedMegatronDatasetBuilder(
+        cls=GPTDataset,
+        sizes=[10, None, None],
+        is_built_on_rank=lambda: False,
+        config=cfg_fast,
+    )
+    res_fast = builder_fast._build_megatron_dataset_splits(
+        None, [(0.0, 1.0), None, None], [10, None, None], synchronize_ranks=True
+    )
+    assert res_fast == [None, None, None]
+    assert barrier_calls == []
+
+    # When building on this rank with fast_cache_load=True, build_generic_dataset must also
+    # receive synchronize_ranks=False.
+    captured_sync = []
+
+    class _DummyGPTDataset:
+        @staticmethod
+        def build_low_level_dataset(dataset_path, config):
+            return []
+
+        @staticmethod
+        def numel_low_level_dataset(low_level_dataset):
+            return 0
+
+    builder_built = BlendedMegatronDatasetBuilder(
+        cls=_DummyGPTDataset,
+        sizes=[10, None, None],
+        is_built_on_rank=lambda: True,
+        config=cfg_fast,
+    )
+    monkeypatch.setattr(
+        builder_built,
+        "build_generic_dataset",
+        lambda cls, is_built, sync, *args: captured_sync.append(sync),
+    )
+    builder_built._build_megatron_dataset_splits(
+        None, [(0.0, 1.0), None, None], [10, None, None], synchronize_ranks=True
+    )
+    assert captured_sync == [False]
+
+    # With fast_cache_load=False, synchronize_ranks=True must still synchronize via barrier.
+    cfg_sync = GPTDatasetConfig(
+        random_seed=0,
+        sequence_length=16,
+        reset_position_ids=False,
+        reset_attention_mask=False,
+        eod_mask_loss=False,
+        tokenizer=Namespace(eod=0, vocab_size=100),
+        fast_cache_load=False,
+    )
+    builder_sync = BlendedMegatronDatasetBuilder(
+        cls=GPTDataset,
+        sizes=[10, None, None],
+        is_built_on_rank=lambda: False,
+        config=cfg_sync,
+    )
+    builder_sync._build_megatron_dataset_splits(
+        None, [(0.0, 1.0), None, None], [10, None, None], synchronize_ranks=True
+    )
+    assert len(barrier_calls) == 1
