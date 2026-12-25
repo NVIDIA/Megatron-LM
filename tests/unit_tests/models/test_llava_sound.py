@@ -19,6 +19,28 @@ from megatron.core.models.multimodal.llava_model import (
     SOUND_TOKEN,
     LLaVAModel,
 )
+from megatron.core.transformer.module import MegatronModule
+
+
+@pytest.mark.parametrize("ownership", ["none", "explicit", "collection"])
+def test_sound_module_uses_the_owning_tensor_parallel_group(ownership):
+    """Only modules without their own group inherit the LLaVA tensor-parallel group."""
+    model = SimpleNamespace(pg_collection=SimpleNamespace(tp=object()))
+    sound = MegatronModule(config=SimpleNamespace())
+    original = object()
+    if ownership == "explicit":
+        sound.tp_group = original
+    elif ownership == "collection":
+        sound.pg_collection = SimpleNamespace(tp=original)
+
+    LLaVAModel._give_tp_group_to(model, sound)
+
+    if ownership == "collection":
+        assert not hasattr(sound, "tp_group")
+        assert sound.pg_collection.tp is original
+    else:
+        assert sound.tp_group is (original if ownership == "explicit" else model.pg_collection.tp)
+
 
 # ---------------------------------------------------------------------------
 # Sentinel constants
