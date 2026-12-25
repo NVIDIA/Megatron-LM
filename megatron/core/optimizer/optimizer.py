@@ -313,6 +313,29 @@ def copy_optimizer_param_metadata(destination: torch.Tensor, source: torch.Tenso
         destination.is_word_embedding_parameter = source.is_word_embedding_parameter
 
 
+def _clip_optimizer_grads_by_total_norm(
+    optimizer: Any,
+    params: List[torch.nn.Parameter],
+    max_norm: float,
+    total_norm: Union[float, torch.Tensor],
+    use_decoupled_grad: bool,
+) -> None:
+    """Clip the gradients of ``params`` owned by ``optimizer`` by the total norm.
+
+    Megatron optimizers may change how their gradients are clipped (see
+    ``MegatronOptimizer._clip_grads_by_total_norm``); other optimizers use the FP32 multi-tensor
+    scaling.
+    """
+    if isinstance(optimizer, MegatronOptimizer):
+        optimizer._clip_grads_by_total_norm(
+            params, max_norm, total_norm, use_decoupled_grad=use_decoupled_grad
+        )
+    else:
+        clip_grad_by_total_norm_fp32(
+            params, max_norm, total_norm, use_decoupled_grad=use_decoupled_grad
+        )
+
+
 class MegatronOptimizer(ABC):
     """
     Base class for all Megatron optimizers.
@@ -591,6 +614,18 @@ class MegatronOptimizer(ABC):
             return True
         return False
 
+    def _clip_grads_by_total_norm(
+        self,
+        params: List[torch.nn.Parameter],
+        max_norm: float,
+        total_norm: Union[float, torch.Tensor],
+        use_decoupled_grad: bool,
+    ) -> None:
+        """Clip the gradients of ``params`` (owned by this optimizer) by the total norm."""
+        clip_grad_by_total_norm_fp32(
+            params, max_norm, total_norm, use_decoupled_grad=use_decoupled_grad
+        )
+
     def clip_grad_norm(self, clip_grad: float) -> float:
         """Compute and return grad norm, also clip grads.
 
@@ -614,7 +649,8 @@ class MegatronOptimizer(ABC):
                 else:
                     main_params.append(p)
             if main_params:
-                clip_grad_by_total_norm_fp32(
+                _clip_optimizer_grads_by_total_norm(
+                    self,
                     main_params,
                     clip_grad,
                     grad_norm,
@@ -624,7 +660,8 @@ class MegatronOptimizer(ABC):
                 group_grad_norm = self.grad_norms_by_group.get(grad_norm_group)
                 if group_grad_norm is None:
                     continue
-                clip_grad_by_total_norm_fp32(
+                _clip_optimizer_grads_by_total_norm(
+                    self,
                     grouped_params,
                     clip_grad,
                     group_grad_norm,
@@ -2443,7 +2480,8 @@ class ChainedOptimizer(MegatronOptimizer):
 
             if optimizer.config.clip_grad > 0.0:
                 if main_params:
-                    clip_grad_by_total_norm_fp32(
+                    _clip_optimizer_grads_by_total_norm(
+                        optimizer,
                         main_params,
                         max_norm=optimizer.config.clip_grad,
                         total_norm=grad_norm,
@@ -2453,7 +2491,8 @@ class ChainedOptimizer(MegatronOptimizer):
                     group_grad_norm = self.grad_norms_by_group.get(grad_norm_group)
                     if group_grad_norm is None:
                         continue
-                    clip_grad_by_total_norm_fp32(
+                    _clip_optimizer_grads_by_total_norm(
+                        optimizer,
                         grouped_params,
                         max_norm=optimizer.config.clip_grad,
                         total_norm=group_grad_norm,
