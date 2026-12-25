@@ -18,21 +18,31 @@ PHASES = ("prod", "experimental")
 class _SelectionOutput:
     def __init__(self, output: Path):
         self.output = output
+        self._collection_order: dict[str, int] = {}
+
+    def pytest_itemcollected(self, item) -> None:
+        # Testmon's pytest_collection_modifyitems reorders items by recorded duration; remember
+        # pytest's collection order so selected tests still run in declaration order.
+        self._collection_order.setdefault(item.nodeid, len(self._collection_order))
 
     def pytest_collection_finish(self, session) -> None:
         # " single_rank" after a node id tells run_ci_test.sh which selected tests have that
         # marker: its one-GPU shards get those ids only. " ranks=N" gives a large test's ranks
         # (its marker's, one by default) for the unit-tests-large scope, which collects with
         # this plugin through the unit tests' conftest. Testmon never selects a large test.
-        selected_tests = set()
-        for item in session.items:
+        items = sorted(
+            session.items,
+            key=lambda item: self._collection_order.get(item.nodeid, len(self._collection_order)),
+        )
+        selected_tests: dict[str, None] = {}
+        for item in items:
             nodeid = item.nodeid
             if item.get_closest_marker("single_rank"):
                 nodeid += " single_rank"
             if large := item.get_closest_marker("large"):
                 nodeid += f" ranks={large.kwargs.get('ranks', 1)}"
-            selected_tests.add(nodeid)
-        self.output.write_text("".join(f"{nodeid}\n" for nodeid in sorted(selected_tests)))
+            selected_tests.setdefault(nodeid, None)
+        self.output.write_text("".join(f"{nodeid}\n" for nodeid in selected_tests))
 
 
 def _database(cache_dir: Path, phase: str) -> Path:
