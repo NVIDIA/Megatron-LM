@@ -352,11 +352,9 @@ class TestMoESingleGroupedWeightNumerics:
                     elif precision == "nvfp4":
                         if not is_grouped_nvfp4tensor(param):
                             continue
-                        packed_start, packed_end, bucket_id = buffer.nvfp4_packed_param_index_map[
-                            param
-                        ]
+                        packed_start, packed_end, bucket_id = buffer.packed_param_index_map[param]
                         assert bucket_id == bucket.bucket_id
-                        bucket_start, _ = buffer.nvfp4_packed_bucket_indices[bucket_id]
+                        bucket_start, _ = buffer.packed_bucket_indices[bucket_id]
                         expected = bucket.param_data.view(-1)[
                             packed_start - bucket_start : packed_end - bucket_start
                         ]

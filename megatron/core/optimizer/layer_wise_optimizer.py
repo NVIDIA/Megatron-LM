@@ -13,7 +13,6 @@ from megatron.core.dist_checkpointing.dict_utils import nested_values
 from megatron.core.dist_checkpointing.mapping import LocalNonpersistentObject, ShardedStateDict
 from megatron.core.distributed.param_and_grad_buffer import (
     _compute_default_per_buffer_param_layout,
-    _param_uses_quantized_storage,
     group_params_for_buffers,
 )
 from megatron.core.distributed.param_gather import (
@@ -23,6 +22,7 @@ from megatron.core.distributed.param_gather import (
 )
 from megatron.core.full_cuda_graph import FullIterationGradCopy
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.quantization.param_gather_formats import uses_quantized_storage
 from megatron.core.utils import get_model_config, get_pg_rank, get_pg_size, log_single_rank
 
 from ..fp8_utils import is_blockwise_float8tensor, is_mxfp8tensor
@@ -970,7 +970,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         for optimizer in optimizers:
             for group in optimizer.param_groups:
                 for param in group['params']:
-                    if not _param_uses_quantized_storage(param):
+                    if not uses_quantized_storage(param):
                         continue
                     if is_mxfp8tensor(param) and reuse_grad_buf:
                         continue
@@ -997,7 +997,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         """
         for params_list in (self.dp_cp_params_list, self.expt_dp_params_list):
             for param in (p for owned in params_list or [] for p in owned):
-                if not _param_uses_quantized_storage(param):
+                if not uses_quantized_storage(param):
                     continue
                 if not (is_mxfp8tensor(param) or is_blockwise_float8tensor(param)):
                     raise ValueError(
@@ -1269,7 +1269,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             transports = {}
             for rank, params in enumerate(params_list):
                 for param in params:
-                    key = (_param_uses_quantized_storage(param), param.dtype)
+                    key = (uses_quantized_storage(param), param.dtype)
                     transports.setdefault(key, [[] for _ in params_list])[rank].append(param)
             rank = get_pg_rank(group)
             for (quantized, _), transport_params_list in transports.items():

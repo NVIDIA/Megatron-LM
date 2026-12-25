@@ -22,6 +22,10 @@ from megatron.core.distributed.param_and_grad_buffer import (
     partition_buckets,
 )
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.quantization.param_gather_formats import (
+    MXFP8ParamGatherFormat,
+    PlainParamGatherFormat,
+)
 from megatron.core.transformer import TransformerConfig
 from tests.unit_tests.test_utilities import TestModel, Utils
 
@@ -931,7 +935,7 @@ class TestFP32LocalGradAccumulation:
 
 
 class TestNVFP4IndexMaps:
-    """Tests for NVFP4 dual index map (param_index_map and nvfp4_packed_param_index_map).
+    """Tests for NVFP4 dual index map (param_index_map and packed_param_index_map).
 
     These tests mock NVFP4 functions and CUDA so they run on CPU without GPUs.
     The mocking replaces is_nvfp4tensor (to treat regular bf16 params as NVFP4),
@@ -1002,15 +1006,15 @@ class TestNVFP4IndexMaps:
 
         with (
             mock.patch(
-                'megatron.core.distributed.param_and_grad_buffer.is_nvfp4tensor',
+                'megatron.core.quantization.param_gather_formats.is_nvfp4tensor',
                 side_effect=mock_is_nvfp4,
             ),
             mock.patch(
-                'megatron.core.distributed.param_and_grad_buffer.get_nvfp4_rowwise_packed_shape',
+                'megatron.core.quantization.param_gather_formats.get_nvfp4_rowwise_packed_shape',
                 side_effect=mock_packed_shape,
             ),
             mock.patch(
-                'megatron.core.distributed.param_and_grad_buffer.modify_nvfp4_rowwise_storage'
+                'megatron.core.quantization.param_gather_formats.modify_nvfp4_rowwise_storage'
             ),
             mock.patch('torch.cuda.current_device', return_value='cpu'),
         ):
@@ -1041,11 +1045,11 @@ class TestNVFP4IndexMaps:
         # distributed optimizer allocates, and is not padded here.
         assert buffer.param_index_map[params[1]] == (0, 10000, 0)
         assert buffer.param_index_map[params[0]] == (10048, 20048, 0)
-        assert buffer.nvfp4_packed_param_index_map[params[1]] == (0, 5000, 0)
-        assert buffer.nvfp4_packed_param_index_map[params[0]] == (5000, 10000, 0)
+        assert buffer.packed_param_index_map[params[1]] == (0, 5000, 0)
+        assert buffer.packed_param_index_map[params[0]] == (5000, 10000, 0)
 
         assert buffer.numel == 20048
-        assert buffer.nvfp4_packed_numel == 10000
+        assert buffer.packed_numel == 10000
 
     def test_non_nvfp4_exact_values_match_original(self):
         """Non-NVFP4 param_index_map values should be identical to original behavior."""
@@ -1097,13 +1101,13 @@ class TestNVFP4IndexMaps:
             assert end - start == param.data.nelement()
 
         for param in params:
-            start, end, _ = buffer.nvfp4_packed_param_index_map[param]
+            start, end, _ = buffer.packed_param_index_map[param]
             assert start % 64 == 0, f"Packed start {start} should be 64-aligned"
             assert end - start == param.data.nelement() // 2
 
         # Buffer numel should be divisible by dp_world_size.
         assert buffer.numel % dp_world_size == 0
-        assert buffer.nvfp4_packed_numel % dp_world_size == 0
+        assert buffer.packed_numel % dp_world_size == 0
 
     def test_nvfp4_mixed_params(self):
         """Test buffer with a mix of NVFP4 and non-NVFP4 params."""
@@ -1114,12 +1118,12 @@ class TestNVFP4IndexMaps:
         buffer, params = self._make_buffer(param_shapes, nvfp4_param_indices={0})
 
         # Non-NVFP4 param should have same span in both maps.
-        packed_start, packed_end, _ = buffer.nvfp4_packed_param_index_map[params[1]]
+        packed_start, packed_end, _ = buffer.packed_param_index_map[params[1]]
         unpacked_start, unpacked_end, _ = buffer.param_index_map[params[1]]
         assert packed_end - packed_start == unpacked_end - unpacked_start == 100
 
         # NVFP4 param should have half the span in packed map.
-        packed_start, packed_end, _ = buffer.nvfp4_packed_param_index_map[params[0]]
+        packed_start, packed_end, _ = buffer.packed_param_index_map[params[0]]
         unpacked_start, unpacked_end, _ = buffer.param_index_map[params[0]]
         assert packed_end - packed_start == 5000  # numel // 2.
         assert unpacked_end - unpacked_start == 10000  # Full numel.
@@ -1135,16 +1139,8 @@ class TestNVFP4IndexMaps:
         small_packed_start = large_packed_end
         small_packed_end = small_packed_start + 10 * 20 // 2  # 10100.
 
-        assert buffer.nvfp4_packed_param_index_map[params[1]] == (
-            large_packed_start,
-            large_packed_end,
-            0,
-        )
-        assert buffer.nvfp4_packed_param_index_map[params[0]] == (
-            small_packed_start,
-            small_packed_end,
-            0,
-        )
+        assert buffer.packed_param_index_map[params[1]] == (large_packed_start, large_packed_end, 0)
+        assert buffer.packed_param_index_map[params[0]] == (small_packed_start, small_packed_end, 0)
 
         large_unpacked_start = 0
         large_unpacked_end = 100 * 200  # 20000.
@@ -1614,8 +1610,12 @@ class TestRegisterUbPoolHook:
             mock.patch("torch.distributed.barrier"),
             mock.patch("torch.distributed.all_reduce"),
             mock.patch(
-                f"{pgb}._param_uses_quantized_storage",
-                side_effect=lambda p: any(p is params[i] for i in quantized),
+                "megatron.core.distributed.param_and_grad_buffer.infer_param_format",
+                side_effect=lambda p, ddp_config=None: (
+                    MXFP8ParamGatherFormat(reuse_grad_buffer=reuse_grad_buf)
+                    if any(p is params[i] for i in quantized)
+                    else PlainParamGatherFormat()
+                ),
             ),
         ):
             buffer = _ParamAndGradBuffer(
@@ -1747,6 +1747,13 @@ def _nvfp4_and_mxfp8_supported():
         return False
 
 
+def _gathers_high_precision_copy(buffer):
+    """Whether the buffer's all-gather moves a BF16 copy through its gradient memory."""
+    return any(
+        param_format.gathers_high_precision_copy for param_format in buffer.param_formats.values()
+    )
+
+
 @pytest.mark.launch_on_gb200
 @pytest.mark.skipif(not _nvfp4_and_mxfp8_supported(), reason="Requires NVFP4 and MXFP8 support")
 @pytest.mark.parametrize("reuse_grad_buf_for_mxfp8_param_ag", [True, False])
@@ -1834,9 +1841,9 @@ def test_fp4_model_mxfp8_and_nvfp4_params_get_separate_buffers(
     mxfp8_buffer = buffers_by_params[frozenset(mxfp8_params)]
     bf16_buffer = buffers_by_params[frozenset(bf16_params)]
     assert nvfp4_buffer.param_dtype == mxfp8_buffer.param_dtype == torch.uint8
-    assert nvfp4_buffer.has_nvfp4_params and not nvfp4_buffer.uses_mxfp8_grad_buf_ag
-    assert not mxfp8_buffer.has_nvfp4_params and mxfp8_buffer.uses_mxfp8_grad_buf_ag
-    assert not bf16_buffer.uses_mxfp8_grad_buf_ag
+    assert nvfp4_buffer.has_packed_params and not _gathers_high_precision_copy(nvfp4_buffer)
+    assert not mxfp8_buffer.has_packed_params and _gathers_high_precision_copy(mxfp8_buffer)
+    assert not _gathers_high_precision_copy(bf16_buffer)
 
     # Every bucket lands in exactly one bucket group, and the param all-gather chain covers all.
     grouped_buckets = [bucket for group in ddp_model.bucket_groups for bucket in group.buckets]
