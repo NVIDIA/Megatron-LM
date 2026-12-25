@@ -14,10 +14,16 @@ buckets for that reason. None of this needs a GPU to pin.
 """
 
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
-from megatron.core.optimizer.optimizer import ChainedOptimizer, MegatronOptimizer
+from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer.optimizer import (
+    ChainedOptimizer,
+    MegatronOptimizer,
+    MixedPrecisionOptimizer,
+)
 
 
 class _FakeModelChunk:
@@ -244,3 +250,100 @@ def test_base_optimizer_refresh_is_a_no_op():
         def sharded_state_dict(self, model_sharded_state_dict, is_loading=False, metadata=None): ...
 
     _Bare().quantize_and_sync_model_params_from_main_params()
+
+
+def test_nvfp4_quantize_runs_in_step_with_ready_grads_and_resync_paths():
+    """NVFP4 quantization runs inside step_with_ready_grads() and explicit resync paths,
+    not inside _copy_main_params_to_param_buffer(), so --optimizer-cuda-graph captures it."""
+    events = []
+    opt = SimpleNamespace(
+        config=SimpleNamespace(
+            timers=None, reuse_grad_buf_for_mxfp8_param_ag=True, overlap_param_gather=True
+        ),
+        is_stub_optimizer=False,
+        optimizer=SimpleNamespace(step=lambda: events.append("inner-step")),
+        _post_optimizer_step=lambda: events.append("post-step"),
+        _copy_main_params_to_param_buffer=lambda: events.append("param-buf"),
+        _quantize_nvfp4_main_params_to_model_params=lambda: events.append("nvfp4-quant"),
+    )
+    assert MixedPrecisionOptimizer.step_with_ready_grads(opt)
+    assert events == ["inner-step", "post-step", "nvfp4-quant"]
+
+    events.clear()
+    opt.config.overlap_param_gather = False
+    assert MixedPrecisionOptimizer.step_with_ready_grads(opt)
+    assert events == ["inner-step", "post-step", "param-buf", "nvfp4-quant"]
+
+    events.clear()
+    chunk = SimpleNamespace(zero_grad_buffer=lambda: events.append("zero"))
+    dist_opt = SimpleNamespace(
+        is_stub_optimizer=False,
+        config=SimpleNamespace(reuse_grad_buf_for_mxfp8_param_ag=True, overlap_param_gather=True),
+        model_chunks=[chunk],
+        _copy_main_params_to_param_buffer=lambda: events.append("param-buf"),
+        _quantize_nvfp4_main_params_to_model_params=lambda: events.append("nvfp4-quant"),
+    )
+    DistributedOptimizer.prepare_model_params_for_param_sync(dist_opt)
+    assert events == ["zero", "param-buf", "nvfp4-quant"]
+
+    events.clear()
+    DistributedOptimizer._stage_model_params_from_main_params(dist_opt)
+    assert events == ["param-buf", "nvfp4-quant"]
+
+    events.clear()
+    chained_member = SimpleNamespace(
+        is_stub_optimizer=False,
+        config=dist_opt.config,
+        model_chunks=[chunk],
+        _copy_main_params_to_param_buffer=lambda: events.append("param-buf"),
+        _quantize_nvfp4_main_params_to_model_params=lambda: events.append("nvfp4-quant"),
+    )
+    chained = SimpleNamespace(config=dist_opt.config, chained_optimizers=[chained_member])
+    with mock.patch(
+        "megatron.core.optimizer.distrib_optimizer.DistributedOptimizer", type(chained_member)
+    ):
+        ChainedOptimizer.prepare_model_params_for_param_sync(chained)
+    assert events == ["zero", "param-buf", "nvfp4-quant"]
+
+    # _copy_main_params_to_param_buffer itself must not re-quantize NVFP4 params.
+    stub_dist = SimpleNamespace(
+        ddp_config=SimpleNamespace(use_megatron_fsdp=False, fp4_param_gather=True),
+        config=SimpleNamespace(use_precision_aware_optimizer_no_fp8_or_ds_fp8=False),
+        shard_fp32_from_float16_groups=[],
+        model_float16_groups=[],
+        model_chunks=[
+            SimpleNamespace(reset_param_sync_dispatch_state=lambda: events.append("rst"))
+        ],
+    )
+    events.clear()
+    with mock.patch(
+        "megatron.core.optimizer.distrib_optimizer.quantize_nvfp4_param_shard"
+    ) as mock_quant:
+        DistributedOptimizer._copy_main_params_to_param_buffer(stub_dist)
+    mock_quant.assert_not_called()
+    assert events == ["rst"]
+
+    # _quantize_nvfp4_main_params_to_model_params dispatches quantize_nvfp4_param_shard
+    # only when active and fp4_param_gather is enabled.
+    quant_dist = SimpleNamespace(
+        is_stub_optimizer=False,
+        ddp_config=SimpleNamespace(use_megatron_fsdp=False, fp4_param_gather=True),
+        config=SimpleNamespace(use_precision_aware_optimizer_no_fp8_or_ds_fp8=False),
+        data_parallel_group="dp_group",
+        _get_nvfp4_params_and_shard_fp32_from_nvfp4=lambda: (["w"], ["m"], [0]),
+    )
+    with mock.patch(
+        "megatron.core.optimizer.distrib_optimizer.quantize_nvfp4_param_shard"
+    ) as mock_quant:
+        DistributedOptimizer._quantize_nvfp4_main_params_to_model_params(quant_dist)
+        mock_quant.assert_called_once_with(["w"], ["m"], [0], "dp_group")
+
+        mock_quant.reset_mock()
+        quant_dist.is_stub_optimizer = True
+        DistributedOptimizer._quantize_nvfp4_main_params_to_model_params(quant_dist)
+        mock_quant.assert_not_called()
+
+        quant_dist.is_stub_optimizer = False
+        quant_dist.ddp_config.fp4_param_gather = False
+        DistributedOptimizer._quantize_nvfp4_main_params_to_model_params(quant_dist)
+        mock_quant.assert_not_called()
