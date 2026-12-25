@@ -1717,6 +1717,16 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "torch.use_deterministic_algorithms(True), as --deterministic-mode sets it.",
     ),
     KernelEntry(
+        name="qwen4_exp_fused_ops",
+        sources=("megatron/bridge/models/qwen/qwen4_exp/modeling/fused_ops.py",),
+        tests=(K + "test_qwen4_exp_kernels.py",),
+        kind="triton",
+        notes="Fused Triton GDN gated output RMSNorm (sigmoid/SiLU) and GatedResidual full-mix, "
+        "stream inject, and lookahead grouped RMSNorm. Backward weight gradients reduce fixed "
+        "per-partition FP32 partials in fixed order (no atomics). The replay covers outputs and "
+        "all input/weight gradients under contention.",
+    ),
+    KernelEntry(
         name="qwen4_exp_frozen_ep_ngram_lookup",
         sources=("megatron/bridge/models/qwen/qwen4_exp/modeling/ep_ngram_embedding.py",),
         kind="torch-op",

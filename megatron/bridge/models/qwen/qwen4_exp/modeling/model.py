@@ -17,13 +17,23 @@
 
 """Qwen4-Exp integration with the unmodified Megatron-Core Hybrid decoder."""
 
+import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
 
 from megatron.bridge.models.qwen.qwen3.modeling.rope import Qwen3VLMultimodalRotaryEmbedding
-from megatron.bridge.models.qwen.qwen4_exp.modeling.gated_residual import GatedResidualOutputMixer
+from megatron.bridge.models.qwen.qwen4_exp.modeling.fused_ops import (
+    _clear_gr_norm_stash,
+    can_use_fused_gdn_norm,
+    fused_gdn_gated_norm,
+    wire_gr_stack_cross_layer_lookahead,
+)
+from megatron.bridge.models.qwen.qwen4_exp.modeling.gated_residual import (
+    GatedResidualHyperConnection,
+    GatedResidualOutputMixer,
+)
 from megatron.core import tensor_parallel
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
@@ -37,6 +47,7 @@ from megatron.core.transformer.transformer_layer import (
     HyperConnectionTransformerLayer,
     TransformerLayerSubmodules,
 )
+from megatron.core.utils import ensure_params_ready
 
 if TYPE_CHECKING:
     from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_config import Qwen4ExpTransformerConfig
@@ -82,6 +93,12 @@ class Qwen4ExpTransformerLayer(HyperConnectionTransformerLayer):
                 layer_number=self.layer_number,
                 pg_collection=self.pg_collection,
             )
+        attn_hc = getattr(self, "self_attention_hyper_connection", None)
+        mlp_hc = getattr(self, "mlp_hyper_connection", None)
+        if isinstance(attn_hc, GatedResidualHyperConnection) and isinstance(
+            mlp_hc, GatedResidualHyperConnection
+        ):
+            attn_hc._gr_next_hc = weakref.ref(mlp_hc)
 
     def _forward_attention(
         self, hidden_states: torch.Tensor, *args: object, **kwargs: object
@@ -95,6 +112,29 @@ class Qwen4ExpGatedDeltaNet(GatedDeltaNet):
     """Keep the SiLU convolution while using a separate sigmoid output gate."""
 
     def _apply_gated_norm(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        if getattr(self.config, "qwen4_fused_ops", False):
+            out_norm = getattr(self, "out_norm", None)
+            weight = getattr(out_norm, "weight", None)
+            if weight is not None:
+                ensure_params_ready((weight,))
+            activation = can_use_fused_gdn_norm(self, x, gate)
+            if activation is not None:
+                zero_centered = bool(
+                    getattr(
+                        out_norm,
+                        "zero_centered_gamma",
+                        getattr(self.config, "layernorm_zero_centered_gamma", False),
+                    )
+                )
+                out = fused_gdn_gated_norm(
+                    x,
+                    gate,
+                    out_norm.weight,
+                    out_norm.eps,
+                    zero_centered=zero_centered,
+                    activation=activation,
+                )
+                return out.reshape(-1, x.shape[-1])
         x_dtype = x.dtype
         normalized = self.out_norm(x.reshape(-1, x.shape[-1]))
         gate = gate.reshape(-1, gate.shape[-1]).float()
@@ -127,6 +167,7 @@ class Qwen4ExpHybridStack(HybridStack):
         self.post_layer_norm = True
         if self.post_process:
             self.final_norm = GatedResidualOutputMixer(config)
+        wire_gr_stack_cross_layer_lookahead(self, GatedResidualHyperConnection)
 
 
 class _Qwen4ExpMultimodalRotaryEmbedding(Qwen3VLMultimodalRotaryEmbedding):
@@ -243,6 +284,7 @@ class Qwen4ExpHybridModel(HybridModel):
                 **kwargs,
             )
         finally:
+            _clear_gr_norm_stash()
             if multimodal_rope:
                 self.rotary_pos_emb.position_ids = None
                 self.rotary_pos_emb.packed_seq_params = None

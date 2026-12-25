@@ -24,6 +24,13 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
+from megatron.bridge.models.qwen.qwen4_exp.modeling.fused_ops import (
+    can_use_fused_gr_full,
+    can_use_gr_inject,
+    fused_gr_full_mix,
+    fused_gr_inject,
+    resolve_next_gr_hc,
+)
 from megatron.bridge.models.qwen.qwen4_exp.modeling.gated_residual_math import (
     activate_residual_gate,
     mix_residual_streams,
@@ -121,7 +128,7 @@ class GatedResidualHyperConnection(MegatronModule):
             for param in self.parameters():
                 setattr(param, "sequence_parallel", True)
 
-    def _mix(self, hidden_states: Tensor) -> Tuple[Tensor, Optional[Tensor]]:
+    def _mix_unfused(self, hidden_states: Tensor) -> Tuple[Tensor, Optional[Tensor]]:
         n = self.n
         xn = gated_residual_group_rmsnorm(hidden_states, self.hc_norm.weight, n, self.norm_eps)
         down = activate_residual_gate(self.input_mix_weight_down(xn), n)
@@ -130,6 +137,26 @@ class GatedResidualHyperConnection(MegatronModule):
             return block_input, None
         inject = 2.0 * torch.sigmoid(self.block_inject_weight(xn) / n)  # [s, b, n]
         return block_input, inject
+
+    def _mix(self, hidden_states: Tensor) -> Tuple[Tensor, Optional[Tensor]]:
+        if getattr(self.config, "qwen4_fused_ops", False) and can_use_fused_gr_full(
+            self, hidden_states
+        ):
+            w_inj = (
+                self.block_inject_weight.weight if self.block_inject_weight is not None else None
+            )
+            block_input, inject, _ = fused_gr_full_mix(
+                hidden_states,
+                self.hc_norm.weight,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                w_inj,
+                self.n,
+                self.norm_eps,
+                return_residual=False,
+            )
+            return block_input, inject
+        return self._mix_unfused(hidden_states)
 
     def forward(
         self,
@@ -154,7 +181,28 @@ class GatedResidualHyperConnection(MegatronModule):
         """
         if mhc_recompute_manager is not None or checkpoint_fn is not None:
             raise NotImplementedError("Qwen4-Exp gated residual recomputation is not supported.")
-        block_input, inject = self._mix(hidden_states)
+        if getattr(self.config, "qwen4_fused_ops", False) and can_use_fused_gr_full(
+            self, hidden_states
+        ):
+            w_inj = (
+                self.block_inject_weight.weight if self.block_inject_weight is not None else None
+            )
+            block_input, inject, residual = fused_gr_full_mix(
+                hidden_states,
+                self.hc_norm.weight,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                w_inj,
+                self.n,
+                self.norm_eps,
+                return_residual=return_residual,
+            )
+            h_res = hidden_states.new_empty(0)
+            if return_residual:
+                assert residual is not None
+                return block_input, h_res, inject, residual
+            return block_input, h_res, inject
+        block_input, inject = self._mix_unfused(hidden_states)
         # Core carries tensor-only residual state. Identity mixing needs no matrix.
         h_res = hidden_states.new_empty(0)
         if return_residual:
@@ -209,6 +257,12 @@ class GatedResidualHyperConnection(MegatronModule):
             raise NotImplementedError("Qwen4-Exp gated residual recomputation is not supported.")
         x, bias = layer_output_with_bias
         if dropout_prob == 0.0 or not training:
+            if getattr(self.config, "qwen4_fused_ops", False) and can_use_gr_inject(
+                original_residual, h_post, x, bias, self.n
+            ):
+                return fused_gr_inject(
+                    original_residual, h_post, x, self.n, next_hc=resolve_next_gr_hc(self)
+                )
             return self._inject(original_residual, h_post, x, bias, self.n)
         from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 
