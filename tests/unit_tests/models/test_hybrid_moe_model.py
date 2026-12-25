@@ -308,6 +308,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "moe_shared_expert_intermediate_size": 3712,
     "moe_shared_expert_glu_interleave_size": None,
     "moe_shared_expert_overlap": False,
+    "moe_token_dedup": False,
     "moe_token_dispatcher_type": "alltoall",
     "moe_token_drop_policy": "probs",
     "moe_token_dropping": False,
