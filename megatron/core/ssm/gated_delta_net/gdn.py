@@ -166,6 +166,10 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         )
         self.gated_delta_rule = self.core_attention
 
+    def _supports_chunkwise_cp(self) -> bool:
+        """GDN's FLA backend implements chunkwise context parallelism."""
+        return self.config.gdn_kernel_backend == "fla"
+
     def _get_feat_dim_split(self, cp_size: int) -> tuple[int, int, int, int]:
         """Return projection split sizes for the runtime head-parallel CP size."""
         self._validate_runtime_cp_size(cp_size)
@@ -242,6 +246,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
 
         cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
         cp_size = get_pg_size(cp_group)
+        self._validate_chunkwise_cp_size(cp_size)
 
         seq_len, batch, _ = hidden_states.shape
         seq_len = seq_len * self.sp_size * cp_size
