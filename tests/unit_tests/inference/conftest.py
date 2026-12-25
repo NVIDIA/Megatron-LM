@@ -4,7 +4,6 @@ import pytest
 import torch
 
 from megatron.core.tuning import AutotunePolicy, install
-from megatron.core.tuning.policy import DEFAULT_MODULES
 from tests.unit_tests.test_utilities import Utils, frozen_heap
 
 
@@ -32,7 +31,7 @@ def pinned_triton_autotune():
     autotuned kernel at its first shape, which dominated the hybrid-model tests (FLA's gated
     delta rule among them). The timed winner depends on the machine, so no test can rely on it.
     """
-    install(AutotunePolicy(mode="pinned", modules=DEFAULT_MODULES + ("fla",)))
+    install(AutotunePolicy(mode="pinned"))
     yield
     install()
 
