@@ -450,6 +450,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "moe_mlp_glu_interleave_size": None,
     "use_transformer_engine_op_fuser": False,
     "moe_single_grouped_weight": False,
+    "moe_use_torch_grouped_mm": False,
     "moe_single_grouped_bias": False,
     "sequence_packing_scheduler": None,
     "moe_hybridep_pad_uneven_dispatch_inputs": False,

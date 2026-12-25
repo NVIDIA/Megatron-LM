@@ -685,7 +685,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="moe_experts",
-        sources=("megatron/core/transformer/moe/experts.py",),
+        sources=(
+            "megatron/core/transformer/moe/experts.py",
+            "megatron/core/transformer/moe/torch_grouped_mm.py",
+        ),
         tests=(
             "tests/unit_tests/inference/test_moe_dispatching_and_routing.py",
             K + "test_moe_kernels.py",
@@ -693,10 +696,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_te_wrappers.py",
         ),
         kind="te-wrapper",
-        notes="TEGroupedMLP / SequentialMLP on uneven expert loads including an empty expert. "
-        "FlashInfer MXFP8/BF16 experts: top-k=1 side-stream graph replay matches serial. "
-        "test_te_wrappers covers the canonical cuDNN grouped MLP selection and precision-specific "
-        "determinism contract with discrete expert parameters.",
+        notes="TEGroupedMLP / SequentialMLP / torch._grouped_mm on uneven expert loads including an "
+        "empty expert. FlashInfer MXFP8/BF16 experts: top-k=1 side-stream graph replay matches "
+        "serial. test_te_wrappers covers the canonical cuDNN grouped MLP selection and "
+        "precision-specific determinism contract with discrete expert parameters.",
     ),
     KernelEntry(
         name="moe_fused_a2a",

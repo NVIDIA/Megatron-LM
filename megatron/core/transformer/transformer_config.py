@@ -1199,6 +1199,20 @@ class TransformerConfig(ModelParallelConfig):
     graphs. Enabling the Transformer Engine operation fuser also enables this option.
     """
 
+    moe_use_torch_grouped_mm: bool = False
+    """Run ``TEGroupedMLP`` expert GEMMs with PyTorch's native ``torch._grouped_mm``.
+
+    One grouped kernel per projection, driven by device-resident expert offsets, instead of
+    TE GroupedLinear's host ``tokens_per_expert.tolist()`` and per-expert GEMM loop. It
+    applies only to BF16 experts with ``moe_grouped_gemm=True`` and per-expert weights
+    whose dimensions are multiples of 8, on a GPU where ``torch._grouped_mm`` has a native
+    BF16 kernel. Layers that use the TE op fuser, ``moe_use_grouped_tensor``, FP8/FP4 (global
+    or per-layer), ``add_bias_linear``, expert tensor parallelism or GTP-sharded weights,
+    ``gradient_accumulation_fusion`` or ``delay_wgrad_compute`` keep TE GroupedLinear and
+    log why. Note: the alltoall dispatcher still synchronizes on ``tokens_per_expert``
+    itself; this flag removes the expert-side sync and per-expert loop only.
+    """
+
     moe_single_grouped_weight: bool = False
     """When using TE GroupedLinear for MoE experts, store expert weights as a single grouped
     parameter via Transformer Engine's `GroupedTensor`. Requires ``moe_grouped_gemm=True`` and

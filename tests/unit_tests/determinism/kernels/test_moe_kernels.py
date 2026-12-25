@@ -1559,6 +1559,88 @@ class TestMoEModules:
             what=f"TEGroupedMLP[grouped_tensor={use_grouped_tensor}]",
         )
 
+    @pytest.mark.single_rank
+    def test_torch_grouped_linear_replays_bit_exact(self):
+        """Native torch._grouped_mm forward, dgrad, and per-expert wgrad replay bit-exactly."""
+        from megatron.core.transformer.moe.torch_grouped_mm import (
+            _TorchGroupedLinearFn,
+            is_torch_grouped_mm_available,
+            is_torch_grouped_mm_supported,
+            tokens_per_expert_to_offsets,
+        )
+
+        if not is_torch_grouped_mm_available():
+            pytest.skip("torch._grouped_mm is not available in this PyTorch build")
+        seeded()
+        tokens_per_expert = torch.tensor(
+            [4096, 17, 0, 2048, 1, 8191, 33, 1998], device="cuda", dtype=torch.int64
+        )
+        rows = int(tokens_per_expert.sum())
+        hidden = torch.randn(rows, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        if not is_torch_grouped_mm_supported(hidden, len(tokens_per_expert)):
+            pytest.skip("torch._grouped_mm has no native BF16 kernel on this GPU")
+        offs = tokens_per_expert_to_offsets(tokens_per_expert, hidden.device)
+        weights = tuple(
+            torch.randn(1024, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+            for _ in range(len(tokens_per_expert))
+        )
+        assert_replays_bit_exact(
+            lambda x, *ws: _TorchGroupedLinearFn.apply(x, offs, *ws),
+            (hidden, *weights),
+            replays=3,
+            contention=True,
+            what="torch_grouped_mm[_TorchGroupedLinearFn]",
+        )
+
+    @pytest.mark.skipif(not HAVE_TE, reason="TE grouped MLP needs Transformer Engine")
+    @pytest.mark.single_rank
+    def test_te_grouped_mlp_torch_grouped_mm_replays_on_uneven_experts(self):
+        """TEGroupedMLP with moe_use_torch_grouped_mm=True replays bit-exactly under contention."""
+        from megatron.core.transformer.moe.torch_grouped_mm import (
+            is_torch_grouped_mm_available,
+            is_torch_grouped_mm_supported,
+        )
+
+        if not is_torch_grouped_mm_available():
+            pytest.skip("torch._grouped_mm is not available in this PyTorch build")
+        self._init()
+        seeded()
+        config = _moe_config(
+            hidden_size=2048,
+            ffn_hidden_size=4096,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            add_bias_linear=False,
+            gradient_accumulation_fusion=False,
+            moe_use_grouped_tensor=False,
+            use_transformer_engine_op_fuser=False,
+            moe_use_torch_grouped_mm=True,
+        )
+        spec = get_gpt_layer_with_transformer_engine_spec(num_experts=8, moe_grouped_gemm=True)
+        experts = get_submodules(spec.submodules.mlp).experts(
+            num_local_experts=8,
+            config=config,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        )
+        assert isinstance(experts, TEGroupedMLP)
+        assert experts._use_torch_grouped_mm
+        experts = experts.cuda()
+        tokens_per_expert = torch.tensor(
+            [4096, 17, 0, 2048, 1, 8191, 33, 1998], device="cuda", dtype=torch.int64
+        )
+        rows = int(tokens_per_expert.sum())
+        hidden = torch.randn(rows, 2048, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        if not is_torch_grouped_mm_supported(hidden, 8):
+            pytest.skip("torch._grouped_mm has no native BF16 kernel on this GPU")
+        probs = torch.rand(rows, device="cuda", requires_grad=True)
+        assert_module_replays_bit_exact(
+            experts,
+            (hidden, tokens_per_expert, probs),
+            replays=3,
+            contention=True,
+            what="TEGroupedMLP[moe_use_torch_grouped_mm=True]",
+        )
+
     @pytest.mark.skipif(not HAVE_TE, reason="TE grouped MLP needs Transformer Engine")
     @pytest.mark.launch_on_gb200
     def test_te_grouped_mlp_op_fuser_replays_on_uneven_experts(self):
