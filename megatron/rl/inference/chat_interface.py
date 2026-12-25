@@ -31,6 +31,21 @@ class MegatronChatInterface(ReturnsTokens, ReturnsRaw):
 
     async def base_generate(self, request: InferenceRequest) -> InferenceResponse:
         temperature = request.generation_args.temperature
+        extra_body = {
+            "skip_prompt_log_probs": True,
+            "add_BOS": self.add_bos,
+            # TODO: These are non-standard fields that add significant memory overheads to the
+            # chat completions payload. return_raw_text also wastes a lot of CPU cycles
+            # detokenizing prompt tokens, especially expensive for long prompts in agentic RL.
+            # Set to False if not needed in MRL.
+            "return_tokenized_data": True,
+            "return_raw_text": True,
+        }
+        # top_k is not an OpenAI chat parameter, so it rides in the extra body. Omitting it
+        # lets the server fall back to the model's generation_config top_k instead of the
+        # requested one (a non-positive top_k disables top-k filtering).
+        if request.generation_args.top_k is not None:
+            extra_body["top_k"] = request.generation_args.top_k
         response = await self.openai_client().chat.completions.create(
             model="",
             messages=[message.model_dump() for message in request.prompt],
@@ -38,16 +53,7 @@ class MegatronChatInterface(ReturnsTokens, ReturnsRaw):
             top_p=request.generation_args.top_p or 0.0,
             n=1,
             logprobs=True,
-            extra_body={
-                "skip_prompt_log_probs": True,
-                "add_BOS": self.add_bos,
-                # TODO: These are non-standard fields that add significant memory overheads to the
-                # chat completions payload. return_raw_text also wastes a lot of CPU cycles
-                # detokenizing prompt tokens, especially expensive for long prompts in agentic RL.
-                # Set to False if not needed in MRL.
-                "return_tokenized_data": True,
-                "return_raw_text": True,
-            },
+            extra_body=extra_body,
         )
 
         choice = response.choices[0]
