@@ -20,12 +20,12 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.range import 
 
 def test_layout_pads_to_lcm_times_dp_size_and_fills_gaps():
     """Layout offsets fill gaps and the total size is padded to LCM * DP size."""
-    shapes = [torch.Size((5, 4)), torch.Size((2, 6)), torch.Size((3,))]
+    shapes = [torch.Size((5, 64)), torch.Size((2, 96)), torch.Size((3,))]
     layout = layout_builder.build_for_row_atomic(shapes, dp_size=2)
 
     assert layout.tensor_shapes == tuple(shapes)
-    assert layout.tensor_to_offset == (0, 24, 20)
-    assert layout.size == 48
+    assert layout.tensor_to_offset == (0, 384, 320)
+    assert layout.size == 768
 
 
 def test_layout_aligns_fragment_offsets_to_rows():
@@ -33,20 +33,21 @@ def test_layout_aligns_fragment_offsets_to_rows():
     shapes = [torch.Size((4, 4)), torch.Size((1, 6))]
     layout = layout_builder.build_for_row_atomic(shapes, dp_size=2)
 
-    assert layout.tensor_to_offset == (0, 18)
-    assert layout.size == 24
+    # The first multiple of both 6 and 64 after the first tensor is 192.
+    assert layout.tensor_to_offset == (0, 192)
+    assert layout.size == 216
 
 
-def test_uneven_layout_packs_without_padding_and_snaps_to_row_boundaries():
-    """The uneven builder stores exactly the data and rounds the even split to a row edge."""
+def test_uneven_layout_excludes_alignment_gaps_from_split_targets():
+    """Find the split in data coordinates before mapping it to an aligned buffer offset."""
     shapes = [torch.Size((2, 6)), torch.Size((4, 4)), torch.Size((1, 2))]
     layout = layout_builder.build_for_row_atomic_unpadding(shapes, dp_size=2)
 
     assert layout.tensor_shapes == tuple(shapes)
-    assert layout.tensor_to_offset == (0, 12, 28)
-    assert layout.size == 30
-    # The even split at 15 lands inside P1 (row size 4) and snaps to its row boundary at 16.
-    assert layout.rank_to_offset == (0, 16)
+    assert layout.tensor_to_offset == (0, 64, 128)
+    assert layout.size == 130
+    # Data offset 15 snaps to 16, four elements into the second tensor at offset 64.
+    assert layout.rank_to_offset == (0, 68)
     assert not layout.has_equal_shard_sizes
 
 
@@ -55,11 +56,20 @@ def test_uneven_layout_keeps_blocks_whole():
     shapes = [torch.Size((4, 3)), torch.Size((6, 2))]
     layout = layout_builder.build_for_row_atomic_unpadding(shapes, dp_size=4, block_size=2)
 
-    assert layout.size == 24
-    # Even splits 6, 12, 18: P0 blocks are 6 elements, P1 blocks are 4 elements starting at 12,
-    # so 18 is equidistant from 16 and 20 and rounds down.
-    assert layout.rank_to_offset == (0, 6, 12, 16)
-    assert [layout.rank_size(rank) for rank in range(4)] == [6, 6, 4, 8]
+    assert layout.size == 76
+    # The second tensor starts at data offset 12 and buffer offset 64.
+    # Target 18 is halfway between blocks at 16 and 20, so it rounds down to 16.
+    assert layout.rank_to_offset == (0, 6, 64, 68)
+    assert [layout.rank_size(rank) for rank in range(4)] == [6, 58, 4, 8]
+
+
+def test_uneven_layout_aligns_tensor_offsets():
+    """Every tensor starts at a multiple of the alignment and ranks never split a row."""
+    shapes = [torch.Size((1,)), torch.Size((1,)), torch.Size((1,)), torch.Size((24, 96))]
+    layout = layout_builder.build_for_row_atomic_unpadding(shapes, dp_size=4)
+    assert layout.tensor_to_offset == (0, 64, 128, 192)
+    assert layout.size == 192 + 24 * 96
+    assert all((start - 192) % 96 == 0 for start in layout.rank_to_offset[1:])
 
 
 def test_uneven_layout_leaves_ranks_empty_when_boundaries_are_scarce():
@@ -182,8 +192,8 @@ def test_get_local_range_rejects_mesh_size_mismatch(distributed_setup):
     layout = layout_builder.build_for_row_atomic(
         [torch.Size((4, 4)), torch.Size((2, 4))], dp_size=2
     )
-    assert layout.rank_to_offset == (0, 12)
-    assert layout.get_local_range(mesh, (Replicate(),)) == Range(0, 24)
+    assert layout.rank_to_offset == (0, 36)
+    assert layout.get_local_range(mesh, (Replicate(),)) == Range(0, 72)
     with pytest.raises(ValueError, match="built for 2 shards"):
         layout.get_local_range(mesh, (RowAtomic(),))
 

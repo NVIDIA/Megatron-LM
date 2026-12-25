@@ -24,6 +24,9 @@ import torch
 from .layout import GlobalLayout, Shape, non_leading_numel
 from .placement import ShardLayout
 
+# Align GEMM operands to at least 64 bytes even for one-byte elements.
+TENSOR_ALIGNMENT = 64
+
 
 def build_row_atomic_layout(
     shapes: Iterable[Shape], dp_size: int, *, block_size: int = 1, shard_layout: ShardLayout
@@ -49,9 +52,9 @@ def build_for_row_atomic(
 
     ``chunk_size`` is the least common multiple of each tensor's row size
     (``shape[1:].numel()``), additionally multiplied by ``block_size`` for
-    ``BlockAtomic``. For example, with shapes P0=(2, 6), P1=(4, 4),
-    P2=(4, 4), P3=(1, 2), P4=(1, 6), ``chunk_size = LCM(6, 4, 4, 2, 6) = 12``
-    and a 5-rank DP layout has equal-size rank shards:
+    ``BlockAtomic``. For shapes (2, 96), (4, 64), (4, 64), (1, 32), (1, 96),
+    the chunk size is 192. The diagram shows a five-rank layout in units of
+    16 elements.
 
     ```
     rank 0 [ 0, 12): | P0 row 0              | P0 row 1               |
@@ -61,7 +64,7 @@ def build_for_row_atomic(
     rank 4 [48, 60): | P4                    | pad                    |
     ```
 
-    The diagram uses four character columns per element; segment widths are
+    The diagram uses four character columns per unit. Segment widths are
     proportional. Every chunk boundary is aligned to each tensor's row size,
     so each DP shard owns full rows even when fragments fill regular-tensor
     padding gaps.
@@ -81,7 +84,10 @@ def build_for_row_atomic(
     if dp_size <= 0:
         raise ValueError(f"DP size must be positive, got {dp_size}.")
     tensor_shapes = tuple(torch.Size(shape) for shape in shapes)
-    chunk_size = math.lcm(1, *_row_atomic_alignments(tensor_shapes, block_size))
+    alignments = _row_atomic_alignments(tensor_shapes, block_size)
+    chunk_size = math.lcm(1, *alignments)
+    # Align tensor starts without increasing the minimum shard size.
+    start_alignments = [math.lcm(TENSOR_ALIGNMENT, a) for a in alignments]
 
     # chunk_size is the packing granularity. Since every tensor row size divides it,
     # DP shard boundaries that are multiples of chunk_size avoid splitting dim-0 rows.
@@ -96,25 +102,24 @@ def build_for_row_atomic(
             regular_items.append((tensor_id, shape))
 
     # Regular tensors anchor the layout. Fragments are held back to fill padding
-    # gaps left by regular tensors whose sizes are not exact multiples of chunk_size.
+    # gaps left by regular tensors that end inside a chunk.
     fragment_items.sort(key=lambda id_shape: id_shape[1].numel(), reverse=True)
 
     next_offset = 0
     while regular_items:
         tensor_id, shape = regular_items.pop(0)
         tensor_numel = shape.numel()
-        tensor_to_offset[tensor_id] = next_offset
-
-        if tensor_numel % chunk_size == 0:
-            next_offset += tensor_numel
+        start = _pad_to_multiple(next_offset, start_alignments[tensor_id])
+        tensor_to_offset[tensor_id] = start
+        gap_offset = start + tensor_numel
+        next_offset = _pad_to_multiple(gap_offset, chunk_size)
+        if gap_offset == next_offset:
             continue
 
-        gap_offset = next_offset + tensor_numel
-        next_offset += _pad_to_multiple(tensor_numel, chunk_size)
         fragment_gap_end = next_offset
-        remainder = tensor_numel % chunk_size
+        remainder = gap_offset % chunk_size
 
-        # Try to pair this non-divisible regular tensor with a conjugate regular
+        # Try to pair this regular tensor with a conjugate regular
         # tensor whose remainder fits in the same chunk_size interval. The
         # conjugate starts in the gap and then continues with full chunk_size
         # intervals after this one.
@@ -123,7 +128,7 @@ def build_for_row_atomic(
             _, candidate_shape = candidate_item
             candidate_numel = candidate_shape.numel()
             candidate_remainder = candidate_numel % chunk_size
-            if candidate_remainder == 0:
+            if candidate_remainder == 0 or (next_offset - candidate_remainder) % TENSOR_ALIGNMENT:
                 continue
             if remainder + candidate_remainder <= chunk_size:
                 conjugate_item = candidate_item
@@ -144,10 +149,8 @@ def build_for_row_atomic(
         for fragment in fragment_items[:]:
             frag_id, frag_shape = fragment
             frag_numel = frag_shape.numel()
-            aligned_gap_offset = _pad_to_multiple(
-                gap_offset, block_size * non_leading_numel(frag_shape)
-            )
-            if aligned_gap_offset + frag_numel > fragment_gap_end:
+            aligned_gap_offset = _pad_to_multiple(gap_offset, start_alignments[frag_id])
+            if frag_numel == 0 or aligned_gap_offset + frag_numel > fragment_gap_end:
                 continue
             tensor_to_offset[frag_id] = aligned_gap_offset
             gap_offset = aligned_gap_offset + frag_numel
@@ -155,7 +158,7 @@ def build_for_row_atomic(
 
     # Fragments that did not fit into regular-tensor gaps are appended at the tail.
     for frag_id, frag_shape in fragment_items:
-        next_offset = _pad_to_multiple(next_offset, block_size * non_leading_numel(frag_shape))
+        next_offset = _pad_to_multiple(next_offset, start_alignments[frag_id])
         tensor_to_offset[frag_id] = next_offset
         next_offset += frag_shape.numel()
 
@@ -174,24 +177,10 @@ def build_for_row_atomic(
 def build_for_row_atomic_unpadding(
     shapes: Iterable[Shape], dp_size: int, *, block_size: int = 1
 ) -> GlobalLayout:
-    """Build padding-free, generally unequal rank segments for RowAtomic or BlockAtomic.
+    """Build unequal rank segments with aligned tensor starts.
 
-    Here, tensors are packed back to back in tensor-id order, so ``size`` is the sum
-    of all tensor numels. Each rank boundary is then placed as close as possible to
-    an even ``size / dp_size`` split while landing on a row (or ``block_size``-row)
-    boundary of the tensor it falls in, so every rank still owns whole rows or
-    blocks. Segment sizes therefore differ by at most one row or block.
-
-    For example, with shapes P0=(2, 6), P1=(4, 4), P2=(1, 2) on 2 ranks, the even
-    split at 15 is rounded to P1's row boundary at 16:
-
-    ```
-    rank 0 [ 0, 16): | P0 row 0              | P0 row 1               | P1 row 0      |
-    rank 1 [16, 30): | P1 row 1      | P1 row 2      | P1 row 3      | P2    |
-    ```
-
-    The padded layout would instead use ``chunk_size = LCM(6, 4, 2) = 12``, pad the
-    total to a multiple of ``12 * 2``, and allocate 48 elements for 30 elements of data.
+    Choose whole-row or whole-block boundaries by data size, excluding alignment
+    gaps. Then map each boundary to its offset in the aligned buffer.
 
     Args:
         shapes: Logical tensor shapes in tensor-id order.
@@ -200,7 +189,7 @@ def build_for_row_atomic_unpadding(
             one for RowAtomic; larger values build a BlockAtomic layout.
 
     Returns:
-        Global layout whose ``size`` is the total number of logical elements and
+        Global layout whose ``size`` includes the gaps between tensors and
         whose rank boundaries never split a row or block.
     """
     if dp_size <= 0:
@@ -209,29 +198,33 @@ def build_for_row_atomic_unpadding(
     alignments = _row_atomic_alignments(tensor_shapes, block_size)
 
     tensor_to_offset: list[int] = []
-    # (start, end, alignment) of every nonempty tensor, in ascending start order.
-    aligned_spans: list[tuple[int, int, int]] = []
-    next_offset = 0
+    # (data_start, buffer_start, numel, alignment) of each nonempty tensor.
+    tensor_anchors: list[tuple[int, int, int, int]] = []
+    data_size = next_offset = 0
     for shape, alignment in zip(tensor_shapes, alignments):
+        next_offset = _pad_to_multiple(next_offset, TENSOR_ALIGNMENT)
         tensor_to_offset.append(next_offset)
-        if shape.numel() > 0:
-            aligned_spans.append((next_offset, next_offset + shape.numel(), alignment))
-        next_offset += shape.numel()
+        numel = shape.numel()
+        if numel > 0:
+            tensor_anchors.append((data_size, next_offset, numel, alignment))
+            data_size += numel
+        next_offset += numel
     size = next_offset
 
-    def nearest_aligned_boundary(target: int) -> int:
-        # Snap ``target`` to the closest row/block boundary of the tensor containing it.
-        span_index = bisect.bisect_right([span[0] for span in aligned_spans], target) - 1
-        start, end, alignment = aligned_spans[span_index]
-        lower = start + ((target - start) // alignment) * alignment
-        upper = min(lower + alignment, end)
-        return lower if target - lower <= upper - target else upper
+    def nearest_aligned_boundary(data_target: int) -> int:
+        # Snap ``data_target`` to the closest row/block boundary of its tensor.
+        idx = bisect.bisect_right(tensor_anchors, data_target, key=lambda anchor: anchor[0]) - 1
+        data_start, buffer_start, numel, alignment = tensor_anchors[idx]
+        offset = data_target - data_start
+        lower = (offset // alignment) * alignment
+        upper = min(lower + alignment, numel)
+        return buffer_start + (lower if offset - lower <= upper - offset else upper)
 
     rank_to_offset = [0]
-    if size > 0:
+    if tensor_anchors:
         for rank in range(1, dp_size):
             # Round the even split to the nearest element before snapping.
-            target = (size * rank + dp_size // 2) // dp_size
+            target = (data_size * rank + dp_size // 2) // dp_size
             rank_to_offset.append(nearest_aligned_boundary(target))
     else:
         rank_to_offset.extend([0] * (dp_size - 1))
