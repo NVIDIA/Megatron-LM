@@ -787,9 +787,7 @@ class CheckpointConfig:
     on its own. Use ignore_all to opt out."""
 
     dist_ckpt_save_pre_mcore_014: bool = False
-    """Revert checkpointing simplifications introduced in Megatron-Core v0.14.
-    This option affects only checkpoint saving format and will be removed soon
-    (checkpoint load format is determined based on checkpoint metadata)."""
+    """Deprecated compatibility flag. The pre-v0.14 checkpoint writer has been removed."""
 
     dist_ckpt_optim_fully_reshardable: bool = False
     """Make optimizer distributed checkpoint fully reshardable (TP/PP/EP/DP) as opposed to plain DP reshardability."""
