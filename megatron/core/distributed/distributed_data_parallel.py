@@ -181,6 +181,25 @@ class DistributedDataParallel(_BaseDataParallel):
             logging.INFO,
             f'Setting up DistributedDataParallel with config {self.ddp_config}',
         )
+        if self.ddp_config.deterministic_mode and not self.ddp_config.use_distributed_optimizer:
+            log_single_rank(
+                logger,
+                logging.WARNING,
+                'deterministic_mode: gradients are all-reduced (no distributed optimizer), so '
+                'the data-parallel sum keeps the NCCL ring order. Enable the distributed '
+                'optimizer to reduce-scatter gradients in a fixed rank order.',
+            )
+        if self.ddp_config.deterministic_mode and (
+            self.ddp_config.num_distributed_optimizer_instances > 2
+        ):
+            log_single_rank(
+                logger,
+                logging.WARNING,
+                'deterministic_mode: the all-reduce over '
+                f'{self.ddp_config.num_distributed_optimizer_instances} distributed-optimizer '
+                'instances keeps the NCCL ring order; only the reduce-scatter inside an '
+                'instance uses a fixed rank order.',
+            )
 
         # Assign all required process groups
         self.dp_group = process_group_dict['dp_group']
@@ -452,16 +471,22 @@ class DistributedDataParallel(_BaseDataParallel):
                     )
 
         # Set `previous_grad_reduce_bucket_group` so each bucket group can drain its predecessor's
-        # reduce-scatter at dispatch time. Only needed for reduce_scatter_with_fp32_accumulation,
-        # which holds an intermediate all-to-all output tensor pinned until .wait() runs; without
-        # this draining, all such tensors stay live until end-of-step. The fp32-accum path asserts
-        # num_distributed_optimizer_instances == 1 elsewhere, so we only link in that case.
+        # reduce-scatter at dispatch time. Only needed for reduce_scatter_with_fp32_accumulation
+        # and for the rank-order reduce-scatter of deterministic_mode, which hold an intermediate
+        # all-to-all output tensor pinned until .wait() runs; without this draining, all such
+        # tensors stay live until end-of-step. With num_distributed_optimizer_instances > 1 the
+        # reduce-scatter is synchronous on the communication stream, so we only link when it is 1.
         # Grad-reduce dispatches happen in forward order of bucket_groups during backward (buckets
         # closer to the output finish their gradients first), so bucket_groups[i]'s immediate
         # predecessor in dispatch order is bucket_groups[i-1].
         if (
             self.ddp_config.overlap_grad_reduce
-            and self.ddp_config.reduce_scatter_with_fp32_accumulation
+            and (
+                self.ddp_config.reduce_scatter_with_fp32_accumulation
+                or (
+                    self.ddp_config.deterministic_mode and self.ddp_config.use_distributed_optimizer
+                )
+            )
             and self.ddp_config.num_distributed_optimizer_instances == 1
         ):
             for bucket_groups in [self.bucket_groups, self.expert_parallel_bucket_groups]:
