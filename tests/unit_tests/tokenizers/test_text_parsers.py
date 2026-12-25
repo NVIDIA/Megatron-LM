@@ -142,6 +142,43 @@ def test_tool_call_marker_does_not_end_reasoning_unless_configured():
     assert DeepSeekR1ReasoningParser.parse(model_output) == ("", {"reasoning": model_output})
 
 
+# With `enable_thinking=False`, chat templates such as Qwen3's end the prompt with a closed,
+# empty reasoning block (`<think>\n\n</think>\n\n`), so a reply with neither tag is the answer.
+THINKING_DISABLED = {"chat_template_kwargs": {"enable_thinking": False}}
+
+
+@pytest.mark.parametrize("text", ["2", ""])
+def test_deepseek_r1_thinking_disabled_untagged_reply_is_content(text):
+    assert DeepSeekR1ReasoningParser.parse(text, **THINKING_DISABLED) == (text, {})
+
+
+@pytest.mark.parametrize("parser", [DeepSeekR1ReasoningParser, NemotronV3ReasoningParser])
+def test_thinking_disabled_text_before_tool_call_is_content(parser):
+    """With no reasoning to end, `<tool_call>` leaves the text before it as content."""
+    model_output = "Let me check.\n<tool_call>"
+
+    assert parser.parse(
+        model_output, implicit_reasoning_end_markers=("<tool_call>",), **THINKING_DISABLED
+    ) == (model_output, {})
+
+
+@pytest.mark.parametrize(
+    "text,kwargs,expected",
+    [
+        # A tag means the model reasoned anyway (e.g. its template ignores the flag): split it.
+        ("<think>r</think>a", THINKING_DISABLED, ("a", {"reasoning": "r"})),
+        ("r</think>a", THINKING_DISABLED, ("a", {"reasoning": "r"})),
+        ("<think>r", THINKING_DISABLED, ("", {"reasoning": "r"})),
+        # Thinking enabled or unspecified: an untagged reply is still unterminated reasoning.
+        ("2", {"chat_template_kwargs": {"enable_thinking": True}}, ("", {"reasoning": "2"})),
+        ("2", {"chat_template_kwargs": {}}, ("", {"reasoning": "2"})),
+        ("2", {}, ("", {"reasoning": "2"})),
+    ],
+)
+def test_deepseek_r1_tagged_or_thinking_enabled_reply_keeps_reasoning(text, kwargs, expected):
+    assert DeepSeekR1ReasoningParser.parse(text, **kwargs) == expected
+
+
 # ---------------------------------------------------------------------------
 # Qwen3-Coder tool parser: argument coercion
 # ---------------------------------------------------------------------------
