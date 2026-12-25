@@ -487,6 +487,11 @@ class OptimizerConfig:
     use_distributed_optimizer: bool = False
     """Distribute optimizer state over data-parallel replicas."""
 
+    defer_main_param_initialization: bool = False
+    """If True, resize the storage of each FP32 main-param shard to zero during distributed
+    optimizer construction for non-quantized FP16/BF16 parameters. The tensor keeps its identity
+    and metadata. An external backend must initialize the deferred shards before use."""
+
     use_layer_wise_distributed_optimizer: bool = False
     """Use :class:`LayerWiseDistributedOptimizer` for emerging optimizers (e.g. Muon).
     An emerging optimizer with ``use_distributed_optimizer=True`` resolves to this flag (see
@@ -612,6 +617,29 @@ class OptimizerConfig:
     def validate(self) -> None:
         """Check optimizer-local settings without modifying the config."""
         self.validate_embedding_min_norm()
+
+        if self.defer_main_param_initialization:
+            if not self.use_distributed_optimizer:
+                raise ValueError(
+                    "defer_main_param_initialization requires use_distributed_optimizer"
+                )
+            if (
+                self.use_layer_wise_distributed_optimizer
+                or self.uses_layer_wise_distributed_optimizer()
+            ):
+                raise ValueError(
+                    "defer_main_param_initialization is not supported with "
+                    "use_layer_wise_distributed_optimizer"
+                )
+            if self.use_precision_aware_optimizer:
+                raise ValueError(
+                    "defer_main_param_initialization is not supported with "
+                    "use_precision_aware_optimizer"
+                )
+            if self.optimizer_cpu_offload:
+                raise ValueError(
+                    "defer_main_param_initialization is not supported with optimizer_cpu_offload"
+                )
 
         if self.rmsnorm_weight_decay_mult is not None and (
             not math.isfinite(self.rmsnorm_weight_decay_mult)
