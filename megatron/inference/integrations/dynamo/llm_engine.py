@@ -17,26 +17,32 @@ from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any, Optional
 
-import msgpack
-import zmq
-import zmq.asyncio
-from dynamo._core import Context
-from dynamo.common.backend.disagg import require_prefill_result
-from dynamo.common.backend.engine import (
-    EngineConfig,
-    GenerateChunk,
-    GenerateRequest,
-    LLMEngine,
-    LlmRegistration,
-)
-from dynamo.common.backend.health_check import build_health_check_payload, is_probe
-from dynamo.common.backend.logprobs import parse_logprob_options
-from dynamo.common.backend.publisher import KvEventSource, PushSource
-from dynamo.common.backend.worker import WorkerConfig
-from dynamo.common.constants import DisaggregationMode
-from dynamo.common.model_fetch import fetch_model
-from dynamo.llm import KvEventPublisher, ModelInput
-from dynamo.llm.exceptions import EngineShutdown, StreamIncomplete
+try:
+    import msgpack
+    import zmq
+    import zmq.asyncio
+    from dynamo._core import Context
+    from dynamo.common.backend.disagg import require_prefill_result
+    from dynamo.common.backend.engine import (
+        EngineConfig,
+        GenerateChunk,
+        GenerateRequest,
+        LLMEngine,
+        LlmRegistration,
+    )
+    from dynamo.common.backend.health_check import build_health_check_payload, is_probe
+    from dynamo.common.backend.logprobs import parse_logprob_options
+    from dynamo.common.backend.publisher import KvEventSource, PushSource
+    from dynamo.common.backend.worker import WorkerConfig
+    from dynamo.common.constants import DisaggregationMode
+    from dynamo.common.model_fetch import fetch_model
+    from dynamo.llm import KvEventPublisher, ModelInput
+    from dynamo.llm.exceptions import EngineShutdown, StreamIncomplete
+
+    HAVE_DYNAMO = True
+except ImportError:
+    LLMEngine = object  # type: ignore[assignment,misc]
+    HAVE_DYNAMO = False
 
 from megatron.core.inference.disaggregation.handoff_ownership import HandoffClaimStatus
 from megatron.core.inference.engine_endpoint import InferenceEngineEndpoint
@@ -66,6 +72,11 @@ class MegatronLLMEngine(LLMEngine):
     """Unified Dynamo backend for one Megatron DP replica."""
 
     def __init__(self, config: Config, registration_model: str | None = None) -> None:
+        if not HAVE_DYNAMO:
+            raise ImportError(
+                "ai-dynamo, msgpack, and pyzmq are required for MegatronLLMEngine. "
+                "Install via `pip install ai-dynamo msgpack pyzmq`."
+            )
         self.config = config
         self.registration_model = registration_model or config.model
         self.client: Any = None

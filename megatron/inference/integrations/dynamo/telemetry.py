@@ -9,14 +9,24 @@ import queue
 import threading
 from collections.abc import Callable
 
-import msgpack
-import zmq
+try:
+    import msgpack
+    import zmq
+
+    HAVE_ZMQ = True
+except ImportError:
+    HAVE_ZMQ = False
 
 
 class EngineEventReporter:
     """Queue rank-zero engine events for the parent-owned socket."""
 
     def __init__(self, engine, parent_address: str) -> None:
+        if not HAVE_ZMQ:
+            raise ImportError(
+                "msgpack and pyzmq are required for EngineEventReporter. "
+                "Install via `pip install msgpack pyzmq`."
+            )
         self.engine = engine
         self.parent_address = parent_address
         # The forward path must never wait for the event transport. SimpleQueue is
@@ -84,6 +94,11 @@ class EngineEventReceiver:
     def __init__(
         self, callback: Callable[[str, dict], None], bind_host: str, bind_port: int | None = None
     ) -> None:
+        if not HAVE_ZMQ:
+            raise ImportError(
+                "msgpack and pyzmq are required for EngineEventReceiver. "
+                "Install via `pip install msgpack pyzmq`."
+            )
         self.callback = callback
         self.bind_host = bind_host
         self.bind_port = bind_port
