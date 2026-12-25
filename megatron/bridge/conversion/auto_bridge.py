@@ -28,6 +28,7 @@ from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from functools import cached_property, partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -57,7 +58,6 @@ if TYPE_CHECKING:
     from megatron.bridge.conversion.param_mapping import LocalHFParam, LocalMXFP8Param
     from megatron.training.peft.config import LoRAConfig
 
-from safetensors.torch import save_file
 from transformers.configuration_utils import PretrainedConfig
 
 from megatron.bridge.conversion import model_bridge
@@ -1932,34 +1932,32 @@ class AutoBridge(Generic[MegatronModelT]):
                     export_if_missing_from_source=export_if_missing_from_source,
                 )
             else:
-                # Config-only path: shard and write safetensors directly
-                import json
+                from megatron.bridge.conversion.modelopt_utils import save_safetensors_shards
 
-                from huggingface_hub import split_torch_state_dict_into_shards
-
-                # NOTE: Collects the full state dict into CPU memory before sharding.
-                # For very large models (>70B), this may require significant host RAM.
                 if rank == 0:
-                    state_dict = {name: tensor.contiguous().cpu() for name, tensor in generator}
+                    try:
+                        output_path.mkdir(parents=True, exist_ok=True)
+                        # Stage the shards so a failed write leaves the existing checkpoint intact.
+                        with TemporaryDirectory(dir=output_path) as staging:
+                            staged = Path(staging)
+                            saved_filenames = save_safetensors_shards(
+                                generator, staged, max_shard_size=5_000_000_000
+                            )
+                            # Publish the index after its shards.
+                            for filename in sorted(
+                                saved_filenames, key=lambda name: name.endswith(".json")
+                            ):
+                                (staged / filename).replace(output_path / filename)
+                    except Exception:
+                        # Peers may still be waiting in conversion collectives.
+                        with suppress_hf_passthrough():
+                            for _ in generator:
+                                pass
+                        raise
                 else:
                     with suppress_hf_passthrough():
                         for _ in generator:
                             pass
-                    state_dict = None
-
-                if rank == 0:
-                    plan = split_torch_state_dict_into_shards(state_dict)
-                    safe_dir = Path(path)
-                    safe_dir.mkdir(parents=True, exist_ok=True)
-                    for filename, tensors in plan.filename_to_tensors.items():
-                        shard = {k: state_dict[k] for k in tensors}
-                        save_file(shard, safe_dir / filename)
-                        saved_filenames.add(filename)
-                    if plan.is_sharded:
-                        index = {"metadata": plan.metadata, "weight_map": plan.tensor_to_filename}
-                        with open(safe_dir / "model.safetensors.index.json", "w") as f:
-                            json.dump(index, f, indent=2)
-                        saved_filenames.add("model.safetensors.index.json")
 
             if rank == 0:
                 for filename in previous_weight_files - saved_filenames:
