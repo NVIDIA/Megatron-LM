@@ -824,9 +824,10 @@ class PipelineOffloadManager:
             delta_offload_bytes_across_pp_ranks:
                 Difference of offload bytes across PP ranks to balance the offload load.
             activation_offload_fraction: Fraction of eligible groups to offload, in range [0, 1].
-            max_inflight_offloads: If set, cap pending offloads per group name before main
-                wait_event; see ``fine_grained_offloading_max_inflight_offloads`` on
-                ``TransformerConfig``.
+            max_inflight_offloads: If set, cap pending D2H offloads per group name by
+                waiting on older D2H events (host ``synchronize()`` outside CUDA graph
+                capture; main-stream ``wait_event()`` during capture); see
+                ``fine_grained_offloading_max_inflight_offloads`` on ``TransformerConfig``.
             buffer_size_gib: Fixed shared pinned capacity per rank; zero disables it.
         """
         if not self._is_warmup:
@@ -1388,16 +1389,21 @@ class ChunkOffloadHandler:
         self._groups_to_offload.remove(group_to_offload)
 
     def _drain_offload_pending(self, group_name: str) -> None:
-        """For ``group_name``, have the main stream wait on older D2H events
-        when that name's pending count exceeds ``_max_inflight_offloads``
-        (same cap for every name; 0 = wait on each commit for that name)."""
+        """For ``group_name``, drain older D2H events when pending count exceeds
+        ``_max_inflight_offloads`` (same cap for every name; 0 = wait on each commit).
+        Uses main-stream ``wait_event()`` during CUDA graph capture and host
+        ``synchronize()`` outside capture so deferred frees cannot pile up."""
         if self._max_inflight_offloads is None:
             return
         cur = torch.cuda.current_stream()
         q = self._offload_pending_by_name[group_name]
+        capturing = is_graph_capturing() or torch.cuda.is_current_stream_capturing()
         while len(q) > self._max_inflight_offloads:
             old_evt = q.popleft()
-            cur.wait_event(old_evt)
+            if capturing:
+                cur.wait_event(old_evt)
+            else:
+                old_evt.synchronize()
 
     def on_group_commit_forward(self, name, forced_released_tensors):
         """Called at the end of a layer group's forward pass to trigger offloading."""

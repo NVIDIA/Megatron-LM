@@ -2032,12 +2032,13 @@ class TransformerConfig(ModelParallelConfig):
     else the row kernels. True or False forces the page or the row kernels."""
 
     fine_grained_offloading_max_inflight_offloads: Optional[int] = None
-    """Per fine-grained offloading group name, max number of inflight offloads for that name not
-    yet joined on the main stream (wait_event on D2H). The same cap applies to every name (e.g.,
-    ``moe_act`` and ``qkv_linear`` each have their own pending queue). 0 = wait after every
-    offload for that name. 1 = at most one not-yet-waited offload per name, etc. None = do not
-    insert these joins. This feature is particularly useful when using with full-iteration CUDA
-    graphs"""
+    """Per fine-grained offloading group name, max number of inflight D2H offloads for that name
+    before waiting on older D2H events (host ``synchronize()`` outside CUDA graph capture so CPU
+    launch cannot outrun D2H frees, and main-stream ``wait_event()`` during CUDA graph capture).
+    The same cap applies to every name (e.g., ``moe_act`` and ``qkv_linear`` each have their own
+    pending queue). 0 = wait after every offload for that name. 1 = at most one not-yet-waited
+    offload per name, etc. None = do not wait on pending D2H events. Required when using
+    fine-grained activation offloading with full-iteration CUDA graphs."""
 
     fine_grained_offloading_buffer_size_gib: float = 0.0
     """Fixed pinned activation buffer capacity per rank, in GiB; zero disables it.
