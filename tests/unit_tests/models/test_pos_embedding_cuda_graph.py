@@ -427,3 +427,44 @@ def test_class_cache_clear_scope_and_module_lifetime(embedding_type):
         RotaryEmbedding.clear_cache()
         YarnRotaryEmbedding.clear_cache()
         Utils.destroy_model_parallel()
+
+
+def test_yarn_get_cached_cos_sin_respects_cp_sharding_and_dynamic_cp_group():
+    """YarnRotaryEmbedding.get_cached_cos_sin must not return stale/prefix-sliced zigzag CP caches."""
+
+    class _FakeCPGroup:
+        def __init__(self, cp_size: int, cp_rank: int = 0):
+            self._size = cp_size
+            self._rank = cp_rank
+
+        def size(self) -> int:
+            return self._size
+
+        def rank(self) -> int:
+            return self._rank
+
+    cp2 = _FakeCPGroup(2, 0)
+    cp1 = _FakeCPGroup(1, 0)
+
+    try:
+        yarn = YarnRotaryEmbedding(
+            kv_channels=8,
+            use_cpu_initialization=True,
+            scaling_factor=2.0,
+            original_max_position_embeddings=16,
+            cp_group=cp2,
+        )
+
+        cos_cp2, sin_cp2 = yarn.get_cached_cos_sin(seq_len=8, cp_group=cp2)
+        emb_cp2, mscale_cp2 = yarn.forward(8, cp_group=cp2)
+        assert cos_cp2.shape == (4, 1, 1, 8)
+        torch.testing.assert_close(cos_cp2, emb_cp2.cos() * mscale_cp2)
+        torch.testing.assert_close(sin_cp2, emb_cp2.sin() * mscale_cp2)
+
+        cos_cp1, sin_cp1 = yarn.get_cached_cos_sin(seq_len=16, cp_group=cp1)
+        emb_cp1, mscale_cp1 = yarn.forward(16, cp_group=cp1)
+        assert cos_cp1.shape == (16, 1, 1, 8)
+        torch.testing.assert_close(cos_cp1, emb_cp1.cos() * mscale_cp1)
+        torch.testing.assert_close(sin_cp1, emb_cp1.sin() * mscale_cp1)
+    finally:
+        YarnRotaryEmbedding.clear_cache()

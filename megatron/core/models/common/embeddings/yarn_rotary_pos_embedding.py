@@ -191,13 +191,17 @@ class YarnRotaryEmbedding(RotaryEmbedding):
     def _set_cos_sin_cache(
         self, seq_len, offset, dtype, packed_seq=False, cp_group=None, mscale=None
     ):
+        effective_cp_group = self.cp_group if cp_group is None else cp_group
         self.max_seq_len_cached = seq_len
         self.offset_cached = offset
         self.dtype_cached = dtype
         self.packed_seq_cached = packed_seq
+        self.cp_group_cached = effective_cp_group
         self.mscale_cached = mscale
 
-        emb, _mscale = self.forward(seq_len, offset, packed_seq=packed_seq, cp_group=cp_group)
+        emb, _mscale = self.forward(
+            seq_len, offset, packed_seq=packed_seq, cp_group=effective_cp_group
+        )
         if mscale is not None:
             _mscale = mscale
         self.register_buffer(
@@ -227,15 +231,26 @@ class YarnRotaryEmbedding(RotaryEmbedding):
                 its "pure rotation" contract and keep the fused /
                 unfused rope paths bit-equivalent.
         """
+        effective_cp_group = self.cp_group if cp_group is None else cp_group
+        cp_sharded = (
+            effective_cp_group is not None and effective_cp_group.size() > 1 and not packed_seq
+        )
         if (
             not hasattr(self, "max_seq_len_cached")
-            or seq_len > self.max_seq_len_cached
+            or (
+                seq_len != self.max_seq_len_cached
+                if cp_sharded
+                else seq_len > self.max_seq_len_cached
+            )
             or offset != self.offset_cached
             or dtype != self.dtype_cached
             or packed_seq != self.packed_seq_cached
+            or effective_cp_group != getattr(self, "cp_group_cached", None)
             or mscale != getattr(self, "mscale_cached", None)
         ):
-            self._set_cos_sin_cache(seq_len, offset, dtype, packed_seq, cp_group, mscale)
+            self._set_cos_sin_cache(seq_len, offset, dtype, packed_seq, effective_cp_group, mscale)
+        if cp_sharded:
+            return (self.cos_cached, self.sin_cached)
         return (self.cos_cached[:seq_len, ...], self.sin_cached[:seq_len, ...])
 
 
