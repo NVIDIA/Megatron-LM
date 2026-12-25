@@ -16,6 +16,7 @@ from megatron.core.extensions.transformer_engine import (
     HAVE_TE,
     TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT,
     _get_fused_linears_quant_context,
+    _use_fp8_for_grouped_mlp,
     get_te_weight_local_shape,
 )
 from megatron.core.fp4_utils import get_fp4_recipe
@@ -444,8 +445,7 @@ class FusedSharedExpertMLP(SharedExpertMLP):
         """Validate the requested GroupedLinear(num_groups=1) SwiGLU path."""
         if not HAVE_TE:
             raise RuntimeError(
-                f"{self.__class__.__name__} requires Transformer Engine when "
-                "use_grouped_gemm_for_shared_expert=True."
+                f"{self.__class__.__name__} requires Transformer Engine for shared expert fusion."
             )
         if not is_te_min_version("2.14.0"):
             raise RuntimeError(
@@ -497,7 +497,7 @@ class FusedSharedExpertMLP(SharedExpertMLP):
     def _get_fused_grouped_swiglu_recipe(self):
         """Create the TE recipe used to select the fused grouped MLP kernel."""
         if self._fused_grouped_swiglu_recipe is None:
-            if self.config.fp8:
+            if _use_fp8_for_grouped_mlp(self.config):
                 self._fused_grouped_swiglu_recipe = get_fp8_recipe(self.config)
             elif self.config.fp4:
                 self._fused_grouped_swiglu_recipe = get_fp4_recipe(self.config)

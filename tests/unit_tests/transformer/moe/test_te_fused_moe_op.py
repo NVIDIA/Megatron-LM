@@ -58,6 +58,7 @@ def te_config(**overrides):
     "options, expected_dtype, adjusted",
     [
         ({}, "bf16", False),
+        (dict(te_mlp_op_fusion=["dense", "shared_expert"]), "bf16", False),
         (dict(fp8=None, fp8_recipe="mxfp8"), "bf16", False),
         (dict(fp8="e4m3", fp8_recipe="mxfp8"), "mxfp8", True),
         (_MXFP8_CONFIG, "mxfp8", False),
@@ -140,6 +141,7 @@ def test_te_backend_parallel_folding():
 @pytest.mark.parametrize(
     "overrides,match",
     [
+        ({"te_mlp_op_fusion": ["routed_expert"]}, "already manages routed_expert"),
         ({"moe_enable_routing_replay": True}, "moe_enable_routing_replay"),
         (
             {
@@ -1033,8 +1035,15 @@ def test_te_compact_routes_preserve_zero_weights_and_padding(padding):
 
 @pytest.mark.launch_on_gb200
 @pytest.mark.parametrize("precision", ["bf16", "mxfp8"])
-@pytest.mark.parametrize("module", ["shared_experts", "moe"])
-def test_te_eager_recomputation(precision, module):
+@pytest.mark.parametrize(
+    "module, fuse_shared",
+    [
+        pytest.param("shared_experts", False, id="shared_experts"),
+        pytest.param("moe", False, id="moe"),
+        pytest.param("shared_experts", True, id="fused_shared_experts"),
+    ],
+)
+def test_te_eager_recomputation(precision, module, fuse_shared):
     """Compare router, shared expert and routed expert gradients with eager training."""
     from megatron.core.fp8_utils import get_fp8_context
     from megatron.core.models.gpt.gpt_layer_specs import (
@@ -1056,12 +1065,20 @@ def test_te_eager_recomputation(precision, module):
 
     config = te_config(
         moe_shared_expert_intermediate_size=512,
+        te_mlp_op_fusion=["shared_expert"] if fuse_shared else [],
+        moe_shared_expert_glu_interleave_size=32 if fuse_shared else None,
         moe_expert_rank_capacity_factor=16.0,
         recompute_granularity="selective",
         recompute_modules=[module],
         **(_MXFP8_CONFIG if precision == "mxfp8" else {}),
     )
-    reference_config = replace(config, recompute_granularity=None, recompute_modules=[])
+    reference_config = replace(
+        config,
+        te_mlp_op_fusion=[],
+        use_grouped_gemm_for_shared_expert=fuse_shared,
+        recompute_granularity=None,
+        recompute_modules=[],
+    )
     Utils.initialize_model_parallel(expert_model_parallel_size=2)
     try:
         model_parallel_cuda_manual_seed(1234)
@@ -1084,13 +1101,18 @@ def test_te_eager_recomputation(precision, module):
         getattr(reference, observed).register_forward_pre_hook(
             lambda *_: reference_calls.append(torch.is_grad_enabled())
         )
-        hidden = torch.randn(32, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16)
+        # The independent single-group MLP requires 256 aligned tokens.
+        tokens = 256 if fuse_shared else 32
+        hidden = torch.randn(tokens, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16)
         candidate_hidden = hidden.clone().requires_grad_()
         reference_hidden = hidden.clone().requires_grad_()
         with get_fp8_context(config):
             candidate_output, _ = candidate(candidate_hidden)
         with get_fp8_context(reference_config):
             reference_output, _ = reference(reference_hidden)
+        if fuse_shared:
+            assert candidate.shared_experts._fused_grouped_swiglu_ops is not None
+            assert not candidate.experts._with_fused_impl
         assert len(candidate_calls) == len(reference_calls) == 1
         upstream = torch.randn_like(candidate_output)
         candidate_output.backward(upstream)

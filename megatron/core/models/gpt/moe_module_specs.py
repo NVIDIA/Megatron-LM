@@ -5,6 +5,7 @@ from typing import Optional
 
 from megatron.core.models.backends import BackendSpecProvider, backend_slot, get_backend
 from megatron.core.transformer.mlp import MLPSubmodules
+from megatron.core.transformer.mlp_fusion import use_shared_expert_op_fuser
 from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
 from megatron.core.transformer.moe.moe_utils import ProcessGroupCollection
 from megatron.core.transformer.moe.shared_experts import FusedSharedExpertMLP, SharedExpertMLP
@@ -23,9 +24,7 @@ def _build_shared_experts(
 ):
     """Build the shared expert implementation requested by the config."""
     shared_expert_cls = (
-        FusedSharedExpertMLP
-        if getattr(config, "use_grouped_gemm_for_shared_expert", False)
-        else SharedExpertMLP
+        FusedSharedExpertMLP if use_shared_expert_op_fuser(config) else SharedExpertMLP
     )
     return shared_expert_cls(
         config=config, submodules=submodules, gate=gate, pg_collection=pg_collection, name=name

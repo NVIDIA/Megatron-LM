@@ -48,6 +48,7 @@ from megatron.core.transformer.mlp import (
     TEActivationFunctionBuilder,
     apply_swiglu_sharded_factory,
 )
+from megatron.core.transformer.mlp_fusion import use_routed_expert_op_fuser
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.ep_invariant_combine import (
     EPInvariantCombineArgs,
@@ -148,9 +149,9 @@ def _require_te_tanh_clamp_support(config) -> None:
     if _te_supports_scaled_tanh_srelu():
         return
     raise RuntimeError(
-        "activation_func_tanh_clamp_scale with use_transformer_engine_op_fuser requires a "
+        "activation_func_tanh_clamp_scale with routed_expert fusion requires a "
         "Transformer Engine providing ops.ScaledTanhSReLU(tanh_clamp_scale=...). Upgrade "
-        "Transformer Engine, or unset use_transformer_engine_op_fuser to use the unfused path."
+        "Transformer Engine or disable routed_expert fusion."
     )
 
 
@@ -370,9 +371,9 @@ class TEGroupedMLP(MegatronModule):
 
         # Keep BF16 overrides on the TE ops path. _fused_forward applies the resolved
         # precision context, and TE selects either a joint fusion or its basic operations.
-        self._with_fused_impl: bool = self.config.use_transformer_engine_op_fuser
+        self._with_fused_impl: bool = use_routed_expert_op_fuser(self.config)
         # Fused implementation with Transformer Engine op fuser API
-        if self.config.use_transformer_engine_op_fuser:
+        if self._with_fused_impl:
             _require_te_tanh_clamp_support(self.config)
             assert (
                 self._is_fused_impl_supported()

@@ -120,12 +120,15 @@ For grouped expert MLP layers, `share_expert_adapters=True` shares an adapter
 across local experts on each expert-parallel rank. Set it to `False` to create
 separate adapters for each local expert. All expert adapters currently require
 expert tensor parallelism of one; expert parallelism greater than one is supported.
-Grouped expert LoRA requires `transformer.use_transformer_engine_op_fuser=False`,
-because whole-MLP fusion bypasses adapter forwards. Routed expert adapters also
-require `moe_megakernel_backend=None`; shared expert adapters require
-`use_grouped_gemm_for_shared_expert=False`. These fused paths access base weights
-directly and bypass adapter forwards. Attention-only LoRA is not restricted by
-these two settings. Per-expert and shared-outer
+Whole-MLP expert fusion accesses base weights directly and bypasses adapter forwards.
+For grouped expert LoRA, omit `routed_expert` from `te_mlp_op_fusion` and leave
+`moe_megakernel_backend=None`. For shared expert LoRA, omit `shared_expert`.
+Legacy configurations must disable the corresponding `use_transformer_engine_op_fuser`
+or `use_grouped_gemm_for_shared_expert` flag. Attention-only LoRA is unaffected.
+Dense MLP adapters with the `dense` target require `mlp_glu_interleave_size=None`
+because the adapter path expects contiguous gate and up weights.
+
+Per-expert and shared-outer
 adapters do not yet support static expert rank-capacity buffers
 (`moe_expert_rank_capacity_factor`). MoonEP (`moe_virtual_expert_load_balance`)
 is unsupported for all native PEFT runs, including attention-only LoRA, because

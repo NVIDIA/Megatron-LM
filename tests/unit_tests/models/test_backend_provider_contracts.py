@@ -11,8 +11,14 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import torch
+import torch.nn.functional as F
 
-from megatron.core.extensions.transformer_engine import te_cross_entropy
+from megatron.core.extensions.transformer_engine import (
+    TEFusedMLP,
+    TEFusedMLPWithGroupedLinear,
+    te_cross_entropy,
+)
 from megatron.core.models.backends import (
     BackendSpecProvider,
     InferenceSpecProvider,
@@ -21,11 +27,21 @@ from megatron.core.models.backends import (
     get_backend,
     get_backend_from_config,
 )
+from megatron.core.models.gpt.gpt_layer_specs import (
+    get_gpt_decoder_layer_specs,
+    get_mlp_module_spec_for_backend,
+)
 from megatron.core.ops.loss.cross_entropy import unfused_cross_entropy
 from megatron.core.ops.loss.fused_cross_entropy import fused_vocab_parallel_cross_entropy
 from megatron.core.ops.norm.fused_layer_norm import HAVE_FUSED_LAYER_NORM, FusedLayerNorm
 from megatron.core.ops.norm.torch_norm import WrappedTorchNorm
+from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.ssm.mlp_layer import MLPLayer
+from megatron.core.transformer.mlp import MLP
+from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.multi_token_prediction import get_mtp_layer_spec_for_backend
+from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.transformer_layer import TransformerLayer, TransformerLayerSubmodules
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -39,6 +55,60 @@ def _config(**overrides):
     )
     settings.update(overrides)
     return SimpleNamespace(**settings)
+
+
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        (dict(te_mlp_op_fusion=["dense"]), TEFusedMLPWithGroupedLinear),
+        (dict(te_mlp_op_fusion=["dense"], add_bias_linear=True), TEFusedMLP),
+        (dict(te_mlp_op_fusion=["routed_expert"]), MLP),
+        # Mixed blocks historically ignored the legacy dense flags.
+        (dict(use_transformer_engine_op_fuser=True, use_grouped_gemm_for_dense_mlp=True), MLP),
+    ],
+)
+def test_mixed_gpt_dense_fusion(options, expected):
+    if expected is None:
+        pytest.skip("Requires TE operation fusion")
+    config = TransformerConfig(
+        num_layers=2,
+        hidden_size=256,
+        num_attention_heads=4,
+        num_moe_experts=4,
+        moe_layer_freq=[0, 1],
+        gated_linear_unit=True,
+        activation_func=F.silu,
+        **{"add_bias_linear": False, **options},
+    )
+    dense, moe = get_gpt_decoder_layer_specs(config, use_transformer_engine=True)
+    assert dense.submodules.mlp.func.__self__ is expected
+    assert moe.submodules.mlp.func is MoELayer
+
+
+@pytest.mark.parametrize("layer_type", [TransformerLayer, MLPLayer])
+def test_custom_dense_spec_rejects_interleaved_fc1(layer_type):
+    """GPT and Hybrid specs may bypass fusion but must agree with the checkpoint layout."""
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=32,
+        num_attention_heads=1,
+        add_bias_linear=False,
+        gated_linear_unit=True,
+        activation_func=F.silu,
+        params_dtype=torch.bfloat16,
+        use_cpu_initialization=True,
+        te_mlp_op_fusion=["dense"],
+        mlp_glu_interleave_size=32,
+    )
+    submodules = TransformerLayerSubmodules(
+        mlp=get_mlp_module_spec_for_backend(LocalSpecProvider())
+    )
+    groups = ProcessGroupCollection(tp=SimpleNamespace(size=lambda: 1, rank=lambda: 0))
+    with pytest.raises(ValueError, match="Dense GLU interleaving"):
+        layer_type(config, submodules, add_layer_offset=False, pg_collection=groups)
+    config.mlp_glu_interleave_size = None
+    layer = layer_type(config, submodules, add_layer_offset=False, pg_collection=groups)
+    assert type(layer.mlp) is MLP
 
 
 class TestNormalizationIsAsked:

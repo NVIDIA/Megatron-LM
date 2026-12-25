@@ -34,6 +34,7 @@ from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.heterogeneous.heterogeneous_config import (
     HeterogeneousTransformerConfig,
 )
+from megatron.core.transformer.mlp_fusion import use_dense_op_fuser, use_grouped_dense_mlp
 from megatron.core.transformer.module import Float16Module, MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
@@ -137,7 +138,7 @@ def _te_or_local_layer_spec(config: "GPTModelConfig", vp_stage: int) -> ModuleSp
     use_te = transformer_cfg.transformer_impl == "transformer_engine"
     if use_te:
         if "use_te_op_fuser" in inspect.signature(get_gpt_layer_with_transformer_engine_spec).parameters:
-            kwargs = {"use_te_op_fuser": config.use_transformer_engine_op_fuser}
+            kwargs = {"use_te_op_fuser": use_dense_op_fuser(transformer_cfg)}
         else:
             kwargs = {}
         return get_gpt_layer_with_transformer_engine_spec(
@@ -152,7 +153,7 @@ def _te_or_local_layer_spec(config: "GPTModelConfig", vp_stage: int) -> ModuleSp
             use_kitchen_attention=config.transformer.use_kitchen_attention,
             kitchen_attention_backend=config.transformer.kitchen_attention_backend,
             mla_down_proj_fusion=getattr(config.transformer, "mla_down_proj_fusion", False),
-            use_grouped_gemm_for_dense_mlp=config.transformer.use_grouped_gemm_for_dense_mlp,
+            use_grouped_gemm_for_dense_mlp=use_grouped_dense_mlp(transformer_cfg),
             **kwargs,
         )
     else:

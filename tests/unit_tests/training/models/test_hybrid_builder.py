@@ -6,12 +6,13 @@ from unittest.mock import Mock, call, patch
 import pytest
 import torch
 
-from megatron.core.extensions.transformer_engine import TENorm
+from megatron.core.extensions.transformer_engine import TEFusedMLPWithGroupedLinear, TENorm
 from megatron.core.models.hybrid import MTPSplit, PipelineSplit
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
 from megatron.core.ops.norm.liger_norm import LigerRMSNorm
 from megatron.core.transformer import ModuleSpec
 from megatron.core.transformer.attention_layer_config import AttentionLayerConfig
+from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.wide_residual_config import WideResidualConfig
 from megatron.training.models.hybrid import (
@@ -50,6 +51,29 @@ def test_liger_rejects_modelopt_hybrid_specs(modelopt):
     )
     with pytest.raises(ValueError, match="rmsnorm_impl='liger' is not supported by ModelOpt"):
         resolve_hybrid_stack_spec(_make_hybrid_config(transformer=transformer, **modelopt))
+
+
+@pytest.mark.skipif(TEFusedMLPWithGroupedLinear is None, reason="Requires TE operation fusion")
+@pytest.mark.parametrize("wide", [False, True])
+def test_dense_fusion_does_not_mutate_default_hybrid_spec(wide):
+    transformer = _make_transformer(
+        te_mlp_op_fusion=["dense"],
+        add_bias_linear=False,
+        gated_linear_unit=True,
+        activation_func=torch.nn.functional.silu,
+    )
+    if wide:
+        transformer.wide_residual = WideResidualConfig(num_streams=2)
+    config = _make_hybrid_config(transformer=transformer)
+    layers = resolve_hybrid_stack_spec(config).submodules
+    mlp = layers.mlp_layer.submodules.mlp
+    assert mlp.func.__self__ is TEFusedMLPWithGroupedLinear
+    if wide:
+        assert layers.mtp_stack_submodules.mlp_layer.submodules.mlp is mlp
+    transformer.te_mlp_op_fusion = []
+    original = resolve_hybrid_stack_spec(config).submodules
+    assert original.mlp_layer.submodules.mlp.func.__self__ is MLP
+    assert original.moe_layer is layers.moe_layer
 
 
 def test_rmsnorm_impl_chooses_the_resolved_spec_norms():

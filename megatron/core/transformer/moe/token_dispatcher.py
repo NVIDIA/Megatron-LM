@@ -21,6 +21,7 @@ from megatron.core.tensor_parallel import (
     reduce_scatter_to_sequence_parallel_region,
 )
 from megatron.core.transformer.enums import CudaGraphModule
+from megatron.core.transformer.mlp_fusion import use_routed_expert_op_fuser
 from megatron.core.transformer.moe.fused_a2a import (
     HAVE_HYBRIDEP_DENSE_ROUTING,
     HYBRIDEP_TOKEN_ALIGNMENT,
@@ -1918,13 +1919,13 @@ class _NCCLEPManager(_DispatchManager):
         else:
             # Static shapes feed the experts the full receive buffer, so the grouped GEMM must
             # consume the ragged per-expert counts on device and never read the slack tail:
-            # moe_grouped_gemm selects the grouped experts and use_transformer_engine_op_fuser
+            # moe_grouped_gemm selects the grouped experts and routed expert op fusion
             # fuses FC1+act+FC2 over them (fp8/fp4 via the CuTe DSL fused grouped MLP, bf16 via
             # the op-fuser GroupedLinear grouped-tensor path).
-            if not (config.use_transformer_engine_op_fuser and config.moe_grouped_gemm):
+            if not (use_routed_expert_op_fuser(config) and config.moe_grouped_gemm):
                 raise ValueError(
                     "moe_expert_rank_capacity_factor with the 'ncclep' backend requires BOTH "
-                    "use_transformer_engine_op_fuser and moe_grouped_gemm (the fused grouped GEMM "
+                    "routed_expert fusion and moe_grouped_gemm (the fused grouped GEMM "
                     "over device-side per-expert counts); unset it to use eager mode instead."
                 )
             if config.fp8 or config.fp4:

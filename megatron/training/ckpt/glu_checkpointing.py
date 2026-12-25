@@ -40,21 +40,27 @@ def _interleave_sizes(config):
     )
     if not gated_linear_unit:
         return {"routed": None, "shared": None, "dense": None}
+    # A saved config can be a CLI namespace, Bridge dictionary or TransformerConfig.
+    targets = _config_value(config, "te_mlp_op_fusion") or ()
+    grouped_dense = "dense" in targets or (
+        _config_value(config, "use_grouped_gemm_for_dense_mlp", False)
+        and _config_value(
+            config,
+            "use_transformer_engine_op_fuser",
+            _config_value(config, "use_te_op_fuser", False),
+        )
+    )
     sizes = {
         'routed': _config_value(config, 'moe_mlp_glu_interleave_size'),
         'shared': (
             _config_value(config, 'moe_shared_expert_glu_interleave_size')
-            if _config_value(config, 'use_grouped_gemm_for_shared_expert', False)
+            if "shared_expert" in targets
+            or _config_value(config, 'use_grouped_gemm_for_shared_expert', False)
             else None
         ),
         'dense': (
             _config_value(config, 'mlp_glu_interleave_size')
-            if _config_value(config, 'use_grouped_gemm_for_dense_mlp', False)
-            and _config_value(
-                config,
-                'use_transformer_engine_op_fuser',
-                _config_value(config, 'use_te_op_fuser', False),
-            )
+            if grouped_dense
             and _config_value(config, 'transformer_impl', 'transformer_engine')
             == 'transformer_engine'
             and _config_value(config, 'tensor_model_parallel_size', 1) == 1

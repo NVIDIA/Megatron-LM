@@ -27,6 +27,7 @@ from megatron.core.tensor_parallel.mappings import reduce_from_tensor_model_para
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     is_batch_invariant_mode_enabled,
 )
+from megatron.core.transformer.mlp_fusion import use_routed_expert_op_fuser
 from megatron.core.transformer.moe.batch_invariant import (
     build_inverse_permutation_map as build_batch_invariant_inverse_permutation_map,
 )
@@ -1864,7 +1865,7 @@ def get_align_size_for_quantization(config: TransformerConfig) -> int:
         int: The alignment size for quantization.
     """
     # TE's grouped-tensor and fused grouped-MLP kernels share an expert-token alignment.
-    if config.use_transformer_engine_op_fuser or config.moe_use_grouped_tensor:
+    if use_routed_expert_op_fuser(config) or config.moe_use_grouped_tensor:
         return TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT
     if config.fp8:
         return get_fp8_align_size(config.fp8_recipe)

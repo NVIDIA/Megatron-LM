@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, ClassVar, Literal, Sequence, override
 
 import torch
@@ -9,6 +9,8 @@ import torch
 from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp import mcore_adapter_v1
 from megatron.core.enums import ModelType
+from megatron.core.models.backends import get_backend_from_config
+from megatron.core.models.gpt.gpt_layer_specs import get_mlp_module_spec_for_backend
 from megatron.core.models.hybrid import HybridLayerEntry
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_inference_stack_spec
 from megatron.core.models.hybrid.hybrid_layer_specs import (
@@ -25,6 +27,7 @@ from megatron.core.models.mimo.model.base import MimoModel
 from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
 from megatron.core.post_training.modelopt.hybrid.model_specs import get_hybrid_stack_modelopt_spec
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.mlp_fusion import requests_dense_fusion, use_grouped_dense_mlp
 from megatron.core.transformer.module import Float16Module, MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -214,6 +217,17 @@ def _check_modelopt_spec_supported(use_wide_residual: bool) -> None:
         )
 
 
+def _with_dense_mlp(layers, mlp):
+    """Replace the default dense MLP in both the main and optional MTP stack."""
+    layer = layers.mlp_layer
+    mtp = layers.mtp_stack_submodules
+    return replace(
+        layers,
+        mlp_layer=replace(layer, submodules=replace(layer.submodules, mlp=mlp)),
+        mtp_stack_submodules=_with_dense_mlp(mtp, mlp) if mtp is not None else None,
+    )
+
+
 def resolve_hybrid_stack_spec(model_config: HybridModelConfig) -> ModuleSpec:
     """Return the configured stack spec, or the default one for the transformer config.
 
@@ -245,10 +259,16 @@ def resolve_hybrid_stack_spec(model_config: HybridModelConfig) -> ModuleSpec:
         # Keeps the unfused norm keys: Bridge loads without Megatron-LM's checkpoint key aliases.
         _check_modelopt_spec_supported(use_wide_residual)
         return get_hybrid_stack_modelopt_spec(local_core_attention=False, remap_te_layernorm=False)
-    return with_norm_backend(
-        wide_residual_hybrid_stack_spec if use_wide_residual else default_hybrid_stack_spec,
-        norm_backend,
-    )
+    spec = wide_residual_hybrid_stack_spec if use_wide_residual else default_hybrid_stack_spec
+    config = model_config.transformer
+    if requests_dense_fusion(config):
+        mlp = get_mlp_module_spec_for_backend(
+            get_backend_from_config(config),
+            use_te_activation_func=config.use_te_activation_func,
+            use_grouped_gemm_for_dense_mlp=use_grouped_dense_mlp(config),
+        )
+        spec = replace(spec, submodules=_with_dense_mlp(spec.submodules, mlp))
+    return with_norm_backend(spec, norm_backend)
 
 
 class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):

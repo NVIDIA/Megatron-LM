@@ -667,6 +667,68 @@ FP8 training provides benefits across all three performance walls:
 
 > **Note**: For blockwise and MXFP8 recipes with current scaling, training loss curves show negligible difference compared to BF16 baselines.
 
+### TE MLP operator fusion
+
+Use `--te-mlp-op-fusion` to select which MLPs run through Transformer Engine's op
+fuser. The default is an empty list. TE decides which operations it can fuse,
+including GEMMs, activation and, for routed experts, routing probability scaling.
+The option does not enable EP overlap.
+
+| Target | Standard MoE | TE megakernel | MOK |
+| --- | --- | --- | --- |
+| `dense` | Available | Available | Available |
+| `shared_expert` | Available | Available separately | Managed by MOK |
+| `routed_expert` | Available | Managed by TE | Managed by MOK |
+
+You can combine available targets. Requesting a target already managed by the
+selected megakernel raises a configuration error. For example, the TE megakernel
+can run routed experts while MCore runs the shared expert as a separate fused MLP.
+
+```bash
+# Fuse both kinds of experts with the native dispatcher.
+--te-mlp-op-fusion routed_expert shared_expert
+
+# Add dense fusion in a model with both dense and MoE layers.
+--te-mlp-op-fusion dense shared_expert routed_expert
+
+# Keep the shared expert separate from TE's routed expert execution.
+--moe-megakernel-backend te --te-mlp-op-fusion shared_expert
+
+# Fuse only the dense layers outside MOK.
+--moe-megakernel-backend mok --te-mlp-op-fusion dense
+```
+
+These examples show the fusion options only. Each backend's prerequisites still apply.
+
+- `dense` selects a single-group MLP for bias-free SwiGLU at TP=1 and the TE
+  linear op path for other supported configurations. This also applies to dense
+  layers in mixed GPT models.
+- `shared_expert` uses a single-group MLP and requires bias-free SwiGLU.
+- `routed_expert` requires `moe_grouped_gemm=True` and enables grouped tensors.
+  Selecting only dense or shared MLPs leaves native routed expert settings alone.
+
+The single-group paths require a flattened token count divisible by 256.
+Use the default TE layer specs when requesting dense GLU interleaving.
+The target list is incompatible with batch-invariant mode because the TE ops
+bypass the fixed GEMM partitioning used by that mode.
+
+#### Migrating existing configurations
+
+The three legacy flags retain their previous behavior and emit a deprecation warning.
+Remove them before setting `te_mlp_op_fusion`. For an existing run, keep the legacy
+flags if you need the exact same implementation, including the global flag's
+effect on LoRA adapters. The new targets apply only to MLPs.
+
+| Legacy selection | New selection by intent |
+| --- | --- |
+| `use_transformer_engine_op_fuser` | Select `dense`, `routed_expert`, or both for the MLPs in use |
+| `use_transformer_engine_op_fuser` with `use_grouped_gemm_for_dense_mlp` | `dense` and, if needed, `routed_expert` |
+| `use_grouped_gemm_for_shared_expert` | `shared_expert` |
+
+Keep the GLU layout settings consistent when resuming a checkpoint. The new
+`dense` target also reaches mixed GPT layer specs that ignored the legacy dense
+flags. See [GLU checkpoint layout](#glu-checkpoint-layout) for layout conversion.
+
 ### MoE Megakernel Backends
 
 #### Transformer Engine fused MoE op with NCCL EP
@@ -739,8 +801,8 @@ and the quantized weight buffers.
 ```
 
 Use Transformer Engine 2.21.0 or newer, providing `EpConfig`, `EpBuffer`, `MoeDispatch`, `MoeCombine`, and
-operation-fuser channels, built with NCCL EP support. `use_transformer_engine_op_fuser`
-is not required; `moe_token_dispatcher_type` and `moe_flex_dispatcher_backend` do not
+operation-fuser channels, built with NCCL EP support. The megakernel owns the
+routed expert MLP. `moe_token_dispatcher_type` and `moe_flex_dispatcher_backend` do not
 choose this backend's transport. Expert TP must be one and EP must be at least two.
 For attention TP greater than one, enable `--sequence-parallel` and explicitly set
 `--expert-tensor-parallel-size 1` because expert TP defaults to attention TP.
@@ -828,7 +890,6 @@ which copies eligible saved activations to pinned host storage and reloads them 
 This request is independent of TE's internal fusion choices.
 `fused_group_mlp`, `expert_fc1`, and `moe_act` remain specific to existing grouped-MLP
 paths and are not accepted for TE MegaMoE expert offloading.
-`--use-transformer-engine-op-fuser` is not required for this backend.
 Routing and optional shared experts remain outside this offload group. Do not combine
 expert activation offloading with `--moe-paged-stash` or selective MoE recomputation.
 Selective MoE recomputation can still be used with offloading outside the MoE,
@@ -938,7 +999,7 @@ layouts.
 ### GLU Checkpoint Layout
 
 For cuDNN grouped GEMM with canonical `[all gate | all up]` weights, enable
-`--moe-grouped-gemm --use-te-op-fuser` and leave both GLU interleave sizes unset.
+`--moe-grouped-gemm --te-mlp-op-fusion routed_expert` and leave both GLU interleave sizes unset.
 This requires matching Transformer Engine and cuDNN frontend versions that expose
 the `gate_then_up` grouped-GLU capability. BF16, MXFP8, and NVFP4 compute are
 supported. NVFP4 scale formats follow the selected recipe; UE5M3 requires
