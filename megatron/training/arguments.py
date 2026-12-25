@@ -2319,6 +2319,10 @@ def _add_inference_args(parser):
                             'reads between nodes of one NVLink domain (MNNVL) use NVLink instead '
                             'of the network. Default: enabled for NIXL disaggregation when the GPU '
                             'supports FABRIC handles and an IMEX channel is visible.')
+    group.add_argument('--disagg-kv-reshard-staging-bytes', type=int, default=1 << 30,
+                       help='Size of the per-rank NIXL staging buffer that KV pulls between '
+                            'different TP sizes read whole source token rows into. 0 disables '
+                            'staging (one descriptor per token).')
     return parser
 
 

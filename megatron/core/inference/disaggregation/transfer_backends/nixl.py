@@ -17,12 +17,14 @@ import importlib.metadata as importlib_metadata
 import logging
 import os
 import time
-from dataclasses import asdict
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from collections import deque
+from dataclasses import asdict, dataclass, field
+from typing import Any, Deque, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
 
 from megatron.core.extensions.nixl_transfers import (
+    DEFAULT_POLL_INTERVAL_S,
     NixlTransfers,
     post_xfer,
     validate_ucx_tls_for_cuda,
@@ -74,6 +76,20 @@ class BlockRun(NamedTuple):
     src_start: int
     dst_start: int
     count: int
+
+
+# A pull whose source and destination split the KV heads differently (prefill TP1 ->
+# decode TP4, say) wants a head sub-range of every token. Copying that sub-range directly
+# takes one descriptor per token, and UCX cuda_ipc issues one CUDA copy per descriptor on
+# the posting thread (~45k copies and ~90 ms of CPU per request for Nano 3.5). Instead the
+# pull reads whole source token rows into this registered staging memory, one descriptor
+# per layer plane and run of source blocks, and a GPU copy then moves the wanted heads into
+# the paged cache. 0 disables staging.
+_RESHARD_STAGING_BYTES = 1 << 30
+_STAGING_ALIGN_BYTES = 256
+
+# Same-width integer dtypes for byte-exact copies of any KV element type (fp8 included).
+_COPY_DTYPE_BY_ELEMENT_SIZE = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
 
 
 def _contiguous_block_runs(src_block_ids: List[int], dst_block_ids: List[int]) -> List[BlockRun]:
@@ -165,17 +181,235 @@ def _validate_nixl_cuda_support(agent: Any, memory_buffer: torch.Tensor) -> None
         )
 
 
+class _ReshardStaging:
+    """Registered scratch memory that head-resharded KV pulls read into.
+
+    Regions are handed out first fit. A region returns to the free list once the GPU
+    copy reading it has run, so the next pull cannot overwrite rows not yet copied.
+    """
+
+    def __init__(self, agent: Any, device: torch.device, capacity: int):
+        self.buffer = torch.empty(capacity, dtype=torch.uint8, device=device)
+        self.reg_handle = agent.register_memory(self.buffer)
+        self.ptr = self.buffer.data_ptr()
+        self.capacity = capacity
+        # Sorted, coalesced [offset, size] ranges.
+        self._free: List[List[int]] = [[0, capacity]]
+        # Regions whose copy is queued on the GPU, with the event that marks it done.
+        self._retiring: Deque[Tuple[int, int, Optional[torch.cuda.Event]]] = deque()
+        # Pulls still holding regions; polled to reclaim space when the pool is full.
+        self._pulls: Deque[NixlPullHandle] = deque()
+
+    def allocate(self, nbytes: int) -> Optional[int]:
+        """Reserve ``nbytes`` and return the offset, or None if the pool cannot hold it."""
+        nbytes = -(-nbytes // _STAGING_ALIGN_BYTES) * _STAGING_ALIGN_BYTES
+        if nbytes > self.capacity:
+            return None
+        self._reclaim(wait=False)
+        offset = self._take(nbytes)
+        if offset is not None:
+            return offset
+        # Full: let settled pulls copy out now, then wait for those copies to finish.
+        for pull in list(self._pulls):
+            try:
+                pull.poll()
+            except Exception:  # noqa: BLE001 - the pull's owner sees the error on its own poll
+                logger.debug("NixlTransferBackend: polling a staged pull failed", exc_info=True)
+        self._prune_settled()
+        self._reclaim(wait=True)
+        return self._take(nbytes)
+
+    def track(self, pull: "NixlPullHandle") -> None:
+        """Remember a pull holding regions so a full pool can reclaim them."""
+        self._prune_settled()
+        self._pulls.append(pull)
+
+    def _prune_settled(self) -> None:
+        # Drop every settled pull, not only a settled head: one pull stuck in flight must
+        # not pin every handle queued behind it.
+        self._pulls = deque(pull for pull in self._pulls if not pull.done)
+
+    def retire(self, offset: int, nbytes: int, after_copy: bool) -> Optional[torch.cuda.Event]:
+        """Return a region; with ``after_copy``, only once the queued GPU copy has run.
+
+        Returns the event that marks that copy done, or None when the region is released
+        at once (or the staging memory is on the host).
+        """
+        event = None
+        if after_copy and self.buffer.is_cuda:
+            event = torch.cuda.Event()
+            event.record(torch.cuda.current_stream(self.buffer.device))
+        self._retiring.append((offset, nbytes, event))
+        return event
+
+    def close(self, agent: Any) -> None:
+        """Deregister the staging memory."""
+        try:
+            agent.deregister_memory(self.reg_handle)
+        except Exception:  # noqa: BLE001 - shutdown path
+            logger.exception("NixlTransferBackend: staging deregister_memory failed")
+
+    def _reclaim(self, wait: bool) -> None:
+        while self._retiring:
+            offset, nbytes, event = self._retiring[0]
+            if event is not None:
+                if wait:
+                    event.synchronize()
+                elif not event.query():
+                    break
+            self._retiring.popleft()
+            self._give_back(offset, nbytes)
+
+    def _take(self, nbytes: int) -> Optional[int]:
+        for i, (offset, size) in enumerate(self._free):
+            if size >= nbytes:
+                if size == nbytes:
+                    del self._free[i]
+                else:
+                    self._free[i] = [offset + nbytes, size - nbytes]
+                return offset
+        return None
+
+    def _give_back(self, offset: int, nbytes: int) -> None:
+        nbytes = -(-nbytes // _STAGING_ALIGN_BYTES) * _STAGING_ALIGN_BYTES
+        i = 0
+        while i < len(self._free) and self._free[i][0] < offset:
+            i += 1
+        self._free.insert(i, [offset, nbytes])
+        if i + 1 < len(self._free) and offset + nbytes == self._free[i + 1][0]:
+            self._free[i][1] += self._free.pop(i + 1)[1]
+        if i > 0 and self._free[i - 1][0] + self._free[i - 1][1] == offset:
+            self._free[i - 1][1] += self._free.pop(i)[1]
+
+
+@dataclass
+class _StagedScatter:
+    """Copies the wanted heads of staged token rows into the paged cache.
+
+    ``src`` views the staging region as ``[planes, staged blocks, tokens, heads, dim]``,
+    already narrowed to the wanted heads; ``dst`` views the cache the same way with the
+    destination's heads. ``runs`` maps staged block runs onto destination block runs.
+    """
+
+    staging: _ReshardStaging
+    offset: int
+    nbytes: int
+    src: torch.Tensor
+    dst: torch.Tensor
+    runs: List[BlockRun]
+    # Marks the queued copy done once ``run`` has queued it; None until then, and for
+    # host memory.
+    copy_event: Optional[torch.cuda.Event] = field(default=None, init=False)
+
+    def run(self) -> None:
+        """Queue the copy on the current stream and release the region after it."""
+        try:
+            for staged_b, dst_b, count in self.runs:
+                self.dst[:, dst_b : dst_b + count].copy_(self.src[:, staged_b : staged_b + count])
+        finally:
+            # Even a copy that raised may have queued reads of the region, so it is
+            # released behind whatever reached the stream.
+            self.copy_event = self.staging.retire(self.offset, self.nbytes, after_copy=True)
+
+    def discard(self) -> None:
+        """Release the region of a transfer that failed or was abandoned."""
+        self.staging.retire(self.offset, self.nbytes, after_copy=False)
+
+
+@dataclass
 class NixlPullHandle(NixlTransfers):
     """Pollable handle for one logical pull made of one or more NIXL transfers.
 
     Transfers settle in order and are released once each (see ``NixlTransfers``).
     """
 
+    # Head-resharded transfers land in staging memory; these copy them into the cache
+    # once every transfer has settled.
+    scatters: List[_StagedScatter] = field(default_factory=list)
+    # Staging regions of transfers that will never be copied out (their pull failed to
+    # start); released, without copying, once every transfer here has settled.
+    released: List[_StagedScatter] = field(default_factory=list)
+    # Events marking the queued staged-to-cache copies done.
+    copy_events: List[torch.cuda.Event] = field(default_factory=list)
+
     @property
     def storage_safe(self) -> bool:
-        """Whether every operation has stopped accessing its buffers."""
+        """Whether the transport has stopped accessing the source and registered buffers.
+
+        Staged copies into the cache are stream-ordered with decode. They need not delay
+        source release, but the destination must wait for them before block reuse.
+        """
 
         return self.done
+
+    def wait(self, poll_interval_s: float = DEFAULT_POLL_INTERVAL_S) -> None:
+        """Block until every transfer settles and its queued cache copies have run.
+
+        Raises like ``NixlTransfers.wait``. A caller that frees the destination blocks
+        after this returns or raises cannot race a copy still writing them.
+        """
+        try:
+            super().wait(poll_interval_s)
+        finally:
+            self.wait_for_destination_copies()
+
+    def wait_for_destination_copies(self) -> None:
+        """Block until the copies queued so far have run on the GPU."""
+        for event in self.copy_events:
+            event.synchronize()
+        self.copy_events.clear()
+
+    def poll(self) -> bool:
+        """Return True once every transfer has settled and its staged rows are queued
+        for copying into the cache, without blocking. Raises like ``NixlTransfers.poll``."""
+        try:
+            settled = super().poll()
+        except TimeoutError:
+            # Transfers may still write their staging regions; keep them reserved.
+            raise
+        except RuntimeError:
+            # Every transfer is terminal, but one failed: no staged row is copied.
+            self._finish_staging()
+            raise
+        if settled:
+            self._finish_staging()
+            if self.error is not None:
+                raise RuntimeError(self.error)
+        return settled
+
+    def _finish_staging(self) -> None:
+        """Queue the copies of settled staged rows into the cache, or release them.
+
+        Runs once every transfer has settled, before the caller sees the pull done.
+        """
+        if self.scatters:
+            # Queued on the current stream before the request is admitted, so the forward
+            # that reads these blocks runs after the copy, as with the NCCL backend. Each
+            # scatter leaves the list before it runs, so a copy that raises is never
+            # repeated by a later poll and no region is returned twice. A failed copy
+            # fails the pull, and the remaining regions are released without copying.
+            with torch.inference_mode():
+                while self.scatters:
+                    scatter = self.scatters.pop(0)
+                    if self.failed_contexts:
+                        scatter.discard()
+                        continue
+                    try:
+                        scatter.run()
+                    except Exception as exc:  # noqa: BLE001 - reported as a failed pull
+                        logger.exception("NixlTransferBackend: staged KV scatter failed")
+                        self.failed_contexts: Optional[List[str]] = [f"staged scatter: {exc}"]
+                        self.error = f"NIXL transfer failed ({', '.join(self.failed_contexts)})"
+                    finally:
+                        if scatter.copy_event is not None:
+                            self.copy_events.append(scatter.copy_event)
+            if self.failed_contexts:
+                # Scatters that ran before the failure queued copies into destination
+                # blocks the caller is about to free. Let them land first, so a later pull
+                # into those blocks is not overwritten by a stale copy.
+                self.wait_for_destination_copies()
+        while self.released:
+            self.released.pop().discard()
 
 
 class _NixlAgentContext:
@@ -242,6 +476,7 @@ class NixlTransferBackend:
         layer_end: Optional[int] = None,
         ssm_layout: Optional[SSMShardLayout] = None,
         ssm_state_kind: Optional[str] = None,
+        reshard_staging_bytes: int = _RESHARD_STAGING_BYTES,
         _shared_context: Optional[_NixlAgentContext] = None,
     ):
         if not _HAVE_NIXL:
@@ -288,6 +523,13 @@ class NixlTransferBackend:
         self._layout = geometry.layout
         self._ssm_layout = ssm_layout
         self._ssm_state_kind = ssm_state_kind
+        # Allocated on the first head-resharded pull, so matched layouts never pay for it.
+        # It is only a local READ destination, so registering it after export_meta() is
+        # fine: peers never address it.
+        self._reshard_staging_bytes = reshard_staging_bytes
+        self._staging: Optional[_ReshardStaging] = None
+        self._staging_unavailable = reshard_staging_bytes <= 0
+        self._warned_staging_full = False
 
         _validate_ucx_transport_config(memory_buffer)
         if _shared_context is None:
@@ -484,6 +726,7 @@ class NixlTransferBackend:
 
         xfers: List[Any] = []
         contexts: List[str] = []
+        scatters: List[_StagedScatter] = []
         submitted_at = time.perf_counter()
         try:
             if self._ssm_layout is not None:
@@ -603,17 +846,36 @@ class NixlTransferBackend:
                         )
 
                     for plane in range(local_planes):
-                        xfer, ctx = self._begin_transfer(
-                            meta,
-                            blocks,
-                            dst_block_ids,
-                            plane * source_layout.local_num_layers() + src_layers.start,
-                            plane * self._layout.local_num_layers() + dst_layers.start,
-                            layer_count,
-                            0 if full_heads else src_heads.start,
-                            0 if full_heads else dst_heads.start,
-                            0 if full_heads else head_count,
-                        )
+                        src_o_start = plane * source_layout.local_num_layers() + src_layers.start
+                        dst_o_start = plane * self._layout.local_num_layers() + dst_layers.start
+                        staged = None
+                        if not full_heads:
+                            staged = self._begin_staged_reshard(
+                                meta,
+                                blocks,
+                                dst_block_ids,
+                                src_o_start,
+                                dst_o_start,
+                                layer_count,
+                                src_heads.start,
+                                dst_heads.start,
+                                head_count,
+                            )
+                        if staged is not None:
+                            xfer, ctx, scatter = staged
+                            scatters.append(scatter)
+                        else:
+                            xfer, ctx = self._begin_transfer(
+                                meta,
+                                blocks,
+                                dst_block_ids,
+                                src_o_start,
+                                dst_o_start,
+                                layer_count,
+                                0 if full_heads else src_heads.start,
+                                0 if full_heads else dst_heads.start,
+                                0 if full_heads else head_count,
+                            )
                         xfers.append(xfer)
                         contexts.append(ctx)
             else:
@@ -628,6 +890,7 @@ class NixlTransferBackend:
         except Exception as exc:
             storage_safe = not isinstance(exc, TransferStartError) or exc.storage_safe
             unsafe_cleanup = None
+            cleanup = None
             if xfers:
                 cleanup = NixlPullHandle(
                     agent=self._agent, xfers=xfers, contexts=contexts, submitted_at=submitted_at
@@ -643,6 +906,15 @@ class NixlTransferBackend:
                     # Transfer errors are reported only after every submitted
                     # transfer has reached a terminal state.
                     pass
+            if cleanup is not None and not cleanup.done:
+                # A submitted transfer may still write its staging region (wait() timed out,
+                # or raised before proving every transfer terminal): free the regions once
+                # the transfers settle.
+                self._release_after(cleanup, scatters)
+            else:
+                # Every submitted transfer is terminal, so no staging region is still written.
+                for scatter in scatters:
+                    scatter.discard()
             if isinstance(exc, TransferStartError):
                 if unsafe_cleanup is not None:
                     exc.resources = (unsafe_cleanup, exc.resources)
@@ -656,9 +928,184 @@ class NixlTransferBackend:
                     cleanup_handles=[unsafe_cleanup],
                 ) from exc
             raise
-        return NixlPullHandle(
-            agent=self._agent, xfers=xfers, contexts=contexts, submitted_at=submitted_at
+        handle = NixlPullHandle(
+            agent=self._agent,
+            xfers=xfers,
+            contexts=contexts,
+            submitted_at=submitted_at,
+            scatters=scatters,
         )
+        if scatters:
+            scatters[0].staging.track(handle)
+        return handle
+
+    def _reshard_staging(self) -> Optional[_ReshardStaging]:
+        """Return the staging pool, allocating and registering it on first use."""
+        if self._staging is None and not self._staging_unavailable:
+            try:
+                self._staging = _ReshardStaging(
+                    self._agent, self._memory_buffer.device, self._reshard_staging_bytes
+                )
+                logger.info(
+                    "NixlTransferBackend[%s] registered %d-byte KV reshard staging buffer",
+                    self._agent_context.agent_name,
+                    self._reshard_staging_bytes,
+                )
+            except Exception:  # noqa: BLE001 - per-token descriptors still work
+                logger.exception(
+                    "NixlTransferBackend: cannot allocate KV reshard staging; "
+                    "head-resharded pulls fall back to one descriptor per token"
+                )
+                self._staging_unavailable = True
+        return self._staging
+
+    def _begin_staged_reshard(
+        self,
+        peer_meta: Dict[str, Any],
+        src_block_ids: List[int],
+        dst_block_ids: List[int],
+        src_o_start: int,
+        dst_o_start: int,
+        n_outer: int,
+        src_h0: int,
+        dst_h0: int,
+        n_heads: int,
+    ) -> Optional[tuple[Any, str, _StagedScatter]]:
+        """Pull whole source token rows into staging; return None to use per-token descriptors.
+
+        Staging holds ``[n_outer, len(src_block_ids)]`` source slices, so each layer plane
+        and run of consecutive source blocks is one descriptor. The returned scatter copies
+        heads ``[src_h0, src_h0 + n_heads)`` of every staged token into heads
+        ``[dst_h0, dst_h0 + n_heads)`` of the destination blocks.
+        """
+        pm = peer_meta
+        copy_dtype = _COPY_DTYPE_BY_ELEMENT_SIZE.get(self._element_size)
+        if copy_dtype is None:
+            return None
+        peer_heads = int(pm["heads_per_partition"])
+        if not (
+            0 <= src_h0
+            and src_h0 + n_heads <= peer_heads
+            and 0 <= dst_h0
+            and dst_h0 + n_heads <= self._heads_per_partition
+        ):
+            # Slicing would silently clamp the head range and copy the wrong heads.
+            raise ValueError(
+                f"KV head range out of bounds: source heads [{src_h0}, {src_h0 + n_heads}) of "
+                f"{peer_heads}, destination heads [{dst_h0}, {dst_h0 + n_heads}) of "
+                f"{self._heads_per_partition}"
+            )
+        T, d = self._tokens_per_block, self._head_dim
+        peer_bps = int(pm["bytes_per_slice"])
+        if peer_bps != T * peer_heads * d * self._element_size or (
+            self._bytes_per_slice != T * self._heads_per_partition * d * self._element_size
+        ):
+            return None
+        staging = self._reshard_staging()
+        if staging is None:
+            return None
+        n_blocks = len(src_block_ids)
+        nbytes = n_outer * n_blocks * peer_bps
+        offset = staging.allocate(nbytes)
+        if offset is None:
+            if not self._warned_staging_full:
+                logger.warning(
+                    "NixlTransferBackend: KV reshard staging (%d bytes) cannot hold a %d-byte "
+                    "pull; using one descriptor per token until space frees up",
+                    staging.capacity,
+                    nbytes,
+                )
+                self._warned_staging_full = True
+            return None
+
+        try:
+            peer_id = self._ensure_peer_registered(pm)
+            peer_base, peer_device_id = pm["base_addr"], pm.get("device_id", 0)
+            peer_os = pm["outer_stride_bytes"]
+            staging_base = staging.ptr + offset
+            src_tuples: List[Any] = []
+            dst_tuples: List[Any] = []
+            staged_ids = list(range(n_blocks))
+            for src_b, staged_b, count in _contiguous_block_runs(src_block_ids, staged_ids):
+                for i in range(n_outer):
+                    src_tuples.append(
+                        (
+                            peer_base + (src_o_start + i) * peer_os + src_b * peer_bps,
+                            count * peer_bps,
+                            peer_device_id,
+                        )
+                    )
+                    dst_tuples.append(
+                        (
+                            staging_base + (i * n_blocks + staged_b) * peer_bps,
+                            count * peer_bps,
+                            self._device_id,
+                        )
+                    )
+
+            elem = self._element_size
+            src = (
+                staging.buffer[offset : offset + nbytes]
+                .view(copy_dtype)
+                .view(n_outer, n_blocks, T, peer_heads, d)[:, :, :, src_h0 : src_h0 + n_heads]
+            )
+            cache = self._memory_buffer.view(copy_dtype)
+            cache = cache.as_strided(
+                (self._num_outer, self._num_blocks, T, self._heads_per_partition, d),
+                (
+                    self._outer_stride_bytes // elem,
+                    self._bytes_per_slice // elem,
+                    self._heads_per_partition * d,
+                    d,
+                    1,
+                ),
+                (self._buf_ptr - cache.untyped_storage().data_ptr()) // elem,
+            )
+            dst = cache[dst_o_start : dst_o_start + n_outer, :, :, dst_h0 : dst_h0 + n_heads]
+            scatter = _StagedScatter(
+                staging=staging,
+                offset=offset,
+                nbytes=nbytes,
+                src=src,
+                dst=dst,
+                runs=_contiguous_block_runs(staged_ids, dst_block_ids),
+            )
+        except Exception:
+            # Nothing was submitted, so the region goes straight back.
+            staging.retire(offset, nbytes, after_copy=False)
+            raise
+        ctx = (
+            f"staged reshard peer={peer_id} outer[{src_o_start}:+{n_outer}] "
+            f"heads[{src_h0}:+{n_heads}] blocks={n_blocks}"
+        )
+        try:
+            xfer, ctx = self._submit_read(peer_id, src_tuples, dst_tuples, ctx)
+        except TransferStartError as exc:
+            if exc.storage_safe:
+                scatter.discard()
+            elif exc.cleanup_handles:
+                # The transport may have accepted the READ, so the region is freed only
+                # once the transfer settles.
+                self._release_after(exc.cleanup_handles[0], [scatter])
+            else:
+                logger.error(
+                    "NixlTransferBackend: leaking %d bytes of KV reshard staging after a "
+                    "failed transfer start with no cleanup handle",
+                    nbytes,
+                )
+            raise
+        except Exception:
+            scatter.discard()
+            raise
+        return xfer, ctx, scatter
+
+    def _release_after(self, handle: NixlPullHandle, scatters: List[_StagedScatter]) -> None:
+        """Free ``scatters``' staging regions, without copying, once ``handle`` settles."""
+        if not scatters:
+            return
+        handle.released.extend(scatters)
+        # Tracked so a full pool polls the handle and reclaims the regions.
+        scatters[0].staging.track(handle)
 
     def _begin_transfer(
         self,
@@ -831,6 +1278,9 @@ class NixlTransferBackend:
             return
         agent = self._agent
         agent_context = self._agent_context
+        if self._staging is not None:
+            self._staging.close(agent)
+            self._staging = None
         try:
             agent.deregister_memory(self._reg_handle)
         except Exception:  # noqa: BLE001 - shutdown path

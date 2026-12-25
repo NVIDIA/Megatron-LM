@@ -357,7 +357,12 @@ class InferenceStateHandoffMixin:
         self._kv_transfer_role = role
         self.context.kv_transfer_enabled = True
         self._require_handoff_claim = require_handoff_claim
-        backend_cls = construct_kv_transfer_backend_class(self.context.config.kv_transport_backend)
+        config = self.context.config
+        backend_cls = construct_kv_transfer_backend_class(config.kv_transport_backend)
+        # Only the KV buffer can be head-resharded, and only NIXL stages those pulls.
+        kv_backend_options = {}
+        if config.kv_transport_backend == "nixl":
+            kv_backend_options = dict(reshard_staging_bytes=config.kv_reshard_staging_bytes)
 
         # Prefill output blocks stay pinned until the peer finishes reading
         # them. Decode requests consume imports but do not produce another
@@ -418,6 +423,7 @@ class InferenceStateHandoffMixin:
             num_layers_global=num_layers_global,
             layer_start=layer_start,
             layer_end=layer_end,
+            **kv_backend_options,
         )
 
         # DSA index keys share the KV block IDs. They are one TP-replicated head, so the
@@ -1515,6 +1521,12 @@ class InferenceStateHandoffMixin:
         )
         owned_blocks = pending.local_blocks + pending.continuation_blocks
         if owned_blocks:
+            # A completed source read can still have staged copies queued on the
+            # decode stream. A new transport write to a recycled block is not
+            # ordered on that stream, even when a companion transfer failed.
+            wait_for_copies = getattr(pending.handle, "wait_for_destination_copies", None)
+            if wait_for_copies is not None:
+                wait_for_copies()
             block_tensor = torch.tensor(owned_blocks, dtype=torch.int32, device="cpu")
             self.context.kv_block_allocator.release_memory_blocks(block_tensor)
         pending.local_blocks = []

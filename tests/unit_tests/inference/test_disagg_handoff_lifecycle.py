@@ -515,7 +515,11 @@ def test_handoff_roles_use_live_ssm_buffers_and_decode_rejects_durable_cache(
     engine = object.__new__(InferenceStateHandoffMixin)
     engine._initialize_disaggregation_state()
     engine.context = SimpleNamespace(
-        config=SimpleNamespace(kv_transport_backend="nixl", cuda_graph_all_prefills=False),
+        config=SimpleNamespace(
+            kv_transport_backend="nixl",
+            cuda_graph_all_prefills=False,
+            kv_reshard_staging_bytes=1 << 30,
+        ),
         kv_cache_management_mode=KVCacheManagementMode.PERSIST,
         moe_enable_routing_replay=False,
         cache_dsa_indexer_keys=False,
@@ -1248,6 +1252,66 @@ def test_quarantined_import_polls_all_handles_after_failure(handoff_loop, failed
         engine._poll_quarantined_kv_imports()
         assert engine.context.kv_block_allocator.releases == [[block_id]]
         read_done.assert_called_once_with(4)
+
+
+@pytest.mark.parametrize("quarantine", [False, True], ids=["direct", "quarantined"])
+def test_failed_ssm_waits_for_staged_kv_copies_before_block_reuse(handoff_loop, quarantine):
+    from megatron.core.inference.disaggregation.transfer_backends.nixl import NixlPullHandle
+
+    engine = _HandoffHarness(handoff_loop, hybrid=True, available=1)
+    engine._notify_kv_read_done = mock.Mock()
+    allocator = engine.context.kv_block_allocator
+    block_id = int(allocator.allocate_memory_blocks(1)[0])
+    pending = _pending_import(engine, 4, block_id, 104)
+
+    # Model one queued write per K/V plane. Synchronizing completes the write.
+    cache = engine.context.memory_buffer[:, :, block_id]
+    events = [mock.Mock() for _ in cache]
+
+    def complete_copy(plane):
+        assert not allocator.releases
+        plane.fill_(1)
+
+    for event, plane in zip(events, cache):
+        event.synchronize.side_effect = partial(complete_copy, plane)
+    pending.handle = NixlPullHandle(
+        agent=mock.Mock(),
+        xfers=[],
+        contexts=[],
+        submitted_at=0,
+        scatters=[mock.Mock(copy_event=event) for event in events],
+    )
+    failed = NixlPullHandle(agent=mock.Mock(), xfers=[1], contexts=["SSM"], submitted_at=0)
+    failed.agent.check_xfer_state.return_value = "ERR"
+    handles = [failed]
+    if quarantine:
+        # A second SSM transfer is still outstanding when the first one fails.
+        handles.append(_PendingHandle())
+    pending.ssm = PendingSSMImport(
+        handles=handles, live_slot=engine.context.mamba_metadata.allocate_slot()
+    )
+    engine._pending_kv_imports.append(pending)
+    engine._report_completed_kv_imports()
+    assert pending.handle.storage_safe
+    assert len(pending.handle.copy_events) == 2
+    assert not any(event.synchronize.called for event in events)
+
+    engine._admit_pending_kv_imports()
+    assert "SSM" in str(pending.future.exception())
+    if quarantine:
+        assert engine._quarantined_kv_imports == [pending]
+        assert not allocator.releases
+        handles[-1].storage_safe = True
+        engine._poll_quarantined_kv_imports()
+
+    assert allocator.releases == [[block_id]]
+    allocator.next_block = block_id
+    reused = int(allocator.allocate_memory_blocks(1)[0])
+    engine.context.memory_buffer[:, :, reused].fill_(2)
+    pending.handle.wait()
+    assert torch.all(cache == 2)
+    for event in events:
+        event.synchronize.assert_called_once_with()
 
 
 def test_quarantined_import_releases_after_start_cleanup_completes(handoff_loop):
