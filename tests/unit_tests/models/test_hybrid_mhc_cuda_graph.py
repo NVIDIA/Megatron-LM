@@ -690,6 +690,34 @@ def test_mhc_attention_graph_split_config_requirements(overrides, error):
 
 
 @pytest.mark.launch_on_gb200
+@pytest.mark.parametrize("kind", ["hybrid", "hybrid_moe_mtp"])
+def test_hybrid_wrapper_reports_attention_offload_in_graph(kind):
+    """TE capture reads the offload flag from the wrapper, so it must forward the inner one."""
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        model_parallel_cuda_manual_seed(123, te_rng_tracker=True, force_reset_rng=True)
+        config = _config(
+            kind,
+            [CudaGraphModule.attn],
+            fine_grained_activation_offloading=True,
+            offload_modules=["core_attn", "attn_proj"],
+            **_ATTENTION_GRAPH_SPLIT,
+        )
+        model = _model(kind, config, ProcessGroupCollection.use_mpu_process_groups())
+        wrappers = [
+            layer for layer in model.decoder.layers if isinstance(layer, HyperConnectionHybridLayer)
+        ]
+        attention = [layer for layer in wrappers if layer._is_attention_graph_split()]
+        assert attention
+        assert all(layer.offload_module_in_cuda_graph for layer in attention)
+        assert not any(
+            layer.offload_module_in_cuda_graph for layer in wrappers if layer not in attention
+        )
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.launch_on_gb200
 def test_mhc_te_graphs_reject_scheduler_thd_without_the_split():
     with pytest.raises(NotImplementedError, match="scheduler-packed THD"):
         TransformerConfig(
