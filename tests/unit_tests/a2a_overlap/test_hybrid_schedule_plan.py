@@ -116,7 +116,8 @@ def test_hybrid_ep_overlap_accepts_uniform_headwise_cp(static_cp_size, runtime_c
 @pytest.mark.parametrize(
     "config_overrides, message",
     [
-        (dict(cuda_graph_impl="full_iteration"), "does not support CUDA graphs"),
+        (dict(cuda_graph_impl="transformer_engine"), "supports only cuda_graph_impl"),
+        (dict(cuda_graph_impl="local"), "supports only cuda_graph_impl"),
         (dict(enable_mhc_connections=True), "does not support enable_mhc_connections"),
         (dict(moe_shortcut_connection=True), "moe_shortcut_connection"),
         (dict(recompute_granularity="full"), "recompute_granularity='full'"),
@@ -126,6 +127,11 @@ def test_hybrid_ep_overlap_rejects_unsupported_features(config_overrides, messag
     """Direct overlap callables must not bypass CUDA graphs or residual wrappers."""
     with pytest.raises(ValueError, match=message):
         validate_overlap_schedule(_overlap_model_stub(**config_overrides))
+
+
+def test_hybrid_ep_overlap_accepts_full_iteration_cuda_graph():
+    """A full-iteration graph captures the overlapped schedule as a whole."""
+    validate_overlap_schedule(_overlap_model_stub(cuda_graph_impl="full_iteration"))
 
 
 @pytest.mark.parametrize("wide_on_model", [False, True])
@@ -491,5 +497,300 @@ def test_packed_moe_overlap_routes_per_sample_like_eager(monkeypatch):
             if name in reference_grads:
                 assert param.grad is not None, name
                 torch.testing.assert_close(param.grad, reference_grads[name], rtol=2e-2, atol=2e-2)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def _mtp_overlap_model_stub(**config_overrides):
+    config = dict(
+        freeze_base_model_for_mtp=False,
+        mtp_loss_early_backward=False,
+        mtp_hsm=False,
+        attention_cp_layout="contiguous",
+    )
+    config.update(config_overrides)
+    model = _overlap_model_stub(**config)
+    model.mtp_process = True
+    model.hybrid_layer_config_list = None
+    model.mtp = SimpleNamespace(layers=[])
+    return model
+
+
+def test_hybrid_mtp_overlap_accepts_scheduled_depths():
+    validate_overlap_schedule(_mtp_overlap_model_stub())
+
+
+@pytest.mark.parametrize(
+    "flag", ["freeze_base_model_for_mtp", "mtp_loss_early_backward", "mtp_hsm"]
+)
+def test_hybrid_mtp_overlap_rejects_unscheduled_features(flag):
+    """These features act outside the per-depth callables that the schedule runs."""
+    with pytest.raises(ValueError, match=flag):
+        validate_overlap_schedule(_mtp_overlap_model_stub(**{flag: True}))
+
+
+def test_hybrid_mtp_overlap_rejects_cp_layout_conversion():
+    """MultiTokenPredictionBlock.prepare_inputs converts layouts outside the schedule."""
+    model = _mtp_overlap_model_stub(static_cp_size=2, attention_cp_layout="zigzag")
+    with pytest.raises(ValueError, match="attention_cp_layout"):
+        validate_overlap_schedule(model)
+
+
+@pytest.mark.parametrize("static_cp_size", [1, 2], ids=["cp1", "cp2"])
+@pytest.mark.parametrize(
+    "layer_cp_layouts, chunkwise, message",
+    [
+        (("zigzag",), False, "MTP does not support mixed context-parallel layouts"),
+        (("contiguous",), True, "MTP does not support linear_cp_mode='chunkwise'"),
+    ],
+    ids=["mixed_layout", "chunkwise"],
+)
+def test_hybrid_mtp_overlap_checks_mtp_stack_cp_layouts(
+    static_cp_size, layer_cp_layouts, chunkwise, message
+):
+    """MTP layer configs can differ from the decoder's, and the schedule skips their conversion."""
+    model = _mtp_overlap_model_stub(static_cp_size=static_cp_size)
+    stack = SimpleNamespace(
+        layers=[],
+        layer_config_list=[],
+        boundary_layout="contiguous",
+        required_cp_layouts=frozenset(("contiguous", *layer_cp_layouts)),
+        _has_linear_layer_with_chunkwise_cp=chunkwise,
+    )
+    model.mtp.layers = [SimpleNamespace(mtp_model_layer=stack)]
+    with pytest.raises(ValueError, match=message) if static_cp_size > 1 else nullcontext():
+        validate_overlap_schedule(model)
+
+
+def _mtp_overlap_config(num_depths, **overrides):
+    return MLATransformerConfig(
+        num_layers=2,
+        hidden_size=128,
+        num_attention_heads=4,
+        ffn_hidden_size=256,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        use_cpu_initialization=True,
+        hidden_dropout=0.0,
+        attention_dropout=0.0,
+        add_bias_linear=False,
+        num_moe_experts=4,
+        moe_grouped_gemm=True,
+        moe_router_topk=2,
+        moe_router_dtype="fp32",
+        expert_model_parallel_size=2,
+        moe_token_dispatcher_type="alltoall",
+        overlap_moe_expert_parallel_comm=True,
+        mtp_num_layers=num_depths,
+        mtp_loss_scaling_factor=0.7,
+        **overrides,
+    )
+
+
+def test_hybrid_mtp_overlap_rejects_depth_without_terminal_mlp():
+    """A depth runs as one schedule group, so its MLP/MoE must come last."""
+    if Utils.world_size < 2:
+        pytest.skip("Expert-parallel overlap requires at least two ranks")
+    Utils.initialize_model_parallel(expert_model_parallel_size=2)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        with pytest.raises(ValueError, match="Each MTP depth runs as one overlap schedule group"):
+            HybridModel(
+                config=_mtp_overlap_config(1),
+                hybrid_layer_pattern="[*E]/E*",
+                vocab_size=128,
+                max_sequence_length=16,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+            )
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def test_hybrid_mtp_overlap_rejects_hidden_state_mixing_with_inferred_depths():
+    """The pattern sets two depths after TransformerConfig's mtp_num_layers > 1 check."""
+    if Utils.world_size < 2:
+        pytest.skip("Expert-parallel overlap requires at least two ranks")
+    Utils.initialize_model_parallel(expert_model_parallel_size=2)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        config = _mtp_overlap_config(None, mtp_hsm=True)
+        with pytest.raises(ValueError, match="HybridModel MTP does not support mtp_hsm"):
+            HybridModel(
+                config=config,
+                hybrid_layer_pattern="[*E]/*E/*E",
+                vocab_size=128,
+                max_sequence_length=16,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+            )
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def _mtp_batches(num_batches=3, seq_length=16):
+    batches = []
+    for _ in range(num_batches):
+        input_ids = torch.randint(1, 128, (2, seq_length), device="cuda")
+        padding_mask = torch.zeros_like(input_ids, dtype=torch.bool)
+        padding_mask[0, -2:] = True
+        padding_mask[1, -4:] = True
+        input_mask = ~padding_mask
+        input_mask[0, 5] = False
+        batches.append(
+            dict(
+                input_ids=input_ids,
+                position_ids=torch.arange(seq_length, device="cuda").expand_as(input_ids),
+                labels=torch.randint(1, 128, input_ids.shape, device="cuda"),
+                attention_mask=None,
+                padding_mask=padding_mask,
+                loss_mask=(~padding_mask).float(),
+                mtp_input_mask=input_mask,
+            )
+        )
+    return batches
+
+
+def _assert_mtp_overlap_matches_eager(model, num_depths, rounds=2):
+    """Run eager and scheduled 1F1B over the same batches; compare outputs and gradients."""
+    batches = _mtp_batches()
+    set_streams()
+    for _ in range(rounds):
+        model.zero_grad(set_to_none=True)
+        references = []
+        for batch in batches:
+            output = model(**batch)
+            references.append(output.detach().float().clone())
+            output.sum().backward()
+        reference_grads = {
+            name: None if param.grad is None else param.grad.detach().float().clone()
+            for name, param in model.named_parameters()
+        }
+        model.zero_grad(set_to_none=True)
+
+        previous_plan = None
+        previous_output = None
+        for batch, reference in zip(batches, references):
+            plan = model.build_schedule_plan(**batch)
+            depth_plans = [plan.get_layer(i) for i in range(plan.num_layers())][-num_depths:]
+            assert [p.layer.mtp_layer for p in depth_plans] == [
+                model.mtp.layers[0 if model.config.mtp_use_repeated_layer else depth]
+                for depth in range(num_depths)
+            ]
+            for depth_plan in depth_plans:
+                stack = depth_plan.layer.mtp_layer.mtp_model_layer
+                assert depth_plan.layer.layers == tuple(stack.layers)
+            output = TransformerModelChunkSchedulePlan.run(
+                plan,
+                previous_plan,
+                b_grad=None if previous_output is None else torch.ones_like(previous_output),
+            )
+            # The depths roll the inputs; the loss and later consumers see the originals.
+            assert plan.state.input_ids is batch["input_ids"]
+            assert plan.state.mtp_input_mask is batch["mtp_input_mask"]
+            torch.testing.assert_close(output, reference, rtol=1e-3, atol=1e-3)
+            previous_plan, previous_output = plan, output
+        TransformerModelChunkSchedulePlan.run(
+            None, previous_plan, b_grad=torch.ones_like(previous_output)
+        )
+        torch.cuda.synchronize()
+
+        # The schedule splits shared parameters (embedding, tied output weight, a repeated
+        # MTP layer) across separate backward calls, so bf16 sums round in another order.
+        # Judge each gradient by its relative norm error and report every parameter.
+        errors = {}
+        for name, param in model.named_parameters():
+            expected = reference_grads[name]
+            assert (param.grad is None) == (expected is None), name
+            if expected is not None:
+                diff = param.grad.float() - expected
+                relative = (diff.norm() / expected.norm().clamp_min(1e-12)).item()
+                errors[name] = (relative, diff.abs().max().item())
+        report = "\n".join(
+            f"{name}: rel {rel:.2e}, max abs {abs_:.2e}"
+            for name, (rel, abs_) in sorted(errors.items(), key=lambda kv: -kv[1][0])
+        )
+        assert all(rel < 2e-2 for rel, _ in errors.values()), report
+
+
+@pytest.mark.parametrize("num_depths", [1, 2])
+@pytest.mark.parametrize("mtp_pattern", ["*E", "E", "*-"])
+def test_hybrid_mtp_overlap_matches_eager_outputs_and_gradients(num_depths, mtp_pattern):
+    """Each depth's stack is one schedule group: MoE or dense tails, shared output weight."""
+    if Utils.world_size < 2:
+        pytest.skip("Expert-parallel overlap requires at least two ranks")
+    Utils.initialize_model_parallel(expert_model_parallel_size=2)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        model = HybridModel(
+            config=_mtp_overlap_config(num_depths),
+            vocab_size=128,
+            max_sequence_length=16,
+            hybrid_layer_pattern="[*E]" + f"/{mtp_pattern}" * num_depths,
+            share_embeddings_and_output_weights=True,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        ).cuda()
+        _assert_mtp_overlap_matches_eager(model, num_depths)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("num_depths", [2, 3])
+@pytest.mark.parametrize("mtp_pattern", ["*E", "E"])
+def test_hybrid_repeated_mtp_overlap_matches_eager_outputs_and_gradients(num_depths, mtp_pattern):
+    """One shared MTP layer gets a schedule group per depth and accumulates every depth's
+    gradients, as MultiTokenPredictionBlock.forward does when it reuses the layer."""
+    if Utils.world_size < 2:
+        pytest.skip("Expert-parallel overlap requires at least two ranks")
+    Utils.initialize_model_parallel(expert_model_parallel_size=2)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        model = HybridModel(
+            config=_mtp_overlap_config(num_depths, mtp_use_repeated_layer=True),
+            vocab_size=128,
+            max_sequence_length=16,
+            hybrid_layer_pattern="[*E]" + f"/{mtp_pattern}" * num_depths,
+            share_embeddings_and_output_weights=True,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        ).cuda()
+        assert len(model.mtp.layers) == 1
+        _assert_mtp_overlap_matches_eager(model, num_depths)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("repeated", [False, True], ids=["per-depth", "repeated"])
+def test_hybrid_mtp_overlap_detach_heads_trains_only_mtp_layers(repeated):
+    """The schedule bypasses MultiTokenPredictionBlock.forward, so it detaches the heads itself."""
+    if Utils.world_size < 2:
+        pytest.skip("Expert-parallel overlap requires at least two ranks")
+    Utils.initialize_model_parallel(expert_model_parallel_size=2)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        model = HybridModel(
+            config=_mtp_overlap_config(2, mtp_detach_heads=True, mtp_use_repeated_layer=repeated),
+            vocab_size=128,
+            max_sequence_length=16,
+            hybrid_layer_pattern="[*E]/*E/*E",
+            share_embeddings_and_output_weights=True,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        ).cuda()
+        _assert_mtp_overlap_matches_eager(model, num_depths=2)
+
+        # A zero output gradient leaves only the MTP loss, which MTPLossAutoScaler adds in
+        # backward. With the heads detached it must reach the MTP layers and nothing else.
+        model.zero_grad(set_to_none=True)
+        plan = model.build_schedule_plan(**_mtp_batches(num_batches=1)[0])
+        output = TransformerModelChunkSchedulePlan.run(plan, None)
+        TransformerModelChunkSchedulePlan.run(None, plan, b_grad=torch.zeros_like(output))
+        torch.cuda.synchronize()
+        mtp_grads, leaked = [], []
+        for name, param in model.named_parameters():
+            if param.grad is None:
+                continue
+            if name.startswith("mtp."):
+                mtp_grads.append(param.grad.abs().sum().item())
+            elif param.grad.count_nonzero().item():
+                leaked.append(name)
+        assert not leaked, f"MTP loss reached non-MTP parameters: {leaked}"
+        assert mtp_grads and any(total > 0 for total in mtp_grads)
     finally:
         Utils.destroy_model_parallel()

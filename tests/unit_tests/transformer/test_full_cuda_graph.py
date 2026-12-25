@@ -13,6 +13,7 @@ from megatron.core import ModelParallelConfig
 from megatron.core.full_cuda_graph import (
     FullCudaGraphWrapper,
     StaticBufferLoader,
+    clone_tensors_in_struct,
     get_shared_capture_stream,
 )
 from megatron.core.rerun_state_machine import RerunMode, RerunStateMachine
@@ -244,6 +245,41 @@ def test_full_cuda_graph_warmup_with_retained_none_grad_leaf(mocker):
         wrapper.reset_cuda_graph()
         accumulators.clear()
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.single_rank
+def test_clone_tensors_in_struct_gives_none_slots_their_own_buffers():
+    """A None slot gets its own buffer; later copies reuse every buffer in place."""
+    tokens, first = torch.zeros(2, device="cuda"), torch.zeros(2, device="cuda")
+    static = {"tokens": tokens, "mask": None, "extra": [first, None]}
+    batches = []
+    for value in (1.0, 2.0):
+        batch = {
+            "tokens": torch.full((2,), value, device="cuda"),
+            "mask": torch.full((3,), value, device="cuda"),
+            "extra": [
+                torch.full((2,), value, device="cuda"),
+                torch.full((1,), value, device="cuda"),
+            ],
+        }
+        batches.append(batch)
+        clone_tensors_in_struct(static, batch)
+        torch.cuda.synchronize()
+        if value == 1.0:
+            owned = (static["mask"], static["extra"][1])
+        assert static["tokens"] is tokens and static["extra"][0] is first
+        assert static["mask"] is owned[0] and static["extra"][1] is owned[1]
+        assert static["mask"] is not batch["mask"] and static["extra"][1] is not batch["extra"][1]
+        for slot, src in (
+            (static["tokens"], batch["tokens"]),
+            (static["mask"], batch["mask"]),
+            (static["extra"][0], batch["extra"][0]),
+            (static["extra"][1], batch["extra"][1]),
+        ):
+            assert torch.equal(slot, src)
+    # The second copy must not write into the first batch's tensors.
+    assert torch.equal(batches[0]["mask"], torch.ones(3, device="cuda"))
+    assert torch.equal(batches[0]["extra"][1], torch.ones(1, device="cuda"))
 
 
 @pytest.mark.single_rank

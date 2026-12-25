@@ -903,26 +903,29 @@ class TestHybridBlock:
             required_pgs = ['tp', 'pp', 'cp', 'embd']
         return ProcessGroupCollection.use_mpu_process_groups(required_pgs=required_pgs)
 
-    def test_hybrid_mtp_rejects_expert_parallel_overlap_before_build(self, monkeypatch):
-        """Reject overlap before constructing any HybridModel submodule."""
+    def test_hybrid_mtp_rejects_repeated_layer_overlap_conflicts_before_build(self, monkeypatch):
+        """Reject per-module state a shared layer cannot keep for several depths, before
+        constructing any submodule."""
         config = TransformerConfig(
             hidden_size=256, num_layers=1, num_attention_heads=4, use_cpu_initialization=True
         )
-        # Mutate after generic config validation to exercise the pattern-specific guard.
+        # Mutate after generic config validation: the pattern sets the depth count later.
         config.overlap_moe_expert_parallel_comm = True
+        config.mtp_use_repeated_layer = True
+        config.delay_wgrad_compute = True
 
         def fail_build(*args, **kwargs):
             pytest.fail("HybridModel submodule construction must not begin")
 
         monkeypatch.setattr("megatron.core.models.hybrid.hybrid_model.build_module", fail_build)
 
-        with pytest.raises(ValueError, match="Hybrid MTP does not support"):
+        with pytest.raises(ValueError, match="more than one depth does not support delay_wgrad"):
             HybridModel(
                 config=config,
                 hybrid_stack_spec=hybrid_stack_spec,
                 vocab_size=128,
                 max_sequence_length=8,
-                hybrid_layer_pattern=f"{Symbols.MAMBA}/{Symbols.MAMBA}",
+                hybrid_layer_pattern=f"{Symbols.MAMBA}/{Symbols.MAMBA}/{Symbols.MAMBA}",
                 pg_collection=ProcessGroupCollection.use_mpu_process_groups(
                     required_pgs=["tp", "pp", "cp", "dp_cp", "embd"]
                 ),

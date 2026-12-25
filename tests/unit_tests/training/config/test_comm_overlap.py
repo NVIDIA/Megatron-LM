@@ -987,8 +987,21 @@ def test_gradient_overlap_preserves_layerwise_defaults(
                 "recompute_method": None,
                 "recompute_num_layers": None,
             },
-            "mtp_use_repeated_layer",
+            None,
             id="repeated-mtp",
+        ),
+        pytest.param(
+            {
+                "mtp_num_layers": 2,
+                "mtp_use_repeated_layer": True,
+                "fine_grained_activation_offloading": True,
+                "offload_modules": ["core_attn"],
+                "recompute_granularity": None,
+                "recompute_method": None,
+                "recompute_num_layers": None,
+            },
+            "support fine_grained_activation_offloading",
+            id="repeated-mtp-offloading",
         ),
         pytest.param(
             {
@@ -1039,6 +1052,30 @@ def test_ep_overlap_recompute_and_mtp_match_core(monkeypatch, overrides, error):
             TransformerConfig(**settings, overlap_moe_expert_parallel_comm=True)
         with pytest.raises(AssertionError, match=error):
             comm.setup(model, OptimizerConfig(), ddp)
+
+
+def test_ep_overlap_repeated_mtp_rejects_delay_wgrad_from_comm_config():
+    """delay_wgrad_compute reaches the model only in setup, after Core validation ran."""
+    model = create_gpt_config(
+        num_layers=8,
+        hidden_size=128,
+        num_attention_heads=4,
+        expert_model_parallel_size=2,
+        num_moe_experts=2,
+        moe_token_dispatcher_type="alltoall",
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        add_bias_linear=False,
+        mtp_num_layers=2,
+        mtp_use_repeated_layer=True,
+    )
+    comm = CommOverlapConfig(
+        tp_comm_overlap=False, overlap_moe_expert_parallel_comm=True, delay_wgrad_compute=True
+    )
+    comm.finalize()
+
+    with pytest.raises(AssertionError, match="support delay_wgrad_compute"):
+        comm.setup(model, OptimizerConfig(), DistributedDataParallelConfig())
 
 
 def test_unknown_dp_applies_only_explicit_optimizer_and_ddp_overrides():

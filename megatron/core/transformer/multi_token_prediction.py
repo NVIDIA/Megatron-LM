@@ -2778,6 +2778,15 @@ class MultiTokenPredictionBlock(MegatronModule):
 
         return torch.cat(hidden_states_list, dim=0)
 
+    def depth_layers(self) -> list:
+        """The layer module that runs each prediction depth, in depth order.
+
+        As in ``forward``, a repeated layer runs every depth.
+        """
+        if self.mtp_use_repeated_layer:
+            return [self.layers[0]] * self.config.mtp_num_layers
+        return list(self.layers)
+
     def sharded_state_dict(
         self, prefix: str = '', sharded_offsets: tuple = (), metadata: Optional[dict] = None
     ) -> ShardedStateDict:
