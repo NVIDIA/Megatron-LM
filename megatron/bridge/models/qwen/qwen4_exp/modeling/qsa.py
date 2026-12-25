@@ -35,7 +35,8 @@ the selected tokens and is differentiable w.r.t. Q, K and V.
 
 Sequences with at most ``budget + compress_ratio - 1`` tokens select every visible token, so
 plain causal attention is exact for them and the dense core attention is used. Longer sequences
-run a block-sparse FlexAttention kernel driven by the per-query block selection.
+run a block-sparse attention kernel (FlexAttention or Triton GQAK) driven by the per-query block
+selection.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ import functools
 import math
 import os
 import warnings
+import weakref
 from dataclasses import dataclass
 from typing import Callable, Optional, Tuple, Union
 
@@ -53,6 +55,13 @@ from torch import Tensor
 
 from megatron.bridge.models.qwen.qwen3.modeling.attention import Qwen3VLSelfAttention
 from megatron.bridge.models.qwen.qwen3.modeling.rope import apply_rotary_pos_emb_absolute
+from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa_kernels import (
+    GQABlockSparseAttention,
+    QSACompactSelection,
+    build_dense_mask_from_compact,
+    clear_indexer_plan_cache,
+    select_document_blocks_compact,
+)
 from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa_selection import select_document_blocks
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.models.common.embeddings.rope_utils import _rotate_half, apply_rotary_pos_emb
@@ -102,6 +111,7 @@ class QSASelection:
     bits_per_row_t: Tensor
     compress_ratio: int
     all_selected: bool
+    compact: Optional[QSACompactSelection] = None
 
 
 @dataclass(frozen=True)
@@ -128,6 +138,41 @@ class QwenSparseSelfAttentionSubmodules(SelfAttentionSubmodules):
     indexer: Union[ModuleSpec, type] = None
 
 
+class _UnpackedLayoutOwner:
+    """Cache owner for immutable unpacked (batch, seq_len, device) layouts."""
+
+
+_UNPACKED_LAYOUT_CACHE: dict[
+    tuple[int, int, torch.device], Tuple[Tensor, Tensor, _UnpackedLayoutOwner]
+] = {}
+_PACKED_LAYOUT_OWNERS: list[weakref.ref] = []
+_MAX_LAYOUT_CACHE = 8
+
+
+def clear_qsa_layout_cache(packed_seq_params: Optional[PackedSeqParams] = None) -> None:
+    """Clear QSA sequence layout and indexer plan caches.
+
+    When ``packed_seq_params`` is provided, only caches attached to that instance are cleared.
+    Otherwise all unpacked and packed layout caches (and associated indexer plan caches) are
+    cleared.
+    """
+    if packed_seq_params is not None:
+        cache = getattr(packed_seq_params, "_qsa_layout_cache", None)
+        if isinstance(cache, dict):
+            cache.clear()
+        clear_indexer_plan_cache(packed_seq_params)
+        return
+    _UNPACKED_LAYOUT_CACHE.clear()
+    for ref in _PACKED_LAYOUT_OWNERS:
+        owner = ref()
+        if owner is not None:
+            cache = getattr(owner, "_qsa_layout_cache", None)
+            if isinstance(cache, dict):
+                cache.clear()
+    _PACKED_LAYOUT_OWNERS.clear()
+    clear_indexer_plan_cache()
+
+
 def _sequence_layout(
     batch_size: int,
     seq_len: int,
@@ -137,20 +182,57 @@ def _sequence_layout(
     """Document ids and in-document positions for every token.
 
     Returns ``(doc_ids [b, s], positions [b, s], max_doc_len)`` as int32 tensors.
+
+    Packed layouts are cached directly on the ``packed_seq_params`` instance (with exact host
+    value keys when ``cu_seqlens`` is on CPU) rather than globally by GPU ``tensor._version``,
+    avoiding stale boundaries when collectives reuse pre-allocated GPU buffers across microbatches.
     """
     if packed_seq_params is not None and packed_seq_params.qkv_format == "thd":
         assert batch_size == 1, "THD packing flattens the batch into a single row"
-        cu = packed_seq_params.cu_seqlens_q
+        cu_orig = packed_seq_params.cu_seqlens_q
         if packed_seq_params.cu_seqlens_q_padded is not None:
-            cu = packed_seq_params.cu_seqlens_q_padded
-        cu = cu.to(device=device, dtype=torch.long)
+            cu_orig = packed_seq_params.cu_seqlens_q_padded
+        owner_cache = getattr(packed_seq_params, "_qsa_layout_cache", None)
+        if owner_cache is None:
+            owner_cache = {}
+            setattr(packed_seq_params, "_qsa_layout_cache", owner_cache)
+            _PACKED_LAYOUT_OWNERS[:] = [ref for ref in _PACKED_LAYOUT_OWNERS if ref() is not None]
+            _PACKED_LAYOUT_OWNERS.append(weakref.ref(packed_seq_params))
+        if cu_orig.device.type == "cpu":
+            cache_key: tuple = (seq_len, device, "cpu", tuple(cu_orig.tolist()))
+        else:
+            cache_key = (
+                seq_len,
+                device,
+                "gpu",
+                cu_orig.data_ptr(),
+                cu_orig._version,
+                tuple(cu_orig.shape),
+                cu_orig.dtype,
+            )
+        hit = owner_cache.get(cache_key)
+        if hit is not None:
+            return hit
+        cu = cu_orig.to(device=device, dtype=torch.long)
         starts = cu[:-1]
         arange = torch.arange(seq_len, device=device, dtype=torch.long)
         doc = torch.searchsorted(starts, arange, right=True) - 1
         doc = doc.clamp_min(0)
         positions = arange - starts[doc]
-        max_doc_len = int((cu[1:] - cu[:-1]).max().item())
-        return doc.unsqueeze(0).to(torch.int32), positions.unsqueeze(0).to(torch.int32), max_doc_len
+        max_doc_len = int((cu[1:] - cu[:-1]).max().item()) if cu.numel() >= 2 else 0
+        val = (
+            doc.unsqueeze(0).to(torch.int32),
+            positions.unsqueeze(0).to(torch.int32),
+            max_doc_len,
+        )
+        if len(owner_cache) >= _MAX_LAYOUT_CACHE:
+            owner_cache.pop(next(iter(owner_cache)))
+        owner_cache[cache_key] = val
+        return val
+    ukey = (batch_size, seq_len, device)
+    cached = _UNPACKED_LAYOUT_CACHE.get(ukey)
+    if cached is not None:
+        return cached[0], cached[1], seq_len
     arange = torch.arange(seq_len, device=device, dtype=torch.int32)
     positions = arange.unsqueeze(0).expand(batch_size, -1).contiguous()
     doc = (
@@ -159,7 +241,28 @@ def _sequence_layout(
         .expand(batch_size, seq_len)
         .contiguous()
     )
+    if len(_UNPACKED_LAYOUT_CACHE) >= _MAX_LAYOUT_CACHE:
+        _UNPACKED_LAYOUT_CACHE.pop(next(iter(_UNPACKED_LAYOUT_CACHE)))
+    _UNPACKED_LAYOUT_CACHE[ukey] = (doc, positions, _UnpackedLayoutOwner())
     return doc, positions, seq_len
+
+
+_VALID_QSA_SPARSE_BACKENDS = ("flex", "triton", "dense_masked")
+
+
+def _resolve_qsa_sparse_backend(config: object) -> str:
+    """Resolve and validate the QSA sparse attention backend from env or config."""
+    backend = (
+        os.environ.get("MCORE_QSA_SPARSE_BACKEND")
+        or getattr(config, "qsa_sparse_backend", None)
+        or "flex"
+    )
+    if backend not in _VALID_QSA_SPARSE_BACKENDS:
+        raise ValueError(
+            f"Unsupported QSA sparse backend {backend!r}; "
+            f"expected one of {_VALID_QSA_SPARSE_BACKENDS}."
+        )
+    return backend
 
 
 class QSAIndexer(MegatronModule):
@@ -305,6 +408,9 @@ class QSAIndexer(MegatronModule):
         )
         return pooled, block_positions, block_valid
 
+    def _resolve_sparse_backend(self) -> str:
+        return _resolve_qsa_sparse_backend(self.config)
+
     @torch.no_grad()
     def _select_blocks(
         self,
@@ -316,7 +422,7 @@ class QSAIndexer(MegatronModule):
         *,
         unpacked_sequence_length: int | None = None,
     ) -> Tuple[Tensor, bool]:
-        """Top-k complete blocks per query.
+        """Top-k complete blocks per query (bitset path for FlexAttention / dense reference).
 
         Args:
             q: [T, H, D] normalized + rotated indexer queries.
@@ -336,6 +442,34 @@ class QSAIndexer(MegatronModule):
             compress_ratio=self.compress_ratio,
             block_topk=self.block_topk,
             unpacked_sequence_length=unpacked_sequence_length,
+        )
+
+    @torch.no_grad()
+    def _select_blocks_compact(
+        self,
+        q: Tensor,
+        pooled_keys: Tensor,
+        block_valid: Tensor,
+        doc_ids: Tensor,
+        positions: Tensor,
+        *,
+        unpacked_sequence_length: int | None = None,
+        global_max_doc_len: int | None = None,
+        cache_owner: object | None = None,
+    ) -> Tuple[QSACompactSelection, bool]:
+        """Top-k complete blocks per query (compact index path for Triton GQAK)."""
+        return select_document_blocks_compact(
+            q,
+            pooled_keys,
+            block_valid,
+            doc_ids,
+            positions,
+            compress_ratio=self.compress_ratio,
+            block_topk=self.block_topk,
+            unpacked_sequence_length=unpacked_sequence_length,
+            global_max_doc_len=global_max_doc_len,
+            use_radix=bool(getattr(self.config, "qsa_indexer_use_radix", True)),
+            cache_owner=cache_owner,
         )
 
     # ------------------------------------------------------------------ forward
@@ -432,14 +566,33 @@ class QSAIndexer(MegatronModule):
                         pooled, rotary_pos_emb, block_positions.reshape(-1)
                     )
                 pooled = pooled.view(n_docs, n_blocks_max, D)
-            selected_bits, all_selected = self._select_blocks(
-                q_flat.detach(),
-                pooled,
-                block_valid,
-                doc_flat,
-                pos_flat,
-                unpacked_sequence_length=None if is_thd else s,
-            )
+            if self._resolve_sparse_backend() == "triton":
+                if is_thd:
+                    plan_cache_owner: object | None = packed_seq_params
+                else:
+                    unpacked_entry = _UNPACKED_LAYOUT_CACHE.get((b, s, hidden_states.device))
+                    plan_cache_owner = unpacked_entry[2] if unpacked_entry is not None else None
+                compact, all_selected = self._select_blocks_compact(
+                    q_flat.detach(),
+                    pooled,
+                    block_valid,
+                    doc_flat,
+                    pos_flat,
+                    unpacked_sequence_length=None if is_thd else s,
+                    global_max_doc_len=max_doc_len,
+                    cache_owner=plan_cache_owner,
+                )
+                selected_bits = torch.empty((0, 0), dtype=torch.uint8, device=q_flat.device)
+            else:
+                compact = None
+                selected_bits, all_selected = self._select_blocks(
+                    q_flat.detach(),
+                    pooled,
+                    block_valid,
+                    doc_flat,
+                    pos_flat,
+                    unpacked_sequence_length=None if is_thd else s,
+                )
         nbytes = selected_bits.shape[1]
         return QSASelection(
             doc_ids=doc_ids,
@@ -449,6 +602,7 @@ class QSAIndexer(MegatronModule):
             bits_per_row_t=torch.tensor(nbytes, device=selected_bits.device, dtype=torch.int64),
             compress_ratio=self.compress_ratio,
             all_selected=all_selected,
+            compact=compact,
         )
 
 
@@ -574,7 +728,18 @@ class QSACoreAttention(torch.nn.Module):
             **kwargs,
         )
         self._selection: QSASelection | _DenseQSASelection | None = None
-        self.sparse_backend = os.environ.get("MCORE_QSA_SPARSE_BACKEND", "flex")
+        self.sparse_backend: str | None = None
+        self.triton_bwd_mode: str | None = None
+
+    def _resolve_sparse_backend(self) -> str:
+        if self.sparse_backend is not None:
+            if self.sparse_backend not in _VALID_QSA_SPARSE_BACKENDS:
+                raise ValueError(
+                    f"Unsupported QSA sparse backend {self.sparse_backend!r}; "
+                    f"expected one of {_VALID_QSA_SPARSE_BACKENDS}."
+                )
+            return self.sparse_backend
+        return _resolve_qsa_sparse_backend(self.config)
 
     def set_selection(self, selection: QSASelection | _DenseQSASelection | None) -> None:
         """Register the block selection consumed by the next forward call."""
@@ -585,6 +750,11 @@ class QSACoreAttention(torch.nn.Module):
     ) -> Tensor:
         if not HAVE_FLEX_ATTENTION:
             raise RuntimeError("QSA sparse attention requires torch.nn.attention.flex_attention")
+        if selection.selected_bits.numel() == 0:
+            raise RuntimeError(
+                "QSA FlexAttention requires bitset block selection, but selection.selected_bits "
+                "is empty (likely produced with qsa_sparse_backend='triton')."
+            )
         if is_thd:  # [t, h, d] -> [1, h, t, d]
             q = query.unsqueeze(0).transpose(1, 2)
             k = key.unsqueeze(0).transpose(1, 2)
@@ -619,6 +789,48 @@ class QSACoreAttention(torch.nn.Module):
             return out.transpose(1, 2).squeeze(0).reshape(s, hq * d)
         return out.permute(2, 0, 1, 3).reshape(s, b, hq * d)
 
+    def _resolve_triton_bwd_mode(self) -> str:
+        if self.triton_bwd_mode is not None:
+            return self.triton_bwd_mode
+        return getattr(self.config, "qsa_triton_bwd_mode", "csr")
+
+    def _triton_forward(
+        self, query: Tensor, key: Tensor, value: Tensor, selection: QSASelection, is_thd: bool
+    ) -> Tensor:
+        """Block-level BF16 Triton GQAK forward and inverted-CSR/atomic backward."""
+        compact = selection.compact
+        if compact is None:
+            raise RuntimeError(
+                "QSA Triton sparse attention requires a compact block selection; "
+                "set qsa_sparse_backend='triton' or MCORE_QSA_SPARSE_BACKEND=triton."
+            )
+        if is_thd:
+            q, k, v = query.unsqueeze(1), key.unsqueeze(1), value.unsqueeze(1)
+        else:
+            q, k, v = query, key, value
+        S_q, B = q.shape[0], q.shape[1]
+        bwd_mode = self._resolve_triton_bwd_mode()
+        out = GQABlockSparseAttention.apply(
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            compact.selected_blocks,
+            compact.n_valid_blks,
+            compact.doc_start,
+            compact.tail_base,
+            compact.q_pos,
+            compact.S_kv,
+            compact.compress_ratio,
+            compact.blk_is_u16,
+            self.softmax_scale,
+            bwd_mode,
+            compact.doc_start_aligned,
+        )
+        hq, dv = out.shape[2], out.shape[3]
+        if is_thd:
+            return out[:, 0].reshape(S_q, hq * dv)
+        return out.reshape(S_q, B, hq * dv)
+
     def _dense_masked_forward(
         self, query: Tensor, key: Tensor, value: Tensor, selection: QSASelection, is_thd: bool
     ) -> Tensor:
@@ -632,7 +844,10 @@ class QSACoreAttention(torch.nn.Module):
             k = key.permute(1, 2, 0, 3)
             v = value.permute(1, 2, 0, 3)
         b, hq, s, d = q.shape
-        mask = build_qsa_dense_mask(selection, s)  # [b, s, s] bool
+        if selection.selected_bits.numel() == 0 and selection.compact is not None:
+            mask = build_dense_mask_from_compact(selection.compact)
+        else:
+            mask = build_qsa_dense_mask(selection, s)  # [b, s, s] bool
         rep = hq // k.shape[1]
         if rep > 1:
             k = k.repeat_interleave(rep, dim=1)
@@ -686,8 +901,11 @@ class QSACoreAttention(torch.nn.Module):
             )
         assert attention_bias is None, "QSA does not support attention bias"
         is_thd = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
-        if self.sparse_backend == "dense_masked":
+        backend = self._resolve_sparse_backend()
+        if backend == "dense_masked":
             return self._dense_masked_forward(query, key, value, selection, is_thd)
+        if backend == "triton":
+            return self._triton_forward(query, key, value, selection, is_thd)
         return self._flex_forward(query, key, value, selection, is_thd)
 
 
@@ -848,6 +1066,7 @@ class QwenSparseSelfAttention(Qwen3VLSelfAttention):
 
 
 __all__ = [
+    "QSACompactSelection",
     "QSACoreAttention",
     "QSAIndexer",
     "QSAIndexerSubmodules",
@@ -855,4 +1074,5 @@ __all__ = [
     "QwenSparseSelfAttention",
     "QwenSparseSelfAttentionSubmodules",
     "build_qsa_dense_mask",
+    "clear_qsa_layout_cache",
 ]
