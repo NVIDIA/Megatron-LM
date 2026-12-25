@@ -281,8 +281,11 @@ def mcore_fused_moe(
             return_slot_map=not use_inverse_map,
         )
     hidden_states, permuted_probs, permutation_map, offs, combine_map = permuted
+    del permuted
 
     # --- FC1 -> activation -> FC2 ---
+    # Each buffer below is sized for the worst case. Drop each one as soon as it is used,
+    # because a CUDA graph's memory pool keeps the step's peak for the life of the graph.
     # Quantize if MXFP8 path and hidden_states not already quantized (fused permute+quant
     # produces MXFP8Tensor directly).
     if use_mxfp8 and not isinstance(hidden_states, MXFP8Tensor):
@@ -290,6 +293,7 @@ def mcore_fused_moe(
             hidden_states, offs[-1:] if batch_invariant_mode else None
         )
     fc1_output = mm_fn(hidden_states, fc1_weight, offs)
+    del hidden_states
 
     # offs[-1:] is a 1-element view pointing to inclusive_expert_offsets[-1] — the total
     # number of rows actually used by experts this iteration (valid tokens + alignment
@@ -319,8 +323,13 @@ def mcore_fused_moe(
                 activation_clamp_scale,
                 zero_padding=use_mxfp8,
             )
+    elif activation_type == ActivationType.SQUARED_RELU and not use_fused_activation_quant:
+        # Squared ReLU works element by element, so it can overwrite FC1's output. FC2's
+        # output then reuses the memory of the permuted input.
+        activation_out = activation_func(fc1_output, permutation_map, n_used, out=fc1_output)
     else:
         activation_out = activation_func(fc1_output, permutation_map, n_used)
+    del fc1_output
     # Fused activation+quant returns MXFP8Tensor; otherwise quantize separately.
     if use_mxfp8 and not isinstance(activation_out, MXFP8Tensor):
         activation_out = _quantize_mxfp8_used_rows(

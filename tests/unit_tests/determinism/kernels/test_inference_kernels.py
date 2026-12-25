@@ -310,6 +310,18 @@ def test_inference_moe_activations_replay(rows, ffn, n_used):
         # Rows beyond n_used / padding rows are left uninitialised by design.
         return out[:n_used][perm[:n_used] >= 0]
 
+    # The fused MoE overwrites FC1's output. Replay from fresh inputs so a
+    # second invocation cannot accidentally square the previous result.
+    def in_place(x):
+        buf = x.clone()
+        out = activations.padded_squared_relu(buf, perm, n_used_t, out=buf)
+        assert out is buf
+        return live(out)
+
+    expected = live(activations.padded_squared_relu(x1, perm, n_used_t))
+    torch.testing.assert_close(in_place(x1), expected, rtol=0, atol=0)
+    assert_replays_bit_exact(in_place, (x1,), backward=False, what="in-place padded_squared_relu")
+
     assert_replays_bit_exact(
         lambda x: live(activations.padded_squared_relu(x, perm, n_used_t, clamp_scale=10.0)),
         (x1,),
