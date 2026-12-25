@@ -73,6 +73,7 @@ from megatron.core.transformer.fsdp_dtensor_checkpoint import (
     rename_pp_layer_keys,
     validate_fsdp_dtensor_model_load,
 )
+from megatron.training.checkpointing import preprocess_fsdp_dtensor_state_dict
 
 pytestmark = pytest.mark.single_rank
 
@@ -232,6 +233,24 @@ class TestExpertNamesFollowModelEpLayout:
         name = DistributedOptimizer._param_name(optimizer, fc1.weight3)
         assert name == "module.decoder.layers.0.mlp.experts.linear_fc1.weight7"
         assert self._consumer_resolves(wrapper, name) is fc1.weight3
+
+    def test_preprocess_resolves_model_ep_names(self, model_ep_differs_from_global):
+        """The lookup must add the model-EP global expert aliases, not the global-grid ones."""
+        wrapper, fc1 = model_ep_differs_from_global
+        optimizer_name = get_global_unique_param_name([wrapper], fc1.weight0)
+        assert optimizer_name.endswith("linear_fc1.weight4")
+        state_dict = {
+            "model": dict(wrapper.named_parameters()),
+            "optimizer": {"state": {optimizer_name: {}}},
+        }
+        config = SimpleNamespace(gated_linear_unit=False, activation_func=None, num_moe_experts=8)
+
+        processed = preprocess_fsdp_dtensor_state_dict(config, state_dict, [wrapper])
+
+        assert set(processed["model"]) == {
+            f"module.decoder.layers.0.mlp.experts.linear_fc1.weight{i}" for i in range(4, 8)
+        }
+        assert optimizer_name in processed["optimizer"]["state"]
 
 
 # ============================================================================
@@ -1309,6 +1328,30 @@ class TestGetPPGlobalLayerPrefixes:
             "decoder.layers.2.": "decoder.layers.3.",
         }
 
+    def test_layer_module_paths_ending_at_layer_index(self):
+        """``named_modules()`` paths end at the layer, without a trailing dot."""
+        assert rename_pp_layer_keys(
+            {
+                "decoder.layers.0": "layer0",
+                "decoder.layers.0.self_attention": "attention0",
+                "decoder.layers.1": "layer1",
+            },
+            get_pp_global_layer_prefixes(_pp_stage([5, 6])),
+        ) == {
+            "decoder.layers.4": "layer0",
+            "decoder.layers.4.self_attention": "attention0",
+            "decoder.layers.5": "layer1",
+        }
+
+    def test_nested_layer_module_path_uses_longest_prefix(self):
+        """A nested layer module is renamed under its already-renamed parent block."""
+        assert rename_pp_layer_keys(
+            {"mtp.layers.0.mtp_model_layer.layers.0": "layer"},
+            get_pp_global_layer_prefixes(
+                _Model(mtp_layers=[_NumberedLayer(2, inner_layer_numbers=[1])])
+            ),
+        ) == {"mtp.layers.1.mtp_model_layer.layers.0": "layer"}
+
     def test_mtp_block_included(self):
         """MultiTokenPredictionBlock.sharded_state_dict applies the same layer offset."""
         prefixes = get_pp_global_layer_prefixes(_pp_stage([1], mtp_layer_numbers=[2]))
@@ -1422,8 +1465,6 @@ class TestPipelineStagesShareOneCheckpointLayout:
     def _saved_state(model):
         """Model and Megatron-FSDP v1 optimizer state as preprocess_fsdp_dtensor_state_dict
         writes it, each value tagged with the layer_number it came from."""
-        from megatron.training.checkpointing import preprocess_fsdp_dtensor_state_dict
-
         layer_of = {
             id(p): layer.layer_number
             for layer in model.modules()

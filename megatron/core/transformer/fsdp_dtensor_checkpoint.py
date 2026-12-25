@@ -286,17 +286,27 @@ def expert_param_local_key(
 
 
 # A ``layers.<index>.`` path segment, at the start of a path or after a ``.``.
-_LAYER_INDEX_SEGMENT = re.compile(r"(?<![^.])layers\.\d+\.")
+# It may also end the path, as in a ``named_modules()`` layer module name.
+_LAYER_INDEX_SEGMENT = re.compile(r"(?<![^.])layers\.\d+(?:\.|$)")
 
 
 def _rename_layer_prefix(path, prefix_map):
-    """Rewrite the longest ``...layers.<index>.`` prefix of ``path`` found in ``prefix_map``."""
+    """Rewrite the longest ``...layers.<index>.`` prefix of ``path`` found in ``prefix_map``.
+
+    A ``named_modules()`` path ends at the layer module (``...layers.<index>``) rather than
+    at one of its parameters (``...layers.<index>.weight``).
+    """
     longest = None
     for match in _LAYER_INDEX_SEGMENT.finditer(path):
-        if path[: match.end()] in prefix_map:
-            longest = path[: match.end()]
+        layer_prefix = path[: match.end()]
+        if not layer_prefix.endswith("."):
+            layer_prefix += "."
+        if layer_prefix in prefix_map and (longest is None or len(layer_prefix) > len(longest)):
+            longest = layer_prefix
     if longest is None:
         return path
+    if longest == path + ".":
+        return prefix_map[longest][:-1]
     return prefix_map[longest] + path[len(longest) :]
 
 
