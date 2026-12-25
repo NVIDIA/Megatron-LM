@@ -24,6 +24,7 @@ from megatron.core.optimizer import (
 from megatron.core.optimizer.clip_grads import clip_grad_by_total_norm_fp32, get_grad_norm_fp32
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer.optimizer import ChainedOptimizer, FP32Optimizer
 from megatron.core.optimizer.param_norm_constraints import (
     EmbeddingMinNorm,
     ParamNormConstraint,
@@ -151,6 +152,47 @@ class TestGradNormAndClip:
                 continue
             for j, (a, b) in enumerate(zip(ref, got)):
                 assert bytes_equal(a, b), f"clipped grad {j} differs on replay {i}"
+
+
+@pytest.mark.skipif(Utils.world_size < 2, reason="Requires separate main and MTP shards")
+def test_mtp_only_shards_skip_replays():
+    """Rejected steps preserve weights and Adam state bit-exactly on every replay."""
+    Utils.initialize_model_parallel()
+    try:
+        owns_main = torch.distributed.get_rank() == 0
+        reference = None
+        for replay in range(3):
+            param = torch.nn.Parameter(torch.ones(1, device="cuda"))
+            if not owns_main:
+                param.grad_norm_group = "mtp"
+            adam = torch.optim.Adam([param], lr=0.25)
+            config = OptimizerConfig(clip_grad=0.0, grad_norm_skip_threshold=1.0)
+            child = FP32Optimizer(adam, config, init_state_fn=lambda _: None)
+            child.grad_stats_parallel_group = torch.distributed.group.WORLD
+            optimizer = ChainedOptimizer([child])
+
+            with RacingStreams():
+                param.grad = torch.full_like(param, 1.0 if owns_main else 4.0)
+                accepted, main_norm, _ = optimizer.step()
+                before_skip = [param.detach().clone()] + [
+                    adam.state[param][key].clone() for key in ("step", "exp_avg", "exp_avg_sq")
+                ]
+                param.grad = torch.full_like(param, 2.0 if owns_main else 4.0)
+                updated, large_norm, _ = optimizer.step()
+            torch.cuda.synchronize()
+            after_skip = [param.detach().clone()] + [
+                adam.state[param][key].clone() for key in ("step", "exp_avg", "exp_avg_sq")
+            ]
+            assert accepted and main_norm == 1.0
+            assert not updated and large_norm == 2.0
+            for before, after in zip(before_skip, after_skip):
+                assert bytes_equal(before, after), "rejected step changed weights or Adam state"
+            if reference is not None:
+                for expected, actual in zip(reference, after_skip):
+                    assert bytes_equal(expected, actual), f"MTP skip differs on replay {replay}"
+            reference = after_skip
+    finally:
+        Utils.destroy_model_parallel()
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])

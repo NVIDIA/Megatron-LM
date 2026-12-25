@@ -1,9 +1,11 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import pytest
 import torch
 
 from megatron.core import parallel_state
 from megatron.core.optimizer.clip_grads import count_zeros_fp32
+from megatron.core.optimizer.optimizer import ChainedOptimizer, FP32Optimizer
 from megatron.core.optimizer.optimizer_config import OptimizerConfig
 from tests.unit_tests.test_utilities import Utils
 
@@ -12,6 +14,38 @@ def test_grad_norm_skip_threshold_config():
     """Test that grad_norm_skip_threshold config has correct default."""
     config = OptimizerConfig()
     assert config.grad_norm_skip_threshold == float('inf')
+
+
+@pytest.mark.skipif(Utils.world_size < 2, reason="Requires separate main and MTP shards")
+def test_grad_norm_skip_on_mtp_only_ranks() -> None:
+    """All shards follow the reduced main norm, including ranks with only MTP parameters."""
+    Utils.initialize_model_parallel()
+    try:
+        # Model the local parameters owned by each rank after optimizer sharding.
+        param = torch.nn.Parameter(torch.ones(1, device='cuda'))
+        owns_main = torch.distributed.get_rank() == 0
+        if not owns_main:
+            param.grad_norm_group = 'mtp'
+        config = OptimizerConfig(clip_grad=0.0, grad_norm_skip_threshold=1.0)
+        child = FP32Optimizer(
+            torch.optim.SGD([param], lr=0.25), config, init_state_fn=lambda _: None
+        )
+        child.grad_stats_parallel_group = torch.distributed.group.WORLD
+        optimizer = ChainedOptimizer([child])
+
+        # Large MTP gradients alone must not skip a step at the main threshold.
+        param.grad = torch.full_like(param, 1.0 if owns_main else 4.0)
+        accepted, main_norm, _ = optimizer.step()
+        after_update = param.detach().clone()
+        param.grad = torch.full_like(param, 2.0 if owns_main else 4.0)
+        updated, large_norm, _ = optimizer.step()
+
+        assert accepted and main_norm == 1.0
+        assert after_update.item() == (0.75 if owns_main else 0.0)
+        assert not updated and large_norm == 2.0
+        torch.testing.assert_close(param, after_update, rtol=0, atol=0)
+    finally:
+        Utils.destroy_model_parallel()
 
 
 class TestCountZerosFp32GtpPadding:
