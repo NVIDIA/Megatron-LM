@@ -12,7 +12,7 @@ import torch
 
 from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig, MockGPTDataset
-from megatron.core.datasets.utils import compile_helpers
+from megatron.core.datasets.utils import Split, compile_helpers
 from megatron.core.tokenizers import MegatronTokenizer
 from megatron.core.utils import _merge_cu_seqlens_across_micro_batch
 from tests.unit_tests.test_utilities import Utils
@@ -245,6 +245,44 @@ def test_mask_cache_does_not_leak_padding():
     assert torch.equal(
         dataset[0]["loss_mask"], expected
     ), "padding from the first served sample leaked into a later sample's loss_mask"
+
+
+@pytest.mark.parametrize(
+    "option", ["add_extra_token_to_sequence", "drop_last_partial_validation_sequence"]
+)
+def test_gpt_index_cache_respects_sequence_options(tmp_path, option):
+    """Changing either sequence option must rebuild the cached sample boundaries."""
+    if torch.distributed.is_available():
+        Utils.initialize_distributed()
+        if torch.distributed.get_rank() != 0:
+            return
+    compile_helpers()
+
+    tokenizer = MegatronTokenizer.from_pretrained(
+        metadata_path={"library": "null-text"}, vocab_size=_MOCK_VOCAB_SIZE
+    )
+
+    def build(**options):
+        config = GPTDatasetConfig(
+            random_seed=1234,
+            sequence_length=8,
+            split="990,10,0",
+            reset_position_ids=False,
+            reset_attention_mask=False,
+            eod_mask_loss=False,
+            tokenizer=tokenizer,
+            path_to_cache=str(tmp_path),
+            **options,
+        )
+        dataset = MockGPTDataset.build_low_level_dataset(None, config)
+        dataset.sequence_lengths[0] = 16
+        return MockGPTDataset(
+            dataset, None, numpy.array([0], dtype=numpy.int32), None, Split.valid, config
+        )
+
+    # With one token reserved for the label, only 15 tokens remain for two 8-token samples.
+    assert len(build()) == 1
+    assert len(build(**{option: False})) == 2
 
 
 if __name__ == "__main__":
