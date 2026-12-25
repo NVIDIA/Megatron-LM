@@ -21,7 +21,7 @@ The initial parameter mapping was adapted from the Apache-2.0 Miles implementati
 https://github.com/radixark/miles/blob/dc62a0bd4b7af1c59ee2084852eb18b5585ec082/miles_plugins/mbridge/kimi_k3.py
 """
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from copy import copy
 from typing import Any
 
@@ -33,8 +33,6 @@ from megatron.bridge.conversion import quantization_utils
 from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.conversion.model_bridge import (
     ExportWeightDtype,
-    HFSourcedWeightTuple,
-    HFWeightTuple,
     MegatronModelBridge,
     WeightConversionTask,
     validate_export_weight_dtype,
@@ -46,7 +44,6 @@ from megatron.bridge.conversion.param_mapping import (
     ReplicatedMapping,
     RowParallelMapping,
 )
-from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
 from megatron.bridge.models.kimi.kimi_k3.kimi_k3_config import (
     KimiK3ModelConfig,
@@ -75,7 +72,9 @@ class KimiK3Bridge(MegatronModelBridge):
         + tuple(f".{projection}.weight_scale" for projection in ("w1", "w2", "w3"))
     )
 
-    _HF_PASSTHROUGH_PREFIXES = ("vision_tower.", "mm_projector.")
+    HF_PASSTHROUGH_KEY = staticmethod(
+        lambda name: name.startswith(("vision_tower.", "mm_projector."))
+    )
 
     @classmethod
     def hf_to_megatron_activation(cls, hidden_act: str):
@@ -535,46 +534,3 @@ class KimiK3Bridge(MegatronModelBridge):
             )
         finally:
             hf_pretrained.state.source.get_all_keys = original_get_all_keys
-
-    @torch.no_grad()
-    def stream_weights_megatron_to_hf(
-        self,
-        megatron_model: HybridModel | list[HybridModel],
-        hf_pretrained: PreTrainedCausalLM,
-        cpu: bool = True,
-        show_progress: bool = True,
-        conversion_tasks: list[WeightConversionTask] | None = None,
-        weight_dtype: ExportWeightDtype = "source",
-        with_megatron_names: bool = False,
-        current_pp_stage_only: bool = False,
-        merge_adapter_weights: bool = True,
-    ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple]:
-        """Export the language model and preserve unchanged multimodal weights."""
-        yield from super().stream_weights_megatron_to_hf(
-            megatron_model,
-            hf_pretrained,
-            cpu=cpu,
-            show_progress=show_progress,
-            conversion_tasks=conversion_tasks,
-            weight_dtype=weight_dtype,
-            **({"merge_adapter_weights": False} if not merge_adapter_weights else {}),
-            with_megatron_names=with_megatron_names,
-            current_pp_stage_only=current_pp_stage_only,
-        )
-        if not self._should_emit_hf_passthrough(
-            megatron_model, current_pp_stage_only=current_pp_stage_only
-        ):
-            return
-        # Passthrough tensors are copied straight from the HF checkpoint and have no
-        # Megatron counterpart, so with ``with_megatron_names`` they carry zero sources.
-        passthrough_sources = () if with_megatron_names else None
-
-        state = getattr(hf_pretrained, "state", None)
-        source = getattr(state, "source", None)
-        if source is None:
-            return
-        for name in source.get_all_keys():
-            if name.startswith(self._HF_PASSTHROUGH_PREFIXES):
-                yield from HFWeightTuple(name, state[name]).iter_finalized(
-                    cpu=cpu, megatron_param_names=passthrough_sources
-                )

@@ -1751,6 +1751,38 @@ class AutoBridge(Generic[MegatronModelT]):
             )
         return result[0]
 
+    def _mixed_hf_save_source(
+        self, source: SafeTensorsStateSource | None, index_rank: int
+    ) -> SafeTensorsStateSource:
+        """Recover the streaming writer when some ranks already loaded the HF model.
+
+        Accessing .model before .state gives that rank an in-memory state dict.
+        Keep it for conversion, but use the original checkpoint layout for saving.
+        Only this mixed case needs to exchange the index across ranks.
+        """
+        error = None
+        try:
+            if source is None:
+                path = getattr(self.hf_pretrained, "model_name_or_path", None)
+                if not path:
+                    raise ValueError("Mixed HF save sources require a reference checkpoint")
+                # Index-first Hub access avoids downloading the reference shards again.
+                source = SafeTensorsStateSource(
+                    path, revision=self.hf_model_revision, hub_kwargs={}
+                )
+            filenames = source.key_to_filename_map
+        except Exception as exc:
+            error = exc
+        _raise_hf_export_errors(error, "Cannot recover HF save layout")
+        assert source is not None
+        index = [filenames if dist.get_rank() == index_rank else None]
+        dist.broadcast_object_list(index, src=index_rank)
+        _raise_hf_export_errors(
+            None if filenames == index[0] else ValueError("HF shard indices differ across ranks"),
+            "Inconsistent HF save layout",
+        )
+        return source
+
     def save_hf_weights(
         self,
         model: list[MegatronModelT],
@@ -1835,12 +1867,18 @@ class AutoBridge(Generic[MegatronModelT]):
         else:
             quantized = any(is_quantized(chunk) for chunk in model)
 
-        # Building the recipe is collective, so decide on every rank from all chunks: a pipeline
-        # stage can hold no quantizers (e.g. only the embedding).
+        # Recipe construction and sharded saves are collective. Agree on both
+        # before any rank selects a writer or starts consuming the generator.
+        source = getattr(getattr(self.hf_pretrained, "state", None), "source", None)
+        if not isinstance(source, SafeTensorsStateSource):
+            source = None
         if is_distributed:
-            per_rank = [None] * dist.get_world_size()
-            dist.all_gather_object(per_rank, quantized)
-            quantized = any(per_rank)
+            per_rank = [(False, False)] * dist.get_world_size()
+            dist.all_gather_object(per_rank, (quantized, source is not None))
+            quantized = any(has_quantizers for has_quantizers, _ in per_rank)
+            file_backed = [uses_files for _, uses_files in per_rank]
+            if any(file_backed) and not all(file_backed):
+                source = self._mixed_hf_save_source(source, file_backed.index(True))
         if quantized:
             quantizer_recipe = bridge.build_modelopt_quantizer_recipe(self.hf_pretrained, model)
             quant_tensors = {}
@@ -1858,13 +1896,7 @@ class AutoBridge(Generic[MegatronModelT]):
         # does not leave non-writer ranks stranded on the trailing collective step.
         save_error: Exception | None = None
         try:
-            # Check if the state source is SafeTensorsStateSource for streaming save.
-            if (
-                hasattr(self.hf_pretrained, "state")
-                and hasattr(self.hf_pretrained.state, "source")
-                and isinstance(self.hf_pretrained.state.source, SafeTensorsStateSource)
-            ):
-                source = self.hf_pretrained.state.source
+            if source is not None:
                 model_config = getattr(model_instance, "config", None)
                 hf_config = getattr(self.hf_pretrained, "config", self.hf_pretrained)
                 mtp_disabled = (
@@ -1920,17 +1952,25 @@ class AutoBridge(Generic[MegatronModelT]):
                         registry = bridge.mapping_registry()
                     return registry.exports_if_missing_from_source(name)
 
-                saved_filenames = source.save_generator(
-                    generator,
-                    path,
-                    strict=strict,
-                    distributed_save=distributed_save,
-                    save_every_n_ranks=save_every_n_ranks,
-                    ignored_source_key_prefixes=ignored_source_key_prefixes,
-                    ignored_source_key_suffixes=ignored_source_key_suffixes or None,
-                    source_key_renames=source_key_renames,
-                    export_if_missing_from_source=export_if_missing_from_source,
-                )
+                # Use the common index on every rank. Writer-local ownership and MTP
+                # filtering must not affect the order of the conversion collectives.
+                filenames = source.key_to_filename_map
+                if source_key_renames:
+                    filenames = source._filter_source_keys(
+                        filenames, None, None, source_key_renames=source_key_renames
+                    )
+                with model_bridge.hf_save_shard_order(filenames):
+                    saved_filenames = source.save_generator(
+                        generator,
+                        path,
+                        strict=strict,
+                        distributed_save=distributed_save,
+                        save_every_n_ranks=save_every_n_ranks,
+                        ignored_source_key_prefixes=ignored_source_key_prefixes,
+                        ignored_source_key_suffixes=ignored_source_key_suffixes or None,
+                        source_key_renames=source_key_renames,
+                        export_if_missing_from_source=export_if_missing_from_source,
+                    )
             else:
                 # Config-only path: shard and write safetensors directly
                 import json

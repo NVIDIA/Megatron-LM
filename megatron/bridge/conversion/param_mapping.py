@@ -257,6 +257,11 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
                     return {"custom_weight": gathered[0].t()}
     """
 
+    # For shard scheduling, hf_param names the normal outputs or the final packed
+    # expert tensors. Per-expert EP gathers are handled separately. A subclass
+    # can change the emitted keys, so only the concrete class's declaration counts.
+    exports_declared_hf_keys = False
+
     # Class default for subclasses whose __init__ does not call this one.
     export_if_missing_from_source: bool = False
 
@@ -1254,6 +1259,8 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
 class DirectMapping(MegatronParamMapping[torch.Tensor]):
     """Direct 1:1 weight mapping with no transformation or tensor parallelism."""
 
+    exports_declared_hf_keys = True
+
     def _local_hf_sharding(
         self, weight: torch.Tensor, megatron_module: nn.Module
     ) -> tuple[LocalHFShardGroup, int | None, int]:
@@ -1324,6 +1331,8 @@ class ColumnParallelMapping(MegatronParamMapping[torch.Tensor]):
         This mapping also handles bias terms, which are 1D tensors split
         along their only dimension following the same pattern.
     """
+
+    exports_declared_hf_keys = True
 
     def local_mxfp8_params(
         self,
@@ -1531,6 +1540,8 @@ class RowParallelMapping(MegatronParamMapping[torch.Tensor]):
         original unsharded weight and emits it under the external (HF) name.
     """
 
+    exports_declared_hf_keys = True
+
     def local_mxfp8_params(
         self,
         weight: torch.Tensor,
@@ -1716,6 +1727,8 @@ class ReplicatedMapping(MegatronParamMapping[torch.Tensor]):
     during *export* (Megatron → HF).
     """
 
+    exports_declared_hf_keys = True
+
     def _local_hf_sharding(
         self, weight: torch.Tensor, megatron_module: nn.Module
     ) -> tuple[LocalHFShardGroup, int | None, int]:
@@ -1834,6 +1847,8 @@ class AutoMapping(MegatronParamMapping[torch.Tensor]):
         If the parallelism type cannot be determined, the mapping will raise
         a descriptive error suggesting how to fix the issue.
     """
+
+    exports_declared_hf_keys = True
 
     # Module type registry
     _MODULE_TYPE_REGISTRY: Dict[str, set] = {
@@ -2203,6 +2218,8 @@ class QKVMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
         KV heads than Q heads) based on the model configuration.
     """
 
+    exports_declared_hf_keys = True
+
     def __init__(self, megatron_param: str, q: str, k: str, v: str):
         """Initialize QKV mapping.
 
@@ -2460,6 +2477,8 @@ class QKVGMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
     ``v_proj``, ``g_proj``.
     """
 
+    exports_declared_hf_keys = True
+
     def __init__(self, megatron_param: str, q: str, k: str, v: str, g: str):
         super().__init__(megatron_param, {"q": q, "k": k, "v": v, "g": g})
         self._tp_mapping = AutoMapping(megatron_param, megatron_param)
@@ -2542,6 +2561,8 @@ class KVMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
     Tensor-parallel distribution is delegated to AutoMapping.
     """
 
+    exports_declared_hf_keys = True
+
     def __init__(self, megatron_param: str, k: str, v: str):
         super().__init__(megatron_param, {"k": k, "v": v})
         # Delegate TP sharding/broadcasting
@@ -2602,6 +2623,8 @@ class MambaInProjMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
     Converts between HuggingFace's concatenated in_proj format and Megatron's
     tensor-parallel distributed format for Mamba SSM layers.
     """
+
+    exports_declared_hf_keys = True
 
     def __init__(self, megatron_param: str, hf_param: str):
         """Initialize Mamba input projection mapping.
@@ -2721,6 +2744,8 @@ class ChunkedMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
     GDN Conv1d that handles q, k, v components, Mamba Conv1d that handles x, B, C components.
     """
 
+    exports_declared_hf_keys = True
+
     def __init__(self, megatron_param: str, hf_param: str):
         """Initialize GDN conv1d mapping.
 
@@ -2813,6 +2838,8 @@ class GDNConv1dMapping(ChunkedMapping):
     tensor-parallel distributed format for GDN SSM layers.
     """
 
+    exports_declared_hf_keys = True
+
     def get_shard_idx(
         self, config: TransformerConfig, local_tp: bool, device: torch.device | None = None
     ) -> List[int]:
@@ -2837,6 +2864,8 @@ class MambaConv1dMapping(ChunkedMapping):
     tensor-parallel distributed format for Mamba SSM layers.
     """
 
+    exports_declared_hf_keys = True
+
     def get_shard_idx(
         self, config: TransformerConfig, local_tp: bool, device: torch.device | None = None
     ) -> List[int]:
@@ -2859,6 +2888,8 @@ class GDNLinearMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
     """
     TODO: Add comments
     """
+
+    exports_declared_hf_keys = True
 
     def __init__(self, megatron_param: str, qkvz: str, ba: str):
         """Initialize GDN input linear projection mapping.
@@ -3073,6 +3104,8 @@ class ConcatenatedQKVMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
         KV heads than Q heads) based on the model configuration.
     """
 
+    exports_declared_hf_keys = True
+
     def __init__(self, megatron_param: str, hf_param: str):
         """Initialize QKV mapping.
 
@@ -3187,6 +3220,8 @@ class GatedMLPMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
     - Concatenates corresponding shards: [gate_shard_i; up_shard_i] for rank i
     - This ensures each rank's concatenated tensor matches the expected shape
     """
+
+    exports_declared_hf_keys = True
 
     def __init__(self, megatron_param: str, gate: str, up: str):
         """Initialize gated MLP mapping.
@@ -3472,6 +3507,8 @@ class RMSNorm2ZeroCenteredRMSNormMapping(AutoMapping):
     Mapping for zero-centered RMSNorm to standard RMSNorm.
     """
 
+    exports_declared_hf_keys = True
+
     def local_hf_param_specs(
         self, global_param_name: Optional[str] = None
     ) -> tuple[LocalHFParamSpec, ...]:
@@ -3563,6 +3600,8 @@ class FusedExpertMapping(AutoMapping):
     Replaces per-model expert mapping classes and eliminates the need for
     ``maybe_modify_converted_hf_weight`` / ``hf_weights_cache`` on bridges.
     """
+
+    exports_declared_hf_keys = True
 
     is_grouped_export = True
 
@@ -3657,6 +3696,8 @@ class FusedGatedExpertMapping(AutoMapping):
     Export: GatedMLPMapping handles TP/EP gathering, gate+up are fused back,
             conversion loop merges all experts via the ``is_grouped_export`` protocol.
     """
+
+    exports_declared_hf_keys = True
 
     is_grouped_export = True
 

@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import copy
 import math
-from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -30,14 +29,7 @@ import torch.nn.functional as F
 from transformers import PretrainedConfig
 
 from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.conversion.model_bridge import (
-    ExportWeightDtype,
-    HFSourcedWeightTuple,
-    HFWeightTuple,
-    MegatronModelBridge,
-    WeightConversionTask,
-    validate_export_weight_dtype,
-)
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
 from megatron.bridge.conversion.param_mapping import (
     AutoMapping,
     FusedExpertMapping,
@@ -65,6 +57,8 @@ class MuseSparkBridge(MegatronModelBridge):
     """Convert the supplied multimodal HF checkpoint to a native Hybrid stack."""
 
     MODEL_CONFIG_CLASS = MuseSparkModelConfig
+    GROUPED_EXPORTS_LAST = True
+    POSITIONAL_MERGE_ADAPTER_WEIGHTS = True
 
     def text_only_pretrained(self, hf_pretrained: PreTrainedCausalLM) -> PreTrainedCausalLM:
         """Select language weights and a standalone HF text configuration."""
@@ -74,46 +68,6 @@ class MuseSparkBridge(MegatronModelBridge):
         """Preserve the VL head computation in standalone HF text exports."""
         if not hasattr(self.hf_config, "text_config"):
             export_text_artifacts(path)
-
-    @torch.no_grad()
-    def stream_weights_megatron_to_hf(
-        self,
-        megatron_model: MuseSparkModel | list[MuseSparkModel],
-        hf_pretrained: Any,
-        cpu: bool = True,
-        show_progress: bool = True,
-        conversion_tasks: list[WeightConversionTask] | None = None,
-        weight_dtype: ExportWeightDtype = "source",
-        with_megatron_names: bool = False,
-        merge_adapter_weights: bool = True,
-    ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple]:
-        """Emit small tensors first so interleaved HF shards can release expert weights."""
-        validate_export_weight_dtype(weight_dtype)
-        if conversion_tasks is not None and weight_dtype != "source":
-            raise ValueError(
-                "weight_dtype cannot be combined with caller-supplied conversion_tasks"
-            )
-        models = megatron_model if isinstance(megatron_model, list) else [megatron_model]
-        if conversion_tasks is None:
-            conversion_tasks = self.build_conversion_tasks(
-                hf_pretrained, models, weight_dtype=weight_dtype
-            )
-        # Source shards mix each layer's large expert tensors with small tensors
-        # from many other layers. Exporting those small tensors first prevents
-        # the streaming writer from retaining most of the model until late layers.
-        tasks = sorted(
-            conversion_tasks,
-            key=lambda task: bool(getattr(task.mapping, "is_grouped_export", False)),
-        )
-        yield from super().stream_weights_megatron_to_hf(
-            models,
-            hf_pretrained,
-            cpu=cpu,
-            show_progress=show_progress,
-            conversion_tasks=tasks,
-            **({"merge_adapter_weights": False} if not merge_adapter_weights else {}),
-            with_megatron_names=with_megatron_names,
-        )
 
     def hf_config_to_model_config(self, hf_config: PretrainedConfig) -> MuseSparkModelConfig:
         """Read all architecture sizes from HF and expand schedules to Hybrid positions."""
