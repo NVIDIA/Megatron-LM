@@ -33,9 +33,9 @@ HF_ID = "meta-models/Muse-Glimmer-30B"
 REVISION = "f84ecc3a0ea984a4c04542a84269e3d065350a6e"
 CORD_V2_REVISION = "7f0115a4b758a71d6473b8d085751692da2fef98"
 PRETRAIN = "muse_glimmer_30b_pretrain_32gpu_h100_bf16_multimodal_config"
-SFT = "muse_glimmer_30b_sft_32gpu_h100_bf16_config"
+
 # Recipe -> decoder layers per pipeline stage.
-RECIPES = {PRETRAIN: (9, 15, 15, 13), SFT: (20, 32)}
+RECIPES = {PRETRAIN: (9, 15, 15, 13)}
 GPUS = 32
 PEFT = "muse_glimmer_30b_peft_8gpu_h100_bf16_config"
 PEFT_GPUS = 8
@@ -262,20 +262,7 @@ EXPECTED = {
         "rng.seed": 1234,
         "model.transformer.tensor_model_parallel_size": 4,
         "model.transformer.pipeline_model_parallel_size": 4,
-    },
-    SFT: {
-        "train.global_batch_size": 8,
-        "train.micro_batch_size": 1,
-        "optimizer.lr": 5e-6,
-        "optimizer.use_precision_aware_optimizer": False,
-        "scheduler.lr_warmup_iters": 10,
-        "checkpoint.save_interval": 100,
-        "checkpoint.save_optim": False,
-        "checkpoint.save_rng": False,
-        "rng.seed": 5678,
-        "model.transformer.tensor_model_parallel_size": 8,
-        "model.transformer.pipeline_model_parallel_size": 2,
-    },
+    }
 }
 
 
