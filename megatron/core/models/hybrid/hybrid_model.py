@@ -900,6 +900,8 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 it receives the decoder output and output-layer/loss helpers, and its return
                 value is returned directly. The default output projection, logits/loss
                 computation, and inference postprocessing are skipped.
+                Pass `logits_are_gathered=True` to the loss helper for full-vocabulary logits
+                gathered across tensor-parallel ranks.
             output_processor_context (Any, optional): Opaque caller-owned context passed to
                 ``output_processor`` as ``context``.
         """
@@ -1170,7 +1172,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 reshaped = hidden_states.squeeze(1).unsqueeze(0)
                 hidden_states = inference_context.last_token_logits(reshaped).unsqueeze(1)
 
-        logits = _project_logits(
+        logits, gather_output = _project_logits(
             self, hidden_states, output_weight, runtime_gather_output, inference_context
         )
 
@@ -1187,7 +1189,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             # [s b h] => [b s h]
             return logits.transpose(0, 1).contiguous()
 
-        loss = self.compute_language_model_loss(labels, logits)
+        loss = self.compute_language_model_loss(labels, logits, logits_are_gathered=gather_output)
 
         return loss
 
@@ -1249,7 +1251,7 @@ def _run_output_processor(model, output_processor, **inputs):
 def _project_logits(
     model, hidden_states, output_weight, runtime_gather_output, inference_context=None
 ):
-    """Project decoder outputs, apply MuP scaling and publish the logits observation."""
+    """Return the scaled logits and whether the output layer gathered the full vocabulary."""
     in_inference_mode = InferenceMode.is_active()
     # Inference consumes logits in fp32: emit them so when the head can, upcast otherwise.
     emit_fp32 = in_inference_mode and model.lm_head_can_emit_fp32
@@ -1283,4 +1285,4 @@ def _project_logits(
         batch_dim=1,
     )
 
-    return logits
+    return logits, gather_output

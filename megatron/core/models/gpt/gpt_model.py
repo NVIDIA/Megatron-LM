@@ -722,6 +722,8 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                 Only used for MoE layers to exclude padding tokens from routing computations.
             output_processor (Callable, optional): Custom postprocess hook that receives
                 decoder hidden states and output-layer helpers, then returns the model output.
+                Pass `logits_are_gathered=True` to the loss helper for full-vocabulary logits
+                gathered across tensor-parallel ranks.
             output_processor_context (Any, optional): User-defined context object forwarded to
                 `output_processor`.
             cp_batch (ContextParallelBatch, optional): Producer-owned layout views, as passed
@@ -1017,7 +1019,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             # [s b h] => [b s h]
             return logits.transpose(0, 1).contiguous()
 
-        loss = self.compute_language_model_loss(labels, logits)
+        loss = self.compute_language_model_loss(labels, logits, logits_are_gathered=gather_output)
 
         return loss
 
@@ -1068,6 +1070,8 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             mtp_input_mask (Optional[Tensor], optional): Mask of valid MTP conditioning tokens.
             output_processor (Callable, optional): Custom postprocess hook to run in the
                 schedule-plan postprocess node instead of the default logits/loss path.
+                Pass `logits_are_gathered=True` to the loss helper for full-vocabulary logits
+                gathered across tensor-parallel ranks.
             output_processor_context (Any, optional): User-defined context object forwarded to
                 `output_processor`.
 

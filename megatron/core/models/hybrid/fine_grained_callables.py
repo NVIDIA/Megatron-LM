@@ -522,11 +522,15 @@ class HybridOutputNode(PostProcessNode):
                 context=state.output_processor_context,
             )
         else:
-            logits = _project_logits(model, hidden_states, weight, state.runtime_gather_output)
+            logits, gather_output = _project_logits(
+                model, hidden_states, weight, state.runtime_gather_output
+            )
             if state.labels is None:
                 output = logits.transpose(0, 1).contiguous()
             else:
-                output = model.compute_language_model_loss(state.labels, logits)
+                output = model.compute_language_model_loss(
+                    state.labels, logits, logits_are_gathered=gather_output
+                )
         return float16_to_fp32(output)
 
 
