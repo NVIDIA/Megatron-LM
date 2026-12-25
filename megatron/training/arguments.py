@@ -3088,6 +3088,11 @@ def _add_distributed_args(parser):
                        dest='overlap_p2p_comm')
     group.add_argument('--overlap-grad-reduce', action='store_true',
                        default=False, help='If set, overlap DDP grad reduce.')
+    group.add_argument('--overlap-grad-scaling', action='store_true',
+                       default=False,
+                       help='If set with --overlap-grad-reduce, run per-bucket gradient '
+                            'prescaling on the communication stream right before the '
+                            'gradient collective to overlap it with backward compute.')
     group.add_argument('--ddp-num-buckets', type=int, default=None,
                        help='Number of buckets for data-parallel communication')
     group.add_argument('--ddp-bucket-size', type=int, default=None,

@@ -306,9 +306,9 @@ class _ParamAndGradBucketGroup:
         # one is allocated.
         self.previous_grad_reduce_bucket_group = None
 
+        self.communication_stream = None
         if self.ddp_config.num_distributed_optimizer_instances > 1:
             self.inter_distributed_optimizer_instance_group = None
-            self.communication_stream = None
             assert (
                 not self.ddp_config.reduce_scatter_with_fp32_accumulation
             ), "RS w/ FP32 accumulation not supported with num_distributed_optimizer_instances > 1"
@@ -713,13 +713,46 @@ class _ParamAndGradBucketGroup:
                 check_for_large=self.ddp_config.check_for_large_grads,
             )
 
+        # Use async communications only when overlap_grad_reduce is True.
+        async_op = (
+            self.ddp_config.overlap_grad_reduce
+            and self.ddp_config.num_distributed_optimizer_instances == 1
+        )
+        needs_comm_stream_scaling = self.ddp_config.overlap_grad_scaling and any(
+            bucket.gradient_scaling_factor != 1.0 for bucket in self.buckets
+        )
+        use_comm_stream = (
+            self.ddp_config.overlap_grad_reduce
+            and self.communication_stream is not None
+            and (
+                self.ddp_config.num_distributed_optimizer_instances > 1 or needs_comm_stream_scaling
+            )
+        )
+        scale_on_comm_stream = use_comm_stream and needs_comm_stream_scaling
+        if scale_on_comm_stream:
+            # The communication stream needs to wait for the current stream to complete
+            # its gradient computation, copies, and NaN/norm checks before scaling and
+            # launching the gradient reduction collective.
+            self.communication_stream.wait_stream(torch.cuda.current_stream())
+
         # gradient_scaling_factor already takes into account whether we are computing
         # an average or sum in the data-parallel collective.
         # This mutates gradient communication state and must not be tracked by autograd.
-        with torch.no_grad():
+        scaling_stream_context = (
+            torch.cuda.stream(self.communication_stream) if scale_on_comm_stream else nullcontext()
+        )
+        with torch.no_grad(), scaling_stream_context:
             for bucket in self.buckets:
                 if bucket.gradient_scaling_factor != 1.0:
+                    if scale_on_comm_stream:
+                        bucket.grad_data.record_stream(self.communication_stream)
                     bucket.grad_data *= bucket.gradient_scaling_factor
+
+        if use_comm_stream and not scale_on_comm_stream:
+            # Scaling ran on the compute stream (e.g. num_distributed_optimizer_instances > 1
+            # with overlap_grad_scaling=False); wait after scaling before launching collectives
+            # on communication_stream.
+            self.communication_stream.wait_stream(torch.cuda.current_stream())
 
         # Decide reduce_op.
         reduce_op = torch.distributed.ReduceOp.SUM
@@ -730,28 +763,8 @@ class _ParamAndGradBucketGroup:
         # within and across DistOpt instances.
 
         # Compute Stream: -------------Gradient compute-------------------
-        # Comm. Stream:   ------(wait for NCCL)-----(wait for NCCL)-------
+        # Comm. Stream:   ------(scale + wait for NCCL)-----(wait for NCCL)-------
         # NCCL Stream:          -------RS------     -------AR------
-
-        # Use async communications only when overlap_grad_reduce is True.
-        async_op = (
-            self.ddp_config.overlap_grad_reduce
-            and self.ddp_config.num_distributed_optimizer_instances == 1
-        )
-        if (
-            self.ddp_config.num_distributed_optimizer_instances > 1
-            and self.ddp_config.overlap_grad_reduce
-        ):
-            # Assign a communication stream if we have multiple DistOpt instances and we
-            # need to overlap communication.
-            stream_context = torch.cuda.stream(self.communication_stream)
-
-            # The RS/AR communication stream needs to wait for the current stream
-            # to complete its gradient computation before launching the next
-            # gradient reduction collective.
-            self.communication_stream.wait_stream(torch.cuda.current_stream())
-        else:
-            stream_context = nullcontext()
 
         if self.num_optimizer_shards is not None:
             communication_group = self.intra_distributed_optimizer_instance_group
@@ -760,7 +773,13 @@ class _ParamAndGradBucketGroup:
 
         # Coalesce communication kernels across buckets in the bucket group.
         grad_reduce_handle = None
-        with stream_context, _coalescing_manager(communication_group, async_ops=async_op) as cm:
+        collective_stream_context = (
+            torch.cuda.stream(self.communication_stream) if use_comm_stream else nullcontext()
+        )
+        with (
+            collective_stream_context,
+            _coalescing_manager(communication_group, async_ops=async_op) as cm,
+        ):
             for idx, bucket in enumerate(self.buckets):
                 if self.num_optimizer_shards is not None and not force_all_reduce:
                     local_data_view = self._local_shard_view(idx, BufferType.GRAD)
@@ -788,7 +807,7 @@ class _ParamAndGradBucketGroup:
             assert self.inter_distributed_optimizer_instance_group is not None
             # Create a new coalescing manager for the inter-instance all-reduce.
             with (
-                stream_context,
+                torch.cuda.stream(self.communication_stream) if use_comm_stream else nullcontext(),
                 _coalescing_manager(
                     self.inter_distributed_optimizer_instance_group, async_ops=async_op
                 ) as cm,
@@ -871,6 +890,12 @@ class _ParamAndGradBucketGroup:
         )
         self.grad_reduce_handle.wait()
         self.grad_reduce_handle = None
+        if (
+            self.communication_stream is not None
+            and self.ddp_config.overlap_grad_scaling
+            and any(bucket.gradient_scaling_factor != 1.0 for bucket in self.buckets)
+        ):
+            torch.cuda.current_stream().wait_stream(self.communication_stream)
         self._copy_back_extra_main_grads()
         self.grad_reduce_finished = True
 

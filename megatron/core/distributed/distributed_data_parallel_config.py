@@ -27,6 +27,13 @@ class DistributedDataParallelConfig:
     overlap_grad_reduce: bool = False
     """If true, overlap grad all-reduce / reduce-scatter with backward compute."""
 
+    overlap_grad_scaling: bool = field(default=False, kw_only=True)
+    """If true and overlap_grad_reduce is enabled, execute per-bucket gradient prescaling
+       (grad_data *= gradient_scaling_factor) on a dedicated communication stream right before
+       launching the gradient collective, overlapping prescaling with subsequent backward
+       compute. Numerically bitwise-identical to scaling on the compute stream. Keyword-only,
+       so that positional arguments of the fields after it keep their meaning."""
+
     overlap_param_gather: bool = False
     """If true, overlap param all-gather with forward compute."""
 
@@ -444,6 +451,9 @@ class DistributedDataParallelConfig:
                 "Only need to explicitly specify param_name patterns for FP32 local accumulation "
                 "if .main_grads aren't already in FP32"
             )
+
+        if self.overlap_grad_scaling and not self.overlap_grad_reduce:
+            raise ValueError("overlap_grad_scaling requires overlap_grad_reduce=True.")
 
         if self.num_buckets is not None:
             if not self._bucket_size_resolved:
