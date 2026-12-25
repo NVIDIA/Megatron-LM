@@ -23,6 +23,8 @@ _BACKEND_MODULE_NAME_BY_BACKEND = {
     "tilelang": "megatron.core.transformer.experimental_attention_variant.dsa_tilelang_kernels",
     "cudnn": "megatron.core.transformer.experimental_attention_variant.dsa_cudnn_kernels",
 }
+# Hooks that ``dsa_indexer_kernel_backend`` can route to a different backend module.
+_INDEXER_HOOKS = ("run_fused_qk_topk", "run_fused_qk_topk_with_loss")
 _BACKEND: Optional[ModuleType] = None
 _BACKEND_SELECTION: Optional[str] = None
 _LOGGER = logging.getLogger(__name__)
@@ -63,12 +65,22 @@ def _load_backend(config: TransformerConfig) -> Optional[ModuleType]:
     if _BACKEND is not None and _BACKEND_SELECTION == module_name:
         return _BACKEND
 
-    try:
-        _BACKEND = import_module(module_name)
-    except (ImportError, OSError) as exc:
-        raise RuntimeError(f"Failed to import DSA kernel backend {module_name}.") from exc
+    _BACKEND = _import_backend_module(module_name)
     _BACKEND_SELECTION = module_name
     return _BACKEND
+
+
+def _import_backend_module(module_name: str) -> ModuleType:
+    """Import a fused DSA backend module, wrapping import failures in a RuntimeError."""
+    try:
+        return import_module(module_name)
+    except (ImportError, OSError) as exc:
+        raise RuntimeError(f"Failed to import DSA kernel backend {module_name}.") from exc
+
+
+def _get_indexer_kernel_backend(config: TransformerConfig) -> str:
+    """Return the backend of the indexer hooks: ``dsa_indexer_kernel_backend`` if set."""
+    return getattr(config, "dsa_indexer_kernel_backend", None) or config.dsa_kernel_backend
 
 
 def _log_declined_hook(config: TransformerConfig, hook_name: str, reason: str) -> None:
@@ -77,7 +89,11 @@ def _log_declined_hook(config: TransformerConfig, hook_name: str, reason: str) -
         return
     _LOGGER.debug(
         "DSA fused backend %s %s declined; falling back (%s).",
-        _get_dsa_kernel_backend(config),
+        (
+            _get_indexer_kernel_backend(config)
+            if hook_name in _INDEXER_HOOKS
+            else _get_dsa_kernel_backend(config)
+        ),
         hook_name,
         reason,
     )
@@ -89,7 +105,11 @@ def _resolve_fused_hook(config: TransformerConfig, hook_name: str):
     Returns None when no backend is configured, or (logging a decline breadcrumb) when
     the configured backend does not implement the hook.
     """
-    backend = _load_backend(config)
+    indexer_backend = _get_indexer_kernel_backend(config)
+    if hook_name in _INDEXER_HOOKS and indexer_backend != config.dsa_kernel_backend:
+        backend = _import_backend_module(_BACKEND_MODULE_NAME_BY_BACKEND[indexer_backend])
+    else:
+        backend = _load_backend(config)
     if backend is None:
         return None
     fn = getattr(backend, hook_name, None)
@@ -261,6 +281,9 @@ def run_fused_dsa_attention(
     pg_collection: Optional[ProcessGroupCollection] = None,
 ) -> Optional[Tuple[Tensor, Tensor]]:
     """Optional full fused DSA hook for backends that fuse indexer and attention together."""
+    if _get_indexer_kernel_backend(config) != config.dsa_kernel_backend:
+        # Mixed backends: DSAttention runs the indexer and sparse-attention hooks separately.
+        return None
     fn = _resolve_fused_hook(config, "run_fused_dsa_attention")
     if fn is None:
         return None
