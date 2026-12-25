@@ -209,6 +209,8 @@ def _set_expert_parameter_attributes(
     """
     for name, param in module.named_parameters(recurse=False):
         param.allreduce = not use_expert_pgs
+        # Expert gradients must not be summed across the attention TP group.
+        param.sequence_parallel = False
 
         name_match = _EXPERT_PARAMETER_NAME_PATTERN.fullmatch(name)
         parameter_kind = name_match.group(1) if name_match else None
@@ -2566,7 +2568,6 @@ class TERowParallelLinear(TELinear):
                 with torch.no_grad():
                     self.bias.zero_()
                 setattr(self.bias, "allreduce", True)
-                setattr(self.bias, "sequence_parallel", config.sequence_parallel)
 
         if is_expert:
             use_expert_pgs = (
@@ -2575,6 +2576,8 @@ class TERowParallelLinear(TELinear):
                 or config.expert_gtp_weight_remat_size != config.gtp_weight_remat_size
             )
             _set_expert_parameter_attributes(self, "row", use_expert_pgs)
+        elif bias:
+            self.bias.sequence_parallel = config.sequence_parallel and get_pg_size(tp_group) > 1
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
         """Sharding along axis 1, bias not sharded"""

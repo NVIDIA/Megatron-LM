@@ -433,9 +433,10 @@ class MLP(MegatronModule, LayerInterface):
         nvtx_range_pop(suffix="linear_fc2")
 
         if per_token_scale is not None and output_bias is not None:
-            # if this MLP is an expert, and bias is required, we add the bias to output directly
-            # without doing bda later.
-            output += output_bias.unsqueeze(0) * per_token_scale.unsqueeze(-1)
+            # A single-rank TP reduction can return a view from a custom autograd function.
+            # Add out of place and preserve the output dtype for higher-precision router scores.
+            scaled_bias = output_bias.unsqueeze(0) * per_token_scale.unsqueeze(-1)
+            output = (output + scaled_bias).to(output.dtype)
             output_bias = None
 
         return output, output_bias
