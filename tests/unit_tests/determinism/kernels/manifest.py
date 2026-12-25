@@ -1608,8 +1608,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(K + "test_dsa_tilelang_shapes.py",),
         kind="dispatch",
         notes="SparseMLA forward replay with NoPE channel padding and invalid top-k slot padding. "
-        "Backward atomic accumulation remains covered by the DSA family exemption below; "
-        "output and gradient parity are checked in test_dsa_tilelang_shapes under transformer/.",
+        "Output and gradient parity are checked in test_dsa_tilelang_shapes under transformer/.",
+    ),
+    KernelEntry(
+        name="dsa_tilelang_sparse_mla_backward",
+        sources=(
+            "megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_bwd.py",
+        ),
+        tests=(K + "test_dsa_tilelang_shapes.py",),
+        kind="tilelang",
+        notes="PyTorch deterministic algorithms select per-slot dKV partials and index_add_. "
+        "The default atomic path provides a negative control.",
     ),
     KernelEntry(
         name="dsa_tilelang_kernels",
@@ -1620,14 +1629,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/ops/tilelang_indexer_bwd.py",
             "megatron/core/transformer/experimental_attention_variant/ops/tilelang_indexer_fwd.py",
             "megatron/core/transformer/experimental_attention_variant/ops/tilelang_indexer_loss.py",
-            "megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_bwd.py",
             "megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_fwd.py",
             "megatron/core/transformer/experimental_attention_variant/ops/tilelang_utils.py",
             "megatron/core/transformer/experimental_attention_variant/dsa_kernels.py",
             "megatron/core/transformer/experimental_attention_variant/dsa_tilelang_kernels.py",
         ),
         kind="tilelang",
-        exempt_reason="Experimental DeepSeek sparse attention kernels (indexer / sparse MLA backward accumulate with "
+        exempt_reason="Remaining experimental DSA kernels (indexer backward accumulates with "
         "atomics). Bit-exact replay is tracked as a follow-up; parity tests live in "
         "tests/unit_tests/transformer/experimental_attention_variant/.",
     ),
