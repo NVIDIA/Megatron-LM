@@ -34,7 +34,9 @@ from megatron.core.transformer.moe.batch_invariant import unpermute as batch_inv
 from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
 from megatron.core.transformer.moe.router_replay import RouterReplay
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.utils import deprecated, internal_api, is_te_min_version
+from megatron.core.utils import deprecated, internal_api, is_te_min_version, is_torch_min_version
+
+_HAS_DETERMINISTIC_SCATTER_ADD_BROADCAST = is_torch_min_version("2.9.0")
 
 if HAVE_TE:
     from megatron.core.extensions.transformer_engine import (
@@ -667,18 +669,17 @@ def unpermute(
         # allocation.
         permuted_tokens = permuted_tokens * permuted_probs.unsqueeze(-1)
 
-    # Create an output tensor filled with zeros
     output_tokens = torch.zeros(
         restore_shape, dtype=permuted_tokens.dtype, device=permuted_tokens.device
     )
-    if torch.are_deterministic_algorithms_enabled():
-        # Use index_add which is deterministic when deterministic algorithms are enabled
-        # and is CUDA graph compatible
-        # index_add is deterministic when torch.use_deterministic_algorithms(True) is set
-        # and is CUDA graph compatible unlike scatter_add
+    # On CUDA, deterministic scatter_add_ and index_add_ both use index_put_, but
+    # scatter_add_ avoids the source * alpha temporary. Before PyTorch 2.9 it
+    # materializes the expanded index instead (pytorch/pytorch#156744).
+    if torch.are_deterministic_algorithms_enabled() and not (
+        output_tokens.is_cuda and _HAS_DETERMINISTIC_SCATTER_ADD_BROADCAST
+    ):
         output_tokens.index_add_(0, sorted_indices, permuted_tokens)
     else:
-        # Scatter add the permuted_input back to the original positions
         output_tokens.scatter_add_(
             0, sorted_indices.unsqueeze(1).expand(-1, hidden), permuted_tokens
         )

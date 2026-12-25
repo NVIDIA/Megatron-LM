@@ -33,7 +33,7 @@ Selected by `torch.are_deterministic_algorithms_enabled()` or
 
 | Operation | Where | Deterministic Path | Default Path |
 | --- | --- | --- | --- |
-| MoE token unpermute (combine) | `megatron/core/transformer/moe/moe_utils.py` | `index_add_` — deterministic under torch deterministic algorithms and CUDA-graph safe | `scatter_add_` (atomic accumulation) |
+| Unfused MoE token unpermute (combine) | `megatron/core/transformer/moe/moe_utils.py` | `scatter_add_` with a broadcast index on CUDA with PyTorch >= 2.9, `index_add_` otherwise | `scatter_add_` (atomic accumulation) |
 | MoE routing map and probabilities | `megatron/core/transformer/moe/moe_utils.py` | `index_put_(accumulate=False)` row-wise writes | out-of-place `scatter` |
 | Vocab-parallel embedding | `megatron/core/tensor_parallel/layers.py` | direct indexing `weight[idx]` (deterministic backward) | `F.embedding` (non-deterministic atomic backward) |
 | Gated-delta-net kernel | `megatron/core/ssm/gated_delta_net/gdn.py` | `gdn_kernel_backend='transformer_engine'` (cuDNN fused kernel, replays bit-exactly) or `'torch'` (`torch_chunk_gated_delta_rule`); `'fla'` is rejected. The TE backend is accepted when nvidia-cudnn-frontend 1.33.0 or newer is installed (`check_deterministic_gdn_backend`), the first release with deterministic GDN autotune; `torch` remains the fallback | FLA fused kernel |

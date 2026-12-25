@@ -633,7 +633,7 @@ def _permute_roundtrip(fused, with_probs):
 @pytest.mark.parametrize("with_probs", [False, True])
 @pytest.mark.single_rank
 def test_permute_unpermute_replay_under_deterministic_algorithms(fused, with_probs):
-    """Deterministic branch: ``index_add_`` combine, ``index_put_`` gathers -- bit-exact."""
+    """The deterministic combine and its backward replay bit-exactly."""
     seeded()
     routing_map, probs = _routing()
     tokens = torch.randn(
@@ -647,6 +647,40 @@ def test_permute_unpermute_replay_under_deterministic_algorithms(fused, with_pro
             replays=3,
             what=f"permute/unpermute[fused={fused}, probs={with_probs}]",
         )
+
+
+@pytest.mark.single_rank
+def test_deterministic_unpermute_graph_matches_index_add():
+    """Graph replay must respect changing routes and preserve the old reduction order."""
+    seeded()
+    num_tokens, hidden = 1024, 256
+    rows = torch.randn(
+        num_tokens * TOPK, hidden, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    indices = torch.randint(num_tokens, (rows.size(0),), device="cuda")
+    upstream = torch.randn(num_tokens, hidden, device="cuda", dtype=rows.dtype)
+
+    def combine():
+        output = moe_utils.unpermute(rows, indices, upstream.shape)
+        (grad,) = torch.autograd.grad(output, rows, upstream)
+        return output.detach(), grad
+
+    with deterministic_algorithms(True):
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            combine()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output, grad = combine()
+
+        for _ in range(2):
+            indices.random_(num_tokens)
+            graph.replay()
+            expected = torch.zeros_like(upstream).index_add_(0, indices, rows.detach())
+            assert bytes_equal(output, expected)
+            assert bytes_equal(grad, upstream.index_select(0, indices))
 
 
 @pytest.mark.xfail(
