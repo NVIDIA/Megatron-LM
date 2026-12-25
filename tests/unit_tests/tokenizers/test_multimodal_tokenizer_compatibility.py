@@ -90,3 +90,19 @@ def test_training_rejects_images_in_assistant_content(tokenizer, content):
     ]
     with pytest.raises(RuntimeError, match="not allowed in assistant content"):
         tokenizer.tokenize_conversation(conversation, True, False)
+
+
+def test_null_multimodal_convert_tokens_to_ids():
+    """Preserve list shape and accept the space-separated output of detokenize."""
+    tokenizer = MegatronTokenizer.from_pretrained(
+        metadata_path={"library": "null-multimodal"},
+        vocab_size=10000,
+        image_token="<img>",
+        image_token_id=-7,
+    )
+    assert tokenizer.convert_tokens_to_ids(["1", "<img>", "22"]) == [1, -7, 22]
+    assert tokenizer.convert_tokens_to_ids(["<img>"]) == [-7]
+    assert tokenizer.convert_tokens_to_ids([]) == []
+    assert tokenizer.convert_tokens_to_ids("<img>") == -7
+    assert tokenizer.convert_tokens_to_ids("1  <img>  22") == [1, -7, 22]
+    assert tokenizer.convert_tokens_to_ids(tokenizer.detokenize([1, 22])) == [1, 22]

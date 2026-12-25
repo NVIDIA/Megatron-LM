@@ -52,12 +52,13 @@ class MegatronNullMultimodalTokenizer:
             start_idx += 1 + len(str(id_))
         return offsets
 
-    def convert_tokens_to_ids(self, tokens):
-        """Convert tokens to IDs."""
-        ids = [
-            (int(t) if t != self._image_token else self._image_token_id) for t in tokens.split('  ')
-        ]
-        return ids if len(ids) > 1 else ids[0]
+    def convert_tokens_to_ids(self, tokens: str | list[str]) -> int | list[int]:
+        """Return a scalar for a single token string and preserve list inputs."""
+        is_text = isinstance(tokens, str)
+        if is_text:
+            tokens = tokens.split()
+        ids = [self._image_token_id if t == self._image_token else int(t) for t in tokens]
+        return ids[0] if is_text and len(ids) == 1 else ids
 
     @property
     def vocab_size(self):
