@@ -859,6 +859,71 @@ def test_mhc_h_post_bda_replays_fwd_bwd(backend, with_bias):
     )
 
 
+@pytest.mark.parametrize("streams", [3, 5])
+def test_mhc_triton_non_power_of_two_streams_fwd_bwd_and_replay(streams):
+    """Triton Sinkhorn and h_post_bda must support non-power-of-2 stream counts."""
+    if not fused_mhc_kernels.is_triton_available():
+        pytest.skip("Triton mHC backend unavailable")
+    from megatron.core.transformer.hyper_connection import native_h_post_bda, native_sinkhorn
+
+    seeded()
+    s, b, c = 15, 2, 256  # partial sequence block (sb=30)
+    logits = _mhc_rand(s, b, streams, streams)
+    grad_sinkhorn = _mhc_rand(s, b, streams, streams, grad=False)
+
+    out_t = fused_mhc_kernels.fused_sinkhorn(logits, 20, 1e-6, backend="triton")
+    out_t.backward(grad_sinkhorn)
+    logits_ref = logits.detach().clone().requires_grad_(True)
+    out_r = native_sinkhorn(logits_ref, 20, 1e-6)
+    out_r.backward(grad_sinkhorn)
+    torch.testing.assert_close(out_t, out_r, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(logits.grad, logits_ref.grad, atol=5e-2, rtol=5e-2)
+
+    assert_replays_bit_exact(
+        lambda x: fused_mhc_kernels.fused_sinkhorn(x, 20, 1e-6, backend="triton"),
+        (logits.detach().clone().requires_grad_(True),),
+        replays=3,
+        grad_outputs={"out": grad_sinkhorn},
+        what=f"mhc sinkhorn[triton,n={streams}]",
+    )
+
+    h_res = _mhc_rand(s, b, streams, streams)
+    orig = _mhc_rand(s, b, streams, c)
+    h_post = _mhc_rand(s, b, streams)
+    x = _mhc_rand(s, b, c)
+    bias = _mhc_rand(c)
+    grad_bda = _mhc_rand(s, b, streams, c, grad=False)
+
+    bda_t = fused_mhc_kernels.fused_h_post_bda(h_res, orig, h_post, x, bias, backend="triton")
+    bda_t.backward(grad_bda)
+    h_res_r = h_res.detach().clone().requires_grad_(True)
+    orig_r = orig.detach().clone().requires_grad_(True)
+    h_post_r = h_post.detach().clone().requires_grad_(True)
+    x_r = x.detach().clone().requires_grad_(True)
+    bias_r = bias.detach().clone().requires_grad_(True)
+    bda_r = native_h_post_bda(h_res_r, orig_r, h_post_r, x_r, bias_r)
+    bda_r.backward(grad_bda)
+    torch.testing.assert_close(bda_t, bda_r, atol=2e-2, rtol=2e-2)
+    for t_in, r_in in (
+        (h_res, h_res_r),
+        (orig, orig_r),
+        (h_post, h_post_r),
+        (x, x_r),
+        (bias, bias_r),
+    ):
+        torch.testing.assert_close(t_in.grad, r_in.grad, atol=5e-2, rtol=5e-2)
+
+    assert_replays_bit_exact(
+        lambda hr, o, hp, inp, bi: fused_mhc_kernels.fused_h_post_bda(
+            hr, o, hp, inp, bi, backend="triton"
+        ),
+        tuple(t.detach().clone().requires_grad_(True) for t in (h_res, orig, h_post, x, bias)),
+        replays=3,
+        grad_outputs={"out": grad_bda},
+        what=f"mhc h_post_bda[triton,n={streams}]",
+    )
+
+
 @pytest.mark.parametrize("backend", [b for b in _MHC_BACKENDS if b != "triton"])
 def test_mhc_proj_rms_compute_h_replays_fwd_bwd(backend):
     """Projection + RMS + compute-h: cuTile fused kernel or the native ``torch.compile`` path."""
