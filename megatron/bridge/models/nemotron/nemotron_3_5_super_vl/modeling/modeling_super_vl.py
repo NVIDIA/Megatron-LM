@@ -884,9 +884,13 @@ class Nemotron35SuperVLModel(MegatronModule):
         *,
         media_token_validity_mask: torch.Tensor | None = None,
         inference_params=None,
+        compute_mtp_loss: bool = True,
         **kwargs,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Insert media into the expanded sequence, shard for CP, then call NemotronH.
+
+        Set ``compute_mtp_loss=False`` to skip the auxiliary MTP objective during scoring
+        without unloading the MTP weights.
 
         Returns:
             Model output, or ``(output, local_loss_mask)`` when this model
@@ -1056,6 +1060,7 @@ class Nemotron35SuperVLModel(MegatronModule):
             inference_context=inference_context,
             inference_params=inference_params,
             runtime_gather_output=runtime_gather_output,
+            compute_mtp_loss=compute_mtp_loss,
             packed_seq_params=language_packed_seq_params,
             padding_mask=padding_mask,
         )

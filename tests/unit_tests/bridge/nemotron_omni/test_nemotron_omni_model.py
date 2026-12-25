@@ -606,6 +606,32 @@ def test_sharded_encode_projects_locally_then_gathers_the_global_features(monkey
     assert calls["gather"] == {"width": 5, "num_padded_ranks": 1}
 
 
+def test_packed_scoring_can_skip_mtp_without_disabling_it_for_training():
+    model = _BoundaryModel(torch.ones(1, 3))
+    model.config.mtp_num_layers = 1
+    input_ids = torch.tensor([[7, 18, 9, 11, 12, 13]])
+    cu_seqlens = torch.tensor([0, 3, 6], dtype=torch.int32)
+    packed = PackedSeqParams(
+        qkv_format="thd",
+        cu_seqlens_q=cu_seqlens,
+        cu_seqlens_kv=cu_seqlens,
+        max_seqlen_q=3,
+        max_seqlen_kv=3,
+        total_tokens=6,
+    )
+    batch = dict(input_ids=input_ids, images=torch.ones(1), packed_seq_params=packed)
+    model(**batch, compute_mtp_loss=False)
+    assert model.language_model.last_kwargs.get("compute_mtp_loss", True) is False
+
+    loss_mask = torch.tensor([[0.0, 1.0, 0.0, 1.0, 1.0, 0.0]])
+    model(**batch, labels=input_ids, loss_mask=loss_mask)
+    kwargs = model.language_model.last_kwargs
+    assert kwargs["compute_mtp_loss"] is True
+    assert kwargs["packed_seq_params"] is packed
+    assert torch.equal(kwargs["loss_mask"], loss_mask)
+    assert torch.equal(kwargs["input_ids"], input_ids)
+
+
 def test_image_forward_replaces_expanded_placeholders_without_changing_length():
     image_features = torch.tensor([[101.0, 102.0, 103.0], [201.0, 202.0, 203.0]])
     model = _BoundaryModel(image_features)
