@@ -102,7 +102,7 @@ class FsdpUnitCollector:
     def _collect_owned_parameters(self, unit: nn.Module) -> set[nn.Parameter]:
         """Collect this unit's parameters, excluding nested FSDP units."""
         parameters = set()
-        for owned in self._owned_modules(unit):
+        for owned in self.owned_modules(unit):
             parameters.update(owned.parameters(recurse=False))
         return parameters
 
@@ -112,12 +112,12 @@ class FsdpUnitCollector:
         Region parameters include nested units' weights; the caller filters by ownership.
         """
         recomputed = set()
-        for owned in self._owned_modules(unit):
+        for owned in self.owned_modules(unit):
             for region in _rerun_submodules(owned):
                 recomputed.update(region.parameters())
         return recomputed
 
-    def _owned_modules(self, unit: nn.Module) -> Iterator[nn.Module]:
+    def owned_modules(self, unit: nn.Module) -> Iterator[nn.Module]:
         """Yield this unit and its descendants outside independent child units."""
         units = set(self._units)
         stack = [unit]
