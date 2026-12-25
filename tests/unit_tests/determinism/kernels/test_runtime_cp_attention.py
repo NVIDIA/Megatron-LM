@@ -407,6 +407,65 @@ def test_packed_attention_runtime_cp_replays(build_cp_size, fused_rope, monkeypa
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.single_rank
+def test_hd512_paged_prefill_replays():
+    """Replay FA4 with a host KV bound and compare the result to a single split."""
+    from megatron.core.transformer.attention import SelfAttention, SelfAttentionSubmodules
+    from megatron.core.transformer.enums import AttnMaskType
+    from megatron.core.transformer.identity_op import IdentityOp
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    from megatron.core.utils import is_fa_min_version
+    from tests.unit_tests.test_utilities import Utils
+
+    if torch.cuda.get_device_capability()[0] != 10 or not is_fa_min_version("4.0.0b45", family=4):
+        pytest.skip("requires SM100 and FA4 with hd512 support")
+
+    Utils.initialize_model_parallel()
+    try:
+        seeded()
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=4096,
+            num_attention_heads=8,
+            num_query_groups=1,
+            kv_channels=512,
+            flash_attention_version=4,
+        )
+        module = SelfAttention(
+            config,
+            SelfAttentionSubmodules(
+                linear_qkv=IdentityOp, core_attention=IdentityOp, linear_proj=IdentityOp
+            ),
+            layer_number=1,
+            attn_mask_type=AttnMaskType.causal,
+        ).eval()
+        inputs = dict(
+            q=torch.randn(64, 1, 8, 512, device="cuda", dtype=torch.bfloat16),
+            k=torch.randn(128, 128, 1, 512, device="cuda", dtype=torch.bfloat16),
+            v=torch.randn(128, 128, 1, 512, device="cuda", dtype=torch.bfloat16),
+            cu_seqlens_q=torch.tensor([0, 1, 64], device="cuda", dtype=torch.int32),
+            cu_seqlens_k=torch.tensor([0, 8192, 16384], device="cuda", dtype=torch.int32),
+            seqlens_k=torch.full((2,), 8192, device="cuda", dtype=torch.int32),
+            block_table=torch.arange(128, device="cuda", dtype=torch.int32).view(2, 64),
+        )
+
+        def run(**kwargs):
+            return module.flash_decode_and_prefill(
+                **kwargs,
+                max_seqlen_q=63,
+                max_seqlen_k=8192,
+                min_seqlen_k=8192,
+                is_decode_only=False,
+            )
+
+        outputs, _ = assert_replays_bit_exact(run, inputs, backward=False, what="FA4 hd512 prefill")
+        module.batch_invariant_mode = True
+        torch.testing.assert_close(outputs["out"], run(**inputs), atol=2e-3, rtol=2e-2)
+    finally:
+        Utils.destroy_model_parallel()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and flash-attn")
 @pytest.mark.parametrize("flash_attention_version", [2, 4])
 @pytest.mark.parametrize("path", ["prefill", "decode"])

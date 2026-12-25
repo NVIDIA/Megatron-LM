@@ -255,6 +255,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "test_runtime_cp_attention.py. The dynamic-inference flash_decode_and_prefill "
         "dispatch (FA2 and FA4 prefill/decode) is replayed there with a config-driven "
         "softmax_scale, at KV lengths past FA4's split-KV threshold (split only on SM100/SM110). "
+        "SM100 hd512 prefill also replays with a host KV lower bound and checks a single split. "
         "Local and TE CrossAttention Q/KV projections replay with sequence parallelism over "
         "explicit TP groups distinct from the MPU groups, including input/parameter gradients.",
     ),
