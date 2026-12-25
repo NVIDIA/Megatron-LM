@@ -161,6 +161,137 @@ def test_csa_teacher_lse_replays():
     assert torch.isfinite(outputs["out"]).all()
 
 
+def test_csa_teacher_lse_query_offsets_beyond_int32():
+    """CSA teacher LSE must widen query row offsets to int64 above 2^31 elements."""
+    if torch.cuda.mem_get_info()[0] < 12 * 2**30:
+        pytest.skip("Large-offset CSA teacher LSE regression requires 12 GiB of free GPU memory")
+
+    seeded()
+    total_q, heads, dim = 32769, 128, 512
+    last_row = total_q - 1  # 32768 * (128 * 512) == 2**31 > INT32_MAX
+    scale = dim**-0.5
+
+    def _ref_row_lse(
+        q_row: torch.Tensor,
+        w_keys: torch.Tensor,
+        c_keys: torch.Tensor,
+        attn_sink: torch.Tensor,
+    ) -> torch.Tensor:
+        parts = [attn_sink.float().unsqueeze(-1)]
+        if w_keys.shape[0] > 0:
+            parts.append((q_row.float() @ w_keys.float().T) * scale)
+        if c_keys.shape[0] > 0:
+            parts.append((q_row.float() @ c_keys.float().T) * scale)
+        return torch.logsumexp(torch.cat(parts, dim=-1), dim=-1)
+
+    query = torch.zeros(total_q, heads, dim, device="cuda", dtype=torch.bfloat16)
+    full_kv = torch.zeros(4, dim, device="cuda", dtype=torch.bfloat16)
+    full_kv[0] = 0.5
+    full_kv[1] = -0.25
+    full_kv[2] = 0.75
+    full_kv[3] = 0.25
+    sink = torch.linspace(-0.5, 0.5, heads, device="cuda", dtype=torch.float32)
+
+    # Case 1: SBHD (exercises _csa_window_lse_kernel + _csa_compressed_lse_sbhd_kernel).
+    query[0] = torch.linspace(-0.2, 0.2, heads, device="cuda", dtype=torch.bfloat16)[:, None]
+    query[last_row] = torch.linspace(0.3, 0.9, heads, device="cuda", dtype=torch.bfloat16)[:, None]
+    window_indices = torch.full((total_q, 2), -1, device="cuda", dtype=torch.int32)
+    window_indices[0, 0] = 0
+    window_indices[last_row, 0] = 2
+    window_indices[last_row, 1] = 3
+    compressed_sbhd = torch.zeros(1, 2, dim, device="cuda", dtype=torch.bfloat16)
+    compressed_sbhd[0, 0] = 0.5
+    compressed_sbhd[0, 1] = 0.25
+
+    sbhd_first = fused_csa_teacher_lse(
+        query,
+        full_kv,
+        compressed_sbhd,
+        sink,
+        window_indices,
+        softmax_scale=scale,
+        ratio=16384,
+        batch_size=1,
+        seqlen_q=total_q,
+    )
+    sbhd_row0 = sbhd_first[0, 0].clone()
+    sbhd_last = sbhd_first[0, last_row].clone()
+    del sbhd_first
+
+    sbhd_second = fused_csa_teacher_lse(
+        query,
+        full_kv,
+        compressed_sbhd,
+        sink,
+        window_indices,
+        softmax_scale=scale,
+        ratio=16384,
+        batch_size=1,
+        seqlen_q=total_q,
+    )
+    assert bytes_equal(sbhd_last, sbhd_second[0, last_row])
+    del sbhd_second
+
+    expected_sbhd_row0 = _ref_row_lse(query[0], full_kv[0:1], compressed_sbhd[0, :0], sink)
+    expected_sbhd_last = _ref_row_lse(query[last_row], full_kv[2:4], compressed_sbhd[0, :2], sink)
+    torch.testing.assert_close(sbhd_row0, expected_sbhd_row0, atol=2e-2, rtol=1e-2)
+    torch.testing.assert_close(sbhd_last, expected_sbhd_last, atol=2e-2, rtol=1e-2)
+
+    # Case 2: THD with distinct sentinel values (exercises _csa_compressed_lse_thd_kernel).
+    query[0].zero_()
+    query[last_row].zero_()
+    query[0] = torch.linspace(0.1, -0.3, heads, device="cuda", dtype=torch.bfloat16)[:, None]
+    query[last_row] = torch.linspace(-0.8, -0.2, heads, device="cuda", dtype=torch.bfloat16)[
+        :, None
+    ]
+    window_indices.fill_(-1)
+    window_indices[0, 0] = 1
+    window_indices[last_row, 0] = 0
+    compressed_thd = torch.zeros(2, dim, device="cuda", dtype=torch.bfloat16)
+    compressed_thd[0] = -0.5
+    compressed_thd[1] = -0.75
+    cu_seqlens_q = torch.tensor([0, last_row, total_q], device="cuda", dtype=torch.int32)
+    cu_seqlens_k = torch.tensor([0, 1, 2], device="cuda", dtype=torch.int32)
+
+    thd_first = fused_csa_teacher_lse(
+        query,
+        full_kv,
+        compressed_thd,
+        sink,
+        window_indices,
+        softmax_scale=scale,
+        ratio=1,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=last_row,
+        max_seqlen_k=1,
+    )
+    thd_row0 = thd_first[0].clone()
+    thd_last = thd_first[last_row].clone()
+    del thd_first
+
+    thd_second = fused_csa_teacher_lse(
+        query,
+        full_kv,
+        compressed_thd,
+        sink,
+        window_indices,
+        softmax_scale=scale,
+        ratio=1,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=last_row,
+        max_seqlen_k=1,
+    )
+    assert bytes_equal(thd_last, thd_second[last_row])
+    del thd_second
+
+    expected_thd_row0 = _ref_row_lse(query[0], full_kv[1:2], compressed_thd[0:1], sink)
+    expected_thd_last = _ref_row_lse(query[last_row], full_kv[0:1], compressed_thd[1:2], sink)
+    torch.testing.assert_close(thd_row0, expected_thd_row0, atol=2e-2, rtol=1e-2)
+    torch.testing.assert_close(thd_last, expected_thd_last, atol=2e-2, rtol=1e-2)
+
+
 def test_dsa_weights_projection_replays():
     """Replay the DSA weights projection GEMM dispatch under stream contention."""
     from megatron.core.transformer.experimental_attention_variant.dsa import (
