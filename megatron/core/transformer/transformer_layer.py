@@ -1168,8 +1168,9 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 recompute_context=recompute_context,
             )
 
+        has_residual_replay = recompute_context is not None or mhc_recompute_manager is not None
         self.attn_norm_manager = self.off_interface(
-            self.offload_attn_norm and recompute_context is None, hidden_states, "attn_norm"
+            self.offload_attn_norm and not has_residual_replay, hidden_states, "attn_norm"
         )
         replay_input_layernorm = recompute_context is not None and not isinstance(
             self.input_layernorm, IdentityOp
@@ -1196,7 +1197,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             with self.attn_norm_manager as hidden_states:
                 input_layernorm_output = apply_module(self.input_layernorm)(hidden_states)
 
-        if recompute_context is not None and self.config.fine_grained_activation_offloading:
+        if has_residual_replay and self.config.fine_grained_activation_offloading:
             output = (
                 input_layernorm_output[0]
                 if isinstance(input_layernorm_output, tuple)
@@ -1385,10 +1386,11 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         mhc_recompute_manager: Optional['CheckpointWithoutOutputManager'] = None,
         residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
     ):
+        has_residual_replay = (
+            residual_stream_recompute_context is not None or mhc_recompute_manager is not None
+        )
         self.mlp_norm_manager = self.off_interface(
-            self.offload_mlp_norm and residual_stream_recompute_context is None,
-            hidden_states,
-            "mlp_norm",
+            self.offload_mlp_norm and not has_residual_replay, hidden_states, "mlp_norm"
         )
         replay_pre_mlp_layernorm = residual_stream_recompute_context is not None and not isinstance(
             self.pre_mlp_layernorm, IdentityOp
@@ -1418,10 +1420,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             with self.mlp_norm_manager as hidden_states:
                 pre_mlp_layernorm_output = apply_module(self.pre_mlp_layernorm)(hidden_states)
 
-        if (
-            residual_stream_recompute_context is not None
-            and self.config.fine_grained_activation_offloading
-        ):
+        if has_residual_replay and self.config.fine_grained_activation_offloading:
             output = (
                 pre_mlp_layernorm_output[0]
                 if isinstance(pre_mlp_layernorm_output, tuple)

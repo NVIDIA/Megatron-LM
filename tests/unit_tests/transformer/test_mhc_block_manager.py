@@ -434,7 +434,7 @@ class TestTransformerBlockMHCRecompute:
         Utils.destroy_model_parallel()
 
     @staticmethod
-    def _make_mhc_block(num_layers, num_streams=4, mhc_recompute_layer_num=None):
+    def _make_mhc_block(num_layers, num_streams=4, mhc_recompute_layer_num=None, **config_kwargs):
         from megatron.core.models.gpt.gpt_layer_specs import (
             get_gpt_layer_with_transformer_engine_spec,
         )
@@ -459,6 +459,7 @@ class TestTransformerBlockMHCRecompute:
             recompute_modules=['mhc'],
             hidden_dropout=0.0,
             attention_dropout=0.0,
+            **config_kwargs,
         )
         spec = get_gpt_layer_with_transformer_engine_spec()
         spec.module = HyperConnectionTransformerLayer
@@ -530,6 +531,49 @@ class TestTransformerBlockMHCRecompute:
 
         with pytest.raises(ValueError, match="HyperConnectionTransformerLayer"):
             TransformerBlock(config, get_gpt_layer_with_transformer_engine_spec())
+
+    def test_block_with_activation_offloading_matches(self):
+        """mHC recompute with offloading matches no-offload and disables legacy norm offload."""
+        from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
+        from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+            PipelineOffloadManager,
+        )
+        from megatron.core.transformer.transformer_layer import TransformerLayer
+
+        ref_block, config = self._make_mhc_block(num_layers=2, mhc_recompute_layer_num=2)
+        block, offload_config = self._make_mhc_block(
+            num_layers=2,
+            mhc_recompute_layer_num=2,
+            fine_grained_activation_offloading=True,
+            offload_modules=["attn_norm", "qkv_linear", "mlp_norm"],
+            min_offloaded_tensor_size=0,
+        )
+        block.load_state_dict(ref_block.state_dict())
+        hidden = torch.randn(8, 2, config.hidden_size, device="cuda")
+        mask = torch.ones((1, 1, 8, 8), dtype=torch.bool, device="cuda")
+
+        def run(current, init_offload):
+            PipelineOffloadManager.reset_instance()
+            if init_offload:
+                PipelineOffloadManager.get_instance().init_model_chunk_offload_handler(
+                    pp_rank=0, vp_size=1, vp_stage=0, min_offloaded_tensor_size=0
+                )
+            x = hidden.clone().requires_grad_(True)
+            out = current.train()(hidden_states=x, attention_mask=mask)
+            out.sum().backward()
+            return [out.detach(), x.grad, *(p.grad for p in current.parameters())]
+
+        for actual, expected in zip(run(block, True), run(ref_block, False)):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        PipelineOffloadManager.reset_instance()
+
+        layer = TransformerLayer(offload_config, get_gpt_layer_local_spec().submodules).cuda()
+        mgr = CheckpointWithoutOutputManager()
+        x = hidden.clone().requires_grad_(True)
+        attn_out, _, _ = layer._run_input_layernorm(x, mhc_recompute_manager=mgr)
+        mlp_out = layer._forward_pre_mlp_layernorm(x, mhc_recompute_manager=mgr)
+        assert not layer.attn_norm_manager.offload and getattr(attn_out, "_do_not_offload", False)
+        assert not layer.mlp_norm_manager.offload and getattr(mlp_out, "_do_not_offload", False)
 
     def test_block_forward_input_expand_output_contract(self):
         """Forward exercises ``input_expand`` (pre) and ``output_contract`` (post)."""
