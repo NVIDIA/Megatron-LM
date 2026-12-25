@@ -1,0 +1,37 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Process defaults from NVIDIA-NeMo/Megatron-Bridge (Apache-2.0).
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/tree/0ccde23a411049f90314d24d2ebb05a0b1cb753c/src/megatron/bridge/perf_recipes/deepseek
+
+[runtime]
+enable_experimental = true
+
+[recipes.gb300]
+deepseek_v4_pro_pretrain_256gpu_gb300_fp8mx_config = []
+
+[recipes.vrnvl72]
+deepseek_v4_pro_pretrain_256gpu_vrnvl72_fp8mx_config = []
+
+[env.common]
+TORCH_NCCL_HIGH_PRIORITY = 1
+CUDA_DEVICE_MAX_CONNECTIONS = 32
+NCCL_GRAPH_REGISTER = 0
+PYTORCH_CUDA_ALLOC_CONF = "expandable_segments:True,graph_capture_record_stream_reuse:True"
+TORCH_NCCL_AVOID_RECORD_STREAMS = 0
+NCCL_NVLS_ENABLE = 0
+NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN = 64
+NUM_OF_IN_FLIGHT_S2G_DISPATCH_API = 8
+NUM_OF_STAGES_DISPATCH_API = 10
+NUM_OF_TOKENS_PER_CHUNK_COMBINE_API = 128
+NVLINK_DOMAIN_SIZE = 72
+USE_MNNVL = 1
+NVTE_BWD_LAYERNORM_SM_MARGIN = 20
+NVTE_CPU_OFFLOAD_V1 = 1
+NVTE_CUTEDSL_FUSED_GROUPED_MLP = 1
+NVTE_FUSED_ATTN = 1
+NVTE_FWD_LAYERNORM_SM_MARGIN = 20
+NVTE_NORM_BWD_USE_CUDNN = 1
+NVTE_NORM_FWD_USE_CUDNN = 1
+NVTE_ALLOW_NONDETERMINISTIC_ALGO = 1
+# Use the legacy NCCL backend for MoK barriers and layer-wise parameter gathers.
+TORCH_DIST_USE_NCCL2 = 0
+TORCH_CPP_LOG_LEVEL = "ERROR"
