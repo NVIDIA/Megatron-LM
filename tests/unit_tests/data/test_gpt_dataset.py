@@ -11,7 +11,11 @@ import pytest
 import torch
 
 from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
-from megatron.core.datasets.gpt_dataset import GPTDatasetConfig, MockGPTDataset
+from megatron.core.datasets.gpt_dataset import (
+    GPTDatasetConfig,
+    MockGPTDataset,
+    _build_document_index,
+)
 from megatron.core.datasets.utils import compile_helpers
 from megatron.core.tokenizers import MegatronTokenizer
 from megatron.core.utils import _merge_cu_seqlens_across_micro_batch
@@ -27,6 +31,30 @@ def sample_N(dataset, N, randomize):
         indices = list(range(N))
     samples = [dataset[index]["tokens"].numpy() for index in indices]
     return samples
+
+
+@pytest.mark.parametrize(
+    "num_epochs,separate_final_epoch,expected_index,expected_next_draw",
+    [
+        (1, False, [42, 7, 19, 31], 978124),
+        (3, False, [31, 42, 31, 19, 7, 19, 7, 42, 42, 7, 19, 31], 951454),
+        (3, True, [19, 7, 19, 42, 42, 7, 31, 31, 42, 19, 7, 31], 9449),
+    ],
+)
+def test_build_document_index_preserves_seeded_shuffle(
+    num_epochs, separate_final_epoch, expected_index, expected_next_draw
+):
+    """Preserve the document order and RNG use of the original index builder."""
+    documents = numpy.array([42, 7, 19, 31], dtype=numpy.int32)
+    random_state = numpy.random.RandomState(1234)
+
+    document_index = _build_document_index(
+        documents, num_epochs, random_state, separate_final_epoch
+    )
+
+    numpy.testing.assert_array_equal(document_index, expected_index)
+    assert document_index.dtype == numpy.int32
+    assert random_state.randint(1_000_000) == expected_next_draw
 
 
 def test_mock_gpt_dataset():
