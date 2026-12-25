@@ -16,6 +16,7 @@ from megatron.bridge.models.qwen.qwen3.modeling.model import Qwen3VLModel
 from megatron.bridge.models.qwen.qwen3.modeling.utils import Qwen3VLVisionPatchEmbed
 from megatron.bridge.models.qwen.qwen3.modeling.vision_model import Qwen3VLVisionModel
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.transformer_config import TransformerConfig
 
@@ -746,6 +747,56 @@ def test_qwen3vl_model_empty_cp_shard_runs_vision_dummy(monkeypatch: pytest.Monk
         assert p.grad is not None
         assert torch.all(p.grad == 0)
         assert torch.isfinite(p.grad).all()
+
+
+@pytest.mark.skipif(
+    int(os.environ.get("WORLD_SIZE", "1")) < 2 or not torch.cuda.is_available(),
+    reason="Requires at least two GPUs under torchrun",
+)
+def test_qwen3vl_full_thd_empty_cp_shards(
+    _dist_env: tuple[int, int, torch.device], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rank 0 encodes the only frame but consumes no visual tokens."""
+    rank, size, device = _dist_env
+    torch.manual_seed(42)
+    model = _MiniQwen3VLModel(vision_dp_when_cp=True).to(device)
+    model.config.global_cp_layout = "zigzag"
+    length = 8 * size
+    labels = torch.arange(length, device=device).view(1, -1)
+    ids = labels % 12
+    ids[:, 3] = model.vision_start_token_id
+    ids[:, 4 : 4 + 4 * size] = model.video_token_id
+    cu = torch.tensor([0, length], dtype=torch.int32, device=device)
+    batch = dict(
+        input_ids=ids,
+        position_ids=torch.arange(3 * length, device=device).view(3, 1, length),
+        labels=labels,
+        loss_mask=(ids != model.video_token_id).float(),
+        packed_seq_params=PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu),
+        pixel_values_videos=torch.randn(16 * size, model.vision_model.patch_dim, device=device),
+        video_grid_thw=torch.tensor([[1, 4, 4 * size]]),
+    )
+    expected = model(**batch)
+    weight = model.vision_model.merger.proj.weight
+    (expected_grad,) = torch.autograd.grad(expected.sum(), weight)
+
+    model.pg_collection.cp = dist.group.WORLD
+    monkeypatch.setattr(
+        "megatron.bridge.models.qwen.qwen3.modeling.model.AllGatherVisionEmbeddings.apply",
+        lambda *_: pytest.fail("Packed CP must not replicate the full vision table"),
+    )
+    actual, mask = model(**batch)
+    actual.sum().backward()
+    index = labels.view(2 * size, -1)[[rank, 2 * size - 1 - rank]].flatten()
+    torch.testing.assert_close(actual, expected[index])
+    torch.testing.assert_close(
+        weight.grad, expected_grad if rank == 0 else torch.zeros_like(weight)
+    )
+    torch.testing.assert_close(mask, batch["loss_mask"][:, index])
+    kwargs = model.language_model.last_kwargs
+    assert kwargs is not None
+    for key in ("input_ids", "labels", "position_ids"):
+        torch.testing.assert_close(kwargs[key], batch[key][..., index])
 
 
 @pytest.mark.skipif(

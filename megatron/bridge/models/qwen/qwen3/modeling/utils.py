@@ -22,6 +22,7 @@ import torch
 from torch import nn
 
 from megatron.bridge.models.qwen.qwen3.modeling.transformer_config import Qwen3VLTransformerConfig
+from megatron.core.tensor_parallel.mappings import all_to_all
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.utils import get_tensor_model_parallel_group_if_none
@@ -611,6 +612,63 @@ def pack_dist_train_vision_module_output(
     return {"vision_module": vision_module_output_tensor}
 
 
+def distribute_vision_embeddings(
+    embeddings: Sequence[torch.Tensor],
+    seqlens_on_cp_ranks: Sequence[torch.Tensor],
+    chunk_counts: list[int],
+    cp_group: torch.distributed.ProcessGroup,
+) -> tuple[torch.Tensor, ...]:
+    """Send each vision row only to its packed zigzag CP owner.
+
+    Encoder shards and language chunks both cover the same ordered stream of
+    visual tokens. Intersect their ranges once for the merger and all DeepStack
+    outputs. Within a destination, source rank order is already token order.
+    """
+    sizes = torch.stack([s.sum() for s in seqlens_on_cp_ranks]).tolist()
+    if sum(sizes) != sum(chunk_counts):
+        raise ValueError(
+            f"Packed CP ranks contain {sum(chunk_counts)} vision tokens, but the vision encoder "
+            f"produced {sum(sizes)} embeddings."
+        )
+
+    rank = cp_group.rank()
+    cp_size = cp_group.size()
+    send = [0] * cp_size
+    recv = [0] * cp_size
+    splits: list[int] = []
+    by_dest: list[list[int]] = [[] for _ in range(cp_size)]
+    src = 0
+    remaining = sizes[src]
+    for i, count in enumerate(chunk_counts):
+        chunk = i % (2 * cp_size)
+        dest = min(chunk, 2 * cp_size - 1 - chunk)
+        while count:
+            if not remaining:
+                src += 1
+                remaining = sizes[src]
+                continue
+            n = min(remaining, count)
+            if src == rank:
+                send[dest] += n
+                by_dest[dest].append(len(splits))
+                splits.append(n)
+            if dest == rank:
+                recv[src] += n
+            remaining -= n
+            count -= n
+
+    order = [i for indices in by_dest for i in indices]
+    needs_reorder = order != list(range(len(splits)))
+    outputs = []
+    for x in embeddings:
+        # Empty producers must still participate in the forward and reverse exchange.
+        if needs_reorder:
+            parts = x.split(splits)
+            x = torch.cat([parts[i] for i in order])
+        outputs.append(all_to_all(cp_group, x, recv, send))
+    return tuple(outputs)
+
+
 class AllGatherVisionEmbeddings(torch.autograd.Function):
     """
     AllGatherVisionEmbeddings for Qwen3VL vision model.
@@ -656,9 +714,9 @@ class AllGatherVisionEmbeddings(torch.autograd.Function):
 def ensure_requires_grad_for_cp_collective(tensors: Sequence[torch.Tensor]) -> None:
     """Make every tensor entering a CP collective participate in autograd.
 
-    ``AllGatherVisionEmbeddings.backward`` issues a cp_group all_reduce, and autograd
-    only invokes it for tensors that require grad. Tensors that arrive without grad
-    (0-image placeholders, or the outputs of a fully frozen vision tower) would skip
+    Both the inverse all-to-all and the all-gather's backward all-reduce require
+    all CP ranks. Tensors that arrive without grad (0-image placeholders or
+    the outputs of a fully frozen vision tower) would skip
     the collective on their rank and deadlock the remaining ranks, so force
     ``requires_grad`` here. No-op under ``torch.no_grad`` (no rank records backward).
     """
