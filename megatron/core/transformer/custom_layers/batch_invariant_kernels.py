@@ -123,6 +123,7 @@ def matmul_kernel_persistent(
     B_LARGE: tl.constexpr,
     C_LARGE: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    INPUT_PRECISION: tl.constexpr = None,
 ):
     """Persistent matmul Triton kernel backing `matmul_persistent`."""
     start_pid = tl.program_id(axis=0)
@@ -162,7 +163,10 @@ def matmul_kernel_persistent(
 
             a = tl.load(a_ptrs, mask=offs_k_for_mask[None, :] < K - ki * BLOCK_SIZE_K, other=0.0)
             b = tl.load(b_ptrs, mask=offs_k_for_mask[:, None] < K - ki * BLOCK_SIZE_K, other=0.0)
-            accumulator = tl.dot(a, b, accumulator)
+            if INPUT_PRECISION is None:
+                accumulator = tl.dot(a, b, accumulator)
+            else:
+                accumulator = tl.dot(a, b, accumulator, input_precision=INPUT_PRECISION)
 
         tile_id_c += NUM_SMS
         pid_m, pid_n = _compute_pid(tile_id_c, num_pid_in_group, num_pid_m, GROUP_SIZE_M, NUM_SMS)
@@ -203,6 +207,16 @@ def get_compute_units():
             NUM_SMS = torch.get_num_threads()
 
     return NUM_SMS
+
+
+def _matmul_input_precision(a: torch.Tensor) -> Optional[str]:
+    """Return Triton ``tl.dot`` ``input_precision`` matching CUDA's FP32 TF32 policy."""
+    if a.device.type != "cuda" or a.dtype != torch.float32:
+        return None
+    precision = getattr(torch.backends.cuda.matmul, "fp32_precision", None)
+    if precision in ("ieee", "tf32"):
+        return precision
+    return "tf32" if torch.backends.cuda.matmul.allow_tf32 else "ieee"
 
 
 def matmul_persistent(
@@ -284,6 +298,7 @@ def matmul_persistent(
         B_LARGE=b.numel() > 2**31,
         C_LARGE=c.numel() > 2**31,
         HAS_BIAS=bias is not None,
+        INPUT_PRECISION=_matmul_input_precision(a),
         **configs[dtype],
     )
     return c
