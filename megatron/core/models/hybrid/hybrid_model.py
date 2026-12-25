@@ -62,6 +62,31 @@ def _hybrid_logging_pg_kwargs(pg_collection: ProcessGroupCollection) -> dict:
     return {'tp_group': tp_group, 'dp_cp_group': dp_cp_group}
 
 
+def _validate_gdn_offload(
+    config: TransformerConfig, layers: str | tuple[TransformerConfig, ...]
+) -> None:
+    """The root opens the offload chunk and each GDN layer opens its own groups."""
+    scopes = config.gdn_offload_modules
+    if isinstance(layers, str):
+        has_gdn = (
+            layer_utils.Symbols.GDN in layers and config.experimental_attention_variant != "gdn2"
+        )
+    else:
+        has_gdn = False
+        for layer in layers:
+            if (
+                type(layer) is not layer_utils.GDNLayerConfig
+                or layer_utils.get_custom_layer_type(layer) is not None
+                or layer.experimental_attention_variant == "gdn2"
+            ):
+                continue
+            has_gdn = True
+            if layer.gdn_offload_modules != scopes:
+                raise ValueError("GDN layer offload scopes must match the root configuration.")
+    if scopes and not has_gdn:
+        raise ValueError("GDN offloading requires a hybrid model with GDN layers.")
+
+
 def _get_hash_moe_layer_threshold(
     main_pattern: str | Sequence[HybridLayerEntry] | None, n_hash_layers: int
 ) -> int:
@@ -361,6 +386,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 for entry in parsed_config_list.main_layer_config_list
                 if entry is not PipelineSplit
             ) + (self.mtp_layer_config_list or ())
+            _validate_gdn_offload(self.config, architecture_layer_configs)
             layer_utils.validate_shared_rotary_config(
                 architecture_layer_configs, self.config.kv_channels, self.position_embedding_type
             )
@@ -405,6 +431,10 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             )
         else:
             parsed_pattern = parse_hybrid_pattern(self.hybrid_layer_pattern)
+            _validate_gdn_offload(
+                self.config,
+                (parsed_pattern.main_pattern or "") + (parsed_pattern.mtp_pattern or ""),
+            )
             self.mtp_pattern = parsed_pattern.mtp_pattern
             self.mtp_num_depths = parsed_pattern.mtp_num_depths
             hash_moe_layer_threshold = _get_hash_moe_layer_threshold(
@@ -442,7 +472,6 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             if segment_pattern.has_groups:
                 schedule_group_sizes = segment_pattern.schedule_group_sizes
 
-        # Validate the full architecture, including MTP heads on other pipeline stages.
         if self.config.mtp_kl_loss_weight > 0 and (
             self.config.mtp_num_layers is None or self.config.mtp_num_layers <= 0
         ):

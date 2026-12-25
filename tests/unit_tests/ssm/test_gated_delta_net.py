@@ -70,6 +70,7 @@ def _make_gdn_variant_stub(backend: str, *, deterministic_mode: bool = False) ->
         config=SimpleNamespace(
             deterministic_mode=deterministic_mode,
             gdn_kernel_backend=backend,
+            gdn_offload_modules=set(),
             gdn_pre_gated_delta_rule_fusion=False,
             linear_cp_mode="headwise",
             linear_key_head_dim=64,
@@ -305,6 +306,52 @@ def _build_gdn_module(config, pg_collection):
         pg_collection=pg_collection,
     )
     return gdn.cuda().bfloat16()
+
+
+@pytest.mark.single_rank
+@pytest.mark.skipif(not HAVE_FLA, reason="FLA is not installed.")
+def test_gdn_offload_matches_full_layer_backward():
+    """Exercise compiled gate preparation and all three real offload boundaries."""
+    from megatron.core.activation_policy.offload.fine_grained_activation_offload import (
+        FineGrainedActivationOffloadingInterface as offload,
+    )
+
+    Utils.initialize_model_parallel(tensor_model_parallel_size=1, pipeline_model_parallel_size=1)
+    offload.reset_instance()
+    try:
+        model_parallel_cuda_manual_seed(123)
+        torch.manual_seed(123)
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        config = _make_gdn_config(
+            gdn_kernel_backend="torch",
+            fine_grained_activation_offloading=True,
+            offload_modules=["gdn_qkv", "gdn_core_attn", "gdn_out_proj"],
+        )
+        layer = _build_gdn_module(config, groups)
+        reference = _build_gdn_module(_make_gdn_config(gdn_kernel_backend="torch"), groups)
+        reference.load_state_dict(layer.state_dict())
+        x = torch.randn(128, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16)
+
+        def run(module):
+            hidden = x.clone().requires_grad_()
+            output, _ = module(hidden, None)
+            output.float().square().mean().backward()
+            return output.detach(), hidden.grad, [p.grad for p in module.parameters()]
+
+        expected = run(reference)
+        offload.init_chunk_handler(
+            pp_rank=0,
+            vp_size=None,
+            vp_stage=None,
+            min_offloaded_tensor_size=1,
+            delta_offload_bytes_across_pp_ranks=0,
+            activation_offload_fraction=1.0,
+        )
+        torch.testing.assert_close(run(layer), expected, rtol=0, atol=0)
+    finally:
+        torch.cuda.synchronize()
+        offload.reset_instance()
+        Utils.destroy_model_parallel()
 
 
 def test_gdn_pre_gated_delta_rule_fusion_defaults_to_disabled():
