@@ -3,7 +3,7 @@
 """Logical row layout of packed attention projection weights."""
 
 from dataclasses import dataclass
-from typing import Tuple
+from typing import Self
 
 import torch
 
@@ -25,6 +25,8 @@ class QKVLayout:
     A fused QKV weight has one group per query group. An MLA up-projection has one group per
     attention head (``is_mla=True``) and splits into its per-head components, e.g. the
     content and rotary parts of the query.
+    For example, two MLA heads with content/positional widths ``(2, 2)`` produce two 4-row
+    projection-level matrices, but four independent 2-row per-head matrices.
 
     Attributes:
         num_groups: Number of groups in the full (unsharded) weight.
@@ -34,8 +36,8 @@ class QKVLayout:
     """
 
     num_groups: int
-    projection_split_shapes: Tuple[int, ...]
-    per_head_split_shapes: Tuple[int, ...]
+    projection_split_shapes: tuple[int, ...]
+    per_head_split_shapes: tuple[int, ...]
     is_mla: bool = False
 
     def __post_init__(self):
@@ -46,8 +48,10 @@ class QKVLayout:
             )
 
     @classmethod
-    def from_transformer_config(cls, config) -> "QKVLayout":
+    def from_transformer_config(cls, config) -> Self:
         """Layout of the fused QKV weight described by a transformer config."""
+        assert config.num_query_groups is not None
+        assert config.kv_channels is not None
         heads_per_group = config.num_attention_heads // config.num_query_groups
         projection_split_shapes = [heads_per_group * config.kv_channels]
         per_head_split_shapes = [config.kv_channels] * heads_per_group
@@ -63,14 +67,26 @@ class QKVLayout:
         )
 
     @classmethod
-    def for_mla_up_projection(cls, num_heads: int, head_widths: Tuple[int, ...]) -> "QKVLayout":
-        """Layout of an MLA up-projection whose heads have components of ``head_widths``."""
+    def from_mla_head_components(cls, num_heads: int, component_widths: tuple[int, ...]) -> Self:
+        """Build an MLA up-projection layout from one head's component widths.
+
+        Each group is one attention head. Projection-level Muon aggregates each component
+        across all heads, whereas per-head Muon processes each component of each head
+        independently. Zero-width components, such as the absent positional slice in NoPE,
+        contribute no rows and are omitted.
+        """
+        component_widths = tuple(width for width in component_widths if width != 0)
         return cls(
             num_groups=num_heads,
-            projection_split_shapes=tuple(head_widths),
-            per_head_split_shapes=tuple(head_widths),
+            projection_split_shapes=component_widths,
+            per_head_split_shapes=component_widths,
             is_mla=True,
         )
+
+    @classmethod
+    def for_mla_up_projection(cls, num_heads: int, head_widths: tuple[int, ...]) -> Self:
+        """Compatibility constructor for an MLA up-projection's component widths."""
+        return cls.from_mla_head_components(num_heads, head_widths)
 
 
 def set_qkv_layout(module, layout: QKVLayout) -> None:
@@ -93,7 +109,7 @@ def set_mla_up_projection_layouts(attention) -> None:
     )
     set_qkv_layout(
         query_projection,
-        QKVLayout.for_mla_up_projection(
+        QKVLayout.from_mla_head_components(
             config.num_attention_heads, (config.qk_head_dim, config.qk_pos_emb_head_dim)
         ),
     )
@@ -101,7 +117,7 @@ def set_mla_up_projection_layouts(attention) -> None:
     if kv_up_projection is not None:
         set_qkv_layout(
             kv_up_projection,
-            QKVLayout.for_mla_up_projection(
+            QKVLayout.from_mla_head_components(
                 config.num_attention_heads, (config.qk_head_dim, config.v_head_dim)
             ),
         )
