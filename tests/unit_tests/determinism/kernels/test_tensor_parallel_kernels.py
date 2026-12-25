@@ -165,9 +165,10 @@ class TestTensorParallelLayers:
             )
 
     @pytest.mark.single_rank
-    def test_vocab_parallel_embedding_wgrad_fusion_replays(self):
-        """gradient_accumulation_fusion: 64 distinct ids over 4096 positions accumulate into
-        main_grad through the sorted partial sums of ``fused_embedding_wgrad``."""
+    @pytest.mark.parametrize("num_tokens", [1024, 4096])
+    @pytest.mark.parametrize("deterministic", [False, True])
+    def test_vocab_parallel_embedding_wgrad_fusion_replays(self, num_tokens, deterministic):
+        """Replay the short-microbatch and sorted-partial-sum main_grad paths under contention."""
         seeded()
         config = _config(deterministic_mode=False, gradient_accumulation_fusion=True)
         module = VocabParallelEmbedding(
@@ -175,14 +176,17 @@ class TestTensorParallelLayers:
         ).cuda()
         module.weight.main_grad = torch.zeros_like(module.weight, dtype=torch.float32)
         module.weight.grad_added_to_main_grad = False
-        ids = torch.randint(0, 64, (1, 4096), device="cuda") * 100
-        assert_module_replays_bit_exact(
-            module,
-            (ids,),
-            replays=4,
-            contention=True,
-            what="VocabParallelEmbedding[gradient_accumulation_fusion]",
-        )
+        ids = torch.randint(0, 64, (1, num_tokens), device="cuda") * 100
+        grad_output = torch.randn(1, num_tokens, 1024, device="cuda", dtype=torch.bfloat16)
+        with deterministic_algorithms(deterministic):
+            assert_module_replays_bit_exact(
+                module,
+                (ids,),
+                replays=4,
+                grad_output=grad_output,
+                contention=True,
+                what="VocabParallelEmbedding[gradient_accumulation_fusion]",
+            )
         assert module.weight.grad_added_to_main_grad
 
     @pytest.mark.single_rank

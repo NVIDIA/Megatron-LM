@@ -174,6 +174,53 @@ def _position_bits(num_tokens: int) -> int:
     return max(1, (num_tokens - 1).bit_length())
 
 
+def can_accumulate_short_embedding_wgrad(
+    ids: torch.Tensor, grad: torch.Tensor, main_grad: torch.Tensor
+) -> bool:
+    """Whether a compact native backward saves storage for this short microbatch."""
+    num_tokens = ids.numel()
+    return (
+        0 < num_tokens < MIN_TOKENS
+        and ids.is_cuda
+        and ids.dtype in (torch.int32, torch.int64)
+        and grad.is_cuda
+        and grad.dtype in (torch.bfloat16, torch.float32)
+        and main_grad.is_cuda
+        and main_grad.dtype == torch.float32
+        and main_grad.dim() == 2
+        and main_grad.stride(-1) == 1
+        and grad.shape[-1] == main_grad.shape[-1]
+        and main_grad.shape[0] >= 8 * num_tokens
+    )
+
+
+def accumulate_short_embedding_wgrad(
+    ids: torch.Tensor, grad: torch.Tensor, main_grad: torch.Tensor
+) -> None:
+    """Accumulate native short-token backward without a vocabulary-sized temporary.
+
+    Renumber equal token IDs to the first slot of their sorted run. The native backward
+    sees the same equality pattern in the same input order, preserving its summation and
+    rounding to ``grad.dtype``. Gather the first slot's gradient for every sorted slot,
+    then add before copying the rows back. Repeated IDs store identical values, avoiding
+    floating-point atomics and their flush-to-zero behavior for subnormal values.
+    """
+    num_tokens = ids.numel()
+    sorted_ids, order = ids.reshape(-1).long().sort(stable=True)
+    slots = torch.arange(num_tokens, device=ids.device)
+    first = torch.cat(
+        (torch.ones(1, dtype=torch.bool, device=ids.device), sorted_ids[1:] != sorted_ids[:-1])
+    )
+    run_start = torch.cummax(torch.where(first, slots, 0), dim=0).values
+    compact_ids = torch.empty_like(slots).scatter_(0, order, run_start)
+    compact_grad = torch.ops.aten.embedding_dense_backward(
+        grad, compact_ids.view_as(ids), num_tokens, -1, False
+    )
+    rows = main_grad.index_select(0, sorted_ids)
+    rows.add_(compact_grad.index_select(0, run_start))
+    main_grad.index_copy_(0, sorted_ids, rows)
+
+
 def can_accumulate_embedding_wgrad(
     ids: torch.Tensor, grad: torch.Tensor, main_grad: torch.Tensor
 ) -> bool:

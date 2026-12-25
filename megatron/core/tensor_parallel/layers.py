@@ -328,7 +328,9 @@ class EmbeddingWithGradAccumulationFusion(torch.autograd.Function):
         """Add the weight gradient into main_grad."""
         from megatron.core.fusions.fused_embedding_wgrad import (
             accumulate_embedding_wgrad,
+            accumulate_short_embedding_wgrad,
             can_accumulate_embedding_wgrad,
+            can_accumulate_short_embedding_wgrad,
         )
 
         (ids,) = ctx.saved_tensors
@@ -336,6 +338,8 @@ class EmbeddingWithGradAccumulationFusion(torch.autograd.Function):
         main_grad = weight.main_grad
         if can_accumulate_embedding_wgrad(ids, grad_output, main_grad):
             accumulate_embedding_wgrad(ids, grad_output, main_grad)
+        elif can_accumulate_short_embedding_wgrad(ids, grad_output, main_grad):
+            accumulate_short_embedding_wgrad(ids, grad_output, main_grad)
         else:
             main_grad.add_(
                 torch.ops.aten.embedding_dense_backward(
