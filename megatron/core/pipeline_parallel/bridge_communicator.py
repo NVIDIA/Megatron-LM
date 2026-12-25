@@ -113,6 +113,7 @@ class BridgeCommunicator:
             raise TypeError("requires_backward must be a bool")
         self.requires_backward = requires_backward
         self._sent_forward_shapes: Deque[List[Tuple[int, ...]]] = deque()
+        self._recv_forward_split_sizes: Deque[List[int]] = deque()
 
         assert tensor_ndim in (2, 3), f"tensor_ndim must be 2 or 3, got {tensor_ndim}"
         self.tensor_ndim = tensor_ndim
@@ -488,11 +489,28 @@ class BridgeCommunicator:
         dist.broadcast(tensor, src=self.dest_local_leader_rank, group=self.dest_grid_broadcast_pg)
         return tensor
 
-    def recv_forward(self, recv_shape: Optional[Tuple[int, ...]] = None) -> torch.Tensor:
+    def _concatenate_forward(
+        self, tensors: List[torch.Tensor], expect_backward: bool = True
+    ) -> torch.Tensor:
+        """Remember fan-in boundaries in source-rank order for the matching gradient."""
+        activation = torch.cat(tensors, dim=self._batch_dim)
+        if self.requires_backward and expect_backward and len(tensors) > 1:
+            self._recv_forward_split_sizes.append([t.size(self._batch_dim) for t in tensors])
+        return activation
+
+    def _split_backward(self, grad: torch.Tensor, num_splits: int) -> List[torch.Tensor]:
+        """Undo the oldest forward concatenation, if there was a matching receive."""
+        sizes = self._recv_forward_split_sizes.popleft() if self._recv_forward_split_sizes else None
+        return self._split_tensor_at_batch_dim(grad, num_splits, split_sizes=sizes)
+
+    def recv_forward(
+        self, recv_shape: Optional[Tuple[int, ...]] = None, expect_backward: bool = True
+    ) -> torch.Tensor:
         """Receive forward activation tensor.
 
         Args:
             recv_shape: Expected tensor shape when shape exchange is skipped.
+            expect_backward: Whether to remember fan-in splits for a later gradient send.
 
         Returns:
             torch.Tensor: The received activation tensor
@@ -551,7 +569,7 @@ class BridgeCommunicator:
                         tensor_to_recv.shape,
                         tensor_to_recv.sum(),
                     )
-            aggregated_tensor = torch.cat(received_tensors_list, dim=self._batch_dim)
+            aggregated_tensor = self._concatenate_forward(received_tensors_list, expect_backward)
             if logger.isEnabledFor(logging.DEBUG):
                 logger.debug(
                     "[Bridge Communicator] [receive_forward] Rank %s "
@@ -622,7 +640,7 @@ class BridgeCommunicator:
             self._validate_send_dtype(grad_tensor, "send_backward")
             # Send gradients back to source ranks
             num_receives = len(rank_info.recv_from_ranks)
-            tensor_splits = self._split_tensor_at_batch_dim(grad_tensor, num_receives)
+            tensor_splits = self._split_backward(grad_tensor, num_receives)
             if not self.skip_shape_exchange:
                 self._communicate_shapes(tensor_to_send_prev=tensor_splits)
             if num_receives > 0:
@@ -931,7 +949,7 @@ class BridgeCommunicator:
             self._validate_send_dtype(grad_tensor, "send_backward_recv_forward")
 
             num_receives = len(rank_info.recv_from_ranks)
-            gradient_splits = self._split_tensor_at_batch_dim(grad_tensor, num_receives)
+            gradient_splits = self._split_backward(grad_tensor, num_receives)
             if self.skip_shape_exchange:
                 recv_forward_shapes = [self._validate_receiver_provided_shape(forward_shape)]
             else:
@@ -990,7 +1008,7 @@ class BridgeCommunicator:
                     req.wait()
 
                 # Concatenate received activations
-                aggregated_activation = torch.cat(received_activations_list, dim=self._batch_dim)
+                aggregated_activation = self._concatenate_forward(received_activations_list)
                 if logger.isEnabledFor(logging.DEBUG):
                     logger.debug(
                         "[Bridge Communicator] [send_backward_recv_forward] Rank %s "
@@ -1173,13 +1191,17 @@ class BridgeCommunicator:
         return list(tensors)
 
     def _split_tensor_at_batch_dim(
-        self, aggregated_tensor: torch.Tensor, num_splits: int
+        self,
+        aggregated_tensor: torch.Tensor,
+        num_splits: int,
+        split_sizes: Optional[List[int]] = None,
     ) -> List[torch.Tensor]:
         """Split an aggregated tensor into multiple tensors at the batch dimension.
 
         Args:
             aggregated_tensor: The tensor to split
             num_splits: The number of splits to create
+            split_sizes: Per-peer batch sizes from the matching forward receive.
 
         Returns:
             List of tensors split at the batch dimension
@@ -1187,7 +1209,8 @@ class BridgeCommunicator:
         if num_splits <= 0:
             raise ValueError(f"num_splits must be positive, got {num_splits}")
 
-        split_sizes = getattr(aggregated_tensor, "_mimo_bridge_split_sizes", None)
+        if split_sizes is None:
+            split_sizes = getattr(aggregated_tensor, "_mimo_bridge_split_sizes", None)
         if split_sizes is not None:
             if num_splits == 1:
                 return [aggregated_tensor.contiguous()]
