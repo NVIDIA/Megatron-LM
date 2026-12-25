@@ -57,7 +57,6 @@ if TYPE_CHECKING:
     from megatron.bridge.conversion.param_mapping import LocalHFParam, LocalMXFP8Param
     from megatron.training.peft.config import LoRAConfig
 
-from safetensors.torch import save_file
 from transformers.configuration_utils import PretrainedConfig
 
 from megatron.bridge.conversion import model_bridge
@@ -76,7 +75,11 @@ from megatron.bridge.conversion.utils import get_causal_lm_class_name_via_auto_m
 from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM, _ConfigOnlyPretrainedShim
 from megatron.bridge.hf_pretrained.masked_lm import PreTrainedMaskedLM
 from megatron.bridge.hf_pretrained.safe_config_loader import safe_load_config_with_retry
-from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource, _existing_safetensors_files
+from megatron.bridge.hf_pretrained.state import (
+    SafeTensorsStateSource,
+    _existing_safetensors_files,
+    _ShardWriter,
+)
 from megatron.bridge.hf_pretrained.token_classification import PreTrainedTokenClassification
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
@@ -1406,6 +1409,7 @@ class AutoBridge(Generic[MegatronModelT]):
         distributed_save: bool = False,
         save_every_n_ranks: int = 1,
         weight_dtype: ExportWeightDtype = "source",
+        safetensors_writer_threads: int = 1,
     ) -> None:
         """
         Save a Megatron model in HuggingFace format.
@@ -1447,6 +1451,9 @@ class AutoBridge(Generic[MegatronModelT]):
                 keeps converted values and dtypes without re-encoding. A ``torch.dtype``
                 casts floating weights. ``"source"`` does not force every tensor to the
                 reference checkpoint's dtype.
+            safetensors_writer_threads: Number of threads that write the safetensors shards while
+                the next weights are converted. The default of 1 writes each shard on the calling
+                thread. Not supported with distributed_save.
 
         Example:
             >>> # Save model after training
@@ -1480,6 +1487,7 @@ class AutoBridge(Generic[MegatronModelT]):
             distributed_save=distributed_save,
             save_every_n_ranks=save_every_n_ranks,
             weight_dtype=weight_dtype,
+            safetensors_writer_threads=safetensors_writer_threads,
         )
         error = None
         try:
@@ -1760,6 +1768,7 @@ class AutoBridge(Generic[MegatronModelT]):
         distributed_save: bool = False,
         save_every_n_ranks: int = 1,
         weight_dtype: ExportWeightDtype = "source",
+        safetensors_writer_threads: int = 1,
     ) -> None:
         """
         Save Megatron model weights in HuggingFace safetensors format.
@@ -1785,9 +1794,13 @@ class AutoBridge(Generic[MegatronModelT]):
                 keeps converted values and dtypes without re-encoding. A ``torch.dtype``
                 casts floating weights. ``"source"`` does not force every tensor to the
                 reference checkpoint's dtype.
+            safetensors_writer_threads: Number of threads that write the safetensors shards while
+                the next weights are converted. The default of 1 writes each shard on the calling
+                thread. Not supported with distributed_save.
 
         Raises:
-            ValueError: If the state source doesn't support streaming save
+            ValueError: If the state source doesn't support streaming save, or if
+                safetensors_writer_threads is below 1 or above 1 with distributed_save
 
         Example:
             >>> # Save just the weights
@@ -1802,6 +1815,14 @@ class AutoBridge(Generic[MegatronModelT]):
             - Automatically handles model sharding for large models
             - The saved weights can be loaded with HuggingFace's from_pretrained
         """
+        if safetensors_writer_threads < 1:
+            raise ValueError(
+                f"safetensors_writer_threads must be at least 1, got {safetensors_writer_threads}."
+            )
+        if safetensors_writer_threads > 1 and distributed_save:
+            raise ValueError(
+                "safetensors_writer_threads > 1 is not supported with distributed_save."
+            )
         validate_export_weight_dtype(weight_dtype)
         is_distributed = dist.is_initialized()
         rank = dist.get_rank() if is_distributed else 0
@@ -1926,6 +1947,7 @@ class AutoBridge(Generic[MegatronModelT]):
                     strict=strict,
                     distributed_save=distributed_save,
                     save_every_n_ranks=save_every_n_ranks,
+                    writer_threads=safetensors_writer_threads,
                     ignored_source_key_prefixes=ignored_source_key_prefixes,
                     ignored_source_key_suffixes=ignored_source_key_suffixes or None,
                     source_key_renames=source_key_renames,
@@ -1951,10 +1973,10 @@ class AutoBridge(Generic[MegatronModelT]):
                     plan = split_torch_state_dict_into_shards(state_dict)
                     safe_dir = Path(path)
                     safe_dir.mkdir(parents=True, exist_ok=True)
-                    for filename, tensors in plan.filename_to_tensors.items():
-                        shard = {k: state_dict[k] for k in tensors}
-                        save_file(shard, safe_dir / filename)
-                        saved_filenames.add(filename)
+                    with _ShardWriter(safetensors_writer_threads) as writer:
+                        for filename, tensors in plan.filename_to_tensors.items():
+                            writer.write({k: state_dict[k] for k in tensors}, safe_dir / filename)
+                            saved_filenames.add(filename)
                     if plan.is_sharded:
                         index = {"metadata": plan.metadata, "weight_map": plan.tensor_to_filename}
                         with open(safe_dir / "model.safetensors.index.json", "w") as f:
@@ -2193,6 +2215,7 @@ class AutoBridge(Generic[MegatronModelT]):
         show_progress: bool = True,
         strict: bool = False,
         source_path: Optional[Union[str, Path]] = None,
+        safetensors_writer_threads: int = 1,
     ) -> None:
         """
         Export a Megatron checkpoint to HuggingFace format.
@@ -2213,6 +2236,9 @@ class AutoBridge(Generic[MegatronModelT]):
                 This is useful when converting from Megatron checkpoints where the original
                 HuggingFace model with custom modeling files needs to be referenced. If not specified,
                 the path will be automatically determined from the HuggingFace configuration.
+            safetensors_writer_threads: Number of threads that write the safetensors shards while
+                the next weights are converted. The default of 1 writes each shard on the calling
+                thread.
 
         Example:
             >>> # Basic export
@@ -2255,6 +2281,7 @@ class AutoBridge(Generic[MegatronModelT]):
                 show_progress=show_progress,
                 source_path=source_path,
                 strict=strict,
+                safetensors_writer_threads=safetensors_writer_threads,
             )
 
     def export_adapter_ckpt(
