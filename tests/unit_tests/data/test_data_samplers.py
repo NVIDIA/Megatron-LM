@@ -27,6 +27,31 @@ from tests.unit_tests.test_utilities import Utils
 SEED = 1234
 
 
+class _SeedProbe:
+    def __getitem__(self, idx):
+        return idx, torch.initial_seed()
+
+
+@pytest.mark.parametrize("persistent_workers", [False, True])
+def test_random_seed_dataset_workers_follow_sampler_epoch(persistent_workers):
+    """Each worker must use the current epoch even when its dataset copy predates set_epoch."""
+    dataset = data_samplers.RandomSeedDataset(_SeedProbe(), seed=SEED)
+    sampler = data_samplers.MegatronPretrainingRandomSampler(
+        dataset, 4, 0, 2, 0, 1, data_sharding=False
+    )
+    loader = torch.utils.data.DataLoader(
+        dataset,
+        batch_sampler=sampler,
+        num_workers=1,
+        persistent_workers=persistent_workers,
+        generator=torch.Generator(),
+    )
+
+    for epoch in range(2):
+        for indices, seeds in loader:
+            assert torch.equal(seeds, indices + SEED + epoch)
+
+
 @pytest.mark.parametrize("data_sharding", [False, True])
 def test_cyclic_sampler_requires_a_complete_distributed_microbatch(data_sharding):
     sampler = data_samplers.MegatronPretrainingRandomSampler(
