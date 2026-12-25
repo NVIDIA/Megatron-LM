@@ -53,6 +53,21 @@ class TestShardedTensor:
             sh_ten.global_offset = (0, 1, 0)
             sh_ten.validate_metadata_integrity()
 
+    @pytest.mark.parametrize("dim", [-1, -2])
+    def test_narrow_negative_dim_with_prepended_axis(self, dim):
+        data = torch.arange(24).view(4, 6)
+        shard = ShardedTensor.from_rank_offsets(
+            'weight', data, (0, 1, 3), (1, 1, 2), (2, 2, 4), prepend_axis_num=1
+        )
+
+        (expected,) = shard.narrow(dim + data.ndim, 1, 2)
+        (actual,) = shard.narrow(dim, 1, 2)
+
+        assert torch.equal(actual.data, expected.data)
+        assert actual.local_shape == expected.local_shape
+        assert actual.global_shape == expected.global_shape
+        assert actual.global_offset == expected.global_offset
+
     def test_narrowing(self):
         data = torch.ones((1, 3, 7, 9))
         rank_offsets = [(0, 0, 10), (2, 3, 6)]
