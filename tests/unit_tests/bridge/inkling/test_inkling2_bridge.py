@@ -574,6 +574,100 @@ def test_interleaved_expert_mapping_round_trips_rows():
     assert torch.equal(split["gate"], gate) and torch.equal(split["up"], up)
 
 
+def test_exported_expert_lora_alternates_gate_and_up_for_each_expert(bridge, monkeypatch):
+    prefix = "decoder.layers.1.mlp.experts.linear_fc1"
+    a = torch.tensor([[[1.0, 2.0]], [[-3.0, 4.0]]])
+    b = torch.arange(8.0).reshape(2, 4, 1)
+    adapter = SimpleNamespace(
+        linear_in=SimpleNamespace(weight=a), linear_out=SimpleNamespace(weight=b)
+    )
+    model = torch.nn.Module()
+    model.config = SimpleNamespace(num_moe_experts=2)
+    monkeypatch.setattr(
+        bridge,
+        "_megatron_global_adapters_info_all_pp_ranks",
+        lambda _: [(prefix + ".adapter", prefix, False, True, True, 1, 1, 0, 0)],
+    )
+    monkeypatch.setattr(bridge, "_get_adapter_wrap_module", lambda *_: (adapter, model))
+    monkeypatch.setattr("megatron.core.parallel_state.get_pipeline_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(
+        "megatron.core.parallel_state.get_expert_model_parallel_world_size", lambda: 1
+    )
+
+    exported = dict(bridge.stream_adapter_weights_megatron_to_hf([model], show_progress=False))
+    hf_name = "model.llm.layers.0.mlp.experts.w13_weight"
+    applied = exported[hf_name + ".lora_B.weight"] @ exported[hf_name + ".lora_A.weight"]
+    # Megatron's [gate0, gate1, up0, up1] becomes [gate0, up0, gate1, up1] in HF.
+    torch.testing.assert_close(applied, (b @ a)[:, [0, 2, 1, 3]])
+
+
+def test_saved_lora_loads_into_one_transformers_layer(hf_config, tmp_path, monkeypatch):
+    peft = pytest.importorskip("peft", minversion="0.20.0")
+    from transformers import Inkling2ForConditionalGeneration
+
+    from megatron.bridge.conversion.model_bridge import HFWeightTuple
+    from megatron.training.peft.config import LoRAConfig
+
+    model = Inkling2ForConditionalGeneration(hf_config)
+    bridge = AutoBridge.from_hf_config(hf_config)
+    native = "model.language_model.layers.1."
+    release = "model.llm.layers.1."
+    # Transformers 5.23 uses a bare linear layer. Newer versions wrap it with the gate.
+    output_proj = model.get_submodule(native + "self_attn.o_proj")
+    output_weight = (
+        "self_attn.o_proj.linear.weight"
+        if hasattr(output_proj, "linear")
+        else "self_attn.o_proj.weight"
+    )
+    factors = []
+    expected = {}
+    for old, new in (
+        ("mlp.experts.w13_weight", "mlp.experts.gate_up_proj"),
+        ("mlp.experts.w2_weight", "mlp.experts.down_proj"),
+        ("attn.wo_ud", output_weight),
+    ):
+        base = model.get_parameter(native + new).detach()
+        a = torch.ones((*base.shape[:-2], 1, base.shape[-1]))
+        b = torch.arange(base.numel() // base.shape[-1], dtype=base.dtype).reshape(
+            *base.shape[:-1], 1
+        )
+        expected[native + new] = base + b @ a
+        if old.endswith("w13_weight"):
+            gate, up = b.chunk(2, dim=1)
+            b = torch.stack((gate, up), dim=2).flatten(1, 2)
+        factors.extend(
+            (
+                HFWeightTuple(release + old + ".lora_A.weight", a),
+                HFWeightTuple(release + old + ".lora_B.weight", b),
+            )
+        )
+    # The release checkpoint pads the head even when Transformers omits those rows.
+    head = model.lm_head.weight.detach()
+    head_a = torch.ones(1, head.shape[1])
+    head_b = torch.arange(hf_config.text_config.vocab_size, dtype=head.dtype).unsqueeze(1)
+    factors.extend(
+        (
+            HFWeightTuple("model.llm.unembed.lora_A.weight", head_a),
+            HFWeightTuple("model.llm.unembed.lora_B.weight", head_b),
+        )
+    )
+    expected["lm_head.weight"] = head + head_b[: head.shape[0]] @ head_a
+    untouched = model.model.language_model.layers[0].mlp.experts.gate_up_proj.detach().clone()
+    monkeypatch.setattr(bridge, "export_adapter_weights", lambda *args, **kwargs: iter(factors))
+    # Each pytest rank saves and reloads its own CPU-only adapter.
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    bridge.save_hf_adapter(
+        [], tmp_path, peft_config=LoRAConfig(dim=1, alpha=1), show_progress=False
+    )
+
+    merged = peft.PeftModel.from_pretrained(model, tmp_path).merge_and_unload()
+    for name, value in expected.items():
+        torch.testing.assert_close(merged.get_parameter(name), value)
+    torch.testing.assert_close(
+        merged.model.language_model.layers[0].mlp.experts.gate_up_proj, untouched
+    )
+
+
 def test_plain_export_skips_expert_scales():
     """A plain export writes the experts without their scale tensors."""
     suffixes = Inkling2Bridge.PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES

@@ -944,9 +944,8 @@ def test_beam_lora_exports_four_attention_projections_with_exact_targets():
     names = [f"model.layers.0.self_attn.{projection}.weight" for projection in projections]
     # Two attention groups, each packed in Q, gate, K, V order.
     fused = torch.arange(24 * 3).reshape(24, 3)
-    slices = bridge._get_fused_adapter_linear_out_slices(
-        [SimpleNamespace(config=config)], names, fused
-    )
+    mapping = BeamQKVGateMapping("linear_qkv.weight", *names)
+    slices = mapping.split_output_rows(fused, config, tp_size=1)
     expected_rows = (
         [0, 1, 2, 3, 12, 13, 14, 15],
         [8, 9, 20, 21],

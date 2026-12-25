@@ -152,6 +152,15 @@ class _InterleavedGatedExpertMapping(FusedGatedExpertMapping):
             megatron_module,
         )
 
+    @staticmethod
+    def _interleave_gate_up(gate, up):
+        return torch.stack((gate, up), dim=-2).flatten(-3, -2)
+
+    def adapter_output_to_hf(self, weight: torch.Tensor) -> torch.Tensor:
+        """Alternate gate and up rows independently for each expert's LoRA B."""
+        gate, up = weight.chunk(2, dim=-2)
+        return self._interleave_gate_up(gate, up)
+
     def megatron_to_hf(self, megatron_weights, megatron_module) -> dict[str, torch.Tensor]:
         """Interleave gate and up rows back into the HF expert layout."""
         converted = self._gated_mapping.megatron_to_hf(megatron_weights, megatron_module)
@@ -162,7 +171,7 @@ class _InterleavedGatedExpertMapping(FusedGatedExpertMapping):
             base_name = name[: -len(".gate")]
             up = converted.get(f"{base_name}.up")
             if up is not None:
-                fused[base_name] = torch.stack((gate, up), dim=-2).flatten(-3, -2)
+                fused[base_name] = self._interleave_gate_up(gate, up)
         return fused
 
 
@@ -202,6 +211,78 @@ class Inkling2Bridge(MegatronModelBridge):
         MegatronModelBridge.PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES
         + tuple(f"{expert}{scale}" for expert in _EXPERT_SUFFIXES for scale in _SCALE_SUFFIXES)
     )
+
+    def prepare_hf_adapter(self, adapter_state: dict, adapter_config: dict) -> None:
+        """Translate release checkpoint targets to their names and row order in Transformers."""
+        from transformers.conversion_mapping import get_checkpoint_conversion_mapping
+        from transformers.core_model_loading import (
+            WeightConverter,
+            WeightRenaming,
+            rename_source_key,
+        )
+
+        from megatron.bridge.conversion.peft_bridge import (
+            _build_target_parameter_prefixes,
+            _order_target_parameters,
+        )
+
+        # A custom modeling implementation consumes its own checkpoint names.
+        if self.trust_remote_code and any(
+            key.startswith("AutoModel") for key in (getattr(self.hf_config, "auto_map", None) or {})
+        ):
+            return
+        # Transformers applies the outer model's renames, then the nested text model's.
+        rules = get_checkpoint_conversion_mapping(self.hf_config.model_type)
+        if not rules:
+            return
+        text_type = getattr(self.hf_config.text_config, "model_type", None)
+        text_rules = get_checkpoint_conversion_mapping(text_type) or []
+        for rule in text_rules:
+            rule.scope_prefix = "model.language_model"
+        rules.extend(text_rules)
+        renames = [rule for rule in rules if isinstance(rule, WeightRenaming)]
+        converters = [rule for rule in rules if isinstance(rule, WeightConverter)]
+
+        def native_target(name):
+            return rename_source_key(name, renames, converters)[0]
+
+        modules = adapter_config["target_modules"]
+        parameters = adapter_config.get("target_parameters", [])
+        native = {name: native_target(name + ".weight").removesuffix(".weight") for name in modules}
+        native.update({name: native_target(name) for name in parameters})
+        native_parameters = _order_target_parameters([native[name] for name in parameters])
+        # PEFT nests parameter wrappers in name order, which changes when both expert
+        # projections are targeted (w13/w2 become gate_up_proj/down_proj).
+        old_prefixes = _build_target_parameter_prefixes(parameters)
+        new_prefixes = _build_target_parameter_prefixes(native_parameters)
+        old_prefixes.update({name: f"base_model.model.{name}" for name in modules})
+        new_prefixes.update({native[name]: f"base_model.model.{native[name]}" for name in modules})
+        renamed = {}
+        for source, old_prefix in old_prefixes.items():
+            for suffix in (".lora_A.weight", ".lora_B.weight"):
+                tensor = adapter_state[old_prefix + suffix]
+                if (
+                    source.endswith(".mlp.experts.w13_weight")
+                    and native[source].endswith(".experts.gate_up_proj")
+                    and suffix == ".lora_B.weight"
+                ):
+                    # Packed PEFT B is [out, rank * experts]. Transformers groups gate rows first.
+                    tensor = torch.cat((tensor[0::2], tensor[1::2]))
+                elif native[source] == "lm_head" and suffix == ".lora_B.weight":
+                    # Older Transformers only renames unembed. Newer versions also unpad it.
+                    _, converter = rename_source_key(source + ".weight", renames, converters)
+                    text = self.hf_config.text_config
+                    rows = text.unpadded_vocab_size if converter is not None else text.vocab_size
+                    tensor = tensor[:rows].contiguous()
+                renamed[new_prefixes[native[source]] + suffix] = tensor
+        adapter_state.clear()
+        adapter_state.update(renamed)
+        adapter_config["target_modules"] = [native[name] for name in modules]
+        if parameters:
+            adapter_config["target_parameters"] = native_parameters
+        adapter_config["rank_pattern"] = {
+            native[name]: rank for name, rank in adapter_config["rank_pattern"].items()
+        }
 
     def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
         """Map the nested Inkling2 text configuration onto ``Inkling2ModelConfig`` kwargs."""

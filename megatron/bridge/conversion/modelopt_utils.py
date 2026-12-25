@@ -137,7 +137,7 @@ def _traces_rows(mapping: Any) -> bool:
         if isinstance(mapping, base):
             return any(
                 getattr(type(mapping), method) is not getattr(base, method)
-                for method in ("megatron_to_hf", "_megatron_to_hf")
+                for method in ("megatron_to_hf", "_megatron_to_hf", "split_output_rows")
                 if hasattr(base, method)
             )
     return not isinstance(mapping, _PLAIN_MAPPINGS)
