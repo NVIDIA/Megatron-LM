@@ -17,6 +17,7 @@ from megatron.core.fp8_utils import get_fp8_align_size
 from megatron.core.fusions.fused_tokens_per_expert import fused_tokens_per_expert
 from megatron.core.inference.moe.sigmoid_topk import HAVE_TRITON as HAVE_SIGMOID_TOPK_KERNEL
 from megatron.core.inference.moe.sigmoid_topk import is_sigmoid_topk_supported, sigmoid_topk_routing
+from megatron.core.inference.utils import InferenceMode
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import (
     get_cuda_rng_tracker,
@@ -1140,12 +1141,12 @@ def topk_routing_with_score_function(
                 group_topk=group_topk,
             )
         else:
-            # Sorting top-k turned off during inference
+            # Sorting top-k turned off during inference (unless batch-invariant mode is active).
             return torch.topk(
                 scores,
                 k=topk,
                 dim=1,
-                sorted=torch.is_grad_enabled() or is_batch_invariant_mode_enabled(),
+                sorted=not InferenceMode.is_active() or is_batch_invariant_mode_enabled(),
             )
 
     def compute_topk(scores, topk, num_groups=None, group_topk=None):
