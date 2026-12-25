@@ -21,6 +21,11 @@ from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 import torch
 import torch.nn as nn
 
+# The extensions module falls back to MagicMock placeholders instead of raising
+# ImportError when TE is unavailable, so gate the import on the authoritative
+# HAVE_TE flag. Otherwise _COLUMN_PARALLEL_TYPES contains a MagicMock and
+# isinstance() checks in gather_adapter_output() raise TypeError even at TP=1.
+from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
 from megatron.core.tensor_parallel.mappings import (
     gather_from_tensor_model_parallel_region,
@@ -28,11 +33,11 @@ from megatron.core.tensor_parallel.mappings import (
 )
 from megatron.core.utils import make_sharded_tensor_for_checkpoint
 
-try:
+if HAVE_TE:
     from megatron.core.extensions.transformer_engine import TELMHeadColumnParallelLinear
 
     _COLUMN_PARALLEL_TYPES = (ColumnParallelLinear, TELMHeadColumnParallelLinear)
-except ImportError:
+else:
     _COLUMN_PARALLEL_TYPES = (ColumnParallelLinear,)
 
 if TYPE_CHECKING:
