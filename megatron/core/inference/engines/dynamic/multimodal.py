@@ -2,18 +2,21 @@
 
 import logging
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 from torch import Tensor
 
 from megatron.core.inference.inference_request import (
+    OFFLOAD_SUFFIX_MEDIA_ONLY_FIELD,
     PREFIX_EOS_TOKEN_ID_FIELD,
     PREFIX_EXPANDED_TOKEN_COUNT_FIELD,
     PREFIX_MEDIA_COUNT_FIELD,
     PREFIX_TEMPLATE_TOKEN_IDS_FIELD,
     DynamicVLMInferenceRequest,
     compute_media_hash_keychain,
+    packed_media_patch_counts,
+    packed_media_patch_dim,
     salt_media_keychain_with_properties,
     split_packed_media_items,
 )
@@ -43,8 +46,18 @@ def _take_expanded_prefix_stitching_metadata(offload_params):
         return None, offload_params
 
     required_fields = set(_MULTIMODAL_STITCHING_FIELDS)
-    if not required_fields.intersection(offload_params):
-        return None, offload_params
+    suffix_only = offload_params.get(OFFLOAD_SUFFIX_MEDIA_ONLY_FIELD, False)
+    if type(suffix_only) is not bool:
+        raise ValueError(
+            f"Invalid multimodal stitching field {OFFLOAD_SUFFIX_MEDIA_ONLY_FIELD!r}: "
+            "expected a boolean."
+        )
+    if not suffix_only and required_fields.isdisjoint(offload_params):
+        if OFFLOAD_SUFFIX_MEDIA_ONLY_FIELD not in offload_params:
+            return None, offload_params
+        remaining = offload_params.copy()
+        remaining.pop(OFFLOAD_SUFFIX_MEDIA_ONLY_FIELD)
+        return None, remaining or None
 
     missing_fields = required_fields.difference(offload_params)
     if missing_fields:
@@ -65,8 +78,14 @@ def _take_expanded_prefix_stitching_metadata(offload_params):
                 f"expected {_MULTIMODAL_STITCHING_FIELDS[field]}."
             )
 
-    metadata = {field: offload_params[field] for field in required_fields}
-    consumed_fields = required_fields | {PREFIX_TEMPLATE_TOKEN_IDS_FIELD, PREFIX_EOS_TOKEN_ID_FIELD}
+    metadata: Dict[str, Any] = {field: offload_params[field] for field in required_fields}
+    if OFFLOAD_SUFFIX_MEDIA_ONLY_FIELD in offload_params:
+        metadata[OFFLOAD_SUFFIX_MEDIA_ONLY_FIELD] = suffix_only
+    consumed_fields = required_fields | {
+        OFFLOAD_SUFFIX_MEDIA_ONLY_FIELD,
+        PREFIX_TEMPLATE_TOKEN_IDS_FIELD,
+        PREFIX_EOS_TOKEN_ID_FIELD,
+    }
     remaining = {key: value for key, value in offload_params.items() if key not in consumed_fields}
     return metadata, remaining or None
 
@@ -89,6 +108,23 @@ def _prepend_expanded_multimodal_prefix(
     return torch.cat((prefix_tokens, suffix_tokens)), torch.cat((prefix_mask, suffix_mask))
 
 
+def _media_counts(name: str, tensor: Tensor, total: int) -> List[int]:
+    """Validate a partition before using its counts as slice offsets."""
+    dtype = tensor.dtype
+    if tensor.ndim != 1 or dtype.is_floating_point or dtype == torch.bool:
+        raise ValueError(
+            f"Expected 1D integer {name}, got shape={tuple(tensor.shape)}, dtype={dtype}."
+        )
+    counts = tensor.tolist()
+    minimum = 1 if name == "num_frames" else 0
+    if any(count < minimum for count in counts):
+        expected = "positive" if minimum else "non-negative"
+        raise ValueError(f"Expected {expected} {name}, got {counts}.")
+    if sum(counts) != total:
+        raise ValueError(f"{name} {counts} do not partition {total} rows.")
+    return counts
+
+
 def _slice_suffix_media_metadata(
     prefix_media_count,
     *,
@@ -98,16 +134,19 @@ def _slice_suffix_media_metadata(
     num_frames,
     video_frame_indices,
     video_fps,
+    frame_counts=None,
 ):
-    """Select metadata for media placeholders occurring in the compact suffix."""
+    """Select metadata for media items following the expanded prefix."""
     if not isinstance(prefix_media_count, int) or prefix_media_count < 0:
         raise ValueError("Expanded-prefix stitching requires a nonnegative prefix media count.")
 
     # Retrieve the total media count and offset into the media data.
     if num_frames is not None:
         # Number of frame groups (such as videos or tubelets).
-        total_media_count = len(num_frames)
-        prefix_media_offset = int(num_frames[:prefix_media_count].sum().item())
+        if frame_counts is None:
+            frame_counts = _media_counts("num_frames", num_frames, len(imgs_sizes))
+        total_media_count = len(frame_counts)
+        prefix_media_offset = sum(frame_counts[:prefix_media_count])
     elif imgs_sizes is not None:
         # Number of frames.
         total_media_count = len(imgs_sizes)
@@ -127,6 +166,7 @@ def _slice_suffix_media_metadata(
         )
 
     return {
+        "prefix_media_offset": prefix_media_offset,
         "suffix_media_count": total_media_count - prefix_media_count,
         "media_item_embedding_counts": media_item_embedding_counts[prefix_media_count:],
         "num_tiles": (num_tiles[prefix_media_count:] if num_tiles is not None else None),
@@ -137,6 +177,35 @@ def _slice_suffix_media_metadata(
         ),
         "video_fps": (video_fps[prefix_media_count:] if video_fps is not None else None),
     }
+
+
+def _suffix_media_tensors(
+    *,
+    prefix_media_count: int,
+    imgs: Tensor,
+    imgs_sizes: Optional[Tensor],
+    num_frames: Optional[Tensor],
+    num_tiles: Optional[Tensor],
+    packed_layout: Tuple[int, List[int]],
+    suffix_metadata: Dict[str, Any],
+) -> Tuple[Optional[Dict[str, Tensor]], Dict[str, Tensor]]:
+    """Keep prefix geometry and a view of just the suffix pixels for offload."""
+    dim, counts = packed_layout
+    if imgs_sizes is None:
+        rows = prefix_media_count
+        geometry = {"num_tiles": num_tiles[:rows]}
+    else:
+        rows = suffix_metadata["prefix_media_offset"]
+        geometry = {"imgs_sizes": imgs_sizes[:rows]}
+        if num_frames is not None:
+            geometry["num_frames"] = num_frames[:prefix_media_count]
+
+    if suffix_metadata["suffix_media_count"] == 0:
+        return None, geometry
+    offset = sum(counts[:rows])
+    suffix = {name: suffix_metadata[name] for name in geometry}
+    suffix["imgs"] = imgs.narrow(dim, offset, imgs.size(dim) - offset)
+    return suffix, geometry
 
 
 @dataclass(frozen=True)
@@ -674,6 +743,25 @@ class MultimodalRequestMixin:
                 "which is not yet available upstream."
             )
 
+        offload_suffix_media_only = (prefix_stitching_metadata or {}).get(
+            OFFLOAD_SUFFIX_MEDIA_ONLY_FIELD, False
+        )
+        frame_counts = None
+        packed_layout = None
+        if offload_suffix_media_only:
+            # Validate the packed layout before hashing or grouping media in the wrapper.
+            if imgs_sizes is None:
+                packed_layout = (0, _media_counts("num_tiles", num_tiles, imgs.size(0)))
+            else:
+                if num_tiles is not None:
+                    raise ValueError("Suffix-only offload cannot combine imgs_sizes and num_tiles.")
+                dim = packed_media_patch_dim(imgs)
+                packed_layout = (dim, packed_media_patch_counts(imgs_sizes, imgs.size(dim)))
+                if num_frames is not None:
+                    if num_frames.ndim == 0:
+                        num_frames = num_frames.reshape(1)
+                    frame_counts = _media_counts("num_frames", num_frames, len(imgs_sizes))
+
         # Multimodal request preparation.
         needs_media_identity = self.context.enable_prefix_caching or (
             self.vision_embedding_cache_max_bytes > 0
@@ -747,6 +835,9 @@ class MultimodalRequestMixin:
         mask_tensor: Optional[Tensor] = None
         image_embeddings: Optional[Tensor] = None
         expected_embedding_count = 0
+        suffix_media_metadata = None
+        prefix_media_count = 0
+        prefix_media_geometry = None
 
         if has_images:
             inference_wrapper = self.controller.inference_wrapped_model
@@ -756,11 +847,45 @@ class MultimodalRequestMixin:
                 num_tiles=num_tiles, imgs_sizes=imgs_sizes, num_frames=num_frames
             )
 
+            prefix_length = None
+            if prefix_stitching_metadata is not None and (
+                not media_tokens_preexpanded or offload_suffix_media_only
+            ):
+                prefix_length = prefix_stitching_metadata[PREFIX_EXPANDED_TOKEN_COUNT_FIELD]
+                if prefix_length > len(tokens):
+                    raise ValueError(
+                        f"Expanded prefix token count {prefix_length} exceeds the prompt "
+                        f"length {len(tokens)}."
+                    )
+                prefix_media_count = prefix_stitching_metadata[PREFIX_MEDIA_COUNT_FIELD]
+                suffix_media_metadata = _slice_suffix_media_metadata(
+                    prefix_media_count,
+                    media_item_embedding_counts=media_item_embedding_counts,
+                    num_tiles=num_tiles,
+                    imgs_sizes=imgs_sizes,
+                    num_frames=num_frames,
+                    video_frame_indices=video_frame_indices,
+                    video_fps=video_fps,
+                    frame_counts=frame_counts,
+                )
+
             # Compute input mask that provides multimodal embedding injection
             # guidelines for the inference wrapper decoder inputs.
             if media_tokens_preexpanded:
                 mask_tensor = inference_wrapper.build_preexpanded_media_token_mask(tokens, modality)
                 expected_embedding_count = int((mask_tensor >= 0).sum().item())
+                if prefix_length is not None:
+                    prefix_embeddings = int((mask_tensor[:prefix_length] >= 0).sum().item())
+                    expected_prefix_embeddings = sum(
+                        sum(counts) for counts in media_item_embedding_counts[:prefix_media_count]
+                    )
+                    if prefix_embeddings != expected_prefix_embeddings:
+                        raise ValueError(
+                            f"Expanded prefix token count {prefix_length} contains "
+                            f"{prefix_embeddings} media embedding(s), expected "
+                            f"{expected_prefix_embeddings} for {prefix_media_count} prefix "
+                            "media item(s)."
+                        )
             else:
                 media_token_id = resolve_media_token_id(
                     self.controller.tokenizer,
@@ -769,26 +894,9 @@ class MultimodalRequestMixin:
                 if media_token_id is None:
                     raise ValueError(f"Tokenizer does not define a {modality} media token.")
                 prefix_tokens = None
-                suffix_media_metadata = None
-                if prefix_stitching_metadata is not None:
+                if prefix_length is not None:
                     # Split the exact, already-expanded prefix from the compact suffix.
-                    prefix_length = prefix_stitching_metadata[PREFIX_EXPANDED_TOKEN_COUNT_FIELD]
-                    if prefix_length > len(tokens):
-                        raise ValueError(
-                            f"Expanded prefix token count {prefix_length} exceeds the prompt "
-                            f"length {len(tokens)}."
-                        )
                     prefix_tokens, tokens = tokens[:prefix_length], tokens[prefix_length:]
-                    # Retrieve suffix multimodal data and metadata.
-                    suffix_media_metadata = _slice_suffix_media_metadata(
-                        prefix_stitching_metadata[PREFIX_MEDIA_COUNT_FIELD],
-                        media_item_embedding_counts=media_item_embedding_counts,
-                        num_tiles=num_tiles,
-                        imgs_sizes=imgs_sizes,
-                        num_frames=num_frames,
-                        video_frame_indices=video_frame_indices,
-                        video_fps=video_fps,
-                    )
                 expansion_num_tiles = num_tiles
                 expansion_imgs_sizes = imgs_sizes
                 expansion_num_frames = num_frames
@@ -958,21 +1066,33 @@ class MultimodalRequestMixin:
         enable_prefix_caching = self.context.enable_prefix_caching and (
             not request_has_images or bool(media_hash_keychain)
         )
-        media_tensors = {
-            name: tensor
-            for name, tensor in (
-                ("imgs", imgs),
-                ("imgs_sizes", imgs_sizes),
-                ("num_frames", num_frames),
-                ("num_tiles", num_tiles),
+        if offload_suffix_media_only and prefix_media_count > 0:
+            media_tensors, prefix_media_geometry = _suffix_media_tensors(
+                prefix_media_count=prefix_media_count,
+                imgs=imgs,
+                imgs_sizes=imgs_sizes,
+                num_frames=num_frames,
+                num_tiles=num_tiles,
+                packed_layout=packed_layout,
+                suffix_metadata=suffix_media_metadata,
             )
-            if tensor is not None
-        }
+        else:
+            media_tensors = {
+                name: tensor
+                for name, tensor in (
+                    ("imgs", imgs),
+                    ("imgs_sizes", imgs_sizes),
+                    ("num_frames", num_frames),
+                    ("num_tiles", num_tiles),
+                )
+                if tensor is not None
+            }
         return DynamicVLMInferenceRequest(
             request_id=request_id,
             prompt=prompt_str,
             prompt_tokens=tokens,
             media_tensors=media_tensors,
+            prefix_media_geometry=prefix_media_geometry,
             sampling_params=sampling_params,
             offload_params=offload_params,
             block_size_tokens=self.context.block_size_tokens,
