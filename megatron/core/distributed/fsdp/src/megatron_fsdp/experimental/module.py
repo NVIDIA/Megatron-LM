@@ -212,9 +212,9 @@ class FsdpModule:
                 return
             group = get_containing_parameter_group(parameter)
             assert group is not None
-            # Release this gradient now instead of at module end. The reduction stream
-            # joins the copy, which is ordered after the buffer's allocation.
-            if group.stage_partial_gradient(index):
+            # Move this gradient now, on the stream that produced it, instead of at module end.
+            # The reduction stream joins the copy, which is ordered after the buffer's allocation.
+            if group.copy_partial_gradient(index):
                 module.context.inner_reduction_stream.wait_stream(module.context.current_stream())
             if countdown.decrement():
                 for post_accumulate_grad_hook in module._post_accumulate_grad_hooks:
