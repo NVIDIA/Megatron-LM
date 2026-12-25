@@ -700,7 +700,7 @@ class DistributedDataParallel(_BaseDataParallel):
         in a batch).
         """
 
-        def hook(*unused):
+        def hook(*unused, _grad_sync_enabled=None):
             if is_graph_capturing():
                 return
 
@@ -724,10 +724,24 @@ class DistributedDataParallel(_BaseDataParallel):
                 param.grad = None
 
                 if self.ddp_config.overlap_grad_reduce:
-                    self.param_to_bucket_group[param].register_grad_ready(
-                        param, self.force_all_reduce
-                    )
+                    bucket_group = self.param_to_bucket_group[param]
+                    if _grad_sync_enabled is None:
+                        bucket_group.register_grad_ready(param, self.force_all_reduce)
+                    elif _grad_sync_enabled:
+                        # Deferred gradient was issued with grad sync enabled; honor that
+                        # readiness even if no_sync() was entered before drain.
+                        prev = bucket_group.is_last_microbatch
+                        bucket_group.is_last_microbatch = True
+                        try:
+                            bucket_group.register_grad_ready(param, self.force_all_reduce)
+                        finally:
+                            bucket_group.is_last_microbatch = prev
 
+        def _is_grad_sync_enabled() -> bool:
+            bucket_group = self.param_to_bucket_group.get(param)
+            return True if bucket_group is None else bool(bucket_group.is_last_microbatch)
+
+        hook.is_grad_sync_enabled = _is_grad_sync_enabled
         return hook
 
     @contextmanager

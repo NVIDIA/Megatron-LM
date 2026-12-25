@@ -315,3 +315,129 @@ def test_chain_head_wgrad_rs_follows_async_reduction_config(
         assert gtp._INFLIGHT_WGRAD_RS["chain_head_test"] == [stub]
     else:
         assert not any(gtp._INFLIGHT_WGRAD_RS.values())
+
+
+@pytest.mark.parametrize(
+    "step_microbatch_grads",
+    [
+        ([10.0], [10.0, 20.0]),  # 1 microbatch -> 2 microbatches
+        ([10.0, 20.0], [40.0]),  # 2 microbatches -> 1 microbatch
+    ],
+)
+def test_deferred_wgrad_rs_grad_ready_tracks_issue_time_no_sync(monkeypatch, step_microbatch_grads):
+    """Async chain-head RS drained across a no_sync() boundary honors issue-time sync state."""
+    import contextlib
+    from collections import defaultdict
+
+    from megatron.core.distributed.distributed_data_parallel import DistributedDataParallel
+    from megatron.core.distributed.param_and_grad_buffer import _ParamAndGradBucketGroup
+
+    monkeypatch.setattr(gtp.GTP_CONFIG, "async_reduction", True)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "wgrad_rs_lag", 4)
+    monkeypatch.setattr(gtp, "_FULL_ITERATION", False)
+    monkeypatch.setattr(gtp, "_INFLIGHT_WGRAD_RS", defaultdict(list))
+    monkeypatch.setattr(gtp, "_INFLIGHT_WGRAD_RS_AT_FENCE", [])
+    monkeypatch.setattr(gtp, "_inflight_comm_params", set())
+    monkeypatch.setattr(gtp, "_chain_is_grouped", lambda cid: False)
+    monkeypatch.setattr(gtp, "_chain_is_graphed", lambda cid: False)
+    monkeypatch.setattr(gtp, "get_rs_stream", lambda cid, group: None)
+    monkeypatch.setattr(gtp, "register_capture_comm", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
+    monkeypatch.setattr(
+        "megatron.core.distributed.distributed_data_parallel.is_graph_capturing", lambda: False
+    )
+
+    staged = {}
+
+    class _FakeCache:
+        def get(self, ticket):
+            return staged[ticket]
+
+        def release(self, ticket):
+            staged.pop(ticket, None)
+
+    monkeypatch.setattr(gtp, "get_global_GTP_cache", lambda: _FakeCache())
+
+    class _FakeParam(torch.nn.Parameter):
+        pass
+
+    param = _FakeParam(torch.zeros(4), requires_grad=True)
+    param.is_gtp_weight_remat = True
+    param.prev_w = None
+    param.chain_id = "chain_head_no_sync"
+    param.group = None
+    param._debug_name = "w0"
+    param._wgrad_accum_buf = None
+    param._wgrad_input_bufs = None
+    param._wgrad_rs_handle = None
+    param._wgrad_rs_grad_sync_enabled = None
+    param._rs_ticket = "ticket_w0"
+    param._rs_completion_recorded = True
+    param._cached_rs_stream = None
+    param.main_grad = torch.zeros(4)
+    param.grad_added_to_main_grad = False
+    param.rs_event = SimpleNamespace(record=lambda: None, wait=lambda: None)
+    param._weights = [param]
+    param._set_rs_state = lambda state: None
+    param._record_wgrad_ring_slots_ready = lambda: None
+    param._release_wgrad_scratch = lambda *args, **kwargs: None
+    param._drain_own_reduce_scatter = lambda: gtp.GTPShardedParam._drain_own_reduce_scatter(param)
+    param._wait_reduce_scatter = lambda finalize_grad=False: (
+        gtp.GTPShardedParam._wait_reduce_scatter(param, finalize_grad=finalize_grad)
+    )
+    param._finalize_pending_wgrad_rs = lambda: gtp.GTPShardedParam._finalize_pending_wgrad_rs(param)
+    param._handle_megatron_grad_accum = gtp.GTPShardedParam._handle_megatron_grad_accum
+
+    def _fake_reduce_scatter(grads, async_op=False, nvtx_label=None):
+        staged[param._rs_ticket] = grads[0].clone()
+        return [staged[param._rs_ticket]], SimpleNamespace(wait=lambda: None), None
+
+    param._reduce_scatter = _fake_reduce_scatter
+
+    synced_grads = []
+    bg = _ParamAndGradBucketGroup.__new__(_ParamAndGradBucketGroup)
+    bg.ddp_config = SimpleNamespace(overlap_grad_reduce=True)
+    bg.params = {param}
+    bg.param_to_bucket = {param: None}
+    bg.is_last_microbatch = True
+    bg.is_first_batch = True
+    bg.per_param_grad_ready_counts = {}
+    bg.golden_per_param_grad_ready_counts = {}
+    bg.grad_reduce_finished = False
+    bg.start_grad_sync = lambda force_all_reduce=False: synced_grads.append(param.main_grad.clone())
+
+    ddp = DistributedDataParallel.__new__(DistributedDataParallel)
+    ddp.ddp_config = SimpleNamespace(overlap_grad_reduce=True)
+    ddp.force_all_reduce = False
+    ddp.param_to_bucket_group = {param: bg}
+    ddp.bucket_groups = [bg]
+    ddp.expert_parallel_bucket_groups = []
+    param._grad_accum_hook = ddp._make_backward_post_hook(param)
+
+    for step_idx, mb_vals in enumerate(step_microbatch_grads):
+        param.main_grad.zero_()
+        synced_grads.clear()
+        for mb_idx, val in enumerate(mb_vals):
+            ctx = ddp.no_sync() if mb_idx < len(mb_vals) - 1 else contextlib.nullcontext()
+            with ctx:
+                gtp.GTPShardedParam.wgrad_reduce_scatter(param, torch.full((4,), val))
+        gtp._collect_inflight_wgrad_reduce_scatters()
+        expected = torch.full((4,), sum(mb_vals))
+        torch.testing.assert_close(param.main_grad, expected)
+        if step_idx == 0:
+            # First batch seeds golden counts without dispatching inside register_grad_ready.
+            assert bg.per_param_grad_ready_counts == {param: 1}
+        else:
+            assert len(synced_grads) == 1
+            torch.testing.assert_close(synced_grads[0], expected)
+        bg.reset()
+        assert bg.golden_per_param_grad_ready_counts == {param: 1}
+
+    # Reverse transition (interleaved PP): RS issued with sync enabled, drained inside no_sync().
+    param.main_grad.zero_()
+    synced_grads.clear()
+    gtp.GTPShardedParam.wgrad_reduce_scatter(param, torch.full((4,), 7.0))
+    with ddp.no_sync():
+        gtp._collect_inflight_wgrad_reduce_scatters()
+    assert len(synced_grads) == 1
+    torch.testing.assert_close(synced_grads[0], torch.full((4,), 7.0))

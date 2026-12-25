@@ -1340,6 +1340,7 @@ def _init_gtp_runtime_attrs(obj):
     # Reduce-scatter state (set during wgrad_reduce_scatter)
     obj.rs_state = GTPWeightState.NONE
     obj._wgrad_rs_handle = None
+    obj._wgrad_rs_grad_sync_enabled = None
     obj.rs_event = torch.cuda.Event(external=True)
     obj._rs_completion_recorded = False
     obj._rs_ticket = None
@@ -2474,11 +2475,13 @@ class GTPShardedParam(torch.nn.Parameter):
         self._grad_accum_hook = hook
 
     @staticmethod
-    def _handle_megatron_grad_accum(param):
+    def _handle_megatron_grad_accum(param, grad_sync_enabled=None):
         """Handle megatron DDP and gradient-accumulation fusion.
 
         The real gradient is already in main_grad; DDP only needs
-        the readiness notification.
+        the readiness notification. When ``grad_sync_enabled`` is provided (from an async RS
+        issued earlier), readiness is tied to whether grad sync was enabled at issue time rather
+        than the ambient ``no_sync()`` state at drain time.
         """
         if hasattr(param, "grad_added_to_main_grad"):
             param.grad_added_to_main_grad = True
@@ -2489,7 +2492,12 @@ class GTPShardedParam(torch.nn.Parameter):
             # The real reduced gradient is already in main_grad. Discard any
             # stale autograd gradient before notifying DDP.
             param.grad = None
-            hook()
+            if grad_sync_enabled is None:
+                hook()
+            elif hasattr(hook, "is_grad_sync_enabled"):
+                hook(_grad_sync_enabled=grad_sync_enabled)
+            elif grad_sync_enabled:
+                hook()
 
         param._set_rs_state(GTPWeightState.NONE)
         return None
@@ -2530,8 +2538,15 @@ class GTPShardedParam(torch.nn.Parameter):
                     # grad-ready can't dispatch the RS before a sibling's add). With autograd
                     # grad-ready suppressed for GTP params (DDP register_grad_accum_hook), this
                     # is the only grad-ready for a weight finalized here; else the bucket orphans.
-                    for w in self._weights:
-                        self._handle_megatron_grad_accum(w)
+                    sync_flags = getattr(self, "_wgrad_rs_grad_sync_enabled", None)
+                    self._wgrad_rs_grad_sync_enabled = None
+                    for idx, w in enumerate(self._weights):
+                        grad_sync_enabled = (
+                            sync_flags[idx]
+                            if sync_flags is not None and idx < len(sync_flags)
+                            else None
+                        )
+                        self._handle_megatron_grad_accum(w, grad_sync_enabled=grad_sync_enabled)
                     self._already_finalized = True
         self._release_wgrad_scratch(stream=rs_stream, ready_event=self.rs_event)
         return waited
@@ -2784,6 +2799,21 @@ class GTPShardedParam(torch.nn.Parameter):
                 wgrads, async_op=True, nvtx_label=nvtx_label
             )
             self._wgrad_rs_handle = GTPShardHandle(rs_handle, weights, reduce_scatter=True)
+            # Capture whether DDP grad sync is active at issue time so draining after a
+            # no_sync() boundary never fires (or drops) grad-ready for the wrong microbatch.
+            self._wgrad_rs_grad_sync_enabled = [
+                (
+                    None
+                    if (
+                        fn := getattr(
+                            getattr(w, "_grad_accum_hook", None), "is_grad_sync_enabled", None
+                        )
+                    )
+                    is None
+                    else bool(fn())
+                )
+                for w in weights
+            ]
             # Cannot recycle yet: the async RS is still reading these on rs_stream.
             self._wgrad_input_bufs = release_bufs
             ret = tuple([None] * len(wgrads)) if batched else None
@@ -2861,6 +2891,8 @@ class GTPShardedParam(torch.nn.Parameter):
         """
         if not self._wait_reduce_scatter():
             return  # something already waited on it (e.g. a CUDA-graph runner's drain)
+        sync_flags = getattr(self, "_wgrad_rs_grad_sync_enabled", None)
+        self._wgrad_rs_grad_sync_enabled = None
         # Whoever finalizes a reduce-scatter also clears its handle, so this one is not in
         # main_grad yet: a set _already_finalized is left over from an earlier one.
         self._already_finalized = False
@@ -2875,8 +2907,11 @@ class GTPShardedParam(torch.nn.Parameter):
         else:
             torch._foreach_add_([w.main_grad for w in weights], wgrads)
         nvtx_range_pop(f"{self._debug_name}.gtp_wgrad_accum_deferred")
-        for w in weights:
-            self._handle_megatron_grad_accum(w)
+        for idx, w in enumerate(weights):
+            grad_sync_enabled = (
+                sync_flags[idx] if sync_flags is not None and idx < len(sync_flags) else None
+            )
+            self._handle_megatron_grad_accum(w, grad_sync_enabled=grad_sync_enabled)
             cache.release(w._rs_ticket)
 
     def batched_wgrad_reduce_scatter(self, wgrad_list, nvtx_label=None):
