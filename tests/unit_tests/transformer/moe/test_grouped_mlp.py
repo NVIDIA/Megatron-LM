@@ -548,11 +548,12 @@ def _make_precision_fused_forward_module(monkeypatch, *, fc2_bias=False):
     monkeypatch.setattr(experts_module, "OUTPUT_BUFFER_KEY", "output")
 
     class RecordingFusedOps(torch.nn.Module):
-        def forward(self, hidden_states, *extra_inputs, op_kwargs=None):
+        def forward(self, hidden_states, *extra_inputs, op_kwargs=None, is_first_microbatch=None):
             state.calls.append(
                 SimpleNamespace(
                     enabled=state.enabled,
                     grad_enabled=torch.is_grad_enabled(),
+                    first=is_first_microbatch,
                     extra_inputs=extra_inputs,
                     kwargs=op_kwargs or {},
                 )
@@ -592,6 +593,65 @@ def _make_precision_fused_forward_module(monkeypatch, *, fc2_bias=False):
 
     module._make_fused_ops = make_ops
     return module, state
+
+
+def test_fused_forward_consumes_first_microbatch_after_success(monkeypatch):
+    """A failed gather cannot consume the marker, and hits must still run both hooks."""
+    monkeypatch.setattr(te_extension, "_TE_SEQUENTIAL_SUPPORTS_FIRST_MICROBATCH", True)
+    module, state = _make_precision_fused_forward_module(monkeypatch)
+    for linear in (module.linear_fc1, module.linear_fc2):
+        linear.config = module.config
+        linear.disable_parameter_transpose_cache = False
+        linear.is_first_microbatch = False
+    args = (torch.zeros(2, 4), torch.tensor([1, 1]), torch.ones(2))
+    module.set_is_first_microbatch()
+
+    def fail_gather(*_):
+        raise RuntimeError("gather failed")
+
+    hook = module.linear_fc1.register_forward_pre_hook(fail_gather)
+    with pytest.raises(RuntimeError, match="gather failed"):
+        module._fused_forward(*args)
+    hook.remove()
+    state.hooks.clear()
+    module._fused_forward(*args)
+    module._fused_forward(*args)
+    module.set_is_first_microbatch()
+    module._fused_forward(*args)
+    assert [call.first for call in state.calls] == [True, False, True]
+    assert state.hooks == ["fc1", "fc2"] * 3
+
+    # FC1 can independently opt out without losing either NCCL-EP zero-copy buffer.
+    module.linear_fc1.is_repeated_layer = True
+    output, grad = torch.empty_like(args[0]), torch.empty_like(args[0])
+    module._fused_forward(*args, output, grad)
+    assert state.calls[-1].first is False
+    assert state.calls[-1].kwargs == {
+        0: {"grad_input": grad, "is_first_microbatch": None},
+        -1: {"output": output},
+    }
+    module.linear_fc1.is_repeated_layer = False
+    module.linear_fc2.disable_parameter_transpose_cache = True
+    module._fused_forward(*args)
+    assert state.calls[-1].first is None
+    assert state.calls[-1].kwargs == {0: {"is_first_microbatch": False}}
+
+
+@pytest.mark.parametrize("guard", ["disabled", "untracked", "virtual", "eval", "legacy"])
+def test_fused_forward_skips_untrusted_cache_markers(monkeypatch, guard):
+    monkeypatch.setattr(te_extension, "_TE_SEQUENTIAL_SUPPORTS_FIRST_MICROBATCH", guard != "legacy")
+    module, state = _make_precision_fused_forward_module(monkeypatch)
+    if guard == "untracked":
+        module.config.fp8 = module.config.fp4 = None
+    if guard == "eval":
+        module.eval()
+    for linear in (module.linear_fc1, module.linear_fc2):
+        linear.config = module.config
+        linear.is_first_microbatch = True
+        linear.disable_parameter_transpose_cache = guard == "disabled"
+        linear.num_virtual_experts = int(guard == "virtual")
+    module._fused_forward(torch.zeros(2, 4), torch.tensor([1, 1]), torch.ones(2))
+    assert state.calls[0].first is None and not state.calls[0].kwargs
 
 
 @pytest.mark.parametrize("fc2_bias", [False, True])
@@ -655,6 +715,41 @@ def test_fused_forward_rejects_different_precision_before_te_calls(
     assert state.builds == previous_builds
     assert state.calls == [] and state.hooks == []
     assert state.enabled is True and module._with_fused_impl is True
+
+
+def test_fused_forward_markers_through_checkpoint_and_precision_switch(monkeypatch):
+    """Keep the first marker on the original forward and re-read precision on each step."""
+    from torch.utils.checkpoint import checkpoint
+
+    monkeypatch.setattr(te_extension, "_TE_SEQUENTIAL_SUPPORTS_FIRST_MICROBATCH", True)
+    module, state = _make_precision_fused_forward_module(monkeypatch)
+    linears = (module.linear_fc1, module.linear_fc2)
+    for linear in linears:
+        linear.config = module.config
+        linear.disable_parameter_transpose_cache = False
+        linear.is_first_microbatch = False
+    bf16 = te_extension.TEQuantizationParams(
+        training_recipe=te_extension.TEQuantizationRecipe(), evaluation_recipe=None
+    )
+    for override in (None, bf16, None):
+        for linear in linears:
+            linear.te_quant_params = override
+        module.set_is_first_microbatch()
+        state.calls.clear()
+        inputs = [torch.randn(2, 4, requires_grad=True) for _ in range(2)]
+        outputs = [
+            checkpoint(
+                module._fused_forward, x, torch.tensor([1, 1]), torch.ones(2), use_reentrant=True
+            )
+            for x in inputs
+        ]
+        for x, output in zip(inputs, outputs):
+            output.sum().backward()
+            torch.testing.assert_close(x.grad, torch.ones_like(x))
+        assert [call.grad_enabled for call in state.calls] == [False, False, True, True]
+        assert [call.enabled for call in state.calls] == [override is None] * 4
+        assert [call.first for call in state.calls] == [True, False, False, False]
+        assert state.enabled and state.builds == 1
 
 
 def test_fused_forward_rereads_precision_for_train_eval_and_recompute(monkeypatch):

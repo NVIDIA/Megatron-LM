@@ -16,6 +16,7 @@ from megatron.core.extensions.transformer_engine import (
     HAVE_TE,
     TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT,
     _get_fused_linears_quant_context,
+    _run_te_mlp_sequential,
     get_te_weight_local_shape,
 )
 from megatron.core.fp4_utils import get_fp4_recipe
@@ -621,7 +622,9 @@ class FusedSharedExpertMLP(SharedExpertMLP):
             with _get_fused_linears_quant_context(
                 self.linear_fc1, self.linear_fc2, self.__class__.__name__
             ):
-                output = self._fused_grouped_swiglu_ops[0](
+                output = _run_te_mlp_sequential(
+                    self,
+                    self._fused_grouped_swiglu_ops[0],
                     hidden_states_2d,
                     tokens_per_expert,
                     scales.expand(total_tokens),
