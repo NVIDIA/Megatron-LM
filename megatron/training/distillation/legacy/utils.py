@@ -47,8 +47,10 @@ except ImportError:
     HAVE_ZSTANDARD = False
 
 from megatron.core import parallel_state as mpu
+from megatron.core.context_parallel.module import is_unscheduled_idm
 from megatron.core.msc_utils import MultiStorageClientFeature, maybe_msc
 from megatron.training import get_train_state
+from megatron.training.distillation.packed import PackedLogitsLayout, unflatten_logit_samples
 from megatron.training.global_vars import get_run_config
 
 if TYPE_CHECKING:
@@ -251,104 +253,51 @@ def uses_logical_idm_cache(cfg=None) -> bool:
     """Keep ordinary IDM caches in original sample order, independent of CP layout."""
     cfg = get_run_config() if cfg is None else cfg
     transformer = getattr(getattr(cfg, "model", None), "transformer", None)
+    return is_unscheduled_idm(transformer, cfg.data.use_per_sequence_balancing())
+
+
+def uses_static_packed_cache(cfg=None) -> bool:
+    """Keep static packed targets unsharded until their current producer map is known."""
+    cfg = get_run_config() if cfg is None else cfg
+    transformer = getattr(getattr(cfg, "model", None), "transformer", None)
     return (
-        cfg.data.use_per_sequence_balancing()
-        and getattr(transformer, "sequence_packing_scheduler", None) is None
+        cfg.data.has_cu_seqlens()
+        and not getattr(transformer, "sequence_packing_scheduler", None)
         and not getattr(transformer, "dynamic_context_parallel", False)
     )
 
 
-def unflatten_logit_samples(tensor: torch.Tensor, sample_length: int) -> torch.Tensor:
-    """Restore sample columns, including older IDM payloads with flattened microbatches."""
-    if tensor.ndim != 3 or sample_length <= 0 or tensor.size(0) % sample_length:
-        raise ValueError("Cached logits do not match the original dataset sample length")
-    if tensor.size(0) == sample_length:
-        return tensor
-    samples_per_column = tensor.size(0) // sample_length
-    return (
-        tensor.reshape(samples_per_column, sample_length, tensor.size(1), tensor.size(2))
-        .permute(1, 2, 0, 3)
-        .reshape(sample_length, -1, tensor.size(2))
-        .contiguous()
-    )
-
-
-@dataclass
-class PackedLogitsLayout:
-    """IO adapter over indices prepared by the canonical batch producer.
-
-    Ordinary IDM payloads retain logical sample rows. GPU activations can have padded
-    per-sequence shards without changing that on-disk format. This is not a second
-    layout planner or communication backend.
-    """
-
-    source_indices: torch.Tensor
-    cu_seqlens: torch.Tensor
-    sample_length: int
-    batch_size: int
-    local_cpu_indices: Optional[torch.Tensor] = None
-
-    def select(self, tensor: torch.Tensor) -> torch.Tensor:
-        """Select one CP shard before transferring the cached top-K tensors to GPU."""
-        tensor = unflatten_logit_samples(tensor, self.sample_length)
-        if tensor.size(1) != self.batch_size or self.local_cpu_indices is None:
-            raise ValueError("Cached IDM samples or producer CP indices do not match this batch")
-        full = tensor.transpose(0, 1).reshape(-1, 1, tensor.size(-1))
-        indices = self.local_cpu_indices
-        result = full.index_select(0, indices.clamp_min(0))
-        return result.masked_fill((indices < 0).view(-1, 1, 1), 0)
-
-    def restore(self, shards: List[torch.Tensor]) -> torch.Tensor:
-        """Restore original logical sample rows without persisting newly inserted padding."""
-        received = torch.cat(shards, dim=0)
-        indices = self.source_indices.flatten()
-        if received.size(0) != indices.numel() or received.size(1) != 1:
-            raise ValueError("Cached IDM output shape disagrees with its producer indices")
-        valid = indices >= 0
-        full = received.new_zeros((self.sample_length * self.batch_size, 1, received.size(-1)))
-        full.index_copy_(0, indices[valid], received[valid])
-        return unflatten_logit_samples(full, self.sample_length)
-
-    def sample_boundaries(self) -> torch.Tensor:
-        """Persist logical document boundaries per original dataset sample."""
-        boundaries = self.cu_seqlens.detach().cpu()
-        rows = []
-        for sample in range(self.batch_size):
-            start, end = sample * self.sample_length, (sample + 1) * self.sample_length
-            row = boundaries[(boundaries >= start) & (boundaries <= end)] - start
-            if row.numel() < 2 or row[0] != 0 or row[-1] != self.sample_length:
-                raise ValueError("IDM document boundaries must preserve dataset sample boundaries")
-            rows.append(row.unsqueeze(0))
-        return pad_and_stack_cu_seqlens(rows)
-
-
-def prepare_cached_logits_batch(cp_batch, *, pg_collection, packed_seq_params=None) -> None:
+def prepare_cached_logits_batch(
+    cp_batch, *, pg_collection, packed_seq_params=None, training: bool = True
+) -> None:
     """Pair teacher/student IO with the current producer view before model forward."""
-    from megatron.training.distillation.cached_logits_loss import get_student_logits_capture
-    from megatron.training.distillation.logits_saver import get_logits_saver
+    from megatron.training.distillation.loss import get_student_logits_capture
+    from megatron.training.distillation.saver import get_logits_saver
 
     saver, capture = get_logits_saver(), get_student_logits_capture()
+    if not training:
+        if capture is not None:
+            capture.set_packed_layout(None)
+        return
     if saver is None and capture is None:
         return
     cfg = get_run_config()
     params = cp_batch.get_packed_seq_params() if cp_batch is not None else packed_seq_params
     layout = None
-    if uses_logical_idm_cache(cfg):
-        if pg_collection is None:
-            raise ValueError("Cached IDM requires the model's process-group collection")
-        cp_group = pg_collection.cp
-        if params is None or cp_batch is None or cp_batch.source_token_indices is None:
-            raise ValueError("Cached IDM requires source indices from the canonical batch producer")
-        indices = cp_batch.source_token_indices[cp_batch.boundary_layout]
-        if indices.size(0) != cp_group.size() or params.tokens_per_sample is None:
-            raise ValueError("Cached IDM producer topology or original sample length is missing")
-        layout = PackedLogitsLayout(
-            indices,
-            params.cu_seqlens_q,
-            params.tokens_per_sample,
-            cfg.train.micro_batch_size,
-            # One required metadata copy for CPU IO; reused for values and indices, not per layer.
-            indices[cp_group.rank()].detach().cpu() if capture is not None else None,
+    transformer = getattr(getattr(cfg, "model", None), "transformer", None)
+    static_packed = (
+        params is not None
+        and not getattr(transformer, "sequence_packing_scheduler", None)
+        and not getattr(transformer, "dynamic_context_parallel", False)
+    )
+    if static_packed:
+        if pg_collection is None or cp_batch is None:
+            raise ValueError("Packed cached logits require the canonical producer batch and groups")
+        layout = PackedLogitsLayout.from_batch(
+            cp_batch,
+            pg_collection,
+            batch_size=cfg.train.micro_batch_size,
+            for_student=capture is not None,
         )
     if capture is not None:
         capture.set_packed_layout(layout)
@@ -720,9 +669,14 @@ class V2LogprobsTarEntry(NamedTuple):
 
 
 def open_logit_file(path: str, mode: str = "rb", **kwargs):
-    """Open a local or MSC file, filtering MSC-only kwargs for builtin open."""
+    """Open a local or MSC file, filtering MSC-only kwargs for builtin open.
+
+    MSC reads prefetch the whole file unless the caller passes ``prefetch_file=False``,
+    regardless of the job's MSC cache configuration.
+    """
     msc = _msc_if_needed(path)
     if msc is not None:
+        kwargs.setdefault("prefetch_file", True)
         return msc.open(path, mode, **kwargs)
 
     msc_open_kwargs = {
@@ -786,7 +740,7 @@ def iter_logprobs_tar_entries(
     """
     metadata_seen = False
 
-    with open_logit_file(tar_path, "rb", prefetch_file=True) as stream:
+    with open_logit_file(tar_path, "rb") as stream:
         with tarfile.open(fileobj=stream, mode="r|*") as tar:
             for member in tar:
                 if not member.isreg():
@@ -849,7 +803,7 @@ def v2_iter_logprobs_tar_entries(
     """
     metadata_seen = False
 
-    with open_logit_file(tar_path, "rb", prefetch_file=True) as stream:
+    with open_logit_file(tar_path, "rb") as stream:
         with tarfile.open(fileobj=stream, mode="r|*") as tar:
             for member in tar:
                 if not member.isreg():
@@ -904,15 +858,13 @@ def peek_logprobs_metadata(tar_path: str) -> Optional[Dict[str, Any]]:
     (e.g. a malformed archive).  Useful for interactive inspection; the
     loader factory uses :func:`peek_first_logprobs_metadata` instead.
 
-    Deliberately does **not** pass ``prefetch_file=True`` to
-    :func:`open_logit_file`: the metadata member is at the head of the
-    tar (written as the first member by the saver), and the streaming
-    tarfile reader only needs enough bytes to reach it.  On MSC backends
-    that support byte-range reads this turns a full-object download
-    (potentially hundreds of MB) into a small header fetch, avoiding a
-    multi-second stall on the loader's first ``__call__``.
+    Passes ``prefetch_file=False``: the saver writes the metadata member
+    first, so the streaming tarfile reader only needs the head of the tar.
+    On MSC this turns a full-object download (potentially hundreds of MB)
+    into a small ranged read, avoiding a multi-second stall on the
+    loader's first ``__call__``.
     """
-    with open_logit_file(tar_path, "rb") as stream:
+    with open_logit_file(tar_path, "rb", prefetch_file=False) as stream:
         with tarfile.open(fileobj=stream, mode="r|*") as tar:
             for member in tar:
                 if not member.isreg():
@@ -1204,7 +1156,7 @@ class TarShardPrefetcher:
         # Whole-object caching avoids tar-member range bookkeeping while still
         # keeping the object download ahead of the sequential tar reader.
         start = time.monotonic()
-        with open_logit_file(url, "rb", prefetch_file=True) as stream:
+        with open_logit_file(url, "rb") as stream:
             stream.read()
         return time.monotonic() - start
 

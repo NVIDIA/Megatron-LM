@@ -4,6 +4,7 @@ from .groups import get_valid_dynamic_context_parallel_group_sizes
 from .layout import (
     CPLayout,
     THDCPLayoutPlan,
+    build_packed_cp_source_indices,
     build_thd_cp_layout_plan,
     contiguous_to_zigzag,
     convert_cp_layout,
@@ -26,6 +27,7 @@ __all__ = [
     "prepare_module_cp_input",
     "ContextParallelBatch",
     "THDCPLayoutPlan",
+    "build_packed_cp_source_indices",
     "build_thd_cp_layout_plan",
     "contiguous_to_zigzag",
     "convert_cp_layout",

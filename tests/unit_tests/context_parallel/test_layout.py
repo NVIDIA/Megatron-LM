@@ -9,6 +9,7 @@ import torch.distributed as dist
 from megatron.core import parallel_state
 from megatron.core.context_parallel import (
     THDCPLayoutPlan,
+    build_packed_cp_source_indices,
     build_thd_cp_layout_plan,
     contiguous_to_zigzag,
     zigzag_to_contiguous,
@@ -148,6 +149,26 @@ def test_layout_redistribution_plan_restores_target_segments(
         assert actual == _local_segment_ids(
             target_layout, cp_size, target_cp_rank, tp_size=tp_size, tp_rank=target_tp_rank
         )
+
+
+@pytest.mark.parametrize(
+    "layout,cp_size,physical,tp_size,expected",
+    [
+        ("zigzag", 1, [0, 4, 10], 4, [list(range(10))]),
+        ("contiguous", 2, [0, 4, 12], 1, [list(range(6)), list(range(6, 12))]),
+        ("zigzag", 2, None, 1, [[0, -1, 3, 4, -1, -1], [1, 2, 5, 6, 7, -1]]),
+        ("zigzag", 2, [0, 4, 10], 3, [[0, 3, 4, 5, -1, -1], [1, 2, 6, 7, 8, 9]]),
+        ("zigzag", 2, None, 4, [[0, -1, 3, 4, 5, -1, -1, -1], [1, 2, 6, 7, -1, -1, -1, -1]]),
+    ],
+)
+def test_packed_cp_source_indices_cpu(layout, cp_size, physical, tp_size, expected):
+    logical = torch.tensor([0, 3, 8], dtype=torch.int32)
+    padded = None if physical is None else torch.tensor(physical, dtype=torch.int32)
+    actual = build_packed_cp_source_indices(
+        logical, padded, cp_size=cp_size, tp_size=tp_size, layout=layout
+    )
+    assert actual.device.type == "cpu"
+    torch.testing.assert_close(actual, torch.tensor(expected, dtype=torch.int64))
 
 
 def test_thd_zigzag_layout_pads_uneven_sequences():

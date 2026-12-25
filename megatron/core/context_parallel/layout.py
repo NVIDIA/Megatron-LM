@@ -454,6 +454,50 @@ def _build_thd_zigzag_metadata(
     )
 
 
+def build_packed_cp_source_indices(
+    cu_seqlens: torch.Tensor,
+    cu_seqlens_padded: torch.Tensor | None = None,
+    *,
+    cp_size: int,
+    tp_size: int = 1,
+    layout: CPLayout = "zigzag",
+    source_token_count: int | None = None,
+) -> torch.Tensor:
+    """Return CP-rank-major indices into an unsharded physical packed token stream.
+
+    Boundaries describe one flattened batch, not individual sample rows. Logical
+    boundaries are ``cu_seqlens``; physical storage uses ``cu_seqlens_padded`` when
+    supplied. Existing physical padding keeps its source indices. Only padding newly
+    inserted for zigzag CP/SP alignment is marked ``-1``. CP size one leaves storage
+    unchanged, as does the producer. TP size is the sequence-parallel alignment, or one.
+    ``source_token_count`` may supply the already host-known final physical boundary
+    to avoid repeating a device read in producers that have constructed their metadata.
+
+    The operation follows the boundary tensors' device, with no process groups or
+    device transfers. CPU consumers can therefore prepare the producer's ordering in
+    background IO threads. Producers that already built zigzag metadata should reuse
+    its ``rank_order_indices`` instead of constructing that metadata again.
+    """
+    if cp_size < 1 or tp_size < 1:
+        raise ValueError("CP and TP sizes must be positive")
+    if layout not in ("contiguous", "zigzag"):
+        raise ValueError(f"Expected a concrete CP layout, got {layout!r}")
+    if layout == "zigzag" and cp_size > 1:
+        metadata = _build_thd_zigzag_metadata(cu_seqlens, cu_seqlens_padded, cp_size, tp_size)
+        return metadata.rank_order_indices.view(cp_size, -1)
+    if cu_seqlens.ndim != 1 or cu_seqlens.numel() < 2:
+        raise ValueError("cu_seqlens must be one-dimensional with at least two entries")
+    physical = cu_seqlens if cu_seqlens_padded is None else cu_seqlens_padded
+    if physical.shape != cu_seqlens.shape or physical.device != cu_seqlens.device:
+        raise ValueError("Logical and physical packed boundaries must share shape and device")
+    if physical.dtype != torch.int32 or cu_seqlens.dtype != torch.int32:
+        raise ValueError("Packed boundaries must use torch.int32")
+    count = int(physical[-1]) if source_token_count is None else source_token_count
+    if count < 0 or (cp_size > 1 and count % (2 * cp_size)):
+        raise ValueError("Packed physical token count must be divisible by 2 * CP size")
+    return torch.arange(count, device=physical.device).view(cp_size, -1)
+
+
 def build_thd_cp_layout_plan(
     rank_order_indices: torch.Tensor,
     source_token_count: int,

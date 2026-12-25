@@ -110,6 +110,15 @@ R = "tests/unit_tests/context_parallel/runtime/"
 
 KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
+        name="packed_cached_logits_io",
+        sources=("megatron/training/distillation/packed.py",),
+        tests=(K + "test_packed_logits_io.py",),
+        kind="torch-op",
+        notes="Detached top-K select/index_copy restore with MBS=2, CP=2, SP=3 and padding; "
+        "the canonical Core source-index helper is checked against independent rank indices. "
+        "No gradients: teacher-cache IO does not participate in autograd.",
+    ),
+    KernelEntry(
         name="xiaomi_mimo_asymmetric_sink_attention",
         sources=("megatron/bridge/models/xiaomi_mimo/modeling/attention.py",),
         tests=(K + "test_xiaomi_mimo_attention.py",),

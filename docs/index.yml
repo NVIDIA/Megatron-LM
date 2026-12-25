@@ -292,3 +292,6 @@ navigation:
               - page: "Offline Logits Knowledge Distillation"
                 path: ./user-guide/features/offline_logits_distillation.md
                 slug: offline-logits-distillation
+              - page: "Offline Quantization-Aware Distillation"
+                path: ./user-guide/features/offline_qad.md
+                slug: offline-qad

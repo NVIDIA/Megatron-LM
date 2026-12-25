@@ -50,7 +50,7 @@ from megatron.core.models.common.language_module.language_module import Language
 from megatron.core.msc_utils import MultiStorageClientFeature
 from megatron.core.num_microbatches_calculator import get_num_microbatches
 from megatron.training import get_tensorboard_writer
-from megatron.training.distillation.utils import (
+from megatron.training.distillation.legacy.utils import (
     CACHED_LOGITS_INDEX_SENTINEL,
     CACHED_LOGITS_LOGPROB_SENTINEL,
     LOGPROBS_FORMAT_VERSION,
@@ -74,46 +74,19 @@ from megatron.training.distillation.utils import (
     v2_batched_tar_filename,
     v2_pack_indices,
 )
+from megatron.training.distillation.saver import (
+    TopKLogitsHooks,
+    check_logits_saver_failure,
+    get_logits_saver,
+    set_logits_saver,
+)
 from megatron.training.global_vars import get_run_config
 from megatron.training.utils import print_rank_last
 
 logger = logging.getLogger(__name__)
 
-# Module-level reference so checkpoint/shutdown code can call flush().
-_ACTIVE_LOGITS_SAVER: Optional["LogitsSaverHooks"] = None
 
-
-def get_logits_saver() -> Optional["LogitsSaverHooks"]:
-    """Return the active :class:`LogitsSaverHooks` instance, or *None*."""
-    return _ACTIVE_LOGITS_SAVER
-
-
-def check_logits_saver_failure() -> None:
-    """Raise if the async logits-saver background write has failed.
-
-    ``_write_batched_tar`` runs in a persistent async worker process whose
-    completion queue only ever reports "done", never "failed" -- an
-    uncaught exception there silently kills the worker with no signal back
-    to the main training process (see ``_failure_event`` on
-    :class:`LogitsSaverHooks`).  Call this once per iteration from the main
-    training loop so a dead/broken logits-saver worker surfaces promptly as
-    a training crash instead of an unnoticed stall that only manifests much
-    later (e.g. a hang at the next blocking checkpoint finalize).
-    """
-    saver = get_logits_saver()
-    if saver is not None and saver._failure_event.is_set():
-        raise RuntimeError(
-            "Cached-logits saver background write failed (async worker for "
-            f"save_dir='{saver.save_dir}' hit an unrecoverable error and "
-            "exited). Check the worker process log for the original "
-            "traceback. Aborting training rather than silently continuing "
-            "with a stalled logits-saver worker."
-        )
-
-
-_MAX_VOCAB_SIZE = 2 ** 17  # 131072 - maximum supported vocab size
-
-class LogitsSaverHooks:
+class LogitsSaverHooks(TopKLogitsHooks):
     """
     Hook-based utility to save top-K log-probabilities during training with minimal overhead.
 
@@ -183,12 +156,16 @@ class LogitsSaverHooks:
         min_k: Minimum number of entries kept per token when top-P masking
             is active, regardless of cumulative mass.  Defaults to 1.
         save_dtype: String name of the dtype for top-K log-probabilities on
-            disk.  One of ``'fp16'``, ``'bf16'``, or ``'fp32'``.
+            disk.  Either ``'fp16'`` or ``'fp32'``.
     """
+
+    _max_vocab_size = 2 ** 17  # V1/V2 use 17-bit vocabulary indices.
+    # When set, IDs at or above it (vocabulary padding) are excluded from the softmax
+    # and the top-K selection, so targets are a distribution over real tokens only.
+    _real_vocab_size: Optional[int] = None
 
     _DTYPE_MAP = {
         'fp16': torch.float16,
-        'bf16': torch.bfloat16,
         'fp32': torch.float32,
     }
 
@@ -329,8 +306,7 @@ class LogitsSaverHooks:
         storage_makedirs(self.save_dir, exist_ok=True)
 
         # Register as the active saver so checkpoint code can flush
-        global _ACTIVE_LOGITS_SAVER
-        _ACTIVE_LOGITS_SAVER = self
+        set_logits_saver(self)
 
     def set_current_cu_seqlens(
         self, cu_seqlens_padded: Optional[torch.Tensor], *, packed_layout=None
@@ -512,7 +488,17 @@ class LogitsSaverHooks:
     def _process_single_microbatch(
         self, logits: torch.Tensor
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-        """Process a single logits tensor and return top-K log-probability data.
+        """Return top-K log-probabilities cast to ``save_dtype`` (see :meth:`_topk_logprobs`)."""
+        result = self._topk_logprobs(logits)
+        if result is None:
+            return None
+        values, indices = result
+        return values.to(self._save_dtype), indices
+
+    def _topk_logprobs(
+        self, logits: torch.Tensor
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """Process a single logits tensor and return fp32 top-K log-probability data.
 
         Selects local top-K positions on raw logits first, then computes
         the global log-sum-exp denominator using ``torch.logsumexp`` for
@@ -529,23 +515,37 @@ class LogitsSaverHooks:
             logits: Tensor of shape (seq_len, batch, local_vocab_size)
 
         Returns:
-            Tuple of (log_prob_values, global_indices) on TP rank 0,
+            Tuple of (fp32 log_prob_values, global_indices) on TP rank 0,
             ``None`` on other TP ranks.
         """
         local_vocab_size = logits.shape[-1]
         global_vocab_size = local_vocab_size * self.tp_size
+        real_vocab_size = self._real_vocab_size or global_vocab_size
 
-        assert global_vocab_size <= _MAX_VOCAB_SIZE, (
-            f"Global vocab size {global_vocab_size} exceeds maximum supported {_MAX_VOCAB_SIZE} (17 bits)"
+        max_vocab_size = self._max_vocab_size
+        assert real_vocab_size <= max_vocab_size, (
+            f"Vocab size {real_vocab_size} exceeds maximum supported {max_vocab_size}"
         )
 
-        effective_k = min(self.k, global_vocab_size)
+        effective_k = min(self.k, real_vocab_size)
         local_k = min(effective_k, local_vocab_size)
 
-        # Convert to fp32 to lessen precision issues
-        logits = logits.float()
+        # Padding sits at the end of the vocabulary, so excluding it is a view of this
+        # shard's real entries (possibly none), not a copy. Convert to fp32 to lessen
+        # precision issues.
+        real = min(local_vocab_size, max(0, real_vocab_size - self.tp_rank * local_vocab_size))
+        logits = logits[..., :real].float()
 
-        local_logit_vals, local_indices = torch.topk(logits, local_k, dim=-1)
+        local_logit_vals, local_indices = torch.topk(logits, min(local_k, real), dim=-1)
+        if real < local_k:
+            # Keep every rank's candidate count equal for the gather; -inf is never chosen
+            # because effective_k does not exceed the number of real entries.
+            missing = local_k - real
+            padding = local_logit_vals.new_full((*logits.shape[:-1], missing), -torch.inf)
+            local_logit_vals = torch.cat((local_logit_vals, padding), dim=-1)
+            local_indices = torch.cat(
+                (local_indices, local_indices.new_zeros((*logits.shape[:-1], missing))), dim=-1
+            )
 
         # Local log-sum-exp via PyTorch's fused CUDA kernel
         local_lse = torch.logsumexp(logits, dim=-1, keepdim=True)
@@ -578,8 +578,6 @@ class LogitsSaverHooks:
             global_values, global_indices = self._apply_topp_truncation(
                 global_values, global_indices,
             )
-
-        global_values = global_values.to(self._save_dtype)
 
         return global_values, global_indices
 

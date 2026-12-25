@@ -58,6 +58,7 @@ from megatron.training.argument_utils import (
 from megatron.training.arguments import parse_and_validate_args
 from megatron.training.datasets.providers import build_gpt_datasets, is_dataset_built_on_rank
 from megatron.training.datasets.utils import get_dataset_input_length
+from megatron.training.distillation.config import paired_phases
 from megatron.training.global_vars import get_run_config, set_run_config
 from megatron.training.losses import build_loss_func, language_model_loss
 from megatron.training.training import accumulate_seqlen_stats
@@ -168,6 +169,10 @@ def get_batch(
     batch = {}
     if tp_rank == 0:
         batch = next(data_iterator).copy()
+        if any(paired_phases(cfg)):
+            from megatron.training.distillation.runtime import on_tp0_batch
+
+            batch = on_tp0_batch(batch, hybrid=True, vp_stage=vp_stage)
         for key in BATCH_KEYS:
             batch[key] = (
                 batch[key].cuda(non_blocking=True)
@@ -245,6 +250,10 @@ def get_batch(
         tokens_per_sample=seq_length,
     )
     cp_batch.prepare_module_layouts()
+    if paired_phases(cfg)[1]:
+        from megatron.training.distillation.runtime import stage_targets
+
+        stage_targets(vp_stage=vp_stage)
     return cp_batch
 
 
@@ -286,11 +295,22 @@ def forward_step(
         tokens = batch.get("tokens")
         packed_seq_params = cp_batch.get_packed_seq_params()
         padding_mask = batch.get("padding_mask")
-        from megatron.training.distillation.utils import prepare_cached_logits_batch
+        from megatron.training.distillation.legacy.utils import prepare_cached_logits_batch
 
-        prepare_cached_logits_batch(
-            cp_batch, pg_collection=get_attr_wrapped_model(model, "pg_collection")
-        )
+        if paired_phases(cfg)[0]:
+            from megatron.training.distillation.runtime import bind_dump_layout
+
+            bind_dump_layout(
+                cp_batch,
+                pg_collection=get_attr_wrapped_model(model, "pg_collection"),
+                vp_stage=vp_stage,
+            )
+        elif not paired_phases(cfg)[1]:
+            prepare_cached_logits_batch(
+                cp_batch,
+                pg_collection=get_attr_wrapped_model(model, "pg_collection"),
+                training=model.training,
+            )
 
     timers('batch-generator').stop()
 
@@ -330,6 +350,12 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
     ``pretrain_gpt.py`` and ``pretrain_hybrid_flex.py``, called with the shared rank
     predicate.
     """
+    if paired_phases(get_run_config())[1]:
+        from megatron.training.distillation.runtime import build_validation_datasets
+
+        return build_validation_datasets(
+            train_val_test_num_samples, vp_stage, is_dataset_built_on_rank, hybrid=True
+        )
     return build_gpt_datasets(
         train_val_test_num_samples, vp_stage, built_on_rank=is_dataset_built_on_rank
     )
@@ -431,7 +457,7 @@ if __name__ == "__main__":
     full_config = pretrain_cfg_container_from_args(
         args, model_cfg, data_cfg=gpt_data_config_from_args(args)
     )
-    if has_nvidia_modelopt and should_use_modelopt_config(args):
+    if has_nvidia_modelopt and should_use_modelopt_config(args, checkpoint=full_config.checkpoint):
         apply_modelopt_model_config(full_config.model, args)
         full_config.distillation = distillation_config_from_args(args, full_config.model)
     set_run_config(full_config)

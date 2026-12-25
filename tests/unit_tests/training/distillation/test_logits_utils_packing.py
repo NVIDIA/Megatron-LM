@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import torch
 
-from megatron.training.distillation.utils import (
+from megatron.training.distillation.legacy.utils import (
     pad_and_stack_cu_seqlens,
     reassemble_cp_sequence,
     slice_tensor_for_cp_rank,

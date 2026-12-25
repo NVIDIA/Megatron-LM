@@ -20,18 +20,26 @@ def get_cp_boundary_layout(config) -> CPLayout:
     return layout
 
 
+def is_unscheduled_idm(config, ordinary_idm: bool) -> bool:
+    """Whether ordinary IDM uses the static producer rather than a packing scheduler.
+
+    ``ordinary_idm`` is supplied by the data owner (IDM enabled and not SFT). This
+    predicate is independent of CP size, including the unpartitioned CP-one cache.
+    """
+    return bool(
+        ordinary_idm
+        and getattr(config, "sequence_packing_scheduler", None) is None
+        and not getattr(config, "dynamic_context_parallel", False)
+    )
+
+
 def validate_idm_cp_boundary(config, *, ordinary_idm: bool, micro_batch_size: int) -> None:
     """Validate unscheduled IDM's physical boundary before model allocation.
 
     A scheduler owns its capacity/shape contract separately. Auto layouts must already
     be resolved. This does not infer a different policy from the layer pattern.
     """
-    if (
-        not ordinary_idm
-        or config.sequence_packing_scheduler is not None
-        or config.dynamic_context_parallel
-        or config.context_parallel_size == 1
-    ):
+    if config.context_parallel_size == 1 or not is_unscheduled_idm(config, ordinary_idm):
         return
     layout = get_cp_boundary_layout(config)
     if config.pipeline_model_parallel_size > 1:

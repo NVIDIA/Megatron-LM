@@ -63,6 +63,14 @@ def modelopt_hybrid_stack_spec(config: "HybridModelConfig | None" = None) -> Mod
     Returns:
         Module specification for quantization-ready Hybrid stack.
     """
+    options = getattr(config, "transformations", None)
+    if options is not None:
+        return get_hybrid_stack_modelopt_spec(
+            local_core_attention=options.force_local_attention,
+            remap_te_layernorm=not options.default_te_spec,
+            use_default_te_spec=options.default_te_spec,
+            moe_grouped_gemm=options.moe_grouped_gemm,
+        )
     return get_hybrid_stack_modelopt_spec(local_core_attention=False, remap_te_layernorm=True)
 
 
@@ -78,7 +86,7 @@ def get_default_hybrid_stack_spec(config: "HybridModelConfig") -> ModuleSpec:
     transformer = getattr(config, "transformer", config)
     if transformer.transformer_impl == "inference_optimized":
         return default_hybrid_inference_stack_spec
-    if config.restore_modelopt_state:
+    if config.transformations is not None or config.restore_modelopt_state:
         return modelopt_hybrid_stack_spec(config)
     return transformer_engine_hybrid_stack_spec()
 
