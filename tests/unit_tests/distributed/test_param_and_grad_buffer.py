@@ -1943,3 +1943,61 @@ def test_fp4_param_gather_rejects_other_quantized_params():
     with pytest.raises(ValueError, match="quantized params must be NVFP4 or MXFP8"):
         _make_fp4_model_ddp(model, _fp4_model_ddp_config())
     Utils.destroy_model_parallel()
+
+
+def test_resolve_domain_bucket_sizes_moe_num_buckets():
+    """MoE models with num_buckets split bucket budgets independently for dense vs expert params."""
+    from megatron.core.distributed.param_and_grad_buffer import (
+        group_params_for_buffers,
+        resolve_domain_bucket_sizes,
+    )
+
+    # 4 dense layers of 256*256 (= 262,144 elems) vs 20 expert layers of 256*256 (= 1,310,720 elems)
+    model = TestModelWithExperts(
+        input_dim=256, output_dim=256, num_dense_layers=4, num_expert_layers=20, bias=False
+    )
+    params = list(model.parameters())
+    buffer_groups = group_params_for_buffers(params, grad_reduce_in_fp32=True)
+
+    ddp_config = DistributedDataParallelConfig(
+        grad_reduce_in_fp32=True,
+        use_distributed_optimizer=True,
+        overlap_grad_reduce=True,
+        num_buckets=4,
+    )
+    total_params = sum(p.data.nelement() for p in params)
+    ddp_config.resolve_bucket_size(num_parameters=total_params, data_parallel_size=2)
+
+    domain_sizes = resolve_domain_bucket_sizes(buffer_groups, ddp_config.bucket_size, ddp_config)
+    assert domain_sizes[False] == (4 * 256 * 256) // 4
+    assert domain_sizes[True] == (20 * 256 * 256) // 4
+
+    layout = DistributedOptimizer.compute_full_param_layout(
+        params,
+        ddp_config.bucket_size,
+        data_parallel_world_size=2,
+        ddp_config=ddp_config,
+        expert_data_parallel_world_size=2,
+    )
+    dense_key = next(k for k in layout.layouts if not k.is_expert_parallel)
+    expert_key = next(k for k in layout.layouts if k.is_expert_parallel)
+    assert len(layout.layouts[dense_key].bucket_indices) == 4
+    assert len(layout.layouts[expert_key].bucket_indices) == 4
+
+    # Single-domain models and explicit bucket_size configs preserve the passed bucket_size.
+    dense_only = group_params_for_buffers(list(model.dense_layers.parameters()), True)
+    assert resolve_domain_bucket_sizes(dense_only, ddp_config.bucket_size, ddp_config) == {
+        False: ddp_config.bucket_size,
+        True: ddp_config.bucket_size,
+    }
+    explicit_cfg = DistributedDataParallelConfig(
+        grad_reduce_in_fp32=True,
+        use_distributed_optimizer=True,
+        overlap_grad_reduce=True,
+        bucket_size=100000,
+    )
+    assert resolve_domain_bucket_sizes(buffer_groups, explicit_cfg.bucket_size, explicit_cfg) == {
+        False: 100000,
+        True: 100000,
+    }
+    assert resolve_domain_bucket_sizes(buffer_groups, None, ddp_config) == {False: None, True: None}

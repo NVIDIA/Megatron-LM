@@ -94,7 +94,8 @@ class DistributedDataParallelConfig:
     num_buckets: Optional[int] = None
     """Number of buckets for data-parallel communication. Should only specify one of
        `bucket_size` and `num_buckets`. If `num_buckets` is specified, `bucket_size`
-       will be determined at runtime."""
+       will be determined at runtime (resolved independently per dense and expert-parallel
+       domain on MoE models with both parameter domains)."""
 
     _bucket_size_resolved: bool = field(default=False, repr=False)
     """Whether bucket_size has been resolved from the model and process-group size.

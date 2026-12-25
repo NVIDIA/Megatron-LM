@@ -15,6 +15,7 @@ from megatron.core.distributed.param_and_grad_buffer import (
     _compute_default_per_buffer_param_layout,
     _param_uses_quantized_storage,
     group_params_for_buffers,
+    resolve_domain_bucket_sizes,
 )
 from megatron.core.distributed.param_gather import (
     _compact_param_gather_uses_grad_buffer,
@@ -627,8 +628,10 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
 
         validate_layer_wise_param_layout(param_layout)
         buffer_groups = group_params_for_buffers(params, ddp_config.grad_reduce_in_fp32)
+        domain_bucket_sizes = resolve_domain_bucket_sizes(buffer_groups, bucket_size, ddp_config)
         layouts = {}
         for buffer_key, (group_params, param_indices) in buffer_groups.items():
+            effective_bucket_size = domain_bucket_sizes[buffer_key.is_expert_parallel]
             if buffer_key.is_expert_parallel:
                 dp_world_size = (
                     expert_data_parallel_world_size
@@ -642,7 +645,9 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             # layout; non-LayerWise params (e.g. Adam-managed embeddings, biases)
             # get DistOpt's byte-level layout.
             if buffer_key.is_managed_by_layer_wise_optimizer and param_layout == 'compact':
-                layout = _compute_default_per_buffer_param_layout(group_params, bucket_size)
+                layout = _compute_default_per_buffer_param_layout(
+                    group_params, effective_bucket_size
+                )
                 layout.param_indices = param_indices
                 layouts[buffer_key] = layout
                 continue
@@ -653,7 +658,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             else:
                 compute_per_buffer_layout = DistributedOptimizer._compute_per_buffer_param_layout
             layouts[buffer_key] = compute_per_buffer_layout(
-                group_params, bucket_size, dp_world_size, ddp_config, param_indices
+                group_params, effective_bucket_size, dp_world_size, ddp_config, param_indices
             )
         return FullParamLayout(layouts=layouts)
 

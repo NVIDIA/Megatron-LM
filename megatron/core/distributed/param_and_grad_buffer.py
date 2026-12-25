@@ -1005,6 +1005,35 @@ def group_params_for_buffers(
     return result
 
 
+def resolve_domain_bucket_sizes(
+    buffer_groups: Dict[BufferKey, Tuple[List[torch.nn.Parameter], List[int]]],
+    bucket_size: Optional[int],
+    ddp_config: DistributedDataParallelConfig,
+) -> Dict[bool, Optional[int]]:
+    """Resolve per-domain (dense vs expert-parallel) bucket sizes for ``ddp_config.num_buckets``.
+
+    For MoE models with both dense and expert-parallel parameters, resolving a single global
+    ``total_params // num_buckets`` lets the much larger expert parameter pool inflate dense
+    bucket sizes, producing oversized trailing dense buckets at the end of backward. Splitting
+    ``num_buckets`` independently across the dense and expert domains keeps both domains
+    balanced while staying identical to ``bucket_size`` for single-domain models.
+    """
+    if bucket_size is None or ddp_config.num_buckets is None:
+        return {False: bucket_size, True: bucket_size}
+
+    domain_numel = {False: 0, True: 0}
+    for buffer_key, (group_params, _) in buffer_groups.items():
+        domain_numel[buffer_key.is_expert_parallel] += sum(p.data.nelement() for p in group_params)
+
+    if domain_numel[False] == 0 or domain_numel[True] == 0:
+        return {False: bucket_size, True: bucket_size}
+
+    return {
+        is_expert_parallel: max(1, numel // ddp_config.num_buckets)
+        for is_expert_parallel, numel in domain_numel.items()
+    }
+
+
 def _compute_default_per_buffer_param_layout(
     params: List[torch.nn.Parameter], bucket_size: Optional[int]
 ) -> 'PerBufferParamLayout':
