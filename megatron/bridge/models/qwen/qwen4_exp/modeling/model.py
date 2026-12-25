@@ -37,6 +37,7 @@ from megatron.core.transformer.transformer_layer import (
     HyperConnectionTransformerLayer,
     TransformerLayerSubmodules,
 )
+from megatron.core.utils import get_pg_size
 
 if TYPE_CHECKING:
     from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_config import Qwen4ExpTransformerConfig
@@ -200,9 +201,10 @@ class Qwen4ExpHybridModel(HybridModel):
         **kwargs: object,
     ) -> torch.Tensor:
         """Execute the language decoder, retaining raw IDs for PLE with VLM embeddings."""
-        if padding_mask is not None:
+        is_packed_thd = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
+        if padding_mask is not None and not is_packed_thd:
             raise NotImplementedError(
-                "Qwen4-Exp padding masks are not supported yet; use packed inputs."
+                "Qwen4-Exp padding masks are only supported with packed THD inputs."
             )
         if inference_context is not None or kwargs.get("inference_params") is not None:
             raise NotImplementedError("Qwen4-Exp does not support cached inference yet.")
@@ -212,13 +214,15 @@ class Qwen4ExpHybridModel(HybridModel):
                     "Qwen4-Exp PLE requires raw input_ids, including with decoder_input."
                 )
             cu_seqlens = None
-            if packed_seq_params is not None and packed_seq_params.qkv_format == "thd":
+            if is_packed_thd:
                 cu_seqlens = packed_seq_params.cu_seqlens_q_padded
                 if cu_seqlens is None:
                     cu_seqlens = packed_seq_params.cu_seqlens_q
             for layer in self.decoder.layers:
                 if layer.per_layer_embedding is not None:
-                    layer.per_layer_embedding.prepare(input_ids, cu_seqlens)
+                    layer.per_layer_embedding.prepare(
+                        input_ids, cu_seqlens, packed_seq_params=packed_seq_params
+                    )
 
         if decoder_input is None:
             decoder_input = self.embedding(input_ids=input_ids, position_ids=position_ids)
@@ -227,6 +231,38 @@ class Qwen4ExpHybridModel(HybridModel):
                     decoder_input, group=self.pg_collection.tp
                 )
         decoder_input = decoder_input.repeat(1, 1, self.config.mhc_num_residual_streams)
+
+        forward_padding_mask = None
+        if padding_mask is not None:
+            if padding_mask.dim() != 2:
+                raise ValueError(
+                    f"Qwen4-Exp packed padding_mask must be 2D [B, S], "
+                    f"got shape {tuple(padding_mask.shape)}."
+                )
+            tp_size = get_pg_size(self.pg_collection.tp) if self.config.sequence_parallel else 1
+            if padding_mask.shape[0] != decoder_input.shape[1] or padding_mask.shape[1] not in (
+                decoder_input.shape[0],
+                decoder_input.shape[0] * tp_size,
+            ):
+                raise ValueError(
+                    f"Qwen4-Exp packed padding_mask shape {tuple(padding_mask.shape)} mismatches "
+                    f"decoder_input shape {tuple(decoder_input.shape[:2])} "
+                    f"(sp={self.config.sequence_parallel}, tp={tp_size})."
+                )
+            if (
+                self.config.sequence_parallel
+                and tp_size > 1
+                and padding_mask.shape[1] == decoder_input.shape[0] * tp_size
+            ):
+                padding_mask = (
+                    tensor_parallel.scatter_to_sequence_parallel_region(
+                        padding_mask.transpose(0, 1).contiguous(), group=self.pg_collection.tp
+                    )
+                    .transpose(0, 1)
+                    .contiguous()
+                )
+            forward_padding_mask = padding_mask
+
         multimodal_rope = isinstance(self.rotary_pos_emb, _Qwen4ExpMultimodalRotaryEmbedding)
         if multimodal_rope:
             self.rotary_pos_emb.position_ids = position_ids
@@ -240,6 +276,7 @@ class Qwen4ExpHybridModel(HybridModel):
                 labels=labels,
                 runtime_gather_output=runtime_gather_output,
                 packed_seq_params=packed_seq_params,
+                padding_mask=forward_padding_mask,
                 **kwargs,
             )
         finally:

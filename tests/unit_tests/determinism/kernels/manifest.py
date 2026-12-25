@@ -1706,15 +1706,27 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="qwen4_exp_sparse_attention",
         sources=(
             "megatron/bridge/models/qwen/qwen4_exp/modeling/qsa.py",
+            "megatron/bridge/models/qwen/qwen4_exp/modeling/qsa_kernels.py",
             "megatron/bridge/models/qwen/qwen4_exp/modeling/qsa_selection.py",
         ),
         tests=(K + "test_qwen4_exp_kernels.py",),
-        kind="torch.compile",
-        notes="Qwen Sparse Attention runs compiled FlexAttention over the selected key blocks; the "
-        "replay covers the output and the query, key and value gradients, batched and packed. The "
-        "detached indexer mean-pools block keys with an FP32 index_add_ and packs the top-k blocks "
-        "into bitsets with an integer scatter_add_; that replay runs under "
-        "torch.use_deterministic_algorithms(True), as --deterministic-mode sets it.",
+        kind="triton",
+        notes="Qwen Sparse Attention supports compiled FlexAttention and Triton block-level GQAK "
+        "over the selected key blocks; the replay covers both backends' outputs and query, key "
+        "and value gradients, batched and packed, under torch.use_deterministic_algorithms(True) "
+        "(where the Triton backward uses a single-wave, atomic-free sorted-CSR reduction). The "
+        "detached indexer replays both bitset selection and the Triton BF16 scorer + Radix Top-K "
+        "compact selector.",
+    ),
+    KernelEntry(
+        name="qwen4_exp_ple_halo_conv",
+        sources=("megatron/bridge/models/qwen/qwen4_exp/modeling/cp_utils.py",),
+        tests=(K + "test_qwen4_exp_kernels.py",),
+        kind="triton",
+        notes="Context-parallel PLE causal dilated depthwise convolution uses a fixed-tap Triton "
+        "gather-multiply-sum kernel for forward and input gradients and a fixed-partition FP32 "
+        "partial-sum reduction for weight gradients (no atomics). The replay covers outputs and "
+        "input/weight gradients under contention.",
     ),
     KernelEntry(
         name="qwen4_exp_frozen_ep_ngram_lookup",

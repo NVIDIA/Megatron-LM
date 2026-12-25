@@ -50,15 +50,22 @@ try:
 except ImportError:  # pragma: no cover - torch built without distributed support
     dist_nn_functional = None
 
+from megatron.bridge.models.qwen.qwen4_exp.modeling.cp_utils import (
+    CPZigzagMeta,
+    cp_causal_dilated_conv,
+    gather_unzigzag_nograd,
+    get_cp_zigzag_meta_from_cu,
+)
 from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
 from megatron.bridge.models.qwen.qwen4_exp.modeling.gated_residual import (
     gated_residual_group_rmsnorm,
 )
+from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group, resolve_tp_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.layers import VocabParallelEmbedding
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.utils import get_pg_rank, get_pg_size
+from megatron.core.utils import ensure_params_ready, get_pg_rank, get_pg_size
 
 _MASK64 = (1 << 64) - 1
 _SPLITMIX_GAMMA = 0x9E3779B97F4A7C15
@@ -383,9 +390,17 @@ class PerLayerEmbedding(MegatronModule):
 
         self.tp_group = pg_collection.tp
         self.cp_group = pg_collection.cp
+        self._tp_cp_group = getattr(pg_collection, "tp_cp", None)
+        self._active_cp_group: Optional[torch.distributed.ProcessGroup] = self.cp_group
+        self._active_tp_cp_group: Optional[torch.distributed.ProcessGroup] = self._tp_cp_group
+        self._cp_packed_seq_params: Optional[PackedSeqParams] = None
         self._ngram_ids: Optional[Tensor] = None
         self._position_in_segment: Optional[Tensor] = None
         self._position_in_sequence: Optional[Tensor] = None
+        self._cp_prepared = False
+        self._cp_token_ids: Optional[Tensor] = None
+        self._cp_cu_seqlens: Optional[Tensor] = None
+        self._cp_ple_meta: Optional[CPZigzagMeta] = None
 
     def estimate_flops(
         self,
@@ -413,16 +428,41 @@ class PerLayerEmbedding(MegatronModule):
         )
 
     # ------------------------------------------------------------------ inputs
-    def prepare(self, token_ids: Tensor, cu_seqlens: Optional[Tensor] = None) -> None:
+    def prepare(
+        self,
+        token_ids: Tensor,
+        cu_seqlens: Optional[Tensor] = None,
+        packed_seq_params: Optional[PackedSeqParams] = None,
+    ) -> None:
         """Stash the n-gram ids and positions for the next forward pass.
 
         Args:
-            token_ids: [b, s] raw token ids of the full (not sequence-parallel-sharded) batch.
+            token_ids: [b, s_local] raw token ids (CP-sharded when CP > 1, not SP-sharded).
             cu_seqlens: Packed-sequence boundaries for THD inputs (``[1, T]`` token ids).
+            packed_seq_params: Optional packed-sequence metadata for dynamic CP group resolution.
         """
-        assert (
-            get_pg_size(self.cp_group) == 1
-        ), "PerLayerEmbedding does not support context parallelism."
+        cp_group = resolve_cp_group(self.cp_group, packed_seq_params)
+        tp_cp_group = resolve_tp_cp_group(
+            self._tp_cp_group,
+            packed_seq_params,
+            sequence_parallel=bool(self.config.sequence_parallel),
+            tp_group=self.tp_group,
+        )
+        self._active_cp_group = cp_group
+        self._active_tp_cp_group = tp_cp_group
+        self._cp_packed_seq_params = packed_seq_params
+        if get_pg_size(cp_group) > 1:
+            self._cp_token_ids = token_ids
+            self._cp_cu_seqlens = cu_seqlens
+            self._cp_prepared = False
+            self._ngram_ids = None
+            self._position_in_sequence = None
+            self._cp_ple_meta = None
+            return
+        self._cp_prepared = False
+        self._cp_token_ids = None
+        self._cp_cu_seqlens = None
+        self._cp_ple_meta = None
         with torch.no_grad():
             self._ngram_ids = self.ple_embedding.compute_ngram_ids(token_ids, cu_seqlens)
             # Conv taps must not read across packed-sequence boundaries.
@@ -433,6 +473,32 @@ class PerLayerEmbedding(MegatronModule):
                 doc_index = torch.searchsorted(starts, positions, right=True) - 1
                 positions = positions - starts[doc_index.clamp_min(0)]
             self._position_in_sequence = positions.unsqueeze(0).expand(batch_size, -1).contiguous()
+
+    @torch.no_grad()
+    def _prepare_cp_deferred(self) -> None:
+        tok_local = self._cp_token_ids
+        if tok_local is None:
+            raise RuntimeError("PerLayerEmbedding.prepare() must be called before forward().")
+        cp_group = self._active_cp_group if self._active_cp_group is not None else self.cp_group
+        batch_size, s_local = tok_local.shape
+        cu_seqlens = self._cp_cu_seqlens
+        meta = get_cp_zigzag_meta_from_cu(
+            s_local,
+            batch_size,
+            cu_seqlens,
+            cp_group,
+            tok_local.device,
+            cache_owner=self._cp_packed_seq_params,
+        )
+        tok_sb = tok_local.transpose(0, 1).contiguous()
+        full_tok = (
+            gather_unzigzag_nograd(tok_sb, cp_group, meta.idx_unzigzag).transpose(0, 1).contiguous()
+        )
+        full_ngram_ids = self.ple_embedding.compute_ngram_ids(full_tok, cu_seqlens)
+        self._ngram_ids = full_ngram_ids.index_select(1, meta.local_to_global).contiguous()
+        self._position_in_sequence = meta.pos_local.to(torch.long).contiguous()
+        self._cp_ple_meta = meta
+        self._cp_prepared = True
 
     def _local_positions(self, seq_len_local: int) -> Tensor:
         """[s_local, b] positions (within their document) of this rank's tokens."""
@@ -487,17 +553,22 @@ class PerLayerEmbedding(MegatronModule):
 
     # ------------------------------------------------------------------ forward
     def forward(self, hidden_states: Tensor) -> Tensor:
-        """[s_local, b, n*C] streams -> [s_local, b, n*C] PLE update (to be added by the layer)."""
+        """[s_input, b, n*C] streams -> [s_input, b, n*C] PLE update (to be added by the layer)."""
+        cp_group = self._active_cp_group if self._active_cp_group is not None else self.cp_group
+        cp_size = get_pg_size(cp_group)
+        if cp_size > 1 and not self._cp_prepared:
+            self._prepare_cp_deferred()
         if self._ngram_ids is None:
             raise RuntimeError("PerLayerEmbedding.prepare() must be called before forward().")
-        s_local, batch_size, hc_hidden_size = hidden_states.shape
+        s_input, batch_size, hc_hidden_size = hidden_states.shape
         n, C = self.n, self.hidden_size
         dtype = hidden_states.dtype
 
-        embeddings = self.ple_embedding(self._ngram_ids).to(dtype)  # [s_local, b, embed_dim]
+        embeddings = self.ple_embedding(self._ngram_ids).to(dtype)  # [s_input, b, embed_dim]
         assert (
-            embeddings.shape[0] == s_local
-        ), f"PLE embeddings cover {embeddings.shape[0]} tokens but the layer input has {s_local}"
+            embeddings.shape[0] == s_input
+        ), f"PLE embeddings cover {embeddings.shape[0]} tokens but the layer input has {s_input}"
+        ensure_params_ready((self.norm_key.weight, self.norm_query.weight, self.norm_conv.weight))
         key = gated_residual_group_rmsnorm(
             self.key_proj(embeddings), self.norm_key.weight, n, self.norm_eps
         )
@@ -506,15 +577,25 @@ class PerLayerEmbedding(MegatronModule):
             hidden_states, self.norm_query.weight, n, self.norm_eps
         )
 
-        gate = (key.view(s_local, batch_size, n, C) * query.view(s_local, batch_size, n, C)).sum(
+        gate = (key.view(s_input, batch_size, n, C) * query.view(s_input, batch_size, n, C)).sum(
             dim=-1, keepdim=True
         ) / math.sqrt(C)
         gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
         gated_value = (torch.sigmoid(gate) * value.unsqueeze(-2)).to(dtype)  # [s, b, n, C]
-        gated_value = gated_value.view(s_local, batch_size, hc_hidden_size)
+        gated_value = gated_value.view(s_input, batch_size, hc_hidden_size)
         gated_value_normed = gated_residual_group_rmsnorm(
             gated_value, self.norm_conv.weight, n, self.norm_eps
         )
-        positions = self._local_positions(s_local)
-        conv_out = self._causal_dilated_conv(gated_value_normed, positions)
+        if cp_size > 1:
+            conv_out = cp_causal_dilated_conv(
+                self,
+                gated_value_normed,
+                cp_group=cp_group,
+                tp_cp_group=self._active_tp_cp_group,
+                packed_seq_params=self._cp_packed_seq_params,
+            )
+        else:
+            ensure_params_ready((self.conv1d.weight,))
+            positions = self._local_positions(s_input)
+            conv_out = self._causal_dilated_conv(gated_value_normed, positions)
         return gated_value + F.silu(conv_out)
