@@ -1331,11 +1331,12 @@ class TestMambaPrefixCaching(PrefixCachingTestBase):
 
     @pytest.mark.internal
     def test_batch_invariant_mamba_prefix_cache_alignment(self):
-        ctx = self._mctx(batch_invariant_mode=True)
+        # max_tokens (512) < max_sequence_length (4096) requires chunked prefill.
+        ctx = self._mctx(batch_invariant_mode=True, enable_chunked_prefill=True)
         assert ctx.enable_prefix_caching
         assert ctx.mamba_slot_allocator is not None
         with pytest.raises(AssertionError, match="multiple of ssm_chunk_alignment"):
-            self._mctx(batch_invariant_mode=True, block_size_tokens=32)
+            self._mctx(batch_invariant_mode=True, block_size_tokens=32, enable_chunked_prefill=True)
 
     @pytest.mark.internal
     def test_batch_invariant_mamba_cached_suffix_uses_compute_budget(self):
@@ -1351,7 +1352,10 @@ class TestMambaPrefixCaching(PrefixCachingTestBase):
     @pytest.mark.internal
     def test_batch_invariant_mamba_chunked_prefill_scheduler_alignment(self):
         ctx = self._mctx(
-            block_size_tokens=32, batch_invariant_mode=True, enable_prefix_caching=False
+            block_size_tokens=32,
+            batch_invariant_mode=True,
+            enable_prefix_caching=False,
+            enable_chunked_prefill=True,
         )
         engine = _StubEngine(ctx, enable_chunked_prefill=True)
         chunk = ctx.mamba_chunk_size
@@ -1527,7 +1531,7 @@ class TestMambaPrefixCaching(PrefixCachingTestBase):
             return MAX_INTERMEDIATE_OFFSETS_PER_REQUEST * ctx.max_requests
 
         # Token-limited regime: many requests, so the token budget is tighter.
-        ctx = self._mctx(block_size_tokens=256, max_tokens=2048)
+        ctx = self._mctx(block_size_tokens=256, max_tokens=2048, max_sequence_length=2048)
         assert ctx.max_requests >= 3  # ensure this regime is actually token-limited
         expected = min(token_based(ctx), request_based(ctx))
         assert expected == token_based(ctx)  # token bound wins here
@@ -1541,7 +1545,9 @@ class TestMambaPrefixCaching(PrefixCachingTestBase):
         # 3 * max_requests is the tighter bound. This is the case the token-only
         # formula over-allocated for (e.g. 1 request + 16384 tokens once reserved
         # 65 scratch slots a single request could never fill).
-        ctx2 = self._mctx(block_size_tokens=256, max_tokens=2048, max_requests=2)
+        ctx2 = self._mctx(
+            block_size_tokens=256, max_tokens=2048, max_sequence_length=2048, max_requests=2
+        )
         expected2 = min(token_based(ctx2), request_based(ctx2))
         assert expected2 == request_based(ctx2)  # request bound wins here
         assert expected2 < token_based(ctx2)  # ...and it is strictly tighter
@@ -1557,7 +1563,7 @@ class TestMambaPrefixCaching(PrefixCachingTestBase):
         # Fill the token budget with fresh multi-block prefills and confirm the
         # extracted count never exceeds the scratch buffer.
         bs = 256
-        ctx = self._mctx(block_size_tokens=bs, max_tokens=2048, max_sequence_length=4096)
+        ctx = self._mctx(block_size_tokens=bs, max_tokens=2048, max_sequence_length=2048)
         budget = ctx.max_mamba_intermediate_states_per_step
 
         # Non-block-aligned 2.5-block prefills (each crosses a block boundary on a
@@ -1601,7 +1607,7 @@ class TestMambaPrefixCaching(PrefixCachingTestBase):
         import math
 
         bs = 256
-        ctx = self._mctx(block_size_tokens=bs, max_tokens=2048, max_sequence_length=4096)
+        ctx = self._mctx(block_size_tokens=bs, max_tokens=2048, max_sequence_length=2048)
         assert ctx.mamba_chunk_size == 128  # bs=256 is a multiple of mamba chunk 128
         budget = ctx.max_mamba_intermediate_states_per_step
 
