@@ -285,7 +285,9 @@ class RandomSeedDataset(Dataset):
 
     def __init__(self, dataset, seed):
         self.base_seed = seed
-        self.curr_seed = seed
+        # DataLoader workers can start before the sampler advances the epoch and
+        # persistent workers keep their dataset copies across iterations.
+        self._epoch = torch.zeros((), dtype=torch.long, device="cpu").share_memory_()
         self.dataset = dataset
 
     def __len__(self):
@@ -298,7 +300,12 @@ class RandomSeedDataset(Dataset):
         Args:
             epoch: The epoch number to use as the seed offset.
         """
-        self.curr_seed = self.base_seed + epoch
+        self._epoch.fill_(epoch)
+
+    @property
+    def curr_seed(self):
+        """Return the seed for the epoch shared by the sampler and its workers."""
+        return self.base_seed + self._epoch.item()
 
     def __getitem__(self, idx):
         seed = idx + self.curr_seed
