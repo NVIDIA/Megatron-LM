@@ -1524,7 +1524,9 @@ class TELinear(te.pytorch.Linear):
     parallel_mode currently supports 3 different values:
         - "column": Split the weight matrix along output dimension (used in TEColumnParallelLinear)
         - "row": Split the weight matrix along input dimension (used in TERowParallelLinear)
-        - "duplicated": No tensor parallelism and weight is duplicated across TP ranks
+        - "duplicated": The weight is replicated across TP ranks. Without sequence
+          parallelism, non-expert callers must supply full gradients on each rank.
+          Gradient finalization averages these replicas before the optimizer step.
         - Note: For expert linear layers, we will disable communication logic here
                 as TP communication is handled in token_dispatcher.
     """
@@ -1743,9 +1745,11 @@ class TELinear(te.pytorch.Linear):
                 # Reduce the gradient on DP group
                 setattr(param, "allreduce", True)
                 if parallel_mode == "duplicated":
-                    # Reduce the gradient further on the TP group since the weight is
-                    # duplicated across TP ranks
+                    # SP partitions the sequence, so the finalizer sums partial gradients.
                     setattr(param, "sequence_parallel", self.config.sequence_parallel)
+                    # Average full gradients to reconcile rounding differences between DP groups.
+                    if not self.config.sequence_parallel:
+                        setattr(param, "average_gradients_across_tp_domain", True)
                     # Mark as NOT tensor parallel since weight is duplicated
                     setattr(param, "tensor_model_parallel", False)
 
