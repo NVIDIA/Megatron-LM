@@ -29,14 +29,24 @@ class _ReduceScatterWithFP32AccumulationWorkHandle:
         if self.all_to_all_handle is not None:
             self.all_to_all_handle.wait()
 
-        # Accumulate into a fp32 sum.
-        output_tensor_in_fp32 = torch.sum(
-            self.all_to_all_output_tensor.view((self.world_size, -1)), dim=0, dtype=torch.float32
-        )
-        assert output_tensor_in_fp32.dtype == torch.float32
+        if self.output_tensor.dtype == torch.float32 and self.output_tensor.is_contiguous():
+            torch.sum(
+                self.all_to_all_output_tensor.view((self.world_size, -1)),
+                dim=0,
+                dtype=torch.float32,
+                out=self.output_tensor.view(-1),
+            )
+        else:
+            # Accumulate into a fp32 sum.
+            output_tensor_in_fp32 = torch.sum(
+                self.all_to_all_output_tensor.view((self.world_size, -1)),
+                dim=0,
+                dtype=torch.float32,
+            )
+            assert output_tensor_in_fp32.dtype == torch.float32
 
-        # Copy downcasted sum into output_tensor.
-        self.output_tensor.copy_(output_tensor_in_fp32.view(self.output_tensor.shape))
+            # Copy downcasted sum into output_tensor.
+            self.output_tensor.copy_(output_tensor_in_fp32.view(self.output_tensor.shape))
 
 
 class _CompletedWorkHandle:

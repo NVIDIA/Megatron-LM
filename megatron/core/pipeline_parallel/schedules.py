@@ -919,6 +919,12 @@ def forward_backward_no_pipelining(
                 and model_chunk.ddp_config.overlap_param_gather
             ):
                 model_chunk.synchronize_param_gather()
+        if config.gtp_weight_remat_size > 1 or config.expert_gtp_weight_remat_size > 1:
+            from megatron.core.tensor_parallel.gtp_api import (
+                wait_for_gtp_all_gather_on_current_stream,
+            )
+
+            wait_for_gtp_all_gather_on_current_stream()
 
     if config.timers is not None:
         config.timers('forward-backward').stop()
@@ -2146,6 +2152,12 @@ def forward_backward_pipelining_with_interleaving(
     # Restore config.grad_sync_func and config.param_sync_func.
     if forward_only:
         config.grad_sync_func, config.param_sync_func = grad_sync_func, param_sync_func
+        if config.gtp_weight_remat_size > 1 or config.expert_gtp_weight_remat_size > 1:
+            from megatron.core.tensor_parallel.gtp_api import (
+                wait_for_gtp_all_gather_on_current_stream,
+            )
+
+            wait_for_gtp_all_gather_on_current_stream()
 
     if config.timers is not None:
         config.timers('forward-backward').stop()
@@ -2592,6 +2604,12 @@ def forward_backward_pipelining_without_interleaving(
 
     if getattr(config, 'fine_grained_activation_offloading', False):
         _reset_activation_offload(pg_collection)
+    if forward_only and (
+        config.gtp_weight_remat_size > 1 or config.expert_gtp_weight_remat_size > 1
+    ):
+        from megatron.core.tensor_parallel.gtp_api import wait_for_gtp_all_gather_on_current_stream
+
+        wait_for_gtp_all_gather_on_current_stream()
 
     if config.timers is not None:
         config.timers('forward-backward').stop()

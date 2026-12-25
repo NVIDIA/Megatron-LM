@@ -725,9 +725,9 @@ def _worker_ddp_grad_ready_counts(rank, world_size, port, repeated_layer=False, 
         return
 
     # DDP's golden gate needs the count IDENTICAL every iteration, not equal to 1.
-    # Scoped to output_layer, so only it collapses; the embedding keeps one fire per backward.
+    # Both output_layer and word_embeddings collapse their repeated backwards when accumulating.
     expected = {
-        "embedding.word_embeddings.weight": 1 + MTP_NUM_LAYERS,
+        "embedding.word_embeddings.weight": 1 if accumulate else 1 + MTP_NUM_LAYERS,
         "output_layer.weight": 1 if accumulate else 1 + MTP_NUM_LAYERS,
     }
     for name, exp in expected.items():
