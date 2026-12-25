@@ -103,8 +103,9 @@ def _collective_case(name, group, buffers):
     ep_max = _dev_scalar(per_rank_max)
     local, total = counts[rank], sum(counts)
 
-    if name == "reduce_scatter_v":
-        inp, hdl = symm(0, (per_rank_max * world, _HIDDEN))
+    if name in ("reduce_scatter_v", "reduce_scatter_v_cast"):
+        dtype = torch.float32 if name == "reduce_scatter_v_cast" else bf16
+        inp, hdl = symm(0, (per_rank_max * world, _HIDDEN), dtype)
         out = torch.empty(local, _HIDDEN, device="cuda", dtype=bf16)
 
         def call():
@@ -148,7 +149,14 @@ def _collective_case(name, group, buffers):
 
 
 @pytest.mark.parametrize(
-    "case", ["all_gather", "reduce_scatter", "reduce_scatter_v", "all_gather_v_3tensor"]
+    "case",
+    [
+        "all_gather",
+        "reduce_scatter",
+        "reduce_scatter_v",
+        "reduce_scatter_v_cast",
+        "all_gather_v_3tensor",
+    ],
 )
 def test_pdl_collective_launch_is_bit_exact(case, monkeypatch, nvls_group):
     """Every rank launches its NVLS collective with PDL right after a producer that writes the
@@ -158,3 +166,30 @@ def test_pdl_collective_launch_is_bit_exact(case, monkeypatch, nvls_group):
     assert_pdl_launch_bit_exact(
         monkeypatch, **_collective_case(case, group, buffers), what=case, group=group
     )
+
+
+def test_reduce_scatter_v_casts_after_fp32_sum(nvls_group):
+    """Compare with a separate cast, including an empty rank and a partial final tile."""
+    from megatron.core.inference.communication import torch_symm_triton as st
+
+    group, buffers = nvls_group
+    rank = torch.distributed.get_rank(group)
+    world = torch.distributed.get_world_size(group)
+    # Four FP32 elements fit in the last 128-bit load. The BF16 row is only 8-byte aligned.
+    hidden = 4100
+    counts = [2 * r for r in range(world)]
+    offset = _dev_scalar(sum(counts[:rank]))
+    maximum = _dev_scalar(max(counts))
+    buf = buffers[0].maybe_get_tensor([sum(counts), hidden], torch.float32)
+    inp = buf["tensor"]
+    # Exactly representable multiples avoid dependence on the switch's summation order.
+    inp.copy_(seeded_randn(inp, 1000 + rank).mul(1024).round())
+    # Rounding the operands before reduction would lose the residual.
+    inp[:, 0] = (257.0, -256.0)[rank] if rank < 2 else 0.0
+    args = (inp, buf["handle"], offset, maximum, max(counts))
+    reference = torch.empty(counts[rank], hidden, dtype=torch.float32, device="cuda")
+    actual = torch.empty_like(reference, dtype=torch.bfloat16)
+    st.multimem_reduce_scatter_v(reference, *args)
+    st.multimem_reduce_scatter_v(actual, *args)
+    assert torch.equal(actual.view(torch.int16), reference.bfloat16().view(torch.int16))
+    assert (actual[:, 0] == 1).all()
