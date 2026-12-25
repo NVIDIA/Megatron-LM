@@ -294,3 +294,24 @@ class TestGradNormWithModuleLocalGTP:
         )
 
         assert len(optimizer.get_grads_for_grad_norm()) == 1
+
+
+def test_whole_matrix_empty_local_shard_handling():
+    """whole_matrix empty local shards are skipped by optimizer groups and contribute zero norm."""
+    from megatron.core.optimizer import OptimizerConfig, _get_param_groups
+    from megatron.core.tensor_parallel.gtp_placements import WholeMatrixPlacement
+    from megatron.training.utils import common_utils
+
+    Utils.initialize_distributed()
+    owner = torch.nn.Parameter(torch.full((4, 4), 2.0, device="cuda"))
+    owner.gtp_placement = WholeMatrixPlacement(has_local_shard=True, matrix_shape=(4, 4))
+    empty = torch.nn.Parameter(torch.empty(0, 4, device="cuda"))
+    empty.gtp_placement = WholeMatrixPlacement(has_local_shard=False, matrix_shape=(4, 4))
+
+    mod = torch.nn.Module()
+    mod.owner, mod.empty = owner, empty
+    groups = _get_param_groups([mod], OptimizerConfig(), None)
+    assert [id(p) for g in groups for p in g["params"]] == [id(owner)]
+
+    assert common_utils._compute_norm_2([empty, empty]).item() == 0.0
+    assert common_utils._compute_norm_2([owner, empty]).item() == pytest.approx(64.0)

@@ -1442,10 +1442,10 @@ def validate_args(args, defaults={}):
             "--dist-ckpt-optim-fully-reshardable)."
         )
 
-        # GTP with the mxfp8 recipe requires --fp8-param-gather: GTP keeps no bf16 weight and
+        # FP8 GTP with the mxfp8 recipe requires --fp8-param-gather: it keeps no bf16 weight and
         # relies on the optimizer maintaining the fp8 shard (the forward all-gathers fp8 and does
         # not re-quantize). Without fp8-param-gather the fp8 forward weight would never be updated.
-        if getattr(args, 'fp8_recipe', None) == 'mxfp8':
+        if args.fp8 and getattr(args, 'fp8_recipe', None) == 'mxfp8':
             assert getattr(args, 'fp8_param_gather', False), (
                 "GTP + mxfp8 requires --fp8-param-gather (the optimizer maintains the fp8 shard; "
                 "GTP does not keep or re-quantize a bf16 weight)."
@@ -2424,6 +2424,7 @@ def _add_network_size_args(parser):
         "gtp_weight_remat_size",
         # internal/derived: controlled only via --expert-tensor-parallel-num-weight-shards
         "expert_gtp_weight_remat_size",
+        "gtp_storage_placement",
         # Constructed from the dedicated flat CLI arguments below.
         "wide_residual",
         # Parsed manually as a JSON object below.
@@ -3101,6 +3102,11 @@ def _add_distributed_args(parser):
                        default=False, help='If set, use a reduce-scatter implementation which sends lower-precision '
                        'values over the wire (using an all-to-all to keep total communication overhead in line '
                        'with the standard ring implementation) but performs accumulation locally in FP32.')
+    group.add_argument('--gtp-storage-placement', choices=['row_shard', 'whole_matrix'],
+                       default='row_shard', help='GTP weight storage placement. whole_matrix stores '
+                       'complete matrices on one owner rank so Muon updates them locally '
+                       '(currently applies to routed-expert grouped weights). Requires BF16 or '
+                       'native MXFP8, TP=ETP=PP=CP=1 and eager execution.')
     group.add_argument('--gtp-remat-reduce-scatter-with-fp32-accumulation', action='store_true',
                        default=False, help='Same trade as --ddp-reduce-scatter-with-fp32-accumulation, but for '
                        'the wgrad reduce-scatter GTP weight-remat performs over the gtp_remat axis: send '

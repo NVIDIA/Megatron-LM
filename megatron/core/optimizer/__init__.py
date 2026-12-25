@@ -370,7 +370,8 @@ def _get_param_groups(
 
     for model_chunk in model_chunks:
         for name, param in model_chunk.named_parameters():
-            if not param.requires_grad:
+            # Empty local shards (e.g. GTP whole_matrix) carry no optimizer state.
+            if not param.requires_grad or param.numel() == 0:
                 continue
 
             uses_default_config = False

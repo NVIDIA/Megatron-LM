@@ -17,6 +17,7 @@ import torch
 from torch.optim.optimizer import ParamsT
 
 from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
+from megatron.core.tensor_parallel.gtp_api import is_gtp_row_sharded
 from megatron.core.utils import (
     get_emerging_optimizers_version,
     get_pg_rank,
@@ -469,15 +470,15 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
             resolve_gtp_remat_group(self.pg_collection, is_expert) if self.pg_collection else None
         )
 
-        # Parameters with is_gtp_weight_remat=False are not sharded along the
-        # GTP process group, and do not require all-gathering prior to
-        # orthogonalization.
-        gtp_active = (
+        # Parameters whose dim 0 is not row-sharded across the GTP group (including
+        # whole_matrix weights) already hold complete matrices locally and need no
+        # GTP all-gather prior to orthogonalization.
+        gtp_row_sharded = (
             gtp_remat_group is not None
             and get_pg_size(gtp_remat_group) > 1
-            and getattr(p, 'is_gtp_weight_remat', False)
+            and is_gtp_row_sharded(p)
         )
-        gtp_remat_size = get_pg_size(gtp_remat_group) if gtp_active else 1
+        gtp_remat_size = get_pg_size(gtp_remat_group) if gtp_row_sharded else 1
 
         mode = self.tp_mode
         if mode == "auto":
@@ -489,7 +490,7 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
                 # Scoped to dense (GTP) weights for now; expert weights keep today's default.
                 mode = (
                     self._resolve_tp_mode(p.shape[0] * gtp_remat_size, p.shape[1], gtp_remat_size)
-                    if gtp_active and not is_expert
+                    if gtp_row_sharded and not is_expert
                     else "duplicated"
                 )
 
@@ -522,7 +523,7 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
             ]
             return torch.cat(qkv_grads, dim=1).view(grad.shape)
 
-        if not gtp_active:
+        if not gtp_row_sharded:
             return scaled_orthogonalize_fn_with_qkv_split(grad)
 
         gtp_rank = get_pg_rank(gtp_remat_group)
@@ -654,14 +655,14 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         gtp_remat_group = (
             resolve_gtp_remat_group(self.pg_collection, is_expert) if self.pg_collection else None
         )
-        gtp_active = (
+        gtp_row_sharded = (
             gtp_remat_group is not None
             and get_pg_size(gtp_remat_group) > 1
-            and getattr(p, 'is_gtp_weight_remat', False)
+            and is_gtp_row_sharded(p)
         )
-        pad_length = getattr(p, 'pad_length', 0) if gtp_active else 0
+        pad_length = getattr(p, 'pad_length', 0) if gtp_row_sharded else 0
         rows = grad
-        if gtp_active:
+        if gtp_row_sharded:
             rows = self._strip_pad(self._all_gather_tensor(grad, gtp_remat_group, 0), pad_length)
 
         group_rows = sum(head_split_shapes)
@@ -694,7 +695,7 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
                 orthogonalized[i] = result[:, j]
         rows = torch.cat(orthogonalized, dim=1).view(-1, cols)
 
-        if gtp_active:
+        if gtp_row_sharded:
             rows = self._restore_pad(rows, pad_length)
             shard_rows = rows.size(0) // get_pg_size(gtp_remat_group)
             gtp_rank = get_pg_rank(gtp_remat_group)

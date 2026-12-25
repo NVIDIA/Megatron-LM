@@ -4,11 +4,16 @@
 
 import pytest
 import torch
+import transformer_engine_torch as tex
+from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
 
 from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
 from megatron.core.tensor_parallel import gtp_placements
 from megatron.core.tensor_parallel.gtp_cuda_graphs import GraphWgradRingSlot
+from megatron.core.tensor_parallel.gtp_placements import WholeMatrixPlacement
+from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (
+    _requires_mxfp8,
     _torchrun_dist_init,
     reset_gtp_globals,
 )
@@ -277,3 +282,85 @@ def test_direct_rs_issue_time_event_overlap(monkeypatch, grouped):
     finally:
         torch.cuda.synchronize()
         torch.distributed.barrier()
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize('grad_dtype', [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize('storage', ['bf16', 'mxfp8'])
+def test_whole_matrix_collectives_replay_bit_exact(grad_dtype, storage):
+    """Expert-axis gather/reduce: exact dense/quantized payloads and owner gradients."""
+    if storage == 'mxfp8':
+        _requires_mxfp8()
+    group = torch.distributed.group.WORLD
+    if group.size() < 2:
+        pytest.skip('requires at least two ranks')
+    shape, per_rank = (128, 256), 2
+    num_experts = per_rank * group.size()
+    quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+    quantizer.optimize_for_gemm = False
+    base = torch.arange(shape[0] * shape[1], device='cuda', dtype=torch.float32).reshape(shape)
+
+    def expert_value(index):
+        value = (base / 32768 + index).to(torch.bfloat16)
+        return quantizer(value) if storage == 'mxfp8' else value
+
+    def empty(shape):
+        if storage == 'mxfp8':
+            return quantizer.make_empty(shape, dtype=torch.bfloat16, device='cuda')
+        return torch.empty(shape, dtype=torch.bfloat16, device='cuda')
+
+    owned = range(group.rank() * per_rank, (group.rank() + 1) * per_rank)
+    weights = []
+    placement = WholeMatrixPlacement()
+    for index in range(num_experts):
+        if index in owned:
+            weight = expert_value(index)
+        else:
+            weight = empty((0, shape[1]))
+        weight.group = group
+        weight.gtp_placement = placement
+        weights.append(weight)
+
+    def contribution(rank, index):
+        return torch.cos(base / 1024 + rank + index).to(grad_dtype)
+
+    def replay():
+        result = {}
+        for fwd, usage in ((True, 'rowwise'), (False, 'columnwise')):
+            outputs = [empty(shape) for _ in range(num_experts)]
+            collective = placement.all_gather(weights, outputs, fwd=fwd)
+            if collective.handle is not None:
+                collective.handle.wait()
+            for index, output in enumerate(outputs):
+                expected = expert_value(index)
+                if storage == 'bf16':
+                    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+                    result[f'{index}.{usage}'] = output.clone()
+                    continue
+                for key in (f'{usage}_data', f'{usage}_scale_inv'):
+                    actual = output.get_metadata()[key]
+                    torch.testing.assert_close(actual, expected.get_metadata()[key], rtol=0, atol=0)
+                    result[f'{index}.{key}'] = actual.clone()
+        grads = [contribution(group.rank(), index) for index in range(num_experts)]
+        collective = placement.reduce_scatter(
+            weights, grads, [None] * num_experts, fp32_accumulation=False
+        )
+        if collective.handle is not None:
+            collective.handle.wait()
+        outputs = collective.outputs
+        for index, output in enumerate(outputs):
+            if index in owned:
+                # An independent FP64 sum detects missing, duplicated or misplaced experts.
+                reference = sum(contribution(r, index).double() for r in range(group.size()))
+                tolerance = 1e-6 if grad_dtype == torch.float32 else 5e-2
+                torch.testing.assert_close(
+                    output.double(), reference, rtol=tolerance, atol=tolerance
+                )
+            else:
+                assert output.numel() == 0
+            result[f'{index}.gradient'] = output.clone()
+        return result
+
+    assert_replays_bit_exact(
+        replay, (), backward=False, contention=True, what='GTP whole-matrix transport'
+    )

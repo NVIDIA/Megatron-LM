@@ -3759,12 +3759,14 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
                 replace_prefix_for_sharding(sub_sd, f"{gemm_idx}.", expert_prefix)
                 sharded_state_dict.update(
                     {
-                        f"{prefix}weight{gemm_idx}": sub_sd[f"{gemm_idx}.weight"],
                         f"{prefix}_extra_state{'' if gemm_idx == 0 else gemm_idx}": sub_sd[
                             f"{gemm_idx}._extra_state"
-                        ],
+                        ]
                     }
                 )
+                # Empty local shards (e.g. GTP whole_matrix) are omitted from sub_sd.
+                if f"{gemm_idx}.weight" in sub_sd:
+                    sharded_state_dict[f"{prefix}weight{gemm_idx}"] = sub_sd[f"{gemm_idx}.weight"]
                 if self.use_bias:
                     sharded_state_dict[f"{prefix}bias{gemm_idx}"] = sub_sd[f"{gemm_idx}.bias"]
             # Set the expert-DP replica_id, picking the group by what EGTP_remat does to each entry:

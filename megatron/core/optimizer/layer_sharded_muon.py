@@ -33,6 +33,7 @@ from megatron.core.optimizer.layer_sharded_a2a import (
     route_to_ns_home,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.gtp_api import is_gtp_row_sharded
 from megatron.core.utils import (
     get_emerging_optimizers_version,
     get_pg_rank,
@@ -52,14 +53,6 @@ try:
     HAVE_EMERGING_OPTIMIZERS = True
 except ImportError:
     HAVE_EMERGING_OPTIMIZERS = False
-
-try:
-    from megatron.core.tensor_parallel.gtp_api import is_gtp_param
-except ImportError:  # GTP module unavailable (TransformerEngine too old): same one-line tag test
-
-    def is_gtp_param(param) -> bool:
-        """True if ``param`` carries the GTP weight-remat shard tag."""
-        return getattr(param, "is_gtp_weight_remat", False)
 
 
 __all__ = ["LayerShardedMuon", "ParamShardSpec", "ParamSharding", "tp_partition_dim"]
@@ -211,7 +204,7 @@ class ParamShardSpec:
                 silently corrupt the update.
         """
         tp_dim = tp_partition_dim(p) if tp_size > 1 else None
-        gtp_tagged = bool(is_gtp_param(p))
+        gtp_tagged = is_gtp_row_sharded(p)
         if gtp_remat_size > 1 and tp_dim is not None and not gtp_tagged:
             raise ValueError(
                 f"LayerShardedMuon: param of shape {tuple(p.shape)} is TP-sharded "

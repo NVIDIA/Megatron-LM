@@ -1009,3 +1009,87 @@ def test_dynamic_cp_rejects_unsupported_config(overrides, message):
             sequence_packing_scheduler="default_dynamic_cp",
             **overrides,
         )
+
+
+def _make_whole_matrix_config(**overrides):
+    kwargs = dict(
+        num_layers=1,
+        hidden_size=128,
+        num_attention_heads=4,
+        num_moe_experts=4,
+        moe_router_topk=2,
+        moe_grouped_gemm=True,
+        add_bias_linear=False,
+        expert_tensor_parallel_num_weight_shards=2,
+        fp8="e4m3",
+        fp8_recipe="mxfp8",
+        fp8_param=True,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        gtp_storage_placement="whole_matrix",
+    )
+    kwargs.update(overrides)
+    return TransformerConfig(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "num_experts, ep_size, weight_shards", [(4, 1, 2), (8, 2, 2), (4, 1, None)]
+)
+@pytest.mark.parametrize("storage", ["bf16", "mxfp8"])
+def test_whole_matrix_accepts_supported_config(num_experts, ep_size, weight_shards, storage):
+    _make_whole_matrix_config(
+        num_moe_experts=num_experts,
+        expert_model_parallel_size=ep_size,
+        expert_tensor_parallel_num_weight_shards=weight_shards,
+        fp8=None if storage == "bf16" else "e4m3",
+        fp8_param=storage == "mxfp8",
+    )
+
+
+@pytest.mark.parametrize("num_experts, ep_size", [(3, 1), (6, 2), (4, 4)])
+def test_whole_matrix_rejects_uneven_expert_ownership(num_experts, ep_size):
+    with pytest.raises(ValueError, match="whole_matrix' requires num_moe_experts .* divisible by"):
+        _make_whole_matrix_config(num_moe_experts=num_experts, expert_model_parallel_size=ep_size)
+
+
+def test_row_shard_allows_uneven_whole_expert_ownership():
+    _make_whole_matrix_config(
+        num_moe_experts=6, expert_model_parallel_size=2, gtp_storage_placement="row_shard"
+    )
+
+
+@pytest.mark.parametrize("gated_linear_unit", [False, True])
+@pytest.mark.parametrize(
+    "overrides, field",
+    [
+        (dict(hidden_size=144), "hidden_size"),
+        (dict(moe_ffn_hidden_size=80), "moe_ffn_hidden_size"),
+        (dict(ffn_hidden_size=80), "moe_ffn_hidden_size"),
+    ],
+)
+def test_whole_matrix_rejects_unaligned_expert_dimensions(overrides, field, gated_linear_unit):
+    with pytest.raises(ValueError, match=f"whole_matrix' requires {field} .* multiple of 32"):
+        _make_whole_matrix_config(gated_linear_unit=gated_linear_unit, **overrides)
+    _make_whole_matrix_config(
+        gated_linear_unit=gated_linear_unit, fp8=None, fp8_param=False, **overrides
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides, requirement",
+    [
+        (dict(moe_grouped_gemm=False), "grouped experts"),
+        (dict(add_bias_linear=True), "bias-free"),
+        (dict(fp8=None), "BF16 parameters"),
+        (dict(fp8_param=False), "native MXFP8"),
+        (dict(fp8=None, fp8_param=False, params_dtype=torch.float32), "BF16 parameters"),
+        (dict(first_last_layers_bf16=True), "native MXFP8"),
+        (dict(use_kitchen=True), "native MXFP8"),
+        (dict(cuda_graph_impl="transformer_engine"), "eager execution"),
+        (dict(use_cpu_initialization=True), "CUDA initialization"),
+        (dict(init_model_with_meta_device=True), "CUDA initialization"),
+    ],
+)
+def test_whole_matrix_rejects_unsupported_config_at_construction(overrides, requirement):
+    with pytest.raises(ValueError, match=f"whole_matrix' requires .*{requirement}"):
+        _make_whole_matrix_config(**overrides)
