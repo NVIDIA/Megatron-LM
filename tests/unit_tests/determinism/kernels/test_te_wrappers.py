@@ -1627,6 +1627,190 @@ class TestBatchInvariantPerModuleFP8:
             build()
 
 
+@pytest.mark.launch_on_gb200
+def test_delayed_fp8_amax_replays_on_collection_group():
+    """Use the scales from an interleaved pair on the second forward and backward."""
+    world_size = Utils.world_size
+    if world_size < 4 or world_size % 2:
+        pytest.skip("requires at least two pairs of ranks")
+    if torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("requires FP8 support")
+
+    # The global amax group spans WORLD. The collection pairs i with i + world_size // 2.
+    Utils.initialize_model_parallel()
+    try:
+        seeded()
+        config = _config(fp8="e4m3", fp8_recipe=Fp8Recipe.delayed, fp8_amax_history_len=1)
+        rank = torch.distributed.get_rank()
+        stride = world_size // 2
+        first = rank % stride
+        # The higher rank supplies the largest input, the lower rank the largest gradient.
+        values = torch.linspace(-1, 1, 32 * 64, device="cuda", dtype=torch.bfloat16).view(32, 64)
+        x = (values * (rank + 1)).requires_grad_()
+        dy = values * (world_size - rank)
+
+        with Utils.interleaved_group(2) as group:
+            groups = ProcessGroupCollection(tp_dp_cp=group)
+
+            def replay(inp):
+                # Reset both TE's reduction buffers and the module's local amax history.
+                te_ext.FP8GlobalStateManager.reset()
+                layer = te.Linear(64, 64, bias=False, params_dtype=torch.bfloat16)
+
+                def step():
+                    with get_fp8_context(config, pg_collection=groups):
+                        out = layer(inp)
+                    dx, dw = torch.autograd.grad(out, (inp, layer.weight), dy)
+                    return out, dx, dw
+
+                # Delayed scaling uses each step's reduced amax for the next step.
+                step()
+                input_scale = layer.fp8_meta["scaling_fwd"].scale[0].clone()
+                grad_scale = layer.fp8_meta["scaling_bwd"].scale[0].clone()
+                out, dx, dw = step()
+                return dict(
+                    output=out, dx=dx, dw=dw, input_scale=input_scale, grad_scale=grad_scale
+                )
+
+            try:
+                result, _ = assert_replays_bit_exact(
+                    replay,
+                    (x,),
+                    backward=False,
+                    restore_rng=True,
+                    contention=True,
+                    what="delayed FP8 amax on a collection group",
+                )
+            finally:
+                # TE retains the group until reset, even after the autocast exits.
+                te_ext.FP8GlobalStateManager.reset()
+
+        # E4M3 with margin zero scales the maximum magnitude to 448.
+        assert result["out.input_scale"].item() == pytest.approx(448 / (first + stride + 1))
+        assert result["out.grad_scale"].item() == pytest.approx(448 / (world_size - first))
+        for name in ("out.output", "out.dx", "out.dw"):
+            assert torch.isfinite(result[name]).all() and result[name].any()
+    finally:
+        Utils.destroy_model_parallel()
+
+
+# --- fused MLP on a module tensor-parallel group ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "fused_mlp_class_name",
+    [
+        pytest.param("TEFusedMLP", id="TEFusedMLP"),
+        pytest.param(
+            "TEFusedMLPWithGroupedLinear",
+            marks=pytest.mark.skipif(
+                not is_te_min_version("2.14.0"),
+                reason="TEFusedMLPWithGroupedLinear requires Transformer Engine >= 2.14.0",
+            ),
+            id="TEFusedMLPWithGroupedLinear",
+        ),
+    ],
+)
+@pytest.mark.parametrize("tp_size", [2, 4])
+@pytest.mark.parametrize("sequence_parallel", [False, True])
+def test_te_fused_mlp_on_a_module_tp_group_replays(
+    fused_mlp_class_name, tp_size, sequence_parallel
+):
+    """The fused MLP replays over its own TP group when the global grid has TP=1.
+
+    The TE ops reduce FC2 over the module's group, so the AllReduce (or ReduceScatter with
+    sequence parallelism) runs on a custom group, not on the global TP group. The group is
+    strided when the world size exceeds the TP size. Every case checks bit-exact replay; only
+    the cases without sequence parallelism also check that FC2 reduced over the group.
+    """
+    from megatron.core.hyper_comm_grid import HyperCommGrid
+
+    fused_mlp_class = getattr(te_ext, fused_mlp_class_name, None)
+    if fused_mlp_class is None:
+        pytest.skip(f"{fused_mlp_class_name} is unavailable")
+    if Utils.world_size < tp_size or Utils.world_size % tp_size:
+        pytest.skip(f"needs a world size divisible by {tp_size}, got {Utils.world_size}")
+
+    Utils.initialize_model_parallel()
+    tp_group = None
+    try:
+        model_parallel_cuda_manual_seed(123)
+        # The first grid dimension varies fastest. When the world size exceeds tp_size,
+        # consecutive ranks fall in different TP groups, unlike in the global grid.
+        grid = HyperCommGrid([Utils.world_size // tp_size, tp_size], ["dp", "tp"])
+        tp_group = grid.create_pg("tp")
+        assert torch.distributed.get_world_size(tp_group) == tp_size
+        # gtp_remat=None stops the linear layers from looking up GTP groups in the global grid.
+        pg_collection = ProcessGroupCollection(tp=tp_group, gtp_remat=None)
+        config = _config(
+            tensor_model_parallel_size=tp_size,
+            sequence_parallel=sequence_parallel,
+            normalization="RMSNorm",
+            gated_linear_unit=True,
+            activation_func=torch.nn.functional.silu,
+            add_bias_linear=False,
+            gradient_accumulation_fusion=False,
+        )
+        seeded()
+        module = fused_mlp_class(
+            config,
+            MLPSubmodules(
+                linear_fc1=TELayerNormColumnParallelLinear, linear_fc2=TERowParallelLinear
+            ),
+            ffn_hidden_size=config.ffn_hidden_size,
+            tp_group=tp_group,
+            pg_collection=pg_collection,
+        ).cuda()
+        # The global grid has TP=1, so every rank built the same weights. Each rank of the module
+        # group then holds identical partial sums, and a missing FC2 reduction goes unseen.
+        # Distinct weights per rank make each partial sum differ.
+        weight_noise = torch.Generator(device="cuda").manual_seed(1000 + tp_group.rank())
+        with torch.no_grad():
+            for param in module.parameters():
+                noise = torch.randn(
+                    param.shape, generator=weight_noise, device=param.device, dtype=torch.float32
+                )
+                param.add_(noise.to(param.dtype), alpha=0.02)
+
+        # Reseeding after the build gives every rank the same full input, whatever RNG the
+        # build consumed; sequence parallelism keeps this rank's chunk of its own TP group.
+        seeded()
+        x = torch.randn(TOKENS // 2, 2, HIDDEN, device="cuda", dtype=torch.bfloat16)
+        if sequence_parallel:
+            x = x.chunk(tp_size)[tp_group.rank()]
+        x = x.contiguous().requires_grad_(True)
+        outputs, grads = assert_module_replays_bit_exact(
+            module,
+            (x,),
+            replays=3,
+            contention=True,
+            what=(
+                f"{fused_mlp_class_name}[module TP{tp_size}, global TP1, "
+                f"sp={sequence_parallel}]"
+            ),
+        )
+        assert "in[0]" in grads
+        for tensor in list(outputs.values()) + list(grads.values()):
+            assert torch.isfinite(tensor).all()
+        if not sequence_parallel:
+            # FC2 sums the partial products of the whole TP group, so every rank of the group
+            # holds the same output. Without that reduction each rank keeps its own partial sum,
+            # which differs per rank because the weights differ.
+            out = outputs["out[0]"].contiguous()
+            gathered = [torch.empty_like(out) for _ in range(tp_size)]
+            torch.distributed.all_gather(gathered, out, group=tp_group)
+            for peer in gathered:
+                assert bytes_equal(peer, out)
+    finally:
+        if tp_group is not None:
+            # The module ran collectives on this group, so every rank finishes them before the
+            # communicator goes away. Utils.destroy_model_parallel does not destroy it.
+            torch.cuda.synchronize()
+            torch.distributed.barrier()
+            torch.distributed.destroy_process_group(tp_group)
+        Utils.destroy_model_parallel()
+
+
 # --- batch-invariant all-gather context parallelism -------------------------------------------
 
 
