@@ -12,17 +12,26 @@ logger = logging.getLogger(__name__)
 
 
 class Split(Enum):
+    """Dataset split identifiers."""
+
     train = 0
     valid = 1
     test = 2
 
 
-def compile_helpers():
+def compile_helpers() -> None:
     """Compile C++ helper functions at runtime. Make sure this is invoked on a single process."""
     import os
     import subprocess
+    from importlib import import_module
 
-    command = ["make", "-C", os.path.abspath(os.path.dirname(__file__))]
+    directory = os.path.abspath(os.path.dirname(__file__))
+    if not os.path.isfile(os.path.join(directory, "Makefile")):
+        # Binary wheels ship the prebuilt extension without the source-tree Makefile.
+        import_module(".helpers_cpp", __package__)
+        return
+
+    command = ["make", "-C", directory]
     if subprocess.run(command).returncode != 0:
         import sys
 
