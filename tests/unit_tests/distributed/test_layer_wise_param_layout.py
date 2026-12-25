@@ -13,10 +13,12 @@ from unittest import mock
 import pytest
 import torch
 
+from megatron.core.dist_checkpointing.mapping import LocalNonpersistentObject
 from megatron.core.optimizer.emerging_optimizers import _is_muon_excluded
 from megatron.core.optimizer.layer_wise_optimizer import (
     LayerWiseDistributedOptimizer,
-    _all_gather_param_group_metadata,
+    _sync_checkpoint_metadata,
+    _unsharded_bucket_params_list,
     is_managed_by_layer_wise_optimizer,
     tag_params_for_buffer_routing,
 )
@@ -75,26 +77,59 @@ class TestLayerwiseParameterRouting:
         assert not model.scalar_weight.is_managed_by_layer_wise_optimizer
 
 
-@pytest.mark.parametrize(
-    ("is_expert", "group_name", "group_size"), [(False, "dp_cp", 4), (True, "expt_dp", 2)]
-)
-def test_checkpoint_metadata_uses_owning_module_group(is_expert, group_name, group_size):
-    dp_cp = mock.Mock()
-    expt_dp = mock.Mock()
-    pg_collection = mock.Mock(dp_cp=dp_cp, expt_dp=expt_dp)
-    param_group = {"is_expert_parallel": is_expert, "params": True}
-    expected_group = getattr(pg_collection, group_name)
+def _optimizer_state_dict(owns_params, common_step=None, group_step=None):
+    """A LayerWise sub-optimizer state dict as seen by ``_sync_checkpoint_metadata``."""
+    group = {'params': LocalNonpersistentObject([0] if owns_params else []), 'lr': 0.1}
+    if group_step is not None:
+        group['step'] = group_step
+    state = {} if common_step is None else {'common_step': common_step}
+    return {1: {'optimizer': {'state': state, 'param_groups': [group]}}}
+
+
+def test_checkpoint_metadata_comes_from_owner_rank():
+    """A rank without LayerWise params takes common_step and group metadata from an owner."""
+    process_group = mock.Mock()
+    owner = _optimizer_state_dict(True, common_step=torch.tensor(7.0), group_step=5)
+    empty = _optimizer_state_dict(False)
+    empty_params = empty[1]['optimizer']['param_groups'][0]['params']
+
+    gathered = []
+
+    def gather_owner(output, obj, group=None):
+        gathered.append(obj)
+        output[:] = [obj] * len(output)
 
     with (
-        mock.patch(
-            "megatron.core.optimizer.layer_wise_optimizer.get_pg_size", return_value=group_size
-        ),
-        mock.patch("torch.distributed.all_gather_object") as all_gather,
+        mock.patch('torch.distributed.get_world_size', return_value=2),
+        mock.patch('torch.distributed.all_gather_object', side_effect=gather_owner),
     ):
-        gathered = _all_gather_param_group_metadata(param_group, pg_collection)
+        _sync_checkpoint_metadata(owner, process_group)
 
-    assert len(gathered) == group_size
-    all_gather.assert_called_once_with(gathered, param_group, group=expected_group)
+    def gather_empty_rank0(output, obj, group=None):
+        assert group is process_group
+        output[:] = [obj, gathered[0]]
+
+    with (
+        mock.patch('torch.distributed.get_world_size', return_value=2),
+        mock.patch('torch.distributed.all_gather_object', side_effect=gather_empty_rank0),
+    ):
+        _sync_checkpoint_metadata(empty, process_group)
+
+    for state_dict in (owner, empty):
+        optimizer_state_dict = state_dict[1]['optimizer']
+        assert optimizer_state_dict['state']['common_step'] == 7.0
+        assert optimizer_state_dict['param_groups'][0]['step'] == 5
+        assert optimizer_state_dict['param_groups'][0]['lr'] == 0.1
+    assert empty[1]['optimizer']['param_groups'][0]['params'] is empty_params
+
+
+@pytest.mark.parametrize(("group_size", "expected"), [(1, [[0, 1]]), (4, [[], [], [], []])])
+def test_unsharded_bucket_params_list_matches_group_size(group_size, expected):
+    bucket = mock.Mock(params_list=[0, 1])
+    with mock.patch(
+        "megatron.core.optimizer.layer_wise_optimizer.get_pg_size", return_value=group_size
+    ):
+        assert _unsharded_bucket_params_list(bucket, mock.Mock()) == expected
 
 
 # ---------------------------------------------------------------------------
