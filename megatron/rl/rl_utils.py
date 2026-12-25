@@ -136,6 +136,13 @@ from megatron.training.global_vars import (
 )
 from megatron.training.utils import get_ltor_masks_and_position_ids, get_nvtx_range, print_rank_0
 
+try:
+    from megatron.core.ops.loss import selected_logprobs
+except ModuleNotFoundError as exc:
+    if not (exc.name == "triton" or exc.name.startswith("triton.")):
+        raise
+    selected_logprobs = None
+
 if HAVE_TORCH_MEMORY_SAVER:
     from torch_memory_saver import torch_memory_saver
 
@@ -1117,27 +1124,38 @@ class _VocabParallelSelectiveLogProbs(torch.autograd.Function):
 
         n = logits_2d.size(0)
         chunk = chunk_tokens or _vp_chunk_tokens(partition_vocab_size)
-        # local_lse[i]: this rank's log-sum-exp over its own vocab partition for row i
-        #   (the local log_softmax normalizer). Recovered from log_softmax's output,
-        #   since log_softmax(x)_c = x_c - lse(x) for every column c.
-        #   Read at c = argmax: there the kernel's own value is exactly -log(sum(exp(x - max))),
-        #   so the recovery is max + log(sum) with a single rounding, and a -inf
-        #   logit elsewhere in the row cannot turn it into NaN.
-        # raw_target_logit[i]: logit[i, target] in fp32, nonzero only on the rank that
-        #   owns the target id (masked, same convention as the pre-log_softmax design).
-        local_lse = torch.empty(n, dtype=torch.float32, device=logits_2d.device)
-        raw_target_logit = torch.empty(n, dtype=torch.float32, device=logits_2d.device)
-        for s in range(0, n, chunk):
-            e = min(s + chunk, n)
-            # copy=True: `.float()` would alias (and log_softmax writing through
-            # that alias would corrupt) the saved logits when input is already fp32.
-            chunk_fp32 = logits_2d[s:e].to(torch.float32, copy=True)
-            row_log_softmax = torch.nn.functional.log_softmax(chunk_fp32, dim=-1)
-            row_max, row_argmax = chunk_fp32.max(dim=-1, keepdim=True)
-            local_lse[s:e] = (row_max - row_log_softmax.gather(-1, row_argmax)).squeeze(-1)
-            raw_target_logit[s:e] = chunk_fp32.gather(
-                -1, masked_target[s:e].unsqueeze(-1)
-            ).squeeze(-1)
+        # The fused reduction targets wide rows of aligned float4 groups. Batch-invariant
+        # mode requests fp32 output and must keep its own log_softmax reduction order.
+        ctx.fused = (
+            selected_logprobs is not None
+            and torch.version.cuda is not None
+            and vocab_parallel_logits.is_cuda
+            and partition_vocab_size >= 16384
+            and partition_vocab_size % 4 == 0
+            and vocab_parallel_logits.is_contiguous()
+            and vocab_parallel_logits.dtype in (torch.float16, torch.bfloat16)
+            and out_dtype == vocab_parallel_logits.dtype
+            and 0 < n == target_1d.numel()
+        )
+        if ctx.fused:
+            local_lse = selected_logprobs.local_logsumexp(logits_2d)
+            raw_target_logit = logits_2d.gather(1, masked_target[:, None]).squeeze(1).float()
+        else:
+            # Recover the local log-sum-exp at the maximum, where subtracting
+            # log_softmax cannot hit -inf - (-inf) from a masked column.
+            local_lse = torch.empty(n, dtype=torch.float32, device=logits_2d.device)
+            raw_target_logit = torch.empty(n, dtype=torch.float32, device=logits_2d.device)
+            for s in range(0, n, chunk):
+                e = min(s + chunk, n)
+                # copy=True: `.float()` would alias (and log_softmax writing through
+                # that alias would corrupt) the saved logits when input is already fp32.
+                chunk_fp32 = logits_2d[s:e].to(torch.float32, copy=True)
+                row_log_softmax = torch.nn.functional.log_softmax(chunk_fp32, dim=-1)
+                row_max, row_argmax = chunk_fp32.max(dim=-1, keepdim=True)
+                local_lse[s:e] = (row_max - row_log_softmax.gather(-1, row_argmax)).squeeze(-1)
+                raw_target_logit[s:e] = chunk_fp32.gather(
+                    -1, masked_target[s:e].unsqueeze(-1)
+                ).squeeze(-1)
         raw_target_logit.masked_fill_(target_mask, 0.0)
 
         # global_lse = logsumexp_r(local_lse_r)
@@ -1192,6 +1210,12 @@ class _VocabParallelSelectiveLogProbs(torch.autograd.Function):
             grad_input = torch.empty_like(vocab_parallel_logits)
         grad_2d = grad_input.reshape(-1, partition_vocab_size)
 
+        if ctx.fused:
+            selected_logprobs.selected_logprobs_backward(
+                logits_2d, global_lse, masked_target, target_mask, grad_out_1d, grad_2d
+            )
+            return grad_input, None, None, None, None, None
+
         chunk = ctx.vp_chunk
         for s in range(0, n, chunk):
             e = min(s + chunk, n)
@@ -1224,7 +1248,8 @@ def vocab_parallel_selective_log_softmax(
             Rank `r` owns rows `[r * Vp, (r + 1) * Vp]`.
         index: target token ids.
         tp_group: process group over which the vocab dimension is sharded.
-        chunk_tokens: tokens per chunk; used to restrict size of the temporary buffers.
+        chunk_tokens: bounds temporary buffers on the PyTorch path. For contiguous, aligned
+            large CUDA shards in fp16/bf16, Triton streams the vocabulary without those buffers.
         owns_logits: the caller allows the logits to be modified.
 
     Returns:

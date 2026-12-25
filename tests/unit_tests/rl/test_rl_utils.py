@@ -1457,6 +1457,31 @@ class TestRLUtils:
             if sliced:
                 assert torch.all(grad[:, -1, :] == 0)
 
+    @pytest.mark.parametrize("initialize_model_parallel", [(Utils.world_size, 1)], indirect=True)
+    def test_selected_logprobs_cuda_shards(self, initialize_model_parallel):
+        """Check wide shards and owned logits against full-vocabulary CUDA autograd."""
+        pytest.importorskip("triton")
+        group = ProcessGroupCollection.use_mpu_process_groups().tp
+        width = 18992
+        torch.manual_seed(12)
+        values = torch.randn(32, width * group.size(), device="cuda", dtype=torch.bfloat16)
+        labels = torch.arange(32, device="cuda") % group.size() * width + width - 1
+        go = torch.randn(32, device="cuda", dtype=values.dtype)
+        reference = values.float().requires_grad_()
+        expected = reference.log_softmax(-1).gather(1, labels[:, None]).squeeze(1)
+        expected.backward(go.float())
+
+        shard = values.chunk(group.size(), dim=1)[group.rank()].contiguous().requires_grad_()
+        logits = shard.clone()
+        got = rl_utils.vocab_parallel_selective_log_softmax(logits, labels, group, owns_logits=True)
+        got.backward(go, retain_graph=True)
+        torch.testing.assert_close(got, expected.to(values.dtype))
+        grad = reference.grad.chunk(group.size(), dim=1)[group.rank()]
+        torch.testing.assert_close(shard.grad, grad.to(values.dtype))
+        assert torch.equal(logits, shard.grad)
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            got.backward(go)
+
     @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
     def test_vocab_parallel_selective_log_softmax_writes_gradient_into_logits(
         self, dtype, monkeypatch

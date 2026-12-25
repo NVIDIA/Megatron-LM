@@ -524,6 +524,12 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "ordinary TP backward; replayed through shard and TE module paths.",
     ),
     KernelEntry(
+        name="selected_logprobs",
+        sources=("megatron/core/ops/loss/selected_logprobs.py",),
+        tests=(K + "test_selected_logprobs.py",),
+        kind="triton",
+    ),
+    KernelEntry(
         name="batch_invariant_vocab_sum",
         sources=("megatron/core/ops/loss/vocab_sum.py",),
         tests=(K + "test_ordered_reduce_kernels.py",),
