@@ -3,7 +3,7 @@
 import torch
 import math
 import numpy as np
-from typing import List, Dict, Any, Tuple, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from torch.utils.data import DataLoader, TensorDataset
 from dataclasses import dataclass, field
 from megatron.core.utils import log_single_rank, round_up_to_nearest_multiple
@@ -55,6 +55,8 @@ class PackingContext:
         original_inference_logprobs: Inference logprobs for all sequences before packing (optional)
         bin_advantages: List of advantage tensors for each bin
         cached_packed_seq_params: Pre-computed PackedSeqParams for each bin
+        original_inference_logprob_lengths: Per-sequence engine-reported logprob counts before
+            zero-padding for all_gather (optional)
     """
     bin_size: int
     packer: 'SequencePacker'
@@ -67,6 +69,7 @@ class PackingContext:
     original_inference_logprobs: Optional[torch.Tensor] = None
     bin_advantages: List[torch.Tensor] = field(default_factory=list)
     cached_packed_seq_params: List[Optional[PackedSeqParams]] = field(default_factory=list)
+    original_inference_logprob_lengths: Optional[List[int]] = None
 
 
 def load_packed_data_by_index(bin_idx: int, packing_context: PackingContext, logprobs_is_correction: bool):
@@ -502,18 +505,24 @@ def create_packed_seq_params_for_bin(
 
 
 def pack_inference_logprobs(
-    inference_logprobs: List[torch.Tensor],
+    inference_logprobs: Sequence[Optional[torch.Tensor]] | torch.Tensor,
     packing_info: PackingInfo,
     generation_masks: torch.Tensor,
     bin_size: int,
-) -> torch.Tensor:
+    *,
+    inference_logprob_lengths: Optional[Sequence[int]] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
     """Pack inference logprobs into bins aligned with packed sequences.
 
     Args:
-        inference_logprobs: List of inference logprobs tensors for each sequence
+        inference_logprobs: Sequence of per-sequence inference logprob tensors (unpadded) or a
+            padded 2-D tensor of shape [num_seqs, max_seq_len].
         packing_info: PackingInfo object containing bin assignments and sequence positions
         generation_masks: Tensor indicating which tokens were generated
         bin_size: Size of each bin
+        inference_logprob_lengths: Optional per-sequence count of engine-reported logprobs before
+            zero-padding. Required when ``inference_logprobs`` has been padded so trailing pad
+            zeros (and None/empty rows) are not treated as engine-reported logprobs.
 
     Returns:
         Packed inference logprobs tensor of shape [num_bins, bin_size - 1], and a
@@ -551,9 +560,16 @@ def pack_inference_logprobs(
         seq_start = packing_info.seq_starts[local_bin_idx][seq_pos_in_bin]
 
         # Get the inference logprobs for this sequence
-        if not isinstance(inference_logprobs[seq_idx], torch.Tensor):
+        seq_inf_logprobs = inference_logprobs[seq_idx]
+        if not isinstance(seq_inf_logprobs, torch.Tensor):
             continue  # Skip if no inference logprobs
-        seq_inf_logprobs = inference_logprobs[seq_idx].to(device)
+        if inference_logprob_lengths is not None:
+            reported_len = int(inference_logprob_lengths[seq_idx])
+            if reported_len <= 0:
+                continue
+        else:
+            reported_len = seq_inf_logprobs.numel()
+        seq_inf_logprobs = seq_inf_logprobs.to(device)
 
         # Scatter logprobs to their generated token slots.
         # Generation can span multiple regions for multi-turn rollouts; place each logprob at the
@@ -562,7 +578,9 @@ def pack_inference_logprobs(
         if gen_positions.numel() == 0:
             continue
         target = seq_start + gen_positions - 1
-        n = min(seq_inf_logprobs.numel(), target.numel())
+        n = min(reported_len, seq_inf_logprobs.numel(), target.numel())
+        if n == 0:
+            continue
         target = target[:n]
         # Keep within this sequence's logprob span in the bin.
         seq_lp_end = seq_start + packing_info.seq_lengths[seq_idx] - 1
@@ -985,6 +1003,7 @@ def pack_all_trajectories(
     packing_algo,
     *,
     seq_lengths: List[int],
+    inference_logprob_lengths: Optional[List[int]] = None,
 ):
     tokenizer = get_tokenizer()
     data_parallel_world_size = mpu.get_data_parallel_world_size()
@@ -1000,8 +1019,18 @@ def pack_all_trajectories(
 
         trajs = _gather(trajs)
         generation_masks = _gather(generation_masks)
-        lengths = torch.tensor(seq_lengths, dtype=torch.long, device=trajs.device)
-        seq_lengths = _gather(lengths).tolist()
+        if inference_logprob_lengths is not None:
+            lengths_meta = torch.tensor(
+                list(zip(seq_lengths, inference_logprob_lengths, strict=True)),
+                dtype=torch.long,
+                device=trajs.device,
+            ).reshape(-1, 2)
+            gathered_meta = _gather(lengths_meta)
+            seq_lengths = gathered_meta[:, 0].tolist()
+            inference_logprob_lengths = gathered_meta[:, 1].tolist()
+        else:
+            lengths = torch.tensor(seq_lengths, dtype=torch.long, device=trajs.device)
+            seq_lengths = _gather(lengths).tolist()
         if inference_logprobs is not None:
             inference_logprobs = _gather(inference_logprobs)
 
@@ -1074,6 +1103,7 @@ def pack_all_trajectories(
         original_inference_logprobs=inference_logprobs,
         bin_advantages=bin_advantages,
         cached_packed_seq_params=cached_packed_seq_params,
+        original_inference_logprob_lengths=inference_logprob_lengths,
     )
 
     log_packing_efficiency(packing_context)
