@@ -502,7 +502,9 @@ try:
             if n < 1:
                 return Response("'n' must be at least 1", status=400)
             prompt_tokens = renderer.apply_bos_policy(
-                prompt_tokens, sampling_params.add_BOS, offload_params
+                prompt_tokens,
+                sampling_params.add_BOS if req.get("add_BOS") is not None else None,
+                offload_params,
             )
         except (ValueError, TypeError) as e:
             return Response(f"Invalid sampling parameter: {e}", status=400)

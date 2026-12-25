@@ -785,9 +785,15 @@ def _tokenize_without_template(tokenizer, messages, media_slots):
 
 
 def _apply_bos_policy(prompt_tokens, tokenizer, add_BOS, offload_params):
-    """Strip leading BOS tokens and re-add one if requested, keeping the expanded-prefix count."""
+    """Strip leading BOS tokens and re-add one if requested, keeping the expanded-prefix count.
+
+    ``add_BOS=None`` (the request did not set it) keeps one BOS if the prompt starts with one, so
+    the model gets the chat template's BOS, as with Hugging Face's ``apply_chat_template``.
+    """
     if getattr(tokenizer, "bos", None) is None:
         return prompt_tokens
+    if add_BOS is None:
+        add_BOS = bool(prompt_tokens) and prompt_tokens[0] == tokenizer.bos
     length_before = len(prompt_tokens)
     start_idx = 0
     while start_idx < len(prompt_tokens) and prompt_tokens[start_idx] == tokenizer.bos:
@@ -1218,9 +1224,12 @@ class ChatRenderer:
         return _tokenize_without_template(self.tokenizer, messages, media_slots)
 
     def apply_bos_policy(
-        self, prompt_token_ids: list, add_bos: bool, offload_params: Optional[dict] = None
+        self, prompt_token_ids: list, add_bos: Optional[bool], offload_params: Optional[dict] = None
     ) -> list:
         """Collapse leading BOS tokens and keep one only when `add_bos`.
+
+        `None`, which the server passes when the request has no `add_BOS`, keeps one if the
+        prompt starts with one.
 
         Apply it after any previous-turn splice. `offload_params`, when given, has its
         expanded-prefix token count shifted by the change in length.
@@ -1251,8 +1260,9 @@ class ChatRenderer:
             request: The request body (`messages`, `tools`, `chat_template_kwargs`, ...).
             with_history: Also render the conversation up to the last assistant message.
             add_bos: Apply the BOS policy to `prompt_token_ids` (the server reads it from the
-                request's `add_BOS`, default False). `None` leaves the template's BOS as is,
-                for callers that splice first and call `apply_bos_policy` afterwards.
+                request's `add_BOS`). `None` leaves the template's BOS as is, for callers that
+                splice first. To match the server, call `apply_bos_policy` afterwards, with
+                `None` if the request has no `add_BOS`.
 
         Raises:
             ValueError: The request is malformed (bad options, missing or non-list
