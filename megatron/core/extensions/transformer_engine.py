@@ -3198,12 +3198,13 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
                 batch_max_attention_logits = batch_max_attention_logits.detach()
 
                 # Update QK_Clip balancing eta
-                if self.current_max_attn_logits is None:
-                    self.current_max_attn_logits = batch_max_attention_logits
-                else:
-                    self.current_max_attn_logits = torch.max(
-                        self.current_max_attn_logits, batch_max_attention_logits
-                    )
+                if self.training:
+                    if self.current_max_attn_logits is None:
+                        self.current_max_attn_logits = batch_max_attention_logits
+                    else:
+                        self.current_max_attn_logits = torch.max(
+                            self.current_max_attn_logits, batch_max_attention_logits
+                        )
 
         else:
             _fa_kwargs = dict(**attention_bias_kwargs, **packed_seq_kwargs)
