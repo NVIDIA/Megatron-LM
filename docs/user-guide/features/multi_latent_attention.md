@@ -19,3 +19,21 @@ To enable MLA in Megatron-LM, set the following on the command line:
 
 - `--multi-latent-attention` to turn on MLA.
 - Use `MLATransformerConfig` for MLA-specific model settings when you build the training configuration.
+
+## Computing the sparse DSA indexer loss during backward
+
+For DeepSeek Sparse Attention (DSA) training with absorbed MLA, set
+`dsa_indexer_loss_in_backward=True` in `MLATransformerConfig` to reuse the
+attention probabilities reconstructed by cuDNN during backward. This option
+defaults to `False`. It requires the cuDNN backend, `dsa_indexer_use_sparse_loss=True`,
+and a positive `dsa_indexer_loss_coeff`.
+
+At `dsa_indexer_topk_freq=1`, each layer avoids a separate teacher score
+computation. At higher frequencies, the layer that selects the keys also avoids
+an extra attention forward to obtain the log-sum-exp. Layers that reuse the
+selection do not contribute to the indexer loss.
+
+The optimized path retains selected logits until backward, which may increase
+peak memory. The loss tracker is updated during backward. This path requires
+BF16 inputs on SM90 and a cuDNN Frontend that can emit the teacher target for
+one padded 64-head block. Unsupported configurations use the existing loss path.

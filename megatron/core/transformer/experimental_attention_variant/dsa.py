@@ -3456,12 +3456,39 @@ class DSAttention(MegatronModule):
                 self.config.dsa_indexer_scoring_relu,
             )
 
+        def log_indexer_loss(loss: torch.Tensor) -> None:
+            DSAIndexerLossLoggingHelper.save_loss_to_tracker(
+                loss=loss,
+                raw_loss=loss / indexer_loss_coeff,
+                layer_number=self.layer_number,
+                num_layers=self.config.num_layers,
+                reduce_group=indexer_reduce_group,
+                avg_group=indexer_avg_group,
+            )
+
+        def backward_loss(loss: torch.Tensor) -> torch.Tensor:
+            log_indexer_loss(loss)
+            scale = DSAIndexerLossAutoScaler.main_loss_backward_scale
+            return loss.new_ones(()) if scale is None else scale.to(device=loss.device)
+
         fused_output = None
         # kpool DSA indexer (GLM-5.3-Flash, index_kpool > 1): the fused cuDNN DSA
         # path computes its own per-token top-k and does NOT implement pool-granular
         # selection / key compression / tail-append. Bypass it so the Python kpool
         # top-k path below runs instead (mirrors DSAIndexer.forward_with_scores).
-        if use_fused_kernels and not self.index_share and not _is_kpool:
+        defer_loss = (
+            use_fused_kernels
+            and use_indexer_loss
+            and sparse_indexer_loss
+            and absorbed_mla
+            and not _is_kpool
+            and getattr(self.config, "dsa_indexer_loss_in_backward", False)
+            and q is not None
+            and weights is not None
+            and weights.dtype == q.dtype
+            and dsa_kernels.supports_indexer_loss_in_backward(self.config, query)
+        )
+        if use_fused_kernels and (not self.index_share or defer_loss) and not _is_kpool:
             assert q is not None and k is not None and weights is not None
             fused_output = dsa_kernels.run_fused_dsa_attention(
                 config=self.config,
@@ -3493,20 +3520,21 @@ class DSAttention(MegatronModule):
                 local_packed_cp_query_start=local_packed_cp_query_start,
                 local_packed_cp_query_len=local_packed_cp_query_len,
                 pg_collection=runtime_pg_collection,
+                **({"backward_loss": backward_loss} if defer_loss else {}),
             )
         if fused_output is not None:
+            if defer_loss:
+                output, indices, lengths = fused_output
+                if self.index_share:
+                    topk_holder[self.layer_number] = indices
+                    if topk_length_holder is not None:
+                        topk_length_holder[self.layer_number] = lengths
+                return _normalize_dsattention_output_rank(output, x.ndim)
             output, indexer_loss = fused_output
             if use_indexer_loss:
                 if indexer_loss is None:
                     raise RuntimeError("Fused DSA attention did not produce a valid indexer loss.")
-                DSAIndexerLossLoggingHelper.save_loss_to_tracker(
-                    loss=indexer_loss,
-                    raw_loss=indexer_loss / indexer_loss_coeff,
-                    layer_number=self.layer_number,
-                    num_layers=self.config.num_layers,
-                    reduce_group=indexer_reduce_group,
-                    avg_group=indexer_avg_group,
-                )
+                log_indexer_loss(indexer_loss)
                 output = DSAIndexerLossAutoScaler.apply(output, indexer_loss)
             return _normalize_dsattention_output_rank(output, x.ndim)
 
@@ -3587,14 +3615,7 @@ class DSAttention(MegatronModule):
 
             # Save indexer loss for logging.
             if indexer_loss_coeff > 0:
-                DSAIndexerLossLoggingHelper.save_loss_to_tracker(
-                    loss=indexer_loss,
-                    raw_loss=indexer_loss / indexer_loss_coeff,
-                    layer_number=self.layer_number,
-                    num_layers=self.config.num_layers,
-                    reduce_group=indexer_reduce_group,
-                    avg_group=indexer_avg_group,
-                )
+                log_indexer_loss(indexer_loss)
         elif topk_indices is None:
             assert q is not None and k is not None and weights is not None
             # ===================================

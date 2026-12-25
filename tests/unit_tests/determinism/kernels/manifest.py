@@ -1532,6 +1532,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "test_dsv4_packed_cp.py; see the separate packed deterministic dispatch entry.",
     ),
     KernelEntry(
+        name="dsa_cudnn_backward_teacher",
+        sources=("megatron/core/transformer/experimental_attention_variant/dsa_cudnn_kernels.py",),
+        tests=(K + "test_dsa_backward_teacher.py",),
+        kind="dispatch",
+        notes="Replay the cuDNN teacher output with fixed slots, independent of upstream gradients.",
+    ),
+    KernelEntry(
         name="dsa_dispatch",
         sources=("megatron/core/transformer/experimental_attention_variant/dsa.py",),
         tests=(K + "test_fused_triton_kernels.py", R + 'test_indexer_replay.py'),

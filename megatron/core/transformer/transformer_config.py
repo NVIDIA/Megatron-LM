@@ -412,6 +412,11 @@ class TransformerConfig(ModelParallelConfig):
     """Whether to use sparse DSA indexer loss. If True, the indexer loss will be computed using the
     top-k indices."""
 
+    dsa_indexer_loss_in_backward: bool = False
+    """Reuse the cuDNN sparse attention backward probabilities for indexer supervision.
+    Applies to both standalone and IndexShare compute layers. Retains selected logits
+    until backward, when the loss is logged. Unsupported paths keep forward loss."""
+
     dsa_kernel_backend: (
         Literal["none", "tilelang", "cudnn", "min-memory-triton", "min-memory-torch", "reference"]
         | None

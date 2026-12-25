@@ -1232,6 +1232,22 @@ def test_cudnn_fused_hooks_reject_non_relu_scoring(hook):
             )
 
 
+def test_cudnn_backward_teacher_preserves_batch_and_slot_order():
+    """The cuDNN row offset is sequence * batch_size + batch, not batch * sequence + row."""
+    flat = torch.arange(24, dtype=torch.float32).reshape(6, 4)
+    teacher = dsa_cudnn_kernels._batch_major_teacher(flat, sq=3, batch=2)
+    assert teacher.is_contiguous()
+    torch.testing.assert_close(teacher, torch.stack((flat[::2], flat[1::2])))
+    slots = torch.tensor([[[1, -1, 2], [0, 1, 2]], [[2, 1, 0], [2, 0, -1]]])
+    lengths = torch.tensor([[3, 2], [0, 1]])
+    rows = torch.tensor([[True, False], [True, True]])
+    valid = dsa_cudnn_kernels._valid_sparse_slots(slots, lengths, rows)
+    assert valid.tolist() == [
+        [[True, False, True], [False, False, False]],
+        [[False, False, False], [True, False, False]],
+    ]
+
+
 def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatch):
     class Config:
         kv_lora_rank = 512
@@ -3096,3 +3112,144 @@ def test_cudnn_split_real_kernel_packed_cp_varlen_matches_reference():
     ref_output, ref_loss = _reference_absorbed_output_and_sparse_loss(case, topk_indices)
     _assert_similarity(fused_output, ref_output, eps=5e-3)
     torch.testing.assert_close(fused_loss, ref_loss, rtol=5e-2, atol=5e-3)
+
+
+@pytest.mark.parametrize("per_token", [False, True])
+def test_cudnn_backward_teacher_aligns_logits_and_scales_gradients(monkeypatch, per_token):
+    """Exercise real autograd scheduling and KL math without requiring the CUDA extensions."""
+    ops = dsa_cudnn_kernels
+    indices = torch.tensor([[[2, 0], [-1, -1]]], dtype=torch.int32)
+    lengths = torch.tensor([[2, 0]], dtype=torch.int32)
+    logits = torch.tensor([[[1.0, 0.0], [0.0, 0.0]]])
+    logged = []
+
+    def forward(q, kv, slots, scale, **kwargs):
+        assert slots.tolist() == [[0, 2], [-1, -1]]
+        return torch.zeros_like(q), torch.zeros(2, 1)
+
+    def backward(q, kv, out, dout, lse, sink, slots, **kwargs):
+        assert kwargs["return_cli_target"] and kwargs["cli_target_head_count"] == 1
+        assert kwargs["topk_length"].tolist() == [2, 1]
+        assert not torch.count_nonzero(dout[-1])
+        return {
+            "dq": torch.ones_like(q),
+            "dkv": torch.ones_like(kv),
+            "cli_target": torch.tensor([[3.0, 1.0], [1.0, 0.0]]),
+        }
+
+    def student(q, weights, k, target, prediction, slots, **kwargs):
+        torch.testing.assert_close(target[0, 0, :2], torch.tensor([0.75, 0.25]))
+        torch.testing.assert_close(prediction[0, 0, :2], torch.tensor([0.0, 1.0]).softmax(0))
+        assert not torch.count_nonzero(target[0, 1])
+        assert not torch.count_nonzero(slots[0, 1])
+        # The existing backward path clamps probabilities before block padding.
+        assert torch.all(prediction[0, 1, :2] == ops._CLIP_PROB_MIN)
+        assert not torch.count_nonzero(prediction[0, 1, 2:])
+        assert kwargs["loss_coeff"] == (0.5 if per_token else 0.25)
+        return torch.ones_like(q), torch.ones_like(weights), torch.ones_like(k)
+
+    def report(loss):
+        logged.append(loss)
+        return loss.new_tensor(7.0)
+
+    monkeypatch.setattr(
+        ops, "_cudnn_dsa", SimpleNamespace(sparse_attention_backward_wrapper=backward)
+    )
+    monkeypatch.setattr(ops, "_indexer_topk_bshd", lambda *a, **kw: (indices, lengths, logits))
+    monkeypatch.setattr(ops, "_dsa_fwd_flash_mla", forward)
+    monkeypatch.setattr(ops, "_run_sparse_indexer_backward", student)
+    monkeypatch.setattr(ops, "_compute_attn_target", lambda *a, **kw: pytest.fail("extra teacher"))
+    inputs = [
+        torch.ones(shape, requires_grad=True)
+        for shape in ((2, 1, 1, 1), (3, 1, 1), (2, 1, 1, 1), (3, 1, 1), (2, 1, 1))
+    ]
+    output, slots, counts = ops.fused_indexer_sparse_attn(
+        *inputs,
+        2,
+        1.0,
+        loss_coeff=0.25,
+        sparse_loss=True,
+        d_v=1,
+        calculate_per_token_loss=per_token,
+        query_valid_rows=torch.tensor([[True, False]]),
+        backward_loss=report,
+    )
+    assert not logged
+    assert slots.tolist() == [[[0, 2], [-1, -1]]]
+    torch.testing.assert_close(counts, lengths)
+    output.sum().backward()
+    assert len(logged) == 1
+    expected = torch.nn.functional.kl_div(
+        torch.tensor([0.0, 1.0]).log_softmax(0), torch.tensor([0.75, 0.25]), reduction="sum"
+    )
+    torch.testing.assert_close(logged[0], 0.25 * expected)
+    for tensor in inputs[2:]:
+        torch.testing.assert_close(tensor.grad, torch.full_like(tensor, 7.0))
+    assert inputs[0].grad.flatten().tolist() == [1.0, 0.0]
+    torch.testing.assert_close(inputs[1].grad, torch.ones_like(inputs[1]))
+
+
+def test_backward_teacher_requires_supported_cudnn_and_shape(monkeypatch):
+    ops = dsa_cudnn_kernels
+    query = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, size=lambda dim: 32)
+    monkeypatch.setattr(ops, "_current_sm", lambda: (9, 0))
+    namespace = SimpleNamespace(sparse_attention_backward_wrapper=lambda **kwargs: None)
+    monkeypatch.setattr(ops, "_cudnn_dsa", namespace)
+    assert not ops.supports_indexer_loss_in_backward(query)
+    namespace.sparse_attention_backward_wrapper = (
+        lambda return_cli_target, cli_target_head_count: None
+    )
+    assert ops.supports_indexer_loss_in_backward(query)
+    query.size = lambda dim: 128
+    assert not ops.supports_indexer_loss_in_backward(query)
+    query.size = lambda dim: 32
+    monkeypatch.setattr(ops, "_current_sm", lambda: (10, 0))
+    assert not ops.supports_indexer_loss_in_backward(query)
+
+
+def test_cudnn_backward_teacher_matches_sparse_loss_and_gradients(monkeypatch):
+    """Compare both schedules on one real, truncated selection without resampling ties."""
+    _skip_if_fused_dsa_unavailable()
+    ops = dsa_cudnn_kernels
+    torch.manual_seed(27)
+    kwargs = dict(device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    query = torch.randn(512, 1, 32, 576, **kwargs)
+    if not ops.supports_indexer_loss_in_backward(query):
+        pytest.skip("Requires the SM90 cuDNN backward target")
+    kv = torch.randn(512, 1, 576, **kwargs)
+    q = torch.randn(512, 1, 32, 128, **kwargs)
+    k = torch.randn(512, 1, 128, **kwargs)
+    w = torch.randn(512, 1, 32, **kwargs)
+    inputs = query, kv, q, k, w
+    with torch.no_grad():
+        raw = ops._indexer_topk_bshd(
+            *ops._sbhd_to_bshd_indexer_inputs(q, k, w),
+            256,
+            return_scores=False,
+            return_topk_scores=True,
+        )
+    monkeypatch.setattr(ops, "_indexer_topk_bshd", lambda *a, **kw: raw)
+    options = dict(
+        indexer_topk=256, softmax_scale=192**-0.5, d_v=512, sparse_loss=True, loss_coeff=0.01
+    )
+    expected, loss = ops.fused_indexer_sparse_attn(*inputs, **options)
+    dout = torch.randn_like(expected)
+    scale = loss.new_tensor(3.0)
+    reference = torch.autograd.grad((expected, loss), inputs, (dout, scale))
+    logged = []
+
+    def report(value):
+        logged.append(value)
+        return scale
+
+    monkeypatch.setattr(ops, "_compute_attn_target", lambda *a, **kw: pytest.fail("extra teacher"))
+    output, slots, lengths = ops.fused_indexer_sparse_attn(*inputs, **options, backward_loss=report)
+    torch.testing.assert_close((slots, lengths), ops._prepare_attention_topk_indices(raw[0], 512))
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    actual = torch.autograd.grad(output, inputs, dout)
+    assert len(logged) == 1
+    torch.testing.assert_close(logged[0], loss, rtol=0.01, atol=1e-7)
+    for name, grad, ref in zip(("query", "kv", "index_q", "index_k", "weights"), actual, reference):
+        error = (grad.float() - ref.float()).norm()
+        norm = ref.float().norm()
+        assert error <= 0.03 * norm + 1e-7, (name, error.item(), norm.item())
