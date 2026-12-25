@@ -205,37 +205,15 @@ def test_hybrid_matches_zero3_reference(
     torch.testing.assert_close(actual, reference, rtol=1e-2, atol=0)
 
 
-@pytest.mark.parametrize("optimizer_name", ["sgd", "muon"])
-@pytest.mark.parametrize("ep_size", [1, 2])
-@pytest.mark.parametrize("dense_outer_strategy", ["optim", "no_shard"])
-@pytest.mark.parametrize("expert_outer_strategy", ["optim", "no_shard"])
-@pytest.mark.parametrize("dense_outer_size,expert_outer_size", [(2, 2), (2, 1), (1, 2), (4, 2)])
-def test_moe_with_independent_hybrid_placements(
-    model_parallel_cleanup,
-    dense_outer_strategy,
-    expert_outer_strategy,
+def _build_moe_model_and_optimizer(
     ep_size,
     dense_outer_size,
     expert_outer_size,
-    optimizer_name,
+    dense_outer_strategy,
+    expert_outer_strategy,
+    optimizer_name="sgd",
+    calculate_per_token_loss=False,
 ):
-    """Check dense/expert placements and finite losses across accumulated optimizer steps."""
-    outer_size = max(dense_outer_size, expert_outer_size)
-    world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    if world_size % (outer_size * ep_size):
-        pytest.skip("MoE + hybrid needs a world size divisible by EP * the larger outer DP size.")
-    if (dense_outer_size == 1 and dense_outer_strategy != "no_shard") or (
-        expert_outer_size == 1 and expert_outer_strategy != "no_shard"
-    ):
-        pytest.skip("An outer sharding strategy other than no_shard needs an outer DP axis.")
-
-    Utils.initialize_model_parallel(
-        1,
-        1,
-        expert_model_parallel_size=ep_size,
-        num_distributed_optimizer_instances=dense_outer_size,
-        expert_num_distributed_optimizer_instances=expert_outer_size,
-    )
     process_group_collection = ProcessGroupCollection.use_mpu_process_groups()
     torch.manual_seed(123)
     model_parallel_cuda_manual_seed(1234)
@@ -257,6 +235,7 @@ def test_moe_with_independent_hybrid_placements(
         hidden_dropout=0.0,
         gradient_accumulation_fusion=False,
         attention_backend=AttnBackend.unfused,
+        calculate_per_token_loss=calculate_per_token_loss,
     )
     model = FullyShardedDataParallel(
         config=config,
@@ -291,6 +270,48 @@ def test_moe_with_independent_hybrid_placements(
             muon_split_qkv=False,
         ),
         [model],
+    )
+    return model, optimizer
+
+
+@pytest.mark.parametrize("optimizer_name", ["sgd", "muon"])
+@pytest.mark.parametrize("ep_size", [1, 2])
+@pytest.mark.parametrize("dense_outer_strategy", ["optim", "no_shard"])
+@pytest.mark.parametrize("expert_outer_strategy", ["optim", "no_shard"])
+@pytest.mark.parametrize("dense_outer_size,expert_outer_size", [(2, 2), (2, 1), (1, 2), (4, 2)])
+def test_moe_with_independent_hybrid_placements(
+    model_parallel_cleanup,
+    dense_outer_strategy,
+    expert_outer_strategy,
+    ep_size,
+    dense_outer_size,
+    expert_outer_size,
+    optimizer_name,
+):
+    """Check dense/expert placements and finite losses across accumulated optimizer steps."""
+    outer_size = max(dense_outer_size, expert_outer_size)
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size % (outer_size * ep_size):
+        pytest.skip("MoE + hybrid needs a world size divisible by EP * the larger outer DP size.")
+    if (dense_outer_size == 1 and dense_outer_strategy != "no_shard") or (
+        expert_outer_size == 1 and expert_outer_strategy != "no_shard"
+    ):
+        pytest.skip("An outer sharding strategy other than no_shard needs an outer DP axis.")
+
+    Utils.initialize_model_parallel(
+        1,
+        1,
+        expert_model_parallel_size=ep_size,
+        num_distributed_optimizer_instances=dense_outer_size,
+        expert_num_distributed_optimizer_instances=expert_outer_size,
+    )
+    model, optimizer = _build_moe_model_and_optimizer(
+        ep_size,
+        dense_outer_size,
+        expert_outer_size,
+        dense_outer_strategy,
+        expert_outer_strategy,
+        optimizer_name=optimizer_name,
     )
 
     outer_sizes = {False: dense_outer_size, True: expert_outer_size}  # keyed by is_expert
@@ -335,3 +356,57 @@ def test_moe_with_independent_hybrid_placements(
             else:
                 assert parameter.grad.placements == (Shard(0),), name
     assert seen_expert == {False, True}
+
+
+def _train_moe(model, optimizer):
+    rank = torch.distributed.get_rank()
+    base = torch.arange(16, device="cuda").view(2, 8)
+    pos_ids = torch.arange(8, device="cuda").repeat(2, 1)
+    losses = []
+    for step in range(3):
+        optimizer.zero_grad(set_to_none=True)
+        batches = iter((base + rank * 7 + step * 13 + idx * 19) % 128 for idx in range(2))
+
+        def forward(batch_it=batches):
+            out = model(input_ids=next(batch_it), position_ids=pos_ids, attention_mask=None)
+            return torch.nn.functional.mse_loss(out.float(), torch.zeros_like(out).float())
+
+        step_losses = run_forward_backward_on_microbatches(model, forward, num_microbatches=2)
+        assert optimizer.step()[0]
+        losses.append(torch.stack(step_losses).float().mean())
+    return torch.stack(losses)
+
+
+@pytest.mark.parametrize("outer_strategy", ["no_shard", "optim"], ids=["hsdp", "hfsdp"])
+def test_hybrid_per_token_loss_matches_zero3_reference(model_parallel_cleanup, outer_strategy):
+    """Per-token loss scales dense and expert gradients by the whole hybrid mesh."""
+    if int(os.environ.get("WORLD_SIZE", "1")) % 4:
+        pytest.skip("MoE + hybrid needs a world size divisible by EP * outer DP size.")
+
+    Utils.initialize_model_parallel(
+        1,
+        1,
+        expert_model_parallel_size=2,
+        num_distributed_optimizer_instances=1,
+        expert_num_distributed_optimizer_instances=1,
+    )
+    model, optimizer = _build_moe_model_and_optimizer(
+        2, 1, 1, "no_shard", "no_shard", "sgd", calculate_per_token_loss=True
+    )
+    reference = _train_moe(model, optimizer)
+    del model, optimizer
+    destroy_model_parallel()
+
+    Utils.initialize_model_parallel(
+        1,
+        1,
+        expert_model_parallel_size=2,
+        num_distributed_optimizer_instances=2,
+        expert_num_distributed_optimizer_instances=2,
+    )
+    model, optimizer = _build_moe_model_and_optimizer(
+        2, 2, 2, outer_strategy, outer_strategy, "sgd", calculate_per_token_loss=True
+    )
+    actual = _train_moe(model, optimizer)
+    assert torch.isfinite(reference).all()
+    torch.testing.assert_close(actual, reference, rtol=1e-3, atol=0)
