@@ -129,6 +129,9 @@ def calc_params_l2_norm(
     moe_gtp_params_data = []        # MoE-GTP_remat, non-sharded
     moe_gtp_sharded_params_data = []  # MoE-GTP_remat sharded → expert_dp
 
+    # Match the optimizer's duplicate filters. A missing TP field keeps the legacy fallback,
+    # while an explicit None disables that axis on the model's grid.
+    use_global_fallback = pg_collection is None or "tp" not in vars(pg_collection)
     if pg_collection is None:
         gtp_rank = mpu.get_gtp_weight_remat_rank()
         egtp_rank = mpu.get_expert_gtp_weight_remat_rank()
@@ -145,7 +148,7 @@ def calc_params_l2_norm(
         gtp_rank = get_pg_rank(pg_collection.gtp_remat)
         egtp_rank = get_pg_rank(pg_collection.expt_gtp_remat)
         tp_group = pg_collection.tp
-        expert_tp_group = pg_collection.expt_tp
+        expert_tp_group = vars(pg_collection).get("expt_tp", tp_group)
         dp_cp_group = pg_collection.dp_cp
         expert_dp_group = pg_collection.expt_dp
         expert_gtp_group = pg_collection.expt_gtp_remat
@@ -162,7 +165,10 @@ def calc_params_l2_norm(
             # Filter TP duplicates. GTP_remat params are always unique across TP ranks
             # so skip this check for them.
             if not is_gtp and not param_is_not_tensor_parallel_duplicate(
-                param, tp_group=tp_group, expert_tp_group=expert_tp_group
+                param,
+                tp_group=tp_group,
+                expert_tp_group=expert_tp_group,
+                use_global_fallback=use_global_fallback,
             ):
                 continue
             is_expert = not getattr(param, 'allreduce', True)
