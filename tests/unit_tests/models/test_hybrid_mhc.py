@@ -9,17 +9,20 @@ from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSub
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
-from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
+from megatron.core.models.hybrid.layers.hybrid_layer import HybridLayer
 from megatron.core.pipeline_parallel.schedules import custom_backward, deallocate_output_tensor
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.hyper_connection import HyperConnectionResidual
+from megatron.core.transformer.layer_interface import AuxInputs, RecomputeInputs
 from megatron.core.transformer.module import (
     MegatronModule,
     convert_module_to_dtype_except_fp32_marked,
 )
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionLayer
+from megatron.core.transformer.residual_recompute import ResidualStreamRecomputeContext
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from tests.unit_tests.test_utilities import Utils
@@ -157,7 +160,7 @@ class TestHybridStackMHC:
         config = _get_config(num_layers=3, mhc_learned_output_contract=learned_output_contract)
         stack = _get_stack(config, num_local_layers=3)
 
-        assert all(isinstance(layer, HyperConnectionHybridLayer) for layer in stack.layers)
+        assert all(isinstance(layer, HybridLayer) for layer in stack.layers)
         assert all(
             layer.config is layer_config and layer.inner_layer.config is layer_config
             for layer, layer_config in zip(stack.layers, stack.layer_config_list, strict=True)
@@ -237,7 +240,7 @@ class TestHybridStackMHC:
     def test_fused_backend_policy_is_bound_per_wrapper(self):
         config = _get_config(num_layers=1, use_fused_mhc=True, mhc_fused_backend="native")
         stack = _get_stack(config, num_local_layers=1)
-        hyper_connection = stack.layers[0].hyper_connection
+        hyper_connection = stack.layers[0].residual.hyper_connection
 
         for op_name in (
             "_sinkhorn_op",
@@ -253,13 +256,15 @@ class TestHybridStackMHC:
         hidden = torch.randn(
             8, 2, config.hidden_size * config.mhc_num_residual_streams, device="cuda"
         )
-        aggregated, h_res, h_post, residual = wrapper.hyper_connection(hidden, return_residual=True)
+        aggregated, h_res, h_post, residual = wrapper.residual.hyper_connection(
+            hidden, return_residual=True
+        )
         branch = 0.125 * wrapper.inner_layer.proj(aggregated)
-        expected = wrapper.hyper_connection.fused_h_res_h_post_bda(
+        expected = wrapper.residual.hyper_connection.fused_h_res_h_post_bda(
             h_res, residual, h_post, (branch, None), dropout_prob=0.0, training=True, fused=False
         )
 
-        actual, _ = wrapper(hidden, attention_mask=None)
+        actual, _ = wrapper.forward_interface(hidden, AuxInputs())
 
         torch.testing.assert_close(actual, expected)
 
@@ -275,7 +280,7 @@ class TestHybridStackMHC:
             pg_collection=_get_pg_collection(),
         )
 
-        assert isinstance(stack.layers[0], HyperConnectionHybridLayer)
+        assert isinstance(stack.layers[0], HybridLayer)
         assert stack.mamba_state_shapes_per_request() == ((4, 8), (2, 16, 32))
 
     @pytest.mark.parametrize(
@@ -311,7 +316,7 @@ class TestHybridStackMHC:
         assert hidden_states.grad is not None
         for layer in stack.layers:
             assert layer.inner_layer.proj.weight.grad is not None
-            assert layer.hyper_connection.mapping_proj.weight.grad is not None
+            assert layer.residual.hyper_connection.mapping_proj.weight.grad is not None
             assert all(
                 shape == (8, 2, config.hidden_size)
                 for shape in layer.inner_layer.seen_hidden_shapes
@@ -333,39 +338,14 @@ class TestHybridStackMHC:
         hidden_states = torch.randn(8, 2, config.hidden_size, device="cuda", requires_grad=True)
         input_ids = torch.arange(8, device="cuda").repeat(2, 1)
         seen_input_ids = []
-        original = HyperConnectionHybridLayer._call_inner_transformer_layer_without_local_bda
 
-        def record_input_ids(
-            layer,
-            hidden_states,
-            attention_mask,
-            inference_context,
-            rotary_pos_emb,
-            sequence_len_offset,
-            packed_seq_params,
-            padding_mask,
-            input_ids=None,
-            mhc_recompute_manager=None,
-        ):
-            seen_input_ids.append(input_ids)
-            return original(
-                layer,
-                hidden_states,
-                attention_mask,
-                inference_context,
-                rotary_pos_emb,
-                sequence_len_offset,
-                packed_seq_params,
-                padding_mask,
-                input_ids,
-                mhc_recompute_manager,
-            )
+        run_branch = HybridLayer._run_branch
 
-        monkeypatch.setattr(
-            HyperConnectionHybridLayer,
-            "_call_inner_transformer_layer_without_local_bda",
-            record_input_ids,
-        )
+        def record_input_ids(layer, hidden_states, inputs):
+            seen_input_ids.append(inputs.input_ids)
+            return run_branch(layer, hidden_states, inputs)
+
+        monkeypatch.setattr(HybridLayer, "_run_branch", record_input_ids)
 
         output = stack(hidden_states, attention_mask=None, input_ids=input_ids)
         output.float().sum().backward()
@@ -451,7 +431,8 @@ class TestHybridStackMHC:
         output.float().sum().backward()
         assert hidden_states.grad is not None
         assert all(
-            layer.hyper_connection.mapping_proj.weight.grad is not None for layer in stack.layers
+            layer.residual.hyper_connection.mapping_proj.weight.grad is not None
+            for layer in stack.layers
         )
 
     def test_real_attention_mlp_forward_backward(self):
@@ -469,12 +450,13 @@ class TestHybridStackMHC:
         output = stack(hidden_states, attention_mask=None)
 
         assert output.shape == hidden_states.shape
-        assert all(isinstance(layer, HyperConnectionHybridLayer) for layer in stack.layers)
+        assert all(isinstance(layer, HybridLayer) for layer in stack.layers)
         assert all(isinstance(layer.inner_layer, TransformerLayer) for layer in stack.layers)
         output.float().sum().backward()
         assert hidden_states.grad is not None
         assert all(
-            layer.hyper_connection.mapping_proj.weight.grad is not None for layer in stack.layers
+            layer.residual.hyper_connection.mapping_proj.weight.grad is not None
+            for layer in stack.layers
         )
 
     def test_real_moe_raw_branch_forward_backward(self):
@@ -502,12 +484,12 @@ class TestHybridStackMHC:
         output = stack(hidden_states, attention_mask=None)
 
         wrapped_layer = stack.layers[0]
-        assert isinstance(wrapped_layer, HyperConnectionHybridLayer)
+        assert isinstance(wrapped_layer, HybridLayer)
         assert isinstance(wrapped_layer.inner_layer.mlp, MoELayer)
         assert output.shape == hidden_states.shape
         output.float().sum().backward()
         assert hidden_states.grad is not None
-        assert wrapped_layer.hyper_connection.mapping_proj.weight.grad is not None
+        assert wrapped_layer.residual.hyper_connection.mapping_proj.weight.grad is not None
         assert any(param.grad is not None for param in wrapped_layer.inner_layer.mlp.parameters())
 
     @pytest.mark.parametrize("recompute_method", ["uniform", "block"])
@@ -580,7 +562,7 @@ class TestHybridStackMHC:
         logits.float().mean().backward()
         assert all(layer.inner_layer.proj.weight.grad is not None for layer in model.decoder.layers)
         assert all(
-            layer.hyper_connection.mapping_proj.weight.grad is not None
+            layer.residual.hyper_connection.mapping_proj.weight.grad is not None
             for layer in model.decoder.layers
         )
 
@@ -658,28 +640,25 @@ class TestHybridStackMHC:
         )
         stack = _get_stack(config, num_local_layers=3)
 
-        managers, block_ends = stack._build_mhc_recompute_layer_plan(True)
-
-        assert block_ends == [False, True, True]
-        assert managers[0] is managers[1]
-        assert managers[1] is not managers[2]
+        plan = stack._build_residual_recompute_plan()
+        assert [ctx.is_block_end for ctx in plan] == [False, True, True]
+        assert plan[0].manager is plan[1].manager
+        assert plan[1].manager is not plan[2].manager
 
     def test_boundary_bda_skips_recompute_manager(self, monkeypatch):
         config = _get_config(num_layers=1)
-        layer = HyperConnectionHybridLayer(
-            config=config, layer=_DummyHybridLayer(config, layer_number=1)
+        layer = HybridLayer(
+            config, _DummyHybridLayer(config, layer_number=1), residual=HyperConnectionResidual
         )
         hidden_states = torch.randn(
             4, 2, config.hidden_size * config.mhc_num_residual_streams, requires_grad=True
         )
         manager = type("_FakeManager", (), {})()
-        manager.is_last_layer_in_recompute_block = True
+        context = ResidualStreamRecomputeContext(manager, True)
         seen_managers = []
 
-        def fake_hyper_connection_forward(
-            hidden_states, mhc_recompute_manager=None, return_residual=False
-        ):
-            assert mhc_recompute_manager is manager
+        def fake_hyper_connection_forward(hidden_states, checkpoint_fn=None, return_residual=False):
+            assert checkpoint_fn == context.checkpoint
             assert return_residual
             sequence_length, batch_size, _ = hidden_states.shape
             n = config.mhc_num_residual_streams
@@ -690,18 +669,33 @@ class TestHybridStackMHC:
             return aggregated, h_res, h_post, hidden_states
 
         def fake_bda(
-            h_res, residual, h_post, output_with_bias, dropout_prob, training, fused, manager=None
+            h_res,
+            residual,
+            h_post,
+            output_with_bias,
+            dropout_prob,
+            training,
+            fused,
+            checkpoint_fn=None,
         ):
-            seen_managers.append(manager)
+            seen_managers.append(checkpoint_fn)
             return residual
 
-        monkeypatch.setattr(layer.hyper_connection, "forward", fake_hyper_connection_forward)
-        monkeypatch.setattr(layer.hyper_connection, "fused_h_res_h_post_bda", fake_bda)
+        monkeypatch.setattr(
+            layer.residual.hyper_connection, "forward", fake_hyper_connection_forward
+        )
+        monkeypatch.setattr(layer.residual.hyper_connection, "fused_h_res_h_post_bda", fake_bda)
 
-        output, _ = layer(hidden_states, attention_mask=None, mhc_recompute_manager=manager)
+        output, _ = layer(
+            hidden_states,
+            aux_inputs=AuxInputs(recompute=RecomputeInputs(residual_stream_context=context)),
+        )
         assert output is hidden_states
         assert seen_managers == [None]
 
-        manager.is_last_layer_in_recompute_block = False
-        layer(hidden_states, attention_mask=None, mhc_recompute_manager=manager)
-        assert seen_managers[-1] is manager
+        context = ResidualStreamRecomputeContext(manager, False)
+        layer(
+            hidden_states,
+            aux_inputs=AuxInputs(recompute=RecomputeInputs(residual_stream_context=context)),
+        )
+        assert seen_managers[-1] == context.checkpoint

@@ -755,9 +755,9 @@ class DeepSeekV4Bridge(MegatronModelBridge):
         Each logical DSv4 layer ``i`` maps to two hybrid layers: the attention-only
         layer at ``decoder.layers.{2*i}`` and the MoE-only layer at
         ``decoder.layers.{2*i + 1}``. Because DSv4 always enables hyper-connections,
-        every hybrid layer is wrapped in a ``HyperConnectionHybridLayer``, so the inner
+        every hybrid layer is wrapped in a ``HybridLayer``, so the inner
         transformer weights live under ``...inner_layer.*`` and the per-layer mHC weights
-        under ``...hyper_connection.*``. MTP depths nest their own two-layer HybridStack
+        under ``...residual.hyper_connection.*``. MTP depths nest their own two-layer HybridStack
         under ``mtp.layers.{k}.mtp_model_layer.layers.{0,1}.*``.
         """
         hf_config = self.hf_config
@@ -793,7 +793,7 @@ class DeepSeekV4Bridge(MegatronModelBridge):
             """
             inner = f"{layer_prefix}.inner_layer"
             core = f"{inner}.self_attention.core_attention"
-            hc = f"{layer_prefix}.hyper_connection"
+            hc = f"{layer_prefix}.residual.hyper_connection"
             out = [
                 AutoMapping(f"{inner}.input_layernorm.weight", f"{ck}.attn_norm.weight"),
                 # Q down / Q norm / Q up (MLA)
@@ -870,7 +870,7 @@ class DeepSeekV4Bridge(MegatronModelBridge):
             by ModelOpt pruning; MTP layers ship grouped experts only.
             """
             inner = f"{layer_prefix}.inner_layer"
-            hc = f"{layer_prefix}.hyper_connection"
+            hc = f"{layer_prefix}.residual.hyper_connection"
             out = [
                 AutoMapping(f"{inner}.pre_mlp_layernorm.weight", f"{ck}.ffn_norm.weight"),
                 # MoE router weight, expert bias, and hash-routing lookup table (buffer).

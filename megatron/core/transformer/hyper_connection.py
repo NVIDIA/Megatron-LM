@@ -13,8 +13,13 @@ import torch.nn.functional as F
 from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 
+from megatron.core.models.hybrid.layers.residual_block import ResidualBlock
 from megatron.core.tensor_parallel.random import CheckpointWithoutOutputManager
-from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
+from megatron.core.transformer.module import (
+    MegatronModule,
+    convert_module_to_dtype_except_fp32_marked,
+    mark_keep_in_fp32,
+)
 from megatron.core.transformer.residual_connection import (
     ResidualBranchOutput,
     ResidualConnection,
@@ -1097,4 +1102,110 @@ class HyperConnectionResidualConnection(ResidualConnection):
             dropout_probability=dropout_probability,
             training=training,
             checkpoint_fn=None if context.is_block_end else context.checkpoint,
+        )
+
+
+class HyperConnectionResidual(ResidualBlock):
+    """MTP receives the uncontracted stream and manages its own projection."""
+
+    overlap_unsupported_feature = "enable_mhc_connections"
+    checkpoint_prefixes = {"residual.hyper_connection.": "hyper_connection."}
+
+    def initialize_layer(self, core, *, raw_branch):
+        from megatron.core.ssm.mamba_layer import MambaLayerCore
+
+        config = self.config
+        self.hyper_connection = HyperConnectionModule(config=config, layer_number=core.layer_number)
+        if config.params_dtype is not None:
+            convert_module_to_dtype_except_fp32_marked(self.hyper_connection, config.params_dtype)
+        self.reader = HyperConnectionResidualConnection(config, operation="read")
+        self.writer = HyperConnectionResidualConnection(config, operation="write")
+        self.hidden_dropout = core.hidden_dropout if raw_branch else 0.0
+        self.execution_context = HyperConnectionExecutionContext(
+            self.hyper_connection, bias_dropout_fusion=raw_branch and config.bias_dropout_fusion
+        )
+        # Transitional glue for Mamba's dropout order. Apply dropout once at model
+        # width before mHC expands the update across streams.
+        self.mamba_bda = None
+        if type(core) is MambaLayerCore:
+            # Keep custom BDA parameters registered once on the mixer.
+            bda = core.mamba_bda
+            self.mamba_bda = bda.__call__ if isinstance(bda, nn.Module) else bda
+            self.mamba_dropout = core.hidden_dropout
+            self.mamba_bda_context = core.bias_dropout_add_exec_handler
+
+    def read(self, hidden_states, replay=None):
+        aggregate, state = super().read(hidden_states, replay)
+        if self.mamba_bda is not None:
+            state = (*state, aggregate)
+        return aggregate, state
+
+    def write(self, output, state, replay=None):
+        if self.mamba_bda is not None:
+            # Retain the original add/subtract order for BF16 rounding.
+            aggregate, state = state[-1], state[:-1]
+            with self.mamba_bda_context():
+                updated = self.mamba_bda(self.training, self.config.bias_dropout_fusion)(
+                    output, aggregate, self.mamba_dropout
+                )
+            output = (updated - aggregate, None)
+        return super().write(output, state, replay)
+
+    def validate_mtp(self, post_process):
+        if not post_process:
+            raise ValueError(
+                "mHC Hybrid MTP must run on the final post_process pipeline chunk. "
+                "Standalone MTP stages do not preserve the multi-stream decoder contract."
+            )
+
+    def bind_stack(self, stack):
+        super().bind_stack(stack)
+        config = self.config
+        self.block_size = config.mhc_recompute_layer_num
+        self.is_mtp_layer = stack.is_mtp_layer
+        self.keep_for_mtp = not stack.is_mtp_layer and bool(config.mtp_num_layers)
+        if stack.post_process and not stack.is_mtp_layer and config.mhc_learned_output_contract:
+            n = config.mhc_num_residual_streams
+            stack.hc_head_fn = mark_keep_in_fp32(
+                nn.Parameter(torch.randn(n, config.hidden_size * n))
+            )
+            stack.hc_head_base = mark_keep_in_fp32(nn.Parameter(torch.zeros(n)))
+            stack.hc_head_scale = mark_keep_in_fp32(nn.Parameter(torch.ones(1)))
+            nn.init.xavier_uniform_(stack.hc_head_fn)
+            if config.sequence_parallel:
+                for param in (stack.hc_head_fn, stack.hc_head_base, stack.hc_head_scale):
+                    param.sequence_parallel = True
+
+    def initialize_stream(self, hidden_states):
+        if self.is_mtp_layer:
+            return hidden_states
+        return HyperConnectionModule.input_expand(
+            hidden_states, self.config.mhc_num_residual_streams
+        )
+
+    def finalize_stream(self, stack, hidden_states):
+        if self.is_mtp_layer:
+            return hidden_states
+        n = self.config.mhc_num_residual_streams
+        if self.config.mhc_learned_output_contract:
+            return learned_output_contract(
+                hidden_states,
+                stack.hc_head_fn,
+                stack.hc_head_base,
+                stack.hc_head_scale,
+                n,
+                self.config.layernorm_epsilon,
+            )
+        return (
+            hidden_states.unflatten(-1, (n, self.config.hidden_size))
+            .float()
+            .mean(dim=-2)
+            .to(hidden_states.dtype)
+        )
+
+    def recompute_enabled(self):
+        return (
+            self.training
+            and self.config.recompute_granularity == "selective"
+            and "mhc" in self.config.recompute_modules
         )

@@ -11,15 +11,13 @@ from torch import nn
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
+from megatron.core.models.hybrid.layers.residual_block import PlainResidual
 from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.ssm.mamba_mixer import MambaMixer
 from megatron.core.ssm.wide_residual_mamba_layer import WideResidualMambaLayer
 from megatron.core.transformer.module import TwoStageAttentionLayer
 from megatron.core.transformer.residual_connection import ResidualBranchInput
-from megatron.core.transformer.wide_residual import (
-    StreamwiseSigmoidWideResidualConnection,
-    load_residual_state,
-)
+from megatron.core.transformer.wide_residual import WideResidual
 from megatron.core.transformer.wide_residual_config import WideResidualConfig
 
 
@@ -64,6 +62,7 @@ def _layer(wide, fp32, dropout=0.0):
         fp32_residual_connection=fp32,
         bias_dropout_fusion=False,
         sequence_parallel=False,
+        residual_stream_recompute_num_layers=None,
         wide_residual=WideResidualConfig(num_streams=3, learned_retention=True) if wide else None,
     )
     layer.layer_number = 1
@@ -74,13 +73,12 @@ def _layer(wide, fp32, dropout=0.0):
     layer.bias_dropout_add_exec_handler = torch.enable_grad
     if wide:
         layer.fused = False
-        layer.residual_read = StreamwiseSigmoidWideResidualConnection(
-            layer.config, 1, "mamba", operation="read"
-        )
-        layer.residual_write = StreamwiseSigmoidWideResidualConnection(
-            layer.config, 1, "mamba", operation="write"
-        )
-        layer.register_load_state_dict_pre_hook(load_residual_state)
+        layer.residual = WideResidual(layer.config)
+        layer.residual.initialize_layer(layer, branch="mamba")
+        layer._preserve_checkpoint_keys(layer.residual.checkpoint_prefixes)
+    else:
+        layer.residual = PlainResidual(layer.config)
+        layer.residual.initialize_layer(layer)
     return layer
 
 
@@ -95,7 +93,7 @@ def _parent_forward(layer, value, wide):
         layer.residual_read.residual_stream(state)
         branch = layer.norm(branch.to(layer.config.params_dtype))
     else:
-        residual = layer._prepare_residual(value)
+        residual = value.float() if layer.config.fp32_residual_connection else value
         branch = layer._prepare_mixer_input(value)
     output = layer.mixer(branch)
     if wide:
@@ -106,7 +104,10 @@ def _parent_forward(layer, value, wide):
                 dropout_probability=layer.hidden_dropout,
                 training=layer.training,
             )
-    return layer._apply_mixer_bda(output, residual)
+    with layer.bias_dropout_add_exec_handler():
+        return layer.mamba_bda(training=layer.training, fused=False)(
+            output, residual, layer.hidden_dropout
+        )
 
 
 @pytest.mark.parametrize("wide", [False, True], ids=["ordinary", "wr"])
@@ -126,7 +127,7 @@ def test_parent_eager_parity(wide, fp32, mode, backward_hooks):
     reference_events = []
     for model, log in ((layer, events), (reference, reference_events)):
         for name in ("residual_read", "norm", "mixer", "residual_write"):
-            if hasattr(model, name):
+            if wide or name in ("norm", "mixer"):
                 getattr(model, name).register_forward_hook(
                     lambda module, args, output, name=name, log=log: log.append(name)
                 )
@@ -187,34 +188,31 @@ def test_shared_schedule_keeps_state_opaque_and_call_local(monkeypatch, two_stag
     contexts = []
     updates = []
 
-    def prepare(value, residual_stream_recompute_context=None):
+    def prepare(value, replay=None):
         # Neither a tensor nor a residual-first tuple: only the matching update knows it.
         state = SimpleNamespace(residual=value)
         contexts.append(state)
-        return ResidualBranchInput(value, state), None
+        return value, (state,)
 
-    def update(output, state, recompute_context=None):
-        assert recompute_context is None
+    def update(output, state, replay=None):
+        assert replay is None
+        (state,) = state
         assert any(state is context for context in contexts)
         updates.append(state)
         return output[0] + state.residual
 
-    monkeypatch.setattr(layer, "_prepare_mixer_state", prepare)
-    monkeypatch.setattr(layer, "_apply_mixer_update", update)
+    monkeypatch.setattr(layer.residual, "read", prepare)
+    monkeypatch.setattr(layer.residual, "write", update)
     first, second = (torch.randn(2, 1, 8, dtype=torch.bfloat16) for _ in range(2))
     if two_stage:
-        first_stage = layer.forward_pre_attn_and_core_attn(
-            first, residual_stream_recompute_context=object()
-        )
-        second_stage = layer.forward_pre_attn_and_core_attn(
-            second, residual_stream_recompute_context=object()
-        )
+        first_stage = layer.forward_pre_attn_and_core_attn(first)
+        second_stage = layer.forward_pre_attn_and_core_attn(second)
         # Finish in reverse order so one invocation cannot overwrite the other's state.
         layer.forward_post_core_attn(*second_stage)
         layer.forward_post_core_attn(*first_stage)
     else:
-        layer.forward(first, residual_stream_recompute_context=object())
-        layer.forward(second, residual_stream_recompute_context=object())
+        layer.forward(first)
+        layer.forward(second)
     expected_updates = contexts[::-1] if two_stage else contexts
     assert len(updates) == len(expected_updates) == 2
     assert all(actual is expected for actual, expected in zip(updates, expected_updates))
@@ -282,8 +280,8 @@ def test_two_stage_outputs_and_gradients_match_normal_forward(wide):
 
 def test_wide_operations_use_current_registered_owners():
     layer = _layer(True, True)
-    layer.residual_read = copy.deepcopy(layer.residual_read)
-    layer.residual_write = copy.deepcopy(layer.residual_write)
+    layer.residual.reader = copy.deepcopy(layer.residual_read)
+    layer.residual.writer = copy.deepcopy(layer.residual_write)
     events = []
     for name in ("residual_read", "residual_write"):
         getattr(layer, name).register_forward_hook(
@@ -312,9 +310,8 @@ def test_replay_selection_stays_in_layer_binding(wide, is_block_end):
     layer = _layer(wide, True)
     context = _RecordingContext(is_block_end)
     value = torch.randn(2, 1, 24 if wide else 8, requires_grad=True)
-    prepared, active_context = layer._prepare_mixer_state(value, context)
-    assert active_context is (context if wide else None)
-    layer._apply_mixer_update(layer.mixer(prepared.branch_input), prepared.state, active_context)
+    layer.config.residual_stream_recompute_num_layers = 2
+    layer.forward(value, residual_stream_recompute_context=context)
     assert len(context.calls) == (2 + (not is_block_end) if wide else 0)
     if wide:
         assert context.calls[0] == "_compute_read"
@@ -326,8 +323,8 @@ def test_wr_registration_and_legacy_load_are_unchanged():
     layer = _layer(True, True)
     before = [(name, id(param)) for name, param in layer.named_parameters()]
     expected = {name: value.detach().clone() for name, value in layer.state_dict().items()}
-    prepared, _ = layer._prepare_mixer_state(torch.randn(2, 1, 24))
-    layer._apply_mixer_update(layer.mixer(prepared.branch_input), prepared.state)
+    prepared = layer.residual.read(torch.randn(2, 1, 24))
+    layer.residual.write(layer.mixer(layer._prepare_mixer_input(prepared[0])), prepared[1])
     assert [(name, id(param)) for name, param in layer.named_parameters()] == before
     assert not isinstance(prepared, nn.Module)
     assert not set(map(id, layer.residual_read.parameters())) & set(

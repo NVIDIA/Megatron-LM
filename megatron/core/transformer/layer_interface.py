@@ -18,7 +18,6 @@ if TYPE_CHECKING:
     from megatron.core.inference.contexts import BaseInferenceContext
     from megatron.core.packed_seq_params import PackedSeqParams
     from megatron.core.ssm.context_parallel.chunkwise import PackedSequenceCPMetadata
-    from megatron.core.tensor_parallel.random import CheckpointWithoutOutputManager
     from megatron.core.transformer.residual_recompute import ResidualStreamRecomputeContext
     from megatron.core.transformer.transformer_config import TransformerConfig
 
@@ -50,7 +49,6 @@ class RecomputeInputs:
     """Carry HybridStack's replay plan or the recompute state selected for one layer."""
 
     residual_stream_context: ResidualStreamRecomputeContext | None = None
-    mhc_manager: CheckpointWithoutOutputManager | None = None
     residual_stream_plan: Sequence[ResidualStreamRecomputeContext | None] = ()
 
 
@@ -100,11 +98,11 @@ class LayerAuxOutputs:
 
     With mHC and multi-token prediction enabled, HybridStack returns the contracted
     hidden states as its main output and the original residual streams in
-    ``mhc_multistream`` for the prediction layers.
+    ``residual_stream`` for the prediction layers.
     """
 
     bias: Tensor | None = None
-    mhc_multistream: Tensor | None = None
+    residual_stream: Tensor | None = None
 
 
 register_dataclass(RotaryInputs)

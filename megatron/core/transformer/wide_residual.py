@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Literal
 
@@ -27,6 +27,7 @@ from megatron.core.fusions.wide_residual_shortcut.residual_replay import (
     link_replay_intervals,
 )
 from megatron.core.inference.utils import InferenceMode
+from megatron.core.models.hybrid.layers.residual_block import PlainResidual, ResidualBlock
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.residual_connection import (
     ResidualBranchInput,
@@ -42,13 +43,14 @@ from megatron.core.transformer.residual_recompute import (
     ResidualStreamRecomputeContext,
     build_recompute_block_end_plan,
 )
-from megatron.core.transformer.spec_utils import ModuleSpec
+from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.streamwise_residual_ops import (
     streamwise_sigmoid_read,
     streamwise_sigmoid_writeback,
 )
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.utils import ensure_params_ready
+from megatron.core.typed_torch import apply_module
+from megatron.core.utils import ensure_params_ready, make_viewless_tensor
 
 _MIN_CONTROLLER_NUMEL = 128
 
@@ -1007,3 +1009,108 @@ build_wide_residual_stack = partial(
     get_endpoints=_wide_residual_endpoints,
     make_binder=_make_wide_residual_binder,
 )
+
+
+@dataclass
+class WideResidualSubmodules:
+    """One pair of operations for a physical branch, including fused variants."""
+
+    reader: ModuleSpec | type = StreamwiseSigmoidWideResidualConnection
+    writer: ModuleSpec | type = StreamwiseSigmoidWideResidualConnection
+
+
+def build_wide_residual(spec, core, branch, reader, writer):
+    """Build a branch from the stack spec, preserving any fused endpoint overrides."""
+    block = build_module(spec, config=core.config)
+    # Transitional glue while fusion supplies per-branch endpoints on the layer spec.
+    if reader is not None or writer is not None:
+        block.submodules = replace(
+            block.submodules,
+            reader=reader if reader is not None else block.submodules.reader,
+            writer=writer if writer is not None else block.submodules.writer,
+        )
+    block.initialize_layer(core, branch=branch)
+    return block
+
+
+class WideResidual(ResidualBlock):
+    """Own one branch's wide read and write, or the stack's stream boundaries."""
+
+    overlap_unsupported_feature = "wide_residual"
+
+    def __init__(self, config, submodules=None):
+        super().__init__(config)
+        self.submodules = submodules or WideResidualSubmodules()
+        self.branch: str | None = None
+        self.residual_stream_hidden_size = (
+            self.config.wide_residual.num_streams * self.config.hidden_size
+        )
+        self.branch_input_dtype = config.params_dtype
+        self.block_size = self.config.residual_stream_recompute_num_layers
+        # Singleton replay must run inside the layer's FSDP backward boundary.
+        self.finalize_in_layer = self.block_size == 1
+
+    def initialize_layer(self, core, *, raw_branch=True, branch=None):
+        """Build endpoints once after the projections, in checkpoint parameter order."""
+        if branch is None:
+            raise ValueError("Wide residuals require a wide transformer or Mamba layer spec.")
+        if branch == "mamba":
+            norm = core.norm
+        else:
+            if self.config.inference_fuse_tp_communication:
+                raise NotImplementedError(
+                    "Wide-residual connections do not support fused tensor-parallel inference."
+                )
+            norm = core.input_layernorm if branch == "self_attention" else core.pre_mlp_layernorm
+        if getattr(norm, "returns_residual", False):
+            name = {"self_attention": "self-attention", "mlp": "MLP", "mamba": "Mamba"}[branch]
+            raise ValueError(
+                f"A {name} residual connection cannot be combined with a layer norm "
+                "that returns its own residual."
+            )
+        self.branch = branch
+        self.hidden_dropout = core.hidden_dropout
+        self.bias_dropout_add_exec_handler = core.bias_dropout_add_exec_handler
+        args = (self.config, core.layer_number, branch)
+        self.reader = build_module(self.submodules.reader, *args, operation="read")
+        self.writer = build_module(self.submodules.writer, *args, operation="write")
+        if self.reader.residual_stream_hidden_size != self.residual_stream_hidden_size:
+            raise ValueError("Wide residuals must carry num_streams * hidden_size features.")
+        if self.reader.branch_hidden_size != self.config.hidden_size:
+            raise ValueError("Wide residuals must produce hidden_size features.")
+        suffix = {"self_attention": "_self_attn", "mlp": "_mlp", "mamba": ""}[branch]
+        self.checkpoint_prefixes = {
+            "residual.reader.": f"residual_read{suffix}.",
+            "residual.writer.": f"residual_write{suffix}.",
+        }
+
+    def write(self, output, state, replay=None):
+        result = super().write(output, state, replay)
+        if self.branch != "mamba":
+            result = make_viewless_tensor(
+                inp=result, requires_grad=result.requires_grad, keep_graph=True
+            )
+        return result
+
+    # Transitional checkpoint formats from before the split into reader and writer.
+    load_legacy_state = staticmethod(load_residual_state)
+    map_sharded_keys = staticmethod(apply_combined_residual_keys)
+
+    def bind_stack(self, stack):
+        super().bind_stack(stack)
+        stack.uses_wide_residual_stream = True
+        if stack.post_process:
+            stack.residual_stream_readout = build_wide_residual_readout(self.config)
+
+    def default_mtp_submodules(self, decoder_submodules):
+        """MTP consumes the decoder readout at ordinary hidden width."""
+        return replace(decoder_submodules, residual=PlainResidual)
+
+    def initialize_stream(self, hidden_states):
+        return expand_wide_residual_stream(hidden_states, self.config.wide_residual.num_streams)
+
+    def finalize_stream(self, stack, hidden_states):
+        return apply_module(stack.residual_stream_readout)(hidden_states)
+
+    def recompute_enabled(self):
+        return wide_residual_recompute_enabled(self.config, self.training)

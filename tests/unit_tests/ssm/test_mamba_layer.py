@@ -57,43 +57,30 @@ class TestMambaLayer:
 
     @pytest.mark.parametrize("fp32_residual", [False, True], ids=["bf16", "fp32"])
     def test_ordinary_mixer_hooks_preserve_helper_contract(self, fp32_residual, monkeypatch):
-        self.layer.config = replace(
+        config = replace(
             self.layer.config,
             bf16=True,
             params_dtype=torch.bfloat16,
             fp32_residual_connection=fp32_residual,
+            hidden_dropout=0.0,
         )
-        self.layer.hidden_dropout = 0.0
+        self.layer = MambaLayer(
+            config, self.layer.submodules_config, pg_collection=self.layer.pg_collection
+        )
         hidden_states = torch.randn(2, 3, 256, dtype=torch.bfloat16)
         norm = Mock(side_effect=lambda value: value)
         monkeypatch.setattr(self.layer.norm, "forward", norm)
 
-        def fail_connection_lookup():
-            pytest.fail("Ordinary Mamba helpers must not consult a wide-residual connection")
-
-        monkeypatch.setattr(self.layer, "_get_residual_connection", fail_connection_lookup)
-        prepare_residual = Mock(wraps=self.layer._prepare_residual)
-        prepare_input = Mock(wraps=self.layer._prepare_mixer_input)
-        apply_bda = Mock(wraps=self.layer._apply_mixer_bda)
-        monkeypatch.setattr(self.layer, "_prepare_residual", prepare_residual)
-        monkeypatch.setattr(self.layer, "_prepare_mixer_input", prepare_input)
-        monkeypatch.setattr(self.layer, "_apply_mixer_bda", apply_bda)
-        context = object()
-        prepared, replay = self.layer._prepare_mixer_state(
-            hidden_states, residual_stream_recompute_context=context
-        )
-        branch_input, residual = prepared
-        prepare_residual.assert_called_once_with(hidden_states)
-        prepare_input.assert_called_once_with(hidden_states)
+        branch_input, state = self.layer.residual.read(hidden_states)
+        branch_input = self.layer._prepare_mixer_input(branch_input)
+        (residual,) = state
         assert branch_input is hidden_states
-        assert replay is None
         assert residual.dtype == (torch.float32 if fp32_residual else torch.bfloat16)
         assert norm.call_args.args[0] is hidden_states
         torch.testing.assert_close(residual, hidden_states.to(residual.dtype), rtol=0, atol=0)
 
         mixer_output = (torch.zeros_like(branch_input), None)
-        output = self.layer._apply_mixer_update(mixer_output, residual, recompute_context=context)
-        apply_bda.assert_called_once_with(mixer_output, residual)
+        output = self.layer.residual.write(mixer_output, state)
         assert output.dtype == residual.dtype
         torch.testing.assert_close(output, residual, rtol=0, atol=0)
 
@@ -103,7 +90,7 @@ class TestMambaLayer:
         project = Mock(return_value=mixer_output)
         write = Mock(return_value=projected)
         monkeypatch.setattr(self.layer.mixer, "forward_post_core_attn", project)
-        monkeypatch.setattr(self.layer, "_apply_mixer_bda", write)
+        monkeypatch.setattr(self.layer.residual, "write", write)
         inference_context, padding_mask = object(), object()
 
         for args, kwargs in (
@@ -116,7 +103,7 @@ class TestMambaLayer:
                 is projected
             )
             project.assert_called_with(ssm_output)
-            write.assert_called_with(mixer_output, residual)
+            write.assert_called_with(mixer_output, (residual,))
 
         with pytest.raises(TypeError, match="multiple values.*inference_context"):
             self.layer.forward_post_core_attn(
@@ -145,14 +132,8 @@ class TestMambaLayer:
             .bfloat16()
         )
 
-        def fail_base_residual_policy(*args, **kwargs):
-            pytest.fail("Wide Mamba must dispatch residual policy through its own overrides")
-
-        monkeypatch.setattr(MambaLayer, "_prepare_mixer_input", fail_base_residual_policy)
-        monkeypatch.setattr(MambaLayer, "_prepare_residual", fail_base_residual_policy)
-        monkeypatch.setattr(MambaLayer, "_apply_mixer_bda", fail_base_residual_policy)
-        monkeypatch.setattr(MambaLayer, "_prepare_mixer_state", fail_base_residual_policy)
-        monkeypatch.setattr(MambaLayer, "_apply_mixer_update", fail_base_residual_policy)
+        assert layer.residual_read is layer.residual.reader
+        assert layer.residual_write is layer.residual.writer
         dtype = torch.float32 if fp32_residual else torch.bfloat16
         hidden_states = torch.randn(16, 2, 3 * config.hidden_size, device="cuda", dtype=dtype)
         atomic_input = hidden_states.detach().clone().requires_grad_(True)
@@ -184,7 +165,7 @@ class TestMambaLayer:
             layer.forward_post_core_attn(*stage_state[:2])
 
         write = Mock(return_value=split_output)
-        monkeypatch.setattr(layer, "_apply_mixer_update", write)
+        monkeypatch.setattr(layer.residual, "write", write)
         recompute_context = object()
         assert (
             layer.forward_post_core_attn(
@@ -193,7 +174,7 @@ class TestMambaLayer:
             is split_output
         )
         assert write.call_args.args[1] is stage_state[2]
-        assert write.call_args.kwargs["recompute_context"] is recompute_context
+        assert write.call_args.kwargs["replay"] is recompute_context
 
     def test_gpu_forward(self):
         layer = self.layer

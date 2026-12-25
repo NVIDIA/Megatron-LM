@@ -16,10 +16,10 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.uneven_dtenso
 from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TENorm
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
-from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
+from megatron.core.models.hybrid.layers.hybrid_layer import HybridLayer
 from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.ssm.mamba_layer import MambaLayer
+from megatron.core.ssm.mamba_layer import MambaLayerCore
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -69,8 +69,8 @@ def test_mhc_replay_unit_selection(
         pg_collection=process_group_collection,
     )
     attention, moe = model.decoder.layers
-    assert isinstance(attention, HyperConnectionHybridLayer)
-    assert isinstance(moe, HyperConnectionHybridLayer)
+    assert isinstance(attention, HybridLayer)
+    assert isinstance(moe, HybridLayer)
     collector = FsdpUnitCollector()
     expected = []
     if recompute_mhc and not fused_input_layernorm:
@@ -110,7 +110,7 @@ def test_mhc_owns_mamba_norm_and_mixer(process_group_collection):
         pg_collection=process_group_collection,
     )
     mamba, attention = model.decoder.layers
-    assert isinstance(mamba.inner_layer, MambaLayer)
+    assert isinstance(mamba.inner_layer, MambaLayerCore)
     assert next(mamba.inner_layer.norm.parameters(), None) is not None
     collector = FsdpUnitCollector()
 

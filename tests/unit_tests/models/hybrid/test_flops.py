@@ -7,7 +7,7 @@ import torch
 
 from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.models.hybrid.hybrid_model import HybridModel
-from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
+from megatron.core.models.hybrid.layers.hybrid_layer import HybridLayer
 from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
 from megatron.core.ssm.gated_delta_net.kda import KimiDeltaAttention
 from megatron.core.ssm.kda_layer_config import KDALayerConfig
@@ -224,7 +224,7 @@ def test_nested_custom_children_and_wrappers_count_once(include_backward, expect
         cross_attention=IdentityOp(),
         mlp=_mlp(config),
     )
-    wrapped = _bare(HyperConnectionHybridLayer, config, inner_layer=transformer)
+    wrapped = _bare(HybridLayer, config, inner_layer=transformer)
     shortcut = _bare(
         ShortcutMoEBlock, config, compute_layer=wrapped, moe_layer=_bare(ExternalGainLayer, config)
     )

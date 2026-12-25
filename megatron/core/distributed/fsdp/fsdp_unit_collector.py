@@ -20,7 +20,7 @@ from typing import NamedTuple
 from torch import nn
 
 from megatron.core.models.hybrid.hybrid_block import HybridStack
-from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
+from megatron.core.models.hybrid.layers.hybrid_layer import HybridLayer
 from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
 from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionLayer
@@ -61,12 +61,7 @@ class FsdpUnitCollector:
 
     def __init__(self, fsdp_unit_module_types: Sequence[type[nn.Module]] | None = None) -> None:
         if fsdp_unit_module_types is None:
-            fsdp_unit_module_types = (
-                TransformerLayer,
-                MambaLayer,
-                ShortcutMoEBlock,
-                HyperConnectionHybridLayer,
-            )
+            fsdp_unit_module_types = (TransformerLayer, MambaLayer, ShortcutMoEBlock, HybridLayer)
         self._fsdp_unit_module_types = tuple(fsdp_unit_module_types)
         self._units: list[nn.Module] = []
         self._partially_recomputed_units: set[nn.Module] = set()
@@ -129,8 +124,8 @@ class FsdpUnitCollector:
                     stack.append(child)
 
     def _visit(self, module: nn.Module) -> None:
-        if isinstance(module, HyperConnectionHybridLayer):
-            self._visit_mhc(module)
+        if isinstance(module, HybridLayer) and hasattr(module, "inner_layer"):
+            self._visit_hybrid_layer(module)
         elif isinstance(module, ShortcutMoEBlock):
             self._visit_shortcut(module)
         elif isinstance(module, TransformerLayer):
@@ -161,10 +156,10 @@ class FsdpUnitCollector:
         self._collect_routed_experts(block.moe_layer)
         self._collect(block)
 
-    def _visit_mhc(self, mhc_layer: HyperConnectionHybridLayer) -> None:
-        inner_layer = mhc_layer.inner_layer
+    def _visit_hybrid_layer(self, hybrid_layer: HybridLayer) -> None:
+        inner_layer = hybrid_layer.inner_layer
         if isinstance(inner_layer, TransformerLayer):
-            config = mhc_layer.config
+            config = hybrid_layer.config
             recompute_norms = config.recompute_granularity == "selective" and "mhc" in (
                 config.recompute_modules or []
             )
@@ -174,7 +169,7 @@ class FsdpUnitCollector:
                     if next(norm.parameters(), None) is not None:
                         self._units.append(norm)
             self._collect_routed_experts(inner_layer)
-        self._collect(mhc_layer)
+        self._collect(hybrid_layer)
 
     def _collect_routed_experts(self, layer: TransformerLayer) -> None:
         if layer.is_moe_layer:

@@ -1232,8 +1232,14 @@ class TestDeepSeekV4HybridMappingLayout:
             attn.megatron_param == "decoder.layers.6.inner_layer.self_attention.linear_proj.weight"
         )
         assert moe.megatron_param == "decoder.layers.7.inner_layer.mlp.router.weight"
-        assert attn_hc.megatron_param == "decoder.layers.6.hyper_connection.mapping_proj.weight"
-        assert moe_hc.megatron_param == "decoder.layers.7.hyper_connection.mapping_proj.weight"
+        assert (
+            attn_hc.megatron_param
+            == "decoder.layers.6.residual.hyper_connection.mapping_proj.weight"
+        )
+        assert (
+            moe_hc.megatron_param
+            == "decoder.layers.7.residual.hyper_connection.mapping_proj.weight"
+        )
 
     @pytest.mark.parametrize("suffix", ["", ".weight"])
     @pytest.mark.parametrize(

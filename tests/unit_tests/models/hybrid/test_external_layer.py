@@ -18,12 +18,13 @@ from megatron.core.models.hybrid.hybrid_layer_allocation import (
     parse_hybrid_layer_config_list,
 )
 from megatron.core.models.hybrid.hybrid_model import HybridModel
-from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
+from megatron.core.models.hybrid.layers.hybrid_layer import HybridLayer
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.attention_layer_config import AttentionLayerConfig
 from megatron.core.transformer.enums import AttnBackend
+from megatron.core.transformer.hyper_connection import HyperConnectionResidual
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs
 from megatron.core.transformer.mlp import MLP
@@ -82,7 +83,7 @@ def test_legacy_external_layer_reports_forward_flops(wrap):
     config = _root_config()
     layer = make_flops_test_layer(LegacyGainLayer, config)
     if wrap:
-        layer = make_flops_test_layer(HyperConnectionHybridLayer, config, inner_layer=layer)
+        layer = make_flops_test_layer(HybridLayer, config, inner_layer=layer)
     stack = make_flops_test_layer(HybridStack, config, layers=torch.nn.ModuleList([layer]))
     stats = dict(total_real_tokens_in_batch=7, seqlen_squared_sum_in_batch=49)
     assert stack.estimate_flops(**stats, forward_grad_enabled=False) == 7 * config.hidden_size
@@ -525,7 +526,7 @@ def test_external_layer_mhc_matches_eager(gpu_model_parallel, recompute_mode):
     )
     seen_shapes = []
     for layer in actual.layers:
-        assert isinstance(layer, HyperConnectionHybridLayer)
+        assert isinstance(layer, HybridLayer)
         layer.inner_layer.register_forward_pre_hook(
             lambda _layer, args: seen_shapes.append(args[0].shape)
         )
@@ -547,7 +548,10 @@ def test_external_layer_mhc_matches_eager(gpu_model_parallel, recompute_mode):
         assert observed.packed_seq_params is inputs["packed_seq_params"]
         torch.testing.assert_close(observed.padding_mask, inputs["padding_mask"])
         torch.testing.assert_close(observed.input_ids, inputs["input_ids"])
-        for parameter in (layer.inner_layer.gain, layer.hyper_connection.mapping_proj.weight):
+        for parameter in (
+            layer.inner_layer.gain,
+            layer.residual.hyper_connection.mapping_proj.weight,
+        ):
             assert parameter.grad is not None
             assert torch.isfinite(parameter.grad).all()
     for name, parameter in actual.named_parameters():
@@ -579,11 +583,11 @@ def test_external_transformer_subclass_mhc_calls_custom_forward(gpu_model_parall
         _root_config(num_layers=1, enable_mhc_connections=True, mhc_num_residual_streams=2)
     )
     inner = CustomTransformerLayer(config)
-    wrapper = HyperConnectionHybridLayer(config, inner).cuda()
+    wrapper = HybridLayer(config, inner, residual=HyperConnectionResidual).cuda()
     hidden = torch.randn(4, 2, config.hidden_size * 2, device="cuda", requires_grad=True)
-    output, context = wrapper(hidden, attention_mask=None)
+    output, aux = wrapper(hidden, AuxInputs())
     assert inner.forward_calls == 1
-    assert context is None
+    assert aux == LayerAuxOutputs()
     assert output.shape == hidden.shape
     output.square().mean().backward()
     assert hidden.grad is not None and torch.isfinite(hidden.grad).all()

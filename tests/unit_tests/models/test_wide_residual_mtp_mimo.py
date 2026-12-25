@@ -1,13 +1,17 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """HybridStack compatibility tests for streamwise wide residuals."""
 
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
 import torch
 
 from megatron.core.models.hybrid import hybrid_block as hybrid_block_module
-from megatron.core.models.hybrid.hybrid_layer_specs import wide_residual_hybrid_stack_spec
+from megatron.core.models.hybrid.hybrid_layer_specs import (
+    hybrid_stack_spec,
+    wide_residual_hybrid_stack_spec,
+)
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
 from megatron.core.models.mimo.config.base_configs import MimoModelConfig
@@ -16,9 +20,15 @@ from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.ssm.wide_residual_mamba_layer import WideResidualMambaLayer
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
+from megatron.core.transformer.residual_connection import PlainResidualConnection
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
+from megatron.core.transformer.wide_residual import (
+    StreamwiseSigmoidWideResidualConnection,
+    WideResidual,
+    WideResidualSubmodules,
+)
 from megatron.core.transformer.wide_residual_config import WideResidualConfig
 from megatron.core.transformer.wide_residual_transformer_layer import WideResidualTransformerLayer
 from tests.unit_tests.test_utilities import Utils
@@ -102,13 +112,43 @@ class TestWideResidualMTPAndMIMO:
         Utils.destroy_model_parallel()
 
     @pytest.mark.parametrize(
+        "base", [hybrid_stack_spec, wide_residual_hybrid_stack_spec], ids=["ordinary", "wide"]
+    )
+    def test_wide_residual_override_is_decoder_only(self, base):
+        class CustomReader(StreamwiseSigmoidWideResidualConnection):
+            pass
+
+        class CustomResidual(WideResidual):
+            pass
+
+        residual = ModuleSpec(
+            CustomResidual, submodules=WideResidualSubmodules(reader=CustomReader)
+        )
+        spec = replace(base, submodules=replace(base.submodules, residual=residual))
+        model = HybridModel(
+            config=_wide_config(num_layers=2, hidden_size=256, mtp_num_layers=2, with_moe=True),
+            hybrid_stack_spec=spec,
+            vocab_size=128,
+            max_sequence_length=4,
+            hybrid_layer_pattern="ME/ME/ME",
+            position_embedding_type="none",
+        )
+
+        assert isinstance(model.decoder.residual_stream, CustomResidual)
+        for layer in model.decoder.layers:
+            assert isinstance(layer.residual, CustomResidual)
+            assert isinstance(layer.residual.reader, CustomReader)
+        for depth in model.mtp.layers:
+            assert not depth.mtp_model_layer.uses_wide_residual_stream
+
+    @pytest.mark.parametrize(
         "fp32_residual_connection", [False, True], ids=["native-residual", "fp32-residual"]
     )
     def test_hybrid_mtp_replays_only_the_main_wide_decoder(
         self, monkeypatch, fp32_residual_connection
     ):
         replay_plan_calls = []
-        build_replay_plan = hybrid_block_module.build_residual_stream_recompute_plan
+        build_replay_plan = hybrid_block_module.build_recompute_block_end_plan
 
         def track_replay_plan(num_layers, block_size, *, atomic_layer_pairs=()):
             atomic_layer_pairs = tuple(atomic_layer_pairs)
@@ -116,7 +156,7 @@ class TestWideResidualMTPAndMIMO:
             return build_replay_plan(num_layers, block_size, atomic_layer_pairs=atomic_layer_pairs)
 
         monkeypatch.setattr(
-            hybrid_block_module, "build_residual_stream_recompute_plan", track_replay_plan
+            hybrid_block_module, "build_recompute_block_end_plan", track_replay_plan
         )
         config = _wide_config(
             num_layers=2,
@@ -164,7 +204,8 @@ class TestWideResidualMTPAndMIMO:
         assert mtp_stack.residual_stream_readout is None
         assert mtp_stack.layers[0].is_mtp_layer
         assert type(mtp_stack.layers[0]) is MambaLayer
-        assert mtp_stack.layers[0]._get_residual_connection() is None
+        assert isinstance(mtp_stack.layers[0].residual_read, PlainResidualConnection)
+        assert isinstance(mtp_stack.layers[0].residual_write, PlainResidualConnection)
         assert mtp_stack.layers[1].is_mtp_layer
         assert isinstance(mtp_stack.layers[1], TransformerLayer)
         assert not isinstance(mtp_stack.layers[1], WideResidualTransformerLayer)

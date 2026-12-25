@@ -8,7 +8,7 @@
 import warnings
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
-from typing import List, Optional, Sequence, Tuple, Union
+from typing import Optional, Sequence, Tuple, Union
 
 import torch
 from torch import Tensor, nn
@@ -29,7 +29,10 @@ from megatron.core.models.hybrid.hybrid_layer_allocation import (
     validate_segment_layers,
 )
 from megatron.core.models.hybrid.layers import utils as layer_utils
-from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
+from megatron.core.models.hybrid.layers.residual_block import (
+    compose_residual_layer,
+    resolve_residual_layers,
+)
 from megatron.core.models.hybrid.shortcut_block import (
     ShortcutMoEBlock,
     group_layers_into_shortcut_blocks,
@@ -39,13 +42,8 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.recompute import checkpointed_forward
 from megatron.core.ssm.context_parallel.chunkwise import build_packed_sequence_cp_metadata
 from megatron.core.tensor_observation import observe_layer_residuals
-from megatron.core.tensor_parallel.random import CheckpointWithoutOutputManager
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.cuda_graphs import annotate_first_last_layer
-from megatron.core.transformer.hyper_connection import (
-    HyperConnectionModule,
-    learned_output_contract,
-)
 from megatron.core.transformer.layer_interface import (
     AuxInputs,
     LayerAuxOutputs,
@@ -54,12 +52,10 @@ from megatron.core.transformer.layer_interface import (
     RecomputeInputs,
     RotaryInputs,
 )
-from megatron.core.transformer.module import MegatronModule, estimate_layer_flops, mark_keep_in_fp32
+from megatron.core.transformer.module import MegatronModule, estimate_layer_flops
 from megatron.core.transformer.residual_recompute import (
     build_recompute_block_end_plan,
-    build_recompute_layer_managers,
-    build_residual_stream_recompute_plan,
-    finalize_recompute_block,
+    build_residual_stream_contexts,
 )
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.utils import (
@@ -67,12 +63,6 @@ from megatron.core.transformer.utils import (
     make_sharded_tensors_for_checkpoint,
     sharded_state_dict_default,
 )
-from megatron.core.transformer.wide_residual import (
-    build_wide_residual_readout,
-    expand_wide_residual_stream,
-    wide_residual_recompute_enabled,
-)
-from megatron.core.typed_torch import apply_module
 from megatron.core.utils import WrappedTensor, deprecate_inference_params, make_viewless_tensor
 
 
@@ -97,6 +87,7 @@ class HybridStackSubmodules:
     mtp_block_spec: ModuleSpec | None = None
     mtp_stack_submodules: "HybridStackSubmodules | None" = None
     final_norm: ModuleSpec | type = TENorm
+    residual: ModuleSpec | type | None = None
 
 
 class HybridStack(MegatronModule, LayerInterface):
@@ -214,9 +205,9 @@ class HybridStack(MegatronModule, LayerInterface):
         self.post_layer_norm = post_layer_norm
         self.post_process = post_process
         self.is_mtp_layer = is_mtp_layer
-        # MTP consumes the decoder readout and shifted-token embedding at hidden_size.
-        # Its auxiliary stack therefore remains ordinary width when the decoder is wide.
-        self.uses_wide_residual_stream = self.config.wide_residual is not None and not is_mtp_layer
+        submodules, self.residual_stream = resolve_residual_layers(
+            submodules, config, is_mtp_layer=is_mtp_layer
+        )
         boundary_layout = (
             get_cp_boundary_layout(self.config) if boundary_layout is None else boundary_layout
         )
@@ -234,7 +225,7 @@ class HybridStack(MegatronModule, LayerInterface):
         self.input_tensor = None
         self.pg_collection = pg_collection
 
-        self._mhc_block_end_plan: Optional[Tuple[bool, ...]] = None
+        self._residual_block_end_plan: Optional[Tuple[bool, ...]] = None
 
         self.layer_config_list = layer_config_list
         self.schedule_group_sizes = schedule_group_sizes
@@ -410,14 +401,6 @@ class HybridStack(MegatronModule, LayerInterface):
             if self.is_mtp_layer and self.mtp_layer_number is not None:
                 self._set_mtp_layer_number_for_moe_metrics(layer, self.mtp_layer_number)
 
-            if self.uses_wide_residual_stream and not getattr(
-                layer, "supports_wide_residual_connections", False
-            ):
-                raise ValueError(
-                    "wide_residual requires HybridStack layer specs to name explicit "
-                    "wide-residual layer classes; "
-                    f"layer {layer_number} constructed {type(layer).__name__}."
-                )
             # Keep caller-owned configs intact, including custom constructor side effects.
             layer.cp_boundary_layout = self.boundary_layout
             compute_layout = getattr(layer, "cp_input_layout", None)
@@ -425,11 +408,12 @@ class HybridStack(MegatronModule, LayerInterface):
                 compute_layout = layer_config.linear_attention_cp_layout
             if compute_layout is not None:
                 required_cp_layouts.add(compute_layout)
-            if self.config.enable_mhc_connections:
-                layer = HyperConnectionHybridLayer(config=layer_config, layer=layer)
-            elif custom_layer_type is not None:
+            composed = compose_residual_layer(layer, layer_config, submodules.residual)
+            # Transitional glue while the hybrid stack can run custom layers directly.
+            # A wrapped layer already handles the custom call inside HybridLayer.
+            if custom_layer_type is not None and composed is layer:
                 self._direct_custom_layers.add(i)
-            self.layers.append(layer)
+            self.layers.append(composed)
 
         self._has_linear_layer_with_chunkwise_cp = bool(self._chunkwise_cp_layers)
         self.required_cp_layouts = frozenset(required_cp_layouts)
@@ -440,11 +424,7 @@ class HybridStack(MegatronModule, LayerInterface):
         # Required for activation recomputation
         self.num_layers_per_pipeline_rank = len(self.layers)
 
-        self.residual_stream_readout = (
-            build_wide_residual_readout(self.config)
-            if self.post_process and self.uses_wide_residual_stream
-            else None
-        )
+        self.residual_stream.bind_stack(self)
 
         if self.post_process and self.post_layer_norm:
             # Final layer norm before output.
@@ -454,19 +434,6 @@ class HybridStack(MegatronModule, LayerInterface):
                 hidden_size=self.config.hidden_size,
                 eps=self.config.layernorm_epsilon,
             )
-
-        if self.config.enable_mhc_connections and self.post_process and not self.is_mtp_layer:
-            hc_mult = self.config.mhc_num_residual_streams
-            hc_dim = self.config.hidden_size * hc_mult
-            if self.config.mhc_learned_output_contract:
-                self.hc_head_fn = mark_keep_in_fp32(nn.Parameter(torch.randn(hc_mult, hc_dim)))
-                self.hc_head_base = mark_keep_in_fp32(nn.Parameter(torch.zeros(hc_mult)))
-                self.hc_head_scale = mark_keep_in_fp32(nn.Parameter(torch.ones(1)))
-                nn.init.xavier_uniform_(self.hc_head_fn)
-                if self.config.sequence_parallel:
-                    setattr(self.hc_head_fn, 'sequence_parallel', True)
-                    setattr(self.hc_head_base, 'sequence_parallel', True)
-                    setattr(self.hc_head_scale, 'sequence_parallel', True)
 
         self._execution_layer_indices = list(range(len(self.layers)))
         if self.config.moe_shortcut_connection:
@@ -587,30 +554,20 @@ class HybridStack(MegatronModule, LayerInterface):
                 )
         return shapes
 
-    def _compute_mhc_block_end_plan(self) -> Tuple[bool, ...]:
-        """Compute deterministic per-layer mHC recompute block boundaries."""
-        return build_recompute_block_end_plan(len(self.layers), self.config.mhc_recompute_layer_num)
+    def _compute_residual_block_end_plan(self) -> tuple[bool, ...]:
+        return build_recompute_block_end_plan(
+            self.num_layers_per_pipeline_rank,
+            self.residual_stream.block_size,
+            atomic_layer_pairs=self._residual_stream_atomic_layer_pairs,
+        )
 
-    def _build_mhc_recompute_layer_plan(
-        self, use_mhc_recompute: bool
-    ) -> Tuple[List[Optional[CheckpointWithoutOutputManager]], List[bool]]:
-        """Build single-use recompute managers for this forward pass."""
-        num_layers = len(self.layers)
-        if not use_mhc_recompute or num_layers == 0:
-            return [None] * num_layers, [False] * num_layers
-
-        if self._mhc_block_end_plan is None:
-            self._mhc_block_end_plan = self._compute_mhc_block_end_plan()
-        block_ends = self._mhc_block_end_plan
-
-        return build_recompute_layer_managers(block_ends), list(block_ends)
-
-    @staticmethod
-    def _finalize_mhc_recompute_layer(
-        manager: Optional[CheckpointWithoutOutputManager], hidden_states: Tensor, is_block_end: bool
-    ) -> None:
-        """Finalize the current mHC recompute block when its last layer finishes."""
-        finalize_recompute_block(manager, hidden_states, is_block_end)
+    def _build_residual_recompute_plan(self):
+        """Cache only boundaries. Each forward needs fresh managers for its activations."""
+        if not self.num_layers_per_pipeline_rank or not self.residual_stream.recompute_enabled():
+            return ()
+        if self._residual_block_end_plan is None:
+            self._residual_block_end_plan = self._compute_residual_block_end_plan()
+        return build_residual_stream_contexts(self._residual_block_end_plan)
 
     def _get_inner_quant_context(
         self, config: TransformerConfig, layer_number: int
@@ -623,12 +580,7 @@ class HybridStack(MegatronModule, LayerInterface):
         return nullcontext()
 
     def _prepare_layer_inputs(
-        self,
-        physical_idx: int,
-        inputs: AuxInputs,
-        mhc_manager: CheckpointWithoutOutputManager | None,
-        *,
-        is_shortcut: bool,
+        self, physical_idx: int, inputs: AuxInputs, *, is_shortcut: bool
     ) -> AuxInputs:
         """Reuse HybridStack inputs unless a layer needs its own metadata or replay state."""
         metadata = inputs.packed_sequence_cp_metadata
@@ -644,22 +596,13 @@ class HybridStack(MegatronModule, LayerInterface):
 
         recompute = inputs.recompute
         plan = recompute.residual_stream_plan
-        if plan or mhc_manager is not None:
-            recompute = RecomputeInputs(
-                residual_stream_context=plan[physical_idx] if plan else None,
-                mhc_manager=mhc_manager,
-            )
+        if plan:
+            recompute = RecomputeInputs(residual_stream_context=plan[physical_idx])
         elif metadata is inputs.packed_sequence_cp_metadata:
             return inputs
         return replace(inputs, packed_sequence_cp_metadata=metadata, recompute=recompute)
 
-    def _apply_layer(
-        self,
-        index: int,
-        hidden_states: Tensor,
-        inputs: AuxInputs,
-        mhc_manager: CheckpointWithoutOutputManager | None = None,
-    ) -> Tensor:
+    def _apply_layer(self, index: int, hidden_states: Tensor, inputs: AuxInputs) -> Tensor:
         """Apply the same precision and residual policy in eager execution and checkpoint replay."""
         layer = self.layers[index]
         physical_idx = self._execution_layer_indices[index]
@@ -675,7 +618,7 @@ class HybridStack(MegatronModule, LayerInterface):
                 output = layer_utils.invoke_custom_layer(layer, hidden_states, inputs)
             else:
                 layer_inputs = self._prepare_layer_inputs(
-                    physical_idx, inputs, mhc_manager, is_shortcut=is_shortcut
+                    physical_idx, inputs, is_shortcut=is_shortcut
                 )
                 output, aux = layer.forward_interface(hidden_states, layer_inputs)
                 assert aux.bias is None, "HybridStack requires complete residual layers"
@@ -683,7 +626,7 @@ class HybridStack(MegatronModule, LayerInterface):
         if not is_shortcut:
             observe_layer_residuals(layer, hidden_states, output)
         plan = inputs.recompute.residual_stream_plan
-        if plan and self.config.residual_stream_recompute_num_layers != 1:
+        if plan and not self.residual_stream.finalize_in_layer:
             last_idx = layer.moe_local_idx if is_shortcut else physical_idx
             context = plan[last_idx]
             if context is not None:
@@ -693,7 +636,7 @@ class HybridStack(MegatronModule, LayerInterface):
     def forward_interface(
         self, hidden_states: Tensor | WrappedTensor | None, aux_inputs: AuxInputs
     ) -> LayerOutput:
-        """Expose the decoder's mHC streams to MTP without changing the main output."""
+        """Expose the decoder's residual streams to MTP without changing the main output."""
         # Transitional glue until HybridStack.forward accepts AuxInputs. Existing callers
         # use named arguments and MTP needs the optional residual streams in LayerAuxOutputs.
         output = self(
@@ -709,8 +652,8 @@ class HybridStack(MegatronModule, LayerInterface):
             input_ids=aux_inputs.input_ids,
         )
         if isinstance(output, tuple):
-            hidden_states, mhc_multistream = output
-            return hidden_states, LayerAuxOutputs(mhc_multistream=mhc_multistream)
+            hidden_states, mtp_stream = output
+            return hidden_states, LayerAuxOutputs(residual_stream=mtp_stream)
         return output, LayerAuxOutputs()
 
     def forward(
@@ -796,14 +739,8 @@ class HybridStack(MegatronModule, LayerInterface):
         if isinstance(hidden_states, WrappedTensor):
             hidden_states = hidden_states.unwrap()
 
-        if self.config.enable_mhc_connections and self.pre_process and not self.is_mtp_layer:
-            hidden_states = HyperConnectionModule.input_expand(
-                hidden_states, self.config.mhc_num_residual_streams
-            )
-        elif self.uses_wide_residual_stream and self.pre_process:
-            hidden_states = expand_wide_residual_stream(
-                hidden_states, self.config.wide_residual.num_streams
-            )
+        if self.pre_process:
+            hidden_states = self.residual_stream.initialize_stream(hidden_states)
 
         if inference_context and inference_context.is_static_batching():
             # NOTE(bnorick): match BaseInferenceContext attributes for
@@ -835,27 +772,6 @@ class HybridStack(MegatronModule, LayerInterface):
         use_outer_fp8_context = self.config.fp8 and self.config.fp8_recipe == Fp8Recipe.delayed
         outer_fp8_context = get_fp8_context(self.config) if use_outer_fp8_context else nullcontext()
 
-        use_mhc_recompute = (
-            self.training
-            and self.config.enable_mhc_connections
-            and self.config.recompute_granularity == 'selective'
-            and "mhc" in self.config.recompute_modules
-        )
-        mhc_layer_managers, mhc_block_ends = self._build_mhc_recompute_layer_plan(use_mhc_recompute)
-        use_residual_stream_recompute = (
-            self.uses_wide_residual_stream
-            and wide_residual_recompute_enabled(self.config, self.training)
-        )
-        residual_stream_plan = (
-            build_residual_stream_recompute_plan(
-                self.num_layers_per_pipeline_rank,
-                self.config.residual_stream_recompute_num_layers,
-                atomic_layer_pairs=self._residual_stream_atomic_layer_pairs,
-            )
-            if use_residual_stream_recompute
-            else ()
-        )
-
         # Rebuild AuxInputs from named arguments until HybridStack.forward can attach
         # its local CP and recompute state directly to the incoming AuxInputs.
         inputs = AuxInputs(
@@ -867,7 +783,7 @@ class HybridStack(MegatronModule, LayerInterface):
             input_ids=input_ids,
             sequence_len_offset=sequence_len_offset,
             packed_sequence_cp_metadata=packed_sequence_cp_metadata,
-            recompute=RecomputeInputs(residual_stream_plan=residual_stream_plan),
+            recompute=RecomputeInputs(residual_stream_plan=self._build_residual_recompute_plan()),
         )
         with outer_fp8_context:
             if self.config.recompute_granularity == "full" and self.training:
@@ -877,38 +793,14 @@ class HybridStack(MegatronModule, LayerInterface):
                     )
                 hidden_states = checkpointed_forward(self, hidden_states, aux_inputs=inputs)
             else:
-                for index, manager in enumerate(mhc_layer_managers):
-                    if manager is not None:
-                        manager.is_last_layer_in_recompute_block = mhc_block_ends[index]
-                    hidden_states = self._apply_layer(index, hidden_states, inputs, manager)
-                    self._finalize_mhc_recompute_layer(
-                        manager, hidden_states, mhc_block_ends[index]
-                    )
+                for index in range(len(self.layers)):
+                    hidden_states = self._apply_layer(index, hidden_states, inputs)
 
-        if self.residual_stream_readout is not None:
-            hidden_states = apply_module(self.residual_stream_readout)(hidden_states)
-
-        mhc_multistream = None
-        if self.config.enable_mhc_connections and self.post_process and not self.is_mtp_layer:
-            if (self.config.mtp_num_layers or 0) > 0:
-                mhc_multistream = hidden_states
-            if self.config.mhc_learned_output_contract:
-                hidden_states = learned_output_contract(
-                    hidden_states,
-                    self.hc_head_fn,
-                    self.hc_head_base,
-                    self.hc_head_scale,
-                    self.config.mhc_num_residual_streams,
-                    self.config.layernorm_epsilon,
-                )
-            else:
-                n = self.config.mhc_num_residual_streams
-                hidden_states = (
-                    hidden_states.unflatten(-1, (n, self.config.hidden_size))
-                    .float()
-                    .mean(dim=-2)
-                    .to(hidden_states.dtype)
-                )
+        mtp_stream = None
+        if self.post_process:
+            if self.residual_stream.keep_for_mtp:
+                mtp_stream = hidden_states
+            hidden_states = self.residual_stream.finalize_stream(self, hidden_states)
 
         # Final layer norm.
         if self.post_process and self.post_layer_norm:
@@ -926,8 +818,8 @@ class HybridStack(MegatronModule, LayerInterface):
             # storage are still needed to receive and propagate the gradient.
             hidden_states = hidden_states.clone()
 
-        if mhc_multistream is not None:
-            return hidden_states, mhc_multistream
+        if mtp_stream is not None:
+            return hidden_states, mtp_stream
         return hidden_states
 
     def sharded_state_dict(

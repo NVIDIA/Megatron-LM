@@ -54,6 +54,7 @@ from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.multi_latent_attention import MLASelfAttention
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
+from megatron.core.transformer.wide_residual import WideResidual, WideResidualSubmodules
 from megatron.core.transformer.wide_residual_config import WideResidualConfig
 from megatron.core.transformer.wide_residual_transformer_layer import (
     WideResidualTransformerLayer,
@@ -118,6 +119,8 @@ def test_wide_residual_spec_preserves_unmodified_stack_submodules():
     base = hybrid_stack_spec.submodules
     wide = wide_residual_hybrid_stack_spec.submodules
 
+    assert wide.residual.module is WideResidual
+    assert isinstance(wide.residual.submodules, WideResidualSubmodules)
     assert wide.mamba_layer.module is WideResidualMambaLayer
     assert isinstance(wide.mamba_layer.submodules, WideResidualMambaLayerSubmodules)
     for layer_spec in (
@@ -641,7 +644,6 @@ def test_dsv4_layers_forward_build_context_and_wrap_once(monkeypatch, qk_layerno
     )
     build_calls = []
     built_layers = []
-    wrapped_layers = []
 
     def fake_build(spec, **kwargs):
         build_calls.append((spec, kwargs))
@@ -649,15 +651,7 @@ def test_dsv4_layers_forward_build_context_and_wrap_once(monkeypatch, qk_layerno
         built_layers.append(layer)
         return layer
 
-    def fake_wrap(*, config, layer):
-        wrapped_layers.append((config, layer))
-        return layer
-
     monkeypatch.setattr("megatron.core.models.hybrid.hybrid_block.build_module", fake_build)
-    monkeypatch.setattr(
-        "megatron.core.models.hybrid.hybrid_block.HyperConnectionHybridLayer", fake_wrap
-    )
-
     transformer_config = TransformerConfig(
         hidden_size=256,
         num_layers=3,
@@ -698,12 +692,8 @@ def test_dsv4_layers_forward_build_context_and_wrap_once(monkeypatch, qk_layerno
             "pp_layer_offset": 7,
             "name": f"decoder.layers.{index}",
         }
-    assert all(
-        wrapped_config is built_config
-        for (wrapped_config, _), built_config in zip(wrapped_layers, built_configs, strict=True)
-    )
-    assert [layer for _, layer in wrapped_layers] == built_layers
-    assert list(block.layers) == built_layers
+    assert [layer.config for layer in block.layers] == built_configs
+    assert [layer.inner_layer for layer in block.layers] == built_layers
 
     with pytest.raises(ValueError, match="Tried to build a `csa"):
         HybridStack(
@@ -1228,6 +1218,9 @@ class TestHybridBlock:
             moe_shared_expert_intermediate_size=256,
             add_bias_linear=False,
             wide_residual=WideResidualConfig(num_streams=3),
+            recompute_granularity="selective",
+            recompute_modules=["residual_stream"],
+            residual_stream_recompute_num_layers=2,
         )
         block = HybridStack(
             config,
@@ -1243,11 +1236,7 @@ class TestHybridBlock:
         assert len(block.layers) == 4
         assert block._execution_layer_indices == [0, 1, 3, 4]
         assert block._residual_stream_atomic_layer_pairs == ((1, 2), (4, 5))
-        contexts = hybrid_block_module.build_residual_stream_recompute_plan(
-            block.num_layers_per_pipeline_rank,
-            2,
-            atomic_layer_pairs=block._residual_stream_atomic_layer_pairs,
-        )
+        contexts = block._build_residual_recompute_plan()
         assert contexts[1].manager is contexts[2].manager
         assert contexts[4].manager is contexts[5].manager
         assert [context.is_block_end for context in contexts] == [
