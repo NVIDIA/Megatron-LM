@@ -343,6 +343,14 @@ class MegatronOptimizer(ABC):
         self.init_state_fn = init_state_fn
         self._last_dsa_split_grad_norms = None
 
+    def consume_zero_norm_skip_count(self) -> Optional[torch.Tensor]:
+        """Return and clear the local count of vectors UnitNorm skipped for a zero FP32 norm.
+
+        An optimizer that recorded no vectors returns None. For a distributed total, call
+        this on every rank and sum on the reporting group, contributing zero for None.
+        """
+        return None
+
     def get_parameters(self) -> List[torch.nn.Parameter]:
         """
         Get list of parameters wrapped in optimizer.
@@ -1897,6 +1905,16 @@ class ChainedOptimizer(MegatronOptimizer):
         for optimizer in self.chained_optimizers:
             params.extend(optimizer.get_parameters())
         return params
+
+    @override
+    def consume_zero_norm_skip_count(self) -> Optional[torch.Tensor]:
+        """Consume every local optimizer's interval and sum the available counts."""
+        total = None
+        for optimizer in self.chained_optimizers:
+            count = optimizer.consume_zero_norm_skip_count()
+            if count is not None:
+                total = count if total is None else total + count
+        return total
 
     @override
     def get_dsa_split_parameters(self) -> Tuple[List[torch.nn.Parameter], List[torch.nn.Parameter]]:

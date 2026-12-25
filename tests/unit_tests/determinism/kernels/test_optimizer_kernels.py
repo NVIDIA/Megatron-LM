@@ -28,6 +28,7 @@ from megatron.core.optimizer.param_norm_constraints import (
     EmbeddingMinNorm,
     ParamNormConstraint,
     ParamNormPlan,
+    UnitNorm,
 )
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -414,6 +415,89 @@ def test_embedding_min_norm_projection_replays(monkeypatch, end_in_padding):
     unchanged[num_rows:] = True
     flat_unchanged = unchanged.repeat_interleave(row_width)[start:end]
     assert bytes_equal(projected[flat_unchanged], shard[flat_unchanged])
+
+
+@pytest.mark.single_rank
+def test_unit_norm_column_projection_replays():
+    """Many rows contribute to each column's sum while CUDA side streams contend."""
+    seeded()
+    matrix = torch.randn(4096, 32, device="cuda")
+    start, end = 9, matrix.numel() - 7
+    matrix.flatten()[:start] = 0
+    matrix.flatten()[end:] = 0
+    matrix[:, 3] = 0
+    shard = matrix.flatten()[start:end]
+    weight = torch.nn.Parameter(torch.empty_like(matrix, dtype=torch.bfloat16))
+    chunk = torch.nn.ParameterList([weight])
+    chunk.config = SimpleNamespace(tensor_model_parallel_size=1, gtp_weight_remat_size=1)
+    plan = ParamNormPlan.build(
+        [ParamNormConstraint.columns(weight, UnitNorm())],
+        [chunk],
+        local_range=lambda _: (start, end),
+        data_parallel_group=Mock(
+            spec=torch.distributed.ProcessGroup, rank=lambda: 0, size=lambda: 1
+        ),
+        report_metrics=True,
+    )
+
+    def project(master):
+        weight.main_param = master.clone()
+        plan.apply_()
+        return weight.main_param, plan.consume_zero_norm_skip_count()
+
+    assert_replays_bit_exact(
+        project, (shard,), replays=8, backward=False, contention=True, what="UnitNorm columns"
+    )
+    projected, zeros = project(shard)
+    # With one owner per column, the dense reference checks the per-column scaling.
+    reference = torch.nn.functional.normalize(matrix.double(), dim=0).float()
+    torch.testing.assert_close(projected, reference.flatten()[start:end])
+    assert zeros == 1
+
+
+@pytest.mark.single_rank
+def test_unit_norm_gtp_padded_column_projection_replays(monkeypatch):
+    """Replay the final GTP tile with sentinel padding and zero contribution from its peer."""
+    seeded()
+    valid_rows, pad_rows = 4096, 2
+    matrix = torch.randn(valid_rows + pad_rows, 32, device="cuda")
+    start, end = 9, matrix.numel() - 7
+    matrix.flatten()[:start] = 0
+    matrix[:valid_rows, 3] = 0
+    matrix[valid_rows:] = 37.0
+    shard = matrix.flatten()[start:end]
+    weight = torch.nn.Parameter(torch.empty_like(matrix, dtype=torch.bfloat16))
+    weight.is_gtp_weight_remat = True
+    weight.pad_length = pad_rows
+    weight.group = Mock(spec=torch.distributed.ProcessGroup, rank=lambda: 1, size=lambda: 2)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *_args, **_kwargs: None)
+    chunk = torch.nn.ParameterList([weight])
+    chunk.config = SimpleNamespace(tensor_model_parallel_size=1, gtp_weight_remat_size=2)
+    plan = ParamNormPlan.build(
+        [ParamNormConstraint.columns(weight, UnitNorm())],
+        [chunk],
+        local_range=lambda _: (start, end),
+        data_parallel_group=Mock(
+            spec=torch.distributed.ProcessGroup, rank=lambda: 0, size=lambda: 1
+        ),
+        report_metrics=True,
+    )
+
+    def project(master):
+        weight.main_param = master.clone()
+        plan.apply_()
+        return weight.main_param, plan.consume_zero_norm_skip_count()
+
+    assert_replays_bit_exact(
+        project, (shard,), replays=8, backward=False, contention=True, what="GTP padded columns"
+    )
+    projected, zeros = project(shard)
+    reference = torch.nn.functional.normalize(matrix[:valid_rows].double(), dim=0).float()
+    valid = reference.flatten()[start:end]
+    # Including the sentinel rows in the column sums would change the valid values.
+    torch.testing.assert_close(projected[: valid.numel()], valid)
+    assert bytes_equal(projected[valid.numel() :], shard[valid.numel() :])
+    assert zeros is None  # GTP rank zero reports for the whole column.
 
 
 @pytest.mark.parametrize(

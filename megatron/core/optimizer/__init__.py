@@ -1410,10 +1410,11 @@ def get_megatron_optimizer(
             a weight with either flag set, such as a Flextron router weight, raises
             ``NotImplementedError`` even at pipeline size one because setup does not compare
             norm rules across copies of these weights.
-            All trainable tied embedding copies on one rank must share one rule or all be left
-            unselected. For other weights that pipeline stages keep equal, such as position
-            embeddings when ``pg_collection.pos_embd`` spans stages, callers must give each copy
-            the same rule because setup does not check them.
+            All trainable tied embedding copies in an embedding group must agree on selection
+            and, if selected, on the vector axis, rule class and typed settings. For other
+            weights that pipeline stages keep equal, such as position embeddings when
+            ``pg_collection.pos_embd`` spans stages, callers must enforce the same agreement
+            because setup does not check those copies.
             This keyword and ``config.embedding_min_norm`` are mutually exclusive.
 
     Returns:

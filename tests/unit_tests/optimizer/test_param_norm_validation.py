@@ -3,16 +3,15 @@
 """Check norm plans and their setup agreement on two or more Gloo ranks."""
 
 import os
-from collections.abc import Callable, Iterable
-from dataclasses import replace
+from collections.abc import Callable, Iterable, Iterator
 from datetime import timedelta
 from types import SimpleNamespace
+from typing import NamedTuple
 from unittest.mock import Mock, call
 
 import pytest
 import torch
 import torch.distributed as dist
-from torch.distributed.tensor import Shard
 
 from megatron.core.models.mimo.model.base import MimoModel
 from megatron.core.optimizer import (
@@ -22,6 +21,7 @@ from megatron.core.optimizer import (
 )
 from megatron.core.optimizer import param_norm_constraints as norm_binding
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer.optimizer import ChainedOptimizer
 from megatron.core.optimizer.optimizer_config import OptimizerConfig
 from megatron.core.optimizer.param_norm_constraints import ParamNormCheck
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -158,9 +158,7 @@ def _marked(values, **attrs):
 
 
 class _RowsRecipe(norm_binding.ParamNormRecipe):
-    def __init__(
-        self, rule: norm_binding.ParamNormRule = norm_binding.EmbeddingMinNorm(1.0)
-    ) -> None:
+    def __init__(self, rule: norm_binding.ParamNormRule = norm_binding.UnitNorm()) -> None:
         self.rule = rule
 
     def __call__(self, chunk: torch.nn.Module) -> list[norm_binding.ParamNormConstraint]:
@@ -176,6 +174,10 @@ class _SelectOnRanks(_RowsRecipe):
         return super().__call__(chunk) if dist.get_rank() in self.ranks else []
 
 
+def _unit_columns(chunk: torch.nn.Module) -> list[norm_binding.ParamNormConstraint]:
+    return [norm_binding.ParamNormConstraint.columns(chunk.weight, norm_binding.UnitNorm())]
+
+
 class _KeyRule(norm_binding.ParamNormRule):
     def __init__(self, key: object) -> None:
         self.key = key
@@ -187,18 +189,23 @@ class _KeyRule(norm_binding.ParamNormRule):
         return torch.ones_like(norms)
 
 
-class _TargetNorm(norm_binding.EmbeddingMinNorm):
+class _TargetNorm(norm_binding.UnitNorm):
     def __init__(self, target: float) -> None:
-        super().__init__(target)
+        self.target = target
 
     def validation_key(self) -> tuple:
-        return (self.threshold,)
+        return (self.target,)
 
     def multipliers(self, norms: torch.Tensor) -> torch.Tensor:
-        return torch.where(norms > 0, self.threshold / norms, 1.0)
+        return self.target * super().multipliers(norms)
 
 
-def test_dp_table_order_with_split_and_empty_shards(groups):
+@pytest.fixture(params=[None, _RowsRecipe()], ids=["floor", "unit"])
+def row_recipe(request):
+    return request.param
+
+
+def test_dp_table_order_with_split_and_empty_shards(groups, row_recipe):
     peers, _ = groups
     a, b = _marked([[0.3, 0.4], [0.0, 0.25]]), _marked([[0.0, 0.25], [3.0, 4.0]])
     tables = [("a", a), ("b", b)]
@@ -210,18 +217,80 @@ def test_dp_table_order_with_split_and_empty_shards(groups):
             return (0, 4) if peers.rank() == 0 else (0, 0)
         return {0: (0, 1), 1: (1, 4)}.get(peers.rank(), (0, 0))
 
-    optimizer = _setup(_chunk(tables), dp=peers, peers=peers, local_range=owned)
+    optimizer = _setup(
+        _chunk(tables),
+        dp=peers,
+        peers=peers,
+        local_range=owned,
+        threshold=1.0 if row_recipe is None else None,
+        recipe=row_recipe,
+    )
     expected = {a: a.detach().clone(), b: b.detach().clone()}
     DistributedOptimizer._post_optimizer_step(optimizer)
-    for p, projected in [(a, [1.2, 1.6, 0, 2]), (b, [0, 2, 3.0, 4.0])]:
+    projected_weights = (
+        [(a, [1.2, 1.6, 0, 2]), (b, [0, 2, 3.0, 4.0])]
+        if row_recipe is None
+        else [(a, [0.6, 0.8, 0, 1]), (b, [0, 1, 0.6, 0.8])]
+    )
+    for p, projected in projected_weights:
         start, end = owned(p)
         expected[p].flatten()[start:end] = torch.tensor(projected)[start:end]
         torch.testing.assert_close(p, expected[p])
     totals = optimizer._consume_embedding_min_norm_stats()
-    if peers.rank() == 0:
+    count = optimizer.consume_zero_norm_skip_count()
+    if row_recipe is None and peers.rank() == 0:
         assert totals.tolist() == [3, 4, 1.5**2 + 2 * 1.75**2, 0]
     else:
         assert totals is None
+    if row_recipe is not None and peers.rank() == 0:
+        assert count == 0
+    else:
+        assert count is None
+
+
+@pytest.mark.parametrize(
+    "values,expected,zero_events",
+    [
+        ([1e-14] * 4, [0.5] * 4, 0),
+        ([2e19, 1.0], [2e19, 1.0], 0),
+        ([float("nan"), 1.0], [float("nan"), 1.0], 0),
+        ([1e-30], [1e-30], 1),
+    ],
+    ids=["small-positive", "overflow", "nan", "underflow"],
+)
+def test_unit_norm_uses_computed_fp32_norm(values, expected, zero_events) -> None:
+    weight = _marked([values])
+    plan = norm_binding.ParamNormPlan.build(
+        [norm_binding.ParamNormConstraint.rows(weight, norm_binding.UnitNorm())],
+        [_chunk([("weight", weight)])],
+        local_range=lambda p: (0, p.numel()),
+        data_parallel_group=SimpleNamespace(rank=lambda: 0, size=lambda: 1),
+        report_metrics=True,
+    )
+    plan.apply_()
+    torch.testing.assert_close(weight, torch.tensor([expected]), rtol=1e-6, atol=0, equal_nan=True)
+    assert plan.consume_zero_norm_skip_count() == zero_events
+
+
+def test_chained_unit_norm_count_consumes_each_optimizer(groups) -> None:
+    peers, local = groups
+    children = [
+        _setup(
+            _chunk([("weight", _marked([[0.0]] * num_rows))]),
+            dp=local,
+            peers=peers,
+            threshold=None,
+            recipe=_RowsRecipe(),
+        )
+        for num_rows in (1, 2)
+    ]
+    chain = ChainedOptimizer(children)
+    assert chain.consume_zero_norm_skip_count() is None
+    children[0]._post_optimizer_step()
+    children[1]._post_optimizer_step()
+    children[1]._post_optimizer_step()
+    assert chain.consume_zero_norm_skip_count() == 5
+    assert chain.consume_zero_norm_skip_count() is None
 
 
 def _raises(error):
@@ -464,16 +533,20 @@ def test_recipe_selections_must_agree_across_dp_peers(groups) -> None:
         _setup(chunk, dp=peers, peers=peers, threshold=None, recipe=_SelectOnRanks(0))
 
 
-def test_recipe_selections_must_agree_across_tied_stages(groups) -> None:
+@pytest.mark.parametrize(
+    "other_recipe", [_SelectOnRanks(), _unit_columns], ids=["selection", "axis"]
+)
+def test_recipe_selections_must_agree_across_tied_stages(groups, other_recipe) -> None:
+    """Rank 0 normalizes rows. Its tied peers skip the weight or normalize its columns."""
     peers, local = groups
-    chunk = _chunk([("weight", _marked([[0.25]], shared_embedding=True))])
+    weight = _marked([[3.0, 4.0], [0.0, 0.0]], shared_embedding=True)
     with pytest.raises(ValueError, match="differ in tied group"):
         _setup(
-            chunk,
+            _chunk([("weight", weight)]),
             dp=local,
             peers=peers,
             threshold=None,
-            recipe=_SelectOnRanks(0),
+            recipe=_RowsRecipe() if peers.rank() == 0 else other_recipe,
             pg=ProcessGroupCollection(embd=peers),
         )
 
@@ -532,6 +605,24 @@ def test_mixed_recipe_presence_fails_on_every_peer(groups) -> None:
     config = OptimizerConfig(use_distributed_optimizer=True)
     recipe = _SelectOnRanks() if peers.rank() == 1 else None
     with pytest.raises(ValueError, match="all construction peers or none"):
+        _exchange(chunk, config, peers=peers, recipe=recipe)
+
+
+def test_local_axis_type_fails_on_every_peer(groups) -> None:
+    """Reject rank 0's unpicklable axis before the plan exchange tries to send it."""
+    peers, _ = groups
+
+    class Axis(str):
+        pass
+
+    def recipe(chunk):
+        axis = Axis("columns") if peers.rank() == 0 else "columns"
+        rule = norm_binding.UnitNorm()
+        return [norm_binding.ParamNormConstraint(chunk.weight, rule, vector_axis=axis)]
+
+    chunk = _chunk([("weight", _marked([[1.0]]))])
+    config = OptimizerConfig(use_distributed_optimizer=True)
+    with pytest.raises(ValueError, match="on rank 0: vector_axis must be a plain string"):
         _exchange(chunk, config, peers=peers, recipe=recipe)
 
 
@@ -601,7 +692,7 @@ def test_recipe_rejects_frozen_selection_on_every_peer(groups) -> None:
 
 @pytest.mark.parametrize(
     "ranks,fragments",
-    [((1,), ("([1], (('stage_weight',", "EmbeddingMinNorm")), ((), ("selected no parameters",))],
+    [((1,), ("([1], (('stage_weight',", "UnitNorm")), ((), ("selected no parameters",))],
     ids=["remote-stage-only", "globally-empty"],
 )
 def test_setup_logs_group_wide_explicit_selection(
@@ -726,10 +817,13 @@ def test_missing_active_group_fails_on_all_construction_peers(groups, axis, abse
 
 @pytest.mark.parametrize("axis", ["tp", "gtp_remat"])
 @pytest.mark.parametrize("sharded", [False, True], ids=["replicated", "sharded"])
-def test_stats_count_each_logical_row_once(tp_dp_groups, axis, sharded):
+def test_stats_count_each_logical_row_once(tp_dp_groups, axis, sharded, row_recipe):
     peers, dp, mp = tp_dp_groups
     # The first partition has four zero rows, the second has none.
     values = (torch.arange(16) >= 4).float().view(-1, 1) * 0.25
+    if row_recipe is not None:
+        # Put two zero events in each independent partition so missing either half is observable.
+        values = values.roll(6, dims=0)
     if sharded:
         values = values.chunk(mp.size())[mp.rank()]
     attrs = {}
@@ -741,15 +835,33 @@ def test_stats_count_each_logical_row_once(tp_dp_groups, axis, sharded):
     start = dp.rank() * weight.numel() // dp.size()
     end = (dp.rank() + 1) * weight.numel() // dp.size()
     chunk = _chunk([("weight", weight)], **{f"{axis[:3]}_group": mp})
-    optimizer = _setup(chunk, dp=dp, peers=peers, local_range=lambda _: (start, end))
+    optimizer = _setup(
+        chunk,
+        dp=dp,
+        peers=peers,
+        local_range=lambda _: (start, end),
+        threshold=1.0 if row_recipe is None else None,
+        recipe=row_recipe,
+    )
     DistributedOptimizer._post_optimizer_step(optimizer)
 
     totals = DistributedOptimizer._consume_embedding_min_norm_stats(optimizer)
-    if totals is None:
-        totals = torch.zeros(4, dtype=torch.float64)
-    dist.all_reduce(totals, group=peers)
-    assert totals.tolist() == [12, 16, 12 * (2 - 0.25) ** 2, 4]
-    torch.testing.assert_close(weight.flatten()[start:end], values.flatten()[start:end] * 8)
+    count = optimizer.consume_zero_norm_skip_count()
+    if row_recipe is None:
+        assert count is None
+        if totals is None:
+            totals = torch.zeros(4, dtype=torch.float64)
+        dist.all_reduce(totals, group=peers)
+        assert totals.tolist() == [12, 16, 12 * (2 - 0.25) ** 2, 4]
+        scale = 8
+    else:
+        assert totals is None
+        if count is None:
+            count = torch.zeros((), dtype=torch.int64)
+        dist.all_reduce(count, group=peers)
+        assert count.item() == 4
+        scale = 4
+    torch.testing.assert_close(weight.flatten()[start:end], values.flatten()[start:end] * scale)
 
 
 @pytest.mark.parametrize(
@@ -1012,23 +1124,6 @@ def test_embedding_group_supplied_on_only_one_rank(groups, tied):
     assert weight.item() == (2.0 if first or tied else 0.25)
 
 
-def test_layout_roles_add_reduction_groups(groups, monkeypatch):
-    """A role table entry that splits rows over TP adds a TP reduction."""
-    peers, local = groups
-    layout = norm_binding._NORM_LAYOUT_BY_VECTOR_AXIS["rows"]
-    roles = {**layout.placement_roles, Shard(1): "reduction"}
-    monkeypatch.setitem(
-        norm_binding._NORM_LAYOUT_BY_VECTOR_AXIS, "rows", replace(layout, placement_roles=roles)
-    )
-    value = {0: 0.3, 1: 0.4}.get(peers.rank(), 0.0)
-    weight = _marked([[value]], tensor_model_parallel=True, partition_dim=1)
-    optimizer = _setup(_chunk([("weight", weight)], tp_group=peers), dp=local, peers=peers)
-    [entry] = optimizer._param_norm_plan.entries
-    assert entry.reduction_groups == (peers,)
-    DistributedOptimizer._post_optimizer_step(optimizer)
-    torch.testing.assert_close(weight, torch.tensor([[value / 0.5 * 2]]))
-
-
 @pytest.mark.parametrize("provide_group", [False, True], ids=["absent", "singleton"])
 def test_singleton_tp_keeps_tagged_rows_whole(groups, provide_group):
     peers, local = groups
@@ -1057,3 +1152,219 @@ def test_rows_split_across_tp_rejected(tp_dp_groups) -> None:
         NotImplementedError, match=r"on rank 0: .*vector_axis='rows', TP Shard\(dim=1\)"
     ):
         _setup(_chunk([("weight", weight)], tp_group=tp), dp=dp, peers=peers)
+
+
+@pytest.mark.parametrize("second_end", [19, 7], ids=["head-rows-tail", "inside-one-row"])
+def test_columns_with_dp_range_cut_mid_row_on_both_ends(groups, second_end: int) -> None:
+    """DP owners hold [0, 5) and [5, second_end); later elements are owned by no rank.
+
+    The second range starts at column 1 and ends inside a row, at any world size of two or more.
+    """
+    peers, _ = groups
+    dense = torch.tensor(
+        [[3.0, 1, 4, 1], [5, 9, 2, 6], [5, 3, 5, 8], [9, 7, 9, 3], [2, 3, 8, 4], [6, 2, 6, 4]]
+    )
+    weight = torch.nn.Parameter(dense.clone())
+    start, end = {0: (0, 5), 1: (5, second_end)}.get(peers.rank(), (0, 0))
+    optimizer = _setup(
+        _chunk([("weight", weight)]),
+        dp=peers,
+        peers=peers,
+        threshold=None,
+        recipe=_unit_columns,
+        local_range=lambda _: (start, end),
+    )
+    optimizer._post_optimizer_step()
+    owned = torch.zeros_like(dense)
+    owned.flatten()[start:end] = weight.detach().flatten()[start:end]
+    dist.all_reduce(owned, group=peers)
+    masked = torch.zeros(dense.numel(), dtype=torch.float64)
+    masked[:second_end] = dense.flatten()[:second_end].double()
+    expected = torch.nn.functional.normalize(masked.view_as(dense), dim=0).float()
+    torch.testing.assert_close(owned.flatten()[:second_end], expected.flatten()[:second_end])
+
+
+@pytest.mark.parametrize("tp_dim", [0, 1], ids=["split-columns", "complete-columns"])
+def test_tp_columns_across_flat_dp_ranges(tp_dp_groups, tp_dim: int) -> None:
+    peers, dp, tp = tp_dp_groups
+    dense = torch.tensor([[3, 0, 5, 0], [1, 0, 12, 6], [4, 0, 0, 8], [2, 0, 2, 1.0]])
+    tile = dense.chunk(tp.size(), dim=tp_dim)[tp.rank()].contiguous()
+    weight = torch.nn.Parameter(tile.clone())
+    weight.tensor_model_parallel, weight.partition_dim = True, tp_dim
+    cut = tile.numel() // 2 + 1  # Split the middle row between the first two DP owners.
+    ranges = [(0, cut), (cut, tile.numel())] if dp.size() > 1 else [(0, tile.numel())]
+    start, end = ranges[dp.rank()] if dp.rank() < len(ranges) else (0, 0)
+    optimizer = _setup(
+        _chunk([("weight", weight)], tp_group=tp),
+        dp=dp,
+        peers=peers,
+        threshold=None,
+        recipe=_unit_columns,
+        local_range=lambda _: (start, end),
+    )
+    optimizer._post_optimizer_step()
+    owned = torch.zeros_like(tile)
+    owned.flatten()[start:end] = weight.detach().flatten()[start:end]
+    reconstructed = torch.zeros_like(dense)
+    reconstructed.chunk(tp.size(), dim=tp_dim)[tp.rank()].copy_(owned)
+    dist.all_reduce(reconstructed, group=peers)
+    expected = torch.nn.functional.normalize(dense.double(), dim=0)
+    torch.testing.assert_close(reconstructed, expected.float())
+
+
+def test_gtp_only_split_columns_match_dense_projection(tp_dp_groups):
+    """Normalize columns split only across GTP, with one DP owner of each tile."""
+    peers, dp, pair = tp_dp_groups
+    dense = torch.tensor([[3.0, 0.0, 1.0], [4.0, 0.0, 2.0], [0.0, 0.0, 2.0], [0.0, 5.0, 4.0]])
+    tile = dense.chunk(pair.size())[pair.rank()].contiguous()
+    weight = torch.nn.Parameter(tile.clone())
+    weight.is_gtp_weight_remat, weight.group, weight.pad_length = True, pair, 0
+    owns = dp.rank() == 0
+    optimizer = _setup(
+        _chunk([("weight", weight)], gtp_group=pair),
+        dp=dp,
+        peers=peers,
+        threshold=None,
+        recipe=_unit_columns,
+        local_range=lambda p: (0, p.numel()) if owns else (0, 0),
+    )
+    optimizer._post_optimizer_step()
+    if owns:
+        expected = torch.nn.functional.normalize(dense.double(), dim=0).float()
+        torch.testing.assert_close(weight.detach(), expected.chunk(pair.size())[pair.rank()])
+
+
+class _Grid(NamedTuple):
+    """Eight-rank construction peers and this rank's TP, GTP, DP and crossed-GTP pair groups."""
+
+    peers: dist.ProcessGroup
+    tp: dist.ProcessGroup
+    gtp: dist.ProcessGroup
+    dp: dist.ProcessGroup
+    crossed_gtp: dist.ProcessGroup
+
+
+class _SplitColumns(NamedTuple):
+    """The bound optimizer, its padded weight tile and its owned flat slice."""
+
+    optimizer: DistributedOptimizer
+    weight: torch.nn.Parameter
+    owned: slice
+
+
+def _pair_group(mask: int) -> dist.ProcessGroup:
+    """Return this rank's pair group for an XOR mask."""
+    size = dist.get_world_size()
+    pairs = [[rank, rank ^ mask] for rank in range(size) if rank < (rank ^ mask)]
+    return dist.new_subgroups_by_enumeration(pairs, backend="gloo", timeout=TIMEOUT)[0]
+
+
+@pytest.fixture(scope="module")
+def split_grid(groups) -> Iterator[_Grid]:
+    """Independent eight-rank grids, with rank = tp + 2 * gtp + 4 * dp inside each grid."""
+    peers, _ = groups
+    size = peers.size()
+    if size % 8:
+        pytest.skip("requires TP=2, GTP=2 and DP=2")
+
+    grids = [list(range(base, base + 8)) for base in range(0, size, 8)]
+    grid = dist.new_subgroups_by_enumeration(grids, backend="gloo", timeout=TIMEOUT)[0]
+    tp, gtp, dp = (_pair_group(mask) for mask in (1, 2, 4))
+    # Cross GTP between different TP column partitions, while keeping the same tile height.
+    crossed_gtp = _pair_group(3)
+    try:
+        yield _Grid(grid, tp, gtp, dp, crossed_gtp)
+    finally:
+        for group in (crossed_gtp, dp, gtp, tp, grid):
+            dist.destroy_process_group(group)
+
+
+def _split_column_optimizer(grid: _Grid, dense: torch.Tensor, tp_dim: int) -> _SplitColumns:
+    """Bind a padded TP/GTP tile with a mid-row DP cut and one empty DP owner."""
+    tp_weight = dense.chunk(grid.tp.size(), dim=tp_dim)[grid.tp.rank()]
+    real_rows = tp_weight.size(0)
+    tile_rows, width = 4, tp_weight.size(1)
+    padded_rows = tile_rows * grid.gtp.size()
+    padded = torch.full((padded_rows, width), 37.0)
+    padded[:real_rows] = tp_weight
+    tile = padded.chunk(grid.gtp.size())[grid.gtp.rank()]
+    weight = torch.nn.Parameter(tile.bfloat16())
+    weight.tensor_model_parallel, weight.partition_dim = True, tp_dim
+    weight.is_gtp_weight_remat, weight.group, weight.pad_length = (
+        True,
+        grid.gtp,
+        padded_rows - real_rows,
+    )
+    # Give one DP owner no elements, cut a different rank's tile in the middle of a row.
+    cut = tile.numel() if (grid.tp.rank(), grid.gtp.rank()) == (1, 0) else width + 1
+    start, end = (0, cut) if grid.dp.rank() == 0 else (cut, tile.numel())
+    weight.main_param = tile.flatten()[start:end].clone() if start < end else None
+    optimizer = _setup(
+        _chunk([("weight", weight)], tp_group=grid.tp, gtp_group=grid.gtp),
+        dp=grid.dp,
+        peers=grid.peers,
+        threshold=None,
+        recipe=_unit_columns,
+        local_range=lambda _: (start, end),
+    )
+    return _SplitColumns(optimizer, weight, slice(start, end))
+
+
+@pytest.mark.parametrize(
+    "tp_dim,real_rows", [(1, 5), (1, 3), (0, 5)], ids=["fc2-partial", "fc2-padding-only", "fc1"]
+)
+def test_split_columns_match_dense_projection(
+    split_grid: _Grid, tp_dim: int, real_rows: int
+) -> None:
+    """Reconstruct every FP32 master element, including untouched padding, on an eight-rank grid."""
+    # GTP subdivides each TP shard into two four-row tiles. Five real rows leave a partial
+    # second tile; three leave the second tile entirely padding.
+    height = real_rows * split_grid.tp.size() if tp_dim == 0 else real_rows
+    row = torch.arange(height)[:, None]
+    column = torch.arange(6)[None, :]
+    dense = ((row + 1) ** 2 - (row + 2) * column + column**2).float()
+    dense[:, 1] = 0
+    split = _split_column_optimizer(split_grid, dense, tp_dim)
+    split.optimizer._post_optimizer_step()
+
+    # Each owner writes its own flat range into the reconstructed TP/GTP tiles.
+    masters = torch.zeros(split_grid.tp.size(), split_grid.gtp.size(), *split.weight.shape)
+    if split.weight.main_param is not None:
+        tile = masters[split_grid.tp.rank(), split_grid.gtp.rank()]
+        tile.flatten()[split.owned] = split.weight.main_param
+    dist.all_reduce(masters, group=split_grid.peers)
+    masters = masters.flatten(1, 2)
+    actual = torch.cat(tuple(masters[:, :real_rows]), dim=tp_dim)
+    expected = torch.nn.functional.normalize(dense.double(), dim=0).float()
+    # Distributed FP32 sums can round differently from the dense FP64 reference.
+    torch.testing.assert_close(actual, expected, atol=2e-7, rtol=2e-6)
+    padding = masters[:, real_rows:]
+    torch.testing.assert_close(padding, torch.full_like(padding, 37.0), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("tp_dim", [1, 0], ids=["fc2", "fc1"])
+def test_split_column_zero_events_count_each_logical_column_once(
+    split_grid: _Grid, tp_dim: int
+) -> None:
+    """Count each zero column once across the TP, GTP and DP groups."""
+    dense = torch.ones(5 * split_grid.tp.size() if tp_dim == 0 else 5, 6)
+    dense[:, [1, 4]] = 0  # One zero in each FC2 TP partition.
+    dense[:-1, 2] = 0  # Nonzero only outside the reporting GTP tile.
+    split = _split_column_optimizer(split_grid, dense, tp_dim)
+    split.optimizer._post_optimizer_step()
+    count = split.optimizer.consume_zero_norm_skip_count()
+    total = count if count is not None else torch.zeros((), dtype=torch.int64)
+    dist.all_reduce(total, group=split_grid.peers)
+    assert total.item() == 2
+
+
+def test_split_columns_reject_crossed_gtp_partitions(split_grid: _Grid) -> None:
+    """A GTP reduction group that joins two different TP column partitions fails setup."""
+    weight = torch.nn.Parameter(torch.tensor([[0.25, 1.0]]))
+    weight.tensor_model_parallel, weight.partition_dim = True, 1
+    weight.is_gtp_weight_remat, weight.group = True, split_grid.crossed_gtp
+    chunk = _chunk([("weight", weight)], tp_group=split_grid.tp, gtp_group=split_grid.crossed_gtp)
+    with pytest.raises(ValueError, match="differ in reduction group"):
+        _setup(
+            chunk, dp=split_grid.dp, peers=split_grid.peers, threshold=None, recipe=_unit_columns
+        )
