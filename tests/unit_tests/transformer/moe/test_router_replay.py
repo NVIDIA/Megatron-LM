@@ -2,8 +2,15 @@
 import pytest
 import torch
 
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.moe.moe_utils import topk_routing_with_score_function
-from megatron.core.transformer.moe.router_replay import RouterReplay, RouterReplayAction
+from megatron.core.transformer.moe.router import TopKRouter
+from megatron.core.transformer.moe.router_replay import (
+    ModelRouterReplay,
+    RouterReplay,
+    RouterReplayAction,
+)
+from megatron.core.transformer.transformer_config import TransformerConfig
 
 
 def setup_function():
@@ -125,3 +132,133 @@ def test_set_replay_data_length_mismatch():
         RouterReplay.set_replay_data(
             [torch.tensor([[0, 1]], dtype=torch.long), torch.tensor([[1, 0]], dtype=torch.long)]
         )
+
+
+def _router_module(layer_number, *, mtp=False, enabled=True):
+    config = TransformerConfig(
+        num_layers=6,
+        hidden_size=16,
+        num_attention_heads=2,
+        num_moe_experts=4,
+        moe_ffn_hidden_size=32,
+        moe_router_topk=2,
+        moe_enable_routing_replay=enabled,
+        use_cpu_initialization=True,
+        perform_initialization=False,
+        cuda_graph_modules=[],
+    )
+    groups = ProcessGroupCollection(tp=None, expt_tp=None, cp=None, tp_cp=None, tp_dp_cp=None)
+    router = TopKRouter(config, pg_collection=groups, is_mtp_layer=mtp)
+    router.set_layer_number(layer_number)
+    return router
+
+
+def test_model_instances_isolate_interleaved_models_and_order_local_chunks():
+    late = _router_module(5)
+    reference = _router_module(2)
+    mtp = _router_module(2, mtp=True)
+    early = _router_module(2)
+    stage = torch.nn.ModuleList([late, _router_module(4, enabled=False), mtp])
+    registered = RouterReplay.get_instances()
+
+    assert RouterReplay.get_model_instances([stage, early]) == [
+        early.router_replay,
+        late.router_replay,
+        mtp.router_replay,
+    ]
+    assert RouterReplay.get_model_instances(reference) == [reference.router_replay]
+    assert RouterReplay.get_instances() == registered
+
+
+def test_model_instances_follow_module_references_without_registration():
+    shared = _router_module(3)
+    dense = torch.nn.Module()
+    RouterReplay.clear_global_router_replay_instances()
+    assert RouterReplay.get_model_instances(dense) == []
+    assert RouterReplay.get_model_instances([shared, dense, shared]) == [shared.router_replay]
+    assert RouterReplay.get_instances() == []
+
+
+@pytest.mark.parametrize("number", [None, 0, -1, 1.5, True])
+def test_model_instances_require_positive_layer_numbers(number):
+    router = _router_module(1)
+    router.router_replay.layer_number = number
+    with pytest.raises(ValueError, match="positive decoder layer number"):
+        RouterReplay.get_model_instances(router)
+
+
+def test_model_instances_reject_ambiguous_layers():
+    model = torch.nn.Sequential(_router_module(3), _router_module(3))
+    registered = RouterReplay.get_instances()
+    with pytest.raises(ValueError, match="Multiple replay routers for decoder layer 3"):
+        RouterReplay.get_model_instances(model)
+    assert RouterReplay.get_instances() == registered
+
+
+def test_model_replay_records_only_this_forward_and_this_decoder():
+    late, early = _router_module(5), _router_module(2)
+    mtp, reference = _router_module(2, mtp=True), _router_module(2)
+    replay = ModelRouterReplay(torch.nn.ModuleList([late, mtp, early]))
+    indices = torch.tensor([[1, 2]])
+    early.router_replay.set_target_indices(indices)
+    replay.set_action(RouterReplayAction.RECORD)
+    early.router_replay.record_indices(indices)
+    late.router_replay.record_indices(indices.flip(1))
+    recorded = replay.get_recorded_data()
+    assert list(recorded) == [2, 5]
+    assert recorded[2] is indices
+    assert torch.equal(recorded[5], indices.flip(1))
+    replay.set_action(RouterReplayAction.RECORD)
+    early.router_replay.record_indices(indices)
+    with pytest.raises(RuntimeError, match="layer 5"):
+        replay.get_recorded_data()
+    assert early.router_replay.replay_backward_list == [indices]
+    replay.clear(preserve_recorded=True)
+    assert early.router_replay.router_replay_action is None
+    assert early.router_replay.get_recorded_indices() is indices
+    assert early.router_replay.target_topk_idx is None
+    assert not early.router_replay.replay_backward_list
+    assert mtp.router_replay.router_replay_action is None
+    assert reference.router_replay.router_replay_action is None
+
+
+def test_model_replay_validates_before_enqueuing_and_preserves_recompute_order():
+    early, late, reference = _router_module(2), _router_module(5), _router_module(2)
+    replay = ModelRouterReplay([late, early])
+    first, second = torch.tensor([[0, 2]]), torch.tensor([[1, 3]])
+    replay.set_replay_data({5: second, 2: first}, num_tokens=1, topk=2)
+    for bad in (
+        {2: second},
+        {2: second, 4: first},
+        {2: second, 5: first.float()},
+        {2: second, 5: first.expand(2, 2)},
+        {2: second, 5: first[:, :1]},
+        {2: second, 5: first.to("meta")},
+    ):
+        with pytest.raises(ValueError, match="layer"):
+            replay.set_replay_data(bad, num_tokens=1, topk=2)
+        assert early.router_replay.target_topk_idx is first
+        assert late.router_replay.target_topk_idx is second
+    replay.set_replay_data({2: second, 5: first}, num_tokens=1, topk=2)
+    scores = torch.tensor([[0.1, 0.2, 0.3, 0.4]], requires_grad=True)
+    assert early.router_replay.router_replay_action is None
+    replay.set_action(RouterReplayAction.REPLAY_BACKWARD)
+    for router, expected in ((early, [first, second]), (late, [second, first])):
+        rr = router.router_replay
+        for ids in expected:
+            values, actual = rr.get_replay_topk(scores, 2)
+            assert torch.equal(actual, ids)
+            (grad,) = torch.autograd.grad(values.sum(), scores)
+            assert torch.equal(grad.nonzero()[:, 1], ids[0])
+        assert not rr.replay_backward_list
+    assert reference.router_replay.target_topk_idx is None
+    assert not reference.router_replay.replay_backward_list
+
+
+def test_model_replay_empty_stage():
+    replay = ModelRouterReplay(torch.nn.Module())
+    replay.set_action(RouterReplayAction.RECORD)
+    assert replay.get_recorded_data() == {}
+    replay.set_replay_data({}, num_tokens=4, topk=2)
+    with pytest.raises(ValueError, match="decoder layers"):
+        replay.set_replay_data({1: torch.zeros(4, 2, dtype=torch.long)}, num_tokens=4, topk=2)
