@@ -469,6 +469,7 @@ def _worker_ops_grouped_linear(rank, world_size, port, num_gemms):
         # returns None to autograd (real grad is reduce-scattered into main_grad).
         w.grad_added_to_main_grad = False
     out.sum().backward()
+    gtp_module.wait_for_gtp_grad_reduction_on_current_stream()
     assert inp.grad is not None and inp.grad.shape == inp.shape
     # The wgrad reduce-scatter wrote each per-expert shard's gradient into main_grad (the gradient
     # of record for GTP), and flagged it as accumulated for DDP readiness.
@@ -1282,6 +1283,7 @@ def _worker_fuse_wgrad(rank, world_size, port):
     dist.broadcast(inp, src=0)
 
     layer(inp, is_first_microbatch=True).sum().backward()
+    gtp_module.wait_for_gtp_grad_reduction_on_current_stream()
 
     # With fused accumulation, wgrad was added into main_grad
     assert torch.any(
@@ -1315,6 +1317,7 @@ def _worker_main_grad_updated_after_bwd(rank, world_size, port):
     inp = torch.randn(8, in_f, dtype=dtype, device="cuda", requires_grad=True)
     dist.broadcast(inp, src=0)
     layer(inp, is_first_microbatch=True).sum().backward()
+    gtp_module.wait_for_gtp_grad_reduction_on_current_stream()
 
     assert torch.any(
         layer.weight.main_grad != 0
@@ -1924,6 +1927,7 @@ class TestGTPBufferReuse:
                             expected[id(weight)].add_(mean.chunk(4)[rank])
                             grads.append(grad)
                         weights[0].finalize_group_grads(grads)
+                gtp_module.wait_for_gtp_grad_reduction_on_current_stream()
                 torch.cuda.synchronize()
                 for layer in layers:
                     for weights in layer:
@@ -2496,6 +2500,7 @@ def _worker_count_zeros_excludes_gtp_padding(rank, world_size, port):
         out = ddp_model.module(x)
         loss = out.float().mean()
         loss.backward()
+        gtp_module.wait_for_gtp_grad_reduction_on_current_stream()
         ddp_model.finish_grad_sync()
         _allreduce_replicated_grads_over_gtp_remat_group(
             [ddp_model],

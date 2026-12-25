@@ -521,9 +521,9 @@ def _worker_sync_plain_recycle(rank, world_size, port):
     assert release_bufs[0] is p_scratch
     gtp_module._wgrad_pool_put(p_scratch)
 
-    # Chain head -> synchronous reduce-scatter; the release path must return the
+    # Explicit synchronous reduce-scatter; the release path must return the
     # scratch to the plain pool (regression test for the sync-path dual release).
-    w.wgrad_reduce_scatter(scratch)
+    w.wgrad_reduce_scatter(scratch, async_op=False)
     torch.cuda.synchronize()
     again = gtp_module._wgrad_pool_get(tuple(w._unsharded_shape), dtype, "cuda")
     assert again.data_ptr() == ptr, "sync RS did not recycle the plain wgrad scratch"

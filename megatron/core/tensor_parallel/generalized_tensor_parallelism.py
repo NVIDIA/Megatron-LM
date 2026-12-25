@@ -2744,7 +2744,7 @@ class GTPShardedParam(torch.nn.Parameter):
         return send_bufs, release_bufs
 
     def wgrad_reduce_scatter(self, wgrad, nvtx_label=None, async_op=None, collect_at_fence=False):
-        """Reduce-scatter wgrad(s): sync for the last weight, async+deferred for others.
+        """Reduce-scatter wgrad(s): async+deferred when async_reduction is enabled, sync otherwise.
         Accepts a single tensor (non-routed) or a list (routed experts).
 
         An async RS is drained (added into main_grad) when its chain issues the next one, or
@@ -2776,7 +2776,7 @@ class GTPShardedParam(torch.nn.Parameter):
         self._drain_own_reduce_scatter()
 
         if async_op is None:
-            async_op = GTP_CONFIG.async_reduction and self.prev_w is not None
+            async_op = GTP_CONFIG.async_reduction
         if async_op:
             # Async RS (not last weight — deferred finish). Pre-RS work on caller; NCCL wrap
             # lives at the collective site inside _reduce_scatter (mirrors the AG prefetch sites).

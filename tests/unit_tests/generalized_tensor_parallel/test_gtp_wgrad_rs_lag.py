@@ -262,3 +262,56 @@ def test_gtp_remat_wgrad_rs_lag_config(monkeypatch):
     cfg = ModelParallelConfig(gtp_remat_wgrad_rs_lag=6)
     gtp.configure_gtp_remat_from_recipe(wgrad_rs_lag=cfg.gtp_remat_wgrad_rs_lag)
     assert gtp.GTP_CONFIG.wgrad_rs_lag == 6
+
+
+@pytest.mark.parametrize(
+    "async_reduction, async_op_arg, expected_async",
+    [(True, None, True), (False, None, False), (True, False, False)],
+)
+def test_chain_head_wgrad_rs_follows_async_reduction_config(
+    monkeypatch, async_reduction, async_op_arg, expected_async
+):
+    """Chain-head (prev_w is None) wgrad RS stays async whenever async_reduction is enabled."""
+    from collections import defaultdict
+
+    monkeypatch.setattr(gtp.GTP_CONFIG, "async_reduction", async_reduction)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "wgrad_rs_lag", 4)
+    monkeypatch.setattr(gtp, "_FULL_ITERATION", False)
+    monkeypatch.setattr(gtp, "_INFLIGHT_WGRAD_RS", defaultdict(list))
+    monkeypatch.setattr(gtp, "_INFLIGHT_WGRAD_RS_AT_FENCE", [])
+    monkeypatch.setattr(gtp, "_inflight_comm_params", set())
+    monkeypatch.setattr(gtp, "_chain_is_grouped", lambda cid: False)
+    monkeypatch.setattr(gtp, "_chain_is_graphed", lambda cid: False)
+    monkeypatch.setattr(gtp, "get_rs_stream", lambda cid, group: None)
+    monkeypatch.setattr(gtp, "register_capture_comm", lambda *args, **kwargs: None)
+
+    seen_async = []
+
+    class _Stub:
+        pass
+
+    stub = _Stub()
+    stub.prev_w = None
+    stub.chain_id = "chain_head_test"
+    stub.group = None
+    stub._wgrad_accum_buf = None
+    stub._wgrad_input_bufs = None
+    stub._wgrad_rs_handle = None
+    stub.main_grad = torch.zeros(1)
+    stub.rs_event = SimpleNamespace(record=lambda: None)
+    stub._drain_own_reduce_scatter = lambda: None
+    stub._record_wgrad_ring_slots_ready = lambda: None
+    stub._release_wgrad_scratch = lambda ready_event=None: None
+    stub._handle_megatron_grad_accum = lambda p: None
+    stub._finalize_pending_wgrad_rs = lambda: None
+    stub._reduce_scatter = lambda grads, async_op=False, nvtx_label=None: (
+        seen_async.append(async_op) or ([torch.zeros(1)], object() if async_op else None, None)
+    )
+    stub._weights = [stub]
+
+    gtp.GTPShardedParam.wgrad_reduce_scatter(stub, torch.zeros(1), async_op=async_op_arg)
+    assert seen_async == [expected_async]
+    if expected_async:
+        assert gtp._INFLIGHT_WGRAD_RS["chain_head_test"] == [stub]
+    else:
+        assert not any(gtp._INFLIGHT_WGRAD_RS.values())
