@@ -526,6 +526,28 @@ def _collect_inflight_wgrad_reduce_scatters() -> None:
         _drain_wgrad_reduce_scatters(queue)
 
 
+def drain_inflight_wgrad_reduce_scatters_for_params(params) -> None:
+    """Drain queued async GTP wgrad reduce-scatters whose weights overlap ``params``.
+
+    Called before explicit DDP gradient synchronization (e.g. ``align_grad_reduce=True``
+    invoking ``DDP.start_grad_sync()``) so pending GTP gradients are accumulated into
+    ``main_grad`` before DDP launches data-parallel reduction.
+    """
+    if not _INFLIGHT_WGRAD_RS_AT_FENCE and not any(_INFLIGHT_WGRAD_RS.values()):
+        return
+    param_ids = {id(p) for p in params}
+    if not param_ids:
+        return
+    for queue in [*_INFLIGHT_WGRAD_RS.values(), _INFLIGHT_WGRAD_RS_AT_FENCE]:
+        last_match = None
+        for entry in queue:
+            weights = getattr(entry, "_weights", (entry,))
+            if any(id(w) in param_ids for w in weights):
+                last_match = entry
+        if last_match is not None:
+            _drain_wgrad_reduce_scatters(queue, through=last_match)
+
+
 def _finalize_wgrad_accumulation() -> None:
     """Flush outstanding contributions and forget this accumulation window's counts."""
     for param in list(_GTP_PENDING_WGRAD_ACCUM):

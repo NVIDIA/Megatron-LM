@@ -826,7 +826,24 @@ class DistributedDataParallel(_BaseDataParallel):
         calls. When overlap_grad_reduce is set to False, calls synchronous
         communication ops.
         """
-        for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
+        from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
+            drain_inflight_wgrad_reduce_scatters_for_params,
+        )
+
+        bucket_groups = self.bucket_groups + self.expert_parallel_bucket_groups
+        already_dispatched = {
+            id(bg)
+            for bg in bucket_groups
+            if getattr(bg, 'grad_reduce_handle', None) is not None
+            or getattr(bg, 'grad_reduce_finished', False)
+        }
+        drain_inflight_wgrad_reduce_scatters_for_params(getattr(self, 'param_to_bucket_group', ()))
+        for bucket_group in bucket_groups:
+            if id(bucket_group) not in already_dispatched and (
+                getattr(bucket_group, 'grad_reduce_handle', None) is not None
+                or getattr(bucket_group, 'grad_reduce_finished', False)
+            ):
+                continue
             bucket_group.start_grad_sync()
 
     @_otel_trace_fn('communication', 'megatron.grad_sync.finish')
@@ -839,6 +856,11 @@ class DistributedDataParallel(_BaseDataParallel):
         calls to complete. When overlap_grad_reduce is set to False, calls synchronous
         communication ops.
         """
+        from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
+            drain_inflight_wgrad_reduce_scatters_for_params,
+        )
+
+        drain_inflight_wgrad_reduce_scatters_for_params(getattr(self, 'param_to_bucket_group', ()))
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.finish_grad_sync(force_all_reduce=force_all_reduce)
 
