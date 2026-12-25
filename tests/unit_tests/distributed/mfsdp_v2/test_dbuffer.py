@@ -1300,6 +1300,19 @@ def test_sharded_allgather_into_existing_buffer_with_tensor_atomic(
     assert destination.local_buffer.data_ptr() == destination_data_ptr
     _assert_dbuffer_local_tensors_close(destination, tensors)
 
+    if not symmetric_memory:
+        # Exercise both reusing storage and switching to a new, offset destination.
+        destination.release_storage()
+        destination.reallocate_storage()
+        for replace in (False, True):
+            if replace:
+                destination.local_buffer = destination.local_buffer.new_empty(
+                    destination.local_buffer.numel() + 1
+                )[1:]
+            destination.local_buffer.fill_(float("nan"))
+            sharded_buffer.allgather(0, out=destination)
+            _assert_dbuffer_local_tensors_close(destination, tensors)
+
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
 def test_allgather_into_symmetric_view_keeps_surrounding_data(distributed_setup, dtype):
