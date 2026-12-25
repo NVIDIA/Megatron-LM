@@ -44,7 +44,6 @@ try:
         FsdpContext,
         GradientFinalizationMode,
         Placements,
-        PrefetchOrder,
         RuntimePolicy,
         SchedulePolicy,
         ShardLayout,
@@ -58,6 +57,7 @@ try:
         copy_parameter_attributes,
     )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
+        get_containing_parameter_group,
         sync_model_weights_from_main_weights,
     )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import get_sharding_strategy
@@ -135,6 +135,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
     """MFSDP v2 wrapper for the Megatron model.
 
     Supports MXFP8 compute with either high-precision or MXFP8 parameter gathers.
+    FP4 is not supported.
     For MXFP8 gathers, enable both ``config.fp8_param`` and ``ddp_config.fp8_param_gather``;
     MCore's model initialization preserves the high-precision values used for main weights.
     """
@@ -283,14 +284,12 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         # after the schedule completes, including delayed wgrad and custom 1F1B work.
         # Execution also ends at that boundary, even for a single pipeline stage.
         active_context = current_fully_shard_context()
-        prefetch_order = self.prefetch_order_for(config)
         if active_context is None:
             construction_context = fully_shard_context(
                 FsdpContext(
                     device=device,
                     gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
                     runtime_policy=RuntimePolicy(
-                        prefetch_order=prefetch_order,
                         autograd_completes_execution=False,
                         use_symmetric_memory=ddp_config.nccl_ub,
                         overlap_outer_communication=ddp_config.overlap_outer_communication,
@@ -298,14 +297,6 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 )
             )
         else:
-            if (
-                prefetch_order is PrefetchOrder.RECORDED
-                and active_context.prefetch_order is not PrefetchOrder.RECORDED
-            ):
-                raise ValueError(
-                    "Ordinary PP/VPP MFSDP v2 schedules require "
-                    "RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)."
-                )
             if active_context.autograd_completes_execution:
                 raise ValueError(
                     "The MCore adapter requires autograd_completes_execution=False because "
@@ -334,16 +325,6 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         super().__init__(config=config, module=module)
         if config.overlap_moe_expert_parallel_comm:
             register_fsdp_module_hooks(self.module)
-
-    @staticmethod
-    def prefetch_order_for(config: TransformerConfig) -> "PrefetchOrder":
-        """Record ordinary pipeline schedules; combined 1F1B gathers only on demand."""
-        if not config.overlap_moe_expert_parallel_comm and (
-            config.pipeline_model_parallel_size > 1
-            or config.virtual_pipeline_model_parallel_size is not None
-        ):
-            return PrefetchOrder.RECORDED
-        return PrefetchOrder.REGISTRATION
 
     def load_state_dict(self, state_dict, strict=True):
         """Load main weights and refresh the buffers used for forward compute."""
@@ -382,6 +363,11 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 "full-gradient buffers for native and replica contributions, and completing "
                 "replica-gradient accumulation before FSDP packs/reduce-scatters gradients "
                 "or releases their buffers."
+            )
+        if config.moe_single_grouped_weight or config.moe_single_grouped_bias:
+            raise ValueError(
+                "MFSDP v2 grouped experts require per-expert weights and biases; set "
+                "moe_single_grouped_weight=False and moe_single_grouped_bias=False."
             )
         if disable_bucketing:
             raise ValueError("MFSDP v2 does not support disabling bucketing.")
@@ -564,8 +550,9 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         grads = []
         for parameter in self.parameters():
             if parameter.grad is not None:
-                assert not any(
-                    placement.is_partial() for placement in parameter.grad.placements
+                parameter_group = get_containing_parameter_group(parameter)
+                assert (
+                    parameter_group.has_finalized_gradients()
                 ), "MFSDP v2 gradient scaling requires finalized gradients."
                 grads.append(parameter.grad.to_local())
         if grads:

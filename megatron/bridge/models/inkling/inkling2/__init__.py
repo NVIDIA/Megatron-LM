@@ -24,7 +24,10 @@ require_version(
 
 from transformers.models.inkling2.configuration_inkling2 import Inkling2Config, Inkling2TextConfig
 
-from megatron.bridge.models.inkling.inkling2.inkling2_bridge import Inkling2Bridge
+from megatron.bridge.models.inkling.inkling2.inkling2_bridge import (
+    Inkling2Bridge,
+    Inkling2LoopBridge,
+)
 from megatron.bridge.models.inkling.inkling2.inkling2_builder import Inkling2ModelBuilder
 from megatron.bridge.models.inkling.inkling2.inkling2_config import (
     Inkling2ModelConfig,
@@ -34,6 +37,7 @@ from megatron.bridge.models.inkling.inkling2.modeling.model import Inkling2Model
 
 __all__ = [
     "Inkling2Bridge",
+    "Inkling2LoopBridge",
     "Inkling2Config",
     "Inkling2Model",
     "Inkling2ModelBuilder",

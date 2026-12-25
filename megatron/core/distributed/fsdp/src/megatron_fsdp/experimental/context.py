@@ -22,9 +22,8 @@ from weakref import WeakKeyDictionary
 import torch
 from torch import nn
 
-from .execution_order import ExecutionEvent, ExecutionOrder
-from .phase import Phase
-from .runtime_policy import PrefetchOrder, RuntimePolicy
+from .execution_order import ExecutionOrder
+from .runtime_policy import RuntimePolicy
 
 
 class GradientFinalizationMode(enum.Enum):
@@ -61,9 +60,8 @@ class FsdpContext:
     # Active mode, controlled by finalize_gradients().
     _gradient_finalization_mode: GradientFinalizationMode
     use_symmetric_memory: bool
-    # Prefetch uses construction order unless execution-order recording is enabled.
+    # Recorded in the first step, then replayed to prefetch.
     execution_order: ExecutionOrder
-    prefetch_order: PrefetchOrder
     # Topology metadata must not keep modules alive after construction.
     _roots: WeakKeyDictionary[nn.Module, None]
     # Names are relative to each FSDP root and absent until finalization.
@@ -109,8 +107,7 @@ class FsdpContext:
         self.autograd_completes_execution = runtime_policy.autograd_completes_execution
         self.use_symmetric_memory = runtime_policy.use_symmetric_memory
         self.execution_order = ExecutionOrder()
-        self.prefetch_order = runtime_policy.prefetch_order
-        self._recording_execution_order = runtime_policy.prefetch_order is PrefetchOrder.RECORDED
+        self._recording_execution_order = True
         self._post_autograd_hook_registered = False
         self._delayed_post_backward_callbacks: list[
             tuple[nn.Module, Callable[[nn.Module], None]]
@@ -165,7 +162,7 @@ class FsdpContext:
         self._registered_modules.append(module)
 
     def finalize(self) -> None:
-        """Finalize roots, names, and cross-root prefetch orders."""
+        """Finalize roots and module names."""
         if self._is_finalized:
             raise RuntimeError("FSDP context is already finalized.")
 
@@ -184,12 +181,6 @@ class FsdpContext:
                 if module not in registered_modules:
                     continue
                 self._module_names[module] = name
-                if not self._recording_execution_order:
-                    self.execution_order.append(ExecutionEvent(module, Phase.FORWARD))
-
-        if not self._recording_execution_order:
-            for root in reversed(list(self._roots)):
-                _collect_backward_order(root, registered_modules, self.execution_order)
 
         self._registered_modules.clear()
         self.parameter_to_owner = None
@@ -291,10 +282,25 @@ class FsdpContext:
         self.inner_reduction_stream.wait_stream(self.current_stream())
 
     def _finish_execution_order(self) -> None:
-        """Finish recording or validate replay at the execution-window boundary."""
-        if not self._recording_execution_order and self.execution_order.position != 0:
-            raise RuntimeError("FSDP execution ended before the recorded order was complete.")
+        """Finish recording, or rewind replay for the next execution window.
+
+        A replay window need not end where the trace does. With a varying number of
+        microbatches per step, for example from packing variable-length sequences,
+        a shorter window ends mid-trace and a longer one wraps past the trace's end.
+        Each microbatch of a non-pipelined schedule repeats the same hooks, so both
+        still follow the trace. Every hook is checked with ExecutionOrder.consume(),
+        so a window that does not follow the trace still fails.
+
+        A window that matches the trace ends with the cursor at the end of the trace, so
+        its last hooks look ahead to nothing and replay costs nothing extra. A
+        mismatched window costs some performance but not
+        correctness. Its last backward prefetches the first forward of a microbatch that
+        never runs, and finish_grad_sync() reshards that module. Where a longer window
+        wraps, the lookahead stops at the trace's end, so nothing is prefetched for the
+        next microbatch; that module gathers its weights when it runs.
+        """
         self._recording_execution_order = False
+        self.execution_order.rewind()
 
     def post_backward(self) -> None:
         """Complete the execution order after all backwards in this schedule."""
@@ -334,17 +340,6 @@ class FsdpContext:
         # requires a PyTorch version that includes it:
         # https://github.com/pytorch/pytorch/pull/193958
         torch.autograd.Variable._execution_engine.queue_callback(self._post_autograd)
-
-
-def _collect_backward_order(
-    module: nn.Module, registered_modules: set[nn.Module], order: ExecutionOrder
-) -> None:
-    """Collect one root's static backward prefetch order."""
-    if module in registered_modules:
-        order.append(ExecutionEvent(module, Phase.BACKWARD))
-
-    for child in reversed(list(module.children())):
-        _collect_backward_order(child, registered_modules, order)
 
 
 def _collect_fsdp_children(

@@ -137,15 +137,15 @@ def test_gtp_fp8_checkpoint_casts_replay(monkeypatch, legacy):
     if not legacy and not gtp.is_te_min_version("2.20"):
         pytest.skip("native subclass dispatch requires TE >= 2.20")
 
-    import transformer_engine_torch as tex
     from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
 
     generator = torch.Generator(device="cuda").manual_seed(1234)
     source, target = torch.randn(
         2, 128, 128, device="cuda", dtype=torch.bfloat16, generator=generator
     )
-    quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=False)
-    expected = quantizer(target).dequantize()
+    quantizer = MXFP8Quantizer(te.DType.kFloat8E4M3, rowwise=True, columnwise=False)
+    expected_target = quantizer(target).dequantize()
+    expected_source = quantizer(source).dequantize()
     weight = gtp._gtp_reclass_native_fp8_shard(quantizer(source))
     original_type = type(weight)
     original_quantizer = weight._quantizer
@@ -153,11 +153,16 @@ def test_gtp_fp8_checkpoint_casts_replay(monkeypatch, legacy):
     module = SimpleNamespace(parameters=lambda **kwargs: [weight])
     monkeypatch.setattr("megatron.core.utils._te_version", Version("2.19" if legacy else "2.20"))
 
-    for _ in range(3):
+    # Alternate checkpoint payloads so a stale quantized weight cannot pass.
+    for payload, expected in (
+        (target, expected_target),
+        (source, expected_source),
+        (target, expected_target),
+    ):
         with torch.no_grad(), gtp_native_fp8_load_context(module):
             if not legacy:
                 assert type(weight) is original_type
-            weight.copy_(target)
+            weight.copy_(payload)
         result = dequantize_gtp_native_fp8(weight)
         assert type(weight) is original_type
         assert weight.is_gtp_weight_remat

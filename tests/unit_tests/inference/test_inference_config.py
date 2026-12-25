@@ -354,6 +354,7 @@ class TestInferenceConfig:
             inference_dynamic_batching_async_sched_mode="async",
             inference_shards=shards,
             disagg_kv_transport_backend="nccl",
+            disagg_kv_transfer_fabric_memory=False,
         )
 
         inference_config = setup_config.to_inference_config(model=model, verbose=False)
@@ -361,6 +362,7 @@ class TestInferenceConfig:
         assert inference_config.async_sched_mode == AsyncScheduleMode.ASYNC
         assert inference_config.disaggregation_shards == shards
         assert inference_config.kv_transport_backend == "nccl"
+        assert inference_config.kv_transfer_fabric_memory is False
 
     def test_inference_setup_config_maps_hybrid_layer_types(self):
         """A hybrid model without recurrent layers still passes its layer types to the context."""
@@ -645,11 +647,12 @@ def test_shortcut_overlap_model_validation():
         num_layers=2,
         hidden_size=128,
         num_attention_heads=4,
-        num_moe_experts=2,
+        num_moe_experts=4,
         moe_router_topk=1,
         moe_router_pre_softmax=True,
         moe_router_dtype="fp32",
         moe_shortcut_connection=True,
+        moe_token_dispatcher_type="alltoall",
         expert_tensor_parallel_size=1,
         transformer_impl="inference_optimized",
         normalization="RMSNorm",
@@ -678,7 +681,7 @@ def test_shortcut_overlap_model_validation():
                 config.validate_shortcut_moe_model(candidate)
                 if mxfp8:
                     candidate.activation_func_tanh_clamp_scale = None
-                    with pytest.raises(ValueError, match="routed path is not yet validated"):
+                    with pytest.raises(ValueError, match="unclamped MXFP8 overlap"):
                         config.validate_shortcut_moe_model(candidate)
     # Non-MXFP8 FP8 recipes stay rejected, even with FlashInfer experts.
     for backend in ("vllm", "flashinfer"):
@@ -702,6 +705,7 @@ def test_shortcut_overlap_parallelism_validation():
         moe_router_pre_softmax=True,
         moe_router_dtype="fp32",
         moe_shortcut_connection=True,
+        moe_token_dispatcher_type="alltoall",
         transformer_impl="inference_optimized",
         normalization="RMSNorm",
         add_bias_linear=False,
@@ -737,11 +741,14 @@ def test_shortcut_overlap_setup_validation():
     InferenceSetupConfig(
         inference_shortcut_moe_overlap=True, inference_dynamic_batching=True
     ).validate()
-    for overrides in (
-        {"inference_dynamic_batching": False},
-        {"use_legacy_static_engine": True},
-        {"num_speculative_tokens": 1},
-    ):
+    # Speculative decoding (MTP) composes with the overlap.
+    InferenceSetupConfig(
+        inference_shortcut_moe_overlap=True,
+        inference_dynamic_batching=True,
+        num_speculative_tokens=2,
+    ).validate()
+    InferenceConfig(inference_shortcut_moe_overlap=True, num_speculative_tokens=2, verbose=False)
+    for overrides in ({"inference_dynamic_batching": False}, {"use_legacy_static_engine": True}):
         settings = dict(inference_shortcut_moe_overlap=True, inference_dynamic_batching=True)
         settings.update(overrides)
         with pytest.raises(ValueError, match="Shortcut MoE overlap"):

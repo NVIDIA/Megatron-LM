@@ -12,7 +12,9 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.ssm.mamba_layer import MambaLayer
+from megatron.core.ssm.mamba_mixer import MambaMixer
 from megatron.core.ssm.wide_residual_mamba_layer import WideResidualMambaLayer
+from megatron.core.transformer.module import TwoStageAttentionLayer
 from megatron.core.transformer.residual_connection import ResidualBranchInput
 from megatron.core.transformer.wide_residual import (
     StreamwiseSigmoidWideResidualConnection,
@@ -21,7 +23,9 @@ from megatron.core.transformer.wide_residual import (
 from megatron.core.transformer.wide_residual_config import WideResidualConfig
 
 
-class _Mixer(nn.Module):
+class _Mixer(nn.Module, TwoStageAttentionLayer):
+    _call_with_aux_inputs = MambaMixer._call_with_aux_inputs
+
     def __init__(self, dtype) -> None:
         super().__init__()
         self.projection = nn.Linear(8, 8, dtype=dtype)
@@ -54,6 +58,8 @@ def _layer(wide, fp32, dropout=0.0):
     nn.Module.__init__(layer)
     layer.config = SimpleNamespace(
         hidden_size=8,
+        global_cp_layout="zigzag",
+        linear_attention_cp_layout="zigzag",
         params_dtype=torch.bfloat16,
         fp32_residual_connection=fp32,
         bias_dropout_fusion=False,
@@ -67,6 +73,7 @@ def _layer(wide, fp32, dropout=0.0):
     layer.mamba_bda = get_bias_dropout_add
     layer.bias_dropout_add_exec_handler = torch.enable_grad
     if wide:
+        layer.fused = False
         layer.residual_read = StreamwiseSigmoidWideResidualConnection(
             layer.config, 1, "mamba", operation="read"
         )

@@ -94,6 +94,7 @@ def _model_config(logical_layers, pp, vp=None):
             num_moe_experts=8,
             moe_ffn_hidden_size=256,
             ffn_hidden_size=256,
+            moe_token_dispatcher_type="alltoall",
             mtp_num_layers=1,
             mtp_hybrid_override_pattern="WE",
             pipeline_model_parallel_size=pp,
@@ -165,6 +166,16 @@ def test_explicit_stage_counts_keep_last_stage_room_for_mtp():
     set_deepseek_v4_pipeline_model_parallel_layout(cfg, logical_layers_per_stage=[4] * 15 + [1])
     assert [len(segment) for segment in cfg.hybrid_layer_pattern.split("|")] == [8] * 15 + [2]
     assert cfg.pipeline_model_parallel_layout[-1] == ["decoder", "decoder", "mtp", "loss"]
+
+
+def test_native_pipeline_segments_keep_bracketed_groups():
+    """EP-overlap brackets survive re-segmentation, and the segments count physical layers."""
+    cfg = _model_config(6, 2)
+    flat = cfg.hybrid_layer_pattern
+    cfg.hybrid_layer_pattern = "".join(f"[{flat[i : i + 2]}]" for i in range(0, len(flat), 2))
+    set_deepseek_v4_pipeline_model_parallel_layout(cfg)
+    assert cfg.hybrid_layer_pattern.split("|") == ["[WE][WE][CE]", "[HE][CE][HE]"]
+    cfg.validate()
 
 
 def test_return_to_pp_one_removes_inherited_stage_boundaries_and_keeps_mtp():

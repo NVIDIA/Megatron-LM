@@ -33,6 +33,7 @@ from megatron.bridge.conversion.transformers_compat import full_attention_interv
 from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models.common.hybrid.model_config import BridgeHybridModelConfig
 from megatron.bridge.models.qwen.qwen35.modeling.hybrid import (
+    qwen35_hf_layer_config,
     qwen35_hybrid_mappings,
     qwen35_hybrid_stack_spec,
     qwen35_pipeline_pattern,
@@ -946,6 +947,24 @@ def _qwen35_moe_text_config(**overrides) -> Qwen3_5MoeTextConfig:
     return config
 
 
+def test_adapter_export_reads_qwen35_checkpoint_expert_layout(tmp_path, monkeypatch):
+    from safetensors.torch import save_file
+
+    _qwen35_moe_text_config().save_pretrained(tmp_path)
+    packed = "model.layers.0.mlp.experts.gate_up_proj"
+    save_file({packed: torch.zeros(1)}, tmp_path / "model.safetensors", metadata={"format": "pt"})
+    bridge = AutoBridge.from_hf_pretrained(tmp_path)
+
+    def mapped_weight(model_bridge, model, **kwargs):
+        mapping = model_bridge.mapping_registry().megatron_to_hf_lookup(
+            "decoder.layers.1.mlp.experts.linear_fc1.weight0"
+        )
+        yield mapping.hf_param
+
+    monkeypatch.setattr(Qwen35MoEBridge, "stream_adapter_weights_megatron_to_hf", mapped_weight)
+    assert list(bridge.export_adapter_weights([])) == [packed]
+
+
 def _text_config_from_multimodal(multimodal_config, architecture: str):
     """Extract the language config of a multimodal checkpoint, as the Qwen3.5 text recipes do."""
     text_config = deepcopy(multimodal_config.text_config)
@@ -1224,3 +1243,12 @@ def test_pipeline_pattern_preserves_block_stage_assignment(pipeline):
         vp_stage, pp_rank = divmod(index, pp_size)
         offset = get_transformer_layer_offset(config, vp_stage if vp_size else None, pp_rank)
         assert sum(map(len, segments[:index])) == offset
+
+
+@pytest.mark.parametrize("pattern", ["GE*E|GE*E/*E", "[GE][*E]|[GE][*E]/*E"])
+def test_hf_layer_config_ignores_pipes_and_layer_groups(pattern):
+    """EP-overlap group brackets do not change the exported HF block layout."""
+    assert qwen35_hf_layer_config(pattern) == {
+        "num_hidden_layers": 4,
+        "layer_types": ["linear_attention", "full_attention", "linear_attention", "full_attention"],
+    }
