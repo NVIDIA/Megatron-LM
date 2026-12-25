@@ -861,21 +861,24 @@ class _BatchInvariantSigmoidTopK(torch.autograd.Function):
             logits, expert_bias, topk, scaling_factor, batch_invariant=True
         )
         ctx.mark_non_differentiable(top_indices)
-        ctx.save_for_backward(logits, top_indices)
+        # The kernel selects distinct experts. Only those logits contribute
+        # to the normalized weights, so avoid retaining the full router matrix.
+        ctx.save_for_backward(logits.gather(1, top_indices), top_indices)
+        ctx.logits_shape = logits.shape
         ctx.scaling_factor = scaling_factor
         return probs, top_indices
 
     @staticmethod
     def backward(ctx, grad_probs, _grad_indices):
         """Gradient of the reference formula at the kernel's indices."""
-        logits, top_indices = ctx.saved_tensors
-        with torch.enable_grad():
-            x = logits.detach().requires_grad_()
-            scores = torch.sigmoid(x).gather(1, top_indices)
-            probs = scores / (scores.sum(dim=-1, keepdim=True) + 1e-20)
-            if ctx.scaling_factor:
-                probs = probs * ctx.scaling_factor
-            (grad_logits,) = torch.autograd.grad(probs, x, grad_probs)
+        selected_logits, top_indices = ctx.saved_tensors
+        scores = selected_logits.sigmoid()
+        denom = scores.sum(dim=-1, keepdim=True) + 1e-20
+        grad = grad_probs * ctx.scaling_factor if ctx.scaling_factor else grad_probs
+        # Differentiate the numerator and the shared denominator separately.
+        grad_scores = grad / denom - (grad * ((scores / denom) / denom)).sum(dim=-1, keepdim=True)
+        selected_grad = torch.ops.aten.sigmoid_backward(grad_scores, scores)
+        grad_logits = scores.new_zeros(ctx.logits_shape).scatter_(1, top_indices, selected_grad)
         return grad_logits, None, None, None
 
 

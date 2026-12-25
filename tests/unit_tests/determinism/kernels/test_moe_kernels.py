@@ -776,14 +776,29 @@ def test_batch_invariant_sigmoid_topk_routing_replays(num_tokens, topk, scaling_
                 scaling_factor=scaling_factor,
             )
 
-        assert_replays_bit_exact(
+        upstream = torch.randn(num_tokens, 256, device="cuda")
+        # K * sigmoid(-48) is close to 1e-20. The sum of the selected weights
+        # has a nonzero derivative here, unlike normalization without epsilon.
+        with torch.no_grad():
+            logits[0].fill_(-48)
+            upstream[0].fill_(1)
+        outputs, grads = assert_replays_bit_exact(
             fn,
             (logits,),
-            grad_outputs={"out[0]": torch.randn(num_tokens, 256, device="cuda")},
+            grad_outputs={"out[0]": upstream},
             replays=3,
             contention=True,
             what=f"batch-invariant sigmoid routing[topk={topk}, tokens={num_tokens}]",
         )
+
+    # Differentiate a full-width reference at the exact routes chosen by the
+    # kernel. Expert bias affects selection only, not the gathered weights.
+    mask = outputs["out[1]"]
+    scores = logits.double().sigmoid().masked_fill(~mask, 0)
+    weights = scores / (scores.sum(dim=1, keepdim=True) + 1e-20)
+    (ref_grad,) = torch.autograd.grad(weights * (scaling_factor or 1.0), logits, upstream)
+    torch.testing.assert_close(grads["in[0]"], ref_grad, rtol=1e-5, atol=1e-6)
+    assert torch.count_nonzero(grads["in[0]"][~mask]) == 0
 
 
 @pytest.mark.parametrize("det_algos", [True, False])
