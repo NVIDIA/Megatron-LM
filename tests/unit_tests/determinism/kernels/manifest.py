@@ -518,7 +518,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="ordered_row_linear",
         sources=("megatron/core/ops/linear/ordered.py",),
-        tests=(K + "test_ordered_reduce_kernels.py",),
+        tests=(K + "test_ordered_reduce_kernels.py", K + "test_cudnn_linear.py"),
         kind="external-lib",
         notes="Torch and TE row-parallel GEMMs with operation-owned symmetric scratch and "
         "ordinary TP backward; replayed through shard and TE module paths.",
@@ -1109,6 +1109,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="batch_invariant_kernels",
         sources=("megatron/core/transformer/custom_layers/batch_invariant_kernels.py",),
         tests=(
+            K + "test_cudnn_linear.py",
             K + "test_inference_kernels.py",
             K + "test_te_wrappers.py",
             "tests/unit_tests/transformer/test_te_layers_batch_invariant.py",

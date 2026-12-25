@@ -17,6 +17,9 @@ from megatron.core.ops.collectives.ordered_reduce import (
     ordered_reduce_scatter_shards,
     symm_ordered_reduce_scatter_shards,
 )
+from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+    get_batch_invariant_cudnn_gemm,
+)
 
 try:
     import fused_weight_gradient_mlp_cuda
@@ -58,9 +61,8 @@ def row_parallel_shard_partials(
 ):
     """Shard partials ``[num_shards, *x.shape[:-1], N]`` of ``x @ weight.T`` (weight ``[N, K]``).
 
-    Shard ``j`` is ``x[..., j*K/c:(j+1)*K/c] @ weight[:, j*K/c:(j+1)*K/c].T``, computed for all
-    ``j`` in one batched GEMM on strided views (written into ``out`` when given, e.g. a
-    symmetric buffer).
+    Shard ``j`` is ``x[..., j*K/c:(j+1)*K/c] @ weight[:, j*K/c:(j+1)*K/c].T``, computed from
+    strided views and written into ``out`` when supplied.
 
     Used when a rank holds several ``batch_invariant_tp_shards``: by the training forward
     (``tp_shard_row_linear``) and by ``InferenceRowParallelLinear._matmul_shards_reduce``.
@@ -69,6 +71,17 @@ def row_parallel_shard_partials(
     n = weight.shape[0]
     assert k % num_shards == 0, f"K ({k}) must be divisible by the local shard count {num_shards}"
     kc = k // num_shards
+    gemm = get_batch_invariant_cudnn_gemm(x, weight, kc, n)
+    if gemm is not None:
+        if num_shards == 1 and out is None:
+            return gemm(weight, x, batch_invariant=True)[0].unsqueeze(0)
+        shape = (num_shards, *lead, n)
+        parts = x.new_empty(shape) if out is None else out.view(shape)
+        for j in range(num_shards):
+            span = slice(j * kc, (j + 1) * kc)
+            parts[j].copy_(gemm(weight[:, span], x[..., span], batch_invariant=True)[0])
+        return parts
+
     # Flatten the leading dims (e.g. [s, b]) into the GEMM's M; free for the contiguous
     # activations the callers pass (a non-contiguous x would be copied here).
     x2 = x.reshape(-1, k)

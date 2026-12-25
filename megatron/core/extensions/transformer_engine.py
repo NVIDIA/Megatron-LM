@@ -8,6 +8,7 @@ import functools
 import importlib
 import inspect
 import io
+import math
 import os
 import pickle
 import re
@@ -4749,6 +4750,8 @@ try:
     except ImportError:
         _get_workspace = None
 
+    _gemm_parameters = inspect.signature(general_gemm).parameters
+
     def te_general_gemm(
         A: torch.Tensor,
         B: torch.Tensor,
@@ -4758,6 +4761,8 @@ try:
         bias: Optional[torch.Tensor] = None,
         grad: bool = False,
         accumulate: bool = False,
+        *,
+        batch_invariant: bool = False,
     ) -> List[torch.Tensor]:
         """
         Wrapper for TE's general_gemm function.
@@ -4769,6 +4774,9 @@ try:
         ``accumulate=True`` makes the epilogue add into ``out`` instead of overwriting it, so a
         caller that drives the same output buffer through several GEMMs gets the sum without a
         separate accumulator. ``out`` must then already hold the running value.
+
+        ``batch_invariant=True`` selects TE's cuDNN BF16 TN forward. Megatron packs
+        unsupported shard views before the call. The calling layer owns backward.
         """
         kwargs = dict(
             out_dtype=out_dtype,
@@ -4785,7 +4793,27 @@ try:
             extra_output=None,
             bulk_overlap=False,
         )
-        if _get_workspace is not None:
+        if batch_invariant:
+            if "batch_invariant" not in _gemm_parameters:
+                raise RuntimeError("Install TE with general_gemm(batch_invariant=True) support")
+            kwargs["batch_invariant"] = True
+            if not (A.is_contiguous() or A.T.is_contiguous()) or A.data_ptr() % 16:
+                A = A.clone(memory_format=torch.contiguous_format)
+            # Keep aligned padded rows, including activations sliced along K.
+            rows = B.reshape(math.prod(B.shape[:-1]), B.shape[-1]) if B.ndim != 2 else B
+            if (
+                rows.stride(1) != 1
+                or rows.stride(0) < rows.shape[1]
+                or rows.stride(0) % 8
+                or rows.data_ptr() % 16
+            ):
+                rows = rows.clone(memory_format=torch.contiguous_format)
+            B = rows if B.ndim == 2 else rows.view(B.shape)
+            if bias is not None and (not bias.is_contiguous() or bias.data_ptr() % 16):
+                kwargs["bias"] = bias.clone(memory_format=torch.contiguous_format)
+        if "use_split_accumulator" in _gemm_parameters:
+            kwargs["use_split_accumulator"] = False
+        if _get_workspace is not None and "workspace" in _gemm_parameters:
             kwargs["workspace"] = _get_workspace()
         return general_gemm(A, B, **kwargs)
 
