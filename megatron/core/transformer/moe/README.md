@@ -204,8 +204,8 @@ The following flags are general performance flags that can help to achieve highe
 --tp-comm-overlap
 
 ## Enable manual gc to prevent python jitter
---manual-gc: true
---manual-gc-interval: 10
+--manual-gc
+--manual-gc-interval 10
 ```
 #### Environment variables
 
