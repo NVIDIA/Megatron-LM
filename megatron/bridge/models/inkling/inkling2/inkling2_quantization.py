@@ -207,7 +207,7 @@ class LazyQuantizedExperts:
         self._scalars: dict[str, torch.Tensor] = {}
 
     def _slice(self, key: str):
-        path = self.source.path / self.source.key_to_filename_map[key]
+        path = self.source.resolve_shard(self.source.key_to_filename_map[key])
         return self.source._get_handle(path).get_slice(key)
 
     def _small(self, key: str) -> torch.Tensor:
