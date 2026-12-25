@@ -9,6 +9,7 @@ import pytest
 import torch
 
 import megatron.core.optimizer as optimizer_module
+from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from tests.unit_tests.test_utilities import Utils
@@ -155,12 +156,7 @@ def test_layer_wise_muon_clears_non_owned_initializers(expert):
         model = torch.nn.Module()
         model.config = SimpleNamespace(num_attention_heads=1, num_query_groups=1, kv_channels=4)
         # A model wrapped for the compact LayerWise layout: every weight is a LayerWise matrix.
-        model.ddp_config = SimpleNamespace(
-            use_distributed_optimizer=True,
-            num_distributed_optimizer_instances=1,
-            overlap_param_gather=False,
-            reuse_grad_buf_for_mxfp8_param_ag=False,
-        )
+        model.ddp_config = DistributedDataParallelConfig(use_distributed_optimizer=True)
         model.weights = torch.nn.ParameterList(
             [_parameter(device='cuda') for _ in range(2 * torch.distributed.get_world_size())]
         )
