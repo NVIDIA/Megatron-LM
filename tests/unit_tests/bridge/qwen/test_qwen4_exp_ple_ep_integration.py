@@ -303,8 +303,9 @@ def test_real_ple_prepare_and_dense_backward_keep_only_table_frozen(monkeypatch)
     model.cp_group = SimpleNamespace(size=lambda: 2)
     with monkeypatch.context() as cp_patch:
         cp_patch.setattr(torch.distributed, "is_initialized", lambda: True)
-        with pytest.raises(AssertionError, match="does not support context parallelism"):
-            model.prepare(tokens)
+        model.prepare(tokens)
+        assert model._cp_token_ids is tokens
+        assert model._cp_prepared is False
     model.cp_group = group
     model.prepare(tokens)
     hidden = torch.randn(4, 1, 8, requires_grad=True)

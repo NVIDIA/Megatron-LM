@@ -114,14 +114,19 @@ class Qwen4ExpModelConfig(ModelConfigOverrideMixin, HybridModelConfig, ModelConf
             raise ValueError(
                 "Disable Core mHC expansion/contraction for the local Qwen4-Exp model."
             )
-        if self.pipeline_model_parallel_size != 1 or self.context_parallel_size != 1:
-            raise NotImplementedError("Qwen4-Exp currently requires PP=CP=1.")
+        if self.pipeline_model_parallel_size != 1:
+            raise NotImplementedError("Qwen4-Exp currently requires PP=1.")
+        if self.context_parallel_size > 1 and (
+            self.global_cp_layout != "zigzag" or self.attention_cp_layout != "zigzag"
+        ):
+            raise NotImplementedError(
+                "Qwen4-Exp context parallelism currently requires global_cp_layout='zigzag' "
+                "and attention_cp_layout='zigzag'."
+            )
         if self.virtual_pipeline_model_parallel_size is not None:
             raise NotImplementedError("Qwen4-Exp virtual pipeline stages are not supported.")
-        if self.cuda_graph_impl != "none" or self.recompute_granularity is not None:
-            raise NotImplementedError(
-                "Qwen4-Exp CUDA graphs and activation recomputation are not supported yet."
-            )
+        if self.cuda_graph_impl != "none":
+            raise NotImplementedError("Qwen4-Exp CUDA graphs are not supported yet.")
         if self.vision_recompute_granularity is not None:
             raise NotImplementedError("Qwen4-Exp vision recomputation is not supported yet.")
         if self.mhc_recompute_layer_num is not None:

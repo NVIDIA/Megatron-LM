@@ -17,7 +17,7 @@ import math
 import pytest
 import torch
 
-from megatron.bridge.models.qwen.qwen4_exp.modeling import norms, qsa, qsa_kernels
+from megatron.bridge.models.qwen.qwen4_exp.modeling import cp_utils, norms, qsa, qsa_kernels
 from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa_selection import select_document_blocks
 from megatron.core.packed_seq_params import PackedSeqParams
 from tests.unit_tests.determinism.kernels.harness import (
@@ -307,3 +307,44 @@ def test_qsa_triton_sparse_attention_replay(packed):
             what=f"QSA Triton GQAK attention packed={packed}",
         )
     assert set(grads) == {"in.query", "in.key", "in.value"}
+
+
+@pytest.mark.skipif(not cp_utils.HAVE_TRITON, reason="needs Triton")
+def test_ple_halo_conv_replay():
+    """Triton PLE causal dilated conv forward and zero-atomic input/weight gradients."""
+    seeded()
+    s_out, batch, channels, kernel_size, dilation = CONTENTION_TOKENS, 1, STREAMS * HIDDEN, 4, 3
+    halo = (kernel_size - 1) * dilation
+    s_pool = s_out + halo
+    fwd_idx = torch.full((s_out, kernel_size), -1, dtype=torch.int32, device="cuda")
+    bwd_idx = torch.full((s_pool, kernel_size), -1, dtype=torch.int32, device="cuda")
+    t_ar = torch.arange(s_out, dtype=torch.int32, device="cuda")
+    for tap in range(kernel_size):
+        offset = (kernel_size - 1 - tap) * dilation
+        if offset == 0:
+            fwd_idx[:, tap] = t_ar
+            bwd_idx[:s_out, tap] = t_ar
+        else:
+            src = torch.where(t_ar >= offset, t_ar - offset, s_out + (offset - 1 - t_ar))
+            fwd_idx[:, tap] = src
+            bwd_idx[src.long(), tap] = t_ar
+
+    x_pool = torch.randn(
+        s_pool, batch, channels, device="cuda", dtype=torch.bfloat16
+    ).requires_grad_()
+    weight = torch.randn(
+        channels, kernel_size, device="cuda", dtype=torch.bfloat16
+    ).requires_grad_()
+
+    _, grads = assert_replays_bit_exact(
+        lambda x_pool, weight: cp_utils.FusedPLEHaloConv.apply(
+            x_pool, weight, fwd_idx, bwd_idx, kernel_size
+        ),
+        {"x_pool": x_pool, "weight": weight},
+        grad_outputs={
+            "out": torch.randn(s_out, batch, channels, device="cuda", dtype=torch.bfloat16)
+        },
+        contention=True,
+        what="Qwen4-Exp PLE Triton halo conv",
+    )
+    assert set(grads) == {"in.x_pool", "in.weight"}

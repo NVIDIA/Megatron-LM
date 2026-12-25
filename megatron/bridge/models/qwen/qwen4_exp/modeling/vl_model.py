@@ -32,9 +32,11 @@ from megatron.bridge.models.qwen.qwen3.modeling.transformer_config import get_vi
 from megatron.bridge.models.qwen.qwen3.modeling.utils import (
     PatchMergerSubmodules,
     reorganize_inputs,
+    split_data_cp_rank,
 )
 from megatron.bridge.models.qwen.qwen3.modeling.vision_model import Qwen3VLVisionModel
 from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_config import Qwen4ExpVLModelConfig
+from megatron.bridge.utils.packed_seq import get_packed_seq_cp_partition_indices
 from megatron.core import tensor_parallel
 from megatron.core.extensions.transformer_engine import (
     TEColumnParallelLinear,
@@ -43,9 +45,10 @@ from megatron.core.extensions.transformer_engine import (
 )
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.models.vision.vit_layer_specs import get_vit_layer_with_transformer_engine_spec
-from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
+from megatron.core.utils import get_pg_rank, get_pg_size
 
 
 class Qwen4ExpVLModel(MegatronModule):
@@ -113,13 +116,19 @@ class Qwen4ExpVLModel(MegatronModule):
         runtime_gather_output: bool | None = None,
         inference_context: BaseInferenceContext | None = None,
         padding_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Merge image/video features before running the hybrid language decoder.
 
         Packed inputs use flattened THD token rows. Padding masks and cached
         inference retain the language model's explicit unsupported guards.
+
+        When context parallelism is active and ``loss_mask`` is provided at the
+        full (unpartitioned) sequence length, ``loss_mask`` is CP-sliced to match
+        ``output`` and ``(output, loss_mask)`` is returned; otherwise ``output``
+        is returned directly.
         """
-        # CP=1 leaves the caller's loss mask unchanged; the loss function applies it.
+        cp_group = resolve_cp_group(getattr(self.pg_collection, "cp", None), packed_seq_params)
+        cp_size = get_pg_size(cp_group) if cp_group is not None else 1
         config = self.model_config
         merge_size = config.vision_config["spatial_merge_size"]
         vision_data, grid_thw, vision_mask = reorganize_inputs(
@@ -134,40 +143,147 @@ class Qwen4ExpVLModel(MegatronModule):
             video_token_id=config.video_token_id,
             square_merge_size=merge_size**2,
         )
-        embeddings = self.language_model.embedding(input_ids=input_ids, position_ids=None)
-        if vision_data is not None and vision_data.numel():
-            vision_embeddings, _ = self.vision_model(hidden_states=vision_data, grid_thw=grid_thw)
-            if int(vision_mask.sum().item()) != vision_embeddings.shape[0]:
-                raise ValueError("Visual token count does not match the vision encoder output.")
-            embeddings = embeddings.transpose(0, 1).clone()
-            embeddings[vision_mask] = vision_embeddings.to(embeddings.dtype)
-            embeddings = embeddings.transpose(0, 1).contiguous()
-        if config.sequence_parallel:
-            embeddings = tensor_parallel.scatter_to_sequence_parallel_region(
-                embeddings, group=self.pg_collection.tp
-            ).contiguous()
+
+        if cp_size <= 1:
+            embeddings = self.language_model.embedding(input_ids=input_ids, position_ids=None)
+            if vision_data is not None and vision_data.numel():
+                vision_embeddings, _ = self.vision_model(
+                    hidden_states=vision_data, grid_thw=grid_thw
+                )
+                if int(vision_mask.sum().item()) != vision_embeddings.shape[0]:
+                    raise ValueError("Visual token count does not match the vision encoder output.")
+                embeddings = embeddings.transpose(0, 1).clone()
+                embeddings[vision_mask] = vision_embeddings.to(embeddings.dtype)
+                embeddings = embeddings.transpose(0, 1).contiguous()
+            if config.sequence_parallel:
+                embeddings = tensor_parallel.scatter_to_sequence_parallel_region(
+                    embeddings, group=self.pg_collection.tp
+                ).contiguous()
+            if position_ids is None or position_ids.ndim != 3:
+                position_ids, _ = get_rope_index(
+                    merge_size,
+                    config.image_token_id,
+                    config.video_token_id,
+                    config.vision_start_token_id,
+                    input_ids,
+                    image_grid_thw=image_grid_thw,
+                    video_grid_thw=video_grid_thw,
+                    packed_seq_params=packed_seq_params,
+                )
+            return self.language_model(
+                input_ids,
+                position_ids,
+                attention_mask,
+                decoder_input=embeddings,
+                labels=labels,
+                packed_seq_params=packed_seq_params,
+                runtime_gather_output=runtime_gather_output,
+                inference_context=inference_context,
+                padding_mask=padding_mask,
+            )
+
+        cp_rank = get_pg_rank(cp_group)
+        full_seq_len = input_ids.size(1)
+        is_packed_thd = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
+        cp_index = (
+            get_packed_seq_cp_partition_indices(
+                packed_seq_params,
+                total_tokens=full_seq_len,
+                cp_size=cp_size,
+                cp_rank=cp_rank,
+                device=input_ids.device,
+                cp_group=cp_group,
+            )
+            if is_packed_thd
+            else None
+        )
+
+        def _slice_cp(tensor: torch.Tensor, dim: int) -> torch.Tensor:
+            if cp_index is not None:
+                return tensor.index_select(dim, cp_index).contiguous()
+            return split_data_cp_rank(tensor, cp_size, dim, cp_rank).contiguous()
+
+        def _slice_cp_if_full(tensor: torch.Tensor, dim: int) -> tuple[torch.Tensor, bool]:
+            if tensor.shape[dim] == full_seq_len:
+                return _slice_cp(tensor, dim), True
+            return tensor, False
+
         if position_ids is None or position_ids.ndim != 3:
+            dev = input_ids.device
             position_ids, _ = get_rope_index(
                 merge_size,
                 config.image_token_id,
                 config.video_token_id,
                 config.vision_start_token_id,
-                input_ids,
-                image_grid_thw=image_grid_thw,
-                video_grid_thw=video_grid_thw,
+                input_ids.cpu() if dev.type == "cuda" else input_ids,
+                image_grid_thw=(
+                    image_grid_thw.cpu()
+                    if (image_grid_thw is not None and image_grid_thw.is_cuda)
+                    else image_grid_thw
+                ),
+                video_grid_thw=(
+                    video_grid_thw.cpu()
+                    if (video_grid_thw is not None and video_grid_thw.is_cuda)
+                    else video_grid_thw
+                ),
                 packed_seq_params=packed_seq_params,
             )
-        return self.language_model(
-            input_ids,
-            position_ids,
-            attention_mask,
-            decoder_input=embeddings,
-            labels=labels,
-            packed_seq_params=packed_seq_params,
-            runtime_gather_output=runtime_gather_output,
-            inference_context=inference_context,
-            padding_mask=padding_mask,
-        )
+            if position_ids.device != dev:
+                position_ids = position_ids.to(dev, non_blocking=True)
+
+        input_ids_local = _slice_cp(input_ids, 1)
+        embeddings = self.language_model.embedding(input_ids=input_ids_local, position_ids=None)
+        if vision_data is not None and vision_data.numel():
+            vision_embeddings, _ = self.vision_model(hidden_states=vision_data, grid_thw=grid_thw)
+            vis_id_full = torch.cumsum(vision_mask.reshape(-1), dim=0) - 1
+            total_vis_tokens = int(vis_id_full[-1].item()) + 1 if vis_id_full.numel() > 0 else 0
+            if total_vis_tokens != vision_embeddings.shape[0]:
+                raise ValueError("Visual token count does not match the vision encoder output.")
+            vision_mask_local = _slice_cp(vision_mask, 1)
+            vis_id_local = _slice_cp(vis_id_full.view_as(vision_mask), 1)
+            local_vis_idx = vis_id_local[vision_mask_local]
+            embeddings = embeddings.transpose(0, 1).clone()
+            embeddings[vision_mask_local] = vision_embeddings[local_vis_idx].to(embeddings.dtype)
+            embeddings = embeddings.transpose(0, 1).contiguous()
+
+        position_ids, _ = _slice_cp_if_full(position_ids, 2)
+        if labels is not None:
+            labels, _ = _slice_cp_if_full(labels, 1)
+        loss_mask_sliced = False
+        if loss_mask is not None:
+            loss_mask, loss_mask_sliced = _slice_cp_if_full(loss_mask, 1)
+        if padding_mask is not None:
+            padding_mask, _ = _slice_cp_if_full(padding_mask, 1)
+
+        if config.sequence_parallel:
+            embeddings = tensor_parallel.scatter_to_sequence_parallel_region(
+                embeddings, group=self.pg_collection.tp
+            ).contiguous()
+
+        rotary_pos_emb = getattr(self.language_model, "rotary_pos_emb", None)
+        has_thd_attr = rotary_pos_emb is not None and hasattr(rotary_pos_emb, "is_thd_format")
+        prev_is_thd = rotary_pos_emb.is_thd_format if has_thd_attr else None
+        if has_thd_attr:
+            rotary_pos_emb.is_thd_format = True
+
+        try:
+            output = self.language_model(
+                input_ids_local,
+                position_ids,
+                attention_mask,
+                decoder_input=embeddings,
+                labels=labels,
+                packed_seq_params=packed_seq_params,
+                runtime_gather_output=runtime_gather_output,
+                inference_context=inference_context,
+                padding_mask=padding_mask,
+            )
+        finally:
+            if has_thd_attr:
+                rotary_pos_emb.is_thd_format = prev_is_thd
+        if loss_mask_sliced and loss_mask is not None:
+            return output, loss_mask
+        return output
 
 
 def __getattr__(name: str) -> type:

@@ -1719,6 +1719,16 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "compact selector.",
     ),
     KernelEntry(
+        name="qwen4_exp_ple_halo_conv",
+        sources=("megatron/bridge/models/qwen/qwen4_exp/modeling/cp_utils.py",),
+        tests=(K + "test_qwen4_exp_kernels.py",),
+        kind="triton",
+        notes="Context-parallel PLE causal dilated depthwise convolution uses a fixed-tap Triton "
+        "gather-multiply-sum kernel for forward and input gradients and a fixed-partition FP32 "
+        "partial-sum reduction for weight gradients (no atomics). The replay covers outputs and "
+        "input/weight gradients under contention.",
+    ),
+    KernelEntry(
         name="qwen4_exp_frozen_ep_ngram_lookup",
         sources=("megatron/bridge/models/qwen/qwen4_exp/modeling/ep_ngram_embedding.py",),
         kind="torch-op",
