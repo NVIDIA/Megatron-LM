@@ -271,14 +271,12 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             backward_prefetch_size=ddp_config.suggested_communication_unit_size,
             register_hooks=not config.overlap_moe_expert_parallel_comm,
         )
-        common_fully_shard_kwargs = dict(
-            mixed_precision_policy=self.mp_policy,
-            shard_layout=(
-                ShardLayout.PADDED
-                if ddp_config.megatron_fsdp_padded_shards
-                else ShardLayout.UNPADDED
-            ),
+        layout = (
+            ShardLayout.PADDED if ddp_config.megatron_fsdp_padded_shards else ShardLayout.UNPADDED
         )
+        if ddp_config.megatron_fsdp_hybrid_shards:
+            layout = ShardLayout.HYBRID
+        common_fully_shard_kwargs = dict(mixed_precision_policy=self.mp_policy, shard_layout=layout)
         # Join the caller's ambient context when one is active (VPP chunks); otherwise
         # open and finalize our own. MCore's finalize_model_grads() owns the wait
         # after the schedule completes, including delayed wgrad and custom 1F1B work.
@@ -503,6 +501,12 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             )
         if ddp_config.nccl_ub and ddp_config.disable_symmetric_registration:
             raise ValueError("MFSDP v2 requires symmetric registration when nccl_ub is enabled.")
+        if ddp_config.megatron_fsdp_hybrid_shards and (
+            ddp_config.nccl_ub or not ddp_config.megatron_fsdp_padded_shards
+        ):
+            raise ValueError(
+                "Hybrid shards cannot be combined with symmetric memory or unpadded shards."
+            )
         if ddp_config.nccl_ub and not ddp_config.megatron_fsdp_padded_shards:
             raise ValueError(
                 "MFSDP v2 megatron_fsdp_padded_shards=False is incompatible with nccl_ub: "

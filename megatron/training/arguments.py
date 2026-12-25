@@ -3665,6 +3665,9 @@ def _add_experimental_args(parser):
                              "model gradients during FSDP. If 'auto', then the main gradient data-type will "
                              "be used for the gradient communication / reduction data-type. When using NCCL "
                              "v2.27+, reduction is always computed in FP32 if using NCCL Symmetric kernels.")
+    group.add_argument("--megatron-fsdp-hybrid-shards", action="store_true",
+                       help="Megatron-FSDP v2 only. Allow up to 20% padding to equalize "
+                            "inner shards on a 2D mesh. Otherwise use unpadded shards.")
     group.add_argument("--no-megatron-fsdp-padded-shards", action="store_false",
                        dest="megatron_fsdp_padded_shards",
                        help="Megatron-FSDP v2 only. If not set, pad every parameter group so each "

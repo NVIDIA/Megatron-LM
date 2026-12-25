@@ -26,12 +26,21 @@ from .placement import ShardLayout
 
 
 def build_row_atomic_layout(
-    shapes: Iterable[Shape], dp_size: int, *, block_size: int = 1, shard_layout: ShardLayout
+    shapes: Iterable[Shape],
+    dp_size: int,
+    *,
+    block_size: int = 1,
+    shard_layout: ShardLayout,
+    inner_size: int | None = None,
 ) -> GlobalLayout:
     """Build a RowAtomic/BlockAtomic layout with the builder selected by ``shard_layout``."""
     if shard_layout is ShardLayout.PADDED:
         return build_for_row_atomic(shapes, dp_size=dp_size, block_size=block_size)
-    if shard_layout is ShardLayout.UNPADDED:
+    if shard_layout is ShardLayout.HYBRID and inner_size is not None:
+        if inner_size <= 0 or dp_size % inner_size:
+            raise ValueError("inner_size must be positive and divide dp_size")
+        return _build_hybrid_layout(tuple(shapes), dp_size, inner_size, block_size)
+    if shard_layout in (ShardLayout.UNPADDED, ShardLayout.HYBRID):
         return build_for_row_atomic_unpadding(shapes, dp_size=dp_size, block_size=block_size)
     raise ValueError(f"Unsupported shard layout: {shard_layout!r}.")
 
@@ -242,6 +251,47 @@ def build_for_row_atomic_unpadding(
         size=size,
         rank_to_offset=rank_to_offset,
     )
+    layout.validate_for_row_atomic(block_size=block_size)
+    return layout
+
+
+def _build_hybrid_layout(
+    shapes: tuple[Shape, ...], dp_size: int, inner_size: int, block_size: int
+) -> GlobalLayout:
+    """Keep equal inner shards while subdividing them at outer row/block boundaries."""
+    compact = build_for_row_atomic_unpadding(shapes, dp_size, block_size=block_size)
+    if (
+        compact.has_equal_shard_sizes
+        or inner_size in (1, dp_size)
+        or any(not s.numel() for s in compact.tensor_shapes)
+    ):
+        return compact
+
+    # Only the inner axis needs equal widths on every microbatch. Padding for
+    # all optimizer shards can cost a full LCM-sized chunk per outer rank.
+    inner = build_for_row_atomic(shapes, inner_size, block_size=block_size)
+    if inner.size > compact.size * 1.2:
+        return compact
+
+    spans = sorted(
+        (start, start + shape.numel(), block_size * non_leading_numel(shape))
+        for start, shape in zip(inner.tensor_to_offset, inner.tensor_shapes)
+        if shape.numel()
+    )
+    # Inner boundaries are already aligned. Snap only targets inside tensors,
+    # leaving targets in padding on whole blocks for the quantized scale planes.
+    offsets = []
+    index = 0
+    for rank in range(dp_size):
+        target = inner.size // block_size * rank // dp_size * block_size
+        while index < len(spans) and spans[index][1] <= target:
+            index += 1
+        if index < len(spans):
+            start, _, stride = spans[index]
+            if start < target:
+                target = start + (target - start + stride // 2) // stride * stride
+        offsets.append(target)
+    layout = GlobalLayout(inner.tensor_shapes, inner.tensor_to_offset, inner.size, offsets)
     layout.validate_for_row_atomic(block_size=block_size)
     return layout
 

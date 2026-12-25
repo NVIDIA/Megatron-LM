@@ -744,6 +744,34 @@ def test_get_owned_rows_from_sharded_buffer(distributed_setup):
         torch.testing.assert_close(view, tensor[rows.start : rows.end], rtol=0, atol=0)
 
 
+def test_hybrid_shards_reduce_and_gather_over_both_axes(distributed_setup):
+    """Even inner shards and uneven optimizer shards preserve rank-local contributions."""
+    setup = distributed_setup
+    if setup.world_size < 4 or setup.world_size % 2:
+        pytest.skip("Requires an even world size of at least four.")
+    inner = setup.world_size // 2
+    mesh = init_device_mesh(setup.device.type, (2, inner))
+    shape = (3 * inner - 1, 8)
+    buffer = DBuffer.empty(
+        mesh,
+        [Partial(), Partial()],
+        [shape],
+        torch.float32,
+        setup.device,
+        shard_layout=ShardLayout.HYBRID,
+    )
+    reference = torch.arange(math.prod(shape), device=setup.device, dtype=torch.float32).view(shape)
+    buffer.local_buffer.zero_()
+    buffer.get_tensor_view(0).copy_(reference + setup.rank)
+    inner_shard = buffer.reduce_scatter(1, RowAtomic())
+    assert inner_shard.local_buffer.numel() == 3 * shape[1]
+    optimizer_shard = inner_shard.reduce_scatter(0, RowAtomic())
+    assert optimizer_shard.local_buffer.numel() in (shape[1], 2 * shape[1])
+    gathered = optimizer_shard.allgather(0).allgather(1)
+    expected = reference * setup.world_size + sum(range(setup.world_size))
+    torch.testing.assert_close(gathered.get_tensor_view(0), expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     "shard_layout", [ShardLayout.PADDED, ShardLayout.UNPADDED], ids=["padded", "unpadded"]
 )

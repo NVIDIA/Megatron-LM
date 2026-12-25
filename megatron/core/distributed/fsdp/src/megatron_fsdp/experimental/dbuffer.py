@@ -164,7 +164,11 @@ class DBuffer:
                 generally unequal segments.
         """
         layout = layout_builder.build_row_atomic_layout(
-            tensor_shapes, dp_size=mesh.size(), block_size=block_size, shard_layout=shard_layout
+            tensor_shapes,
+            dp_size=mesh.size(),
+            inner_size=mesh.size(1) if mesh.ndim == 2 else None,
+            block_size=block_size,
+            shard_layout=shard_layout,
         )
         return cls(mesh, placements, layout, dtype, device)
 
@@ -215,6 +219,14 @@ class DBuffer:
 
     def _resize_storage(self, numel: int) -> None:
         self.local_buffer.untyped_storage().resize_(numel * self.local_buffer.element_size())
+
+    def _uniform_collective(self, axis: int) -> bool:
+        """An inner collective can be uniform even when optimizer shards are uneven."""
+        return self.layout.has_equal_shard_sizes or (
+            self.mesh.ndim == 2
+            and axis == 1
+            and self.layout.has_equal_partitions(self.mesh.size(axis))
+        )
 
     def _peer_chunks(
         self, buffer: "DBuffer", placements: Iterable[Placement], mesh_axis: int
@@ -559,7 +571,7 @@ class DBuffer:
             placements[axis] = Replicate()
             view = out.view(placements)
             group = self.mesh.get_group(axis)
-            if self.layout.has_equal_shard_sizes:
+            if self._uniform_collective(axis):
                 # Symmetric-memory registration is scoped to the collective's process
                 # group, so rendezvous both buffers on the all-gather's mesh axis.
                 if out.is_symmetric_memory:
@@ -624,7 +636,7 @@ class DBuffer:
         if scale_after:
             reduce_op = dist.ReduceOp.SUM
 
-        if self.layout.has_equal_shard_sizes:
+        if self._uniform_collective(axis):
             if symmetric:
                 self.rendezvous(axis)
             dist.reduce_scatter_tensor(
