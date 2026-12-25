@@ -11,6 +11,7 @@ from packaging.version import Version
 
 from megatron.core import parallel_state
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+from megatron.core.extensions.transformer_engine import HAVE_TE, TELinear
 from megatron.core.optimizer import (
     OptimizerConfig,
     _bucket_emerging_param_groups,
@@ -1165,6 +1166,44 @@ class TestMuonOptimizerMultiRankTP:
         )
 
         return model, optimizer
+
+    @pytest.mark.skipif(not HAVE_TE, reason="Requires Transformer Engine")
+    @pytest.mark.parametrize("input_size", [6, 16])
+    def test_duplicated_telinear_muon_update_matches_unsharded_reference(self, input_size):
+        """Replicated TELinear weights must match local Muon for both tall and wide matrices."""
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=8,
+            num_attention_heads=2,
+            tensor_model_parallel_size=2,
+            sequence_parallel=True,
+            params_dtype=torch.float32,
+        )
+        layer = TELinear(
+            input_size,
+            8,
+            parallel_mode="duplicated",
+            config=config,
+            init_method=config.init_method,
+            bias=True,
+            skip_bias_add=False,
+            skip_weight_param_allocation=False,
+        ).cuda()
+        weight = layer.weight
+        reference = nn.Parameter(weight.detach().clone())
+        weight.grad = torch.linspace(0.7, -0.3, weight.numel(), device="cuda").view_as(weight)
+        reference.grad = weight.grad.clone()
+
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        kwargs = dict(lr=0.01, tp_mode="duplicated", weight_decay=0.0)
+        TensorParallelMuon([weight], pg_collection=pg_collection, **kwargs).step()
+        TensorParallelMuon([reference], pg_collection=None, **kwargs).step()
+
+        torch.testing.assert_close(weight, reference, rtol=1e-6, atol=1e-7)
+        for param in layer.parameters():
+            assert not param.tensor_model_parallel
+            assert param.partition_dim == -1
+            assert param.partition_stride == 1
 
     @pytest.mark.parametrize("mode", ["duplicated", "distributed"])
     def test_muon_optimizer_modes_multirank_same_result(self, mode):
