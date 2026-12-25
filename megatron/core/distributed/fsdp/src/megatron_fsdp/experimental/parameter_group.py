@@ -701,7 +701,13 @@ class FsdpParameterGroup:
         needs no inner reduction (partial_grad is main_grad), or when it was already moved.
         """
         partial_grad = self.partial_grad
-        if partial_grad is None or partial_grad is self.main_grad:
+        if partial_grad is None:
+            # Not allocated before backward: unfused inputs without PartialGradPrefetch.ALL.
+            # copy_partial_gradients() moves this gradient after allocating at module end.
+            return False
+        if partial_grad is self.main_grad:
+            # No inner reduction: accumulate_local_gradients() adds into main_grad at module
+            # end, where it also rescales main_grad and drops fused bindings.
             return False
         parameter = self.fsdp_parameters[index].unsharded
         if self.fuse_wgrad_accumulation:
