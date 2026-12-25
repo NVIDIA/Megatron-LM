@@ -17,11 +17,16 @@ of the same Triton kernel. They differ only in what the downstream kernel wants:
 
 * Decode feeds `fused_recurrent_gated_delta_rule_update`, which walks the
   Householder copies as a sequence, so `query` and `g` are interleaved onto the
-  copies (`query` on the last, the decay on the first, zeros elsewhere). One
-  program covers one head, which keeps a small decode batch spread over the GPU.
+  copies (`query` on the last, the decay on the first, zeros elsewhere).
 * Prefill feeds `chunk_gated_delta_product_varlen`, which places `query` and `g`
-  on the copies itself, so they stay one per token. One program covers every
-  head of a (token, copy), because a prefill step carries thousands of tokens.
+  on the copies itself, so they stay one per token.
+
+Both launch one program per (token, Householder copy) covering every head. Each
+program only moves a few hundred bytes, so splitting the heads over programs (an
+earlier decode layout) multiplied the grid by the head count without adding
+useful parallelism: it was slower at every batch size, and a grid that large is
+still being dispatched when a concurrent kernel on another stream takes over the
+SMs.
 
 Both are CUDA-graph safe for the same reasons as the rest of this package:
 static shapes, no host synchronization, and padding handled by the conv kernel
@@ -223,8 +228,8 @@ def _launch_prepare(x, ba, A_log, dt_bias, outputs, M, H, G, P, N, interleave_qg
     n, T = x.shape[0], x.shape[1]
     if n * T == 0:
         return
-    # Decode: one head per program. Prefill: every head of a (token, copy).
-    BH = 1 if interleave_qg else triton.next_power_of_2(H)
+    # One program per (token, copy), covering every head.
+    BH = triton.next_power_of_2(H)
     gdp_prepare_kernel[(n * T, M, triton.cdiv(H, BH))](
         x=x,
         x_n_stride=x.stride(0),
@@ -253,7 +258,7 @@ def _launch_prepare(x, ba, A_log, dt_bias, outputs, M, H, G, P, N, interleave_qg
         BP=triton.next_power_of_2(P),
         BN=triton.next_power_of_2(N),
         INTERLEAVE_QG=interleave_qg,
-        num_warps=2 if interleave_qg else 4,
+        num_warps=4,
         **pdl_kwargs(),
     )
 

@@ -852,11 +852,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_ssm_kernels.py",
             K + "test_gdp_batch_invariant.py",
             K + "test_inference_triton_pdl.py",
+            "tests/unit_tests/ssm/ops/common/test_causal_conv1d_triton.py",
         ),
         kind="triton",
         notes="determinism.py provides ordered workspaces and re-exports the shared tuning "
         "policy; SSM replay checks that runtime pinning covers the module-level autotuners, "
-        "with Triton's autotune cache enabled and disabled.",
+        "with Triton's autotune cache enabled and disabled. causal_conv1d_update is replayed "
+        "for one token and for speculative-decode steps with snapshots, padding rows and a "
+        "partial channel block; test_causal_conv1d_triton.py checks that an S-token launch "
+        "equals S one-token launches bit for bit (output, state, snapshots).",
     ),
     KernelEntry(
         name="ssm_gdp_batch_invariant",
