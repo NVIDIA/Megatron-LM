@@ -38,7 +38,6 @@ from megatron.core.pipeline_parallel.utils import (
 )
 from megatron.core.ssm.mamba_mixer import MambaMixer
 from megatron.core.transformer.layer_interface import AuxInputs, RotaryInputs
-from megatron.core.transformer.module import float16_to_fp32
 from megatron.core.transformer.transformer_layer import make_viewless_tensor
 
 _ATTENTION_CONFIG_TYPES = (
@@ -527,7 +526,7 @@ class HybridOutputNode(PostProcessNode):
                 output = logits.transpose(0, 1).contiguous()
             else:
                 output = model.compute_language_model_loss(state.labels, logits)
-        return float16_to_fp32(output)
+        return self.prepare_output_for_loss(output)
 
 
 class HybridSchedulePlan(TransformerModelChunkSchedulePlan):
