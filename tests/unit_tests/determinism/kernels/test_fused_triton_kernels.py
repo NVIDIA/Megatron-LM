@@ -986,3 +986,54 @@ def test_native_mhc_dtype_casts_replay_fwd_bwd(eps_inside_sqrt):
         replays=3,
         what="eager mHC proj_rms with BF16 saved input",
     )
+
+
+@pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("return_argmax", [False, True])
+def test_fused_cross_entropy_triton_replays_fwd_bwd(logits_dtype, return_argmax):
+    """1-pass Triton cross entropy (fwd + bwd + optional argmax) replays bit-identically."""
+    from megatron.core.fusions.fused_cross_entropy_triton import triton_vocab_parallel_cross_entropy
+
+    class _SingleRankGroup:
+        def rank(self):
+            return 0
+
+        def size(self):
+            return 1
+
+    seeded()
+    logits = torch.randn(128, 1, 8192, device="cuda", dtype=logits_dtype)
+    target = torch.randint(0, 8192, (128, 1), device="cuda", dtype=torch.int64)
+    tp_group = _SingleRankGroup()
+
+    def run(x):
+        # Clone so the in-place backward does not mutate the harness's input snapshot.
+        out = triton_vocab_parallel_cross_entropy(
+            x.clone(), target, tp_group, return_argmax=return_argmax
+        )
+        return out[0] if return_argmax else out
+
+    assert_replays_bit_exact(
+        run,
+        (logits,),
+        replays=3,
+        contention=True,
+        what=f"fused_cross_entropy_triton {logits_dtype} argmax={return_argmax}",
+    )
+
+
+def test_fused_row_copy_uint8_widened_replays():
+    """Widened int64 uint8 row copy replays bit-identically under contention."""
+    from megatron.core.fusions.fused_row_copy import contiguous_rows
+
+    seeded()
+    base = torch.randint(0, 256, (1024, 1344), device="cuda", dtype=torch.uint8)
+    out, _ = assert_replays_bit_exact(
+        lambda b: contiguous_rows(b[:, :1280]),
+        (base,),
+        backward=False,
+        replays=3,
+        contention=True,
+        what="fused_row_copy uint8 widened",
+    )
+    assert torch.equal(out["out"], base[:, :1280].contiguous())

@@ -37,6 +37,7 @@ import torch
 from packaging.version import Version
 
 from megatron.core.activation_policy.recompute.checkpointing import is_activation_recomputing
+from megatron.core.fusions.fused_row_copy import contiguous_rows
 from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
 from megatron.core.tensor_parallel.gtp_cuda_graphs import (
     allocate_graph_wgrad_rings,
@@ -1789,9 +1790,9 @@ class GTPShardedParam(torch.nn.Parameter):
             if metadata.get("columnwise_data") is not None:
                 if isinstance(tensor, NVFP4TensorStorage):
                     # NVFP4 transposes columnwise and packs 2 values per byte
-                    metadata["columnwise_data"] = metadata["columnwise_data"][
-                        ..., : -self.pad_length // 2
-                    ].contiguous()
+                    metadata["columnwise_data"] = contiguous_rows(
+                        metadata["columnwise_data"][..., : -self.pad_length // 2]
+                    )
                 else:
                     # MXFP8 columnwise is not transposed, strip first dim
                     metadata["columnwise_data"] = metadata["columnwise_data"][: -self.pad_length]
@@ -1808,9 +1809,9 @@ class GTPShardedParam(torch.nn.Parameter):
                     m_tiles = round_up_to_nearest_multiple(
                         math.ceil(M / NVFP4_BLOCK_SCALING_SIZE), 4
                     )
-                    metadata["columnwise_scale_inv"] = metadata["columnwise_scale_inv"][
-                        :, :m_tiles
-                    ].contiguous()
+                    metadata["columnwise_scale_inv"] = contiguous_rows(
+                        metadata["columnwise_scale_inv"][:, :m_tiles]
+                    )
             else:
                 # MXFP8 scale_inv shapes (see MXFP8Quantizer.get_scale_shape):
                 #   rowwise_scale_inv:    [round_up(M, 128),     round_up(K//32, 4)]
