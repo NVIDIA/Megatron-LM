@@ -773,10 +773,12 @@ def group_limited_topk(
     Returns:
         Tuple[torch.Tensor, torch.Tensor]: Probs and indices tensor.
     """
-    # Organize the experts into groups
+    experts_per_group = num_experts // num_groups
     # Select groups based on sum of top-(topk/group_topk) routing scores within each group
     group_scores = (
-        scores.view(num_tokens, num_groups, -1).topk(topk // group_topk, dim=-1)[0].sum(dim=-1)
+        scores.view(num_tokens, num_groups, experts_per_group)
+        .topk(topk // group_topk, dim=-1)[0]
+        .sum(dim=-1)
     )
     group_idx = torch.topk(group_scores, k=group_topk, dim=-1, sorted=False)[1]
     group_mask = torch.zeros_like(group_scores)
@@ -785,8 +787,8 @@ def group_limited_topk(
     # Mask the experts based on selection groups
     score_mask = (
         group_mask.unsqueeze(-1)
-        .expand(num_tokens, num_groups, num_experts // num_groups)
-        .reshape(num_tokens, -1)
+        .expand(num_tokens, num_groups, experts_per_group)
+        .reshape(num_tokens, num_experts)
     )
 
     masked_scores = scores.masked_fill(~score_mask.bool(), float('-inf'))
