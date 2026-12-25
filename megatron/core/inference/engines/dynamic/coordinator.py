@@ -4,6 +4,7 @@ import asyncio
 import logging
 import multiprocessing
 import time
+from collections import OrderedDict
 from typing import Dict, List, Optional
 
 import torch
@@ -78,6 +79,7 @@ _PACKED_NONE = b"\xc0"
 # media, offload params. The block-hash frame the client sent is consumed there.
 _SUBMIT_REQUEST_FRAMES = 4
 _SUBMIT_REQUEST_METADATA_FIELDS = 4
+_CONFIRMED_SOURCE_SAFE_LIMIT = 4096
 
 
 def _engine_reply_frames(finished_requests: List[dict]) -> List[bytes]:
@@ -464,6 +466,9 @@ class CoordinatorMixin:
                 serialized.append(reply)
         if serialized:
             self.socket_for_receiving_requests.send_multipart(_engine_reply_frames(serialized))
+            if not self._is_disaggregated_role("prefill"):
+                for reply in serialized:
+                    self._record_confirmed_source_safe(reply["request_id"])
 
     def _record_and_serialize_finished_request(
         self, request: DynamicInferenceRequest
@@ -537,6 +542,8 @@ class CoordinatorMixin:
             request.status = Status.FAILED
             reply = self._serialize_finished_request(request, None)
             self.socket_for_receiving_requests.send_multipart(_engine_reply_frames([reply]))
+        if not self._is_disaggregated_role("prefill"):
+            self._record_confirmed_source_safe(reply["request_id"])
 
     async def _drain_staging_tasks(self) -> None:
         """Wait for in-flight staging tasks so their replies are sent before teardown."""
@@ -659,12 +666,30 @@ class CoordinatorMixin:
 
         self._partial_emit_lengths.update(emit_lengths)
 
+    def _record_confirmed_source_safe(self, request_id: int) -> None:
+        """Keep recent confirmations local to this engine, even when its ZMQ identity is reused."""
+        if not hasattr(self, "_confirmed_source_safe_requests"):
+            self._confirmed_source_safe_requests: OrderedDict[int, None] = OrderedDict()
+        confirmed = self._confirmed_source_safe_requests
+        request_id = int(request_id)
+        confirmed[request_id] = None
+        confirmed.move_to_end(request_id)
+        while len(confirmed) > _CONFIRMED_SOURCE_SAFE_LIMIT:
+            confirmed.popitem(last=False)
+
+    def _clear_confirmed_source_safe(self, request_id: int) -> None:
+        """Forget the previous confirmation when a request ID is reused."""
+        if hasattr(self, "_confirmed_source_safe_requests"):
+            self._confirmed_source_safe_requests.pop(int(request_id), None)
+
     def _notify_request_error(
         self, request_id: int, error: BaseException, *, source_safe: bool = False
     ) -> None:
         """Report a terminal request failure from the model-parallel coordinator."""
 
         if self.use_coordinator and self.is_mp_coordinator:
+            if source_safe and not self._is_disaggregated_role("prefill"):
+                self._record_confirmed_source_safe(request_id)
             self.socket_for_receiving_requests.send(
                 msgpack.packb(
                     [Headers.REQUEST_ERROR.value, int(request_id), str(error), bool(source_safe)],
@@ -676,6 +701,8 @@ class CoordinatorMixin:
         """Report that cancellation can safely complete."""
 
         if self.use_coordinator and self.is_mp_coordinator:
+            if source_safe and not self._is_disaggregated_role("prefill"):
+                self._record_confirmed_source_safe(request_id)
             self.socket_for_receiving_requests.send(
                 msgpack.packb(
                     [Headers.REQUEST_ABORTED.value, int(request_id), bool(source_safe)],
@@ -817,6 +844,7 @@ class CoordinatorMixin:
                     )
                     continue
                 request_id, sampling_params, media_meta = data[1:]
+                self._clear_confirmed_source_safe(request_id)
                 # The prompt, the media, and the offload params each ride in
                 # their own frame; the engine is their first consumer, so this
                 # is where they finally get decoded. The coordinator forwarded
@@ -919,6 +947,7 @@ class CoordinatorMixin:
                 # Decode-side KV import. As on the plain path, the prompt rides
                 # in its own frame and the engine is its first consumer.
                 request_id, sampling_params, kv_meta = data[1:]
+                self._clear_confirmed_source_safe(request_id)
                 nvtx_range_push("add_request_with_kv_handoff")
                 try:
                     prompt = msgpack.unpackb(message[1], raw=False)
@@ -963,7 +992,13 @@ class CoordinatorMixin:
                 )
             elif header == Headers.ABORT_REQUEST:
                 request_id = int(data[1])
+                replay = bool(data[2]) if len(data) > 2 else False
                 if self.abort_kv_handoff(request_id):
+                    continue
+                if request_id in getattr(self, "_failed_handoff_requests", ()) or any(
+                    pending.request_id == request_id
+                    for pending in getattr(self, "_quarantined_kv_imports", ())
+                ):
                     continue
                 entry = self.requests.get(request_id)
                 if entry is not None:
@@ -989,6 +1024,12 @@ class CoordinatorMixin:
                             )
                     if not self._is_disaggregated_role("prefill"):
                         self._notify_request_aborted(request_id, source_safe=True)
+                elif (
+                    replay
+                    and not self._is_disaggregated_role("prefill")
+                    and request_id in getattr(self, "_confirmed_source_safe_requests", ())
+                ):
+                    self._notify_request_aborted(request_id, source_safe=True)
             elif header == Headers.SET_GENERATION_EPOCH:
                 new_generation_epoch = data[1]
             elif header == Headers.START_CUDA_PROFILER:

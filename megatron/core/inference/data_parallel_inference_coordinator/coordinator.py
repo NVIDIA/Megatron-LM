@@ -10,6 +10,7 @@ import uuid
 from collections import OrderedDict, deque
 from multiprocessing import Event
 from multiprocessing.connection import Connection
+from typing import Any
 
 import numpy as np
 import torch
@@ -236,6 +237,9 @@ class DataParallelInferenceCoordinator:
         self.request_id_to_client_request_id = {}
         self.request_id_to_rank = {}  # Maps request_id → rank identity for pending count tracking
         self.request_id_to_sampling_params = {}
+        self._kv_handoff_request_ids: set[int] = set()
+        self._pending_kv_handoff_aborts: set[int] = set()
+        self._unconfirmed_kv_handoff_ranks: dict[Any, Any] = {}
         self.removed_engine_identities = set()
         self.client_request_to_request_id = {}
 
@@ -356,8 +360,20 @@ class DataParallelInferenceCoordinator:
             len(self._identities_list),
         )
 
+    def _is_request_owner(self, sender_identity, request_id) -> bool:
+        """Check whether ``sender_identity`` owns ``request_id`` when ownership is tracked."""
+        owner = self.request_id_to_rank.get(request_id)
+        if owner is None:
+            owner = self._unconfirmed_kv_handoff_ranks.get(request_id)
+        if owner is None:
+            return request_id not in self._kv_handoff_request_ids
+        return owner == sender_identity
+
     def _forget_client_request(self, request_id):
         """Remove both directions of client routing and return the former client IDs."""
+        self._kv_handoff_request_ids.discard(request_id)
+        self._pending_kv_handoff_aborts.discard(request_id)
+        self._unconfirmed_kv_handoff_ranks.pop(request_id, None)
         self.request_id_to_sampling_params.pop(request_id, None)
         client_identity = self.request_id_to_client_id.pop(request_id, None)
         client_request_id = self.request_id_to_client_request_id.pop(request_id, None)
@@ -381,7 +397,11 @@ class DataParallelInferenceCoordinator:
                 if assigned_identity == identity
             ]
             for request_id in affected_request_ids:
-                self._fail_request(request_id, f"engine {identity!r} disconnected")
+                self._fail_request(
+                    request_id,
+                    f"engine {identity!r} disconnected",
+                    source_safe=request_id not in self._kv_handoff_request_ids,
+                )
 
         self.identities_of_data_parallel_ranks.remove(identity)
         self.removed_engine_identities.add(identity)
@@ -469,6 +489,9 @@ class DataParallelInferenceCoordinator:
 
     def _cleanup_request(self, request_id):
         """Release one request's client ownership and engine load exactly once."""
+        self._kv_handoff_request_ids.discard(request_id)
+        self._pending_kv_handoff_aborts.discard(request_id)
+        self._unconfirmed_kv_handoff_ranks.pop(request_id, None)
         client_identity = self.request_id_to_client_id.pop(request_id, None)
         client_request_id = self.request_id_to_client_request_id.pop(request_id, None)
         sampling_params = self.request_id_to_sampling_params.pop(request_id, None)
@@ -483,14 +506,37 @@ class DataParallelInferenceCoordinator:
                 self._pending_counts[idx] -= 1
         return client_identity, client_request_id, sampling_params
 
-    def _fail_request(self, request_id, reason, sampling_params=None):
-        """Resolve an owned request with the engine's existing failed-reply schema."""
+    def _fail_request(self, request_id, reason, sampling_params=None, *, source_safe: bool = True):
+        """Fail an owned request without implying that a disconnected peer stopped reading."""
+        is_kv_handoff = request_id in self._kv_handoff_request_ids
+        if is_kv_handoff and not source_safe:
+            client_identity = self.request_id_to_client_id.get(request_id)
+            client_request_id = self.request_id_to_client_request_id.get(request_id)
+            if client_identity is None or client_request_id is None:
+                return False
+
+            # Release engine load but keep the route for a late source-safety acknowledgement.
+            assigned_rank = self.request_id_to_rank.pop(request_id, None)
+            if assigned_rank is not None:
+                self._unconfirmed_kv_handoff_ranks[request_id] = assigned_rank
+                idx = self.identity_to_rank_index.get(assigned_rank)
+                if idx is not None and self._pending_counts[idx] > 0:
+                    self._pending_counts[idx] -= 1
+
+            logging.error("Coordinator: failing request %d: %s", request_id, reason)
+            metadata = msgpack.packb(
+                [Headers.REQUEST_ERROR.value, client_request_id, reason, False], use_bin_type=True
+            )
+            self._send_to_client([client_identity, metadata])
+            return True
+
         client_identity, client_request_id, stored_sampling_params = self._cleanup_request(
             request_id
         )
         if client_identity is None or client_request_id is None:
             return False
 
+        logging.error("Coordinator: failing request %d: %s", request_id, reason)
         serialized_sampling_params = (
             sampling_params if sampling_params is not None else stored_sampling_params
         )
@@ -513,9 +559,13 @@ class DataParallelInferenceCoordinator:
             status=Status.FAILED,
         )
         failed_request.add_event_fail()
-        metadata = msgpack.packb([Headers.ENGINE_REPLY.value, client_request_id], use_bin_type=True)
+        metadata_fields = (
+            [Headers.ENGINE_REPLY.value, client_request_id]
+            if source_safe
+            else [Headers.ENGINE_REPLY.value, client_request_id, False]
+        )
+        metadata = msgpack.packb(metadata_fields, use_bin_type=True)
         body = msgpack.packb(failed_request.serialize(), use_bin_type=True)
-        logging.error("Coordinator: failing request %d: %s", request_id, reason)
         self._send_to_client([client_identity, metadata, body])
         return True
 
@@ -781,6 +831,20 @@ class DataParallelInferenceCoordinator:
         if sender_identity not in self.identities_of_data_parallel_ranks:
             self.identities_of_data_parallel_ranks.append(sender_identity)
             self._register_rank_identity(sender_identity)
+        self._replay_pending_kv_handoff_aborts(sender_identity)
+
+    def _replay_pending_kv_handoff_aborts(self, sender_identity):
+        """Replay aborts on reconnect since the client sends each abort only once."""
+        for request_id in list(self._pending_kv_handoff_aborts):
+            if (
+                self._unconfirmed_kv_handoff_ranks.get(request_id) == sender_identity
+                or self.request_id_to_rank.get(request_id) == sender_identity
+            ):
+                metadata = msgpack.packb(
+                    [Headers.ABORT_REQUEST.value, request_id, True], use_bin_type=True
+                )
+                if not self._send_to_engine(sender_identity, [metadata]):
+                    break
 
     def finalize_text(self, finished_request: dict) -> None:
         """Populate ``generated_text`` by detokenizing a finished request's tokens.
