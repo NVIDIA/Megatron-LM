@@ -15,7 +15,6 @@
 """Build global tensor layouts for DBuffer."""
 
 import bisect
-import itertools
 import math
 from collections.abc import Iterable
 
@@ -23,6 +22,9 @@ import torch
 
 from .layout import GlobalLayout, Shape, non_leading_numel
 from .placement import ShardLayout
+
+# Align GEMM operands to at least 64 bytes even for one-byte elements.
+TENSOR_ALIGNMENT = 64
 
 
 def build_row_atomic_layout(
@@ -252,14 +254,17 @@ def build_for_tensor_atomic(
     """Compute global tensor element offsets from a per-tensor owner-rank list.
 
     Pack tensors by ascending owner rank, preserving tensor-id order within each
-    rank. Logical tensor IDs and shapes stay in their original order; only their
-    offsets reflect the packing. Rank ``r``'s segment contains exactly its tensors.
-    Tensors are never split across ranks. Because segments are packed tightly, there is
-    no padding: ``size`` equals the sum of all tensor numels. Segment lengths are
-    in general different per rank.
+    rank, and start every tensor at a multiple of ``TENSOR_ALIGNMENT``. Logical
+    tensor IDs and shapes stay in their original order; only their offsets reflect
+    the packing. Rank ``r``'s segment contains its owned tensors and any alignment
+    gaps before the next tensor, so each owned tensor also starts at a multiple of
+    ``TENSOR_ALIGNMENT`` within its owner's local shard. Tensors are never split
+    across ranks, ranks that own no tensors get empty segments, and no padding is
+    added after the last tensor.
 
-    For example, with shapes P0=(4, 4), P1=(2, 6), P2=(1, 2) and
-    ``tensor_owners=(0, 1, 1)`` on 2 ranks:
+    For example, with shapes P0=(4, 64), P1=(2, 96), P2=(1, 32) and
+    ``tensor_owners=(0, 1, 1)`` on 2 ranks, the diagram shows the layout in
+    units of 16 elements:
 
     ```
     rank 0 [ 0, 16): | P0                      |
@@ -273,8 +278,9 @@ def build_for_tensor_atomic(
             must be an integer in ``[0, dp_size)``.
 
     Returns:
-        Global layout whose per-rank segments are gap-free and whose ``size`` is
-        the total number of logical elements.
+        Global layout whose tensor starts are aligned to ``TENSOR_ALIGNMENT`` both
+        globally and within each owner's shard, and whose ``size`` includes the
+        inter-tensor alignment gaps.
     """
     if dp_size <= 0:
         raise ValueError(f"DP size must be positive, got {dp_size}.")
@@ -294,22 +300,30 @@ def build_for_tensor_atomic(
                 f"but got {rank!r}."
             )
 
-    numels = [shape.numel() for shape in tensor_shapes]
+    tensors_by_owner: list[list[int]] = [[] for _ in range(dp_size)]
+    for tensor_id, owner in enumerate(tensor_owners):
+        tensors_by_owner[owner].append(tensor_id)
 
-    per_rank = [0] * dp_size
-    for numel, owner in zip(numels, tensor_owners):
-        per_rank[owner] += numel
-    rank_to_offset = tuple(itertools.accumulate(per_rank[:-1], initial=0))
-    next_offsets = list(rank_to_offset)
-    tensor_to_offset = []
-    for numel, owner in zip(numels, tensor_owners):
-        tensor_to_offset.append(next_offsets[owner])
-        next_offsets[owner] += numel
+    tensor_to_offset = [0] * len(tensor_shapes)
+    next_offset = 0
+    for owned_tensors in tensors_by_owner:
+        for tensor_id in owned_tensors:
+            next_offset = _pad_to_multiple(next_offset, TENSOR_ALIGNMENT)
+            tensor_to_offset[tensor_id] = next_offset
+            next_offset += tensor_shapes[tensor_id].numel()
+    size = next_offset
+
+    rank_to_offset = [0] * dp_size
+    boundary = size
+    for rank in reversed(range(dp_size)):
+        if tensors_by_owner[rank]:
+            boundary = tensor_to_offset[tensors_by_owner[rank][0]]
+        rank_to_offset[rank] = boundary
 
     layout = GlobalLayout(
         tensor_shapes=tensor_shapes,
         tensor_to_offset=tensor_to_offset,
-        size=sum(numels),
+        size=size,
         rank_to_offset=rank_to_offset,
     )
     layout.validate_for_tensor_atomic()
