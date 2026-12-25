@@ -3339,7 +3339,9 @@ def train_step(
         ]
         if mxfp8_overlap_optimizers:
             # Check if forward_pre_hook is enabled by checking if hooks are registered.
-            forward_pre_hook_enabled = len(model[0].remove_forward_pre_hook_handles) > 0
+            forward_pre_hook_enabled = any(
+                len(chunk.remove_forward_pre_hook_handles) > 0 for chunk in model
+            )
             full_cg_captured = FullCudaGraphWrapper.cuda_graph.get("training") is not None
             if forward_pre_hook_enabled or full_cg_captured:
                 for optim_instance in mxfp8_overlap_optimizers:
