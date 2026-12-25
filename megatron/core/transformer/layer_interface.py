@@ -16,8 +16,8 @@ from megatron.core.utils import experimental_api
 if TYPE_CHECKING:
     from megatron.core.context_parallel import CPLayout, THDCPLayoutPlan
     from megatron.core.inference.contexts import BaseInferenceContext
+    from megatron.core.ops.ssm.context_parallel.chunkwise import PackedSequenceCPMetadata
     from megatron.core.packed_seq_params import PackedSeqParams
-    from megatron.core.ssm.context_parallel.chunkwise import PackedSequenceCPMetadata
     from megatron.core.tensor_parallel.random import CheckpointWithoutOutputManager
     from megatron.core.transformer.residual_recompute import ResidualStreamRecomputeContext
     from megatron.core.transformer.transformer_config import TransformerConfig

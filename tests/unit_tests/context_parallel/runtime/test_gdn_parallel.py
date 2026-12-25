@@ -9,7 +9,8 @@ from megatron.core.models.gpt.experimental_attention_variant_module_specs import
     get_gated_delta_net_module_spec,
     get_transformer_block_with_experimental_attention_variant_spec,
 )
-from megatron.core.ssm.gated_delta_net import HAVE_FLA, HAVE_FLA_GDN2
+from megatron.core.ops.ssm.gated_delta.common import HAVE_FLA
+from megatron.core.ops.ssm.gated_delta.gdn2 import HAVE_FLA_GDN2
 from megatron.core.transformer import TransformerConfig
 from tests.unit_tests.transformer.parallel_test_utils import _test_parallel_attention_correctness
 
