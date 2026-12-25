@@ -348,6 +348,17 @@ class GatedDeltaNetModuleTestCases(GatedDeltaNetTestBase):
             assert gdn.A_log.shape == (gdn.num_value_heads // self.tp_size,)
             assert gdn.dt_bias.shape == (gdn.num_value_heads // self.tp_size,)
 
+    def test_packed_params_partition_sizes_match_checkpoint_split(self):
+        # in_proj and conv1d pack components that are TP-sharded one by one. Resharding reads
+        # partition_sizes to move each component on its own when the TP size changes, so they
+        # must be the TP-local sizes of the components sharded_state_dict splits them into.
+        sharded_state_dict = self.gdn.sharded_state_dict()
+        for name in ("in_proj.weight", "conv1d.weight"):
+            chunks = sharded_state_dict[name].build()
+            assert self.gdn.get_parameter(name).partition_sizes == [
+                chunk.local_shape[0] for chunk in chunks
+            ], name
+
     def test_out_norm_params_marked_for_tp_grad_sum(self):
         # out_norm's parameters are shared by every value head, but TP splits the heads,
         # so each rank's gradient for them is only a partial sum. They must be tagged so

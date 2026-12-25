@@ -341,6 +341,11 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
             tp_group=self.pg_collection.tp,
             name=(name + ".in_proj") if name is not None else None,
         )
+        # in_proj packs independently TP-sharded components. Resharding uses their local
+        # sizes to keep each component in place when the TP size changes.
+        setattr(self.in_proj.weight, "partition_sizes", list(self.in_proj_split_sections))
+        if bias:
+            setattr(self.in_proj.bias, "partition_sizes", list(self.in_proj_split_sections))
 
         # Conv1d for QKV
         self.conv_dim = self.qk_dim * 2 + self.v_dim
@@ -358,9 +363,13 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         )
         setattr(self.conv1d.weight, "tensor_model_parallel", True)
         setattr(self.conv1d.weight, "partition_dim", 0)
+        # conv1d packs [q, k, v], each TP-sharded on its own.
+        conv_partition_sizes = [self.qk_dim_local_tp, self.qk_dim_local_tp, self.v_dim_local_tp]
+        setattr(self.conv1d.weight, "partition_sizes", conv_partition_sizes)
         if conv_bias:
             setattr(self.conv1d.bias, "tensor_model_parallel", True)
             setattr(self.conv1d.bias, "partition_dim", 0)
+            setattr(self.conv1d.bias, "partition_sizes", conv_partition_sizes)
 
         self.dt_bias = nn.Parameter(
             torch.empty(
