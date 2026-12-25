@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import argparse
+import importlib.util
 import logging
 import math
 import os
@@ -2476,18 +2477,19 @@ class TransformerConfig(ModelParallelConfig):
                 )
 
         # Resolve deprecated attention variant spellings up front so that every consumer
-        # downstream only has to handle the canonical names. Imported lazily because the
-        # spec module imports this one.
-        from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
-            is_gated_delta_net_variant,
-            normalize_experimental_attention_variant,
-        )
-        from megatron.core.ssm.gdn_kernel_backend import check_deterministic_gdn_backend
-
+        # downstream only has to handle the canonical names. The specs import Triton kernels,
+        # so avoid loading them for configs that don't use an experimental variant.
+        is_gdn_variant = False
         if self.experimental_attention_variant is not None:
+            from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
+                is_gated_delta_net_variant,
+                normalize_experimental_attention_variant,
+            )
+
             self.experimental_attention_variant = normalize_experimental_attention_variant(
                 self.experimental_attention_variant
             )
+            is_gdn_variant = is_gated_delta_net_variant(self.experimental_attention_variant)
 
         # Likewise fold the deprecated moe_router_padding_for_fp8 alias into
         # moe_router_padding_for_quantization before any check below reads it.
@@ -2619,7 +2621,9 @@ class TransformerConfig(ModelParallelConfig):
                 "dsa_kernel_backend='tilelang'/'none'."
             )
 
-        if is_gated_delta_net_variant(self.experimental_attention_variant):
+        if is_gdn_variant:
+            from megatron.core.ssm.gdn_kernel_backend import check_deterministic_gdn_backend
+
             check_deterministic_gdn_backend(self)
 
             # gdn2 may also be enabled for GDN layers built via the hybrid layer pattern
@@ -3847,7 +3851,7 @@ class TransformerConfig(ModelParallelConfig):
                 "gdn_norm_out" in self.recompute_modules
                 and not self.is_hybrid_model
                 and not is_kda_variant
-                and not is_gated_delta_net_variant(self.experimental_attention_variant)
+                and not is_gdn_variant
             ):
                 raise ValueError(
                     "gdn_norm_out in recompute_modules is only supported with "
@@ -3858,7 +3862,7 @@ class TransformerConfig(ModelParallelConfig):
                 "gdn" in self.recompute_modules
                 and not self.is_hybrid_model
                 and not is_kda_variant
-                and not is_gated_delta_net_variant(self.experimental_attention_variant)
+                and not is_gdn_variant
             ):
                 raise ValueError(
                     "gdn in recompute_modules is only supported with GDN-family layers, but got "
@@ -4199,6 +4203,13 @@ class TransformerConfig(ModelParallelConfig):
             )
 
         if self.moe_paged_stash:
+            # Without Triton the fallback kernel fails mid-step with an unrelated
+            # "'_GeneratorContextManager' object is not subscriptable" error.
+            if importlib.util.find_spec("triton") is None:
+                raise ValueError(
+                    "moe_paged_stash requires triton, which is not installed. "
+                    "Install triton or disable moe_paged_stash."
+                )
             if self.cpu_offloading:
                 raise ValueError("moe_paged_stash cannot be enabled with cpu_offloading.")
             if self.moe_expert_rank_capacity_factor is None:

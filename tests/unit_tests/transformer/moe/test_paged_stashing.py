@@ -2,6 +2,7 @@
 
 import gc
 import inspect
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -192,6 +193,12 @@ def test_paged_stash_copy_device_sizes(monkeypatch, capability, with_config):
     paged_stash_reset(config=stash_config)
     expected = (4096, 8192) if capability == (10, 7) else (1024, 2048)
     assert (manager.copy_block_size, manager.copy_max_blocks) == expected
+
+
+def test_paged_stash_requires_triton(monkeypatch):
+    monkeypatch.setitem(sys.modules, "triton", None)
+    with pytest.raises(ValueError, match="moe_paged_stash requires triton"):
+        TransformerConfig(num_layers=2, hidden_size=32, num_attention_heads=4, moe_paged_stash=True)
 
 
 def test_disabled_paged_stash_does_not_query_device(monkeypatch):
