@@ -1782,8 +1782,38 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         # Potentially chunk the MLP computation during prefill to minimize the peak activation size
         should_chunk_mlp_for_prefill = (
             self.config.mlp_chunks_for_prefill > 1
-            and inference_context is not None
-            and not inference_context.is_decode_only()
+            and (
+                (inference_context is not None and not inference_context.is_decode_only())
+                or (
+                    inference_context is None
+                    and not self.training
+                    and not torch.is_grad_enabled()
+                    # Dense layers cap the chunk count at the local sequence length.
+                    and (self.is_moe_layer or pre_mlp_layernorm_output.size(0) > 0)
+                )
+            )
+            and (
+                not self.is_moe_layer
+                or (
+                    # Eager EP ranks can disagree on prefill versus decode. Keep both
+                    # on one dispatch rather than selecting a rank-local chunk count.
+                    (inference_context is None or self.config.expert_model_parallel_size == 1)
+                    # Per-chunk capacity changes which real tokens the router drops.
+                    and self.config.moe_expert_capacity_factor is None
+                    and self.config.moe_expert_rank_capacity_factor is None
+                    # MoonEP binds its runtime to the whole-call token count.
+                    and not self.config.moe_virtual_expert_load_balance
+                    # Quantile routing cannot mask padding on short ranks.
+                    and self.config.moe_router_load_balancing_type != "quantile_balancing"
+                    # Fused shared experts require TP-prepared token counts aligned to 256.
+                    and not self.config.use_grouped_gemm_for_shared_expert
+                    # NCCL EP sizes persistent buffers from its first dispatch.
+                    and not (
+                        self.config.moe_token_dispatcher_type == "flex"
+                        and self.config.moe_flex_dispatcher_backend == "ncclep"
+                    )
+                )
+            )
             and not isinstance(self.mlp, IdentityOp)
             and not self.config.transformer_impl == "inference_optimized"
         )
@@ -2470,6 +2500,7 @@ class MoETransformerLayer(TransformerLayer):
         else:
             return super()._forward_mlp(
                 hidden_states,
+                inference_context=inference_context,
                 padding_mask=padding_mask,
                 packed_seq_params=packed_seq_params,
                 input_ids=input_ids,

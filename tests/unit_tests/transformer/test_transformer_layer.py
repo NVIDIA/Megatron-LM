@@ -297,6 +297,68 @@ class TestParallelTransformerLayer:
             )
 
     @pytest.mark.single_rank
+    @pytest.mark.parametrize("grad_enabled", [False, True])
+    def test_chunked_mlp_no_context_eval(self, grad_enabled):
+        """Explicit prefill chunks bound no-grad evaluation without allocating a KV cache."""
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=64,
+            num_attention_heads=4,
+            use_cpu_initialization=True,
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
+        )
+        layer = (
+            TransformerLayer(config, get_gpt_layer_with_transformer_engine_submodules())
+            .cuda()
+            .eval()
+        )
+        inputs = torch.randn(17, 2, config.hidden_size, device="cuda")
+        attention_mask = torch.triu(
+            torch.ones(1, 1, 17, 17, dtype=torch.bool, device="cuda"), diagonal=1
+        )
+        chunk_lengths = []
+        hook = layer.mlp.register_forward_pre_hook(
+            lambda _module, args: chunk_lengths.append(args[0].shape[0])
+        )
+        try:
+            with torch.set_grad_enabled(grad_enabled):
+                expected, _ = layer(inputs, attention_mask=attention_mask)
+                assert chunk_lengths == [17]
+                chunk_lengths.clear()
+                config.mlp_chunks_for_prefill = 4
+                actual, _ = layer(inputs, attention_mask=attention_mask)
+            assert chunk_lengths == (
+                [17] if grad_enabled else [5, 4, 4, 4]
+            ), "no-context dense prefill chunk count"
+            torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+        finally:
+            hook.remove()
+
+    @pytest.mark.single_rank
+    def test_prefill_mlp_chunks_do_not_split_decode(self):
+        """An existing decode context keeps one native MLP call with prefill chunks set."""
+        layer = self.parallel_transformer_layer.cuda().eval()
+        inputs = torch.randn(3, 1, layer.config.hidden_size, device="cuda")
+        context = StaticInferenceContext(max_batch_size=1, max_sequence_length=3)
+        context.enable_decode_mode()
+        chunk_lengths = []
+        hook = layer.mlp.register_forward_pre_hook(
+            lambda _module, args: chunk_lengths.append(args[0].shape[0])
+        )
+        try:
+            with torch.no_grad():
+                expected, _ = layer._run_mlp(inputs, inputs, None, context)
+                assert chunk_lengths == [3]
+                chunk_lengths.clear()
+                layer.config.mlp_chunks_for_prefill = 4
+                actual, _ = layer._run_mlp(inputs, inputs, None, context)
+            assert chunk_lengths == [3], "decode prefill chunk count"
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        finally:
+            hook.remove()
+
+    @pytest.mark.single_rank
     def test_get_layer_offset(self):
         config = self.parallel_transformer_layer.config
         assert get_transformer_layer_offset(config) == 0
