@@ -202,6 +202,14 @@ class GPTDataset(MegatronDataset):
         )
 
     @staticmethod
+    def _key_config_attributes() -> list[str]:
+        """Include the options that determine sample boundaries in the index cache key."""
+        return MegatronDataset._key_config_attributes() + [
+            "add_extra_token_to_sequence",
+            "drop_last_partial_validation_sequence",
+        ]
+
+    @staticmethod
     def numel_low_level_dataset(low_level_dataset: IndexedDataset) -> int:
         """Abstract method implementation
 
