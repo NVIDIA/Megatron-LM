@@ -32,7 +32,11 @@ FP8_BLOCK_SIZE = 32
 """Rows and columns of one FP8 scale block in the released checkpoint."""
 
 ENGRAM_CHUNK_BYTES = 64 << 20
-"""FP32 bytes of Engram rows dequantized at a time."""
+"""FP32 bytes of Engram rows converted at a time."""
+
+
+def _engram_chunk_rows(width: int) -> int:
+    return max(1, ENGRAM_CHUNK_BYTES // (width * 4))
 
 
 def dequantize_released_weight(
@@ -96,14 +100,31 @@ def quantize_like_release(
             weight, source_scale, name=name
         )
     elif names.is_engram_table(name):
-        quantized, scale = quantization_utils.quantize_fp8_e4m3fn_like_scale(
-            weight, source_scale, name=name
-        )
+        quantized, scale = _quantize_engram_table(name, weight, source_scale)
     else:
         quantized, scale = quantization_utils.quantize_fp8_e4m3fn_like_scale(
             weight, source_scale, name=name, block_size=FP8_BLOCK_SIZE, block_scales=True
         )
     return {name: quantized, scale_name: scale}
+
+
+def _quantize_engram_table(
+    name: str, weight: Tensor, source_scale: Tensor
+) -> tuple[Tensor, Tensor]:
+    """Each row owns its scales, so only a chunk of the table needs to be in FP32."""
+    rows, width = weight.shape
+    chunk_rows = _engram_chunk_rows(width)
+    if rows <= chunk_rows or source_scale.ndim != 2 or source_scale.size(0) != rows:
+        return quantization_utils.quantize_fp8_e4m3fn_like_scale(weight, source_scale, name=name)
+
+    quantized = weight.new_empty(weight.shape, dtype=torch.float8_e4m3fn)
+    scale = weight.new_empty(source_scale.shape, dtype=source_scale.dtype)
+    for start in range(0, rows, chunk_rows):
+        chunk = slice(start, start + chunk_rows)
+        quantized[chunk], scale[chunk] = quantization_utils.quantize_fp8_e4m3fn_like_scale(
+            weight[chunk], source_scale[chunk], name=name
+        )
+    return quantized, scale
 
 
 def _equals_release(name: str, weight: Tensor, hf_state_dict: Mapping[str, Tensor]) -> bool:
@@ -123,7 +144,7 @@ def _equals_release(name: str, weight: Tensor, hf_state_dict: Mapping[str, Tenso
     if released.ndim != 2 or tuple(released.shape) != tuple(weight.shape):
         return False
     source = EngramRowSource(hf_state_dict, name)
-    chunk_rows = max(1, ENGRAM_CHUNK_BYTES // (weight.size(1) * 4))
+    chunk_rows = _engram_chunk_rows(weight.size(1))
     buffer = torch.empty(chunk_rows, weight.size(1), dtype=torch.bfloat16)
     for start in range(0, weight.size(0), chunk_rows):
         rows = buffer[: min(chunk_rows, weight.size(0) - start)]
@@ -159,7 +180,7 @@ class EngramRowSource:
         caller's whole row range is held twice.
         """
         rows, width = target.shape
-        chunk_rows = max(1, ENGRAM_CHUNK_BYTES // (width * 4))
+        chunk_rows = _engram_chunk_rows(width)
         with ExitStack() as stack, torch.no_grad():
             read = self._slice_reader(stack)
             for start in range(0, rows, chunk_rows):
