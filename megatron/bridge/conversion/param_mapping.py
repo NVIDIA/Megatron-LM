@@ -1777,6 +1777,14 @@ class ReplicatedMapping(MegatronParamMapping[torch.Tensor]):
         return self.megatron_to_hf(megatron_weights, megatron_module)
 
 
+def _inverse_permute_dims(permute_dims: Tuple[int, ...]) -> Tuple[int, ...]:
+    """Return the inverse of a tensor dimension permutation."""
+    inverse = [0] * len(permute_dims)
+    for dim, permuted_dim in enumerate(permute_dims):
+        inverse[permuted_dim] = dim
+    return tuple(inverse)
+
+
 class AutoMapping(MegatronParamMapping[torch.Tensor]):
     """
     Smart mapping that automatically detects and applies the correct parallelism strategy.
@@ -1802,8 +1810,8 @@ class AutoMapping(MegatronParamMapping[torch.Tensor]):
     **Dimension permutation**
     Supports optional tensor permutation via `permute_dims` parameter. This is useful
     for weights that need to be transposed or have their dimensions reordered during
-    conversion. The same permutation is applied in both directions (HF→Megatron and
-    Megatron→HF).
+    conversion. The permutation is applied for HF→Megatron and its inverse is applied
+    for Megatron→HF.
 
     Example:
         .. code-block:: python
@@ -2103,8 +2111,10 @@ class AutoMapping(MegatronParamMapping[torch.Tensor]):
             key = list(result.keys())[0]
             tensor = result[key]
 
-            # Apply reverse permutation (same permutation applied again) and make contiguous
-            permuted_tensor = torch.permute(tensor, self.permute_dims).contiguous()
+            # Apply the inverse permutation and make contiguous
+            permuted_tensor = torch.permute(
+                tensor, _inverse_permute_dims(self.permute_dims)
+            ).contiguous()
 
             # Update the result with the correct HF param name
             result = {str(self.hf_param): permuted_tensor}
@@ -2143,7 +2153,9 @@ class AutoMapping(MegatronParamMapping[torch.Tensor]):
             key = str(self.hf_param)
             tensor = result[key]
 
-            permuted_tensor = torch.permute(tensor, self.permute_dims).contiguous()
+            permuted_tensor = torch.permute(
+                tensor, _inverse_permute_dims(self.permute_dims)
+            ).contiguous()
             result[key] = permuted_tensor
         return result
 
