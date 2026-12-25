@@ -25,6 +25,7 @@ from megatron.bridge.models.beam.modeling.model import validate_beam_config
 from megatron.bridge.models.common.hybrid.model_config import BridgeHybridModelConfig
 from megatron.bridge.models.common.transformer_config import TransformerConfig
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
+from megatron.core.transformer.utils import is_layer_window_attention
 
 
 @dataclass
@@ -59,9 +60,47 @@ class BeamTransformerConfig(TransformerConfig):
     """``logits = cap * tanh(logits / cap)`` on the output layer; ``None`` or ``0`` disables it."""
 
     def finalize(self) -> None:
-        """Run the deferred Megatron-Core post-init, then validate the Beam fields."""
+        """Resolve sliding attention communication before Core validates the CP mode."""
+        self._resolve_window_cp()
         super().finalize()
         validate_beam_config(self)
+
+    def _resolve_window_cp(self) -> None:
+        """Keep explicit per-layer choices for global attention and non-attention layers."""
+        # Recompute a derived default when a caller changes the parallel layout.
+        if self.cp_comm_type == getattr(self, "_auto_window_cp", None):
+            self.cp_comm_type = None
+        self._auto_window_cp = None
+        cp = self.context_parallel_size
+        if cp <= 1 or not self.window_size or tuple(self.window_size) in ((-1, 0), (-1, -1)):
+            return
+
+        modes = self.cp_comm_type
+        if isinstance(modes, list) and len(modes) != self.num_layers:
+            return  # Core reports the length mismatch.
+        tp = self.tensor_model_parallel_size
+        # TP replicates KV groups when there are fewer groups than ranks.
+        groups = self.num_query_groups or self.num_attention_heads
+        can_split = (self.num_attention_heads // tp) % cp == 0 and max(1, groups // tp) % cp == 0
+        for i in range(self.num_layers):
+            if not is_layer_window_attention(self.window_size, self.window_attn_skip_freq, i + 1):
+                continue
+            if modes is None:
+                self.cp_comm_type = (
+                    "a2a" if can_split and not self.batch_invariant_mode else "all_gather"
+                )
+                self._auto_window_cp = self.cp_comm_type
+                return
+            mode = modes[i] if isinstance(modes, list) else modes
+            if mode == "a2a" and not can_split:
+                raise ValueError(
+                    "Beam a2a requires TP-local query and KV heads divisible by the CP size. "
+                    "Use cp_comm_type='all_gather'."
+                )
+            if mode not in ("a2a", "all_gather"):
+                raise ValueError(
+                    f"Beam sliding attention at layer {i + 1} requires a2a or all_gather, got {mode!r}."
+                )
 
 
 def beam_pipeline_layer_pattern(pattern: str, num_stages: int) -> str:
