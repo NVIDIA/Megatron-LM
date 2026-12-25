@@ -2,7 +2,7 @@
 
 """Gradient clipping."""
 
-from typing import List, Optional, Union
+from typing import Dict, List, Optional, Union
 
 import torch
 from torch import inf
@@ -46,14 +46,26 @@ except ImportError:
         multi_tensor_scale_impl = local_multi_tensor_scale
         multi_tensor_scale_tensor_impl = None
 
-
 from ..tensor_parallel import (
     gtp_local_pad_zero_count,
     param_is_not_gtp_duplicate,
     param_is_not_tensor_parallel_duplicate,
 )
 from ..transformer.module import param_is_not_shared
-from ..utils import get_data_parallel_group_if_dtensor, to_local_if_dtensor
+from ..utils import (
+    get_data_parallel_group_if_dtensor,
+    local_multi_tensor_count_zeros,
+    to_local_if_dtensor,
+)
+
+try:
+    from transformer_engine.pytorch.optimizers import multi_tensor_count_zeros
+
+    multi_tensor_count_zeros_impl = multi_tensor_count_zeros
+except ImportError:
+    multi_tensor_count_zeros_impl = local_multi_tensor_count_zeros
+
+_TE_COUNT_ZEROS_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 
 def get_grad_norm_fp32(
@@ -232,6 +244,32 @@ def _gtp_pad_zero_count(param: torch.Tensor, grad: torch.Tensor) -> int:
     return pad_zeros or 0
 
 
+def _count_zeros_in_grads(grads: List[torch.Tensor], total_num_zeros: torch.Tensor) -> None:
+    if not grads:
+        return
+    dummy_overflow_buf = torch.zeros(1, dtype=torch.int, device=total_num_zeros.device)
+    if multi_tensor_count_zeros_impl is local_multi_tensor_count_zeros:
+        count = multi_tensor_applier(multi_tensor_count_zeros_impl, dummy_overflow_buf, [grads])
+        if count is not None:
+            total_num_zeros.add_(count)
+        return
+
+    by_dtype: Dict[torch.dtype, List[torch.Tensor]] = {}
+    fallback: List[torch.Tensor] = []
+    for grad in grads:
+        if grad.is_cuda and grad.is_contiguous() and grad.dtype in _TE_COUNT_ZEROS_DTYPES:
+            by_dtype.setdefault(grad.dtype, []).append(grad)
+        else:
+            fallback.append(grad)
+
+    for group in by_dtype.values():
+        count = multi_tensor_applier(multi_tensor_count_zeros_impl, dummy_overflow_buf, [group])
+        if count is not None:
+            total_num_zeros.add_(count)
+    for grad in fallback:
+        total_num_zeros.add_(torch.sum(grad == 0))
+
+
 def count_zeros_fp32(
     parameters: Union[List[torch.Tensor], torch.Tensor],
     grad_stats_parallel_group: torch.distributed.ProcessGroup,
@@ -273,6 +311,8 @@ def count_zeros_fp32(
     total_num_zeros = torch.zeros(1, dtype=torch.int64, device='cuda')
     data_parallel_group = None
     use_megatron_fsdp = False
+    grads = []
+    total_pad_zeros = 0
     for param in parameters:
         grad_attr = "decoupled_grad" if use_decoupled_grad else "grad"
         grad_not_none = hasattr(param, grad_attr) and getattr(param, grad_attr) is not None
@@ -280,9 +320,7 @@ def count_zeros_fp32(
             # If the parameter is managed by Megatron FSDP, the gradient is
             # an FSDP-sharded DTensor, and we should use the local shard.
             use_megatron_fsdp = True
-            grad = getattr(param, grad_attr)._local_tensor
-            num_zeros = grad.numel() - torch.count_nonzero(grad)
-            total_num_zeros += num_zeros
+            grads.append(getattr(param, grad_attr)._local_tensor)
             continue
         is_not_shared = param_is_not_shared(param)
         is_not_tp_duplicate = param_is_not_tensor_parallel_duplicate(
@@ -295,9 +333,12 @@ def count_zeros_fp32(
             grad_obj = getattr(param, grad_attr)
             data_parallel_group = get_data_parallel_group_if_dtensor(grad_obj, data_parallel_group)
             grad = to_local_if_dtensor(grad_obj).detach()
-            num_zeros = grad.numel() - torch.count_nonzero(grad)
-            num_zeros -= _gtp_pad_zero_count(param, grad)  # exclude structural GTP padding
-            total_num_zeros = num_zeros + total_num_zeros
+            grads.append(grad)
+            total_pad_zeros += _gtp_pad_zero_count(param, grad)  # exclude structural GTP padding
+
+    _count_zeros_in_grads(grads, total_num_zeros)
+    if total_pad_zeros:
+        total_num_zeros.sub_(total_pad_zeros)
 
     if use_megatron_fsdp and data_parallel_group is not None:
         # Megatron-FSDP does not need to all-reduce the gradient across DP,

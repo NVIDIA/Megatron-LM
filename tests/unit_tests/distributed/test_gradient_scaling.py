@@ -116,3 +116,15 @@ def test_scale_gradients_on_padded_default_layout(grad_reduce_in_fp32):
         assert torch.count_nonzero(buffer.grad_data[~in_a_view]) == 0
     finally:
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_scale_gradients_large_multi_block_buffer(dtype):
+    """Vectorized Triton path matches FP32 multiply + single cast across partial tail blocks."""
+    torch.manual_seed(0)
+    original = torch.randn(300_013, device="cuda", dtype=dtype)
+    buffer = SimpleNamespace(grad_data=original.clone(), extra_main_grads=[])
+    scale = torch.tensor(1.0 / (3 * 2**25 - 13), device="cuda", dtype=torch.float32)
+    _ParamAndGradBuffer.scale_gradients(buffer, scale)
+    expected = (original.float() * scale).to(dtype)
+    torch.testing.assert_close(buffer.grad_data, expected, rtol=0, atol=0)

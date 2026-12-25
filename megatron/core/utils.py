@@ -1679,6 +1679,15 @@ def local_multi_tensor_scale(chunk_size, noop_flag, tensor_lists, scale):
         dst.copy_(src * scale)
 
 
+# works as a drop-in replacement for transformer_engine.pytorch.optimizers.multi_tensor_count_zeros
+def local_multi_tensor_count_zeros(chunk_size, noop_flag, tensor_lists):
+    """Counts exact zero elements for a list of tensors."""
+    total_num_zeros = torch.zeros(1, dtype=torch.int64, device=noop_flag.device)
+    for tensor in tensor_lists[0]:
+        total_num_zeros += torch.sum(tensor == 0)
+    return total_num_zeros
+
+
 class _ValueWithRank:
     """This is an internal class, not for use outside this module
 
