@@ -50,7 +50,6 @@ from megatron.core.distributed import DistributedDataParallel as DDP
 from megatron.core.distributed import (
     DistributedDataParallelConfig,
     TorchFullyShardedDataParallelConfig,
-    finalize_model_grads,
 )
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
     FullyShardedDataParallel,
@@ -188,6 +187,7 @@ from megatron.training.models.hybrid import (
 )
 from megatron.training.peft.utils import checkpoint_kwargs as peft_checkpoint_kwargs
 from megatron.training.utils import is_gtp_remat_active, is_hybrid_model
+from megatron.training.utils.gradient_callbacks import setup_gradient_callbacks
 
 # Local.
 from . import ft_integration, one_logger_utils
@@ -4893,35 +4893,10 @@ def train(
     )
 
     # Setup some training config params.
-    config.grad_scale_func = optimizer.scale_loss if optimizer is not None else None
     config.timers = timers
-    # MFSDP v2 always reduces gradients during backward -- that is how FSDP shards them --
-    # and defers only the DP-outer axis to the last microbatch, so it needs no_sync_func to
-    # know which backward that is. Without it every backward finalizes that axis, the
-    # accumulation buffer is dropped, and only the last microbatch's gradient survives.
-    # DDP and MFSDP v1 instead reduce during backward only when overlap_grad_reduce is on,
-    # so without that flag there is nothing for no_sync to suppress.
-    if isinstance(model[0], FullyShardedDataParallelV2) or (
-        isinstance(model[0], (FullyShardedDataParallelV1, DDP)) and cfg.ddp.overlap_grad_reduce
-    ):
-        assert config.no_sync_func is None, (
-            'When overlap_grad_reduce is True, config.no_sync_func must be None; '
-            'a custom no_sync_func is not supported when overlapping grad-reduce'
-        )
-        config.no_sync_func = [model_chunk.no_sync for model_chunk in model]
-        if len(model) == 1:
-            config.no_sync_func = config.no_sync_func[0]
-        if cfg.dist.align_grad_reduce:
-            config.grad_sync_func = [model_chunk.start_grad_sync for model_chunk in model]
-            if len(model) == 1:
-                config.grad_sync_func = config.grad_sync_func[0]
-    if cfg.optimizer.overlap_param_gather and cfg.ddp.align_param_gather:
-        config.param_sync_func = [model_chunk.start_param_sync for model_chunk in model]
-        if len(model) == 1:
-            config.param_sync_func = config.param_sync_func[0]
-    # Preserve a builder-installed finalize hook; only default it when unset.
-    if config.finalize_model_grads_func is None:
-        config.finalize_model_grads_func = finalize_model_grads
+    setup_gradient_callbacks(
+        model, optimizer, cfg.ddp, align_grad_reduce=cfg.dist.align_grad_reduce, model_config=config
+    )
 
     if cfg.logger.log_energy:
         energy_monitor.setup()
