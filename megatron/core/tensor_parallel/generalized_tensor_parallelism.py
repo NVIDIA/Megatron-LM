@@ -509,6 +509,11 @@ def _drain_wgrad_reduce_scatters(
             return
 
 
+def has_inflight_wgrad_reduce_scatters() -> bool:
+    """Return True if any async GTP wgrad reduce-scatter is pending collection at the fence."""
+    return bool(_INFLIGHT_WGRAD_RS_AT_FENCE) or any(_INFLIGHT_WGRAD_RS.values())
+
+
 def _collect_inflight_wgrad_reduce_scatters() -> None:
     """Add a still-running reduce-scatter's result into main_grad.
 

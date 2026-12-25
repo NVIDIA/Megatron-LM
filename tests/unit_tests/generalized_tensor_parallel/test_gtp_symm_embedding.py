@@ -64,6 +64,58 @@ def test_symmetric_memory_embedding_default_off():
     assert ModelParallelConfig().symmetric_memory_embedding is False
 
 
+@pytest.mark.parametrize("can_accum", [False, True])
+@pytest.mark.parametrize("has_inflight_rs", [False, True])
+def test_symm_embedding_defers_flush_when_gtp_rs_inflight(monkeypatch, can_accum, has_inflight_rs):
+    """Inline symm-embedding flush defers to the fence when GTP wgrad RSes are in flight."""
+    from types import SimpleNamespace
+
+    from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
+    from megatron.core.tensor_parallel import gtp_symm_embedding as symm_emb
+
+    flushed = []
+    fake_state = SimpleNamespace(grad_dirty=False)
+
+    def _fake_backward(ids, grad_output):
+        fake_state.grad_dirty = True
+
+    fake_state.backward = _fake_backward
+
+    monkeypatch.setattr(symm_emb, "_PENDING_SYMM_EMBED_GRADS", set())
+    monkeypatch.setattr(symm_emb, "get_or_init_symm_embedding_state", lambda w: fake_state)
+    monkeypatch.setattr(
+        symm_emb,
+        "flush_symm_embedding_grad",
+        lambda w, *, calculate_per_token_loss, fire_grad_ready=True: flushed.append(w) or None,
+    )
+    monkeypatch.setattr(gtp, "has_inflight_wgrad_reduce_scatters", lambda: has_inflight_rs)
+
+    window = SimpleNamespace(record_backward=lambda: None, ready_to_reduce=True)
+
+    class _WeightStub:
+        pass
+
+    weight = _WeightStub()
+    weight._can_accumulate_wgrad = lambda: can_accum
+    weight._wgrad_accum_window = window
+    weight._wgrad_accum_buf = None
+    weight.main_grad = torch.zeros(4)
+
+    symm_emb.symm_embedding_backward(
+        torch.zeros(2, dtype=torch.long),
+        torch.zeros(2, 4),
+        weight,
+        fake_state,
+        calculate_per_token_loss=False,
+    )
+
+    if has_inflight_rs:
+        assert flushed == []
+        assert weight in symm_emb._PENDING_SYMM_EMBED_GRADS
+    else:
+        assert flushed == [weight]
+
+
 @pytest.mark.parametrize("calculate_per_token_loss", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_symm_embedding_fwd_bwd_matches_reference(calculate_per_token_loss, dtype):

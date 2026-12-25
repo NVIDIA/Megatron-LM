@@ -103,7 +103,18 @@ def symm_embedding_backward(
     if not was_dirty and state.grad_dirty:
         _PENDING_SYMM_EMBED_GRADS.add(sharded_weight)
 
+    from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
+        has_inflight_wgrad_reduce_scatters,
+    )
+
+    defer_to_fence = (
+        getattr(sharded_weight, "main_grad", None) is not None
+        and has_inflight_wgrad_reduce_scatters()
+    )
+
     if not can_accum:
+        if defer_to_fence:
+            return None
         return flush_symm_embedding_grad(
             sharded_weight, calculate_per_token_loss=calculate_per_token_loss
         )
@@ -111,6 +122,7 @@ def symm_embedding_backward(
     if (
         sharded_weight._wgrad_accum_window.ready_to_reduce
         and sharded_weight._wgrad_accum_buf is None
+        and not defer_to_fence
     ):
         flush_symm_embedding_grad(sharded_weight, calculate_per_token_loss=calculate_per_token_loss)
     return None
