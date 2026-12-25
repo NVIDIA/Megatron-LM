@@ -346,17 +346,20 @@ class InferenceClient:
         sampling_params: SamplingParams,
         kv_meta: dict,
         src_block_ids: List[int],
+        offload_params: Optional[dict] = None,
     ) -> tuple[int, list]:
         """Allocate an ID and build a decode request carrying remote KV metadata.
 
-        Framed as [metadata, prompt, src_block_ids].
+        Framed as [metadata, prompt, src_block_ids, offload_params].
 
         Nothing whose size follows the sequence length belongs in the metadata
         frame, since that frame is the only one the coordinator decodes.
         ``src_block_ids`` names one block per block_size_tokens of prompt, so it
         grows with the prompt and travels as its own body. ``kv_meta`` stays in
         the metadata: it is the peer's NIXL agent/layout export, bounded by TP
-        size and num_speculative_tokens, not by prompt length.
+        size and num_speculative_tokens, not by prompt length. ``offload_params`` is
+        the same opaque frame as on SUBMIT_REQUEST, for the decode engine's payload
+        stager; the native runtime forwards a prefill request's frame the same way.
         """
         request_id = self.next_request_id
         self.next_request_id += 1
@@ -372,6 +375,7 @@ class InferenceClient:
             ),
             self._pack_prompt(prompt),
             msgpack.packb(list(src_block_ids), use_bin_type=True),
+            msgpack.packb(offload_params, use_bin_type=True),
         ]
         return request_id, frames
 
@@ -381,6 +385,7 @@ class InferenceClient:
         sampling_params: SamplingParams,
         kv_meta: dict,
         src_block_ids: List[int],
+        offload_params: Optional[dict] = None,
     ) -> asyncio.Future:
         """Submit a request with remote KV metadata.
 
@@ -392,12 +397,14 @@ class InferenceClient:
             sampling_params: Sampling parameters for the decode request.
             kv_meta: Metadata identifying the remote KV buffers.
             src_block_ids: Remote block IDs containing the request's KV state.
+            offload_params: Opaque JSON/msgpack-compatible metadata forwarded to the
+                decode engine's payload stager, as with :meth:`add_request`.
 
         Returns:
             asyncio.Future: A future that resolves to the completed request.
         """
         request_id, frames = self._make_kv_handoff_request(
-            prompt, sampling_params, kv_meta, src_block_ids
+            prompt, sampling_params, kv_meta, src_block_ids, offload_params
         )
         return self._submit_request(frames, request_id)
 
@@ -407,6 +414,7 @@ class InferenceClient:
         sampling_params: SamplingParams,
         kv_meta: dict,
         src_block_ids: List[int],
+        offload_params: Optional[dict] = None,
     ) -> AsyncStream[dict]:
         """Submit a streaming request with remote KV metadata.
 
@@ -418,13 +426,15 @@ class InferenceClient:
             sampling_params: Sampling parameters for the decode request.
             kv_meta: Metadata identifying the remote KV buffers.
             src_block_ids: Remote block IDs containing the request's KV state.
+            offload_params: Opaque JSON/msgpack-compatible metadata forwarded to the
+                decode engine's payload stager, as with :meth:`add_request`.
 
         Returns:
             AsyncStream[dict]: Per-step partial and final reply frames.
         """
         sampling_params.streaming = True
         request_id, frames = self._make_kv_handoff_request(
-            prompt, sampling_params, kv_meta, src_block_ids
+            prompt, sampling_params, kv_meta, src_block_ids, offload_params
         )
         return self._submit_stream(frames, request_id)
 

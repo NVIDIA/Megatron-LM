@@ -482,18 +482,18 @@ class CoordinatorMixin:
                 request.uid not in self.local_metadata_ledger
             ), f"finished-request ledger: duplicate uid {request.uid!r}"
             self.local_metadata_ledger[request.uid] = finished_metadata
-        if self.payload_stager is not None and not getattr(
-            request.sampling_params, "streaming", False
+        # A stream is staged only when its client asked for it with offload_params
+        # (e.g. a Dynamo decode leg carrying a capture admission): other streams
+        # already sent their payload in partials.
+        if self.payload_stager is not None and (
+            not getattr(request.sampling_params, "streaming", False) or request.offload_params
         ):
             # Copy the payload to host here, during bookkeeping, so the staging task
             # (which keeps the request alive until its write returns) holds no device memory.
             payload = OffloadedRequestPayload.from_request(request)
-            task = asyncio.get_running_loop().create_task(
+            self._start_staging_task(
                 self._stage_and_reply(self.payload_stager, request, payload, finished_metadata)
             )
-            self._staging_tasks.add(task)
-            task.add_done_callback(self._staging_tasks.discard)
-            self._staging_tasks_peak = max(self._staging_tasks_peak, len(self._staging_tasks))
             return None
         return self._serialize_finished_request(request, None)
 
@@ -516,17 +516,7 @@ class CoordinatorMixin:
         Nothing awaits this task, so any other error exits the process (like the engine
         loop) instead of vanishing and leaving the client waiting forever.
         """
-        try:
-            stage_result = await asyncio.to_thread(
-                stager.stage,
-                request.uid,
-                payload,
-                finished_metadata=finished_metadata,
-                offload_params=request.offload_params,
-            )
-        except Exception:  # pylint: disable=broad-except
-            logger.exception("Payload staging failed for request %s", request.uid)
-            stage_result = None
+        stage_result = await self._stage_payload(stager, request, payload, finished_metadata)
         try:
             reply = self._serialize_finished_request(request, stage_result)
             self.socket_for_receiving_requests.send_multipart(_engine_reply_frames([reply]))
@@ -537,6 +527,49 @@ class CoordinatorMixin:
             request.status = Status.FAILED
             reply = self._serialize_finished_request(request, None)
             self.socket_for_receiving_requests.send_multipart(_engine_reply_frames([reply]))
+
+    def _start_staging_task(self, coro) -> None:
+        """Run a staging coroutine as a task that shutdown waits for (_drain_staging_tasks)."""
+        task = asyncio.get_running_loop().create_task(coro)
+        self._staging_tasks.add(task)
+        task.add_done_callback(self._staging_tasks.discard)
+        self._staging_tasks_peak = max(self._staging_tasks_peak, len(self._staging_tasks))
+
+    @staticmethod
+    async def _stage_payload(
+        stager: RequestPayloadStager,
+        request: DynamicInferenceRequest,
+        payload: OffloadedRequestPayload,
+        finished_metadata: FinishedRequestRecord,
+        *,
+        handoff: bool = False,
+    ) -> Optional[RequestPayloadStageResult]:
+        """Run ``stager.stage()`` for one request on a worker thread.
+
+        Shared by a completion (_stage_and_reply, which replies with the result) and a
+        prefill handoff (which replied already and ignores it). ``handoff`` is passed only
+        when set, so stagers written before it existed keep working for completions.
+
+        Returns:
+            The stager's result, or None when it declines the payload or fails (logged).
+        """
+        handoff_kwargs = {"handoff": True} if handoff else {}
+        try:
+            return await asyncio.to_thread(
+                stager.stage,
+                request.uid,
+                payload,
+                finished_metadata=finished_metadata,
+                offload_params=request.offload_params,
+                **handoff_kwargs,
+            )
+        except Exception:  # pylint: disable=broad-except
+            logger.exception(
+                "Payload staging failed for %s %s",
+                "handoff of request" if handoff else "request",
+                request.uid,
+            )
+            return None
 
     async def _drain_staging_tasks(self) -> None:
         """Wait for in-flight staging tasks so their replies are sent before teardown."""
@@ -575,6 +608,13 @@ class CoordinatorMixin:
                 stage_result.response_metadata if stage_result is not None else None
             ),
         )
+        if stage_result is not None and getattr(request.sampling_params, "streaming", False):
+            # A stream's final reply sends the log probs of tokens no partial sent
+            # (e.g. held back for a stop word); its routing stays offloaded.
+            log_probs = request.generated_log_probs
+            if isinstance(log_probs, torch.Tensor):
+                log_probs = log_probs.cpu().tolist()
+            serialized["generated_log_probs"] = None if log_probs is None else list(log_probs)
         if isinstance(request, DynamicVLMInferenceRequest):
             # Active VLM requests retain these inputs for refresh/cache bookkeeping,
             # but completion replies must not echo large input-only tensors.

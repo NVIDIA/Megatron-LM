@@ -2,14 +2,22 @@
 
 """Dynamic inference engine composed with the KV/state hand-off behavior."""
 
+import logging
+
 from megatron.core.inference.disaggregation.coordinator_setup import NativeDisaggregationConfig
 from megatron.core.inference.disaggregation.inference_state_handoff import (
     InferenceStateHandoffMixin,
 )
 from megatron.core.inference.engines.dynamic_engine import DynamicInferenceEngine
 from megatron.core.inference.headers import Headers
-from megatron.core.inference.inference_request import DynamicInferenceRequest
+from megatron.core.inference.inference_request import (
+    DynamicInferenceRequest,
+    FinishedRequestRecord,
+    OffloadedRequestPayload,
+)
 from megatron.core.utils import internal_api
+
+logger = logging.getLogger(__name__)
 
 try:
     import msgpack
@@ -30,8 +38,57 @@ class StateHandoffDynamicInferenceEngine(InferenceStateHandoffMixin, DynamicInfe
     ) -> dict | None:
         """A prefill handoff is intermediate, not a ledger/stager completion."""
         if request.disaggregated_params:
-            return request.serialize()
+            self._stage_handoff_payload(request)
+            routing = getattr(request, "routing_indices", None)
+            if routing is None:
+                return request.serialize()
+            # Routing never rides the handoff: each engine reports the routing it records.
+            request.routing_indices = None
+            try:
+                return request.serialize()
+            finally:
+                request.routing_indices = routing
         return super()._record_and_serialize_finished_request(request)
+
+    def _stage_handoff_payload(self, request: DynamicInferenceRequest) -> None:
+        """Hand a prefill handoff's payload to the payload stager, without waiting.
+
+        Side: prefill engine, model-parallel rank zero. The stager sees the handoff with
+        ``handoff=True`` (see :class:`RequestPayloadStager`). With MoE routing replay, the
+        payload carries the prompt's routing, its only record: the decode engine reports
+        routing only from the prompt's end. Staging runs on a worker thread while the
+        handoff goes on; the payload holds host copies, which stay valid after the
+        request's KV blocks are released.
+        """
+        routing_replay = getattr(getattr(self, "context", None), "moe_enable_routing_replay", False)
+        if routing_replay and getattr(request, "routing_indices", None) is None:
+            logger.warning(
+                "Prefill handoff has no prompt routing to stage (a prompt block holds no "
+                "routing): request_id=%s uid=%s",
+                request.request_id,
+                request.uid,
+            )
+        stager = self.payload_stager
+        if stager is None:
+            if routing_replay and not getattr(self, "_warned_unstaged_routing", False):
+                self._warned_unstaged_routing = True
+                logger.warning(
+                    "MoE routing replay is on, but this prefill engine has no payload_stager; "
+                    "prompt routing is dropped and decode completions report routing only "
+                    "from the prompt's end"
+                )
+            return
+        # The handoff reply goes out now, without waiting for this write: the decode
+        # engine pulls the KV cache while the prompt's routing is staged.
+        self._start_staging_task(
+            self._stage_payload(
+                stager,
+                request,
+                OffloadedRequestPayload.from_request(request),
+                FinishedRequestRecord.from_request(request),
+                handoff=True,
+            )
+        )
 
     def _send_requests_to_coordinator(self, requests: list[DynamicInferenceRequest]) -> None:
         """Register external handoffs before publishing their source descriptors."""
@@ -65,6 +122,7 @@ class DisaggDynamicInferenceEngine(StateHandoffDynamicInferenceEngine):
     ) -> dict | None:
         """Send handoff metadata and canonical tokens on the internal decode hop."""
         if self._is_disaggregated_role("prefill") and request.disaggregated_params:
+            self._stage_handoff_payload(request)
             return {
                 "request_id": request.request_id,
                 "disaggregated_params": request.disaggregated_params,

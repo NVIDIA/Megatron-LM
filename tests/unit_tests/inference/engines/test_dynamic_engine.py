@@ -3529,7 +3529,8 @@ def test_snapshot_live_requests(replay):
     }
     reads = []
 
-    def reconstruct(block_ids, total_routing_tokens):
+    def reconstruct(block_ids, total_routing_tokens, start_token=0):
+        assert start_token == 0  # An aggregated request routes from its first token.
         reads.append((block_ids, total_routing_tokens))
         return routing[block_ids[0]]
 
@@ -4027,6 +4028,8 @@ def _reply_engine(stager):
         (None, False, False),
         ("records", False, True),
         ("records", True, False),
+        # A stream whose client asked for staging, e.g. a Dynamo decode leg.
+        ("records", "with_offload_params", True),
         ("raises", False, False),
         # Metadata that cannot be serialized breaks the reply after a successful write.
         ("unsendable", False, "failed_reply"),
@@ -4037,9 +4040,9 @@ def _reply_engine(stager):
 async def test_payload_offload_stages_only_eligible_completed_replies(
     stager, streaming, expected_offloaded
 ):
-    """A stager offloads completed non-streaming replies only.
+    """A stager offloads completed non-streaming replies, and streams with offload_params.
 
-    Failed and streaming requests are neither staged nor stripped, and replies are untouched
+    Failed requests and other streams are neither staged nor stripped, and replies are untouched
     without a stager or when its write raises. A staged reply that cannot be sent is
     replaced by a FAILED reply, or exits the process if even that fails, so the client is
     never left waiting. An offloaded reply never carries the prompt
@@ -4058,9 +4061,11 @@ async def test_payload_offload_stages_only_eligible_completed_replies(
         "chatcmpl-ok",
         Status.COMPLETED,
         [-0.5, -0.25],
-        streaming=streaming,
+        streaming=bool(streaming),
         return_prompt_tokens=True,
     )
+    if streaming == "with_offload_params":
+        completed.offload_params = {"call": 1}
     failed = _reply_request("chatcmpl-failed", Status.FAILED, None)
 
     if stager_kind == "unserializable":
@@ -4092,7 +4097,10 @@ async def test_payload_offload_stages_only_eligible_completed_replies(
         assert payload.prompt_tokens.tolist() == [1, 2, 3]
         assert payload.generated_token_ids == [10, 11]
         assert payload.generated_log_probs == [-0.5, -0.25]
-        assert ok_wire["payload_offloaded"] is True and ok_wire["generated_log_probs"] is None
+        # A stream's final reply keeps the log probs of tokens no partial sent.
+        expected_log_probs = [-0.5, -0.25] if streaming else None
+        assert ok_wire["payload_offloaded"] is True
+        assert ok_wire["generated_log_probs"] == expected_log_probs
         for prompt_field in ("prompt_tokens", "remaining_prompt_tokens"):
             assert ok_wire[prompt_field] is None, prompt_field
     else:
@@ -4455,7 +4463,7 @@ def _resume(engine, wire, media):
             ),
             "has kv_cache_epoch boundaries outside the sequence it resumes",
         ),
-        (False, _ROUTED, "has routing indices for 5 tokens of a sequence of 5"),
+        (False, _ROUTED, "has routing indices for 5 tokens of a sequence of 5 routed from token 0"),
         (False, ResumedGeneration([7, 8], 6, **_SCORED, **_STAMPED), "overflow"),
     ],
     ids=[

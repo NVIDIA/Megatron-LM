@@ -374,6 +374,9 @@ class MegatronLLMEngine(LLMEngine):
                 self._request_ids.pop(context_id, None)
             return
 
+        # Run the submission hook before claiming a handoff: a claimed source allocation
+        # never expires, so a hook that raises (e.g. a rejected admission) must not hold one.
+        offload_params = self._offload_params(request)
         release: dict[str, Any] = {}
         if self.config.role == "decode" and not probe:
             prefill = require_prefill_result(request, DisaggregationMode.DECODE)
@@ -394,10 +397,16 @@ class MegatronLLMEngine(LLMEngine):
             finally:
                 self._request_waiters.pop(context_id, None)
             stream = self.client.add_request_with_kv_handoff_streaming(
-                token_ids, params, disagg.get("kv_meta") or {}, list(disagg.get("block_ids") or [])
+                token_ids,
+                params,
+                disagg.get("kv_meta") or {},
+                list(disagg.get("block_ids") or []),
+                offload_params=offload_params,
             )
         else:
-            stream = self.client.add_request_streaming(token_ids, params)
+            stream = self.client.add_request_streaming(
+                token_ids, params, offload_params=offload_params
+            )
         self._request_ids[context_id] = stream.request_id
 
         released = False
@@ -512,10 +521,9 @@ class MegatronLLMEngine(LLMEngine):
                 }
                 if params.return_log_probs:
                     chunk["log_probs"] = log_probs
-                if final.get("policy_epoch") is not None:
-                    chunk["engine_data"] = {
-                        "policy_epoch": [list(boundary) for boundary in final["policy_epoch"]]
-                    }
+                engine_data = self._final_engine_data(final)
+                if engine_data:
+                    chunk["engine_data"] = engine_data
                 completed = True
                 yield chunk
                 return
@@ -548,6 +556,41 @@ class MegatronLLMEngine(LLMEngine):
                 f"{len(log_probs)} selected log probabilities for "
                 f"{len(token_ids)} generated tokens"
             )
+
+    def _offload_params(self, request: dict[str, Any]) -> dict[str, Any] | None:
+        """Return the ``offload_params`` to submit a generating request with.
+
+        This is the submission hook for backends that embed the adapter: the engine
+        passes them to its payload stager when the request finishes, which then stages
+        it (even though Dynamo streams it) and replies with the stager's
+        ``payload_stage_metadata`` instead of its payload. The default submits none.
+
+        Args:
+            request (dict[str, Any]): The request Dynamo routed to this worker.
+
+        Returns:
+            dict[str, Any] | None: Opaque metadata for the engine's payload stager.
+        """
+        return None
+
+    def _final_engine_data(self, final: dict[str, Any]) -> dict[str, Any] | None:
+        """Build the final chunk's ``engine_data`` from the engine's finished record.
+
+        This is the result hook for backends that embed the adapter: a subclass can
+        extend what reaches its own code, e.g. a staged request's
+        ``payload_stage_metadata`` (see :meth:`_offload_params`), and strip it again
+        before a chunk leaves the process. The default publishes only the request's
+        ``policy_epoch`` boundaries.
+
+        Args:
+            final (dict[str, Any]): The finished request, as the engine serialized it.
+
+        Returns:
+            dict[str, Any] | None: The chunk's ``engine_data``, or None for none.
+        """
+        if final.get("policy_epoch") is None:
+            return None
+        return {"policy_epoch": [list(boundary) for boundary in final["policy_epoch"]]}
 
     @staticmethod
     def _final_finish_reason(
