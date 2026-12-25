@@ -6,6 +6,8 @@ Run with torchrun on both four and eight GPUs to cover all TP/CP/GTP layouts.
 The reference uses ordinary CP and replicated weights, with identical tokens.
 """
 
+from unittest.mock import patch
+
 import pytest
 import torch
 import torch.distributed as dist
@@ -16,6 +18,7 @@ if not HAVE_GTP:
     pytest.skip("GTP requires TransformerEngine >= 2.19", allow_module_level=True)
 
 from megatron.core import parallel_state as ps
+from megatron.core._local_pg_sync import can_use_local_sync
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.distributed.finalize_model_grads import finalize_model_grads
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
@@ -75,12 +78,20 @@ def _build(tp, cp, weight, distopt, per_token, initial=None, num_sequence_shards
     ps.destroy_model_parallel()
     reset_gtp_state()
     total_cp = cp * num_sequence_shards
-    ps.initialize_model_parallel(
-        tensor_model_parallel_size=tp,
-        context_parallel_size=total_cp,
-        gtp_remat_size=weight,
-        gtp_remat_num_sequence_shards=num_sequence_shards,
-    )
+    # Keep the replicated reference on global creation. Observe public group
+    # creation without replacing the communicators used by the model.
+    with patch.object(dist, "new_group", wraps=dist.new_group) as create:
+        ps.initialize_model_parallel(
+            tensor_model_parallel_size=tp,
+            context_parallel_size=total_cp,
+            gtp_remat_size=weight,
+            gtp_remat_num_sequence_shards=num_sequence_shards,
+            use_local_synchronization=weight > 1,
+        )
+    used_local = any(call.kwargs.get("use_local_synchronization") for call in create.call_args_list)
+    assert used_local == can_use_local_sync(weight > 1)
+    if used_local:
+        print(f"Local GTP groups: TP={tp}, CP={total_cp}, weight shards={weight}")
     pg = ProcessGroupCollection.use_mpu_process_groups()
     model_parallel_cuda_manual_seed(42)
     update_gtp_config(pad_for_alignment=0, calculate_per_token_loss=per_token)
@@ -184,6 +195,7 @@ def test_replica_all_gather_group_uses_weight_layout():
             context_parallel_size=dist.get_world_size(),
             gtp_remat_size=2,
             gtp_remat_num_sequence_shards=2,
+            use_local_synchronization=True,
         )
         pg = ProcessGroupCollection.use_mpu_process_groups()
         all_gather, _ = ps.create_all_gather_groups()
