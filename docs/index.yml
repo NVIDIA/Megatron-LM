@@ -103,6 +103,9 @@ navigation:
       - page: "Fine-Grained Activation Offloading"
         path: ./user-guide/features/fine_grained_activation_offloading.md
         slug: fine-grained-activation-offloading
+      - page: "Post-Training Quantization and Distillation"
+        path: ./user-guide/features/post_training_quantization.md
+        slug: post-training-quantization
       - page: "Data Loading"
         path: ./user-guide/data-loading.md
         slug: data-loading

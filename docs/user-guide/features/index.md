@@ -20,6 +20,7 @@ Guides for Megatron Core training and inference features.
 - [Weighted Checkpoint Merge](checkpoint-merge.md)
 - [Optimizer CPU Offload](optimizer_cpu_offload.md)
 - [MoE Paged Stash](paged_stash.md)
+- [Post-Training Quantization and Distillation](post_training_quantization.md)
 - [Tokenizers](tokenizers.md)
 - [Megatron Energon](megatron_energon.md)
 - [Megatron RL](megatron_rl.md)
