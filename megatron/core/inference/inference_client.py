@@ -145,6 +145,8 @@ class InferenceClient:
         self.abort_futures: dict[int, asyncio.Future] = {}
         # Background socket receiver for request, stream, and abort replies.
         self.listener_task: asyncio.Task | None = None
+        # Set when the receiver should re-check the socket; see _recv_task.
+        self._recv_wakeup: asyncio.Event | None = None
         self.block_size_tokens = block_size_tokens
         self.prefix_caching_coordinator_policy = prefix_caching_coordinator_policy
 
@@ -438,6 +440,7 @@ class InferenceClient:
         """
         payload = [Headers.RELEASE_KV.value, int(request_id)]
         self.socket.send(msgpack.packb(payload, use_bin_type=True))
+        self._wake_receiver()
 
     def abort_request(self, request_id: int) -> None:
         """Cancel an in-flight request, ending its stream with InferenceRequestAborted."""
@@ -483,6 +486,7 @@ class InferenceClient:
         self.request_submission_times.pop(request_id, None)
         payload = [Headers.ABORT_REQUEST.value, request_id]
         self.socket.send(msgpack.packb(payload, use_bin_type=True))
+        self._wake_receiver()
         # Mark only a sent abort, so a failed send can be retried.
         self.aborted_request_ids.add(request_id)
 
@@ -559,6 +563,7 @@ class InferenceClient:
         except Exception:  # pylint: disable=broad-except
             self._pending_source_requests.discard(request_id)
             raise
+        self._wake_receiver()
         assert request_id not in self.completion_futures
         future = asyncio.get_running_loop().create_future()
         self.completion_futures[request_id] = future
@@ -573,6 +578,7 @@ class InferenceClient:
         except Exception:  # pylint: disable=broad-except
             self._pending_source_requests.discard(request_id)
             raise
+        self._wake_receiver()
         stream = AsyncStream(
             request_id, functools.partial(self.abort_request, request_id), loop=self._loop
         )
@@ -585,14 +591,30 @@ class InferenceClient:
         """
         Listens for completed inference requests from the coordinator.
 
-        This coroutine runs in an infinite loop, continuously polling the socket
-        for data.
+        This coroutine runs in an infinite loop, receiving from the socket until
+        it is empty and then waiting until it is readable again.
         When a request reply is received, it unpacks the message, finds the
         corresponding Future using the request ID, and sets the result.
         Other control packets are handled appropriately.
 
         This method is started as a background task by the `start()` method.
         """
+        # ZMQ_FD is edge-triggered and shared with send and recv: it signals that the socket's
+        # state may have changed, not that a message is waiting. So drain the socket, confirm
+        # it is empty through ZMQ_EVENTS (which also re-arms the FD), and only then wait.
+        # A send can consume the edge of a message that arrived meanwhile, so every send
+        # sets the wakeup event as well (_wake_receiver).
+        loop = asyncio.get_running_loop()
+        fd = self.socket.getsockopt(zmq.FD)
+        self._recv_wakeup = asyncio.Event()
+        loop.add_reader(fd, self._recv_wakeup.set)
+        try:
+            await self._recv_loop()
+        finally:
+            loop.remove_reader(fd)
+
+    async def _recv_loop(self):
+        """Receive and handle messages until the task is cancelled (see _recv_task)."""
         while True:
             try:
                 # frames[0] is metadata; a reply body, when present, follows it.
@@ -660,10 +682,17 @@ class InferenceClient:
                         self._mark_source_safe(request_id)
                         self.aborted_request_ids.discard(request_id)
             except zmq.Again:
-                await asyncio.sleep(0.005)
+                self._recv_wakeup.clear()
+                if not self.socket.getsockopt(zmq.EVENTS) & zmq.POLLIN:
+                    await self._recv_wakeup.wait()
                 continue
             except KeyboardInterrupt:
                 break
+
+    def _wake_receiver(self) -> None:
+        """Make the receiver re-check the socket after a send (see _recv_task)."""
+        if self._recv_wakeup is not None:
+            self._recv_wakeup.set()
 
     def _connect_with_inference_coordinator(self, timeout_seconds: Optional[float] = None):
         """
@@ -710,6 +739,7 @@ class InferenceClient:
         payload = [signal.value, *args]
         payload_serialized = msgpack.packb(payload, use_bin_type=True)
         self.socket.send(payload_serialized)
+        self._wake_receiver()
 
     def pause_engines(self):
         """Sends PAUSE to all engines via coordinator.
@@ -777,6 +807,8 @@ class InferenceClient:
         """
         if self.listener_task is not None and not self.listener_task.done():
             self.listener_task.cancel()
+            # Unregister the socket's FD now: the cancelled task unwinds only after close().
+            self._loop.remove_reader(self.socket.getsockopt(zmq.FD))
         # Wake up any listeners.
         for future in self.completion_futures.values():
             if not future.done():

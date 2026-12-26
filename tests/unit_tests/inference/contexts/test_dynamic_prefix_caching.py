@@ -4001,7 +4001,7 @@ class TestPrefixCacheRealEngineMatrix(DynamicInferenceEngineTestBase):
 
         # Reuse survives memory pressure: pin the cached blocks and leave one free block.
         pinned = torch.tensor(block_ids, dtype=torch.int32)
-        allocator.pc_state.block_ref_counts[pinned] += 1
+        allocator.pc_state.retain(pinned, engine.context.prefix_cache_lru_clock)
         filler = None
         try:
             filler = allocator.allocate_memory_blocks(allocator.get_allocatable_count() - 1).clone()
