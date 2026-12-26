@@ -1128,6 +1128,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "the graphed commit-pass metadata kernel is also replayed bit-exactly.",
     ),
     KernelEntry(
+        name="vocab_parallel_lookup",
+        sources=("megatron/core/tensor_parallel/vocab_parallel_lookup.py",),
+        tests=(K + "test_vocab_parallel_lookup.py",),
+        kind="triton",
+        training_path=False,
+        notes="Inference VocabParallelEmbedding lookup under TP: a row copy or zeros per token, "
+        "checked bit for bit against the masked F.embedding path and replayed bit-exactly.",
+    ),
+    KernelEntry(
         name="inference_integer_bookkeeping",
         sources=(
             "megatron/core/inference/contexts/dynamic_context.py",
