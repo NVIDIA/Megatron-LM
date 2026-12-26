@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import torch
 
 from megatron.core.optimizer_param_scheduler import (
     OptimizerParamScheduler,
@@ -659,6 +660,30 @@ class TestGetCanonicalLrForLogging:
         """Typical case: one default_config group with a valid lr."""
         param_groups = [{'lr': 0.05, 'default_config': True}]
         assert get_canonical_lr_for_logging(param_groups) == 0.05
+
+    @pytest.mark.parametrize("is_indexer", [False, True])
+    def test_tensor_lr_survives_scheduler_step(self, is_indexer):
+        """The logged rate must survive the scheduler's in-place tensor update."""
+        group = {'lr': torch.tensor(0.0), 'default_config': True, 'is_dsa_indexer': is_indexer}
+        scheduler = OptimizerParamScheduler(
+            optimizer=SimpleNamespace(param_groups=[group]),
+            init_lr=0.0,
+            max_lr=0.1,
+            min_lr=0.01,
+            lr_warmup_steps=2,
+            lr_decay_steps=4,
+            lr_decay_style='cosine',
+            start_wd=0.0,
+            end_wd=0.0,
+            wd_incr_steps=4,
+            wd_incr_style='constant',
+        )
+
+        logged_lr = get_canonical_lr_for_logging([group])
+        scheduler.step(1)
+
+        assert group['lr'].item() == pytest.approx(0.05)
+        assert logged_lr == 0.0
 
     def test_default_config_with_non_default_groups(self):
         """default_config group is returned even when non-default groups are present."""
