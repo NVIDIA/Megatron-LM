@@ -2199,6 +2199,14 @@ class TransformerConfig(ModelParallelConfig):
     """
 
     mamba_training_ssm_states_dtype: Optional[torch.dtype] = None
+
+    memt: Any = None
+    """Optional :class:`~megatron.core.transformer.memt.MemTConfig` for MemT-1.0-Pro native
+    memory branches on hybrid attention layers. Disabled (``None``) by default."""
+
+    cache_thd_cp_reorder_indices: bool = False
+    """Cache Transformer Engine THD context-parallel all-to-all reorder indices on the host per
+    distinct ``cu_seqlens`` tensor to avoid repeated per-segment device-to-host synchronizations."""
     """dtype of the materialized inter-chunk SSM states in Mamba training forwards and backwards.
     None causes the states to follow the activation dtype."""
 
@@ -7610,3 +7618,17 @@ class MLATransformerConfig(TransformerConfig):
             assert (
                 self.apply_rope_fusion is False
             ), "Rope Fusion is not compatible with caching latents"
+
+        if self.memt is not None:
+            from megatron.core.transformer.memt.config import MemTConfig
+
+            if not isinstance(self.memt, MemTConfig):
+                raise TypeError(
+                    f"TransformerConfig.memt must be a MemTConfig or None, "
+                    f"got {type(self.memt).__name__}."
+                )
+
+        if self.cache_thd_cp_reorder_indices:
+            from megatron.core.extensions.thd_cp_reorder_cache import enable_thd_cp_reorder_cache
+
+            enable_thd_cp_reorder_cache()

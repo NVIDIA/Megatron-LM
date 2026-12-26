@@ -9,6 +9,7 @@ from torch import Tensor
 
 if TYPE_CHECKING:
     from megatron.core.context_parallel_layout import ThdCpRoute
+    from megatron.core.transformer.memt.layout import MemTLayout
 
 
 @dataclass
@@ -49,6 +50,7 @@ class PackedSeqParams:
     tokens_per_sample: int = None
     cp_partition_route: Optional["ThdCpRoute"] = None
     cp_scatter_cache: object = None
+    memt_layout: Optional["MemTLayout"] = None
 
     def __post_init__(self):
         """Pre-compute seq_idx for Mamba mixer CUDA graph compatibility.
