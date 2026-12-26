@@ -96,6 +96,12 @@ def pytest_runtest_logreport(report):
             file=sys.stderr,
             flush=True,
         )
+        # Exit instead of reaching teardown, whose barrier would wait for ranks stuck in a
+        # collective this rank skipped. torch.distributed.run then stops the other ranks.
+        # Not sys.exit: pytest catches its SystemExit and still tears down the fixtures.
+        if int(os.environ.get("WORLD_SIZE", "1")) > 1:
+            sys.stdout.flush()
+            os._exit(1)
 
 
 def pytest_runtest_setup(item):
