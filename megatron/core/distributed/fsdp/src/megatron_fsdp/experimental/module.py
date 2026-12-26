@@ -212,9 +212,11 @@ class FsdpModule:
                 return
             group = get_containing_parameter_group(parameter)
             assert group is not None
-            # Move this gradient now, on the stream that produced it, instead of at module end.
-            # The reduction stream joins the copy, which is ordered after the buffer's allocation.
-            if group.copy_partial_gradient(index):
+            if module._copies_gradients_when_ready and group.requires_inner_reduction:
+                # Move this gradient now, on the stream that produced it, instead of at module
+                # end. The reduction stream joins the copy, which is ordered after the buffer's
+                # allocation in pre-backward.
+                group.copy_partial_gradient(index)
                 module.context.inner_reduction_stream.wait_stream(module.context.current_stream())
             if countdown.decrement():
                 for post_accumulate_grad_hook in module._post_accumulate_grad_hooks:
@@ -241,6 +243,16 @@ class FsdpModule:
                 parameter_module.register_wgrad_accumulation_and_reduce_hooks(
                     partial(parameter_hook, parameter)
                 )
+
+    @property
+    def _copies_gradients_when_ready(self) -> bool:
+        """Whether per-parameter hooks, not module end, move gradients into partial_grad.
+
+        Only with PartialGradPrefetch.ALL and registered hooks: pre-backward then allocates
+        every reduce-scatter input before any gradient is ready.
+        """
+        policy = self._schedule_policy
+        return policy.register_hooks and policy.prefetch_partial_grads is PartialGradPrefetch.ALL
 
     def _trainable_fsdp_parameters(self) -> Iterator[FsdpParameter]:
         """Iterate this module's trainable parameters in a stable order."""
@@ -615,7 +627,8 @@ class FsdpModule:
             current_stream.wait_stream(inner_reduction_stream)
         else:
             current_stream.wait_event(self._partial_grad_allocated)
-        group.copy_partial_gradients()
+        if not self._copies_gradients_when_ready:
+            group.copy_partial_gradients()
         inner_reduction_stream.wait_stream(current_stream)
         with torch.cuda.stream(inner_reduction_stream):
             group.reduce_inner_gradients()

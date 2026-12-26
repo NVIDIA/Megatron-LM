@@ -694,49 +694,36 @@ class FsdpParameterGroup:
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             fsdp_parameter.unsharded.main_grad = buffer.get_tensor_view(index)
 
-    def copy_partial_gradient(self, index: int) -> bool:
+    def copy_partial_gradient(self, index: int) -> None:
         """Move one completed gradient into the reduce-scatter input on the caller's stream.
 
-        Two callers move gradients. With PartialGradPrefetch.ALL, the per-parameter hook calls
-        this during backward, as soon as the gradient is ready. By default, and whenever the
-        per-parameter hook moved nothing, FsdpModule's post-accumulate-grad step calls it
-        through copy_partial_gradients() once all of the module's gradients are ready.
-
-        Return whether it moved one. It doesn't when there is no such input yet, when the group
-        needs no inner reduction (partial_grad is main_grad), or when it was already moved.
+        Call exactly once per parameter per reduction, from one of two places. With
+        PartialGradPrefetch.ALL and registered hooks, the per-parameter hook calls this during
+        backward, as soon as the gradient is ready. Otherwise FsdpModule calls it through
+        copy_partial_gradients() once all of the module's gradients are ready.
         """
         partial_grad = self.partial_grad
-        if partial_grad is None:
-            # Not allocated before backward: unfused inputs without PartialGradPrefetch.ALL.
-            # copy_partial_gradients() moves this gradient after allocating at module end.
-            return False
-        if partial_grad is self.main_grad:
-            # No inner reduction: accumulate_local_gradients() adds into main_grad at module
-            # end, where it also rescales main_grad and drops fused bindings.
-            return False
-        parameter = self.fsdp_parameters[index].unsharded
+        assert partial_grad is not None
+        # Without inner reduction, accumulate_local_gradients() handles gradients instead.
+        assert partial_grad is not self.main_grad
+        fsdp_parameter = self.fsdp_parameters[index]
+        parameter = fsdp_parameter.unsharded
         if self.fuse_wgrad_accumulation:
             # Transformer Engine already wrote the wgrad into its main_grad view.
-            if not hasattr(parameter, "main_grad"):
-                # Already copied.
-                return False
             if parameter.grad is not None:
                 # A tied weight can receive an autograd gradient in addition to its fused wgrad.
                 parameter.main_grad.add_(parameter.grad)
                 parameter.grad = None
             del parameter.main_grad
-            return True
+            return
 
         if parameter.grad is None:
-            # Already copied.
-            return False
+            raise RuntimeError(f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}.")
         partial_grad.get_tensor_view(index).copy_(parameter.grad)
         parameter.grad = None
-        return True
 
     def copy_partial_gradients(self) -> None:
-        """Move the gradients that no per-parameter hook moved into the reduce-scatter input."""
-        assert self.partial_grad is not None
+        """Move all of this group's completed gradients into the reduce-scatter input."""
         for index in range(len(self.fsdp_parameters)):
             self.copy_partial_gradient(index)
 
