@@ -37,7 +37,12 @@ from .dbuffer import DBuffer
 from .layout import GlobalLayout, Shape
 from .placement import BlockAtomic, RowAtomic, ShardLayout
 
-_MXFP8_DTYPE = te.DType.kFloat8E4M3
+_TE_DTYPE = getattr(te, "DType", None)
+if _TE_DTYPE is None:
+    import transformer_engine_torch as tex
+
+    _TE_DTYPE = tex.DType
+_MXFP8_DTYPE = _TE_DTYPE.kFloat8E4M3
 _MXFP8_BLOCK_SIZE = 32
 
 
