@@ -958,6 +958,7 @@ def test_gradient_clipping_reaches_global_norm(
             megatron_fsdp_version=2,
             use_distributed_optimizer=False,
             data_parallel_sharding_strategy="optim_grads_params",
+            grad_reduce_in_fp32=True,
             megatron_fsdp_main_grads_dtype=torch.float32,
         ),
         module=TransformerBlock(config=config, spec=get_gpt_layer_local_spec()).to(

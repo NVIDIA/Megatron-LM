@@ -715,6 +715,7 @@ def test_canonical_grouped_experts_reshard_and_update(
             fp8_param_gather=native_parameters,
             data_parallel_sharding_strategy="optim_grads_params",
             use_distributed_optimizer=False,
+            grad_reduce_in_fp32=True,
             megatron_fsdp_main_params_dtype=torch.float32,
             megatron_fsdp_main_grads_dtype=torch.float32,
             megatron_fsdp_grad_comm_dtype=torch.float32,

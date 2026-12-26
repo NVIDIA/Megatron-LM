@@ -68,6 +68,51 @@ def test_ddp_accepts_torch_2_6(monkeypatch):
     DistributedDataParallel._validate_config(model_config, ddp_config)
 
 
+@pytest.mark.parametrize(
+    ("use_megatron_fsdp", "grad_reduce_in_fp32", "main_grads_dtype", "grad_comm_dtype"),
+    [
+        (True, True, torch.float32, None),
+        # FP32 accumulation with BF16 communication stays expressible.
+        (True, True, torch.float32, torch.bfloat16),
+        (True, False, None, None),
+        (True, False, torch.bfloat16, torch.bfloat16),
+        # MFSDP dtypes do not apply to DDP.
+        (False, False, torch.float32, None),
+    ],
+)
+def test_mfsdp_grad_dtype_matching_grad_reduce_in_fp32_is_accepted(
+    use_megatron_fsdp, grad_reduce_in_fp32, main_grads_dtype, grad_comm_dtype
+):
+    DistributedDataParallelConfig(
+        use_megatron_fsdp=use_megatron_fsdp,
+        grad_reduce_in_fp32=grad_reduce_in_fp32,
+        megatron_fsdp_main_grads_dtype=main_grads_dtype,
+        megatron_fsdp_grad_comm_dtype=grad_comm_dtype,
+    ).validate()
+
+
+@pytest.mark.parametrize(
+    ("grad_reduce_in_fp32", "main_grads_dtype", "match"),
+    [
+        (True, None, "requires megatron_fsdp_main_grads_dtype=torch.float32"),
+        (True, torch.bfloat16, "requires megatron_fsdp_main_grads_dtype=torch.float32"),
+        # A config reading grad_reduce_in_fp32=False must not keep FP32 main gradients.
+        (False, torch.float32, "conflicts with megatron_fsdp_main_grads_dtype=torch.float32"),
+    ],
+)
+def test_mfsdp_grad_dtype_contradicting_grad_reduce_in_fp32_is_rejected(
+    grad_reduce_in_fp32, main_grads_dtype, match
+):
+    config = DistributedDataParallelConfig(
+        use_megatron_fsdp=True,
+        grad_reduce_in_fp32=grad_reduce_in_fp32,
+        megatron_fsdp_main_grads_dtype=main_grads_dtype,
+        megatron_fsdp_grad_comm_dtype=torch.bfloat16,
+    )
+    with pytest.raises(ValueError, match=match):
+        config.validate()
+
+
 class TestDistributedDataParallel:
     @classmethod
     def setup_class(cls):

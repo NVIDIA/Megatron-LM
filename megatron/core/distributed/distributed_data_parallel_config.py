@@ -18,10 +18,12 @@ class DistributedDataParallelConfig:
     """Configuration for DistributedDataParallel."""
 
     grad_reduce_in_fp32: bool = False
-    """If true, accumulate and reduce grads in fp32 with DDP. With Megatron-FSDP,
-    explicitly set megatron_fsdp_main_grads_dtype to torch.float32 and
-    megatron_fsdp_grad_comm_dtype to torch.float32 or None (inherit main grads).
-    This flag validates those MFSDP settings; it does not override them.
+    """If true, accumulate and reduce grads in fp32 with DDP; otherwise both use the parameter
+    dtype. With Megatron-FSDP, this flag states the main-gradient (accumulation) dtype and is
+    checked against megatron_fsdp_main_grads_dtype, which it does not override: True requires
+    torch.float32, and False requires anything other than torch.float32 (None inherits the
+    parameter dtype). The gradient communication dtype stays independent and is set by
+    megatron_fsdp_grad_comm_dtype, so FP32 accumulation can use, e.g., BF16 communication.
     """
 
     overlap_grad_reduce: bool = False
@@ -408,21 +410,25 @@ class DistributedDataParallelConfig:
             raise ValueError(
                 "expert_num_distributed_optimizer_instances can only differ with MFSDP v2."
             )
-        if self.use_megatron_fsdp and self.grad_reduce_in_fp32:
-            if self.megatron_fsdp_main_grads_dtype != torch.float32:
+        # Check both directions so grad_reduce_in_fp32 states the main-gradient dtype the same
+        # way for every backend: a config that reads False here must not store FP32 gradients.
+        # The communication dtype is left to megatron_fsdp_grad_comm_dtype.
+        if self.use_megatron_fsdp:
+            main_grads_in_fp32 = self.megatron_fsdp_main_grads_dtype == torch.float32
+            if self.grad_reduce_in_fp32 and not main_grads_in_fp32:
                 raise ValueError(
                     "grad_reduce_in_fp32=True with Megatron-FSDP requires "
-                    "megatron_fsdp_main_grads_dtype=torch.float32 for FP32 accumulation. "
-                    "The legacy flag does not override MFSDP dtypes. Set this explicitly "
-                    "or set grad_reduce_in_fp32=False to use the configured precision policy."
+                    "megatron_fsdp_main_grads_dtype=torch.float32 for FP32 accumulation, got "
+                    f"{self.megatron_fsdp_main_grads_dtype}. The flag does not override MFSDP "
+                    "dtypes: set megatron_fsdp_main_grads_dtype=torch.float32, or set "
+                    "grad_reduce_in_fp32=False to keep lower-precision main gradients."
                 )
-            if self.megatron_fsdp_grad_comm_dtype not in (None, torch.float32):
+            if not self.grad_reduce_in_fp32 and main_grads_in_fp32:
                 raise ValueError(
-                    "grad_reduce_in_fp32=True with Megatron-FSDP requires "
-                    "megatron_fsdp_grad_comm_dtype=torch.float32 or None "
-                    "(inherit the FP32 main-gradient dtype) for FP32 communication. "
-                    "The legacy flag does not override MFSDP dtypes. Set this explicitly "
-                    "or set grad_reduce_in_fp32=False to use the configured precision policy."
+                    "grad_reduce_in_fp32=False with Megatron-FSDP conflicts with "
+                    "megatron_fsdp_main_grads_dtype=torch.float32. Set grad_reduce_in_fp32=True "
+                    "to keep FP32 main gradients; megatron_fsdp_grad_comm_dtype still selects "
+                    "the communication dtype independently (e.g. torch.bfloat16)."
                 )
         if self.megatron_fsdp_version not in (1, 2):
             raise ValueError("megatron_fsdp_version must be either 1 or 2")

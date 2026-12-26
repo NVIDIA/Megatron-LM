@@ -174,7 +174,7 @@ unset CUDA_DEVICE_MAX_CONNECTIONS
 # Per-Token Loss / No Gradient Scaling - Deactivate DP scaling during gradient reduction, which can be a drain on SM resources.
 --calculate-per-token-loss
 
-# Decrease gradient reduction and accumulation precision to recommended data-types based on the precision of the model parameters, usually BF16. Reduces communication volume during the backwards pass. Can be further customized with `--megatron-fsdp-main-grads-dtype` and `--megatron-fsdp-grad-comm-dtype`, which are enabled by this argument.
+# Keep main gradients (accumulation) in a lower precision than FP32, usually the BF16 parameter dtype. Megatron-FSDP checks this flag against `--megatron-fsdp-main-grads-dtype` in both directions: with it, the main-gradient dtype must not be `fp32`; without it, a BF16 model must set `--megatron-fsdp-main-grads-dtype fp32`. The gradient communication dtype is independent: `--megatron-fsdp-grad-comm-dtype bf16` halves communication volume in the backward pass while main gradients stay FP32.
 --grad-reduce-in-bf16
 
 # Register NCCL user buffers and Megatron-FSDP double buffers to enable zero-copy symmetric kernels and low-SM utilization via SHARP. Improves overall performance but increases memory overhead due to double-buffering and is NOT compatible with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`.
