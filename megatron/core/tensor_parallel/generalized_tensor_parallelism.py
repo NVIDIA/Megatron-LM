@@ -693,9 +693,12 @@ def tag_gtp_params_with_names(model):
     for name, param in model.named_parameters():
         if is_gtp_param(param):
             param._debug_name = name
-            # output_layer ONLY: the one GTP weight taking several backwards that also runs
-            # mcore's linear backward. TE-backed weights never consume the flag.
-            param._wgrad_accum_enabled = accum_ok and name.endswith("output_layer.weight")
+            # The GTP weights taking several backwards (MTP) whose backward reaches the hook:
+            # output_layer through mcore's linear backward, the embedding through
+            # GTPEmbeddingLookup. TE-backed weights never consume the flag.
+            param._wgrad_accum_enabled = accum_ok and name.endswith(
+                ("output_layer.weight", "embedding.word_embeddings.weight")
+            )
 
 
 def configure_gtp_remat_from_recipe(
@@ -3300,6 +3303,36 @@ class GTPEmbeddingWeight(torch.autograd.Function):
                 tuple(grad_output.shape), torch.float32, grad_output.device
             ).copy_(grad_output)
         return weight.wgrad_reduce_scatter(grad_output)
+
+
+class GTPEmbeddingLookup(torch.autograd.Function):
+    """Embedding lookup on the all-gathered weight, with a backward that accumulates in place.
+
+    Each backward scatter-adds its rows into the weight's held wgrad buffer, so every use in an
+    accumulation window (MTP looks the embedding up once per depth) shares one reduce-scatter,
+    and no use materializes a dense vocab-sized gradient.
+    """
+
+    @staticmethod
+    def forward(ctx, indices, weight):
+        """All-gather the full embedding weight and look up ``indices``."""
+        ctx.save_for_backward(indices, weight)
+        return torch.nn.functional.embedding(indices, weight.all_gather_and_prefetch(fwd=True))
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        """Add this use's rows into the wgrad buffer; reduce-scatter once the window closes."""
+        indices, weight = ctx.saved_tensors
+        wgrad = weight.get_wgrad_tensor()
+        if not weight.record_wgrad_consume(wgrad):
+            wgrad.zero_()
+        # accumulate=True takes CUDA's sort-based kernel, which is deterministic.
+        wgrad.index_put_(
+            (indices.reshape(-1),),
+            grad_output.reshape(-1, wgrad.shape[-1]).to(wgrad.dtype),
+            accumulate=True,
+        )
+        return None, weight.wgrad_reduce_scatter(wgrad)
 
 
 def reset_gtp_state():

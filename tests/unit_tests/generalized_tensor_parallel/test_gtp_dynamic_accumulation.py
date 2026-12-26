@@ -15,9 +15,11 @@ from megatron.core.enums import ModelType
 from megatron.core.pipeline_parallel.schedules import forward_backward_no_pipelining
 from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
 from megatron.core.tensor_parallel.gtp_wgrad_accumulation import WgradAccumulationWindow
+from megatron.core.tensor_parallel.layers import VocabParallelEmbedding
 from megatron.core.tensor_parallel.layers import (
     linear_with_grad_accumulation_and_async_allreduce as tp_linear,
 )
+from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 if not gtp.HAVE_TE:
@@ -189,6 +191,103 @@ def test_forward_boundary_fallback_resets(model, trigger):
     torch.testing.assert_close(
         weight.main_grad, torch.full_like(weight.main_grad, 2), rtol=0, atol=0
     )
+
+
+_VOCAB, _HIDDEN, _USES = 64, 64, 3
+
+
+class _Lookups(torch.nn.Module):
+    """A GTP embedding looked up several times per forward, as MTP does once per depth."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.config = TransformerConfig(
+            num_layers=1,
+            hidden_size=_HIDDEN,
+            num_attention_heads=4,
+            params_dtype=torch.bfloat16,
+            tensor_parallel_num_weight_shards=2,
+        )
+        self.embedding = torch.nn.Module()
+        self.embedding.word_embeddings = VocabParallelEmbedding(
+            _VOCAB, _HIDDEN, init_method=torch.nn.init.normal_, config=self.config
+        )
+
+    def forward(self, ids):
+        """Scale each use so their gradients differ."""
+        return sum(self.embedding.word_embeddings(ids[u]) * (u + 1) for u in range(_USES))
+
+
+@pytest.mark.parametrize("main_grad_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("declare_boundary", [True, False], ids=["boundary", "fence"])
+def test_embedding_uses_share_one_reduce_scatter(declare_boundary, main_grad_dtype, monkeypatch):
+    """Accumulated embedding uses reduce once, replay bit-exactly, and keep the exact gradient."""
+    world_size = torch.distributed.get_world_size()
+    if world_size < 2 or world_size % 2:
+        pytest.skip("Requires an even number of ranks")
+    # The reference below is the GTP mean, which per-token loss would turn into a sum.
+    monkeypatch.setattr(gtp.GTP_CONFIG, "calculate_per_token_loss", False)
+    parallel_state.destroy_model_parallel()
+    parallel_state.initialize_model_parallel(gtp_remat_size=2)
+    model_parallel_cuda_manual_seed(42)
+    try:
+        model = _Lookups()
+        gtp.classify_gtp_remat_chains(model)
+        weight = model.embedding.word_embeddings.weight
+        assert weight._wgrad_accum_enabled
+        rs = Mock(wraps=weight._reduce_scatter)
+        monkeypatch.setattr(weight, "_reduce_scatter", rs)
+
+        gen = torch.Generator(device="cuda").manual_seed(1234 + torch.distributed.get_rank())
+        # 64 tokens per use over 64 rows: rows repeat within and across uses.
+        ids = torch.randint(0, _VOCAB, (_USES, 2, 32), device="cuda", generator=gen)
+        coeff = torch.randn(2, 32, _HIDDEN, device="cuda", generator=gen)
+
+        def run(accumulate):
+            weight._wgrad_accum_enabled = accumulate
+            weight.main_grad = torch.zeros(weight.shape, dtype=main_grad_dtype, device="cuda")
+            rs.reset_mock()
+            out = model(ids)
+            if declare_boundary:
+                gtp.finalize_gtp_forward_counts(model)
+            (out.float() * coeff).sum().backward()
+            before_fence = rs.call_count
+            gtp.wait_for_gtp_grad_reduction_on_current_stream()
+            return weight.main_grad.clone(), before_fence, rs.call_count
+
+        accumulated, before_fence, calls = run(True)
+        assert calls == 1 and before_fence == (1 if declare_boundary else 0), (before_fence, calls)
+        replay, _, _ = run(True)
+        assert torch.equal(replay, accumulated), "accumulated embedding gradient is not bit-exact"
+        _, _, per_use_calls = run(False)
+        assert per_use_calls == _USES, per_use_calls
+
+        # Exact fp32 reference: each use's bf16 output gradient, summed over uses and averaged
+        # over GTP ranks (the reduce-scatter takes the GTP mean). magnitude sums the same
+        # contributions' absolute values, which bounds every partial sum the run rounds.
+        reference = torch.zeros(_VOCAB, _HIDDEN, dtype=torch.float32, device="cuda")
+        magnitude = torch.zeros_like(reference)
+        for u in range(_USES):
+            grad = (coeff.to(torch.bfloat16) * (u + 1)).float().reshape(-1, _HIDDEN)
+            reference.index_add_(0, ids[u].reshape(-1), grad)
+            magnitude.index_add_(0, ids[u].reshape(-1), grad.abs())
+        gtp_group = parallel_state.get_gtp_weight_remat_group()
+        rows = weight.shape[0]
+        start = parallel_state.get_gtp_weight_remat_rank() * rows
+        for t in (reference, magnitude):
+            torch.distributed.all_reduce(t, group=gtp_group)
+            t /= gtp_group.size()
+        reference, magnitude = reference[start : start + rows], magnitude[start : start + rows]
+        if main_grad_dtype is torch.float32:
+            torch.testing.assert_close(accumulated, reference, rtol=1e-5, atol=1e-5)
+        else:
+            # Each use's scatter-add and the reduce-scatter round to bf16, each off by at most
+            # 2**-8 of its partial sum: (_USES + 1) * 2**-8 = 1/64 of magnitude, under 2e-2.
+            excess = (accumulated.float() - reference).abs() - 2e-2 * magnitude
+            assert excess.max() <= 0, f"bf16 gradient exceeds its rounding bound by {excess.max()}"
+    finally:
+        gtp.wait_for_gtp_grad_reduction_on_current_stream()
+        parallel_state.destroy_model_parallel()
 
 
 def test_forward_after_completion_raises():

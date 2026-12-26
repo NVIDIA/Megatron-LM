@@ -447,7 +447,7 @@ class VocabParallelEmbedding(torch.nn.Module):
             self.gtp_remat_size = gtp_remat_group.size()
             # Nothing prefetches embedding — it is head of the UNGRAPHED
             # chain in fwd, and its bwd bypasses all_gather_and_prefetch_bwd
-            # via GTPEmbeddingWeight.backward.
+            # via GTPEmbeddingWeight.backward / GTPEmbeddingLookup.backward.
             self.weight._need_weight_prefetch = False
 
     def _fuse_wgrad_accumulation(self, weight: torch.Tensor) -> bool:
@@ -483,20 +483,31 @@ class VocabParallelEmbedding(torch.nn.Module):
         else:
             masked_input = input_
 
-        weight = self.weight
-        if self.gtp_remat_size > 1:
-            from megatron.core.tensor_parallel.gtp_api import GTPEmbeddingWeight
+        if (
+            self.gtp_remat_size > 1
+            and self.weight.requires_grad
+            and self.weight._can_accumulate_wgrad()
+        ):
+            from megatron.core.tensor_parallel.gtp_api import GTPEmbeddingLookup
 
-            weight = GTPEmbeddingWeight.apply(self.weight)
-
-        # Get the embeddings.
-        if self.deterministic_mode:
-            output_parallel = weight[masked_input]
-        elif self._fuse_wgrad_accumulation(weight):
-            output_parallel = EmbeddingWithGradAccumulationFusion.apply(masked_input, weight)
+            # Counted out here: grad mode is off inside an autograd.Function's forward.
+            self.weight.record_wgrad_forward()
+            output_parallel = GTPEmbeddingLookup.apply(masked_input, self.weight)
         else:
-            # F.embedding currently has a non-deterministic backward function
-            output_parallel = F.embedding(masked_input, weight)
+            weight = self.weight
+            if self.gtp_remat_size > 1:
+                from megatron.core.tensor_parallel.gtp_api import GTPEmbeddingWeight
+
+                weight = GTPEmbeddingWeight.apply(self.weight)
+
+            # Get the embeddings.
+            if self.deterministic_mode:
+                output_parallel = weight[masked_input]
+            elif self._fuse_wgrad_accumulation(weight):
+                output_parallel = EmbeddingWithGradAccumulationFusion.apply(masked_input, weight)
+            else:
+                # F.embedding currently has a non-deterministic backward function
+                output_parallel = F.embedding(masked_input, weight)
         # Mask the output embedding.
         if self.tp_group.size() > 1:
             output_parallel[input_mask, :] = 0.0
