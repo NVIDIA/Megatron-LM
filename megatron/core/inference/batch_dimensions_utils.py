@@ -163,10 +163,10 @@ class InferenceBatchDimensions:
     ) -> Optional["InferenceBatchDimensions"]:
         """Adjust CUDA graph batch dimensions for expert parallelism.
 
-        All-reduce-max the token count and non-decode flag across the EP group.
+        All-reduce-max the token and request counts across the EP group.
         If any rank has a prefill (non-decode) step, all ranks fall back to eager
         mode (return None) — the non-CG path handles variable token counts via
-        use_allgather_v. Otherwise return adjusted dims with the max token count.
+        use_allgather_v. Otherwise return the group maxima.
 
         Args:
             local_batch_dims: The local batch dimensions to adjust.
@@ -180,45 +180,35 @@ class InferenceBatchDimensions:
                       torch.distributed.all_reduce on a GPU tensor.
 
         Returns:
-            InferenceBatchDimensions with max token count, or None for eager mode.
+            InferenceBatchDimensions with max token and request counts, or None for eager mode.
         """
         ep_size = get_pg_size(ep_group)
         if ep_size <= 1:
             return local_batch_dims
 
-        is_non_decode = local_batch_dims.prefill_req_count > 0
-
+        # Batch-invariant padding can give a graph enough tokens for a peer's
+        # decode step but too few request slots. Match both limits across ranks.
+        counts = (
+            local_batch_dims.token_count,
+            local_batch_dims.prefill_req_count,
+            local_batch_dims.decode_req_count,
+        )
         if ep_zmq_communicator is not None:
-            # CPU-only sync via ZMQ: avoids a NCCL AllReduce kernel on the
-            # compute stream plus the H2D/D2H pair that sandwiches it.
-            max_token_count, max_is_non_decode = ep_zmq_communicator.sync_all_reduce_max(
-                local_batch_dims.token_count, int(is_non_decode)
-            )
+            # CPU-only sync via ZMQ avoids a per-step NCCL kernel and H2D/D2H copies.
+            max_tokens, max_prefill, max_decode = ep_zmq_communicator.sync_all_reduce_max(*counts)
         else:
             sync_tensor = torch.tensor(
-                [local_batch_dims.token_count, int(is_non_decode)],
-                dtype=torch.int32,
-                device=torch.cuda.current_device(),
+                counts, dtype=torch.int32, device=torch.cuda.current_device()
             )
             torch.distributed.all_reduce(
                 sync_tensor, op=torch.distributed.ReduceOp.MAX, group=ep_group
             )
-            sync_tensor = sync_tensor.cpu()
-            max_token_count = int(sync_tensor[0].item())
-            max_is_non_decode = int(sync_tensor[1].item())
+            max_tokens, max_prefill, max_decode = sync_tensor.tolist()
 
-        is_any_ep_rank_in_non_decode = max_is_non_decode == 1
-
-        if is_any_ep_rank_in_non_decode:
+        if max_prefill > 0:
             return None  # any rank has prefill → eager mode
 
-        adjusted_batch_dim = InferenceBatchDimensions(
-            token_count=max_token_count,
-            prefill_req_count=local_batch_dims.prefill_req_count,
-            decode_req_count=local_batch_dims.decode_req_count,
-        )
-
-        return adjusted_batch_dim
+        return InferenceBatchDimensions(max_tokens, 0, max_decode)
 
 
 def _batch_invariant_token_align(token_count: int) -> int:
@@ -514,6 +504,8 @@ class CUDAGraphBatchDimensionBuilder:
             - Optional list of CUDA graph token counts
         """
 
+        cuda_graph_batch_dimensions_list: List[InferenceBatchDimensions] = []
+
         def add_if_valid(token_count: int, prefill_req_count: int, decode_req_count: int) -> None:
             """Helper to create and append batch dimension to list only if it's valid."""
             batch_dim = InferenceBatchDimensions(token_count, prefill_req_count, decode_req_count)
@@ -536,8 +528,6 @@ class CUDAGraphBatchDimensionBuilder:
 
         # Cuda graph token-counts
         # (i.e., token counts used by cuda-graph steps, both decode and non-decode).
-        cuda_graph_prefill_token_counts = None
-        cuda_graph_decode_token_counts = None
         if num_cuda_graphs is not None:
 
             # Lazy import to avoid a circular dependency with config.py.
@@ -662,23 +652,24 @@ class CUDAGraphBatchDimensionBuilder:
                     set(cuda_graph_decode_token_counts) | set(decode_floors), reverse=True
                 )
 
-        cuda_graph_batch_dimensions_list = []
-        if num_cuda_graphs is None:
-            cuda_graph_batch_dimensions_list = []
-        elif (
-            not cuda_graph_mixed_prefill_request_count
-            or cuda_graph_mixed_prefill_request_count <= 0
-            or not use_cuda_graphs_for_non_decode_steps
-        ):  # decode only
-            # Use decode-specific token counts for decode-only graphs
+            # Round once to a whole number of TP-aligned speculative steps. Rounding
+            # tokens down to TP after counting requests can leave too few tokens for
+            # those requests, so is_valid would discard the entire decode graph.
             for size in cuda_graph_decode_token_counts:
-                decode_req_count = min(size // (num_speculative_tokens + 1), max_requests)
-                token_count = decode_req_count * (num_speculative_tokens + 1)
-                token_count = token_count // tp_size * tp_size
+                size = min(size, cuda_graph_max_tokens_decode)
+                token_count = size // min_decode_tokens * min_decode_tokens
                 add_if_valid(
-                    token_count=token_count, prefill_req_count=0, decode_req_count=decode_req_count
+                    token_count=token_count,
+                    prefill_req_count=0,
+                    decode_req_count=token_count // spec_unit,
                 )
-        else:
+
+        if (
+            num_cuda_graphs is not None
+            and cuda_graph_mixed_prefill_request_count is not None
+            and cuda_graph_mixed_prefill_request_count > 0
+            and use_cuda_graphs_for_non_decode_steps
+        ):
             # Mixed prefill and decode mode.
             #
             # Mixed graphs belong to the prefill family, so key off `prefill_distribution`
@@ -740,15 +731,6 @@ class CUDAGraphBatchDimensionBuilder:
                         token_count=size, prefill_req_count=prefill_req_count, decode_req_count=0
                     )
 
-            # Create decode-only dimensions with optimized token counts
-            for size in cuda_graph_decode_token_counts:
-                decode_req_count = min(size // (num_speculative_tokens + 1), max_requests)
-                token_count = decode_req_count * (num_speculative_tokens + 1)
-                token_count = token_count // tp_size * tp_size
-                add_if_valid(
-                    token_count=token_count, prefill_req_count=0, decode_req_count=decode_req_count
-                )
-
         # Remove duplicates and sort by prefill token count
         cuda_graph_batch_dimensions_list = list(set(cuda_graph_batch_dimensions_list))
         cuda_graph_batch_dimensions_list.sort(
@@ -802,8 +784,8 @@ class CUDAGraphBatchDimensionBuilder:
                       provided, batch-dimension MAX reduction uses a CPU-only ZMQ sync
                       instead of a GPU NCCL AllReduce. Forwarded to
                       adjust_batch_dims_for_expert_parallelism.
-            match_ep_token_counts: If True (default), token counts are synced across EP ranks via
-                all-reduce-max so all ranks select the same CUDA graph. Set to False when the
+            match_ep_token_counts: If True (default), sync token and request counts across EP ranks
+                via all-reduce-max to select the same CUDA graph. Set to False when the
                 dispatcher handles per-rank token variation internally (e.g. AGV/RSV in the NVLS
                 path) and external EP sync is not needed.
             num_speculative_tokens: Speculative tokens per decode request.
