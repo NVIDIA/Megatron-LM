@@ -533,7 +533,7 @@ class FsdpModule:
         module hooks (``SchedulePolicy(register_hooks=False)``): call it once all owned
         gradients are complete. It records no execution-order event.
         """
-        self.context.validate_grad_sync()
+        self.context.require_pending_grad_sync()
         self._reduce_gradient_groups()
         if self._has_delayed_weight_gradients:
             # For two microbatches A and B, backward(A), backward(B), backward_dw(A), backward_dw(B)
