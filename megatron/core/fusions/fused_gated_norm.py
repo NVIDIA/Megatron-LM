@@ -190,6 +190,7 @@ def backward_impl(
     bt: int = 16,
     warps: int = 2,
     gate_activation: str = "silu",
+    reduce_weight=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute activation, gate, and RMSNorm-weight gradients."""
     dy = dy.contiguous()
@@ -222,7 +223,8 @@ def backward_impl(
         num_warps=warps,
         enable_fp_fusion=True,
     )
-    return dx, dgate, dw.sum(0).to(weight.dtype)
+    grad_weight = dw.sum(0) if reduce_weight is None else reduce_weight(dw)
+    return dx, dgate, grad_weight.to(weight.dtype)
 
 
 class _FusedGatedNorm(torch.autograd.Function):

@@ -748,7 +748,17 @@ class TransformerConfig(ModelParallelConfig):
     """Optional lower bound for KDA's bounded gate values."""
 
     gdn_pre_gated_delta_rule_fusion: bool = False
-    """Whether to use streamed Triton pre-GDR preprocessing for GDN-family attention."""
+    """Whether to fuse pre-GDR preprocessing for GDN-family attention."""
+
+    kda_gdr_backend: Literal["fla", "persistent"] = "fla"
+    """Use the FLA recurrence or packed BF16 state scans within one NVLink domain."""
+
+    kda_gdr_qk_l2norm: bool = False
+    """Normalize Q and K in the persistent KDA recurrence instead of the CuTe convolution."""
+
+    kda_pre_gdr_backend: Literal["triton", "cute"] = "triton"
+    """Backend for fused KDA preprocessing. CuTe requires Blackwell SM10x and packed
+    chunkwise CP. See docs/developer/gdn_ew_fusion.md for the supported layouts."""
 
     gdn_conv_pad_alignment: Optional[int] = None
     """When set, pad packed GDN causal-conv inputs to this token alignment.
@@ -3540,6 +3550,35 @@ class TransformerConfig(ModelParallelConfig):
                             "build or set dsa_kernel_backend='none'."
                         )
 
+        if self.kda_gdr_backend not in ("fla", "persistent"):
+            raise ValueError(f"Unknown kda_gdr_backend: {self.kda_gdr_backend!r}.")
+        if self.kda_gdr_qk_l2norm and (
+            self.kda_gdr_backend != "persistent" or self.kda_pre_gdr_backend != "cute"
+        ):
+            raise ValueError("kda_gdr_qk_l2norm requires persistent KDA with CuTe preprocessing.")
+        if self.kda_gdr_backend == "persistent" and self.deterministic_mode:
+            raise ValueError("Persistent KDA does not support deterministic mode.")
+        if self.kda_gdr_backend == "persistent" and not (
+            self.experimental_attention_variant == "kda"
+            and self.bf16
+            and self.linear_key_head_dim == 128
+            and self.context_parallel_size > 1
+            and self.linear_cp_mode == "chunkwise"
+            and self.linear_cp_layout == "contiguous"
+            and self.kda_safe_gate
+        ):
+            raise ValueError(
+                f"kda_gdr_backend={self.kda_gdr_backend!r} requires BF16 KDA, 128-d heads, "
+                "contiguous chunkwise CP > 1 and safe gates."
+            )
+        if self.kda_pre_gdr_backend not in ("triton", "cute"):
+            raise ValueError(f"Unknown kda_pre_gdr_backend: {self.kda_pre_gdr_backend!r}.")
+        if self.kda_pre_gdr_backend == "cute" and (
+            self.experimental_attention_variant != "kda" or not self.gdn_pre_gated_delta_rule_fusion
+        ):
+            raise ValueError(
+                "kda_pre_gdr_backend='cute' requires KDA and gdn_pre_gated_delta_rule_fusion."
+            )
         if self.gdn_pre_gated_delta_rule_fusion and self.experimental_attention_variant not in (
             "gdn",
             "kda",

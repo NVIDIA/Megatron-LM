@@ -689,3 +689,78 @@ def test_balanced_route_metadata_replays(rank, monkeypatch):
     assert_replays_bit_exact(
         build, (boundaries,), backward=False, contention=True, what="balanced route metadata"
     )
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("defer", [False, True])
+def test_cute_pre_gdr(packed, defer):
+    """Cover contiguous and short documents including the backward tile lookahead."""
+    from megatron.core import parallel_state
+    from megatron.core.fusions import fused_pre_kda as pre
+    from tests.unit_tests.test_utilities import Utils
+
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("packed FP32 operations require Blackwell")
+    pytest.importorskip("cutlass.cute")
+    if Utils.world_size % 2 or pre.causal_conv1d_bwd_function is None:
+        pytest.skip("needs CP2 and causal-conv1d")
+    Utils.initialize_model_parallel(1, 1, context_parallel_size=2)
+    try:
+        group = parallel_state.get_context_parallel_group()
+        generator = torch.Generator(device="cuda").manual_seed(70 + group.rank())
+
+        def sample(*shape):
+            return torch.randn(*shape, device="cuda", generator=generator, dtype=torch.bfloat16)
+
+        heads = 4
+        channels = heads * 128
+        tokens = 256 if packed else 96
+        inputs = [sample(tokens, 1, c) for c in (3 * channels, channels, channels, heads)]
+        inputs.append(sample(3 * channels, 1, 4) * 0.1)
+        for value in inputs:
+            value.requires_grad_()
+        ends = [0, 1, 65, 254, 257, 258, 385, 512] if packed else [0, 2 * tokens]
+        # Offsets can be a strided column of the packer's metadata.
+        cu = torch.tensor(ends, device="cuda", dtype=torch.int32)
+        if packed:
+            cu = torch.stack((cu, torch.zeros_like(cu)), dim=-1)[:, 0]
+        kwargs = dict(num_heads=heads, head_dim=128, cp_group=group, cu_seqlens=cu)
+        with pytest.raises(ValueError, match="chunkwise CP"):
+            pre.fused_streamed_pre_kda(
+                *inputs, None, backend="cute", **{**kwargs, "cp_group": None}
+            )
+        with deterministic_algorithms(True), pytest.raises(RuntimeError, match="atomic"):
+            pre.fused_streamed_pre_kda(*inputs, None, backend="cute", **kwargs)
+
+        expected = pre.fused_streamed_pre_kda(*inputs, None, **kwargs)
+        if defer:
+            # The reference V projection does not normalize. Rotate each
+            # Q/K plane into that lane, including its CP halo and filter.
+            qkv, raw, gate, beta, weight = inputs
+            unnormalized = []
+            for shift in (2 * channels, channels):
+                planes = pre.fused_streamed_pre_kda(
+                    qkv.roll(shift, -1), raw, gate, beta, weight.roll(shift, 0), None, **kwargs
+                )
+                unnormalized.append(planes[2])
+            expected = (*unnormalized, *expected[2:])
+        actual = pre.fused_streamed_pre_kda(
+            *inputs, None, backend="cute", defer_qk_l2norm=defer, **kwargs
+        )
+        # Backward reconstructs Q/K SiLU except for the three boundary rows.
+        saved = actual[0].grad_fn.saved_tensors
+        assert not any(t is not None and t.numel() == tokens * 2 * channels for t in saved)
+        assert any(t is not None and t.shape == (3, 2 * channels) for t in saved) == (not defer)
+        grad = [sample(*out.shape).to(out.dtype) * 0.01 for out in expected]
+        if packed:
+            # A contiguous gradient can still start at a non-vector-aligned offset.
+            grad[0] = sample(grad[0].numel() + 1)[1:].view_as(grad[0])
+        reference = torch.autograd.grad(expected, inputs, [g.clone() for g in grad])
+        result = torch.autograd.grad(actual, inputs, grad)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(result[:-1], reference[:-1], rtol=0, atol=0)
+        got, want = result[-1], reference[-1]
+        error = (got.float() - want.float()).norm()
+        assert error <= 1e-3 * want.float().norm()
+    finally:
+        Utils.destroy_model_parallel()

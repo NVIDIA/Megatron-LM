@@ -128,3 +128,74 @@ def test_fused_gated_norm_kernel_replays(gate_activation, gate_dtype):
     )
     assert outputs["out"].dtype == torch.bfloat16
     assert len(grads) == 3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("zero_centered", [True, False])
+def test_kda_mxfp8_output(zero_centered):
+    """Both GEMM operands and all three gradients must match the two-stage baseline."""
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("requires Blackwell")
+    pytest.importorskip("transformer_engine.pytorch")
+    tex = pytest.importorskip("transformer_engine_torch")
+    from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+
+    from megatron.core.fusions.fused_gated_norm import fused_gated_norm
+    from megatron.core.fusions.kda.output import _has_swizzled_scales, fused_output
+
+    if not _has_swizzled_scales():
+        pytest.skip("requires TE with pre-swizzled scales")
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    gen = torch.Generator(device=device).manual_seed(415)
+    x = torch.randn(1, 256, 3, 128, device=device, dtype=torch.bfloat16, generator=gen)
+    gate = torch.randn(x.shape, device=device, dtype=x.dtype, generator=gen)
+    weight = torch.randn(128, device=device, dtype=x.dtype, generator=gen)
+    # Cover exact and adjacent E4M3 scale boundaries, plus a full zero block.
+    x[:, :32, 0] = 0
+    x[:, 32:64, 0] = 1
+    gate[:, 32:64, 0] = 0
+    weight[:4] = torch.tensor([3.5, 3.515625, 4.0, -3.5], device=device) - int(zero_centered)
+    inputs = tuple(t.requires_grad_() for t in (x, gate, weight))
+    eps = 1e-5
+    baseline = fused_gated_norm(*inputs, eps, zero_centered, "sigmoid").view(256, 1, -1)
+    q = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+    wanted = q(baseline.detach())
+
+    def swizzled(scales):
+        m, n = scales.shape
+        return scales.reshape(m // 128, 4, 32, n // 4, 4).permute(0, 3, 2, 1, 4).contiguous()
+
+    dy = torch.randn(baseline.shape, device=device, dtype=x.dtype, generator=gen)
+    expected = torch.autograd.grad(baseline, inputs, dy)
+    for _ in range(2):
+        actual = fused_output(*inputs, eps, zero_centered)
+        assert actual._with_gemm_swizzled_scales
+        assert torch.equal(
+            actual._rowwise_scale_inv.flatten(), swizzled(wanted._rowwise_scale_inv).flatten()
+        )
+        assert torch.equal(
+            actual._columnwise_scale_inv.flatten(),
+            swizzled(wanted._columnwise_scale_inv.T).flatten(),
+        )
+        for name in ("_rowwise_data", "_columnwise_data"):
+            assert torch.equal(
+                getattr(actual, name).view(torch.uint8), getattr(wanted, name).view(torch.uint8)
+            )
+        actual.update_usage(rowwise_usage=False)
+        assert actual._rowwise_data is None and actual._rowwise_scale_inv is None
+        got = torch.autograd.grad(actual, inputs, dy)
+        torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_kda_output_weight_gradient():
+    """Check the production reduction order and the nonaligned fallback."""
+    from megatron.core.fusions.kda.output import _weight_grad
+
+    gen = torch.Generator(device="cuda").manual_seed(190)
+    partial = torch.randn((98304, 128), device="cuda", generator=gen)
+    for x in (partial, partial[:-1]):
+        actual = _weight_grad(x)
+        assert torch.equal(actual, _weight_grad(x))
+        torch.testing.assert_close(actual, x.sum(0), atol=0, rtol=0)

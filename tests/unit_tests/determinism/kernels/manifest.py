@@ -220,9 +220,28 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "Triton scale packing on Blackwell. End-to-end compact-indexer parity is in the dev suite.",
     ),
     KernelEntry(
+        name="kda_cute_preprocessing",
+        sources=("megatron/core/fusions/kda/pre_gdr.py",),
+        tests=(K + "test_dev_sync_kernels.py",),
+        kind="cute",
+        notes="Check recurrence inputs and CP gradients against Triton. Deterministic mode "
+        "rejects the atomic convolution filter gradient reduction.",
+    ),
+    KernelEntry(
+        name="kda_persistent_scan",
+        sources=(
+            "megatron/core/fusions/kda/gdr.py",
+            "megatron/core/fusions/kda/_frost_bwd.py",
+            "megatron/core/fusions/kda/_frost_summary.py",
+        ),
+        tests=(K + "test_kda_gdr.py",),
+        kind="cute",
+        notes="Packed CP forward and reverse state scans, replay and tokenwise reference.",
+    ),
+    KernelEntry(
         name="kda_recurrence",
         sources=("megatron/core/ssm/gated_delta_net/kda.py",),
-        tests=(K + "test_dev_sync_kernels.py",),
+        tests=(K + "test_kda_gdr.py", K + "test_dev_sync_kernels.py"),
         kind="dispatch",
         notes="KDA gate preparation and the selected FLA chunk_kda forward/backward at CP1, alone "
         "and feeding the fused sigmoid output norm that gdn_gated_output_norm_fusion selects in "
@@ -902,6 +921,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/ssm/gated_delta_net/kda.py",
         ),
         tests=(
+            K + "test_kda_gdr.py",
             K + "test_ssm_kernels.py",
             K + "test_gated_norm.py",
             C + "test_hybrid_model.py",
@@ -939,7 +959,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="gdn_gated_output_norm_fusion",
-        sources=("megatron/core/fusions/fused_gated_norm.py",),
+        sources=(
+            "megatron/core/fusions/fused_gated_norm.py",
+            "megatron/core/fusions/kda/output.py",
+        ),
         tests=(K + "test_gated_norm.py",),
         kind="triton",
         notes="GatedDeltaNet._apply_gated_norm (SiLU) and KimiDeltaAttention._apply_gated_norm "
