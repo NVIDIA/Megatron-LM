@@ -300,3 +300,424 @@ def test_retry_stages_only_overlapped_reused_mxfp8_buffers(monkeypatch):
     overlapped._copy_main_params_to_param_buffer.assert_called_once_with()
     nonoverlapped._copy_main_params_to_param_buffer.assert_not_called()
     dedicated_buffer._copy_main_params_to_param_buffer.assert_not_called()
+
+
+def test_retry_restores_configs_and_capacity_factor_on_exception(monkeypatch):
+    training_config = _config(True)
+    model_config = _config(True)
+    decoder_moe = _FakeMoELayer(model_config)
+    mtp_moe = _FakeMoELayer(model_config)
+    model = _FakeModelChunk(model_config, decoder_moe, mtp_moe, nested_mtp=False)
+
+    attempts = 0
+
+    def failing_forward_backward(**_):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            raise RuntimeError("boom on retry")
+        return attempts
+
+    fake_stash_manager = SimpleNamespace(
+        overflow=None, host_spill=None, release_stash_buffers=lambda: None
+    )
+    monkeypatch.setattr(PagedStashManager, "STASH_MGR", fake_stash_manager)
+    runner = PagedStashRunner(
+        config=training_config,
+        copy_main_params=False,
+        model=[model],
+        optimizer=None,
+        forward_backward_func=failing_forward_backward,
+    )
+    runner.check_moe_overflow = lambda: (1, 0, 0)
+
+    with pytest.raises(RuntimeError, match="boom on retry"):
+        runner(
+            model=[model], data_iterator=None, num_microbatches=1, seq_length=1, forward_only=False
+        )
+
+    assert attempts == 2
+    assert training_config.moe_paged_stash is True
+    assert model_config.moe_paged_stash is True
+    assert decoder_moe.token_dispatcher._comm_manager.moe_expert_rank_capacity_factor == 1.5
+    assert mtp_moe.token_dispatcher._comm_manager.moe_expert_rank_capacity_factor == 1.5
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_retry_resets_router_accumulators_and_metrics_in_place(monkeypatch):
+    import torch.nn.functional as F
+
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
+    from megatron.core.transformer.moe.router import TopKRouter
+
+    class _RouterModel(torch.nn.Module):
+        def __init__(self, config, pg_collection):
+            super().__init__()
+            self.config = config
+            moe = _FakeMoELayer(config)
+            moe.router = TopKRouter(config=config, pg_collection=pg_collection).cuda()
+            moe.router.set_layer_number(1)
+            self.decoder = _FakeStack(_FakeTransformerLayer(moe))
+
+        def zero_grad_buffer(self):
+            for param in self.parameters():
+                if param.grad is not None:
+                    param.grad.zero_()
+
+    Utils.initialize_model_parallel(1, 1)
+    model_parallel_cuda_manual_seed(42)
+    try:
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        common = dict(
+            num_layers=1,
+            hidden_size=32,
+            ffn_hidden_size=64,
+            num_attention_heads=4,
+            num_moe_experts=4,
+            moe_router_topk=2,
+            moe_grouped_gemm=True,
+            moe_use_grouped_tensor=True,
+            moe_token_dispatcher_type="flex",
+            moe_flex_dispatcher_backend="hybridep",
+            moe_expert_rank_capacity_factor=1.5,
+            moe_paged_stash=True,
+            gated_linear_unit=True,
+            bias_activation_fusion=True,
+            activation_func=F.silu,
+            add_bias_linear=False,
+        )
+
+        # Case 1: global_aux_loss + aux-loss-free expert_bias + MoEMetricsTracker
+        cfg1 = TransformerConfig(
+            **common,
+            moe_router_load_balancing_type="global_aux_loss",
+            moe_aux_loss_coeff=0.1,
+            moe_router_enable_expert_bias=True,
+            moe_router_score_function="sigmoid",
+        )
+        m_clean = _RouterModel(cfg1, pg)
+        m_rerun = _RouterModel(cfg1, pg)
+        m_rerun.load_state_dict(m_clean.state_dict())
+
+        torch.manual_seed(123)
+        mb0 = torch.randn(16, 2, 32, device="cuda")
+        mb1 = torch.randn(16, 2, 32, device="cuda") * 3.0 + 1.5
+
+        def run_step(model, batches):
+            for x in batches:
+                probs, _ = model.decoder.layers[0].mlp.router(x)
+                (probs.sum() * 0.01).backward()
+
+        get_moe_metrics_tracker().clear()
+        run_step(m_clean, [mb0, mb1])
+        clean_r = m_clean.decoder.layers[0].mlp.router
+        clean_grad = clean_r.weight.grad.detach().clone()
+        clean_local = clean_r.local_tokens_per_expert.clone()
+        clean_global = clean_r.global_tokens_per_expert.clone()
+        clean_ga = clean_r.ga_steps.clone()
+        clean_metric = (
+            get_moe_metrics_tracker().metrics["global_load_balancing_loss"].values.clone()
+        )
+
+        get_moe_metrics_tracker().clear()
+        rerun_r = m_rerun.decoder.layers[0].mlp.router
+        local_ptr = rerun_r.local_tokens_per_expert.data_ptr()
+        global_ptr = rerun_r.global_tokens_per_expert.data_ptr()
+        ga_ptr = rerun_r.ga_steps.data_ptr()
+
+        fake_stash_manager = SimpleNamespace(
+            overflow=None, host_spill=None, release_stash_buffers=lambda: None
+        )
+        monkeypatch.setattr(PagedStashManager, "STASH_MGR", fake_stash_manager)
+        runner = PagedStashRunner(
+            config=cfg1,
+            copy_main_params=False,
+            model=[m_rerun],
+            optimizer=None,
+            forward_backward_func=lambda **kw: run_step(m_rerun, list(kw["data_iterator"][0])),
+        )
+        overflows = iter([(1, 0, 0), (0, 0, 0)])
+        runner.check_moe_overflow = lambda: next(overflows)
+        runner(
+            model=[m_rerun],
+            data_iterator=iter([mb0, mb1]),
+            num_microbatches=2,
+            seq_length=16,
+            forward_only=False,
+        )
+
+        torch.testing.assert_close(rerun_r.weight.grad, clean_grad, rtol=0, atol=0)
+        torch.testing.assert_close(rerun_r.local_tokens_per_expert, clean_local, rtol=0, atol=0)
+        torch.testing.assert_close(rerun_r.global_tokens_per_expert, clean_global, rtol=0, atol=0)
+        torch.testing.assert_close(rerun_r.ga_steps, clean_ga, rtol=0, atol=0)
+        torch.testing.assert_close(
+            get_moe_metrics_tracker().metrics["global_load_balancing_loss"].values,
+            clean_metric,
+            rtol=0,
+            atol=0,
+        )
+        assert rerun_r.local_tokens_per_expert.data_ptr() == local_ptr
+        assert rerun_r.global_tokens_per_expert.data_ptr() == global_ptr
+        assert rerun_r.ga_steps.data_ptr() == ga_ptr
+
+        # Case 2: micro-batch Quantile Balancing accumulators
+        cfg2 = TransformerConfig(
+            **common,
+            moe_router_load_balancing_type="quantile_balancing",
+            moe_aux_loss_coeff=0.0,
+            moe_router_score_function="sigmoid",
+            moe_router_quantile_balancing_estimation_scope="micro_batch",
+        )
+        m_qb_clean = _RouterModel(cfg2, pg)
+        m_qb_rerun = _RouterModel(cfg2, pg)
+        m_qb_rerun.load_state_dict(m_qb_clean.state_dict())
+
+        run_step(m_qb_clean, [mb0, mb1])
+        clean_qb_r = m_qb_clean.decoder.layers[0].mlp.router
+        rerun_qb_r = m_qb_rerun.decoder.layers[0].mlp.router
+        qb_accum_ptr = rerun_qb_r.qb_beta_accum.data_ptr()
+        qb_count_ptr = rerun_qb_r.qb_beta_count.data_ptr()
+
+        runner2 = PagedStashRunner(
+            config=cfg2,
+            copy_main_params=False,
+            model=[m_qb_rerun],
+            optimizer=None,
+            forward_backward_func=lambda **kw: run_step(m_qb_rerun, list(kw["data_iterator"][0])),
+        )
+        overflows2 = iter([(1, 0, 0), (0, 0, 0)])
+        runner2.check_moe_overflow = lambda: next(overflows2)
+        runner2(
+            model=[m_qb_rerun],
+            data_iterator=iter([mb0, mb1]),
+            num_microbatches=2,
+            seq_length=16,
+            forward_only=False,
+        )
+
+        torch.testing.assert_close(
+            rerun_qb_r.qb_beta_accum, clean_qb_r.qb_beta_accum, rtol=0, atol=0
+        )
+        assert rerun_qb_r.qb_beta_count.item() == clean_qb_r.qb_beta_count.item() == 2
+        assert rerun_qb_r.qb_beta_accum.data_ptr() == qb_accum_ptr
+        assert rerun_qb_r.qb_beta_count.data_ptr() == qb_count_ptr
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_retry_restores_router_bias_and_qb_state_with_finalize_model_grads(monkeypatch):
+    """Retrying after finalize_model_grads must apply bias/QB updates exactly once, in place."""
+    import torch.nn.functional as F
+
+    from megatron.core.distributed.finalize_model_grads import finalize_model_grads
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
+    from megatron.core.transformer.moe.router import TopKRouter
+
+    class _RouterModel(torch.nn.Module):
+        def __init__(self, config, pg_collection):
+            super().__init__()
+            self.config = config
+            self.ddp_config = SimpleNamespace(use_megatron_fsdp=False)
+            moe = _FakeMoELayer(config)
+            moe.router = TopKRouter(config=config, pg_collection=pg_collection).cuda()
+            moe.router.set_layer_number(1)
+            self.decoder = _FakeStack(_FakeTransformerLayer(moe))
+
+        def finish_grad_sync(self, force_all_reduce=False):
+            pass
+
+        def zero_grad_buffer(self):
+            for param in self.parameters():
+                if param.grad is not None:
+                    param.grad.zero_()
+
+    Utils.initialize_model_parallel(1, 1)
+    model_parallel_cuda_manual_seed(42)
+    try:
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        common = dict(
+            num_layers=1,
+            hidden_size=32,
+            ffn_hidden_size=64,
+            num_attention_heads=4,
+            num_moe_experts=4,
+            moe_router_topk=2,
+            moe_grouped_gemm=True,
+            moe_use_grouped_tensor=True,
+            moe_token_dispatcher_type="flex",
+            moe_flex_dispatcher_backend="hybridep",
+            moe_expert_rank_capacity_factor=1.5,
+            moe_paged_stash=True,
+            gated_linear_unit=True,
+            bias_activation_fusion=True,
+            activation_func=F.silu,
+            add_bias_linear=False,
+        )
+
+        torch.manual_seed(123)
+        mb0 = torch.randn(16, 2, 32, device="cuda") * 2.0 + 1.0
+        mb1 = torch.randn(16, 2, 32, device="cuda") * 3.0 + 1.5
+
+        def run_step_with_finalize(model, batches):
+            for x in batches:
+                probs, _ = model.decoder.layers[0].mlp.router(x)
+                (probs.sum() * 0.01).backward()
+            finalize_model_grads([model])
+
+        fake_stash_manager = SimpleNamespace(
+            overflow=None, host_spill=None, release_stash_buffers=lambda: None
+        )
+        monkeypatch.setattr(PagedStashManager, "STASH_MGR", fake_stash_manager)
+
+        # Case 1: aux-loss-free expert_bias + global_aux_loss + MoEMetricsTracker
+        cfg1 = TransformerConfig(
+            **common,
+            moe_router_load_balancing_type="global_aux_loss",
+            moe_aux_loss_coeff=0.1,
+            moe_router_enable_expert_bias=True,
+            moe_router_bias_update_rate=1e-3,
+            moe_router_score_function="sigmoid",
+        )
+        m_clean = _RouterModel(cfg1, pg)
+        m_rerun = _RouterModel(cfg1, pg)
+        m_rerun.load_state_dict(m_clean.state_dict())
+
+        get_moe_metrics_tracker().clear()
+        run_step_with_finalize(m_clean, [mb0, mb1])
+        clean_r = m_clean.decoder.layers[0].mlp.router
+        clean_bias = clean_r.expert_bias.clone()
+        clean_grad = clean_r.weight.grad.detach().clone()
+        clean_metric = (
+            get_moe_metrics_tracker().metrics["global_load_balancing_loss"].values.clone()
+        )
+        assert torch.count_nonzero(clean_bias) > 0
+
+        get_moe_metrics_tracker().clear()
+        rerun_r = m_rerun.decoder.layers[0].mlp.router
+        bias_ptr = rerun_r.expert_bias.data_ptr()
+        runner1 = PagedStashRunner(
+            config=cfg1,
+            copy_main_params=False,
+            model=[m_rerun],
+            optimizer=None,
+            forward_backward_func=lambda **kw: run_step_with_finalize(
+                m_rerun, list(kw["data_iterator"][0])
+            ),
+        )
+        overflows1 = iter([(1, 0, 0), (0, 0, 0)])
+        runner1.check_moe_overflow = lambda: next(overflows1)
+        runner1(
+            model=[m_rerun],
+            data_iterator=iter([mb0, mb1]),
+            num_microbatches=2,
+            seq_length=16,
+            forward_only=False,
+        )
+
+        torch.testing.assert_close(rerun_r.expert_bias, clean_bias, rtol=0, atol=0)
+        torch.testing.assert_close(rerun_r.weight.grad, clean_grad, rtol=0, atol=0)
+        torch.testing.assert_close(
+            get_moe_metrics_tracker().metrics["global_load_balancing_loss"].values,
+            clean_metric,
+            rtol=0,
+            atol=0,
+        )
+        assert rerun_r.expert_bias.data_ptr() == bias_ptr
+        assert runner1._saved_router_state == []
+
+        # Case 2: micro-batch Quantile Balancing (qb_beta)
+        cfg2 = TransformerConfig(
+            **common,
+            moe_router_load_balancing_type="quantile_balancing",
+            moe_aux_loss_coeff=0.0,
+            moe_router_score_function="sigmoid",
+            moe_router_quantile_balancing_estimation_scope="micro_batch",
+        )
+        m_mb_clean = _RouterModel(cfg2, pg)
+        m_mb_rerun = _RouterModel(cfg2, pg)
+        m_mb_rerun.load_state_dict(m_mb_clean.state_dict())
+
+        run_step_with_finalize(m_mb_clean, [mb0, mb1])
+        clean_mb_r = m_mb_clean.decoder.layers[0].mlp.router
+        assert torch.count_nonzero(clean_mb_r.qb_beta) > 0
+
+        rerun_mb_r = m_mb_rerun.decoder.layers[0].mlp.router
+        qb_beta_ptr = rerun_mb_r.qb_beta.data_ptr()
+        runner2 = PagedStashRunner(
+            config=cfg2,
+            copy_main_params=False,
+            model=[m_mb_rerun],
+            optimizer=None,
+            forward_backward_func=lambda **kw: run_step_with_finalize(
+                m_mb_rerun, list(kw["data_iterator"][0])
+            ),
+        )
+        overflows2 = iter([(1, 0, 0), (0, 0, 0)])
+        runner2.check_moe_overflow = lambda: next(overflows2)
+        runner2(
+            model=[m_mb_rerun],
+            data_iterator=iter([mb0, mb1]),
+            num_microbatches=2,
+            seq_length=16,
+            forward_only=False,
+        )
+
+        torch.testing.assert_close(rerun_mb_r.qb_beta, clean_mb_r.qb_beta, rtol=0, atol=0)
+        torch.testing.assert_close(rerun_mb_r.weight.grad, clean_mb_r.weight.grad, rtol=0, atol=0)
+        assert rerun_mb_r.qb_beta.data_ptr() == qb_beta_ptr
+        assert runner2._saved_router_state == []
+
+        # Case 3: global-batch Quantile Balancing (expert_bias + qb_bin_bounds)
+        cfg3 = TransformerConfig(
+            **common,
+            moe_router_load_balancing_type="quantile_balancing",
+            moe_aux_loss_coeff=0.0,
+            moe_router_score_function="sigmoid",
+            moe_router_quantile_balancing_estimation_scope="global_batch",
+            moe_router_qb_bias_space="logit",
+        )
+        m_gb_clean = _RouterModel(cfg3, pg)
+        m_gb_rerun = _RouterModel(cfg3, pg)
+        m_gb_rerun.load_state_dict(m_gb_clean.state_dict())
+
+        initial_bounds = m_gb_clean.decoder.layers[0].mlp.router.qb_bin_bounds.clone()
+        run_step_with_finalize(m_gb_clean, [mb0, mb1])
+        clean_gb_r = m_gb_clean.decoder.layers[0].mlp.router
+        assert torch.count_nonzero(clean_gb_r.expert_bias) > 0
+        assert not torch.equal(clean_gb_r.qb_bin_bounds, initial_bounds)
+
+        rerun_gb_r = m_gb_rerun.decoder.layers[0].mlp.router
+        gb_bias_ptr = rerun_gb_r.expert_bias.data_ptr()
+        gb_bounds_ptr = rerun_gb_r.qb_bin_bounds.data_ptr()
+        runner3 = PagedStashRunner(
+            config=cfg3,
+            copy_main_params=False,
+            model=[m_gb_rerun],
+            optimizer=None,
+            forward_backward_func=lambda **kw: run_step_with_finalize(
+                m_gb_rerun, list(kw["data_iterator"][0])
+            ),
+        )
+        overflows3 = iter([(1, 0, 0), (0, 0, 0)])
+        runner3.check_moe_overflow = lambda: next(overflows3)
+        runner3(
+            model=[m_gb_rerun],
+            data_iterator=iter([mb0, mb1]),
+            num_microbatches=2,
+            seq_length=16,
+            forward_only=False,
+        )
+
+        torch.testing.assert_close(rerun_gb_r.expert_bias, clean_gb_r.expert_bias, rtol=0, atol=0)
+        torch.testing.assert_close(
+            rerun_gb_r.qb_bin_bounds, clean_gb_r.qb_bin_bounds, rtol=0, atol=0
+        )
+        torch.testing.assert_close(rerun_gb_r.weight.grad, clean_gb_r.weight.grad, rtol=0, atol=0)
+        assert rerun_gb_r.expert_bias.data_ptr() == gb_bias_ptr
+        assert rerun_gb_r.qb_bin_bounds.data_ptr() == gb_bounds_ptr
+        assert runner3._saved_router_state == []
+    finally:
+        Utils.destroy_model_parallel()
