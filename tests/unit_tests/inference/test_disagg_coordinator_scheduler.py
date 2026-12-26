@@ -115,6 +115,33 @@ def test_prefill_reservations_use_advertised_handoff_bound_and_fifo_queue():
     assert flow.prefill_load(b"prefill") == (0, 1, 1)
 
 
+def test_cancel_queued_requests_preserves_fifo_and_engine_cleanup():
+    flow = DisaggCoordinatorScheduler()
+    flow.register_engine("p", PREFILL, [_meta()])
+    flow.register_engine("d", DECODE, [_meta(request_capacity=1)])
+    flow.assign_engine(PREFILL, 6, "p")
+    assert flow.try_reserve_prefill("p", 6, 0)
+    flow.enqueue_prefill("p", 5, 0)
+    flow.enqueue_prefill("p", 2, 0)
+    for request_id in (8, 6, 3):
+        flow.assign_engine(DECODE, request_id, "d")
+        flow.enqueue("d", request_id, [bytes([request_id])], 0)
+
+    assert flow.remove_queued(6)
+    assert not flow.remove_queued(6)
+    assert flow.reserved_engine(PREFILL, 6) == "p"
+    assert flow.decode_load("d") == (2, 0, 0)
+    first = flow.pop_next_admissible("d")
+    assert (first.request_id, first.payload) == (8, [b"\x08"])
+    assert flow.pop_next_admissible("d") is None
+    assert flow.remove_queued(3)
+    assert flow.decode_load("d") == (0, 1, 0)
+    assert not flow.has_queued("d")
+    assert flow.remove_queued(5)
+    assert flow.pop_queued_for_engine("p") == [2]
+    assert not flow.remove_queued(5)
+
+
 def test_available_fraction_uses_binding_request_or_state_capacity():
     flow = DisaggCoordinatorScheduler()
     flow.register_engine(b"decode", "decode", [_meta(request_capacity=4, ssm_slot_capacity=8)])
