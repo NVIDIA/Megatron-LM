@@ -384,18 +384,25 @@ class DisaggCoordinatorScheduler:
         return self._release(self._decode, request_id)
 
     def remove_queued(self, request_id: int) -> bool:
-        """Remove a queued request and report whether one was found."""
+        """Remove a queued request without rebuilding unrelated engine queues."""
 
         for state in (self._prefill, self._decode):
-            for identity, queue in list(state.queues.items()):
-                remaining = deque(item for item in queue if item.request_id != request_id)
-                if len(remaining) == len(queue):
+            # A handoff can wait for decode while still holding its prefill reservation.
+            if request_id in state.reservations:
+                continue
+            assigned = state.assignments.get(request_id)
+            identities = (assigned,) if assigned is not None else state.queues
+            for identity in identities:
+                queue = state.queues.get(identity)
+                if not queue:
                     continue
-                if remaining:
-                    state.queues[identity] = remaining
-                else:
-                    state.queues.pop(identity, None)
-                return True
+                for index, item in enumerate(queue):
+                    if item.request_id != request_id:
+                        continue
+                    del queue[index]
+                    if not queue:
+                        del state.queues[identity]
+                    return True
         return False
 
     def pop_queued_for_engine(self, identity) -> List[int]:
