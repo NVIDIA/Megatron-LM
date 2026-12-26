@@ -13,6 +13,7 @@ helpers, the public sync bridge (``submit``/``run_sync``), and the private
 import asyncio
 import concurrent.futures
 import threading
+import weakref
 from typing import Any, Coroutine, List, Optional, Tuple, Type, Union
 
 import torch.distributed as dist
@@ -235,6 +236,55 @@ class _CoordinatorRuntime:
         return self._coord_addr
 
 
+async def _shutdown_engines(
+    engine: "DynamicInferenceEngine",
+    coord_runtime: "Optional[_CoordinatorRuntime]",
+    is_primary: bool,
+) -> None:
+    """Stop the engines and tear down the coordinator runtime, on the runtime loop.
+
+    The primary rank stops the engine on every rank through the coordinator; a worker rank
+    waits until its engine loop has stopped.
+    """
+    if is_primary:
+        assert coord_runtime is not None and coord_runtime.client is not None
+        # The coordinator only honors STOP from PAUSED or SUSPENDED. If
+        # the engine is RUNNING (the typical state at shutdown), pause
+        # first so the STOP isn't ignored.
+        if engine.state == EngineState.RUNNING:
+            coord_runtime.client.pause_engines()
+            await engine.wait_until(EngineState.PAUSED)
+        coord_runtime.client.stop_engines()
+        await engine.wait_until(EngineState.STOPPED)
+        await coord_runtime.teardown()
+    else:
+        await engine.engine_loop_task
+
+
+def _shut_down_dropped_runtime(
+    loop_manager: _EventLoopManager,
+    engine: "DynamicInferenceEngine",
+    coord_runtime: _CoordinatorRuntime,
+    is_primary: bool,
+) -> None:
+    """Shut down the runtime of an instance that was dropped without ``shutdown()``.
+
+    Called by ``weakref.finalize`` once the instance is garbage collected, on whichever thread
+    released it, the runtime loop's own thread included. So it only schedules the shutdown on
+    the runtime loop and returns. The shutdown is the one ``shutdown()`` runs; afterwards the
+    loop stops and its thread exits, which releases the engine and its memory.
+    """
+
+    async def shut_down() -> None:
+        try:
+            await _shutdown_engines(engine, coord_runtime, is_primary)
+        finally:
+            loop = asyncio.get_running_loop()
+            loop.call_soon(loop.stop)
+
+    loop_manager.submit(shut_down())
+
+
 class _MegatronLLMBase:
     """Private base shared by ``MegatronLLM`` and ``MegatronAsyncLLM``.
 
@@ -257,6 +307,11 @@ class _MegatronLLMBase:
     - **Coordinator mode** (``use_coordinator=True``): a background event loop
       hosts the engine pipeline and an :class:`InferenceClient` (on global
       rank 0). Only the primary rank may submit requests via ``generate``.
+
+    In coordinator mode, ``shutdown()`` (or leaving a ``with`` block) releases the
+    engine. An instance garbage collected without it is shut down in the
+    background, unless ``serve()`` started a frontend on it. One still alive at
+    interpreter exit is not shut down, but it does not keep the process from exiting.
 
     ``model`` must be in eval mode before construction; this class does not
     modify the model state.
@@ -324,6 +379,7 @@ class _MegatronLLMBase:
         self._coord_runtime: "Optional[_CoordinatorRuntime]" = None
         self._shutdown_called: bool = False
         self._serve_started: bool = False
+        self._shutdown_on_drop: "Optional[weakref.finalize]" = None
 
         if use_coordinator:
             loop_manager = _EventLoopManager()
@@ -347,6 +403,19 @@ class _MegatronLLMBase:
                 raise
             self._loop_manager = loop_manager
             self._coord_runtime = coord_runtime
+            # Nothing on the runtime loop refers to this instance, but the engine loop task there
+            # keeps the engine, its memory and the coordinator alive until shutdown(). So shut
+            # the runtime down when this instance is dropped without it. Not at interpreter exit:
+            # other ranks may have exited by then, and the coordinator, a daemon, cannot block it.
+            self._shutdown_on_drop = weakref.finalize(
+                self,
+                _shut_down_dropped_runtime,
+                loop_manager,
+                engine,
+                coord_runtime,
+                is_primary_rank,
+            )
+            self._shutdown_on_drop.atexit = False
 
     # ---- properties ----
 
@@ -424,6 +493,17 @@ class _MegatronLLMBase:
 
         stop_text_gen_server()
         self._serve_started = False
+
+    def _cancel_shutdown_on_drop(self) -> None:
+        """Stop a later drop of this instance from shutting its runtime down.
+
+        ``shutdown()`` calls it because it tears the runtime down itself. ``serve()`` calls it
+        once its HTTP frontend is listening, because the frontend serves from the runtime
+        without referring to this instance, so dropping the instance must not stop the engines
+        under the frontend.
+        """
+        if self._shutdown_on_drop is not None:
+            self._shutdown_on_drop.detach()
 
     def _assert_primary(self) -> None:
         if not self._is_primary_rank:
@@ -580,19 +660,7 @@ class _MegatronLLMBase:
         await self._engine.wait_until(EngineState.RESUMED)
 
     async def _shutdown_impl(self) -> None:
-        if self._is_primary_rank:
-            assert self._coord_runtime is not None and self._coord_runtime.client is not None
-            # The coordinator only honors STOP from PAUSED or SUSPENDED. If
-            # the engine is RUNNING (the typical state at shutdown), pause
-            # first so the STOP isn't ignored.
-            if self._engine.state == EngineState.RUNNING:
-                self._coord_runtime.client.pause_engines()
-                await self._engine.wait_until(EngineState.PAUSED)
-            self._coord_runtime.client.stop_engines()
-            await self._engine.wait_until(EngineState.STOPPED)
-            await self._coord_runtime.teardown()
-        else:
-            await self._engine.engine_loop_task
+        await _shutdown_engines(self._engine, self._coord_runtime, self._is_primary_rank)
 
     async def _wait_for_shutdown_impl(self) -> None:
         await self._engine.engine_loop_task
