@@ -43,6 +43,7 @@ from megatron.core.inference.inference_request import (
 from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.utils import get_asyncio_loop
+from tests.unit_tests.inference.coordinator_test_utils import make_llama_style_tokenizer
 from tests.unit_tests.test_utilities import Utils
 
 try:
@@ -1482,6 +1483,40 @@ class TestEngineReplyDetokenization:
         body = msgpack.packb({"request_id": 5, "generated_tokens": [1, 2]}, use_bin_type=True)
         handle_engine_reply(coordinator, b"rank_0", metadata, [body])
         coordinator.tokenizer.detokenize.assert_called_once()
+
+    def test_decodes_after_the_prompt(self, tmp_path):
+        """The text reads as it does after the prompt, though the reply leaves the prompt out."""
+        coordinator = self._coordinator()
+        coordinator.tokenizer = make_llama_style_tokenizer(tmp_path)
+        request = DynamicInferenceRequest(
+            request_id=5,
+            prompt_tokens=torch.tensor([3]),  # ▁Hello
+            sampling_params=SamplingParams(),
+            generated_tokens=[4, 4],  # ▁world ▁world
+        )
+        metadata, *bodies = _engine_reply_frames([request.serialize()])
+        handle_engine_reply(coordinator, b"rank_0", msgpack.unpackb(metadata, raw=False), bodies)
+        body = coordinator.router_socket.send_multipart.call_args.args[0][-1]
+        reply = msgpack.unpackb(body, raw=False)
+        assert reply["prompt_tokens"] is None
+        assert reply["generated_text"] == " world world"
+        # The prompt's last ids serve only the coordinator.
+        assert "prompt_context_tokens" not in reply
+
+    def test_decodes_after_a_preexpanded_image_prompt(self, tmp_path):
+        """The prompt's last ids may hold the model's image sentinel (LLaVA's -200)."""
+        coordinator = self._coordinator()
+        coordinator.tokenizer = make_llama_style_tokenizer(tmp_path)
+        request = DynamicInferenceRequest(
+            request_id=5,
+            prompt_tokens=torch.tensor([-200, -200, 3]),  # 2 image positions, ▁Hello
+            sampling_params=SamplingParams(),
+            generated_tokens=[4, 4],  # ▁world ▁world
+        )
+        metadata, *bodies = _engine_reply_frames([request.serialize()])
+        handle_engine_reply(coordinator, b"rank_0", msgpack.unpackb(metadata, raw=False), bodies)
+        body = coordinator.router_socket.send_multipart.call_args.args[0][-1]
+        assert msgpack.unpackb(body, raw=False)["generated_text"] == " world world"
 
     def test_forwards_the_body_untouched_when_it_did_not(self):
         """The opt-out is the whole point: the body is never decoded."""
