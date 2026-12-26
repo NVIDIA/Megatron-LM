@@ -123,6 +123,7 @@ def configure_gtp_remat(
         fp8=transformer_config.fp8 is not None,
         calculate_per_token_loss=transformer_config.calculate_per_token_loss,
         reduce_scatter_with_fp32_accumulation=reduce_scatter_with_fp32_accumulation,
+        wgrad_rs_lag=transformer_config.gtp_remat_wgrad_rs_lag,
     )
     if nccl_ub:
         if pg_collection is None:

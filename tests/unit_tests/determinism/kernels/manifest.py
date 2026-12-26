@@ -1409,9 +1409,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/tensor_parallel/gtp_placements.py",
         ),
         kind="dispatch",
-        tests=("tests/unit_tests/determinism/kernels/test_gtp_capture_collectives.py",),
+        tests=(
+            "tests/unit_tests/determinism/kernels/test_gtp_capture_collectives.py",
+            "tests/unit_tests/generalized_tensor_parallel/test_gtp_wgrad_rs_lag.py",
+        ),
         notes="Multi-rank bit-exact CUDA graph replay of repeated single/grouped TE weight "
-        "gathers and gradient reduce-scatters, including automatic full-iteration GTP-stream dispatch.",
+        "gathers and gradient reduce-scatters, including automatic full-iteration GTP-stream "
+        "dispatch and lag-K event-guarded symmetric wgrad buffer reuse.",
     ),
     KernelEntry(
         name="gtp_fp8_checkpoint_casts",

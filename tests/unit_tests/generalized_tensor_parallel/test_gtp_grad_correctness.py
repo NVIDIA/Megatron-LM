@@ -32,7 +32,10 @@ from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
 if not HAVE_GTP:
     pytest.skip("GTP requires TransformerEngine >= 2.19", allow_module_level=True)
 
-from megatron.core.tensor_parallel.generalized_tensor_parallelism import GTPShardedParam
+from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
+    GTPShardedParam,
+    wait_for_gtp_grad_reduction_on_current_stream,
+)
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (  # noqa: F401
     _run_distributed,
     _torchrun_dist_init,
@@ -159,6 +162,7 @@ def _run_one_backward(ddp_model, rank, calculate_per_token_loss=False):
         out, _ = layer(out, attention_mask=None)
     loss = out.float().mean()
     loss.backward()
+    wait_for_gtp_grad_reduction_on_current_stream()
     # Sync ONCE: finish_grad_sync() triggers the (single) grad reduction for
     # overlap_grad_reduce=False. Do NOT also call start_grad_sync() — that double-
     # reduces, which is idempotent at full-DP size but halves at replicate size.
@@ -221,6 +225,7 @@ def _run_wide_backward(
         if replay_context is not None:
             replay_context.finalize(out)
     out.float().square().mean().backward()
+    wait_for_gtp_grad_reduction_on_current_stream()
     ddp_model.finish_grad_sync()
 
     from megatron.core import parallel_state as ps
@@ -528,6 +533,7 @@ def _run_step_distopt(ddp_model, optim, rank):
         out, _ = layer(out, attention_mask=None)
     loss = out.float().mean()
     loss.backward()
+    wait_for_gtp_grad_reduction_on_current_stream()
     # Production order (finalize_model_grads): reduce across DP first, THEN the gtp_remat
     # finalize. The GTP/EGTP expert-grad correction lives in DDP's own
     # expert_gradient_scaling_factor (computed once at construction) -- no separate step here.

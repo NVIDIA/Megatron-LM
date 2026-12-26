@@ -12,6 +12,7 @@ from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
     GTPEmbeddingWeight,
     reset_gtp_state,
     update_gtp_config,
+    wait_for_gtp_grad_reduction_on_current_stream,
     wrap_module_params_gtp,
 )
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (  # noqa: F401
@@ -69,6 +70,7 @@ def test_native_embedding_preserves_fp32_main_grad(dtype, async_reduction, fp32_
         for actual, baseline in zip(outputs, reference_out):
             torch.testing.assert_close(actual, baseline, rtol=0, atol=0)
         (outputs[0].float() * upstream - outputs[1].float() * upstream / 2).sum().backward()
+        wait_for_gtp_grad_reduction_on_current_stream()
         for p, full_gradient in zip(weights, expected):
             wanted = full_gradient.chunk(4, dim=0)[rank]
             assert p.main_grad.dtype == torch.float32
