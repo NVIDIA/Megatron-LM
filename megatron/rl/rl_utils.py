@@ -3269,11 +3269,12 @@ def calculate_grpo_loss(
                 torch.tensor(is_truncation_coef, dtype=old_logprobs.dtype).to(old_logprobs.device),
             )
 
-    loss = (
-        -is_weights * torch.min(ratios * advantages, clamped_ratios * advantages)
-        + kl_beta * kl_term
-        - entropy_weight * entropy_term
-    )
+    loss = -is_weights * torch.min(ratios * advantages, clamped_ratios * advantages)
+    # The diagnostic KL can overflow even with finite logprobs. Keep it off
+    # the loss graph when disabled: multiplying by zero still produces NaNs.
+    if kl_beta != 0.0:
+        loss = loss + kl_beta * kl_term
+    loss = loss - entropy_weight * entropy_term
 
     return loss, kl_term, ratios, entropy_term, truncated_from_above, truncated_from_below
 
