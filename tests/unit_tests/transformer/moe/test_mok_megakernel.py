@@ -1352,7 +1352,7 @@ def test_gate_autograd_accumulation_and_ddp_hooks(
     monkeypatch.setattr(ddp_module, "is_graph_capturing", lambda: False)
     waited, ready = [], []
     bucket = SimpleNamespace(register_grad_ready=lambda param, force: ready.append((param, force)))
-    ddp = SimpleNamespace(
+    ddp = Mock(
         use_forward_hook=True,
         param_to_bucket_group={gate: bucket} if gated else {},
         _finish_param_sync_for_bucket_group=lambda group: waited.append(group),
