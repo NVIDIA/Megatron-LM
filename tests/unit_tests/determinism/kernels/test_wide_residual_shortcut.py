@@ -60,6 +60,64 @@ FORWARD = [
 ]
 
 
+@pytest.mark.skipif(seam.te is None, reason="requires Transformer Engine")
+def test_mm_mxfp8_te_dtype_dispatch(monkeypatch):
+    """TE MXFP8 input dispatch resolves kFloat8E4M3 across TE versions and rejects E5M2."""
+    import transformer_engine.pytorch as te
+    import transformer_engine_torch as tex
+
+    from megatron.core.fusions.wide_residual_shortcut.kernel_utils import allocate_operand
+    from megatron.core.inference.quantization import utils as qutils
+    from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
+
+    rows, hidden = 32, 128
+    operand = allocate_operand((rows, hidden), device="cuda", rowwise=True, columnwise=False)
+    operand._rowwise_data.fill_(0x3C)
+    operand._rowwise_scale_inv.fill_(127)
+    scale_dtype = getattr(torch, "float8_e8m0fnu", torch.uint8)
+    weight = MXFP8Tensor(
+        torch.empty((rows, hidden), device="cuda", dtype=torch.float8_e4m3fn),
+        torch.empty((rows * (hidden // 32),), device="cuda", dtype=scale_dtype),
+        backend="triton",
+    )
+
+    captured = []
+
+    def fake_mm(x_mxfp8, w, out=None):
+        captured.append((x_mxfp8.data, x_mxfp8.scale, w))
+        return torch.zeros((rows, rows), device="cuda", dtype=BF16)
+
+    monkeypatch.setattr(qutils, "HAVE_TORCH_SCALED_MM", True)
+    monkeypatch.setattr(qutils, "_mm_mxfp8_torch", fake_mm)
+    monkeypatch.setattr(
+        MXFP8Tensor, "from_bf16", lambda *a, **k: pytest.fail("unexpected BF16 cast")
+    )
+
+    modes = [False, True] if hasattr(tex, "DType") else [False]
+    for drop_te_dtype in modes:
+        captured.clear()
+        ctx = (
+            patch.object(te, "DType", None, create=True)
+            if drop_te_dtype
+            else patch.object(qutils, "HAVE_TE", True)
+        )
+        with ctx:
+            out = qutils.mm_mxfp8(operand.view(rows, 1, hidden), weight)
+        assert out.shape == (rows, 1, rows)
+        assert len(captured) == 1
+        assert torch.equal(
+            captured[0][0].view(torch.uint8), operand._rowwise_data.view(rows, hidden)
+        )
+        assert torch.equal(captured[0][1].view(torch.uint8), operand._rowwise_scale_inv.view(-1))
+
+    e5m2 = getattr(getattr(te, "DType", None), "kFloat8E5M2", None)
+    if e5m2 is None:
+        e5m2 = tex.DType.kFloat8E5M2
+    operand._fp8_dtype = e5m2
+    with pytest.raises(ValueError, match="rowwise E4M3"):
+        qutils.mm_mxfp8(operand.view(rows, 1, hidden), weight)
+
+
 @QUALIFIED
 @pytest.mark.parametrize("rows,hidden", [(1, 2048), (16, 3072), (33, 160), (128, 96), (129, 256)])
 def test_inference_mxfp8_matches_fp32_cast(rows, hidden):
@@ -211,19 +269,26 @@ def test_backward_graph_replay(rows, hidden, streams, routes, updates, dtype, gr
 
 
 @pytest.mark.parametrize(
-    "depth,streams,columns",
-    [(3, 3, F), (16, 1, F)]
-    + [pytest.param(d, s, T, marks=QUALIFIED) for d, s in [(1, 3), (3, 6), (16, 6)]],
+    "depth,streams,columns,hidden,dtype",
+    [(3, 3, F, 96, F32), (16, 1, F, 96, F32), (3, 3, F, 1536, BF16), (3, 3, F, 1536, F32)]
+    + [pytest.param(d, s, T, 96, F32, marks=QUALIFIED) for d, s in [(1, 3), (3, 6), (16, 6)]],
 )
-def test_interval_replay_matches_forward_bits(depth, streams, columns):
+def test_interval_replay_matches_forward_bits(depth, streams, columns, hidden, dtype):
     """Mixed one-/two-reader intervals replay original states and, with ``columns``, every
     reader's MXFP8 columns from one launch, overwriting all MX padding."""
     seeded()
-    checkpoint = torch.randn(128, streams * 96, device="cuda")
+    checkpoint = torch.randn(128, streams * hidden, device="cuda", dtype=dtype)
     current, states, tapes, references = checkpoint, [checkpoint], [], []
     for step in range(depth):
         _, updates, controllers, gammas = seam.inputs(
-            streams, 1 + step % 2, 96, 128, retention=step % 3 != 0, seed=917 + step
+            streams,
+            1 + step % 2,
+            hidden,
+            128,
+            retention=step % 3 != 0,
+            seed=917 + step,
+            residual_dtype=dtype,
+            logit_dtype=dtype,
         )
         compact = tuple(columns and (step + r) % 2 == 0 for r in range(len(gammas)))
         current, saved, readers = seam.fwd(
@@ -265,6 +330,118 @@ def test_interval_replay_matches_forward_bits(depth, streams, columns):
             terminal_output=terminal,
         )
         return (*previous[1:], terminal, *seam.buffers(operands, columnwise=True))
+
+    graph_replay(execute, expected)
+
+
+@pytest.mark.parametrize(
+    "mixed,hidden,dtype",
+    [
+        (False, 96, F32),
+        (False, 1536, BF16),
+        (False, 1536, F32),
+        pytest.param(True, 256, F32, marks=QUALIFIED),
+    ],
+)
+def test_interval_replay_bf16_and_mixed_readers_graph_replay(mixed, hidden, dtype):
+    """BF16-only and mixed MXFP8/BF16 reader replay match forward bits under poisoned graph replay."""
+    seeded()
+    streams, m = 3, 128
+    checkpoint = torch.randn(m, streams * hidden, device="cuda", dtype=dtype)
+    current, states, tapes = checkpoint, [checkpoint], []
+    bf16_refs, mx_refs = [], []
+    col_reqs, bf16_reqs = [], []
+    # Cover single-reader, two-reader, MXFP8-only, BF16-only, and dual ("both") readers.
+    step_formats = (
+        (("mxfp8", "bf16"), ("both",), ("bf16", "mxfp8"))
+        if mixed
+        else (("bf16",), ("bf16", "bf16"), ("bf16",))
+    )
+    for step, formats in enumerate(step_formats):
+        _, updates, controllers, gammas = seam.inputs(
+            streams,
+            len(formats),
+            hidden,
+            m,
+            retention=step != 1,
+            seed=1100 + step,
+            residual_dtype=dtype,
+            logit_dtype=dtype,
+        )
+        compact = tuple(mixed and (step + r) % 2 == 0 for r in range(len(formats)))
+        current, saved, readers = seam.fwd(
+            (current, updates, controllers, gammas),
+            streams,
+            outputs=formats,
+            output_fp8_compact_scales_for_tp=compact,
+        )
+        step_col_req, step_bf16_req = [], []
+        step_mx_ref, step_bf16_ref = [], []
+        for r, (fmt, operand) in enumerate(zip(formats, readers, strict=True)):
+            want_col = fmt in ("mxfp8", "both")
+            want_bf16 = fmt in ("bf16", "both") and not (not mixed and step == 1 and r == 1)
+            step_col_req.append(want_col)
+            step_bf16_req.append(want_bf16)
+            mx_op, bf16_op = (
+                operand
+                if isinstance(operand, tuple)
+                else ((operand, None) if fmt == "mxfp8" else (None, operand))
+            )
+            step_bf16_ref.append(bf16_op if want_bf16 else None)
+            if want_col:
+                assert mx_op._with_gemm_swizzled_scales == (not compact[r])
+                ref = seam.reference_mxfp8(
+                    seam.normalized_reader(saved, states[-1], r), compact=compact[r]
+                )
+                seam.all_bytes_equal(seam.buffers((mx_op,)), seam.buffers((ref,)))
+                step_mx_ref.append(ref)
+            else:
+                step_mx_ref.append(None)
+        col_reqs.append(tuple(step_col_req))
+        bf16_reqs.append(tuple(step_bf16_req))
+        mx_refs.append(step_mx_ref)
+        bf16_refs.append(step_bf16_ref)
+        tapes.append(saved)
+        states.append(current)
+
+    terminal = torch.empty_like(checkpoint)
+    previous, operands, bf16_acts = replay_interval(
+        checkpoint,
+        tapes,
+        prepare_columns=tuple(col_reqs),
+        prepare_bf16=tuple(bf16_reqs),
+        terminal_output=terminal,
+    )
+    assert previous[0] is checkpoint
+    seam.all_bytes_equal((*previous, terminal), states)
+    for actual_cols, expected_cols in zip(operands, mx_refs, strict=True):
+        for col, ref in zip(actual_cols, expected_cols, strict=True):
+            if ref is None:
+                assert col is None
+            else:
+                seam.assert_columns_equal((col,), (ref,))
+    for actual_bf16, expected_bf16 in zip(bf16_acts, bf16_refs, strict=True):
+        seam.all_bytes_equal(actual_bf16, expected_bf16)
+
+    bf16_buffers = [t for per_tape in bf16_acts for t in per_tape if t is not None]
+    expected = [
+        *states[1:],
+        *(t.clone() for t in seam.buffers(operands, columnwise=True)),
+        *(t.clone() for t in bf16_buffers),
+    ]
+
+    def execute():
+        replay_interval(
+            checkpoint,
+            tapes,
+            outputs=previous[1:],
+            columns=operands,
+            bf16_outputs=bf16_acts,
+            prepare_columns=tuple(col_reqs),
+            prepare_bf16=tuple(bf16_reqs),
+            terminal_output=terminal,
+        )
+        return (*previous[1:], terminal, *seam.buffers(operands, columnwise=True), *bf16_buffers)
 
     graph_replay(execute, expected)
 

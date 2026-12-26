@@ -361,10 +361,15 @@ def mm_mxfp8(x: torch.Tensor | MXFP8Tensor, weight: MXFP8Tensor, out: torch.Tens
             )
         x_mxfp8 = x
     elif HAVE_TE and isinstance(x, TEMXFP8Tensor):
+        import transformer_engine.pytorch as te
         import transformer_engine_torch as tex
 
+        fp8_e4m3 = getattr(getattr(te, "DType", None), "kFloat8E4M3", None)
+        if fp8_e4m3 is None:
+            fp8_e4m3 = tex.DType.kFloat8E4M3
+
         # The seam emits TE storage. A local GEMM already has swizzled scales.
-        if x._rowwise_data is None or x._fp8_dtype != tex.DType.kFloat8E4M3:
+        if x._rowwise_data is None or x._fp8_dtype != fp8_e4m3:
             raise ValueError("MXFP8 matmul requires rowwise E4M3 data")
         if not x._with_gemm_swizzled_scales:
             x = x.detach()
