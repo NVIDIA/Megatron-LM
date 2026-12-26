@@ -12,6 +12,7 @@ from megatron.core.inference.inference_request import (
     DynamicInferenceRequestRecord,
     Status,
 )
+from megatron.core.inference.utils import top_n_logprobs_by_text
 from megatron.core.utils import internal_api
 
 from .requests import RequestEntry
@@ -41,13 +42,10 @@ class StepPostProcessingMixin:
             if request.sampling_params.top_n_logprobs > 0:
                 if request.prompt_top_n_logprobs is None:
                     request.prompt_top_n_logprobs = []
-                detokenize = self.controller.tokenizer.detokenize
+                tokenizer = self.controller.tokenizer
                 for values, token_ids in zip(top_n_log_probs.tolist(), top_n_token_ids.tolist()):
                     request.prompt_top_n_logprobs.append(
-                        {
-                            detokenize([token_id]): value
-                            for value, token_id in zip(values, token_ids)
-                        }
+                        top_n_logprobs_by_text(tokenizer, values, token_ids)
                     )
 
     def _promote_recomputed_prompt_scores(self, entry: RequestEntry) -> None:
@@ -570,12 +568,11 @@ class StepPostProcessingMixin:
 
                 # Process each token's top-n logprobs
                 for top_n_values, top_n_indices in top_n_data_list:
-                    logit_dict = {}
-                    for logprob, logprob_index in zip(
-                        top_n_values.cpu().tolist(), top_n_indices.cpu().tolist()
-                    ):
-                        key = self.controller.tokenizer.detokenize([logprob_index])
-                        logit_dict[key] = logprob
+                    logit_dict = top_n_logprobs_by_text(
+                        self.controller.tokenizer,
+                        top_n_values.cpu().tolist(),
+                        top_n_indices.cpu().tolist(),
+                    )
 
                     # Simple decision: check total count accumulated so far
                     total_accumulated = len(request.prompt_top_n_logprobs) + len(

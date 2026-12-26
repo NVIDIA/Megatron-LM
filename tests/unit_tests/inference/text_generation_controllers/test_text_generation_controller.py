@@ -1312,6 +1312,24 @@ def test_async_sched_log_probs_materializes_decode_top_n_without_padding():
     assert torch.equal(top_n_logprobs[2][0][1], torch.tensor([2]))
 
 
+def test_static_top_n_logprobs_keep_the_most_likely_score_of_tokens_that_decode_alike():
+    """A static top-n text that several candidates decode to keeps the most likely score."""
+    controller = TextGenerationController.__new__(TextGenerationController)
+    texts = {2: "x", 13: "z", 22: "x"}
+    controller.tokenizer = SimpleNamespace(detokenize=lambda tokens: texts[tokens[0]])
+    top_n_logprobs_dict = defaultdict(list)
+
+    # Candidates 2 and 22 decode to the same text; only the first row has started generating.
+    controller._update_top_n_logprobs_dict(
+        torch.tensor([[-0.5, -1.0, -2.0], [-0.5, -1.0, -2.0]]),
+        torch.tensor([[2, 13, 22], [2, 13, 22]]),
+        torch.tensor([True, False]),
+        top_n_logprobs_dict,
+    )
+
+    assert top_n_logprobs_dict == {0: [{"x": -0.5, "z": -1.0}]}
+
+
 def test_async_sched_log_probs_materializes_mtp_and_prefill_rows():
     """Async logprobs preserve variable MTP acceptance and prompt row boundaries."""
     context = _make_async_sched_context(total_request_count=3)
