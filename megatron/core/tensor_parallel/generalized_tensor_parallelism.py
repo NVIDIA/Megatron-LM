@@ -509,6 +509,11 @@ def _drain_wgrad_reduce_scatters(
             return
 
 
+def has_inflight_wgrad_reduce_scatters() -> bool:
+    """Return True if any async GTP wgrad reduce-scatter is pending collection at the fence."""
+    return bool(_INFLIGHT_WGRAD_RS_AT_FENCE) or any(_INFLIGHT_WGRAD_RS.values())
+
+
 def _collect_inflight_wgrad_reduce_scatters() -> None:
     """Add a still-running reduce-scatter's result into main_grad.
 
@@ -623,6 +628,11 @@ def wait_for_gtp_grad_reduction_on_current_stream() -> None:
         cur.wait_stream(s)
     # The optimizer changes the shards next: no gather buffer holds a current weight after this.
     _end_gather_iteration()
+    # Flush deferred symmetric-memory embedding gradients after GTP RS drains/joins (including
+    # during CUDA-graph capture so full-iteration graphs capture the flush before DDP grad sync).
+    from megatron.core.tensor_parallel.gtp_symm_embedding import finalize_symm_embedding_grads
+
+    finalize_symm_embedding_grads(calculate_per_token_loss=GTP_CONFIG.calculate_per_token_loss)
     # AFTER the joins: this fires grad-ready, which can dispatch a DP collective that would
     # race peers' main_grad.add_ still queued on rs_stream.
     if not torch.cuda.is_current_stream_capturing():
@@ -1461,6 +1471,11 @@ def _end_gather_iteration() -> None:
                     plan.consumes = []
             plan.cursor = 0
     _COLD_START_DUE["fwd"] = _COLD_START_DUE["bwd"] = True
+    from megatron.core.tensor_parallel.gtp_symm_embedding import (
+        end_symm_embedding_forward_iteration,
+    )
+
+    end_symm_embedding_forward_iteration()
 
 
 class GTPShardedParam(torch.nn.Parameter):
@@ -3302,6 +3317,92 @@ class GTPEmbeddingWeight(torch.autograd.Function):
         return weight.wgrad_reduce_scatter(grad_output)
 
 
+class GTPEmbeddingLookup(torch.autograd.Function):
+    """Embedding lookup over a vocab-sharded GTP weight.
+
+    Uses symmetric-memory token-routed peer reads and remote FP32 gradient scatters when
+    available (avoiding full-table all-gather and reduce-scatter); otherwise falls back to
+    all-gathering the weight and reducing the gradient via ``wgrad_reduce_scatter``.
+    """
+
+    @staticmethod
+    def forward(ctx, ids, sharded_weight, use_symm_memory: bool = False):
+        """Perform the embedding lookup using symmetric memory when enabled & available, else AG."""
+        symm_state = None
+        symm_embedding_forward = None
+        if use_symm_memory:
+            from megatron.core.tensor_parallel.gtp_symm_embedding import (
+                get_or_init_symm_embedding_state,
+                symm_embedding_forward,
+            )
+
+            symm_state = get_or_init_symm_embedding_state(sharded_weight)
+        if symm_state is not None and symm_embedding_forward is not None:
+            first_call = not symm_state.weight_published
+            if first_call:
+                ensure_params_ready(sharded_weight._weights)
+            sharded_weight.record_wgrad_forward()
+            out = symm_embedding_forward(ids, sharded_weight, symm_state)
+            if first_call and GTP_CONFIG.weight_prefetch:
+                # Issue the dense chain head's AG after embedding lookup so embedding overlaps with
+                # the next DDP param-gather bucket rather than blocking behind it.
+                plan = (
+                    sharded_weight._get_chain_state(sharded_weight.chain_id)["fwd"]
+                    if sharded_weight._residency_enabled()
+                    else None
+                )
+                if plan is not None and plan.prefetches is not None:
+                    if _COLD_START_DUE["fwd"]:
+                        _issue_cold_starts(True, consumer=sharded_weight)
+                elif (
+                    sharded_weight.next_w is not None
+                    and sharded_weight.next_w._need_weight_prefetch
+                ):
+                    sharded_weight.next_w._all_gather_weight(async_op=True, fwd=True)
+            ctx.symm_state = symm_state
+            ctx.save_for_backward(ids, sharded_weight)
+            return out
+
+        weight = sharded_weight.all_gather_and_prefetch(fwd=True)
+        ctx.symm_state = None
+        ctx.num_weights = weight.shape[0]
+        ctx.save_for_backward(ids, sharded_weight)
+        return torch.nn.functional.embedding(ids, weight)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        """Accumulate the sparse embedding gradient into peer shards or via wgrad_reduce_scatter."""
+        ids, sharded_weight = ctx.saved_tensors
+        if ctx.symm_state is not None:
+            from megatron.core.tensor_parallel.gtp_symm_embedding import symm_embedding_backward
+
+            return (
+                None,
+                symm_embedding_backward(
+                    ids,
+                    grad_output,
+                    sharded_weight,
+                    ctx.symm_state,
+                    calculate_per_token_loss=GTP_CONFIG.calculate_per_token_loss,
+                ),
+                None,
+            )
+
+        grad_weight = torch.ops.aten.embedding_dense_backward(
+            grad_output, ids, ctx.num_weights, -1, False
+        )
+        main_grad = getattr(sharded_weight, "main_grad", None)
+        if (
+            main_grad is not None
+            and main_grad.dtype == torch.float32
+            and grad_weight.dtype in (torch.float16, torch.bfloat16)
+        ):
+            grad_weight = _wgrad_pool_get(
+                tuple(grad_weight.shape), torch.float32, grad_weight.device
+            ).copy_(grad_weight)
+        return None, sharded_weight.wgrad_reduce_scatter(grad_weight), None
+
+
 def reset_gtp_state():
     """Clear the process-global GTP prefetch-chain state (GTPShardedParam._chain_state /
     ._recompute_chain_state).
@@ -3329,6 +3430,9 @@ def reset_gtp_state():
     _INFLIGHT_WGRAD_RS_AT_FENCE.clear()
     clear_graph_wgrad_rings()
     clear_eager_wgrad_rings()
+    from megatron.core.tensor_parallel.gtp_symm_embedding import reset_symm_embedding_state
+
+    reset_symm_embedding_state()
     for param in _GTP_PARAMS:
         for attr in (
             "_gtp_graph_wgrad_ring_slot",
