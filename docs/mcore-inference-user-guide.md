@@ -1207,6 +1207,14 @@ is the opposite of the `MegatronLLM` constructor default.
   Clients may pass any `model` value. It is ignored.
 - **HTTP streaming requires a Hugging Face fast tokenizer**; other tokenizers get
   an HTTP 400.
+- **Some OpenAI request fields are not implemented, and get an HTTP 400** unless
+  omitted, null, or set to the value that changes nothing: `min_p` and the
+  presence and frequency penalties (`0`), `repetition_penalty` (`1`), `logit_bias`
+  (`{}`), `response_format` (`{"type": "text"}`), `prompt_logprobs` and
+  `truncate_prompt_tokens` on both endpoints; `n` (`1`) on `/v1/completions`; and
+  `echo` (`false`), `add_generation_prompt` (`true`) and `continue_final_message`
+  (`false`) on `/v1/chat/completions`. `stream_options.continuous_usage_stats` is
+  accepted, but streams report usage only on their final chunk.
 - **Streaming is not on the high-level API.** `MegatronLLM` and
   `MegatronAsyncLLM` have no streaming `generate`; stream through
   `InferenceClient` or the HTTP frontend.

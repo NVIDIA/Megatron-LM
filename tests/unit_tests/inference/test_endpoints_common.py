@@ -587,6 +587,84 @@ async def test_include_stop_str_in_output_keeps_the_stop_sequence_in_the_respons
     assert text == ("<12>" + stop_text if include_stop_str_in_output else "<12>")
 
 
+# --- unsupported request fields -----------------------------------------------
+
+# OpenAI and vLLM fields neither endpoint implements: a value that would change the result, and
+# the value that changes nothing.
+_UNSUPPORTED_FIELDS = [
+    ("min_p", 0.5, 0.0),
+    ("presence_penalty", 1.5, 0),
+    ("frequency_penalty", 1.5, 0.0),
+    ("repetition_penalty", 1.5, 1.0),
+    ("logit_bias", {"10": -100}, {}),
+    ("response_format", {"type": "json_object"}, {"type": "text"}),
+    ("prompt_logprobs", 1, None),
+    ("truncate_prompt_tokens", 1, None),
+]
+_UNSUPPORTED_FIELDS_BY_PATH = {
+    CHAT_PATH: _UNSUPPORTED_FIELDS
+    + [
+        ("echo", True, False),
+        ("add_generation_prompt", False, True),
+        ("continue_final_message", True, False),
+    ],
+    COMPLETIONS_PATH: _UNSUPPORTED_FIELDS + [("n", 3, 1)],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "field", "value", "neutral"),
+    [
+        pytest.param(path, field, value, neutral, id=f"{_ENDPOINT_MODULES[path]}-{field}")
+        for path, cases in _UNSUPPORTED_FIELDS_BY_PATH.items()
+        for field, value, neutral in cases
+    ],
+)
+async def test_unsupported_fields_are_rejected_unless_they_change_nothing(
+    path, field, value, neutral
+):
+    """Ignoring the field would answer 200 with a result other than the one the client asked for."""
+    client = ReplyingClient()
+    app = build_app(path, client)
+
+    rejected = await app.test_client().post(path, json={**BODIES[path], field: value})
+
+    assert rejected.status_code == 400, f"{field}={value!r} was accepted and ignored"
+    assert (await rejected.get_data(as_text=True)).startswith(f"'{field}' is not supported")
+    assert client.prompt_tokens == []  # nothing reached the engine
+
+    # Omitted, null, or the value that changes nothing: served as before.
+    for body in ({}, {field: None}, {field: neutral}):
+        response = await app.test_client().post(path, json={**BODIES[path], **body})
+        assert response.status_code == 200, await response.get_data(as_text=True)
+    assert client.prompt_tokens == [client.prompt_tokens[0]] * 3
+    assert client.sampling_params == [client.sampling_params[0]] * 3
+
+
+@pytest.mark.asyncio
+async def test_unsupported_fields_error_names_each_field_and_what_is_accepted():
+    client = ReplyingClient()
+    app = build_app(COMPLETIONS_PATH, client)
+    body = {
+        **COMPLETIONS_BODY,
+        "n": 2,
+        "response_format": {"type": "json_object"},
+        # 0 asks for the prompt tokens' own logprobs: falsy, but not a no-op.
+        "prompt_logprobs": 0,
+    }
+
+    response = await app.test_client().post(COMPLETIONS_PATH, json=body)
+
+    assert response.status_code == 400
+    assert await response.get_data(as_text=True) == (
+        "'response_format' is not supported: omit it or send {\"type\": \"text\"}; "
+        "'prompt_logprobs' is not supported: omit it; "
+        "'n' is not supported: omit it or send 1"
+    )
+    assert client.prompt_tokens == []
+
+
 # --- failures before a response is formatted ---------------------------------
 
 
