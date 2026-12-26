@@ -960,6 +960,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/optimizer/clip_grads.py",
             "megatron/core/optimizer/__init__.py",
             "megatron/core/optimizer/optimizer.py",
+            "megatron/core/optimizer/cpu_offloading/chunked_optimizer_state_offload.py",
             "megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py",
             "megatron/training/utils/common_utils.py",
         ),
@@ -976,7 +977,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "logging) launch the same multi_tensor kernels through multi_tensor_applier. "
         "Hybrid CPU/GPU Adam replay also covers overlapped parameter and gradient copies. "
         "The opt-in per-head split-QKV Muon update (batched Newton-Schulz per head width) is "
-        "replayed in test_optimizer_kernels.py.",
+        "replayed in test_optimizer_kernels.py. Precision-aware TE FusedAdam FP16 moments with "
+        "chunked offload (prefetch, mixed BF16/FP32 store_param_remainders init, checkpoint "
+        "restore, and resumed step) are also replayed in test_optimizer_kernels.py.",
     ),
     KernelEntry(
         name="tensor_metric_l2",
