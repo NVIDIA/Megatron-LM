@@ -1417,7 +1417,6 @@ def _init_gtp_runtime_attrs(obj):
     obj.state = GTPWeightState.NONE
     obj._ag_ticket_fwd = None
     obj._ag_ticket_bwd = None
-    obj._ag_ticket_bwd_scratch = None
     obj._prefetch_handle = None
     obj._need_weight_prefetch = True
     # Per-direction prefetch opt-outs (default True). The embedding weight needs no bwd AG
@@ -1854,13 +1853,7 @@ class GTPShardedParam(torch.nn.Parameter):
         setattr(self, parity_attr, 1 - (getattr(predecessor, parity_attr, None) or 0))
 
     def _get_cache_key(
-        self,
-        dtype,
-        fwd: bool,
-        reduce_scatter: bool,
-        recompute: bool = False,
-        *,
-        nvfp4_rowwise_scratch: bool = False,
+        self, dtype, fwd: bool, reduce_scatter: bool, recompute: bool = False
     ) -> tuple:
         """Build a cache key that includes the communication scheduling domain.
 
@@ -1882,17 +1875,6 @@ class GTPShardedParam(torch.nn.Parameter):
         # Sharing a stream does not serialize consumers on independent chains.
         # Their materialized views can be live simultaneously.
         scheduling_domain = (_stream_key(self.chain_id, self.group), self.chain_id)
-        if nvfp4_rowwise_scratch:
-            # Rowwise scratch for NVFP4 backward AG is consumed immediately by the local
-            # transpose on the same stream before the next gather starts, so weights in the
-            # same scheduling domain share one pooled buffer per (shape, dtype, expert_idx).
-            return (
-                scheduling_domain,
-                self._unsharded_shape_padded,
-                dtype,
-                self.expert_idx,
-                "nvfp4_rowwise_scratch",
-            )
 
         key: tuple
         if not isinstance(dtype, torch.dtype):
@@ -2073,20 +2055,21 @@ class GTPShardedParam(torch.nn.Parameter):
                     p._ag_ticket_bwd = cache.reserve(p, dt, fwd=False)
                 out_buffers.append(cache.get(p._ag_ticket_bwd))
                 if transpose_after_gather:
-                    if p._ag_ticket_bwd_scratch is None:
-                        p._ag_ticket_bwd_scratch = cache.reserve(
-                            p, dt, fwd=True, nvfp4_rowwise_scratch=True
-                        )
-                    scratch_buf = cache.get(p._ag_ticket_bwd_scratch)
-                    cache.release(p._ag_ticket_bwd_scratch)
+                    # Reuse the param's pooled symmetric rowwise forward buffer (idle during
+                    # backward; recompute uses its own _ag_ticket_recompute buffers) so backward
+                    # UB gathers allocate zero extra symmetric-pool memory.
+                    if p._ag_ticket_fwd is None:
+                        p._ag_ticket_fwd = cache.reserve(p, dt, fwd=True)
+                    scratch_buf = cache.get(p._ag_ticket_fwd)
+                    cache.release(p._ag_ticket_fwd)
                     gather_outputs.append(scratch_buf)
         if not recompute and self._residency_enabled():
             # Residency: the buffers now hold this gather; a BF16 one serves both directions.
             direction = None if isinstance(dtypes[0], torch.dtype) else fwd
             cache.stamp(out_buffers[0], self, direction, ordered=async_op)
         if transpose_after_gather:
-            # Order any sync backward gather behind an earlier async prefetch that used the
-            # same pooled rowwise scratch buffer.
+            # Invalidate any prior forward residency on the reused rowwise buffer and order any
+            # sync backward gather behind an earlier async prefetch on the same buffer.
             cache.stamp(gather_outputs[0], self, False, ordered=async_op)
 
         # 3. Communicate.
@@ -3151,7 +3134,6 @@ class _TicketSlot:
     reduce_scatter: bool
     fwd: bool
     chain_id: str = GTPChain.GRAPHED.value  # chain this slot belongs to
-    nvfp4_rowwise_scratch: bool = False
     buf: Optional[torch.Tensor] = field(default=None)  # None when released or after clear()
 
 
@@ -3212,13 +3194,7 @@ class GTPWeightCache:
         return int(numel * GTPWeightCache._BYTES_PER_ELEMENT[dtype])
 
     def _allocate_buffer(
-        self,
-        param: "GTPShardedParam",
-        dtype,
-        reduce_scatter,
-        fwd,
-        *,
-        nvfp4_rowwise_scratch: bool = False,
+        self, param: "GTPShardedParam", dtype, reduce_scatter, fwd
     ) -> torch.Tensor:
         if reduce_scatter:
             out_shape = param._sharded_padded_shape
@@ -3264,12 +3240,7 @@ class GTPWeightCache:
         dtype_str = (
             str(dtype) if isinstance(dtype, torch.dtype) else getattr(dtype, "name", str(dtype))
         )
-        if reduce_scatter:
-            op_str = "RS(grad)"
-        elif nvfp4_rowwise_scratch:
-            op_str = "AG(bwd_scratch)"
-        else:
-            op_str = "AG(fwd)" if fwd else "AG(bwd)"
+        op_str = "RS(grad)" if reduce_scatter else ("AG(fwd)" if fwd else "AG(bwd)")
         log_single_rank(
             logger,
             logging.INFO,
@@ -3280,23 +3251,10 @@ class GTPWeightCache:
         return buf
 
     def reserve(
-        self,
-        param: "GTPShardedParam",
-        dtype,
-        fwd: bool,
-        reduce_scatter=False,
-        recompute=False,
-        *,
-        nvfp4_rowwise_scratch: bool = False,
+        self, param: "GTPShardedParam", dtype, fwd: bool, reduce_scatter=False, recompute=False
     ) -> int:
         """Assign a persistent ticket.  No buffer is allocated until ``get()``."""
-        key = param._get_cache_key(
-            dtype,
-            fwd,
-            reduce_scatter,
-            recompute=recompute,
-            nvfp4_rowwise_scratch=nvfp4_rowwise_scratch,
-        )
+        key = param._get_cache_key(dtype, fwd, reduce_scatter, recompute=recompute)
         ticket = self._next_ticket
         self._next_ticket += 1
 
@@ -3307,7 +3265,6 @@ class GTPWeightCache:
             reduce_scatter=reduce_scatter,
             fwd=fwd,
             chain_id=getattr(param, "chain_id", GTPChain.UNGRAPHED.value),
-            nvfp4_rowwise_scratch=nvfp4_rowwise_scratch,
         )
         return ticket
 
@@ -3320,11 +3277,7 @@ class GTPWeightCache:
                 pool.pop()
                 if pool
                 else self._allocate_buffer(
-                    slot.param,
-                    slot.dtype,
-                    slot.reduce_scatter,
-                    fwd=slot.fwd,
-                    nvfp4_rowwise_scratch=slot.nvfp4_rowwise_scratch,
+                    slot.param, slot.dtype, slot.reduce_scatter, fwd=slot.fwd
                 )
             )
             self.key_to_allocate_func[slot.key] = (
