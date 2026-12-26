@@ -481,12 +481,12 @@ class Nemotron3Bridge(MegatronModelBridge):
         return hf_cfg
 
     def mapping_registry(self) -> MegatronMappingRegistry:
-        # Return MegatronMappingRegistry containing parameter mappings from Megatron to HF format
-        # First create simple 1:1 parameter mappings using a dictionary for readability
-
+        """Build the registry using the number of inner layers in each MTP block."""
         _, mtp_pattern = self._hf_mtp_config(self.hf_config)
-        mtp_layers_per_block = len(mtp_pattern) if mtp_pattern else 0
+        return MegatronMappingRegistry(*self._parameter_mappings(len(mtp_pattern or "")))
 
+    def _parameter_mappings(self, mtp_layers_per_block: int) -> list[MegatronParamMapping]:
+        """Create fresh mappings so variants can adapt names before compiling the registry."""
         # Transformers saves the embedding under a singular name, while older
         # remote-code checkpoints use the plural name. Preserve the source key.
         embedding_hf_param = "backbone.embeddings.weight"
@@ -672,4 +672,4 @@ class Nemotron3Bridge(MegatronModelBridge):
                 ]
             )
 
-        return MegatronMappingRegistry(*mapping_list)
+        return mapping_list
