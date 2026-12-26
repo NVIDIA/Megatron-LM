@@ -122,8 +122,9 @@ def _run_ep_overlap_and_check_units(
     Each combined step runs one microbatch's forward and the previous microbatch's backward.
     Every unit in ``units`` must complete exactly once per backward, and no unit may complete
     in the first step, which has no backward. After the first forward, every non-root unit
-    must have released its forward weights. If ``check_order`` is given, it receives the units
-    in completion order after each backward.
+    must have released its forward weights. The schedule drives units only through primitives,
+    so it must record no execution-order events. If ``check_order`` is given, it receives the
+    units in completion order after each backward.
     """
     order = []
     reduce_gradients = FsdpModule.reduce_gradients
@@ -154,6 +155,7 @@ def _run_ep_overlap_and_check_units(
 
     def check_backward():
         assert Counter(order) == expected_completions
+        assert not list(units[0].context.execution_order)
         if check_order is not None:
             check_order(list(order))
 
