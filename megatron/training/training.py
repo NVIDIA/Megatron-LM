@@ -7029,6 +7029,35 @@ def train(
             forward_only=bool(getattr(args, "freeze_all_layers", False)),
         )
 
+        def _capture_te_cuda_graphs():
+            # Used at the warmup-step boundary and by MoE capacity overflow recovery.
+            disable_hooks = (
+                cfg.model.transformer.cuda_graph_warmup_steps > 0
+                and should_disable_forward_pre_hook(args, optimizer)
+            )
+            if disable_hooks:
+                disable_forward_pre_hook(model, param_sync=False)
+            if getattr(config, "mtp_num_layers", None):
+                # A chunk-wise capture of the post-process records whether the MTP
+                # acceptance statistics are collected. train_step() sets that policy before
+                # every forward; with no warm-up step the capture comes first.
+                MTPLossLoggingHelper.configure_acceptance_collection(
+                    enabled=bool(cfg.logger.tensorboard_dir or cfg.logger.wandb_project)
+                )
+            cuda_graph_helper.create_cudagraphs()
+            if disable_hooks:
+                enable_forward_pre_hook(model)
+                cuda_graph_helper.cuda_graph_set_manual_hooks()
+
+        # Recovery covers the per-layer graphs; chunk-wise graphs keep failing fast on overflow.
+        if (
+            isinstance(forward_backward_func, PagedStashRunner)
+            and cfg.model.transformer.cuda_graph_impl == "transformer_engine"
+        ):
+            forward_backward_func.set_te_graph_recapture(
+                reset=cuda_graph_helper.reset_capture, capture=_capture_te_cuda_graphs
+            )
+
     # OTel: everything above in train() (the preamble: weight-hash check, sniff
     # test, cuda-graph helper init) was init and parented to megatron.startup, which
     # stayed open through it. Close startup now; the steady-state loop below is
@@ -7165,7 +7194,8 @@ def train(
             train_state.consumed_train_samples, consistency_check=True, verbose=True
         )
 
-        # Capture CUDA Graphs. One-off, at the warmup-step boundary -- the actual
+        # Capture CUDA Graphs. At the warmup-step boundary, and again after a MoE capacity
+        # overflow recovery (the runner calls _capture_te_cuda_graphs) -- the actual
         # graph capture (create_cudagraphs) is a notable one-time cost worth its
         # own span, distinct from the megatron.train.iteration spans around it.
         if (
@@ -7179,23 +7209,7 @@ def train(
                 is_goodput_span=True,
                 **{'megatron.iteration': iteration},
             ):
-                if cfg.model.transformer.cuda_graph_warmup_steps > 0 and should_disable_forward_pre_hook(
-                    args, optimizer
-                ):
-                    disable_forward_pre_hook(model, param_sync=False)
-                if getattr(config, "mtp_num_layers", None):
-                    # A chunk-wise capture of the post-process records whether the MTP
-                    # acceptance statistics are collected. train_step() sets that policy before
-                    # every forward; with no warm-up step the capture comes first.
-                    MTPLossLoggingHelper.configure_acceptance_collection(
-                        enabled=bool(cfg.logger.tensorboard_dir or cfg.logger.wandb_project)
-                    )
-                cuda_graph_helper.create_cudagraphs()
-                if cfg.model.transformer.cuda_graph_warmup_steps > 0 and should_disable_forward_pre_hook(
-                    args, optimizer
-                ):
-                    enable_forward_pre_hook(model)
-                    cuda_graph_helper.cuda_graph_set_manual_hooks()
+                _capture_te_cuda_graphs()
             if isinstance(forward_backward_func, PagedStashRunner):
                 forward_backward_func.mark_te_graph_captured(num_microbatches)
 
