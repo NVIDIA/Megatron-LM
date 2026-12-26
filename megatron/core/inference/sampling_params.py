@@ -3,7 +3,7 @@
 import math
 import warnings
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import ClassVar, List, Optional
 
 # A temperature below this decodes greedily: its limit is the argmax, and dividing logits by
 # a much smaller one overflows fp32.
@@ -57,6 +57,14 @@ class SamplingParams:
         None  # List of strings that will stop generation when produced
     )
     detokenize_stop_sequence: bool = False  # Keep stop words and EOD in generated text
+    # Limits on the stop lists, checked on construction: the engine checks every stop word and
+    # stop token id of a request on every step it runs, so a long list slows the whole batch. A
+    # request over a limit raises ValueError, which the HTTP server answers with 400. They are
+    # class attributes, not request fields: set one on the class to change it in that process,
+    # or to None to remove it.
+    max_stop_words: ClassVar[Optional[int]] = 256
+    max_stop_words_total_chars: ClassVar[Optional[int]] = 4096  # Summed over stop_words
+    max_stop_token_ids: ClassVar[Optional[int]] = 1024
     # Echo prompt token ids back in the response. When False (default), the engine
     # drops prompt_tokens before serializing the finished request, saving the ZMQ
     # transmission cost for long prompts. Opt in when the client needs them.
@@ -84,6 +92,7 @@ class SamplingParams:
         Sets return_prompt_top_n_logprobs based on skip_prompt_log_probs and top_n_logprobs:
         - return_prompt_top_n_logprobs = not skip_prompt_log_probs and top_n_logprobs > 0
         """
+        self._validate_stop_list_sizes()
         if self.stop_token_ids is not None:
             if not isinstance(self.stop_token_ids, list) or any(
                 isinstance(token, bool) or not isinstance(token, int) or token < 0
@@ -95,6 +104,32 @@ class SamplingParams:
         self._normalize_filters()
         self._sync_prompt_logprobs_fields()
         self._validate_streaming_interval()
+
+    def _validate_stop_list_sizes(self):
+        """Enforce max_stop_words, max_stop_words_total_chars and max_stop_token_ids.
+
+        Runs before the stop ids are type-checked and deduplicated, so an oversized list is
+        refused without being scanned.
+        """
+        if self.stop_words:
+            count = len(self.stop_words)
+            if self.max_stop_words is not None and count > self.max_stop_words:
+                raise ValueError(
+                    f"stop_words must hold at most {self.max_stop_words} strings, got {count}"
+                )
+            if self.max_stop_words_total_chars is not None:
+                total_chars = sum(len(word) for word in self.stop_words)
+                if total_chars > self.max_stop_words_total_chars:
+                    raise ValueError(
+                        f"stop_words must hold at most {self.max_stop_words_total_chars} "
+                        f"characters in total, got {total_chars}"
+                    )
+        if isinstance(self.stop_token_ids, list):
+            count = len(self.stop_token_ids)
+            if self.max_stop_token_ids is not None and count > self.max_stop_token_ids:
+                raise ValueError(
+                    f"stop_token_ids must hold at most {self.max_stop_token_ids} ids, got {count}"
+                )
 
     def _validate_seed(self):
         if self.seed is not None and (type(self.seed) is not int or not 0 <= self.seed < 2**63):

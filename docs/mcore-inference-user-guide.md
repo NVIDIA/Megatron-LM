@@ -427,6 +427,16 @@ asyncio.run(main())
 | `streaming`, `streaming_interval` | Emit incremental partial replies. Refer to [Streaming](#streaming) |
 | `do_kv_handoff` | Pin KV blocks and publish handoff metadata for a peer decode engine. Refer to [Disaggregated Prefill and Decode](#disaggregated-prefill-and-decode) |
 
+The engine checks every stop word and stop token id of a request on every step it
+runs, so `SamplingParams` bounds both lists when it is constructed: at most
+`SamplingParams.max_stop_words` (256) stop words, holding at most
+`SamplingParams.max_stop_words_total_chars` (4096) characters in all, and at most
+`SamplingParams.max_stop_token_ids` (1024) stop token ids. A request over a limit
+raises `ValueError`, and `/v1/completions` and `/v1/chat/completions` answer it with
+400. The limits are class attributes: set one on the class to change it in that
+process, or to `None` to remove it. The HTTP server's frontend processes use the
+defaults.
+
 An explicit `seed` assigns random draws by request seed and absolute token
 position, so moving a request between dynamic batch slots does not reassign its
 random stream. `/v1/chat/completions` and `/v1/completions` accept the same field;
