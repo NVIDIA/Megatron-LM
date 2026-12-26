@@ -589,38 +589,52 @@ def test_register_post_accumulate_grad_hook_keeps_fsdp_reduction(distributed_set
             torch.testing.assert_close(grad, torch.full_like(grad, 2.0 * step))
 
 
+class _DelayBackward(torch.autograd.Function):
+    """Identity whose backward spins the GPU on the stream its forward ran on."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor) -> torch.Tensor:
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor) -> torch.Tensor:
+        # About 0.1 s on current GPUs, far longer than the CPU takes to finish backward, so a
+        # read that isn't ordered after this stream sees the gradient before it is written.
+        torch.cuda._sleep(10**8)
+        return grad
+
+
 class SideStreamModel(nn.Module):
     """Two parallel branches whose gradients are produced on different CUDA streams."""
 
     def __init__(self) -> None:
         super().__init__()
-        # The side branch has the larger weight gradient, so it finishes last.
-        self.main = nn.Linear(1024, 1024, bias=False)
-        self.side = nn.Linear(1024, 1024, bias=False)
+        self.main = nn.Linear(64, 64, bias=False)
+        self.side = nn.Linear(64, 64, bias=False)
         self.side_stream = torch.cuda.Stream()
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         """Run the side branch on its own stream, ordered with the main stream."""
-        main = self.main(inputs[:1])
+        main = self.main(inputs)
         current = torch.cuda.current_stream()
         self.side_stream.wait_stream(current)
         with torch.cuda.stream(self.side_stream):
-            side = self.side(inputs).mean(dim=0, keepdim=True)
+            # The side weight's gradient is produced well after autograd returns to the CPU.
+            side = _DelayBackward.apply(self.side(inputs))
         current.wait_stream(self.side_stream)
         return main + side
 
 
-def test_gradients_from_multiple_streams_match_pytorch(distributed_setup):
+def test_gradients_from_multiple_streams(distributed_setup):
     """Gradients still being produced on another stream are not reduced before they are ready.
 
     Only with PartialGradPrefetch.ALL, where each gradient is copied on its producer stream.
+    The summed output is linear in both weights, so a single all-ones input row gives each
+    weight a gradient of exactly one regardless of the weights.
     """
     setup = distributed_setup
     mesh = init_device_mesh(setup.device.type, (setup.world_size,))
-    torch.manual_seed(1234)
-    reference = SideStreamModel().to(setup.device)
     model = SideStreamModel().to(setup.device)
-    model.load_state_dict(reference.state_dict())
     with fully_shard_context(FsdpContext(device=setup.device)):
         fully_shard(
             model,
@@ -629,13 +643,14 @@ def test_gradients_from_multiple_streams_match_pytorch(distributed_setup):
             schedule_policy=SchedulePolicy(prefetch_partial_grads=PartialGradPrefetch.ALL),
         )
 
-    inputs = torch.randn(32768, 1024, device=setup.device)
-    reference(inputs).square().sum().backward()
+    inputs = torch.ones(1, 64, device=setup.device)
+    # The first backward in a process does one-time setup on the side stream that hides the
+    # race, so run one unsharded backward first.
+    SideStreamModel().to(setup.device)(inputs).sum().backward()
     with model.context.finalize_gradients():
-        model(inputs).square().sum().backward()
+        model(inputs).sum().backward()
     model.context.finish_grad_sync()
 
-    for expected, actual in zip(reference.parameters(), model.parameters(), strict=True):
-        shards = [None] * dist.get_world_size()
-        dist.all_gather_object(shards, actual.grad.to_local().detach().cpu())
-        torch.testing.assert_close(torch.cat(shards, dim=0), expected.grad.cpu())
+    for parameter in model.parameters():
+        local = parameter.grad.to_local()
+        torch.testing.assert_close(local, torch.ones_like(local), rtol=0, atol=0)
