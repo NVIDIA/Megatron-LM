@@ -1,0 +1,350 @@
+# Historical Bridge evidence, retained with its original dates and API spelling.
+# This card does not describe current MLM configuration or new validation.
+# Use SKILL.md for current MLM paths, APIs, constraints, and verification commands.
+source_revision: "364fbbf66a73a8b530825ab43113da71f0cff4fb"
+source_url: "https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/364fbbf66a73a8b530825ab43113da71f0cff4fb/skills/nemo-mbridge-perf-activation-recompute/card.yaml"
+applies_to: historical_bridge_only
+title: activation_recompute
+validated_on: "2026-08-12"
+summary: >
+  Selective activation recompute trades replayed forward work for lower retained
+  activation memory. The correct checkpoint boundary is architecture- and
+  backend-specific: core_attn is common for standard attention, mla_up_proj is
+  often more relevant for MLA, and moe_act or layernorm plus moe_act are common
+  narrow choices for grouped MoE. The pinned Megatron Core also accepts mlp,
+  moe, shared_experts, and gdn_norm_out. Full-layer recompute has the broadest
+  memory effect and replay cost. Development branches may expose additional
+  model-specific labels, so the exact target revision is authoritative.
+validation_status:
+  selective_recompute_config:
+    - code_verified  # transformer_config.py and module-local checkpoint sites
+  full_layer_recompute_config:
+    - code_verified  # transformer_config.py and transformer_block.py
+  recompute_modules_enum:
+    - code_verified  # transformer_config.py
+  llama3_70b_sft_fp8_cs_experiment:
+    - measured  # historical PR #3107; contextual, not a cross-module ranking
+  moonlight_16b_bf16_experiment:
+    - measured  # matched 8-H100 module sweep with an empty-list control
+  nemotron_3_nano_bf16_experiment:
+    - measured  # matched 16-H100 capacity sweep through complete training steps
+training_dimensions:
+  speed:
+    effect: workload-dependent replay overhead
+    confidence: medium
+    rationale: >
+      Narrow output-discard boundaries such as moe_act can replay much less work
+      than whole mlp or moe boundaries. Attention cost also depends on the
+      backend and context-parallel communication. The historical Llama 3 70B
+      run measured mlp only relative to a core_attn baseline, not to a matched
+      no-recompute control. The matched Moonlight run found 1.99% overhead for
+      moe_act, 5.19% for mla_up_proj, and no useful core_attn memory reduction
+      in that exact fused-attention recipe. In the matched Nemotron run,
+      whole-moe recompute was the smallest tested passing boundary; adding
+      layernorm cost 3.07% more step time for 1.014 GB more rank-0 headroom.
+  memory:
+    effect: workload-dependent reduction in retained activations
+    confidence: medium
+    rationale: >
+      Savings depend on which tensors drive the per-rank peak. Standard
+      attention, MLA expansions, dense FFNs, grouped expert activations, and
+      norm outputs require different boundaries; nested boundaries are not
+      additive. The matched Moonlight sweep directly confirmed comparable
+      savings from moe_act and mla_up_proj, no material core_attn reduction,
+      and no incremental peak benefit from the tested nested additions. The
+      Nemotron sweep showed that a narrow boundary can materially reduce an
+      intermediate peak yet remain insufficient for the complete step.
+  scale:
+    effect: can replay communication at some boundaries
+    confidence: high
+    rationale: >
+      core_attn under context parallelism, whole moe, and gdn_norm_out can
+      replay communication during backward. Scale and topology therefore form
+      part of the measurement contract.
+  convergence:
+    effect: no semantic change expected when RNG replay is correct; verify
+    confidence: medium
+    rationale: >
+      Recomputation should reproduce the forward region during backward, but
+      dropout, graph capture, precision, and branch-specific behavior warrant a
+      numerical or short convergence check.
+  stability:
+    effect: conditional on feature compatibility
+    confidence: high
+    rationale: >
+      Megatron Core validates restrictions involving CUDA graphs, FP8 modes,
+      overlap features, and the selected module labels.
+enable_when:
+  - allocated activation memory, rather than allocator fragmentation, drives OOM or inadequate headroom
+  - a matched architecture-specific checkpoint boundary reduces the hot rank's peak at acceptable throughput
+  - full-layer recompute is needed after narrower selective boundaries are exhausted
+avoid_when:
+  - the model fits with acceptable headroom and recompute does not improve another measured objective
+  - max reserved memory is high but max allocated memory does not support an activation-capacity diagnosis
+  - the selected module is absent or inactive for the model's measured layers
+  - a required CUDA-graph, FP8, or overlap feature is incompatible with the boundary
+interactions:
+  required: []
+  conditional:
+    - selective granularity accepts an empty recompute_modules list as a matched no-recompute control
+    - full granularity requires recompute_method and recompute_num_layers
+    - full recompute with CUDA graphs requires cuda_graph_impl=full_iteration
+    - selective graph capture requires each checkpoint boundary to lie wholly inside or wholly outside the graph scope
+    - core_attn can replay context-parallel communication and may add little with fused or Flash Attention
+    - moe_act and layernorm have FP8 delayed-scaling restrictions
+    - whole moe recompute is incompatible with expert-parallel overlap
+    - shared_experts recompute is incompatible with shared-expert overlap
+  incompatible:
+    - full recompute with scoped or local non-full-iteration CUDA graphs
+    - whole moe recompute with expert-parallel overlap
+    - shared_experts recompute with shared-expert overlap
+feature_meaning:
+  recompute_granularity: >
+    Controls scope: null (no recompute), selective (per-module), or full
+    (complete transformer-layer regions).
+  recompute_modules: >
+    Pinned-revision labels are core_attn, mla_up_proj, layernorm, moe_act, mlp,
+    moe, shared_experts, and gdn_norm_out. Development revisions can add labels;
+    for example, DeepSeek V4's mhc label requires its development MCore branch.
+  recompute_method: >
+    For full granularity: uniform groups fixed-size layer blocks; block selects
+    a fixed number of layers per pipeline stage with virtual-pipeline-aware
+    distribution.
+  recompute_num_layers: >
+    For full granularity: the layer group size or number of selected layers,
+    depending on recompute_method.
+config_keys:
+  - model.recompute_granularity
+  - model.recompute_modules
+  - model.recompute_method
+  - model.recompute_num_layers
+  - model.distribute_saved_activations
+recommended_path:
+  first_step: compare per-rank allocated and reserved peaks and keep a matched no-recompute control
+  standard_attention: test core_attn, but compare it with an empty list under fused or Flash Attention
+  mla: test mla_up_proj first when expanded Q/K/V tensors dominate; add core_attn only with evidence
+  grouped_moe: test moe_act and then layernorm when their outputs drive the peak
+  dense_ffn: test mlp only when its broader replay cost is acceptable
+  broader_moe: reserve whole moe for cases where narrower MoE boundaries do not fit
+  last_resort: use full recompute with recompute_method and recompute_num_layers
+  alternative: see https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/364fbbf66a73a8b530825ab43113da71f0cff4fb/skills/nemo-mbridge-perf-memory-tuning for allocator, parallelism, and offloading options
+expected_metric_change:
+  - metric: peak_memory
+    direction: down
+    magnitude: must be measured for the exact boundary and hot rank
+    conditions: matched model, backend, parallelism, precision, batch, and sequence configuration
+    evidence: module checkpoint implementations, matched Moonlight and Nemotron studies, and historical measured_pr_3107
+  - metric: steady_state_step_time
+    direction: up
+    magnitude: depends on replayed compute and communication
+    conditions: same matched configuration and warmup
+    evidence: module checkpoint implementations, matched Moonlight and Nemotron studies, and historical measured_pr_3107
+measured_results:
+  - model: Moonlight 16B
+    task: pretrain_short_run
+    revisions:
+      bridge: 600d069b824dd5ce50367a311a5a3244478faf22
+      megatron_core: 24bad8e677d22625d86ef2a54c9506b6e4992c93
+    parallelism: TP2_PP1_CP1_EP8_DP4
+    gpus: 8
+    gpu: H100_80GB
+    precision: BF16
+    seq_length: 4096
+    mbs: 1
+    gbs: 4
+    steps: 20
+    measurement: peak allocated after iteration 2; mean time and throughput over iterations 11-20
+    numerical_sanity: all losses finite; zero skipped and NaN iterations
+    experiments:
+      - name: empty_control
+        recompute_modules: []
+        peak_mem_gb: 36.618
+        step_time_ms: 457.18
+        tflops_per_gpu: 77.50
+      - name: core_attn
+        recompute_modules: ["core_attn"]
+        peak_mem_gb: 36.614
+        peak_mem_vs_control_pct: -0.01
+        step_time_ms: 474.80
+        step_time_vs_control_pct: 3.85
+      - name: mla_up_proj
+        recompute_modules: ["mla_up_proj"]
+        peak_mem_gb: 35.902
+        peak_mem_vs_control_pct: -1.96
+        step_time_ms: 480.89
+        step_time_vs_control_pct: 5.19
+      - name: mla_up_proj_plus_mlp
+        recompute_modules: ["mla_up_proj", "mlp"]
+        peak_mem_gb: 35.917
+        peak_mem_vs_control_pct: -1.91
+        step_time_ms: 496.73
+        step_time_vs_control_pct: 8.65
+      - name: moe_act
+        recompute_modules: ["moe_act"]
+        peak_mem_gb: 35.941
+        peak_mem_vs_control_pct: -1.85
+        step_time_ms: 466.26
+        step_time_vs_control_pct: 1.99
+      - name: layernorm_plus_moe_act
+        recompute_modules: ["layernorm", "moe_act"]
+        peak_mem_gb: 35.949
+        peak_mem_vs_control_pct: -1.83
+        step_time_ms: 506.53
+        step_time_vs_control_pct: 10.79
+    conclusion: >
+      For this exact mixed dense/MLA/MoE recipe, moe_act is the efficient first
+      boundary and mla_up_proj is the next candidate when its roughly 39 MB
+      additional saving matters. Adding mlp or layernorm did not reduce the
+      observed peak, and core_attn added cost without material memory benefit.
+  - model: Nemotron 3 Nano
+    task: pretrain_capacity_short_run
+    revisions:
+      bridge: 600d069b824dd5ce50367a311a5a3244478faf22
+      megatron_core: 24bad8e677d22625d86ef2a54c9506b6e4992c93
+    architecture: 52-layer hybrid Mamba/fused-attention MoE
+    parallelism: TP1_PP1_CP1_EP8_DP16
+    expert_data_parallel_size: 2
+    gpus: 16
+    gpu: H100_80GB
+    precision: BF16
+    seq_length: 8192
+    mbs: 1
+    gbs: 16
+    steps: 12
+    execution: HybridEP, grouped GEMM, TE CUDA graphs for attention and Mamba
+    measurement: rank-0 reported peak; mean time and throughput over iterations 7-12 for passing rows
+    experiments:
+      - name: empty_control
+        recompute_modules: []
+        peak_mem_gb_after_iteration_1: 66.297
+        status: OOM_iteration_2_moe_router
+      - name: core_attn
+        recompute_modules: ["core_attn"]
+        status: OOM_iteration_1_grouped_expert_linear
+      - name: moe_act
+        recompute_modules: ["moe_act"]
+        peak_mem_gb_after_iteration_1: 62.103
+        peak_mem_vs_control_pct_at_iteration_1: -6.33
+        status: OOM_iteration_2_output_projection
+      - name: layernorm_plus_moe_act
+        recompute_modules: ["layernorm", "moe_act"]
+        status: OOM_iteration_1_output_projection
+      - name: moe
+        recompute_modules: ["moe"]
+        peak_mem_gb: 64.653
+        step_time_ms: 657.42
+        tflops_per_gpu: 277.72
+        status: completed_12_steps
+      - name: moe_plus_layernorm
+        recompute_modules: ["moe", "layernorm"]
+        peak_mem_gb: 63.639
+        peak_mem_vs_moe_pct: -1.57
+        step_time_ms: 677.62
+        step_time_vs_moe_pct: 3.07
+        tflops_per_gpu: 270.62
+        status: completed_12_steps
+    numerical_sanity: both passing rows had finite losses and zero skipped or NaN iterations
+    comparison_limitations: >
+      Failed rows do not provide steady-state timing, and peaks from different
+      failure phases are not directly rankable. A native 8-H100 exploration
+      hit FP32 optimizer-state capacity and is excluded from throughput claims.
+    conclusion: >
+      Whole-moe recompute was the smallest tested boundary that completed the
+      exact capacity-limited workload. Adding layernorm bought 1.014 GB more
+      rank-0 headroom at 3.07% higher step time. Moe-act provided real relief
+      but did not make the complete step viable; core-attn did not make the
+      workload fit and yielded no positive memory evidence.
+  - model: Llama3 70B
+    task: sft
+    parallelism: TP4_PP4_VPP5_DP2
+    gpus: 32
+    gpu: H100_80GB
+    precision: FP8_CS
+    seq_length: 4096
+    mbs: 1
+    gbs: 32
+    golden_tflops: 709.93
+    comparison_limitations: >
+      No matched no-recompute row was recorded; golden throughput was not a
+      paired module-only comparison; results do not cover MLA or MoE.
+    experiments:
+      - name: core_attn_baseline
+        recompute_modules: ["core_attn"]
+        tflops: 704
+        vs_golden_pct: -0.8
+        peak_mem_gb: 58.8
+        status: OOM_on_rank0
+      - name: mlp_only
+        recompute_modules: ["mlp"]
+        tflops: 593.6
+        vs_golden_pct: -16.4
+        peak_mem_gb: 55.6
+        status: perf_regression
+      - name: mlp_plus_core_attn
+        recompute_modules: ["mlp", "core_attn"]
+        tflops: 586.8
+        vs_golden_pct: -17.3
+        peak_mem_gb: 55.6
+        status: perf_regression
+      - name: core_attn_plus_layernorm
+        recompute_modules: ["core_attn", "layernorm"]
+        tflops: 702
+        vs_golden_pct: -1.1
+        peak_mem_gb: 59.6
+        status: OOM_on_rank0
+failure_modes:
+  - name: core_attn_has_little_incremental_effect
+    symptom: no material peak reduction against the empty-list control
+    likely_cause: fused attention already rematerializes the expensive internals or another architecture region sets the peak
+    fix: attribute the peak and test mla_up_proj, moe_act, layernorm, or another applicable boundary
+  - name: module_is_inactive
+    symptom: selected recompute label causes no measurable change
+    likely_cause: the module is absent on the measured layers, such as mlp on pure-MoE layers, or graph capture bypasses the wrapper
+    fix: inspect the provider and final graph scope before choosing another boundary
+  - name: overlap_validation_failure
+    symptom: Megatron Core rejects whole-moe or shared-expert recompute
+    likely_cause: expert-parallel or shared-expert overlap conflicts with backward replay
+    fix: retain overlap and use a compatible inner boundary, or disable overlap and remeasure the complete configuration
+  - name: later_failure_is_misclassified_as_success
+    symptom: recompute advances beyond the control's failure point but still OOMs
+    likely_cause: the boundary moved the peak into a later forward region, gradient synchronization, or optimizer initialization
+    fix: record the changed failure stage, but require optimizer initialization and multiple steady-state steps before calling it a pass
+  - name: full_recompute_with_scoped_cuda_graphs
+    symptom: "AssertionError: full recompute is only supported with full iteration CUDA graph"
+    likely_cause: full granularity is combined with a non-full-iteration graph implementation
+    fix: use selective recompute, set cuda_graph_impl=none, or use cuda_graph_impl=full_iteration
+known_constraints:
+  - recompute_granularity=selective accepts an empty recompute_modules list
+  - recompute_granularity=full requires recompute_method and recompute_num_layers
+  - distribute_saved_activations cannot be used with sequence_parallel=True
+  - valid module labels are revision-specific; use the exact target Megatron Core validator
+  - module boundaries can overlap or nest, so memory and replay costs are not additive
+known_limitations:
+  - no automatic selection of the optimal recompute_modules list
+  - no single module ordering applies across standard attention, MLA, MoE, and GDN models
+  - matched Moonlight evidence covers one short BF16 MLA+MoE configuration and is not a universal ranking
+  - matched Nemotron evidence covers one short BF16 hybrid MoE capacity configuration and is not a universal ranking
+  - historical Llama evidence lacks a matched empty-list control
+evidence:
+  - https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/364fbbf66a73a8b530825ab43113da71f0cff4fb/docs/training/activation-recomputation.md
+  - "2026-08-12 matched H100 Moonlight 16B activation-recompute study"
+  - "2026-08-12 matched H100 Nemotron 3 Nano activation-recompute study"
+  - "PR #3107 (historical Llama3 70B SFT experiment)"
+  - https://github.com/NVIDIA/Megatron-LM/blob/d6679f488a4091ed5fd2622cc3aadf08bb402569/megatron/core/transformer/transformer_config.py
+  - https://github.com/NVIDIA/Megatron-LM/blob/d6679f488a4091ed5fd2622cc3aadf08bb402569/megatron/core/transformer/attention.py
+  - https://github.com/NVIDIA/Megatron-LM/blob/d6679f488a4091ed5fd2622cc3aadf08bb402569/megatron/core/transformer/multi_latent_attention.py
+  - https://github.com/NVIDIA/Megatron-LM/blob/d6679f488a4091ed5fd2622cc3aadf08bb402569/megatron/core/transformer/transformer_layer.py
+  - https://github.com/NVIDIA/Megatron-LM/blob/d6679f488a4091ed5fd2622cc3aadf08bb402569/megatron/core/transformer/moe/experts.py
+  - https://github.com/NVIDIA/Megatron-LM/blob/d6679f488a4091ed5fd2622cc3aadf08bb402569/megatron/core/transformer/moe/moe_layer.py
+  - https://github.com/NVIDIA/Megatron-LM/blob/d6679f488a4091ed5fd2622cc3aadf08bb402569/megatron/core/ssm/gated_delta_net/gdn.py
+follow_up_validation:
+  - Add matched GDN measurements.
+  - Measure context-parallel communication replay for attention and GDN boundaries.
+  - Validate representative selective boundaries under the supported CUDA-graph scopes and FP8 recipes.
+
+guidance_updated_on: "2026-08-25"
+operational_guidance:
+  qwen35_gdn: >
+    Test gdn_norm_out on the exact revision; core_attn alone does not cover the
+    GDN normalization output. Use full-layer recompute when targeted boundaries
+    still do not make the complete optimizer step fit.
