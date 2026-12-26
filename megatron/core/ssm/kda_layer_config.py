@@ -30,6 +30,10 @@ class KDALayerConfig(GDNLayerConfig):
     kda_two_stage_gates: bool = False
     """Use low-rank f_b(f_a(x)) and g_b(g_a(x)) gates with a QKV-only input projection."""
 
+    kda_transient_ckpt: bool = False
+    """Use an O(1) layer-shared transient checkpoint scratch pool under GDN/full
+    activation recomputation to skip redundant kda_recompute_f16 launches in backward."""
+
     def __post_init__(self) -> None:
         # Validate the KDA contract before the shared TransformerConfig checks, which also
         # cover GDN-family fields with generic assertions, so invalid KDA settings raise the
