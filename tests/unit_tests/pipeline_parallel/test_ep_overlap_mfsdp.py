@@ -126,13 +126,13 @@ def _run_ep_overlap_and_check_units(
     in completion order after each backward.
     """
     order = []
-    post_accumulate_grad = FsdpModule.post_accumulate_grad
+    reduce_gradients = FsdpModule.reduce_gradients
 
     def record_completion(unit):
-        post_accumulate_grad(unit)
+        reduce_gradients(unit)
         order.append(unit)
 
-    monkeypatch.setattr(FsdpModule, "post_accumulate_grad", record_completion)
+    monkeypatch.setattr(FsdpModule, "reduce_gradients", record_completion)
     expected_completions = dict.fromkeys(units, 1)
     data_iterator = iter(microbatches)
 
@@ -488,7 +488,7 @@ def test_schedule_finishes_shared_and_nested_units_once():
         def reshard(self):
             self.unsharded = False
 
-        def post_accumulate_grad(self):
+        def reduce_gradients(self):
             reductions.append((self.label, self.weight.grad.item()))
             self.weight.grad = None
 

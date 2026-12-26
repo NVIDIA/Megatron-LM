@@ -20,7 +20,7 @@ The EP overlap schedule (implemented by the combined 1F1B scheduler and enabled 
 | The MFSDP v2 adapter constructor calls `register_fsdp_module_hooks()` after sharding | Persistent hooks on the model | Gather an owning unit before a parameter-bearing submodule's forward or backward; release gathered parameters after evaluation forwards. |
 | Schedule callbacks bound by `register_fsdp_hooks()` | One microbatch's schedule plan | Release layer parameters after forward; complete each unit at its last backward use; complete the remaining units at the chunk boundary. |
 
-The adapter sets `SchedulePolicy.register_hooks=False` for EP overlap, so the ordinary FSDP module hooks and the per-unit gradient countdown do not duplicate these operations. The persistent hooks stay registered across microbatches, while schedule callbacks are bound per plan and dropped by `release_state()`.
+The adapter sets `SchedulePolicy.register_hooks=False` for EP overlap, so the ordinary FSDP module hooks and the per-unit gradient countdown do not duplicate these operations. The schedule drives each unit only through its primitives, `unshard()`, `reshard()` and `reduce_gradients()`; the module hooks are private and must not be called. The persistent hooks stay registered across microbatches, while schedule callbacks are bound per plan and dropped by `release_state()`.
 
 Persistent hooks run when PyTorch invokes a submodule. Schedule callbacks run when an EP overlap schedule node reaches its completion boundary.
 
@@ -71,12 +71,12 @@ sequenceDiagram
     H->>U: unshard()
     Note over S,U: pre_dispatch_computation.backward() completes<br/>and delayed backward_dw(), if enabled, completes
     S->>S: Layer callback: finish_layer()
-    S->>U: Captured units: reshard() then post_accumulate_grad()
+    S->>U: Captured units: reshard() then reduce_gradients()
     Note over U,C: Gradient reductions are submitted<br/>on context streams
 
     Note over S,U: Chunk pre_process.backward() completes
     S->>S: Chunk callback: finish_chunk()
-    S->>U: Remaining units: reshard() then post_accumulate_grad()
+    S->>U: Remaining units: reshard() then reduce_gradients()
 
     Note over S,C: All microbatch backward work completes
     S->>C: finish_grad_sync() via the adapter
@@ -94,7 +94,7 @@ pre_dispatch_computation.backward() / delayed backward_dw()
   -> node post-backward hook
   -> finish_layer()
   -> complete_fsdp_unit_backward(unit) for each captured unit
-  -> unit.reshard() then unit.post_accumulate_grad()
+  -> unit.reshard() then unit.reduce_gradients()
 ```
 
 Without delayed wgrad, `finish_layer()` runs after the node's `backward()`. With delayed wgrad, it runs after `backward_dw()`. For the first layer in forward order, delayed `backward_dw()` runs after the schedule's layer loop, so `finish_layer()` fires after that point. Unit completion releases gathered parameters, packs the gradients, and submits their reductions.

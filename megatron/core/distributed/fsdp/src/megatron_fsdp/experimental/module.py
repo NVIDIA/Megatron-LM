@@ -55,10 +55,10 @@ class FsdpModule:
     _post_accumulate_grad_hooks: list[Callable[[FsdpModule], None]]
     # Recorded after preallocating and zeroing fused partial_grad buffers.
     _partial_grad_preallocated: torch.cuda.Event
-    # ``phase`` is FORWARD between pre_forward() and post_forward(), BACKWARD
-    # between pre_backward() and post_backward(), and RESTING otherwise. The only
-    # exception is non-reentrant activation recomputation: it runs between pre_backward()
-    # and post_backward(), preserving BACKWARD through its nested forward hooks.
+    # ``phase`` is FORWARD between _pre_forward() and _post_forward(), BACKWARD
+    # between _pre_backward() and _post_backward(), and RESTING otherwise. The only
+    # exception is non-reentrant activation recomputation: it runs between _pre_backward()
+    # and _post_backward(), preserving BACKWARD through its nested forward hooks.
     _phase: Phase
 
     def __init__(
@@ -158,16 +158,16 @@ class FsdpModule:
         # Use PyTorch's callback module argument instead of capturing self so
         # these hooks do not retain a deleted FSDP module.
         module.register_forward_pre_hook(
-            lambda hooked_module, _args: cast(FsdpModule, hooked_module).pre_forward()
+            lambda hooked_module, _args: cast(FsdpModule, hooked_module)._pre_forward()
         )
         module.register_forward_hook(
-            lambda hooked_module, _args, _output: cast(FsdpModule, hooked_module).post_forward()
+            lambda hooked_module, _args, _output: cast(FsdpModule, hooked_module)._post_forward()
         )
         module.register_full_backward_pre_hook(
-            lambda hooked_module, _grad_output: cast(FsdpModule, hooked_module).pre_backward()
+            lambda hooked_module, _grad_output: cast(FsdpModule, hooked_module)._pre_backward()
         )
-        self.register_post_backward_hook(FsdpModule.post_backward)
-        self.register_post_accumulate_grad_hook(FsdpModule.post_accumulate_grad)
+        self.register_post_backward_hook(FsdpModule._post_backward)
+        self.register_post_accumulate_grad_hook(FsdpModule._post_accumulate_grad)
 
     def register_post_backward_hook(self, post_backward_hook: Callable[[FsdpModule], None]) -> None:
         """Register weight-consumption completion, independently of parameter gradients.
@@ -272,7 +272,7 @@ class FsdpModule:
                 "Load before fully_shard() or use an in-place load path with assign=False."
             )
 
-    def pre_forward(self) -> None:
+    def _pre_forward(self) -> None:
         """Prepare full parameters for forward compute and prefetch the next FsdpModule.
 
         While this FsdpModule computes, we issue the next FsdpModule's all-gather
@@ -284,8 +284,8 @@ class FsdpModule:
         context.ensure_finalized()
         if self.phase is not Phase.BACKWARD:
             self.phase = Phase.FORWARD
-        # forward/backward each span multiple lifecycle methods (pre_forward ->
-        # post_forward and pre_backward -> post_backward), so they keep explicit
+        # forward/backward each span multiple lifecycle methods (_pre_forward ->
+        # _post_forward and _pre_backward -> _post_backward), so they keep explicit
         # push/pop instead of a single context scope.
         torch.cuda.nvtx.range_push(self._nvtx_label("forward"))
 
@@ -327,7 +327,7 @@ class FsdpModule:
                 raise ValueError(
                     f"Unsharding requires a FORWARD, BACKWARD, or None phase, got {phase!r}."
                 )
-            # Recomputation that does not re-enter this module's pre_forward reads MXFP8 rowwise
+            # Recomputation that does not re-enter this module's _pre_forward reads MXFP8 rowwise
             # planes in backward, so gather them together with columnwise ones. Other dtype
             # weights serve both phases already.
             gather_phase = phase
@@ -395,7 +395,7 @@ class FsdpModule:
             if group.requires_grad and group.fuse_wgrad_accumulation:
                 group.bind_partial_gradients()
 
-    def post_forward(self) -> None:
+    def _post_forward(self) -> None:
         """Return parameters to their sharded resting state after forward compute."""
         is_recomputing = self.phase is Phase.BACKWARD or is_in_backward()
         if is_recomputing:
@@ -440,7 +440,7 @@ class FsdpModule:
             for group in groups_to_release:
                 group.release_unsharded_storage(rowwise_only=rowwise_only)
 
-    def pre_backward(self) -> None:
+    def _pre_backward(self) -> None:
         """Prepare full parameters and prefetch the next FsdpModule in backward order."""
         if self.phase is Phase.BACKWARD:
             # A shared invocation may still be awaiting the final callback.
@@ -504,7 +504,7 @@ class FsdpModule:
                     cast(FsdpModule, next_event.module)._preallocate_partial_gradients()
                 break
 
-    def post_backward(self) -> None:
+    def _post_backward(self) -> None:
         """Finish this module's backward and release weights when safe."""
         if self.phase is not Phase.BACKWARD:
             return
@@ -516,15 +516,24 @@ class FsdpModule:
         self.phase = Phase.RESTING
         torch.cuda.nvtx.range_pop()
 
-    def post_accumulate_grad(self) -> None:
-        """Pack completed gradients and immediately launch their reductions."""
+    def _post_accumulate_grad(self) -> None:
+        """Hook: record this module's completed gradients, then reduce them."""
         context = self.context
         event = ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.POST_ACCUMULATE_GRAD)
         if context.is_recording_execution_order:
             context.execution_order.append(event)
         else:
             context.execution_order.consume(event)
-        context.validate_grad_sync()
+        self.reduce_gradients()
+
+    def reduce_gradients(self) -> None:
+        """Pack this module's completed gradients and immediately launch their reductions.
+
+        Like unshard() and reshard(), this is a primitive for schedulers that disable the
+        module hooks (``SchedulePolicy(register_hooks=False)``): call it once all owned
+        gradients are complete. It records no execution-order event.
+        """
+        self.context.validate_grad_sync()
         self._reduce_gradient_groups()
         if self._has_delayed_weight_gradients:
             # For two microbatches A and B, backward(A), backward(B), backward_dw(A), backward_dw(B)
