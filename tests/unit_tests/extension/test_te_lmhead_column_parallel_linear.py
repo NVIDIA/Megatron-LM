@@ -622,3 +622,359 @@ class TestCrossEntropyMxfp8GradRejectedByOtherModels:
     def test_rejects_flag(self, build):
         with pytest.raises(ValueError, match="requires GPTModel's MXFP8 LM head"):
             getattr(self, build)(_ce_mxfp8_grad_config())
+
+
+def _mtp_fp4_config(**overrides):
+    kwargs = dict(fp4="e2m1", mtp_num_layers=1, mtp_output_layer_fp4=True)
+    kwargs.update(overrides)
+    return _lm_head_config(**kwargs)
+
+
+class TestMtpOutputLayerFp4Config:
+    """mtp_output_layer_fp4 needs fp4, the TE LM head and MTP layers."""
+
+    @pytest.mark.parametrize(
+        "overrides, match",
+        [
+            ({"fp4": None, "fp8": "e4m3", "fp8_recipe": "mxfp8"}, "requires fp4 mode"),
+            ({"fp8_output_proj": False}, "requires fp8_output_proj=True"),
+            ({"mtp_num_layers": None}, "requires mtp_num_layers > 0"),
+            ({"mtp_detach_heads": True}, "does not support mtp_detach_heads"),
+            ({"mtp_loss_early_backward": True}, "does not support mtp_loss_early_backward"),
+        ],
+    )
+    def test_rejects(self, overrides, match):
+        kwargs = dict(
+            num_layers=2,
+            hidden_size=12,
+            num_attention_heads=4,
+            fp4="e2m1",
+            fp8_output_proj=True,
+            mtp_num_layers=1,
+            mtp_output_layer_fp4=True,
+        )
+        kwargs.update(overrides)
+        with pytest.raises(ValueError, match=match):
+            TransformerConfig(**kwargs)
+
+    def test_accepts(self):
+        config = TransformerConfig(
+            num_layers=2,
+            hidden_size=12,
+            num_attention_heads=4,
+            fp4="e2m1",
+            fp8_output_proj=True,
+            mtp_num_layers=1,
+            mtp_output_layer_fp4=True,
+        )
+        assert config.mtp_output_layer_fp4
+
+
+def _mtp_call(head, x):
+    """An MTP head's call of the LM head, as process_mtp_loss makes it."""
+    return head(x, runtime_gather_output=False, is_mtp=True)
+
+
+def _mtp_linear(head):
+    """The TE linear layer that runs the MTP heads' projection."""
+    return head.mtp_projection._view[0]
+
+
+def _new_step(head):
+    """Mark a new step on every module, as MegatronModule.set_is_first_microbatch does."""
+    for module in head.modules():
+        if hasattr(module, "is_first_microbatch"):
+            module.is_first_microbatch = True
+
+
+def _bf16_linear_grads(weight, inputs_and_grads):
+    """Output of each call and the summed weight gradient of BF16 linear layers."""
+    w = weight.detach().float().requires_grad_(True)
+    outputs = []
+    for x, dy in inputs_and_grads:
+        y = torch.nn.functional.linear(x.float(), w)
+        y.backward(dy.float())
+        outputs.append(y.detach())
+    return outputs, w.grad
+
+
+def _rel_err(a, b):
+    return ((a.float() - b.float()).norm() / b.float().norm()).item()
+
+
+@pytest.mark.internal
+@pytest.mark.skipif(not _IS_BLACKWELL, reason="NVFP4 and the MXFP8 LM head require Blackwell")
+class TestMtpOutputLayerFp4Head:
+    """The MTP-head calls run under NVFP4 and the main-head calls under MXFP8, on one weight."""
+
+    def setup_method(self, method):
+        Utils.initialize_model_parallel(1, 1)
+        model_parallel_cuda_manual_seed(123)
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    @staticmethod
+    def _head(**overrides):
+        return TELMHeadColumnParallelLinear(
+            128,
+            256,
+            config=_mtp_fp4_config(**overrides),
+            init_method=torch.nn.init.normal_,
+            bias=False,
+        )
+
+    def test_adds_no_parameter_or_state(self):
+        head = self._head()
+        plain = TELMHeadColumnParallelLinear(
+            128,
+            256,
+            config=_lm_head_config(fp4="e2m1"),
+            init_method=torch.nn.init.normal_,
+            bias=False,
+        )
+        assert isinstance(head.mtp_projection, torch.nn.Module)
+        # The TE linear layer binds the LM head's weight Parameter on use.
+        with torch.no_grad():
+            _mtp_call(head, torch.randn(128, 2, 128, dtype=torch.bfloat16, device="cuda"))
+        assert _mtp_linear(head).weight is head.weight
+        assert [name for name, _ in head.named_parameters()] == ["weight"]
+        # Only the parameterless step marker is registered; the TE linear layer is not.
+        assert len(list(head.modules())) == len(list(plain.modules())) + 1
+        assert head.state_dict().keys() == plain.state_dict().keys()
+
+    def test_recipes_and_gradients(self):
+        head = self._head()
+        torch.manual_seed(0)
+        x_main = torch.randn(128, 2, 128, dtype=torch.bfloat16, device="cuda")
+        x_mtp = torch.randn(128, 2, 128, dtype=torch.bfloat16, device="cuda")
+        dy_main = torch.randn(128, 2, 256, dtype=torch.bfloat16, device="cuda")
+        dy_mtp = torch.randn(128, 2, 256, dtype=torch.bfloat16, device="cuda")
+
+        # The MTP heads run first, as in GPTModel.
+        y_mtp, _ = _mtp_call(head, x_mtp)
+        y_main, _ = head(x_main)
+        (y_main.float() * dy_main.float()).sum().add(
+            (y_mtp.float() * dy_mtp.float()).sum()
+        ).backward()
+
+        assert head.fp8_meta["recipe"].mxfp8()
+        assert _mtp_linear(head).fp8_meta["recipe"].nvfp4()
+        (ref_main, ref_mtp), ref_dw = _bf16_linear_grads(
+            head.weight, [(x_main, dy_main), (x_mtp, dy_mtp)]
+        )
+        assert _rel_err(y_main, ref_main) < 0.05
+        assert _rel_err(y_mtp, ref_mtp) < 0.2
+        # The weight gradient holds both heads' contributions.
+        assert _rel_err(head.weight.grad, ref_dw) < 0.2
+        _, ref_dw_main = _bf16_linear_grads(head.weight, [(x_main, dy_main)])
+        assert _rel_err(head.weight.grad, ref_dw_main) > 0.5
+
+    def test_fp4_matches_nvfp4_linear(self):
+        """The MTP-head forward is the forward of an NVFP4 TE linear layer with this weight."""
+        from megatron.core.extensions.transformer_engine import TEColumnParallelLinear
+        from megatron.core.fp4_utils import get_fp4_context
+
+        head = self._head()
+        config = _lm_head_config(fp4="e2m1")
+        ref = TEColumnParallelLinear(
+            128,
+            256,
+            config=config,
+            init_method=torch.nn.init.normal_,
+            gather_output=False,
+            bias=False,
+            skip_bias_add=False,
+            is_expert=False,
+        )
+        with torch.no_grad():
+            ref.weight.copy_(head.weight)
+        x = torch.randn(128, 2, 128, dtype=torch.bfloat16, device="cuda")
+        y, _ = _mtp_call(head, x)
+        with get_fp4_context(config):
+            y_ref, _ = ref(x)
+        assert torch.equal(y, y_ref)
+
+    def test_weight_refresh_on_first_microbatch(self):
+        head = self._head()
+        x = torch.randn(128, 2, 128, dtype=torch.bfloat16, device="cuda")
+
+        def mtp_forward():
+            with torch.no_grad():
+                return _mtp_call(head, x)[0]
+
+        def main_forward():
+            with torch.no_grad():
+                head(x)
+
+        first = mtp_forward()
+        main_forward()
+        with torch.no_grad():
+            head.weight.mul_(-1.0)
+        # A later microbatch of the same step keeps the cached FP4 weight.
+        assert torch.equal(mtp_forward(), first)
+        main_forward()
+        # The first microbatch of the next step quantizes the new weight.
+        _new_step(head)
+        refreshed = mtp_forward()
+        assert torch.equal(refreshed, -first)
+        main_forward()
+
+    def test_weight_refresh_after_earlier_main_head_call(self):
+        """A call of the main head earlier in the microbatch, as a distillation teacher makes,
+        clears the layer's flag; the next MTP-head call still quantizes the new weight."""
+        head = self._head()
+        x = torch.randn(128, 2, 128, dtype=torch.bfloat16, device="cuda")
+
+        def mtp_forward():
+            with torch.no_grad():
+                return _mtp_call(head, x)[0]
+
+        def main_forward():
+            with torch.no_grad():
+                head(x)
+
+        main_forward()
+        first = mtp_forward()
+        with torch.no_grad():
+            head.weight.mul_(-1.0)
+        for _ in range(2):
+            _new_step(head)
+            main_forward()
+            assert not head.is_first_microbatch
+            assert torch.equal(mtp_forward(), -first)
+            with torch.no_grad():
+                head.weight.mul_(-1.0)
+            first = -first
+
+    def test_follows_replaced_weight_parameter(self):
+        """When the layer's weight Parameter is replaced (as when meta-device parameters are
+        materialized), the MTP-head calls use the new Parameter."""
+        head = self._head()
+        x = torch.randn(128, 2, 128, dtype=torch.bfloat16, device="cuda")
+        with torch.no_grad():
+            first = _mtp_call(head, x)[0]
+        head.weight = torch.nn.Parameter(-head.weight.detach().clone())
+        with torch.no_grad():
+            replaced = _mtp_call(head, x)[0]
+        assert _mtp_linear(head).weight is head.weight
+        assert torch.equal(replaced, -first)
+
+    def test_main_grad_accumulation(self):
+        """With gradient_accumulation_fusion, both heads add into main_grad in the first
+        microbatch, in which the main head writes over main_grad."""
+        head = self._head(gradient_accumulation_fusion=True)
+        head.weight.main_grad = torch.full(
+            head.weight.shape, float("nan"), dtype=torch.float32, device="cuda"
+        )
+        torch.manual_seed(0)
+        x_main = torch.randn(128, 2, 128, dtype=torch.bfloat16, device="cuda")
+        x_mtp = torch.randn(128, 2, 128, dtype=torch.bfloat16, device="cuda")
+        dy_main = torch.randn(128, 2, 256, dtype=torch.bfloat16, device="cuda")
+        dy_mtp = torch.randn(128, 2, 256, dtype=torch.bfloat16, device="cuda")
+        _new_step(head)
+        y_mtp, _ = _mtp_call(head, x_mtp)
+        y_main, _ = head(x_main)
+        # The main head's backward runs first, as in GPTModel, where the MTP loss is attached
+        # to the main head's input.
+        torch.autograd.backward([y_main, y_mtp], [dy_main, dy_mtp])
+        _, ref_dw = _bf16_linear_grads(head.weight, [(x_main, dy_main), (x_mtp, dy_mtp)])
+        assert torch.isfinite(head.weight.main_grad).all()
+        assert _rel_err(head.weight.main_grad, ref_dw) < 0.2
+
+
+@pytest.mark.internal
+@pytest.mark.skipif(not _IS_BLACKWELL, reason="NVFP4 and the MXFP8 LM head require Blackwell")
+class TestMtpOutputLayerFp4GPTModel:
+    """In GPTModel, the MTP head runs NVFP4 and its cross entropy returns a BF16 gradient."""
+
+    def setup_method(self, method):
+        Utils.initialize_model_parallel(1, 1)
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    @staticmethod
+    def _build(**overrides):
+        model_parallel_cuda_manual_seed(123)
+        torch.manual_seed(123)
+        kwargs = dict(
+            num_layers=1,
+            hidden_size=128,
+            num_attention_heads=4,
+            use_cpu_initialization=False,
+            params_dtype=torch.bfloat16,
+            bf16=True,
+            fp4="e2m1",
+            fp8_output_proj=True,
+            mtp_num_layers=1,
+            cross_entropy_loss_fusion=True,
+            cross_entropy_fusion_impl="te",
+            # No dropout: the two models run one after the other on different RNG states.
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
+        )
+        kwargs.update(overrides)
+        config = TransformerConfig(**kwargs)
+        layer_spec = get_gpt_layer_with_transformer_engine_spec()
+        return GPTModel(
+            config=config,
+            transformer_layer_spec=layer_spec,
+            vocab_size=256,
+            max_sequence_length=64,
+            mtp_block_spec=get_gpt_mtp_block_spec(config, layer_spec, use_transformer_engine=True),
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        ).cuda()
+
+    @pytest.mark.parametrize(
+        "cross_entropy_mxfp8_grad",
+        [
+            False,
+            pytest.param(
+                True,
+                marks=pytest.mark.skipif(
+                    not _te_ce_supports_grad_quantizer(),
+                    reason="Transformer Engine's parallel_cross_entropy has no grad_quantizer",
+                ),
+            ),
+        ],
+    )
+    def test_mtp_head_runs_fp4(self, cross_entropy_mxfp8_grad):
+        from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Tensor
+
+        ref_model = self._build(cross_entropy_mxfp8_grad=cross_entropy_mxfp8_grad)
+        model = self._build(
+            cross_entropy_mxfp8_grad=cross_entropy_mxfp8_grad, mtp_output_layer_fp4=True
+        )
+        assert model.state_dict().keys() == ref_model.state_dict().keys()
+        model.load_state_dict(ref_model.state_dict())
+
+        input_ids = torch.randint(0, 256, (2, 64), device="cuda")
+        labels = torch.randint(0, 256, (2, 64), device="cuda")
+        ref = TestCrossEntropyMxfp8Grad._run(ref_model, input_ids, labels)
+        out = TestCrossEntropyMxfp8Grad._run(model, input_ids, labels)
+
+        assert _mtp_linear(model.output_layer).fp8_meta["recipe"].nvfp4()
+        assert model.output_layer.fp8_meta["recipe"].mxfp8()
+        # The main head's backward runs first. The MTP head gets a BF16 gradient.
+        main_type, mtp_type = out[3]
+        assert mtp_type is torch.Tensor
+        if cross_entropy_mxfp8_grad:
+            assert issubclass(main_type, MXFP8Tensor)
+        # The main loss does not change. The weight gradient is close to the MXFP8 reference.
+        assert torch.equal(out[0], ref[0])
+        assert _rel_err(out[1], ref[1]) < 0.2
+
+
+class TestMtpOutputLayerFp4RejectedByHybridModel:
+    """HybridModel builds a BF16 LM head and rejects mtp_output_layer_fp4."""
+
+    def setup_method(self, method):
+        Utils.initialize_model_parallel(1, 1)
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    def test_rejects_flag(self):
+        with pytest.raises(ValueError, match="mtp_output_layer_fp4 requires GPTModel's TE LM head"):
+            TestCrossEntropyMxfp8GradRejectedByOtherModels._hybrid(_mtp_fp4_config())

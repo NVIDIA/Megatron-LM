@@ -232,6 +232,12 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 "cross_entropy_mxfp8_grad requires GPTModel's MXFP8 LM head; "
                 "HybridModel builds a BF16 LM head."
             )
+        if self.config.mtp_output_layer_fp4:
+            # Only GPTModel builds the TE LM head that runs the MTP heads under FP4.
+            raise ValueError(
+                "mtp_output_layer_fp4 requires GPTModel's TE LM head; "
+                "HybridModel builds a BF16 LM head."
+            )
 
         if has_config_logger_enabled(config):
             log_config_to_disk(config, locals(), prefix=type(self).__name__)
