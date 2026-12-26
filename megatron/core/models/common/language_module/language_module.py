@@ -181,13 +181,20 @@ class LanguageModule(MegatronModule):
 
     # pylint: disable=line-too-long
     def compute_language_model_loss(
-        self, labels: Tensor, logits: Tensor, return_argmax: bool = False
+        self,
+        labels: Tensor,
+        logits: Tensor,
+        return_argmax: bool = False,
+        *,
+        unquantized_grad: bool = False,
     ) -> Union[Tensor, Tuple[Tensor, Optional[Tensor]]]:
         """Computes the language model loss (Cross entropy across vocabulary)
 
         Args:
             labels (Tensor): The labels of dimension [batch size, seq length]
             logits (Tensor): The final logits returned by the output layer of the transformer model
+            unquantized_grad (bool): Return the logits gradient in the logits dtype so the
+                caller can quantize it with its own recipe.
             return_argmax (bool): Also return the argmax of the logits over the full vocabulary,
                 [seq length, batch size], when the cross entropy finds it in the same pass (TE's
                 fused cross entropy), else None.
@@ -204,6 +211,8 @@ class LanguageModule(MegatronModule):
         if "batch_invariant_tp_shards" in parameters:
             # The batch-invariant softmax denominator uses the row-parallel shard definition.
             kwargs["batch_invariant_tp_shards"] = self.config.batch_invariant_tp_shards
+        if unquantized_grad and "grad_fp8_format" in parameters:
+            kwargs["grad_fp8_format"] = None
         if return_argmax and "return_argmax" in parameters:
             loss, argmax = self.vocab_parallel_cross_entropy(
                 logits, labels, self.tp_group, return_argmax=True, **kwargs

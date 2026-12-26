@@ -826,6 +826,10 @@ class TransformerConfig(ModelParallelConfig):
     under the MXFP8 autocast context. Only active when fp8=True and
     fp8_recipe='mxfp8', or with fp4, where the LM head runs under its own MXFP8 autocast."""
 
+    mtp_output_layer_fp4: bool = False
+    """Use NVFP4 for GPT's auxiliary MTP vocabulary projections. The main and teacher
+    projections retain MXFP8. Both paths share a BF16 weight and cache it independently."""
+
     cross_entropy_mxfp8_grad: bool = False
     """With the MXFP8 LM head (fp8_output_proj) and Transformer Engine's fused cross entropy
     (cross_entropy_loss_fusion=True, cross_entropy_fusion_impl='te'), let the cross entropy
@@ -2809,6 +2813,16 @@ class TransformerConfig(ModelParallelConfig):
 
         if self.fp8_param and not self.fp8:
             raise ValueError("fp8_param must be used together with fp8 mode.")
+
+        if self.mtp_output_layer_fp4:
+            if not (self.fp4 and self.fp4_recipe == "nvfp4" and self.fp8_output_proj):
+                raise ValueError("mtp_output_layer_fp4 requires NVFP4 and fp8_output_proj")
+            if not self.mtp_num_layers or self.mtp_num_layers < 1:
+                raise ValueError("mtp_output_layer_fp4 requires at least one MTP layer")
+            if self.mtp_detach_heads or self.mtp_loss_early_backward:
+                raise ValueError(
+                    "mtp_output_layer_fp4 requires attached heads and the main backward first"
+                )
 
         if self.fp8_output_proj and not self.fp4:
             # FP4 models run the LM head under its own MXFP8 autocast.

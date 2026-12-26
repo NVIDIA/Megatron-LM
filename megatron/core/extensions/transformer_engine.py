@@ -2329,6 +2329,57 @@ class TEColumnParallelLinear(TELinear):
             super().backward_dw()
 
 
+class _MTPProjection(torch.nn.Module):
+    """Track the auxiliary projection's first microbatch independently of the LM head."""
+
+    def __init__(self, head, pg_collection: Optional[ProcessGroupCollection]) -> None:
+        super().__init__()
+        if (
+            "accumulate_wgrad_on_first_microbatch"
+            not in inspect.signature(te.pytorch.Linear).parameters
+        ):
+            raise RuntimeError(
+                "mtp_output_layer_fp4 requires TE Linear with accumulate_wgrad_on_first_microbatch"
+            )
+        self.config = head.config
+        self.pg_collection = pg_collection
+        self.is_first_microbatch = True
+        self.disable_parameter_transpose_cache = head.disable_parameter_transpose_cache
+        # Register only the step marker above. The TE view has its own cache but must
+        # not add a second path to the LM head's parameter in the state dict.
+        self._view = (
+            te.pytorch.Linear(
+                head.input_size,
+                head.output_size,
+                device="meta",
+                params_dtype=head.weight.dtype,
+                bias=False,
+                parallel_mode="column",
+                tp_group=head.tp_group,
+                tp_size=head.tp_size,
+                sequence_parallel=head.sequence_parallel,
+                fuse_wgrad_accumulation=head.fuse_wgrad_accumulation,
+                accumulate_wgrad_on_first_microbatch=True,
+            ),
+        )
+
+    def forward(self, x: torch.Tensor, weight: torch.nn.Parameter) -> torch.Tensor:
+        """Use the current parameter after the outer head's all-gather pre-hook."""
+        from megatron.core.fp4_utils import get_fp4_context
+
+        (linear,) = self._view
+        if linear.weight is not weight:
+            # Meta initialization and checkpoint loading can replace the parameter.
+            linear.weight = weight
+            self.is_first_microbatch = True
+        if linear.training != self.training:
+            linear.train(self.training)
+        with get_fp4_context(self.config, pg_collection=self.pg_collection):
+            out = linear(x, is_first_microbatch=_resolve_is_first_microbatch(self))
+        self.is_first_microbatch = False
+        return out
+
+
 class TELMHeadColumnParallelLinear(TEColumnParallelLinear):
     """Wrapper for ``TEColumnParallelLinear`` used as the LM-head output projection under MXFP8.
 
@@ -2426,6 +2477,15 @@ class TELMHeadColumnParallelLinear(TEColumnParallelLinear):
             )
         )
 
+        if config.mtp_output_layer_fp4:
+            if (
+                bias
+                or self.weight.dtype != torch.bfloat16
+                or isinstance(self.weight, te.pytorch.QuantizedTensor)
+            ):
+                raise ValueError("mtp_output_layer_fp4 requires a bias-free BF16 LM head")
+            self.mtp_projection = _MTPProjection(self, pg_collection)
+
     def get_extra_state(self):
         """Return None to match ``ColumnParallelLinear``'s no-extra-state shim.
 
@@ -2443,14 +2503,21 @@ class TELMHeadColumnParallelLinear(TEColumnParallelLinear):
         weight: Optional[torch.Tensor] = None,
         runtime_gather_output: Optional[bool] = None,
         output_dtype: Optional[torch.dtype] = None,
+        *,
+        is_mtp: bool = False,
     ):
-        """Run TE MXFP8 output projection. Returns ``(output, bias)``."""
+        """Project main and teacher logits in MXFP8, optionally using FP4 for MTP."""
         from megatron.core.fp8_utils import get_fp8_context
 
         if weight is not None and weight is not self.weight:
             raise RuntimeError("TE MXFP8 output projection does not support runtime weight.")
         if output_dtype is not None and output_dtype != input_.dtype:
             raise ValueError("TE MXFP8 output projection does not support output_dtype.")
+
+        if is_mtp:
+            if runtime_gather_output is not False:
+                raise ValueError("MTP loss requires sharded logits")
+            return self.mtp_projection(input_, self.weight), None
 
         if self.config.fp4:
             # An FP4 model has no FP8 context: run the LM head under its own MXFP8 autocast.

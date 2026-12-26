@@ -13,6 +13,7 @@ replays live in ``context_parallel/runtime/test_te_replay.py`` and
 ``context_parallel/runtime/test_mla_replay.py`` so their distributed cases have a dedicated CI bucket.
 """
 
+import inspect
 import os
 from contextlib import nullcontext
 from dataclasses import replace
@@ -469,14 +470,24 @@ class TestTEWrappers:
         )
 
     @pytest.mark.skipif(not _IS_BLACKWELL, reason="MXFP8 output projection requires Blackwell")
-    def test_te_lm_head_two_uses_replays(self):
+    @pytest.mark.parametrize("fp4_mtp", [False, True])
+    def test_te_lm_head_two_uses_replays(self, fp4_mtp):
         """The MXFP8 LM head used twice in one backward pass, as by the main and MTP heads,
         with its weight gradient accumulated into main_grad."""
         seeded()
+        if (
+            fp4_mtp
+            and "accumulate_wgrad_on_first_microbatch"
+            not in inspect.signature(te_ext.te.pytorch.Linear).parameters
+        ):
+            pytest.skip("Requires TE shared weight support")
         config = _config(
-            fp8="hybrid",
+            fp8=None if fp4_mtp else "hybrid",
+            fp4="e2m1" if fp4_mtp else None,
             fp8_recipe="mxfp8",
             fp8_output_proj=True,
+            mtp_num_layers=1,
+            mtp_output_layer_fp4=fp4_mtp,
             gradient_accumulation_fusion=True,
         )
         head = TELMHeadColumnParallelLinear(
@@ -485,6 +496,8 @@ class TestTEWrappers:
         # Called twice per microbatch: as for MTP's repeated layers, TE gets no
         # is_first_microbatch, so neither call overwrites main_grad.
         head.is_repeated_layer = True
+        if fp4_mtp:
+            head.mtp_projection.is_repeated_layer = True
         head.weight.main_grad = torch.zeros_like(head.weight, dtype=torch.float32)
         head.weight.grad_added_to_main_grad = False
 
@@ -494,7 +507,9 @@ class TestTEWrappers:
                 self.head = head
 
             def forward(self, x, y):
-                return self.head(x)[0] + self.head(y)[0]
+                return (
+                    self.head(x, is_mtp=fp4_mtp, runtime_gather_output=False)[0] + self.head(y)[0]
+                )
 
         x, y = (
             torch.randn(1024, 2, HIDDEN, device="cuda", dtype=torch.bfloat16, requires_grad=True)
