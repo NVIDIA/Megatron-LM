@@ -4,7 +4,9 @@ import copy
 import logging
 import math
 import warnings
+from argparse import ArgumentParser
 from contextlib import nullcontext
+from dataclasses import fields
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -69,6 +71,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa_masking import
     scatter_topk_into_index_mask,
 )
 from megatron.core.transformer.transformer_config import MLATransformerConfig
+from megatron.training.argument_utils import ArgumentGroupFactory
 from tests.unit_tests.test_utilities import Utils
 
 try:
@@ -903,10 +906,21 @@ def test_dsa_kernel_hooks_log_declined_backend(monkeypatch, caplog):
     assert "backend returned None" in caplog.text
 
 
-def test_dsa_kernel_hooks_dispatch_to_backend(monkeypatch):
+@pytest.mark.parametrize(
+    ("backend", "tie_break", "expected_mode"),
+    [
+        ("tilelang", None, None),
+        ("cudnn", None, None),
+        ("cudnn", "none", 0),
+        ("cudnn", "small", 1),
+        ("cudnn", "large", 2),
+    ],
+)
+def test_dsa_kernel_hooks_dispatch_to_backend(monkeypatch, backend, tie_break, expected_mode):
     class Config:
         attention_backend = "auto"
-        dsa_kernel_backend = "tilelang"
+        dsa_kernel_backend = backend
+        dsa_indexer_topk_tie_break = tie_break
 
     q = torch.zeros((1, 1, 1, 1))
     k = torch.ones((1, 1, 1, 1))
@@ -967,6 +981,10 @@ def test_dsa_kernel_hooks_dispatch_to_backend(monkeypatch):
     assert seen["topk_kwargs"]["packed_thd_causal_identity_layout"] is False
     assert seen["topk_kwargs"]["packed_thd_single_sequence"] is True
     assert seen["topk_kwargs"]["local_packed_cp_rank"] == 3
+    if backend == "cudnn":
+        assert seen["topk_kwargs"]["topk_tie_break"] == expected_mode
+    else:
+        assert "topk_tie_break" not in seen["topk_kwargs"]
     assert (
         dsa_kernels.run_fused_qk_topk_with_loss(
             Config,
@@ -4800,6 +4818,164 @@ class TestDSAModuleSpecDispatch:
         """DSA can use the absorbed-MLA fused path with standard RoPE."""
         config = self._make_dsa_config(experimental_attention_variant="dsa", apply_rope_fusion=True)
         assert config.apply_rope_fusion
+
+    @pytest.mark.parametrize(
+        ("tie_break", "overrides", "expected", "error"),
+        [
+            (None, {}, None, None),
+            ("none", {}, 0, None),
+            ("small", {}, 1, None),
+            ("large", {}, 2, None),
+            (None, {"dsa_kernel_backend": "none"}, None, None),
+            ("invalid", {}, None, "must be None"),
+            ("small", {"experimental_attention_variant": None}, None, "requires"),
+            ("small", {"experimental_attention_variant": "dsv4_hybrid"}, None, "requires"),
+            ("small", {"dsa_kernel_backend": "none"}, None, "requires"),
+            ("small", {"dsa_kernel_backend": "tilelang"}, None, "requires"),
+            ("small", {"dsa_kernel_backend": "min-memory-triton"}, None, "requires"),
+            ("small", {"attention_backend": "unfused"}, None, "requires"),
+            (None, {"dsa_indexer_kpool": 2}, None, None),
+            ("none", {"dsa_indexer_kpool": 2}, None, "requires"),
+            ("small", {"dsa_indexer_kpool": 2}, None, "requires"),
+            ("large", {"dsa_indexer_kpool": 2}, None, "requires"),
+            ("small", {"dsa_indexer_kpool": 0}, None, "requires"),
+        ],
+    )
+    def test_dsa_indexer_topk_tie_break_config_and_cli(
+        self, monkeypatch, tie_break, overrides, expected, error
+    ):
+        field_name = "dsa_indexer_topk_tie_break"
+        config_fields = {field.name for field in fields(MLATransformerConfig)}
+        assert "_dsa_indexer_topk_tie_break" not in config_fields
+        parser = ArgumentParser()
+        ArgumentGroupFactory(
+            MLATransformerConfig, exclude=sorted(config_fields - {field_name})
+        ).build_group(parser)
+        cli_args = [] if tie_break is None else ["--dsa-indexer-topk-tie-break", tie_break]
+        if tie_break == "invalid":
+            with pytest.raises(SystemExit):
+                parser.parse_args(cli_args)
+        else:
+            assert getattr(parser.parse_args(cli_args), field_name) == tie_break
+
+        monkeypatch.setattr(
+            "megatron.core.transformer.transformer_config."
+            "_validate_dsa_kernel_backend_dependencies",
+            lambda _backend: None,
+        )
+        kwargs = {
+            "experimental_attention_variant": "dsa",
+            "dsa_kernel_backend": "cudnn",
+            field_name: tie_break,
+            **overrides,
+        }
+        if error is not None:
+            if tie_break == "invalid":
+                with pytest.raises(ValueError, match="dsa_indexer_topk_tie_break must be None"):
+                    dsa_kernels.resolve_dsa_indexer_topk_tie_break(tie_break)
+            with pytest.raises(ValueError, match=f"dsa_indexer_topk_tie_break {error}"):
+                self._make_dsa_config(**kwargs)
+        else:
+            config = self._make_dsa_config(**kwargs)
+            assert config.dsa_indexer_topk_tie_break == tie_break
+            assert "_dsa_indexer_topk_tie_break" not in vars(config)
+            assert (
+                dsa_kernels.resolve_dsa_indexer_topk_tie_break(config.dsa_indexer_topk_tie_break)
+                == expected
+            )
+
+    @pytest.mark.parametrize("use_indexer_loss", [False, True])
+    @pytest.mark.parametrize("tie_break", [None, "small"])
+    def test_dsa_indexer_topk_tie_break_rejects_reference_fallback(
+        self, monkeypatch, use_indexer_loss, tie_break
+    ):
+        """Explicit tie-break policies must fail closed instead of falling back to reference top-k."""
+        seq_len, batch_size, num_heads, head_dim = 4, 1, 2, 4
+
+        class _StubIndexer(torch.nn.Module):
+            index_kpool = 1
+
+            def forward_before_topk(self, x, qr, packed_seq_params=None):
+                del x, qr, packed_seq_params
+                return (
+                    torch.zeros(seq_len, batch_size, 1, head_dim),
+                    torch.zeros(seq_len, batch_size, head_dim),
+                    torch.ones(seq_len, batch_size, 1),
+                )
+
+        monkeypatch.setattr(
+            "megatron.core.transformer.experimental_attention_variant.dsa.build_module",
+            lambda *_args, **_kwargs: _StubIndexer(),
+        )
+        for hook_name in (
+            "run_fused_dsa_attention",
+            "run_fused_qk_topk_with_loss",
+            "run_fused_qk_topk",
+            "run_fused_absorbed_sparse_attention",
+        ):
+            monkeypatch.setattr(
+                f"megatron.core.transformer.experimental_attention_variant.dsa.dsa_kernels.{hook_name}",
+                lambda *_args, **_kwargs: None,
+            )
+
+        config = SimpleNamespace(
+            dsa_indexer_topk=2,
+            dsa_indexer_topk_freq=1,
+            dsa_indexer_skip_topk_offset=0,
+            kv_channels=head_dim,
+            attention_backend="auto",
+            dsa_kernel_backend="cudnn",
+            dsa_indexer_topk_tie_break=tie_break,
+            dsa_indexer_loss_coeff=0.01 if use_indexer_loss else 0.0,
+            dsa_indexer_use_sparse_loss=True,
+            dsa_indexer_scoring_relu=True,
+            calculate_per_token_loss=False,
+            sequence_parallel=False,
+            cp_comm_type="allgather",
+            num_layers=1,
+            mtp_num_layers=None,
+        )
+        attention = DSAttention(
+            config=config,
+            submodules=DSAttentionSubmodules(indexer=object()),
+            layer_number=1,
+            attn_mask_type=AttnMaskType.causal,
+            attention_type="self",
+            softmax_scale=1.0,
+            pg_collection=SimpleNamespace(tp=SimpleNamespace(size=lambda: 1), cp=None),
+        )
+        attention.train()
+        q = torch.zeros(seq_len, batch_size, num_heads, head_dim)
+        k = torch.zeros(seq_len, batch_size, num_heads, head_dim)
+        v = torch.zeros(seq_len, batch_size, num_heads, head_dim)
+        x = torch.zeros(seq_len, batch_size, head_dim)
+        qr = torch.zeros(seq_len, batch_size, head_dim)
+
+        if tie_break is not None:
+            expected_path = (
+                "reference indexer-loss path" if use_indexer_loss else "reference indexer path"
+            )
+            with pytest.raises(RuntimeError, match=expected_path):
+                attention(
+                    query=q,
+                    key=k,
+                    value=v,
+                    x=x,
+                    qr=qr,
+                    attention_mask=None,
+                    attn_mask_type=AttnMaskType.causal,
+                )
+        else:
+            output = attention(
+                query=q,
+                key=k,
+                value=v,
+                x=x,
+                qr=qr,
+                attention_mask=None,
+                attn_mask_type=AttnMaskType.causal,
+            )
+            assert output.shape == (seq_len, batch_size, num_heads * head_dim)
 
     def test_dsa_cp_requires_allgather_cp_comm_type(self):
         """DSA context parallelism should fail early for unsupported CP communication."""

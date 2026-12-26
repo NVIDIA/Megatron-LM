@@ -30,7 +30,10 @@ from megatron.training.arguments import add_megatron_arguments, parse_args, vali
 from megatron.training.config import CheckpointConfig, PretrainConfigContainer
 from megatron.training.models import BertModelConfig
 from megatron.training.models.deepseek_v4 import normalize_dsv4_hybrid_csa_compress_ratios
-from megatron.training.yaml_arguments import core_transformer_config_from_yaml
+from megatron.training.yaml_arguments import (
+    core_config_from_args,
+    core_transformer_config_from_yaml,
+)
 
 
 @dataclass
@@ -339,6 +342,33 @@ def test_yaml_deallocate_pipeline_outputs_follows_mfsdp_version(
 
     assert config.deallocate_pipeline_outputs is expected
     assert config.max_seq_length_per_sample == execution_bound
+
+
+def test_yaml_config_defaults_missing_dsa_indexer_topk_tie_break_to_none():
+    """Pre-existing YAML configs omitting dsa_indexer_topk_tie_break load with None."""
+    language_model = Namespace(
+        **vars(TransformerConfig(num_layers=2, hidden_size=64, num_attention_heads=4))
+    )
+    delattr(language_model, "dsa_indexer_topk_tie_break")
+    language_model.params_dtype = torch.float32
+    language_model.activation_func = "gelu"
+    language_model.embedding_init_method = "xavier_uniform"
+    args = SimpleNamespace(language_model=language_model, model_parallel=SimpleNamespace())
+
+    config = core_transformer_config_from_yaml(args)
+    assert config.dsa_indexer_topk_tie_break is None
+
+    explicit_ns = Namespace(**vars(language_model), dsa_indexer_topk_tie_break="large")
+    assert core_config_from_args(explicit_ns, TransformerConfig)["dsa_indexer_topk_tie_break"] == (
+        "large"
+    )
+
+    missing_other = Namespace(**vars(language_model))
+    delattr(missing_other, "dsa_indexer_topk_freq")
+    with pytest.raises(Exception, match="Missing argument dsa_indexer_topk_freq"):
+        core_transformer_config_from_yaml(
+            SimpleNamespace(language_model=missing_other, model_parallel=SimpleNamespace())
+        )
 
 
 def test_wide_residual_cli_builds_typed_config():

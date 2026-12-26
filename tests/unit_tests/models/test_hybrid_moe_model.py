@@ -132,6 +132,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "dsa_indexer_topk": None,
     "dsa_indexer_use_sparse_loss": False,
     "dsa_indexer_topk_freq": 1,
+    "dsa_indexer_topk_tie_break": None,
     "dsa_indexer_weights_proj_use_quantization": True,
     "dsa_kernel_backend": "none",
     "dsa_reset_indexer_on_load": False,
