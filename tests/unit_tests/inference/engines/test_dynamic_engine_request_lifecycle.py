@@ -55,6 +55,7 @@ REQUEST_FIELD_POLICY = {
     "num_cached_tokens": "checkpoint:reset / merge:first-observation",
     "cached_prompt_log_probs": "checkpoint:reset / merge:reset / wire:drop",
     "num_matched_prefix_blocks": "checkpoint:reset / merge:reset",
+    "prefix_cache_hit_counted": "checkpoint:reset / merge:reset",
     "mtp_private_suffix_start": "checkpoint:reset / merge:reset",
     "block_hash_salt": "checkpoint:preserve / merge:first",
     "precomputed_block_hashes": "checkpoint:recompute / merge:first",

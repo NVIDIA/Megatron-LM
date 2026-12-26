@@ -4206,9 +4206,12 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         # Track prefix cache hits only after allocation succeeds. Matched blocks
         # measure KV reuse, while num_cached_tokens accumulates the prefill tokens
-        # actually skipped after Mamba and minimum-prefill backoff.
+        # actually skipped after Mamba and minimum-prefill backoff. A request can
+        # match blocks in several prefill chunks, but it is one hit.
         if num_matched_blocks > 0:
-            self.prefix_cache_hits += 1
+            if not req.prefix_cache_hit_counted:
+                self.prefix_cache_hits += 1
+                req.prefix_cache_hit_counted = True
             self.prefix_cache_blocks_matched += num_matched_blocks
             req.num_cached_tokens += prefix_skip_tokens
 
