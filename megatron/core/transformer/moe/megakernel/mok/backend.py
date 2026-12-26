@@ -32,7 +32,9 @@ from megatron.core.transformer.moe.megakernel.mok.runtime import (
     _gate_up_weight_arguments,
     _MoKAutograd,
 )
+from megatron.core.transformer.moe.megakernel.mok.virtual_layout import MoKVirtualLayout
 from megatron.core.transformer.moe.megakernel.mok.weights import (
+    _address_table,
     _native_single_grouped_weight_view,
     _native_split_weight_view,
 )
@@ -72,16 +74,10 @@ class _MainGradArguments:
         return self.data_ptrs == tuple(map(torch.Tensor.data_ptr, self.main_grads))
 
 
-def _address_table(tensors) -> torch.Tensor:
-    """CuTe MoK's main-grad storage table: per-expert base addresses, int64 [E_local] on device."""
-    return torch.tensor(
-        [t.data_ptr() for t in tensors], dtype=torch.int64, device=tensors[0].device
-    )
-
-
 class MoKMegakernel(MegakernelBackend):
     """Execute MOK using trainable parameters owned by native MCore modules."""
 
+    virtual_layout: MoKVirtualLayout | None = None
     # Set per instance for chunk-wise CUDA graphs (see quantized_routed_weights).
     _refresh_scales_in_every_capture = False
 
@@ -99,7 +95,18 @@ class MoKMegakernel(MegakernelBackend):
         # "mok" (deprecated; runs as "cutemok" when available): our MCore-integration version of
         # MOK: https://github.com/QiZhangNV/mixture-of-kittens/tree/qizhang/mcore-integration
         backend = getattr(config, "moe_megakernel_backend", None)
-        self._use_cutemok = resolve_mok_backend(backend) == "cutemok"
+        _, backend_options = split_megakernel_backend_config(config)
+        virtual_experts = getattr(config, "moe_virtual_expert_load_balance", False)
+        fixed_capacity = backend_options.get("max_local_tokens") is not None
+        if backend == "cutemok" and fixed_capacity:
+            raise ValueError("max_local_tokens requires the standalone 'mok' backend")
+        # Preserve the native implementation for an existing "mok" + MoonEP recipe.
+        # Requesting "cutemok" explicitly opts in to its physical-slot descriptors.
+        self._use_cutemok = backend == "cutemok" or (
+            not virtual_experts and not fixed_capacity and resolve_mok_backend(backend) == "cutemok"
+        )
+        if self._use_cutemok:
+            backend_options.pop("max_local_tokens", None)
         try:
             if self._use_cutemok:
                 MoKConfig = cutemok_api().CuteMoKConfig
@@ -111,7 +118,7 @@ class MoKMegakernel(MegakernelBackend):
                 "(cudnn.moe_ep.cutemok, NVIDIA/cudnn-frontend#2767); see the CuTe MoK "
                 "installation instructions in megatron/core/transformer/moe/README.md"
                 if self._use_cutemok
-                else "moe_megakernel_backend='mok' requires cuDNN frontend with CuTe MoK or the "
+                else "The selected standalone MoK backend requires the "
                 "MCore integration fork of mixture-of-kittens; see the MOK installation "
                 "instructions in megatron/core/transformer/moe/README.md"
             ) from exc
@@ -140,16 +147,21 @@ class MoKMegakernel(MegakernelBackend):
             )
         self.topk = config.moe_router_topk
         self.swiglu_limit = config.activation_func_clamp_value
-        self.situ_beta = (
-            (config.situ_glu_beta1, config.situ_glu_beta2)
-            if config.activation_func == situlu
-            else None
-        )
+        if config.activation_func == situlu:
+            self.situ_beta = (config.situ_glu_beta1, config.situ_glu_beta2)
+        elif getattr(config, "activation_func_tanh_clamp_scale", None) is not None:
+            # Gated silu with both tanh clamp scales: s*tanh(g/s)*sigmoid(g) * l*tanh(u/l), the
+            # same function as situlu(x, s, l). TransformerConfig rejects the other spellings.
+            self.situ_beta = (
+                config.activation_func_tanh_clamp_scale,
+                config.activation_func_tanh_clamp_scale_linear,
+            )
+        else:
+            self.situ_beta = None
         self.use_mxfp8_weights = bool(
             config.fp8 is not None and config.fp8_recipe == "mxfp8" and config.fp8_param
         )
         self.native_single_grouped_weights = bool(config.moe_single_grouped_weight)
-        _, backend_options = split_megakernel_backend_config(config)
         try:
             self.mok_config = MoKConfig(**backend_options)
         except TypeError as exc:
@@ -216,6 +228,11 @@ class MoKMegakernel(MegakernelBackend):
             getattr(config, "cuda_graph_impl", "none") == "chunk_wise"
         )
         self._routed_weight_view_cache = None
+        self.virtual_layout = (
+            MoKVirtualLayout(config, ep_group, num_local_experts, cutemok=self.cutemok)
+            if virtual_experts
+            else None
+        )
         # Host-side state resolved once instead of on every call, which matters with
         # 2 * num_local_experts split routed parameters. _reset_derived_state clears
         # these and the weight views.
@@ -383,6 +400,8 @@ class MoKMegakernel(MegakernelBackend):
         self._routed_dummy_gradient_buffers = None
         self._main_grad_arguments_cache = None
         self._shared_fc1_gate_up_cache = None
+        if self.virtual_layout is not None:
+            self.virtual_layout.clear()
         self.is_first_microbatch = True
 
     @torch.no_grad()
