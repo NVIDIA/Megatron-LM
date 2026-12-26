@@ -629,8 +629,8 @@ def test_gradients_from_multiple_streams(distributed_setup):
     """Gradients still being produced on another stream are not reduced before they are ready.
 
     Only with PartialGradPrefetch.ALL, where each gradient is copied on its producer stream.
-    The summed output is linear in both weights, so a single all-ones input row gives each
-    weight a gradient of exactly one regardless of the weights.
+    The summed output is linear in both weights, so a constant input row gives each weight a
+    gradient equal to that constant, regardless of the weights.
     """
     setup = distributed_setup
     mesh = init_device_mesh(setup.device.type, (setup.world_size,))
@@ -643,14 +643,14 @@ def test_gradients_from_multiple_streams(distributed_setup):
             schedule_policy=SchedulePolicy(prefetch_partial_grads=PartialGradPrefetch.ALL),
         )
 
-    inputs = torch.ones(1, 64, device=setup.device)
-    # The first backward in a process does one-time setup on the side stream that hides the
-    # race, so run one unsharded backward first.
-    SideStreamModel().to(setup.device)(inputs).sum().backward()
-    with model.context.finalize_gradients():
-        model(inputs).sum().backward()
-    model.context.finish_grad_sync()
+    # Run two steps because the first can't show the race. Under CUDA lazy module loading, the
+    # first launch of the weight-gradient GEMM loads its kernel and synchronizes the device,
+    # which drains the side stream's delay before the copy is queued. Each step's gradient
+    # equals its input value, so different inputs make a stale read of step 1's gradient in
+    # step 2 detectable: the correct total is 1 + 2 = 3.
+    for value in (1.0, 2.0):
+        model(torch.full((1, 64), value, device=setup.device)).sum().backward()
 
     for parameter in model.parameters():
         local = parameter.grad.to_local()
-        torch.testing.assert_close(local, torch.ones_like(local), rtol=0, atol=0)
+        torch.testing.assert_close(local, torch.full_like(local, 3.0), rtol=0, atol=0)
