@@ -173,9 +173,15 @@ class DisaggCoordinatorRuntime:
             raise RuntimeError(f"no {role} engines registered")
         coordinator = self.coordinator
         identities = sorted(loads, key=coordinator.identity_to_rank_index.__getitem__)
-        counts = np.fromiter(
-            (loads[engine][0] + loads[engine][1] for engine in identities), dtype=np.int64
-        )
+        if role == PREFILL:
+            # Prefill reservations end at the handoff; route on requests not yet decoded.
+            counts = np.fromiter(
+                (self.scheduler.prefill_sessions(engine) for engine in identities), dtype=np.int64
+            )
+        else:
+            counts = np.fromiter(
+                (loads[engine][0] + loads[engine][1] for engine in identities), dtype=np.int64
+            )
         identity = select_engine(
             identities,
             counts,
