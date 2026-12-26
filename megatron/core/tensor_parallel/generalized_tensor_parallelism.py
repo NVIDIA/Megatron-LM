@@ -37,6 +37,8 @@ import torch
 from packaging.version import Version
 
 from megatron.core.activation_policy.recompute.checkpointing import is_activation_recomputing
+from megatron.core.fp4_utils import is_nvfp4tensor
+from megatron.core.fp8_utils import is_float8tensor, is_grouped_tensor_with_quantized_storage
 from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
 from megatron.core.tensor_parallel.gtp_cuda_graphs import (
     allocate_graph_wgrad_rings,
@@ -96,6 +98,14 @@ try:
         round_up_to_nearest_multiple,
     )
 
+    try:
+        from transformer_engine.pytorch.tensor.utils import (
+            _nvfp4_2d_multi_tensor_transpose as nvfp4_2d_multi_tensor_transpose,
+        )
+    except ImportError:
+        # Older TE: keep the columnwise NVFP4 shards and gather them (see GTPRematConfig).
+        nvfp4_2d_multi_tensor_transpose = None
+
     HAVE_TE = True
 except (ImportError, ModuleNotFoundError):
     # TE unavailable/too old -> stub the TE-backed names so this module still imports,
@@ -111,6 +121,7 @@ except (ImportError, ModuleNotFoundError):
     MXFP8TensorStorage = NVFP4TensorStorage = MagicMock()
     MXFP8Quantizer = MagicMock()
     nvtx_range_pop = nvtx_range_push = round_up_to_nearest_multiple = MagicMock()
+    nvfp4_2d_multi_tensor_transpose = None
     HAVE_TE = False
 
 
@@ -667,6 +678,14 @@ class GTPRematConfig:
     # TODO: Infer each domain's ring size automatically.
     graph_wgrad_ring_size: int = 2
     eager_wgrad_ring_size: int = 2
+    # Keep only the rowwise half of each native NVFP4 shard. NVFP4 weights use 2D quantization:
+    # the columnwise form holds the same values and scales as the rowwise one, transposed, so
+    # it need not be stored per rank. Backward then all-gathers the rowwise shards, as forward
+    # does, and transposes the gathered weight locally, where it used to all-gather columnwise
+    # shards and re-interleave them. Same bytes on the wire and the same gathered weight;
+    # each rank no longer holds a columnwise copy (data and scales) of every NVFP4 shard.
+    # False restores the stored columnwise shard and its gather.
+    nvfp4_rowwise_only_shards: bool = True
 
 
 GTP_CONFIG = GTPRematConfig()
@@ -767,6 +786,72 @@ def _register_default_prefetch_chains(models):
         used_names.add(name)
 
 
+def _gtp_param_uses_quantized_storage(param: torch.nn.Parameter) -> bool:
+    """Return whether a GTP parameter owns quantized storage instead of high-precision storage."""
+    return (
+        is_float8tensor(param)
+        or is_nvfp4tensor(param)
+        or is_grouped_tensor_with_quantized_storage(param)
+    )
+
+
+def _gtp_weights_quantized_only_at_compute(module: torch.nn.Module) -> list:
+    """Name the GTP weights that a per-module recipe quantizes at compute time only.
+
+    Such a weight is stored in high precision, so GTP all-gathers it in high precision
+    in forward and in backward, and the layer quantizes the gathered weight on every
+    use; Transformer Engine also keeps a quantized copy of it per module. A run-wide
+    quantized recipe cannot reach this state under GTP (the arguments require the
+    matching param gather), but a per-module recipe that leaves out ``fp8_param`` /
+    ``fp4_param`` can.
+    """
+    named_modules = getattr(module, "named_modules", None)
+    if named_modules is None:
+        return []
+    names = []
+    for module_name, submodule in named_modules():
+        quant_params = getattr(submodule, "te_quant_params", None)
+        recipe = getattr(quant_params, "training_recipe", None)
+        if recipe is None or (
+            getattr(recipe, "fp8_quantization_recipe", None) is None
+            and getattr(recipe, "fp4_quantization_recipe", None) is None
+        ):
+            continue
+        for param_name, param in submodule.named_parameters(recurse=False):
+            if getattr(param, "is_gtp_weight_remat", False) and not (
+                _gtp_param_uses_quantized_storage(param)
+            ):
+                names.append(f"{module_name}.{param_name}")
+    return names
+
+
+def _warn_gtp_weights_quantized_only_at_compute(models: Iterable[torch.nn.Module]) -> None:
+    """Warn once at startup if any GTP weight is quantized only at compute time."""
+    gtp_weights_quantized_at_compute = [
+        name
+        for model_module in models
+        for name in _gtp_weights_quantized_only_at_compute(model_module)
+    ]
+    if not gtp_weights_quantized_at_compute:
+        return
+    shown = ", ".join(gtp_weights_quantized_at_compute[:3])
+    more = len(gtp_weights_quantized_at_compute) - 3
+    log_single_rank(
+        logger,
+        logging.WARNING,
+        f"{len(gtp_weights_quantized_at_compute)} GTP weight(s) are stored in high "
+        "precision but computed with a quantized per-module recipe: "
+        f"{shown}{f' and {more} more' if more > 0 else ''}. Each one is all-gathered "
+        "in high precision in forward and in backward and quantized again on every "
+        "use, and Transformer Engine keeps a quantized copy of it per module. To "
+        "store and gather these weights quantized, set fp8_param (fp4_param for an "
+        "FP4 recipe) to true in the recipe; MXFP8 weights in a run that uses "
+        "fp4_param_gather also need reuse_grad_buf_for_mxfp8_param_ag "
+        "(--reuse-grad-buf-for-mxfp8-param-ag). An optimizer checkpoint saved "
+        "before this change does not match the resulting buffer layout.",
+    )
+
+
 def classify_gtp_remat_chains(
     model, *, cuda_graph_modules=None, moe_shared_expert_overlap=False, cuda_graph_impl="none"
 ):
@@ -794,6 +879,7 @@ def classify_gtp_remat_chains(
     for model_module in models:
         tag_gtp_params_with_names(model_module)
         classify_gtp_chains(model_module)
+    _warn_gtp_weights_quantized_only_at_compute(models)
 
 
 def move_gtp_weights_to_symm_pool(model) -> None:
@@ -971,6 +1057,58 @@ def _gtp_reclass_native_fp8_shard(param):
     return param
 
 
+def _gtp_keep_only_rowwise_nvfp4_shard(param) -> bool:
+    """Drop the columnwise half of a native NVFP4 shard; return whether it was dropped.
+
+    See ``GTPRematConfig.nvfp4_rowwise_only_shards``. The param's own quantizer is switched to
+    rowwise-only as well, so that an update through ``copy_`` (init, checkpoint load) does not
+    bring the columnwise half back.
+    """
+    if not (
+        GTP_CONFIG.nvfp4_rowwise_only_shards
+        and nvfp4_2d_multi_tensor_transpose is not None
+        and isinstance(param, NVFP4TensorStorage)
+        and param._rowwise_data is not None
+    ):
+        return False
+    quantizer = getattr(param, "_quantizer", None)
+    if quantizer is None or not getattr(quantizer, "with_2d_quantization", False):
+        # Without 2D quantization the columnwise scales are not the rowwise ones transposed.
+        return False
+    param._columnwise_data = None
+    param._columnwise_scale_inv = None
+    if getattr(param, "_amax_columnwise", None) is not None:
+        param._amax_columnwise = None
+    quantizer.set_usage(rowwise=True, columnwise=False)
+    param._gtp_nvfp4_rowwise_only = True
+    return True
+
+
+def _gtp_transpose_gathered_nvfp4(gathered_rowwise, out_buffers):
+    """Fill each ``out_buffers[i]``'s columnwise storage from ``gathered_rowwise[i]``.
+
+    ``gathered_rowwise`` are the full weights just all-gathered in rowwise form into pooled
+    scratch; ``out_buffers`` are the persistent backward gather buffers, which hold columnwise
+    storage only. The transpose kernel writes straight into that storage, so the buffers keep
+    their addresses across calls (and CUDA-graph replays). Temporary columnwise aliases on the
+    pooled scratch tensors are cleared before returning.
+    """
+    for src, out in zip(gathered_rowwise, out_buffers):
+        src._columnwise_data = out._columnwise_data
+        src._columnwise_scale_inv = out._columnwise_scale_inv
+        src._amax_columnwise = out._amax_columnwise
+    try:
+        nvfp4_2d_multi_tensor_transpose(gathered_rowwise)
+        for src, out in zip(gathered_rowwise, out_buffers):
+            out._amax_columnwise = src._amax_columnwise
+    finally:
+        for src in gathered_rowwise:
+            src._columnwise_data = None
+            src._columnwise_scale_inv = None
+            src._amax_columnwise = None
+    return out_buffers
+
+
 def _move_weight_to_symm_pool(param, gtp_remat_group):
     """Swap a weight's storage into the group's registered pool, unless it is already in a
     symmetric pool, still on CPU, or the group has no "ag" registration.
@@ -1033,6 +1171,8 @@ def attach_gtp_to_presharded_module(
         if param is None or is_gtp_param(param):
             continue
         if isinstance(param, QuantizedTensor):
+            # Before pooling, so the pooled layout has no columnwise half either.
+            _gtp_keep_only_rowwise_nvfp4_shard(param)
             # Quantized parameters are pooled now, before an outside owner can
             # take part of its storage. Plain BF16 parameters are placed after
             # wrapping via move_gtp_weights_to_symm_pool.
@@ -1872,7 +2012,17 @@ class GTPShardedParam(torch.nn.Parameter):
             quantizers = [getattr(w, "_gtp_gather_quantizer", None) for w in weights]
             dtypes = [q.dtype if q is not None else w.dtype for q, w in zip(quantizers, weights)]
             self._cached_dtypes = dtypes
+        # NVFP4 shards that keep no columnwise half (GTP_CONFIG.nvfp4_rowwise_only_shards):
+        # backward gathers the rowwise shards into pooled symmetric scratch via pure-transport
+        # placement.all_gather(..., fwd=True) and transposes into out_buffers locally.
+        transpose_after_gather = (
+            not fwd
+            and not recompute
+            and getattr(weights[0], "_gtp_native_fp8", False)
+            and all(getattr(w, "_gtp_nvfp4_rowwise_only", False) for w in weights)
+        )
         out_buffers = []
+        gather_outputs = []
         cache = get_global_GTP_cache()
         # Match experts index-for-index: the cache key carries expert_idx, so expert k collides
         # with expert k of the neighbouring block, never with that block's anchor.
@@ -1904,10 +2054,23 @@ class GTPShardedParam(torch.nn.Parameter):
                 if p._ag_ticket_bwd is None:
                     p._ag_ticket_bwd = cache.reserve(p, dt, fwd=False)
                 out_buffers.append(cache.get(p._ag_ticket_bwd))
+                if transpose_after_gather:
+                    # Reuse the param's pooled symmetric rowwise forward buffer (idle during
+                    # backward; recompute uses its own _ag_ticket_recompute buffers) so backward
+                    # UB gathers allocate zero extra symmetric-pool memory.
+                    if p._ag_ticket_fwd is None:
+                        p._ag_ticket_fwd = cache.reserve(p, dt, fwd=True)
+                    scratch_buf = cache.get(p._ag_ticket_fwd)
+                    cache.release(p._ag_ticket_fwd)
+                    gather_outputs.append(scratch_buf)
         if not recompute and self._residency_enabled():
             # Residency: the buffers now hold this gather; a BF16 one serves both directions.
             direction = None if isinstance(dtypes[0], torch.dtype) else fwd
             cache.stamp(out_buffers[0], self, direction, ordered=async_op)
+        if transpose_after_gather:
+            # Invalidate any prior forward residency on the reused rowwise buffer and order any
+            # sync backward gather behind an earlier async prefetch on the same buffer.
+            cache.stamp(gather_outputs[0], self, False, ordered=async_op)
 
         # 3. Communicate.
         gtp_remat_group = self._cached_gtp_remat_group
@@ -1919,6 +2082,11 @@ class GTPShardedParam(torch.nn.Parameter):
             assert len(set(id(b) for b in out_buffers)) == len(
                 out_buffers
             ), "Duplicate output buffers in batched all-gather — experts need distinct cache keys"
+            if transpose_after_gather:
+                assert len(set(id(b) for b in gather_outputs)) == len(gather_outputs), (
+                    "Duplicate scratch buffers in batched NVFP4 all-gather — "
+                    "experts need distinct cache keys"
+                )
 
         # ASYNC AG: issue on ag_stream so its tail reflects the collective's full lifecycle
         # (what external wait_stream(ag_stream) drains depend on). The explicit outer→ag_stream
@@ -1942,14 +2110,23 @@ class GTPShardedParam(torch.nn.Parameter):
             # on-demand); overlap with compute comes from ag_stream + ag_event, not c10d async_op.
             placement = self.gtp_placement
             nvtx_range_push(f"{nvtx_label}.{placement.name}_ag")
-            collective = placement.all_gather(weights, out_buffers, fwd=fwd)
+            collective = placement.all_gather(
+                weights,
+                gather_outputs if transpose_after_gather else out_buffers,
+                fwd=fwd or transpose_after_gather,
+            )
             nvtx_range_pop(f"{nvtx_label}.{placement.name}_ag")
             if collective.handle is not None or collective.scratch_buffers:
                 raise RuntimeError(
                     f"[GTP] {placement.name} all_gather must be stream-ordered without scratch"
                 )
             results = collective.outputs
-
+            if transpose_after_gather:
+                # Behind the gather on this stream and ahead of the completion event, so a
+                # consumer that waits the event sees the columnwise weight.
+                nvtx_range_push(f"{nvtx_label}.nvfp4_transpose")
+                results = _gtp_transpose_gathered_nvfp4(results, out_buffers)
+                nvtx_range_pop(f"{nvtx_label}.nvfp4_transpose")
             # Record each asynchronous gather's completion on ag_stream at issue time, before
             # later prefetches append unrelated work to the AG stream.
             if async_op:
@@ -3026,10 +3203,16 @@ class GTPWeightCache:
 
         chain_id = getattr(param, "chain_id", GTPChain.UNGRAPHED.value)
         # All-gather outputs go into the group's registered pool so the gather runs on
-        # symmetric kernels; otherwise (reduce-scatter outputs, or no registration) keep
+        # symmetric kernels; otherwise (reduce-scatter outputs, rowwise-only NVFP4 backward
+        # destinations filled by local transpose instead of NCCL, or no registration) keep
         # the CUDA-graph pool routing. Tickets are persistent and first allocated during
         # eager warmup, so a graphed chain replays stable pool addresses either way.
-        if not reduce_scatter and uses_gtp_symm_pool(param.group, collective="ag"):
+        needs_symm_ag = (
+            not reduce_scatter
+            and uses_gtp_symm_pool(param.group, collective="ag")
+            and not (not fwd and getattr(param, "_gtp_nvfp4_rowwise_only", False))
+        )
+        if needs_symm_ag:
             alloc_ctx = gtp_symm_pool_ctx(param.group)
         else:
             alloc_ctx = cuda_graph_pool_allocation(_chain_is_graphed(chain_id))
