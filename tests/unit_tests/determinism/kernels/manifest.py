@@ -72,6 +72,8 @@ KERNEL_CONTENT_PATTERNS: Tuple[str, ...] = (
     r"\bcausal_conv1d_(fn|update|update_cuda|varlen_fn|varlen_states|varlen_carry_states|cp)\s*\(",
     r"\b(mamba_chunk_scan_combined\w*|mamba_split_conv1d_scan_combined\w*|selective_state_update|selective_scan_fn)\s*\(",
     r"\b((chunk|fused_recurrent)_gated_delta_(rule|product)\w*|chunk_gdn2|l2_norm|l2norm_(fwd|bwd))\s*\(",
+    # cuDNN KDA recurrence, boundary summaries and FROST state-chain dispatch.
+    r"\b(_KDA_(FWD|BWD)|kimi_delta_attention_summary(_bwd)?|build_state_chain|run_state_chain)\s*\(",
     # DeepEP buffers and cuTile kernels.
     r"\bfused_(dispatch|combine)\s*\(|\b\w*buffer\.(low_latency_)?(dispatch|combine)\s*\(",
     r"@ct\.kernel\b|\bct\.launch\s*\(",
@@ -221,15 +223,19 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="kda_recurrence",
-        sources=("megatron/core/ssm/gated_delta_net/kda.py",),
-        tests=(K + "test_dev_sync_kernels.py",),
+        sources=(
+            "megatron/core/ssm/gated_delta_net/kda.py",
+            "megatron/core/ssm/ops/kda/backends.py",
+        ),
+        tests=(K + "test_dev_sync_kernels.py", K + "test_kda_cudnn.py"),
         kind="dispatch",
         notes="KDA gate preparation and the selected FLA chunk_kda forward/backward at CP1, alone "
         "and feeding the fused sigmoid output norm that gdn_gated_output_norm_fusion selects in "
         "_apply_gated_norm, plus a module-level replay of the Kimi-K3 bias-free low-rank "
         "F-decay / output-gate projections (kda_f_lora_rank / kda_gate_lora_rank) with the "
         "TP-replicated beta projection under deterministic_mode. Multi-rank convolution and "
-        "chunkwise CP remain in the existing parity suite.",
+        "chunkwise CP remain in the existing parity suite. test_kda_cudnn.py replays the "
+        "selected cuDNN recurrence at CP1 and CP4.",
     ),
     KernelEntry(
         name="balanced_cp_route_metadata",
@@ -903,6 +909,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         tests=(
             K + "test_ssm_kernels.py",
+            K + "test_dev_sync_kernels.py",
             K + "test_gated_norm.py",
             C + "test_hybrid_model.py",
             R + 'test_ssm_replay.py',
@@ -917,7 +924,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "activation; test_ssm_kernels.py replays a whole GatedDeltaNet built with a GELU "
         "activation_func under deterministic_mode (torch conv1d / L2 norm / chunk rule). The "
         "opt-in fused output norm (gdn_gated_output_norm_fusion; SiLU for GDN, sigmoid for KDA) "
-        "is replayed through both _apply_gated_norm dispatchers in test_gated_norm.py.",
+        "is replayed through both _apply_gated_norm dispatchers in test_gated_norm.py. "
+        "KDA backend selection is replayed by test_dev_sync_kernels.py.",
+    ),
+    KernelEntry(
+        name="cudnn_kda_backend",
+        sources=("megatron/core/ssm/ops/kda/cudnn_backend.py",),
+        tests=(K + "test_kda_cudnn.py",),
+        kind="external-lib",
+        notes="Replays cuDNN KDA forward/backward and gate-parameter gradients at CP1. CP4 "
+        "also replays boundary summaries, the packed all-gather and forward/reverse FROST "
+        "state-chain composition. Requires nvidia-cudnn-frontend >= 1.32.0 and SM100+.",
     ),
     KernelEntry(
         name="gdn_pre_gated_delta_rule_fusion",
