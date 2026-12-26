@@ -29,8 +29,9 @@ def pretrain(
     model providers use ``megatron.training.training.pretrain`` directly.
     Config-only checkpoint save/resume currently supports ``torch_dist``;
     legacy CLI MoE upcycling is not supported by this entrypoint.
-    Online/offline distillation requires a custom forward step; the built-in
-    LLM and VLM steps support ordinary language-model loss only.
+    Online text distillation can use
+    ``megatron.training.forward_steps.llm_step.distillation_forward_step``.
+    Other distillation modes require a custom forward step.
 
     Args:
         config: Native MLM configuration, finalized by framework startup.

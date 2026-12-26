@@ -21,7 +21,7 @@
 
 Unlike Bridge's per-TP-rank loaders, MLM builds datasets on TP rank zero. The
 batch adapter therefore uses Core's existing TP broadcast and CP layout helpers.
-No root-level training script, Bridge GlobalState, or ModelOpt step is imported.
+The ordinary language-model step does not depend on ModelOpt.
 """
 
 from collections.abc import Callable, Iterator
@@ -209,6 +209,26 @@ def forward_step(
     data_iterator: Iterator | None, model: torch.nn.Module, return_schedule_plan: bool = False
 ) -> tuple[torch.Tensor, Callable]:
     """Run a GPT/Hybrid microbatch and return the masked next-token loss callback."""
+    return _forward_step(data_iterator, model, return_schedule_plan, masked_next_token_loss)
+
+
+def distillation_forward_step(
+    data_iterator: Iterator | None, model: torch.nn.Module, return_schedule_plan: bool = False
+) -> tuple[torch.Tensor, Callable]:
+    """Run a text microbatch with ModelOpt's online teacher and distillation loss."""
+    from megatron.post_training.loss_func import loss_func
+
+    return _forward_step(
+        data_iterator, model, return_schedule_plan, partial(loss_func, model=model)
+    )
+
+
+def _forward_step(
+    data_iterator: Iterator | None,
+    model: torch.nn.Module,
+    return_schedule_plan: bool,
+    loss_func: Callable,
+) -> tuple[torch.Tensor, Callable]:
     cfg = get_run_config()
     timers = get_timers()
     pg_collection = get_attr_wrapped_model(model, "pg_collection", allow_none=False)
@@ -272,4 +292,4 @@ def forward_step(
             if isinstance(cfg.model, HybridModelConfig):
                 forward_args["cp_batch"] = cp_batch
             output = model(**forward_args)
-    return output, partial(masked_next_token_loss, batch.get("loss_mask"))
+    return output, partial(loss_func, batch.get("loss_mask"))
