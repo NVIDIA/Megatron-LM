@@ -9,6 +9,30 @@ from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer, Rang
 from megatron.core.optimizer.optimizer_config import OptimizerConfig
 
 
+@torch.enable_grad()
+def test_mxfp8_param_buffer_copy_preserves_cached_shard():
+    model_param = torch.nn.Parameter(torch.ones(2, dtype=torch.bfloat16))
+    param_buffer = torch.zeros_like(model_param)
+    # Checkpoint restore caches the all-gather input view under no_grad.
+    with torch.no_grad():
+        cached_shard = param_buffer[:]
+
+    optimizer = DistributedOptimizer.__new__(DistributedOptimizer)
+    optimizer.ddp_config = SimpleNamespace(use_megatron_fsdp=False)
+    optimizer.model_float16_groups = [[model_param]]
+    optimizer.shard_fp32_from_float16_groups = [[model_param.float()]]
+    optimizer.model_param_gbuf_map = {model_param: (0, model_param.dtype, 0)}
+    ranges = {'gbuf_world_in_bucket': Range(0, model_param.numel())}
+    optimizer.gbuf_ranges = [{model_param.dtype: [{'param_map': {model_param: ranges}}]}]
+    optimizer.buffers = [SimpleNamespace(buckets=[SimpleNamespace(param_data=param_buffer)])]
+    optimizer.model_chunks = []
+
+    optimizer._copy_main_params_to_param_buffer()
+
+    assert cached_shard.grad_fn is None
+    torch.testing.assert_close(cached_shard, model_param.detach())
+
+
 @pytest.mark.internal
 @pytest.mark.parametrize('low_precision_dtype', [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize('fp32_buffer_first', [False, True])
