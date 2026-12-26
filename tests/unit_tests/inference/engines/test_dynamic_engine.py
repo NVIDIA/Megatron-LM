@@ -4707,6 +4707,45 @@ def test_engine_fails_request_when_prepared_prompt_is_not_serializable(bad_resul
     )
 
 
+def _engine_with_submit_messages(*messages):
+    """Set up a coordinator with a single batch of incoming messages."""
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine.prompt_preparer = None
+    engine.rank, engine.use_coordinator, engine.is_mp_coordinator = 1, True, True
+    engine.requests, engine.failed_request_ids = {}, []
+    engine.add_request = mock.Mock()
+    socket = engine.socket_for_receiving_requests = mock.Mock()
+    socket.recv_multipart.side_effect = [*messages, dynamic_engine_coordinator.zmq.Again]
+    engine.model_parallel_publisher_socket, engine._pending_signals = mock.Mock(), deque()
+    engine.local_metadata_ledger_enabled = False
+    engine._drain_handoff_completion_notifications = mock.Mock(return_value=[])
+    return engine
+
+
+@pytest.mark.parametrize("invalid", [{"seed": -1}, {"streaming_interval": 0}])
+def test_schedule_requests_rejects_invalid_sampling_params_and_continues(invalid):
+    """A sampling validation failure should reject only the affected request."""
+    bad = _submit_request_message(41, invalid, [1], None)
+    good = _submit_request_message(42, {"seed": 7}, [3, 4], None)
+    engine = _engine_with_submit_messages(bad, good)
+
+    engine.context = mock.Mock()
+    engine._send_requests_to_coordinator = mock.Mock()
+    engine._loop = asyncio.new_event_loop()
+    try:
+        assert engine.schedule_requests() == 2
+    finally:
+        engine._loop.close()
+
+    engine._send_requests_to_coordinator.assert_called_once()
+    (failed,) = engine._send_requests_to_coordinator.call_args.args[0]
+    assert failed.request_id == 41 and failed.status == Status.FAILED
+    assert 41 not in engine.requests
+    engine.add_request.assert_called_once()
+    request_id, prompt, params = engine.add_request.call_args.args
+    assert request_id == 42 and prompt == [3, 4] and params.seed == 7
+
+
 @pytest.mark.parametrize(
     "malformed",
     [
@@ -4738,18 +4777,8 @@ def test_schedule_requests_drops_malformed_submit_request(malformed, caplog):
     """
     params = SamplingParams(num_tokens_to_generate=1, termination_id=-1)
     good = _submit_request_message(42, params.serialize(), [3, 4], {"ng_capture": {"r": "0"}})
-    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
-    engine.prompt_preparer = None
-    engine.rank, engine.use_coordinator, engine.is_mp_coordinator = 1, True, True
-    engine.requests, engine.failed_request_ids = {}, []
-    engine.add_request = mock.Mock()
+    engine = _engine_with_submit_messages(malformed, good)
     engine._fail_submission = mock.Mock()
-    socket = engine.socket_for_receiving_requests = mock.Mock()
-    socket.recv_multipart.side_effect = [malformed, good, dynamic_engine_coordinator.zmq.Again]
-    engine.model_parallel_publisher_socket, engine._pending_signals = mock.Mock(), deque()
-    engine.local_metadata_ledger_enabled = False
-    engine._drain_handoff_completion_notifications = mock.Mock(return_value=[])
-    engine._collect_failed_requests = mock.Mock(return_value=[])
 
     with caplog.at_level(logging.WARNING, logger=dynamic_engine_coordinator.logger.name):
         assert engine.schedule_requests() == 2
