@@ -250,6 +250,17 @@ Install `liger-kernel>=0.8.5` (the dev image has it) and select
 `--cross-entropy-loss-fusion --cross-entropy-fusion-impl liger`. Full-iteration CUDA
 graphs can capture it: it makes no host syncs.
 
+## CuTe DSL vocab-parallel cross entropy
+
+Select `--cross-entropy-loss-fusion --cross-entropy-fusion-impl cute_dsl` with FP32 logits
+(`--output-logit-dtype fp32`). It is the native fused cross entropy with its vocab-sized
+passes replaced by two CuTe DSL kernels: the forward reads the logits once and leaves them
+unmodified, and the backward writes the gradient over them in one read and write. It needs
+`nvidia-cutlass-dsl` (already a dependency) and an SM100+ GPU; on an older GPU, or for
+logits that are not FP32 with 16-byte rows, it logs one warning and runs the
+native fused cross entropy. Full-iteration CUDA graphs can capture it once the kernel warmup
+has compiled its kernels.
+
 ## Adding a cross-entropy or normalization backend
 
 These two families are chosen through `BackendSpecProvider` (see Selection

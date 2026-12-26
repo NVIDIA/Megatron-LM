@@ -11,7 +11,7 @@ from megatron.core.activations import squared_relu
 from megatron.core.fusions.fused_bias_geglu import quick_gelu
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl
 from megatron.core.models.common.language_module.language_module import LanguageModule
-from megatron.core.ops.loss import fused_cross_entropy
+from megatron.core.ops.loss import backends, fused_cross_entropy
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training import kernel_warmup
 from megatron.training.kernel_warmup import _warmup_training_kernels
@@ -174,6 +174,25 @@ def test_warmup_rejects_invalid_shape(tp_group):
         inputs["padded_vocab_size"] = 129
         with pytest.raises(ValueError, match="divisible"):
             _warmup_training_kernels(config, tp_group, **inputs)
+
+
+def test_warmup_runs_the_selected_cross_entropy(tp_group, monkeypatch):
+    config, inputs = configuration(tp_group)
+    config.cross_entropy_fusion_impl = "cute_dsl"
+    calls = []
+
+    def select(fusion, impl):
+        assert (fusion, impl) == (True, "cute_dsl")
+
+        def target(logits, labels, group):
+            calls.append(logits.shape)
+            return fused_cross_entropy.fused_vocab_parallel_cross_entropy(logits, labels, group)
+
+        return target
+
+    monkeypatch.setattr(backends, "select_cross_entropy", select)
+    _warmup_training_kernels(config, tp_group, **inputs)
+    assert calls == [(8, 2, 128)] * 2
 
 
 @pytest.mark.parametrize(
