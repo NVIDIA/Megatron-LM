@@ -339,6 +339,30 @@ def test_make_viewless_tensor():
     assert torch.equal(inp, util.make_viewless_tensor(inp, True, False))
 
 
+@pytest.mark.parametrize("keep_graph", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+def test_make_viewless_tensor_preserves_storage_and_gradients(keep_graph, empty):
+    base = torch.randn(4, 6, requires_grad=True)
+    rows = slice(1, 1 if empty else 3)
+    view = base[rows, ::2]
+    out = util.make_viewless_tensor(view, requires_grad=True, keep_graph=keep_graph)
+
+    assert out._base is None
+    assert out.untyped_storage().data_ptr() == base.untyped_storage().data_ptr()
+    assert out.storage_offset() == view.storage_offset()
+    assert out.stride() == view.stride()
+    assert torch.equal(out, view)
+
+    out.sum().backward()
+    if keep_graph:
+        expected = torch.zeros_like(base)
+        expected[rows, ::2] = 1
+        assert torch.equal(base.grad, expected)
+    else:
+        assert base.grad is None
+        assert torch.equal(out.grad, torch.ones_like(view))
+
+
 def test_safely_set_viewless_tensor_data():
     tensor = torch.zeros((3, 4))
     new_data_tensor = torch.tensor(np.random.rand(3, 4))

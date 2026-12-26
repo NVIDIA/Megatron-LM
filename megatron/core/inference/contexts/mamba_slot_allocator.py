@@ -14,6 +14,52 @@ if TYPE_CHECKING:
     from .dynamic_context import DynamicInferenceContext
 
 
+def _slot_rows(rows: list[int], size: int) -> list[int]:
+    """Normalize negative indices and reject invalid slots before writing any state."""
+    if rows and (min(rows) < -size or max(rows) >= size):
+        raise IndexError(f"Slot index out of bounds for {size} slots")
+    return [row + size if row < 0 else row for row in rows]
+
+
+def _slot_runs(dst_rows: list[int], src_rows: list[int]):
+    """Coalesce consecutive source and destination pairs into slices."""
+    if len(dst_rows) != len(src_rows):
+        raise ValueError("Expected one source row per destination slot")
+    runs = []
+    start = 0
+    for end in range(1, len(dst_rows) + 1):
+        if (
+            end < len(dst_rows)
+            and dst_rows[end] == dst_rows[end - 1] + 1
+            and src_rows[end] == src_rows[end - 1] + 1
+        ):
+            continue
+        runs.append((dst_rows[start], src_rows[start], end - start))
+        start = end
+    return runs
+
+
+def _copy_slot_runs(dst_states, dst_rows, src_states, src_rows) -> None:
+    """Copy both states with one shared plan for the convolution and SSM rows."""
+    dst_rows = _slot_rows(dst_rows, dst_states[0].shape[1])
+    src_rows = _slot_rows(src_rows, src_states[0].shape[1])
+    runs = _slot_runs(dst_rows, src_rows)
+    # Even fragmented copies must avoid a device-side gather. It allocates a
+    # temporary as large as the selected states on the serving stream.
+    for dst, src in zip(dst_states, src_states):
+        for dst_row, src_row, length in runs:
+            dst.narrow(1, dst_row, length).copy_(src.narrow(1, src_row, length))
+
+
+def _zero_slot_runs(states, rows) -> None:
+    """Clear each slot once, coalescing even when the original order is scattered."""
+    rows = sorted(set(_slot_rows(rows, states[0].shape[1])))
+    runs = _slot_runs(rows, rows)
+    for state in states:
+        for row, _, length in runs:
+            state.narrow(1, row, length).zero_()
+
+
 class MambaSlotCapacityError(RuntimeError):
     """Raised when the durable Mamba cache cannot satisfy an allocation."""
 
@@ -351,9 +397,7 @@ class MambaSlotAllocator:
         """
         if not slots:
             return
-        device = self.conv_states.device
-        slot_tensor = torch.tensor(slots, dtype=torch.int64, device=device)
-        # Lookup mamba indices from CPU bookkeeping, then move to GPU for state copy.
+        # Lookup mamba indices from CPU bookkeeping.
         req_tensor_cpu = torch.tensor(request_indices, dtype=torch.int64)
         mamba_indices = self.context.mamba_metadata.request_to_mamba_state_idx[
             req_tensor_cpu
@@ -368,10 +412,12 @@ class MambaSlotAllocator:
         replay = getattr(self.context, "mamba_replay", None)
         if replay is not None:
             replay.assert_rings_empty([m for m in mamba_indices if m >= 0])
-        mamba_idx_tensor = torch.tensor(mamba_indices, dtype=torch.int64, device=device)
-        # Fancy-indexed copy (2 kernel launches instead of 2E)
-        self.conv_states[:, slot_tensor] = self.context.mamba_conv_states[:, mamba_idx_tensor]
-        self.ssm_states[:, slot_tensor] = self.context.mamba_ssm_states[:, mamba_idx_tensor]
+        _copy_slot_runs(
+            (self.conv_states, self.ssm_states),
+            slots,
+            (self.context.mamba_conv_states, self.context.mamba_ssm_states),
+            mamba_indices,
+        )
 
     def restore_to_live(self, request_idx: int, block_id: int) -> bool:
         """Copy all layers from cache slot to live request state.
@@ -496,7 +542,7 @@ class MambaSlotAllocator:
     def _copy_intermediate_to_cache(self, src_offsets: list, slots: list) -> None:
         """Copy intermediate states from metadata's GPU buffers to cache slots.
 
-        Uses fancy-indexed GPU D2D copy (2 kernel launches instead of 2N).
+        Use the same allocation-free slices as the live state commit.
 
         Args:
             src_offsets: Source indices into metadata's intermediate buffers.
@@ -505,11 +551,12 @@ class MambaSlotAllocator:
         if not src_offsets:
             return
         metadata = self.context.mamba_metadata
-        device = self.ssm_states.device
-        src_idx = torch.tensor(src_offsets, dtype=torch.int64, device=device)
-        dst_idx = torch.tensor(slots, dtype=torch.int64, device=device)
-        self.ssm_states[:, dst_idx] = metadata.intermediate_ssm_out[:, src_idx]
-        self.conv_states[:, dst_idx] = metadata.intermediate_conv_out[:, src_idx]
+        _copy_slot_runs(
+            (self.conv_states, self.ssm_states),
+            slots,
+            (metadata.intermediate_conv_out, metadata.intermediate_ssm_out),
+            src_offsets,
+        )
 
     # =========================================================================
     # Reset

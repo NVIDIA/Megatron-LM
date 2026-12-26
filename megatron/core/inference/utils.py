@@ -258,25 +258,22 @@ def get_attention_mask(seq_length: int) -> torch.Tensor:
     return attention_mask
 
 
-# Initialize cache for sequence parallel modules
-moe_layer_cache = None
-_moe_metadata_sync_initialized = False
-_moe_layer_cache_owner = None
+# The MoE layers of each model, found on first use. Keyed by model: a process may hold
+# several (e.g. co-resident prefill and decode models).
+_moe_layers_by_model: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+# Models whose dispatchers' metadata sync is configured.
+_moe_metadata_sync_models: "weakref.WeakSet" = weakref.WeakSet()
 
 
-def _init_moe_expert_cache(model):
-    """
-    Initialize the cache of MoE layers once
-    """
+def _moe_layers(model) -> list:
+    """The MoE layers of `model`, in module order."""
+    layers = _moe_layers_by_model.get(model)
+    if layers is not None:
+        return layers
+
     from megatron.core.transformer.moe.moe_layer import MoELayer
 
-    global moe_layer_cache, _moe_layer_cache_owner, _moe_metadata_sync_initialized
-    cached_owner = _moe_layer_cache_owner() if _moe_layer_cache_owner is not None else None
-    if moe_layer_cache is not None and (_moe_layer_cache_owner is None or cached_owner is model):
-        return  # already initialized
-
-    # Cache for moe layers.
-    moe_layer_cache = []
+    layers = []
     seen_modules = set()
 
     def walk(module):
@@ -284,15 +281,15 @@ def _init_moe_expert_cache(model):
         if isinstance(module, MoELayer):
             oid = id(module)
             if oid not in seen_modules:
-                moe_layer_cache.append(module)
+                layers.append(module)
                 seen_modules.add(oid)
 
         for child in module.children():
             walk(child)
 
     walk(model)
-    _moe_layer_cache_owner = weakref.ref(model)
-    _moe_metadata_sync_initialized = False
+    _moe_layers_by_model[model] = layers
+    return layers
 
 
 def set_moe_metadata_sync(model) -> None:
@@ -308,12 +305,8 @@ def set_moe_metadata_sync(model) -> None:
     """
     from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionLayer
 
-    global moe_layer_cache, _moe_metadata_sync_initialized
-    _init_moe_expert_cache(model)
-    if _moe_metadata_sync_initialized:
+    if model in _moe_metadata_sync_models:
         return
-    if moe_layer_cache is None:
-        _init_moe_expert_cache(model)
     # The forward each MoE layer runs in: its MTP layer, or None for the main forward.
     forward_of = {}
     for module in model.modules():
@@ -321,13 +314,13 @@ def set_moe_metadata_sync(model) -> None:
             for submodule in module.modules():
                 forward_of[id(submodule)] = id(module)
     synced_forwards = set()
-    for moe_layer in moe_layer_cache:
+    for moe_layer in _moe_layers(model):
         forward = forward_of.get(id(moe_layer))
         dispatcher = getattr(moe_layer, '_inference_token_dispatcher', None)
         if dispatcher is not None:
             dispatcher._runs_metadata_sync = forward not in synced_forwards
             synced_forwards.add(forward)
-    _moe_metadata_sync_initialized = True
+    _moe_metadata_sync_models.add(model)
 
 
 def set_decode_expert_padding(model, set_to: bool = False, capacity_factor: int = None):
@@ -344,9 +337,6 @@ def set_decode_expert_padding(model, set_to: bool = False, capacity_factor: int 
     - set_to: Enable (True) or disable (False) padding.
     - capacity_factor: Capacity scaling shared by router and dispatchers.
     """
-    global moe_layer_cache
-    _init_moe_expert_cache(model)
-
     cfg = get_model_config(model)
 
     # Flip global/config knobs read by the router
@@ -354,7 +344,7 @@ def set_decode_expert_padding(model, set_to: bool = False, capacity_factor: int 
     cfg.moe_expert_capacity_factor = capacity_factor
 
     # Update all token dispatchers
-    for moe_layer in moe_layer_cache:
+    for moe_layer in _moe_layers(model):
 
         dispatcher = moe_layer.token_dispatcher
         # turn padding on/off
