@@ -26,6 +26,7 @@ MAX_VIRTUAL_EXPERT_EP_SIZE = 64
 _ROW = tl.constexpr(256)
 _GRAD_TILE_BYTES = 32768
 _PUSH_TILE_BYTES = 16384
+_PUSH_TILE_BYTES_RUBIN = 32768
 _NUM_STAGES = tl.constexpr(4)
 
 # The grid barrier toggles one high bit, so a block detects completion from its own
@@ -513,23 +514,57 @@ def _rendezvous(signal_bases, rank, peers, valid, dummy, LABEL: tl.constexpr):
 
 
 @triton.jit
-def _cross_rank_barrier(signals, rank, WORLD: tl.constexpr, NUM_SMS: tl.constexpr):
-    """Publish ordinary stores and acquire peer writes before subsequent TMA reads."""
-    # The first grid barrier collects all blocks' writes at block 0. Its system-scope
-    # handshake publishes them to peers. The second barrier carries peer arrivals back
-    # to the rest of this grid before any block may read the exchanged data.
+def _exit_cross_rank_barrier(signals, rank, WORLD: tl.constexpr, NUM_SMS: tl.constexpr):
+    """Publish ordinary stores and release non-last CTAs immediately before peer rendezvous."""
+    # All CTAs were gang-launched cooperatively, so there is no launch starvation. Once each
+    # CTA finishes its stores, the first NUM_SMS - 1 CTAs exit immediately to free their SMs
+    # and shared memory for concurrent compute while only the last CTA runs the rendezvous.
     signal_bases, grid_barrier, dummy = signals
-    _grid_sync(grid_barrier, NUM_SMS)
-    if tl.program_id(0) == 0:
+    tl.debug_barrier()
+    arrived = tl.atomic_add(grid_barrier, 1, sem="acq_rel", scope="sys")
+    if (arrived & (_GRID_SYNC_TAG - 1)) == NUM_SMS - 1:
+        tl.store(grid_barrier, 0)
         peers = tl.arange(0, 1 << (WORLD - 1).bit_length())
         label: tl.constexpr = "virtual-expert transport rendezvous stalled"
         _rendezvous(signal_bases, rank, peers, peers < WORLD, dummy, label)
-    _grid_sync(grid_barrier, NUM_SMS)
-    # Bridge the system-scope acquire's generic-proxy visibility to subsequent TMA reads.
-    threads = tl.zeros([tl.extra.cuda.num_threads()], tl.int32)
-    tl.inline_asm_elementwise(
-        "fence.proxy.async.global;", "=r,0", [threads], dtype=tl.int32, is_pure=False, pack=1
-    )
+        # Bridge the system-scope acquire's generic-proxy visibility to subsequent TMA reads.
+        threads = tl.zeros([tl.extra.cuda.num_threads()], tl.int32)
+        tl.inline_asm_elementwise(
+            "fence.proxy.async.global;", "=r,0", [threads], dtype=tl.int32, is_pure=False, pack=1
+        )
+
+
+@triton.jit(do_not_specialize=["rank"])
+def _ep_entry_rendezvous_and_compact_kernel(
+    sources,
+    plan,
+    signal_bases,
+    dummy,
+    rank,
+    NUM_LOCAL_EXPERTS: tl.constexpr,
+    WORLD: tl.constexpr,
+):
+    """Compact replica source lists and run the entry cross-rank rendezvous on a single CTA.
+
+    Running the entry wait on 1 CTA (0 KiB smem) avoids pinning NUM_SMS SMs x 224 KiB smem
+    while peers finish backward GEMMs; the subsequent cooperative grad-reduce kernel still
+    gang-launches all NUM_SMS CTAs atomically with no launch starvation.
+    """
+    entry, owner_expert, mine = _owned_slots(plan, rank, WORLD, NUM_LOCAL_EXPERTS)
+    virtual_experts = sources + NUM_LOCAL_EXPERTS * WORLD
+    found = 0
+    for expert in tl.range(0, NUM_LOCAL_EXPERTS, num_stages=1):
+        source = mine & (owner_expert == expert)
+        tl.store(
+            sources + expert * WORLD + tl.cumsum(source.to(tl.int32), 0) - 1, entry, mask=source
+        )
+        count = tl.sum(source.to(tl.int32), 0)
+        tl.store(virtual_experts + found, expert * WORLD + count - 1)
+        found += (count != 0).to(tl.int32)
+    tl.store(virtual_experts + NUM_LOCAL_EXPERTS, found)
+    peers = tl.arange(0, 1 << (WORLD - 1).bit_length())
+    label: tl.constexpr = "virtual-expert transport rendezvous stalled"
+    _rendezvous(signal_bases, rank, peers, peers < WORLD, dummy, label)
 
 
 @triton.jit
@@ -558,7 +593,7 @@ def _push_section(base, dest, start, stop, MEMBER_BYTES: tl.constexpr, TILE_BYTE
             offsets = (row + tl.arange(0, TILE_ROWS)[:, None]).to(tl.int64) * ROW + tl.arange(
                 0, ROW
             )[None, :]
-            tl.store(destination_base + offsets, values)
+            tl.store(destination_base + offsets, values, eviction_policy="evict_first")
 
 
 # ``rank`` must not be specialized: Triton would otherwise compile one kernel per rank value.
@@ -580,7 +615,7 @@ def _virtual_expert_weight_push_kernel(
     """Copy the experts owned by this rank into their planned replica slots.
 
     In the destination-major plan, entries for one owner can be sparse. A prefix sum
-    numbers its active entries densely so blocks divide the actual bytes among them.
+    numbers its active entries densely so blocks divide the actual bytes evenly among them.
     Each segment spans tiles from both FCs, including scales when present. One
     rendezvous publishes the entire push, including the NVFP4 amax values.
     """
@@ -589,32 +624,36 @@ def _virtual_expert_weight_push_kernel(
     active = tl.sum(mine.to(tl.int32), 0)
     block = tl.program_id(0)
 
-    # Partition a slot as one tile range. A CTA usually streams only one section.
-    segments = tl.maximum(NUM_SMS // tl.maximum(active, 1), 1)
-    for unit in tl.range(block, active * segments, NUM_SMS, num_stages=1):
-        virtual_expert = unit % active
-        segment = unit // active
-        chosen = tl.sum(tl.where(mine & (ordinal == virtual_expert), entry, 0), 0)
-        destination = chosen // NUM_LOCAL_EXPERTS
-        slot = (chosen % NUM_LOCAL_EXPERTS).to(tl.int64)
-        expert = tl.load(plan + chosen) - rank * NUM_LOCAL_EXPERTS
-        arena = tl.load(peer_bases.to(tl.pointer_type(tl.int64)) + destination)
-        first = segment * TOTAL_TILES // segments
-        last = (segment + 1) * TOTAL_TILES // segments
-        offset = 0
-        for c in tl.static_range(len(SECTIONS)):
-            tiles = SECTIONS[c][0] // SECTIONS[c][2]
-            lo = tl.maximum(first - offset, 0)
-            hi = tl.minimum(last - offset, tiles)
-            dest = arena + SECTIONS[c][1] + slot * SECTIONS[c][0]
-            _push_section(tl.load(bases[c] + expert), dest, lo, hi, SECTIONS[c][0], SECTIONS[c][2])
-            offset += tiles
-        if len(amax_bases) and segment == 0:
-            maxima = (arena + AMAX_OFFSET).to(tl.pointer_type(tl.float32))
-            for fc in tl.static_range(len(amax_bases)):
-                ptr = tl.load(amax_bases[fc] + expert).to(tl.pointer_type(tl.float32))
-                tl.store(maxima + fc * NUM_LOCAL_EXPERTS + slot, tl.load(ptr))
-    _cross_rank_barrier(signals, rank, WORLD, NUM_SMS)
+    total_work = active * TOTAL_TILES
+    work_lo = block * total_work // NUM_SMS
+    work_hi = (block + 1) * total_work // NUM_SMS
+    if work_lo < work_hi:
+        slot_lo = work_lo // TOTAL_TILES
+        slot_hi = (work_hi - 1) // TOTAL_TILES
+        for virtual_expert in tl.range(slot_lo, slot_hi + 1, num_stages=1):
+            chosen = tl.sum(tl.where(mine & (ordinal == virtual_expert), entry, 0), 0)
+            destination = chosen // NUM_LOCAL_EXPERTS
+            slot = (chosen % NUM_LOCAL_EXPERTS).to(tl.int64)
+            expert = tl.load(plan + chosen) - rank * NUM_LOCAL_EXPERTS
+            arena = tl.load(peer_bases.to(tl.pointer_type(tl.int64)) + destination)
+            first = tl.maximum(work_lo - virtual_expert * TOTAL_TILES, 0)
+            last = tl.minimum(work_hi - virtual_expert * TOTAL_TILES, TOTAL_TILES)
+            offset = 0
+            for c in tl.static_range(len(SECTIONS)):
+                tiles = SECTIONS[c][0] // SECTIONS[c][2]
+                lo = tl.maximum(first - offset, 0)
+                hi = tl.minimum(last - offset, tiles)
+                dest = arena + SECTIONS[c][1] + slot * SECTIONS[c][0]
+                _push_section(
+                    tl.load(bases[c] + expert), dest, lo, hi, SECTIONS[c][0], SECTIONS[c][2]
+                )
+                offset += tiles
+            if len(amax_bases) and first == 0:
+                maxima = (arena + AMAX_OFFSET).to(tl.pointer_type(tl.float32))
+                for fc in tl.static_range(len(amax_bases)):
+                    ptr = tl.load(amax_bases[fc] + expert).to(tl.pointer_type(tl.float32))
+                    tl.store(maxima + fc * NUM_LOCAL_EXPERTS + slot, tl.load(ptr))
+    _exit_cross_rank_barrier(signals, rank, WORLD, NUM_SMS)
 
 
 @triton.jit
@@ -661,7 +700,7 @@ def _reduce_fixed_sources(
         for j in tl.static_range(COUNT):
             peer, first = locations[j]
             value += window.load([peer, first + row, 0]).to(tl.float32)
-        tl.store(native + offset, value)
+        tl.store(native + offset, value, eviction_policy="evict_first")
 
 
 @triton.jit(do_not_specialize=["rank"])
@@ -690,24 +729,8 @@ def _virtual_expert_grad_reduce_kernel(
     FC2_BASE_ROW: tl.constexpr = NUM_LOCAL_EXPERTS * FC_ROWS[0]
     ARENA_ROWS: tl.constexpr = NUM_LOCAL_EXPERTS * (FC_ROWS[0] + FC_ROWS[1])
     block = tl.program_id(0)
-
-    entry, owner_expert, mine = _owned_slots(plan, rank, WORLD, NUM_LOCAL_EXPERTS)
-
-    # Build a list of replica slots for each native expert. Scalar lookups in the tile
-    # loop avoid repeating a block-wide reduction for every transfer. The grid barrier
-    # in the entry rendezvous publishes block 0's compacted lists to all readers.
     virtual_experts = sources + NUM_LOCAL_EXPERTS * WORLD
-    if block == 0:
-        found = 0
-        for expert in tl.range(0, NUM_LOCAL_EXPERTS, num_stages=1):
-            source = mine & (owner_expert == expert)
-            tl.store(
-                sources + expert * WORLD + tl.cumsum(source.to(tl.int32), 0) - 1, entry, mask=source
-            )
-            count = tl.sum(source.to(tl.int32), 0)
-            tl.store(virtual_experts + found, expert * WORLD + count - 1)
-            found += (count != 0).to(tl.int32)
-        tl.store(virtual_experts + NUM_LOCAL_EXPERTS, found)
+    materialized = tl.load(virtual_experts + NUM_LOCAL_EXPERTS)
 
     # The workspace verifies a uniform address stride between peer arenas. Use peer
     # rank as the outer TMA dimension so the pipelined tile loop can switch sources
@@ -720,8 +743,11 @@ def _virtual_expert_grad_reduce_kernel(
         [(tl.load(bases + 1) - base) // ELEMENT_BYTES, _ROW, 1],
         [1, TILE_ROWS, _ROW],
     )
-    _cross_rank_barrier(signals, rank, WORLD, NUM_SMS)
-    materialized = tl.load(virtual_experts + NUM_LOCAL_EXPERTS)
+    # Bridge the entry kernel's system-scope acquire to subsequent TMA reads.
+    threads = tl.zeros([tl.extra.cuda.num_threads()], tl.int32)
+    tl.inline_asm_elementwise(
+        "fence.proxy.async.global;", "=r,0", [threads], dtype=tl.int32, is_pure=False, pack=1
+    )
 
     for fc in tl.static_range(2):
         if FC_LAYERS[fc]:
@@ -729,48 +755,56 @@ def _virtual_expert_grad_reduce_kernel(
             tiles = rows // TILE_ROWS
             low = block * tiles // NUM_SMS
             high = (block + 1) * tiles // NUM_SMS
-            # Each block owns a contiguous tile range. Rotate its starting expert so
-            # concurrently executing blocks can read different peers even for a sparse plan.
-            for step in tl.range(0, materialized, num_stages=1):
-                packed = tl.load(virtual_experts + (step + block) % tl.maximum(materialized, 1))
-                expert = packed // WORLD
-                count = packed % WORLD + 1
-                native = _staging_pointer(arena, native_bases[fc] + expert, ELEMENT_BYTES)
-                expert_sources = sources + expert * WORLD
-                fc_base = (0, FC2_BASE_ROW)[fc]
-                if FIXED_SOURCES and count <= 4:
-                    for num in tl.static_range(1, min(WORLD, 4) + 1):
-                        if count == num:
-                            _reduce_fixed_sources(
-                                window,
-                                native,
-                                expert_sources,
-                                fc_base,
-                                rows,
-                                low,
-                                high,
-                                NUM_LOCAL_EXPERTS,
-                                TILE_ROWS,
-                                num,
+            if low < high:
+                # Each block owns a contiguous tile range. Rotate its starting expert so
+                # concurrently executing blocks can read different peers even for a sparse plan.
+                for step in tl.range(0, materialized, num_stages=1):
+                    packed = tl.load(
+                        virtual_experts + (step + block) % tl.maximum(materialized, 1)
+                    )
+                    expert = packed // WORLD
+                    count = packed % WORLD + 1
+                    native = _staging_pointer(arena, native_bases[fc] + expert, ELEMENT_BYTES)
+                    expert_sources = sources + expert * WORLD
+                    fc_base = (0, FC2_BASE_ROW)[fc]
+                    if FIXED_SOURCES and count <= 4:
+                        for num in tl.static_range(1, min(WORLD, 4) + 1):
+                            if count == num:
+                                _reduce_fixed_sources(
+                                    window,
+                                    native,
+                                    expert_sources,
+                                    fc_base,
+                                    rows,
+                                    low,
+                                    high,
+                                    NUM_LOCAL_EXPERTS,
+                                    TILE_ROWS,
+                                    num,
+                                )
+                    else:
+                        partial = tl.zeros([1, TILE_ROWS, _ROW], tl.float32)
+                        for work in tl.range(
+                            (high - low) * count, num_stages=7 if FIXED_SOURCES else _NUM_STAGES
+                        ):
+                            tile_row = (low + work // count) * TILE_ROWS
+                            index = work % count
+                            peer, first = _grad_source(
+                                expert_sources + index, fc_base, rows, NUM_LOCAL_EXPERTS
                             )
-                else:
-                    partial = tl.zeros([1, TILE_ROWS, _ROW], tl.float32)
-                    for work in tl.range(
-                        (high - low) * count, num_stages=7 if FIXED_SOURCES else _NUM_STAGES
-                    ):
-                        tile_row = (low + work // count) * TILE_ROWS
-                        index = work % count
-                        peer, first = _grad_source(
-                            expert_sources + index, fc_base, rows, NUM_LOCAL_EXPERTS
-                        )
-                        replica = window.load([peer, first + tile_row, 0])
-                        offset = (tile_row + tl.arange(0, TILE_ROWS)[None, :, None]).to(
-                            tl.int64
-                        ) * _ROW + tl.arange(0, _ROW)
-                        staged = tl.load(native + offset).to(tl.float32)
-                        partial = tl.where(index == 0, staged, partial) + replica.to(tl.float32)
-                        tl.store(native + offset, partial, mask=index == count - 1)
-    _cross_rank_barrier(signals, rank, WORLD, NUM_SMS)
+                            replica = window.load([peer, first + tile_row, 0])
+                            offset = (tile_row + tl.arange(0, TILE_ROWS)[None, :, None]).to(
+                                tl.int64
+                            ) * _ROW + tl.arange(0, _ROW)
+                            if index == 0:
+                                partial = tl.load(native + offset).to(tl.float32) + replica.to(
+                                    tl.float32
+                                )
+                            else:
+                                partial = partial + replica.to(tl.float32)
+                            if index == count - 1:
+                                tl.store(native + offset, partial, eviction_policy="evict_first")
+    _exit_cross_rank_barrier(signals, rank, WORLD, NUM_SMS)
 
 
 def _transport_tile(limit: int, *components: int) -> int:
@@ -817,7 +851,9 @@ def _source_scratch(device_index: int, entries: int) -> torch.Tensor:
     return torch.empty(entries, dtype=torch.int32, device=torch.device("cuda", device_index))
 
 
-def _launch_transport(kernel, workspace, handle, barrier, plan, *inputs, **constants):
+def _launch_transport(
+    kernel, workspace, handle, barrier, plan, *inputs, pre_launch=None, **constants
+):
     """Launch with CUDA storage for Triton's TMA descriptors.
 
     Triton's allocator is context-local. Installing it in a copied context preserves
@@ -830,6 +866,8 @@ def _launch_transport(kernel, workspace, handle, barrier, plan, *inputs, **const
         triton.set_allocator(
             lambda size, alignment, stream: torch.empty(size, dtype=torch.int8, device="cuda")
         )
+        if pre_launch is not None:
+            pre_launch()
         kernel[(workspace.num_sms,)](
             *inputs,
             int(handle.buffer_ptrs_dev),
@@ -848,7 +886,7 @@ def _launch_transport(kernel, workspace, handle, barrier, plan, *inputs, **const
 
 
 @functools.lru_cache(maxsize=None)
-def _push_layout(numels, local, bits):
+def _push_layout(numels, local, bits, tile_limit):
     """Build the byte layout shared by the owner and every destination.
 
     Each FC has one contiguous data section across all slots, followed by its scales
@@ -859,7 +897,7 @@ def _push_layout(numels, local, bits):
     sizes = [data]
     if bits < 16:
         sizes.append(tuple(n // (bits * 4) for n in numels))
-    tiles = [_transport_tile(_PUSH_TILE_BYTES, *pair) for pair in sizes]
+    tiles = [_transport_tile(tile_limit, *pair) for pair in sizes]
     sections = []
     offset = 0
     for fc_sizes in zip(*sizes):
@@ -891,7 +929,14 @@ def launch_virtual_expert_weight_prefetch(
         else tuple(t for fc in zip(sources, scale_sources) for t in fc)
     )
     amax = amax_sources or ()
-    sections, tiles, end = _push_layout(workspace.member_numels, workspace.num_local_experts, bits)
+    tile_limit = (
+        _PUSH_TILE_BYTES_RUBIN
+        if torch.cuda.get_device_capability(arena.device) >= (10, 7)
+        else _PUSH_TILE_BYTES
+    )
+    sections, tiles, end = _push_layout(
+        workspace.member_numels, workspace.num_local_experts, bits, tile_limit
+    )
     _launch_transport(
         _virtual_expert_weight_push_kernel,
         workspace,
@@ -924,9 +969,24 @@ def launch_virtual_expert_grad_reduce(
         raise ValueError(f"Virtual-expert gradients must be BF16 or FP32, got {arena.dtype}.")
     local, world = workspace.num_local_experts, workspace.world_size
     _check_pointer_tables(local, native_grads)
-    fixed_sources = torch.cuda.get_device_capability(arena.device) == (10, 3)
+    fixed_sources = torch.cuda.get_device_capability(arena.device) >= (10, 3)
     tile_bytes = 8192 if fixed_sources else _GRAD_TILE_BYTES
     tile = _transport_tile(tile_bytes // arena.dtype.itemsize, *workspace.member_numels)
+    source_scratch = _source_scratch(arena.device.index, (world + 1) * local + 1)
+    dummy = _barrier_scratch(experts_to_copy.device.index)
+
+    def entry_rendezvous():
+        _ep_entry_rendezvous_and_compact_kernel[(1,)](
+            source_scratch,
+            experts_to_copy,
+            int(workspace.grad_handle.signal_pad_ptrs_dev),
+            dummy,
+            workspace.rank,
+            NUM_LOCAL_EXPERTS=local,
+            WORLD=world,
+            num_warps=4,
+        )
+
     _launch_transport(
         _virtual_expert_grad_reduce_kernel,
         workspace,
@@ -935,7 +995,8 @@ def launch_virtual_expert_grad_reduce(
         experts_to_copy,
         arena,
         native_grads,
-        _source_scratch(arena.device.index, (world + 1) * local + 1),
+        source_scratch,
+        pre_launch=entry_rendezvous,
         FC_ROWS=tuple(n // _ROW.value for n in workspace.member_numels),
         TILE_ROWS=tile // _ROW.value,
         ELEMENT_BYTES=arena.dtype.itemsize,
