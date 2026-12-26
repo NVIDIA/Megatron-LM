@@ -121,6 +121,10 @@ class LanguageModule(MegatronModule):
         set_attention_backend(self.config)
         self.vp_stage = None
         self.vp_size = self.config.virtual_pipeline_model_parallel_size
+        if getattr(config, "rmsnorm_cute_dsl_kernels", False):
+            from megatron.core.extensions import te_rmsnorm_cute_dsl
+
+            te_rmsnorm_cute_dsl.install()
         # Choose the cross entropy implementation once, here, rather than on every forward.
         # select_cross_entropy checks TE >= 2.7.0 for full-iteration CUDA graphs here.
         self.vocab_parallel_cross_entropy = backend_slot(
