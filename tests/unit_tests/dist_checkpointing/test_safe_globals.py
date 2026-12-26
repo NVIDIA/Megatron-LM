@@ -4,12 +4,13 @@ import io
 import pickle
 from argparse import Namespace
 from collections import OrderedDict
+from pathlib import PosixPath, PurePosixPath
 from pickle import UnpicklingError
 
 import pytest
 import torch
 
-from megatron.core.safe_globals import SafeUnpickler
+from megatron.core.safe_globals import SafeDCPUnpickler, SafeUnpickler
 from megatron.core.utils import is_torch_min_version
 from tests.unit_tests.test_utilities import Utils
 
@@ -183,6 +184,13 @@ class TestSafeNumpyLoad:
 
 
 class TestSafeDCPMetadata:
+    @pytest.mark.parametrize("module", ["pathlib", "pathlib._local"])
+    @pytest.mark.parametrize("path_class", [PosixPath, PurePosixPath])
+    def test_python_path_layouts(self, module, path_class):
+        # Checkpoint writers pickle the same public classes under different module names.
+        class_ref = f"c{module}\n{path_class.__name__}\n.".encode()
+        assert SafeDCPUnpickler(io.BytesIO(class_ref)).load() is path_class
+
     def test_dcp_metadata_roundtrip_and_malicious(self, tmp_path_dist_ckpt):
         import os
 

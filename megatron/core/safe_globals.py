@@ -6,7 +6,7 @@ import threading
 import types
 from argparse import Namespace
 from io import BytesIO
-from pathlib import PosixPath
+from pathlib import PosixPath, PurePosixPath
 from signal import Signals
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -140,9 +140,6 @@ class SafeDCPUnpickler(SafeUnpickler):
     _SAFE_CLASSES: frozenset = frozenset(
         {
             *SAFE_OBJECTS,
-            ("pathlib", "PosixPath"),
-            # Newer torch versions record shard paths as ``PurePosixPath``.
-            ("pathlib", "PurePosixPath"),
             # Multi-Storage Client writers record shard paths as ``MultiStoragePath``
             # (a pathlib-style path) in the ``_StorageInfo`` entries of the metadata.
             ("multistorageclient.pathlib", "MultiStoragePath"),
@@ -180,6 +177,12 @@ class SafeDCPUnpickler(SafeUnpickler):
     )
 
     def find_class(self, module, name):
+        # Python 3.13 pickles these same classes under pathlib._local.
+        if module in ("pathlib", "pathlib._local"):
+            if name == "PosixPath":
+                return PosixPath
+            if name == "PurePosixPath":
+                return PurePosixPath
         if module == "torch" and isinstance(getattr(torch, name, None), torch.dtype):
             return getattr(torch, name)
         return super().find_class(module, name)
