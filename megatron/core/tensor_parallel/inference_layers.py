@@ -554,7 +554,7 @@ class InferenceRowParallelLinear(TERowParallelLinear):
             dims = [c, *x.shape[:-1], self.weight.size(0)]
             if use_mxfp8:
                 del dims[2]  # mm_mxfp8 returns [tokens, hidden], without the batch axis.
-            symm = buf.maybe_get_tensor(dims, dtype=x.dtype)
+            symm = buf.maybe_get_tensor(dims, dtype=x.dtype, multicast=False)
             assert (
                 buf.symm_mem_hdl is None or symm["tensor"] is not None
             ), "TP scratch exceeds the inference context's max_tokens bound"
@@ -687,7 +687,7 @@ def inference_reduce_scatter_to_sequence_parallel_region(
         # Batch-invariant mode at TP >= 3: fixed rank-order sum, same bits as training.
         if triton_nvls_kernels_allowed and SymmetricMemoryManager.is_initialized("tp"):
             buf = SymmetricMemoryManager.get_buffer("tp", process_group=tp_group)
-            symm_mem_buffer = buf.maybe_get_tensor(list(x.size()), dtype=x.dtype)
+            symm_mem_buffer = buf.maybe_get_tensor(list(x.size()), dtype=x.dtype, multicast=False)
             if symm_mem_buffer["handle"] is not None:
                 symm_mem_buffer["tensor"].copy_(x)
                 return symm_ordered_reduce_scatter(
