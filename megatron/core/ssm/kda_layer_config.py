@@ -30,6 +30,10 @@ class KDALayerConfig(GDNLayerConfig):
     kda_two_stage_gates: bool = False
     """Use low-rank f_b(f_a(x)) and g_b(g_a(x)) gates with a QKV-only input projection."""
 
+    kda_adaptive_cp: bool = False
+    """Enable P0 PP-safe cross-recompute CP state bridge and P1 3-regime
+    document-span adaptive CP transport for chunkwise KDA context parallelism."""
+
     def __post_init__(self) -> None:
         # Validate the KDA contract before the shared TransformerConfig checks, which also
         # cover GDN-family fields with generic assertions, so invalid KDA settings raise the
