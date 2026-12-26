@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from functools import cached_property
+from functools import cached_property, partial
 from typing import cast
 from weakref import ref
 
@@ -206,10 +206,18 @@ class FsdpModule:
         module_ref = ref(self)
         countdown = Countdown(sum(1 for _ in self._trainable_fsdp_parameters()))
 
-        def post_accumulate_grad_hook_per_parameter(_: nn.Parameter) -> None:
+        def post_accumulate_grad_hook_per_parameter(parameter: nn.Parameter, index: int) -> None:
             module = module_ref()
             if module is None:
                 return
+            group = get_containing_parameter_group(parameter)
+            assert group is not None
+            if module._copies_gradients_when_ready and group.requires_inner_reduction:
+                # Move this gradient now, on the stream that produced it, instead of at module
+                # end. The reduction stream joins the copy, which is ordered after the buffer's
+                # allocation in pre-backward.
+                group.copy_partial_gradient(index)
+                module.context.inner_reduction_stream.wait_stream(module.context.current_stream())
             if countdown.decrement():
                 for post_accumulate_grad_hook in module._post_accumulate_grad_hooks:
                     post_accumulate_grad_hook(module)
@@ -217,14 +225,13 @@ class FsdpModule:
         for group in self._parameter_groups:
             if not group.requires_grad:
                 continue
-            for fsdp_parameter in group.fsdp_parameters:
+            for index, fsdp_parameter in enumerate(group.fsdp_parameters):
                 parameter = fsdp_parameter.unsharded
+                parameter_hook = partial(post_accumulate_grad_hook_per_parameter, index=index)
                 # ``skip_backward_post_hook`` is TE's delayed-wgrad contract: these
                 # gradients are materialized by ``backward_dw()``, not autograd.
                 if not getattr(parameter, "skip_backward_post_hook", False):
-                    parameter.register_post_accumulate_grad_hook(
-                        post_accumulate_grad_hook_per_parameter
-                    )
+                    parameter.register_post_accumulate_grad_hook(parameter_hook)
                     continue
                 if len(fsdp_parameter.fqns) > 1:
                     raise ValueError(
@@ -234,8 +241,18 @@ class FsdpModule:
                     )
                 parameter_module, _ = get_parameter_owner(module, fsdp_parameter.fqns[0])
                 parameter_module.register_wgrad_accumulation_and_reduce_hooks(
-                    lambda parameter=parameter: post_accumulate_grad_hook_per_parameter(parameter)
+                    partial(parameter_hook, parameter)
                 )
+
+    @property
+    def _copies_gradients_when_ready(self) -> bool:
+        """Whether per-parameter hooks, not module end, move gradients into partial_grad.
+
+        Only with PartialGradPrefetch.ALL and registered hooks: pre-backward then allocates
+        every reduce-scatter input before any gradient is ready.
+        """
+        policy = self._schedule_policy
+        return policy.register_hooks and policy.prefetch_partial_grads is PartialGradPrefetch.ALL
 
     def _trainable_fsdp_parameters(self) -> Iterator[FsdpParameter]:
         """Iterate this module's trainable parameters in a stable order."""
@@ -490,7 +507,10 @@ class FsdpModule:
 
         # The previous post_accumulate_grad() usually allocated this module's fused partial_grads.
         # Allocate any that are missing, e.g. in the first module to reduce.
-        self._allocate_partial_gradients(fused_wgrad_only=True)
+        self._allocate_partial_gradients(
+            fused_wgrad_only=self._schedule_policy.prefetch_partial_grads
+            is PartialGradPrefetch.FUSED_ONLY
+        )
         self._bind_partial_gradients()
         # With no allocated reduce-scatter inputs, the event stays unrecorded and the wait is a
         # no-op.
@@ -607,7 +627,8 @@ class FsdpModule:
             current_stream.wait_stream(inner_reduction_stream)
         else:
             current_stream.wait_event(self._partial_grad_allocated)
-        group.copy_partial_gradients()
+        if not self._copies_gradients_when_ready:
+            group.copy_partial_gradients()
         inner_reduction_stream.wait_stream(current_stream)
         with torch.cuda.stream(inner_reduction_stream):
             group.reduce_inner_gradients()

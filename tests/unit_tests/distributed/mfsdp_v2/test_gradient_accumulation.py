@@ -3,7 +3,7 @@
 """Tests for how MFSDP v2 accumulates and reduces gradients.
 
 Covers gradient and reduce-scatter dtypes, local accumulation across microbatches, repeated
-backward calls, and the layout and scaling of reduced gradients.
+backward calls, per-parameter gradient staging, and the layout and scaling of reduced gradients.
 """
 
 from contextlib import nullcontext
@@ -20,6 +20,7 @@ from transformer_engine.common.recipe import MXFP8BlockScaling
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
     GradientFinalizationMode,
+    PartialGradPrefetch,
     Placements,
     RuntimePolicy,
     SchedulePolicy,
@@ -586,3 +587,70 @@ def test_register_post_accumulate_grad_hook_keeps_fsdp_reduction(distributed_set
         for parameter in model.parameters():
             grad = parameter.grad.to_local()
             torch.testing.assert_close(grad, torch.full_like(grad, 2.0 * step))
+
+
+class _DelayBackward(torch.autograd.Function):
+    """Identity whose backward spins the GPU on the stream its forward ran on."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor) -> torch.Tensor:
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor) -> torch.Tensor:
+        # About 0.1 s on current GPUs, far longer than the CPU takes to finish backward, so a
+        # read that isn't ordered after this stream sees the gradient before it is written.
+        torch.cuda._sleep(10**8)
+        return grad
+
+
+class SideStreamModel(nn.Module):
+    """Two parallel branches whose gradients are produced on different CUDA streams."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.main = nn.Linear(64, 64, bias=False)
+        self.side = nn.Linear(64, 64, bias=False)
+        self.side_stream = torch.cuda.Stream()
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        """Run the side branch on its own stream, ordered with the main stream."""
+        main = self.main(inputs)
+        current = torch.cuda.current_stream()
+        self.side_stream.wait_stream(current)
+        with torch.cuda.stream(self.side_stream):
+            # The side weight's gradient is produced well after autograd returns to the CPU.
+            side = _DelayBackward.apply(self.side(inputs))
+        current.wait_stream(self.side_stream)
+        return main + side
+
+
+def test_gradients_from_multiple_streams(distributed_setup):
+    """Gradients still being produced on another stream are not reduced before they are ready.
+
+    Only with PartialGradPrefetch.ALL, where each gradient is copied on its producer stream.
+    The summed output is linear in both weights, so a constant input row gives each weight a
+    gradient equal to that constant, regardless of the weights.
+    """
+    setup = distributed_setup
+    mesh = init_device_mesh(setup.device.type, (setup.world_size,))
+    model = SideStreamModel().to(setup.device)
+    with fully_shard_context(FsdpContext(device=setup.device)):
+        fully_shard(
+            model,
+            mesh=mesh,
+            placements=_default_placements(),
+            schedule_policy=SchedulePolicy(prefetch_partial_grads=PartialGradPrefetch.ALL),
+        )
+
+    # Run two steps because the first can't show the race. Under CUDA lazy module loading, the
+    # first launch of the weight-gradient GEMM loads its kernel and synchronizes the device,
+    # which drains the side stream's delay before the copy is queued. Each step's gradient
+    # equals its input value, so different inputs make a stale read of step 1's gradient in
+    # step 2 detectable: the correct total is 1 + 2 = 3.
+    for value in (1.0, 2.0):
+        model(torch.full((1, 64), value, device=setup.device)).sum().backward()
+
+    for parameter in model.parameters():
+        local = parameter.grad.to_local()
+        torch.testing.assert_close(local, torch.full_like(local, 3.0), rtol=0, atol=0)
