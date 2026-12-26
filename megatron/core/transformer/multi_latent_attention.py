@@ -963,6 +963,24 @@ def mla_attention_flops(
     return projections + attention
 
 
+def _skip_tp_grad_sum_of_q_layernorm(attention: MultiLatentAttention) -> None:
+    """Exempt MLA's query-latent norm from the Q/K norm TP sum in finalize_model_grads.
+
+    MLA normalizes the whole query latent, before the column-parallel ``linear_q_up_proj``.
+    Without sequence parallelism, that projection's backward already sums the gradient of
+    its input across tensor-parallel ranks, so the norm's weight gradient is complete on
+    every rank. finalize_model_grads sums parameters named ``q_layernorm`` across TP, which
+    per-head Q/K norms need, so this norm is marked with an explicit
+    ``sum_gradients_across_tp_domain=False``. With sequence parallelism each rank only holds
+    a sequence shard, the sum is still needed, and the parameters stay unmarked.
+    """
+    q_layernorm = getattr(attention, "q_layernorm", None)
+    if q_layernorm is None or attention.config.sequence_parallel:
+        return
+    for param in q_layernorm.parameters():
+        setattr(param, "sum_gradients_across_tp_domain", False)
+
+
 class MLASelfAttention(MultiLatentAttention):
     """MLA Self-attention layer class
 
@@ -1145,6 +1163,7 @@ class MLASelfAttention(MultiLatentAttention):
             config=self.config,
             eps=self.config.layernorm_epsilon,
         )
+        _skip_tp_grad_sum_of_q_layernorm(self)
 
     def _resolve_qk_norm_config(
         self, submodules
@@ -2045,6 +2064,7 @@ class FusedMLASelfAttention(MLASelfAttention):
             config=self.config,
             eps=self.config.layernorm_epsilon,
         )
+        _skip_tp_grad_sum_of_q_layernorm(self)
 
     def _qkv_down_projection(self, hidden_states):
         """Fused q/kv down projection path."""
