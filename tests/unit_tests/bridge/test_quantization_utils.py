@@ -48,10 +48,12 @@ def test_mxfp4_packed_codes_and_scale_chunks(dtype):
     values = torch.where(nibbles < 8, 1, -1) * magnitudes[(nibbles & 7).long()]
     expected = torch.ldexp(values, scales.int().unsqueeze(-1) - 127).reshape(16, 32)
 
-    actual = dequantize_mxfp4(blocks, scales, dtype=dtype, rows_per_chunk=7)
-
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    assert torch.equal(actual.signbit(), expected.signbit())
+    for actual in (
+        dequantize_mxfp4(blocks, scales, dtype=dtype, rows_per_chunk=7),
+        dequantize_mxfp4_e2m1_packed(blocks[..., 0].view(torch.int8), scales, dtype=dtype),
+    ):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert torch.equal(actual.signbit(), expected.signbit())
 
 
 def _quantize_fp8_blocks(weight, block_size):
