@@ -1459,6 +1459,13 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 )
             else:
                 self.mamba_metadata = MambaMetadata(
+                    # NIXL writes directly into the live slot. NCCL receives into a
+                    # temporary buffer and scatters on the model stream.
+                    protect_async_imports=(
+                        self.config.disaggregation_role == "decode"
+                        and self.config.async_sched_mode == AsyncScheduleMode.ASYNC
+                        and self.config.kv_transport_backend == "nixl"
+                    ),
                     max_requests=self.max_requests,
                     max_tokens=self.max_tokens,
                     reserve_dummy_state_slot=self.reserve_recurrent_state_dummy_slot,
