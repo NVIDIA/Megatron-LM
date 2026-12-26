@@ -570,9 +570,12 @@ class TestPrefixCachingCore(PrefixCachingTestBase):
         ctx.add_request(self._req(ctx, self._prompt(bs, offset=9000), request_id=2))
         (sx,) = self._block_ids(ctx, 1, 1)
 
-        # All three slots are distinct and now cached (ref_count drops to 0).
+        # All three slots are distinct and now cached (ref_count drops to 0). A release
+        # stamps the LRU clock, so the chain is released first to stay the older one.
         assert len({s0, s1, sx}) == 3
-        ctx.release_memory_blocks_from_request_indexes(torch.tensor([0, 1]))
+        ctx.release_memory_blocks_from_request_indexes(torch.tensor([0]))
+        ctx.prefix_cache_lru_clock = 11
+        ctx.release_memory_blocks_from_request_indexes(torch.tensor([1]))
         ctx.total_request_count = 0
         assert alloc.pc_state.block_ref_counts[s0].item() == 0
         assert alloc.pc_state.block_ref_counts[s1].item() == 0

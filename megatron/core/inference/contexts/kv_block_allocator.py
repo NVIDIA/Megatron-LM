@@ -203,7 +203,8 @@ class KVBlockAllocator:
         Without prefix caching: blocks return directly to the free pool.
         With prefix caching: one reference per occurrence is dropped, and blocks that reach
         zero are released according to the eviction policy (REF_ZERO deregisters them at
-        once; LRU keeps registered blocks cached and returns only unregistered ones).
+        once; LRU keeps registered blocks cached and returns only unregistered ones). Under
+        LRU, released blocks are stamped with the context's `prefix_cache_lru_clock`.
 
         Args:
             blocks (Tensor): Block IDs to release.
@@ -215,7 +216,9 @@ class KVBlockAllocator:
             self._push_to_pool(blocks)
             return
 
-        pool_returns, hashes_to_drop = self.pc_state.on_release_compute_pool_returns(blocks)
+        pool_returns, hashes_to_drop = self.pc_state.on_release_compute_pool_returns(
+            blocks, self.context.prefix_cache_lru_clock
+        )
         self._push_to_pool(pool_returns)
         if hashes_to_drop:
             self._notify_deregistered(pool_returns, hashes_to_drop)
