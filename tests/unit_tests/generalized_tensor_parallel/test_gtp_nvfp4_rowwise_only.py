@@ -206,9 +206,9 @@ def _worker_backward_gather_ub_pool_placement_and_parity(rank, world_size, port,
         out0 = _gather_for_backward(w0, async_op)
         out1 = _gather_for_backward(w1, async_op)
 
-        scratch0 = cache.get(w0._ag_ticket_bwd_scratch)
-        scratch1 = cache.get(w1._ag_ticket_bwd_scratch)
-        # Same-shape weights on the chain share one pooled symmetric rowwise scratch buffer.
+        scratch0 = cache.get(w0._ag_ticket_fwd)
+        scratch1 = cache.get(w1._ag_ticket_fwd)
+        # Same-shape weights on the chain share one pooled symmetric rowwise forward buffer.
         assert scratch1 is scratch0
         assert _in_pool(scratch0._rowwise_data, gtp_remat_group)
         assert _in_pool(scratch0._rowwise_scale_inv, gtp_remat_group)
@@ -341,11 +341,10 @@ def test_nvfp4_rowwise_only_cache_routing_and_transpose_delegation(monkeypatch):
             gtp_placement=_StubPlacement(),
             _ag_ticket_fwd=None,
             _ag_ticket_bwd=None,
-            _ag_ticket_bwd_scratch=None,
             _ag_ticket_recompute=None,
             ag_event=SimpleNamespace(wait=lambda: None, record=lambda: None),
             _recompute_ag_event=None,
-            _residency_enabled=lambda: False,
+            _residency_enabled=lambda: True,
             _set_state=lambda state: None,
         )
         p._weights = [p]
@@ -356,37 +355,46 @@ def test_nvfp4_rowwise_only_cache_routing_and_transpose_delegation(monkeypatch):
     w0 = _make_stub_param("layer0.weight")
     w1 = _make_stub_param("layer1.weight")
 
+    # Forward allocates the pooled symmetric rowwise buffer; backward reuses it directly
+    # (zero extra symmetric-pool memory) and invalidates any forward residency stamp.
+    fwd0, _ = w0._all_gather_weight(async_op=False, fwd=True)
+    assert fwd0.in_symm_pool
+    assert cache.stamp_of(w0, fwd=True) == gtp._GatherStamp(w0, True)
+
     out0, _ = w0._all_gather_weight(async_op=False, fwd=False)
     out1, _ = w1._all_gather_weight(async_op=False, fwd=False)
 
-    scratch0 = cache.get(w0._ag_ticket_bwd_scratch)
-    scratch1 = cache.get(w1._ag_ticket_bwd_scratch)
-    assert scratch0 is scratch1
+    scratch0 = cache.get(w0._ag_ticket_fwd)
+    scratch1 = cache.get(w1._ag_ticket_fwd)
+    assert scratch0 is fwd0
+    assert scratch1 is fwd0
     assert scratch0.in_symm_pool
     assert scratch0._rowwise_data is not None
     assert scratch0._columnwise_data is None
     assert scratch0._columnwise_scale_inv is None
     assert scratch0._amax_columnwise is None
+    assert cache.stamp_of(w0, fwd=True) == gtp._GatherStamp(w1, False)
 
     assert not out0.in_symm_pool
     assert not out1.in_symm_pool
     assert out0._rowwise_data is None
     assert out1._rowwise_data is None
-    assert torch.equal(out0._columnwise_data, torch.full((8, 8), 1.0))
-    assert torch.equal(out1._columnwise_data, torch.full((8, 8), 2.0))
+    assert torch.equal(out0._columnwise_data, torch.full((8, 8), 2.0))
+    assert torch.equal(out1._columnwise_data, torch.full((8, 8), 3.0))
 
     # Placement stayed pure transport: every backward gather delegated with fwd=True into scratch.
-    assert len(placement_calls) == 2
-    assert placement_calls[0] == ([w0], [scratch0], True)
-    assert placement_calls[1] == ([w1], [scratch0], True)
+    assert len(placement_calls) == 3
+    assert placement_calls[0] == ([w0], [fwd0], True)
+    assert placement_calls[1] == ([w0], [fwd0], True)
+    assert placement_calls[2] == ([w1], [fwd0], True)
     assert len(transpose_calls) == 2
 
-    # After cache.clear(), both weights still re-share one pooled symmetric scratch buffer.
+    # After cache.clear(), standalone backward gathers re-share one pooled symmetric buffer.
     cache.clear()
     out0_again, _ = w0._all_gather_weight(async_op=False, fwd=False)
     out1_again, _ = w1._all_gather_weight(async_op=False, fwd=False)
-    scratch_after_clear = cache.get(w0._ag_ticket_bwd_scratch)
-    assert cache.get(w1._ag_ticket_bwd_scratch) is scratch_after_clear
+    scratch_after_clear = cache.get(w0._ag_ticket_fwd)
+    assert cache.get(w1._ag_ticket_fwd) is scratch_after_clear
     assert scratch_after_clear.in_symm_pool
     assert not out0_again.in_symm_pool
     assert not out1_again.in_symm_pool
