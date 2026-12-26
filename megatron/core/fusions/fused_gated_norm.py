@@ -46,7 +46,10 @@ def gated_norm_fwd(
     BT: tl.constexpr,
 ):
     """Apply output RMSNorm and SiLU gating."""
-    row = tl.program_id(0) * BT + tl.arange(0, BT)
+    # int64 rows, so every offset below is an int64 product: a gate viewed out of GDN's in_proj
+    # output has the projection width as its token stride, and passes 2**31 elements from
+    # 173858 tokens of Qwen3-Next at TP 1.
+    row = tl.program_id(0).to(tl.int64) * BT + tl.arange(0, BT)
     d = tl.arange(0, D)
     off = row[:, None] * D + d[None, :]
     if X_FLAT_TOKENS and X_STRIDES[1] == HEADS * D and X_STRIDES[2] == D and X_STRIDES[3] == 1:
