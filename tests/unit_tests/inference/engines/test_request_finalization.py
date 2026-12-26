@@ -59,7 +59,7 @@ async def test_finalization_precedes_reuse_but_publication_waits_for_bookkeeping
     context.get_index_of_chunked_prefill_request = mock.Mock(return_value=-1)
     controller = _make_async_sched_controller(context)
     controller.num_speculative_tokens = 2 if mtp else 0
-    controller.tokenizer = SimpleNamespace(detokenize=lambda ids: str(ids[0]))
+    controller.tokenizer = SimpleNamespace(detokenize=lambda ids: " ".join(map(str, ids)))
     controller._compact_async_sched_forward = mock.Mock()
     controller._synchronize_async_sched_event = mock.Mock()
 
@@ -84,7 +84,7 @@ async def test_finalization_precedes_reuse_but_publication_waits_for_bookkeeping
         )
         request.add_event_add_engine()
         if trim_stop and request_id == 10:
-            request.stop_word_ids = [[1]]
+            request.sampling_params.stop_words = ["1"]
         engine.requests[request_id] = RequestEntry(
             record=DynamicInferenceRequestRecord.from_request(request),
             future=asyncio.get_running_loop().create_future(),

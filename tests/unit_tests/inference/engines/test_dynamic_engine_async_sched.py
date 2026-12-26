@@ -1392,8 +1392,8 @@ def _sampling_params_for_request(scenario, request_id, prompt_length):
 
 def _make_scenario_requests(env, scenario, stop_tokens=None, termination_token=None):
     controller = env.engine.controller
-    controller.tokenizer.detokenize = lambda tokens, **kwargs: (
-        f"tok_{tokens[0]}" if tokens else ""
+    controller.tokenizer.detokenize = lambda tokens, **kwargs: "".join(
+        f"<{token}>" for token in tokens
     )
     if scenario.request_profile.startswith("stop"):
         controller.tokenizer.bos = None
@@ -1426,7 +1426,7 @@ def _make_scenario_requests(env, scenario, stop_tokens=None, termination_token=N
         if termination_token is not None and request_id == 1:
             sampling_params.termination_id = termination_token
         if stop_tokens is not None and request_id == 1:
-            sampling_params.stop_words = [" ".join(str(token) for token in stop_tokens)]
+            sampling_params.stop_words = ["".join(f"<{token}>" for token in stop_tokens)]
             sampling_params.detokenize_stop_sequence = scenario.request_profile == "stop-keep"
         request_kwargs = dict(
             request_id=request_id,

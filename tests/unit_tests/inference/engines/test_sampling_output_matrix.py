@@ -40,7 +40,7 @@ def _requests(context, request_type=DynamicInferenceRequest):
             skip_prompt_log_probs=False,
             top_n_logprobs=3,
             # Both sequences end on token 16; the longest simultaneous match wins.
-            stop_words=["15 16", "14 15 16"],
+            stop_words=["<15><16>", "<14><15><16>"],
             detokenize_stop_sequence=False,
         ),
         SamplingParams(
@@ -208,7 +208,7 @@ class TestSamplingOutputMatrix(RequestLifecyclePairwiseBase):
         ]
         assert [request.finish_reason for request in finished] == ["stop", "stop", "length"]
         assert all(request.status == Status.COMPLETED for request in finished)
-        assert finished[0].sampling_params.stop_words == ["15 16", "14 15 16"]
+        assert finished[0].sampling_params.stop_words == ["<15><16>", "<14><15><16>"]
         assert finished[1].sampling_params.stop_token_ids == [22, 55]
         assert finished[1].generated_length < finished[1].sampling_params.num_tokens_to_generate
         assert runtime["middle-finished-with-survivors"] > 0

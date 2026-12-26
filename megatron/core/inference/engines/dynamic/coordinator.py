@@ -611,14 +611,11 @@ class CoordinatorMixin:
                 continue
             already = self._partial_emit_lengths.get(rid, 0)
             total = sum(len(segment.generated_tokens) for segment in segments)
-            stop_word_ids = getattr(request, "stop_word_ids", None)
-            holdback = 0
-            if stop_word_ids and not getattr(
-                request.sampling_params, "detokenize_stop_sequence", False
-            ):
-                holdback = max(0, max(len(ids) for ids in stop_word_ids) - 1)
-            emit_end = max(already, total - holdback)
             streaming_interval = getattr(request.sampling_params, "streaming_interval", 1)
+            if total - already < streaming_interval:
+                continue
+            # Hold back the tokens a stop word completed later would remove.
+            emit_end = max(already, total - self._stop_word_holdback(segments))
             if emit_end - already >= streaming_interval:
                 new_tokens = _slice_merged_segments(segments, "generated_tokens", already, emit_end)
                 partial = {"request_id": rid, "new_tokens": new_tokens}

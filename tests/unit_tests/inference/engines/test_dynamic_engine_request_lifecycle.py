@@ -48,7 +48,6 @@ REQUEST_FIELD_POLICY = {
     "latency": "checkpoint:record-owned / merge:record",
     "routing_indices": "checkpoint:reset / merge:rows-beyond-earlier-segments",
     "finished_chunk_token_count": "checkpoint:reset / merge:reset",
-    "stop_word_ids": "checkpoint:deep-copy / merge:drop-terminal-only",
     "cg_wait_iters": "checkpoint:reset-admission-local / merge:reset",
     "block_size_tokens": "checkpoint:preserve / merge:first",
     "enable_prefix_caching": "checkpoint:preserve / merge:first",

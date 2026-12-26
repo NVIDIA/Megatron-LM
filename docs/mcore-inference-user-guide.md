@@ -416,8 +416,8 @@ asyncio.run(main())
 | `top_p` | Nucleus sampling threshold (`0.0` or `1.0` = disabled); applied after `top_k` when both are set |
 | `is_greedy` | Greedy decoding: the lowest-index maximum logit, ignoring `temperature`, `top_k` and `top_p` (a greedy request's filters read `top_k=1`, `top_p=0.0`). Set from `temperature` below `1e-6` or `top_k=1`, never from `top_p` |
 | `termination_id` | Token id that stops generation (commonly the EOD token) |
-| `stop_words` | List of strings that stop generation when produced |
-| `detokenize_stop_sequence` | Keep the stop word and EOD in `generated_text` |
+| `stop_words` | List of strings that stop generation when the generated text contains one, even one that begins or ends inside a token |
+| `detokenize_stop_sequence` | Keep the stop word and EOD in `generated_text`. Output is cut at token boundaries: after the token that completes the stop word when kept, before the token in which it begins otherwise |
 | `return_log_probs` | Return prompt and generated log-probs |
 | `skip_prompt_log_probs` | Skip prompt log-probs (only generated) |
 | `top_n_logprobs` | Return top-N log-probs per position |

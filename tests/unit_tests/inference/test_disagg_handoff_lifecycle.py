@@ -259,10 +259,12 @@ class _HandoffHarness(InferenceStateHandoffMixin, _SchedulerHarness):
         return self._extra_eos_token_id_set | {termination_id} | explicit
 
     def _check_stop_words_for_request_post_append(self, request):
-        for stop_word_ids in request.stop_word_ids or []:
-            if request.generated_tokens[-len(stop_word_ids) :] == stop_word_ids:
+        # The harness decodes token ids as space-separated text.
+        text = " ".join(map(str, request.generated_tokens))
+        for stop_word in request.sampling_params.stop_words or []:
+            if text.endswith(stop_word):
                 if not request.sampling_params.detokenize_stop_sequence:
-                    request.generated_tokens = request.generated_tokens[: -len(stop_word_ids)]
+                    request.generated_tokens = request.generated_tokens[: -len(stop_word.split())]
                 return True, 0, 0
         return False, 0, 0
 
@@ -1416,14 +1418,14 @@ def test_transfer_polling_defers_batch_mutation_to_scheduling(handoff_loop):
 
 @pytest.mark.parametrize("num_speculative_tokens", [0, 2], ids=["no-mtp", "mtp-2"])
 @pytest.mark.parametrize(
-    "num_tokens_to_generate, termination_id, stop_word_ids, detokenize_stop_sequence, "
+    "num_tokens_to_generate, termination_id, stop_words, detokenize_stop_sequence, "
     "extra_eos_token_id_set, stop_token_ids, expected_tokens, expected_reason",
     [
         (0, -1, None, False, (), None, [], "length"),
         (1, -1, None, False, (), None, [55], "length"),
         (3, 55, None, False, (), None, [55], "stop"),
-        (3, -1, [[55]], False, (), None, [], "stop"),
-        (3, -1, [[55]], True, (), None, [55], "stop"),
+        (3, -1, ["55"], False, (), None, [], "stop"),
+        (3, -1, ["55"], True, (), None, [55], "stop"),
         # Declared by the model's generation_config but not the request's
         # termination_id: the imported prefill's token 55 must still stop here
         # rather than resuming decode past it.
@@ -1444,7 +1446,7 @@ def test_handoff_finishes_without_an_extra_decode_step(
     handoff_loop,
     num_tokens_to_generate,
     termination_id,
-    stop_word_ids,
+    stop_words,
     detokenize_stop_sequence,
     extra_eos_token_id_set,
     stop_token_ids,
@@ -1463,11 +1465,11 @@ def test_handoff_finishes_without_an_extra_decode_step(
             num_tokens_to_generate=num_tokens_to_generate,
             termination_id=termination_id,
             stop_token_ids=stop_token_ids,
+            stop_words=stop_words,
             detokenize_stop_sequence=detokenize_stop_sequence,
         ),
     )
     request.add_event_add_engine()
-    request.stop_word_ids = stop_word_ids
     engine.stop_word_being_finished_ids = set()
     engine.finished_request_count = 0
     engine.context.remove_vlm_request_data = lambda request_id: None

@@ -607,7 +607,7 @@ def _request(
         sampling_kwargs.update(case.scenario.sampling[request_id % len(case.scenario.sampling)])
     if stop_tokens is not None and request_id == _TARGET_ID:
         sampling_kwargs.update(
-            stop_words=[" ".join(str(token) for token in stop_tokens)],
+            stop_words=["".join(f"<{token}>" for token in stop_tokens)],
             detokenize_stop_sequence=True,
         )
     return DynamicInferenceRequest(
@@ -654,8 +654,8 @@ def _build_env(case: _ChunkCase, chunked: bool):
     config = _config(case, chunked)
     builder = _PrefixEngineHarness if case.name == "gdp-prefix-state" else _AsyncPairwiseHarness
     env = builder._build_test_env(config)
-    env.engine.controller.tokenizer.detokenize = lambda tokens, **_: (
-        f"tok_{tokens[0]}" if tokens else ""
+    env.engine.controller.tokenizer.detokenize = lambda tokens, **_: "".join(
+        f"<{token}>" for token in tokens
     )
     env.engine.controller.tokenizer.tokenize = lambda text: [int(token) for token in text.split()]
     env.engine.controller.tokenizer.bos = None
