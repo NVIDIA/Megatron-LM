@@ -5,6 +5,7 @@ import argparse
 import math
 import json
 import os
+import queue
 import sys
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__),
                                              os.path.pardir)))
@@ -321,6 +322,26 @@ def process_json_file(partition: Partition, name: dict, q, input_key: str) -> No
     q.put(worker_performance)
 
 
+def collect_performance(processes: list[multiprocessing.Process], q) -> list[list[float]]:
+    """Wait for all partition processes and return what they reported; raise if any failed."""
+    results = []
+    # A failed process never reports, so waiting for its result would block forever.
+    while len(results) < sum(p.exitcode in (None, 0) for p in processes):
+        try:
+            results.append(q.get(timeout=1))
+        except queue.Empty:
+            pass
+
+    for p in processes:
+        p.join()
+    num_failed = sum(p.exitcode != 0 for p in processes)
+    if num_failed > 0:
+        raise RuntimeError(
+            f"{num_failed} of {len(processes)} partition processes failed, see the errors above."
+        )
+    return results
+
+
 def main():
     args = get_args()
 
@@ -439,13 +460,9 @@ def main():
             p.start()
             processes.append(p)
 
-        for _ in processes:
-            worker_performance = q.get()
+        for worker_performance in collect_performance(processes, q):
             if args.find_optimal_num_workers:
                 performance[num_workers] = worker_performance
-
-        for p in processes:
-            p.join()
 
         if args.partitions == 1:
             continue
