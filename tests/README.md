@@ -43,3 +43,22 @@ five-decimal golden, so deterministic checks retain their previous behavior unti
 regenerated.
 
 The Github CI infra may not be appropriate for Perf tests. Perf tests may be more appropriate for nightly jobs on other infra.
+
+## ModelOpt AutoQuant QAD restore
+
+The H100 CI fixture test restores a tiny AutoQuant checkpoint, makes one
+distillation update with the native training API, and checks the saved
+quantizer state and decoder weights. To enable the lane, promote a successful
+ModelOpt native Megatron-LM workflow's `autoquant-fixture` directory to
+`model/modelopt_tiny_autoquant_qad/v1` in the CI test-data mount, then set
+`ENABLE_MODELOPT_QAD_RESTORE` to `true` in the repository variables. The fixture
+must include both the AutoQuant student and the floating-point teacher, their
+tokenizer assets, and the `SHA256SUMS` manifest from the producing run.
+
+Run the same check locally with one GPU.
+
+```bash
+python -m torch.distributed.run --standalone --nproc-per-node=1 \
+  -m tests.functional_tests.test_cases.gpt.gpt_tiny_modelopt_autoquant_qad.run_qad \
+  --fixture /path/to/autoquant-fixture --output /path/to/new-qad-output
+```

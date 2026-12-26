@@ -1310,6 +1310,7 @@ jobs:
           SCOPE: ${{ needs.configure.outputs.scope }}
           LIGHTWEIGHT: ${{ needs.configure.outputs.lightweight }}
           CADENCE: ${{ needs.configure.outputs.cadence }}
+          ENABLE_MODELOPT_QAD_RESTORE: ${{ vars.ENABLE_MODELOPT_QAD_RESTORE }}
         run: |
           export PYTHONPATH=$(pwd)
 
@@ -1336,7 +1337,9 @@ jobs:
             --output-path integration-tests-h100.yaml
 
           cat integration-tests-h100.yaml | \
-            yq -o json 'del(.default, .stages, .workflow) | to_entries | map({"model": .value.stage, "test_case": .key}) | sort_by(.model, .test_case)' | jq -c  > integration-tests-h100.json
+            yq -o json 'del(.default, .stages, .workflow) | to_entries | map({"model": .value.stage, "test_case": .key}) | sort_by(.model, .test_case)' | \
+            jq -c --arg enable "$ENABLE_MODELOPT_QAD_RESTORE" \
+              'map(select(.test_case != "gpt_tiny_modelopt_autoquant_qad" or $enable == "true"))' > integration-tests-h100.json
 
           echo "integration-tests-h100=$(cat integration-tests-h100.json)" | tee -a "$GITHUB_OUTPUT"
 

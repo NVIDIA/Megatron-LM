@@ -1,0 +1,30 @@
+type: basic
+format_version: 1
+maintainers: [mcore]
+loggers: [stdout]
+spec:
+  name: "{test_case}_{environment}_{platforms}"
+  model: gpt
+  build: mcore-pyt-{environment}
+  nodes: 1
+  gpus: 1
+  n_repeat: 1
+  platforms: dgx_h100
+  time_limit_override: 900
+  script: |-
+    set -euo pipefail
+    cd /opt/megatron-lm
+    fixture=/mnt/artifacts/model/modelopt_tiny_autoquant_qad/v1
+    (cd "$fixture" && sha256sum --check --strict SHA256SUMS)
+    mkdir -p "{artifacts_dir}"
+    output=$(mktemp -d "{artifacts_dir}/modelopt-qad.XXXXXX")
+    uv run --no-sync python -m torch.distributed.run --standalone --nproc-per-node=1 \
+      -m tests.functional_tests.test_cases.gpt.gpt_tiny_modelopt_autoquant_qad.run_qad \
+      --fixture "$fixture" --output "$output"
+products:
+  - test_case: [gpt_tiny_modelopt_autoquant_qad]
+    products:
+      - environment: [dev]
+        scope: [mr-github, mr-github-slim]
+        cadence: [pr, mergegroup]
+        platforms: [dgx_h100]
