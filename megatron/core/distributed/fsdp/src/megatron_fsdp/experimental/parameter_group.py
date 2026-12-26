@@ -697,6 +697,11 @@ class FsdpParameterGroup:
     def copy_partial_gradient(self, index: int) -> bool:
         """Move one completed gradient into the reduce-scatter input on the caller's stream.
 
+        Two callers move gradients. With PartialGradPrefetch.ALL, the per-parameter hook calls
+        this during backward, as soon as the gradient is ready. By default, and whenever the
+        per-parameter hook moved nothing, FsdpModule's post-accumulate-grad step calls it
+        through copy_partial_gradients() once all of the module's gradients are ready.
+
         Return whether it moved one. It doesn't when there is no such input yet, when the group
         needs no inner reduction (partial_grad is main_grad), or when it was already moved.
         """
@@ -710,23 +715,23 @@ class FsdpParameterGroup:
             # end, where it also rescales main_grad and drops fused bindings.
             return False
         parameter = self.fsdp_parameters[index].unsharded
-        if not self.fuse_wgrad_accumulation:
-            if parameter.grad is None:
+        if self.fuse_wgrad_accumulation:
+            # Transformer Engine already wrote the wgrad into its main_grad view.
+            if not hasattr(parameter, "main_grad"):
                 # Already copied.
                 return False
-            partial_grad.get_tensor_view(index).copy_(parameter.grad)
-            parameter.grad = None
+            if parameter.grad is not None:
+                # A tied weight can receive an autograd gradient in addition to its fused wgrad.
+                parameter.main_grad.add_(parameter.grad)
+                parameter.grad = None
+            del parameter.main_grad
             return True
 
-        # Transformer Engine already wrote the wgrad into its main_grad view.
-        if not hasattr(parameter, "main_grad"):
+        if parameter.grad is None:
             # Already copied.
             return False
-        if parameter.grad is not None:
-            # A tied weight can receive an autograd gradient in addition to its fused wgrad.
-            parameter.main_grad.add_(parameter.grad)
-            parameter.grad = None
-        del parameter.main_grad
+        partial_grad.get_tensor_view(index).copy_(parameter.grad)
+        parameter.grad = None
         return True
 
     def copy_partial_gradients(self) -> None:
