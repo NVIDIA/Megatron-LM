@@ -333,6 +333,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         seq_len, batch, _ = hidden_states.shape
         seq_len = seq_len * self.sp_size * cp_size
 
+        validate_cu_seqlens = not torch.cuda.is_current_stream_capturing()
         if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
             assert batch == 1, "Packed sequence expects batch dimension to be 1"
             assert (
@@ -346,6 +347,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 seq_len,
                 "cu_seqlens_q",
                 cp_size=cp_size,
+                strict_runtime_validation=validate_cu_seqlens,
             )
             cu_seqlens_kv = self._resolve_cu_seqlens(
                 packed_seq_params.cu_seqlens_kv_padded,
@@ -353,11 +355,13 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 seq_len,
                 "cu_seqlens_kv",
                 cp_size=cp_size,
+                strict_runtime_validation=validate_cu_seqlens,
             )
-            assert torch.equal(cu_seqlens_q, cu_seqlens_kv), (
-                "Currently only support cu_seqlens_q equals to cu_seqlens_kv, "
-                f"but got {cu_seqlens_q=} and {cu_seqlens_kv=}"
-            )
+            if validate_cu_seqlens:
+                assert torch.equal(cu_seqlens_q, cu_seqlens_kv), (
+                    "Currently only support cu_seqlens_q equals to cu_seqlens_kv, "
+                    f"but got {cu_seqlens_q=} and {cu_seqlens_kv=}"
+                )
             num_packed_seqs = cu_seqlens_q.shape[0] - 1
             assert num_packed_seqs > 0, (
                 "Number of packed sequences must be greater than 0, "
@@ -390,7 +394,11 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 else None
             )
             query, key, value, gate, beta, g = self._fused_streamed_pre_gated_delta_rule(
-                qkvzba, cu_seqlens_q=cu_seqlens_q, seq_idx=seq_idx, cp_group_headwise=cp_group
+                qkvzba,
+                cu_seqlens_q=cu_seqlens_q,
+                seq_idx=seq_idx,
+                cp_group_headwise=cp_group,
+                strict_runtime_validation=validate_cu_seqlens,
             )
             kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
             nvtx_range_pop(suffix="fused_streamed_pre_gated_delta_rule")
@@ -415,6 +423,11 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             output_final_state=False,
             use_qk_l2norm_in_kernel=False,
             cu_seqlens=cu_seqlens_q,
+            **(
+                self._fla_varlen_kwargs(cu_seqlens_q, cp_size=cp_size)
+                if self.gdn_backend == "fla"
+                else {}
+            ),
         )
         nvtx_range_pop(suffix="gated_delta_rule")
 
@@ -719,6 +732,12 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 "conversion must be handled before calling GatedDeltaNet."
             )
 
+        # cu_seqlens *values* only exist on the device, so every check below is a
+        # D2H sync. They are skipped while a CUDA graph is being captured; the
+        # warmup iterations that must precede capture run them on the same buffers.
+        validate_cu_seqlens = (
+            strict_runtime_validation and not torch.cuda.is_current_stream_capturing()
+        )
         if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
             assert batch == 1, "Packed sequence expects batch dimension to be 1"
             assert (
@@ -732,7 +751,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 seq_len_global,
                 "cu_seqlens_q",
                 cp_size=cp_size_runtime,
-                strict_runtime_validation=strict_runtime_validation,
+                strict_runtime_validation=validate_cu_seqlens,
             )
             cu_seqlens_kv = self._resolve_cu_seqlens(
                 packed_seq_params.cu_seqlens_kv_padded,
@@ -740,18 +759,18 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 seq_len_global,
                 "cu_seqlens_kv",
                 cp_size=cp_size_runtime,
-                strict_runtime_validation=strict_runtime_validation,
+                strict_runtime_validation=validate_cu_seqlens,
             )
-            if strict_runtime_validation:
+            if validate_cu_seqlens:
                 assert torch.equal(cu_seqlens_q, cu_seqlens_kv), (
                     "Currently only support cu_seqlens_q equals to cu_seqlens_kv, "
                     f"but got {cu_seqlens_q=} and {cu_seqlens_kv=}"
                 )
-                num_packed_seqs = cu_seqlens_q.shape[0] - 1
-                assert num_packed_seqs > 0, (
-                    "Number of packed sequences must be greater than 0, "
-                    f"but got {cu_seqlens_q=} and {cu_seqlens_kv=}"
-                )
+            num_packed_seqs = cu_seqlens_q.shape[0] - 1
+            assert num_packed_seqs > 0, (
+                "Number of packed sequences must be greater than 0, "
+                f"but got {cu_seqlens_q=} and {cu_seqlens_kv=}"
+            )
         else:
             cu_seqlens_q = None
             cu_seqlens_kv = None
@@ -781,6 +800,14 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                     self._chunkwise_cp_context_cache[cache_key] = cached
                 cu_seqlens_q, chunkwise_cp_context = cached
             else:
+                # Reject before FLA reads the global lengths on the host. Even a prebuilt
+                # context would freeze pack-dependent halo and state routes during capture.
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError(
+                        "GDN: packed chunkwise CP cannot be captured: FLA's training kernels "
+                        "use host-side document boundaries for convolution halos and recurrent "
+                        "state exchange. Run chunkwise CP eagerly."
+                    )
                 chunkwise_cp_context = build_cp_context(
                     cu_seqlens=cu_seqlens_q,
                     group=cp_group_chunkwise,
@@ -803,7 +830,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                     cu_seqlens_q,
                     packed_seq_params,
                     chunkwise_cp_context,
-                    strict_runtime_validation,
+                    validate_cu_seqlens,
                 )
 
             # Quantized recompute must restore TE's FP8/FP4 state, matching the
@@ -835,7 +862,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 cu_seqlens_q,
                 packed_seq_params,
                 chunkwise_cp_context,
-                strict_runtime_validation,
+                validate_cu_seqlens,
             )
 
         if back_to_input_converter is not None:
@@ -915,13 +942,19 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             nvtx_range_pop(suffix="pre_gated_delta_rule")
 
         nvtx_range_push(suffix="gated_delta_rule")
+        gdr_varlen_kwargs = {}
+        if self.gdn_backend == "fla":
+            gdr_varlen_kwargs = self._fla_varlen_kwargs(
+                cu_seqlens_q, cp_context=chunkwise_cp_context, cp_size=cp_size_headwise
+            )
+            gdr_varlen_kwargs["cp_context"] = chunkwise_cp_context
         core_attn_out, _ = self.gated_delta_rule(
             **kernel_inputs,
             initial_state=None,
             output_final_state=False,
             use_qk_l2norm_in_kernel=False,
             cu_seqlens=cu_seqlens_q,
-            **({"cp_context": chunkwise_cp_context} if self.gdn_backend == "fla" else {}),
+            **gdr_varlen_kwargs,
         )
         nvtx_range_pop(suffix="gated_delta_rule")
 
@@ -1063,6 +1096,17 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 conv_input = torch.nn.functional.pad(conv_input, (0, 0, 0, pad_n))
                 conv_cu_seqlens = cu_seqlens_q.clone()
                 conv_cu_seqlens[-1] += pad_n
+            # causal_conv1d host-builds chunk_indices from cu_seqlens contents just like
+            # chunk_gated_delta_rule does. Derived from conv_cu_seqlens (post conv
+            # padding); pad_n is passed separately because it grows the last sequence
+            # past the configured static buffer size and so widens the NT_max bound.
+            conv_varlen_kwargs = self._fla_varlen_kwargs(
+                conv_cu_seqlens,
+                cp_context=conv_cp_context,
+                extra_tokens=pad_n,
+                cu_seqlens_unpadded=cu_seqlens_q if pad_n > 0 else None,
+                cp_size=cp_size_headwise,
+            )
             qkv, _ = causal_conv1d(
                 x=conv_input,
                 weight=conv1d_weight.squeeze(1),
@@ -1072,6 +1116,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 output_final_state=False,
                 cu_seqlens=conv_cu_seqlens,
                 cp_context=conv_cp_context,
+                **conv_varlen_kwargs,
             )
             if pad_n > 0:
                 qkv = qkv[:, :orig_seq, :]
