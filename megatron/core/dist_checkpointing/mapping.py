@@ -398,11 +398,11 @@ class ShardedObject(ShardedBase):
         Returns:
             a ShardedObject with data=None
         """
-        key, shard_key = unique_key.split("/")
+        key, shard_key = unique_key.rsplit("/", 1)
         shard_str, offset, shape = shard_key.split("_")
         assert shard_str == "shard"
-        offset = tuple(map(int, offset.split(".")))
-        shape = tuple(map(int, shape.split(".")))
+        offset = tuple(map(int, offset.split("."))) if offset else ()
+        shape = tuple(map(int, shape.split("."))) if shape else ()
         if len(shape) + 1 == len(offset):
             # This is a backward-compatible fix. We don't know the last
             # element of global shape so set it to -1.
