@@ -14,6 +14,7 @@ from megatron.core.inference.config import (
 from megatron.core.inference.data_parallel_inference_coordinator import (
     DataParallelInferenceCoordinator,
 )
+from megatron.core.inference.data_parallel_inference_coordinator.state import CoordinatorState
 from megatron.core.inference.disaggregation.handoff_ownership import HandoffOwnership
 
 
@@ -55,6 +56,9 @@ def make_coordinator_direct(
             i.e. a text-only model, which hashes every token as given.
     """
     coordinator = object.__new__(DataParallelInferenceCoordinator)
+    coordinator.state = CoordinatorState.RUNNING
+    coordinator.engine_start_state = CoordinatorState.RUNNING
+    coordinator.generation_epoch = None
     coordinator.request_id_to_rank = {}
     coordinator.request_id_to_sampling_params = {}
     coordinator.handoff_ownership = HandoffOwnership()
