@@ -17,6 +17,10 @@ import torch
 
 import megatron.core.transformer.attention as attention_module
 import megatron.core.transformer.multi_latent_attention as mla_module
+from megatron.core.distributed import DistributedDataParallelConfig
+from megatron.core.distributed.finalize_model_grads import (
+    _allreduce_non_tensor_model_parallel_grads,
+)
 from megatron.core.extensions.transformer_engine_spec_provider import TESpecProvider
 from megatron.core.fp4_utils import get_fp4_context
 from megatron.core.fp8_utils import get_fp8_context
@@ -1029,6 +1033,80 @@ class TestTensorParallelMLAAttention:
             assert output.shape[1] == micro_batch_size
             assert output.shape[2] == config.hidden_size
             assert bias.shape[0] == config.hidden_size
+
+
+def get_mla_submodules_with_standalone_qk_norms():
+    """MLA with standalone Q/KV norms before non-fused up projections, as the ModelOpt spec."""
+    submodules = get_mla_self_attn_submodules()
+    submodules.q_layernorm = backend.layer_norm(rms_norm=True, for_qk=True)
+    submodules.kv_layernorm = backend.layer_norm(rms_norm=True, for_qk=True)
+    submodules.linear_q_up_proj = backend.column_parallel_linear()
+    submodules.linear_kv_up_proj = backend.column_parallel_linear()
+    return submodules
+
+
+class TestMLALatentNormGradients:
+    """Without SP, the up projections' backward already sums the latent norms' gradients."""
+
+    tensor_parallel_size = 2
+
+    def setup_method(self, method):
+        Utils.initialize_model_parallel(self.tensor_parallel_size, 1)
+        model_parallel_cuda_manual_seed(123)
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    @pytest.mark.skipif(
+        not is_te_min_version("1.9.0"), reason="Requires TransformerEngine >= 1.9.0"
+    )
+    def test_finalize_model_grads_keeps_complete_latent_norm_grads(self):
+        config = MLATransformerConfig(
+            num_layers=1,
+            hidden_size=12,
+            num_attention_heads=4,
+            q_lora_rank=32,
+            kv_lora_rank=32,
+            qk_head_dim=128,
+            v_head_dim=128,
+            qk_pos_emb_head_dim=64,
+            rotary_base=10000,
+            original_max_position_embeddings=64,
+            normalization="RMSNorm",
+            qk_layernorm=True,
+            tensor_model_parallel_size=self.tensor_parallel_size,
+            sequence_parallel=False,
+        )
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        attention = MLASelfAttention(
+            config,
+            get_mla_submodules_with_standalone_qk_norms(),
+            layer_number=1,
+            attn_mask_type=AttnMaskType.causal,
+            pg_collection=pg_collection,
+        ).cuda()
+        attention.ddp_config = DistributedDataParallelConfig()
+
+        hidden_states = torch.randn(
+            (64, 2, config.hidden_size), generator=torch.Generator().manual_seed(1)
+        ).cuda()
+        output, _ = attention(hidden_states, attention_mask=None)
+        output.sum().backward()
+
+        norms = {name: param for name, param in attention.named_parameters() if "layernorm" in name}
+        assert set(norms) == {"q_layernorm.weight", "kv_layernorm.weight"}
+        grads = {name: param.grad.clone() for name, param in norms.items()}
+        for name, grad in grads.items():
+            gathered = [torch.empty_like(grad) for _ in range(self.tensor_parallel_size)]
+            torch.distributed.all_gather(gathered, grad, group=pg_collection.tp)
+            for other in gathered:
+                torch.testing.assert_close(other, grad, msg=f"{name} differs across TP ranks")
+
+        _allreduce_non_tensor_model_parallel_grads([attention], config, pg_collection.tp)
+
+        # Each gradient is already complete on every TP rank; a second sum would scale it by TP.
+        for name, param in norms.items():
+            torch.testing.assert_close(param.grad, grads[name], msg=f"{name} was summed again")
 
 
 @pytest.mark.experimental
