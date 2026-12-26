@@ -23,8 +23,8 @@ MODEL_ARGS:
   --ckpt-format: torch_dist
   --no-load-optim: true
   --no-use-tokenizer-model-from-checkpoint-args: true
-  --dist-ckpt-strictness: log_unexpected
-  --inference-ckpt-non-strict: true
+  # Fail on any key mismatch, so a config that drops weights the checkpoint holds can't pass.
+  --dist-ckpt-strictness: raise_all
 
   # Parallelism — must match converted checkpoint (TP2 * PP2 * EP2 = 8 GPUs)
   --tensor-model-parallel-size: 2
@@ -50,7 +50,9 @@ MODEL_ARGS:
   --moe-router-load-balancing-type: aux_loss
   --moe-aux-loss-coeff: 0.0
   --untie-embeddings-and-output-weights: true
-  --disable-bias-linear: true
+  # GPT-OSS has biases on its QKV, output-projection, router and expert linears. TEGroupedMLP
+  # does not support bias-dropout fusion when the experts have biases.
+  --no-bias-dropout-fusion: true
   --normalization: RMSNorm
   --position-embedding-type: yarn
   --rotary-base: 150000
