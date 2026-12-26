@@ -710,19 +710,23 @@ class FsdpParameterGroup:
             # end, where it also rescales main_grad and drops fused bindings.
             return False
         parameter = self.fsdp_parameters[index].unsharded
-        if self.fuse_wgrad_accumulation:
-            # Transformer Engine already wrote the wgrad into its main_grad view.
-            if not hasattr(parameter, "main_grad"):
+        if not self.fuse_wgrad_accumulation:
+            if parameter.grad is None:
+                # Already copied.
                 return False
-            if parameter.grad is not None:
-                # A tied weight can receive an autograd gradient in addition to its fused wgrad.
-                parameter.main_grad.add_(parameter.grad)
-            del parameter.main_grad
-        elif parameter.grad is None:
-            return False
-        else:
             partial_grad.get_tensor_view(index).copy_(parameter.grad)
-        parameter.grad = None
+            parameter.grad = None
+            return True
+
+        # Transformer Engine already wrote the wgrad into its main_grad view.
+        if not hasattr(parameter, "main_grad"):
+            # Already copied.
+            return False
+        if parameter.grad is not None:
+            # A tied weight can receive an autograd gradient in addition to its fused wgrad.
+            parameter.main_grad.add_(parameter.grad)
+            parameter.grad = None
+        del parameter.main_grad
         return True
 
     def copy_partial_gradients(self) -> None:
