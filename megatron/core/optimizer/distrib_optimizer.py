@@ -54,6 +54,7 @@ from ..distributed.param_and_grad_buffer import (
     _ParamAndGradBuffer,
     group_params_for_buffers,
     partition_buckets,
+    resolve_domain_bucket_sizes,
 )
 from ..fp4_utils import is_grouped_nvfp4tensor, is_nvfp4tensor, quantize_nvfp4_param_shard
 from ..fp8_utils import (
@@ -759,6 +760,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             FullParamLayout with a PerBufferParamLayout per buffer group.
         """
         buffer_groups = group_params_for_buffers(params, ddp_config.grad_reduce_in_fp32)
+        domain_bucket_sizes = resolve_domain_bucket_sizes(buffer_groups, bucket_size, ddp_config)
         layouts = {}
         for buffer_key, (group_params, param_indices) in buffer_groups.items():
             if buffer_key.is_expert_parallel:
@@ -770,7 +772,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             else:
                 dp_world_size = data_parallel_world_size
             layout = DistributedOptimizer._compute_per_buffer_param_layout(
-                group_params, bucket_size, dp_world_size, ddp_config, param_indices
+                group_params,
+                domain_bucket_sizes[buffer_key.is_expert_parallel],
+                dp_world_size,
+                ddp_config,
+                param_indices,
             )
             layouts[buffer_key] = layout
         return FullParamLayout(layouts=layouts)
