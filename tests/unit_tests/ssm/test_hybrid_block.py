@@ -1624,6 +1624,9 @@ class TestHybridBlock:
     @pytest.mark.timeout(60)
     def test_hyper_connection_mhc_recompute_bitwise(self, monkeypatch):
         """mHC selective recompute is bitwise identical to the eager path."""
+        # Checkpoint replay needs fresh Dynamo specializations for its grad modes.
+        # A cache exhausted by earlier tests can change rounding on just one path.
+        torch.compiler.reset()
         # mHC recompute keeps the Mamba mixer sequence-first (main #8696), while the eager path
         # may run it batch-first, which changes the in_proj reduction order. Pin both runs to
         # the sequence-first layout so the comparison isolates mHC recompute.

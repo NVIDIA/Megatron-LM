@@ -109,3 +109,36 @@ def test_fallback_grouped_projection_replays():
         return outputs, value.grad, weight.grad
 
     assert_replays_bit_exact(run, (inputs,), backward=False, contention=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("halo_rows", [135, 262, 263])
+def test_zigzag_kv_projection_replays_ragged_halos(monkeypatch, halo_rows):
+    """CP4 with padded lengths [8, 1016] needs three different KV projection shapes."""
+    from megatron.core.transformer.experimental_attention_variant import (
+        deepseek_v4_hybrid_attention as attention,
+    )
+
+    torch.manual_seed(816)
+    # Exercise the 32-row alignment contract even on devices without MXFP8 hardware.
+    monkeypatch.setattr(attention, "_kv_projection_alignment", lambda _: 32)
+    rows = halo_rows + 256
+    shapes = ((halo_rows, 64), (256, 64), (128, 64))
+    inputs = tuple(
+        torch.randn(shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        for shape in shapes
+    )
+
+    def run(halo, local, weight):
+        def project(padded):
+            assert padded.size(0) == rows + (-rows % 32)
+            return torch.nn.functional.linear(padded, weight), None
+
+        return attention._project_zigzag_kv(project, halo, local)
+
+    upstream = torch.randn(rows, 128, device="cuda", dtype=torch.bfloat16)
+    outputs, gradients = assert_replays_bit_exact(
+        run, inputs, grad_outputs={"out": upstream}, contention=True, what="packed KV projection"
+    )
+    assert outputs["out"].shape == (rows, 128)
+    assert len(gradients) == len(inputs)

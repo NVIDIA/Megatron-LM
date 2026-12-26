@@ -73,3 +73,27 @@ The E2E comparison uses the standard Hybrid entrypoint with mixed-length THD
 packs, MXFP8, and TE attention partial graphs. Its two arms differ only in
 dsa_cp_balance_indexer. Full recompute is covered at module level because dev
 does not support full recompute inside TE partial graphs.
+
+## Document-local zigzag attention
+
+For `dsv4_cp_zigzag=True`, both attention and linear layers consume the
+same document-local mirrored partition in THD format. Align each document
+to `2 * context_parallel_size` before partitioning it. The attention layer
+constructs RoPE positions, left-window halo rows and compressed-KV ownership
+from the padded per-document boundaries. The causal length of each document
+still uses its actual token count. With CP16 a row may contain several documents
+of different sizes, including a final document with right padding.
+
+The two-segment and per-document layouts both expose `exchange()`, `halo_rows`
+and `attention_index_kwargs()`. Each layout describes the same row order to
+the KV projection and the sparse index kernel. A projection that requires
+aligned rows temporarily pads its combined halo and local input. The projection
+drops the extra output rows before normalization and RoPE.
+
+For example, CP4 with padded boundaries `[0, 64, 128]` and compression
+ratio 128 has no complete block in either document. Each rank still reserves
+one collective slot. Its compressed row map is empty and all queries use only
+the sliding window.
+
+[The distributed test](../../tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_zigzag_cp.py)
+compares outputs and gradients against CP1 on CP2, CP4, CP8 or CP16 groups.
