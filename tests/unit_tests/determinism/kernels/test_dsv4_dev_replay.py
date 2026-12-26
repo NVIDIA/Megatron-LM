@@ -37,6 +37,36 @@ def test_dev_compressor_input_compaction_replays(compatibility_export):
     )
 
 
+def test_dev_compressor_projection_compaction_replays():
+    """Replay the CuTe projection compaction forward and backward scatter."""
+    from megatron.core.transformer.experimental_attention_variant.csa_utils import (
+        thd_layout_kernels,
+    )
+
+    if not thd_layout_kernels._CUTE_AVAILABLE:
+        pytest.skip("CuTe DSL is unavailable")
+    seeded()
+    cu = torch.tensor([0, 96, 256], dtype=torch.int32, device="cuda")
+    layout = thd_layout_kernels.build_cp_compressor_layout(cu, 128, 128, 2, 4)
+    boundary_rows = layout.boundary_rows
+    local_kv = torch.randn(128, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    local_score = torch.randn(128, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    boundary_kv = torch.randn(
+        boundary_rows, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    boundary_score = torch.randn(
+        boundary_rows, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    assert_replays_bit_exact(
+        lambda l_kv, l_sc, b_kv, b_sc: thd_layout_kernels.CompressorProjectionCompact.apply(
+            l_kv, l_sc, b_kv, b_sc, layout
+        ),
+        (local_kv, local_score, boundary_kv, boundary_score),
+        contention=True,
+        what="dev CSA compressor projection compaction",
+    )
+
+
 def test_dev_indexer_lengths_and_sanitization_replay():
     """Run the actual Triton row-bound and top-k sanitization kernels, including padding."""
     from megatron.core.transformer.experimental_attention_variant.csa_utils import (
