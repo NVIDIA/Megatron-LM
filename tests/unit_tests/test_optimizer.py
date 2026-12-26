@@ -2,6 +2,7 @@
 
 import io
 import os
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -36,6 +37,7 @@ from megatron.core.optimizer import (
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.optimizer import (
     Float16OptimizerWithFloat16Params,
+    FP32Optimizer,
     MegatronOptimizer,
     copy_optimizer_param_metadata,
     get_param_group_identifier_tuple,
@@ -2100,6 +2102,42 @@ def test_synchronize_steps_aligns_lagging_group():
     assert outer._synchronize_steps() == 7
     assert dense.param_groups[0]['step'] == 7
     assert 'step' not in expert.param_groups[0]
+
+
+def test_fp32_optimizer_restores_groups_with_identical_metadata():
+    """Full weight decay can give output and RMSNorm weights the same group identifier."""
+
+    def make_optimizer(weight, gamma):
+        weight.main_grad = torch.ones_like(weight)
+        gamma.main_grad = -torch.ones_like(gamma)
+        groups = [{"params": [p], "wd_mult": 1.0} for p in (weight, gamma)]
+        adam = torch.optim.AdamW(groups, lr=0.01)
+        config = OptimizerConfig(clip_grad=0.0)
+        # FP32Optimizer allocates its constant loss scale on CUDA.
+        with patch("torch.tensor", return_value=torch.ones(1)):
+            return FP32Optimizer(adam, config, init_state_fn=None)
+
+    params = (nn.Parameter(torch.ones(2, 2)), nn.Parameter(torch.ones(2)))
+    reference = make_optimizer(*params)
+    for _ in range(3):
+        reference.step()
+
+    checkpoint = reference.state_dict()
+    restored = [nn.Parameter(p.detach().clone()) for p in params]
+    resumed = make_optimizer(*restored)
+    resumed.load_state_dict(deepcopy(checkpoint))
+    reference.step()
+    resumed.step()
+
+    assert [resumed.state.get(p, {}).get("step") for p in restored] == [4, 4]
+    first, second = MegatronOptimizer._filter_and_reorder_param_groups(
+        resumed.param_groups, checkpoint["param_groups"]
+    )
+    assert first is not second
+    assert first["params"] == [0] and second["params"] == [1]
+    for group, param, original in zip(resumed.param_groups, restored, params):
+        assert group["params"][0] is param
+        torch.testing.assert_close(param, original, atol=0, rtol=0)
 
 
 def _decay_layer_params(fp32_decay):
