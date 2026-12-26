@@ -532,18 +532,6 @@ class FsdpModule:
         Like unshard() and reshard(), this is a primitive for schedulers that disable the
         module hooks (``SchedulePolicy(register_hooks=False)``): call it once all owned
         gradients are complete. It records no execution-order event.
-        """
-        self.context.require_pending_grad_sync()
-        self._reduce_gradient_groups()
-        if self._has_delayed_weight_gradients:
-            # For two microbatches A and B, backward(A), backward(B), backward_dw(A), backward_dw(B)
-            # would make backward_dw(B) see the shard installed by backward_dw(A).
-            # Supporting that order is YAGNI for now: Megatron drains each microbatch's
-            # delayed wgrads before the next backward for this module.
-            self.bind_sharded_parameters()
-
-    def _reduce_gradient_groups(self) -> None:
-        """Pack gradients and launch their reductions.
 
         When overlap is enabled, the last-microbatch DP-outer reduction runs on its
         own stream so a group's DP-outer reduction overlaps the next group's DP-inner
@@ -551,6 +539,7 @@ class FsdpModule:
         """
         with self._nvtx_range("reduce_gradients"):
             context = self.context
+            context.require_pending_grad_sync()
             inner_reduction_stream = context.inner_reduction_stream
 
             for group in self._parameter_groups:
@@ -573,6 +562,13 @@ class FsdpModule:
                     context.outer_reduction_stream.wait_stream(inner_reduction_stream)
                 with torch.cuda.stream(context.outer_reduction_stream):
                     group.reduce_outer_gradients()
+
+            if self._has_delayed_weight_gradients:
+                # For two microbatches A and B, backward(A), backward(B), backward_dw(A),
+                # backward_dw(B) would make backward_dw(B) see the shard installed by
+                # backward_dw(A). Supporting that order is YAGNI for now: Megatron drains each
+                # microbatch's delayed wgrads before the next backward for this module.
+                self.bind_sharded_parameters()
 
     def _accumulate_local_gradients(self, group: FsdpParameterGroup) -> None:
         """Accumulate on compute without waiting for other groups' inner reductions."""

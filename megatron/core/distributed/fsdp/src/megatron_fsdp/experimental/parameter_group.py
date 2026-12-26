@@ -832,7 +832,7 @@ class FsdpParameterGroup:
         view backing each sharded ``.grad``). Runs after
         ``reduce_inner_gradients`` on the last microbatch; the caller can run it on
         its own stream to overlap the DP-inner reductions (see
-        ``FsdpModule._reduce_gradient_groups``). main_grad and its view are
+        ``FsdpModule.reduce_gradients``). main_grad and its view are
         persistent, so running on a separate stream needs no cross-stream free.
         """
         assert self.main_grad is not None
