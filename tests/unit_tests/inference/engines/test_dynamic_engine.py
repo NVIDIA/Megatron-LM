@@ -9121,6 +9121,111 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
         assert env.engine.context.active_token_count == 0
         assert env.engine.context.total_request_count == 0
 
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @pytest.mark.parametrize(
+        "prompt_length,num_tokens_to_generate,num_speculative_tokens",
+        [
+            # Table of 9 rows: the drafts after the first decode step read 9-10, and the next
+            # verification reads 9-11.
+            (4, 5, 3),
+            # Table of 6 rows: verification reads 6-7, and the drafts read 6-10, 8-10 of them
+            # for the request that has just finished.
+            (4, 2, 3),
+            # Table of 9 rows: the last verification reads 9.
+            (4, 5, 1),
+        ],
+        ids=["verify_and_draft", "draft_after_finish", "one_speculative_token"],
+    )
+    @torch.inference_mode()
+    def test_speculative_tokens_past_learned_position_table(
+        self, prompt_length, num_tokens_to_generate, num_speculative_tokens
+    ):
+        """Speculative lookahead past a learned position table of max_sequence_length rows.
+
+        Verification and the MTP drafts run at positions past the request length limit, whose
+        outputs are discarded. A learned table has only max_sequence_length rows, so the request
+        must still run to the limit without indexing past it. Every draft is accepted, so the
+        request reaches the limit as fast as it can.
+        """
+        max_sequence_length = prompt_length + num_tokens_to_generate
+        test_config = DynamicEngineTestConfig(
+            num_requests=0,
+            min_prompt_length=prompt_length,
+            max_prompt_length=prompt_length,
+            num_tokens_to_generate=num_tokens_to_generate,
+            max_sequence_length=max_sequence_length,
+            num_speculative_tokens=num_speculative_tokens,
+            model_provider="gpt",
+            position_embedding_type="learned_absolute",
+        )
+        env = self._build_test_env(test_config)
+        model = env.engine.controller.inference_wrapped_model.model
+        table = model.embedding.position_embeddings
+        assert table.num_embeddings == env.engine.context.max_sequence_length
+
+        # Fail on an out-of-table read here, rather than in a device-side assert that would
+        # also fail every later test in the process.
+        def check_in_table(module, args):
+            position = int(args[0].max().item())
+            assert (
+                position < module.num_embeddings
+            ), f"read position {position} from a {module.num_embeddings}-row position table"
+
+        table.register_forward_pre_hook(check_in_table)
+
+        # Run the real forwards, then predict token 0 everywhere so every draft is accepted.
+        real_forward = model.forward
+        max_position_seen = -1
+
+        def deterministic_forward(*args, **kwargs):
+            nonlocal max_position_seen
+            position_ids = kwargs.get("position_ids", args[1] if len(args) > 1 else None)
+            max_position_seen = max(max_position_seen, int(position_ids.max().item()))
+            logits = real_forward(*args, **kwargs)
+            logits.zero_()
+            logits[..., 0] = 100.0
+            return logits
+
+        real_mtp = model.compute_mtp_single_step
+
+        def deterministic_mtp(
+            hidden_states, next_token_ids, position_ids, depth, eager=False, cache_key=None
+        ):
+            hidden_states, logits = real_mtp(
+                hidden_states, next_token_ids, position_ids, depth, eager=eager, cache_key=cache_key
+            )
+            logits.zero_()
+            logits[..., 0] = 100.0
+            return hidden_states, logits
+
+        model.forward = deterministic_forward
+        model.compute_mtp_single_step = deterministic_mtp
+
+        env.engine.add_request(
+            request_id=0,
+            prompt=torch.zeros(prompt_length, dtype=torch.int64, device="cuda"),
+            sampling_params=SamplingParams(
+                num_tokens_to_generate=num_tokens_to_generate,
+                termination_id=test_config.vocab_size - 1,  # Won't trigger naturally
+            ),
+        )
+        finished_requests = []
+        step_count = 0
+        while env.engine.has_unfinished_requests():
+            finished_requests.extend(env.engine.step_modern()["finished_requests"])
+            step_count += 1
+            assert step_count < 100, "Engine did not converge"
+
+        assert len(finished_requests) == 1
+        finished_req = finished_requests[0]
+        assert finished_req.status == Status.COMPLETED
+        assert finished_req.generated_tokens == [0] * num_tokens_to_generate
+        # Verification itself ran past the table, so the case exercises the lookahead.
+        assert max_position_seen >= table.num_embeddings
+
     @pytest.mark.parametrize("detokenize_stop_sequence", [True, False])
     def test_detokenize_stop_sequence_flag(self, detokenize_stop_sequence):
         """The earliest speculative stop wins and is either retained or stripped."""

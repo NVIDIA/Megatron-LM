@@ -6,6 +6,7 @@ import torch
 from torch import Tensor
 
 from megatron.core import tensor_parallel
+from megatron.core.inference.utils import InferenceMode
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -117,6 +118,11 @@ class LanguageModelEmbedding(MegatronModule):
         """
         word_embeddings = self.word_embeddings(input_ids)
         if self.add_position_embedding:
+            if InferenceMode.is_active():
+                # Speculative decoding runs forwards at positions past the request length limit:
+                # verification's lookahead and the MTP drafts that follow it. Their outputs are
+                # discarded, so read the table's last row there instead of indexing past it.
+                position_ids = position_ids.clamp(max=self.max_sequence_length - 1)
             position_embeddings = self.position_embeddings(position_ids)
             embeddings = word_embeddings + position_embeddings
         else:
