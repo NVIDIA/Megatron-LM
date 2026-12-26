@@ -3989,11 +3989,11 @@ wheels = [
 
 [[package]]
 name = "liger-kernel"
-version = "0.8.5"
+version = "0.8.7"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/3c/4e/98697a67e4e45f9faad58fe478e5f877137bf7a6ad1068179ff77e9efed6/liger_kernel-0.8.5.tar.gz", hash = "sha256:4e8f8f611a8ad735c37c989410d09820bb08881f131851a3967c34baa7889d66", size = 6832492, upload-time = "2026-10-21T00:35:33.161Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/8b/6c/546eeabdcb8ae4f4f5e9486a2fabe72444c30d59ceb59b14e989523fa838/liger_kernel-0.8.7.tar.gz", hash = "sha256:ba7ade2545fd3d0b99a34dfee05f0878653cf49b5c88b62cae3601035245c313", size = 6910794, upload-time = "2026-12-16T17:53:34.022Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8f/73/9667e4a05457e99ec921380df8d279fbcb8f8e8bd76b033ee0c82bb1d3a0/liger_kernel-0.8.5-py3-none-any.whl", hash = "sha256:60789cd576af073ab9b192b570d2597fd0cdad489cd62fb44fb16256d43754c9", size = 910117, upload-time = "2026-10-21T00:35:30.998Z" },
+    { url = "https://files.pythonhosted.org/packages/9c/2e/102eefe6c85b92b54e40771efc6a3dc501a4ef0456554d9f6a79eb3e8696/liger_kernel-0.8.7-py3-none-any.whl", hash = "sha256:2948150687e9525420bb2bff81a26732e7b41f86979d501141a5092491cedbdc", size = 939967, upload-time = "2026-12-16T17:53:32.733Z" },
 ]
 
 [[package]]
@@ -4530,7 +4530,7 @@ requires-dist = [
     { name = "hypercorn", marker = "extra == 'dev'" },
     { name = "hypercorn", marker = "extra == 'inference'" },
     { name = "librosa", marker = "extra == 'bridge-training'" },
-    { name = "liger-kernel", marker = "sys_platform == 'linux' and extra == 'dev'", specifier = "==0.8.5" },
+    { name = "liger-kernel", marker = "sys_platform == 'linux' and extra == 'dev'", specifier = "==0.8.7" },
     { name = "mamba-ssm", marker = "extra == 'ssm'", git = "https://github.com/state-spaces/mamba.git?rev=0048fbf2e7b2f214dcbe703ea3dec2b9647595e1" },
     { name = "megatron-energon", extras = ["av-decode"], marker = "extra == 'dev'", specifier = "~=7.0" },
     { name = "mistral-common", marker = "extra == 'bridge-training'", specifier = ">=1.10.0" },
