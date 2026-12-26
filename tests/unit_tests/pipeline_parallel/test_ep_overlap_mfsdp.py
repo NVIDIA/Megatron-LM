@@ -122,17 +122,18 @@ def _run_ep_overlap_and_check_units(
     Each combined step runs one microbatch's forward and the previous microbatch's backward.
     Every unit in ``units`` must complete exactly once per backward, and no unit may complete
     in the first step, which has no backward. After the first forward, every non-root unit
-    must have released its forward weights. If ``check_order`` is given, it receives the units
-    in completion order after each backward.
+    must have released its forward weights. The schedule drives units only through primitives,
+    so it must record no execution-order events. If ``check_order`` is given, it receives the
+    units in completion order after each backward.
     """
     order = []
-    post_accumulate_grad = FsdpModule.post_accumulate_grad
+    reduce_gradients = FsdpModule.reduce_gradients
 
     def record_completion(unit):
-        post_accumulate_grad(unit)
+        reduce_gradients(unit)
         order.append(unit)
 
-    monkeypatch.setattr(FsdpModule, "post_accumulate_grad", record_completion)
+    monkeypatch.setattr(FsdpModule, "reduce_gradients", record_completion)
     expected_completions = dict.fromkeys(units, 1)
     data_iterator = iter(microbatches)
 
@@ -154,6 +155,7 @@ def _run_ep_overlap_and_check_units(
 
     def check_backward():
         assert Counter(order) == expected_completions
+        assert not list(units[0].context.execution_order)
         if check_order is not None:
             check_order(list(order))
 
@@ -488,7 +490,7 @@ def test_schedule_finishes_shared_and_nested_units_once():
         def reshard(self):
             self.unsharded = False
 
-        def post_accumulate_grad(self):
+        def reduce_gradients(self):
             reductions.append((self.label, self.weight.grad.item()))
             self.weight.grad = None
 
