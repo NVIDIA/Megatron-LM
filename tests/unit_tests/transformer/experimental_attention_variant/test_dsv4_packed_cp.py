@@ -17,6 +17,7 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import mappings
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.experimental_attention_variant import csa
 from megatron.core.transformer.experimental_attention_variant.csa_utils import (
     cp_utils,
     packed_layout,
@@ -715,14 +716,15 @@ def test_packed_cp2_full_width_deterministic_replay(ratio, monkeypatch):
         torch.use_deterministic_algorithms(prior, warn_only=prior_warn)
 
 
-@pytest.mark.skipif(
-    not (torch.cuda.is_available() and HAVE_TE and HAVE_HADAMARD),
-    reason="needs CUDA, TE and the real Hadamard kernel",
-)
-@pytest.mark.parametrize("cp_size", [1, 2, 4])
+@pytest.mark.skipif(not (torch.cuda.is_available() and HAVE_TE), reason="needs CUDA and TE")
+@pytest.mark.parametrize("cp_size,rotate_indexer", [(1, True), (2, True), (2, False), (4, True)])
 @pytest.mark.parametrize("loss_coeff", [0.0, 0.3])
-def test_packed_deterministic_forward_grad_mode_parity(cp_size, loss_coeff, monkeypatch):
+def test_packed_deterministic_forward_grad_mode_parity(
+    cp_size, rotate_indexer, loss_coeff, monkeypatch
+):
     """Real packed attention preserves key order and output bytes across grad modes."""
+    if rotate_indexer and not HAVE_HADAMARD:
+        pytest.skip("needs the real Hadamard kernel when CSA rotation is enabled")
     if Utils.world_size < cp_size:
         pytest.skip(f"requires {cp_size} ranks")
     pytest.importorskip("flash_mla")
@@ -748,6 +750,7 @@ def test_packed_deterministic_forward_grad_mode_parity(cp_size, loss_coeff, monk
             q_lora_rank=128,
             csa_compress_ratios=[4],
             csa_window_size=128,
+            csa_indexer_rotate_activation=rotate_indexer,
             dsa_indexer_n_heads=64,
             dsa_indexer_head_dim=128,
             dsa_indexer_topk=512,
@@ -793,11 +796,22 @@ def test_packed_deterministic_forward_grad_mode_parity(cp_size, loss_coeff, monk
             assert (lengths[padding] == 0).all(), "padded rows must have no valid keys"
             return real_forward(query, kv, indices, scale, **kwargs)
 
+        rotated_heads = []
+        real_rotate = csa.rotate_activation
+
+        def capture_rotation(tensor):
+            rotated_heads.append(tensor.shape[-2])
+            return real_rotate(tensor)
+
+        monkeypatch.setattr(csa, "rotate_activation", capture_rotation)
         monkeypatch.setattr(packed_sparse_attention, "_csa_fwd_flash_mla", capture_forward)
         outputs = []
         for grad_enabled in (False, True, False, True):
+            rotated_heads.clear()
             with torch.set_grad_enabled(grad_enabled):
                 output, _ = model(hidden, attention_mask=None, packed_seq_params=packed)
+            # One shared K head and all Q heads rotate together.
+            assert sorted(rotated_heads) == ([1, cfg.dsa_indexer_n_heads] if rotate_indexer else [])
             outputs.append(output.detach().clone())
             assert torch.isfinite(output).all()
             assert torch.count_nonzero(output[padding]) == 0
