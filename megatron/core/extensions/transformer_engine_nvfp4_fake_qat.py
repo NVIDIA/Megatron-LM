@@ -71,7 +71,8 @@ class NVFP4QDQConfig:
             )
         if not isinstance(self.error_use_fast_math, bool):
             raise TypeError(
-                f"error_use_fast_math must be a bool, got {type(self.error_use_fast_math).__name__}."
+                "error_use_fast_math must be a bool, got "
+                f"{type(self.error_use_fast_math).__name__}."
             )
         if not self.use_4over6 and self.e4m3_max != 448:
             raise ValueError("E4M3 max 256 is only supported when use_4over6=True.")
