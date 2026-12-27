@@ -1074,3 +1074,34 @@ class TestTrainStepReductionThreading:
             torch.testing.assert_close(val.cpu(), expected)
         finally:
             grid.destroy()
+
+
+@pytest.mark.parametrize("num_pairs", [1, 2, 3])
+def test_drain_embedding_wgrad_compute_buffer_lengths(monkeypatch, num_pairs):
+    """drain_embedding_wgrad_compute should handle single- and multi-entry buffers without
+    UnboundLocalError on drain_idx."""
+    fake_cuda_ext = ModuleType("fused_weight_gradient_mlp_cuda")
+
+    def _accum_fp32(inp, grad_out, main_grad):
+        main_grad.add_(grad_out.t() @ inp)
+
+    fake_cuda_ext.wgrad_gemm_accum_fp32 = _accum_fp32
+    monkeypatch.setitem(sys.modules, "fused_weight_gradient_mlp_cuda", fake_cuda_ext)
+
+    cfg = SimpleNamespace(sequence_parallel=False, gradient_accumulation_fusion=True)
+    tp_group = SimpleNamespace(size=lambda: 1)
+
+    activations = [
+        torch.full((2, 4), float(idx + 1), dtype=torch.float32) for idx in range(num_pairs)
+    ]
+    grad_outputs = [
+        torch.full((2, 3), float(idx + 2), dtype=torch.float32) for idx in range(num_pairs)
+    ]
+    expected = sum(g.t() @ a for a, g in zip(activations, grad_outputs))
+
+    weight = SimpleNamespace(main_grad=torch.zeros((3, 4), dtype=torch.float32))
+    util.drain_embedding_wgrad_compute(cfg, activations, grad_outputs, weight, tp_group)
+
+    assert len(activations) == 0
+    assert len(grad_outputs) == 0
+    torch.testing.assert_close(weight.main_grad, expected)
