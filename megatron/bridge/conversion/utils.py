@@ -595,12 +595,12 @@ def _materialize_full_weight(param: torch.Tensor | None) -> torch.Tensor | None:
     if group is not None:
         try:
             from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
-                uneven_dtensor_to_full_tensor as v2_full_tensor,
+                parameter_to_full_tensor as v2_full_tensor,
             )
         except ImportError as exc:
             raise ImportError(
                 "Exporting HF weights from Megatron-FSDP v2 requires Megatron-Core with "
-                "NVIDIA/Megatron-LM#10324."
+                "NVIDIA/Megatron-LM#10542."
             ) from exc
         # Resolve by identity, never by a module name that may have been rebound.
         # The Core API accepts only the sharded binding, even for cached tasks.
