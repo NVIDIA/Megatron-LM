@@ -19,6 +19,7 @@ from torch.utils.checkpoint import checkpoint
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
     GradientFinalizationMode,
+    PartialGradPrefetch,
     Placements,
     RuntimePolicy,
     SchedulePolicy,
@@ -31,6 +32,10 @@ from tests.unit_tests.distributed.mfsdp_v2.training_utils import train_model
 _SHARDED = Placements(dp_axes=[0], parameter=[Shard(0)], gradient=[Shard(0)], optimizer=[Shard(0)])
 _REPLICATED = Placements(
     dp_axes=[0], parameter=[Replicate()], gradient=[Replicate()], optimizer=[Replicate()]
+)
+# FUSED_ONLY moves fused gradients at module end; ALL moves each one in its per-parameter hook.
+_PREFETCH_POLICIES = pytest.mark.parametrize(
+    "prefetch", [PartialGradPrefetch.FUSED_ONLY, PartialGradPrefetch.ALL], ids=["fused_only", "all"]
 )
 _HSDP = Placements(
     dp_axes=[0, 1],
@@ -207,8 +212,9 @@ def test_fused_wgrad_without_inner_reduction_matches_unfused(distributed_setup, 
     torch.testing.assert_close(fused_losses, unfused_losses, rtol=1e-5, atol=1e-5)
 
 
+@_PREFETCH_POLICIES
 @pytest.mark.parametrize("placements", [_SHARDED, _REPLICATED], ids=["sharded", "replicated"])
-def test_fused_wgrad_with_delayed_weight_gradient(distributed_setup, placements):
+def test_fused_wgrad_with_delayed_weight_gradient(distributed_setup, placements, prefetch):
     """TE writes a delayed fused wgrad in backward_dw() into the buffer prepared before backward."""
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
@@ -226,7 +232,13 @@ def test_fused_wgrad_with_delayed_weight_gradient(distributed_setup, placements)
     )
     runtime_policy = RuntimePolicy(autograd_completes_execution=False)
     with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)) as context:
-        fully_shard(layer, mesh=mesh, placements=placements, grad_scale=0.5)
+        fully_shard(
+            layer,
+            mesh=mesh,
+            placements=placements,
+            grad_scale=0.5,
+            schedule_policy=SchedulePolicy(prefetch_partial_grads=prefetch),
+        )
     # backward_dw() runs after autograd's end-of-backward callback, so the caller completes
     # execution and finishes gradient sync. A reduction that ran before backward_dw() would
     # change the gradient. The first step records the execution order; the second replays it.
@@ -245,7 +257,8 @@ def test_fused_wgrad_with_delayed_weight_gradient(distributed_setup, placements)
         torch.testing.assert_close(grad, torch.full_like(grad, expected))
 
 
-def test_tied_embedding_and_fused_output_wgrad(distributed_setup):
+@_PREFETCH_POLICIES
+def test_tied_embedding_and_fused_output_wgrad(distributed_setup, prefetch):
     if distributed_setup.world_size < 2:
         pytest.skip("Requires inner reduction.")
     device = distributed_setup.device
@@ -256,7 +269,12 @@ def test_tied_embedding_and_fused_output_wgrad(distributed_setup):
     nn.init.ones_(embedding.weight)
     model = nn.Sequential(embedding, output)
     with fully_shard_context(FsdpContext(device=device)):
-        fully_shard(model, mesh=mesh, placements=_SHARDED)
+        fully_shard(
+            model,
+            mesh=mesh,
+            placements=_SHARDED,
+            schedule_policy=SchedulePolicy(prefetch_partial_grads=prefetch),
+        )
 
     model(torch.tensor([0], device=device)).sum().backward()
     # The output contributes one everywhere. Looking up token 0 adds 16 to its row.

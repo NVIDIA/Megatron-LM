@@ -628,9 +628,15 @@ class SideStreamModel(nn.Module):
 def test_gradients_from_multiple_streams(distributed_setup):
     """Gradients still being produced on another stream are not reduced before they are ready.
 
-    Only with PartialGradPrefetch.ALL, where each gradient is copied on its producer stream.
-    The summed output is linear in both weights, so a constant input row gives each weight a
-    gradient equal to that constant, regardless of the weights.
+    Backward forks onto the side stream but never joins back: the side branch ends at its
+    weight's AccumulateGrad, and the inputs need no gradient, so no gradient flows from the side
+    stream to the default stream. Autograd syncs leaf streams only when backward() returns. A
+    copy of side.weight.grad from the default stream at module end, as FsdpModule does without
+    PartialGradPrefetch.ALL, therefore reads it before the side stream writes it.
+
+    PartialGradPrefetch.ALL avoids this by copying each gradient on its producer stream, so the
+    test uses it. The summed output is linear in both weights, so a constant input row gives
+    each weight a gradient equal to that constant, regardless of the weights.
     """
     setup = distributed_setup
     mesh = init_device_mesh(setup.device.type, (setup.world_size,))
