@@ -15,12 +15,11 @@ from __future__ import annotations
 import collections
 import contextlib
 import ctypes
-import ctypes.util
 import dataclasses
-import functools
 import logging
 import math
-from typing import Callable, Dict, Iterable, List, Mapping, Sequence
+import weakref
+from typing import Dict, Iterable, List, Mapping, Sequence
 
 import torch
 
@@ -42,74 +41,64 @@ def _is_power_of_two(n: int) -> bool:
     return n > 0 and (n & (n - 1)) == 0
 
 
-@functools.lru_cache(maxsize=1)
-def _load_cudart_host_alloc() -> tuple[Callable, Callable, Callable] | None:
-    """Resolve ``cudaHostAlloc``, ``cudaFreeHost``, and ``cudaGetLastError`` from CUDA runtime."""
-
-    candidates: list[str | None] = [None]
-    found = ctypes.util.find_library("cudart")
-    if found:
-        candidates.append(found)
-    for lib_name in candidates:
-        try:
-            lib = ctypes.CDLL(lib_name)
-            host_alloc = lib.cudaHostAlloc
-            free_host = lib.cudaFreeHost
-            get_last_error = lib.cudaGetLastError
-        except (AttributeError, OSError):
-            continue
-        host_alloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_uint]
-        host_alloc.restype = ctypes.c_int
-        free_host.argtypes = [ctypes.c_void_p]
-        free_host.restype = ctypes.c_int
-        get_last_error.argtypes = []
-        get_last_error.restype = ctypes.c_int
-        return host_alloc, free_host, get_last_error
-    return None
+def _cuda_runtime():
+    """Return the cuda-python runtime bindings, or None if unavailable."""
+    try:
+        import cuda.bindings.runtime as cuda_runtime  # type: ignore[import-untyped]
+    except ImportError:
+        return None
+    return cuda_runtime
 
 
-class _CudaHostBufferOwner:
-    """Deterministic RAII owner for a ``cudaHostAlloc`` allocation backed by ``frombuffer``."""
+def _free_host(address: int, device: int) -> None:
+    """Free a cudaHostAlloc allocation with the allocating device current.
 
-    def __init__(self, ptr: ctypes.c_void_p, free_fn: Callable) -> None:
-        self._ptr = ptr
-        self._free_fn = free_fn
-
-    def release(self) -> None:
-        """Release the owned CUDA host allocation at most once."""
-        ptr = self._ptr
-        if ptr is not None and ptr.value:
-            self._ptr = None
-            try:
-                self._free_fn(ptr)
-            except Exception:
-                pass
-
-    def __del__(self) -> None:
-        self.release()
+    Garbage collection may run this on any thread; selecting the device keeps the
+    runtime from creating a context on another GPU.
+    """
+    cuda_runtime = _cuda_runtime()
+    if cuda_runtime is None:
+        return
+    with torch.cuda.device(device):
+        (error,) = cuda_runtime.cudaFreeHost(address)
+    if error != cuda_runtime.cudaError_t.cudaSuccess:
+        logger.warning("cudaFreeHost of pinned optimizer offload buffer failed: %s", error)
 
 
 def _try_alloc_exact_pinned_cpu_buffer(
     shape: torch.Size, dtype: torch.dtype, nbytes: int
 ) -> torch.Tensor | None:
-    """Allocate a page-granularity pinned CPU tensor without power-of-two rounding."""
+    """Pin exactly ``nbytes`` (rounded up to whole pages) with cudaHostAlloc.
 
-    cudart_fns = _load_cudart_host_alloc()
-    if cudart_fns is None:
+    Mirrors ``PinnedActivationBuffer._allocate_storage``: avoids PyTorch's
+    ``CachingHostAllocator`` power-of-two rounding while keeping a standalone
+    storage (``untyped_storage().size() == nbytes``) so distributed checkpoint
+    writers do not treat the buffer as a storage view. ``torch.frombuffer`` keeps
+    ``memory`` alive while any view exists, so the finalizer frees the pages only
+    after the last view is gone. The finalizer does not run at interpreter exit:
+    ``cudaFreeHost`` synchronizes the device, and process exit releases the pages
+    anyway.
+    """
+    cuda_runtime = _cuda_runtime()
+    if cuda_runtime is None:
         return None
-    host_alloc, free_host, get_last_error = cudart_fns
-    ptr = ctypes.c_void_p()
-    if host_alloc(ctypes.byref(ptr), nbytes, 0) != 0 or not ptr.value:
+    error, address = cuda_runtime.cudaHostAlloc(nbytes, cuda_runtime.cudaHostAllocDefault)
+    if error != cuda_runtime.cudaError_t.cudaSuccess or not address:
         # Clear any thread-local CUDA runtime error so fallback does not poison later launches.
-        get_last_error()
+        cuda_runtime.cudaGetLastError()
         return None
-    owner = _CudaHostBufferOwner(ptr, free_host)
+    device = torch.cuda.current_device()
+    free: weakref.finalize | None = None
     try:
-        buf = (ctypes.c_uint8 * nbytes).from_address(ptr.value)
-        buf._owner = owner  # pylint: disable=protected-access
-        return torch.frombuffer(buf, dtype=dtype).view(shape)
+        memory = (ctypes.c_uint8 * nbytes).from_address(address)
+        free = weakref.finalize(memory, _free_host, address, device)
+        free.atexit = False
+        return torch.frombuffer(memory, dtype=dtype).view(shape)
     except Exception:
-        owner.release()
+        if free is not None:
+            free()
+        else:
+            _free_host(address, device)
         return None
 
 

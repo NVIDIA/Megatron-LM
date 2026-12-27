@@ -6,6 +6,7 @@ import ctypes
 import dataclasses
 import gc
 import logging
+import os
 import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -1974,21 +1975,23 @@ def test_precision_aware_fp16_moments_chunked_offload_matches_reference_and_chec
     del model_offload, optimizer_offload, model_reference, optimizer_reference
 
 
-def _read_process_rss_bytes() -> int:
-    with open("/proc/self/status", encoding="utf-8") as status_file:
-        for line in status_file:
-            if line.startswith("VmRSS:"):
-                return int(line.split()[1]) * 1024
-    raise RuntimeError("VmRSS not found in /proc/self/status")
+def _mapping_bytes(address: int) -> int:
+    """Return the size of the /proc/self/maps mapping containing ``address``."""
+    with open("/proc/self/maps", encoding="utf-8") as maps:
+        for line in maps:
+            start, end = (int(x, 16) for x in line.split(maxsplit=1)[0].split("-"))
+            if start <= address < end:
+                return end - start
+    raise AssertionError(f"no mapping contains {address:#x}")
 
 
-def test_exact_pinned_cpu_buffer_avoids_power_of_two_rounding():
+def test_exact_pinned_cpu_buffer_avoids_power_of_two_rounding(caplog):
     """Large non-power-of-two CPU offload buffers avoid CachingHostAllocator rounding waste."""
     from megatron.core.optimizer.cpu_offloading import (
         chunked_optimizer_state_offload as offload_mod,
     )
 
-    # Initialize CUDA context so exact cudaHostAlloc path is active when cudart is available.
+    # Initialize CUDA context so exact cudaHostAlloc path is active when cuda-python is available.
     gpu_src = torch.randn((3 * 1024 * 1024,), dtype=torch.float16, device="cuda")  # 6 MiB
 
     # Small (<1 MiB) and exact power-of-two buffers remain pinned via standard allocator.
@@ -2001,76 +2004,63 @@ def test_exact_pinned_cpu_buffer_avoids_power_of_two_rounding():
     assert small.is_pinned() and small.untyped_storage().size() == small.nbytes
     assert pow2.is_pinned() and pow2.untyped_storage().size() == pow2.nbytes
 
-    # Standard-allocator fallback when cudart symbols are unavailable.
-    with mock.patch.object(offload_mod, "_load_cudart_host_alloc", return_value=None):
+    # Fallback when cuda-python runtime is unavailable.
+    with mock.patch.object(offload_mod, "_cuda_runtime", return_value=None):
         fallback_buf = ChunkedOptimizerStateOffloader._new_cpu_buffer(gpu_src)
-        assert fallback_buf.device.type == "cpu"
-        assert fallback_buf.dtype == gpu_src.dtype
-        assert fallback_buf.shape == gpu_src.shape
-        assert fallback_buf.is_pinned()
+        assert fallback_buf.device.type == "cpu" and fallback_buf.is_pinned()
+        assert fallback_buf.dtype == gpu_src.dtype and fallback_buf.shape == gpu_src.shape
 
-    # Failed cudaHostAlloc clears the thread-local CUDA error and falls back cleanly.
+    # Fallback when cudaHostAlloc fails: clears thread-local CUDA error cleanly.
     cleared_errors = 0
-
-    def _failing_host_alloc(_ptr_ref, _size, _flags):
-        return 2  # cudaErrorMemoryAllocation
+    fake_err_t = SimpleNamespace(cudaSuccess=0, cudaErrorMemoryAllocation=2)
 
     def _clear_last_error():
         nonlocal cleared_errors
         cleared_errors += 1
-        return 2
+        return (fake_err_t.cudaErrorMemoryAllocation,)
 
+    failing_rt = SimpleNamespace(
+        cudaHostAllocDefault=0,
+        cudaError_t=fake_err_t,
+        cudaHostAlloc=lambda _nbytes, _flags: (fake_err_t.cudaErrorMemoryAllocation, 0),
+        cudaGetLastError=_clear_last_error,
+    )
     with (
         mock.patch.object(torch.version, "hip", None),
-        mock.patch.object(
-            offload_mod,
-            "_load_cudart_host_alloc",
-            return_value=(_failing_host_alloc, lambda _ptr: 0, _clear_last_error),
-        ),
+        mock.patch.object(offload_mod, "_cuda_runtime", return_value=failing_rt),
     ):
         alloc_fail_buf = ChunkedOptimizerStateOffloader._new_cpu_buffer(gpu_src)
     assert cleared_errors == 1
     assert alloc_fail_buf.is_pinned() and alloc_fail_buf.shape == gpu_src.shape
 
-    # Injected construction failure after cudaHostAlloc frees the pointer exactly once
-    # (no double-free) and falls back cleanly to the standard pinned allocator.
-    freed_ptrs: list[int] = []
+    # Injected construction failure after cudaHostAlloc frees the pointer exactly once.
+    freed_addrs: list[int] = []
     backing = (ctypes.c_uint8 * gpu_src.nbytes)()
     fake_addr = ctypes.addressof(backing)
-
-    def _fake_host_alloc(ptr_ref, size, flags):
-        assert size == gpu_src.nbytes and flags == 0
-        ptr_ref._obj.value = fake_addr
-        return 0
-
-    def _fake_free_host(ptr):
-        freed_ptrs.append(ptr.value)
-        return 0
-
+    fake_rt = SimpleNamespace(
+        cudaHostAllocDefault=0,
+        cudaError_t=fake_err_t,
+        cudaHostAlloc=lambda nbytes, flags: (fake_err_t.cudaSuccess, fake_addr),
+        cudaFreeHost=lambda addr: (freed_addrs.append(addr) or fake_err_t.cudaSuccess,),
+        cudaGetLastError=lambda: (fake_err_t.cudaSuccess,),
+    )
     with (
         mock.patch.object(torch.version, "hip", None),
-        mock.patch.object(
-            offload_mod,
-            "_load_cudart_host_alloc",
-            return_value=(_fake_host_alloc, _fake_free_host, lambda: 0),
-        ),
+        mock.patch.object(offload_mod, "_cuda_runtime", return_value=fake_rt),
         mock.patch.object(torch, "frombuffer", side_effect=RuntimeError("injected failure")),
     ):
         err_fallback_buf = ChunkedOptimizerStateOffloader._new_cpu_buffer(gpu_src)
-    assert freed_ptrs == [fake_addr]
+    assert freed_addrs == [fake_addr]
     gc.collect()
-    assert freed_ptrs == [fake_addr]
+    assert freed_addrs == [fake_addr]
     assert err_fallback_buf.is_pinned() and err_fallback_buf.shape == gpu_src.shape
     del fallback_buf, alloc_fail_buf, err_fallback_buf
 
-    if torch.version.hip is not None or offload_mod._load_cudart_host_alloc() is None:
-        pytest.skip("cudaHostAlloc unavailable; exact pinned RSS assertions skipped")
+    if torch.version.hip is not None or offload_mod._cuda_runtime() is None:
+        pytest.skip("cuda-python cudaHostAlloc unavailable; exact pinned assertions skipped")
 
-    # 12 x 24 MiB = 288 MiB logical (power-of-two rounding to 32 MiB would add +96 MiB = +33.3%).
-    sample_24m = torch.empty((12 * 1024 * 1024,), dtype=torch.float16, device="cuda")
-    count = 12
-    logical_bytes = count * sample_24m.numel() * sample_24m.element_size()
-
+    # Verify exact allocation bypasses CachingHostAllocator and avoids power-of-two rounding.
+    before_stats = torch.cuda.host_memory_stats()
     orig_try_alloc = offload_mod._try_alloc_exact_pinned_cpu_buffer
     exact_hits = 0
 
@@ -2081,35 +2071,30 @@ def test_exact_pinned_cpu_buffer_avoids_power_of_two_rounding():
             exact_hits += 1
         return buf
 
-    rss_before = _read_process_rss_bytes()
-    with mock.patch.object(
-        offload_mod, "_try_alloc_exact_pinned_cpu_buffer", side_effect=_counting_try_alloc
+    with (
+        mock.patch.object(
+            offload_mod, "_try_alloc_exact_pinned_cpu_buffer", side_effect=_counting_try_alloc
+        ),
+        mock.patch.object(offload_mod, "_free_host", wraps=offload_mod._free_host) as free_spy,
     ):
-        buffers = [ChunkedOptimizerStateOffloader._new_cpu_buffer(sample_24m) for _ in range(count)]
-    if exact_hits < count:
-        del buffers
-        pytest.skip("cudaHostAlloc fell back to standard pinned allocator; RSS assertions skipped")
-    for buf in buffers:
-        buf.zero_()
-    rss_after = _read_process_rss_bytes()
+        exact_6m = ChunkedOptimizerStateOffloader._new_cpu_buffer(gpu_src)
+    if exact_hits == 0:
+        pytest.skip("cudaHostAlloc fell back to standard pinned allocator; exact checks skipped")
+    after_stats = torch.cuda.host_memory_stats()
 
-    for buf in buffers:
-        assert buf.device.type == "cpu"
-        assert buf.dtype == torch.float16
-        assert buf.shape == sample_24m.shape
-        assert buf.is_contiguous()
-        assert buf.is_pinned()
-        assert buf.untyped_storage().size() == buf.numel() * buf.element_size()
+    assert after_stats["active_requests.allocated"] == before_stats["active_requests.allocated"]
+    assert exact_6m.device.type == "cpu" and exact_6m.dtype == torch.float16
+    assert exact_6m.shape == gpu_src.shape and exact_6m.is_contiguous() and exact_6m.is_pinned()
+    assert exact_6m.untyped_storage().size() == exact_6m.nbytes
+    if os.path.exists("/proc/self/maps"):
+        # 6 MiB rounds to whole pages only, never up to 8 MiB (1 << nbytes.bit_length()).
+        assert (
+            exact_6m.nbytes
+            <= _mapping_bytes(exact_6m.data_ptr())
+            < (1 << exact_6m.nbytes.bit_length())
+        )
 
-    rss_delta = rss_after - rss_before
-    # Without exact cudaHostAlloc, 12 x 24 MiB rounds up to 12 x 32 MiB (+33.3% = 384 MiB).
-    assert rss_delta < logical_bytes * 1.15, (
-        f"Expected exact pinned RSS close to {logical_bytes / 1024**2:.1f} MiB, "
-        f"got {rss_delta / 1024**2:.1f} MiB"
-    )
-
-    # Verify async DMA D2H and H2D round-trip on an exact-pinned 6 MiB buffer.
-    exact_6m = ChunkedOptimizerStateOffloader._new_cpu_buffer(gpu_src)
+    # Verify async DMA D2H and H2D round-trip on the exact-pinned 6 MiB buffer.
     gpu_dst = torch.empty_like(gpu_src)
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
@@ -2118,11 +2103,13 @@ def test_exact_pinned_cpu_buffer_avoids_power_of_two_rounding():
     stream.synchronize()
     assert torch.equal(gpu_dst, gpu_src)
 
-    # Verify views keep the backing allocation alive and dropping the last reference frees it.
+    # Verify surviving views keep the pinned storage alive and final release frees it once.
     view_6m = exact_6m.view(-1)
-    del exact_6m, buffers
-    assert torch.equal(view_6m, gpu_src.cpu())
+    del exact_6m
+    gc.collect()
+    assert free_spy.call_count == 0
+    assert view_6m.is_pinned() and torch.equal(view_6m, gpu_src.cpu())
     del view_6m
     gc.collect()
-    rss_after_free = _read_process_rss_bytes()
-    assert rss_after_free < rss_after - logical_bytes * 0.5
+    assert free_spy.call_count == 1
+    assert "cudaFreeHost" not in caplog.text

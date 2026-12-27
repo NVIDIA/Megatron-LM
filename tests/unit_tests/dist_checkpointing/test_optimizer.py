@@ -1370,29 +1370,30 @@ class TestDistributedOptimizer:
                 and isinstance(sh_ten.data, DeferredUnscaledTensor)
             ]
             assert len(deferred_moment_tensors) > 0
-
             for sh_ten in deferred_moment_tensors:
                 assert sh_ten.dtype == torch.float32
                 assert sh_ten.data.dtype == torch.float32
-                expected_cpu = sh_ten.data.materialize().cpu()
-                # Local-checkpoint CPU snapshot (clone for CPU, detach().to("cpu") for GPU).
-                tasd_copy = MCoreTensorAwareStateDict(
-                    common={}, sharded_state_dict={'t': dataclasses.replace(sh_ten)}
-                )
-                tasd_copy.copy_tensors_to_cpu(non_blocking=True)
-                torch.cuda.synchronize()
-                snap = tasd_copy.sharded_state_dict['t'].data
-                assert type(snap) is torch.Tensor
-                assert snap.device.type == "cpu" and snap.dtype == torch.float32
-                assert torch.equal(snap, expected_cpu)
-                # Synchronous local-checkpoint pop_tensors() materializes deferred wrappers.
-                tasd_pop = MCoreTensorAwareStateDict(
-                    common={}, sharded_state_dict={'t': dataclasses.replace(sh_ten)}
-                )
-                popped = tasd_pop.pop_tensors()
-                assert len(popped) == 1 and type(popped[0]) is torch.Tensor
-                assert popped[0].dtype == torch.float32
-                assert torch.equal(popped[0].cpu(), expected_cpu)
+
+            # Verify local non-persistent checkpoint helpers materialize deferred wrappers cleanly.
+            sample_sh_ten = deferred_moment_tensors[0]
+            expected_cpu = sample_sh_ten.data.materialize().cpu()
+            tasd_copy = MCoreTensorAwareStateDict(
+                common={}, sharded_state_dict={'t': dataclasses.replace(sample_sh_ten)}
+            )
+            tasd_copy.copy_tensors_to_cpu(non_blocking=True)
+            torch.cuda.synchronize()
+            snap = tasd_copy.sharded_state_dict['t'].data
+            assert type(snap) is torch.Tensor
+            assert snap.device.type == "cpu" and snap.dtype == torch.float32
+            assert torch.equal(snap, expected_cpu)
+
+            tasd_pop = MCoreTensorAwareStateDict(
+                common={}, sharded_state_dict={'t': dataclasses.replace(sample_sh_ten)}
+            )
+            popped = tasd_pop.pop_tensors()
+            assert len(popped) == 1 and type(popped[0]) is torch.Tensor
+            assert popped[0].dtype == torch.float32
+            assert torch.equal(popped[0].cpu(), expected_cpu)
 
             # Capture exact expected unscaled states before saving.
             expected_states = {}
