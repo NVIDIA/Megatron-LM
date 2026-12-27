@@ -35,7 +35,7 @@ class ModelChunkState:
 # so its backward-time replay sees the pre-segment values instead of end-of-chunk ones.
 #
 # ``mtp_input_mask`` belongs here for the same reason as ``input_ids``: MTP's
-# ``_get_embeddings`` rolls the two together (one concatenated roll, so CP does a single
+# ``_shift_and_embed`` rolls the two together (one concatenated roll, so CP does a single
 # boundary exchange) and writes both back to the chunk state. Leaving it out would let a
 # replay roll an already-rolled mask, shifting it one position against ``input_ids``, and
 # the mask drives ``torch.where(valid, decoder_input, decoder_input.detach())`` — so the

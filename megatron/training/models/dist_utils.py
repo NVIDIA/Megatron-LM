@@ -37,7 +37,6 @@ except ImportError:
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
     GradientFinalizationMode,
-    PrefetchOrder,
     RuntimePolicy,
     fully_shard_context,
 )
@@ -387,7 +386,6 @@ def _ddp_wrap(
                 FsdpContext(
                     gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
                     runtime_policy=RuntimePolicy(
-                        prefetch_order=PrefetchOrder.RECORDED,
                         autograd_completes_execution=False,
                         use_symmetric_memory=ddp_config.nccl_ub,
                         overlap_outer_communication=ddp_config.overlap_outer_communication,

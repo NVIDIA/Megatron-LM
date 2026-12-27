@@ -15,10 +15,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import tempfile
 from pathlib import Path
+from typing import Iterator
 
 import pytest
 import torch
@@ -121,9 +123,14 @@ def standard_fill(name: str, tensor: torch.Tensor, generator: torch.Generator) -
         tensor.normal_(0.0, 0.25, generator=generator)
 
 
-def hf_saves_on_this_rank() -> bool:
-    """Once ``torch.distributed`` is initialized, ``save_pretrained`` writes on rank 0 only."""
-    return not (torch.distributed.is_initialized() and torch.distributed.get_rank())
+@contextlib.contextmanager
+def rank_local_save() -> Iterator[None]:
+    """Let each process write its own temporary files in a multi-rank test run."""
+    # Testmon can run single_rank tests with a process group already initialized.
+    # Transformers and AutoBridge would then write only on rank 0.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(torch.distributed, "is_initialized", lambda: False)
+        yield
 
 
 def write_toy_checkpoint(path, config: dict | None = None, seed: int = 1234, fill=standard_fill):
@@ -146,8 +153,8 @@ def write_toy_checkpoint(path, config: dict | None = None, seed: int = 1234, fil
         for name, tensor in sorted(model.state_dict().items()):
             fill(name, tensor, generator)
     with tempfile.TemporaryDirectory() as fp32, tempfile.TemporaryDirectory() as bf16:
-        model.save_pretrained(fp32)
-        if hf_saves_on_this_rank():  # else no tensors were written, and the checkpoint is empty
+        with rank_local_save():
+            model.save_pretrained(fp32)
             ErgoForCausalLM.from_pretrained(fp32, dtype=torch.bfloat16).save_pretrained(bf16)
         raw = read_checkpoint(bf16)
     # transformers' FP32 list holds the router kernel. ErgoBridge imports it into the BF16 router

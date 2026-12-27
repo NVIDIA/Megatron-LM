@@ -194,11 +194,16 @@ def test_moe_backend_arguments():
     parser = ArgumentParser()
     add_megatron_arguments(parser)
     args = parser.parse_args([])
-    # Unset on the CLI; TransformerConfig picks flex for MoE models.
+    # TransformerConfig picks the dispatcher based on expert parallelism.
     assert args.moe_token_dispatcher_type is None
     assert args.moe_grouped_gemm is True
     assert parser.parse_args(["--moe-grouped-gemm"]).moe_grouped_gemm is True
     assert parser.parse_args(["--no-moe-grouped-gemm"]).moe_grouped_gemm is False
+
+
+def test_fake_process_group_accepts_single_rank_moe(monkeypatch):
+    args = _minimal_training_args(monkeypatch, flags=("--num-experts", "2", "--fake-process-group"))
+    validate_args(args)
 
 
 def test_no_megatron_fsdp_padded_shards_flag_reaches_ddp_config():

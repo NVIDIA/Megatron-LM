@@ -22,6 +22,15 @@ def view_offset(tensor: torch.Tensor) -> int:
     return (tensor.data_ptr() - tensor.untyped_storage().data_ptr()) // tensor.element_size()
 
 
+def window_offset(handle, tensor: torch.Tensor, start: int) -> int:
+    """Element offset of ``tensor[start:]`` from the start of ``handle``'s symmetric window."""
+    # get_buffer() offsets count from the window start, so all three offsets are added:
+    #
+    #   window start --handle.offset--> storage --view_offset(tensor)--> tensor[0] --start--> slice
+    #   |<------------------------------------- offset ----------------------------------------->|
+    return handle.offset // tensor.element_size() + view_offset(tensor) + start
+
+
 def has_full_lsa_coverage(handle) -> bool:
     """Whether every peer in ``handle``'s process group is LSA (Load/Store Accessible).
 
