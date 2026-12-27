@@ -1,8 +1,11 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import dataclasses
+import gc
 import logging
 import re
+import threading
+import weakref
 from contextlib import nullcontext
 from copy import deepcopy
 from functools import partial
@@ -38,6 +41,7 @@ from megatron.core.dist_checkpointing.optimizer import (
     make_sharded_optimizer_tensor,
     optim_state_to_sharding_state,
 )
+from megatron.core.dist_checkpointing.strategies.torch import TorchDistSaveShardedStrategy
 from megatron.core.dist_checkpointing.tensor_aware_state_dict import MCoreTensorAwareStateDict
 from megatron.core.dist_checkpointing.utils import add_prefix_for_sharding, extract_sharded_tensors
 from megatron.core.dist_checkpointing.validation import StrictHandling
@@ -1441,6 +1445,75 @@ class TestDistributedOptimizer:
                     assert torch.equal(
                         loaded[key].detach().cpu(), expected
                     ), f"Deferred-unscaled checkpoint mismatch for {param_name}.{key}"
+
+    @pytest.mark.parametrize("thread_count", [1, 2])
+    def test_deferred_unscale_sync_save_releases_tensors_across_buckets(
+        self, tmp_path_dist_ckpt, thread_count
+    ):
+        """Sync TORCH_SAVE releases materialized FP32 shards even across many distinct FQNs."""
+        Utils.initialize_model_parallel(1, 1)
+        num_buckets = 16
+        # 16 buckets x 2 moments = 32 distinct FQNs x 4 MiB FP32 (128 MiB if retained),
+        # exceeding FileSystemWriter's default 10 MB per_thread_copy_ahead window.
+        sharded_sd = {}
+        expected = {}
+        for bucket_idx in range(num_buckets):
+            for moment_idx, moment_name in enumerate(("exp_avg", "exp_avg_sq")):
+                raw = torch.full(
+                    (1, 1024, 1024), float(bucket_idx + 1 + 0.1 * moment_idx), dtype=torch.float16
+                )
+                scale = torch.tensor(0.5 + 0.01 * bucket_idx, dtype=torch.float32)
+                key = f"opt.bucket_idx_{bucket_idx}.{moment_name}"
+                deferred = DeferredUnscaledTensor(raw, scale)
+                expected[key] = deferred.materialize()
+                sharded_sd[key] = ShardedTensor.from_rank_offsets(
+                    key, deferred, (0, Utils.rank, Utils.world_size), replica_id=(0, 0, 0)
+                )
+
+        with TempNamedDir(
+            tmp_path_dist_ckpt / f"deferred_unscale_release_t{thread_count}", sync=True
+        ) as ckpt_dir:
+            refs: list[weakref.ref[torch.Tensor]] = []
+            live_counts: list[int] = []
+            lock = threading.Lock()
+            orig_torch_save = torch.save
+
+            def _tracking_save(obj, *args, **kwargs):
+                res = orig_torch_save(obj, *args, **kwargs)
+                if isinstance(obj, torch.Tensor):
+                    with lock:
+                        refs.append(weakref.ref(obj))
+                        live_counts.append(sum(ref() is not None for ref in refs))
+                return res
+
+            strategy = TorchDistSaveShardedStrategy(thread_count=thread_count)
+            with mock.patch.object(torch, "save", new=_tracking_save):
+                save(sharded_sd, ckpt_dir, sharded_strategy=strategy)
+
+            gc.collect()
+            assert len(live_counts) == num_buckets * 2
+            # Stock PyTorch FileSystemWriter retains all 32 tensors (one per FQN) until close.
+            # With thread_count=1 (_OverlappingCpuLoader, 10 MB copy-ahead, 4 MiB tensors) at most
+            # ~4 tensors are in flight; with thread_count=2 (_SerialCpuLoader) at most thread_count.
+            max_expected_live = 5 if thread_count == 1 else thread_count
+            assert max(live_counts) <= max_expected_live, (
+                f"Expected materialized FP32 tensors to be released incrementally "
+                f"(<= {max_expected_live}), got max live {max(live_counts)} / {len(live_counts)}"
+            )
+            assert sum(ref() is not None for ref in refs) == 0
+
+            load_sd = {
+                key: ShardedTensor.from_rank_offsets(
+                    key,
+                    torch.empty_like(exp_tensor),
+                    (0, Utils.rank, Utils.world_size),
+                    replica_id=(0, 0, 0),
+                )
+                for key, exp_tensor in expected.items()
+            }
+            loaded = load(load_sd, ckpt_dir)
+            for key, exp_tensor in expected.items():
+                assert torch.equal(loaded[key], exp_tensor)
 
     @pytest.mark.skipif(
         not is_torch_min_version("2.6a0"),

@@ -3,9 +3,12 @@
 """Strategies using PyTorch distributed.checkpoint as an underlying format."""
 
 import dataclasses
+import functools
 import io
 import os
 import pickle
+import queue
+import threading
 import warnings
 from collections import ChainMap, defaultdict
 from contextlib import contextmanager
@@ -13,7 +16,7 @@ from dataclasses import replace
 from itertools import chain, product
 from logging import getLogger
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Tuple, Union, cast
 
 import torch
 from packaging.version import Version as PkgVersion
@@ -49,6 +52,26 @@ from torch.distributed.checkpoint.planner_helpers import (
     _create_write_items,
     create_read_items_for_chunk_list,
 )
+from torch.distributed.checkpoint.storage import WriteResult
+from torch.futures import Future
+
+try:
+    from torch.distributed.checkpoint.filesystem import (
+        _item_size,
+        _OverlappingCpuLoader,
+        _SerialCpuLoader,
+        _write_item,
+    )
+except ImportError:
+    _item_size = None
+    _OverlappingCpuLoader = None
+    _SerialCpuLoader = None
+    _write_item = None
+
+try:
+    from torch.distributed.checkpoint.filesystem import SerializationFormat as _SerializationFormat
+except ImportError:
+    _SerializationFormat = None
 
 from ..core import CheckpointingException
 from ..dict_utils import nested_values
@@ -997,14 +1020,174 @@ class TorchDistSaveShardedStrategy:
         )
 
 
+def _get_torch_save_format_arg(writer: FileSystemWriter) -> Tuple[bool, Any]:
+    """Return ``(use_streaming_writer, format_arg)`` for PyTorch's ``_write_item``.
+
+    PyTorch >= 2.7 unconditionally retains ``tensor_dict[fqn] = tensor`` inside
+    ``_write_files_from_queue`` even for ``TORCH_SAVE`` where ``tensor_dict`` is unused
+    (https://github.com/pytorch/pytorch/issues/195982). Under ``overlap_grad_reduce=True``
+    (distinct ``bucket_idx`` FQNs) or ``fs_model_space`` (one FQN per parameter), that holds
+    materialized FP32 tensors alive until the shard closes.
+    """
+    if (
+        _OverlappingCpuLoader is None
+        or _SerialCpuLoader is None
+        or _item_size is None
+        or _write_item is None
+    ):
+        return False, None
+    if _SerializationFormat is not None:
+        if writer.serialization_format == _SerializationFormat.TORCH_SAVE:
+            return True, writer.serialization_format
+        return False, None
+    if hasattr(writer, "safe_tensors") and not writer.safe_tensors:
+        return True, False
+    return False, None
+
+
+def _write_files_from_queue_torch_save(
+    create_stream: Callable,
+    file_queue: queue.Queue,
+    result_queue: queue.Queue,
+    planner: DefaultSavePlanner,
+    transforms: Any,
+    inflight_threshhold: int,
+    use_fsync: bool,
+    thread_count: int,
+    format_arg: Any,
+) -> None:
+    """Stream TORCH_SAVE tensors to disk without retaining them in ``tensor_dict``."""
+    try:
+        while True:
+            file_name, storage_key, write_items = file_queue.get_nowait()
+            custom_backend_name = torch._C._get_privateuse1_backend_name()
+            custom_device_mod = getattr(torch, custom_backend_name, None)
+
+            if (
+                thread_count == 1
+                and (
+                    torch.cuda.is_available()
+                    or (custom_device_mod and custom_device_mod.is_available())
+                )
+                and inflight_threshhold > 0
+            ):
+                loader = _OverlappingCpuLoader(
+                    planner.resolve_data, inflight_threshhold=inflight_threshhold
+                )
+            else:
+                loader = _SerialCpuLoader(planner.resolve_data)
+
+            tensor_w = [wi for wi in write_items if wi.type != WriteItemType.BYTE_IO]
+            for write_item in tensor_w:
+                loader.add(_item_size(write_item), write_item)
+            loader.start_loading()
+
+            bytes_w = [wi for wi in write_items if wi.type == WriteItemType.BYTE_IO]
+            write_results = []
+
+            with create_stream(file_name, "wb") as stream:
+                for write_item in bytes_w:
+                    data = planner.resolve_data(write_item)
+                    write_results.append(
+                        _write_item(transforms, stream, data, write_item, storage_key, format_arg)
+                    )
+
+                for tensor, write_item in loader.values():
+                    if not tensor.is_cpu:
+                        raise AssertionError("Tensor must be on CPU")
+                    write_results.append(
+                        _write_item(transforms, stream, tensor, write_item, storage_key, format_arg)
+                    )
+                    # Release the staged tensor immediately before the next iteration.
+                    del tensor
+
+                if use_fsync:
+                    stream.flush()
+                    try:
+                        os.fsync(stream.fileno())
+                    except (AttributeError, io.UnsupportedOperation) as e:
+                        warnings.warn(
+                            f"fsync not supported for this stream, relying on flush(): {e}"
+                        )
+                stream.close()
+            result_queue.put(write_results)
+    except queue.Empty:
+        pass
+
+
+class _TorchSaveNoRetentionMixin:
+    """Override ``FileSystemWriter._write_data`` to avoid retaining ``TORCH_SAVE`` tensors."""
+
+    def _write_data(
+        self, planner: DefaultSavePlanner, file_queue: queue.Queue
+    ) -> Future[List[WriteResult]]:
+        use_streaming, format_arg = _get_torch_save_format_arg(self)
+        if not use_streaming:
+            return super()._write_data(planner, file_queue)
+
+        result_queue: queue.Queue = queue.Queue()
+        error_queue: queue.Queue = queue.Queue()
+
+        def _target() -> None:
+            try:
+                _write_files_from_queue_torch_save(
+                    create_stream=self.fs.create_stream,
+                    file_queue=file_queue,
+                    result_queue=result_queue,
+                    planner=planner,
+                    transforms=self.transforms,
+                    inflight_threshhold=self.per_thread_copy_ahead,
+                    use_fsync=self.sync_files,
+                    thread_count=self.thread_count,
+                    format_arg=format_arg,
+                )
+            except Exception as e:
+                error_queue.put(e)
+
+        threads = []
+        for _ in range(1, self.thread_count):
+            t = threading.Thread(target=_target)
+            t.start()
+            threads.append(t)
+
+        _target()
+
+        for t in threads:
+            t.join()
+
+        fut: Future[List[WriteResult]] = Future()
+        try:
+            fut.set_exception(error_queue.get_nowait())
+        except queue.Empty:
+            res: List[WriteResult] = []
+            try:
+                while True:
+                    res += result_queue.get_nowait()
+            except queue.Empty:
+                pass
+            fut.set_result(res)
+        return fut
+
+
+class _MCoreFileSystemWriter(_TorchSaveNoRetentionMixin, FileSystemWriter):
+    """``FileSystemWriter`` that drops serialized ``TORCH_SAVE`` tensors immediately."""
+
+
+@functools.lru_cache(maxsize=4)
+def _streaming_filesystem_writer_cls(base_cls: type) -> type:
+    return type(f"_Streaming{base_cls.__name__}", (_TorchSaveNoRetentionMixin, base_cls), {})
+
+
 def _get_filesystem_writer(
     checkpoint_dir: Union[str, Path], thread_count: int = 1
 ) -> FileSystemWriter:
     if MultiStorageClientFeature.is_enabled():
         msc = MultiStorageClientFeature.import_package()
-        return msc.torch.MultiStorageFileSystemWriter(checkpoint_dir, thread_count=thread_count)
+        return _streaming_filesystem_writer_cls(msc.torch.MultiStorageFileSystemWriter)(
+            checkpoint_dir, thread_count=thread_count
+        )
 
-    return FileSystemWriter(checkpoint_dir, thread_count=thread_count)
+    return _MCoreFileSystemWriter(checkpoint_dir, thread_count=thread_count)
 
 
 def _get_filesystem_reader(
