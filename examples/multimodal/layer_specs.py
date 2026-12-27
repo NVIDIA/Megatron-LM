@@ -150,10 +150,6 @@ def get_hybrid_layer_spec_te(config=None, padding=False) -> ModuleSpec:
         attn_mask_type = AttnMaskType.padding_causal
 
     if config is not None:
-        assert config.num_moe_experts is not None, (
-            "get_hybrid_layer_spec_te: config.num_moe_experts must be set to "
-            "build the MoE branch of the hybrid stack."
-        )
         num_experts = config.num_moe_experts
         moe_grouped_gemm = config.moe_grouped_gemm
     else:
@@ -221,7 +217,7 @@ def get_hybrid_layer_spec_te(config=None, padding=False) -> ModuleSpec:
                     ),
                     mlp_bda=get_bias_dropout_add,
                 ),
-            ),
+            ) if num_experts is not None else None,
         ),
     )
 
