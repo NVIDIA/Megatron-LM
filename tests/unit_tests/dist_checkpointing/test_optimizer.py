@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import dataclasses
 import logging
 import re
 from contextlib import nullcontext
@@ -27,6 +28,7 @@ from megatron.core.dist_checkpointing import (
 )
 from megatron.core.dist_checkpointing.dict_utils import diff, nested_values
 from megatron.core.dist_checkpointing.mapping import (
+    DeferredUnscaledTensor,
     ShardedTensorFactory,
     get_checkpoint_parameter_id,
     set_checkpoint_parameter_id,
@@ -36,6 +38,7 @@ from megatron.core.dist_checkpointing.optimizer import (
     make_sharded_optimizer_tensor,
     optim_state_to_sharding_state,
 )
+from megatron.core.dist_checkpointing.tensor_aware_state_dict import MCoreTensorAwareStateDict
 from megatron.core.dist_checkpointing.utils import add_prefix_for_sharding, extract_sharded_tensors
 from megatron.core.dist_checkpointing.validation import StrictHandling
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
@@ -1288,9 +1291,6 @@ class TestDistributedOptimizer:
         self, tmp_path_dist_ckpt, moment_dtype, chunked_offload, fp8_recipe
     ):
         """Saving dp_reshardable defers FP16/BF16->FP32 unscaling until per-shard write."""
-        from megatron.core.dist_checkpointing.dict_utils import nested_values
-        from megatron.core.dist_checkpointing.mapping import DeferredUnscaledTensor
-
         Utils.initialize_model_parallel(1, 1)
         optimizer_config_kwargs = {
             'lr': 1e-2,
@@ -1370,10 +1370,6 @@ class TestDistributedOptimizer:
                 and isinstance(sh_ten.data, DeferredUnscaledTensor)
             ]
             assert len(deferred_moment_tensors) > 0
-            import dataclasses
-            from megatron.core.dist_checkpointing.tensor_aware_state_dict import (
-                MCoreTensorAwareStateDict,
-            )
 
             for sh_ten in deferred_moment_tensors:
                 assert sh_ten.dtype == torch.float32

@@ -43,8 +43,8 @@ def _is_power_of_two(n: int) -> bool:
 
 
 @functools.lru_cache(maxsize=1)
-def _load_cudart_host_alloc() -> tuple[Callable, Callable] | None:
-    """Resolve ``cudaHostAlloc`` and ``cudaFreeHost`` from the active CUDA runtime."""
+def _load_cudart_host_alloc() -> tuple[Callable, Callable, Callable] | None:
+    """Resolve ``cudaHostAlloc``, ``cudaFreeHost``, and ``cudaGetLastError`` from CUDA runtime."""
 
     candidates: list[str | None] = [None]
     found = ctypes.util.find_library("cudart")
@@ -55,13 +55,16 @@ def _load_cudart_host_alloc() -> tuple[Callable, Callable] | None:
             lib = ctypes.CDLL(lib_name)
             host_alloc = lib.cudaHostAlloc
             free_host = lib.cudaFreeHost
+            get_last_error = lib.cudaGetLastError
         except (AttributeError, OSError):
             continue
         host_alloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_uint]
         host_alloc.restype = ctypes.c_int
         free_host.argtypes = [ctypes.c_void_p]
         free_host.restype = ctypes.c_int
-        return host_alloc, free_host
+        get_last_error.argtypes = []
+        get_last_error.restype = ctypes.c_int
+        return host_alloc, free_host, get_last_error
     return None
 
 
@@ -94,9 +97,11 @@ def _try_alloc_exact_pinned_cpu_buffer(
     cudart_fns = _load_cudart_host_alloc()
     if cudart_fns is None:
         return None
-    host_alloc, free_host = cudart_fns
+    host_alloc, free_host, get_last_error = cudart_fns
     ptr = ctypes.c_void_p()
     if host_alloc(ctypes.byref(ptr), nbytes, 0) != 0 or not ptr.value:
+        # Clear any thread-local CUDA runtime error so fallback does not poison later launches.
+        get_last_error()
         return None
     owner = _CudaHostBufferOwner(ptr, free_host)
     try:

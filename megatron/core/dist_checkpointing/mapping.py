@@ -580,6 +580,13 @@ class DeferredUnscaledTensor(torch.Tensor):
     def __reduce_ex__(self, protocol):
         return (DeferredUnscaledTensor, (self._scaled_tensor, self._scale, self._unscaled_dtype))
 
+    def __repr__(self) -> str:
+        return (
+            f"{type(self).__name__}(shape={tuple(self.shape)}, "
+            f"scaled_dtype={self._scaled_tensor.dtype}, dtype={self.dtype}, "
+            f"device={self.device})"
+        )
+
     @classmethod
     def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
         if func in (torch.ops.aten.detach.default, torch.ops.aten.alias.default):

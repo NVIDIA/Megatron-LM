@@ -2,7 +2,9 @@
 
 """Unit tests for chunked optimizer state and master-weight offload."""
 
+import ctypes
 import dataclasses
+import gc
 import logging
 import sys
 from contextlib import nullcontext
@@ -1982,10 +1984,6 @@ def _read_process_rss_bytes() -> int:
 
 def test_exact_pinned_cpu_buffer_avoids_power_of_two_rounding():
     """Large non-power-of-two CPU offload buffers avoid CachingHostAllocator rounding waste."""
-    import ctypes
-    import gc
-    from unittest import mock
-
     from megatron.core.optimizer.cpu_offloading import (
         chunked_optimizer_state_offload as offload_mod,
     )
@@ -2011,6 +2009,29 @@ def test_exact_pinned_cpu_buffer_avoids_power_of_two_rounding():
         assert fallback_buf.shape == gpu_src.shape
         assert fallback_buf.is_pinned()
 
+    # Failed cudaHostAlloc clears the thread-local CUDA error and falls back cleanly.
+    cleared_errors = 0
+
+    def _failing_host_alloc(_ptr_ref, _size, _flags):
+        return 2  # cudaErrorMemoryAllocation
+
+    def _clear_last_error():
+        nonlocal cleared_errors
+        cleared_errors += 1
+        return 2
+
+    with (
+        mock.patch.object(torch.version, "hip", None),
+        mock.patch.object(
+            offload_mod,
+            "_load_cudart_host_alloc",
+            return_value=(_failing_host_alloc, lambda _ptr: 0, _clear_last_error),
+        ),
+    ):
+        alloc_fail_buf = ChunkedOptimizerStateOffloader._new_cpu_buffer(gpu_src)
+    assert cleared_errors == 1
+    assert alloc_fail_buf.is_pinned() and alloc_fail_buf.shape == gpu_src.shape
+
     # Injected construction failure after cudaHostAlloc frees the pointer exactly once
     # (no double-free) and falls back cleanly to the standard pinned allocator.
     freed_ptrs: list[int] = []
@@ -2027,8 +2048,11 @@ def test_exact_pinned_cpu_buffer_avoids_power_of_two_rounding():
         return 0
 
     with (
+        mock.patch.object(torch.version, "hip", None),
         mock.patch.object(
-            offload_mod, "_load_cudart_host_alloc", return_value=(_fake_host_alloc, _fake_free_host)
+            offload_mod,
+            "_load_cudart_host_alloc",
+            return_value=(_fake_host_alloc, _fake_free_host, lambda: 0),
         ),
         mock.patch.object(torch, "frombuffer", side_effect=RuntimeError("injected failure")),
     ):
@@ -2037,9 +2061,9 @@ def test_exact_pinned_cpu_buffer_avoids_power_of_two_rounding():
     gc.collect()
     assert freed_ptrs == [fake_addr]
     assert err_fallback_buf.is_pinned() and err_fallback_buf.shape == gpu_src.shape
-    del fallback_buf, err_fallback_buf
+    del fallback_buf, alloc_fail_buf, err_fallback_buf
 
-    if offload_mod._load_cudart_host_alloc() is None:
+    if torch.version.hip is not None or offload_mod._load_cudart_host_alloc() is None:
         pytest.skip("cudaHostAlloc unavailable; exact pinned RSS assertions skipped")
 
     # 12 x 24 MiB = 288 MiB logical (power-of-two rounding to 32 MiB would add +96 MiB = +33.3%).
@@ -2047,8 +2071,24 @@ def test_exact_pinned_cpu_buffer_avoids_power_of_two_rounding():
     count = 12
     logical_bytes = count * sample_24m.numel() * sample_24m.element_size()
 
+    orig_try_alloc = offload_mod._try_alloc_exact_pinned_cpu_buffer
+    exact_hits = 0
+
+    def _counting_try_alloc(shape, dtype, nbytes):
+        nonlocal exact_hits
+        buf = orig_try_alloc(shape, dtype, nbytes)
+        if buf is not None:
+            exact_hits += 1
+        return buf
+
     rss_before = _read_process_rss_bytes()
-    buffers = [ChunkedOptimizerStateOffloader._new_cpu_buffer(sample_24m) for _ in range(count)]
+    with mock.patch.object(
+        offload_mod, "_try_alloc_exact_pinned_cpu_buffer", side_effect=_counting_try_alloc
+    ):
+        buffers = [ChunkedOptimizerStateOffloader._new_cpu_buffer(sample_24m) for _ in range(count)]
+    if exact_hits < count:
+        del buffers
+        pytest.skip("cudaHostAlloc fell back to standard pinned allocator; RSS assertions skipped")
     for buf in buffers:
         buf.zero_()
     rss_after = _read_process_rss_bytes()
@@ -2083,5 +2123,6 @@ def test_exact_pinned_cpu_buffer_avoids_power_of_two_rounding():
     del exact_6m, buffers
     assert torch.equal(view_6m, gpu_src.cpu())
     del view_6m
+    gc.collect()
     rss_after_free = _read_process_rss_bytes()
     assert rss_after_free < rss_after - logical_bytes * 0.5

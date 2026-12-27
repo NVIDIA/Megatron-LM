@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from megatron.core.dist_checkpointing.mapping import DeferredUnscaledTensor
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.optimizer import (
     Adam,
@@ -615,8 +616,6 @@ def _replay_precision_aware_fp16_chunked_offload() -> None:
                 opt_a.offload_optimizer_state_for_forward()
 
                 opt_a.synchronize_optimizer_state_for_checkpoint()
-
-            from megatron.core.dist_checkpointing.mapping import DeferredUnscaledTensor
 
             outer_sd = opt_a.state_dict()
             saved_param_states = []
