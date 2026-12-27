@@ -3,6 +3,7 @@
 """Build combined-1F1B callables for transformer layers and MTP depths."""
 
 from contextlib import nullcontext
+from dataclasses import replace
 from functools import partial
 
 import torch
@@ -49,6 +50,7 @@ def wrap_mtp_layer_callables(layer, forward_funcs, backward_dw):
                 node.chunk_state.position_ids,
                 node.chunk_state.padding_mask,
                 node.chunk_state.mtp_input_mask,
+                getattr(node.chunk_state, "aux_inputs", None),
             )
             # A Hybrid schedule leaves the decoder's final norm to its output node,
             # so normalize the main hidden states before splitting off the depths.
@@ -78,21 +80,25 @@ def wrap_mtp_layer_callables(layer, forward_funcs, backward_dw):
                 # As in MultiTokenPredictionBlock.forward: no MTP gradient into the backbone.
                 hidden_states = hidden_states.detach()
 
+        # Hybrid inner layers read the SP-aligned mask from aux_inputs; shift that one,
+        # as the eager MTP block does with its layer_inputs.
+        aux_inputs = getattr(state, "aux_inputs", None)
+        padding_mask = state.padding_mask if aux_inputs is None else aux_inputs.padding_mask
         # The schedule saves and restores the shifted fields for replay.
-        (
-            decoder_input,
-            state.input_ids,
-            state.position_ids,
-            state.mtp_input_mask,
-            state.padding_mask,
-        ) = layer._shift_and_embed(
-            state.input_ids,
-            state.position_ids,
-            state.model.embedding,
-            mtp_input_mask=getattr(state, 'mtp_input_mask', None),
-            padding_mask=state.padding_mask,
-            packed_seq_params=state.packed_seq_params,
+        decoder_input, state.input_ids, state.position_ids, state.mtp_input_mask, padding_mask = (
+            layer._shift_and_embed(
+                state.input_ids,
+                state.position_ids,
+                state.model.embedding,
+                mtp_input_mask=getattr(state, 'mtp_input_mask', None),
+                padding_mask=padding_mask,
+                packed_seq_params=state.packed_seq_params,
+            )
         )
+        if aux_inputs is None:
+            state.padding_mask = padding_mask
+        else:
+            state.aux_inputs = replace(aux_inputs, padding_mask=padding_mask)
         hidden_states = _prepare_mtp_hidden_states(hidden_states)
 
         # MTP Layer Preprocess
@@ -124,6 +130,7 @@ def wrap_mtp_layer_callables(layer, forward_funcs, backward_dw):
                 node.chunk_state.position_ids,
                 node.chunk_state.padding_mask,
                 node.chunk_state.mtp_input_mask,
+                node.chunk_state.aux_inputs,
             ) = node.chunk_state.mtp_original_inputs
             node.chunk_state.mtp_original_inputs = None
         else:

@@ -47,6 +47,7 @@ _MUTABLE_CHUNK_STATE_FIELDS = (
     "padding_mask",
     "mtp_input_mask",
     "mtp_hidden_states",
+    "aux_inputs",
 )
 
 
@@ -718,6 +719,8 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
         self._model_chunk_state.mtp_input_mask = mtp_input_mask  # type: ignore[attr-defined]
         self._model_chunk_state.packed_seq_params = packed_seq_params
         self._model_chunk_state.padding_mask = padding_mask
+        # Set by a model's embedding node; MTP replaces its padding_mask per depth.
+        self._model_chunk_state.aux_inputs = None
         self._model_chunk_state.extra_block_kwargs = extra_block_kwargs
         self._model_chunk_state.runtime_gather_output = runtime_gather_output
         self._model_chunk_state.output_processor = output_processor
