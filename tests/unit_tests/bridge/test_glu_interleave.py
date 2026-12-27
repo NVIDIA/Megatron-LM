@@ -336,6 +336,102 @@ def test_quantized_export_fsdp_refusal_reaches_every_pp_rank(mock_distributed_en
         )
 
 
+def test_quantized_export_refuses_subclasses_that_change_the_hf_layout(mock_distributed_env):
+    from megatron.bridge.models.inkling.inkling2.inkling2_bridge import (
+        _InterleavedGatedExpertMapping,
+    )
+
+    mock_distributed_env()
+    module = MockModule(_routed_config(2), weight_shape=(12, 4))
+    # Inkling2 writes alternating gate and up rows but inherits the [gate; up] quantized export.
+    mapping = _InterleavedGatedExpertMapping(ROUTED, "hf.experts.w13_weight")
+    with pytest.raises(NotImplementedError, match="_InterleavedGatedExpertMapping"):
+        quant_bridge._validate_interleaved_glu_quantized_export(
+            [_quant_task(mapping, torch.zeros(12, 4), module)], _routed_config(2), lambda _: True
+        )
+    quant_bridge._validate_interleaved_glu_quantized_export(
+        [_quant_task(FusedGatedExpertMapping(ROUTED, "hf.experts.gate_up_proj"), None, module)],
+        _routed_config(2),
+        lambda _: True,
+    )
+
+
+def test_quantized_export_refuses_plain_parameters_of_fsdp_modules(
+    mock_distributed_env, monkeypatch
+):
+    from megatron.bridge.conversion import param_mapping
+
+    mock_distributed_env()
+    module = MockModule(_routed_config(2), weight_shape=(12, 4))
+    # Megatron-FSDP v2 can hand out a plain compute parameter whose storage resharding releases.
+    monkeypatch.setattr(param_mapping, "_module_uses_fsdp", lambda _module: True)
+    task = _quant_task(GatedMLPMapping(ROUTED, gate="g", up="u"), torch.zeros(12, 4), module)
+    with pytest.raises(NotImplementedError, match="does not support Megatron FSDP"):
+        quant_bridge._validate_interleaved_glu_quantized_export(
+            [task], _routed_config(2), lambda _: True
+        )
+
+
+# --- LoRA adapters ------------------------------------------------------------------------------
+
+
+def _adapter_task(linear_out_mapping, linear_out, glu_interleave_size):
+    from megatron.bridge.conversion.peft_bridge import AdapterWeightConversionTask
+
+    def task(name, mapping, weight):
+        return SimpleNamespace(
+            param_name=name,
+            global_param_name=name,
+            mapping=mapping,
+            megatron_module=None,
+            param_weight=weight,
+            vp_stage=0,
+        )
+
+    passthrough = SimpleNamespace(megatron_to_hf=lambda weight, _module: {"hf": weight})
+    prefix = "decoder.layers.0.mlp.experts.linear_fc1"
+    return AdapterWeightConversionTask(
+        global_base_prefix=prefix,
+        adapter_key=None,
+        alpha=8,
+        dim=4,
+        linear_in_task=task(f"{prefix}.adapter.linear_in.weight", passthrough, torch.ones(4, 8)),
+        linear_out_task=task(f"{prefix}.adapter.linear_out.weight", linear_out_mapping, linear_out),
+        glu_interleave_size=glu_interleave_size,
+    )
+
+
+@pytest.mark.parametrize("interleaved", [True, False])
+def test_lora_b_takes_the_exported_gate_up_row_order(interleaved):
+    from megatron.bridge.conversion.peft_bridge import MegatronPeftBridge
+
+    # 96 rows per projection in 32-row blocks: chunking the runtime rows in half would hand
+    # gate row 32 the update of up row 0.
+    gate, up = torch.randn(96, 4), torch.randn(96, 4)
+    logical = torch.cat((gate, up))
+    runtime = interleave_glu_tensor(logical, 32) if interleaved else logical
+    passthrough = SimpleNamespace(megatron_to_hf=lambda weight, _module: {"hf": weight})
+    task = _adapter_task(passthrough, runtime, 32 if interleaved else None)
+
+    (materialized,) = MegatronPeftBridge().materialize_adapter_weights([task])
+    exported_gate, exported_up = torch.chunk(materialized.linear_out_weight.weight, 2, dim=0)
+    assert torch.equal(exported_gate, gate) and torch.equal(exported_up, up)
+
+
+def test_lora_b_restores_gate_up_rows_within_each_tp_shard(mock_distributed_env):
+    from megatron.bridge.conversion.param_mapping import ColumnParallelMapping
+    from megatron.bridge.conversion.peft_bridge import MegatronPeftBridge
+
+    mock_distributed_env(tp_size=2)
+    mapping = ColumnParallelMapping(f"{DENSE[: -len('.weight')]}.adapter.linear_out.weight", "b")
+    gate, up = torch.arange(32.0).reshape(8, 4), torch.arange(100.0, 132.0).reshape(8, 4)
+    logical = [torch.cat((gate[:4], up[:4])), torch.cat((gate[4:], up[4:]))]
+    gathered = torch.cat([interleave_glu_tensor(shard, 2) for shard in logical])
+    # Like the base weight, each shard keeps [gate_i; up_i] for the TP-aware gate/up split.
+    restored = MegatronPeftBridge._lora_b_to_gate_up_rows(gathered, 2, mapping)
+    assert torch.equal(restored, torch.cat(logical))
+
+
 def test_refit_combines_local_views_into_the_interleaved_layout():
     config = _routed_config(2)
     module = MockModule(config, weight_shape=(8, 4))

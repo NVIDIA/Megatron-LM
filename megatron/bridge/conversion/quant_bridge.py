@@ -33,7 +33,6 @@ from typing import (
 )
 
 import torch
-from torch.distributed._tensor import DTensor
 
 from megatron.bridge.conversion.glu import get_glu_interleave_size
 from megatron.bridge.conversion.gtp import _gather_gtp_weight, _is_gtp_param
@@ -355,6 +354,19 @@ def _validate_local_native_mxfp8_params_against_specs(
     return validated
 
 
+def _quantized_export_keeps_hf_layout(mapping: "MegatronParamMapping") -> bool:
+    """Whether the mapping's quantized export writes the same HF rows as its plain export.
+
+    A subclass that changes the HF layout in ``megatron_to_hf`` but inherits the quantized export
+    (Inkling2 alternates single gate and up rows) would quantize [gate; up] rows instead.
+    """
+
+    def owner(name: str) -> type:
+        return next(cls for cls in type(mapping).__mro__ if name in vars(cls))
+
+    return issubclass(owner("megatron_to_hf_quant"), owner("megatron_to_hf"))
+
+
 def _validate_interleaved_glu_quantized_export(
     tasks: Iterable[Optional["WeightConversionTask"]],
     model_config: object,
@@ -380,17 +392,20 @@ def _validate_interleaved_glu_quantized_export(
         if get_glu_interleave_size(config, task.global_param_name, module) is None:
             continue
         mapping = task.mapping
-        supported = isinstance(mapping, GatedMLPMapping) or (
-            isinstance(mapping, FusedGatedExpertMapping)
-            and mapping.permute_dims is None
-            and not mapping.transpose_on_export
+        supported = _quantized_export_keeps_hf_layout(mapping) and (
+            isinstance(mapping, GatedMLPMapping)
+            or (
+                isinstance(mapping, FusedGatedExpertMapping)
+                and mapping.permute_dims is None
+                and not mapping.transpose_on_export
+            )
         )
         if quantization_checker(task.global_param_name) and not supported:
             problem = (
                 f"{task.global_param_name}: quantized HF export of interleaved GLU rows is not "
                 f"implemented by {type(mapping).__name__}; export unquantized weights instead"
             )
-        elif isinstance(task.param_weight, DTensor):
+        elif _uses_dtensor_or_fsdp(task.param_weight, module):
             problem = (
                 f"{task.global_param_name}: quantized HF export of interleaved GLU rows does not "
                 "support Megatron FSDP; export unquantized weights and quantize them afterwards"
