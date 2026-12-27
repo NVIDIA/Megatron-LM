@@ -10,10 +10,10 @@ summary: >
   MLP. Each subsequent block routes each token to eight of 256 experts and
   also runs a shared expert.
 
-  On 128 GB300s, the 128K SFT recipe restored the imported release
-  checkpoint and completed 20 updates on offline-packed CoderForge data.
-  It averaged 470.26 model TFLOP/s/GPU over the last ten steps with the
-  Ergo tokenizer and forced expert load balancing.
+  Two 20-step trials of 128K SFT on 128 GB300s averaged 513.72 model
+  TFLOP/s/GPU over steps 11–20. Both used the same imported release
+  checkpoint, offline-packed CoderForge data, the Ergo tokenizer and
+  forced expert load balancing.
   Convergence, learned routing and optimizer resume need separate validation.
 verification_index:
   model_level:
@@ -33,15 +33,18 @@ model:
   min_transformers_version: "5.25.0"
 # GB300 SFT environment.
 verification_environment:
-  base_container: "NeMo 26.12.rc4 (ARM64)"
+  base_container: "mcore_ci_dev:main-arm64"
+  torch: "2.15.0a0+fd23299d96.nv26.11.80020676"
+  transformer_engine: "2.22.0+d05e4b83"
+  wandb: "0.31.3"
   transformers: "5.25.1"
-  bridge_commit: 4e9ca2a4df8d697d9b969f6fc9f8224ee7a6ef48  # pragma: allowlist secret
-  sft_commit: 975c5c2789fffffd92c7f9df785051be53f7f8a9  # pragma: allowlist secret
+  bridge_commit: c6688aa5caa57b3cb42d9972bfbf05dbcceaf291  # pragma: allowlist secret
+  sft_commit: c6688aa5caa57b3cb42d9972bfbf05dbcceaf291  # pragma: allowlist secret
 
 # Run from the repository root. Conversion assumes a configured Slurm account,
 # partition and container image, with work/ on shared storage.
-# For training, supply the node rank and rendezvous settings to torchrun on
-# each node as shown in recipes/gb300/README.md.
+# For each training trial, set a unique RUN_ID shared by all nodes.
+# See recipes/gb300/README.md for data staging, Slurm and W&B setup.
 items:
   hf_to_megatron_cpu:
     status: unverified
@@ -111,26 +114,43 @@ items:
         moe_dispatcher: ncclep
       command: >
         uv run --no-sync python -m torch.distributed.run --nnodes=32 --nproc-per-node=4
+        --node-rank="$SLURM_NODEID" --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT"
         examples/bridge/recipes/run_recipe.py
         --recipe megatron.bridge.models.ergo.recipes.gb300.ergo:ergo_128k_sft_config
         model.transformer.moe_router_force_load_balancing=true data.dataloader.num_workers=2
         train.train_iters=20 checkpoint.pretrained_checkpoint=/checkpoints/ergo-fsdp
         tokenizer.tokenizer_model=/data/ergo-tokenizer
         data.dataset.hf_dataset.path_or_dataset=/data/coderforge data.dataset.hf_dataset.subset=null
+        data.dataset.hf_output_root=/data/ergo-swe-cache
+        data.dataset.offline_packing_specs.tokenizer_model_name=ergo-6c3135eb-swe060fca96-v1
+        logger.wandb_project=ergo-128k-sft logger.wandb_entity="$WANDB_ENTITY"
+        logger.wandb_exp_name="$RUN_ID" logger.wandb_save_dir="/logs/$RUN_ID"
+        logger.tensorboard_dir="/logs/$RUN_ID/tb" logger.log_interval=1
+        logger.tensorboard_log_interval=1 logger.log_throughput=true
+        logger.log_timers_to_tensorboard=true
       metrics:
         initial_loss: 4.048718
-        final_loss: 0.3263779
-        last_10_steps_step_time_ms_avg: 24815.04
-        last_10_steps_model_tflops_per_gpu_avg: 470.26
+        trial_1_final_loss: 0.3273707
+        trial_2_final_loss: 0.3281462
+        trial_1_last_10_steps_step_time_ms_avg: 23881.21
+        trial_2_last_10_steps_step_time_ms_avg: 21722.52
+        trial_1_last_10_steps_model_tflops_per_gpu_avg: 491.72
+        trial_2_last_10_steps_model_tflops_per_gpu_avg: 535.71
+        last_10_steps_step_time_ms_avg: 22801.87
+        last_10_steps_model_tflops_per_gpu_avg: 513.72
       expected_result: >
         Restore the iteration-zero FSDP v2 checkpoint and complete 20 updates
-        with finite losses and gradient norms and no skipped or NaN steps.
-        On 2026-12-22, the full model passed on 128 GB300s with CP8, EP32,
-        MBS1, GBS32 and forced expert load balancing. Six CoderForge
-        SWE_Rebench shards (00000 through 00005) provided 2,070 conversations
-        packed offline into 983 rows. The run consumed 640 rows containing
-        1,346 conversations, 78,363,678 nonpadding tokens and 17,902,368
-        supervised tokens. The longest conversation filled a 131,072-token row.
-        Timing and throughput are arithmetic means over steps 11–20. The
-        model FLOP estimate uses unpadded conversation lengths and respects
-        attention boundaries within each packed row.
+        with finite losses, positive finite gradient norms and no skipped or NaN steps.
+        On 2026-12-26, two trials passed on the same 128 GB300s with CP8,
+        EP32, MBS1, GBS32 and forced expert load balancing. A fresh import
+        through AutoBridge preserved all 16,128 expert normalization gains
+        exactly in the checkpoint. Each trial started with a fresh optimizer
+        and seed 1234. Six CoderForge SWE_Rebench shards (00000 through 00005)
+        provided 2,070 conversations packed offline into 983 rows. Each trial
+        consumed 640 rows containing 1,346 conversations, 78,363,678 nonpadding
+        tokens and 17,902,368 supervised tokens. The longest conversation
+        filled a 131,072-token row. Timing and throughput are arithmetic
+        means of the Megatron log values for steps 11–20 of each trial.
+        The combined means give both trials equal weight. Replaying the
+        sampler with unpadded conversation lengths and separate attention
+        boundaries reproduced all 40 logged rates to the displayed precision.

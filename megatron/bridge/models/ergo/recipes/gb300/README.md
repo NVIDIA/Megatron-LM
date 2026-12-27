@@ -78,17 +78,28 @@ row groups for long sequences to reduce the amount decoded per shuffled
 read. To rebuild an older cache in a separate directory, pass a new
 `data.dataset.offline_packing_specs.tokenizer_model_name` for the same tokenizer.
 
-The recipe reads the pinned CoderForge
-dataset from the Hub by default. To use local Parquet shards under
-`/data/coderforge/trajectories/SWE_Rebench-*.parquet`, include the last two
-overrides below. Omit the forced balancing override for learned routing.
+The Hub default selects all SWE_Rebench shards. To reproduce the
+[model card](../../card.yaml) results, stage only shards 00000 through 00005 from
+[`togethercomputer/CoderForge-Preview`](https://huggingface.co/datasets/togethercomputer/CoderForge-Preview/tree/060fca96cf723b2ebab3181e9e59fafd273df3cb/trajectories)
+under `/data/coderforge/trajectories/`. Keep the original
+`SWE_Rebench-00000-of-00224.parquet` naming. These six shards contain 2,070
+conversations and produce 983 packed rows. Use a fresh shared cache for
+this subset and reuse it across trials. Omit the forced balancing override
+for learned routing. Define the arguments once, then use them for either
+a standalone run or the W&B trials below.
 
 ```bash
-run_ergo model.transformer.moe_router_force_load_balancing=true \
-  data.dataloader.num_workers=2 train.train_iters=20 \
-  checkpoint.pretrained_checkpoint=/checkpoints/ergo-fsdp \
-  data.dataset.hf_dataset.path_or_dataset=/data/coderforge \
+sft_args=(
+  model.transformer.moe_router_force_load_balancing=true
+  data.dataloader.num_workers=2 train.train_iters=20
+  checkpoint.pretrained_checkpoint=/checkpoints/ergo-fsdp
+  tokenizer.tokenizer_model=/data/ergo-tokenizer
+  data.dataset.hf_output_root=/data/ergo-swe-cache
+  data.dataset.offline_packing_specs.tokenizer_model_name=ergo-6c3135eb-swe060fca96-v1
+  data.dataset.hf_dataset.path_or_dataset=/data/coderforge
   data.dataset.hf_dataset.subset=null
+)
+run_ergo "${sft_args[@]}"
 ```
 
 For direct HF import, create the bridge with `AutoBridge.from_hf_pretrained(path)`.
@@ -99,10 +110,58 @@ the local shards into MFSDP v2 main and compute weights. For a model already
 wrapped in v2, use `bridge.load_hf_weights(model)` in place. The streaming
 iterator does not populate these buffers.
 
+To create the checkpoint used above, set `cfg.checkpoint.save` to an empty
+shared directory and disable `save_optim` and `save_rng` in `cfg.checkpoint`.
+After the import, call `megatron.training.checkpointing.save_checkpoint` on
+all ranks with `iteration=0`, the model chunks returned by `get_model`,
+`optimizer=None`, `opt_param_scheduler=None` and
+`num_floating_point_operations_so_far=0`. Use the recipe's process groups.
+
 Use a Megatron `fsdp_dtensor` checkpoint root for `checkpoint.pretrained_checkpoint`.
 This loads weights and starts a fresh optimizer. To save or resume training
 state, set `checkpoint.save=/checkpoints/run checkpoint.save_interval=10`
 or `checkpoint.load=/checkpoints/run`, respectively.
+
+## Measure throughput with W&B
+
+Set `WANDB_API_KEY`, `WANDB_ENTITY` and `WANDB_MODE=online` in the job
+environment. Set `WANDB_BASE_URL` for a self-hosted W&B server. After
+defining `sft_args`, run this loop in place of the standalone launch.
+Each trial needs a unique experiment name because Megatron uses it as
+the W&B run ID. An explicit output directory allows W&B logging with
+checkpoint saving disabled. Enable the TensorBoard writer and timers
+to log loss, gradient norm and throughput every step. In these trials,
+W&B recorded iteration time starting at step 2.
+
+```bash
+for trial in 1 2; do
+  RUN_ID="ergo-$SLURM_JOB_ID-trial-$trial"
+  run_ergo "${sft_args[@]}" \
+    logger.wandb_project=ergo-128k-sft logger.wandb_entity="$WANDB_ENTITY" \
+    logger.wandb_exp_name="$RUN_ID" logger.wandb_save_dir="/logs/$RUN_ID" \
+    logger.tensorboard_dir="/logs/$RUN_ID/tb" logger.log_interval=1 \
+    logger.tensorboard_log_interval=1 logger.log_throughput=true \
+    logger.log_timers_to_tensorboard=true
+done
+```
+
+Start each 20-step trial from the same iteration-zero checkpoint with a
+fresh optimizer. Confirm that losses and gradient norms are finite, gradient
+norms are positive and no steps were skipped. Average the ten per-GPU
+`throughput` values at steps 11–20 and report the mean `iteration-time`
+over the same steps. The packed estimator excludes padding and counts
+attention within each conversation. Treating each row as a single 128K
+conversation overstates the work.
+
+On 128 GB300s with forced load balancing, steps 11–20 covered 672
+conversations in 320 packed rows per trial (92.98% full). The table
+reports arithmetic means from the Megatron logs, checked against W&B.
+
+| Trial | Model TFLOP/s/GPU | Seconds per step | Final loss |
+| --- | ---: | ---: | ---: |
+| 1 | 491.72 | 23.881 | 0.327371 |
+| 2 | 535.71 | 21.723 | 0.328146 |
+| Mean | 513.72 | 22.802 | — |
 
 ## Use the FP32 all-to-all path and check a replay
 
