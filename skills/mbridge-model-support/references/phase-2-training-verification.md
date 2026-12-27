@@ -4,7 +4,10 @@ Provide training implementation verified on the requested customer workload.
 When none is specified, use full-model **131072-token (128k), THD-packed SFT**
 as the default demanding workload. Phase 1 provides the implementation,
 conversion, reference checks, and basic BSHD training prerequisite. Phase 2 adds
-layout correctness and real-data training; Phase 3 remains undefined.
+layout correctness and real-data training. For release recipes and a model card,
+carry this evidence into [Phase 3](../../mbridge-model-optimization/SKILL.md).
+If the model's documented context limit is shorter than 128k, use that limit
+as the default throughout this guide and report only the tested length.
 
 ## Establish the workload and equality contract
 
@@ -86,11 +89,14 @@ causal sequence that allows attention across examples.
 Verify a **128k + THD SFT** recipe using the chosen CP/EP/PP layout or FSDP.
 An **early, unoptimized** recipe may stay in the validation workspace. If
 published, use `recipes/<device>/<model_name>.py` under the model directory
-and report its measured performance or its unoptimized status. Record the actual physical pack width, valid tokens, longest
-individual example, and supervised-token count: a 128k padded container alone is
-not evidence of useful long-context training.
+and report its measured performance or its unoptimized status. Record physical
+pack width, valid tokens, longest individual example and supervised-token count.
+Padding to 128k alone cannot establish useful long-context training.
 
-- For text-only models use **CoderForge**; pin the exact dataset repository,
+- For text-only models use **CoderForge** through Bridge's `GPTSFTDatasetConfig`
+  and `ChatSFTPreprocessingConfig(loss_mode="assistant")`. Verify the
+  [assistant-only targets through packing](../../mbridge-model-optimization/references/data-and-loss-masking.md)
+  before scaling up. Pin the exact dataset repository,
   revision, subset, filtering, and deterministic sample selection. Preserve
   conversation/tool structure and the model's chat template. Supervise intended
   assistant tokens and mask prompts/padding. Preserve checkpoint vocabulary rows:
