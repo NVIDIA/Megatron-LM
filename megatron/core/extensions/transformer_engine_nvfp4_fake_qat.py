@@ -340,8 +340,10 @@ def _group_matches(weight_tensors: Sequence[torch.Tensor], cached: _CachedGroupB
     dtype = cached.dtype
     device = cached.device
     for weight, (ref, ptr, version) in zip(weight_tensors, cached.checks, strict=True):
+        cached_weight = ref()
         if (
-            ref() is not weight
+            cached_weight is None
+            or cached_weight is not weight
             or weight.is_inference()
             or weight._version != version
             or weight.data_ptr() != ptr
@@ -499,9 +501,11 @@ def maybe_fake_quantize_nvfp4_weight_tensors(
             missing_weights.append(weight)
             continue
         entry = entries.get(id(weight))
+        entry_weight = None if entry is None else entry.weight_ref()
         if (
             entry is not None
-            and entry.weight_ref() is weight
+            and entry_weight is not None
+            and entry_weight is weight
             and entry.data_ptr == weight.data_ptr()
             and entry.shape == tuple(weight.shape)
             and entry.dtype is weight.dtype
