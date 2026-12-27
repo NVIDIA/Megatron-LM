@@ -19,7 +19,7 @@ import dataclasses
 import logging
 import math
 import weakref
-from typing import Dict, Iterable, List, Mapping, Sequence
+from typing import Callable, Dict, Iterable, List, Mapping, Sequence
 
 import torch
 

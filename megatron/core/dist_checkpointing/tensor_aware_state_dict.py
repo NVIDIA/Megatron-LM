@@ -208,12 +208,14 @@ class MCoreTensorAwareStateDict(TensorAwareStateDict):
         @return List of extracted tensors
         """
         assert not self.is_hollow  # TODO raise exception
+        sharded_tensors = list(self._sharded_tensors)
         result = []
-        for sh_ten in self._sharded_tensors:
+        for sh_ten in sharded_tensors:
             data = sh_ten.data
             if isinstance(data, DeferredUnscaledTensor):
                 data = data.materialize()
             result.append(data)
+        for sh_ten, data in zip_strict(sharded_tensors, result):
             # FIXME: Hacky way to store the original device, which is not included in the metadata
             setattr(sh_ten, "orig_device", data.device.type)
             sh_ten.data = None
