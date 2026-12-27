@@ -2182,6 +2182,41 @@ def test_float16_optimizer_rejects_unmatchable_main_params():
         new_optimizer.load_state_dict(state_dict)
 
 
+@pytest.mark.parametrize("bf16", [False, True])
+@pytest.mark.parametrize("momentum", [0.0, 0.9])
+def test_sgd_sharded_load_template(bf16, momentum):
+    """A fresh SGD optimizer must request the same shards a trained optimizer saves."""
+    config = OptimizerConfig(optimizer='sgd', lr=0.1, bf16=bf16, sgd_momentum=momentum)
+
+    def build():
+        dtype = torch.bfloat16 if bf16 else torch.float32
+        model = nn.Linear(4, 2, bias=False, device='cuda', dtype=dtype)
+        opt = _get_megatron_optimizer_based_on_param_groups(
+            config,
+            model_chunks=[model],
+            param_groups=[{'params': [model.weight]}],
+            pg_collection=ProcessGroupCollection(tp=None),
+        )
+        return opt, {'weight': ShardedTensor.from_rank_offsets('weight', model.weight)}
+
+    trained, model_state = build()
+    param = trained.optimizer.param_groups[0]['params'][0]
+    param.grad = torch.ones_like(param)
+    trained.optimizer.step()
+    saved = trained.sharded_state_dict(model_state)
+
+    fresh, fresh_state = build()
+    template = fresh.sharded_state_dict(fresh_state, is_loading=True)
+    if bf16:
+        saved, template = saved['optimizer'], template['optimizer']
+    assert template['state'].keys() == saved['state'].keys()
+    if momentum or saved['state']:
+        expected = saved['state'][0]['momentum_buffer']
+        actual = template['state'][0]['momentum_buffer']
+        assert actual.key == expected.key
+        torch.testing.assert_close(actual.data, torch.zeros_like(expected.data))
+
+
 def test_param_group_optimizer_requires_resolved_collection(mocker):
     """The helpers below get_megatron_optimizer never resolve process groups themselves, and
     reject a missing collection before wrapping the optimizer."""
