@@ -22,7 +22,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from megatron.bridge.models.conversion.param_mapping import (
+from megatron.bridge.conversion.param_mapping import (
     AutoMapping,
     ColumnParallelMapping,
     ConcatenatedQKVMapping,
@@ -57,7 +57,7 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 def mock_distributed_env():
     """Mocks the distributed environment for single-process testing."""
     with (
-        patch("megatron.bridge.models.conversion.param_mapping.mpu") as mock_mpu,
+        patch("megatron.bridge.conversion.param_mapping.mpu") as mock_mpu,
         patch("torch.distributed") as mock_dist,
         patch("torch.cuda.current_device", return_value=0),
     ):
@@ -1548,7 +1548,7 @@ class TestFusedGatedExpertMapping:
 
         with (
             patch(
-                "megatron.bridge.models.conversion.param_mapping.get_module_and_param_from_name",
+                "megatron.bridge.conversion.param_mapping.get_module_and_param_from_name",
                 return_value=(None, target_param),
             ),
             patch.object(mapping, "_gated_mapping") as mock_gated,

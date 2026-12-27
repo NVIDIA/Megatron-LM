@@ -12,6 +12,7 @@ from torch import Tensor
 
 from megatron.core import tensor_parallel
 from megatron.core.config_logger import has_config_logger_enabled, log_config_to_disk
+from megatron.core.context_parallel import ContextParallelBatch
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.extensions.transformer_engine import TELMHeadColumnParallelLinear
 from megatron.core.fp8_utils import get_fp8_recipe, is_mxfp8_output_proj_active
@@ -33,6 +34,7 @@ from megatron.core.quantization.utils import get_quant_config_or_none
 from megatron.core.tensor_observation import observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
+from megatron.core.transformer.layer_interface import AuxInputs, RotaryInputs
 from megatron.core.transformer.module import GraphableMegatronModule
 from megatron.core.transformer.moe.paged_stash import paged_stash_init_chunk_handler
 from megatron.core.transformer.multi_token_prediction import (
@@ -170,6 +172,15 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             raise ValueError(
                 "Hash-routed MoE is supported only by HybridModel because GPTModel does not "
                 "forward token IDs to transformer layers."
+            )
+        if (
+            config.mtp_num_layers
+            and (config.context_parallel_size > 1 or config.dynamic_context_parallel)
+            and config.global_cp_layout != config.attention_cp_layout
+        ):
+            raise ValueError(
+                "GPTModel MTP requires its residual layout to match attention_cp_layout; "
+                "use HybridModel for MTP across different CP layouts"
             )
         if config.rmsnorm_impl != "te":
             raise ValueError("rmsnorm_impl='liger' is supported only by HybridModel.")
@@ -463,7 +474,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             if padding_mask is not None and self.config.sequence_parallel:
                 padding_mask = (
                     tensor_parallel.scatter_to_sequence_parallel_region(
-                        padding_mask.transpose(0, 1).contiguous()
+                        padding_mask.transpose(0, 1).contiguous(), group=self.pg_collection.tp
                     )
                     .transpose(0, 1)
                     .contiguous()
@@ -695,6 +706,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
         padding_mask: Optional[Tensor] = None,
         output_processor: Optional[Callable[..., Any]] = None,
         output_processor_context: Optional[Any] = None,
+        cp_batch: Optional[ContextParallelBatch] = None,
     ) -> Any:
         """Forward function of the GPT Model This function passes the input tensors
         through the embedding layer, and then the decoder and finally into the post
@@ -712,7 +724,14 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                 decoder hidden states and output-layer helpers, then returns the model output.
             output_processor_context (Any, optional): User-defined context object forwarded to
                 `output_processor`.
+            cp_batch (ContextParallelBatch, optional): Producer-owned layout views, as passed
+                by MIMO. Input tensors must already use this batch's boundary layout.
         """
+        if cp_batch is not None:
+            if cp_batch.boundary_layout != self.config.global_cp_layout:
+                raise ValueError("CP batch boundary must match global_cp_layout")
+            cp_batch.prepare_module_layouts()
+            packed_seq_params = cp_batch.get_packed_seq_params()
         if self.config.fine_grained_activation_offloading:
             self.preprocess_for_fine_grained_offloading()
 
@@ -834,21 +853,25 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
         if self.share_embeddings_and_output_weights:
             output_weight = self.shared_embedding_or_output_weight()
         if mtp_in_postprocess and not (in_inference_mode or is_spec_decode):
-            hidden_states = self.mtp(
-                input_ids=input_ids,
-                position_ids=position_ids,
-                hidden_states=hidden_states,
+            # Transitional glue for GPTModel's flat decoder inputs. HybridModel already
+            # has a bundle to pass to MTP, but GPTModel must build one here.
+            # MTP predicts from shifted tokens without the decoder's KV cache,
+            # so we can omit the decoder's inference parameters.
+            layer_inputs = AuxInputs(
                 attention_mask=attention_mask,
-                inference_params=None,  # MTP layers don't use KV cache
-                rotary_pos_emb=rotary_pos_emb,
-                rotary_pos_cos=rotary_pos_cos,
-                rotary_pos_sin=rotary_pos_sin,
+                rotary=RotaryInputs(pos_emb=rotary_pos_emb, cos=rotary_pos_cos, sin=rotary_pos_sin),
                 packed_seq_params=packed_seq_params,
                 sequence_len_offset=sequence_len_offset,
                 padding_mask=padding_mask,
+                **(extra_block_kwargs or {}),
+            )
+            hidden_states = self.mtp(
+                hidden_states,
+                layer_inputs,
+                input_ids=input_ids,
+                position_ids=position_ids,
                 embedding=self.embedding,
                 mtp_input_mask=mtp_input_mask,
-                **(extra_block_kwargs or {}),
             )
 
         if not self.post_process:

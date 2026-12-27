@@ -21,6 +21,7 @@ from megatron.training.config import DataConfig
 from megatron.training.datasets.sft_dataset import MockSFTDataset
 from megatron.training.distillation import logits_saver
 from megatron.training.distillation.logits_saver import LogitsSaverHooks
+from megatron.training.distillation.utils import PackedLogitsLayout
 
 zstandard = pytest.importorskip("zstandard")
 
@@ -45,6 +46,8 @@ def _bare_saver(cp_size=1, tp_rank=0, tp_size=1, dp_rank=0, dp_size=1):
     saver.tp_size = tp_size
     saver.cp_rank = 0
     saver.cp_size = cp_size
+    saver.cp_layout = "zigzag"
+    saver._logical_idm_cache = False
     saver.dp_rank = dp_rank
     saver.dp_size = dp_size
     saver._micro_batch_size = 1
@@ -55,6 +58,8 @@ def _bare_saver(cp_size=1, tp_rank=0, tp_size=1, dp_rank=0, dp_size=1):
     saver._accumulated_results = []
     saver._accumulated_cu_seqlens = []
     saver._pending_cu_seqlens = None
+    saver._pending_packed_layout = None
+    saver._accumulated_packed_layouts = []
     saver._pending_writes = OrderedDict()
     saver._topp_kept_counts = []
     return saver
@@ -106,6 +111,29 @@ def test_gather_full_cp_microbatch_cp_size_one_passes_through_ignoring_cu_seqlen
     assert out_indices is indices
 
 
+def test_idm_saver_restores_logical_tokens_and_discards_physical_padding(monkeypatch):
+    saver = _bare_saver(cp_size=2)
+    saver.cp_group = object()
+    saver._cp_dst_rank_global = 0
+    full = torch.arange(8).reshape(8, 1, 1)
+    source_indices = torch.tensor([[0, -1, 3, 4, -1, -1], [1, 2, 5, 6, 7, -1]])
+    layout = PackedLogitsLayout(source_indices, torch.tensor([0, 3, 8]), 8, 1)
+    shards = [
+        full[row.clamp_min(0)].masked_fill((row < 0).view(-1, 1, 1), 999) for row in source_indices
+    ]
+
+    def gather(tensor, output, **kwargs):
+        for destination, value in zip(output, shards):
+            destination.copy_(value)
+
+    monkeypatch.setattr(logits_saver.dist, "gather", gather)
+    values, indices = saver._gather_full_cp_microbatch(
+        shards[0], shards[0], torch.tensor([[0, 4, 12]]), packed_layout=layout
+    )
+    assert torch.equal(values, full)
+    assert torch.equal(indices, full)
+
+
 # ---------------------------------------------------------------------------
 # _save_accumulated_log_probs -> _buffer_iteration: cu_seqlens_padded persisted
 # ---------------------------------------------------------------------------
@@ -120,6 +148,7 @@ def test_buffered_payload_includes_cu_seqlens_padded(monkeypatch):
     cu_seqlens = torch.tensor([[0, 4]])
     saver._accumulated_results = [(values, indices)]
     saver._accumulated_cu_seqlens = [cu_seqlens]
+    saver._accumulated_packed_layouts = [None]
 
     saver._save_accumulated_log_probs()
 
@@ -135,6 +164,7 @@ def test_buffered_payload_cu_seqlens_padded_none_for_unpacked_run(monkeypatch):
     indices = torch.randint(0, 4, (4, 1, 2))
     saver._accumulated_results = [(values, indices)]
     saver._accumulated_cu_seqlens = [None]
+    saver._accumulated_packed_layouts = [None]
 
     saver._save_accumulated_log_probs()
 
@@ -153,6 +183,7 @@ def test_buffered_payload_pads_and_stacks_across_microbatches(monkeypatch):
     cu_b = torch.tensor([[0, 24]])
     saver._accumulated_results = [(values, indices), (values, indices)]
     saver._accumulated_cu_seqlens = [cu_a, cu_b]
+    saver._accumulated_packed_layouts = [None, None]
 
     saver._save_accumulated_log_probs()
 
@@ -168,6 +199,7 @@ def test_buffered_payload_rejects_mixed_none_and_present_cu_seqlens(monkeypatch)
     indices = torch.randint(0, 4, (4, 1, 2))
     saver._accumulated_results = [(values, indices), (values, indices)]
     saver._accumulated_cu_seqlens = [torch.tensor([[0, 4]]), None]
+    saver._accumulated_packed_layouts = [None, None]
 
     with pytest.raises(RuntimeError, match="[Ss]ome but not all"):
         saver._save_accumulated_log_probs()

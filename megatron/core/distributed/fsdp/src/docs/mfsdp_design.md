@@ -45,6 +45,7 @@ established here.
 - [Optimizer](optimizer.md)
 - [Muon](muon.md)
 - [Runtime schedule](runtime_schedule.md)
+- [EP overlap integration](ep_overlap_integration.md)
 
 # API
 
@@ -283,20 +284,23 @@ with fully_shard_context(context):
     fully_shard(model, mesh=mesh, placements=placements)
 ```
 
-For delayed weight gradients, keep both backward and `backward_dw()` inside the scope,
-then wait before the optimizer step:
+For delayed weight gradients, `backward_dw()` produces gradients after autograd completes,
+so autograd can't end the execution window. Construct the context with
+`RuntimePolicy(autograd_completes_execution=False)`, keep both backward and `backward_dw()`
+inside the scope, then end the execution window and wait before the optimizer step:
 
 ```python
 with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER):
     loss = model(inputs).sum()
     loss.backward()
     model.backward_dw()
+context.post_backward()
 context.finish_grad_sync()
 optimizer.step()
 ```
 
 The MCore adapter starts in `REDUCE_OUTER` mode. Its `no_sync()` scopes temporarily
-select `SKIP_OUTER` for accumulation, and `finalize_model_grads()` waits after all
+select `REDUCE_INNER_ONLY` for accumulation, and `finalize_model_grads()` waits after all
 backward work. Scopes restore the previous mode; `finish_grad_sync()` waits for
 submitted reductions without launching skipped ones.
 

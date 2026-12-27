@@ -26,6 +26,7 @@ from megatron.core.models.hybrid.hybrid_layer_specs import (
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.attention import SelfAttention
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.experimental_attention_variant import dsa_layer_specs
 from megatron.core.transformer.experimental_attention_variant.dsa import fused_qk_topk_naive
@@ -54,7 +55,81 @@ from megatron.core.transformer.experimental_attention_variant.dsa_min_memory imp
     dsa_min_memory_gqa,
 )
 from megatron.core.transformer.transformer_config import TransformerConfig
-from tests.unit_tests.test_utilities import Utils
+from tests.unit_tests.test_utilities import Utils, make_flops_test_layer
+
+pytestmark = pytest.mark.single_rank
+
+
+@pytest.mark.parametrize(
+    "backend, width, topk, warmup, mode, sparse_loss, include_backward, expected",
+    [
+        ("min-memory-torch", 2, 2, False, "eval", True, False, 4160),
+        ("min-memory-triton", 2, 4, False, "eval", True, False, 4480),
+        ("min-memory-torch", 4, 2, False, "eval", True, False, 4800),
+        ("min-memory-torch", 2, 2, False, "train", True, True, 12048),
+        ("min-memory-torch", 2, 2, False, "train", False, True, 14016),
+        ("min-memory-torch", 2, 2, True, "eval", False, False, 4096),
+        ("min-memory-torch", 2, 2, True, "no_grad", False, False, 4096),
+        ("min-memory-torch", 2, 2, True, "no_grad", False, True, 15104),
+        ("min-memory-torch", 2, 2, True, "train", False, False, 5888),
+        ("min-memory-torch", 2, 2, True, "train", False, True, 15104),
+        ("reference", 2, 2, False, "eval", True, False, 5888),
+        ("reference", 2, 4, False, "eval", True, False, 5888),
+        ("reference", 2, 2, False, "train", True, True, 18176),
+    ],
+)
+def test_grouped_dsa_estimates_constructed_core(
+    backend, width, topk, warmup, mode, sparse_loss, include_backward, expected
+):
+    config = SimpleNamespace(
+        hidden_size=8,
+        num_attention_heads=2,
+        kv_channels=4,
+        num_query_groups=1,
+        attention_output_gate=False,
+        dsa_kernel_backend=backend,
+        dsa_fwd_use_dense_attn=warmup,
+        dsa_indexer_loss_coeff=1.0,
+        dsa_indexer_use_sparse_loss=sparse_loss,
+    )
+    indexer = make_flops_test_layer(
+        SimplifiedDSGQAIndexer, config, index_head_dim=width, index_topk=topk
+    )
+    core = make_flops_test_layer(DSGQACoreAttention, config, indexer=indexer, layer_number=1)
+    attention = make_flops_test_layer(DSGroupedSelfAttention, config, core_attention=core)
+    attention.train(mode != "eval")
+
+    # QKV/output cost 3072. For L=8, top-k=2 retains ~14 causal pairs, full
+    # causal attention uses ~32, and dense KL computes all 64 (1024 teacher FLOPs).
+    for ambient_grad_enabled in (False, True):
+        with torch.set_grad_enabled(ambient_grad_enabled):
+            assert (
+                attention.estimate_flops(
+                    total_real_tokens_in_batch=8,
+                    seqlen_squared_sum_in_batch=64,
+                    include_backward=include_backward,
+                    forward_grad_enabled=False if mode == "no_grad" else None,
+                )
+                == expected
+            )
+
+
+@pytest.mark.parametrize("layer_number, expected", [(1, 3520), (2, 4096)])
+def test_self_attention_estimates_each_layers_window(layer_number, expected):
+    config = SimpleNamespace(
+        hidden_size=8,
+        num_attention_heads=2,
+        kv_channels=4,
+        num_query_groups=1,
+        attention_output_gate=False,
+        window_size=(1, 0),
+        window_attn_skip_freq=2,
+    )
+    attention = make_flops_test_layer(SelfAttention, config, layer_number=layer_number)
+    assert (
+        attention.estimate_flops(total_real_tokens_in_batch=8, seqlen_squared_sum_in_batch=64)
+        == expected
+    )
 
 
 class _DummyTPGroup:
@@ -1340,11 +1415,22 @@ class TestDSGQADynamicInference:
 
     @pytest.mark.parametrize("backend", ["reference", "min-memory-triton"])
     @pytest.mark.parametrize("head_dim", [128, 256])
-    def test_decode_logprobs_match_training(self, monkeypatch, backend, head_dim):
+    # FlashInfer's DSA kernels need SM100/SM103, so the GB200 lane runs the flashinfer cases.
+    @pytest.mark.parametrize(
+        "dsa_backend", ["triton", pytest.param("flashinfer", marks=pytest.mark.launch_on_gb200)]
+    )
+    def test_decode_logprobs_match_training(self, monkeypatch, backend, head_dim, dsa_backend):
         """The same weights and token histories give close full-vocabulary logprobs."""
         if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
             pytest.skip("Native DSA decode requires Blackwell")
         pytest.importorskip("cutlass.cute")
+        from megatron.core.transformer.experimental_attention_variant import (
+            dsa_gqa_flashinfer,
+            dsa_gqa_inference,
+        )
+
+        if dsa_backend == "flashinfer" and not dsa_gqa_flashinfer.HAVE_FLASHINFER_DSA:
+            pytest.skip("FlashInfer's DSA kernels are not installed")
         torch.manual_seed(53)
         vocab_size, decode_steps = 1024, 8
         prompt_lengths = (31, 63, 513)
@@ -1421,6 +1507,7 @@ class TestDSGQADynamicInference:
                 num_cuda_graphs=None,
                 materialize_only_last_token_logits=True,
                 use_flashinfer_fused_rope=False,
+                dsa_backend=dsa_backend,
             ),
         )
         for request_id, length in enumerate(prompt_lengths):
@@ -1433,9 +1520,10 @@ class TestDSGQADynamicInference:
             )
 
         decode_calls = []
-        from megatron.core.transformer.experimental_attention_variant import dsa_gqa_inference
-
-        decode_target, decode_name = dsa_gqa_inference, "dsa_gqa_decode"
+        if dsa_backend == "flashinfer":
+            decode_target, decode_name = dsa_gqa_flashinfer, "flashinfer_sparse_attention"
+        else:
+            decode_target, decode_name = dsa_gqa_inference, "dsa_gqa_decode"
         original_decode = getattr(decode_target, decode_name)
 
         def capture_decode(*args, **kwargs):
@@ -1506,7 +1594,8 @@ class TestDSGQADynamicInference:
                         new_tokens=targets.cpu(),
                     )
 
-        # The native graph path also launches empty decode rows during prefill.
+        # Both backends run once per attention layer and step; the native graph path also
+        # launches empty decode rows during prefill.
         expected_calls = 2 * (decode_steps + 1)
         assert len(decode_calls) == expected_calls
         # Keep the aggregate error budget in addition to the elementwise checks above.

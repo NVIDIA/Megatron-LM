@@ -19,6 +19,12 @@ from megatron.core.inference.moe.flashinfer_nvfp4 import require_flashinfer_rout
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    LayerOutput,
+)
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.megakernel import (
     build_megakernel_backend,
@@ -243,7 +249,26 @@ class BaseMoELayer(MegatronModule, ABC):
         self.router.set_layer_number(layer_number)
 
 
-class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
+def moe_flops(config: TransformerConfig, total_real_tokens_in_batch: float) -> float:
+    """Estimate FLOPs for routed/shared experts and latent projections."""
+    tokens = total_real_tokens_in_batch
+    projections = 3 if config.gated_linear_unit else 2
+    expert_width = config.moe_ffn_hidden_size or config.ffn_hidden_size
+    routed_hidden = config.hidden_size if config.moe_latent_size is None else config.moe_latent_size
+    routed = 2 * projections * tokens * routed_hidden * expert_width * config.moe_router_topk
+    if config.moe_latent_size is not None:
+        routed += 4 * tokens * config.hidden_size * config.moe_latent_size
+    shared = (
+        2
+        * projections
+        * tokens
+        * config.hidden_size
+        * (config.moe_shared_expert_intermediate_size or 0)
+    )
+    return routed + shared
+
+
+class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer, LayerInterface):
     """Mixture of Experts layer.
 
     This layer implements a Mixture of Experts model, where each token is routed to a
@@ -251,32 +276,16 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
     strategies such as All-to-All and All-Gather.
     """
 
-    @classmethod
     def estimate_flops(
-        cls,
-        config: TransformerConfig,
+        self,
         *,
         total_real_tokens_in_batch: float,
         seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
     ) -> float:
-        """Estimate forward FLOPs for routed/shared experts and latent projections."""
-        tokens = total_real_tokens_in_batch
-        projections = 3 if config.gated_linear_unit else 2
-        expert_width = config.moe_ffn_hidden_size or config.ffn_hidden_size
-        routed_hidden = (
-            config.hidden_size if config.moe_latent_size is None else config.moe_latent_size
-        )
-        routed = 2 * projections * tokens * routed_hidden * expert_width * config.moe_router_topk
-        if config.moe_latent_size is not None:
-            routed += 4 * tokens * config.hidden_size * config.moe_latent_size
-        shared = (
-            2
-            * projections
-            * tokens
-            * config.hidden_size
-            * (config.moe_shared_expert_intermediate_size or 0)
-        )
-        return routed + shared
+        """Estimate FLOPs for routed/shared experts and latent projections."""
+        forward = moe_flops(self.config, total_real_tokens_in_batch)
+        return (3 if include_backward else 1) * forward
 
     def __init__(
         self,
@@ -473,7 +482,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 )
                 fp8_recipe = getattr(config.fp8_recipe, "value", config.fp8_recipe)
                 if config.fp8 and fp8_recipe == "mxfp8":
-                    if config.activation_func_tanh_clamp_scale is not None:
+                    if config.inference_flashinfer_backend == "cutlass":
                         require_flashinfer_cutlass_mxfp8()
                     else:
                         require_flashinfer_routed_mxfp8()
@@ -773,6 +782,27 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         hidden_states, probs, residual = self.preprocess(hidden_states, probs, routing_map)
         return hidden_states, probs, residual
 
+    def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Run MoE with the routing inputs from AuxInputs.
+
+        For a full forward, return the output tensor and put any deferred bias in
+        LayerAuxOutputs. Partial CUDA graph capture stops before the layer finishes,
+        so return the intermediate tensors in replay order and leave the bias unset.
+        """
+        result = self(
+            hidden_states,
+            padding_mask=aux_inputs.padding_mask,
+            input_ids=aux_inputs.input_ids,
+            replay_topk_idx=aux_inputs.replay_topk_idx,
+            router_input=aux_inputs.router_input,
+            shared_expert_input=aux_inputs.shared_expert_input,
+            packed_seq_params=aux_inputs.packed_seq_params,
+        )
+        if isinstance(result, list):
+            return result, LayerAuxOutputs()
+        output, bias = result
+        return output, LayerAuxOutputs(bias=bias)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -781,7 +811,9 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         input_ids: Optional[torch.Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
         replay_topk_idx: Optional[torch.Tensor] = None,
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        router_input: Optional[torch.Tensor] = None,
+        shared_expert_input: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]] | list[torch.Tensor]:
         """Forward pass for the MoE layer.
 
         The forward pass comprises four main steps:
@@ -801,8 +833,17 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 tokens, ``[seq_length * bsz, topk]``, replayed in place of the micro-batch's
                 (see ``ChunkedRouterReplay``). Being an argument, they are also what a
                 recompute of this call replays.
+            router_input (torch.Tensor, optional): The router's own tensor with the values of
+                ``hidden_states`` (for example one output of ``multi_read_rmsnorm``). The
+                router's input gradient then returns separately from the other consumers', so
+                the producer of the layer input can add them in its own backward. Defaults to
+                ``hidden_states``.
+            shared_expert_input (torch.Tensor, optional): The shared experts' own tensor with
+                the values of ``hidden_states``, as ``router_input``. Defaults to
+                ``hidden_states``.
         Returns:
-            A tuple containing the output tensor and the MLP bias, if any.
+            A tuple containing the output tensor and the MLP bias, if any. During TE
+            partial graph capture, a list of tensors consumed by the eager continuation.
         """
         if self.training and self.attn_tp_group.size() > 1 and not self.config.sequence_parallel:
             raise ValueError(
@@ -814,31 +855,12 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         if self.config.moe_megakernel_backend is not None:
             if intermediate_tensors is not None:
                 raise RuntimeError(
-                    "The selected MoE megakernel backend does not support partial MoE "
-                    "CUDA-graph capture; remove moe_router/moe_preprocess from cuda_graph_modules"
+                    "MoE megakernel backends do not accept dispatcher intermediate tensors"
                 )
 
-            def megakernel_forward(hidden_states, padding_mask):
-                probs, routing_map = self.route(
-                    hidden_states,
-                    padding_mask,
-                    input_ids,
-                    packed_seq_params=packed_seq_params,
-                    replay_topk_idx=replay_topk_idx,
-                )
-                # Like dropless HybridEP, the megakernel gives padding tokens no routes and skips
-                # them.
-                return apply_module(self.megakernel_experts)(
-                    hidden_states, probs, routing_map, padding_mask
-                )
-
-            if self.moe_layer_recompute and self.training:
-                output = precision_aware_checkpoint(
-                    megakernel_forward, self.config, self.tp_group, hidden_states, padding_mask
-                )
-            else:
-                output = megakernel_forward(hidden_states, padding_mask)
-            return output, None
+            return self.megakernel_experts.forward_moe(
+                self, hidden_states, padding_mask, input_ids, packed_seq_params, replay_topk_idx
+            )
 
         # MoE forward: route -> dispatch -> compute -> combine
         def custom_forward(hidden_states, intermediate_tensors=None, padding_mask=None):
@@ -848,11 +870,14 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                     # preprocess rebinds hidden_states to the dispatch input (latent, flattened);
                     # the shared experts always consume the layer input.
                     layer_input = hidden_states
+                    shared_input = (
+                        layer_input if shared_expert_input is None else shared_expert_input
+                    )
                     if not self.run_shared_experts_after_router:
-                        shared_expert_output = self.shared_experts_compute(layer_input)
+                        shared_expert_output = self.shared_experts_compute(shared_input)
 
                     probs, routing_map = self.route(
-                        layer_input,
+                        layer_input if router_input is None else router_input,
                         padding_mask,
                         input_ids,
                         packed_seq_params=packed_seq_params,
@@ -867,7 +892,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                     )
 
                     if self.run_shared_experts_after_router:
-                        shared_expert_output = self.shared_experts_compute(layer_input)
+                        shared_expert_output = self.shared_experts_compute(shared_input)
                     if intermediate_tensors is not None:
                         return hidden_states, probs, shared_expert_output
 
@@ -904,6 +929,15 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
 
             return output, mlp_bias
 
+        if (router_input is not None or shared_expert_input is not None) and (
+            self.moe_layer_recompute
+            or self.config.moe_training_matches_inference
+            or intermediate_tensors is not None
+        ):
+            raise ValueError(
+                "router_input and shared_expert_input are not supported with MoE layer "
+                "recompute, moe_training_matches_inference or partial MoE CUDA graphs."
+            )
         if self.config.moe_training_matches_inference and not InferenceMode.is_active():
             return training_matches_inference_forward(
                 self, custom_forward, hidden_states, intermediate_tensors, padding_mask, input_ids

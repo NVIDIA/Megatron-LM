@@ -21,14 +21,10 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from megatron.bridge.models.conversion.gtp import (
-    _gather_gtp_weight,
-    _get_mapping_shape,
-    _slice_gtp_weight,
-)
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
-from megatron.bridge.models.conversion.param_mapping import (
+from megatron.bridge.conversion.gtp import _gather_gtp_weight, _get_mapping_shape, _slice_gtp_weight
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
+from megatron.bridge.conversion.param_mapping import (
     ColumnParallelMapping,
     DirectMapping,
     GatedMLPMapping,
@@ -105,10 +101,10 @@ def test_export_gathers_rows_and_trims_padding(monkeypatch):
 )
 def test_tp_scatter_uses_shape_before_gtp_sharding(mapping_type, monkeypatch):
     monkeypatch.setattr(
-        "megatron.bridge.models.conversion.param_mapping.get_pg_size", lambda group: group.size()
+        "megatron.bridge.conversion.param_mapping.get_pg_size", lambda group: group.size()
     )
     monkeypatch.setattr(
-        "megatron.bridge.models.conversion.param_mapping.get_pg_rank", lambda group: group.rank()
+        "megatron.bridge.conversion.param_mapping.get_pg_rank", lambda group: group.rank()
     )
     module = torch.nn.Module()
     module.weight = _shard((3, 4), padding=0)
@@ -229,10 +225,10 @@ def test_quantized_export_gathers_gtp_before_computing_values_and_scales(monkeyp
         lambda output, local, **kwargs: output.copy_(torch.cat((logical, torch.zeros(2, 4)))),
     )
     monkeypatch.setattr(
-        "megatron.bridge.models.conversion.param_mapping.get_pg_size", lambda group: tp_size
+        "megatron.bridge.conversion.param_mapping.get_pg_size", lambda group: tp_size
     )
     monkeypatch.setattr(
-        "megatron.bridge.models.conversion.quant_bridge.unwrap_model", lambda models: models
+        "megatron.bridge.conversion.quant_bridge.unwrap_model", lambda models: models
     )
     mapping = ColumnParallelMapping("weight", "hf.weight")
     monkeypatch.setattr(mapping, "broadcast_from_pp_rank", lambda weight, **kwargs: weight)
@@ -279,7 +275,7 @@ def test_raw_fp8_detection_rejects_gtp_on_every_pp_rank(monkeypatch, remote_pp):
         "rowwise_data": torch.zeros(4, 4, dtype=torch.uint8),
         "rowwise_scale_inv": torch.ones(2, 2),
     }
-    path = "megatron.bridge.models.conversion.model_bridge"
+    path = "megatron.bridge.conversion.model_bridge"
     monkeypatch.setattr(f"{path}.persistent_buffers", lambda module: [])
     monkeypatch.setattr(f"{path}._megatron_local_name_to_global", lambda *args: "weight")
     monkeypatch.setattr(f"{path}.get_pg_size", lambda group: 2)

@@ -50,7 +50,10 @@ class InferenceBatchDimensions:
         return f"[{self.token_count}]: {self.prefill_req_count} P + {self.decode_req_count} D"
 
     def is_applicable_for_batch_dim(
-        self, real_batch_dim: "InferenceBatchDimensions", strict: bool = False
+        self,
+        real_batch_dim: "InferenceBatchDimensions",
+        strict: bool = False,
+        num_speculative_tokens: int = 0,
     ) -> bool:
         """
         Checks if this batch dimension is applicable for the given real batch dimension.
@@ -60,6 +63,11 @@ class InferenceBatchDimensions:
         Note that if strict is False, prefill slots can be used
         for prefill or decode requests. Otherwise, prefill slots
         can only be used for prefill requests.
+
+        With speculative decoding, prefill slots never hold decode requests, whatever
+        `strict` is: a graph produces one logit row per prefill slot but
+        `num_speculative_tokens + 1` rows per decode slot, so a decode request placed in a
+        prefill slot would lose `num_speculative_tokens` of its verification rows.
         """
         if real_batch_dim.prefill_req_count == 0:
             return (
@@ -67,7 +75,7 @@ class InferenceBatchDimensions:
                 and self.decode_req_count >= real_batch_dim.decode_req_count
                 and self.prefill_req_count == 0  # keep decode only property
             )
-        if strict:
+        if strict or num_speculative_tokens > 0:
             return (
                 self.token_count >= real_batch_dim.token_count
                 and self.prefill_req_count >= real_batch_dim.prefill_req_count
@@ -772,6 +780,7 @@ class CUDAGraphBatchDimensionBuilder:
         ep_group: Optional[torch.distributed.ProcessGroup] = None,
         ep_zmq_communicator=None,
         match_ep_token_counts: bool = True,
+        num_speculative_tokens: int = 0,
     ) -> Optional[InferenceBatchDimensions]:
         """
         Matches the best CUDA graph batch dimension for the given real batch dimension.
@@ -781,6 +790,8 @@ class CUDAGraphBatchDimensionBuilder:
             cuda_graph_batch_dimensions_list: List of available CUDA graph batch dimensions
             strict: If False, prefill slots can be used for prefill or decode requests.
                    If True, prefill slots can only be used for prefill requests.
+                   Speculative decoding always matches strictly (see
+                   InferenceBatchDimensions.is_applicable_for_batch_dim).
             decode_only_cuda_graphs: Used by expert parallel matching. If this is true,
             and one of the EP ranks is running a non-decode step, we elect to run in
             eager mode instead of matching a decode-only cuda graph.
@@ -795,6 +806,7 @@ class CUDAGraphBatchDimensionBuilder:
                 all-reduce-max so all ranks select the same CUDA graph. Set to False when the
                 dispatcher handles per-rank token variation internally (e.g. AGV/RSV in the NVLS
                 path) and external EP sync is not needed.
+            num_speculative_tokens: Speculative tokens per decode request.
         Returns:
             The best matching CUDA graph batch dimension, or None if no applicable match is found
         """
@@ -823,7 +835,9 @@ class CUDAGraphBatchDimensionBuilder:
         graph_batch_dims_applicable = [
             graph_batch_dim
             for graph_batch_dim in cuda_graph_batch_dimensions_list
-            if graph_batch_dim.is_applicable_for_batch_dim(adjusted_batch_dim, strict=strict)
+            if graph_batch_dim.is_applicable_for_batch_dim(
+                adjusted_batch_dim, strict=strict, num_speculative_tokens=num_speculative_tokens
+            )
         ]
         if len(graph_batch_dims_applicable) == 0:
             return None
