@@ -210,6 +210,86 @@ def test_mtp_pre_dispatch_applies_hybrid_empty_decoder_final_norm(monkeypatch, m
     torch.testing.assert_close(model.decoder.final_norm.bias.grad, reference_norm.bias.grad)
 
 
+@pytest.mark.single_rank
+def test_mtp_pre_dispatch_shifts_hybrid_aux_padding_mask():
+    """Each Hybrid MTP depth's inner layer routes with that depth's shifted padding mask."""
+
+    from megatron.core.models.common.utils import TransformerLayerNode
+    from megatron.core.models.hybrid.hybrid_model import HybridModel
+    from megatron.core.transformer.layer_interface import AuxInputs
+
+    seen_masks = []
+
+    def inner_pre_dispatch(node, hidden_states):
+        seen_masks.append(node.chunk_state.aux_inputs.padding_mask)
+        return hidden_states
+
+    def unused_forward(*_args, **_kwargs):
+        raise AssertionError("only MTP pre-dispatch and post-process should run in this test")
+
+    class FakeMTPConfig:
+        sequence_parallel = False
+        attention_cp_layout = "zigzag"
+        mtp_detach_heads = False
+        delay_wgrad_compute = False
+        pipeline_model_parallel_size = 1
+
+    class FakeMTPLayer:
+        config = FakeMTPConfig()
+        eh_proj = object()
+        cp_group = None
+        _shift_and_embed = common_callables.MultiTokenPredictionLayer._shift_and_embed
+
+        def _concat_embeddings(self, hidden_states, decoder_input):
+            return hidden_states
+
+        def _postprocess(self, hidden_states):
+            return hidden_states
+
+    model = HybridModel.__new__(HybridModel)
+    torch.nn.Module.__init__(model)
+    model.decoder = DummyState()
+    model.decoder.final_norm = None
+    model.embedding = lambda input_ids, position_ids: input_ids.T.unsqueeze(-1).float()
+    model.vp_stage = None
+    model.pg_collection = DummyState()
+    model.pg_collection.pp = DummyState()
+    model.pg_collection.pp.rank = lambda: 0
+
+    padding_mask = torch.tensor([[False, False, False, True]])
+    aux_inputs = AuxInputs(padding_mask=padding_mask)
+    state = DummyState()
+    state.model = model
+    state.input_ids = torch.tensor([[1, 2, 3, 4]])
+    state.position_ids = torch.tensor([[0, 1, 2, 3]])
+    state.padding_mask = padding_mask
+    state.mtp_input_mask = None
+    state.aux_inputs = aux_inputs
+    state.context = None
+    state.packed_seq_params = None
+
+    forward_funcs, _ = common_callables.wrap_mtp_layer_callables(
+        FakeMTPLayer(), [inner_pre_dispatch] + [unused_forward] * 3 + [None], {}
+    )
+    hidden_states = torch.arange(12, dtype=torch.float32).reshape(4, 1, 3)
+    for depth in range(2):
+        node = TransformerLayerNode.__new__(TransformerLayerNode)
+        node.before_detached = ()
+        node.detached = ()
+        node.chunk_state = state
+        node.is_first_layer = depth == 0
+        node.is_last_layer = depth == 1
+        hidden_states = forward_funcs[0](node, hidden_states)
+
+    torch.testing.assert_close(seen_masks[0], torch.tensor([[False, False, True, True]]))
+    torch.testing.assert_close(seen_masks[1], torch.tensor([[False, True, True, True]]))
+    assert state.padding_mask is padding_mask
+
+    forward_funcs[4](node, hidden_states)
+    assert state.aux_inputs is aux_inputs
+    torch.testing.assert_close(state.input_ids, torch.tensor([[1, 2, 3, 4]]))
+
+
 class TestTransformerLayerSubmoduleCallables:
     """
     Test class for transformer layer submodule callables.

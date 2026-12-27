@@ -758,6 +758,35 @@ def test_hybrid_repeated_mtp_overlap_matches_eager_outputs_and_gradients(num_dep
 
 
 @pytest.mark.parametrize("repeated", [False, True], ids=["per-depth", "repeated"])
+def test_hybrid_mtp_overlap_padded_router_aux_loss_matches_eager(monkeypatch, repeated):
+    """Each depth routes with its own shifted padding mask, which the router's
+    padding-aware aux loss turns into router gradients."""
+    if Utils.world_size < 2:
+        pytest.skip("Expert-parallel overlap requires at least two ranks")
+    # Direct backward initializes a scalar aux-loss scale outside the training loop.
+    monkeypatch.setattr(MoEAuxLossAutoScaler, "main_loss_backward_scale", None)
+    Utils.initialize_model_parallel(expert_model_parallel_size=2)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        model = HybridModel(
+            config=_mtp_overlap_config(
+                2,
+                mtp_use_repeated_layer=repeated,
+                moe_router_load_balancing_type="aux_loss",
+                moe_aux_loss_coeff=1.0,
+            ),
+            vocab_size=128,
+            max_sequence_length=16,
+            hybrid_layer_pattern="[*E]/*E/*E",
+            share_embeddings_and_output_weights=True,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        ).cuda()
+        _assert_mtp_overlap_matches_eager(model, 2)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("repeated", [False, True], ids=["per-depth", "repeated"])
 def test_hybrid_mtp_overlap_detach_heads_trains_only_mtp_layers(repeated):
     """The schedule bypasses MultiTokenPredictionBlock.forward, so it detaches the heads itself."""
     if Utils.world_size < 2:
