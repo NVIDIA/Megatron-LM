@@ -1453,18 +1453,17 @@ class TestDistributedOptimizer:
         """Sync TORCH_SAVE releases materialized FP32 shards even across many distinct FQNs."""
         Utils.initialize_model_parallel(1, 1)
         num_buckets = 16
-        # 16 buckets x 2 moments = 32 distinct FQNs x 4 MiB FP32 (128 MiB if retained),
-        # exceeding FileSystemWriter's default 10 MB per_thread_copy_ahead window.
-        sharded_sd = {}
-        expected = {}
+        # 16 buckets x 2 moments = 32 distinct FQNs x 4 MiB FP32 (> 10 MB copy-ahead window).
+        sharded_sd, expected = {}, {}
         for bucket_idx in range(num_buckets):
             for moment_idx, moment_name in enumerate(("exp_avg", "exp_avg_sq")):
                 raw = torch.full(
                     (1, 1024, 1024), float(bucket_idx + 1 + 0.1 * moment_idx), dtype=torch.float16
                 )
-                scale = torch.tensor(0.5 + 0.01 * bucket_idx, dtype=torch.float32)
+                deferred = DeferredUnscaledTensor(
+                    raw, torch.tensor(0.5 + 0.01 * bucket_idx, dtype=torch.float32)
+                )
                 key = f"opt.bucket_idx_{bucket_idx}.{moment_name}"
-                deferred = DeferredUnscaledTensor(raw, scale)
                 expected[key] = deferred.materialize()
                 sharded_sd[key] = ShardedTensor.from_rank_offsets(
                     key, deferred, (0, Utils.rank, Utils.world_size), replica_id=(0, 0, 0)
@@ -1492,26 +1491,22 @@ class TestDistributedOptimizer:
 
             gc.collect()
             assert len(live_counts) == num_buckets * 2
-            # Stock PyTorch FileSystemWriter retains all 32 tensors (one per FQN) until close.
-            # With thread_count=1 (_OverlappingCpuLoader, 10 MB copy-ahead, 4 MiB tensors) at most
-            # ~4 tensors are in flight; with thread_count=2 (_SerialCpuLoader) at most thread_count.
             max_expected_live = 5 if thread_count == 1 else thread_count
-            assert max(live_counts) <= max_expected_live, (
-                f"Expected materialized FP32 tensors to be released incrementally "
-                f"(<= {max_expected_live}), got max live {max(live_counts)} / {len(live_counts)}"
-            )
+            assert max(live_counts) <= max_expected_live
             assert sum(ref() is not None for ref in refs) == 0
 
-            load_sd = {
-                key: ShardedTensor.from_rank_offsets(
-                    key,
-                    torch.empty_like(exp_tensor),
-                    (0, Utils.rank, Utils.world_size),
-                    replica_id=(0, 0, 0),
-                )
-                for key, exp_tensor in expected.items()
-            }
-            loaded = load(load_sd, ckpt_dir)
+            loaded = load(
+                {
+                    key: ShardedTensor.from_rank_offsets(
+                        key,
+                        torch.empty_like(exp_tensor),
+                        (0, Utils.rank, Utils.world_size),
+                        replica_id=(0, 0, 0),
+                    )
+                    for key, exp_tensor in expected.items()
+                },
+                ckpt_dir,
+            )
             for key, exp_tensor in expected.items():
                 assert torch.equal(loaded[key], exp_tensor)
 
