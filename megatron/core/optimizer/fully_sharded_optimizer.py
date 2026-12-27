@@ -10,8 +10,8 @@ import torch
 from ..config_logger import has_config_logger_enabled, log_config_to_disk
 from ..dist_checkpointing.mapping import ShardedStateDict
 from ..distributed.fsdp.src.megatron_fsdp.experimental import init_optimizer_state
+from ..distributed.fsdp.src.megatron_fsdp.experimental.checkpoint import annotate_optimizer_state
 from ..distributed.fsdp.src.megatron_fsdp.experimental.checkpointable import (
-    copy_checkpoint_coordinates,
     require_checkpointable_tensor,
 )
 from ..distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
@@ -274,10 +274,7 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
 
         # Elementwise state is laid out like its parameter's shard, so it takes the parameter's
         # checkpoint coordinates and DCP saves and loads it in place.
-        for param, param_state in self.optimizer.state.items():
-            for value in param_state.values():
-                if isinstance(value, torch.Tensor) and value.ndim > 0:
-                    copy_checkpoint_coordinates(param, value)
+        annotate_optimizer_state(self.optimizer)
         state_by_fqn = {
             self._param_to_fqn[param]: dict(param_state)
             for param, param_state in self.optimizer.state.items()

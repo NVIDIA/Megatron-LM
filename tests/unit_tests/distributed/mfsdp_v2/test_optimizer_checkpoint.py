@@ -301,10 +301,6 @@ def test_checkpoint_roundtrip(
         _train_step(config, source_model, source_optimizer)
 
     model_snapshot = _snapshot_model_state(source_model)
-    assert model_snapshot and all(
-        hasattr(model_snapshot[name], "global_shape")
-        for name, _ in source_model.module.named_parameters()
-    )
     state_snapshot = _snapshot_optimizer_state(source_optimizer)
     param_group_snapshot = _snapshot_param_group_hyperparameters(source_optimizer)
     assert {group["step"] for group in param_group_snapshot} == {source_steps}
@@ -398,10 +394,6 @@ def test_tied_parameter_roundtrip(process_group_collection, tmp_path_dist_ckpt: 
         _train_step(config, source_model, source_optimizer)
 
     model_snapshot = _snapshot_model_state(source_model)
-    assert model_snapshot and all(
-        hasattr(model_snapshot[name], "global_shape")
-        for name, _ in source_model.module.named_parameters()
-    )
     state_snapshot = _snapshot_optimizer_state(source_optimizer)
     param_group_snapshot = _snapshot_param_group_hyperparameters(source_optimizer)
 

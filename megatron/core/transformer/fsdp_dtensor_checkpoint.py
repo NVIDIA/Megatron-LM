@@ -682,11 +682,8 @@ def handle_gdn_in_state_dict(model, model_state_dict, optimizer_state_dict):
         return None
 
     def split_gdn_fused(data, dist_param, split_sizes, split_dim):
-        """Split a fused GDN projection into per-component tensors."""
+        """Split a fused GDN projection DTensor into per-component DTensors."""
         total_split = sum(split_sizes)
-        if _is_mfsdp_v2_param(dist_param):
-            assert split_dim == 0, "Megatron-FSDP v2 splits fused GDN projections by rows."
-            return split_checkpointable_tensor(data, split_sizes)
         if isinstance(data, DTensor) and data.shape[split_dim] == total_split:
             return list(
                 split_dtensor(

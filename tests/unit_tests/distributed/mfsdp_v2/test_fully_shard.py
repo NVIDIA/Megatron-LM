@@ -22,6 +22,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     GradientFinalizationMode,
     Placements,
     RuntimePolicy,
+    SchedulePolicy,
     fully_shard,
     fully_shard_context,
     fully_shard_optimizer,
@@ -337,6 +338,24 @@ def test_fully_shard_rejects_tied_delayed_weight_gradients(distributed_setup):
         pytest.raises(ValueError, match="Transformer Engine does not accumulate their gradients"),
     ):
         fully_shard(model, mesh=mesh, placements=_default_placements())
+
+
+@pytest.mark.parametrize("register_hooks", [True, False])
+def test_post_wrap_assign_true_load_raises(distributed_setup, register_hooks):
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    checkpoint = nn.Linear(4, 4, bias=False, device=device).state_dict()
+    model = nn.Linear(4, 4, bias=False, device=device)
+    with fully_shard_context(FsdpContext(device=device)):
+        fully_shard(
+            model,
+            mesh=mesh,
+            placements=_default_placements(),
+            schedule_policy=SchedulePolicy(register_hooks=register_hooks),
+        )
+
+    with pytest.raises(RuntimeError, match=r"load_state_dict\(assign=True\)"):
+        model.load_state_dict(checkpoint, assign=True)
 
 
 @pytest.mark.parametrize("use_reentrant", [False, True], ids=["non_reentrant", "reentrant"])

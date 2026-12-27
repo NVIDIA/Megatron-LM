@@ -21,7 +21,6 @@ saves and loads the runtime tensors themselves, in place.
 """
 
 import os
-from typing import Any
 
 import torch
 import torch.distributed.checkpoint as dcp
@@ -37,21 +36,14 @@ from .parameter_group import get_containing_parameter_group, sync_model_weights_
 __all__ = ["save_checkpoint", "load_checkpoint"]
 
 
-def annotate_optimizer_state(
-    model_state_dict: dict[str, Any], optimizer_state_dict: dict[str, Any]
-) -> None:
-    """Give optimizer state its parameter's checkpoint coordinates, in place.
+def annotate_optimizer_state(optimizer: torch.optim.Optimizer) -> None:
+    """Give elementwise optimizer state its parameter's checkpoint coordinates, in place.
 
-    Only ``optimizer_state_dict`` changes. The sharded parameters already carry their
-    coordinates, set when they were created, and ``model_state_dict`` is only read to find
-    them: it must hold the parameters themselves (``state_dict(keep_vars=True)``), since the
-    coordinates live on the parameter objects. ``optimizer_state_dict`` is keyed by the same
-    FQNs, as :func:`~torch.distributed.checkpoint.state_dict.get_optimizer_state_dict`
-    produces it.
+    ``optimizer.state`` is keyed by parameter, so each state tensor takes its coordinates
+    straight from its key, with no name lookup.
     """
-    for fqn, state in optimizer_state_dict["state"].items():
-        parameter = model_state_dict.get(fqn)
-        if parameter is None or get_containing_parameter_group(parameter) is None:
+    for parameter, state in optimizer.state.items():
+        if get_containing_parameter_group(parameter) is None:
             continue
         for value in state.values():
             if isinstance(value, torch.Tensor) and value.ndim > 0:
@@ -70,8 +62,10 @@ def save_checkpoint(
     """
     require_checkpointable_tensor()
     model_state_dict = model.state_dict(keep_vars=True)
+    # Before the first step, this creates the optimizer state, so annotate afterwards. It holds
+    # the state tensors themselves, so annotating them annotates the dict.
     optimizer_state_dict = get_optimizer_state_dict(model, optimizer)
-    annotate_optimizer_state(model_state_dict, optimizer_state_dict)
+    annotate_optimizer_state(optimizer)
     dcp.save(
         {"model": model_state_dict, "optimizer": optimizer_state_dict}, checkpoint_id=checkpoint_dir
     )
@@ -98,7 +92,7 @@ def load_checkpoint(
     init_optimizer_state(optimizer)
     model_state_dict = model.state_dict(keep_vars=True)
     optimizer_state_dict = get_optimizer_state_dict(model, optimizer)
-    annotate_optimizer_state(model_state_dict, optimizer_state_dict)
+    annotate_optimizer_state(optimizer)
     dcp.load(
         {"model": model_state_dict, "optimizer": optimizer_state_dict}, checkpoint_id=checkpoint_dir
     )
