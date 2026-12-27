@@ -418,6 +418,42 @@ def test_lora_b_takes_the_exported_gate_up_row_order(interleaved):
     assert torch.equal(exported_gate, gate) and torch.equal(exported_up, up)
 
 
+@pytest.mark.parametrize(
+    "base_prefix, expected",
+    [
+        # Only FC1 adapters read the model config, so a model without one still builds the rest.
+        ("decoder.layers.0.mixer.in_proj", None),
+        ("decoder.layers.0.mlp.experts.linear_fc1", 32),
+    ],
+)
+def test_adapter_tasks_read_the_glu_layout_only_for_fc1(monkeypatch, base_prefix, expected):
+    from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+    from megatron.bridge.conversion.param_mapping import AutoMapping
+    from megatron.bridge.conversion.peft_bridge import MegatronPeftBridge
+    from megatron.core import parallel_state
+
+    # Grouped experts look up their base mapping under `weight0`.
+    base_param = f"{base_prefix}.weight0" if expected is not None else f"{base_prefix}.weight"
+
+    class Bridge(MegatronPeftBridge):
+        def mapping_registry(self):
+            return MegatronMappingRegistry(AutoMapping(base_param, "model.layer.weight"))
+
+    model = torch.nn.Module()
+    if expected is not None:
+        model.config = _routed_config(expected)
+    bridge = Bridge()
+    adapter_info = (f"{base_prefix}.adapter", base_prefix, False, True, False, 8, 4, 1, 0)
+    monkeypatch.setattr(
+        bridge, "_megatron_global_adapters_info_all_pp_ranks", lambda _: [adapter_info]
+    )
+    # The adapter lives on another PP stage, so no local module is needed.
+    monkeypatch.setattr(parallel_state, "get_pipeline_model_parallel_rank", lambda: 0)
+
+    (task,) = bridge.build_adapter_conversion_tasks([model])[base_prefix]
+    assert task.glu_interleave_size == expected
+
+
 def test_lora_b_restores_gate_up_rows_within_each_tp_shard(mock_distributed_env):
     from megatron.bridge.conversion.param_mapping import ColumnParallelMapping
     from megatron.bridge.conversion.peft_bridge import MegatronPeftBridge

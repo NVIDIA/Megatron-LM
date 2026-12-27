@@ -31,7 +31,11 @@ from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Tuple, TypeVar
 
 import torch
 
-from megatron.bridge.conversion.glu import deinterleave_glu_tensor, get_glu_interleave_size
+from megatron.bridge.conversion.glu import (
+    classify_glu_fc1,
+    deinterleave_glu_tensor,
+    get_glu_interleave_size,
+)
 from megatron.bridge.conversion.gtp import _gather_gtp_weight
 from megatron.bridge.conversion.param_mapping import (
     ColumnParallelMapping,
@@ -819,12 +823,11 @@ class MegatronPeftBridge:
 
             # LoRA B produces the base FC1's rows, so it shares their interleaved order. The
             # config decides expert layouts on every PP stage; canonical adapters cover one
-            # projection each.
+            # projection each, and only FC1 adapters need the config.
+            base_param_name = f"{global_base_prefix}.weight"
             glu_interleave_size = (
-                get_glu_interleave_size(
-                    unwrap_model(megatron_model)[0].config, f"{global_base_prefix}.weight"
-                )
-                if adapter_key is None
+                get_glu_interleave_size(unwrap_model(megatron_model)[0].config, base_param_name)
+                if adapter_key is None and classify_glu_fc1(base_param_name) is not None
                 else None
             )
 
