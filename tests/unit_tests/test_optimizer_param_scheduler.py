@@ -591,6 +591,7 @@ def test_state_dict(mock_optimizer):
     )
 
     state_dict = scheduler.state_dict()
+    assert state_dict["init_lr"] == 0.01
     assert state_dict['max_lr'] == 0.1
     assert state_dict['lr_warmup_steps'] == 100
     assert state_dict['num_steps'] == 0
@@ -601,6 +602,54 @@ def test_state_dict(mock_optimizer):
     assert state_dict['end_wd'] == 0.1
     assert state_dict['wd_incr_style'] == 'linear'
     assert state_dict['wd_incr_steps'] == 1000
+
+
+def _warmup_scheduler(init_lr: float, **kwargs) -> OptimizerParamScheduler:
+    return OptimizerParamScheduler(
+        optimizer=SimpleNamespace(param_groups=[{}]),
+        init_lr=init_lr,
+        max_lr=0.1,
+        min_lr=0.0,
+        lr_warmup_steps=10,
+        lr_decay_steps=100,
+        lr_decay_style="linear",
+        start_wd=0.0,
+        end_wd=0.0,
+        wd_incr_steps=100,
+        wd_incr_style="constant",
+        **kwargs,
+    )
+
+
+def test_resume_mid_warmup_restores_initial_lr():
+    source = _warmup_scheduler(0.02)
+    source.step(5)
+    resumed = _warmup_scheduler(0.0, use_checkpoint_opt_param_scheduler=True)
+    resumed.load_state_dict(source.state_dict())
+    assert resumed.optimizer.param_groups[0]["lr"] == pytest.approx(0.06)
+    source.step(1)
+    resumed.step(1)
+    assert resumed.optimizer.param_groups[0]["lr"] == source.optimizer.param_groups[0]["lr"]
+
+
+def test_warmup_initial_lr_load_policy():
+    source = _warmup_scheduler(0.02)
+    source.step(5)
+    state = source.state_dict()
+    strict = _warmup_scheduler(0.0, use_checkpoint_opt_param_scheduler=False)
+    with pytest.raises(AssertionError, match="initial warmup learning rate"):
+        strict.load_state_dict(state)
+
+    override = _warmup_scheduler(
+        0.0, use_checkpoint_opt_param_scheduler=False, override_opt_param_scheduler=True
+    )
+    override.load_state_dict(state)
+    assert override.optimizer.param_groups[0]["lr"] == pytest.approx(0.05)
+
+    del state["init_lr"]
+    legacy = _warmup_scheduler(0.01, use_checkpoint_opt_param_scheduler=True)
+    legacy.load_state_dict(state)
+    assert legacy.optimizer.param_groups[0]["lr"] == pytest.approx(0.055)
 
 
 def test_load_state_dict(mock_optimizer):

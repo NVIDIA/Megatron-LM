@@ -407,6 +407,7 @@ class OptimizerParamScheduler:
     def state_dict(self) -> dict:
         """Return the state dict."""
         state_dict = {
+            "init_lr": self.init_lr,
             'max_lr': self.max_lr,
             'lr_warmup_steps': self.lr_warmup_steps,
             'num_steps': self.num_steps,
@@ -452,6 +453,11 @@ class OptimizerParamScheduler:
         Args:
             state_dict (dict): state dict to be load
         """
+
+        if "init_lr" in state_dict:
+            self.init_lr = self._check_and_set(
+                self.init_lr, state_dict["init_lr"], "initial warmup learning rate"
+            )
 
         if 'start_lr' in state_dict:
             max_lr_ = state_dict['start_lr']
