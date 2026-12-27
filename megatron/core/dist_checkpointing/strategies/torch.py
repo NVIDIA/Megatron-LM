@@ -4,6 +4,7 @@
 
 import dataclasses
 import functools
+import inspect
 import io
 import os
 import pickle
@@ -1003,9 +1004,15 @@ class TorchDistSaveShardedStrategy:
 
 
 def _write_data_without_tensor_retention(
-    writer: FileSystemWriter, format_arg: Any, planner: DefaultSavePlanner, file_queue: queue.Queue
+    writer: FileSystemWriter,
+    format_arg: Any,
+    planner: DefaultSavePlanner,
+    file_queue: queue.Queue,
+    safe_tensors: bool = False,
 ) -> Future[List[WriteResult]]:
     """Stream TORCH_SAVE tensors without retaining them in ``tensor_dict`` (pytorch#195982)."""
+    if safe_tensors:
+        return FileSystemWriter._write_data(writer, planner, file_queue, safe_tensors=True)
     from torch.distributed.checkpoint import filesystem as dcp_fs
 
     def _worker() -> List[WriteResult]:
@@ -1079,7 +1086,12 @@ def _enable_streaming_torch_save(writer: FileSystemWriter) -> None:
     """Work around pytorch/pytorch#195982 on PyTorch >= 2.7 for TORCH_SAVE writers."""
     from torch.distributed.checkpoint import filesystem as dcp_fs
 
-    if type(writer)._write_data is not FileSystemWriter._write_data or not all(
+    if (
+        not hasattr(FileSystemWriter, "_write_data")
+        or type(writer)._write_data is not FileSystemWriter._write_data
+    ):
+        return
+    if not all(
         hasattr(dcp_fs, name)
         for name in ("_OverlappingCpuLoader", "_SerialCpuLoader", "_item_size", "_write_item")
     ):
@@ -1088,7 +1100,7 @@ def _enable_streaming_torch_save(writer: FileSystemWriter) -> None:
         if writer.serialization_format != dcp_fs.SerializationFormat.TORCH_SAVE:
             return
         format_arg: Any = writer.serialization_format
-    elif hasattr(writer, "safe_tensors") and not writer.safe_tensors:
+    elif "safe_tensors" in inspect.signature(FileSystemWriter._write_data).parameters:
         format_arg = False
     else:
         return

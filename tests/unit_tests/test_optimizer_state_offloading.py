@@ -2060,7 +2060,8 @@ def test_exact_pinned_cpu_buffer_avoids_power_of_two_rounding(caplog):
         pytest.skip("cuda-python cudaHostAlloc unavailable; exact pinned assertions skipped")
 
     # Verify exact allocation bypasses CachingHostAllocator and avoids power-of-two rounding.
-    before_stats = torch.cuda.host_memory_stats()
+    has_host_stats = hasattr(torch.cuda, "host_memory_stats")
+    before_stats = torch.cuda.host_memory_stats() if has_host_stats else None
     orig_try_alloc = offload_mod._try_alloc_exact_pinned_cpu_buffer
     exact_hits = 0
 
@@ -2080,9 +2081,10 @@ def test_exact_pinned_cpu_buffer_avoids_power_of_two_rounding(caplog):
         exact_6m = ChunkedOptimizerStateOffloader._new_cpu_buffer(gpu_src)
     if exact_hits == 0:
         pytest.skip("cudaHostAlloc fell back to standard pinned allocator; exact checks skipped")
-    after_stats = torch.cuda.host_memory_stats()
+    after_stats = torch.cuda.host_memory_stats() if has_host_stats else None
 
-    assert after_stats["active_requests.allocated"] == before_stats["active_requests.allocated"]
+    if has_host_stats:
+        assert after_stats["active_requests.allocated"] == before_stats["active_requests.allocated"]
     assert exact_6m.device.type == "cpu" and exact_6m.dtype == torch.float16
     assert exact_6m.shape == gpu_src.shape and exact_6m.is_contiguous() and exact_6m.is_pinned()
     assert exact_6m.untyped_storage().size() == exact_6m.nbytes
