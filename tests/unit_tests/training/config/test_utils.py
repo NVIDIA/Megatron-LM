@@ -1,5 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 
+import copy
+import logging
 from dataclasses import dataclass, field
 
 import pytest
@@ -45,6 +47,16 @@ class NestedDataclassWithInitFalse:
     inner: DataclassWithInitFalse = None
     metadata: dict = field(default_factory=dict)
     cached_result: list = field(init=False, default_factory=list)
+
+
+def _dump_and_load(value):
+    """Return ``value`` as the run-config YAML writer stores it and the reader parses it."""
+    import yaml
+
+    from megatron.training.config.yaml_utils import safe_yaml_representers
+
+    with safe_yaml_representers():
+        return yaml.safe_load(yaml.safe_dump(value))
 
 
 class TestBackwardCompatibility:
@@ -280,3 +292,77 @@ class TestBackwardCompatibility:
         assert result["model"]["name"] == "model_name"
         assert result["training"]["name"] == "training_config"
         assert result["data"]["name"] == "data_config"
+
+
+class TestHuggingFaceConfigTargets:
+    """Test sanitize_dataclass_config with the ``Cls.from_dict`` targets of Hugging Face configs."""
+
+    def test_class_target_is_still_sanitized(self):
+        """Test a class target still loses its init=False fields next to a Hugging Face config."""
+        transformers = pytest.importorskip("transformers")
+        from megatron.training.config.utils import sanitize_dataclass_config
+
+        config = _dump_and_load(
+            {
+                "_target_": "tests.unit_tests.training.config.test_utils.NestedDataclassWithInitFalse",
+                "metadata": {"text_config": transformers.LlamaConfig(num_hidden_layers=2)},
+                "cached_result": ["should", "be", "removed"],
+            }
+        )
+
+        result = sanitize_dataclass_config(copy.deepcopy(config))
+
+        assert "cached_result" not in result
+        assert result["metadata"] == config["metadata"]
+
+    @pytest.mark.parametrize(
+        ("config_name", "kwargs"),
+        [("LlamaConfig", {"num_hidden_layers": 2}), ("GenerationConfig", {"max_new_tokens": 8})],
+        ids=["LlamaConfig", "GenerationConfig"],
+    )
+    def test_hf_from_dict_target_is_left_unchanged(self, config_name, kwargs, caplog):
+        """Test a Hugging Face ``Cls.from_dict`` target passes through without a warning."""
+        transformers = pytest.importorskip("transformers")
+        from megatron.training.config.instantiate_utils import target_allowlist
+        from megatron.training.config.utils import sanitize_dataclass_config
+
+        config = _dump_and_load({"text_config": getattr(transformers, config_name)(**kwargs)})
+        assert config["text_config"]["_target_"].endswith(f".{config_name}.from_dict")
+
+        # The default allowlist admits ``transformers.`` targets.
+        target_allowlist.enable()
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            result = sanitize_dataclass_config(copy.deepcopy(config))
+
+        assert result == config
+        assert not caplog.records
+
+    @pytest.mark.parametrize(
+        ("target", "message"),
+        [
+            # ``tests.`` is not in the default allowlist, so the class is not resolved.
+            (
+                "tests.unit_tests.training.config.test_utils.DataclassWithInitFalse",
+                "is not in the allowlist",
+            ),
+            (
+                "megatron.training.config.utils.NoSuchConfig.from_dict",
+                "has no attribute 'NoSuchConfig'",
+            ),
+        ],
+        ids=["disallowed", "unresolvable"],
+    )
+    def test_disallowed_or_unresolvable_target_still_warns(self, target, message, caplog):
+        """Test disallowed and unresolvable targets still warn and leave the dict unchanged."""
+        from megatron.training.config.instantiate_utils import target_allowlist
+        from megatron.training.config.utils import sanitize_dataclass_config
+
+        target_allowlist.enable()
+        config = {"_target_": target, "name": "kept", "computed_field": "kept too"}
+
+        with caplog.at_level(logging.WARNING):
+            result = sanitize_dataclass_config(copy.deepcopy(config))
+
+        assert result == config
+        assert message in caplog.text

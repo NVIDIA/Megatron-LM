@@ -17,7 +17,8 @@
 import contextlib
 import contextvars
 import dataclasses
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -30,6 +31,9 @@ from . import layout_builder
 from .layout import GlobalLayout, Shape, non_leading_numel
 from .placement import BlockAtomic, ShardLayout, TensorAtomic
 from .range import Range, intersect_ranges
+
+if TYPE_CHECKING:
+    from .quantized_dbuffer import QuantizedDBuffer
 
 
 @dataclasses.dataclass(frozen=True)
@@ -62,7 +66,7 @@ def symmetric_memory_allocation(pool: torch.cuda.MemPool):
         _ALLOCATING_FROM_SYMM_MEM.reset(token)
 
 
-def _validate_placements(placements: Iterable[Placement]) -> None:
+def _validate_placements(placements: Sequence[Placement]) -> None:
     """Validate DBuffer placements form a supported contiguous local layout."""
     seen_shard = False
     for placement in placements:
@@ -258,13 +262,28 @@ class DBuffer:
         Peers are the ranks of this rank's ``mesh_axis`` process group, in group-rank order.
         """
         placements = tuple(placements)
-        chunks = []
-        for peer in dist.get_process_group_ranks(self.mesh.get_group(mesh_axis)):
-            peer_range = self.layout.get_rank_range(self.mesh, placements, peer)
-            chunks.append(
-                buffer.local_buffer.narrow(0, peer_range.start - buffer.offset, peer_range.numel)
-            )
-        return chunks
+        ranges = [
+            self.layout.get_rank_range(self.mesh, placements, peer)
+            for peer in dist.get_process_group_ranks(self.mesh.get_group(mesh_axis))
+        ]
+        local_buffer = buffer.local_buffer
+        start = buffer.offset
+        end = start + local_buffer.numel()
+
+        def _is_ranges_contiguous(parts: list[Range]) -> bool:
+            """Whether ``parts``, in order, cover ``[start, end)`` back to back."""
+            offset = start
+            for part in parts:
+                if part.start != offset:
+                    return False
+                offset += part.numel
+            return offset == end
+
+        # Peer ranges tile the buffer in process-group order, so one split replaces per-peer
+        # narrow calls. Behavior-preserving; see https://github.com/NVIDIA/Megatron-LM/pull/10146.
+        if _is_ranges_contiguous(ranges):
+            return list(local_buffer.split([part.numel for part in ranges]))
+        return [local_buffer.narrow(0, part.start - start, part.numel) for part in ranges]
 
     def _get_owned_range(self, tensor_index: int) -> _OwnedRange | None:
         """Return this buffer's owned range for logical tensor ``tensor_index``."""
@@ -366,9 +385,12 @@ class DBuffer:
             self.layout,
         )
 
-    def is_alias_of(self, other: "DBuffer") -> bool:
-        """Whether the local buffers share backing storage, including distinct views."""
-        return self.local_buffer.untyped_storage() is other.local_buffer.untyped_storage()
+    def is_alias_of(self, other: "DBuffer | QuantizedDBuffer") -> bool:
+        """Whether local buffers share storage; different representations never alias."""
+        return (
+            isinstance(other, DBuffer)
+            and self.local_buffer.untyped_storage() is other.local_buffer.untyped_storage()
+        )
 
     @classmethod
     def distribute_tensors(

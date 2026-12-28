@@ -84,8 +84,15 @@ launch on Nemotron-6 3B):
 
 ```
 INFO:root:Inference co-ordinator is ready to receive requests!
-INFO:hypercorn.error:Running on http://0.0.0.0:5000 (CTRL + C to quit)
+INFO:hypercorn.error:Running on http://127.0.0.1:5000 (CTRL + C to quit)
 ```
+
+The HTTP server and the coordinator bind to `127.0.0.1` by default, so only the
+same machine can reach them. They are set separately: pass `--host 0.0.0.0` to
+accept HTTP clients from other machines, and `--coordinator-host 0.0.0.0` to run
+across nodes. **Only use `0.0.0.0` on an isolated or secure network:** the
+coordinator and engine sockets have no authentication or encryption, so anyone
+who can reach them can control the engines.
 
 Send requests with any OpenAI-compatible client. The dynamic server
 currently returns `"model": "EMPTY"` and does not validate the request
