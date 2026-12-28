@@ -3,10 +3,17 @@ from typing import TypeVar
 
 import torch
 
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    LayerOutput,
+)
+
 T = TypeVar('T')
 
 
-class IdentityOp(torch.nn.Module):
+class IdentityOp(torch.nn.Module, LayerInterface):
     """
     This is a placeholder for IdentityOp(x) -> x
     """
@@ -23,6 +30,12 @@ class IdentityOp(torch.nn.Module):
     ) -> float:
         """Identity placeholders do no floating-point computation."""
         return 0
+
+    def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Pass hidden states unchanged through LayerInterface."""
+        # Transitional glue for empty branches in split TransformerLayers. The wrapper
+        # calls every branch through LayerInterface, even when the spec omits the layer core.
+        return self(hidden_states), LayerAuxOutputs()
 
     def forward(self, x: T, *args: object, **kwargs: object) -> T:
         """Forward pass.

@@ -22,6 +22,7 @@ from collections.abc import Iterable
 from typing import TypeAlias
 
 import torch
+import torch.distributed as dist
 from torch.distributed import DeviceMesh
 from torch.distributed.tensor import Shard
 from torch.distributed.tensor.placement_types import Placement
@@ -167,7 +168,7 @@ class GlobalLayout:
         end = self.rank_to_offset[rank + 1] if rank + 1 < self.dp_size else self.size
         return end - self.rank_to_offset[rank]
 
-    @property
+    @functools.cached_property
     def has_equal_shard_sizes(self) -> bool:
         """Whether every rank's segment has the same numel."""
         return len({self.rank_size(rank) for rank in range(self.dp_size)}) == 1
@@ -222,6 +223,25 @@ class GlobalLayout:
     def get_local_range(self, mesh: DeviceMesh, placements: tuple[Placement, ...]) -> Range:
         """Return this rank's element range in the global buffer for ``placements``."""
         return self.get_rank_range(mesh, placements, mesh.get_rank())
+
+    @functools.cached_property
+    def _peer_range_cache(
+        self,
+    ) -> dict[tuple[DeviceMesh, tuple[Placement, ...], int], tuple[Range, ...]]:
+        return {}
+
+    def get_peer_ranges(
+        self, mesh: DeviceMesh, placements: tuple[Placement, ...], axis: int
+    ) -> tuple[Range, ...]:
+        """Return shard ranges in process-group order, shared across buffer views."""
+        key = (mesh, placements, axis)
+        cache = self._peer_range_cache
+        if key not in cache:
+            cache[key] = tuple(
+                self.get_rank_range(mesh, placements, rank)
+                for rank in dist.get_process_group_ranks(mesh.get_group(axis))
+            )
+        return cache[key]
 
     @functools.cached_property
     def _sorted_rank_ranges_cache(

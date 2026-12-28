@@ -11,6 +11,8 @@ from megatron.core.datasets.data_schedule import (
 )
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.layer_interface import LayerAuxOutputs
+from megatron.core.transformer.moe.moe_utils import MoEAuxLossAutoScaler
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
@@ -26,13 +28,13 @@ class _RouterDecoder:
         self.router.set_layer_number(1)
         self.input_tensor = None
 
-    def __call__(self, hidden_states, padding_mask_by_layout, **kwargs):
+    def forward_interface(self, hidden_states, aux_inputs):
         for layout, batch in self.cp_batch.batches_by_layout.items():
             cp_mask = batch['padding_mask']
             expected = cp_mask.chunk(self.pg_collection.tp.size(), dim=1)[
                 self.pg_collection.tp.rank()
             ]
-            mask = padding_mask_by_layout[layout]
+            mask = aux_inputs.cp_layout.padding_mask_by_layout[layout]
             torch.testing.assert_close(mask, expected)
             # Derive the activation shape from the CP batch, not the mask under test.
             tokens = batch['tokens'] if batch['tokens'] is not None else batch['labels']
@@ -47,14 +49,17 @@ class _RouterDecoder:
             assert torch.isfinite(activations.grad).all()
             assert torch.isfinite(self.router.weight.grad).all()
             self.router.zero_grad(set_to_none=True)
-        return hidden_states if hidden_states is not None else self.input_tensor
+        output = hidden_states if hidden_states is not None else self.input_tensor
+        return output, LayerAuxOutputs()
 
 
 @pytest.mark.parametrize('dynamic_cp', [False, True])
 @pytest.mark.parametrize('cp_size', [1, 2])
 @pytest.mark.parametrize('hybrid', [False, True])
-def test_packed_schedule_pipeline_cp_and_hybrid_sp(dynamic_cp, cp_size, hybrid):
+def test_packed_schedule_pipeline_cp_and_hybrid_sp(dynamic_cp, cp_size, hybrid, monkeypatch):
     """Run scheduling -> PP field pruning -> TP broadcast -> CP slice -> SP routing."""
+    # The standalone router backward initializes a scalar that later pipeline tests overwrite.
+    monkeypatch.setattr(MoEAuxLossAutoScaler, "main_loss_backward_scale", None)
     Utils.initialize_model_parallel(
         tensor_model_parallel_size=2,
         pipeline_model_parallel_size=2,
