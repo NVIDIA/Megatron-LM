@@ -106,7 +106,7 @@ def test_runtime_cp_gdn_module_replays(variant):
             with deterministic_algorithms(True):
                 result = assert_module_replays_bit_exact(
                     module,
-                    {"hidden_states": hidden, "attention_mask": None, "packed_seq_params": packed},
+                    {"hidden_states": hidden, "packed_seq_params": packed},
                     replays=3,
                     contention=True,
                     what=f"{variant} runtime CP{size}",

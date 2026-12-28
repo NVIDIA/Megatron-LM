@@ -747,8 +747,8 @@ def test_canonical_grouped_experts_reshard_and_update(
             for group in current.parameter_groups:
                 buffer = group._unsharded_model_weight
                 assert buffer.is_rowwise_allocated
-                # REGISTRATION is the adapter's default execution order: even the
-                # first forward may prefetch this single unit's own backward.
+                # Replay may prefetch this single unit's own backward during its
+                # forward, so columnwise planes may also be allocated.
             gathered_phases.append("forward")
 
         def check_backward_planes(current, _grad_outputs):

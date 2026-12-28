@@ -21,7 +21,6 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
     GradientFinalizationMode,
     Placements,
-    PrefetchOrder,
     RuntimePolicy,
     fully_shard,
     fully_shard_context,
@@ -89,11 +88,7 @@ def test_shared_layer_releases_storage(distributed_setup):
     nn.init.ones_(layer.weight)
     full_weight = layer.weight
     model = nn.Sequential(layer, layer)
-    with fully_shard_context(
-        FsdpContext(
-            device=device, runtime_policy=RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
-        )
-    ):
+    with fully_shard_context(FsdpContext(device=device)):
         fully_shard(layer, mesh, _default_placements())
 
     sharded_weight = layer.weight
