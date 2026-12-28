@@ -183,23 +183,15 @@ runs:
         [[ "$TARGET_BRANCH" == "main" && "$SUITE_TAG" == "latest" ]]
         [[ "$REQUESTED_SHA" == "$SOURCE_SHA" && "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
 
-    # Use the build workflow's registry login only on the corresponding managed CPU host.
-    - name: Log in to ECR for CPU unit tests
-      if: env.UNIT_TEST_CPU_RUNNER == 'nvidia-ci-aws-cpu' && startsWith(inputs.container-image, '766267172432.dkr.ecr.us-east-1.amazonaws.com/')
-      uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2.1.7
-      env:
-        AWS_REGION: us-east-1
-
-    - name: Configure GAR for CPU unit tests
-      if: env.UNIT_TEST_CPU_RUNNER == 'nvidia-ci-gcp-cpu-h100' && startsWith(inputs.container-image, 'asia-southeast1-docker.pkg.dev/')
-      shell: bash
-      run: docker-credential-gcr configure-docker --registries=asia-southeast1-docker.pkg.dev
-
+    # Managed CPU jobs already pulled the image and pass its local ID.
     - name: Pull container
+      if: "!startsWith(inputs.container-image, 'sha256:')"
       shell: bash -x -e -u -o pipefail {0}
+      env:
+        CONTAINER_IMAGE: ${{ inputs.container-image }}
       run: |
         echo "::group::Pull container"
-        docker pull ${{ inputs.container-image }}
+        docker pull "$CONTAINER_IMAGE"
         echo "::endgroup::"
 
     - name: Compute unit Testmon cache identity
