@@ -858,9 +858,19 @@ class TestDSv4HybridAttentionForwardBackward:
 
         hidden = torch.randn(256, 2, self.config.hidden_size, device="cuda", dtype=torch.bfloat16)
         try:
-            ref_in = hidden.clone().requires_grad_(True)
-            ref_out, _ = ref_attn(hidden_states=ref_in, attention_mask=None)
-            ref_out.float().sum().backward()
+            ref_runs = []
+            for _ in range(2):
+                ref_attn.zero_grad(set_to_none=True)
+                ref_in = hidden.clone().requires_grad_(True)
+                ref_out, _ = ref_attn(hidden_states=ref_in, attention_mask=None)
+                ref_out.float().sum().backward()
+                ref_runs.append(
+                    (
+                        ref_out.detach(),
+                        ref_in.grad.clone(),
+                        [None if p.grad is None else p.grad.clone() for p in ref_attn.parameters()],
+                    )
+                )
 
             PipelineOffloadManager.reset_instance()
             PipelineOffloadManager.get_instance().init_model_chunk_offload_handler(
@@ -874,12 +884,23 @@ class TestDSv4HybridAttentionForwardBackward:
         finally:
             PipelineOffloadManager.reset_instance()
 
+        (ref_out, ref_in_grad, ref_grads), (_, again_in_grad, again_grads) = ref_runs
+
+        def tol(a, b):
+            return 4 * (a.float() - b.float()).abs().max().item()
+
         torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
-        torch.testing.assert_close(offload_in.grad, ref_in.grad, rtol=1e-1, atol=1e-1)
-        for param, ref_param in zip(attn.parameters(), ref_attn.parameters(), strict=True):
-            assert (param.grad is None) == (ref_param.grad is None)
-            if ref_param.grad is not None:
-                torch.testing.assert_close(param.grad, ref_param.grad, rtol=1e-1, atol=1e-1)
+        torch.testing.assert_close(
+            offload_in.grad, ref_in_grad, rtol=0, atol=tol(again_in_grad, ref_in_grad)
+        )
+        for param, ref_grad, again_grad in zip(
+            attn.parameters(), ref_grads, again_grads, strict=True
+        ):
+            assert (param.grad is None) == (ref_grad is None)
+            if ref_grad is not None:
+                torch.testing.assert_close(
+                    param.grad, ref_grad, rtol=0, atol=tol(again_grad, ref_grad)
+                )
 
 
 # ===========================================================================
