@@ -23,9 +23,20 @@ _BACKEND_MODULE_NAME_BY_BACKEND = {
     "tilelang": "megatron.core.transformer.experimental_attention_variant.dsa_tilelang_kernels",
     "cudnn": "megatron.core.transformer.experimental_attention_variant.dsa_cudnn_kernels",
 }
+_DSA_INDEXER_TOPK_TIE_BREAK_MODES = {None: None, "none": 0, "small": 1, "large": 2}
 _BACKEND: Optional[ModuleType] = None
 _BACKEND_SELECTION: Optional[str] = None
 _LOGGER = logging.getLogger(__name__)
+
+
+def resolve_dsa_indexer_topk_tie_break(tie_break: Optional[str]) -> Optional[int]:
+    """Map ``dsa_indexer_topk_tie_break`` config values to cuDNN integer tie-break modes."""
+    if tie_break not in _DSA_INDEXER_TOPK_TIE_BREAK_MODES:
+        raise ValueError(
+            "dsa_indexer_topk_tie_break must be None, 'none', 'small', or 'large', got "
+            f"{tie_break!r}."
+        )
+    return _DSA_INDEXER_TOPK_TIE_BREAK_MODES[tie_break]
 
 
 def _get_dsa_kernel_backend(config: TransformerConfig) -> str:
@@ -166,6 +177,18 @@ def run_fused_qk_topk(
         use_local_indexer_varlen=use_local_indexer_varlen,
         single_packed_thd_sequence=single_packed_thd_sequence,
     )
+    backend_kwargs = _packed_layout_hook_kwargs(
+        fn,
+        varlen_is_plain_causal=varlen_is_plain_causal,
+        packed_thd_causal_identity_layout=use_local_indexer_varlen,
+        packed_thd_single_sequence=single_packed_thd_sequence,
+    )
+    if config.dsa_kernel_backend == "cudnn":
+        topk_tie_break = resolve_dsa_indexer_topk_tie_break(config.dsa_indexer_topk_tie_break)
+        if topk_tie_break is not None:
+            backend_kwargs["topk_tie_break"] = topk_tie_break
+        else:
+            backend_kwargs.update(filter_kwargs_for_callable(fn, {"topk_tie_break": None}))
     result = fn(
         q=q,
         k=k,
@@ -182,12 +205,7 @@ def run_fused_qk_topk(
         local_packed_cp_query_len=local_packed_cp_query_len,
         packed_seq_params=packed_seq_params,
         cp_size=cp_size,
-        **_packed_layout_hook_kwargs(
-            fn,
-            varlen_is_plain_causal=varlen_is_plain_causal,
-            packed_thd_causal_identity_layout=use_local_indexer_varlen,
-            packed_thd_single_sequence=single_packed_thd_sequence,
-        ),
+        **backend_kwargs,
     )
     if result is None:
         _log_declined_hook(config, "run_fused_qk_topk", "backend returned None")
@@ -386,6 +404,7 @@ def run_fused_dsa_attention(
 
 
 __all__ = [
+    "resolve_dsa_indexer_topk_tie_break",
     "run_fused_absorbed_sparse_attention",
     "run_fused_dsa_attention",
     "run_fused_qk_topk",
