@@ -100,6 +100,19 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
         )
         self._offloads_releasing_cache = 0
         if self._host_offload is not None:
+            if any(
+                model_chunk.config.cuda_graph_impl == "full_iteration"
+                for model_chunk in self.model_chunks
+            ):
+                raise ValueError(
+                    "megatron_fsdp_offload_optimizer_state is not supported with "
+                    "full-iteration CUDA graphs."
+                )
+            if config.optimizer_cuda_graph:
+                raise ValueError(
+                    "megatron_fsdp_offload_optimizer_state is not supported with "
+                    "optimizer CUDA graphs."
+                )
             # Start the reload when the step's backward work has been enqueued, so the copies
             # overlap the last gradient reductions instead of delaying the optimizer step.
             for model_chunk in self.model_chunks:
