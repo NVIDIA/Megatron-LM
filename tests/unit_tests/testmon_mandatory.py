@@ -86,14 +86,18 @@ def mandatory_files(patterns: list[str], bucket: str, ignored: set[str]) -> list
 def merge_selection(selection: Path, files: list[str]) -> list[str]:
     """Rewrite a Testmon selection so whole mandatory files replace their individual node IDs."""
     mandatory = set(files)
-    selected = [
-        nodeid
-        for nodeid in selection.read_text().splitlines()
-        if nodeid and nodeid.split("::", 1)[0] not in mandatory
-    ]
-    merged = sorted(set(selected) | mandatory)
-    selection.write_text("".join(f"{nodeid}\n" for nodeid in merged))
-    return merged
+    merged: dict[str, None] = {}
+    for nodeid in selection.read_text().splitlines():
+        if not nodeid:
+            continue
+        test_file = nodeid.split("::", 1)[0]
+        merged[test_file if test_file in mandatory else nodeid] = None
+    for test_file in files:
+        if test_file:
+            merged[test_file] = None
+    result = list(merged)
+    selection.write_text("".join(f"{nodeid}\n" for nodeid in result))
+    return result
 
 
 def _parser() -> argparse.ArgumentParser:

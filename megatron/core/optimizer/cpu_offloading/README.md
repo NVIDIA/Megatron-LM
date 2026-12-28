@@ -57,7 +57,11 @@ The normal tensor-state staging bound is therefore about
 `2 * optimizer_state_offload_chunk_size_mb` per manager that is actively stepping, not one
 chunk; a single parameter's atomic tensor-state payload can exceed the target and produces a
 runtime warning. Each window is one byte buffer per device shared by every state dtype, so
-chunks that mix FP32 and BF16 state or masters reuse it rather than adding to the bound. A chain
+chunks that mix FP32, BF16, and scaled FP16 state or masters reuse it rather than adding to the
+bound. For precision-aware TE `FusedAdam` with FP16 moments (`--exp-avg-dtype fp16`,
+`--exp-avg-sq-dtype fp16`), the per-tensor FP32 scaling metadata in `optimizer._scales` follows the
+exact same CPU↔CUDA chunk lifetime as its owning FP16 state tensor so state and scale always share
+a device. A chain
 of managers, such as dense and expert `DistributedOptimizer` children or the outer split Muon +
 Adam chain, steps them one after another: only the first child restores its first chunk ahead of
 the update, and each later child restores its own when its step begins.
