@@ -157,6 +157,7 @@ class MegatronLocal(MegatronChatInterface, InferenceServer):
                     "multimodal_prompt_config",
                     None,
                 ),
+                allowed_media_domains=inference_engine.context.config.allowed_media_domains,
             )
         else:
             client = None

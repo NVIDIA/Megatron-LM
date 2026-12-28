@@ -134,7 +134,17 @@ _REMOTE_URL = "https://example.com/cat.png"
             "example.com exceeds 5 byte limit",
             id="remote-over-limit",
         ),
-        pytest.param("http:///a.png", None, None, None, [], "Invalid media URL", id="no-host"),
+        *(
+            pytest.param(
+                f"{origin}/cat.png", None, None, None, [], "Media URL is not allowed", id=case
+            )
+            for case, origin in (
+                ("no-host", "http://"),
+                ("different-host", "https://other.example"),
+                ("different-scheme", "http://example.com"),
+                ("different-port", "https://example.com:8443"),
+            )
+        ),
         pytest.param(
             "ftp://example.com/a.png",
             None,
@@ -145,7 +155,13 @@ _REMOTE_URL = "https://example.com/cat.png"
             id="ftp",
         ),
         pytest.param(
-            "file:///etc/passwd", None, None, None, [], "Unsupported media URL scheme", id="file"
+            "file://server/a.png",
+            None,
+            None,
+            None,
+            [],
+            "Unsupported media URL scheme",
+            id="file-host",
         ),
         pytest.param(
             "data:image/png;base64",
@@ -195,7 +211,7 @@ def test_extract_media_url_bytes(
     response = _FakeMediaResponse(data)
 
     def resolve(host):
-        del host
+        assert resolved is not None, f"unexpected DNS lookup for {host}"
         if isinstance(resolved, Exception):
             raise resolved
         return resolved
@@ -211,9 +227,48 @@ def test_extract_media_url_bytes(
     expectation = pytest.raises(ValueError, match=error) if error else contextlib.nullcontext()
 
     with expectation:
-        assert _extract_media_url_bytes(url, max_fetch_bytes=max_fetch_bytes) == data
+        actual = _extract_media_url_bytes(
+            url,
+            max_fetch_bytes=max_fetch_bytes,
+            allowed_media_domains=[
+                "https://example.com",
+                "https://nowhere.invalid",
+                "http://media.example",
+            ],
+        )
+        assert actual == data
 
     assert response.read_sizes == expected_read_sizes
+
+
+@pytest.mark.parametrize(
+    ("allowed_root", "max_fetch_bytes", "error"),
+    [
+        pytest.param("media files", None, None, id="unbounded"),
+        pytest.param("media files", 5, None, id="at-limit"),
+        pytest.param("media files", 4, "exceeds 4 byte limit", id="over-limit"),
+        pytest.param(None, None, "Media URL path is not allowed", id="default-deny"),
+        pytest.param("other", None, "Media URL path is not allowed", id="outside-root"),
+    ],
+)
+def test_extract_media_url_bytes_local_file(tmp_path, allowed_root, max_fetch_bytes, error):
+    image = tmp_path / "media files" / "images" / "cat.png"
+    image.parent.mkdir(parents=True)
+    image.write_bytes(b"image")
+    allowed_media_domains = None
+    if allowed_root is not None:
+        root = tmp_path / allowed_root
+        root.mkdir(exist_ok=True)
+        allowed_media_domains = [root.as_uri()]
+
+    expectation = pytest.raises(ValueError, match=error) if error else contextlib.nullcontext()
+    with expectation:
+        actual = _extract_media_url_bytes(
+            image.as_uri(),
+            max_fetch_bytes=max_fetch_bytes,
+            allowed_media_domains=allowed_media_domains,
+        )
+        assert actual == b"image"
 
 
 @pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
@@ -227,39 +282,53 @@ def test_media_fetch_refuses_redirects(code):
     assert error.value.code == code
 
 
-@pytest.mark.parametrize(
-    "block",
-    [
-        {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
-        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AA=="}},
-    ],
-    ids=["image", "video"],
-)
-def test_extract_multimodal_forwards_fetch_limit_to_media_urls(block):
-    url = block[block["type"]]["url"]
-    messages = [{"role": "user", "content": [block]}]
-    with mock.patch.object(
-        chat_renderer_module, "_extract_media_url_bytes", return_value=b"media"
-    ) as extract:
-        _, image_bytes_list, video_bytes_list, _ = _extract_multimodal_from_messages(
-            messages, max_fetch_bytes=123
+def test_extract_multimodal_fetches_allowed_image():
+    messages = [_user([{"type": "image_url", "image_url": {"url": _REMOTE_URL}}])]
+    response = _FakeMediaResponse(b"image")
+    with (
+        mock.patch.object(socket, "gethostbyname", return_value=_PUBLIC_ADDRESS),
+        mock.patch.object(chat_renderer_module._no_redirect_opener, "open", return_value=response),
+    ):
+        _, images, _, _ = _extract_multimodal_from_messages(
+            messages, max_fetch_bytes=5, allowed_media_domains=["https://example.com"]
         )
 
-    assert image_bytes_list + video_bytes_list == [b"media"]
-    extract.assert_called_once_with(url, max_fetch_bytes=123)
+    assert images == [b"image"]
+    assert response.read_sizes == [6]
+
+
+def test_extract_multimodal_rejects_remote_image_by_default():
+    messages = [_user([{"type": "image_url", "image_url": {"url": _REMOTE_URL}}])]
+    with (
+        mock.patch.object(socket, "gethostbyname") as resolve,
+        mock.patch.object(chat_renderer_module._no_redirect_opener, "open") as fetch,
+        pytest.raises(ValueError, match="Media URL is not allowed"),
+    ):
+        _extract_multimodal_from_messages(messages)
+
+    resolve.assert_not_called()
+    fetch.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_chat_endpoint_bounds_remote_media_by_max_content_length():
-    app = build_app(CHAT_PATH, ReplyingClient([]), MAX_CONTENT_LENGTH=2**30)
+    app = build_app(
+        CHAT_PATH,
+        ReplyingClient([]),
+        MAX_CONTENT_LENGTH=1024,
+        allowed_media_domains=["https://example.com"],
+    )
+    messages = [_user([{"type": "image_url", "image_url": {"url": _REMOTE_URL}}])]
+    media = _FakeMediaResponse(b"x" * 1025)
 
-    with mock.patch.object(
-        chat_renderer_module, "_extract_multimodal_from_messages", side_effect=ValueError("stop")
-    ) as extract:
-        response = await app.test_client().post(CHAT_PATH, json=CHAT_BODY)
+    with (
+        mock.patch.object(socket, "gethostbyname", return_value=_PUBLIC_ADDRESS),
+        mock.patch.object(chat_renderer_module._no_redirect_opener, "open", return_value=media),
+    ):
+        response = await app.test_client().post(CHAT_PATH, json={"messages": messages})
 
     assert response.status_code == 400
-    assert extract.call_args.args[1] == 2**30
+    assert "exceeds 1024 byte limit" in await response.get_data(as_text=True)
 
 
 # --- multimodal message extraction --------------------------------------------

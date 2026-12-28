@@ -133,23 +133,25 @@ def test_sampling_config_reaches_frontend_process(monkeypatch):
 
     captured = {}
 
-    async def fake_run_text_gen_server(*args):
+    async def fake_run_text_gen_server(*args, allowed_media_domains):
         captured["run_args"] = args
+        captured["allowed_media_domains"] = allowed_media_domains
         args[-1].send(True)  # the replica signals once it listens
 
     class FakeProcess:
         pid = 123
 
-        def __init__(self, *, target, args, daemon):
+        def __init__(self, *, target, args, daemon, kwargs):
             self.target = target
             self.args = args
+            self.kwargs = kwargs
             self.daemon = daemon
             self.started = False
             self.sentinel = os.pipe()[0]  # never readable: the fake replica stays alive
 
         def start(self):
             self.started = True
-            self.target(*self.args)
+            self.target(*self.args, **self.kwargs)
 
     class FakeSocket:
         def getsockname(self):
@@ -186,6 +188,7 @@ def test_sampling_config_reaches_frontend_process(monkeypatch):
         eval_mode=True,
         max_inflight_requests=7,
         max_inflight_bytes=2**31,
+        allowed_media_domains=["https://example.com", "file:///mnt/images"],
     )
 
     # The port is taken from the socket; no fd is handed to the replica, which
@@ -212,6 +215,7 @@ def test_sampling_config_reaches_frontend_process(monkeypatch):
         7,
         2**31,
     )
+    assert captured["allowed_media_domains"] == ["https://example.com", "file:///mnt/images"]
     assert captured["socket_closed"] is True
     assert server._SERVER_PROCESSES[0].daemon is True
     assert server._SERVER_PROCESSES[0].started is True
@@ -234,7 +238,7 @@ def _patch_replica_launch(monkeypatch):
     class FakeProcess:
         pid = 1
 
-        def __init__(self, *, target, args, daemon) -> None:
+        def __init__(self, *, target, args, daemon, kwargs) -> None:
             *_, replica_requests, replica_budget, self._ready_conn = args
             budgets.append(replica_budget)
             budgets.requests.append(replica_requests)
@@ -379,6 +383,7 @@ async def test_frontend_process_exposes_sampling_config_and_stops_client(monkeyp
         eval_mode=True,
         max_inflight_requests=7,
         max_inflight_bytes=2**31,
+        allowed_media_domains=["https://example.com", "file:///mnt/images"],
     )
 
     app_config = captured["app"].config
@@ -396,6 +401,7 @@ async def test_frontend_process_exposes_sampling_config_and_stops_client(monkeyp
     assert app_config["default_top_p"] == 0.8
     assert app_config["default_top_k"] == 5
     assert app_config["eval_mode"] is True
+    assert app_config["allowed_media_domains"] == ["https://example.com", "file:///mnt/images"]
     assert isinstance(captured["app"].asgi_app, server._InflightHTTPLimit)
     assert captured["app"].asgi_app.max_inflight_requests == 7
     assert captured["app"].asgi_app.max_inflight_bytes == 2**31
