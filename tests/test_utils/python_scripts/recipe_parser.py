@@ -121,7 +121,9 @@ def flatten_products(workload_manifest: dotdict) -> dotdict:
         if "products" not in product:
             continue
 
-        test_case = product["test_case"][0]
+        # Match unit_test_buckets.jq so the launcher resolves one workload for the CPU list.
+        cases = product["test_case"]
+        test_case = ",".join(cases) if product.get("runner") == "cpu" else cases[0]
         # Outer-level cadence (next to test_case) acts as a default for every
         # inner products block under this test_case. Inner cadence wins when
         # both are present.
@@ -341,13 +343,13 @@ def filter_by_tag(workload_manifests: List[dotdict], tag: str) -> List[dotdict]:
 
 
 def filter_by_test_cases(workload_manifests: List[dotdict], test_cases: str) -> List[dotdict]:
-    """Returns a workload with matching name. Raises an error if there no or more than a single workload."""
-    workload_manifests = list(
+    """Select a grouped workload once if any of its files were requested."""
+    requested = set(test_cases.split(","))
+    workload_manifests = [
         workload_manifest
         for workload_manifest in workload_manifests
-        for test_case in test_cases.split(",")
-        if workload_manifest["spec"]["test_case"] == test_case
-    )
+        if requested.intersection(workload_manifest["spec"]["test_case"].split(","))
+    ]
 
     if len(workload_manifests) == 0:
         logger.info("No test_case found!")

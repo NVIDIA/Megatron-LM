@@ -411,9 +411,14 @@ uses_mark() {
     return 1
 }
 
-# main_uses_mark MARK TARGET: a file the main launch collects under TARGET applies the mark.
+# main_uses_mark MARK TARGET...: any file collected by the main launch applies the mark.
 main_uses_mark() {
-    uses_mark "$1" "$2" "${IGNORE_ARGS[@]}" "${MAIN_ARGS[@]}"
+    local mark="$1" target
+    shift
+    for target; do
+        uses_mark "$mark" "$target" "${IGNORE_ARGS[@]}" "${MAIN_ARGS[@]}" && return 0
+    done
+    return 1
 }
 
 # launch_profile PHASE MODE PROFILE DEVICES APPEND LAUNCH SHARD LAUNCH_ARGS...: one profile's
@@ -756,8 +761,8 @@ run_bucket() {
     if [[ "$mode" == full && "$phase" == experimental ]]; then
         # Without pytest.mark.experimental a launch selects nothing in this phase; skip it,
         # which otherwise starts every rank only to deselect every test.
-        if (( ${#main[@]} )) && ! main_uses_mark experimental "${main[0]}"; then
-            echo "No experimental tests in ${main[0]}; skipping the experimental launch."
+        if (( ${#main[@]} )) && ! main_uses_mark experimental "${main[@]}"; then
+            echo "No experimental tests in ${main[*]}; skipping the experimental launch."
             main=()
         fi
         if [[ "$profiles" == true ]] \
@@ -813,7 +818,8 @@ run_full_tests() {
     local phase
     local -a launch
     start_bucket_shard_records
-    UNIT_TARGETS=("$(echo "$BUCKET" | sed 's|/\*\*/\*\.py$||')")
+    # Grouped CPU suites pass their file paths as one comma-separated bucket.
+    IFS=, read -r -a UNIT_TARGETS <<< "$(echo "$BUCKET" | sed 's|/\*\*/\*\.py$||')"
     for i in $(seq $UNIT_TEST_REPEAT); do
         for phase in prod experimental; do
             [[ "$phase" != experimental || "$TAG" == latest ]] || continue
@@ -867,8 +873,8 @@ run_testmon_phase() {
         --phase "$phase"
         --
     )
-    # The last pytest argument is the bucket directory.
-    UNIT_TARGETS=("${@: -1}")
+    # The last argument is the bucket directory or a comma-separated list of files.
+    IFS=, read -r -a UNIT_TARGETS <<< "${*: -1}"
     run_bucket "$phase" "$mode" "${launch[@]}" "${@:1:$#-1}"
 }
 

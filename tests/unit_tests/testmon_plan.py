@@ -41,7 +41,9 @@ def _bucket_files(
     except yaml.YAMLError as error:
         raise ValueError(f"invalid mandatory-test configuration: {error}") from error
     all_buckets = [case for product in recipe["products"] for case in product["test_case"]]
-    bucket_files = set(expand_pattern(str(root / bucket)))
+    # Resolve each explicit file against the checkout, including for mandatory tests.
+    rooted_bucket = ",".join(str(root / path) for path in bucket.split(","))
+    bucket_files = set(expand_pattern(rooted_bucket))
     ignored = {str(root / path) for path in PLATFORM_EXCLUSIONS.get(recipe_path.parent.name, ())}
     for test_case in all_buckets:
         if test_case != bucket and is_child_of_bucket(test_case, bucket):
@@ -62,7 +64,7 @@ def _bucket_files(
     mandatory = [
         str(Path(path).relative_to(root))
         for path in mandatory_files(
-            [str(root / pattern) for pattern in patterns], str(root / bucket), ignored
+            [str(root / pattern) for pattern in patterns], rooted_bucket, ignored
         )
     ]
     return tests, mandatory
