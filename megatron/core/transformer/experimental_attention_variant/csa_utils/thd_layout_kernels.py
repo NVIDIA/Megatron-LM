@@ -1147,11 +1147,27 @@ class CPCompressorLayout(NamedTuple):
     global_start: int
     cp_size: int
 
+    @property
+    def requires_split_projection(self) -> bool:
+        """Contiguous ranks can project the compacted input in a single call."""
+        return False
+
+    def compressor_boundary(self, boundary: torch.Tensor) -> torch.Tensor:
+        """Use the last compressor window of the contiguous predecessor."""
+        if boundary.shape[0] < self.boundary_rows:
+            raise ValueError("CP boundary is shorter than the compressor halo.")
+        return boundary[-self.boundary_rows :]
+
 
 class PackedZigzagCompressorLayout(CPCompressorLayout):
     """A ragged zigzag map addresses the entire halo buffer."""
 
     __slots__ = ()
+
+    @property
+    def requires_split_projection(self) -> bool:
+        """Zigzag projections consume separate local and halo inputs."""
+        return True
 
     def compressor_boundary(self, boundary: torch.Tensor) -> torch.Tensor:
         """Return all halo rows in the exchange order."""
