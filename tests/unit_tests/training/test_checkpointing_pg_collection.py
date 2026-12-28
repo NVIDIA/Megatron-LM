@@ -461,6 +461,43 @@ def _stand_in_collection(**groups):
     return ProcessGroupCollection(**{**fields, **groups})
 
 
+def test_legacy_optimizer_load_uses_selected_iteration_and_model_rank(
+    request, run_config, tmp_path
+):
+    """An iteration directory and the model's TP rank select the same shard for both reads."""
+    args = request.getfixturevalue("create_ckpt_load_args")
+    directory = tmp_path / "iter_0000005"
+    shard = directory / "mp_rank_01"
+    shard.mkdir(parents=True)
+    (directory / "run_config.yaml").write_text("{}")
+    _legacy_checkpoint_args(args, directory)
+    run_config.optimizer.use_distributed_optimizer = True
+    model = MockModel(TransformerConfig(num_layers=1, kv_channels=1))
+    torch.save(
+        {"iteration": 5, "checkpoint_version": 3.0, "model": model.state_dict(), "optimizer": {}},
+        shard / "model_optim_rng.pt",
+    )
+    optimizer = mock.Mock(is_stub_optimizer=False, param_groups=[])
+    one = _StandInGroup(rank=0, size=1)
+    groups = ProcessGroupCollection(
+        tp=_StandInGroup(rank=1, size=2), pp=one, cp=one, ep=one, dp=one, dp_cp=one, expt_dp=one
+    )
+
+    with _no_global_grid():
+        load_checkpoint(
+            [model],
+            optimizer,
+            None,
+            pg_collection=groups,
+            restore_training_state=True,
+            load_rng=False,
+        )
+
+    optimizer.load_parameter_state.assert_called_once_with(
+        str(shard / "distrib_optim.pt"), update_legacy_format=False
+    )
+
+
 def test_legacy_load_reads_the_shard_of_the_stand_in_ranks(ckpt_args, tmp_path_dist_ckpt):
     """Offline tools walk the legacy shards by the ranks of their stand-in groups."""
     config = TransformerConfig(num_layers=1, kv_channels=1)
