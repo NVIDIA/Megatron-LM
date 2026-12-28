@@ -87,7 +87,9 @@ def test_registered_test_imports_kernel(entry):
         return
     sources = {_module_of(src) for src in entry.sources if src.endswith(".py")}
     for test in entry.tests:
-        is_replay_module = test.startswith("tests/unit_tests/determinism/kernels/") or (
+        is_replay_module = test.startswith(
+            ("tests/unit_tests/determinism/kernels/", "tests/unit_tests/bridge/determinism/")
+        ) or (
             test.startswith("tests/unit_tests/context_parallel/runtime/")
             and test.endswith("_replay.py")
         )

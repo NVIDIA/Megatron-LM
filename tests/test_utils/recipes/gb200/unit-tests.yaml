@@ -129,6 +129,14 @@ products:
         scope: [unit-tests]
         n_repeat: [1]
         time_limit: [1800]
+  # Bridge can use CUDA multicast. Isolate it from tests using NCCL symmetric memory.
+  - test_case: [tests/unit_tests/bridge/**/*.py]
+    products:
+      - environment: [dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
   - test_case: [tests/unit_tests/transformer/moe/**/*.py]
     products:
       - environment: [dev]
