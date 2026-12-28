@@ -177,45 +177,39 @@ def _fixed_p2p_shape_config(config_cls=ModelParallelConfig, **overrides):
 @pytest.mark.parametrize("alignment", ["max", 2048])
 def test_pipeline_p2p_fixed_shape_accepts_full_length_padding(alignment):
     config = _fixed_p2p_shape_config(pad_packed_seq_alignment=alignment)
-
-    assert config.pipeline_p2p_fixed_shape
-    assert config.variable_seq_lengths
+    assert config.pipeline_p2p_fixed_shape and config.variable_seq_lengths
 
 
-def test_pipeline_p2p_fixed_shape_requires_sequence_packing():
-    with pytest.raises(ValueError, match="requires a sequence_packing_scheduler"):
-        _fixed_p2p_shape_config(sequence_packing_scheduler=None)
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"sequence_packing_scheduler": None}, "requires a sequence_packing_scheduler"),
+        ({"pad_packed_seq_alignment": None}, "requires pad_packed_seq_alignment='max'"),
+        ({"pad_packed_seq_alignment": 128}, "requires pad_packed_seq_alignment='max'"),
+        (
+            {"sequence_packing_scheduler": None, "dynamic_context_parallel": True},
+            "not supported with dynamic_context_parallel",
+        ),
+        (
+            {
+                "tensor_model_parallel_size": 4,
+                "sequence_parallel": True,
+                "max_seqlen_per_dp_cp_rank": 18,
+                "pad_packed_seq_alignment": 18,
+            },
+            "divisible by tensor_model_parallel_size",
+        ),
+    ],
+)
+def test_pipeline_p2p_fixed_shape_validation_errors(overrides, match):
+    with pytest.raises(ValueError, match=match):
+        _fixed_p2p_shape_config(**overrides)
 
 
-@pytest.mark.parametrize("alignment", [None, 128])
-def test_pipeline_p2p_fixed_shape_requires_full_length_padding(alignment):
-    with pytest.raises(ValueError, match="requires pad_packed_seq_alignment='max'"):
-        _fixed_p2p_shape_config(pad_packed_seq_alignment=alignment)
-
-
-def test_pipeline_p2p_fixed_shape_rejects_dynamic_context_parallel():
-    with pytest.raises(ValueError, match="not supported with dynamic_context_parallel"):
-        _fixed_p2p_shape_config(sequence_packing_scheduler=None, dynamic_context_parallel=True)
-
-
-def test_pipeline_p2p_fixed_shape_requires_tp_divisible_length_with_sequence_parallel():
-    with pytest.raises(ValueError, match="divisible by tensor_model_parallel_size"):
-        _fixed_p2p_shape_config(
-            tensor_model_parallel_size=4,
-            sequence_parallel=True,
-            max_seqlen_per_dp_cp_rank=18,
-            pad_packed_seq_alignment=18,
-        )
-
-
-def test_pipeline_p2p_fixed_shape_warns_when_mtp_standalone():
+def test_pipeline_p2p_fixed_shape_warns_when_mtp_standalone(monkeypatch):
+    monkeypatch.setattr(transformer_config_module, "is_te_min_version", lambda _: True)
     with pytest.warns(UserWarning, match="no effect when mtp_standalone"):
         _fixed_p2p_shape_config(mtp_standalone=True)
-
-
-def test_pipeline_p2p_fixed_shape_warns_for_layout_derived_standalone_mtp(monkeypatch):
-    # The flexible layout derives mtp_standalone after the base config has been validated.
-    monkeypatch.setattr(transformer_config_module, "is_te_min_version", lambda _: True)
     with pytest.warns(UserWarning, match="no effect when mtp_standalone"):
         config = _fixed_p2p_shape_config(
             TransformerConfig,
@@ -227,5 +221,4 @@ def test_pipeline_p2p_fixed_shape_warns_for_layout_derived_standalone_mtp(monkey
             pipeline_model_parallel_layout="Et|t|tm|L",
             mtp_num_layers=1,
         )
-
     assert config.mtp_standalone

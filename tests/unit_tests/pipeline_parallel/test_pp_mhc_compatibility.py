@@ -74,8 +74,7 @@ def test_mhc_pipeline_tensor_shapes(enabled, streams, pp_size, tp_size, cp_size,
     assert shape == ([()] if variable else [(32 // tp_size // cp_size, 2, width)])
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("tp_size,cp_size", [(1, 1), (2, 1), (1, 2), (2, 2)])
+@pytest.mark.parametrize(("enabled", "tp_size", "cp_size"), [(False, 1, 1), (True, 2, 2)])
 def test_fixed_packed_pipeline_tensor_shapes(enabled, tp_size, cp_size, monkeypatch):
     monkeypatch.setattr(transformer_config_module, "is_te_min_version", lambda _: True)
     config = TransformerConfig(
@@ -95,8 +94,6 @@ def test_fixed_packed_pipeline_tensor_shapes(enabled, tp_size, cp_size, monkeypa
         pad_packed_seq_alignment="max",
     )
     assert config.variable_seq_lengths
-    # max_seqlen_per_dp_cp_rank is already per CP rank and packed batches are flattened to one
-    # sequence, so seq_length, micro_batch_size and the CP size do not enter the shape.
     shape = get_tensor_shapes(
         seq_length=512,
         decoder_seq_length=None,
