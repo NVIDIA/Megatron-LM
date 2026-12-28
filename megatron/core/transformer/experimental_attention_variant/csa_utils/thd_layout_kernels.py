@@ -1189,7 +1189,9 @@ def _cp_compressor_capacity(l_local: int, ratio: int) -> Tuple[int, int]:
 
 def _compressor_row_maps(
     cu_seqlens: torch.Tensor, global_start: int, l_local: int, ratio: int, d_comp: int, c_cap: int
-) -> Tuple[torch.Tensor, ...]:
+) -> Tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+]:
     """Launch the compaction row-map kernel for the rows ``[global_start, +l_local)``.
 
     Returns ``(compact_to_source, source_to_compact, group_ids, position_ids, local_cu,
@@ -1284,7 +1286,7 @@ def merge_cp_zigzag_compressor_maps(
     segment_rows: int,
     c_cap: int,
     ratio: int,
-) -> Tuple[torch.Tensor, ...]:
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Merge the compaction maps of a zigzag rank's two segments into one layout.
 
     Each entry of ``segment_maps`` is ``(compact_to_source, source_to_compact, group_ids,
@@ -1391,7 +1393,7 @@ def build_cp_zigzag_compressor_layout(
         cu_seqlens, cu_seqlens_compressed, segment_rows, 2 * cp_size, ratio, d_comp, c_cap
     )
     merged = merge_cp_zigzag_compressor_maps(
-        tuple(segment_map[:4] for segment_map in segment_maps), d_comp, segment_rows, c_cap, ratio
+        (segment_maps[0][:4], segment_maps[1][:4]), d_comp, segment_rows, c_cap, ratio
     )
     return _MirroredCompressorLayout(
         *merged,

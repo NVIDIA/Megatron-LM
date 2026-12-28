@@ -1325,8 +1325,12 @@ class Compressor(MegatronModule):
         # request a single overwrite of main_grad. Preserve their single-call
         # contract instead of splitting a projection into two invocations.
         projected_kv_score = None
-        zigzag = isinstance(layout, thd_layout_kernels.PackedZigzagCompressorLayout)
-        if zigzag and (pre_compacted_hidden is not None or self._cp_requires_single_projection()):
+        zigzag = (
+            layout if isinstance(layout, thd_layout_kernels.PackedZigzagCompressorLayout) else None
+        )
+        if zigzag is not None and (
+            pre_compacted_hidden is not None or self._cp_requires_single_projection()
+        ):
             raise NotImplementedError(
                 "The zigzag CP compressor layout supports only the split projection path; "
                 "delay_wgrad_compute and FSDP-wrapped compressor weights are not supported."
@@ -1343,8 +1347,8 @@ class Compressor(MegatronModule):
                 self.compress_ratio,
             )
         else:
-            if zigzag:
-                boundary = layout.compressor_boundary(boundary_hidden)
+            if zigzag is not None:
+                boundary = zigzag.compressor_boundary(boundary_hidden)
             else:
                 if boundary_hidden.shape[0] < layout.boundary_rows:
                     raise ValueError("CP boundary is shorter than the compressor halo.")
