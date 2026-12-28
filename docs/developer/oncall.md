@@ -18,21 +18,25 @@ The oncall's primary responsibility is:
 
 **Goal: triage, assign, and ensure assignees respond in a timely manner.**
 
-3-4 times per working day you should check if there are any new issues with the 
-[community-request](https://github.com/NVIDIA/Megatron-LM/issues?q=is%3Aissue%20state%3Aopen%20label%3Acommunity-request) 
-label. You should also check for issues that are out-of-SLA with the 
-[waiting-on-maintainers](https://github.com/NVIDIA/Megatron-LM/issues?q=is%3Aissue%20state%3Aopen%20label%3Awaiting-on-maintainers%20sort%3Aupdated-desc) 
-label.
+Automation adds the active on-call engineer as an assignee when an open issue
+receives the `community-request` label. Existing assignees stay assigned.
 
-We have a useful Claude tool that will send a Slack DM with context to the assignee:
+Check for new requests 3–4 times per working day. Also check for issues that
+have exceeded the maintainer response SLA. [Community requests](https://github.com/NVIDIA/Megatron-LM/issues?q=is%3Aissue%20state%3Aopen%20label%3Acommunity-request) · [Waiting on maintainers](https://github.com/NVIDIA/Megatron-LM/issues?q=is%3Aissue%20state%3Aopen%20label%3Awaiting-on-maintainers%20sort%3Aupdated-desc)
 
-- if you know who to assign: comment `/claude assign @gh-username`
-- if you do not know who to assign: comment `/claude assign` and Claude will figure it out for you
-  - the assignee may reach out to you if there is a mistake, do your best to find another assignee
+Maintainers can use `/claude assign` on an unassigned issue or hand off an issue
+whose sole assignee was added by the on-call automation. The command sends the
+new owner a Slack DM with context.
+
+- Comment `/claude assign @gh-username` to choose the new owner.
+- Comment `/claude assign` to have Claude identify the new owner.
 
 ## PR Responsibilities
 
 **Goal: maintain our high-quality bar, launch CI, get approvals, and merge PRs.**
+
+For PRs targeting `main`, automation adds the active on-call engineer as an assignee
+once the PR has the `community-request` label and passes the **Ready for review** gate.
 
 ### PR Checklist
 

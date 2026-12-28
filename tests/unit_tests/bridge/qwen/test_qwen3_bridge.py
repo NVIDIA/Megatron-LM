@@ -26,12 +26,12 @@ import torch
 import torch.nn.functional as F
 from transformers import Qwen2Config, Qwen3Config, Qwen3ForCausalLM
 
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.transformers_compat import rope_theta_from_hf
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.conversion.transformers_compat import rope_theta_from_hf
-from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
-from megatron.bridge.models.qwen.qwen3_bridge import Qwen3Bridge
+from megatron.bridge.models.common.gpt.model_config import BridgeGPTModelConfig
+from megatron.bridge.models.qwen.qwen3.qwen3_bridge import Qwen3Bridge
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
@@ -433,7 +433,7 @@ class TestAutoBridgeIntegration:
         with open(tokenizer_json_path, "w") as f:
             json.dump(tokenizer_data, f, indent=2)
 
-    @patch("megatron.bridge.models.conversion.auto_bridge.PreTrainedCausalLM.from_pretrained")
+    @patch("megatron.bridge.conversion.auto_bridge.PreTrainedCausalLM.from_pretrained")
     @patch("transformers.AutoConfig.from_pretrained")
     def test_from_pretrained_with_temp_dir(self, mock_autoconfig, mock_pretrained, qwen3_configs):
         """Test AutoBridge.from_hf_pretrained with temporary directory."""
@@ -461,7 +461,7 @@ class TestAutoBridgeIntegration:
             mock_autoconfig.assert_called_once_with(temp_dir, trust_remote_code=False)
             mock_pretrained.assert_called_once_with(temp_dir)
 
-    @patch("megatron.bridge.models.conversion.auto_bridge.PreTrainedCausalLM.from_pretrained")
+    @patch("megatron.bridge.conversion.auto_bridge.PreTrainedCausalLM.from_pretrained")
     @patch("transformers.AutoConfig.from_pretrained")
     def test_from_pretrained_multiple_models(self, mock_autoconfig, mock_pretrained, qwen3_configs):
         """Test AutoBridge.from_hf_pretrained with different Qwen3 model configs."""
@@ -494,7 +494,7 @@ class TestAutoBridgeIntegration:
                 mock_autoconfig.reset_mock()
                 mock_pretrained.reset_mock()
 
-    @patch("megatron.bridge.models.conversion.auto_bridge.PreTrainedCausalLM.from_pretrained")
+    @patch("megatron.bridge.conversion.auto_bridge.PreTrainedCausalLM.from_pretrained")
     @patch("transformers.AutoConfig.from_pretrained")
     def test_from_pretrained_with_kwargs(self, mock_autoconfig, mock_pretrained, qwen3_configs):
         """Test AutoBridge.from_hf_pretrained with various kwargs."""

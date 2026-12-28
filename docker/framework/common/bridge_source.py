@@ -8,6 +8,7 @@ import importlib
 import importlib.metadata as metadata
 import importlib.util
 import inspect
+import io
 import json
 import logging
 import marshal
@@ -15,8 +16,10 @@ import os
 import re
 import subprocess
 import sys
+from collections import Counter
 from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
+from types import CodeType
 from urllib.parse import unquote, urlsplit
 
 LOGGER = logging.getLogger(__name__)
@@ -30,6 +33,169 @@ def git(root: Path, *args: str) -> str:
     ).strip()
 
 
+MAX_CONSTANT_MATCH_STEPS = 1_000_000
+# Retained reference fields and the cached public bytecode bytes. Local-name tuples
+# and co_lnotab are derived views, not independent serialized reference edges.
+CODE_REFERENCE_FIELDS = ("co_consts", "co_names", "co_code", "co_linetable", "co_exceptiontable")
+
+
+def same_constant_graph(expected: CodeType, observed: CodeType) -> bool:
+    """Compare code values and non-string sharing with bounded, iterative search."""
+    if marshal.dumps(expected, 2) != marshal.dumps(observed, 2):
+        return False
+    unordered = object()
+    keys = {}
+    allowed = (
+        CodeType,
+        tuple,
+        frozenset,
+        bytes,
+        int,
+        float,
+        complex,
+        bool,
+        type(None),
+        type(Ellipsis),
+    )
+
+    def value_key(value):
+        identity = id(value)
+        if identity not in keys:
+            keys[identity] = (type(value), marshal.dumps(value, 2))
+        return keys[identity]
+
+    def references(root):
+        counts, values, pending = Counter(), {}, [root]
+        while pending:
+            value = pending.pop()
+            if isinstance(value, str):
+                continue
+            if type(value) not in allowed:
+                raise ValueError("Unsupported conversion bytecode constant")
+            identity = id(value)
+            counts[identity] += 1
+            if identity in values:
+                continue
+            values[identity] = value
+            if isinstance(value, CodeType):
+                pending.extend(getattr(value, field) for field in CODE_REFERENCE_FIELDS)
+            elif isinstance(value, (tuple, frozenset)):
+                pending.extend(value)
+        profile = Counter((value_key(value), counts[key]) for key, value in values.items())
+        return counts, profile
+
+    expected_counts, expected_profile = references(expected)
+    observed_counts, observed_profile = references(observed)
+    if expected_profile != observed_profile:
+        return False
+    forward, reverse, trail, branches = {}, {}, [], []
+    pending = ((expected, observed), None)
+    steps = 0
+
+    def spend_step():
+        nonlocal steps
+        steps += 1
+        if steps > MAX_CONSTANT_MATCH_STEPS:
+            raise ValueError("Conversion bytecode constant matching exceeded its work limit")
+
+    def compatible(first, second):
+        spend_step()
+        if type(first) is not type(second) or value_key(first) != value_key(second):
+            return False
+        if isinstance(first, str):
+            return True
+        first_id, second_id = id(first), id(second)
+        return (
+            expected_counts[first_id] == observed_counts[second_id]
+            and forward.get(first_id, second_id) == second_id
+            and reverse.get(second_id, first_id) == first_id
+        )
+
+    def rollback(checkpoint):
+        while len(trail) > checkpoint:
+            candidates, index, value = trail.pop()
+            if candidates is None:
+                del forward[index], reverse[value]
+            elif index == len(candidates):
+                candidates.append(value)
+            else:
+                candidates.append(candidates[index])
+                candidates[index] = value
+
+    def backtrack():
+        nonlocal pending
+        while branches:
+            continuation, members, offset, candidates, choices, checkpoint = branches[-1]
+            rollback(checkpoint)
+            first = members[offset]
+            for index in choices:
+                second = candidates[index]
+                if compatible(first, second):
+                    # Swap removal and its inverse keep every branch's storage constant.
+                    candidates[index] = candidates[-1]
+                    candidates.pop()
+                    trail.append((candidates, index, second))
+                    pending = (
+                        (first, second),
+                        ((unordered, members, offset + 1, candidates), continuation),
+                    )
+                    return True
+            branches.pop()
+        return False
+
+    def member_groups(values, counts):
+        groups = {}
+        for value in values:
+            key = (value_key(value), counts[id(value)])
+            groups.setdefault(key, []).append(value)
+        return groups
+
+    while pending:
+        task, pending = pending
+        spend_step()
+        if task[0] is unordered:
+            _, members, offset, candidates = task
+            if len(candidates) == 1:
+                pending = ((members[offset], candidates[0]), pending)
+            elif candidates:
+                # Members and candidates are shared; rollback restores the candidate pool.
+                branches.append(
+                    (pending, members, offset, candidates, iter(range(len(candidates))), len(trail))
+                )
+                if not backtrack():
+                    return False
+            continue
+        first, second = task
+        if not compatible(first, second):
+            if not backtrack():
+                return False
+            continue
+        if isinstance(first, str) or id(first) in forward:
+            continue
+        first_id, second_id = id(first), id(second)
+        forward[first_id], reverse[second_id] = second_id, first_id
+        trail.append((None, first_id, second_id))
+        if isinstance(first, CodeType):
+            for field in reversed(CODE_REFERENCE_FIELDS):
+                pending = ((getattr(first, field), getattr(second, field)), pending)
+        elif isinstance(first, tuple):
+            for pair in reversed(list(zip(first, second))):
+                pending = (pair, pending)
+        elif isinstance(first, frozenset):
+            expected_groups = member_groups(first, expected_counts)
+            observed_groups = member_groups(second, observed_counts)
+            if expected_groups.keys() != observed_groups.keys() or any(
+                len(members) != len(observed_groups[key])
+                for key, members in expected_groups.items()
+            ):
+                if not backtrack():
+                    return False
+                continue
+            for key, members in expected_groups.items():
+                pending = ((unordered, members, 0, observed_groups[key]), pending)
+    return True
+
+
 def check_bytecode_cache(cache: Path) -> None:
     """Require a runtime cache to contain exactly its tracked Python source code."""
     try:
@@ -40,9 +206,18 @@ def check_bytecode_cache(cache: Path) -> None:
         expected = compile(
             source.read_bytes(), str(source), "exec", dont_inherit=True, optimize=level
         )
-        if data[:4] == importlib.util.MAGIC_NUMBER and data[16:] == marshal.dumps(expected):
-            return
-    except (OSError, EOFError, ValueError, TypeError) as error:
+        if data[:4] == importlib.util.MAGIC_NUMBER:
+            stream = io.BytesIO(data[16:])
+            observed = marshal.load(stream)
+            # Compare every code field while ignoring string interning only.
+            # Non-string sharing can affect execution, notably NaN set membership.
+            if (
+                isinstance(observed, CodeType)
+                and not stream.read(1)
+                and same_constant_graph(expected, observed)
+            ):
+                return
+    except (OSError, EOFError, ValueError, TypeError, RecursionError) as error:
         raise ValueError(f"Invalid conversion bytecode cache: {cache}") from error
     raise ValueError(f"Conversion bytecode does not match source: {cache}")
 

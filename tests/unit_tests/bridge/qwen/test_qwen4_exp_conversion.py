@@ -33,7 +33,7 @@ if not hasattr(transformers, "Qwen4ExpForConditionalGeneration"):
     pytest.skip("Transformers does not provide Qwen4-Exp.", allow_module_level=True)
 
 from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.qwen.qwen4_exp_bridge import PLENGramEmbeddingMapping
+from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_bridge import PLENGramEmbeddingMapping
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import AttnBackend
@@ -99,14 +99,18 @@ IMAGE_TOKEN_ID, VIDEO_TOKEN_ID, VISION_START_TOKEN_ID, VISION_END_TOKEN_ID = 250
 def _reference_gated_delta_rule_in_pytorch(monkeypatch):
     """Run the Transformers reference's Gated DeltaNet with its PyTorch implementation.
 
-    Transformers binds FLA's kernels when FLA is installed, and recent FLA refuses the gated
-    backward on Hopper with Triton >= 3.4 unless tilelang is installed. The PyTorch path keeps
-    the FP32 reference independent of the FLA installation.
+    Keep the FP32 reference independent of FLA, whose gated backward can reject
+    Hopper GPUs with Triton >= 3.4.
     """
     modeling = importlib.import_module(transformers.Qwen4ExpForCausalLM.__module__)
     for name in ("torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule"):
-        reference = inspect.unwrap(getattr(modeling, name))
-        assert reference.__module__ == modeling.__name__, reference
+        fn = getattr(modeling, name)
+        if isinstance(fn, torch.nn.Module):
+            # Transformers 5.25 wraps the FLA dispatcher in a kernels module.
+            # Its forward closes over the dispatcher without exposing __wrapped__.
+            fn = inspect.getclosurevars(fn.forward).nonlocals["func"]
+        reference = inspect.unwrap(fn)
+        assert inspect.isfunction(reference) and reference.__globals__ is vars(modeling), reference
         monkeypatch.setattr(modeling, name, reference)
 
 
@@ -225,8 +229,9 @@ class TestQwen4ExpToyConversion:
             if rank == 0:
                 _save_text_checkpoint(str(hf_path))
             torch.distributed.barrier()
+            # Transformers 5.25 enables Hub kernels by default. Keep the HF reference local.
             hf_model = transformers.Qwen4ExpForCausalLM.from_pretrained(
-                str(hf_path), dtype=torch.float32
+                str(hf_path), dtype=torch.float32, use_kernels=False
             )
             hf_model = hf_model.cuda().eval()
             source = _load_safetensors(str(hf_path))
@@ -350,7 +355,7 @@ class TestQwen4ExpToyConversion:
             vl_logits_diff = 0.0
             if not text_only:
                 hf_model = transformers.Qwen4ExpForConditionalGeneration.from_pretrained(
-                    str(hf_path), dtype=torch.float32
+                    str(hf_path), dtype=torch.float32, use_kernels=False
                 )
                 hf_model = hf_model.cuda().eval()
                 model.eval()

@@ -5,6 +5,7 @@ import dataclasses
 import logging
 
 from megatron.core.inference.inference_request import prepare_multimodal_data
+from megatron.core.inference.media_preprocessing import get_media_token_ids
 
 from ..incremental_detokenizer import (
     HuggingFaceFastIncrementalDetokenizer,
@@ -237,6 +238,10 @@ try:
             )
             echo = extras["echo"]
             multi_modal_data = parse_multi_modal_data(req)
+            if multi_modal_data is not None:
+                multi_modal_data["expandable_token_ids"] = get_media_token_ids(
+                    tokenizer, current_app.config['multimodal_prompt_config']
+                )
         except (ValueError, TypeError) as e:
             return f"Invalid sampling parameter: {e}", 400
 

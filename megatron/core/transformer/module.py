@@ -12,6 +12,13 @@ from torch.nn.parameter import Parameter
 
 from megatron.core import parallel_state
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
+from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    LayerOutput,
+)
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import (
     ensure_metadata_has_dp_cp_group,
@@ -55,22 +62,51 @@ def estimate_layer_flops(
     return estimate(include_backward=include_backward, **batch_stats)
 
 
-class TwoStageAttentionLayer:
-    """Interface for attention-like modules that expose core and post-core stages."""
+def call_layer_for_bda(layer: LayerInterface, hidden_states: torch.Tensor, aux_inputs: AuxInputs):
+    """Keep identity and partial graph outputs unwrapped when adapting results for BDA."""
+    # Transitional glue until HybridStack calls layer cores directly. TransformerLayer and
+    # MambaLayer expect (output, bias) for BDA, a bare tensor for identity branches,
+    # and a flat list of intermediates for partial MoE graph capture.
+    output, aux_outputs = layer.forward_interface(hidden_states, aux_inputs)
+    if isinstance(layer, IdentityOp) or isinstance(output, list):
+        return output
+    return output, aux_outputs.bias
+
+
+class TwoStageAttentionLayer(LayerInterface):
+    """Allow attention or a mixer to pause before its output projection.
+
+    Use ``forward_interface`` for a complete call. During training, ShortcutMoEBlock
+    calls ``core_interface``, runs the routed experts, then resumes the paired layer
+    with ``forward_post_core_attn``.
+    """
 
     def supports_two_stage_attention(self) -> bool:
         """Return whether this module instance supports two-stage execution."""
         return True
 
-    def forward_pre_attn_and_core_attn(
-        self, *args: Any, packed_sequence_cp_metadata: Any = None, **kwargs: Any
-    ) -> Any:
-        """Run the pre-attention and core-attention stage."""
+    def forward_pre_attn_and_core_attn(self, *args: Any, **kwargs: Any) -> Any:
+        """Run attention or the mixer up to the output projection."""
         raise NotImplementedError
 
     def forward_post_core_attn(self, *args: Any, **kwargs: Any) -> Any:
         """Run the post-core-attention stage."""
         raise NotImplementedError
+
+    def _call_with_aux_inputs(self, forward, hidden_states: torch.Tensor, aux_inputs: AuxInputs):
+        """Use the same input mapping for the full call and the first stage."""
+        raise NotImplementedError
+
+    def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Run through the output projection and return any deferred bias."""
+        output, bias = self._call_with_aux_inputs(self, hidden_states, aux_inputs)
+        return output, LayerAuxOutputs(bias=bias)
+
+    def core_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> Any:
+        """Return the intermediate state needed by ``forward_post_core_attn``."""
+        return self._call_with_aux_inputs(
+            self.forward_pre_attn_and_core_attn, hidden_states, aux_inputs
+        )
 
 
 def param_is_not_shared(param):  # pylint: disable=missing-function-docstring

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from megatron.bridge.models.minicpmo.modeling_minicpmo.model import MiniCPMOModel
+from megatron.bridge.models.minicpmo.modeling.model import MiniCPMOModel
 
 
 class _RecordingDecoder(torch.nn.Module):

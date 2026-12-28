@@ -21,7 +21,7 @@ import torch
 from safetensors import safe_open
 
 from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.minimax_m3.minimax_m3_bridge import MiniMaxM3Bridge
+from megatron.bridge.models.minimax.minimax_m3.minimax_m3_bridge import MiniMaxM3Bridge
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils

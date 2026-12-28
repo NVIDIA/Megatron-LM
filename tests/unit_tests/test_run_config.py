@@ -367,7 +367,7 @@ def test_optional_package_metadata_in_fresh_process(tmp_path):
         yaml.safe_dump(
             {
                 "model": {
-                    "_target_": "megatron.bridge.models.hybrid.model_config.BridgeHybridModelConfig",
+                    "_target_": "megatron.bridge.models.common.hybrid.model_config.BridgeHybridModelConfig",
                     "seq_length": 16,
                 }
             }
@@ -390,7 +390,7 @@ def test_optional_package_metadata_in_fresh_process(tmp_path):
                 data = read_run_config(sys.argv[1])
                 assert data["model"]["seq_length"] == 16
                 assert data["model"]["_target_"] == (
-                    "megatron.bridge.models.hybrid.model_config.BridgeHybridModelConfig"
+                    "megatron.bridge.models.common.hybrid.model_config.BridgeHybridModelConfig"
                 )
                 try:
                     instantiate(data["model"])

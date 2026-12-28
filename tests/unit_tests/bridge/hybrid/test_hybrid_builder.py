@@ -20,12 +20,12 @@ import pytest
 import torch
 
 from megatron.bridge.models.common import ModelConfig
-from megatron.bridge.models.hybrid.hybrid_builder import (
+from megatron.bridge.models.common.hybrid.hybrid_builder import (
     get_default_hybrid_stack_spec,
     modelopt_hybrid_stack_spec,
     transformer_engine_hybrid_stack_spec,
 )
-from megatron.bridge.models.transformer_config import TransformerConfig
+from megatron.bridge.models.common.transformer_config import TransformerConfig
 from megatron.core.transformer import ModuleSpec
 from megatron.training.models.hybrid import HybridModelBuilder, HybridModelConfig
 
@@ -45,7 +45,7 @@ def _make_hybrid_config(**kwargs):
 class TestHybridStackSpecs:
     def test_transformer_engine_spec_returns_default(self):
         with patch(
-            "megatron.bridge.models.hybrid.hybrid_builder.default_hybrid_stack_spec"
+            "megatron.bridge.models.common.hybrid.hybrid_builder.default_hybrid_stack_spec"
         ) as mock_spec:
             result = transformer_engine_hybrid_stack_spec()
         assert result is mock_spec
@@ -53,7 +53,7 @@ class TestHybridStackSpecs:
     def test_modelopt_spec_calls_modelopt_helper(self):
         mock_spec = Mock(spec=ModuleSpec)
         with patch(
-            "megatron.bridge.models.hybrid.hybrid_builder.get_hybrid_stack_modelopt_spec",
+            "megatron.bridge.models.common.hybrid.hybrid_builder.get_hybrid_stack_modelopt_spec",
             return_value=mock_spec,
         ) as mock_fn:
             result = modelopt_hybrid_stack_spec()
@@ -74,7 +74,7 @@ class TestHybridStackSpecs:
     def test_default_spec_returns_te_spec(self):
         config = _make_hybrid_config()
         with patch(
-            "megatron.bridge.models.hybrid.hybrid_builder.transformer_engine_hybrid_stack_spec",
+            "megatron.bridge.models.common.hybrid.hybrid_builder.transformer_engine_hybrid_stack_spec",
             return_value=Mock(spec=ModuleSpec),
         ) as mock_fn:
             result = get_default_hybrid_stack_spec(config)
@@ -85,7 +85,7 @@ class TestHybridStackSpecs:
         config = _make_hybrid_config()
         config.restore_modelopt_state = True
         with patch(
-            "megatron.bridge.models.hybrid.hybrid_builder.modelopt_hybrid_stack_spec",
+            "megatron.bridge.models.common.hybrid.hybrid_builder.modelopt_hybrid_stack_spec",
             return_value=Mock(spec=ModuleSpec),
         ) as mock_fn:
             result = get_default_hybrid_stack_spec(config)

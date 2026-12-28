@@ -1,9 +1,11 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 
 from torch import Tensor
 
+from megatron.core.context_parallel.module import prepare_module_cp_input
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.ssm.gdn_layer_config import GDNLayerConfig
 from megatron.core.ssm.kda_layer_config import KDALayerConfig
@@ -14,6 +16,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa_layer_config i
 from megatron.core.transformer.experimental_attention_variant.dsv4_layer_config import (
     CSALayerConfig,
 )
+from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs, LayerOutput
 from megatron.core.transformer.mla_layer_config import MLALayerConfig
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
@@ -36,6 +39,11 @@ class Symbols:
     MOE = 'E'
     PIPE = '|'
     MTP_SEPARATOR = "/"
+    # Brackets mark layers that share one EP-overlap schedule entry, e.g. ``[M*E]``.
+    # See "Bracketed layer groups" in
+    # docs/user-guide/hybrid-model-migration.md.
+    GROUP_START = "["
+    GROUP_END = "]"
     LAYER_CONFIG_MAP = {
         MAMBA: MambaLayerConfig,
         GDN: GDNLayerConfig,
@@ -141,29 +149,77 @@ def get_custom_layer_type(layer_config: object) -> type[MegatronModule] | None:
     return layer_type
 
 
-def invoke_custom_layer(
-    layer: MegatronModule,
-    hidden_states: Tensor,
-    *,
-    attention_mask: Tensor | None = None,
-    rotary_pos_emb: Tensor | tuple[Tensor, Tensor] | None = None,
-    packed_seq_params: PackedSeqParams | None = None,
-    padding_mask: Tensor | None = None,
-    input_ids: Tensor | None = None,
-) -> Tensor:
+def uses_chunkwise_cp(config: TransformerConfig) -> bool:
+    """Check whether a Mamba layer uses chunkwise context parallelism."""
+    return type(config) is MambaLayerConfig and config.linear_cp_mode == "chunkwise"
+
+
+def invoke_custom_layer(layer: MegatronModule, hidden_states: Tensor, inputs: AuxInputs) -> Tensor:
     """Apply the custom-layer calling convention in eager and recomputed execution.
 
-    ``input_ids`` is optional and may be None, including in HybridModel's MTP stacks.
-    Custom layers must handle missing IDs; token-dependent MTP execution is not supported.
+    ``inputs.input_ids`` may be None, including in HybridModel's MTP stacks.
+    Custom layers must handle missing IDs. Token-dependent MTP execution is not supported.
     """
-    output = layer(
-        hidden_states,
-        attention_mask=attention_mask,
-        rotary_pos_emb=rotary_pos_emb,
-        packed_seq_params=packed_seq_params,
-        padding_mask=padding_mask,
-        input_ids=input_ids,
+    # Specialized stacks can reuse layer construction while running their own layer loop.
+    forward_interface = getattr(layer, "forward_interface", None)
+    if not callable(forward_interface):
+        raise TypeError(
+            f"{type(layer).__name__} must implement forward_interface(hidden_states, aux_inputs) "
+            "to run in HybridStack."
+        )
+
+    input_ids = inputs.input_ids
+    padding_mask = inputs.padding_mask
+    # Compatibility boundary for external layers that declare a whole-module layout.
+    # Built-in branches use the same converter inside their residual read/write pair.
+    target_layout = (
+        getattr(layer, "cp_input_layout", None) or layer.config.linear_attention_cp_layout
     )
+    hidden_states, packed_seq_params, reverse = prepare_module_cp_input(
+        layer,
+        hidden_states,
+        inputs.packed_seq_params,
+        target_layout=target_layout,
+        attention_mask=inputs.attention_mask,
+    )
+    if reverse is not None:
+        forward = replace(
+            reverse,
+            source_partition_mode=reverse.target_partition_mode,
+            target_partition_mode=reverse.source_partition_mode,
+        )
+        input_ids = forward.convert(input_ids, seq_dim=1)
+        padding_mask = (
+            ~forward.convert(~padding_mask, seq_dim=1) if padding_mask is not None else None
+        )
+        if packed_seq_params is None:
+            packed_seq_params = PackedSeqParams(qkv_format="sbhd", cp_partition_mode=target_layout)
+    if (
+        reverse is not None
+        or inputs.recompute.residual_stream_plan
+        or inputs.packed_sequence_cp_metadata is not None
+    ):
+        inputs = AuxInputs(
+            attention_mask=inputs.attention_mask,
+            rotary=inputs.rotary,
+            packed_seq_params=packed_seq_params,
+            padding_mask=padding_mask,
+            input_ids=input_ids,
+        )
+    result = forward_interface(hidden_states, inputs)
+    output = validate_custom_layer_output(hidden_states, result)
+    return reverse.convert(output) if reverse is not None else output
+
+
+def validate_custom_layer_output(hidden_states: Tensor, result: LayerOutput) -> Tensor:
+    """Require a shape-preserving activation with no deferred bias from a custom layer."""
+    if not (
+        isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], LayerAuxOutputs)
+    ):
+        raise TypeError("A custom forward_interface must return (Tensor, LayerAuxOutputs).")
+    output, aux_outputs = result
+    if aux_outputs.bias is not None:
+        raise ValueError("A custom hybrid layer must apply its bias before returning.")
     if not isinstance(output, Tensor) or output.shape != hidden_states.shape:
         raise ValueError("A custom hybrid layer must return a tensor with the input shape.")
     return output

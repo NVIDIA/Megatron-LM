@@ -31,12 +31,12 @@ from megatron.bridge.models.gemma.gemma4_builder import (
     gemma4_moe_layer_spec,
 )
 from megatron.bridge.models.gemma.gemma4_config import Gemma4ModelConfig
-from megatron.bridge.models.gemma_vl.gemma4_vl_bridge import Gemma4VLBridge
-from megatron.bridge.models.gemma_vl.gemma4_vl_builder import (
+from megatron.bridge.models.gemma.gemma_vl.gemma4_vl_bridge import Gemma4VLBridge
+from megatron.bridge.models.gemma.gemma_vl.gemma4_vl_builder import (
     Gemma4DenseVLModelBuilder,
     Gemma4VLModelBuilder,
 )
-from megatron.bridge.models.gemma_vl.gemma4_vl_config import (
+from megatron.bridge.models.gemma.gemma_vl.gemma4_vl_config import (
     Gemma4DenseVLModelConfig,
     Gemma4DenseVLTransformerConfig,
     Gemma4VLModelConfig,
@@ -45,7 +45,7 @@ from megatron.bridge.models.gemma_vl.gemma4_vl_config import (
 
 pytestmark = pytest.mark.unit
 
-_BUILDER_MODULE = "megatron.bridge.models.gemma_vl.gemma4_vl_builder"
+_BUILDER_MODULE = "megatron.bridge.models.gemma.gemma_vl.gemma4_vl_builder"
 
 _TEXT_CONFIG = {
     "attention_bias": False,
@@ -122,7 +122,7 @@ def _moe_hf_config() -> Gemma4Config:
 
 def _write_and_load_run_config(model_config, path):
     """Write ``model_config`` to run_config.yaml as MLM's checkpoint saver does, then load it back."""
-    from megatron.bridge.models.conversion import checkpoint as checkpoint_module
+    from megatron.bridge.conversion import checkpoint as checkpoint_module
     from megatron.training.config import (
         CheckpointConfig,
         InferenceConfigContainer,

@@ -57,6 +57,7 @@ try:
         copy_parameter_attributes,
     )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
+        get_containing_parameter_group,
         sync_model_weights_from_main_weights,
     )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import get_sharding_strategy
@@ -134,6 +135,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
     """MFSDP v2 wrapper for the Megatron model.
 
     Supports MXFP8 compute with either high-precision or MXFP8 parameter gathers.
+    FP4 is not supported.
     For MXFP8 gathers, enable both ``config.fp8_param`` and ``ddp_config.fp8_param_gather``;
     MCore's model initialization preserves the high-precision values used for main weights.
     """
@@ -280,6 +282,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         # Join the caller's ambient context when one is active (VPP chunks); otherwise
         # open and finalize our own. MCore's finalize_model_grads() owns the wait
         # after the schedule completes, including delayed wgrad and custom 1F1B work.
+        # Execution also ends at that boundary, even for a single pipeline stage.
         active_context = current_fully_shard_context()
         if active_context is None:
             construction_context = fully_shard_context(
@@ -287,12 +290,19 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                     device=device,
                     gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
                     runtime_policy=RuntimePolicy(
+                        autograd_completes_execution=False,
                         use_symmetric_memory=ddp_config.nccl_ub,
                         overlap_outer_communication=ddp_config.overlap_outer_communication,
                     ),
                 )
             )
         else:
+            if active_context.autograd_completes_execution:
+                raise ValueError(
+                    "The MCore adapter requires autograd_completes_execution=False because "
+                    "the caller completes execution through finalize_model_grads() after all "
+                    "microbatch backwards in the schedule."
+                )
             construction_context = nullcontext(active_context)
         with construction_context:
             collector = FsdpUnitCollector(fsdp_unit_modules)
@@ -353,6 +363,11 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 "full-gradient buffers for native and replica contributions, and completing "
                 "replica-gradient accumulation before FSDP packs/reduce-scatters gradients "
                 "or releases their buffers."
+            )
+        if config.moe_single_grouped_weight or config.moe_single_grouped_bias:
+            raise ValueError(
+                "MFSDP v2 grouped experts require per-expert weights and biases; set "
+                "moe_single_grouped_weight=False and moe_single_grouped_bias=False."
             )
         if disable_bucketing:
             raise ValueError("MFSDP v2 does not support disabling bucketing.")
@@ -535,8 +550,9 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         grads = []
         for parameter in self.parameters():
             if parameter.grad is not None:
-                assert not any(
-                    placement.is_partial() for placement in parameter.grad.placements
+                parameter_group = get_containing_parameter_group(parameter)
+                assert (
+                    parameter_group.has_finalized_gradients()
                 ), "MFSDP v2 gradient scaling requires finalized gradients."
                 grads.append(parameter.grad.to_local())
         if grads:

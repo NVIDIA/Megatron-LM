@@ -5,7 +5,7 @@
 import pytest
 
 from megatron.training.checkpointing import (
-    _is_adapter_resume,
+    _is_adapter_load,
     apply_peft_adapter_filter_to_state_dict,
 )
 
@@ -50,23 +50,28 @@ class TestApplyPeftAdapterFilter:
         assert filtered["model_extra"] is other
         assert filtered["model"] == {}
 
-    def test_router_expert_bias_is_kept_without_adapter_match(self):
+    @pytest.mark.parametrize(
+        "buffer_name",
+        ["expert_bias", "qb_beta", "qb_bin_bounds", "logit_expert_bias", "logit_qb_bin_bounds"],
+    )
+    def test_router_training_buffers_are_kept_without_adapter_match(self, buffer_name):
         state_dict = {
             "model": {
-                "router.expert_bias": 1,
-                "decoder.layers.0.mlp.router.expert_bias": 2,
+                f"router.{buffer_name}": 1,
+                f"decoder.layers.0.mlp.router.{buffer_name}": 2,
                 "decoder.layers.0.mlp.router.weight": 3,
+                f"not_a_router.{buffer_name}": 4,
             }
         }
 
         filtered = apply_peft_adapter_filter_to_state_dict(state_dict, _is_adapter)
 
         assert filtered["model"] == {
-            "router.expert_bias": 1,
-            "decoder.layers.0.mlp.router.expert_bias": 2,
+            f"router.{buffer_name}": 1,
+            f"decoder.layers.0.mlp.router.{buffer_name}": 2,
         }
 
-    def test_extra_state_is_dropped_even_under_an_adapter(self):
+    def test_extra_state_selection_is_owned_by_the_caller(self):
         state_dict = {
             "model": {
                 "layer.adapter.lora_a": 1,
@@ -77,7 +82,10 @@ class TestApplyPeftAdapterFilter:
 
         filtered = apply_peft_adapter_filter_to_state_dict(state_dict, _is_adapter)
 
-        assert filtered["model"] == {"layer.adapter.lora_a": 1}
+        assert filtered["model"] == {
+            "layer.adapter.lora_a": 1,
+            "layer.adapter.linear_in._extra_state": 2,
+        }
 
     def test_input_state_dict_is_not_modified(self):
         model_section = {"layer.base.weight": 1, "layer.adapter.lora_a": 2}
@@ -90,13 +98,12 @@ class TestApplyPeftAdapterFilter:
 
 
 @pytest.mark.parametrize(
-    "key_filter, finetune, loading_pretrained, expected",
+    "key_filter, loading_pretrained, expected",
     [
-        (_is_adapter, False, False, True),  # resuming the run's own adapter checkpoint
-        (None, False, False, False),  # no adapter filter configured
-        (_is_adapter, True, False, False),  # finetune loads weights only
-        (_is_adapter, False, True, False),  # loading the pretrained base checkpoint
+        (_is_adapter, False, True),  # training resume or weights-only adapter load
+        (None, False, False),  # no adapter filter configured
+        (_is_adapter, True, False),  # loading the pretrained base checkpoint
     ],
 )
-def test_is_adapter_resume(key_filter, finetune, loading_pretrained, expected):
-    assert _is_adapter_resume(key_filter, finetune, loading_pretrained) is expected
+def test_is_adapter_load(key_filter, loading_pretrained, expected):
+    assert _is_adapter_load(key_filter, loading_pretrained) is expected

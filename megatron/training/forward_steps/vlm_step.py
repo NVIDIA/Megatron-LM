@@ -25,9 +25,8 @@ The collator supplies full sequences and normalized visual model kwargs (or a
 Bridge-compatible ``visual_inputs.normalized_for_model()`` object). Packing,
 when enabled, happens in the collator, not in this step.
 
-As in Bridge, every TP/PP/CP rank executing this step needs a matching iterator;
-visual metadata is needed even on middle pipeline stages. MLM's TP-rank-zero
-GPT dataset provider does not satisfy this VLM loader contract.
+Only TP rank zero advances the iterator. Each PP stage and CP shard has a TP
+reader because middle stages also consume text IDs and visual metadata.
 """
 
 from collections.abc import Callable, Iterator, Mapping
@@ -36,9 +35,11 @@ from inspect import Parameter, signature
 from typing import Any
 
 import torch
+from torch.utils._pytree import tree_flatten, tree_unflatten
 
+from megatron.core import parallel_state
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.utils import StragglerDetector, get_attr_wrapped_model
+from megatron.core.utils import StragglerDetector, get_attr_wrapped_model, unwrap_model
 from megatron.training import get_timers
 from megatron.training.forward_steps.llm_step import masked_next_token_loss
 from megatron.training.global_vars import get_run_config
@@ -74,8 +75,8 @@ def _filter_visual_kwargs(
     return {key: value for key, value in visual.items() if key in supported}
 
 
-def get_batch(
-    data_iterator: Iterator, *, pre_process: bool, post_process: bool, use_mtp: bool
+def _read_batch(
+    data_iterator: Iterator | None, *, pre_process: bool, post_process: bool, use_mtp: bool
 ) -> dict[str, Any]:
     """Move a collated full-sequence batch to CUDA without slicing or mutating it.
 
@@ -84,7 +85,7 @@ def get_batch(
     Labels and supervision masks are needed on output and MTP chunks.
     """
     if data_iterator is None:
-        raise ValueError("vlm_step requires a matching data iterator on every model-parallel rank")
+        raise ValueError("vlm_step requires a data iterator on TP rank zero")
     sample = next(data_iterator)
     tokens = sample.get("tokens")
     if tokens is None:
@@ -116,8 +117,60 @@ def get_batch(
     return batch
 
 
+def get_batch(
+    data_iterator: Iterator | None,
+    *,
+    pre_process: bool,
+    post_process: bool,
+    use_mtp: bool,
+    tp_group: torch.distributed.ProcessGroup | None = None,
+) -> dict[str, Any]:
+    """Read on TP rank zero and share this stage's batch with the rest of its TP group."""
+    read = partial(
+        _read_batch, data_iterator, pre_process=pre_process, post_process=post_process, use_mtp=use_mtp
+    )
+    if tp_group is None or tp_group.size() == 1:
+        return read()
+
+    source = tp_group.rank() == 0
+    src = torch.distributed.get_global_rank(tp_group, 0)
+    header = [None]
+    if source:
+        try:
+            leaves, structure = tree_flatten(read())
+            # Only structure, tensor shapes/dtypes and host scalars go through the
+            # object collective. Pixels and tokens stay on device.
+            header[0] = (
+                structure,
+                [(x.shape, x.dtype) if isinstance(x, torch.Tensor) else x for x in leaves],
+            )
+        except StopIteration:
+            pass  # All peers must see the same end of stream.
+        except Exception as error:
+            header[0] = f"{type(error).__name__}: {error}"
+    torch.distributed.broadcast_object_list(header, src=src, group=tp_group)
+    if header[0] is None:
+        raise StopIteration
+    if isinstance(header[0], str):
+        raise RuntimeError(f"VLM batch read failed on TP rank zero: {header[0]}")
+    structure, descriptors = header[0]
+    values = []
+    for i, descriptor in enumerate(descriptors):
+        if isinstance(descriptor, tuple):
+            shape, dtype = descriptor
+            value = (
+                leaves[i].contiguous() if source else torch.empty(shape, dtype=dtype, device="cuda")
+            )
+            if value.numel():
+                torch.distributed.broadcast(value, src=src, group=tp_group)
+        else:
+            value = descriptor
+        values.append(value)
+    return tree_unflatten(values, structure)
+
+
 def forward_step(
-    data_iterator: Iterator, model: torch.nn.Module, return_schedule_plan: bool = False
+    data_iterator: Iterator | None, model: torch.nn.Module, return_schedule_plan: bool = False
 ) -> tuple[Any, Callable]:
     """Run a VLM microbatch and return MLM's masked next-token loss callback.
 
@@ -135,11 +188,16 @@ def forward_step(
     timers = get_timers()
     timers("batch-generator", log_level=2).start()
     with stimer(bdata=True):
+        groups = getattr(unwrap_model(model), "pg_collection", None)
+        tp_group = getattr(groups, "tp", None)
+        if tp_group is None:
+            tp_group = parallel_state.get_tensor_model_parallel_group(check_initialized=False)
         batch = get_batch(
             data_iterator,
             pre_process=get_attr_wrapped_model(model, "pre_process"),
             post_process=get_attr_wrapped_model(model, "post_process"),
             use_mtp=(config.mtp_num_layers or 0) > 0,
+            tp_group=tp_group,
         )
     timers("batch-generator").stop()
 

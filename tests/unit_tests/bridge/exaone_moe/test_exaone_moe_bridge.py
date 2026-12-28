@@ -27,15 +27,15 @@ import pytest
 import torch
 from transformers import ExaoneMoeConfig
 
+from megatron.bridge.conversion.model_bridge import get_model_bridge
 from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.conversion.model_bridge import get_model_bridge
 from megatron.bridge.models.exaone.exaone_moe.exaone_moe_bridge import ExaoneMoeBridge
 from megatron.bridge.models.exaone.exaone_moe.exaone_moe_config import (
     SLIDING_WINDOW_CP_COMM_TYPES,
     ExaoneMoeModelConfig,
     ExaoneMoeTransformerConfig,
 )
-from megatron.bridge.models.exaone.exaone_moe.modeling_exaone_moe.layer_spec import (
+from megatron.bridge.models.exaone.exaone_moe.modeling.layer_spec import (
     ExaoneMoeDecoderLayer,
     _layer_specific_config,
     build_exaone_moe_layer_spec,
@@ -213,7 +213,7 @@ def _release_k_exaone_2_0_config() -> dict:
 
 def _write_run_config(model_config: ExaoneMoeModelConfig, path) -> None:
     """Write ``model_config`` to run_config.yaml as MLM's checkpoint saver does."""
-    from megatron.bridge.models.conversion import checkpoint as checkpoint_module
+    from megatron.bridge.conversion import checkpoint as checkpoint_module
     from megatron.training.config import (
         CheckpointConfig,
         InferenceConfigContainer,
@@ -231,7 +231,7 @@ def _write_run_config(model_config: ExaoneMoeModelConfig, path) -> None:
 @contextmanager
 def _as_distributed_checkpoint():
     """The loaders expect a torch_dist checkpoint; these tests only exercise its config path."""
-    from megatron.bridge.models.conversion import checkpoint as checkpoint_module
+    from megatron.bridge.conversion import checkpoint as checkpoint_module
 
     with patch.object(
         checkpoint_module.dist_checkpointing, "check_is_distributed_checkpoint", return_value=True
@@ -789,7 +789,7 @@ class TestExaoneMoeBridgeModelConfig:
             ), name
 
     def test_model_config_round_trips_through_run_config(self, tmp_path):
-        from megatron.bridge.models.conversion.checkpoint import load_model_config
+        from megatron.bridge.conversion.checkpoint import load_model_config
 
         model_config = ExaoneMoeBridge().hf_config_to_model_config(
             ExaoneMoeConfig(**_release_k_exaone_2_0_config())
