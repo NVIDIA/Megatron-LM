@@ -6,8 +6,8 @@
 # LICENSE file in the root directory of this source tree.
 
 import warnings
-from contextlib import nullcontext
-from dataclasses import dataclass
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass, replace
 from typing import List, Optional, Sequence, Tuple, Union
 
 import torch
@@ -39,7 +39,6 @@ from megatron.core.quantization.context import get_quantization_context
 from megatron.core.quantization.utils import is_quantization_enabled
 from megatron.core.recompute import checkpointed_forward
 from megatron.core.ssm.context_parallel.chunkwise import build_packed_sequence_cp_metadata
-from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.tensor_observation import observe_layer_residuals
 from megatron.core.tensor_parallel.random import CheckpointWithoutOutputManager
 from megatron.core.transformer import TransformerConfig
@@ -47,6 +46,14 @@ from megatron.core.transformer.cuda_graphs import annotate_first_last_layer
 from megatron.core.transformer.hyper_connection import (
     HyperConnectionModule,
     learned_output_contract,
+)
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    LayerOutput,
+    RecomputeInputs,
+    RotaryInputs,
 )
 from megatron.core.transformer.module import MegatronModule, estimate_layer_flops, mark_keep_in_fp32
 from megatron.core.transformer.residual_recompute import (
@@ -56,7 +63,6 @@ from megatron.core.transformer.residual_recompute import (
     finalize_recompute_block,
 )
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
-from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.transformer.utils import (
     ensure_metadata_has_dp_cp_group,
     make_sharded_tensors_for_checkpoint,
@@ -94,7 +100,7 @@ class HybridStackSubmodules:
     final_norm: ModuleSpec | type = TENorm
 
 
-class HybridStack(MegatronModule):
+class HybridStack(MegatronModule, LayerInterface):
     """
     Constructor for the HybridStack class.
 
@@ -193,8 +199,11 @@ class HybridStack(MegatronModule):
                         )
                     )
                 group_start += size
+        custom_layer_types = []
         for layer_config in layer_config_list:
-            if layer_utils.get_custom_layer_type(layer_config) is None:
+            custom_layer_type = layer_utils.get_custom_layer_type(layer_config)
+            custom_layer_types.append(custom_layer_type)
+            if custom_layer_type is None:
                 segment = layer_utils.get_layer_symbol_from_config(layer_config)
             else:
                 # Custom layers have no built-in symbol. An empty segment skips symbol-specific
@@ -231,15 +240,9 @@ class HybridStack(MegatronModule):
 
         self.layer_config_list = layer_config_list
         self.schedule_group_sizes = schedule_group_sizes
-        self._has_custom_layers = any(
-            layer_utils.get_custom_layer_type(layer_config) is not None
-            for layer_config in self.layer_config_list
-        )
-        self._has_linear_layer_with_chunkwise_cp = any(
-            type(layer_config) is layer_utils.MambaLayerConfig
-            and layer_config.linear_cp_mode == "chunkwise"
-            for layer_config in self.layer_config_list
-        )
+        self._has_custom_layers = any(layer_type is not None for layer_type in custom_layer_types)
+        self._chunkwise_cp_layers: set[int] = set()
+        self._direct_custom_layers: set[int] = set()
         required_cp_layouts = {self.boundary_layout}
         # Match the eventual module hierarchy before weight initialization. Physical
         # layer numbers still drive scheduling and quantization contexts.
@@ -255,6 +258,8 @@ class HybridStack(MegatronModule):
         # Build layers from the pre-selected segment
         self.layers = nn.ModuleList()
         for i, layer_config in enumerate(self.layer_config_list):
+            if layer_utils.uses_chunkwise_cp(layer_config):
+                self._chunkwise_cp_layers.add(i)
             layer_number = i + 1 + pp_layer_offset
             # Global, pipeline-aware name shared by every layer type, so per-module recipes and
             # finish_init() see the same name for this layer on every pipeline stage.
@@ -264,7 +269,7 @@ class HybridStack(MegatronModule):
                 layer_config, i + pp_layer_offset, is_init=True
             )
             with quant_init_context:
-                custom_layer_type = layer_utils.get_custom_layer_type(layer_config)
+                custom_layer_type = custom_layer_types[i]
                 if custom_layer_type is not None:
                     layer = custom_layer_type(
                         config=layer_config,
@@ -426,14 +431,17 @@ class HybridStack(MegatronModule):
             # Keep caller-owned configs intact, including custom constructor side effects.
             layer.cp_boundary_layout = self.boundary_layout
             compute_layout = getattr(layer, "cp_input_layout", None)
-            if compute_layout is None and layer_utils.get_custom_layer_type(layer_config):
+            if compute_layout is None and custom_layer_type is not None:
                 compute_layout = layer_config.linear_attention_cp_layout
             if compute_layout is not None:
                 required_cp_layouts.add(compute_layout)
             if self.config.enable_mhc_connections:
                 layer = HyperConnectionHybridLayer(config=layer_config, layer=layer)
+            elif custom_layer_type is not None:
+                self._direct_custom_layers.add(i)
             self.layers.append(layer)
 
+        self._has_linear_layer_with_chunkwise_cp = bool(self._chunkwise_cp_layers)
         self.required_cp_layouts = frozenset(required_cp_layouts)
 
         if self.config.cuda_graph_impl == "local":
@@ -484,9 +492,6 @@ class HybridStack(MegatronModule):
                 for layer in self.layers
             ]
         self._residual_stream_atomic_layer_pairs = self._shortcut_layer_pairs()
-        self._execution_layer_config_list = [
-            self.layer_config_list[layer_index] for layer_index in self._execution_layer_indices
-        ]
 
     def _assert_submodule_configured(
         self, submodules: HybridStackSubmodules, attr_name: str
@@ -530,15 +535,6 @@ class HybridStack(MegatronModule):
             router = getattr(module, "router", None)
             if router is not None and getattr(router, "is_mtp_layer", False):
                 router.mtp_layer_number = mtp_layer_number
-
-    @staticmethod
-    def _uses_hash_routing(layer: torch.nn.Module) -> bool:
-        """Return whether a (possibly mHC-wrapped) TransformerLayer uses hash routing."""
-        inner_layer = getattr(layer, "inner_layer", layer)
-        if not isinstance(inner_layer, TransformerLayer):
-            return False
-        router = getattr(getattr(inner_layer, "mlp", None), "router", None)
-        return bool(getattr(router, "is_hash_layer", False))
 
     def set_input_tensor(self, input_tensor: Tensor):
         """Set input tensor to be used instead of forward()'s input.
@@ -626,12 +622,113 @@ class HybridStack(MegatronModule):
         """Finalize the current mHC recompute block when its last layer finishes."""
         finalize_recompute_block(manager, hidden_states, is_block_end)
 
+    def _get_inner_quant_context(
+        self, config: TransformerConfig, layer_number: int
+    ) -> AbstractContextManager:
+        """Apply HybridStack's precision policy to the physical layer."""
+        if is_quantization_enabled(self.config) and not (
+            self.config.fp8 and self.config.fp8_recipe == Fp8Recipe.delayed
+        ):
+            return get_quantization_context(config, layer_number)
+        return nullcontext()
+
+    def _prepare_layer_inputs(
+        self,
+        physical_idx: int,
+        inputs: AuxInputs,
+        mhc_manager: CheckpointWithoutOutputManager | None,
+        *,
+        is_shortcut: bool,
+    ) -> AuxInputs:
+        """Reuse HybridStack inputs unless a layer needs its own metadata or replay state."""
+        metadata = inputs.packed_sequence_cp_metadata
+        if physical_idx not in self._chunkwise_cp_layers:
+            metadata = None
+        if is_shortcut:
+            # The pair resolves both physical layers' replay and precision contexts.
+            return replace(
+                inputs,
+                packed_sequence_cp_metadata=metadata,
+                quant_context_factory=self._get_inner_quant_context,
+            )
+
+        recompute = inputs.recompute
+        plan = recompute.residual_stream_plan
+        if plan or mhc_manager is not None:
+            recompute = RecomputeInputs(
+                residual_stream_context=plan[physical_idx] if plan else None,
+                mhc_manager=mhc_manager,
+            )
+        elif metadata is inputs.packed_sequence_cp_metadata:
+            return inputs
+        return replace(inputs, packed_sequence_cp_metadata=metadata, recompute=recompute)
+
+    def _apply_layer(
+        self,
+        index: int,
+        hidden_states: Tensor,
+        inputs: AuxInputs,
+        mhc_manager: CheckpointWithoutOutputManager | None = None,
+    ) -> Tensor:
+        """Apply the same precision and residual policy in eager execution and checkpoint replay."""
+        layer = self.layers[index]
+        physical_idx = self._execution_layer_indices[index]
+        is_shortcut = isinstance(layer, ShortcutMoEBlock)
+        config = self.layer_config_list[physical_idx]
+        quant = (
+            nullcontext()
+            if is_shortcut
+            else self._get_inner_quant_context(config, layer.layer_number - 1)
+        )
+        with quant:
+            if physical_idx in self._direct_custom_layers:
+                output = layer_utils.invoke_custom_layer(layer, hidden_states, inputs)
+            else:
+                layer_inputs = self._prepare_layer_inputs(
+                    physical_idx, inputs, mhc_manager, is_shortcut=is_shortcut
+                )
+                output, aux = layer.forward_interface(hidden_states, layer_inputs)
+                assert aux.bias is None, "HybridStack requires complete residual layers"
+
+        if not is_shortcut:
+            observe_layer_residuals(layer, hidden_states, output)
+        plan = inputs.recompute.residual_stream_plan
+        if plan and self.config.residual_stream_recompute_num_layers != 1:
+            last_idx = layer.moe_local_idx if is_shortcut else physical_idx
+            context = plan[last_idx]
+            if context is not None:
+                context.finalize(output)
+        return output
+
+    def forward_interface(
+        self, hidden_states: Tensor | WrappedTensor | None, aux_inputs: AuxInputs
+    ) -> LayerOutput:
+        """Expose the decoder's mHC streams to MTP without changing the main output."""
+        # Transitional glue until HybridStack.forward accepts AuxInputs. Existing callers
+        # use named arguments and MTP needs the optional residual streams in LayerAuxOutputs.
+        output = self(
+            hidden_states=hidden_states,
+            attention_mask=aux_inputs.attention_mask,
+            inference_context=aux_inputs.inference_context,
+            rotary_pos_emb=aux_inputs.rotary.pos_emb,
+            packed_seq_params=aux_inputs.packed_seq_params,
+            padding_mask=aux_inputs.padding_mask,
+            packed_seq_params_by_layout=aux_inputs.cp_layout.packed_seq_params_by_layout,
+            cp_layout_plan=aux_inputs.cp_layout.plan,
+            padding_mask_by_layout=aux_inputs.cp_layout.padding_mask_by_layout,
+            input_ids=aux_inputs.input_ids,
+        )
+        if isinstance(output, tuple):
+            hidden_states, mhc_multistream = output
+            return hidden_states, LayerAuxOutputs(mhc_multistream=mhc_multistream)
+        return output, LayerAuxOutputs()
+
     def forward(
         self,
         hidden_states: Union[Tensor, WrappedTensor],
         attention_mask: Tensor,
         inference_context: Optional[BaseInferenceContext] = None,
-        rotary_pos_emb: Optional[Tensor] = None,
+        rotary_pos_emb: Tensor | tuple[Tensor | None, Tensor | None] | None = None,
         *,
         inference_params: Optional[BaseInferenceContext] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
@@ -748,24 +845,11 @@ class HybridStack(MegatronModule):
         use_outer_quantization_context = (
             self.config.fp8 and self.config.fp8_recipe == Fp8Recipe.delayed
         )
-        use_inner_quantization_context = (
-            is_quantization_enabled(self.config) and not use_outer_quantization_context
-        )
         outer_quantization_context = (
             get_quantization_context(self.config)
             if use_outer_quantization_context
             else nullcontext()
         )
-
-        if use_inner_quantization_context:
-
-            def get_inner_quant_context(config, layer_number):
-                return get_quantization_context(config, layer_number)
-
-        else:
-
-            def get_inner_quant_context(config, layer_number):
-                return nullcontext()
 
         use_mhc_recompute = (
             self.training
@@ -778,173 +862,43 @@ class HybridStack(MegatronModule):
             self.uses_wide_residual_stream
             and wide_residual_recompute_enabled(self.config, self.training)
         )
-        residual_stream_recompute_plan = (
+        residual_stream_plan = (
             build_residual_stream_recompute_plan(
                 self.num_layers_per_pipeline_rank,
                 self.config.residual_stream_recompute_num_layers,
                 atomic_layer_pairs=self._residual_stream_atomic_layer_pairs,
             )
             if use_residual_stream_recompute
-            else [None] * self.num_layers_per_pipeline_rank
+            else ()
         )
 
+        # Rebuild AuxInputs from named arguments until HybridStack.forward can attach
+        # its local CP and recompute state directly to the incoming AuxInputs.
+        inputs = AuxInputs(
+            attention_mask=attention_mask,
+            inference_context=inference_context,
+            rotary=RotaryInputs(pos_emb=rotary_pos_emb),
+            packed_seq_params=packed_seq_params,
+            padding_mask=padding_mask,
+            input_ids=input_ids,
+            sequence_len_offset=sequence_len_offset,
+            packed_sequence_cp_metadata=packed_sequence_cp_metadata,
+            recompute=RecomputeInputs(residual_stream_plan=residual_stream_plan),
+        )
         with outer_quantization_context:
-            if self.config.recompute_granularity == 'full' and self.training:
-                hidden_states = checkpointed_forward(
-                    self,
-                    hidden_states=hidden_states,
-                    attention_mask=attention_mask,
-                    context=None,
-                    context_mask=None,
-                    rotary_pos_emb=rotary_pos_emb,
-                    attention_bias=None,
-                    packed_seq_params=packed_seq_params,
-                    padding_mask=padding_mask,
-                    use_inner_quantization_context=use_inner_quantization_context,
-                    input_ids=input_ids,
-                    packed_sequence_cp_metadata=packed_sequence_cp_metadata,
-                )
+            if self.config.recompute_granularity == "full" and self.training:
+                if inference_context is not None:
+                    raise ValueError(
+                        "Full activation recomputation does not support inference_context."
+                    )
+                hidden_states = checkpointed_forward(self, hidden_states, aux_inputs=inputs)
             else:
-                for layer_idx, (physical_layer_idx, layer_config, layer) in enumerate(
-                    zip(
-                        self._execution_layer_indices,
-                        self._execution_layer_config_list,
-                        self.layers,
-                        strict=True,
-                    )
-                ):
-                    layer_packed_seq_params = packed_seq_params
-                    residual_stream_recompute_context = residual_stream_recompute_plan[
-                        physical_layer_idx
-                    ]
-                    mhc_manager = mhc_layer_managers[layer_idx]
-                    if mhc_manager is not None:
-                        mhc_manager.is_last_layer_in_recompute_block = mhc_block_ends[layer_idx]
-                    layer_cp_metadata = (
-                        packed_sequence_cp_metadata
-                        if type(layer_config) is layer_utils.MambaLayerConfig
-                        and layer_config.linear_cp_mode == "chunkwise"
-                        else None
-                    )
-
-                    if isinstance(layer, ShortcutMoEBlock):
-                        if layer.moe_local_idx is None:
-                            raise RuntimeError(
-                                "A registered ShortcutMoEBlock is missing its MoE physical index."
-                            )
-                        moe_recompute_context = residual_stream_recompute_plan[layer.moe_local_idx]
-                        hidden_states = layer(
-                            hidden_states=hidden_states,
-                            attention_mask=attention_mask,
-                            inference_context=inference_context,
-                            rotary_pos_emb=rotary_pos_emb,
-                            sequence_len_offset=sequence_len_offset,
-                            packed_seq_params=layer_packed_seq_params,
-                            padding_mask=padding_mask,
-                            quant_context_factory=get_inner_quant_context,
-                            packed_sequence_cp_metadata=layer_cp_metadata,
-                            attn_recompute_context=residual_stream_recompute_context,
-                            moe_recompute_context=moe_recompute_context,
-                        )
-                        residual_stream_recompute_context = moe_recompute_context
-                    else:
-                        # Computation branches restore the residual boundary before returning.
-                        residual_accumulator = hidden_states
-                        layer_padding_mask = padding_mask
-                        # Layers have 1-indexed layer numbers attribute.
-                        inner_quant_context = get_inner_quant_context(
-                            layer_config, layer.layer_number - 1
-                        )
-                        is_custom_layer = (
-                            layer_utils.get_custom_layer_type(layer_config) is not None
-                        )
-                        layer_input_ids = input_ids
-                        with inner_quant_context:
-                            if is_custom_layer and not isinstance(
-                                layer, HyperConnectionHybridLayer
-                            ):
-                                hidden_states = layer_utils.invoke_custom_layer(
-                                    layer,
-                                    hidden_states,
-                                    attention_mask=attention_mask,
-                                    rotary_pos_emb=rotary_pos_emb,
-                                    packed_seq_params=layer_packed_seq_params,
-                                    padding_mask=layer_padding_mask,
-                                    input_ids=layer_input_ids,
-                                )
-                            elif isinstance(layer, (TransformerLayer, HyperConnectionHybridLayer)):
-                                layer_kwargs = dict(
-                                    attention_mask=attention_mask,
-                                    inference_context=inference_context,
-                                    rotary_pos_emb=rotary_pos_emb,
-                                    sequence_len_offset=sequence_len_offset,
-                                    packed_seq_params=layer_packed_seq_params,
-                                    padding_mask=layer_padding_mask,
-                                )
-                                if layer_cp_metadata is not None:
-                                    layer_kwargs["packed_sequence_cp_metadata"] = layer_cp_metadata
-                                if residual_stream_recompute_context is not None:
-                                    if isinstance(layer, HyperConnectionHybridLayer):
-                                        raise TypeError(
-                                            "'residual_stream' recomputation cannot be applied to "
-                                            "HyperConnectionHybridLayer. Wide residuals replay "
-                                            "connection reads, connected norms, and writes "
-                                            "through ResidualStreamRecomputeContext, while mHC "
-                                            "uses its own mhc_recompute_manager. For mHC, select "
-                                            "'mhc' in recompute_modules and configure "
-                                            "mhc_recompute_layer_num instead."
-                                        )
-                                    layer_kwargs["residual_stream_recompute_context"] = (
-                                        residual_stream_recompute_context
-                                    )
-                                if mhc_manager is not None and isinstance(
-                                    layer, HyperConnectionHybridLayer
-                                ):
-                                    layer_kwargs["mhc_recompute_manager"] = mhc_manager
-                                if input_ids is not None and (
-                                    is_custom_layer or self._uses_hash_routing(layer)
-                                ):
-                                    layer_kwargs["input_ids"] = layer_input_ids
-                                hidden_states, _ = layer(hidden_states, **layer_kwargs)
-                            elif isinstance(layer, MambaLayer):
-                                layer_kwargs = dict(
-                                    attention_mask=attention_mask,
-                                    inference_context=inference_context,
-                                    packed_seq_params=layer_packed_seq_params,
-                                )
-                                if layer_cp_metadata is not None:
-                                    layer_kwargs["packed_sequence_cp_metadata"] = layer_cp_metadata
-                                if residual_stream_recompute_context is not None:
-                                    layer_kwargs["residual_stream_recompute_context"] = (
-                                        residual_stream_recompute_context
-                                    )
-                                hidden_states = layer(hidden_states, **layer_kwargs)
-                            else:  # Expert or MLP
-                                if residual_stream_recompute_context is not None:
-                                    raise TypeError(
-                                        "Residual-stream recomputation in HybridStack supports "
-                                        "TransformerLayer and MambaLayer modules only."
-                                    )
-                                hidden_states = layer(
-                                    hidden_states=hidden_states,
-                                    attention_mask=attention_mask,
-                                    inference_context=inference_context,
-                                    packed_seq_params=layer_packed_seq_params,
-                                )
-
-                        if isinstance(hidden_states, tuple):
-                            hidden_states = hidden_states[0]
-                        observe_layer_residuals(layer, residual_accumulator, hidden_states)
-
-                    if (
-                        residual_stream_recompute_context is not None
-                        and self.config.residual_stream_recompute_num_layers != 1
-                    ):
-                        residual_stream_recompute_context.finalize(hidden_states)
+                for index, manager in enumerate(mhc_layer_managers):
+                    if manager is not None:
+                        manager.is_last_layer_in_recompute_block = mhc_block_ends[index]
+                    hidden_states = self._apply_layer(index, hidden_states, inputs, manager)
                     self._finalize_mhc_recompute_layer(
-                        manager=mhc_manager,
-                        hidden_states=hidden_states,
-                        is_block_end=mhc_block_ends[layer_idx],
+                        manager, hidden_states, mhc_block_ends[index]
                     )
 
         if self.residual_stream_readout is not None:

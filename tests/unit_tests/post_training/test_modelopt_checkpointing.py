@@ -334,9 +334,13 @@ class TestModelOptCheckpointSelection:
             ("train_state_only", "iter_0000020"),
             ("step", "iter_0000007"),
             ("step_without_tracker", "iter_0000007"),
+            ("step_zero", "iter_0000000"),
+            ("step_over_release", "iter_0000007"),
             ("release", "release"),
             ("train_state_release", "release"),
             ("pretrained_fallback", "iter_0000020"),
+            ("iteration_dir", "iter_0000005"),
+            ("pretrained_iteration_dir", "iter_0000005"),
         ],
     )
     def test_detection_restoration_and_weights_select_the_same_checkpoint(
@@ -351,11 +355,11 @@ class TestModelOptCheckpointSelection:
 
         load_dir = tmp_path / "load"
         load_dir.mkdir()
-        root = tmp_path / "pretrained" if case == "pretrained_fallback" else load_dir
+        root = tmp_path / "pretrained" if case.startswith("pretrained") else load_dir
         root.mkdir(exist_ok=True)
         if case not in ("train_state_only", "step_without_tracker"):
             (root / "latest_checkpointed_iteration.txt").write_text(
-                "release" if case == "release" else "10"
+                "release" if case in ("release", "step_over_release") else "10"
             )
         if case in (
             "train_state",
@@ -369,16 +373,22 @@ class TestModelOptCheckpointSelection:
             )
         selected = root / leaf
         (selected / "modelopt_state").mkdir(parents=True)
-        pretrained = None
-        if case == "pretrained_fallback":
+        load, pretrained = str(load_dir), None
+        if case.endswith("iteration_dir"):
+            # An iteration directory selects itself; the root's tracker (10) is not consulted.
+            (selected / "metadata.json").write_text("{}")
+            if case == "iteration_dir":
+                load = str(selected)
+            else:
+                pretrained = str(selected)
+        elif case == "pretrained_fallback":
             pretrained = str(root)
         elif case == "train_state_only":
             # The train-state file must count as a checkpoint even without a text tracker.
             pretrained = str(tmp_path / "unused-fallback")
+        ckpt_step = {"step_zero": 0}.get(case, 7 if case.startswith("step") else None)
         checkpoint = CheckpointConfig(
-            load=str(load_dir),
-            pretrained_checkpoint=pretrained,
-            ckpt_step=7 if case.startswith("step") else None,
+            load=load, pretrained_checkpoint=pretrained, ckpt_step=ckpt_step
         )
         original = vars(checkpoint).copy()
         args = Namespace(load="/stale", ckpt_format="torch")
@@ -410,7 +420,7 @@ class TestModelOptCheckpointSelection:
         )
         monkeypatch.setattr(checkpointing, "_load_global_dist_base_checkpoint", read_weights)
         resolved, fallback = checkpointing.resolve_checkpoint_load_dir(checkpoint)
-        assert fallback is (case == "pretrained_fallback")
+        assert fallback is case.startswith("pretrained")
         checkpointing._load_base_checkpoint(resolved, args, rank0=True, checkpoint=checkpoint)
         assert reads == [str(selected)]
         assert vars(checkpoint) == original and vars(args) == dict(

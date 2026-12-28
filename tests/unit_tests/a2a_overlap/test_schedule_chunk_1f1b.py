@@ -965,7 +965,7 @@ class TestA2AOverlap:
     def test_full_recompute_preserves_mtp_input_mask(self, dispatcher_type, flex_backend):
         """Full recompute is transparent to MTP's input mask.
 
-        ``mtp_input_mask`` is a mutable chunk-state field: MTP's ``_get_embeddings`` rolls
+        ``mtp_input_mask`` is a mutable chunk-state field: MTP's ``_shift_and_embed`` rolls
         it together with ``input_ids`` (one concatenated roll, so CP does a single boundary
         exchange) and writes both back. A segment snapshot that omits it lets the replay
         roll an already-rolled mask, shifting it one position against ``input_ids``, and the
