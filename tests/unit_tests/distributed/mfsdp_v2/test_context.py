@@ -211,9 +211,7 @@ def test_partial_grad_prefetch_window(distributed_setup, window):
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     model = nn.Sequential(
-        nn.Linear(16, 16, bias=False),
-        nn.Linear(16, 16, bias=False),
-        nn.Linear(16, 16, bias=False),
+        nn.Linear(16, 16, bias=False), nn.Linear(16, 16, bias=False), nn.Linear(16, 16, bias=False)
     ).to(device)
     for layer in model:
         nn.init.ones_(layer.weight)
@@ -230,9 +228,7 @@ def test_partial_grad_prefetch_window(distributed_setup, window):
 
     def check_prefetched(_parameter):
         live = {
-            i
-            for i, layer in enumerate(model)
-            if layer.parameter_groups[0].partial_grad is not None
+            i for i, layer in enumerate(model) if layer.parameter_groups[0].partial_grad is not None
         }
         expected = {1} if window == 1 else {0, 1}
         assert expected <= live
