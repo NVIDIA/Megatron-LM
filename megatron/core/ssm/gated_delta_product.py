@@ -109,16 +109,10 @@ except ImportError:
 
 try:
     from cudnn.ops import causal_conv1d as cudnn_causal_conv1d
-    from cudnn.ops.causal_conv1d import (
-        _btd_row_stride_if_supported as _cudnn_causal_conv1d_btd_row_stride,
-    )
-    from cudnn.ops.causal_conv1d import (
-        _can_route_causal_conv1d_bulk as _can_route_cudnn_causal_conv1d_bulk,
-    )
+    from cudnn.ops import causal_conv1d_is_supported as cudnn_causal_conv1d_is_supported
 except ImportError:
     cudnn_causal_conv1d = None
-    _cudnn_causal_conv1d_btd_row_stride = None
-    _can_route_cudnn_causal_conv1d_bulk = None
+    cudnn_causal_conv1d_is_supported = None
 
 try:
     from megatron.core.ssm.context_parallel.gdp_cudnn import CuDNNGatedDeltaProductCPBackend
@@ -1077,15 +1071,16 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
                 conv_state.copy_(F.pad(x, (self.d_conv - x.shape[-1], 0)))  # state (B D W)
             conv_weight = rearrange(runtime_cp.helper.get_conv1d_weight(), "d 1 w -> d w")
             conv_bias = runtime_cp.helper.get_conv1d_bias()
-            normalized_act = "silu" if self.activation in ("silu", "swish") else self.activation
             use_cudnn_conv = (
                 backend == "cudnn"
                 and cudnn_causal_conv1d is not None
-                and _cudnn_causal_conv1d_btd_row_stride is not None
-                and _can_route_cudnn_causal_conv1d_bulk is not None
                 and (seq_idx is None or cu_seqlens is not None)
-                and _can_route_cudnn_causal_conv1d_bulk(
-                    x, conv_weight, conv_bias, cu_seqlens, normalized_act
+                and cudnn_causal_conv1d_is_supported(
+                    x=x,
+                    weight=conv_weight,
+                    bias=conv_bias,
+                    activation=self.activation,
+                    cu_seqlens=cu_seqlens,
                 )
             )
             if use_cudnn_conv:
