@@ -817,6 +817,16 @@ class InferenceConfig:
     kv_transport_backend: Literal["nixl", "nccl"] = "nixl"
     """Backend for disaggregated KV and recurrent-state transfers."""
 
+    kv_transfer_fabric_memory: Optional[bool] = None
+    """Allocate the disaggregated transfer buffers (KV cache, DSA indexer keys, Mamba
+    states) as CUDA VMM memory with FABRIC handles, so NIXL/UCX can read them with
+    ``cuda_ipc`` over multi-node NVLink (e.g. prefill and decode on different nodes of
+    one NVL72 rack) instead of over the network. Legacy CUDA IPC handles of the default
+    allocator cannot be opened on another node. ``None`` enables it for NIXL
+    disaggregation when the device supports FABRIC handles and an IMEX channel is
+    visible; ``True`` requires it; ``False`` keeps the default allocator. Applies only
+    with ``kv_cache_management_mode='persist'``."""
+
     disaggregation_role: Optional[Literal["prefill", "decode"]] = None
     """This engine's side of a prefill/decode split, or None when not disaggregated.
 
@@ -1025,10 +1035,6 @@ class InferenceConfig:
 
     def __post_init__(self, verbose: bool):
         self._verbose = verbose
-        if self.inference_shortcut_moe_overlap and self.num_speculative_tokens:
-            raise ValueError(
-                "Shortcut MoE overlap with speculative decoding requires further testing"
-            )
         self.async_sched_mode = AsyncScheduleMode(self.async_sched_mode)
         # Not capped at 1: alpha stopped being a blend weight when the score became
         # cache_score - alpha * relative_load, and values above 1 are meaningful --

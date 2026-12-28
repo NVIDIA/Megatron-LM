@@ -19,6 +19,12 @@ from megatron.core.inference.moe.flashinfer_nvfp4 import require_flashinfer_rout
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    LayerOutput,
+)
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.megakernel import (
     build_megakernel_backend,
@@ -262,7 +268,7 @@ def moe_flops(config: TransformerConfig, total_real_tokens_in_batch: float) -> f
     return routed + shared
 
 
-class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
+class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer, LayerInterface):
     """Mixture of Experts layer.
 
     This layer implements a Mixture of Experts model, where each token is routed to a
@@ -776,6 +782,27 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         hidden_states, probs, residual = self.preprocess(hidden_states, probs, routing_map)
         return hidden_states, probs, residual
 
+    def forward_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Run MoE with the routing inputs from AuxInputs.
+
+        For a full forward, return the output tensor and put any deferred bias in
+        LayerAuxOutputs. Partial CUDA graph capture stops before the layer finishes,
+        so return the intermediate tensors in replay order and leave the bias unset.
+        """
+        result = self(
+            hidden_states,
+            padding_mask=aux_inputs.padding_mask,
+            input_ids=aux_inputs.input_ids,
+            replay_topk_idx=aux_inputs.replay_topk_idx,
+            router_input=aux_inputs.router_input,
+            shared_expert_input=aux_inputs.shared_expert_input,
+            packed_seq_params=aux_inputs.packed_seq_params,
+        )
+        if isinstance(result, list):
+            return result, LayerAuxOutputs()
+        output, bias = result
+        return output, LayerAuxOutputs(bias=bias)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -786,7 +813,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         replay_topk_idx: Optional[torch.Tensor] = None,
         router_input: Optional[torch.Tensor] = None,
         shared_expert_input: Optional[torch.Tensor] = None,
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]] | list[torch.Tensor]:
         """Forward pass for the MoE layer.
 
         The forward pass comprises four main steps:
@@ -815,7 +842,8 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 the values of ``hidden_states``, as ``router_input``. Defaults to
                 ``hidden_states``.
         Returns:
-            A tuple containing the output tensor and the MLP bias, if any.
+            A tuple containing the output tensor and the MLP bias, if any. During TE
+            partial graph capture, a list of tensors consumed by the eager continuation.
         """
         if self.training and self.attn_tp_group.size() > 1 and not self.config.sequence_parallel:
             raise ValueError(
@@ -827,31 +855,12 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         if self.config.moe_megakernel_backend is not None:
             if intermediate_tensors is not None:
                 raise RuntimeError(
-                    "The selected MoE megakernel backend does not support partial MoE "
-                    "CUDA-graph capture; remove moe_router/moe_preprocess from cuda_graph_modules"
+                    "MoE megakernel backends do not accept dispatcher intermediate tensors"
                 )
 
-            def megakernel_forward(hidden_states, padding_mask):
-                probs, routing_map = self.route(
-                    hidden_states,
-                    padding_mask,
-                    input_ids,
-                    packed_seq_params=packed_seq_params,
-                    replay_topk_idx=replay_topk_idx,
-                )
-                # Like dropless HybridEP, the megakernel gives padding tokens no routes and skips
-                # them.
-                return apply_module(self.megakernel_experts)(
-                    hidden_states, probs, routing_map, padding_mask
-                )
-
-            if self.moe_layer_recompute and self.training:
-                output = precision_aware_checkpoint(
-                    megakernel_forward, self.config, self.tp_group, hidden_states, padding_mask
-                )
-            else:
-                output = megakernel_forward(hidden_states, padding_mask)
-            return output, None
+            return self.megakernel_experts.forward_moe(
+                self, hidden_states, padding_mask, input_ids, packed_seq_params, replay_topk_idx
+            )
 
         # MoE forward: route -> dispatch -> compute -> combine
         def custom_forward(hidden_states, intermediate_tensors=None, padding_mask=None):

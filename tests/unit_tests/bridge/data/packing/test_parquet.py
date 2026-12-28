@@ -256,7 +256,6 @@ def test_packing_bounds_and_string_metadata(tmp_path):
     assert builder.pack_metadata == tmp_path / "metadata.json"
 
 
-@pytest.mark.flaky_in_dev  # Segfaults in a forked worker after the Beam tests; see #10927.
 @pytest.mark.parametrize("template_source", ["dataset_kwargs", "tokenizer_metadata"])
 def test_automatic_chat_packing_uses_split_local_template(tmp_path, monkeypatch, template_source):
     import torch
