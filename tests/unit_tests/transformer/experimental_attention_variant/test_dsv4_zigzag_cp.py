@@ -128,7 +128,7 @@ def test_packed_zigzag_has_no_compressed_keys_when_every_document_is_short():
         assert compressor.seq_to_rank_row.numel() == 0
         assert compressor.seq_to_rank_row.dtype == torch.int32
         assert compressor.seq_to_rank_row.stride() == (1,)
-        assert isinstance(compressor, thd_layout_kernels.PackedZigzagCompressorLayout)
+        assert compressor.requires_split_projection
         assert compressor.group_ids.tolist() == [-1]
         assert (compressor.compact_to_source == -1).all()
         assert (compressor.source_to_compact == -1).all()
@@ -144,6 +144,9 @@ def test_contiguous_compressor_layout_keeps_positional_contract(cpu_layout_kerne
     _, _, _, _, _, _, _, rank_rows, boundary, start, size = layout
     assert rank_rows is layout.seq_to_rank_row
     assert (boundary, start, size) == (128, 256, 4)
+    assert not layout.requires_split_projection
+    halo = torch.arange(160)
+    assert torch.equal(layout.compressor_boundary(halo), halo[-128:])
 
 
 def test_zigzag_layout_is_cached_per_microbatch(cpu_layout_kernels):
@@ -244,7 +247,7 @@ def test_zigzag_compressor_layout_owns_every_block_once(
             cu, starts, segment_rows, cp_size, ratio
         )
         assert layout.boundary_rows == 2 * d_comp
-        assert isinstance(layout, thd_layout_kernels.PackedZigzagCompressorLayout)
+        assert layout.requires_split_projection
         # A wider attention window contributes only the suffix of each halo.
         halo = _halo_rows(starts, d_comp + 7)
         assert torch.equal(layout.compressor_boundary(halo), _halo_rows(starts, d_comp))
