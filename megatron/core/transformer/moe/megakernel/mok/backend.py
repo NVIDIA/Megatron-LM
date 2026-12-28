@@ -95,30 +95,27 @@ class MoKMegakernel(MegakernelBackend):
         # "mok" (deprecated; runs as "cutemok" when available): our MCore-integration version of
         # MOK: https://github.com/QiZhangNV/mixture-of-kittens/tree/qizhang/mcore-integration
         backend = getattr(config, "moe_megakernel_backend", None)
-        _, backend_options = split_megakernel_backend_config(config)
         virtual_experts = getattr(config, "moe_virtual_expert_load_balance", False)
-        fixed_capacity = backend_options.get("max_local_tokens") is not None
-        if backend == "cutemok" and fixed_capacity:
-            raise ValueError("max_local_tokens requires the standalone 'mok' backend")
-        # Preserve the native implementation for an existing "mok" + MoonEP recipe.
-        # Requesting "cutemok" explicitly opts in to its physical-slot descriptors.
-        self._use_cutemok = backend == "cutemok" or (
-            not virtual_experts and not fixed_capacity and resolve_mok_backend(backend) == "cutemok"
-        )
-        if self._use_cutemok:
-            backend_options.pop("max_local_tokens", None)
+        # Replica layouts use the descriptor API of the explicitly selected backend.
+        selected = backend if virtual_experts else resolve_mok_backend(backend)
+        self._use_cutemok = selected == "cutemok"
         try:
             if self._use_cutemok:
                 MoKConfig = cutemok_api().CuteMoKConfig
             else:
                 MoKConfig = mok_modules()[0].MoKConfig
         except ImportError as exc:
+            if virtual_experts and not self._use_cutemok:
+                raise ImportError(
+                    "MoonEP with moe_megakernel_backend='mok' requires the standalone MoK package "
+                    "described in megatron/core/transformer/moe/README.md"
+                ) from exc
             raise ImportError(
                 "moe_megakernel_backend='cutemok' requires cuDNN frontend with CuTe MoK "
                 "(cudnn.moe_ep.cutemok, NVIDIA/cudnn-frontend#2767); see the CuTe MoK "
                 "installation instructions in megatron/core/transformer/moe/README.md"
                 if self._use_cutemok
-                else "The selected standalone MoK backend requires the "
+                else "moe_megakernel_backend='mok' requires cuDNN frontend with CuTe MoK or the "
                 "MCore integration fork of mixture-of-kittens; see the MOK installation "
                 "instructions in megatron/core/transformer/moe/README.md"
             ) from exc
@@ -162,6 +159,10 @@ class MoKMegakernel(MegakernelBackend):
             config.fp8 is not None and config.fp8_recipe == "mxfp8" and config.fp8_param
         )
         self.native_single_grouped_weights = bool(config.moe_single_grouped_weight)
+        _, backend_options = split_megakernel_backend_config(config)
+        if virtual_experts and self._use_cutemok:
+            if backend_options.pop("max_local_tokens", None) is not None:
+                raise ValueError("max_local_tokens requires the standalone 'mok' backend")
         try:
             self.mok_config = MoKConfig(**backend_options)
         except TypeError as exc:

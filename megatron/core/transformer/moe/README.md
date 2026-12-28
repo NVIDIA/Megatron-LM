@@ -639,11 +639,13 @@ The equivalent backend-specific CLI value is a JSON object:
 --moe-megakernel-backend cutemok --moe-megakernel-backend-config '{"fwd_num_comm_sms": 40, "bwd_num_comm_sms": 28}'
 ```
 
-`cutemok` runs cuDNN frontend's CuTe MoK (see [CuTe MoK](#cute-mok) below). The previous
-`moe_megakernel_backend: mok` is deprecated: it runs as `cutemok` when CuTe MoK is available and
-otherwise through the standalone MOK package, with a `FutureWarning` either way.
-With `mok`, MoonEP or an explicit `max_local_tokens` capacity selects standalone MOK directly.
-An explicit `cutemok` backend also supports BF16 MoonEP in eager mode, without `max_local_tokens`.
+`cutemok` runs cuDNN frontend's CuTe MoK (see [CuTe MoK](#cute-mok) below).
+For owner-only execution, the deprecated `moe_megakernel_backend: mok` selects
+`cutemok` when available and otherwise uses the standalone MOK package, with
+a `FutureWarning` either way. All backend options, including `max_local_tokens`,
+go to the selected implementation for validation.
+With MoonEP enabled, `mok` selects standalone MOK and `cutemok` selects
+CuTe MoK. CuTe MoK supports BF16 replicas in eager mode without `max_local_tokens`.
 
 The standalone MOK package is an optional dependency, imported only when it runs. The ARM64
 development image installs the revision selected by
