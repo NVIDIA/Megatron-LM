@@ -4,6 +4,7 @@ import errno
 import faulthandler
 import json
 import logging
+import reprlib
 import signal
 import time
 import uuid
@@ -21,7 +22,7 @@ from megatron.core.inference.config import (
 )
 from megatron.core.inference.disaggregation.coordinator_runtime import DisaggCoordinatorRuntime
 from megatron.core.inference.disaggregation.handoff_ownership import HandoffOwnership
-from megatron.core.inference.headers import Headers, UnknownHeaderError
+from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_request import (
     DynamicInferenceRequest,
     Status,
@@ -734,7 +735,6 @@ class DataParallelInferenceCoordinator:
         dispatches to the handler registered for it (see handlers.py).
         A handler that returns a truthy value stops the loop.
         """
-        # Todo [Siddharth]: Make this more robust to handle invalid messages.
         self.router_socket.setsockopt(zmq.RCVTIMEO, 1000)
         next_handoff_sweep = 0.0
         while True:
@@ -750,30 +750,63 @@ class DataParallelInferenceCoordinator:
                     ):
                         self.handoff_ownership.release(request_id)
                 next_handoff_sweep = now + 1.0
-            # Messages are one or more frames. frames[0] is the metadata frame:
-            # a header plus whatever the coordinator needs to route the message.
+            # The sender identity is followed by metadata: a header plus
+            # whatever the coordinator needs to route the message.
             # Any later frames are opaque payload bodies, forwarded without ever
             # being decoded here -- that is what keeps this loop's cost
             # independent of prompt length.
             try:
-                sender_identity, *frames = self.router_socket.recv_multipart()
+                message = self.router_socket.recv_multipart()
             except zmq.Again:
                 if self.pipe_connection.poll(0):
                     break
                 continue
 
+            if len(message) < 2:
+                logging.warning(
+                    f"Dropping Megatron inference request message without metadata: {message}"
+                )
+                continue
+            # Unpack the message.
+            sender_identity, metadata_frame, *bodies = message
+
             # An empty payload is a data parallel rank (re-)registering itself.
-            if frames[0] == b"":
+            if metadata_frame == b"":
                 self._handle_rank_registration(sender_identity)
                 continue
 
-            metadata = msgpack.unpackb(frames[0], raw=False)
-            header = Headers(metadata[0])
+            # Unpack and validate metadata.
+            try:
+                metadata = msgpack.unpackb(metadata_frame, raw=False)
+            except (msgpack.UnpackException, ValueError, TypeError, OverflowError, RecursionError):
+                logging.warning(
+                    f"Dropping Megatron inference request message with malformed MessagePack "
+                    f"metadata (bytes={len(metadata_frame)}): {metadata_frame[:64]!r}"
+                )
+                continue
 
+            if not isinstance(metadata, list) or not metadata:
+                logging.warning(
+                    f"Dropping Megatron inference request message with invalid metadata: "
+                    f"{reprlib.repr(metadata)}"
+                )
+                continue
+
+            # Validate header and associated request handler.
+            header = metadata[0]
+            if type(header) is not int:
+                logging.warning(
+                    f"Dropping Megatron inference request message with invalid header: "
+                    f"{reprlib.repr(header)}"
+                )
+                continue
             handler = self._handlers.get(header)
             if handler is None:
-                raise UnknownHeaderError(header)
-            if handler(self, sender_identity, metadata, frames[1:]):
+                logging.warning(
+                    f"Dropping Megatron inference request message with unhandled header: {header}"
+                )
+                continue
+            if handler(self, sender_identity, metadata, bodies):
                 break
 
     def _handle_rank_registration(self, sender_identity):
