@@ -13,6 +13,7 @@ from megatron.core.tensor_parallel.random import (
     HAVE_TE,
     CheckpointFunction,
     CheckpointWithoutOutput,
+    CheckpointWithoutOutputManager,
     CudaRNGStatesTracker,
     MHCCheckpointManager,
     checkpoint,

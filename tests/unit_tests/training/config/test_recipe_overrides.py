@@ -4,6 +4,7 @@
 
 import dataclasses
 import importlib
+import importlib.util
 
 import pytest
 import torch
@@ -191,10 +192,14 @@ def test_successful_run_releases_model_parallel_state_before_process_group(run_c
         ("megatron.training.models.llava:LLaVAModelConfig", {}, "vlm_step"),
         # Projected to its language model, Muse Spark still builds its wrapper, which takes full
         # sequences and splits them for context parallelism itself.
-        (
+        pytest.param(
             "megatron.bridge.models.muse_spark_open.muse_spark_open_config:MuseSparkModelConfig",
             {"hf_model_text_only": True},
             "vlm_step",
+            marks=pytest.mark.skipif(
+                importlib.util.find_spec("transformers.models.muse_spark") is None,
+                reason="Muse Spark Open needs transformers.models.muse_spark",
+            ),
         ),
     ],
 )

@@ -1045,6 +1045,14 @@ class NonuniformTPParamAndGradBuffer(_ParamAndGradBuffer):
         self.nvfp4_packed_bucket_indices = None
         if self.has_nvfp4_params:
             self._compute_nvfp4_packed_layout(params_with_names)
+        # Mirror _ParamAndGradBuffer.__init__: _new_bucket copies this flag onto each bucket,
+        # and the bucket group reads it to choose the param all-gather buffer.
+        has_mxfp8_params = any(
+            pgb.is_mxfp8tensor(p) or pgb.is_grouped_mxfp8tensor(p) for p in self.params
+        )
+        self.uses_mxfp8_grad_buf_ag = self.ddp_config.reuse_grad_buf_for_mxfp8_param_ag and (
+            not self.ddp_config.fp4_param_gather or has_mxfp8_params
+        )
 
         self.numel = self.bucket_indices[-1][1]
         self.numel_unpadded = sum(per_bucket_numel_unpadded)

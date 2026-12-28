@@ -672,7 +672,6 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
         if packed is None or self.config.sequence_packing_scheduler is None:
             return kwargs
         kwargs = dict(kwargs)
-        kwargs.pop("packed_seq_params")
         # The static cu_seqlens capacity is thd_max_packed_sequences or
         # cuda_graph_thd_max_packed_sequences; the config allows only one of them.
         max_num_seqs = self.config.thd_max_packed_sequences
@@ -689,7 +688,8 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
                 raise ValueError(
                     "Packed CUDA graph inputs must use the configured metadata capacity."
                 )
-            kwargs[name] = offsets
+        # Also carries the graph-dynamic DSA route buffers that the capture sample holds.
+        self._decompose_packed_seq_params_to_kwargs(kwargs)
         return kwargs
 
     def _te_cuda_graph_capture_forward(self, hidden_states: Tensor, *args, **kwargs):
@@ -901,25 +901,34 @@ def _uses_mhc_attention_cuda_graph_split(config: TransformerConfig) -> bool:
 
 
 def _validate_mhc_te_graph_inputs(
-    kwargs: dict, *, attention_graph_split: bool = False, packed_sequences: bool = False
+    kwargs: dict,
+    *,
+    attention_graph_split: bool = False,
+    packed_sequences: bool = False,
+    unreserved_padding_mask: bool = False,
 ) -> None:
     """Reject eager-only inputs that have no static TE training sample.
 
     The attention-only graph split keeps the padding mask and the mHC recompute manager
     outside the graph, where its eager MLP and mHC steps consume them. With scheduler-packed
     sequences, the split graph also takes their metadata as fixed-capacity offsets.
+
+    Other scopes follow the base TE contract for padding_mask: the eager continuation after
+    the graph consumes the caller's mask, and a graphed MoE router receives it only through
+    the static input that ``get_layer_static_inputs`` reserved. ``unreserved_padding_mask``
+    marks a graphed router without that input, which rejects a mask instead of ignoring it.
     """
     unsupported = ["packed_sequence_cp_metadata", "inference_context"]
     if not (attention_graph_split and packed_sequences):
         unsupported.append("packed_seq_params")
-    if not attention_graph_split:
+    if unreserved_padding_mask:
         unsupported.append("padding_mask")
     for name in unsupported:
         if kwargs.get(name) is not None:
             raise NotImplementedError(
                 f"mHC TE graphs do not support {name} here. Packed THD sequences require "
-                "mhc_recompute_attn_cuda_graph_split with sequence_packing_scheduler, and "
-                "padding_mask requires the attention graph split."
+                "mhc_recompute_attn_cuda_graph_split with sequence_packing_scheduler, and a "
+                "padding_mask for a graphed MoE router requires its reserved static input."
             )
     if attention_graph_split:
         return
@@ -941,9 +950,17 @@ class TECudaGraphHyperConnectionTransformerLayerMixin(TECudaGraphTransformerLaye
 
     def register_te_cuda_graph(self):
         """Validate the mHC layer's TE capture scopes after the base layer is built."""
-        if self.is_moe_layer and CudaGraphModule.moe in self.config.cuda_graph_modules:
+        # GPT mHC layers may capture the whole MoE: _te_cuda_graph_finish_replay then takes
+        # the layer output from the graph. Hybrid mHC TE graphs support partial MoE capture
+        # only, which TransformerConfig also enforces for is_hybrid_model.
+        if (
+            self.config.is_hybrid_model
+            and self.is_moe_layer
+            and CudaGraphModule.moe in self.config.cuda_graph_modules
+        ):
             raise NotImplementedError(
-                "mHC TE graphs support MoE router capture with optional preprocessing only."
+                "mHC TE graphs in hybrid models support MoE router capture with optional "
+                "preprocessing only."
             )
         if _uses_mhc_attention_cuda_graph_split(self.config) and not isinstance(
             self.cross_attention, IdentityOp
@@ -1013,7 +1030,9 @@ class TECudaGraphHyperConnectionTransformerLayerMixin(TECudaGraphTransformerLaye
                 packed_sequences=self.config.sequence_packing_scheduler is not None,
             )
             return self._forward_mhc_attention_graph(hidden_states, *args, **kwargs)
-        _validate_mhc_te_graph_inputs(kwargs)
+        _validate_mhc_te_graph_inputs(
+            kwargs, unreserved_padding_mask=self._mhc_te_graph_lacks_padding_mask_input()
+        )
         return super()._te_cuda_graph_capture_forward(hidden_states, *args, **kwargs)
 
     def _te_cuda_graph_prepare_replay(self, hidden_states: Tensor, *args, **kwargs):
@@ -1025,8 +1044,14 @@ class TECudaGraphHyperConnectionTransformerLayerMixin(TECudaGraphTransformerLaye
                 packed_sequences=self.config.sequence_packing_scheduler is not None,
             )
             return self._prepare_mhc_attention_graph_split_replay(hidden_states, *args, **kwargs)
-        _validate_mhc_te_graph_inputs(kwargs)
+        _validate_mhc_te_graph_inputs(
+            kwargs, unreserved_padding_mask=self._mhc_te_graph_lacks_padding_mask_input()
+        )
         return super()._te_cuda_graph_prepare_replay(hidden_states, *args, **kwargs)
+
+    def _mhc_te_graph_lacks_padding_mask_input(self) -> bool:
+        """Whether a graphed MoE router has no static padding_mask input to receive a mask."""
+        return self._moe_router_in_cuda_graph() and self._te_cuda_graph_padding_mask_shape is None
 
     def _forward_mhc_attention_graph(
         self,

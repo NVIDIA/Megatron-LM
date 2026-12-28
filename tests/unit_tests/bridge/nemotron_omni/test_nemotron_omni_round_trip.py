@@ -224,7 +224,12 @@ def _hf_model():
         video_temporal_patch_size=2,
         video_pruning_rate=0.0,
     )
-    model = NemotronH_Omni_Reasoning_V3(config)
+    # Transformers draws some initial values, such as the Mamba dt_bias, from the global RNG,
+    # which earlier tests leave in a different state on each rank. Seed it, so every rank
+    # builds the model that rank 0 writes to the checkpoint.
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(1234)
+        model = NemotronH_Omni_Reasoning_V3(config)
     generator = torch.Generator().manual_seed(1234)
     with torch.no_grad():
         for name, tensor in [*model.named_parameters(), *model.named_buffers()]:

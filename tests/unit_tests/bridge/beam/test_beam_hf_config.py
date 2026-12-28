@@ -30,6 +30,8 @@ pytestmark = pytest.mark.unit
 
 @pytest.fixture
 def native_transformers():
+    # Native Beam support ships in a newer Transformers release than the one this branch pins.
+    pytest.importorskip("transformers.models.beam")
     import transformers
 
     return transformers

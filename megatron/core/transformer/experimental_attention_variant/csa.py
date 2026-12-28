@@ -3286,7 +3286,20 @@ class CompressedSparseAttention(MegatronModule):
         # FlashMLA an identical id sequence. With no compressed ids the two
         # layouts coincide, so keep the default and its precomputed length.
         compressed_first = topk_indices_cmp.shape[-1] > 0
-        flat_idxs, flat_tlen, _, _ = thd_layout_kernels.build_attention_indices(
+        # As in ``_forward_thd_cp``, the deterministic no-grad lowering also makes padding
+        # rows sink-only, so both grad modes hand FlashMLA the same ids and lengths.
+        cu_seqlens_q_unpadded = None
+        if (
+            compressed_first
+            and self.config.deterministic_mode
+            and not torch.is_grad_enabled()
+            and packed_seq_params.cu_seqlens_q is not None
+            and packed_seq_params.cu_seqlens_q_padded is not None
+            and packed_seq_params.cu_seqlens_q.data_ptr()
+            != packed_seq_params.cu_seqlens_q_padded.data_ptr()
+        ):
+            cu_seqlens_q_unpadded = packed_seq_params.cu_seqlens_q
+        flat_idxs, flat_tlen, _, q_padding_mask = thd_layout_kernels.build_attention_indices(
             cu_seqlens_q,
             0,
             total_q,
@@ -3300,9 +3313,14 @@ class CompressedSparseAttention(MegatronModule):
             compressed_base=compressed_base,
             compressed_rows=compressed_rows,
             compressed_is_sequence_major=True,
+            cu_seqlens_unpadded=cu_seqlens_q_unpadded,
             output_alignment=get_flash_mla_topk_alignment(),
         )
         if compressed_first:
+            # The index builder only reports padding rows; mask them to the sink
+            # before compaction so they get a zero ``topk_length``.
+            if q_padding_mask is not None:
+                flat_idxs = flat_idxs.masked_fill(q_padding_mask.unsqueeze(-1), -1)
             flat_idxs, flat_tlen = _compact_flat_topk_idxs(flat_idxs)
         output = csa_sparse_attn(
             query,
@@ -3868,6 +3886,15 @@ class CompressedSparseAttention(MegatronModule):
         # ``use_indexer_loss`` implies the RS consumer edges above were built,
         # so the fused indexer-loss path always runs with backward overlap.
         overlap_cp_backward = use_indexer_loss and self.use_fused_kernels
+        # Deterministic no-grad lowering takes the training path's compressed-first
+        # layout and compact valid prefix, so FlashMLA receives the same key order in
+        # both grad modes. Without autograd, padding rows also become sink-only as in
+        # FusedCSAIndexerSparseAttnFromTopkFunc; a grad-enabled eval forward keeps its
+        # padding rows out of the sparse backward's zero-length path.
+        compressed_first = use_indexer_loss or (
+            self.config.deterministic_mode and compressed_topk is not None
+        )
+        sink_only_padding = use_indexer_loss or (compressed_first and not torch.is_grad_enabled())
 
         # ---- Step 6: concatenate the raw local KV sources -------------------
         # The fused training path owns both CP reduce-scatters. Detach the
@@ -3891,7 +3918,7 @@ class CompressedSparseAttention(MegatronModule):
         )
         cu_seqlens_q_unpadded = None
         if (
-            use_indexer_loss
+            sink_only_padding
             and packed_seq_params.cu_seqlens_q is not None
             and packed_seq_params.cu_seqlens_q_padded is not None
             and packed_seq_params.cu_seqlens_q.data_ptr()
@@ -3914,7 +3941,7 @@ class CompressedSparseAttention(MegatronModule):
                 compressed_topk,
                 cu_seqlens_compressed=cu_seqlens_compressed,
                 seq_to_rank_row=seq_to_rank_row,
-                for_indexer_loss=use_indexer_loss,
+                for_indexer_loss=compressed_first,
                 compressed_rows=compressed_kv_rank_major.shape[0],
                 cu_seqlens_unpadded=cu_seqlens_q_unpadded,
                 output_alignment=(get_flash_mla_topk_alignment() if self.use_fused_kernels else 1),
@@ -3999,6 +4026,12 @@ class CompressedSparseAttention(MegatronModule):
             return output.unsqueeze(1)
 
         # ---- Step 7b: sparse attention path ----------------------------------
+        if compressed_first:
+            # Match the training Function: mask padding to the sink, then compact the
+            # compressed-first ids into the prefix selected by ``topk_length``.
+            if q_padding_mask is not None:
+                topk_idxs = topk_idxs.masked_fill(q_padding_mask.unsqueeze(-1), -1)
+            topk_idxs, topk_length = _compact_flat_topk_idxs(topk_idxs)
         if self.use_fused_kernels:
             hca_cp_rank = None
             if self.config.hca_aligned_backward and indexer is None and torch.is_grad_enabled():

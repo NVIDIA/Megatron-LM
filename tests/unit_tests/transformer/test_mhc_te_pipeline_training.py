@@ -112,6 +112,18 @@ def _run_te_pipeline_training(models, groups, pp_size, use_graph, recompute_rebu
                 ]
                 expected_layers.extend(nested_layers)
                 expected_mtp.extend([True] * len(nested_layers))
+        # An mHC attention layer and the partial-MoE layer right after it share one TE graph
+        # (see _get_graphable_te_callables): the head is the callable, and the tail replays in it.
+        group_tails = []
+        for head, next_layer in zip(expected_layers, expected_layers[1:]):
+            get_group_tail = getattr(head, "_get_te_cuda_graph_group_tail", None)
+            tail = get_group_tail() if get_group_tail is not None else None
+            if tail is not None:
+                assert tail is next_layer
+                group_tails.append(tail)
+        is_group_tail = [any(layer is tail for tail in group_tails) for layer in expected_layers]
+        expected_mtp = [is_mtp for is_mtp, tail in zip(expected_mtp, is_group_tail) if not tail]
+        expected_layers = [layer for layer, tail in zip(expected_layers, is_group_tail) if not tail]
         assert graph_helper.flattened_callables == expected_layers and expected_layers
         assert graph_helper.flattened_callables_is_mtp == expected_mtp
         assert len({id(layer) for layer in expected_layers}) == len(expected_layers)

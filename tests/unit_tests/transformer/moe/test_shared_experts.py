@@ -736,6 +736,10 @@ class TestSharedExperts:
 @pytest.mark.internal
 @pytest.mark.launch_on_gb200
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+# TE before 2.21 registers its CuTe DSL grouped-MLP fusion only when NVTE_CUTEDSL_FUSED_GROUPED_MLP
+# is set at import, so the fused variant would run the three ops one by one. Register the fusion
+# for this class the same way other op-fuser tests do.
+@pytest.mark.usefixtures("grouped_mlp_fusions")
 class TestFusedSharedExpertTrainingPaths:
     """Training forward and backward of the fused shared expert on either TE path.
 

@@ -5074,10 +5074,13 @@ def train_step(
         chunked_optimizer_state_offload
         and optimizer.optimizer_state_offload_requires_pre_forward_param_sync()
     )
-    delay_master_offload_for_param_buffer = (
-        chunked_optimizer_state_offload
-        and args.reuse_grad_buf_for_mxfp8_param_ag
-        and args.overlap_param_gather
+    # Read the MXFP8 buffer-reuse settings from the DistributedOptimizer DDP configs, which
+    # own the shared buffers: config-only training runs with get_args() returning None.
+    delay_master_offload_for_param_buffer = chunked_optimizer_state_offload and any(
+        isinstance(optim_instance, DistributedOptimizer)
+        and optim_instance.ddp_config.reuse_grad_buf_for_mxfp8_param_ag
+        and optim_instance.ddp_config.overlap_param_gather
+        for optim_instance in getattr(optimizer, 'chained_optimizers', [optimizer])
     )
     if chunked_optimizer_state_offload:
         # Prefetch masters and the first state chunk as late as possible so H2D overlaps
@@ -5245,8 +5248,15 @@ def train_step(
             forward_backward_data_iterator = packed_data_iterator
         else:
             num_microbatches = get_num_microbatches()
-            seqlen_sum_this_global_batch = args.seq_length * cfg.train.global_batch_size
-            seqlen_squared_sum_this_global_batch = args.seq_length**2 * cfg.train.global_batch_size
+            # Read the data width from cfg: config-only training runs with get_args() is None.
+            # A config that records no data width keeps dev's args.seq_length.
+            data_sequence_length = get_training_data_sequence_length(cfg)
+            if data_sequence_length is None and args is not None:
+                data_sequence_length = args.seq_length
+            seqlen_sum_this_global_batch = data_sequence_length * cfg.train.global_batch_size
+            seqlen_squared_sum_this_global_batch = (
+                data_sequence_length**2 * cfg.train.global_batch_size
+            )
             forward_backward_data_iterator = data_iterator
 
         scheduled_num_microbatches = num_microbatches
@@ -6686,6 +6696,20 @@ def is_batch_size_transition(
     return has_step_batch_size_schedule and get_current_global_batch_size() != global_batch_size
 
 
+def _skips_batch_size_transition_checkpoint(
+    config, suppress_microbatch_rampup_handling: bool
+) -> bool:
+    """Whether a batch-size transition skips the automatic checkpoint and exit.
+
+    The sequence-packing scheduler reconfigures microbatches every step. Read it from the
+    model config: config-only training runs with get_args() returning None.
+    """
+    return (
+        suppress_microbatch_rampup_handling
+        or getattr(config, "sequence_packing_scheduler", None) is not None
+    )
+
+
 def train(
     forward_step_func,
     model,
@@ -7120,7 +7144,7 @@ def train(
         if iteration != 0 and is_batch_size_transition(
             num_microbatches, global_batch_size, cfg.train.step_batch_size_schedule is not None
         ):
-            if suppress_microbatch_rampup_handling or args.sequence_packing_scheduler is not None:
+            if _skips_batch_size_transition_checkpoint(config, suppress_microbatch_rampup_handling):
                 print_rank_0(
                     f"Skipping automatic checkpoint at iteration {iteration} "
                     f"(microbatch change: {num_microbatches} -> {get_num_microbatches()})"

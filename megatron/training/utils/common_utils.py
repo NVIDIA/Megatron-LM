@@ -50,7 +50,7 @@ from megatron.core.utils import (
     to_local_if_dtensor,
     unwrap_model,
 )
-from megatron.training import get_adlr_autoresume, get_timers, get_train_state
+from megatron.training import get_adlr_autoresume, get_args, get_timers, get_train_state
 from megatron.training.global_vars import get_run_config
 
 

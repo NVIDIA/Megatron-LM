@@ -322,14 +322,17 @@ class TestMHCTEGraphs:
             cuda_graph_pair_hybrid_layers=(kind == "hybrid_moe_mtp"),
         )
 
-    def test_combined_hybrid_attention_moe_graph_is_rejected(self):
+    def test_combined_hybrid_attention_moe_graph_uses_partial_moe_capture(self):
         Utils.initialize_model_parallel(1, 1)
         model_parallel_cuda_manual_seed(123, te_rng_tracker=True, force_reset_rng=True)
         config = _config("hybrid_moe", [CudaGraphModule.attn, CudaGraphModule.moe_router])
         spec = get_gpt_layer_with_transformer_engine_spec(num_experts=4, moe_grouped_gemm=True)
         inner = TransformerLayer(config, spec.submodules)
-        with pytest.raises(NotImplementedError, match="MoE-only inner layer"):
-            HyperConnectionHybridLayer(config, inner)
+        # HybridStack's mHC wrapper graphs the inner layer's own attention and router prefix
+        # and runs the experts eagerly, as HyperConnectionTransformerLayer does on the GPT path.
+        wrapper = HyperConnectionHybridLayer(config, inner)
+        assert wrapper._is_partial_moe_graph()
+        assert wrapper.is_graphable_for_scope(config.cuda_graph_modules)
 
     @pytest.mark.parametrize("kind", ["hybrid_moe", "gpt_moe"])
     @pytest.mark.parametrize("input_name", ["padding_mask", "packed_seq_params"])
@@ -421,7 +424,9 @@ class TestMHCTEGraphs:
         config = _config("hybrid", [CudaGraphModule.attn], **_ATTENTION_GRAPH_SPLIT)
         spec = get_gpt_layer_with_transformer_engine_spec()
         inner = TransformerLayer(config, spec.submodules)
-        with pytest.raises(NotImplementedError, match="attention-only inner layers"):
+        # HybridStack's mHC wrapper rejects a compound inner layer with the same
+        # ValueError that tests/unit_tests/transformer/test_mhc_attention_graph_split.py pins.
+        with pytest.raises(ValueError, match="attention-only"):
             HyperConnectionHybridLayer(config, inner)
 
     @pytest.mark.parametrize("kind", ["hybrid_moe_mtp", "gpt_moe"])
@@ -517,15 +522,33 @@ class TestMHCTEGraphs:
         torch.cuda.current_stream().wait_stream(warmup_stream)
         graphed.zero_grad(set_to_none=True)
         self.helper = TECudaGraphHelper([graphed], config, 32, 2, pg_collection=pg)
-        expected = list(graphed.decoder.layers)
+        graphable = list(graphed.decoder.layers)
+        mtp_layers = []
         for mtp in getattr(getattr(graphed, "mtp", None), "layers", []):
-            expected.extend(getattr(mtp.mtp_model_layer, "layers", (mtp.mtp_model_layer,)))
-        expected = [layer for layer in expected if _te_cuda_graph_layer_is_graphable(layer, config)]
+            mtp_layers.extend(getattr(mtp.mtp_model_layer, "layers", (mtp.mtp_model_layer,)))
+        graphable.extend(mtp_layers)
+        graphable = [
+            layer for layer in graphable if _te_cuda_graph_layer_is_graphable(layer, config)
+        ]
+        # An mHC attention layer and the partial-MoE layer right after it share one TE graph
+        # (see _get_graphable_te_callables): the head is the callable, and the tail replays in it.
+        group_tails = []
+        for head, next_layer in zip(graphable, graphable[1:]):
+            get_group_tail = getattr(head, "_get_te_cuda_graph_group_tail", None)
+            tail = get_group_tail() if get_group_tail is not None else None
+            if tail is not None:
+                assert tail is next_layer
+                group_tails.append(tail)
+        expected = [layer for layer in graphable if not any(layer is tail for tail in group_tails)]
         assert self.helper.flattened_callables == expected and expected
         if "mtp" in kind:
             # Two MTP depths of two layers each; only attention layers are graphed in the split.
-            assert sum(self.helper.flattened_callables_is_mtp) == (
-                2 if attention_graph_split else 4
+            num_mtp_group_tails = sum(
+                any(tail is layer for layer in mtp_layers) for tail in group_tails
+            )
+            assert (
+                sum(self.helper.flattened_callables_is_mtp)
+                == (2 if attention_graph_split else 4) - num_mtp_group_tails
             )
         self.helper.create_cudagraphs()
         assert self.helper.graphs_created()
@@ -563,7 +586,7 @@ class TestMHCTEGraphs:
                 not {id(module) for hc in hyper_connections for module in hc.modules()}
                 & covered_modules
             )
-        for layer in expected:
+        for layer in graphable:
             if isinstance(layer, HyperConnectionHybridLayer) and layer._is_partial_moe_graph():
                 assert (
                     not {id(module) for module in layer.inner_layer.mlp.experts.modules()}
@@ -625,23 +648,45 @@ class TestMHCTEGraphs:
 
 
 @pytest.mark.launch_on_gb200
-@pytest.mark.parametrize("impl", ["transformer_engine", "full_iteration"])
 @pytest.mark.parametrize(
-    "extra,error",
+    "impl,extra,error",
     [
+        # The selective mHC recompute and EP A2A overlap guards cover hybrid mHC TE graphs.
+        # GPT TransformerLayer graphs keep dev's whole-layer gate, which
+        # test_hyper_connection_recompute.py covers.
         (
-            {"recompute_granularity": "selective", "recompute_modules": ["mhc"]},
+            "transformer_engine",
+            {
+                "is_hybrid_model": True,
+                "recompute_granularity": "selective",
+                "recompute_modules": ["mhc"],
+            },
             "mhc_recompute_attn_cuda_graph_split",
         ),
+        # Full-iteration graphs capture selective mHC recompute only without dropout,
+        # because the RNG state cannot be rewound inside the captured recompute.
         (
-            {"fine_grained_activation_offloading": True, "offload_modules": ["core_attn"]},
-            "offloading",
+            "full_iteration",
+            {"recompute_granularity": "selective", "recompute_modules": ["mhc"]},
+            "hidden_dropout=0",
         ),
-        ({"overlap_moe_expert_parallel_comm": True}, "EP A2A overlap"),
+        *(
+            (
+                impl,
+                {"fine_grained_activation_offloading": True, "offload_modules": ["core_attn"]},
+                "offloading",
+            )
+            for impl in ("transformer_engine", "full_iteration")
+        ),
+        (
+            "transformer_engine",
+            {"is_hybrid_model": True, "overlap_moe_expert_parallel_comm": True},
+            "EP A2A overlap",
+        ),
     ],
 )
 def test_mhc_graph_combination_guards(impl, extra, error):
-    with pytest.raises((NotImplementedError, AssertionError), match=error):
+    with pytest.raises((NotImplementedError, AssertionError, ValueError), match=error):
         TransformerConfig(
             num_layers=2,
             hidden_size=128,

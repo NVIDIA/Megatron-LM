@@ -876,7 +876,7 @@ def _bucket_shard_run(project: Path, function: str, bucket: str, shard: str):
             'run_testmon_phase() { collect "${@: -1}"; }',
             "coverage() { :; }",
             "write_testmon_summary() { echo \"summary: $1\"; }",
-            "TAG=latest UNIT_TEST_REPEAT=1 MARKER_ARG='not flaky' IGNORE_ARGS=()",
+            "TAG=latest UNIT_TEST_REPEAT=1 MARKER_ARG='not flaky' IGNORE_ARGS=() COVERAGE_FILE=.coverage",
             f"BUCKET='{bucket}' UNIT_TESTMON_CACHE_DIR=cache",
             f"export UNIT_TEST_BUCKET_SHARD='{shard}'",
             *(

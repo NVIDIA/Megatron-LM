@@ -67,8 +67,11 @@ class MuseSparkModelConfig(BridgeHybridModelConfig):
                 "Muse Spark Open splits tokens over the static context-parallel group; "
                 "dynamic context parallelism is not supported."
             )
+        # An unset linear_cp_layout (None) resolves to zigzag in the deferred
+        # TransformerConfig.__post_init__ that finalize() runs below.
         if config.context_parallel_size > 1 and (
-            config.linear_cp_layout != "zigzag" or config.attention_cp_layout != "zigzag"
+            config.linear_cp_layout not in (None, "zigzag")
+            or config.attention_cp_layout != "zigzag"
         ):
             raise ValueError(
                 "Muse Spark Open splits tokens for context parallelism in the zigzag layout; set "

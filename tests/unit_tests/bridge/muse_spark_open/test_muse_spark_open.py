@@ -16,6 +16,8 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
+pytest.importorskip("transformers.models.muse_spark")
+
 from megatron.bridge.models.conversion.model_bridge import HFWeightTuple, MegatronModelBridge
 from megatron.bridge.models.muse_spark_open import (
     MuseSparkBridge,
