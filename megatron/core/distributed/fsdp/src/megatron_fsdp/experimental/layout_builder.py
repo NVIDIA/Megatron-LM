@@ -37,7 +37,9 @@ def build_row_atomic_layout(
     ``dp_size`` may be a total shard count or a ``DeviceMesh.shape`` tuple. Two-dimensional
     ``(outer_size, inner_size)`` shapes allow ``ShardLayout.HYBRID`` to equalize inner shards.
     """
-    if isinstance(dp_size, int) and not isinstance(dp_size, bool):
+    if isinstance(dp_size, bool):
+        raise ValueError(f"dp_size must be an int or tuple of ints, got {dp_size!r}.")
+    if isinstance(dp_size, int):
         mesh_shape: tuple[int, ...] = (dp_size,)
         total_dp = dp_size
     else:
