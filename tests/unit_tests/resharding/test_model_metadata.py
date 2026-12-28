@@ -12,7 +12,12 @@ from megatron.core.resharding import refit
 from megatron.core.resharding.execution import _prepare_refit_dtypes
 from megatron.core.resharding.planner import _extract_module_metadata, _find_source_metadata
 from megatron.core.resharding.refit import _get_parallel_config, _unwrap_model_cores
-from megatron.core.resharding.utils import ReshardPlan, TransferOp, get_refit_tensor_dict
+from megatron.core.resharding.utils import (
+    ReshardPlan,
+    TransferOp,
+    extract_param_metadata,
+    get_refit_tensor_dict,
+)
 from megatron.core.transformer.module import Float16Module, MegatronModule
 
 
@@ -47,6 +52,28 @@ def group_ranks(monkeypatch):
 
 def metadata(module, offset=0):
     return _extract_module_metadata(module, 0, None, offset, {})
+
+
+@pytest.mark.parametrize(
+    "name, allreduce, ep, expt_dp, expected_dp",
+    [
+        ("experts.weight", False, (0, 1), (0, 2), [0, 2]),
+        ("experts.bias0", True, (0,), (0, 2), [0, 2]),
+        ("experts.bias0", False, (0, 1), None, [0, 1, 2, 3]),
+        ("dense.weight", True, (0, 1), (0, 2), [0, 1, 2, 3]),
+    ],
+)
+def test_parameter_replica_groups(name, allreduce, ep, expt_dp, expected_dp):
+    pg = groups()
+    pg.dp = (0, 1, 2, 3)
+    pg.ep = ep
+    pg.expt_dp = expt_dp
+    param = torch.nn.Parameter(torch.empty(8, 8))
+    param.allreduce = allreduce
+
+    entry = extract_param_metadata(param, name, 0, pg, num_experts=4)
+
+    assert entry.data_parallel_group_ranks == expected_dp
 
 
 def test_ordinary_models_keep_native_names_and_root_ownership():

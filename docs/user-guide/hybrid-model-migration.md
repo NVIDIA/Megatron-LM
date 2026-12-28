@@ -46,7 +46,8 @@ the first `-` or `E`. Source GPT layer 1 maps to the next pair, and so on.
 The pattern can also describe execution layout. A `|` marks a pipeline segment
 boundary, and `/` introduces a repeated Multi-Token Prediction (MTP) pattern.
 For example, `*-*-|*-*-` places four GPT-equivalent blocks across two pipeline
-segments. Separators do not count as layers.
+segments. Separators do not count as layers. Square brackets mark which layers
+the EP-overlap scheduler runs together. See [Bracketed layer groups](#bracketed-layer-groups).
 
 HybridModel provides the following benefits:
 
@@ -67,6 +68,33 @@ These capabilities do not imply an automatic throughput or quality improvement.
 An architecture-preserving `*-` or `*E` migration should be validated for
 numerical equivalence, and a pattern that adds another layer family should be
 treated as a new architecture and benchmarked independently.
+
+### Bracketed layer groups
+
+With `--overlap-moe-expert-parallel-comm`, square brackets mark consecutive
+layers that share one 1F1B schedule entry. For example, `[M*E]` groups Mamba,
+attention and MoE so the scheduler can overlap one microbatch's MoE all-to-all
+with another microbatch's compute. An unbracketed layer gets its own entry.
+
+`[*E][*E]` and `*E*E` both register four physical layers under `decoder.layers`.
+They have the same eager forward path, module names and layer numbers. You can
+load a checkpoint saved with either pattern into the other and use different
+groupings on the trainer and receiver during live weight refit. FP8 layer ranges
+and hash-routed MoE thresholds refer to the physical layer numbers.
+
+Groups have the following constraints:
+
+- A group cannot be empty or nested, cannot span a `|` pipeline boundary, and
+  cannot appear in an MTP pattern.
+- An MoE layer must be the last layer of its group.
+- EP overlap requires built-in layers. It does not support MTP, mHC connections,
+  wide residual streams or MoE shortcut connections.
+
+Code that reads a pattern segment parses it with `HybridLayerPattern.parse()`.
+`layers` lists one symbol per physical layer, and `schedule_group_sizes` lists
+the number of layers in each schedule entry. `validate_segment_layers()` and
+`select_pipeline_segment()` return one layer config per physical layer, so their
+callers do not handle brackets.
 
 ## 2. How to Convert a Checkpoint
 
@@ -366,12 +394,24 @@ remove `--decoder-first-pipeline-num-layers` and
 `--decoder-last-pipeline-num-layers`. Express virtual-pipeline segmentation
 with additional pipe-delimited segments instead.
 
-The declarative `HybridModelBuilder` currently rejects virtual pipeline
-parallelism. Pipe-defined virtual stages are supported by the
-`pretrain_hybrid.py` CLI builder, but custom builder users must avoid VPP or use
-a path that explicitly supports it.
+For Python-defined architectures, `HybridModelBuilder` accepts
+`hybrid_layer_config_list` with `PipelineSplit` markers and a matching PP/VPP
+topology. If a CLI entry point supplies the layer list after argument validation,
+set `parser.set_defaults(is_hybrid_model=True)` in its extra argument provider so
+validation allows uneven pipeline splits. Configure VPP explicitly with
+`--num-virtual-stages-per-pipeline-rank`; do not infer it with
+`--num-layers-per-virtual-pipeline-stage`. Core validates the markers against
+the configured topology. GPT checkpoint translation still requires a pattern.
 
 ### Update custom providers and conversion mappings
+
+For mHC training, Hybrid layers and the nested layers of Hybrid MTP stacks can
+participate in Transformer Engine CUDA graphs. The wrapped layer determines the
+applicable capture scope, while the wrapper supplies the expanded residual-stream
+input and preserves mHC mixing across capture and replay. Full-iteration training
+graphs use the existing training runner. See the
+[mHC CUDA graph configuration](features/cuda_graph.md#mhc-training) for supported
+scopes, static MoE requirements, and feature restrictions.
 
 Custom providers and conversion mappings also need to account for these API and
 state-dict differences:
@@ -385,6 +425,46 @@ state-dict differences:
   `decoder.final_layernorm`.
 - Expand per-layer settings such as attention-window schedules to the full
   HybridModel pattern.
+- Update custom HybridStack layers to implement `forward_interface(hidden_states, aux_inputs)`
+  and return `(hidden_states, LayerAuxOutputs())`. The
+  [custom layer example](../../examples/custom_layer/README.md#migrating-existing-custom-layers)
+  shows how to adapt an existing `forward` method.
+
+### Update MTP calls
+
+Pass shared inputs to the nested transformer layer or HybridStack through
+`AuxInputs`. Pass MTP-specific inputs as keyword arguments to the block.
+
+```python
+from megatron.core.transformer.layer_interface import AuxInputs, RotaryInputs
+
+layer_inputs = AuxInputs(
+    attention_mask=attention_mask,
+    rotary=RotaryInputs(pos_emb=rotary_pos_emb),
+    padding_mask=padding_mask,
+    packed_seq_params=packed_seq_params,
+)
+hidden_states = mtp(
+    hidden_states,
+    layer_inputs,
+    input_ids=input_ids,
+    position_ids=position_ids,
+    embedding=self.embedding,
+    mtp_input_mask=mtp_input_mask,
+)
+```
+
+To shift precomputed embeddings, pass `decoder_input=embeddings` in place of
+`input_ids`, `position_ids`, and `embedding`.
+
+The block advances tokens and masks for each depth and calls
+`layer(hidden_states, decoder_input, layer_inputs)` with the prepared embedding.
+Both MTP calls return a tensor. Only the nested layer uses `forward_interface`.
+
+Callers that previously used `prepare_cp_layout` should use `prepare_inputs`.
+It returns the aligned hidden states, layer inputs, and separate keyword
+arguments for the MTP block and `process_mtp_loss`. Supply the embedding
+callable directly to the block when using token IDs.
 
 ### Validate before scaling up
 

@@ -131,10 +131,10 @@ def _run(model, hidden, dy, metadata, *, staged=False):
     x = hidden.detach().clone().requires_grad_()
     if staged:
         assert model.supports_two_stage_attention()
-        norm_out = model.forward_pre_attn_and_core_attn(x, None, packed_seq_params=metadata)
+        norm_out = model.forward_pre_attn_and_core_attn(x, packed_seq_params=metadata)
         out, _ = model.forward_post_core_attn(norm_out)
     else:
-        out, _ = model(x, None, packed_seq_params=metadata)
+        out, _ = model(x, packed_seq_params=metadata)
     out.backward(dy)
     grads = {name: p.grad.detach().clone() for name, p in model.named_parameters()}
     grads["input"] = x.grad.detach().clone()
@@ -196,13 +196,13 @@ def test_post_fusion_revalidates_each_forward(model_parallel, pre_fusion):
         torch.no_grad(),
         patch.object(gated_norm, "fused_gated_norm", wraps=gated_norm.fused_gated_norm) as norm,
     ):
-        model(hidden, None)
+        model(hidden)
         assert norm.call_count == 1
-        model(hidden.expand(-1, 2, -1).contiguous(), None)
+        model(hidden.expand(-1, 2, -1).contiguous())
         assert norm.call_count == 2
         model.out_norm = torch.nn.Identity()
         with pytest.raises(ValueError, match="RMSNorm output"):
-            model(hidden, None)
+            model(hidden)
         assert norm.call_count == 2
 
 

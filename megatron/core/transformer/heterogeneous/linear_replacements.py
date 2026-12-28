@@ -13,6 +13,12 @@ from megatron.core.tensor_parallel.mappings import (
     gather_from_tensor_model_parallel_region,
     reduce_scatter_to_sequence_parallel_region,
 )
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    LayerOutput,
+)
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import divide, get_pg_rank, get_pg_size
 
@@ -49,7 +55,7 @@ def _gather_from_tensor_parallel_region(
 
 if HAVE_TE:
 
-    class TELayerNormColumnParallelLinearGathered(TELayerNormColumnParallelLinear):
+    class TELayerNormColumnParallelLinearGathered(TELayerNormColumnParallelLinear, LayerInterface):
         """
         A linear replacement for TE Attention/MLP blocks.
         Supports gathering TP outputs when sequence parallel is enabled.
@@ -77,6 +83,11 @@ if HAVE_TE:
                 pg_collection=pg_collection,
             )
 
+        def forward_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+            """Return the gathered projection with any bias already applied."""
+            output, bias = self(hidden_states)
+            return output, LayerAuxOutputs(bias=bias)
+
         def forward(self, x, **kwargs):
             """Forward of TELayerNormColumnParallelLinearGathered"""
             out, bias = super().forward(x)
@@ -87,7 +98,7 @@ if HAVE_TE:
             return out, bias
 
 
-class ColumnParallelLinearGathered(ColumnParallelLinear):
+class ColumnParallelLinearGathered(ColumnParallelLinear, LayerInterface):
     """
     A linear replacement for local implementation of Attention/MLP blocks.
     Supports gathering TP outputs when sequence parallel is enabled.
@@ -112,6 +123,11 @@ class ColumnParallelLinearGathered(ColumnParallelLinear):
             tp_group=pg_collection.tp if pg_collection is not None else None,
             pg_collection=pg_collection,
         )
+
+    def forward_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Return the gathered projection with any bias already applied."""
+        output, bias = self(hidden_states)
+        return output, LayerAuxOutputs(bias=bias)
 
     def forward(
         self,

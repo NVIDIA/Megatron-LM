@@ -139,7 +139,13 @@ def _te_supports_scaled_tanh_srelu() -> bool:
 
 def _require_te_tanh_clamp_support(config) -> None:
     """Raise an actionable error if the op fuser is asked to clamp and the installed TE cannot."""
-    if config.activation_func_tanh_clamp_scale is None or _te_supports_scaled_tanh_srelu():
+    if config.activation_func_tanh_clamp_scale is None:
+        return
+    if config.gated_linear_unit:
+        if not hasattr(te.pytorch.ops, "ScaledSiTUGLU"):
+            raise RuntimeError("SiTU-GLU requires Transformer Engine with ops.ScaledSiTUGLU")
+        return
+    if _te_supports_scaled_tanh_srelu():
         return
     raise RuntimeError(
         "activation_func_tanh_clamp_scale with use_transformer_engine_op_fuser requires a "
@@ -615,17 +621,22 @@ class TEGroupedMLP(MegatronModule):
         )
         use_srelu_fusion = (
             self.config.activation_func == squared_relu
-            and self.config.use_fused_weighted_squared_relu
+            and (
+                self.config.use_fused_weighted_squared_relu
+                or self.config.moe_megakernel_backend == "te"
+            )
             and not self.config.gated_linear_unit
         )
         if not (use_glu_fusion or use_srelu_fusion):
             return False
         if self.config.activation_func_tanh_clamp_scale is not None:
-            # Only non-gated squared ReLU can be soft-clamped on the fused path, and only when TE
-            # provides ScaledTanhSReLU. A clamped gated activation is SiTU-GLU, which the fused GLU
-            # path does not implement. Returning False selects the unfused (clamped) path.
-            if not use_srelu_fusion or not _te_supports_scaled_tanh_srelu():
-                return False
+            if use_glu_fusion:
+                # Only the TE MoE backend validates both SiTU branches and the
+                # separate shared expert. Keep the native fuser's existing scope.
+                return self.config.moe_megakernel_backend == "te" and hasattr(
+                    te.pytorch.ops, "ScaledSiTUGLU"
+                )
+            return _te_supports_scaled_tanh_srelu()
         if self.config.activation_func == F.silu:
             if self.config.activation_func_clamp_value is not None:
                 if not is_te_min_version("2.17.0.dev0"):
@@ -650,6 +661,49 @@ class TEGroupedMLP(MegatronModule):
         # TE can execute GroupedLinear -> activation -> GroupedLinear without a fused kernel.
         # Leave CuTeDSL eligibility and layout checks to TE's fusion matcher.
         return True
+
+    def _make_scaled_activation(self) -> torch.nn.Module:
+        """Represent the exact expert activation before TE chooses its fusion plan."""
+        config = self.config
+        clamp = config.activation_func_clamp_value
+        scale = config.activation_func_tanh_clamp_scale
+        kwargs = {}
+        if config.gated_linear_unit and config.activation_func in (F.silu, quick_gelu):
+            kwargs["glu_interleave_size"] = config.moe_mlp_glu_interleave_size
+            if scale is not None:
+                name = "ScaledSiTUGLU"
+                kwargs.update(beta1=scale, beta2=config.activation_func_tanh_clamp_scale_linear)
+            elif config.activation_func == quick_gelu or clamp is not None:
+                name = "ScaledClampedQGeGLU"
+                # TE defaults to a clamp of 7 and an offset of 1. An infinite
+                # limit leaves both branches unclamped for ordinary Quick-GeGLU.
+                kwargs.update(
+                    alpha=1.702 if config.activation_func == quick_gelu else 1.0,
+                    limit=float("inf") if clamp is None else clamp,
+                    glu_linear_offset=config.glu_linear_offset,
+                )
+            else:
+                name = "ScaledSwiGLU"
+        elif not config.gated_linear_unit and config.activation_func == squared_relu:
+            name = "ScaledSReLU" if scale is None else "ScaledTanhSReLU"
+            if scale is not None:
+                kwargs["tanh_clamp_scale"] = scale
+        else:
+            raise RuntimeError("_make_fused_ops expected SwiGLU, quick_gelu, or squared_relu")
+
+        activation = getattr(te.pytorch.ops, name, None)
+        if activation is None:
+            raise RuntimeError(f"Expert activation requires Transformer Engine with ops.{name}")
+        parameters = inspect.signature(activation).parameters
+        if "glu_linear_offset" in kwargs and "glu_linear_offset" not in parameters:
+            # Older ScaledClampedQGeGLU versions hard-code an offset of one.
+            if kwargs.pop("glu_linear_offset") != 1.0:
+                raise RuntimeError("This TE ScaledClampedQGeGLU only supports glu_linear_offset=1")
+        if "activation_recompute_in_mlp" in parameters:
+            kwargs["activation_recompute_in_mlp"] = bool(
+                getattr(self, "activation_recompute", False)
+            )
+        return activation(**kwargs)
 
     def _make_fused_ops(self) -> torch.nn.Module:
         """Construct fused module for FC1, activation, and FC2."""
@@ -732,83 +786,8 @@ class TEGroupedMLP(MegatronModule):
         )
         ops.append(op)
 
-        # Activation and post-multiply probs (SwiGLU, clamped GLU, or SReLU).
-        glu_interleave = self.config.moe_mlp_glu_interleave_size
-        activation_recompute_in_mlp = bool(getattr(self, "activation_recompute", False))
-        if self.config.activation_func == F.silu and self.config.gated_linear_unit:
-            clamp_value = self.config.activation_func_clamp_value
-            if clamp_value is not None:
-                clamped_glu_kwargs = {
-                    "glu_interleave_size": glu_interleave,
-                    "alpha": 1.0,
-                    "limit": clamp_value,
-                    "glu_linear_offset": 0.0,
-                }
-                if (
-                    "activation_recompute_in_mlp"
-                    in inspect.signature(te.pytorch.ops.ScaledClampedQGeGLU).parameters
-                ):
-                    clamped_glu_kwargs["activation_recompute_in_mlp"] = activation_recompute_in_mlp
-                op = te.pytorch.ops.ScaledClampedQGeGLU(**clamped_glu_kwargs)
-            else:
-                if (
-                    "activation_recompute_in_mlp"
-                    in inspect.signature(te.pytorch.ops.ScaledSwiGLU).parameters
-                ):
-                    op = te.pytorch.ops.ScaledSwiGLU(
-                        glu_interleave_size=glu_interleave,
-                        activation_recompute_in_mlp=activation_recompute_in_mlp,
-                    )
-                else:
-                    op = te.pytorch.ops.ScaledSwiGLU(glu_interleave_size=glu_interleave)
-        elif self.config.activation_func == quick_gelu and self.config.gated_linear_unit:
-            clamp = self.config.activation_func_clamp_value
-            if clamp is not None:
-                if (
-                    "activation_recompute_in_mlp"
-                    in inspect.signature(te.pytorch.ops.ScaledClampedQGeGLU).parameters
-                ):
-                    op = te.pytorch.ops.ScaledClampedQGeGLU(
-                        glu_interleave_size=glu_interleave,
-                        activation_recompute_in_mlp=activation_recompute_in_mlp,
-                        limit=clamp,
-                    )
-                else:
-                    op = te.pytorch.ops.ScaledClampedQGeGLU(
-                        glu_interleave_size=glu_interleave, limit=clamp
-                    )
-            else:
-                if (
-                    "activation_recompute_in_mlp"
-                    in inspect.signature(te.pytorch.ops.ScaledClampedQGeGLU).parameters
-                ):
-                    op = te.pytorch.ops.ScaledClampedQGeGLU(
-                        glu_interleave_size=glu_interleave,
-                        activation_recompute_in_mlp=activation_recompute_in_mlp,
-                    )
-                else:
-                    op = te.pytorch.ops.ScaledClampedQGeGLU(glu_interleave_size=glu_interleave)
-        elif (
-            self.config.activation_func == squared_relu
-            and self.config.use_fused_weighted_squared_relu
-            and not self.config.gated_linear_unit
-        ):
-            clamp_scale = self.config.activation_func_tanh_clamp_scale
-            if clamp_scale is not None:
-                srelu_cls = te.pytorch.ops.ScaledTanhSReLU
-                kwargs = {"tanh_clamp_scale": clamp_scale}
-            else:
-                srelu_cls = te.pytorch.ops.ScaledSReLU
-                kwargs = {}
-            if "activation_recompute_in_mlp" in inspect.signature(srelu_cls).parameters:
-                kwargs["activation_recompute_in_mlp"] = activation_recompute_in_mlp
-            op = srelu_cls(**kwargs)
-        else:
-            raise RuntimeError(
-                "_make_fused_ops expected SwiGLU, quick_gelu, or weighted squared_relu; "
-                "call _is_fused_impl_supported() before constructing fused ops."
-            )
-        ops.append(op)
+        # Scale the activation by the routing probabilities in every execution plan.
+        ops.append(self._make_scaled_activation())
 
         # FC2
         fc2_bias_kwargs = {"scale_bias": True} if self.linear_fc2.use_bias else {}
@@ -869,15 +848,13 @@ class TEGroupedMLP(MegatronModule):
 
     @staticmethod
     def _ensure_main_grad(linear_module: torch.nn.Module) -> None:
-        """Expose FSDP main_grad buffers required by TE fused wgrad accumulation."""
+        """Expose FSDP main_grad buffers without changing the owner's accumulation policy."""
         if not getattr(linear_module, "fuse_wgrad_accumulation", False):
             return
         for param in linear_module.parameters(recurse=False):
             get_main_grad = getattr(param, "get_main_grad", None)
             if get_main_grad is not None and getattr(param, "main_grad", None) is None:
                 param.main_grad = get_main_grad()
-            if hasattr(param, "overwrite_main_grad"):
-                param.overwrite_main_grad = True
 
     def _ensure_main_grad_for_fused_impl(self) -> None:
         """Expose wrapper parameter main_grad buffers before TE fused ops run."""
@@ -1003,6 +980,28 @@ class TEGroupedMLP(MegatronModule):
                 and not is_grouped_tensor(permuted_local_hidden_states)
                 else []
             )
+            post_probs = None
+            if self.config.deterministic_mode:
+                if output_buffer is not None:
+                    raise RuntimeError(
+                        "deterministic operation-fuser grouped MLP does not support NCCL-EP "
+                        "zero-copy output buffers: probability scaling changes the output storage."
+                    )
+                # moe_combine_bwd_dtype is the wire dtype of the gradient that the NCCL-EP combine
+                # all-to-all sends back in backward. With 'mxfp8' that gradient reaches FC2
+                # already quantized, so no autograd op may sit between FC2 and the combine.
+                if self.config.moe_combine_bwd_dtype != "bf16":
+                    raise RuntimeError(
+                        "deterministic operation-fuser grouped MLP requires "
+                        "moe_combine_bwd_dtype='bf16': FC2 consumes the quantized combine "
+                        "gradient as-is, so probability scaling cannot run after FC2."
+                    )
+                # TE's fused scaled-activation dprob uses atomics. Applying the probabilities
+                # after FC2 gives an ordinary torch reduction. FC2 scales its bias by the same
+                # probabilities, so with unit scales the output is still p * (FC2(act) + bias).
+                # Whether the FC2 bias gradient is deterministic is left to TE to enforce.
+                post_probs = permuted_probs
+                permuted_probs = torch.ones_like(permuted_probs)
             with stash_context, quant_context:
                 # NCCL-EP zero-copy: route the fc2 output (fwd combine reads it one-sided) and the
                 # fc1 dgrad (bwd dispatch scatters it one-sided) into caller-provided symm buffers.
@@ -1025,6 +1024,8 @@ class TEGroupedMLP(MegatronModule):
                     *fc2_extra_inputs,  # FC2 splits and, for bias, its per-token scale
                     **({"op_kwargs": op_kwargs} if op_kwargs else {}),
                 )
+                if post_probs is not None:
+                    output = (output * post_probs.unsqueeze(-1).float()).to(output.dtype)
         output = fused_group_mlp_manager.group_offload(
             output, forced_released_tensors=forced_released_tensors
         )
@@ -1477,8 +1478,14 @@ class InferenceGroupedMLP(TEGroupedMLP):
             self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
             and self._activation_clamp_scale is not None
         ):
+            routed = (
+                self._uses_mxfp8_weights and self.config.inference_flashinfer_backend != "cutlass"
+            )
             self._flashinfer_clamp_limit = torch.full(
-                (1,), self._activation_clamp_scale, dtype=torch.float32, device=device
+                (self.num_local_experts if routed else 1,),
+                self._activation_clamp_scale,
+                dtype=torch.float32,
+                device=device,
             )
 
     def _resolve_flashinfer_activation_type(self):
@@ -1603,7 +1610,9 @@ class InferenceGroupedMLP(TEGroupedMLP):
         use_flashinfer = (
             self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
         )
-        use_flashinfer_cutlass = use_flashinfer and self._activation_clamp_scale is not None
+        use_flashinfer_cutlass = (
+            use_flashinfer and self.config.inference_flashinfer_backend == "cutlass"
+        )
         backend = resolve_mxfp8_backend(self.inference_grouped_gemm_backend)
         if use_flashinfer_cutlass:
             require_flashinfer_cutlass_mxfp8()
@@ -1790,13 +1799,14 @@ class InferenceGroupedMLP(TEGroupedMLP):
                 for tensor in tensors:
                     if tensor.is_cuda:
                         tensor.record_stream(torch.cuda.current_stream(tensor.device))
-        self._build_flashinfer_clamp_limit(self.linear_fc1.weight0.device)
+        weight_device = self.linear_fc1.weight0.device
         if InferenceGroupedMLP._expert_weights_use_mxfp8(self):
             self._build_concatenated_mxfp8_weights()
         else:
             self._build_concatenated_weights()
             if self._nvfp4_recipe is not None:
                 self._build_flashinfer_nvfp4_weights()
+        self._build_flashinfer_clamp_limit(weight_device)
         self._concatenated_weights_built = True
 
     def _flashinfer_forward(self, hidden_states, routing_map, probs):
@@ -1842,6 +1852,7 @@ class InferenceGroupedMLP(TEGroupedMLP):
                     out=out,
                     token_capacity=self._flashinfer_mxfp8_token_capacity,
                     use_bounded_rows=InferenceMode.use_bounded_mxfp8_rows(),
+                    activation_clamp_limit=self._flashinfer_clamp_limit,
                 )
             return output, None
         if self._nvfp4_weights is not None:

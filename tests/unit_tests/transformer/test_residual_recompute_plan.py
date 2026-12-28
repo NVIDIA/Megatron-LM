@@ -20,6 +20,8 @@ from megatron.core.transformer.residual_recompute import (
     build_residual_stream_recompute_plan,
 )
 
+pytestmark = pytest.mark.single_rank
+
 
 def _make_hybrid_stack(num_layers, block_size):
     stack = SimpleNamespace(

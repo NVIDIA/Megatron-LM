@@ -19,8 +19,6 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
     GradientFinalizationMode,
     Placements,
-    PrefetchOrder,
-    RuntimePolicy,
     SchedulePolicy,
     fully_shard,
     fully_shard_context,
@@ -272,7 +270,7 @@ def test_mxfp8_mlp_training_matches_reference(
                     mode=(
                         GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
                         if index == num_microbatches - 1
-                        else GradientFinalizationMode.SKIP_OUTER
+                        else GradientFinalizationMode.REDUCE_INNER_ONLY
                     )
                 ):
                     with te.autocast(recipe=recipe):
@@ -343,13 +341,18 @@ def test_mxfp8_unshard_gathers_rowwise_for_forward_and_columnwise_for_backward(d
             assert installed_planes(module) == (False, True)
         checked_phases.append("backward")
 
+    x = torch.randn(32, 64, dtype=torch.bfloat16, device=device)
+
+    def step():
+        with te.autocast(recipe=recipe):
+            output = model(x)
+        output.float().square().mean().backward()
+
+    # The first step records the execution order and doesn't prefetch, so check the replay.
+    step()
     model.fc1.register_forward_pre_hook(check_forward)
     model.fc2.register_full_backward_pre_hook(check_backward)
-
-    x = torch.randn(32, 64, dtype=torch.bfloat16, device=device)
-    with te.autocast(recipe=recipe):
-        output = model(x)
-    output.float().square().mean().backward()
+    step()
 
     assert checked_phases == ["forward", "backward"]
     for module in (model.fc1, model.fc2):
@@ -376,8 +379,7 @@ def test_mxfp8_activation_recompute_matches_no_recompute(
         with te.quantized_model_init(recipe=recipe, preserve_high_precision_init_val=True):
             torch.manual_seed(2026)
             model = _RecomputedMLP(device, use_reentrant)
-        runtime_policy = RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
-        with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)):
+        with fully_shard_context(FsdpContext(device=device)):
             fully_shard(model.fc1, mesh=mesh, placements=placements)
             fully_shard(model.fc2, mesh=mesh, placements=placements)
             fully_shard(model, mesh=mesh, placements=placements)
@@ -405,8 +407,7 @@ def test_mxfp8_recorded_order_prefetches_rowwise_for_recompute(distributed_setup
     with te.quantized_model_init(recipe=recipe, preserve_high_precision_init_val=True):
         model = _RecomputedMLP(device, use_reentrant)
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
-    runtime_policy = RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
-    with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)):
+    with fully_shard_context(FsdpContext(device=device)):
         fully_shard(model.fc1, mesh=mesh, placements=_ZERO3_PLACEMENTS)
         fully_shard(model.fc2, mesh=mesh, placements=_ZERO3_PLACEMENTS)
         fully_shard(model, mesh=mesh, placements=_ZERO3_PLACEMENTS)
@@ -507,3 +508,42 @@ def test_mxfp8_backward_unshard_gathers_rowwise_for_recompute_inside_fsdp_module
     assert recomputed == [True]
     assert not _is_rowwise_allocated(model)
     assert not _is_columnwise_allocated(model)
+
+
+@pytest.mark.launch_on_gb200
+@requires_mxfp8
+@pytest.mark.parametrize("placements", _MXFP8_PLACEMENTS)
+def test_mxfp8_fused_wgrad_matches_reference(distributed_setup, placements):
+    """Fused MXFP8 weight gradients accumulate across backwards like the unsharded reference."""
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    recipe = MXFP8BlockScaling()
+    x = torch.randn(32, 128, device=device, dtype=torch.bfloat16)
+    # One MXFP8 block per rank keeps gradient shards even for full_tensor().
+    out_features = 32 * distributed_setup.world_size
+    kwargs = {"bias": False, "params_dtype": torch.bfloat16, "device": device}
+    with te.quantized_model_init(recipe=recipe, preserve_high_precision_init_val=True):
+        torch.manual_seed(1234)
+        model = te.Linear(128, out_features, fuse_wgrad_accumulation=True, **kwargs)
+        torch.manual_seed(1234)
+        reference = te.Linear(128, out_features, **kwargs)
+    with fully_shard_context(FsdpContext(device=device)) as context:
+        fully_shard(model, mesh=mesh, placements=placements, grad_scale=0.5)
+    # Finalize after both contributions so no_shard keeps the first partial gradient.
+    for mode in (
+        GradientFinalizationMode.REDUCE_INNER_ONLY,
+        GradientFinalizationMode.REDUCE_OUTER_AND_WAIT,
+    ):
+        with context.finalize_gradients(mode=mode):
+            with te.autocast(recipe=recipe):
+                output = model(x)
+            output.float().square().mean().backward()
+
+    for _ in range(2):
+        with te.autocast(recipe=recipe):
+            expected = reference(x)
+        (0.5 * expected.float().square().mean()).backward()
+    dist.all_reduce(reference.weight.grad, op=dist.ReduceOp.AVG)
+    torch.testing.assert_close(
+        model.weight.grad.full_tensor(), reference.weight.grad, rtol=1.6e-2, atol=1e-5
+    )

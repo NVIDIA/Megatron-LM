@@ -13,25 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Publishes the Fern documentation site when a docs tag is pushed or manually triggered.
-#
-# To publish:  git tag docs/v1.2.0 && git push origin docs/v1.2.0
-# Or use the "Run workflow" button in the Actions tab.
-#
-# Production is only reachable from a tag push or a manual dispatch. Never add
-# a pull_request or pull_request_target trigger here. Preview deployments are
-# handled separately and skip contributions from forks.
-#
-# Required configuration:
-# - Environment: fern-publish, restricted to main and docs/v* tags, with required reviewers
-# - Repository secret: FERN_TOKEN (from `fern token` for the nvidia Fern org)
+# Publish validated docs from main nightly or on manual dispatch.
+# Restrict the fern-publish environment to main and configure FERN_TOKEN for the nvidia org.
 
 name: Publish Fern Docs
 
 on:
-  push:
-    tags:
-      - 'docs/v*'
+  schedule:
+    - cron: '0 10 * * *' # Daily at 10:00 UTC
   workflow_dispatch: {}
 
 permissions:
@@ -43,9 +32,7 @@ concurrency:
 
 jobs:
   check:
-    if: >-
-      github.repository == 'NVIDIA/Megatron-LM' &&
-      (github.ref_type == 'tag' || github.ref_name == 'main')
+    if: github.repository == 'NVIDIA/Megatron-LM' && github.ref == 'refs/heads/main'
     uses: ./.github/workflows/fern-docs-ci.yml
 
   publish:

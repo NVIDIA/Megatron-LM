@@ -25,6 +25,7 @@ def _mok_transformer_config(**overrides):
         "num_moe_experts": 8,
         "moe_ffn_hidden_size": 256,
         "moe_shared_expert_intermediate_size": 256,
+        "moe_token_dispatcher_type": "alltoall",
         "expert_model_parallel_size": 4,
         "gated_linear_unit": True,
         "activation_func": F.silu,
@@ -84,6 +85,11 @@ def test_mxfp8_shared_expert_config_expresses_bf16_module(monkeypatch, recwarn):
 )
 def test_mok_accepts_key_supported_configurations(overrides):
     assert _mok_transformer_config(**overrides).moe_megakernel_backend == "mok"
+
+
+def test_mok_rejects_expert_precision_overrides():
+    with pytest.raises(ValueError, match="--te-precision-config-file"):
+        _mok_transformer_config(quant_recipe=object())
 
 
 def test_native_moe_still_accepts_fp64_router():

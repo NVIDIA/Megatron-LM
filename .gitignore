@@ -23,3 +23,7 @@ runs/
 # Git worktrees
 .worktrees/
 .claude/worktrees/
+
+# Personal agent instruction overrides
+CLAUDE.local.md
+AGENTS.override.md

@@ -57,6 +57,7 @@ def test_op_fuser_enables_grouped_tensor():
         num_attention_heads=4,
         num_moe_experts=2,
         moe_grouped_gemm=True,
+        moe_token_dispatcher_type="alltoall",
         use_transformer_engine_op_fuser=True,
     )
 
@@ -72,6 +73,7 @@ def test_grouped_tensor_requires_grouped_gemm():
             num_moe_experts=2,
             moe_grouped_gemm=False,
             moe_use_grouped_tensor=True,
+            moe_token_dispatcher_type="alltoall",
         )
 
 
@@ -287,6 +289,7 @@ def test_clamped_swiglu_allows_te_op_fuser():
         num_attention_heads=4,
         num_moe_experts=4,
         moe_grouped_gemm=True,
+        moe_token_dispatcher_type="alltoall",
         gated_linear_unit=True,
         activation_func=F.silu,
         activation_func_clamp_value=10.0,
@@ -370,6 +373,7 @@ def test_make_fused_ops_reuses_grouped_linear_weights_on_meta_device(monkeypatch
         moe_mlp_glu_interleave_size=16,
         delay_wgrad_compute=False,
         activation_func_clamp_value=None,
+        activation_func_tanh_clamp_scale=None,
         activation_func=F.silu,
     )
     module.activation_func = F.silu
@@ -428,6 +432,7 @@ def test_fused_forward_caches_ops_and_forwards_expected_arguments(fc2_bias):
     # reads `moe_token_dispatcher_type` and `moe_flex_dispatcher_backend` after the
     # `moe_router_padding_for_quantization` short-circuit fails.
     module.config = SimpleNamespace(
+        deterministic_mode=False,
         fp8=False,
         fp4=False,
         moe_router_padding_for_quantization=False,
@@ -564,6 +569,7 @@ def _make_precision_fused_forward_module(monkeypatch, *, fc2_bias=False):
     module.config = SimpleNamespace(
         fp8="e4m3",
         fp4=False,
+        deterministic_mode=False,
         moe_router_padding_for_quantization=True,
         moe_use_grouped_tensor=True,
         moe_paged_stash=False,
@@ -694,6 +700,132 @@ def test_apply_bias_returns_input_unchanged_when_bias_is_none():
     assert output is intermediate
 
 
+def _fused_forward_shell(config, fused_ops, use_bias):
+    """A TEGroupedMLP with only the state `_fused_forward` reads."""
+    module = TEGroupedMLP.__new__(TEGroupedMLP)
+    module.config = config
+    module._use_grouped_tensor = True
+    module._fused_ops = (fused_ops,)
+    module.linear_fc1 = SimpleNamespace(te_quant_params=None, training=True)
+    module.linear_fc2 = SimpleNamespace(use_bias=use_bias, te_quant_params=None, training=True)
+    return module
+
+
+@pytest.mark.parametrize("global_mode", [False, True])
+@pytest.mark.parametrize("use_bias", [False, True])
+@pytest.mark.parametrize("unsupported", [None, "output_buffer", "mxfp8_combine_bwd"])
+def test_deterministic_fused_forward_probability_gradients(global_mode, use_bias, unsupported):
+    """The real dispatch method moves probability gradients outside the fused activation."""
+    seen = []
+    bias = 3.0 if use_bias else 0.0
+
+    def fused_ops(hidden, _tokens, probabilities, _fc2_tokens, *bias_scale, **_kwargs):
+        seen.extend(value.detach().clone() for value in (probabilities, *bias_scale))
+        output = hidden.square() + 1
+        # Stand-in for FC2's scaled bias: a constant bias times the per-token scale.
+        for scale in bias_scale:
+            output = output + bias * scale.unsqueeze(-1)
+        return output
+
+    module = _fused_forward_shell(
+        SimpleNamespace(
+            deterministic_mode=True,
+            fp8=False,
+            fp4=False,
+            moe_router_padding_for_quantization=True,
+            moe_paged_stash=False,
+            moe_combine_bwd_dtype="mxfp8" if unsupported == "mxfp8_combine_bwd" else "bf16",
+        ),
+        fused_ops,
+        use_bias=use_bias,
+    )
+    hidden = torch.arange(8, dtype=torch.float32).reshape(2, 4).requires_grad_()
+    probabilities = torch.tensor([0.25, 0.75], requires_grad=True)
+    kwargs = {"output_buffer": torch.empty_like(hidden)} if unsupported == "output_buffer" else {}
+    prior = torch.are_deterministic_algorithms_enabled()
+    prior_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    results = []
+    try:
+        torch.use_deterministic_algorithms(global_mode)
+        if unsupported is not None:
+            message = {
+                "output_buffer": "zero-copy",
+                "mxfp8_combine_bwd": "moe_combine_bwd_dtype='bf16'",
+            }[unsupported]
+            with pytest.raises(RuntimeError, match=message):
+                TEGroupedMLP._fused_forward(
+                    module, hidden, torch.tensor([1, 1]), probabilities, **kwargs
+                )
+            assert not seen
+            return
+        for _ in range(2):
+            output = TEGroupedMLP._fused_forward(
+                module, hidden, torch.tensor([1, 1]), probabilities
+            )
+            grads = torch.autograd.grad(output.sum(), (hidden, probabilities))
+            results.append((output.detach(), *grads))
+    finally:
+        torch.use_deterministic_algorithms(prior, warn_only=prior_warn_only)
+
+    # Independent formula for p * (FC2(act) + bias) and its input/probability gradients.
+    fc2_output = hidden.detach().square() + 1 + bias
+    expected = (
+        fc2_output * probabilities.detach().unsqueeze(-1),
+        2 * hidden.detach() * probabilities.detach().unsqueeze(-1),
+        fc2_output.sum(dim=-1),
+    )
+    for first, second, reference in zip(*results, expected):
+        torch.testing.assert_close(first, reference, rtol=0, atol=0)
+        assert torch.equal(
+            first.contiguous().view(torch.uint8), second.contiguous().view(torch.uint8)
+        )
+    # The fused activation and, with a bias, FC2's bias scale both receive unit probabilities.
+    assert len(seen) == 2 * (2 if use_bias else 1)
+    assert all(torch.equal(value, torch.ones_like(probabilities)) for value in seen)
+
+
+@pytest.mark.parametrize("use_bias", [False, True])
+@pytest.mark.parametrize("zero_copy", [False, True])
+def test_torch_flag_alone_preserves_fused_forward(use_bias, zero_copy):
+    """The torch flag alone preserves FC2 bias, probabilities, and zero-copy output storage."""
+    seen = {}
+    hidden = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    probabilities = torch.tensor([0.25, 0.75])
+    output_buffer = torch.empty_like(hidden) if zero_copy else None
+
+    def fused_ops(inputs, _tokens, probs, *_args, **kwargs):
+        seen.update(probs=probs, kwargs=kwargs)
+        if output_buffer is not None:
+            output_buffer.copy_(inputs)
+            return output_buffer
+        return inputs
+
+    module = _fused_forward_shell(
+        SimpleNamespace(
+            deterministic_mode=False,
+            fp8=False,
+            fp4=False,
+            moe_router_padding_for_quantization=True,
+            moe_paged_stash=False,
+        ),
+        fused_ops,
+        use_bias=use_bias,
+    )
+    prior = torch.are_deterministic_algorithms_enabled()
+    prior_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(True)
+        output = TEGroupedMLP._fused_forward(
+            module, hidden, torch.tensor([1, 1]), probabilities, output_buffer=output_buffer
+        )
+    finally:
+        torch.use_deterministic_algorithms(prior, warn_only=prior_warn)
+    assert seen["probs"] is probabilities
+    assert output is (output_buffer if zero_copy else hidden)
+    if zero_copy:
+        assert output_buffer is next(iter(seen["kwargs"]["op_kwargs"][-1].values()))
+
+
 def test_apply_bias_combines_per_expert_bias_and_probs():
     module = TEGroupedMLP.__new__(TEGroupedMLP)
     module.config = SimpleNamespace(moe_paged_stash=False)
@@ -790,7 +922,10 @@ def test_make_fused_impl_pre_forward_hook_rejects_input_modifying_hook():
         hook(object())
 
 
-def test_make_fused_impl_pre_forward_hook_exposes_fsdp_main_grad_for_fused_wgrad():
+@pytest.mark.parametrize("overwrite_main_grad", [None, False, True])
+def test_make_fused_impl_pre_forward_hook_exposes_fsdp_main_grad_for_fused_wgrad(
+    overwrite_main_grad,
+):
     class FakeGroupedLinear(torch.nn.Module):
         def __init__(self, *, fuse_wgrad_accumulation):
             super().__init__()
@@ -805,12 +940,14 @@ def test_make_fused_impl_pre_forward_hook_exposes_fsdp_main_grad_for_fused_wgrad
 
     fc1_main_grad = torch.empty_like(module.linear_fc1.weight)
     module.linear_fc1.weight.get_main_grad = lambda: fc1_main_grad
-    module.linear_fc1.weight.overwrite_main_grad = False
+    if overwrite_main_grad is not None:
+        module.linear_fc1.weight.overwrite_main_grad = overwrite_main_grad
 
     existing_main_grad = torch.empty_like(module.linear_fc1.bias)
     module.linear_fc1.bias.main_grad = existing_main_grad
     module.linear_fc1.bias.get_main_grad = pytest.fail
-    module.linear_fc1.bias.overwrite_main_grad = False
+    if overwrite_main_grad is not None:
+        module.linear_fc1.bias.overwrite_main_grad = overwrite_main_grad
 
     fc2_main_grad = torch.empty_like(module.linear_fc2.weight)
     module.linear_fc2.weight.get_main_grad = lambda: fc2_main_grad
@@ -820,11 +957,18 @@ def test_make_fused_impl_pre_forward_hook_exposes_fsdp_main_grad_for_fused_wgrad
     hook(object())
 
     assert module.linear_fc1.weight.main_grad is fc1_main_grad
-    assert module.linear_fc1.weight.overwrite_main_grad is True
+    assert getattr(module.linear_fc1.weight, "overwrite_main_grad", None) is overwrite_main_grad
     assert module.linear_fc1.bias.main_grad is existing_main_grad
-    assert module.linear_fc1.bias.overwrite_main_grad is True
+    assert getattr(module.linear_fc1.bias, "overwrite_main_grad", None) is overwrite_main_grad
     assert getattr(module.linear_fc2.weight, "main_grad", None) is None
     assert module.linear_fc2.weight.overwrite_main_grad is False
+
+    module.linear_fc1.weight.get_main_grad = pytest.fail
+    fc1_main_grad.fill_(5)
+    hook(object())
+    assert module.linear_fc1.weight.main_grad is fc1_main_grad
+    torch.testing.assert_close(fc1_main_grad, torch.full_like(fc1_main_grad, 5))
+    assert getattr(module.linear_fc1.weight, "overwrite_main_grad", None) is overwrite_main_grad
 
 
 def test_make_fused_ops_handles_single_grouped_weight_for_fc1(monkeypatch):
@@ -890,6 +1034,7 @@ def test_make_fused_ops_handles_single_grouped_weight_for_fc1(monkeypatch):
         moe_mlp_glu_interleave_size=8,
         delay_wgrad_compute=False,
         activation_func_clamp_value=None,
+        activation_func_tanh_clamp_scale=None,
         activation_func=F.silu,
         gated_linear_unit=True,
     )
@@ -1032,14 +1177,14 @@ def _make_fake_te_namespace():
 
 
 @pytest.mark.parametrize(
-    ("activation_func", "expected_alpha", "expected_offset"),
-    [(quick_gelu, 1.702, 1.0), (F.silu, 1.0, 0.0)],
-    ids=("quick-geglu", "clamped-swiglu"),
+    ("activation_func", "clamp", "offset", "expected_alpha"),
+    [(quick_gelu, 3.5, 0.5, 1.702), (quick_gelu, None, 0.0, 1.702), (F.silu, 7.0, 0.0, 1.0)],
+    ids=("clamped-quick-geglu", "quick-geglu", "clamped-swiglu"),
 )
 def test_make_fused_ops_uses_clamped_qgeglu(
-    monkeypatch, activation_func, expected_alpha, expected_offset
+    monkeypatch, activation_func, clamp, offset, expected_alpha
 ):
-    """Clamped quick GeGLU and SwiGLU use the appropriate TE parameters."""
+    """Pass the configured clamp and offset explicitly, including for unclamped Quick-GeGLU."""
     fake_te, FakeGroupedLinear = _make_fake_te_namespace()
     monkeypatch.setattr(experts_module, "te", fake_te)
 
@@ -1049,7 +1194,9 @@ def test_make_fused_ops_uses_clamped_qgeglu(
     module.config = SimpleNamespace(
         moe_mlp_glu_interleave_size=4,
         delay_wgrad_compute=False,
-        activation_func_clamp_value=7.0,
+        activation_func_clamp_value=clamp,
+        activation_func_tanh_clamp_scale=None,
+        glu_linear_offset=offset,
         activation_func=activation_func,
         gated_linear_unit=True,
     )
@@ -1074,9 +1221,65 @@ def test_make_fused_ops_uses_clamped_qgeglu(
     assert type(activation).__name__ == "FakeScaledClampedQGeGLU"
     assert activation.glu_interleave_size == 4
     assert activation.activation_recompute_in_mlp is True
-    assert activation.limit == 7.0
+    assert activation.limit == (float("inf") if clamp is None else clamp)
     assert activation.alpha == expected_alpha
-    assert activation.glu_linear_offset == expected_offset
+    assert activation.glu_linear_offset == offset
+
+
+def test_make_scaled_activation_with_fixed_offset_te(monkeypatch):
+    """Older TE can represent only the original Quick-GeGLU offset."""
+    fake_te, _ = _make_fake_te_namespace()
+    monkeypatch.setattr(experts_module, "te", fake_te)
+
+    def fixed_offset_glu(*, glu_interleave_size, alpha, limit):
+        return alpha, limit
+
+    fake_te.pytorch.ops.ScaledClampedQGeGLU = fixed_offset_glu
+    module = TEGroupedMLP.__new__(TEGroupedMLP)
+    torch.nn.Module.__init__(module)
+    module.config = SimpleNamespace(
+        activation_func=quick_gelu,
+        gated_linear_unit=True,
+        activation_func_clamp_value=7.0,
+        activation_func_tanh_clamp_scale=None,
+        glu_linear_offset=1.0,
+        moe_mlp_glu_interleave_size=None,
+    )
+    assert module._make_scaled_activation() == (1.702, 7.0)
+    module.config.glu_linear_offset = 0.0
+    with pytest.raises(RuntimeError, match="glu_linear_offset=1"):
+        module._make_scaled_activation()
+
+
+def test_make_scaled_activation_requires_exact_situ_glu(monkeypatch):
+    """A scaled SwiGLU alone cannot represent SiTU-GLU."""
+    fake_te, FakeGroupedLinear = _make_fake_te_namespace()
+    monkeypatch.setattr(experts_module, "te", fake_te)
+    monkeypatch.setattr(experts_module, "HAVE_TE", True)
+    monkeypatch.setattr(experts_module, "is_te_min_version", lambda _: True)
+    _install_fake_te_ops_modules(monkeypatch, fake_te)
+    module = _make_fused_impl_support_module(
+        FakeGroupedLinear,
+        activation_func=F.silu,
+        gated_linear_unit=True,
+        activation_func_tanh_clamp_scale=2.5,
+    )
+    module.config.activation_func_tanh_clamp_scale_linear = 11.0
+    module.config.glu_linear_offset = 0.0
+    module.config.moe_mlp_glu_interleave_size = 16
+    module.config.moe_megakernel_backend = "te"
+    assert not module._is_fused_impl_supported()
+    with pytest.raises(RuntimeError, match="ScaledSiTUGLU"):
+        module._make_scaled_activation()
+
+    def scaled_situ_glu(*, beta1, beta2, glu_interleave_size):
+        return beta1, beta2, glu_interleave_size
+
+    fake_te.pytorch.ops.ScaledSiTUGLU = scaled_situ_glu
+    assert module._is_fused_impl_supported()
+    assert module._make_scaled_activation() == (2.5, 11.0, 16)
+    module.config.moe_megakernel_backend = None
+    assert not module._is_fused_impl_supported()
 
 
 def test_make_fused_ops_uses_scaled_srelu_for_weighted_squared_relu(monkeypatch):
@@ -1167,6 +1370,7 @@ def test_make_fused_ops_rejects_scaled_srelu_with_gated_linear_unit(monkeypatch)
         moe_mlp_glu_interleave_size=None,
         delay_wgrad_compute=False,
         activation_func_clamp_value=None,
+        activation_func_tanh_clamp_scale=None,
         activation_func=squared_relu,
         gated_linear_unit=True,
         use_fused_weighted_squared_relu=True,
@@ -1230,6 +1434,7 @@ def _make_fused_impl_support_module(
         activation_func=activation_func,
         activation_func_clamp_value=activation_func_clamp_value,
         activation_func_tanh_clamp_scale=activation_func_tanh_clamp_scale,
+        moe_megakernel_backend=None,
         gated_linear_unit=gated_linear_unit,
         use_fused_weighted_squared_relu=use_fused_weighted_squared_relu,
         moe_apply_probs_on_input=False,
@@ -1393,7 +1598,9 @@ def test_require_te_tanh_clamp_support(monkeypatch, tanh_clamp_scale, te_has_tan
     monkeypatch.setattr(experts_module, "HAVE_TE", True)
     _install_fake_te_ops_modules(monkeypatch, fake_te, include_scaled_tanh_srelu=te_has_tanh_srelu)
 
-    config = SimpleNamespace(activation_func_tanh_clamp_scale=tanh_clamp_scale)
+    config = SimpleNamespace(
+        activation_func_tanh_clamp_scale=tanh_clamp_scale, gated_linear_unit=False
+    )
     if raises:
         with pytest.raises(RuntimeError, match="ScaledTanhSReLU"):
             experts_module._require_te_tanh_clamp_support(config)
@@ -1430,6 +1637,7 @@ def test_make_fused_ops_attaches_single_grouped_bias_for_fc1(monkeypatch):
         moe_mlp_glu_interleave_size=2,
         delay_wgrad_compute=False,
         activation_func_clamp_value=None,
+        activation_func_tanh_clamp_scale=None,
         activation_func=F.silu,
         gated_linear_unit=True,
     )
@@ -1574,6 +1782,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
         )
 
         self.fc1_ffn_hidden_size = tf_config.ffn_hidden_size
@@ -1751,6 +1960,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
             use_transformer_engine_op_fuser=True,
         )
@@ -1825,6 +2035,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
             use_transformer_engine_op_fuser=True,
             moe_mlp_glu_interleave_size=32,
@@ -1916,6 +2127,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
             use_transformer_engine_op_fuser=True,
             quant_recipe=quant_recipe,
@@ -1981,6 +2193,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
             use_transformer_engine_op_fuser=True,
             quant_recipe=quant_recipe,
@@ -2178,6 +2391,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
             use_transformer_engine_op_fuser=use_op_fuser,
             quant_recipe=quant_recipe,
@@ -2250,6 +2464,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
             use_transformer_engine_op_fuser=True,
             moe_single_grouped_bias=single_grouped_bias,
@@ -2385,6 +2600,7 @@ class TestTEGroupedMLP:
                 params_dtype=torch.bfloat16,
                 moe_router_load_balancing_type="sinkhorn",
                 moe_router_topk=1,
+                moe_token_dispatcher_type="alltoall",
                 moe_grouped_gemm=True,
                 moe_use_grouped_tensor=True,
                 use_transformer_engine_op_fuser=use_op_fuser,
@@ -2552,6 +2768,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=True,
             use_transformer_engine_op_fuser=True,
         )
@@ -2647,6 +2864,7 @@ class TestTEGroupedMLP:
             params_dtype=torch.bfloat16,
             moe_router_load_balancing_type="sinkhorn",
             moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
             fp8="e4m3",
             fp8_recipe="mxfp8",
         )
