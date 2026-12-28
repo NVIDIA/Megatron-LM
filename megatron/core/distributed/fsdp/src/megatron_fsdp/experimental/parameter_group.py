@@ -67,6 +67,27 @@ def _contains_any_placement_type(
     return False
 
 
+def _accumulate_scaled(
+    destination: torch.Tensor, source: torch.Tensor, *, scale: float, overwrite: bool
+) -> None:
+    """Write or add ``source * scale`` into ``destination`` using the wider precision."""
+    if overwrite:
+        if scale == 1:
+            destination.copy_(source)
+        else:
+            # A Python float scale leaves a BF16 product in BF16 even with an FP32
+            # destination. Promote the input so scaling uses the wider precision.
+            scale_dtype = torch.promote_types(source.dtype, destination.dtype)
+            if source.dtype != destination.dtype and scale_dtype == destination.dtype:
+                # Widen directly into the destination to avoid a temporary gradient buffer.
+                destination.copy_(source).mul_(scale)
+            else:
+                torch.mul(source.to(scale_dtype), scale, out=destination)
+    else:
+        # Scale and accumulate in one pass, rounding once in the accumulation dtype.
+        destination.add_(source, alpha=scale)
+
+
 def sync_model_weights_from_main_weights(parameters: Iterable[nn.Parameter]) -> None:
     """Sync MFSDP compute weights for parameter groups represented by ``parameters``.
 
@@ -738,22 +759,10 @@ class FsdpParameterGroup:
         stale = self._main_grad_is_stale()
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             grad = fsdp_parameter.unsharded.grad
-            destination = self.main_grad.get_tensor_view(index)
-            if not stale:
-                # Scale and accumulate in one pass, rounding once in the accumulation dtype,
-                # independently of grad_comm_dtype.
-                destination.add_(grad, alpha=self.grad_scale)
-            elif self.grad_scale == 1:
-                destination.copy_(grad)
-            else:
-                # A Python float scale leaves a BF16 product in BF16 even with an FP32
-                # destination. Promote the input so scaling uses the wider precision.
-                scale_dtype = torch.promote_types(grad.dtype, destination.dtype)
-                if grad.dtype != destination.dtype and scale_dtype == destination.dtype:
-                    # Widen directly into the destination to avoid a temporary gradient buffer.
-                    destination.copy_(grad).mul_(self.grad_scale)
-                else:
-                    torch.mul(grad.to(scale_dtype), self.grad_scale, out=destination)
+            assert grad is not None
+            _accumulate_scaled(
+                self.main_grad.get_tensor_view(index), grad, scale=self.grad_scale, overwrite=stale
+            )
         if stale:
             self._main_grad_is_fresh_if_grads = True
             self._install_sharded_grads()
@@ -808,16 +817,16 @@ class FsdpParameterGroup:
         else:
             reduced_grad = partial_grad.redistribute(self.main_grad.placements)
 
-        # Scale this backward's contribution before accumulating it so repeated
-        # backwards do not repeatedly scale the running total.
-        if self.grad_scale != 1:
-            reduced_grad.local_buffer.mul_(self.grad_scale)
-
-        if reduced_grad is not self.main_grad:
-            if not stale:
-                self.main_grad.local_buffer.add_(reduced_grad.local_buffer)
-            else:
-                self.main_grad.local_buffer.copy_(reduced_grad.local_buffer)
+        if reduced_grad is self.main_grad:
+            if self.grad_scale != 1:
+                reduced_grad.local_buffer.mul_(self.grad_scale)
+        else:
+            _accumulate_scaled(
+                self.main_grad.local_buffer,
+                reduced_grad.local_buffer,
+                scale=self.grad_scale,
+                overwrite=stale,
+            )
 
         if stale:
             self._main_grad_is_fresh_if_grads = True
