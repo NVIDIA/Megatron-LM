@@ -674,13 +674,9 @@ class TestGDPSpeculativeDecode:
 
     @torch.inference_mode()
     def test_decode_row_padded_projection(self):
-        """Decode should split the padded view without a copy and preserve both states."""
+        """Row padding must not change decode outputs or convolution and SSM states."""
         dense = self._projected(seq_len=3)
         padded = torch.nn.functional.pad(dense, (0, 8), value=float("nan"))[..., :-8]
-        z, _, _ = self.mixer._preprocess(
-            padded.transpose(0, 1), runtime_cp=self.mixer._resolve_runtime_cp(None)
-        )
-        assert z.data_ptr() == padded.data_ptr()
         indices = torch.tensor([4, -1, 2], device="cuda", dtype=torch.int32)
         conv, ssm = self._caches()
         ref_conv, ref_ssm = conv.clone(), ssm.clone()

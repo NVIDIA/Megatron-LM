@@ -1126,22 +1126,14 @@ def test_fused_recurrent_gated_delta_rule_update_padding_replays():
 @pytest.mark.single_rank
 def test_gdp_decode_prepare_replays(S, M):
     """Replay all copy-index paths in plain and speculative decode."""
-    from megatron.core.ssm.gated_delta_product import GatedDeltaProductMixer
     from megatron.core.ssm.ops.gdp.prepare import gdp_decode_prepare
 
     seeded()
     n, H, G, P, N = 256, 16, 4, 128, 128
     x = torch.randn(n, S, M * H * P + M * G * N + G * N, device="cuda", dtype=torch.bfloat16)
-    # Match the pitched MXFP8 projection seen at decode. The final split must retain
-    # the original row pitch, including the extra eight GEMM columns.
-    width = (M + 1) * (H * P + G * N + H)
-    projection = torch.randn(n, S, width + 8, device="cuda", dtype=x.dtype)
-    mixer = SimpleNamespace(num_householder=M, d_state=N)
-    cp = SimpleNamespace(d_inner=H * P, nheads=H, ngroups=G)
-    _, _, ba = GatedDeltaProductMixer._preprocess(
-        mixer, projection[..., :width].transpose(0, 1), runtime_cp=cp
-    )
-    assert ba.stride(0) == S * (width + 8)
+    # `ba` reaches the kernel as a slice of the input projection, so only its last
+    # dimension is contiguous and the token stride comes from the view, not the width.
+    ba = torch.randn(n, S, 2 * (M * H + H), device="cuda", dtype=torch.bfloat16)[..., : M * H + H]
     A_log = torch.randn(H, device="cuda")
     dt_bias = torch.randn(H, device="cuda")
     assert_replays_bit_exact(

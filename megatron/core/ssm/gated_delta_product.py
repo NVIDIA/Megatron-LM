@@ -991,15 +991,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         causal conv and the kernels expect, and split it into the z, VKQ, and ba groups.
         """
 
-        zVKQba = rearrange(zVKQba, "l b d -> b l d")
-        # The splits already have a row stride. Preserve a padded GEMM's pitch
-        # when the batch and sequence axes can be flattened in order.
-        if zVKQba.stride(-1) != 1 or (
-            zVKQba.size(0) > 1
-            and zVKQba.size(1) > 1
-            and zVKQba.stride(0) != zVKQba.size(1) * zVKQba.stride(1)
-        ):
-            zVKQba = zVKQba.contiguous()
+        zVKQba = rearrange(zVKQba, "l b d -> b l d").contiguous()
 
         return torch.split(
             zVKQba,
