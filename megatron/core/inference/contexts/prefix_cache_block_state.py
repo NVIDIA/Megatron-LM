@@ -1,7 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import heapq
-import os
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -17,9 +16,6 @@ MAX_CACHED_PROMPT_TOP_N_LOGPROBS = 100
 
 # Largest LRU sort key: find_lru_evictable orders leaves by timestamp * pool_size + block_id.
 _MAX_LRU_TIMESTAMP = 2**62
-
-# Debug only: when set, every evictable-count query is checked against a full scan of the pool.
-_VERIFY_EVICTABLE_COUNT_ENV = "MEGATRON_PREFIX_CACHE_VERIFY_EVICTABLE_COUNT"
 
 
 class PromptLogprobsBlock:
@@ -65,13 +61,8 @@ class PrefixCacheBlockState:
     The evictable count (blocks with `ref_count == 0` and a registered hash) is maintained
     incrementally by every primitive that changes a ref count or a hash, so querying it is O(1).
     `block_ref_counts` and `block_hashes` must therefore only be mutated through this class's
-    methods. Setting `verify_evictable_count` (or the
-    `MEGATRON_PREFIX_CACHE_VERIFY_EVICTABLE_COUNT=1` environment variable) checks every query
-    against a full scan of the pool.
+    methods.
     """
-
-    # Debug-only consistency check of the incremental evictable count (see class docstring).
-    verify_evictable_count: bool = os.environ.get(_VERIFY_EVICTABLE_COUNT_ENV, "0") == "1"
 
     def __init__(self, pool_size: int, eviction_policy: PrefixCachingEvictionPolicy):
         self.pool_size = pool_size
@@ -245,19 +236,8 @@ class PrefixCacheBlockState:
         self.block_ref_counts[unique_blocks] -= 1
         self._evictable_count += self._count_evictable(unique_blocks)
 
-    def _scan_evictable_block_count(self) -> int:
-        """Full-pool scan of the evictable count; the reference for the incremental count."""
-        cached_mask = (self.block_ref_counts == 0) & (self.block_hashes != -1)
-        return int(cached_mask.sum())
-
     def get_evictable_block_count(self) -> int:
         """Count of blocks that are cached (`ref_count == 0`) and have a registered hash."""
-        if self.verify_evictable_count:
-            scanned = self._scan_evictable_block_count()
-            assert self._evictable_count == scanned, (
-                f"incremental evictable count {self._evictable_count} != "
-                f"full-scan count {scanned}"
-            )
         return self._evictable_count
 
     def extra_blocks_available(self) -> int:

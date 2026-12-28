@@ -36,11 +36,6 @@ def _assert_count_matches_scan(allocator):
     assert allocator.get_allocatable_count() == allocator.pool_avail + expected_extra
 
 
-@pytest.fixture(autouse=True)
-def _verify_every_query(monkeypatch):
-    monkeypatch.setattr(PrefixCacheBlockState, "verify_evictable_count", True)
-
-
 @pytest.mark.parametrize("policy", POLICIES)
 @pytest.mark.parametrize("seed", [0, 1, 2])
 def test_incremental_evictable_count_matches_full_scan(policy, seed):
@@ -207,21 +202,10 @@ def test_unretain_restores_evictability(policy):
         assert torch.all(state.block_ref_counts[block_ids.long()] == 1)
 
 
-def test_verification_catches_out_of_band_mutation():
-    """A raw tensor write that bypasses the primitives is caught by the debug check."""
-    allocator = _allocator(pool_size=8, policy=PrefixCachingEvictionPolicy.LRU)
-    block_ids = allocator.allocate_memory_blocks(1)
-    allocator.register_kv_block_hashes(block_ids.tolist(), [5], [0])
-    allocator.pc_state.block_ref_counts[block_ids.long()] = 0
-    with pytest.raises(AssertionError, match="evictable count"):
-        allocator.get_evictable_block_count()
-
-
 def test_registering_unheld_blocks_counts_them():
     """Registering a block nobody holds (ref_count == 0) makes it evictable at once;
     re-registering it under the same hash changes nothing."""
     state = PrefixCacheBlockState(8, PrefixCachingEvictionPolicy.LRU)
-    state.verify_evictable_count = True
     assert state.stamp_block_hashes([1, 2], [21, 22]) == [0, 1]
     assert state.get_evictable_block_count() == 2
     assert state.stamp_block_hashes([1, 2, 3], [21, 22, 23]) == [2]
