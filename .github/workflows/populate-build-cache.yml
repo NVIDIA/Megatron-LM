@@ -13,7 +13,7 @@
 # limitations under the License.
 
 name: Populate CI build caches
-run-name: Populate CI build and Testmon caches from main
+run-name: Populate CI build caches from main
 
 on:
   push:
@@ -35,6 +35,11 @@ on:
   schedule:
     - cron: "17 */6 * * *"
   workflow_dispatch:
+    inputs:
+      generate_testmon_cache:
+        description: Generate fallback Testmon caches instead of relying only on published merge-group baselines
+        type: boolean
+        default: false
 
 concurrency:
   group: populate-ci-caches-main
@@ -81,7 +86,8 @@ jobs:
   parse-unit-tests:
     name: Select Testmon cache buckets
     needs: populate-build-cache
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # Main merge groups provide the normal baseline; keep this producer opt-in for recovery.
+    if: github.event_name == 'workflow_dispatch' && inputs.generate_testmon_cache
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}

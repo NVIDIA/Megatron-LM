@@ -25,9 +25,9 @@ from unittest.mock import patch
 import pytest
 from transformers import PretrainedConfig
 
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.gpt.model_config import BridgeGPTMLAModelConfig
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
+from megatron.bridge.models.common.gpt.model_config import BridgeGPTMLAModelConfig
 from megatron.bridge.models.sarvam.sarvam_config import SarvamMoEModelConfig
 
 # The architecture fields of sarvamai/sarvam-30b's config.json.
@@ -86,8 +86,8 @@ class TestAutoBridgeSarvamConfigValidation:
             json.dump({"metadata": {"total_size": 1}, "weight_map": {}}, f, indent=2)
 
     @pytest.mark.parametrize("architecture", ["SarvamMoEForCausalLM", "SarvamMLAForCausalLM"])
-    @patch("megatron.bridge.models.conversion.auto_bridge.PreTrainedCausalLM.from_pretrained")
-    @patch("megatron.bridge.models.conversion.auto_bridge.safe_load_config_with_retry")
+    @patch("megatron.bridge.conversion.auto_bridge.PreTrainedCausalLM.from_pretrained")
+    @patch("megatron.bridge.conversion.auto_bridge.safe_load_config_with_retry")
     def test_from_pretrained_with_temp_dir(
         self, mock_safe_load_cfg, mock_from_pretrained, architecture
     ):
@@ -122,8 +122,8 @@ class TestAutoBridgeSarvamConfigValidation:
             ("SarvamMLAForCausalLM", _SARVAM_MLA_FIELDS, BridgeGPTMLAModelConfig),
         ],
     )
-    @patch("megatron.bridge.models.conversion.auto_bridge.PreTrainedCausalLM.from_pretrained")
-    @patch("megatron.bridge.models.conversion.auto_bridge.safe_load_config_with_retry")
+    @patch("megatron.bridge.conversion.auto_bridge.PreTrainedCausalLM.from_pretrained")
+    @patch("megatron.bridge.conversion.auto_bridge.safe_load_config_with_retry")
     def test_from_pretrained_get_model_config_dispatches_to_sarvam_bridge(
         self, mock_safe_load_cfg, mock_from_pretrained, architecture, fields, model_config_class
     ):

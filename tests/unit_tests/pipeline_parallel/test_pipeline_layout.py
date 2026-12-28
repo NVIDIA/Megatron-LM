@@ -66,6 +66,7 @@ def initialize_gpt_model(
         transformer_config.moe_layer_freq = [0, 1, 1, 1, 1, 0, 1, 0]
         transformer_config.moe_ffn_hidden_size = 128
         transformer_config.num_moe_experts = 4
+        transformer_config.moe_token_dispatcher_type = "alltoall"
         transformer_config.add_bias_linear = False
     model = []
     for i in range(virtual_pipeline_model_parallel_size or 1):

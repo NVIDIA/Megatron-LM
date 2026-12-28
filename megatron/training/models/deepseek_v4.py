@@ -10,7 +10,7 @@ def normalize_dsv4_hybrid_csa_compress_ratios(
     args: Namespace, config_kwargs: dict[str, Any], pattern: str
 ) -> None:
     """Normalize compact DSv4 HybridModel ratios into a per-layer config list."""
-    from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
+    from megatron.core.models.hybrid.hybrid_layer_allocation import HybridLayerPattern, Symbols
 
     variant = config_kwargs.get(
         "experimental_attention_variant", getattr(args, "experimental_attention_variant", None)
@@ -21,7 +21,10 @@ def normalize_dsv4_hybrid_csa_compress_ratios(
     fixed_ratio_map = Symbols.DSV4_COMPRESS_RATIO_MAP
     ratio_symbols = set(fixed_ratio_map)
     sections = pattern.split(Symbols.MTP_SEPARATOR)
-    layers = "".join(section.replace(Symbols.PIPE, "") for section in sections)
+    layers = "".join(
+        "".join(HybridLayerPattern.parse(section.replace(Symbols.PIPE, "")).layers)
+        for section in sections
+    )
     attention_symbols = [symbol for symbol in layers if symbol in ratio_symbols]
     if not attention_symbols:
         return

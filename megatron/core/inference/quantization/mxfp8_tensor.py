@@ -44,10 +44,6 @@ def ensure_mxfp8_scale_dtype(scale: torch.Tensor) -> torch.Tensor:
     return scale
 
 
-# Dense MXFP8 GEMMs (torch scaled_mm / cuBLASLt) need the weight's output dimension to be a
-# multiple of this. Weights quantized for inference are row-padded to it (see from_bf16).
-MXFP8_GEMM_ROW_ALIGNMENT = 16
-
 MXFP8Backend = Literal["flashinfer", "triton"]
 _MXFP8_SCALE_DTYPES: dict[MXFP8Backend, torch.dtype] = {
     "flashinfer": torch.uint8,
@@ -139,12 +135,35 @@ class MXFP8Tensor:
     writeback: Optional[Callable[[torch.Tensor], None]] = field(
         default=None, kw_only=True, repr=False, compare=False
     )
-    # Zero-row-padded storage whose leading rows are ``data`` (see ``from_bf16``'s
-    # ``row_alignment``). GEMMs read it so the weight's output dimension meets the
-    # kernel's alignment; everything else, including in-place updates, uses ``data``.
+    # When a TP shard needs extra output rows, data is the logical view into this storage.
     padded_data: Optional[torch.Tensor] = field(
         default=None, kw_only=True, repr=False, compare=False
     )
+
+    @classmethod
+    def from_weight(cls, weight: torch.Tensor, *, backend: MXFP8Backend) -> "MXFP8Tensor":
+        """Quantize a weight once, aligning its rows for the dense GEMM backend."""
+        rows = weight.size(0)
+        # scaled_mm requires N divisible by 16. FlashInfer CUTLASS also requires
+        # N >= 128 and divisibility by 32.
+        # Both divide the 128-row scale tile, so refits can update the logical view
+        # and its scales in place without changing the padding or graph addresses.
+        if backend == "flashinfer":
+            padding = max(128 - rows, -rows % 32)
+        else:
+            padding = -rows % 16
+        if padding:
+            weight = torch.nn.functional.pad(weight, (0, 0, 0, padding))
+        result = cls.from_bf16(weight, backend=backend)
+        if padding:
+            result.padded_data = result.data
+            result.data = result.data[:rows]
+        return result
+
+    @property
+    def gemm_data(self) -> torch.Tensor:
+        """Weight storage including any output rows required by the GEMM."""
+        return self.data if self.padded_data is None else self.padded_data
 
     @property
     def shape(self) -> torch.Size:
@@ -231,13 +250,7 @@ class MXFP8Tensor:
         return self.quantize_(value)
 
     @classmethod
-    def from_bf16(
-        cls,
-        x: torch.Tensor,
-        group_size: int = 32,
-        backend: MXFP8Backend = "flashinfer",
-        row_alignment: int = 1,
-    ):
+    def from_bf16(cls, x: torch.Tensor, group_size: int = 32, backend: MXFP8Backend = "flashinfer"):
         """Quantize a floating-point CUDA tensor to MXFP8.
 
         The historical method name is retained for compatibility. The Triton
@@ -249,37 +262,9 @@ class MXFP8Tensor:
             group_size: MXFP8 group size (default 32).
             backend: 'triton' (fused quantize + swizzle Triton kernel) or
                      'flashinfer' (single fused FlashInfer CUDA kernel).
-            row_alignment: When M is not a multiple of it, quantize ``x`` padded with zero
-                rows to the next multiple and keep that storage as ``padded_data``;
-                ``data`` is its first M rows. Weights use it so dense MXFP8 GEMMs, which
-                need an output dimension aligned to ``MXFP8_GEMM_ROW_ALIGNMENT``, accept
-                any tensor-parallel shard. Must divide the 128-row scale swizzle block so
-                the scale storage matches that of the unpadded tensor.
         """
         assert x.is_cuda and x.dim() == 2
         assert x.shape[-1] % group_size == 0
-        rows = x.shape[0]
-        padded_rows = _ceil_div(rows, row_alignment) * row_alignment
-        if padded_rows != rows:
-            if MXFP8_SCALE_ROW_BLOCK % row_alignment != 0:
-                raise ValueError(
-                    f"row_alignment {row_alignment} must divide the MXFP8 scale row block "
-                    f"{MXFP8_SCALE_ROW_BLOCK}."
-                )
-            padded = cls.from_bf16(
-                torch.nn.functional.pad(x, (0, 0, 0, padded_rows - rows)),
-                group_size=group_size,
-                backend=backend,
-            )
-            if padded.scale.ndim != 1:
-                raise ValueError("Row-padded MXFP8 storage requires swizzled 1D scales.")
-            return cls(
-                data=padded.data[:rows],
-                scale=padded.scale,
-                backend=backend,
-                dtype=x.dtype,
-                padded_data=padded.data,
-            )
         if backend == "flashinfer":
             assert HAVE_FLASHINFER, "FlashInfer not available"
             data, scale = flashinfer_mxfp8_quantize(x)

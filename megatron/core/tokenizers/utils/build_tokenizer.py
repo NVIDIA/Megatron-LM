@@ -111,7 +111,11 @@ def build_tokenizer(args, **kwargs):
             null_pad_id = getattr(args, 'null_tokenizer_pad_id', None)
             if null_pad_id is not None:
                 kwargs['pad_id'] = null_pad_id
-        tokenizer = MegatronTokenizer.from_pretrained(metadata_path=metadata, **kwargs)
+        tokenizer = MegatronTokenizer.from_pretrained(
+            metadata_path=metadata,
+            trust_remote_class=getattr(args, 'trust_remote_class', False),
+            **kwargs,
+        )
 
         return tokenizer
 
@@ -120,7 +124,10 @@ def build_tokenizer(args, **kwargs):
     else:
         metadata = {'library': tokenizer_library}
     tokenizer = MegatronTokenizer.from_pretrained(
-        tokenizer_path=tokenizer_path, metadata_path=metadata, **kwargs
+        tokenizer_path=tokenizer_path,
+        metadata_path=metadata,
+        trust_remote_class=getattr(args, 'trust_remote_class', False),
+        **kwargs,
     )
 
     return tokenizer

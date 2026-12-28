@@ -143,6 +143,11 @@ class InferenceSetupConfig:
     down to tp_size, giving a log-spaced distribution with bounded relative padding. "linear" uses
     varying linear strides across the range."""
 
+    inference_dynamic_batching_dsa_backend: Literal["triton", "flashinfer"] = "triton"
+    """Kernels for DSA-over-GQA attention in dynamic batching, for decode, prefill and mixed steps
+    (CUDA-graph safe): "triton" (Megatron's Triton/Gluon kernels; KV blocks a multiple of 128
+    tokens) or "flashinfer" (FlashInfer's DSA kernels and FA4)."""
+
     inference_dynamic_batching_sampling_backend: Literal["torch", "flashinfer"] = "flashinfer"
     """Which sampling kernels to use during inference. Defaults to "flashinfer" and falls back to
     "torch" with a warning if the flashinfer package is not installed."""
@@ -227,8 +232,9 @@ class InferenceSetupConfig:
     more readily as the fleet becomes lopsided. Dimensionless and not capped at 1."""
 
     inference_dynamic_batching_prefix_cache_ttl_seconds: float = 300.0
-    """How long the coordinator assumes an engine still holds a block it routed there. It never
-    observes evictions, so entries untouched for this long are dropped rather than kept forever."""
+    """How long the coordinator assumes an engine still holds routed prefix blocks or media items.
+    It never observes evictions, so stale prefix entries are pruned on prefix updates and stale
+    media-engine assignments on media updates."""
 
     inference_dynamic_batching_media_cache_coordinator_policy: Literal[
         "affinity", "load_balanced"
@@ -287,6 +293,11 @@ class InferenceSetupConfig:
     disagg_kv_transport_backend: Literal["nixl", "nccl"] = "nixl"
     """Backend for native disaggregated KV and recurrent-state transfers."""
 
+    disagg_kv_transfer_fabric_memory: bool | None = None
+    """Allocate the disaggregated transfer buffers as CUDA VMM memory with FABRIC handles,
+    so NIXL reads between nodes of one NVLink domain use NVLink. ``None`` enables it when
+    the GPU supports FABRIC handles and an IMEX channel is visible."""
+
     # ---------------- Mamba inference state dtypes ----------------
     # NOTE: These are provided on the CLI as strings ("bf16"/"fp16"/"fp32") but are mapped to the
     # corresponding torch dtype during argument validation (see validate_args in arguments.py).
@@ -328,10 +339,6 @@ class InferenceSetupConfig:
             if not self.inference_dynamic_batching or self.use_legacy_static_engine:
                 raise ValueError(
                     "Shortcut MoE overlap requires dynamic batching without the legacy static engine"
-                )
-            if self.num_speculative_tokens:
-                raise ValueError(
-                    "Shortcut MoE overlap with speculative decoding requires further testing"
                 )
 
         mode = self.kv_cache_management_mode
@@ -389,6 +396,7 @@ class InferenceSetupConfig:
         Returns:
             A fully-populated runtime ``InferenceConfig``.
         """
+        from megatron.core.inference.bind_address import resolve_bind_host
         from megatron.core.inference.config import (
             AsyncScheduleMode,
             CudaGraphSizingDistribution,
@@ -401,7 +409,6 @@ class InferenceSetupConfig:
             layer_types_from_model,
             mtp_layer_types_from_model,
         )
-        from megatron.core.inference.bind_address import resolve_bind_host
         from megatron.core.inference.shards_spec import spec_declares_disaggregation
         from megatron.core.transformer.enums import InferenceCudaGraphScope
         from megatron.core.utils import get_attr_wrapped_model
@@ -503,12 +510,14 @@ class InferenceSetupConfig:
                 else None
             ),
             kv_transport_backend=self.disagg_kv_transport_backend,
+            kv_transfer_fabric_memory=self.disagg_kv_transfer_fabric_memory,
             metrics_writer=metrics_writer,
             logging_step_interval=self.inference_logging_step_interval,
             num_speculative_tokens=self.num_speculative_tokens,
             mamba_replay_ssm=self.mamba_replay_ssm,
             mamba_replay_buffer_len=self.mamba_replay_buffer_len,
             use_synchronous_zmq_collectives=self.inference_use_synchronous_zmq_collectives,
+            dsa_backend=self.inference_dynamic_batching_dsa_backend,
             coordinator_host=resolve_bind_host(self.coordinator_host),
             sampling_backend=self.inference_dynamic_batching_sampling_backend,
             offset_sampling_seed_by_dp_rank=self.offset_sampling_seed_by_dp_rank,

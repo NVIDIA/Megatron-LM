@@ -44,6 +44,7 @@ from megatron.core.ssm.utils import _split_tensor_factory, _validate_dynamic_cp_
 from megatron.core.tensor_parallel import get_cuda_rng_tracker
 from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
 from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.module import MegatronModule, TwoStageAttentionLayer
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.utils import (
@@ -713,7 +714,7 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
             A_log_cp1=self.A_log,
             D_cp1=self.D,
             D_has_hdim=self.D_has_hdim,
-            sequence_is_contiguous=self.config.linear_cp_layout == "contiguous",
+            sequence_is_contiguous=self.config.linear_attention_cp_layout == "contiguous",
         )
         self.tp_group = pg_collection.tp
 
@@ -803,22 +804,29 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
     def forward_pre_attn_and_core_attn(
         self,
         hidden_states,
+        inference_context=None,
         *,
+        inference_params: Optional[BaseInferenceContext] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
-        packed_sequence_cp_metadata=None,
     ):
         """Run the training pre-attention and core-attention stage."""
+        inference_context = deprecate_inference_params(inference_context, inference_params)
         assert (
-            packed_sequence_cp_metadata is None
-        ), "MambaMixer does not support packed-sequence chunkwise CP metadata."
-        assert (
-            not InferenceMode.is_active()
+            inference_context is None and not InferenceMode.is_active()
         ), "Two-stage mixer execution does not support inference."
         return self._mamba_chunk(hidden_states, packed_seq_params=packed_seq_params)
 
     def forward_post_core_attn(self, y):
         """Apply the Mamba output projection to an SSM output tensor."""
         return self._out_proj(y, self._use_batch_first_ssm(inference_mode=False))
+
+    def _call_with_aux_inputs(self, forward, hidden_states: torch.Tensor, aux_inputs: AuxInputs):
+        """Pass inference state and packed sequence boundaries to the Mamba mixer."""
+        return forward(
+            hidden_states,
+            inference_context=aux_inputs.inference_context,
+            packed_seq_params=aux_inputs.packed_seq_params,
+        )
 
     def forward(
         self,
@@ -1739,6 +1747,16 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
         Gated Delta Product answers 64 regardless of its `chunk_size`.
         """
         return self.chunk_size
+
+    def backward_dw(self):
+        """Compute weight gradients for the linear layers wrapped by this mixer.
+
+        Mirrors ``GatedDeltaNet.backward_dw``. The selective-scan kernel is a
+        single autograd function whose wgrad runs in the regular backward pass,
+        so only the input/output projections need delayed wgrad here.
+        """
+        self.in_proj.backward_dw()
+        self.out_proj.backward_dw()
 
     def _get_states_from_cache(self, inference_context, batch_size, *, inference_params=None):
         """Initializes or retrieves the SSM state tensors from the cache.

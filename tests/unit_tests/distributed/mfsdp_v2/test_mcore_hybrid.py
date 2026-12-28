@@ -171,6 +171,8 @@ def test_hybrid_placements(model_parallel_cleanup, outer_strategy, inner_strateg
         assert parameter.grad.placements == (expected_outer, Shard(0))
 
 
+# CUDA 999 during NVLS setup: https://github.com/NVIDIA/Megatron-LM/issues/9572
+@pytest.mark.flaky_in_dev
 @pytest.mark.parametrize("optimizer_name", ["sgd", "muon"])
 @pytest.mark.parametrize("microbatches", [1, 2])
 @pytest.mark.parametrize("outer_strategy", ["no_shard", "optim"])

@@ -19,7 +19,7 @@
 """Model builder for Beam: the Hybrid builder with the Beam stack spec and final-logit soft-capping."""
 
 from megatron.bridge.models.beam.beam_config import BeamModelConfig
-from megatron.bridge.models.beam.modeling_beam.model import BeamOutputLayer, beam_hybrid_stack_spec
+from megatron.bridge.models.beam.modeling.model import BeamOutputLayer, beam_hybrid_stack_spec
 from megatron.bridge.models.gemma.modules import extend_instance
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.process_groups_config import ProcessGroupCollection

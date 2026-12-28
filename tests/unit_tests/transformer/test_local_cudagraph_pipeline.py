@@ -81,6 +81,7 @@ class TestLocalCudagraphPipelineOutput:
             cuda_graph_impl="local",
             cuda_graph_modules=[],
             cuda_graph_warmup_steps=1,
+            cuda_graph_capture_eval=True,
             deallocate_pipeline_outputs=True,
             use_cpu_initialization=True,
             pipeline_model_parallel_size=2,
@@ -127,6 +128,22 @@ class TestLocalCudagraphPipelineOutput:
         custom_backward(replay_out, replay_grad)
         assert hidden_states.grad is not None
         assert torch.isfinite(hidden_states.grad).all()
+
+        # Every validation microbatch replays the same forward-only graph. Pseudo-deallocating
+        # one microbatch's output must not shrink the output the next replay returns.
+        block.eval()
+        validation_outs = []
+        with torch.no_grad():
+            for _ in range(2):
+                validation_out = block(
+                    hidden_states=hidden_states.detach(), attention_mask=attention_mask
+                )
+                assert validation_out.shape == expected_shape
+                assert validation_out._base is None
+                validation_outs.append(validation_out.clone())
+                deallocate_output_tensor(validation_out, deallocate_pipeline_outputs=True)
+        torch.testing.assert_close(validation_outs[1], validation_outs[0], rtol=0, atol=0)
+        assert torch.isfinite(validation_outs[0]).all()
 
         for layer in block.layers:
             for runner in layer.cudagraph_manager.cudagraph_runners:

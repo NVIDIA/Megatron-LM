@@ -5,8 +5,10 @@ import sys
 from argparse import Namespace
 from contextlib import contextmanager
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Literal
 
+import pytest
 import torch
 from torch._C._distributed_c10d import PrefixStore
 from torch.distributed import rendezvous
@@ -47,6 +49,18 @@ _NVTE_ATTN_ENV_VARS = (
 )
 
 
+def require_canonical_grouped_glu(precision):
+    """Skip canonical grouped-GLU tests on hardware or optional backends without support."""
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("Canonical grouped GLU requires SM100/103.")
+    cudnn = pytest.importorskip("cudnn")
+    grouped_mlp = pytest.importorskip("transformer_engine.pytorch.ops.fused.grouped_mlp")
+    supports = getattr(grouped_mlp, "_cudnn_frontend_supports_gate_then_up", None)
+    if supports is None or not supports(precision):
+        pytest.skip(f"Installed TE/cuDNN does not advertise canonical {precision} grouped GLU.")
+    return cudnn
+
+
 def make_flops_test_layer(module_type, config, **children):
     """Build a layer for FLOP accounting without allocating parameters or process groups."""
     module = module_type.__new__(module_type)
@@ -54,6 +68,30 @@ def make_flops_test_layer(module_type, config, **children):
     for name, child in children.items():
         setattr(module, name, child)
     return module
+
+
+def make_hybrid_flops_test_chunk(
+    config, layers, *, post_process=True, pp_group=None, vocab_size=32
+):
+    """Build a pipeline chunk from the layer instances whose work the test exercises."""
+    from megatron.core.models.hybrid.hybrid_block import HybridStack
+    from megatron.core.models.hybrid.hybrid_model import HybridModel
+
+    return make_flops_test_layer(
+        HybridModel,
+        config,
+        decoder=make_flops_test_layer(HybridStack, config, layers=torch.nn.ModuleList(layers)),
+        mtp_process=False,
+        post_process=post_process,
+        vocab_size=vocab_size,
+        share_embeddings_and_output_weights=False,
+        output_layer=(
+            torch.nn.Linear(config.hidden_size, vocab_size, bias=False, device="meta")
+            if post_process
+            else None
+        ),
+        pg_collection=SimpleNamespace(pp=pp_group),
+    )
 
 
 class TestModel(torch.nn.Module):

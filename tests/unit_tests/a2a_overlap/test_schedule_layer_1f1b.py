@@ -18,6 +18,7 @@ from megatron.core.models.gpt.gpt_layer_specs import (
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.pipeline_parallel.utils import get_comm_stream, get_comp_stream, set_streams
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.layer_interface import AuxInputs, RotaryInputs
 from megatron.core.utils import is_te_min_version
 from tests.unit_tests.a2a_overlap.utils import (
     DummyState,
@@ -143,18 +144,17 @@ def run_mtp_layer_ref_with_capture(
     Returns:
         dict: A dictionary containing model outputs and parameter gradients.
     """
-    mtp_block = model.mtp
-
+    aux_inputs = AuxInputs(
+        attention_mask=attention_mask,
+        rotary=RotaryInputs(pos_emb=rotary_pos_emb, cos=rotary_pos_cos, sin=rotary_pos_sin),
+    )
     output_tensors = []
     for i in range(microbatches):
-        output = mtp_block(
+        output = model.mtp(
+            hidden_states[i].clone(),
+            aux_inputs,
             input_ids=input_ids,
             position_ids=position_ids,
-            hidden_states=hidden_states[i].clone(),
-            attention_mask=attention_mask,
-            rotary_pos_emb=rotary_pos_emb,
-            rotary_pos_cos=rotary_pos_cos,
-            rotary_pos_sin=rotary_pos_sin,
             embedding=model.embedding,
         )
         output_tensors.append(output)
