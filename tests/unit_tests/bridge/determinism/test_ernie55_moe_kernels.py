@@ -12,12 +12,15 @@ from megatron.bridge.models.ernie.modeling_ernie55.fused_situ_prob import fused_
 from megatron.bridge.models.ernie.modeling_ernie55.moe import ernie55_topk_routing
 from megatron.bridge.models.ernie.modeling_ernie55.muon import Ernie55BatchedMuon
 from megatron.bridge.models.ernie.modeling_ernie55.router_bias_counts import (
+    _update_bf16_bias,
     contiguous_owner_histogram,
 )
 from megatron.core.optimizer.emerging_optimizers import HAVE_EMERGING_OPTIMIZERS
 from tests.unit_tests.determinism.kernels.harness import (
     CONTENTION_TOKENS,
     assert_replays_bit_exact,
+    bytes_equal,
+    deterministic_algorithms,
     seeded,
 )
 
@@ -131,3 +134,26 @@ def test_batched_muon_replay():
     )
     assert (outputs["out[0]"] != weights).any()
     assert outputs["out[1]"].isfinite().all()
+
+
+@pytest.mark.internal
+def test_bf16_bias_preserves_rounded_ties():
+    """Multiplying counts by the expert count would break the last tie in row two."""
+    from tests.unit_tests.test_utilities import Utils
+
+    counts = torch.tensor(
+        [[1024, 1023, 1027], [1004, 1056, 1032]], device="cuda", dtype=torch.bfloat16
+    )
+    bias = torch.tensor([[3.0, 2.0, 1.0], [1.0, 2.0, 3.0]], device="cuda")
+    config = SimpleNamespace(moe_router_bias_update_rate=0.0001)
+    rate = torch.tensor(config.moe_router_bias_update_rate, dtype=torch.bfloat16).item()
+    expected = bias + bias.new_tensor([[0.0, 0.0, 0.0], [rate, -rate, 0.0]])
+    with Utils.interleaved_group(min(2, Utils.world_size)) as group, deterministic_algorithms(True):
+        for _ in range(3):
+            updated = bias.clone()
+            routers = [
+                SimpleNamespace(tp_dp_cp_group=group, config=config, expert_bias=row)
+                for row in updated
+            ]
+            _update_bf16_bias(routers, counts.clone())
+            assert bytes_equal(updated, expected)

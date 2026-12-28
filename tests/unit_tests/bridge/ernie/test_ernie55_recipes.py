@@ -172,7 +172,7 @@ def test_gradient_callback_preserves_existing_finalizer(cp, enabled):
         return num_tokens
 
     config = SimpleNamespace(
-        ernie_router_bias_contiguous_cp_counts=enabled,
+        moe_router_bias_bf16_counts=enabled,
         context_parallel_size=cp,
         finalize_model_grads_func=finish,
     )
@@ -180,7 +180,7 @@ def test_gradient_callback_preserves_existing_finalizer(cp, enabled):
     model.config = config
     context = SimpleNamespace(model=[model])
     _Ernie55Training().on_train_start(context)
-    assert (config.finalize_model_grads_func is not finish) == (enabled and cp > 1)
+    assert (config.finalize_model_grads_func is not finish) == enabled
     assert config.finalize_model_grads_func(context.model, 17) == 17
 
 

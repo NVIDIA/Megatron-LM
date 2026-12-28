@@ -1098,7 +1098,7 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
         )
 
     def _run_topk_hook(self, hook, *args, **hook_kwargs):
-        """Call a Megatron-Core fused top-k hook and record the scoring plan its keyword arguments select.
+        """Call a fused top-k hook and record the scoring plan its keyword arguments select.
 
         Both hooks go through here, so :attr:`requested_indexer_scoring_plan` describes the arguments
         the hook that ran actually received. The cuDNN hooks run with the reference's score scale
@@ -1187,45 +1187,45 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
             and self.loss_coeff > 0
             and getattr(self.config, "ernie_reuse_checkpoint_topk", False)
         ):
-            from .checkpoint_topk import checkpoint_selections
+            from .checkpoint_topk import (
+                checkpoint_selections,
+                replay_checkpoint_topk,
+                select_for_checkpoint,
+            )
 
             selections = checkpoint_selections(packed_seq_params)
-            # In block mode some layers are never checkpointed. Their first call
-            # has gradients enabled and must use the ordinary fused loss path.
-            if selections is not None and (not use_indexer_loss or self in selections):
-                if use_indexer_loss:
-                    return self._fused_topk_with_loss(
-                        q_indexer,
-                        k_indexer,
-                        w_indexer,
-                        query,
-                        key_heads,
-                        starts,
-                        kernel_ends,
-                        cp_size,
-                        hook_kwargs,
-                        cached_topk=selections[self],
-                    )
+            if selections is not None and not use_indexer_loss:
                 if self in selections:
                     raise RuntimeError("ERNIE D layer ran twice in the same checkpoint forward.")
-                result = self._run_topk_hook(
-                    dsa_kernels.run_fused_qk_topk,
+                ids, selections[self] = self._run_topk_hook(
+                    select_for_checkpoint,
                     q_indexer,
                     k_indexer,
                     w_indexer,
                     self.index_topk,
                     starts,
                     kernel_ends,
-                    _FUSED_TOPK_BLOCK_SIZE,
-                    use_relu=self.config.dsa_indexer_scoring_relu,
-                    return_selected_scores=True,
                     **hook_kwargs,
                 )
-                if result is None:
-                    raise RuntimeError("The ERNIE D checkpoint could not save its packed top-k.")
-                attn_ids, lengths, loss_ids, scores = result
-                selections[self] = (loss_ids, lengths, scores)
-                return pad_topk(attn_ids, self.index_topk), None
+                return pad_topk(ids, self.index_topk), None
+            # Block recompute leaves some layers eager. Only replay a saved selection.
+            if selections is not None and self in selections:
+                ids, loss = self._run_topk_hook(
+                    replay_checkpoint_topk,
+                    q_indexer,
+                    k_indexer,
+                    w_indexer,
+                    self.index_topk,
+                    selection=selections[self],
+                    query=query.detach(),
+                    key=_get_key_heads(key_heads).detach(),
+                    softmax_scale=self.softmax_scale,
+                    loss_coeff=self._indexer_loss_coeff(cp_size),
+                    tp_group=self.pg_collection.tp,
+                    **hook_kwargs,
+                )
+                self.requested_indexer_loss_scoring_plan = self.requested_indexer_scoring_plan
+                return pad_topk(ids, self.index_topk), loss
         reference_topk = None
         if (
             geometry is None
@@ -1345,7 +1345,6 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
         kernel_ends: Tensor,
         cp_size: int,
         cp_kwargs: dict,
-        cached_topk: tuple[Tensor, Tensor, Tensor] | None = None,
     ) -> tuple[Tensor, Tensor] | None:
         """Top-k and indexer KL through the cuDNN loss hook, one call per sample when ``b > 1``.
 
@@ -1388,7 +1387,6 @@ class Ernie55LatentMQACoreAttention(MegatronModule):
                 query_valid_rows=None,
                 calculate_per_token_loss=self.config.calculate_per_token_loss,
                 use_relu=self.config.dsa_indexer_scoring_relu,
-                **({"cached_topk": cached_topk} if cached_topk is not None else {}),
                 **cp_kwargs,
             )
             if result is None:

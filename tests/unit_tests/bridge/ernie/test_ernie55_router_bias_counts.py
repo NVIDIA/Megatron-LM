@@ -28,8 +28,8 @@ from torch import nn
 from megatron.bridge.models.ernie import ernie55_context_parallel as batch_builder
 from megatron.bridge.models.ernie.modeling_ernie55.moe import Ernie55SplitFeatureRouter
 from megatron.bridge.models.ernie.modeling_ernie55.router_bias_counts import (
+    _prepare_contiguous_cp_counts,
     contiguous_owner_histogram,
-    finalize_with_contiguous_cp_counts,
 )
 
 
@@ -140,19 +140,14 @@ def test_native_local_bf16_order_and_one_collective_for_multiple_routers(monkeyp
 
     monkeypatch.setattr(torch.distributed, "reduce_scatter_tensor", reduce_scatter)
 
-    def finalize(chunks, count, *, extra):
-        assert chunks[0] is root and count == 42 and extra
-        for index, router in enumerate((root.trunk, root.mtp)):
-            expected = torch.zeros(13, dtype=torch.bfloat16)
-            for microbatch in range(8):
-                expected += rows[:, 1, index, microbatch].sum(0)
-            assert torch.equal(router.local_tokens_per_expert, expected)
-            assert not router._ernie_cp_bias_histograms
-        calls.append("finalize")
-        return 7
-
-    assert finalize_with_contiguous_cp_counts(finalize, [root], 42, extra=True) == 7
-    assert calls == ["exchange", "finalize"]
+    _prepare_contiguous_cp_counts([root.trunk, root.mtp])
+    assert calls == ["exchange"]
+    for index, router in enumerate((root.trunk, root.mtp)):
+        expected = torch.zeros(13, dtype=torch.bfloat16)
+        for microbatch in range(8):
+            expected += rows[:, 1, index, microbatch].sum(0)
+        assert torch.equal(router.local_tokens_per_expert, expected)
+        assert not router._ernie_cp_bias_histograms
 
 
 def test_dynamic_group_and_misaligned_valid_mask_are_rejected():

@@ -95,14 +95,46 @@ def _prepare_contiguous_cp_counts(routers):
         router._ernie_cp_bias_histograms.clear()
 
 
-def finalize_with_contiguous_cp_counts(finalize, model, *args, **kwargs):
-    """Recreate reference CP count ownership, then run the configured native gradient finalizer."""
+@torch.no_grad()
+def _update_bf16_bias(routers, counts):
+    """Round the group mean and signed update in BF16 before adding to FP32 bias."""
+    group = routers[0].tp_dp_cp_group
+    if group is None or any(router.tp_dp_cp_group is not group for router in routers):
+        raise RuntimeError("BF16 expert counts require one TP x DP x CP group per stage.")
+    dist.all_reduce(counts, group=group)
+    offset = counts.sum(dim=-1, keepdim=True) / counts.shape[-1] - counts
+    for router, direction in zip(routers, offset.sign().unbind(0)):
+        router.expert_bias.add_(direction * router.config.moe_router_bias_update_rate)
+
+
+def finalize_with_bf16_counts(finalize, model, *args, **kwargs):
+    """Let the configured finalizer clear counters, but own BF16 updates for this model."""
+    from .moe import Ernie55SplitFeatureRouter
+
     routers = [
         router
         for chunk in model
         for router in chunk.modules()
-        if getattr(router, "_ernie_cp_bias_histograms", None)
+        if isinstance(router, Ernie55SplitFeatureRouter)
+        and router.config.moe_router_bias_bf16_counts
+        and router.training
+        and not router.frozen_expert_bias
     ]
-    if routers:
-        _prepare_contiguous_cp_counts(routers)
-    return finalize(model, *args, **kwargs)
+    if not routers:
+        return finalize(model, *args, **kwargs)
+    contiguous = [r for r in routers if getattr(r, "_ernie_cp_bias_histograms", None)]
+    if contiguous:
+        _prepare_contiguous_cp_counts(contiguous)
+
+    # Core resets the original buffers even for frozen routers. Snapshot the counts before
+    # finalization and exclude just these routers from its integer-count update.
+    counts = torch.stack([r.local_tokens_per_expert for r in routers])
+    for router in routers:
+        router.frozen_expert_bias = True
+    try:
+        result = finalize(model, *args, **kwargs)
+    finally:
+        for router in routers:
+            router.frozen_expert_bias = False
+    _update_bf16_bias(routers, counts)
+    return result

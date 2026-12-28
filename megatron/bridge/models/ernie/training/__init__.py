@@ -14,7 +14,7 @@ from megatron.bridge.models.ernie.ernie55_data import Ernie55DataConfig
 from megatron.bridge.models.ernie.ernie55_step import forward_step
 from megatron.bridge.models.ernie.modeling_ernie55.expert_load import flush_expert_load
 from megatron.bridge.models.ernie.modeling_ernie55.router_bias_counts import (
-    finalize_with_contiguous_cp_counts,
+    finalize_with_bf16_counts,
 )
 from megatron.core._rank_utils import safe_get_rank, safe_get_world_size
 from megatron.core.enums import ModelType
@@ -101,14 +101,14 @@ def apply_overrides(cfg: PretrainConfigContainer, overrides: list[str]) -> None:
 
 
 class _Ernie55Training(Callback):
-    """Reconstruct reference histogram owners before the normal router-bias update."""
+    """Apply the optional ERNIE counter convention at the model gradient boundary."""
 
     def on_train_start(self, context: CallbackContext) -> None:
         """Preserve the configured finalizer, including any optimizer or offload hooks."""
         config = get_model_config(context.model[0])
-        if config.ernie_router_bias_contiguous_cp_counts and config.context_parallel_size > 1:
+        if config.moe_router_bias_bf16_counts:
             config.finalize_model_grads_func = partial(
-                finalize_with_contiguous_cp_counts, config.finalize_model_grads_func
+                finalize_with_bf16_counts, config.finalize_model_grads_func
             )
 
     def on_train_end(self, context: CallbackContext) -> None:

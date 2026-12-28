@@ -23,7 +23,8 @@ Both paths should point to this checkout. The [256K guide](README-256k.md) cover
 the optional standalone MoK package, cuTeMoK and the architecture-specific CUDA head.
 
 The standard SFT recipes use grouped GEMMs. The optimized 256K MoK recipe
-also needs routed-only SiTU, split expert weights and a bounded workspace.
+also needs routed-only SiTU and split expert weights. The standalone backend
+supports an optional bounded workspace.
 The ARM64 dev image builds [MoK b436379](https://github.com/QiZhangNV/mixture-of-kittens/pull/11).
 Check both the owner-only and replicated paths in a fresh four-GPU process
 on GB200 or GB300. The test compares outputs, input gradients, gate gradients
@@ -101,9 +102,9 @@ checkpoint engine and other models remain independent.
 | Concern | Shared implementation | ERNIE implementation in Bridge |
 |---|---|---|
 | Context parallelism | [DSv4 layouts](../../../megatron/core/transformer/experimental_attention_variant/csa_utils/cp_utils.py) compute row ownership, halo exchange and position IDs. | Choose the H-layer layout and partition each packed microbatch. |
-| DSA replay | [Fused indexer](../../../megatron/core/transformer/experimental_attention_variant/dsa_kernels.py) can return selected scores and consume a selection for the loss. | [Checkpoint metadata](../../../megatron/bridge/models/ernie/modeling_ernie55/checkpoint_topk.py) scopes reuse to a layer and a forward. |
+| DSA replay | The cuDNN indexer computes selected scores and sparse-loss gradients. | [Checkpoint replay](../../../megatron/bridge/models/ernie/modeling_ernie55/checkpoint_topk.py) stores loss-order slots per layer and forward, sorts attention IDs and recomputes the loss on replay. |
 | Expert placement | [MoK](../../../megatron/core/transformer/moe/megakernel/mok/virtual_layout.py) maps logical experts to physical slots and returns replica gradients to the owners before DDP. | Select the backend and tie decoder and MTP weights. |
-| Router bias | The shared update reduces counts across TP, DP and CP and respects their dtype. | [The router](../../../megatron/bridge/models/ernie/modeling_ernie55/moe.py) selects BF16 accumulation and optionally restores contiguous CP ownership. |
+| Router bias | The default router uses integer counts. | [The ERNIE finalizer](../../../megatron/bridge/models/ernie/modeling_ernie55/router_bias_counts.py) optionally restores contiguous CP ownership, then reduces BF16 counts and preserves rounded ties. |
 | Training | The native loop validates loss, accounts for heterogeneous attention dimensions and resolves a graph helper. DDP can reduce dense gradients to their optimizer owners. | Configure layer geometry, graphs, loss conventions, Muon grouping and recipes. |
 
 [Bridge regression tests](../../../tests/unit_tests/bridge/ernie/) include CPU,

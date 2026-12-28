@@ -52,7 +52,7 @@ deterministic backward) is gated at 3 times its noise instead.
   reference-order scorer and runs the loss hook with ``PACKED_THD_GENERAL`` too.
 * ``test_d_layer_cp4_full_recompute``: the D layer at CP = 4 through Megatron-Core's full recompute
   (``tensor_parallel.checkpoint``) on the padded 8K pack. The no-grad forward (the plain top-k hook,
-  as in every D-layer forward of a run with full recompute) and the replay (the loss hook) must both
+  or checkpoint selection) and the replay (the loss hook) must both
   get the packed arguments and select identical top-k sets. The packed scorer runs twice with the
   default settings and once with checkpoint top-k reuse. The replay then uses the original selection
   in the same slot order. Both variants compare the output, KL and gradients against CP = 1.
@@ -77,7 +77,6 @@ from __future__ import annotations
 import dataclasses
 import functools
 import importlib
-import inspect
 import itertools
 import logging
 import math
@@ -739,22 +738,19 @@ def _spy_scoring_executors(monkeypatch) -> dict[str, int]:
 
 
 def _spy_topk_hooks(monkeypatch) -> list[tuple[str, dict]]:
-    """Record every call of Megatron-Core's top-k hooks (``run_fused_qk_topk[_with_loss]``) and its bound arguments."""
-    from megatron.core.transformer.experimental_attention_variant import dsa_kernels
+    """Observe the selected Core or checkpoint hook without replacing the scorer."""
+    from megatron.bridge.models.ernie.modeling_ernie55.latent_mqa_core import (
+        Ernie55LatentMQACoreAttention,
+    )
 
     calls = []
-    for name in ("run_fused_qk_topk", "run_fused_qk_topk_with_loss"):
-        original = getattr(dsa_kernels, name)
+    original = Ernie55LatentMQACoreAttention._run_topk_hook
 
-        def recording(
-            *args, _original=original, _name=name, _signature=inspect.signature(original), **kwargs
-        ):
-            bound = _signature.bind(*args, **kwargs)
-            bound.apply_defaults()
-            calls.append((_name, dict(bound.arguments)))
-            return _original(*args, **kwargs)
+    def recording(self, hook, *args, **kwargs):
+        calls.append((hook.__name__, kwargs))
+        return original(self, hook, *args, **kwargs)
 
-        monkeypatch.setattr(dsa_kernels, name, recording)
+    monkeypatch.setattr(Ernie55LatentMQACoreAttention, "_run_topk_hook", recording)
     return calls
 
 
@@ -1000,20 +996,15 @@ def test_d_layer_cp4_full_recompute(cp4, monkeypatch, reuse_topk, overlap_with_b
             failures.append(
                 f"expected one deferred gather and one contiguous-owner gather, got {deferred.call_count} and {owner_gathers}"
             )
-    # The plain hook in the no-grad forward, then the loss hook in the replay.
-    failures += _hook_failures(
-        hooks, ["run_fused_qk_topk", "run_fused_qk_topk_with_loss"], cp_params
+    expected_hooks = (
+        ["select_for_checkpoint", "replay_checkpoint_topk"]
+        if reuse_topk
+        else ["run_fused_qk_topk", "run_fused_qk_topk_with_loss"]
     )
+    failures += _hook_failures(hooks, expected_hooks, cp_params)
     expected_scans = 1 if reuse_topk else 2
     if counts != {"packed_thd_general": expected_scans, "packed_single_segments": 0}:
         failures.append(f"scoring executors {counts}, expected {expected_scans} packed dense scans")
-    if len(hooks) == 2:
-        recorded = hooks[0][1].get("return_selected_scores", False)
-        reused = hooks[1][1].get("cached_topk") is not None
-        if (recorded, reused) != (reuse_topk, reuse_topk):
-            failures.append(
-                f"top-k cache record={recorded}, reuse={reused}, expected both {reuse_topk}"
-            )
     if cp_run.plan != INDEXER_SCORING_PACKED_THD_GENERAL:
         failures.append(f"requested scoring plan {cp_run.plan}")
     if cp_params.cp_partition_mode != "contiguous":

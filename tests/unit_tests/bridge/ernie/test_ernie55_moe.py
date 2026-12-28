@@ -700,12 +700,24 @@ def test_bf16_bias_counts_round_each_unpadded_microbatch(pg_collection):
     expected = torch.tensor([1536, 1536, 3, 0], dtype=torch.bfloat16)
     assert torch.equal(router.local_tokens_per_expert, expected)
 
-    _update_router_expert_bias([router], config, tp_dp_cp_group=pg_collection.tp_dp_cp)
+    from megatron.bridge.models.ernie.modeling_ernie55.router_bias_counts import (
+        finalize_with_bf16_counts,
+    )
+
+    def finish(chunks, *, pg_collection):
+        _update_router_expert_bias(chunks, config, tp_dp_cp_group=pg_collection.tp_dp_cp)
+        reset_model_temporary_tensors(config, chunks)
+        return 17
+
+    with pytest.raises(RuntimeError, match="failed"):
+        finalize_with_bf16_counts(mock.Mock(side_effect=RuntimeError("failed")), [router])
+    assert not router.frozen_expert_bias and not router.expert_bias.any()
+    assert finalize_with_bf16_counts(finish, [router], pg_collection=pg_collection) == 17
+    assert not router.frozen_expert_bias
     step = torch.tensor(RATE, dtype=torch.bfloat16).float()
     torch.testing.assert_close(
         router.expert_bias, torch.tensor([-1.0, -1.0, 1.0, 1.0]) * step, rtol=0, atol=0
     )
-    reset_model_temporary_tensors(config, [router])
     assert not router.local_tokens_per_expert.any()
 
 
