@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+import torch
+from torch.utils.data import DataLoader, Dataset
 
 from megatron.core.rerun_state_machine import RerunDataIterator, RerunMode
 from megatron.training import arguments
@@ -26,7 +28,7 @@ class CountingSource:
     raises StopIteration, so tests can check that errors and exhaustion stay in order.
     """
 
-    def __init__(self, items):
+    def __init__(self, items) -> None:
         self.items = list(items)
         self.reads = 0
 
@@ -49,6 +51,34 @@ class StatefulSource(CountingSource):
 
     def save_state(self):
         return {"reads": self.reads}
+
+
+class _RandomSampleDataset(Dataset):
+    """Dataset whose samples draw from the process RNG when fetched in-process."""
+
+    def __init__(self, size: int) -> None:
+        self.size = size
+
+    def __len__(self) -> int:
+        return self.size
+
+    def __getitem__(self, index: int) -> tuple[int, torch.Tensor]:
+        return index, torch.randint(0, 10**6, (4,))
+
+
+def _make_dataloader_iterator(
+    dataloader_type: str, consumed_samples: int, num_workers: int = 0
+) -> RerunDataIterator:
+    generator = torch.Generator()
+    generator.manual_seed(0)
+    loader = DataLoader(
+        _RandomSampleDataset(20),
+        batch_sampler=[[i] for i in range(consumed_samples, 20)],
+        num_workers=num_workers,
+        generator=generator,
+    )
+    source = iter(loader) if dataloader_type == "single" else iter(training_mod.cyclic_iter(loader))
+    return RerunDataIterator(source)
 
 
 class TestPrefetchIterator:
@@ -219,6 +249,46 @@ class TestEnableAndPrefetchBatches:
         assert rerun_iterator.iterable is source
         assert source.reads == 1
         assert rerun_iterator.iterable.save_state() == {"reads": 1}
+
+    @pytest.mark.parametrize("dataloader_type", ["single", "cyclic"])
+    def test_leaves_in_process_dataloader_alone_for_checkpoint_resume(self, dataloader_type):
+        torch.manual_seed(1234)
+        continuous = _make_dataloader_iterator(dataloader_type, consumed_samples=0, num_workers=0)
+
+        with pytest.warns(UserWarning, match="num_workers=0"):
+            enable_batch_prefetch(continuous)
+        assert not isinstance(continuous.iterable, PrefetchIterator)
+
+        # Step 1 followed by prefetch and a checkpoint of RNG state + consumed_samples.
+        _ = [next(continuous) for _ in range(2)]
+        prefetch_batches(continuous)
+        saved_rng_state = torch.get_rng_state()
+
+        continuous_step2 = [next(continuous) for _ in range(2)]
+
+        # Resume from consumed_samples=2 with the saved RNG state.
+        torch.set_rng_state(saved_rng_state)
+        resumed = _make_dataloader_iterator(dataloader_type, consumed_samples=2, num_workers=0)
+        with pytest.warns(UserWarning, match="num_workers=0"):
+            enable_batch_prefetch(resumed)
+        resumed_step2 = [next(resumed) for _ in range(2)]
+
+        for (c_idx, c_vals), (r_idx, r_vals) in zip(continuous_step2, resumed_step2):
+            assert torch.equal(c_idx, r_idx)
+            assert torch.equal(c_vals, r_vals)
+
+    @pytest.mark.parametrize("dataloader_type", ["single", "cyclic"])
+    def test_wraps_multi_worker_dataloader(self, dataloader_type):
+        rerun_iterator = _make_dataloader_iterator(
+            dataloader_type, consumed_samples=0, num_workers=1
+        )
+        enable_batch_prefetch(rerun_iterator)
+        assert isinstance(rerun_iterator.iterable, PrefetchIterator)
+        batch = next(rerun_iterator)
+        assert batch[0].item() == 0
+        prefetch_batches(rerun_iterator)
+        next_batch = next(rerun_iterator)
+        assert next_batch[0].item() == 1
 
     def test_model_chunks_with_distinct_sources_are_each_prefetched(self):
         sources = [CountingSource(range(10)), CountingSource(range(10, 20))]

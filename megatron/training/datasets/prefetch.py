@@ -2,9 +2,13 @@
 
 """Read the next training step's batches while the current step finishes."""
 
+import inspect
 import warnings
 from collections import deque
 from typing import Any, Iterator, TypeVar
+
+from torch.utils.data import DataLoader
+from torch.utils.data.dataloader import _SingleProcessDataLoaderIter
 
 from megatron.core.rerun_state_machine import RerunDataIterator
 
@@ -20,7 +24,7 @@ class PrefetchIterator(Iterator[DataT]):
     would have read from the source directly.
     """
 
-    def __init__(self, source: Iterator[DataT]):
+    def __init__(self, source: Iterator[DataT]) -> None:
         self.source = source
         self._buffer: deque[DataT] = deque()
         self._error: Exception | None = None
@@ -61,13 +65,30 @@ def _rerun_iterators(data_iterator: Any) -> list[RerunDataIterator]:
     return [it for it in iterators if isinstance(it, RerunDataIterator)]
 
 
+def _is_in_process_dataloader(source: Any, _seen: set[int] | None = None) -> bool:
+    """Return True if `source` reads a PyTorch `DataLoader` with `num_workers == 0`."""
+    if isinstance(source, _SingleProcessDataLoaderIter):
+        return True
+    if isinstance(source, DataLoader):
+        return source.num_workers == 0
+    if inspect.isgenerator(source) and source.gi_frame is not None:
+        seen = set() if _seen is None else _seen
+        if id(source) in seen:
+            return False
+        seen.add(id(source))
+        return any(
+            _is_in_process_dataloader(local, seen) for local in source.gi_frame.f_locals.values()
+        )
+    return False
+
+
 def enable_batch_prefetch(data_iterator: Any) -> None:
     """Wrap the source of each training `RerunDataIterator` in a `PrefetchIterator`.
 
     The wrapper sits below the `RerunDataIterator`, so its replay buffer only holds the batches a
     step consumed. Iterators sharing a source share one wrapper. Sources that checkpoint their own
-    position (`save_state`) are left alone: reading ahead would save a position past batches that
-    were never trained on.
+    position (`save_state`) or run a `DataLoader` in-process (`num_workers == 0`) are left alone:
+    reading ahead would advance checkpointed iterator or process RNG state past unconsumed batches.
 
     Args:
         data_iterator: The training data iterator, a list of them (one per model chunk), or None.
@@ -81,6 +102,13 @@ def enable_batch_prefetch(data_iterator: Any) -> None:
             warnings.warn(
                 "prefetch_next_step_batches is ignored for a data iterator that saves its own "
                 "state (save_state), as reading ahead would checkpoint unconsumed batches.",
+                stacklevel=2,
+            )
+            continue
+        if _is_in_process_dataloader(source):
+            warnings.warn(
+                "prefetch_next_step_batches is ignored for a DataLoader with num_workers=0, as "
+                "reading ahead in-process would advance saved RNG state past unconsumed batches.",
                 stacklevel=2,
             )
             continue

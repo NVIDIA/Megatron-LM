@@ -25,7 +25,8 @@ class TrainingConfig:
     start of the next step. Holds one step of batches (as many as this rank read in the previous
     step) in host memory, so the iterator must not reuse one buffer across batches. Applies only to
     training data built by `pretrain` (not to a caller-provided `next_train_iterator`) and is
-    ignored for data iterators that checkpoint their own state (`save_state`).
+    ignored for data iterators that checkpoint their own state (`save_state`) or PyTorch
+    `DataLoader`s with `num_workers == 0` (whose in-process reads advance saved RNG state).
     """
 
     vision_pretraining_type: Literal["classify", "inpaint", "dino"] | None = None
