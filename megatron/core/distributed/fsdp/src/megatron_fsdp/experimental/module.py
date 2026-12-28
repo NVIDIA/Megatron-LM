@@ -613,23 +613,25 @@ class FsdpModule:
         self.context.inner_reduction_stream.wait_stream(self.context.current_stream())
 
     def _reduce_inner_gradients(self, group: FsdpParameterGroup) -> None:
-        """Pack on compute and enqueue reduction on the inner reduction stream.
+        """Enqueue the reduction on the inner reduction stream, packing gradients first if needed.
 
-        Fused groups prepare the buffer before backward. Unfused groups take a prefetched input
-        when available or allocate one here. On return, the inner stream contains the queued
-        reduction and accumulation into main_grad.
+        When per-parameter hooks copy gradients, pre-backward allocated every reduce-scatter
+        input and each hook ordered the inner stream after its copy, so only the reduction is
+        left. Otherwise pack on compute here: fused groups prepare the buffer before backward,
+        and unfused groups take a prefetched input when available or allocate one here. On
+        return, the inner stream contains the queued reduction and accumulation into main_grad.
         """
-        current_stream = self.context.current_stream()
         inner_reduction_stream = self.context.inner_reduction_stream
-        if group.partial_grad is None:
-            with torch.cuda.stream(inner_reduction_stream):
-                group.allocate_partial_gradients()
-            current_stream.wait_stream(inner_reduction_stream)
-        else:
-            current_stream.wait_event(self._partial_grad_allocated)
         if not self._copies_gradients_when_ready:
+            current_stream = self.context.current_stream()
+            if group.partial_grad is None:
+                with torch.cuda.stream(inner_reduction_stream):
+                    group.allocate_partial_gradients()
+                current_stream.wait_stream(inner_reduction_stream)
+            else:
+                current_stream.wait_event(self._partial_grad_allocated)
             group.copy_partial_gradients()
-        inner_reduction_stream.wait_stream(current_stream)
+            inner_reduction_stream.wait_stream(current_stream)
         with torch.cuda.stream(inner_reduction_stream):
             group.reduce_inner_gradients()
 
