@@ -549,6 +549,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         kind="te-wrapper",
         notes="TE Linear / LayerNormLinear / Norm / GroupedLinear / DotProductAttention / fused RoPE replayed standalone; "
+        "LayerNormLinear with return_input (rmsnorm_bwd_add, fuse_attn_residual_grad) replays values and gradients; "
         "MXFP8 ordered row reductions with BF16 master weights replay through TE autograd; "
         "other FP8/FP4 recipes are in the model-level suite. Runtime CP binding and restoration are "
         "replayed through packed SelfAttention in test_runtime_cp_attention.py. "
